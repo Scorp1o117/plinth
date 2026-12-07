@@ -254,15 +254,23 @@ pub struct QPlan {
 }
 
 /// The prepare plan for a Qwen4 engine. Blocking: call from `spawn_blocking`.
-pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts, free: Option<u64>) -> Result<QPlan, UiErr> {
+pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts, free: Option<u64>, sink: &dyn Progress) -> Result<QPlan, UiErr> {
     let a = make(app, root, id)?;
     let model = model_files(model_path)?;
-    let native = model_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata"));
+    let strata_native = model_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     let sup = a.probe_model(&model, facts);
     if sup.level == SupportLevel::Unsupported {
         return Err(ui(Code::QengUnsupported, &[("engine", json!(label(id))), ("reason", json!(sup.reasons.join(" ")))], &[errors::SWITCH_LLAMACPP]));
     }
     let lib = EngLibrary::new(root);
+    // the native Basalt pack of this model, if this is the model it is for: the patched/full route, and whether it is already in
+    // the library. Finding the official base reads it once when Plinth holds no digest for it (progress goes to the plan screen).
+    let pack = if id == EngineId::Basalt && plinth_engines::basalt::native_pack::applies_to(&model) {
+        Some(plinth_engines::basalt::native_pack::plan(&lib, free, true, sink).map_err(|e| errors::from_engines(&e))?)
+    } else {
+        None
+    };
+    let pack_ready = pack.as_ref().is_some_and(|p| p.ready);
     let ip = install::plan_install(&lib, id).map_err(|e| errors::from_engines(&e))?;
     let installed = a.installed();
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root) } else { vec![] };
@@ -300,11 +308,18 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         }
     } else {
         warnings.extend(sup.warnings.iter().skip(1).map(|w| json!(w)));
-        write_bytes = estimated_write(&lib, id, &model);
-        // no build yet, so nothing can be planned: the estimate is the only sign of work, and the run plans again after the install
-        needs_prepare = write_bytes > 0;
         steps.push(if linkable { mp(Code::QengStepInstallLink, &[("engine", json!(label(id)))]) } else { mp(Code::QengStepInstallDl, &[("engine", json!(label(id))), ("size", json!(install_bytes))]) });
-        steps.push(m(Code::QengStepSizesApprox));
+        if pack_ready {
+            // the published native pack is already in the library: no conversion and no estimate, the run plans again after the install
+            write_bytes = 0;
+            needs_prepare = false;
+            steps.push(json!("Use the native NVFP4 pack already in the library (its published SHA-256 is checked); nothing is converted."));
+        } else {
+            write_bytes = estimated_write(&lib, id, &model);
+            // no build yet, so nothing can be planned: the estimate is the only sign of work, and the run plans again after the install
+            needs_prepare = write_bytes > 0;
+            steps.push(m(Code::QengStepSizesApprox));
+        }
     }
     let big = Big { download_bytes: install_bytes, write_bytes, target: root.to_path_buf(), free_bytes: free };
     let mut problems: Vec<Value> = vec![];
@@ -329,10 +344,22 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
             "parts": ip.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|x| x.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>(),
             "note": ip.note,
         },
-        "derived": derived_json, "write_gb": gb(write_bytes), "write_exact": exact, "model_gb": gb(model.total_bytes), "native": native,
+        "derived": derived_json, "write_gb": gb(write_bytes), "write_exact": exact, "model_gb": gb(model.total_bytes), "native": strata_native,
+        // The native Basalt pack this model should run on, when Basalt is the engine: the route (the patch from the official base, or
+        // the full download), the exact bytes and the confirm block of that big action. `ready` means the library already holds the
+        // published file and the plan above uses it.
+        "native_pack": pack.as_ref().map(|p| {
+            let mut v = p.json();
+            let o = v.as_object_mut().expect("an object");
+            o.insert("recommended".into(), json!(true));
+            o.insert("state".into(), json!(if p.ready { "ready" } else { "missing" }));
+            let target = p.target.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| root.to_path_buf());
+            o.insert("confirm".into(), Big { download_bytes: p.download_bytes, write_bytes: p.write_bytes, target, free_bytes: free }.json());
+            v
+        }),
         // the identity of the model files the user approves, the same with or without an engine installed: a GGUF model by the
-        // digests Plinth holds for it, a native pack by its four tokenizer files. Only an identity of content (`hashed`) can be
-        // approved; the run holds the files to it at every step, and the start too.
+        // digests Plinth holds for it, a native pack by its pack, its PLE table and its four tokenizer files. Only an identity of
+        // content (`hashed`) can be approved; the run holds the files to it at every step, and the start too.
         "inputs": inputs,
         "steps_detail": steps, "warnings": warnings, "problems": problems, "notices": notices,
     });
@@ -504,7 +531,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     ev(&h, &task, "convert", "running", json!({ "message": m(Code::QengConvertPreparing), "pct": 0.0 }));
     let planned = {
         let (a2, r2, m2, f2, free) = (app.clone(), root.clone(), model_path.clone(), facts.clone(), super::hw::free_bytes_for(&hw, &root));
-        tokio::task::spawn_blocking(move || plan_blocking(&a2, &r2, id, &m2, &f2, free)).await
+        tokio::task::spawn_blocking(move || plan_blocking(&a2, &r2, id, &m2, &f2, free, &plinth_engines::NoProgress)).await
     };
     let qp = match planned {
         Ok(Ok(q)) => q,
@@ -797,6 +824,39 @@ mod tests {
         let j = ram_json(EngineId::Polystrata, Some(5_000_000_000));
         assert_eq!((j["need_gb"].as_f64(), j["free_gb"].as_f64(), j["ok"].as_bool()), (Some(12.0), Some(5.0), Some(false)));
     }
+
+    #[test]
+    fn a_basalt_plan_of_qwen4_recommends_the_native_pack_and_takes_the_full_route_without_a_base() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let dir = root.join("models").join("SC117").join("Qwen4-35B-A3B").join("main");
+        // the file name makes it the model the pack is for; the plan reads its header
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("Qwen4-35B-A3B.gguf");
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(vec![1u8; 64]);
+        std::fs::write(&f, b).unwrap();
+        let app = App::for_test(&root);
+        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
+        let q = plan_blocking(&app, &root, EngineId::Basalt, &f, &facts, Some(1 << 40), &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let np = &q.json["native_pack"];
+        assert_eq!(np["recommended"], json!(true), "{}", q.json);
+        assert_eq!(np["state"], json!("missing"));
+        assert_eq!(np["route"], json!("full"), "no official base pack is in the library");
+        assert_eq!(np["download_bytes"], json!(plinth_engines::basalt::native_pack::SIZE_BYTES));
+        assert_eq!(np["write_bytes"], json!(0));
+        assert_eq!(np["sha256"], json!(plinth_engines::basalt::native_pack::SHA256));
+        assert_eq!(np["requires"], json!(plinth_engines::basalt::native_pack::REQUIRES));
+        assert_eq!(np["confirm"]["required"], json!(true));
+        assert!(np["confirm"]["refused"].is_null());
+        assert_eq!(np["speed"]["decode_tok_s"], json!(plinth_engines::basalt::native_pack::MTP_DECODE_TOK_S));
+        // and the conversion plan is still the fallback that the page shows behind the recommendation
+        assert_eq!(q.json["needs_convert"], json!(true));
+    }
 }
 
 #[cfg(test)]
@@ -930,7 +990,7 @@ mod native_tokenizer_tests {
         // the plan the dialog shows has the conversion in it, with a size to approve
         let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
         let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
-        let q = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.pack, &facts, None).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let q = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.pack, &facts, None, &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain()));
         assert_eq!(q.json["derived"]["state"], "missing", "{}", q.json);
         assert!(q.json["needs_convert"].as_bool().unwrap_or(false) && q.big.write_bytes >= 16 << 20, "{}", q.json);
         // the identity of the tokenizer files is part of what the user approves
@@ -960,14 +1020,14 @@ mod native_tokenizer_tests {
         let app = App::for_test(&fx.root);
         let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
         let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
-        let approved = approved_inputs(&json!({ "q4": plan_blocking(&app, &fx.root, EngineId::Strata, &fx.pack, &facts, None).unwrap_or_else(|e| panic!("{}", e.plain())).json })).unwrap();
+        let approved = approved_inputs(&json!({ "q4": plan_blocking(&app, &fx.root, EngineId::Strata, &fx.pack, &facts, None, &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain())).json })).unwrap();
         let a = make(&app, &fx.root, EngineId::Strata).unwrap_or_else(|e| panic!("{}", e.plain()));
         let model = model_files(&fx.pack).unwrap_or_else(|e| panic!("{}", e.plain()));
         let mut plan = a.plan(&model, &LaunchOptions::default()).unwrap();
         plan.write_cap = Some(approved_write_cap(&json!({ "confirm": { "write_bytes": plan.derived.as_ref().unwrap().needs_bytes }, "q4": { "derived": { "written_bytes": 0 } } })));
         a.prepare(&plan, &plinth_engines::NoProgress).unwrap();
         // the tokenizer is converted: the run has nothing to convert and takes the reuse path, and the files are still the approved ones
-        let again = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.pack, &facts, None).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let again = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.pack, &facts, None, &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain()));
         assert_eq!(again.big.write_bytes, 0, "{}", again.json);
         assert_eq!(approved_inputs(&json!({ "q4": again.json })).unwrap(), approved, "the identity does not change with what is converted");
         hold_to_approved(&fx.root, &fx.pack, Some(&approved)).unwrap_or_else(|u| panic!("{}", u.plain()));
@@ -1080,7 +1140,7 @@ mod approved_identity_tests {
         // the read the desktop does before it makes a plan: the pack, its PLE table and its tokenizer files, once, by content
         read_model(&root, &pack);
         // no engine is installed: the plan still names the files by content
-        let q = plan_blocking(&app, &root, EngineId::Strata, &pack, &facts, None).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let q = plan_blocking(&app, &root, EngineId::Strata, &pack, &facts, None, &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain()));
         assert_eq!(q.json["engine_install"]["needed"], json!(true), "{}", q.json);
         assert!(!q.json["inputs"].is_null(), "an engine that is not installed yet does not make the identity null: {}", q.json);
         let approved = check_approvable(&json!({ "q4": q.json.clone() }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));
@@ -1109,7 +1169,7 @@ mod approved_identity_tests {
             let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
             let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
             read_model(&root, &pack);
-            let q = plan_blocking(&app, &root, EngineId::Strata, &pack, &facts, None).unwrap_or_else(|e| panic!("{}", e.plain()));
+            let q = plan_blocking(&app, &root, EngineId::Strata, &pack, &facts, None, &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain()));
             let approved = check_approvable(&json!({ "q4": q.json.clone() }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));
             let model = model_files(&pack).unwrap_or_else(|u| panic!("{}", u.plain()));
             assert!(approved.hashed);
@@ -1285,7 +1345,7 @@ mod old_rule_pack_tests {
             let app = std::sync::Arc::new(App::for_test(&root));
             let before = pack_body(&root, &model);
             // the plan the person approves: the checks are left (0 new bytes), so the conversion step has work
-            let q = plan_blocking(&app, &root, EngineId::Basalt, &model, &facts(), None).unwrap_or_else(|u| panic!("{}", u.plain()));
+            let q = plan_blocking(&app, &root, EngineId::Basalt, &model, &facts(), None, &plinth_engines::NoProgress).unwrap_or_else(|u| panic!("{}", u.plain()));
             assert_eq!(q.big.write_bytes, 0, "{mode}: an older-rule pack needs no new bytes: {}", q.json);
             assert_eq!(q.json["derived"]["state"], "missing", "{mode}: {}", q.json);
             assert!(q.needs_prepare, "{mode}: the state and the steps say there is work, not the byte count: {}", q.json);
@@ -1308,7 +1368,7 @@ mod old_rule_pack_tests {
             assert_eq!(pack_body(&root, &model), before, "{mode}: the pack's bytes and modification time are unchanged");
             // the start check both modes need passes now, and the plan has nothing left to do
             ready_or_explain(&app, &root, EngineId::Basalt, &model).unwrap_or_else(|u| panic!("{mode}: {}", u.plain()));
-            let again = plan_blocking(&app, &root, EngineId::Basalt, &model, &facts(), None).unwrap_or_else(|u| panic!("{}", u.plain()));
+            let again = plan_blocking(&app, &root, EngineId::Basalt, &model, &facts(), None, &plinth_engines::NoProgress).unwrap_or_else(|u| panic!("{}", u.plain()));
             assert!(again.json["derived"].is_null() && !again.needs_prepare, "{mode}: {}", again.json);
             // running the convert step again does nothing
             let approved = check_approvable(&json!({ "q4": again.json.clone() }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));

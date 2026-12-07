@@ -606,7 +606,7 @@ impl EngineAdapter for StrataAdapter {
             Route::Gguf => qwen4::input_identity(&self.library, model),
             Route::Native => qwen4::native_input_identity(&self.library, model)?,
         });
-        Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity })
+        Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
     }
 
     fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {

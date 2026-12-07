@@ -367,6 +367,10 @@ pub struct PrepPlan {
     /// has hashed them. `None` for engines that read the files as they are.
     #[serde(default)]
     pub input_identity: Option<InputIdentity>,
+    /// The native `.basalt` pack this plan will use instead of converting (Basalt, Qwen4-35B-A3B): the published NVFP4 pack in
+    /// the library. `prepare` hashes it once when its record is missing and refuses another file; `None` when the plan converts.
+    #[serde(default)]
+    pub native_pack: Option<std::path::PathBuf>,
 }
 
 /// The identity of a model's input files at one moment: one id for all of them.

@@ -433,10 +433,23 @@ impl PlanRead {
 
 impl plinth_engines::adapter::Progress for PlanRead {
     fn event(&self, e: plinth_engines::adapter::ProgressEvent) {
-        if let Some(p) = plan_read_event(&e, &self.shards) {
+        if let Some(p) = plan_read_event(&e, &self.shards).or_else(|| plan_base_event(&e)) {
             let _ = self.h.emit("task://progress", p);
         }
     }
+}
+
+/// The event that shows the read of the official base pack a Basalt patch would apply to: one file, so part 1 of 1.
+pub fn plan_base_event(e: &plinth_engines::adapter::ProgressEvent) -> Option<Value> {
+    if e.task != "hash basalt-base" {
+        return None;
+    }
+    let pct = e.total_bytes.filter(|t| *t > 0).map(|t| (e.done_bytes as f64 / t as f64).clamp(0.0, 1.0)).unwrap_or(0.0);
+    Some(json!({
+        "task_id": "plan", "kind": "plan", "step": "check", "state": "running",
+        "file": plinth_engines::basalt::native_pack::BASE_FILE, "part": 1, "parts": 1,
+        "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct, "message": e.message, "ts_ms": now_ms(),
+    }))
 }
 
 /// The event that shows one part of a plan's read: `None` for an event that is not about a part of this model set (`task` is
@@ -470,9 +483,14 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
         let model = qeng::model_files(&mpath)?;
         let sink = PlanRead { h: h2, shards: model.shards.clone() };
         let read = qeng::resolve_model_for_approval(&r, &model, &sink);
+        if let Err(e) = read {
+            sink.finish();
+            return Err(e);
+        }
+        // the plan may read the official Basalt base pack once too (when Plinth holds no digest for it), with the same progress
+        let plan = qeng::plan_blocking(&a, &r, id, &mpath, &f, free, &sink);
         sink.finish();
-        read?;
-        qeng::plan_blocking(&a, &r, id, &mpath, &f, free)
+        plan
     })
     .await
     .map_err(|e| e.to_string())?

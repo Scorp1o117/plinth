@@ -196,6 +196,7 @@ impl EngineAdapter for LlamaCppAdapter {
             derived: None,
             write_cap: None,
             input_identity: None,
+            native_pack: None,
         })
     }
 

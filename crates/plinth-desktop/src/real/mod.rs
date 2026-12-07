@@ -2,6 +2,7 @@
 //! catalog) and plinth-engines (llama.cpp, supervisor, gateway). The command contract is the one the mock follows.
 
 mod appdata;
+mod basalt_pack;
 mod cache;
 mod chat;
 mod cli;
@@ -178,6 +179,7 @@ pub fn run() {
             engupd::engine_update_prepare,
             cmds::prepare_plan,
             cmds::prepare_run,
+            cmds::basalt_pack_run,
             cmds::instance_start,
             cmds::instance_stop,
             cmds::instance_status,

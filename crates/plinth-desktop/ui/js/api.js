@@ -58,6 +58,7 @@ export const api = {
   engineRollback: (engine, confirmed_generation = null) => call('engine_rollback', { engine, confirmed_generation }),
   plan: (repo, file, engine, library_root) => call('prepare_plan', { repo, file, engine, library_root }),
   run: (plan_id, mode = 'prepare_and_start', confirm = false) => call('prepare_run', { plan_id, mode, confirm }),
+  basaltPack: (plan_id, confirm = false) => call('basalt_pack_run', { plan_id, confirm }),
   start: (repo, file, engine, preset, profile) => call('instance_start', { repo, file, engine, preset: preset ?? null, profile: profile ?? null }),
   stop: () => call('instance_stop'),
   status: () => call('instance_status'),

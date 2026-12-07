@@ -6,9 +6,9 @@
 //! `docs/evidence/basalt-official-vs-ours` puts prompt reading at 0.18 to 0.63 of the native pack's speed and decode at 0.72 to
 //! 0.81). So every plan whose input is a GGUF says so, in the user's language, and points at the native pack.
 //!
-//! The native pack is recommended by one constant ([`NATIVE_PACK`]): repository, file name, size and SHA-256. It is empty until
-//! Gemini酱 publishes the pack; while it is empty the notice says the pack is being prepared and shows no link and no made-up name.
-//! When it is filled, the same notice shows the link, and nothing else has to change.
+//! The native pack is recommended by one constant ([`NATIVE_PACK`]): repository, file name, size and SHA-256. Its values come
+//! from [`super::native_pack`], the module that also plans, downloads and verifies that very file, so the notice, the plan and the
+//! thing that is fetched cannot disagree. [`EMPTY_NATIVE_PACK`] remains for tests of the "being prepared" state.
 
 use plinth_core::msg::{Code, Coded};
 
@@ -26,11 +26,13 @@ pub struct NativePack {
 /// An empty recommendation: the notice then says the native pack is being prepared (no link, no name).
 pub const EMPTY_NATIVE_PACK: NativePack = NativePack { repo: "", file: "", size_bytes: 0, sha256: "" };
 
-/// The native Basalt pack of this model. Empty for now: the pack is being prepared, and the notice says so.
-///
-/// To offer it, replace the initializer with the published values:
-/// `NativePack { repo: "owner/name", file: "Qwen4-35B-A3B-NVFP4.basalt", size_bytes: …, sha256: "…" }`.
-pub const NATIVE_PACK: NativePack = EMPTY_NATIVE_PACK;
+/// The native Basalt pack of this model, read from the one place that also plans and verifies it.
+pub const NATIVE_PACK: NativePack = NativePack {
+    repo: super::native_pack::REPO,
+    file: super::native_pack::FILE,
+    size_bytes: super::native_pack::SIZE_BYTES,
+    sha256: super::native_pack::SHA256,
+};
 
 impl NativePack {
     /// Nothing is known about the pack yet.
@@ -112,11 +114,14 @@ mod tests {
         assert!(!known.is_empty() && EMPTY_NATIVE_PACK.is_empty());
         assert_eq!(known.json()["known"], serde_json::json!(true));
         assert_eq!(EMPTY_NATIVE_PACK.json()["known"], serde_json::json!(false));
-        // the shipped constant is one of the two, complete, with no parameter missing
+        // the shipped constant is the published pack, complete, with no parameter missing
         let shipped = gguf_notices(&gguf);
         assert_eq!(shipped.len(), 2);
         assert!(shipped.iter().all(|c| c.missing().is_empty()), "{shipped:?}");
-        assert!(matches!(shipped[1].code, Code::BasaltNativePackSoon | Code::BasaltNativePackLink));
+        assert_eq!(shipped[1].code, Code::BasaltNativePackLink);
+        let text = shipped[1].english();
+        assert!(text.contains("SC117/Qwen4-35B-A3B-abliterated-Basalt") && text.contains("e61ae948") && text.contains("34.4 GB"), "{text}");
+        assert_eq!(NATIVE_PACK.json()["known"], serde_json::json!(true));
     }
 
     #[test]

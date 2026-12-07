@@ -378,7 +378,7 @@ impl EngineAdapter for PolyStrataAdapter {
         }
         steps.push(format!("Start PolyStrata {} through the PolyStrata control server.", build.build.version));
         let input_identity = Some(qwen4::input_identity(&self.library, model));
-        Ok(PrepPlan { engine: EngineId::Polystrata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity })
+        Ok(PrepPlan { engine: EngineId::Polystrata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
     }
 
     fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {

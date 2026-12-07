@@ -33,6 +33,7 @@ use crate::native_step;
 use crate::qwen4::{self, Gate, GGUF_SHARDS};
 
 pub mod mtp;
+pub mod native_pack;
 pub mod notice;
 pub mod requant;
 use crate::supervisor::free_port;
@@ -960,6 +961,21 @@ pub struct PackMaker {
     pub converter_files: usize,
 }
 
+/// `Prepared` for a plan that uses the native NVFP4 pack as it is: nothing is derived from the GGUF, the pack is the artifact and
+/// the fingerprint names its published digest.
+fn native_prepared(plan: &PrepPlan, pack: &Path, sha: &str) -> Result<Prepared> {
+    let port = free_port().map_err(|e| Error::Io { path: PathBuf::from("127.0.0.1"), source: e })?;
+    Ok(Prepared {
+        engine: EngineId::Basalt,
+        model: plan.model.clone(),
+        options: plan.options.clone(),
+        build: plan.build.clone(),
+        port,
+        fingerprint: format!("basalt-native-{}", &sha[..16.min(sha.len())]),
+        artifacts: BTreeMap::from([("pack".to_string(), pack.to_path_buf())]),
+    })
+}
+
 /// The first `.basalt` file in a folder.
 pub fn find_pack(dir: &Path) -> Option<PathBuf> {
     std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "basalt"))
@@ -1150,6 +1166,37 @@ impl EngineAdapter for BasaltAdapter {
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
         qwen4::require_gguf("Basalt", model).map_err(|why| Error::Unsupported(why))?;
         let (build, other_build) = self.pick_build_for(opts, model)?;
+        let input_identity = Some(qwen4::input_identity(&self.library, model));
+        // The native NVFP4 pack of this model, when the library holds the published file (by its digest record): Basalt reads it as
+        // it is, with the engine's fast W4A4 path, and nothing is converted from the GGUF.
+        if native_pack::applies_to(model) {
+            if let Some(pack) = native_pack::installed(&self.library) {
+                let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
+                warnings.extend(qwen4::content_warnings(&self.library, "Basalt", model));
+                warnings.extend(other_build);
+                warnings.extend(crate::vision::ignored_warning("Basalt", model.first(), opts.mmproj.as_ref()));
+                let steps = vec![
+                    format!(
+                        "Use the native NVFP4 pack {} published by SC117 (the published SHA-256 is checked; nothing is converted and the GGUF files are not needed while it runs).",
+                        pack.display()
+                    ),
+                    format!("Start Basalt {} with a generated basalt_config.json.", build.build.version),
+                ];
+                return Ok(PrepPlan {
+                    engine: EngineId::Basalt,
+                    model: model.clone(),
+                    options: opts.clone(),
+                    build,
+                    steps,
+                    extra_disk_bytes: 0,
+                    warnings,
+                    derived: None,
+                    write_cap: None,
+                    input_identity,
+                    native_pack: Some(pack),
+                });
+            }
+        }
         let (adapter, rq, mtp_plan, model_warnings) = pack_decisions(&build.build.version, model)?;
         let (dir, st) = self.pack_status_for(&build, model)?;
         let mut steps = vec!["Basalt reads the converted pack; the GGUF files are not needed while it runs.".to_string()];
@@ -1228,8 +1275,7 @@ impl EngineAdapter for BasaltAdapter {
             derived_plan = Some(d);
         }
         steps.push(format!("Start Basalt {} with a generated basalt_config.json.", build.build.version));
-        let input_identity = Some(qwen4::input_identity(&self.library, model));
-        Ok(PrepPlan { engine: EngineId::Basalt, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity })
+        Ok(PrepPlan { engine: EngineId::Basalt, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
     }
 
     fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {
@@ -1239,6 +1285,19 @@ impl EngineAdapter for BasaltAdapter {
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
         // the files must be the ones the plan was approved for, before any derived folder is looked up or reused
         qwen4::check_approved_inputs(&self.library, plan)?;
+        // The plan chose the native pack: it must still be the published file. It is read once here when its digest record was
+        // lost (or the file was replaced, which makes the record not fit), and another file is refused instead of converted.
+        if let Some(pack) = &plan.native_pack {
+            let sha = model_digest::ensure(&self.library, "basalt native pack", pack, sink)?;
+            if sha != native_pack::SHA256 {
+                return Err(Error::Unsupported(format!(
+                    "The native Basalt pack {} is not the published file (its SHA-256 is {sha}, not {}); it will not be used. Get the pack again. Nothing was converted.",
+                    pack.display(),
+                    native_pack::SHA256
+                )));
+            }
+            return native_prepared(plan, pack, &sha);
+        }
         let (dir, st) = self.pack_status_for(&plan.build, &plan.model)?;
         // a pack that is not there is converted; a pack that was checked under an older rule is kept and its checks run again. Either
         // way the pack is used only when the checks of the rule in force passed (`prepared_readonly` says so).
@@ -1251,6 +1310,17 @@ impl EngineAdapter for BasaltAdapter {
     fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
         // the files must be the ones the plan was approved for, before any derived folder is looked up or read
         qwen4::check_approved_inputs(&self.library, plan)?;
+        // the plan chose the native pack: only the record (written when it was got, or by `prepare`) is read here
+        if let Some(pack) = &plan.native_pack {
+            let sha = model_digest::known(&self.library, pack);
+            if sha.as_deref() != Some(native_pack::SHA256) {
+                return Err(Error::Unsupported(format!(
+                    "The native Basalt pack {} is not checked (its published SHA-256 is not on record for it). Get the pack again before a start can use it. Nothing was converted.",
+                    pack.display()
+                )));
+            }
+            return native_prepared(plan, pack, native_pack::SHA256);
+        }
         let (dir, st) = self.pack_status_for(&plan.build, &plan.model)?;
         let fingerprint = match st {
             Status::Fresh { fingerprint } => fingerprint,
@@ -1572,10 +1642,12 @@ Connection: close
                 std::fs::write(p, format!("# {f}")).unwrap();
             }
             let bin_dir = Path::new(exe).parent().unwrap().to_string_lossy().into_owned();
+            let py = t.join(format!("python-{version}.exe"));
+            std::fs::write(&py, b"py").unwrap();
             std::fs::write(
                 d.join("engine.json"),
                 json!({ "engine": "basalt", "version": version, "backend": "cuda13", "commit": commit, "mode": "downloaded", "server_exe": exe, "bin_dir": bin_dir,
-                    "components": { "converter_dir": "root:converter" }, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z" })
+                    "components": { "converter_dir": "root:converter", "python": py.to_string_lossy() }, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z" })
                 .to_string(),
             )
             .unwrap();
@@ -1778,6 +1850,7 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
             derived: None,
             write_cap: None,
             input_identity: Some(id),
+            native_pack: None,
         };
         // nobody has read the file: the plan carries a preview, and prepare refuses it
         let preview = qwen4::input_identity(&lib, &m);
@@ -1797,6 +1870,36 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         let e = ad.prepare(&approved, &crate::adapter::NoProgress).unwrap_err();
         assert_eq!(e.coded().code, Code::PlanInputChanged, "{e}");
         assert_eq!(std::fs::read_dir(lib.root().join("derived").join("basalt")).map(|d| d.count()).unwrap_or(0), derived_before, "nothing was written");
+    }
+
+    #[test]
+    fn a_recorded_native_pack_is_used_as_it_is_and_a_replaced_one_is_refused_at_prepare() {
+        use plinth_core::msg::{Code, HasCode};
+        let t = tempfile::tempdir().unwrap();
+        let (lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let m = fake_pinned_gguf(t.path());
+        qwen4::resolve_content(&lib, &m, &crate::adapter::NoProgress).unwrap();
+        // the published native pack in the library, with the digest record the get-pack action writes
+        let pack = native_pack::target(&lib);
+        std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+        // the published size (sparse: it holds nothing and takes no disk), with the record the get-pack action writes
+        crate::qwen4_tests::sparse_file(&pack, native_pack::SIZE_BYTES);
+        crate::model_digest::record(&lib, &pack, native_pack::SHA256, crate::model_digest::Origin::Download).unwrap();
+        // the plan uses it as it is: no conversion, the pack is the artifact
+        let plan = ad.plan(&m, &LaunchOptions::default()).unwrap();
+        assert_eq!(plan.native_pack.as_deref(), Some(pack.as_path()));
+        assert!(plan.derived.is_none() && plan.extra_disk_bytes == 0, "{plan:?}");
+        assert!(plan.steps.iter().any(|s| s.contains("native NVFP4")), "{:?}", plan.steps);
+        let prepared = ad.prepare(&plan, &crate::adapter::NoProgress).unwrap();
+        assert_eq!(prepared.artifacts["pack"], pack);
+        assert!(prepared.fingerprint.starts_with("basalt-native-"), "{}", prepared.fingerprint);
+        // a replaced pack is no longer the published file: the next plan converts again, and the approved plan refuses it
+        std::fs::write(&pack, b"another file, not the pack").unwrap();
+        let again = ad.plan(&m, &LaunchOptions::default()).unwrap();
+        assert!(again.native_pack.is_none(), "the record no longer fits the file");
+        let e = ad.prepare(&plan, &crate::adapter::NoProgress).unwrap_err();
+        assert!(e.to_string().contains("not the published file"), "{e}");
+        let _ = Code::PlanInputChanged;
     }
     fn fake_qwen4exp_gguf(dir: &Path, blocks: u32, interval: Option<u32>, nextn: Option<u32>, arch: &str) -> ModelFiles {
         let mut b = crate::gguf::testutil::Builder::new().str("general.architecture", arch).u32(&format!("{arch}.block_count"), blocks);
