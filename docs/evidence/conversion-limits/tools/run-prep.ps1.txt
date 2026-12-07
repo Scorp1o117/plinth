@@ -1,0 +1,9 @@
+$env:PLINTH_LIBRARY='<work>\engines-test-library'
+$env:PLINTH_MAX_NEW_BYTES='400000000000'
+$g='<work>\models\SC117\Qwen4-35B-A3B-abliterated-UD-GGUF\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf'
+$d='<work>\tmp\mtp-reconvert-helper'
+$t0=Get-Date
+"start $($t0.ToString('HH:mm:ss.fff'))" | Set-Content "$d\prepare.log"
+& <work>\cunner\target\release\plinth.exe engine prepare --engine basalt --experimental --build v0.7.1 $g 2>&1 | ForEach-Object { "{0} {1}" -f (Get-Date).ToString('HH:mm:ss.fff'), $_ } | Add-Content "$d\prepare.log"
+"exit $LASTEXITCODE after $(((Get-Date)-$t0).TotalSeconds) s" | Add-Content "$d\prepare.log"
+New-Item -Force "$d\stop.flag" | Out-Null

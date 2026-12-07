@@ -1,0 +1,60 @@
+param([string]$Out='<work>\tmp\mtp-reconvert-helper\run-v071')
+# One short run on Basalt v0.7.1 through the product path (plinth run): load, one chat, clean stop. Samples free RAM and VRAM every 2 s.
+$ErrorActionPreference = "Stop"
+New-Item -ItemType Directory -Force $Out | Out-Null
+Remove-Item "$Out\run.log","$Out\stop.flag","$Out\abort.flag","$Out\chat*.json" -ErrorAction SilentlyContinue
+$lib='<work>\engines-test-library'
+$gguf='<work>\models\SC117\Qwen4-35B-A3B-abliterated-UD-GGUF\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf'
+@"
+`$env:PLINTH_LIBRARY='$lib'; <work>\cunner\target\release\plinth.exe run "$gguf" --engine basalt --experimental --build v0.7.1 --context 4096 2>&1 | ForEach-Object { "{0} {1}" -f (Get-Date).ToString('HH:mm:ss.fff'), `$_ } | Tee-Object $Out\run.log
+"@ | Set-Content "$Out\run-cmd.ps1"
+@"
+`$out='$Out'
+"t,free_gb,vram_mib" | Set-Content "`$out\mon.csv"
+`$t0=Get-Date
+while(-not (Test-Path "`$out\stop.flag")){
+  `$free=(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1MB
+  `$v=(& nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits).Trim()
+  `$t=[math]::Round(((Get-Date)-`$t0).TotalSeconds,1)
+  "{0},{1:N2},{2}" -f `$t,`$free,`$v | Add-Content "`$out\mon.csv"
+  if(`$free -lt 3){ Get-Process basalt,plinth -ErrorAction SilentlyContinue | Stop-Process -Force; "ABORT free=`$free at t=`$t" | Set-Content "`$out\abort.flag"; break }
+  Start-Sleep -Seconds 2
+}
+"@ | Set-Content "$Out\mon.ps1"
+if(Get-Process basalt,plinth,python -ErrorAction SilentlyContinue){ throw "another model/engine process is running" }
+$elog = Get-ChildItem <home>\.cache\basalt -Recurse -Filter engine.log -ErrorAction SilentlyContinue | sort LastWriteTime | select -Last 1
+$elogLen = if($elog){$elog.Length}else{0}
+"free RAM before (GB): {0:N2}" -f ((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory/1MB)
+"VRAM before (MiB): " + (& nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits).Trim()
+Start-Process pwsh -ArgumentList '-NoProfile','-File',"$Out\mon.ps1" -WindowStyle Hidden
+Start-Sleep 3
+$t0=Get-Date
+$term = (orca terminal create --title "mtp-run-v071" --shell pwsh.exe --command "pwsh -NoProfile -File $Out\run-cmd.ps1" --json | ConvertFrom-Json).result.terminal.handle
+"terminal $term"
+$ready=$false
+while(((Get-Date)-$t0).TotalSeconds -lt 900){
+  Start-Sleep 1
+  if(Test-Path "$Out\abort.flag"){ "ABORT: " + (Get-Content "$Out\abort.flag"); break }
+  $log = if(Test-Path "$Out\run.log"){ Get-Content "$Out\run.log" -Raw } else { "" }
+  if($log -match "Ready in ([\d\.]+)s"){ $ready=$true; "READY (plinth says $($Matches[1]) s, wall $([math]::Round(((Get-Date)-$t0).TotalSeconds,1)) s)"; break }
+  if($log -match "error:"){ break }
+}
+if(-not $ready){ "NOT READY"; if(Test-Path "$Out\run.log"){ Get-Content "$Out\run.log" -Tail 15 } }
+if($ready){
+  $body = @{ model="Qwen4-35B-A3B-abliterated-UD-Q4_K_XL"; messages=@(@{role="user";content="Say hello in one short sentence."}); max_tokens=64; temperature=0.7; stream=$false } | ConvertTo-Json -Depth 5
+  $tc=Get-Date
+  try { $r = Invoke-WebRequest -Uri http://127.0.0.1:17870/v1/chat/completions -Method Post -Body $body -ContentType 'application/json' -TimeoutSec 900 -UseBasicParsing; [IO.File]::WriteAllText("$Out\chat.json",$r.Content); "CHAT status $($r.StatusCode) in $([math]::Round(((Get-Date)-$tc).TotalSeconds,2)) s" } catch { "CHAT error: $($_.Exception.Message)" }
+}
+$tstop=Get-Date
+orca terminal send --terminal $term --interrupt --json | Out-Null
+$ts=Get-Date; while(((Get-Date)-$ts).TotalSeconds -lt 60 -and (Get-Process plinth,basalt -ErrorAction SilentlyContinue)){ Start-Sleep 1 }
+"stop took $([math]::Round(((Get-Date)-$tstop).TotalSeconds,1)) s; processes left: " + ((Get-Process plinth,basalt -ErrorAction SilentlyContinue | % Name) -join ",")
+if(Get-Process basalt,plinth -ErrorAction SilentlyContinue){ Get-Process basalt,plinth -ErrorAction SilentlyContinue | Stop-Process -Force; "forced stop" }
+New-Item -Force "$Out\stop.flag" | Out-Null
+Start-Sleep 3
+$elog2 = Get-ChildItem <home>\.cache\basalt -Recurse -Filter engine.log | sort LastWriteTime | select -Last 1
+$fs=[IO.File]::Open($elog2.FullName,'Open','Read','ReadWrite'); if($elog -and $elog2.FullName -eq $elog.FullName){ [void]$fs.Seek($elogLen,'Begin') }; (New-Object IO.StreamReader($fs)).ReadToEnd() | Set-Content "$Out\engine-new.log"; $fs.Close()
+"--- engine log lines"
+Get-Content "$Out\engine-new.log" | Where-Object { $_ -notmatch 'basalt load:' } | Select-String -Pattern "mtp|draft|drafter|spec|ready|Ready|up \(" | Select -First 40
+"--- run.log tail"
+Get-Content "$Out\run.log" -Tail 12

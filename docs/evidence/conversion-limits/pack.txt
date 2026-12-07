@@ -1,0 +1,17 @@
+new pack  derived/basalt/pack-8788c37729faeec3/qwen4-35b-a3b-ud-q4-k-xl.basalt   38717441500 bytes   sha256 62B1C226D3C9762B08D3EC01004DB8DFE9807EACE4C9E982FDAF7BFCBE244193
+old pack  derived/basalt/pack-bfc4e2aafc5bb00d/qwen4-35b-a3b-ud-q4-k-xl.basalt   38717441500 bytes   sha256 62B1C226D3C9762B08D3EC01004DB8DFE9807EACE4C9E982FDAF7BFCBE244193   (hashed again before it was removed)
+=> the two packs are byte for byte the same. Only the identity changed.
+
+files of the folder           new (pack-8788c37729faeec3)   old (pack-bfc4e2aafc5bb00d)
+.basalt                       38717441500                   38717441500        identical sha256
+mtp-report.json               9750                          9750               identical sha256
+requant-report.json           5969                          5969               differs: the temporary Q8_0 file name and key only
+build_stamp.json              3497                          3497               differs: fingerprint, the sha256 of the three converter tools, created_unix
+folder total                  38717460716                   38717460716
+
+new fingerprint 8788c37729faeec3c0b8f88e2c32c17bccb5432966778e9e0b95013d041b4689
+old fingerprint bfc4e2aafc5bb00d15a8ec06a0b5713a3b63cf708cc4ef59610862dffb5a7ca2
+
+after the old folder was removed, derived/basalt holds
+pack-8788c37729faeec3   38717460716 bytes   (v0.7.1, MTP, fresh)
+pack-cec7060d4cd7baea   36880335968 bytes   (v0.6.2, kept)

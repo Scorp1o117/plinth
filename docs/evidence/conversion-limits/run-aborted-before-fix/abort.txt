@@ -1,0 +1,1 @@
+ABORT available RAM below 3 GB: 2.9697265625 at t=57.52
