@@ -33,6 +33,7 @@ use crate::native_step;
 use crate::qwen4::{self, Gate, GGUF_SHARDS};
 
 pub mod mtp;
+pub mod notice;
 pub mod requant;
 use crate::supervisor::free_port;
 use crate::types::*;
@@ -146,10 +147,19 @@ pub fn trunk_adapter_for(version: &str, facts: &crate::gguf::GgufFacts) -> bool 
     nextn > 0 && group > 0 && nextn < layers && layers % group != 0 && (layers - nextn) % group == 0
 }
 
-/// Whether the pinned files need Plinth's requantize step for Basalt `version`: the engine's expert check refuses the Q6_K down
-/// tensors of some layers (see [`requant`]).
+/// Whether the pinned files need Plinth's requantize step for Basalt `version`: the device-planned MoE tail reads neither the Q5_K
+/// downs of layers 0 to 15 nor the Q6_K downs of layers 16 to 39 (see [`requant`]).
 pub fn requant_for_pinned(version: &str) -> bool {
-    requant::table_for(version).is_some_and(|t| qwen4::pinned_expert_types().iter().any(|&(_, g, u, d)| t.decide(g, u, d) == requant::LayerFix::DownToQ8_0))
+    let trunk = trunk_layers(version, &pinned_facts());
+    requant::table_for(version).is_some_and(|t| {
+        qwen4::pinned_expert_types().iter().any(|&(l, g, u, d)| trunk.is_none_or(|trunk| l < trunk) && matches!(t.decide(g, u, d), requant::LayerFix::DownTo(_)))
+    })
+}
+
+/// The layers of a model file that the pack keeps, when the trunk adapter hides the next-token layers: the model's block count minus
+/// `nextn_predict_layers`. `None` when every layer is part of the pack.
+pub fn trunk_layers(version: &str, facts: &crate::gguf::GgufFacts) -> Option<u64> {
+    trunk_adapter_for(version, facts).then(|| facts.block_count?.checked_sub(facts.nextn_predict_layers?))?
 }
 
 /// The next-token layer of the model file that the drafter step ([`mtp`]) reads for Basalt `version`: the layer index, or none for a
@@ -173,17 +183,17 @@ pub(crate) fn shard_tables(shards: &[PathBuf]) -> Result<Vec<crate::gguf::Tensor
 
 /// The requantize plan of this model for Basalt `version`: the tensors to re-encode (none for a build without the check). A file
 /// whose expert types the step cannot fix is refused in plain words.
-pub fn requant_plan(version: &str, shards: &[PathBuf]) -> Result<requant::Plan> {
+pub fn requant_plan(version: &str, shards: &[PathBuf], trunk: Option<u64>) -> Result<requant::Plan> {
     if requant::table_for(version).is_none() {
         return Ok(requant::Plan::default());
     }
-    requant::plan(version, &shard_tables(shards)?).map_err(|why| Error::Unsupported(format!("Basalt {} cannot run this model file and Plinth cannot make it runnable: {why}.", version.trim_start_matches('v'))))
+    requant::plan(version, &shard_tables(shards)?, trunk).map_err(|why| Error::Unsupported(format!("Basalt {} cannot run this model file and Plinth cannot make it runnable: {why}.", version.trim_start_matches('v'))))
 }
 
 /// The same plan for a model outside the verified set: a layer the step cannot fix is reported as a warning and
 /// the tensor is left as it is. The engine decides at load; nothing is refused before the conversion.
-pub fn requant_plan_lenient(version: &str, shards: &[PathBuf]) -> (requant::Plan, Option<String>) {
-    match requant_plan(version, shards) {
+pub fn requant_plan_lenient(version: &str, shards: &[PathBuf], trunk: Option<u64>) -> (requant::Plan, Option<String>) {
+    match requant_plan(version, shards, trunk) {
         Ok(p) => (p, None),
         Err(e) => (
             requant::Plan::default(),
@@ -192,16 +202,16 @@ pub fn requant_plan_lenient(version: &str, shards: &[PathBuf]) -> (requant::Plan
     }
 }
 
-/// What this build's conversion of this model does: the trunk adapter, the Q6_K-to-Q8_0 requantize step, the MTP
-/// drafter, and the warnings to show before the user agrees. A step that cannot be planned for this file is left
-/// out with a warning; only a file the converter cannot read at all is an error.
+/// What this build's conversion of this model does: the trunk adapter, the requantize step for the down experts the device-planned
+/// MoE tail cannot read, the MTP drafter, and the warnings to show before the user agrees. A step that cannot be planned for this
+/// file is left out with a warning; only a file the converter cannot read at all is an error.
 fn pack_decisions(version: &str, model: &ModelFiles) -> Result<(bool, requant::Plan, Option<mtp::Plan>, Vec<String>)> {
     let mut warnings = qwen4::gguf_warnings("Basalt", model);
     if let Some(g) = layer_groups_problem(version, &model.facts) {
         warnings.push(format!("{} Plinth converts the file anyway and the engine decides at start.", layer_groups_sentence(version, g)));
     }
     let adapter = trunk_adapter_for(version, &model.facts);
-    let (rq, rq_warning) = requant_plan_lenient(version, &model.shards);
+    let (rq, rq_warning) = requant_plan_lenient(version, &model.shards, trunk_layers(version, &model.facts));
     warnings.extend(rq_warning);
     let mtp = match mtp_layer_for(version, &model.facts) {
         Some(layer) if adapter => match mtp::plan(&shard_tables(&model.shards)?, layer) {
@@ -471,13 +481,15 @@ impl BasaltAdapter {
                     }
                 } else {
                     // the split check of a build that needs whole groups also refuses a pack with another layer count, and a pack
-                    // whose Q6_K experts the engine would refuse
+                    // whose Q6_K experts or down-expert types the engine would refuse or run slowly
                     if needs_whole_groups(&build.build.version) {
                         e.push(("PLINTH_REQUIRE_WHOLE_GROUPS".into(), "1".into()));
                     }
                     if let Some(t) = requant::table_for(&build.build.version) {
                         let pairs: Vec<String> = t.pairs.iter().filter(|(g, d)| *g == requant::GGML_Q6_K || *d == requant::GGML_Q6_K).map(|(g, d)| format!("{g}/{d}")).collect();
                         e.push(("PLINTH_COVERED_Q6K_PAIRS".into(), pairs.join(",")));
+                        // the down formats the device-planned MoE tail reads: a pack with another down type runs the slower tail
+                        e.push(("PLINTH_COVERED_DOWN".into(), t.downs.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")));
                     }
                 }
                 e
@@ -495,7 +507,7 @@ impl BasaltAdapter {
             // the drafter: the BF16 tensors of the layer Plinth wrote from the file, and the draft vocabulary of the Basalt source
             convert_args.extend(["--mtp-source".to_string(), format!("{{work}}/{}", mtp::DIR_NAME), "--draft-vocab".into(), format!("{{work}}/{}/{}", mtp::DIR_NAME, mtp::DRAFT_VOCAB_NAME)]);
         }
-        // the Q8_0 down experts are bigger than the Q6_K ones they replace; the drafter adds its three sections
+        // the Q8_0 down experts are bigger than the Q5_K and Q6_K ones they replace; the drafter adds its three sections
         let src_total: u64 = rq.tensors.iter().map(|t| t.src_bytes).sum();
         // the verified file set has the measured pack size; any other file gets the upper bound of its own tensors
         let base = crate::write_estimate::basalt_pack_bytes(&self.library, model);
@@ -592,12 +604,22 @@ impl BasaltAdapter {
             let hashes: Vec<&str> = ids.iter().map(String::as_str).collect();
             let key = requant::side_key(&hashes, table);
             let layers = rq.tensors.len();
-            let spec = native_step::Spec::Requant { version: build.build.version.clone(), shards: model.shards.clone(), key };
+            let targets: Vec<String> = {
+                let mut v: Vec<(requant::DownEncoding, usize)> = Vec::new();
+                for t in &rq.tensors {
+                    match v.iter_mut().find(|(e, _)| *e == t.target) {
+                        Some((_, n)) => *n += 1,
+                        None => v.push((t.target, 1)),
+                    }
+                }
+                v.iter().map(|(e, n)| format!("{n} as {}", e.name())).collect()
+            };
+            let spec = native_step::Spec::Requant { version: build.build.version.clone(), shards: model.shards.clone(), key, trunk: trunk_layers(&build.build.version, &model.facts) };
             steps.insert(
                 0,
                 Step {
                     name: "requant",
-                    label: format!("Re-encode the Q6_K down experts of {layers} layers as Q8_0 into a temporary file (Plinth)"),
+                    label: format!("Re-encode the down experts the engine's fast MoE tail cannot read ({layers} tensors: {}) into a temporary file (Plinth)", targets.join(", ")),
                     program: native_step::helper_exe()?,
                     args: vec![native_step::ARG.into()],
                     env: vec![spec.env()],
@@ -610,7 +632,7 @@ impl BasaltAdapter {
             );
             steps.push(Step {
                 name: "requant-clean",
-                label: "Delete the temporary Q8_0 file (the pack passed its checks)".into(),
+                label: "Delete the temporary file of the re-encoded down experts (the pack passed its checks)".into(),
                 program: PathBuf::new(),
                 args: vec![],
                 env: vec![],
@@ -978,7 +1000,7 @@ impl EngineAdapter for BasaltAdapter {
         let (level, why) = GATE.check(hw);
         let mut reasons = vec![
             format!(
-                "The official release v0.7.1 loaded this model here from a pack of its own, which Plinth converts with steps of its own (the trunk adapter, the Q8_0 re-encoding of 24 down-expert tensors and the MTP drafter); it refuses the pack v0.6.2 made. The build {VERSION} (commit {}) is the one the first checks used and stays installed.",
+                "The official release v0.7.1 loaded this model here from a pack of its own, which Plinth converts with steps of its own (the trunk adapter, the re-encoding of the down-expert tensors its MoE kernels do not read, and the MTP drafter); it refuses the pack v0.6.2 made. The build {VERSION} (commit {}) is the one the first checks used and stays installed.",
                 &COMMIT[..8]
             ),
             "The build was compiled only for RTX 50-series cards.".to_string(),
@@ -1154,14 +1176,25 @@ impl EngineAdapter for BasaltAdapter {
             }
             if !rq.is_empty() {
                 let src_total: u64 = rq.tensors.iter().map(|t| t.src_bytes).sum();
+                let mut per_target: Vec<(requant::DownEncoding, usize, u64)> = Vec::new();
+                for t in &rq.tensors {
+                    match per_target.iter_mut().find(|(e, _, _)| *e == t.target) {
+                        Some((_, n, b)) => {
+                            *n += 1;
+                            *b += t.dst_bytes;
+                        }
+                        None => per_target.push((t.target, 1, t.dst_bytes)),
+                    }
+                }
+                let made: Vec<String> = per_target.iter().map(|(e, n, b)| format!("{n} as {} ({:.1} GB)", e.name(), *b as f64 / 1e9)).collect();
                 steps.push(format!(
-                    "Basalt {} has no fast kernel for Q6_K down experts next to Q4_K or Q5_K gate/up experts, and {} layers of this file have them. Plinth re-encodes only those {} down tensors (layers {} to {}) as Q8_0, the way ggml does it, into a temporary file of {:.1} GB that it deletes when the pack has passed its checks. The pack gets about {:.1} GB bigger; nothing else in the model changes.",
+                    "Basalt {}'s device-planned MoE tail reads the down experts of a layer only as one of the formats its kernels cover (IQ4_NL, Q2_0, NVFP4, Q5_1, Q5_0, Q8_0); {} down tensors of this file (layers {} to {}) are Q5_K or Q6_K, which switches the tail off. Plinth re-encodes only those down tensors the way ggml does it, into a temporary file of {:.1} GB that it deletes when the pack has passed its checks: {}. The pack gets about {:.1} GB bigger; nothing else in the model changes.",
                     build.build.version,
-                    rq.tensors.len(),
                     rq.tensors.len(),
                     rq.tensors.first().map_or(0, |t| t.layer),
                     rq.tensors.last().map_or(0, |t| t.layer),
                     rq.side_bytes as f64 / 1e9,
+                    made.join(", "),
                     rq.side_bytes.saturating_sub(src_total) as f64 / 1e9
                 ));
             }

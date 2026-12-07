@@ -137,18 +137,23 @@ def main() -> int:
     # kernel for). Plinth offers every model with a warning and the engine decides, so these never refuse the pack here; they
     # are printed so the log shows them.
     covered = os.environ.get("PLINTH_COVERED_Q6K_PAIRS")
-    if covered is not None:
-        # Basalt's expert check: a layer with a Q6_K tensor must be one of these (gate/up/down) pairs; Plinth's requantize step
-        # re-encodes the down tensors that are not
-        pairs = {tuple(int(x) for x in p.split("/")) for p in covered.split(",") if p}
+    covered_down = os.environ.get("PLINTH_COVERED_DOWN")
+    if covered is not None or covered_down is not None:
+        # Basalt's expert check: a layer with a Q6_K tensor must be one of these (gate/up/down) pairs, and the device-planned MoE
+        # tail reads a down tensor only as one of these types. Plinth's requantize step re-encodes the downs that are not.
+        pairs = {tuple(int(x) for x in p.split("/")) for p in (covered or "").split(",") if p}
+        downs = {int(x) for x in (covered_down or "").split(",") if x}
         for line in pack.read("experts.layout").decode("utf-8").splitlines():
             if line.startswith("#") or not line.strip():
                 continue
             col = [int(x) for x in line.split()]
             layer, gu, down = col[0], col[1], col[2]
             up = col[5] if len(col) > 5 else gu
-            if 14 in (gu, up, down) and not (gu == up and (gu, down) in pairs):
+            if covered is not None and 14 in (gu, up, down) and not (gu == up and (gu, down) in pairs):
                 warnings.append(f"layer {layer}: experts are types {gu}/{up}/{down}, which the engine may refuse (Q6_K outside its covered pairs)")
+            if downs and down not in downs:
+                listed = ", ".join(str(x) for x in sorted(downs))
+                warnings.append(f"layer {layer}: its down experts are type {down}, which the device-planned MoE tail does not read ({listed}); the engine runs the slower host-planned tail")
     interval = int(kv.get("qwen4exp.full_attention_interval", 4))
     if os.environ.get("PLINTH_REQUIRE_WHOLE_GROUPS") == "1" and interval > 0 and layers % interval != 0:
         warnings.append(f"the pack has {layers} layers, not whole groups of {interval}: Basalt v0.7.0 may refuse it")
