@@ -73,9 +73,11 @@ pub fn parse_iso_ms(s: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + mi) * 60_000 + sec * 1000 + ms)
 }
 
+/// The file's modification time in milliseconds, rounded up: a record dated at that millisecond or later was made after the file
+/// last changed, with no half-millisecond left over in which it could have changed again.
 pub fn mtime_ms(p: &Path) -> Option<i64> {
     let t = std::fs::metadata(p).ok()?.modified().ok()?;
-    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64)
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().div_ceil(1_000_000) as i64)
 }
 
 /// `<library>/derived/<engine>/<kind>-<first 16 hex of the fingerprint>`

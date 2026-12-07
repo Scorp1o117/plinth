@@ -380,11 +380,17 @@ pub struct InputIdentity {
 }
 
 impl InputIdentity {
-    /// Is a plan made for `self` still the plan for `now`? Only the same kind of identity can be compared: a preview (path, size
-    /// and time) against a preview, digests against digests. A preview against digests is not a difference, it is a plan that
-    /// has not been resolved yet, and the caller compares again after it has.
+    /// Can the user approve a plan made for these files? Only an identity of content can be approved: a preview (path, size and
+    /// time) says which file a path had, not which file it is, so a plan that has only a preview is read first (see
+    /// [`EngineAdapter::resolve_inputs`](crate::adapter::EngineAdapter::resolve_inputs)) and approved after.
+    pub fn approvable(&self) -> bool {
+        self.hashed
+    }
+
+    /// Are `now` the files `self` was approved for? Both must be identities of content, and the same one. A preview on either
+    /// side is never "the same": it cannot tell a replaced file from the file that was approved.
     pub fn same_inputs(&self, now: &InputIdentity) -> bool {
-        self.hashed != now.hashed || self.id == now.id
+        self.hashed && now.hashed && self.id == now.id
     }
 }
 

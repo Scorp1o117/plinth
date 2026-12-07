@@ -177,6 +177,35 @@ pub fn approved_inputs(plan: &Value) -> Option<plinth_engines::types::InputIdent
     serde_json::from_value(plan["q4"]["inputs"].clone()).ok()
 }
 
+/// The identity of the model files as they are now, from what Plinth holds (no model file is read, and no engine is needed): a
+/// GGUF model by the digests recorded for it, a native pack by its four tokenizer files.
+fn identity_now(lib: &EngLibrary, model: &ModelFiles) -> Result<plinth_engines::types::InputIdentity, UiErr> {
+    plinth_engines::qwen4::identity_now(lib, model).map_err(|e| errors::from_engines(&e))
+}
+
+/// A plan can be approved only with an identity of content for its model files: `Err` is the coded refusal (`plan_inputs_unresolved`).
+pub fn check_approvable(plan: &Value, model: &str) -> Result<plinth_engines::types::InputIdentity, UiErr> {
+    approved_inputs(plan).filter(|i| i.approvable()).ok_or_else(|| ui(Code::PlanInputsUnresolved, &[("model", json!(model))], &[errors::REPREPARE_RETRY]))
+}
+
+/// The files of the model at `model_path` against the identity the user approved: `plan_input_changed` when they are not those
+/// files, `plan_inputs_unresolved` when there is no approval of content to hold them to. Blocking, reads no model file.
+pub fn hold_to_approved(root: &Path, model_path: &Path, approved: Option<&plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
+    let model = model_files(model_path)?;
+    let now = identity_now(&EngLibrary::new(root), &model)?;
+    plinth_engines::qwen4::hold_to_approved(approved, Some(&now), &model).map_err(|e| errors::from_engines(&e))
+}
+
+/// Before a plan is shown for approval: reads the model files that Plinth has no digest for (once, with progress), so that the
+/// identity in the plan is of content and not a preview. A native pack needs nothing (its four files are hashed to plan).
+pub fn resolve_for_approval(root: &Path, model_path: &Path, sink: &dyn plinth_engines::adapter::Progress) -> Result<(), UiErr> {
+    let model = model_files(model_path)?;
+    if plinth_engines::qwen4::is_strata_native(model.first()) {
+        return Ok(());
+    }
+    plinth_engines::qwen4::resolve_content(&EngLibrary::new(root), &model, sink).map_err(|e| errors::from_engines(&e))
+}
+
 fn existing_builds(a: &dyn EngineAdapter, root: &Path) -> Vec<FoundBuild> {
     a.discover_existing().into_iter().filter(|f| !f.root.starts_with(root)).collect()
 }
@@ -243,16 +272,13 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         warnings.push(Coded::new(Code::QengModelUnverified).with("engine", label(id)).to_json());
     }
     let mut exact = false;
-    // the identity of a native pack's tokenizer files, from the plan of the installed engine (none before it is installed)
-    let mut native_inputs: Option<plinth_engines::types::InputIdentity> = None;
+    // the identity of the model's files, whether or not an engine is installed: the approval is of the files, not of a build
+    let inputs = identity_now(&lib, &model)?;
     if !installed.is_empty() {
         let plan: PrepPlan = a.plan(&model, &LaunchOptions::default()).map_err(|e| errors::from_engines(&e))?;
         steps = plan.steps.iter().map(|s| json!(s)).collect();
         warnings.extend(plan.warnings.iter().filter(|w| !sup.warnings.contains(w)).map(|w| json!(w)));
         exact = plan.derived.as_ref().is_none_or(|d| d.state == "ready" || d.write_exact);
-        if native {
-            native_inputs = plan.input_identity.clone();
-        }
         if let Some(d) = &plan.derived {
             let need = if d.state == "ready" { 0 } else { d.needs_bytes };
             write_bytes = need;
@@ -290,9 +316,10 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
             "note": ip.note,
         },
         "derived": derived_json, "write_gb": gb(write_bytes), "write_exact": exact, "model_gb": gb(model.total_bytes), "native": native,
-        // the identity of the model files the user approves (digests when Plinth has them, else a preview of path, size and time);
-        // the run holds the files to it
-        "inputs": if native { json!(native_inputs) } else { json!(plinth_engines::qwen4::input_identity(&lib, &model)) },
+        // the identity of the model files the user approves, the same with or without an engine installed: a GGUF model by the
+        // digests Plinth holds for it, a native pack by its four tokenizer files. Only an identity of content (`hashed`) can be
+        // approved; the run holds the files to it at every step, and the start too.
+        "inputs": inputs,
         "steps_detail": steps, "warnings": warnings, "problems": problems,
     });
     Ok(QPlan { json, big })
@@ -388,7 +415,6 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let facts = engine_facts(&hw);
     let confirmed_write = plan.json["confirm"]["write_bytes"].as_u64().unwrap_or(0);
     let write_cap = approved_write_cap(&plan.json);
-    let approved_inputs = approved_inputs(&plan.json);
     let _watch = spawn_watchdog(root.clone(), ctl.clone());
     let model_path = match super::library::find_model_path(&root, &plan.repo, &plan.file_label) {
         Some(p) => p,
@@ -397,6 +423,20 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
             return;
         }
     };
+    // The files the user approved are the files this run works on, held to the identity in the plan at every step below. A run
+    // without an approval of content (a plan made by something that did not resolve it) does not start.
+    let model_stem = model_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let approved = match check_approvable(&plan.json, &model_stem) {
+        Ok(a) => a,
+        Err(u) => {
+            ev_err(&h, &task, "check", &u);
+            return;
+        }
+    };
+    if let Err(u) = held(&root, &model_path, &approved).await {
+        ev_err(&h, &task, "check", &u);
+        return;
+    }
     ev(&h, &task, "check", "done", json!({ "message": m(Code::PrepCheckDone) }));
 
     // 2. engine
@@ -434,6 +474,12 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         return end_cancelled(&app, &h, &task, "download", &ctl);
     }
     ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": mp(Code::QengReady, &[("name", json!(name))]) }));
+    // the same files as were approved, now that the engine is installed (the first install takes a while, and it is no reason
+    // to take other files)
+    if let Err(u) = held(&root, &model_path, &approved).await {
+        ev_err(&h, &task, "convert", &u);
+        return;
+    }
 
     // 3. convert (plan again now that a build exists: the sizes are exact)
     ev(&h, &task, "convert", "running", json!({ "message": m(Code::QengConvertPreparing), "pct": 0.0 }));
@@ -464,7 +510,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let need_convert = qp.big.write_bytes > 0;
     if need_convert {
         app.log(&h, "info", "prepare", format!("Converting for {}: about {:.1} GB into {}", name, gb(qp.big.write_bytes), qp.json["derived"]["dir"].as_str().unwrap_or("")));
-        let (a2, r2, m2, c2, h2, t2, approved_inputs) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone(), approved_inputs.clone());
+        let (a2, r2, m2, c2, h2, t2, approved2) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone(), approved.clone());
         let res = tokio::task::spawn_blocking(move || -> Result<(), plinth_engines::Error> {
             let a = make(&a2, &r2, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
             let model = model_files(&m2).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
@@ -475,15 +521,11 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
                 },
             };
             let plan = a.plan(&model, &LaunchOptions::default())?;
-            // The files must be the ones the user approved. A preview is compared with a preview first; model files nobody has
-            // hashed yet are then read once (the sink shows the file and its size), and the digests are compared again.
-            if let Some(ap) = &approved_inputs {
-                plinth_engines::qwen4::check_against_approved(ap, &plan)?;
-            }
+            // The files must be the ones the user approved, by content. A file Plinth holds no digest for (it changed since it
+            // was read) is read once (the sink shows the file and its size), and its digest is then compared with the approved
+            // one. The plan is not used before that.
             let mut plan = a.resolve_inputs(plan, &sink)?;
-            if let Some(ap) = &approved_inputs {
-                plinth_engines::qwen4::check_against_approved(ap, &plan)?;
-            }
+            plinth_engines::qwen4::check_against_approved(&approved2, &plan)?;
             // the conversion may not write more than the user approved, whatever its steps estimated
             plan.write_cap = Some(write_cap);
             a.prepare(&plan, &sink).map(|_| ())
@@ -503,19 +545,31 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
             }
         }
     } else {
+        // nothing is converted, and what is reused is only the one that belongs to these files: they are still the approved ones
+        if let Err(u) = held(&root, &model_path, &approved).await {
+            ev_err(&h, &task, "convert", &u);
+            return;
+        }
         ev(&h, &task, "convert", "skipped", json!({ "message": m(Code::QengConvertReuse) }));
     }
 
     // 4. launch
     if mode == "prepare_and_start" {
         ev(&h, &task, "launch", "running", json!({ "message": mp(Code::PrepStarting, &[("name", json!(plan.repo.rsplit('/').next().unwrap_or("")))]) }));
-        match super::engine::start_instance(&app, &h, &plan.repo, &plan.file_label, id.as_str(), Value::Null, None).await {
+        // the start is held to the approved files too: it looks the model up again by name, and a file put there since is refused
+        match super::engine::start_instance_approved(&app, &h, &plan.repo, &plan.file_label, id.as_str(), Value::Null, None, Some(approved.clone())).await {
             Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
             Err(u) => ev_err(&h, &task, "launch", &u),
         }
     } else {
         ev(&h, &task, "launch", "ready", json!({ "message": m(Code::PrepReadyAnytime), "finished": true }));
     }
+}
+
+/// [`hold_to_approved`] off the async thread.
+async fn held(root: &Path, model_path: &Path, approved: &plinth_engines::types::InputIdentity) -> Result<(), UiErr> {
+    let (r, p, a) = (root.to_path_buf(), model_path.to_path_buf(), approved.clone());
+    tokio::task::spawn_blocking(move || hold_to_approved(&r, &p, Some(&a))).await.map_err(|e| ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]))?
 }
 
 fn end_cancelled(app: &Arc<App>, h: &AppHandle, task: &str, step: &str, ctl: &TaskCtl) {
@@ -848,6 +902,31 @@ mod native_tokenizer_tests {
     }
 
     #[test]
+    fn the_reuse_path_where_nothing_is_converted_is_held_to_the_approved_files_too() {
+        let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+        let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fx = fixture(&py, 1_000_000);
+        let app = App::for_test(&fx.root);
+        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
+        let approved = approved_inputs(&json!({ "q4": plan_blocking(&app, &fx.root, EngineId::Strata, &fx.pack, &facts, None).unwrap_or_else(|e| panic!("{}", e.plain())).json })).unwrap();
+        let a = make(&app, &fx.root, EngineId::Strata).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let model = model_files(&fx.pack).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let mut plan = a.plan(&model, &LaunchOptions::default()).unwrap();
+        plan.write_cap = Some(approved_write_cap(&json!({ "confirm": { "write_bytes": plan.derived.as_ref().unwrap().needs_bytes }, "q4": { "derived": { "written_bytes": 0 } } })));
+        a.prepare(&plan, &plinth_engines::NoProgress).unwrap();
+        // the tokenizer is converted: the run has nothing to convert and takes the reuse path, and the files are still the approved ones
+        let again = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.pack, &facts, None).unwrap_or_else(|e| panic!("{}", e.plain()));
+        assert_eq!(again.big.write_bytes, 0, "{}", again.json);
+        assert_eq!(approved_inputs(&json!({ "q4": again.json })).unwrap(), approved, "the identity does not change with what is converted");
+        hold_to_approved(&fx.root, &fx.pack, Some(&approved)).unwrap_or_else(|u| panic!("{}", u.plain()));
+        // a file put in place of an approved one before the reuse is refused: the converted files are not used for other input
+        std::fs::write(&model.companions[0], b"another template").unwrap();
+        let e = hold_to_approved(&fx.root, &fx.pack, Some(&approved)).unwrap_err();
+        assert_eq!(e.coded.code, Code::PlanInputChanged, "{}", e.plain());
+    }
+
+    #[test]
     fn a_small_approved_cap_stops_the_native_tokenizer_and_nothing_is_stamped() {
         let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
         let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
@@ -887,5 +966,116 @@ mod native_tokenizer_tests {
         assert!(u.coded.code.as_str().starts_with("budget_"), "{} ({:?})", u.plain(), u.coded.code);
         let err = ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack).unwrap_err();
         assert_eq!(err.coded.code, Code::QengNeedsConvert);
+    }
+}
+
+// ---- the identity the user approves is of content, the same before any engine is installed, and every step holds the files to it -----
+
+/// The approved identity of a model (`q4.inputs` of the plan) on each path of a run: first install (no engine yet), reuse (nothing
+/// converted), convert, and the start that looks the model up again by name. No model is read: GGUF files here are headers only.
+#[cfg(test)]
+mod approved_identity_tests {
+    use super::*;
+    use plinth_engines::types::InputIdentity;
+
+    /// A GGUF file with only a header (the three counts are zero) and `fill` after it: the content differs, the size does not.
+    fn gguf(dir: &Path, name: &str, fill: u8) -> PathBuf {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(vec![fill; 64]);
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    /// A native pack with its four tokenizer files and no engine installed anywhere.
+    fn native_pack(t: &Path, fill: &str) -> PathBuf {
+        let dir = t.join("model");
+        std::fs::create_dir_all(dir.join("tokenizer")).unwrap();
+        let pack = dir.join("m.strata");
+        std::fs::write(&pack, b"pack").unwrap();
+        let mut header = b"GGUF".to_vec();
+        header.extend(3u32.to_le_bytes());
+        header.extend(0u64.to_le_bytes());
+        header.extend(0u64.to_le_bytes());
+        std::fs::write(dir.join(plinth_engines::qwen4::NATIVE_PLE.file_name()), header).unwrap();
+        for p in plinth_engines::qwen4::NATIVE_TOKENIZER.iter() {
+            std::fs::write(dir.join("tokenizer").join(p.file_name()), format!("{fill} {}", p.file_name())).unwrap();
+        }
+        pack
+    }
+
+    fn code(u: &UiErr) -> Code {
+        u.coded.code
+    }
+
+    #[test]
+    fn a_first_install_plan_has_an_identity_of_content_and_a_changed_input_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let pack = native_pack(t.path(), "a");
+        let app = App::for_test(&root);
+        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
+        // no engine is installed: the plan still names the files by content
+        let q = plan_blocking(&app, &root, EngineId::Strata, &pack, &facts, None).unwrap_or_else(|e| panic!("{}", e.plain()));
+        assert_eq!(q.json["engine_install"]["needed"], json!(true), "{}", q.json);
+        assert!(!q.json["inputs"].is_null(), "an engine that is not installed yet does not make the identity null: {}", q.json);
+        let approved = check_approvable(&json!({ "q4": q.json.clone() }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert!(approved.hashed);
+        // the same identity as with no plan at all: it belongs to the files
+        assert_eq!(identity_now(&EngLibrary::new(&root), &model_files(&pack).unwrap_or_else(|u| panic!("{}", u.plain()))).unwrap_or_else(|u| panic!("{}", u.plain())), approved);
+        hold_to_approved(&root, &pack, Some(&approved)).unwrap_or_else(|u| panic!("{}", u.plain()));
+        // a tokenizer file that is not the approved one: refused, with the code that says to plan again
+        let tok = pack.parent().unwrap().join("tokenizer").join(plinth_engines::qwen4::NATIVE_TOKENIZER[0].file_name());
+        std::fs::write(&tok, "another template").unwrap();
+        let e = hold_to_approved(&root, &pack, Some(&approved)).unwrap_err();
+        assert_eq!(code(&e), Code::PlanInputChanged, "{}", e.plain());
+        // and another pack in the same place is not the approved one either
+        let other = native_pack(t.path(), "b");
+        assert_eq!(other, pack);
+        assert_eq!(code(&hold_to_approved(&root, &pack, Some(&approved)).unwrap_err()), Code::PlanInputChanged);
+    }
+
+    #[test]
+    fn a_gguf_model_is_read_before_it_is_approved_and_a_swapped_file_is_refused_afterwards() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = EngLibrary::new(&root);
+        let f = gguf(&t.path().join("m"), "m.gguf", 1);
+        let model = model_files(&f).unwrap_or_else(|u| panic!("{}", u.plain()));
+        // nobody has read the file: its identity is a preview, which cannot be approved
+        let preview = identity_now(&lib, &model).unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert!(!preview.hashed);
+        let e = check_approvable(&json!({ "q4": { "inputs": preview } }), "m").unwrap_err();
+        assert_eq!(code(&e), Code::PlanInputsUnresolved, "{}", e.plain());
+        assert_eq!(code(&hold_to_approved(&root, &f, Some(&preview)).unwrap_err()), Code::PlanInputsUnresolved);
+        // read once before the plan is shown, it can be approved, and it is the same identity at every later step
+        resolve_for_approval(&root, &f, &plinth_engines::NoProgress).unwrap_or_else(|u| panic!("{}", u.plain()));
+        let approved = check_approvable(&json!({ "q4": { "inputs": identity_now(&lib, &model).unwrap_or_else(|u| panic!("{}", u.plain())) } }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert!(approved.hashed);
+        hold_to_approved(&root, &f, Some(&approved)).unwrap_or_else(|u| panic!("{}", u.plain()));
+        // another file of the same size takes its place after the approval (a swap after prepare): refused
+        gguf(&t.path().join("m"), "m.gguf", 2);
+        let e = hold_to_approved(&root, &f, Some(&approved)).unwrap_err();
+        assert_eq!(code(&e), Code::PlanInputChanged, "{}", e.plain());
+    }
+
+    #[test]
+    fn a_plan_with_no_identity_of_content_cannot_be_approved() {
+        for plan in [json!({ "q4": {} }), json!({ "q4": { "inputs": null } }), json!({ "q4": { "inputs": { "id": "ab", "hashed": false } } })] {
+            let e = check_approvable(&plan, "m").unwrap_err();
+            assert_eq!(code(&e), Code::PlanInputsUnresolved, "{plan}");
+            assert_eq!(e.coded.params["model"], "m");
+        }
+        let ok = check_approvable(&json!({ "q4": { "inputs": { "id": "ab", "hashed": true } } }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(ok, InputIdentity { id: "ab".into(), hashed: true });
+        // no approval at all is not "nothing to compare": every step refuses it
+        let t = tempfile::tempdir().unwrap();
+        let f = gguf(t.path(), "m.gguf", 1);
+        assert_eq!(code(&hold_to_approved(t.path(), &f, None).unwrap_err()), Code::PlanInputsUnresolved);
     }
 }

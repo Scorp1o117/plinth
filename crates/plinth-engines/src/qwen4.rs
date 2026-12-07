@@ -258,16 +258,36 @@ pub fn check_approved_inputs(lib: &Library, plan: &PrepPlan) -> crate::Result<()
 /// without an identity of content (`PlanInputsUnresolved`) and for files that are not the ones approved (`PlanInputChanged`).
 /// The Strata native route uses it with the identity of its tokenizer files.
 pub fn check_identity(plan: &PrepPlan, now_of: impl FnOnce() -> crate::Result<InputIdentity>) -> crate::Result<()> {
-    let model = &plan.model;
-    let Some(approved) = plan.input_identity.as_ref().filter(|a| a.hashed) else {
+    // the plan's own identity first: one that is not of content is refused before the files are looked at
+    if !plan.input_identity.as_ref().is_some_and(InputIdentity::approvable) {
+        return hold_to_approved(plan.input_identity.as_ref(), None, &plan.model);
+    }
+    let now = now_of()?;
+    hold_to_approved(plan.input_identity.as_ref(), Some(&now), &plan.model)
+}
+
+/// The files of `plan` against the identity the user approved (`approved`, from the plan that was shown). Both must be
+/// identities of content: an approval that is only a preview, or a plan whose files have not been read yet, is
+/// `PlanInputsUnresolved`; digests that differ are `PlanInputChanged`, which tells the user to plan again. Call it on the plan
+/// after [`EngineAdapter::resolve_inputs`](crate::adapter::EngineAdapter::resolve_inputs).
+pub fn check_against_approved(approved: &InputIdentity, plan: &PrepPlan) -> crate::Result<()> {
+    hold_to_approved(Some(approved), plan.input_identity.as_ref(), &plan.model)
+}
+
+/// The one comparison every check of the approval makes: `approved` is what the user was shown, `now` the identity of the files
+/// as they are at this step. No approval of content, or no identity of the files at all, is `PlanInputsUnresolved` (nothing is
+/// carried out on a guess). Files that are not the approved content are `PlanInputChanged`: that covers other digests and also
+/// files whose digest Plinth no longer holds (a file that changed since it was read has no record, see `plinth-runtime`'s
+/// `digests`), since neither is the file that was approved.
+pub fn hold_to_approved(approved: Option<&InputIdentity>, now: Option<&InputIdentity>, model: &ModelFiles) -> crate::Result<()> {
+    let (Some(approved), Some(now)) = (approved.filter(|a| a.approvable()), now) else {
         return Err(plan_refusal(
             plinth_core::msg::Code::PlanInputsUnresolved,
             model,
             format!("Plinth has not read {} to find out exactly which files it is, so this plan cannot be carried out yet. Nothing was converted. Plan again: the files are read once, and then the plan can be approved.", model.name),
         ));
     };
-    let now = now_of()?;
-    if !now.hashed || now.id != approved.id {
+    if !approved.same_inputs(now) {
         return Err(plan_refusal(
             plinth_core::msg::Code::PlanInputChanged,
             model,
@@ -277,17 +297,27 @@ pub fn check_identity(plan: &PrepPlan, now_of: impl FnOnce() -> crate::Result<In
     Ok(())
 }
 
-/// The files of `plan` against the identity the user approved (`approved`, from the plan that was shown): the same kind of
-/// identity is compared (digests with digests, a preview with a preview), and a difference is the coded refusal that tells the
-/// user to plan again. Call it on the fresh plan and again on the resolved one.
-pub fn check_against_approved(approved: &InputIdentity, plan: &PrepPlan) -> crate::Result<()> {
-    match &plan.input_identity {
-        Some(now) if !approved.same_inputs(now) => Err(plan_refusal(
-            plinth_core::msg::Code::PlanInputChanged,
-            &plan.model,
-            format!("The files of {} are not the ones this plan was approved for: a file was replaced, restored or edited after the approval. Nothing was converted. Plan again to see what the files are now, and approve that.", plan.model.name),
-        )),
-        _ => Ok(()),
+/// The identity of what a native Strata pack's tokenizer conversion reads: its four tokenizer files, by content (they are small,
+/// so they are read to plan). It needs no engine: the converter and control-package versions belong to the identity of the
+/// derived folder (its fingerprint), not to the question "which files did the user approve".
+pub fn native_tokenizer_identity(model: &ModelFiles) -> crate::Result<InputIdentity> {
+    let mut parts = Vec::new();
+    for p in &model.companions {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("tokenizer").to_string();
+        let (sha, _) = plinth_core::hash::sha256_file(p).map_err(|e| crate::Error::Unsupported(format!("could not hash {}: {e}", p.display())))?;
+        parts.push(format!("tokenizer:{name}={sha}"));
+    }
+    parts.sort();
+    Ok(InputIdentity { id: plinth_core::hash::sha256_bytes(parts.join("\n").as_bytes()), hashed: true })
+}
+
+/// The identity of the model's files as they are now, whatever the engine and whether it is installed: a native pack by its
+/// tokenizer files ([`native_tokenizer_identity`]), a GGUF model by the digests Plinth holds for its parts ([`input_identity`]).
+pub fn identity_now(lib: &Library, model: &ModelFiles) -> crate::Result<InputIdentity> {
+    if is_strata_native(model.first()) {
+        native_tokenizer_identity(model)
+    } else {
+        Ok(input_identity(lib, model))
     }
 }
 

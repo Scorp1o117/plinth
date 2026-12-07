@@ -469,7 +469,7 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
   step and, if no step had finished, the whole partial folder. A killed `plinth` leaves the partial
   folder; the next run cleans it up.
 * Before any step the shards are checked against their pinned SHA-256 (about 6 minutes for 36 GB the
-  first time, cached by size and modification time in `derived/.source-verified.json`). A step is
+  first time, then recorded in `derived/.model-digests.json` with the size and the modification time to the nanosecond; see the notes of `plinth_runtime::digests` for what that can and cannot detect). A step is
   accepted by its own rule: exit code 0, the verifier's report for `convert.py --verify` (every tensor of the model's own GGUF is
   located in the pack or is one of its split families, none differs, no `FAIL` or `sha256 MISMATCH` line; the reference model's
   754 is the lower bound only for the verified set), `"problem_count": 0` for `verify_split.py` (a layer group or Q6_K input is a

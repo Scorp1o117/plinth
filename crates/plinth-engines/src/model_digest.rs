@@ -7,11 +7,11 @@
 //! Where a digest comes from, in this order:
 //! 1. the record `<library>/derived/.model-digests.json` ([`plinth_runtime::digests`]): written by Plinth itself when it
 //!    downloaded or imported the file and hashed it, or when it streamed the file on demand. An entry applies only to the
-//!    version of the file that was hashed: the same path, size and modification time as were read then. A copy at another
-//!    path, a restored backup with an older time and a file edited in place do not match it;
-//! 2. the old `derived/.source-verified.json` of earlier versions (files checked against the published hash), read only, under
-//!    the same condition;
-//! 3. otherwise [`ensure`] streams the file once, tells the user what it is doing and how big the file is, and records the
+//!    version of the file that was hashed: the same path, size and modification time (to the nanosecond) as were read then. A
+//!    copy at another path, a restored backup with an older time and a file edited in place do not match it. What that can and
+//!    cannot detect is in the notes of [`plinth_runtime::digests`]. An entry of an earlier version, which kept milliseconds,
+//!    and the old `derived/.source-verified.json`, which did too, do not answer: such a file is read again;
+//! 2. otherwise [`ensure`] streams the file once, tells the user what it is doing and how big the file is, and records the
 //!    result.
 //!
 //! A `plinth.manifest.json` next to a file is not a source of digests. It is a sidecar that lives beside a file anyone can
@@ -42,7 +42,7 @@ pub fn cache_path(lib: &Library) -> PathBuf {
 /// The digest of this file when Plinth already has one that is valid for the file as it is now (the version that was hashed).
 /// Reads no file contents.
 pub fn known(lib: &Library, path: &Path) -> Option<String> {
-    plinth_runtime::digests::recorded(lib.root(), path).or_else(|| plinth_runtime::digests::legacy_recorded(lib.root(), path))
+    plinth_runtime::digests::recorded(lib.root(), path)
 }
 
 /// How the digest of this file was established, when there is one for the file as it is now.
@@ -146,6 +146,43 @@ mod tests {
         File::options().write(true).open(&f).unwrap().set_modified(later).unwrap();
         assert!(known(&lib, &f).is_none());
         assert_ne!(ensure(&lib, "weights", &f, &NoProgress).unwrap(), sha);
+    }
+
+    #[test]
+    fn a_record_with_a_time_in_milliseconds_is_not_trusted_and_the_file_is_read_again() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = lib_in(&t);
+        let f = t.path().join("a.gguf");
+        std::fs::write(&f, b"abc").unwrap();
+        let (size, ns) = stat(&f).unwrap();
+        // an earlier version's record that fits the file to the millisecond, with a digest that is not the file's
+        let wrong = "0".repeat(64);
+        let old = serde_json::json!({ "files": { plinth_runtime::digests::key(&f): { "size": size, "mtime_ms": ns / 1_000_000, "sha256": wrong, "how": "import" } } });
+        std::fs::create_dir_all(cache_path(&lib).parent().unwrap()).unwrap();
+        std::fs::write(cache_path(&lib), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(known(&lib, &f).is_none() && unhashed(&lib, [&f]).len() == 1, "the file counts as not hashed");
+        // the content decides, not the old record
+        assert_eq!(ensure(&lib, "weights", &f, &NoProgress).unwrap(), hex::encode(Sha256::digest(b"abc")));
+        assert_eq!(origin(&lib, &f), Some(Origin::Local));
+    }
+
+    #[test]
+    fn a_file_changed_within_the_same_millisecond_is_read_again() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = lib_in(&t);
+        let f = t.path().join("a.gguf");
+        std::fs::write(&f, b"abc").unwrap();
+        let set = |at: std::time::SystemTime| File::options().write(true).open(&f).unwrap().set_modified(at).unwrap();
+        let base = std::time::UNIX_EPOCH + Duration::from_millis(1_700_000_000_000);
+        set(base);
+        let first = ensure(&lib, "weights", &f, &NoProgress).unwrap();
+        // other bytes of the same size, 300 microseconds later: the same millisecond
+        std::fs::write(&f, b"abd").unwrap();
+        set(base + Duration::from_micros(300));
+        assert!(known(&lib, &f).is_none());
+        let second = ensure(&lib, "weights", &f, &NoProgress).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(second, hex::encode(Sha256::digest(b"abd")));
     }
 
     /// A `plinth.manifest.json` listing `rel` with `sha` and `size`, as an import writes it.

@@ -500,30 +500,36 @@ fn a_file_replaced_after_approval_is_refused_at_prepare_and_nothing_is_written()
 }
 
 #[test]
-fn the_identity_the_user_was_shown_is_compared_with_the_same_kind_of_identity_only() {
+fn only_an_identity_of_content_can_be_approved_and_it_is_compared_with_content_only() {
     let t = tempfile::tempdir().unwrap();
     let lib = Library::new(t.path().join("lib"));
     let strata = StrataAdapter::new(lib.clone());
     strata_build(&lib, t.path());
     let f = gguf(t.path(), "m.gguf", true, 1);
     let m = model_of(vec![f.clone()]);
-    // approved as a preview (path, size, time), then the same file is planned again: no difference
+    // a preview (path, size, time) cannot be approved, not even against the same preview: it cannot tell a replaced file from the
+    // one that was shown
     let preview = strata.plan(&m, &LaunchOptions::default()).unwrap();
     let shown = preview.input_identity.clone().unwrap();
-    assert!(qwen4::check_against_approved(&shown, &strata.plan(&m, &LaunchOptions::default()).unwrap()).is_ok());
-    // it is resolved: a preview and digests are not comparable, so this is not a difference
+    assert!(!shown.hashed && !shown.approvable());
+    assert_eq!(qwen4::check_against_approved(&shown, &strata.plan(&m, &LaunchOptions::default()).unwrap()).unwrap_err().coded().code, Code::PlanInputsUnresolved);
+    assert!(!shown.same_inputs(&shown));
+    // it is resolved: the digests are not the preview, and the approval of a preview is not an approval of them
     let resolved = strata.resolve_inputs(preview, &NoProgress).unwrap();
-    assert!(qwen4::check_against_approved(&shown, &resolved).is_ok());
+    assert_eq!(qwen4::check_against_approved(&shown, &resolved).unwrap_err().coded().code, Code::PlanInputsUnresolved);
     // approved as digests: the same files agree, another file does not
     let shown_hashed = resolved.input_identity.clone().unwrap();
+    assert!(shown_hashed.approvable() && shown_hashed.same_inputs(&shown_hashed));
     assert!(qwen4::check_against_approved(&shown_hashed, &resolved).is_ok());
     replace_with_another_file_of_the_same_size(&f, 2);
-    // planned again, the new file is a preview: against the preview that was shown it is a difference (the time moved), against
-    // digests it is not comparable yet
+    // planned again, the new file is a preview: it is not the approved content (and not content at all yet)
     let fresh = strata.plan(&m, &LaunchOptions::default()).unwrap();
     assert!(!fresh.input_identity.as_ref().unwrap().hashed);
-    assert_eq!(qwen4::check_against_approved(&shown, &fresh).unwrap_err().coded().code, Code::PlanInputChanged);
-    assert!(qwen4::check_against_approved(&shown_hashed, &fresh).is_ok());
+    assert_eq!(qwen4::check_against_approved(&shown_hashed, &fresh).unwrap_err().coded().code, Code::PlanInputChanged);
+    // a plan with no identity at all cannot be held to one
+    let mut bare = fresh.clone();
+    bare.input_identity = None;
+    assert_eq!(qwen4::check_against_approved(&shown_hashed, &bare).unwrap_err().coded().code, Code::PlanInputsUnresolved);
     // read, it is digests against digests, and they differ
     let other = strata.resolve_inputs(fresh, &NoProgress).unwrap();
     assert_eq!(qwen4::check_against_approved(&shown_hashed, &other).unwrap_err().coded().code, Code::PlanInputChanged);
@@ -874,6 +880,9 @@ mod native_tokenizer {
         let plan = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
         let id = plan.input_identity.clone().expect("a native plan carries the identity of what it converts");
         assert!(id.hashed, "the four files are small and read to plan: the identity is of their content");
+        // it is the four files alone, so it is the same without an engine build
+        assert_eq!(qwen4::native_tokenizer_identity(&fx.model).unwrap(), id);
+        assert_eq!(qwen4::identity_now(&fx.lib, &fx.model).unwrap(), id);
         // a plan with no identity of content is not carried out: nothing is converted
         let mut bare = plan.clone();
         bare.input_identity = None;

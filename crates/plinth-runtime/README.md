@@ -130,7 +130,12 @@ The source is never moved, renamed or written; its only change is a higher link 
 * `derived/.model-digests.json` (module `digests`): the SHA-256 of each file this import hashed, with the size and modification
   time the file had then. The downloader writes the same record for a file it downloaded and hashed. A digest answers for a file
   only while its path, size and modification time are those; a copy, a restored backup or an edited file has no entry, and the
-  manifest next to a file is never a record of this kind.
+  manifest next to a file is never a record of this kind. The time is kept to the nanosecond (`mtime_ns`), so a change within the
+  same millisecond is a different version. Size and time detect a file of another size, a file written in place, a copy and a
+  restored backup; they do not detect a same-size file whose time was set back to the recorded one (`touch -r`, `rsync -t`, a
+  copy tool that keeps times), a change inside a coarse file system clock (1 or 2 seconds), or a moved clock. Only reading the
+  bytes settles those. An entry of an earlier version has only `mtime_ms`; it is not trusted, the file counts as not hashed and
+  is read again. The older `derived/.source-verified.json` (milliseconds too) is no longer read.
 
 Not in the ADR, chosen here: the `local/<folder>/imported` path for folders without an owner,
 repo or revision.
