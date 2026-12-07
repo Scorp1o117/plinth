@@ -12,9 +12,11 @@
 //! manifest at all is never reused: the update installs the release again from the verified download instead.
 //!
 //! No manifest does not mean "old install": [`read`] tells a missing manifest from one that is present but unusable, and only a
-//! build whose install record is older than the manifest feature ([`MANIFEST_SINCE`]) may have none. That is the one legacy path,
-//! for builds installed before Plinth wrote manifests; every install and update since writes one, so a folder without a manifest on
-//! a newer install record was not installed the way this Plinth installs builds and is refused (a rollback does not start it).
+//! build whose install record predates the manifest feature ([`MANIFEST_SINCE`]) may have none. The record is what decides: a
+//! record that says a manifest was written (`manifest: true`, written by every trusted install and update since) with no manifest
+//! next to it is a fault, and a record time that is not a valid RFC 3339 time proves nothing. That is the one legacy path, for
+//! builds installed before Plinth wrote manifests; a folder without a manifest on a newer install record was not installed the way
+//! this Plinth installs builds and is refused (a rollback does not start it).
 //!
 //! The manifest does not defend against someone who can rewrite the whole library (they can rewrite the manifest as well). It
 //! answers the question the update has to ask: is this folder still what Plinth installed from that release?
@@ -34,12 +36,11 @@ use crate::update::ChecksumTrust;
 pub const MANIFEST_FILE: &str = "plinth-build-manifest.json";
 const SCHEMA: u32 = 1;
 
-/// When Plinth started to write a manifest at every trusted install: the UTC day of commit `d03b496` (2026-12-07T05:15:49Z), the first
-/// Plinth that writes one. A build whose install record is older than this was installed before manifests existed and may have none;
-/// a build installed at or after it has one, so a missing one is a folder whose manifest was removed and is refused rather than
-/// taken for an old install. The day (not the commit's minute) is used so an install made earlier on that same day by the previous
-/// Plinth is still an old install.
-pub const MANIFEST_SINCE: &str = "2026-12-07T00:00:00.000Z";
+/// The moment the manifest feature landed: the commit that added this file (`d03b496`). Read from git with
+/// `git log -1 --format=%cI d03b496 -- crates/plinth-engines/src/build_manifest.rs`, which says `2026-12-07T13:15:49+08:00`,
+/// converted to UTC. It is the real landing time, not that day's midnight: a build installed earlier that day by the previous
+/// Plinth is an old install, a build installed after it is not. Compared as a time, never as text.
+pub const MANIFEST_SINCE: &str = "2026-12-07T05:15:49Z";
 
 /// One file of the release the build came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,11 +169,106 @@ pub fn read(dir: &Path) -> ManifestState {
     ManifestState::Present(m)
 }
 
-/// Was the build in `dir` installed before Plinth wrote manifests? Its install record (`engine.json`, written at install time) says
-/// when it was installed; only a record older than [`MANIFEST_SINCE`] makes a missing manifest legitimate. A folder with no readable
-/// record is not taken as an old install.
-pub fn installed_before_manifests(dir: &Path) -> bool {
-    crate::engine_build::installed_at(dir).is_some_and(|at| at.as_str() < MANIFEST_SINCE)
+/// The days in a month of the proleptic Gregorian calendar (`0` for a month that does not exist, which the caller rejects first).
+fn days_in_month(year: i64, month: u32) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// An RFC 3339 date-time as seconds since the Unix epoch in UTC, or `None` when `text` is not one. `YYYY-MM-DDTHH:MM:SS`, an optional
+/// fraction (1 to 9 digits) and `Z` or `±HH:MM`, and every field has to be a real date and time (leap years included, no leap
+/// seconds: Plinth's `utc_iso` never writes one). An empty, partial or otherwise malformed text is `None`, never `0`.
+fn parse_rfc3339_utc(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if !b.is_ascii() || b.len() < 20 {
+        return None;
+    }
+    let num = |from: usize, len: usize| -> Option<i64> { text.get(from..from + len)?.parse::<i64>().ok().filter(|_| b[from..from + len].iter().all(u8::is_ascii_digit)) };
+    if b[4] != b'-' || b[7] != b'-' || !(b[10] == b'T' || b[10] == b't') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hour, minute, second) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    let month_len = days_in_month(year, month as u32);
+    if month_len == 0 || day < 1 || day > month_len || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let mut i = 19;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start || i - start > 9 {
+            return None;
+        }
+    }
+    let offset = match b.get(i) {
+        Some(b'Z') | Some(b'z') => {
+            i += 1;
+            0
+        }
+        Some(b'+') | Some(b'-') => {
+            let negative = b[i] == b'-';
+            if b.get(i + 3) != Some(&b':') {
+                return None;
+            }
+            let (oh, om) = (num(i + 1, 2)?, num(i + 4, 2)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            i += 6;
+            let seconds = oh * 3600 + om * 60;
+            if negative {
+                -seconds
+            } else {
+                seconds
+            }
+        }
+        _ => return None,
+    };
+    if i != b.len() {
+        return None;
+    }
+    Some(crate::library::days_from_civil(year, month as u32, day as u32) * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// The one legacy path: may the build in `dir` have no install manifest because it was installed before Plinth wrote them? Its install
+/// record (`engine.json`, written at install time) decides; the missing manifest alone never does.
+///
+/// * A record with the field (`manifest`; every record written from now on has it: `true` for a trusted install or update, `false`
+///   for a folder put in by hand) and a folder without a manifest is not an old install, whatever its time says.
+/// * Otherwise `created_at` is parsed as an RFC 3339 time and compared as a time with [`MANIFEST_SINCE`]. An empty, partial or
+///   unparsable time is not an old install: text order proves nothing about dates.
+/// * Only a record without the field, with a valid time before the feature, is the legacy path.
+///
+/// `Ok(())` means that path and allows the build to be started without a manifest; `Err` is the reason it is not.
+pub fn installed_before_manifests(dir: &Path) -> std::result::Result<(), String> {
+    let Some(record) = crate::engine_build::install_record(dir) else {
+        return Err("its install record cannot be read, so Plinth cannot tell when it was installed".into());
+    };
+    match record.manifest {
+        Some(true) => return Err("its install record says an install manifest was written, and the folder has none".into()),
+        Some(false) => {
+            return Err("its install record says it was installed without an install manifest, so it was not an install from before manifests existed".into())
+        }
+        None => {}
+    }
+    let Some(at) = parse_rfc3339_utc(&record.created_at) else {
+        return Err(format!("the install record time is not a valid RFC 3339 time ({:?})", record.created_at));
+    };
+    let since = parse_rfc3339_utc(MANIFEST_SINCE).expect("MANIFEST_SINCE is an RFC 3339 time");
+    if at < since {
+        Ok(())
+    } else {
+        Err(format!("its install record time {} is not before the manifest feature ({MANIFEST_SINCE})", record.created_at))
+    }
 }
 
 /// Reads every file of `dir` again and compares it with its manifest. The reason is a sentence for the person, and it names which of
@@ -304,23 +400,101 @@ mod tests {
         assert!(matches!(read(t.path()), ManifestState::Present(_)));
     }
 
-    fn write_record(dir: &Path, created_at: &str) {
-        let j = serde_json::json!({ "engine": "basalt", "version": "v1", "backend": "cuda13", "commit": null, "mode": "downloaded",
+    /// Writes `engine.json` into `dir`: `manifest` is the field a Plinth from the feature on writes (`None` is a record from before
+    /// the field existed).
+    fn write_record(dir: &Path, created_at: &str, manifest: Option<bool>) {
+        let mut j = serde_json::json!({ "engine": "basalt", "version": "v1", "backend": "cuda13", "commit": null, "mode": "downloaded",
             "server_exe": "bin/e.exe", "bin_dir": "bin", "components": {}, "imported_from": null, "created_at": created_at });
+        if let Some(m) = manifest {
+            j["manifest"] = serde_json::json!(m);
+        }
         std::fs::write(dir.join("engine.json"), j.to_string()).unwrap();
     }
 
     #[test]
-    fn a_build_without_a_manifest_is_legacy_only_when_its_install_record_is_older_than_the_manifest_feature() {
+    fn a_build_without_a_manifest_is_legacy_only_through_an_old_record_with_a_valid_time() {
         let t = folder();
         std::fs::remove_file(t.path().join("engine.json")).unwrap();
-        assert!(!installed_before_manifests(t.path()), "a folder with no install record is not an install from before manifests");
-        write_record(t.path(), "2026-01-01T00:00:00.000Z");
-        assert!(installed_before_manifests(t.path()), "installed before manifests existed");
-        write_record(t.path(), MANIFEST_SINCE);
-        assert!(!installed_before_manifests(t.path()), "installed by a Plinth that writes manifests, so it has to have one");
-        write_record(t.path(), "2026-12-07T05:15:49.001Z");
-        assert!(!installed_before_manifests(t.path()));
+        assert!(installed_before_manifests(t.path()).unwrap_err().contains("install record cannot be read"), "a folder with no install record is not an install from before manifests");
+        // the old record shape has no `manifest` field, and still parses
+        write_record(t.path(), "2026-01-01T00:00:00.000Z", None);
+        assert_eq!(installed_before_manifests(t.path()), Ok(()), "installed before manifests existed");
+        // exactly the moment the feature landed is not before it
+        write_record(t.path(), MANIFEST_SINCE, None);
+        assert!(installed_before_manifests(t.path()).unwrap_err().contains("is not before the manifest feature"));
+        write_record(t.path(), "2026-12-07T05:15:50Z", None);
+        assert!(installed_before_manifests(t.path()).unwrap_err().contains("is not before the manifest feature"));
+        // offsets and fractions are parsed as times, not compared as text: Plinth writes UTC, but an RFC 3339 time may carry its own
+        write_record(t.path(), "2026-12-07T13:15:48+08:00", None);
+        assert_eq!(installed_before_manifests(t.path()), Ok(()), "one second before the feature, written with its original offset");
+        write_record(t.path(), "2026-12-07T05:15:48.500Z", None);
+        assert_eq!(installed_before_manifests(t.path()), Ok(()), "a fraction does not matter");
+        // a record with the field is from a Plinth that writes manifests: a missing one there is a fault, whatever the time says
+        write_record(t.path(), "2026-01-01T00:00:00.000Z", Some(true));
+        assert!(installed_before_manifests(t.path()).unwrap_err().contains("install record says an install manifest was written"));
+        write_record(t.path(), MANIFEST_SINCE, Some(true));
+        assert!(installed_before_manifests(t.path()).unwrap_err().contains("install record says an install manifest was written"));
+        // and `false` is a folder put in by hand, which is not an install from before manifests either
+        write_record(t.path(), "2026-01-01T00:00:00.000Z", Some(false));
+        assert!(installed_before_manifests(t.path()).unwrap_err().contains("installed without an install manifest"));
+    }
+
+    #[test]
+    fn an_empty_partial_or_garbled_install_time_is_never_legacy() {
+        let t = folder();
+        for bad in [
+            "",
+            " ",
+            "not a time",
+            "2026-12-07",
+            "2026-12-07T05:15",
+            "2026-12-07 05:15:49",
+            "2026-12-07T05:15:49",
+            "2026-12-07T05:15:49.Z",
+            "2026-12-07T05:15:49.1234567890Z",
+            "2026-02-30T00:00:00Z",
+            "2026-12-07T24:00:00Z",
+            "2026-12-07T05:15:60Z",
+            "2026-12-07T05:15:49+8:00",
+            "2026-12-07T05:15:49Zx",
+        ] {
+            write_record(t.path(), bad, None);
+            let why = installed_before_manifests(t.path()).unwrap_err();
+            assert!(why.contains("the install record time is not a valid RFC 3339 time"), "{bad:?}: {why}");
+        }
+    }
+
+    #[test]
+    fn the_rfc3339_reader_takes_real_times_and_refuses_everything_else() {
+        // the epoch the library's formatter tests use: 2026-12-06T17:30:45Z
+        assert_eq!(parse_rfc3339_utc("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_utc("2026-12-06T17:30:45Z"), Some(1_796_578_245));
+        // the same moment written with an offset, a fraction, lowercase and `+00:00`
+        let since = parse_rfc3339_utc(MANIFEST_SINCE).unwrap();
+        assert_eq!(parse_rfc3339_utc("2026-12-07T13:15:49+08:00"), Some(since));
+        assert_eq!(parse_rfc3339_utc("2026-12-07T06:45:49+01:30"), Some(since));
+        assert_eq!(parse_rfc3339_utc("2026-12-07T05:15:49.999Z"), Some(since));
+        assert_eq!(parse_rfc3339_utc("2026-12-07T05:15:49+00:00"), Some(since));
+        assert_eq!(parse_rfc3339_utc("2026-12-07t05:15:49z"), Some(since));
+        assert_eq!(parse_rfc3339_utc("2026-12-07T05:15:49-01:00"), Some(since + 3600));
+        // leap years come from the calendar, not from a fixed table
+        assert!(parse_rfc3339_utc("2024-02-29T00:00:00Z").is_some());
+        assert!(parse_rfc3339_utc("2000-02-29T00:00:00Z").is_some());
+        assert!(parse_rfc3339_utc("2023-02-29T00:00:00Z").is_none());
+        assert!(parse_rfc3339_utc("2100-02-29T00:00:00Z").is_none());
+        assert!(parse_rfc3339_utc("2026-13-01T00:00:00Z").is_none());
+        assert!(parse_rfc3339_utc("2026-00-01T00:00:00Z").is_none());
+        assert!(parse_rfc3339_utc("2026-01-00T00:00:00Z").is_none());
+        assert!(parse_rfc3339_utc("2026-01-32T00:00:00Z").is_none());
+        assert!(parse_rfc3339_utc("2026-01-01T00:60:00Z").is_none());
+        assert!(parse_rfc3339_utc("2026-01-01T00:00:00+24:00").is_none());
+        assert!(parse_rfc3339_utc("2026-01-01T00:00:00+00:60").is_none());
+        assert!(parse_rfc3339_utc("2026-01-01T00:00:00ZZ").is_none());
+        assert!(parse_rfc3339_utc("+026-01-01T00:00:00Z").is_none());
+        assert!(parse_rfc3339_utc("2026-1-01T00:00:00Z").is_none());
+        assert!(parse_rfc3339_utc("2026-01-01T00:00:00 Z").is_none());
+        assert!(parse_rfc3339_utc("2026-01-01T00:00:00Z ").is_none());
+        assert!(parse_rfc3339_utc("الوقت").is_none());
     }
 
     #[test]
