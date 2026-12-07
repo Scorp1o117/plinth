@@ -289,20 +289,31 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
             }
         }
         if let Some(path) = &opts.draft_model {
-            match read_single(path) {
-                Ok((h, size)) => {
+            // The engine loads the draft with the normal model loader: it reads the first part's split count and opens every part, so
+            // the estimate counts the weights of all of them. A split set whose other parts are missing is refused here, before it
+            // can be started half-read; the header and the shape still come from the first part.
+            let draft = match ModelFiles::from_gguf(path) {
+                Ok(d) => d,
+                Err(why) => {
+                    return FitReport::refuse(engine, Code::EstimateUnavailable, format!("The draft model {} cannot be read: {why}", path.display()))
+                        .with("detail", format!("{}: {why}", path.display()));
+                }
+            };
+            let first = draft.first();
+            match read_single(first) {
+                Ok((h, _size)) => {
                     let traits = LlamaCppBuild::pinned().traits(h.architecture().unwrap_or(""));
                     match ModelShape::from_gguf(&h, &traits) {
-                        Ok(s) => est.extras.push(ExtraModel::draft(label_of(path), &s, size)),
+                        Ok(s) => est.extras.push(ExtraModel::draft(label_of(first), &s, draft.total_bytes)),
                         Err(e) => {
-                            return FitReport::refuse(engine, Code::EstimateUnavailable, format!("The draft model {} cannot be sized: {e}", path.display()))
-                                .with("detail", format!("{}: {e}", path.display()));
+                            return FitReport::refuse(engine, Code::EstimateUnavailable, format!("The draft model {} cannot be sized: {e}", first.display()))
+                                .with("detail", format!("{}: {e}", first.display()));
                         }
                     }
                 }
                 Err(why) => {
-                    return FitReport::refuse(engine, Code::EstimateUnavailable, format!("The draft model {} cannot be read: {why}", path.display()))
-                        .with("detail", format!("{}: {why}", path.display()));
+                    return FitReport::refuse(engine, Code::EstimateUnavailable, format!("The draft model {} cannot be read: {why}", first.display()))
+                        .with("detail", format!("{}: {why}", first.display()));
                 }
             }
         }
@@ -1053,6 +1064,21 @@ mod tests {
         std::fs::write(&junk, b"not a model").unwrap();
         let bad = run(&m, &LaunchOptions { draft_model: Some(junk), ..Default::default() }, &h, Backend::Cuda12, EngineId::LlamaCpp);
         assert_eq!(bad.code.as_deref(), Some("estimate_unavailable"));
+        // a split draft model is counted as all of its parts: the engine's model loader reads the first part's split count and opens
+        // every part, so the estimate must not size it from the part the launch happens to name
+        let first = write(dir.path(), "split-00001-of-00002.gguf", &llama(2));
+        let second = write(dir.path(), "split-00002-of-00002.gguf", &llama(2));
+        let split = run(&m, &LaunchOptions { draft_model: Some(first.clone()), ..Default::default() }, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(split.extras.len(), 1, "{split:?}");
+        let both = std::fs::metadata(&first).unwrap().len() + std::fs::metadata(&second).unwrap().len();
+        assert_eq!(split.extras[0].weights_bytes, both, "every part of the draft model is counted");
+        assert_eq!(split.extras[0].label, "split-00001-of-00002.gguf");
+        assert!(split.need_vram_bytes > r.need_vram_bytes);
+        // a split draft whose other part is missing is refused before it can be started half-read
+        let solo = write(dir.path(), "solo-00001-of-00002.gguf", &llama(2));
+        let missing = run(&m, &LaunchOptions { draft_model: Some(solo), ..Default::default() }, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(missing.code.as_deref(), Some("estimate_unavailable"));
+        assert!(missing.message.contains("cannot be found") || missing.message.contains("split"), "{}", missing.message);
     }
 
     #[test]

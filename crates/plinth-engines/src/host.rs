@@ -474,6 +474,7 @@ impl EngineHost {
         // or started. The planner and the launch use the set's options, so nothing re-resolves a projector or a draft model after this
         // point. A caller with no record (the update restart, a test) gets one built here: resolve, lock, and resolve again, so the
         // files it locks are the files it uses.
+        let side = adapter.side_inputs();
         let (record, locks) = match estimated {
             Some(record) => {
                 let locks = crate::mtp::lock_paths(&record.lock_paths())?;
@@ -488,7 +489,7 @@ impl EngineHost {
             None => {
                 let mut built = None;
                 for _ in 0..3 {
-                    let candidate = ResolvedInputs::resolve(model, opts)?;
+                    let candidate = ResolvedInputs::resolve(model, opts, side)?;
                     let locks = crate::mtp::lock_paths(&candidate.lock_paths())?;
                     if let Some(why) = crate::mtp::start_refusal_for(&candidate.lock_paths()) {
                         return Err(crate::error::Error::Unsupported(why));
@@ -506,6 +507,15 @@ impl EngineHost {
             }
         };
         let inputs: &ResolvedInputs = record.as_ref().or(estimated).expect("one of them is set");
+        // The record names what its engine reads (`SideInputs`): one resolved for another engine may leave out a projector or the parts
+        // of a draft model, and the plan would resolve them again. Every caller builds the record for the adapter it starts, so this is
+        // a guard against a wrong pairing of the two, not a user's choice.
+        if inputs.side() != side {
+            return Err(crate::error::Error::Unsupported(format!(
+                "The files for this start were resolved for another engine, not {}; nothing was started. Load it again.",
+                adapter.id().label()
+            )));
+        }
         // The options the estimate, the plan and the launch use: the projector the set decided (an explicit file, or off when there
         // is none) and the draft model it decided. A projector that appears later is not picked up by the plan or the launch.
         let effective = inputs.options(opts);

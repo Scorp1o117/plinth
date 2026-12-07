@@ -524,6 +524,8 @@ impl Management for HostManager {
                 launch.options.alias = req.alias.clone();
             }
             let adapter = (me.factory)(launch.engine).map_err(|e| ManageError::new(400, Code::EngineUnavailable, plain(&e)))?;
+            // what this engine reads besides the model's weights: the record is resolved for it, so nothing it ignores is locked
+            let side = adapter.side_inputs();
             if me.flight.lock().unwrap().is_some() {
                 return Err(ManageError::new(409, Code::AlreadyLoading, "a model is being loaded for a request; wait for it or stop it first").with("model", ""));
             }
@@ -546,7 +548,7 @@ impl Management for HostManager {
                         let hw = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.map_err(|e| load_failed(e.to_string()))?;
                         // the launch's files (the model, its projector or the decision that there is none, the draft model) are resolved
                         // once here; the Host locks and checks the same files before it starts anything
-                        let (model, estimates) = tokio::task::spawn_blocking(move || ResolvedInputs::open(&p, &o)).await.map_err(|e| load_failed(e.to_string()))?.map_err(|e| load_failed(plain(&e)))?;
+                        let (model, estimates) = tokio::task::spawn_blocking(move || ResolvedInputs::open(&p, &o, side)).await.map_err(|e| load_failed(e.to_string()))?.map_err(|e| load_failed(plain(&e)))?;
                         (hw, model, estimates)
                     };
                     // a refusal (the engine's RAM floor, another model) keeps its own code

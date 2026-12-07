@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use crate::adapter::{EngineAdapter, Progress};
+use crate::adapter::{EngineAdapter, Progress, SideInputs};
 use crate::download::Downloader;
 use crate::error::{Error, IoContext, Result};
 use crate::gguf::GgufFacts;
@@ -163,6 +163,11 @@ impl EngineAdapter for LlamaCppAdapter {
 
     fn supports_vision(&self) -> bool {
         true
+    }
+
+    fn side_inputs(&self) -> SideInputs {
+        // the projector (--mmproj) and the draft model (-md) are llama.cpp's own inputs; its plan and launch read both
+        SideInputs { projector: true, draft: true }
     }
 
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {

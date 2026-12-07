@@ -1,16 +1,20 @@
 //! The files a start reads, resolved once.
 //!
 //! A launch is not only the model's shards: llama.cpp also reads a vision projector paired from the model's folder (`--mmproj`) and
-//! the draft model its saved launch names (`-md`). Resolving those again at launch time - after the resource estimate looked at them
-//! - lets a file that appeared or was replaced in between be used without ever being estimated or locked. [`ResolvedInputs`] is
-//! that decision, made once: the files and the identities the locks bind, the projector (including "no projector" as a decision, not
-//! "not looked yet") and the draft model. The estimate reads the same options, the Host locks and checks the same files, and the plan
-//! and the launch are built from the same options: nothing resolves a projector or a draft model a second time.
+//! the draft model its saved launch names (`-md`), and a draft model may itself be a split GGUF whose every part the engine's model
+//! loader opens. Resolving those again at launch time - after the resource estimate looked at them - lets a file that appeared or
+//! was replaced in between be used without ever being estimated or locked. [`ResolvedInputs`] is that decision, made once: the
+//! files and the identities the locks bind, the projector (including "no projector" as a decision, not "not looked yet") and every
+//! part of the draft model. The estimate reads the same options, the Host locks and checks the same files, and the plan and the
+//! launch are built from the same options: nothing resolves a projector or a draft model a second time. Only the side inputs the
+//! chosen engine reads are resolved at all ([`SideInputs`]): a projector next to a model whose engine ignores it is not locked and
+//! cannot block that engine's start.
 
 use std::path::{Path, PathBuf};
 
 use plinth_runtime::filelock::{identity_of, FileIdentity};
 
+use crate::adapter::SideInputs;
 use crate::error::{Error, Result};
 use crate::types::{LaunchOptions, MmprojChoice, ModelFiles};
 use crate::vision;
@@ -22,18 +26,45 @@ pub struct InputFile {
     identity: FileIdentity,
 }
 
+/// The draft model of a launch: every part of a split GGUF, in order, and what they weigh together.
+#[derive(Debug, Clone)]
+pub struct DraftModel {
+    parts: Vec<InputFile>,
+    total_bytes: u64,
+}
+
+impl DraftModel {
+    /// The file the launch passes with `-md`: the first part of the split.
+    pub fn first(&self) -> &Path {
+        &self.parts[0].path
+    }
+
+    /// Every part, in order (the first is the one the launch names).
+    pub fn parts(&self) -> &[InputFile] {
+        &self.parts
+    }
+
+    /// The bytes of every part together: what the engine's loader opens, and what the estimate counts.
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+}
+
 /// The files of one launch, resolved once (see the module comment).
 #[derive(Debug, Clone)]
 pub struct ResolvedInputs {
     /// `ModelFiles::shards` then `ModelFiles::companions`, in that order.
     model_files: Vec<InputFile>,
-    /// The projector the launch uses; `None` is a decision ("no projector"), not a missing lookup.
+    /// The projector the launch uses; `None` is a decision ("no projector"), not a missing lookup. Always `None` for an engine that
+    /// reads no projector.
     projector: Option<InputFile>,
     /// The projector setting this was resolved from (`None` = automatic): the Host re-runs the pairing for an automatic one, so a
     /// projector that appeared where the estimate saw none is refused instead of being silently ignored.
     mmproj: Option<MmprojChoice>,
-    /// The draft model the launch uses.
-    draft: Option<InputFile>,
+    /// Every part of the draft model, or `None`. Always `None` for an engine that reads no draft model.
+    draft: Option<DraftModel>,
+    /// What the engine this set was resolved for reads besides the model's own weights.
+    side: SideInputs,
     /// What the pairing had to say (a missing override, a projector that is not a GGUF file, ...); shown with the estimate.
     warnings: Vec<String>,
 }
@@ -48,16 +79,16 @@ impl ResolvedInputs {
         Ok(files)
     }
 
-    /// Resolves the launch's files and records their identities. The caller reads the estimate *after* this, so a file replaced in
-    /// between is a different identity the Host refuses, never old facts paired with a new file.
-    pub fn resolve(model: &ModelFiles, opts: &LaunchOptions) -> Result<Self> {
+    /// Resolves the launch's files for an engine that reads `side` and records their identities. The caller reads the estimate
+    /// *after* this, so a file replaced in between is a different identity the Host refuses, never old facts paired with a new file.
+    pub fn resolve(model: &ModelFiles, opts: &LaunchOptions, side: SideInputs) -> Result<Self> {
         let model_files = Self::model_identities(model)?;
-        Self::resolve_with(model, opts, model_files)
+        Self::resolve_with(model, opts, side, model_files)
     }
 
     /// [`resolve`](Self::resolve) with the model's identities read earlier (the first opening, before the facts the estimate uses):
     /// the record keeps those identities, so a file replaced while the facts were read is refused by the Host.
-    pub fn resolve_with(model: &ModelFiles, opts: &LaunchOptions, model_files: Vec<InputFile>) -> Result<Self> {
+    pub fn resolve_with(model: &ModelFiles, opts: &LaunchOptions, side: SideInputs, model_files: Vec<InputFile>) -> Result<Self> {
         let recorded: Vec<&Path> = model_files.iter().map(|f| f.path.as_path()).collect();
         let now: Vec<&Path> = model.shards.iter().chain(model.companions.iter()).map(|p| p.as_path()).collect();
         if recorded != now {
@@ -66,32 +97,53 @@ impl ResolvedInputs {
                 model.name
             )));
         }
-        let vision = vision::resolve(model.first(), opts.mmproj.as_ref());
-        let projector = match vision.file {
-            Some(path) => Some(InputFile { identity: identity_of(&path)?, path }),
-            None => None,
+        let (projector, warnings) = if side.projector {
+            let vision = vision::resolve(model.first(), opts.mmproj.as_ref());
+            let projector = match vision.file {
+                Some(path) => Some(InputFile { identity: identity_of(&path)?, path }),
+                None => None,
+            };
+            (projector, vision.warnings)
+        } else {
+            // An engine that reads no projector gets none resolved or locked: the plan still says that the engine has no vision
+            // support, so the setting is left in the options for it to report.
+            (None, Vec::new())
         };
-        let draft = match &opts.draft_model {
-            Some(path) => Some(InputFile { identity: identity_of(path)?, path: path.clone() }),
-            None => None,
+        let draft = match (&opts.draft_model, side.draft) {
+            (Some(path), true) => {
+                // The engine loads the draft with the normal model loader, which reads the first part's split count and opens every
+                // part. An incomplete split is refused here, before anything is estimated or started.
+                let model = ModelFiles::from_gguf(path)
+                    .map_err(|e| Error::Unsupported(format!("The draft model {} cannot be used: {e}", path.display())))?;
+                let mut parts = Vec::with_capacity(model.shards.len());
+                for p in &model.shards {
+                    parts.push(InputFile { identity: identity_of(p)?, path: p.clone() });
+                }
+                Some(DraftModel { parts, total_bytes: model.total_bytes })
+            }
+            _ => None,
         };
-        Ok(Self { model_files, projector, mmproj: opts.mmproj.clone(), draft, warnings: vision.warnings })
+        Ok(Self { model_files, projector, mmproj: opts.mmproj.clone(), draft, side, warnings })
     }
 
     /// Opens `path` for a launch: the identities are read from the first opening and the model (the headers and sizes the estimate
     /// reads) from a second one, so a file replaced in between is refused by the Host rather than started on the old facts.
-    pub fn open(path: &Path, opts: &LaunchOptions) -> Result<(ModelFiles, Self)> {
+    pub fn open(path: &Path, opts: &LaunchOptions, side: SideInputs) -> Result<(ModelFiles, Self)> {
         let first = ModelFiles::open(path)?;
         let model_files = Self::model_identities(&first)?;
         let model = ModelFiles::open(path)?;
-        let inputs = Self::resolve_with(&model, opts, model_files)?;
+        let inputs = Self::resolve_with(&model, opts, side, model_files)?;
         Ok((model, inputs))
     }
 
-    /// Every file of the set, in lock order (sorted, the same file by two names is one entry).
+    /// Every file of the set, in lock order (sorted, the same file by two names is one entry): the model's files, the projector
+    /// and every part of the draft model.
     pub fn lock_paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> =
-            self.model_files.iter().chain(self.projector.iter()).chain(self.draft.iter()).map(|f| f.path.clone()).collect();
+            self.model_files.iter().chain(self.projector.iter()).map(|f| f.path.clone()).collect();
+        if let Some(draft) = &self.draft {
+            paths.extend(draft.parts.iter().map(|f| f.path.clone()));
+        }
         paths.sort();
         paths.dedup();
         paths
@@ -102,9 +154,14 @@ impl ResolvedInputs {
         self.projector.as_ref().map(|f| f.path.as_path())
     }
 
-    /// The draft model the launch uses.
-    pub fn draft(&self) -> Option<&Path> {
-        self.draft.as_ref().map(|f| f.path.as_path())
+    /// The draft model the launch uses, every part of it.
+    pub fn draft(&self) -> Option<&DraftModel> {
+        self.draft.as_ref()
+    }
+
+    /// The side inputs this set was resolved for.
+    pub fn side(&self) -> SideInputs {
+        self.side
     }
 
     /// What the projector pairing had to say, for the estimate's notes.
@@ -113,35 +170,61 @@ impl ResolvedInputs {
     }
 
     /// The options the estimate, the plan and the launch use: the projector is the resolved one (an explicit file, or off when there
-    /// is none), so neither can pair a projector that appeared later, and the draft model is the resolved one.
+    /// is none), so neither can pair a projector that appeared later, and the draft model is the resolved one - its first part, which
+    /// is what the engine is given. For an engine that reads no projector or draft model its setting stays as the caller had it, so
+    /// the plan still reports that the side input is not used.
     pub fn options(&self, opts: &LaunchOptions) -> LaunchOptions {
         let mut effective = opts.clone();
-        effective.mmproj = Some(match &self.projector {
-            Some(p) => MmprojChoice::File(p.path.clone()),
-            None => MmprojChoice::Off,
-        });
-        effective.draft_model = self.draft.as_ref().map(|f| f.path.clone());
+        if self.side.projector {
+            effective.mmproj = Some(match &self.projector {
+                Some(p) => MmprojChoice::File(p.path.clone()),
+                None => MmprojChoice::Off,
+            });
+        }
+        if self.side.draft {
+            effective.draft_model = self.draft.as_ref().map(|d| d.first().to_path_buf());
+        }
         effective
     }
 
-    /// Whether the files are still the ones this set was resolved from, and whether an automatic projector pairing still finds what
-    /// the set says. The Host calls it with its shared locks on every file of the set held.
+    /// Whether the files are still the ones this set was resolved from: the model's files, the projector, every part of the draft
+    /// model (a part added or removed changes the set), and - for an automatic projector pairing - the pairing itself. The Host calls
+    /// it with its shared locks on every file of the set held.
     pub fn check(&self, model: &ModelFiles) -> std::result::Result<(), String> {
         let recorded: Vec<&Path> = self.model_files.iter().map(|f| f.path.as_path()).collect();
         let now: Vec<&Path> = model.shards.iter().chain(model.companions.iter()).map(|p| p.as_path()).collect();
         if recorded != now {
             return Err(format!("{} names different files now; a part was added or removed", model.name));
         }
-        for f in self.model_files.iter().chain(self.projector.iter()).chain(self.draft.iter()) {
+        for f in self.model_files.iter().chain(self.projector.iter()) {
             match identity_of(&f.path) {
                 Ok(now) if now == f.identity => {}
                 Ok(_) => return Err(format!("{} was replaced after the estimate", f.path.display())),
                 Err(e) => return Err(format!("{} cannot be read any more: {e}", f.path.display())),
             }
         }
+        if let Some(draft) = &self.draft {
+            for f in &draft.parts {
+                match identity_of(&f.path) {
+                    Ok(now) if now == f.identity => {}
+                    Ok(_) => return Err(format!("the draft model {} was replaced after the estimate", f.path.display())),
+                    Err(e) => return Err(format!("the draft model {} cannot be read any more: {e}", f.path.display())),
+                }
+            }
+            // The split itself, opened again under the locks: a part that appeared or disappeared is a different draft model.
+            let again = ModelFiles::from_gguf(draft.first()).map_err(|e| {
+                format!("the draft model {} no longer opens: {e}", draft.first().display())
+            })?;
+            let recorded: Vec<&Path> = draft.parts.iter().map(|f| f.path.as_path()).collect();
+            let now: Vec<&Path> = again.shards.iter().map(|p| p.as_path()).collect();
+            if recorded != now {
+                return Err(format!("the draft model {} has different parts now (one part was added or removed)", draft.first().display()));
+            }
+        }
         // An automatic pairing resolved again under the locks: a projector that appeared where the estimate saw none (or a different
-        // one that would now be preferred) is a configuration nobody estimated - refused, not silently ignored.
-        if self.mmproj.is_none() {
+        // one that would now be preferred) is a configuration nobody estimated - refused, not silently ignored. Only an engine that
+        // reads a projector has a pairing to re-run.
+        if self.side.projector && self.mmproj.is_none() {
             let again = vision::resolve(model.first(), None);
             let same = again.file.as_deref() == self.projector();
             if !same {
@@ -154,5 +237,77 @@ impl ResolvedInputs {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::testutil::Builder;
+    use crate::types::EngineId;
+
+    fn gguf(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, Builder::new().str("general.architecture", "llama").tensor("t").build()).unwrap();
+        p
+    }
+
+    #[test]
+    fn only_the_side_inputs_the_engine_reads_are_resolved_locked_and_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let first = gguf(d.path(), "m-00001-of-00002.gguf");
+        let second = gguf(d.path(), "m-00002-of-00002.gguf");
+        let mmproj = gguf(d.path(), "mmproj-F16.gguf");
+        let model = ModelFiles::from_gguf(&first).unwrap();
+        assert_eq!(model.shards, vec![first.clone(), second.clone()]);
+        let opts = LaunchOptions::default();
+
+        // llama.cpp reads the projector: it is part of the set, locked, and a replacement is a change the Host refuses
+        let llama = ResolvedInputs::resolve(&model, &opts, SideInputs::for_engine(EngineId::LlamaCpp)).unwrap();
+        assert_eq!(llama.projector(), Some(mmproj.as_path()));
+        assert!(llama.lock_paths().contains(&mmproj));
+        // a same-name replace makes a new file (a write in place would keep the identity): the estimate named the old one
+        let new_projector = mmproj.with_extension("gguf.new");
+        std::fs::write(&new_projector, Builder::new().str("general.architecture", "clip").build()).unwrap();
+        std::fs::rename(&new_projector, &mmproj).unwrap();
+        assert!(llama.check(&model).unwrap_err().contains("replaced"));
+
+        // Strata reads no projector: none is resolved or locked, and the setting is left as it was so the plan can say it is ignored
+        let strata = ResolvedInputs::resolve(&model, &opts, SideInputs::NONE).unwrap();
+        assert!(strata.projector().is_none());
+        assert!(!strata.lock_paths().contains(&mmproj));
+        assert_eq!(strata.options(&opts).mmproj, None);
+        assert!(vision::ignored_warning("Strata", model.first(), strata.options(&opts).mmproj.as_ref()).is_some(), "the plan still says the projector is ignored");
+        strata.check(&model).unwrap();
+    }
+
+    #[test]
+    fn a_draft_model_is_all_of_its_parts() {
+        let d = tempfile::tempdir().unwrap();
+        let model = ModelFiles::from_gguf(&gguf(d.path(), "m.gguf")).unwrap();
+        let first = gguf(d.path(), "draft-00001-of-00002.gguf");
+        let second = gguf(d.path(), "draft-00002-of-00002.gguf");
+        let opts = LaunchOptions { draft_model: Some(first.clone()), ..Default::default() };
+        let inputs = ResolvedInputs::resolve(&model, &opts, SideInputs::for_engine(EngineId::LlamaCpp)).unwrap();
+        let draft = inputs.draft().expect("the draft is resolved");
+        let paths: Vec<PathBuf> = draft.parts().iter().map(|p| p.path.clone()).collect();
+        assert_eq!(paths, vec![first.clone(), second.clone()]);
+        let both = std::fs::metadata(&first).unwrap().len() + std::fs::metadata(&second).unwrap().len();
+        assert_eq!(draft.total_bytes(), both);
+        // the launch is given the first part only, but every part is locked
+        assert_eq!(inputs.options(&opts).draft_model, Some(first.clone()));
+        assert!(inputs.lock_paths().contains(&first) && inputs.lock_paths().contains(&second));
+
+        // the second part replaced: a file the estimate never saw
+        let new_part = second.with_extension("gguf.new");
+        std::fs::write(&new_part, Builder::new().str("general.architecture", "llama").tensor("u").build()).unwrap();
+        std::fs::rename(&new_part, &second).unwrap();
+        let why = inputs.check(&model).unwrap_err();
+        assert!(why.contains("draft model") && why.contains("replaced"), "{why}");
+        // a part missing: refused before anything is estimated, with a readable reason
+        std::fs::remove_file(&second).unwrap();
+        let err = ResolvedInputs::resolve(&model, &opts, SideInputs::for_engine(EngineId::LlamaCpp)).unwrap_err();
+        assert!(err.to_string().contains("draft model"), "{err}");
+        assert!(err.to_string().contains("cannot be found"), "{err}");
     }
 }
