@@ -17,6 +17,13 @@
 //! until it exits, because maintenance must take that old identity's lock first. Lock files are tiny and reused; nothing cleans
 //! them up.
 //!
+//! **A lock protects the file the path names.** The directory entry of a model path is only changed (the safe route's replace, a
+//! recovery) while holding the exclusive lock of the identity it currently names. Taking a lock opens the path, reads the identity,
+//! locks it, and then checks that the path still names that file: a replace in between is retried on the new identity, never locked as
+//! the old file. Every route then checks that the handle it writes through has the locked identity. The safe route also takes the
+//! exclusive lock of the temporary file's identity before the replace, so the new identity is protected from the moment it is created
+//! as the replacement, and holds both until the replace is done and the new digest recorded.
+//!
 //! **Detection is cheap first.** A file is a candidate only when its name and size are a pinned tier's shard 1. It is confirmed old
 //! only when Plinth's recorded SHA-256 for that very file (path, size, modification time; see [`crate::model_digest`]) is the old
 //! shard's; the new hash means up to date; any other hash means it is not ours (a user's own edit is never offered a patch). A
@@ -542,7 +549,7 @@ pub fn hard_links_of(file: &File) -> Option<u64> {
 /// The identity of an open file: the volume and the file (Windows: `dwVolumeSerialNumber`, `nFileIndexHigh`/`nFileIndexLow`;
 /// elsewhere `dev` and `ino`). Two paths, two libraries and a hard link to the same bytes all give the same identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     volume: u64,
     index: u64,
 }
@@ -667,15 +674,21 @@ pub enum LockKind {
 pub struct FileLock {
     _file: File,
     kind: LockKind,
+    identity: FileIdentity,
 }
 
 impl FileLock {
     pub fn kind(&self) -> LockKind {
         self.kind
     }
+
+    /// The identity of the file this lock protects: the volume and file number the operating system gives it.
+    pub(crate) fn identity(&self) -> FileIdentity {
+        self.identity
+    }
 }
 
-/// The one folder this user's lock files live in: `%LOCALAPPDATA%Plinthlocks` through the shell's known-folder API on Windows
+/// The one folder this user's lock files live in: `%LOCALAPPDATA%\Plinth\locks` through the shell's known-folder API on Windows
 /// (never an environment variable, the same way the driver folders are found), the platform's local data folder elsewhere. No model or
 /// library decides it, so the same file reached through two libraries still has one lock.
 fn lock_dir() -> Option<PathBuf> {
@@ -702,9 +715,18 @@ fn lock_dir() -> Option<PathBuf> {
     }
 }
 
-/// The lock file of one model file, found by the file's identity (not by its path or library): `<volume>-<file index>.lock` in
-/// [`lock_dir`]. The model file must exist: its identity is what a start and an upgrade agree on.
-fn open_lock_file(path: &Path) -> Result<File> {
+/// The lock file of one identity (not of a path or a library): `<volume>-<file index>.lock` in [`lock_dir`].
+fn lock_file_for(id: FileIdentity) -> Result<File> {
+    let Some(dir) = lock_dir() else {
+        return Err(Error::Unsupported("Plinth cannot find this user's local app-data folder for its lock files.".into()));
+    };
+    std::fs::create_dir_all(&dir).at(&dir)?;
+    let file = dir.join(id.lock_name());
+    OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&file).map_err(|e| Error::Io { path: file, source: e })
+}
+
+/// The identity of the file `path` names now.
+fn identity_of(path: &Path) -> Result<FileIdentity> {
     let model = File::open(path).map_err(|e| {
         // a program that keeps the file closed to everyone (an engine mapping it, another check reading it) also hides its identity;
         // the sentence says what to do about it instead of showing the raw sharing violation
@@ -717,47 +739,67 @@ fn open_lock_file(path: &Path) -> Result<File> {
         }
         Error::Io { path: path.to_path_buf(), source: e }
     })?;
-    let Some(id) = file_identity(&model) else {
-        return Err(Error::Unsupported(format!(
-            "Plinth cannot read the volume and file number of {}, so it cannot lock it safely.",
+    file_identity(&model).ok_or_else(|| {
+        Error::Unsupported(format!("Plinth cannot read the volume and file number of {}, so it cannot lock it safely.", path.display()))
+    })
+}
+
+/// How many times [`acquire`] tries when the path keeps being replaced.
+const ACQUIRE_TRIES: usize = 5;
+
+/// The refusal of a lock held by the other kind of job.
+fn lock_refused(kind: LockKind, path: &Path) -> Error {
+    match kind {
+        LockKind::Start => Error::Unsupported(format!(
+            "{} is being upgraded or restored by an MTP job; wait for it to finish before starting the model.",
             path.display()
-        )));
-    };
-    let Some(dir) = lock_dir() else {
-        return Err(Error::Unsupported("Plinth cannot find this user's local app-data folder for its lock files.".into()));
-    };
-    std::fs::create_dir_all(&dir).at(&dir)?;
-    let file = dir.join(id.lock_name());
-    OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&file).map_err(|e| Error::Io { path: file, source: e })
+        )),
+        LockKind::Maintenance => Error::Unsupported(format!(
+            "{} is in use: a start is loading or running it. Stop the model before the MTP upgrade.",
+            path.display()
+        )),
+    }
+}
+
+/// Takes a lock on the file `path` names **now**, and checks after locking that the path still names that file: a directory entry
+/// replaced in between is noticed, the lock is let go, and the next try locks whatever the path names then (bounded, so a path that
+/// keeps changing is refused instead of a lock of the wrong file being returned). After this, while the lock is held, Plinth cannot
+/// replace the entry: the safe route and a recovery only change it under the exclusive lock of the identity it names.
+fn acquire(path: &Path, kind: LockKind) -> Result<FileLock> {
+    for _ in 0..ACQUIRE_TRIES {
+        let before = identity_of(path)?;
+        let file = lock_file_for(before)?;
+        match if kind == LockKind::Start { file.try_lock_shared() } else { file.try_lock() } {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(lock_refused(kind, path)),
+            Err(std::fs::TryLockError::Error(e)) => return Err(Error::Io { path: path.to_path_buf(), source: e }),
+        }
+        let lock = FileLock { _file: file, kind, identity: before };
+        // a test can replace the directory entry exactly here, between reading the identity and trusting the lock
+        #[cfg(test)]
+        test_hooks::pause_after_lock();
+        if File::open(path).ok().and_then(|f| file_identity(&f)) == Some(before) {
+            return Ok(lock);
+        }
+        drop(lock);
+    }
+    Err(Error::Unsupported(format!(
+        "{} kept being replaced while Plinth tried to lock it; nothing was started, upgraded or restored. Try again when nothing else is changing it.",
+        path.display()
+    )))
 }
 
 /// The shared lock a start holds from before its plan until the engine has stopped using the model (its whole run: a running engine
 /// keeps the file mapped, and the upgrade never patches a file in use). Refused while an upgrade or recovery of the file holds the
 /// exclusive lock, in this process or another.
 pub fn start_lock(path: &Path) -> Result<FileLock> {
-    let f = open_lock_file(path)?;
-    match f.try_lock_shared() {
-        Ok(()) => Ok(FileLock { _file: f, kind: LockKind::Start }),
-        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Unsupported(format!(
-            "{} is being upgraded or restored by an MTP job; wait for it to finish before starting the model.",
-            path.display()
-        ))),
-        Err(std::fs::TryLockError::Error(e)) => Err(Error::Io { path: path.to_path_buf(), source: e }),
-    }
+    acquire(path, LockKind::Start)
 }
 
 /// The exclusive lock an MTP upgrade (either route) or a recovery holds from before it checks the plan and downloads to the commit or
 /// the rollback. Refused while a start holds the file (loading or running it), in this process or another.
 pub fn maintenance_lock(path: &Path) -> Result<FileLock> {
-    let f = open_lock_file(path)?;
-    match f.try_lock() {
-        Ok(()) => Ok(FileLock { _file: f, kind: LockKind::Maintenance }),
-        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Unsupported(format!(
-            "{} is in use: a start is loading or running it. Stop the model before the MTP upgrade.",
-            path.display()
-        ))),
-        Err(std::fs::TryLockError::Error(e)) => Err(Error::Io { path: path.to_path_buf(), source: e }),
-    }
+    acquire(path, LockKind::Maintenance)
 }
 
 /// The shared locks of every shard of `model`, taken in path order (two starts cannot deadlock) and released together.
@@ -879,9 +921,9 @@ pub(crate) fn upgrade_in(
     let _job = begin_job(path)?;
     // The cross-process exclusive lock of this file: from before the journal recovery, the plan check and the download to the commit
     // or the rollback. A start in this or another process (the app's gateway, a CLI run) is refused while it is held.
-    let _file_lock = maintenance_lock(path)?;
+    let file_lock = maintenance_lock(path)?;
     // A journal left by a crash of an earlier run: restore it first, so the file is the old shard again.
-    let recovered = recover_locked(tiers, lib, path, budget.as_ref(), sink)?.is_some();
+    let recovered = recover_locked(tiers, lib, path, budget.as_ref(), sink, &file_lock)?.is_some();
     if let Some(why) = in_use(path) {
         return Err(Error::Unsupported(why));
     }
@@ -924,11 +966,13 @@ pub(crate) fn upgrade_in(
         sink,
     )?;
 
-    let applied = match mode {
-        Mode::Safe => apply_safe(path, &patch, tier, budget.as_ref(), sink),
-        Mode::InPlace => patch_in_place(tiers, path, &patch, tier, budget.as_ref(), sink),
+    let new_lock = match mode {
+        Mode::Safe => apply_safe(path, &patch, tier, budget.as_ref(), sink, &file_lock)?,
+        Mode::InPlace => {
+            patch_in_place(tiers, path, &patch, tier, budget.as_ref(), sink, &file_lock)?;
+            None
+        }
     };
-    applied?;
 
     // The patch is no longer needed. Its bytes leave the disk, so the ledger gives back what it charged for it, and only when it is
     // really gone.
@@ -939,6 +983,8 @@ pub(crate) fn upgrade_in(
         }
     }
     model_digest::record(lib, path, tier.new_sha256, model_digest::Origin::Patch)?;
+    // A safe route's new identity is held until its digest is recorded; only then is the new file an ordinary, lockable model file.
+    drop(new_lock);
     Ok(Outcome {
         path: path.to_path_buf(),
         tier: tier.tier,
@@ -993,7 +1039,21 @@ fn retire_journal(budget: Option<&Budget>, journal: &Path, path: &Path) -> bool 
 
 /// The safe route: patch into a temp file next to the original, verify it, then replace the original in one atomic rename. A failure
 /// leaves the original as it was and gives back what it charged for the temp files it deletes.
-fn apply_safe(path: &Path, patch: &Path, tier: &Pinned, budget: Option<&Budget>, sink: &dyn Progress) -> Result<()> {
+fn apply_safe(
+    path: &Path,
+    patch: &Path,
+    tier: &Pinned,
+    budget: Option<&Budget>,
+    sink: &dyn Progress,
+    lock: &FileLock,
+) -> Result<Option<FileLock>> {
+    // The applier reads the source by path: it must be the file the lock protects, or the new copy would be built from another file.
+    if identity_of(path)? != lock.identity() {
+        return Err(Error::Unsupported(format!(
+            "{} is not the file Plinth locked: the path was replaced while the upgrade was starting. Nothing was written.",
+            path.display()
+        )));
+    }
     let tmp = temp_path(path);
     let limits = Limits::capped(tier.size).with_budget(budget.cloned());
     let r = bpd::apply(path, patch, &tmp, tier.new_sha256, Some(tier.old_sha256), &limits, sink);
@@ -1001,6 +1061,14 @@ fn apply_safe(path: &Path, patch: &Path, tier: &Pinned, budget: Option<&Budget>,
         delete_and_give_back(budget, &bpd::partial_path(&tmp), "an unfinished MTP output was deleted");
         delete_and_give_back(budget, &tmp, "an unfinished MTP output was deleted");
         return Err(e);
+    }
+    // The temporary file is a new identity, and the replace makes it the model file: it is locked before that happens, so the new
+    // identity is protected from the moment it is created as the replacement.
+    let tmp_lock = acquire(&tmp, LockKind::Maintenance)?;
+    // The path must still be the old file: a replace by something else would be overwritten by ours.
+    if identity_of(path).ok() != Some(lock.identity()) {
+        delete_and_give_back(budget, &tmp, "an MTP output was deleted because the model changed under the upgrade");
+        return Err(Error::Unsupported(format!("{} changed while the patched copy was being built; nothing was replaced.", path.display())));
     }
     if let Err(e) = replace_file(&tmp, path) {
         delete_and_give_back(budget, &tmp, "an MTP output that could not replace the model was deleted");
@@ -1010,7 +1078,7 @@ fn apply_safe(path: &Path, patch: &Path, tier: &Pinned, budget: Option<&Budget>,
     if let Some(b) = budget {
         let _ = b.rename_charged(&tmp, path);
     }
-    Ok(())
+    Ok(Some(tmp_lock))
 }
 
 /// The temp file the safe route writes: `<file>.mtp-new` beside the original (same volume, so the replace is one rename).
@@ -1138,12 +1206,19 @@ pub(crate) fn recover_with_budget(
 ) -> Result<Option<Recovery>> {
     let _job = begin_job(path)?;
     // The cross-process exclusive lock: a start that is loading or running the file refuses the recovery, and the recovery refuses it.
-    let _file_lock = maintenance_lock(path)?;
-    recover_locked(tiers, lib, path, budget.as_ref(), sink)
+    let file_lock = maintenance_lock(path)?;
+    recover_locked(tiers, lib, path, budget.as_ref(), sink, &file_lock)
 }
 
-/// [`recover`] for a caller that already holds the file's [`JobGuard`].
-fn recover_locked(tiers: &'static [Pinned], lib: &Library, path: &Path, budget: Option<&Budget>, sink: &dyn Progress) -> Result<Option<Recovery>> {
+/// [`recover`] for a caller that already holds the file's [`JobGuard`] and exclusive lock.
+fn recover_locked(
+    tiers: &'static [Pinned],
+    lib: &Library,
+    path: &Path,
+    budget: Option<&Budget>,
+    sink: &dyn Progress,
+    lock: &FileLock,
+) -> Result<Option<Recovery>> {
     // A leftover `.tmp` was never published (the model is untouched): delete it and give back what it was charged. A `.done` journal
     // is one that was used and could not be deleted at the time.
     delete_and_give_back(budget, &journal_tmp_path(path), "an unfinished MTP journal was deleted");
@@ -1160,6 +1235,12 @@ fn recover_locked(tiers: &'static [Pinned], lib: &Library, path: &Path, budget: 
     // The file the exclusive handle points at is the one that is written: its link count is read from that handle, and a shared file
     // (a re-downloaded shard materialised from the store) is refused before any write, with the journal kept as not applicable.
     let file = hold_model(path)?;
+    if file_identity(&file) != Some(lock.identity()) {
+        return Err(Error::Unsupported(format!(
+            "{} is not the file Plinth locked: the path was replaced while the recovery was starting. Nothing was written and the journal is kept.",
+            path.display()
+        )));
+    }
     let links = hard_links_of(&file);
     if links.map_or(true, |n| n > 1) {
         return Err(Error::Unsupported(journal_not_applicable(path, links)));
@@ -1469,9 +1550,25 @@ fn hash_file_range(rd: &mut impl Read, h: &mut Sha256, mut left: u64, buf: &mut 
 /// `.tmp`, fsynced and renamed; the patch writes the ranges while hashing; the result is verified. A failure (or a cancel after the
 /// writing started) is rolled back from the journal with a sink that cannot be cancelled, and a rollback that cannot finish returns
 /// [`Error::NeedsRecovery`] with the journal kept - never "the original was untouched" when it is not true.
-fn patch_in_place(tiers: &'static [Pinned], path: &Path, patch: &Path, tier: &Pinned, budget: Option<&Budget>, sink: &dyn Progress) -> Result<()> {
+fn patch_in_place(
+    tiers: &'static [Pinned],
+    path: &Path,
+    patch: &Path,
+    tier: &Pinned,
+    budget: Option<&Budget>,
+    sink: &dyn Progress,
+    lock: &FileLock,
+) -> Result<()> {
     let journal = journal_path(path);
     let file = hold_model(path)?;
+    // The handle the patch is written through must be the file the lock protects: a path replaced between locking and opening is
+    // refused, never patched in place.
+    if file_identity(&file) != Some(lock.identity()) {
+        return Err(Error::Unsupported(format!(
+            "{} is not the file Plinth locked: the path was replaced while the upgrade was starting. Nothing was written.",
+            path.display()
+        )));
+    }
     // The link count of the handle the patch will be written through: a hard link added after the plan (or a file that was replaced
     // by a shared one once the plan said it was unshared) would make this write change the store and every other link, so it is
     // refused before the journal is written.
@@ -1752,6 +1849,60 @@ impl Progress for NoProgress {
     fn event(&self, _: ProgressEvent) {}
     fn cancelled(&self) -> bool {
         false
+    }
+}
+
+/// Test-only pause points: a test can stop a lock acquisition between taking the lock and checking that the path still names the
+/// locked file, and replace the directory entry exactly in that window.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    /// One pause: the acquire announces that it holds the lock and waits until the test lets it look at the path again.
+    #[derive(Default)]
+    pub(crate) struct Pause {
+        state: Mutex<(bool, bool)>,
+        cv: Condvar,
+    }
+
+    impl Pause {
+        /// Waits until the acquire is paused (holding the lock, before its check).
+        pub(crate) fn wait_paused(&self) {
+            let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            while !s.0 {
+                s = self.cv.wait(s).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+
+        /// Lets the acquire go on.
+        pub(crate) fn resume(&self) {
+            let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            s.1 = true;
+            self.cv.notify_all();
+        }
+
+        fn pass(&self) {
+            let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            s.0 = true;
+            self.cv.notify_all();
+            while !s.1 {
+                s = self.cv.wait(s).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+    }
+
+    static PAUSE: OnceLock<Mutex<Option<Arc<Pause>>>> = OnceLock::new();
+
+    /// Makes the next lock acquisition pause after it took the lock.
+    pub(crate) fn pause_next_acquire(pause: Arc<Pause>) {
+        *PAUSE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|p| p.into_inner()) = Some(pause);
+    }
+
+    pub(crate) fn pause_after_lock() {
+        let p = PAUSE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(p) = p {
+            p.pass();
+        }
     }
 }
 

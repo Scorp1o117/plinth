@@ -71,7 +71,9 @@ pub enum EngineEvent {
 
 struct Instance {
     status: InstanceStatus,
-    job: JobObject,
+    /// Shared with the exit watcher, which keeps it alive until the whole job is empty: the job's handle must not close (its
+    /// `KILL_ON_JOB_CLOSE` would fire) before the watcher has reaped the engine's processes.
+    job: Arc<JobObject>,
     /// Tells the watcher to kill the child.
     kill: Option<oneshot::Sender<()>>,
     watcher: JoinHandle<()>,
@@ -114,6 +116,8 @@ pub struct Supervisor {
     current: Current,
     events: broadcast::Sender<EngineEvent>,
     gates: Gates,
+    /// For tests: the next engine process is made unassignable to its job (the assignment waits this long and fails).
+    fail_assign: StdMutex<Option<Duration>>,
 }
 
 impl Supervisor {
@@ -124,7 +128,13 @@ impl Supervisor {
             .build()
             .expect("reqwest client");
         let (events, _) = broadcast::channel(64);
-        Self { library, http, current: Arc::new(Mutex::new(None)), events, gates: Default::default() }
+        Self { library, http, current: Arc::new(Mutex::new(None)), events, gates: Default::default(), fail_assign: StdMutex::new(None) }
+    }
+
+    /// For tests: the next engine process is made unassignable to its job, so the start's failure path can be exercised.
+    #[doc(hidden)]
+    pub fn fail_next_job_assign_after(&self, delay: Duration) {
+        *self.fail_assign.lock().unwrap_or_else(|p| p.into_inner()) = Some(delay);
     }
 
     /// Registers a pause point for the next engine exit. For tests; see [`Gate`].
@@ -141,6 +151,21 @@ impl Supervisor {
         if let Some(g) = g {
             g.pass().await;
         }
+    }
+
+    /// Runs `publish` only while the instance `id` is still the current one and alive, under the same lock the exit watcher records
+    /// its state with: a start cannot publish a backend and a running model for an engine that has already exited.
+    pub async fn publish_if_alive<T>(&self, id: &str, publish: impl FnOnce() -> T) -> Option<T> {
+        let cur = self.current.lock().await;
+        let inst = cur
+            .as_ref()
+            .filter(|i| i.status.id == id && matches!(i.status.state, InstanceState::Starting | InstanceState::Ready))?;
+        // The state the watcher records is only as fresh as its last look at the process: ask the process itself, so an engine that
+        // exited a moment ago (and has not been reaped yet) cannot be published as ready.
+        if !inst.status.pid.is_some_and(crate::job::process_alive) {
+            return None;
+        }
+        Some(publish())
     }
 
     /// Receives every [`EngineEvent`] from now on. A slow receiver misses the oldest events
@@ -174,7 +199,10 @@ impl Supervisor {
             write_run_files(&run_dir, &spec)?;
             let stdout = std::fs::File::create(run_dir.join("stdout.log")).at(run_dir.join("stdout.log"))?;
             let stderr = std::fs::File::create(run_dir.join("stderr.log")).at(run_dir.join("stderr.log"))?;
-            let job = JobObject::new().at(&run_dir)?;
+            let mut job = JobObject::new().at(&run_dir)?;
+            if let Some(delay) = self.fail_assign.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                job.fail_assign_after_for_tests(delay);
+            }
             let mut cmd = Command::new(&spec.command);
             // An engine command that is not a program (a wrong interpreter path in the build) must fail the start, never wait on
             // a Windows message box: the box blocks `CreateProcessW` and, behind std's start lock, every other program start.
@@ -195,9 +223,10 @@ impl Supervisor {
             #[cfg(windows)]
             if let Some(h) = child.raw_handle() {
                 if let Err(e) = job.assign(h).at(&run_dir) {
-                    // The process exists and is not in the job: kill it, reap it, and only then let the locks go.
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // The process exists and is not in the job: kill it and wait for it to be gone (both are async and must be
+                    // awaited - a dropped future would not run), so the model's locks are let go only after the exit is confirmed.
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
                     return Err(e);
                 }
             }
@@ -212,7 +241,17 @@ impl Supervisor {
                 state: InstanceState::Starting,
             };
             let (kill_tx, kill_rx) = oneshot::channel();
-            let watcher = tokio::spawn(watch(self.current.clone(), self.events.clone(), status.id.clone(), child, kill_rx, locks, self.gates.clone()));
+            let job = Arc::new(job);
+            let watcher = tokio::spawn(watch(
+                self.current.clone(),
+                self.events.clone(),
+                status.id.clone(),
+                child,
+                kill_rx,
+                locks,
+                self.gates.clone(),
+                job.clone(),
+            ));
             *cur = Some(Instance { status: status.clone(), job, kill: Some(kill_tx), watcher });
             (run_dir, status)
         };
@@ -340,6 +379,7 @@ async fn watch(
     kill: oneshot::Receiver<()>,
     locks: Vec<FileLock>,
     gates: Gates,
+    job: Arc<JobObject>,
 ) {
     let code = tokio::select! {
         r = child.wait() => Some(r.ok().and_then(|s| s.code())),
@@ -358,8 +398,24 @@ async fn watch(
             }
         }
     }
-    // The process (tree) has exited and been reaped: only now may the model's locks be let go. The test pause sits exactly here.
+    // The root process is gone. The test pause sits right after that exit (its helper processes may still run): at this point, and
+    // until the cleanup below is done, the model's locks are still held.
     Supervisor::sync_point(&gates, "engine.exited").await;
+    // The engine may have started helpers that are still reading the model (a loader, a server child). Take the whole job down
+    // unless it is empty, and wait until the kernel accounts for no process at all; the model's locks are let go only after that. This
+    // cleanup lives in this task, which owns the child, the job and the locks from the spawn on, so it continues even when the
+    // `start` call that made the instance is cancelled.
+    if job.active_processes() > 0 {
+        job.terminate();
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while job.active_processes() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if job.active_processes() > 0 {
+        eprintln!("plinth: the engine's job still reports processes after it was terminated; the model's locks are let go anyway");
+    }
+    // Every process of the engine's job has exited and been reaped: only now may the model's locks be let go.
     drop(locks);
 }
 fn write_run_files(run_dir: &Path, spec: &LaunchSpec) -> Result<()> {

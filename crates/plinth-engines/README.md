@@ -511,7 +511,10 @@ so a maintenance job cannot take the file while a dying engine still reads it; a
 before the plan check and the download to the commit or the rollback, and the lock is a file, so the app and a CLI in another
 process see each other. The safe route replaces the directory entry (a new file, a new identity): the exclusive lock is the one
 of the file the path names when the upgrade starts and is held across the replace, and a start that opened the old identity keeps
-blocking maintenance of that path until it exits, because maintenance must take that old identity's lock first. Lock files are
+blocking maintenance of that path until it exits, because maintenance must take that old identity's lock first. Taking a lock
+checks, after locking, that the path still names the locked file (a replace in between is retried on the new identity), every route
+checks that the handle it writes through has the locked identity, and the safe route locks the temporary file's identity before the
+replace so the new file is protected from the moment it is created as the replacement until its digest is recorded. Lock files are
 tiny and reused; nothing cleans them up. The upgrade also refuses while another program has the file
 open (a running engine keeps it open; the desktop also refuses while its own instance runs it), downloads the patch through the
 library's resumable downloader (charged to `PLINTH_MAX_NEW_BYTES`), checks the patch's SHA-256 and the `BPDELTA1` header
