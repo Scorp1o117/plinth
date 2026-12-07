@@ -1,4 +1,4 @@
-//! `plinth models mtp-check` / `mtp-upgrade`: with the pinned table empty (the coordinates are not published yet), any file is
+//! `plinth models mtp-check` / `mtp-upgrade`: a file whose name or size is no tier's shard 1 is
 //! "not ours", the upgrade's dry run refuses it and writes nothing. The flow with a pinned tier is covered by the engines tests
 //! (`plinth_engines::mtp::tests`), which build a fixture shard and patch.
 

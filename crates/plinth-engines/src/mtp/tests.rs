@@ -164,6 +164,36 @@ fn model_files(path: &Path) -> ModelFiles {
     ModelFiles { name: "demo".into(), shards: vec![path.to_path_buf()], total_bytes: 1, facts: crate::gguf::GgufFacts::default(), companions: Vec::new() }
 }
 
+fn is_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[test]
+fn the_pinned_table_is_well_formed() {
+    // filled from Gemini酱's verification on HF (2026-12-08): 9 UD tiers and 2 GSQ-RCO tiers
+    assert_eq!(TIERS.len(), 11, "one entry per tier");
+    let mut names: Vec<String> = Vec::new();
+    let mut patches: Vec<&str> = Vec::new();
+    for t in TIERS {
+        assert!(is_hex(t.old_sha256) && is_hex(t.new_sha256) && is_hex(t.patch_sha256), "{}: every hash is 64 lower-case hex (old, new, patch)", t.tier);
+        assert_ne!(t.old_sha256, t.new_sha256, "{}: the MTP update changes the shard", t.tier);
+        assert_eq!(t.revision.len(), 40, "{}: a full commit, never a branch", t.tier);
+        assert!(t.revision.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{}: the revision is lower-case hex", t.tier);
+        assert!(t.size > 0 && t.patch_size > 0, "{}: both sizes are real", t.tier);
+        assert!(t.patch_size < t.size, "{}: the patch is smaller than the shard it upgrades", t.tier);
+        assert!(t.patch_path.starts_with("mtp_patch/"), "{}: patches live under mtp_patch/", t.tier);
+        assert!(t.file.ends_with("-00001-of-00002.gguf"), "{}: the tier's shard 1 of a two-part split", t.tier);
+        assert!(t.repo.starts_with("SC117/Qwen4-35B-A3B-abliterated-"), "{}: the pinned repositories", t.tier);
+        let name = std::path::Path::new(t.file).file_name().and_then(|n| n.to_str()).unwrap_or(t.file).to_ascii_lowercase();
+        assert!(!names.contains(&name), "{}: every tier's shard 1 file name is unique", t.file);
+        names.push(name);
+        assert!(!patches.contains(&t.patch_path), "{}: every patch path is unique", t.patch_path);
+        patches.push(t.patch_path);
+    }
+    assert!(matching("UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144).is_some(), "the table is what `matching` reads");
+    assert!(matching("UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_145).is_none(), "another size is another file");
+}
+
 #[test]
 fn a_tier_matches_by_file_name_and_size() {
     let f = fx();
@@ -171,7 +201,7 @@ fn a_tier_matches_by_file_name_and_size() {
     assert!(matching_in(f.tiers, "DEMO-00001-OF-00001.GGUF", f.tier.size).is_some(), "names are compared without case");
     assert!(matching_in(f.tiers, "demo-00001-of-00001.gguf", f.tier.size + 1).is_none(), "another size is another file");
     assert!(matching_in(f.tiers, "other-00001-of-00001.gguf", f.tier.size).is_none());
-    assert!(matching_in(&[], "demo-00001-of-00001.gguf", f.tier.size).is_none(), "the shipped table is empty");
+    assert!(matching_in(&[], "demo-00001-of-00001.gguf", f.tier.size).is_none(), "an empty table matches nothing");
 }
 
 #[test]
@@ -345,18 +375,20 @@ fn a_truncated_journal_is_left_alone() {
 }
 
 #[test]
-fn with_the_shipped_empty_table_an_unknown_journal_is_reported_and_never_replayed() {
+fn with_an_empty_table_an_unknown_journal_is_reported_and_never_replayed() {
     let f = fx();
     let (patch, _) = write_valid_journal(&f);
     patch_one_range(&patch, &f.path);
     let patched = std::fs::read(&f.path).unwrap();
-    // the shipped table is empty, so this journal belongs to no tier Plinth knows: it must not be replayed
-    assert!(TIERS.is_empty());
-    let e = recover(&f.lib, &f.path, &NoProgress).unwrap_err();
+    // a table that does not hold this journal's tier (the fixture tier is only in `f.tiers`): it must not be replayed
+    let e = recover_with(&[], &f.lib, &f.path, &NoProgress).unwrap_err();
     assert!(e.to_string().contains("unknown journal"), "{e}");
     assert_eq!(std::fs::read(&f.path).unwrap(), patched, "nothing was written");
     assert!(journal_path(&f.path).exists());
-    let e = recover_all_in(TIERS, &f.lib, &NoProgress).unwrap_err();
+    let e = recover_all_in(&[], &f.lib, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("unknown journal"), "{e}");
+    // the shipped table does not name the fixture tier either, so a start-up replay of this journal is refused the same way
+    let e = recover(&f.lib, &f.path, &NoProgress).unwrap_err();
     assert!(e.to_string().contains("unknown journal"), "{e}");
 }
 

@@ -490,8 +490,8 @@ always had, so its behaviour and tests are unchanged. Nothing is written for a m
 **An old GGUF shard gets its new MTP weights from a small patch (item 112).** Official `Qwen/Qwen4-35B-A3B` changed its MTP
 weights on 2026-12-07 (commit `e45bb952`): only `mtp.*` / `blk.40.*` changed, the L0-L39 weights and the file size are
 byte-identical. `mtp.rs` pins one entry per tier (repository, revision, shard 1 name and size, old and new SHA-256, patch path,
-size and SHA-256) in [`TIERS`], which ships **empty** until Gemini酱's 11 tiers are verified on HF; filling it is a data-only
-change. Detection is cheap first: a file is a candidate only when its name and size match a tier's shard 1, and it is the old
+size and SHA-256) in [`TIERS`], which holds Gemini酱's 11 verified tiers (2026-12-08: 9 of `...-UD-GGUF` at HEAD
+`adc42b50…` and 2 of `...-GSQ-RCO-GGUF` at HEAD `4c39dde1…`); filling it was a data-only change. Detection is cheap first: a file is a candidate only when its name and size match a tier's shard 1, and it is the old
 shard only when Plinth's recorded SHA-256 for that version of the file is the old one (the new one means up to date; anything
 else is not ours and is never offered a patch). A candidate without a valid record is read once (`hash mtp shard`, cancellable,
 with progress, recorded by path, size and modification time) - never a library-wide sweep. The upgrade refuses while another
