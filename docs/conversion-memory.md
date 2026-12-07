@@ -45,8 +45,13 @@ already over it. So:
    it is not in force. This is needed because the venv `python.exe` is a launcher that starts the real interpreter, and that
    interpreter's ceiling was seen going back to the inherited soft limit about 5 ms after it was set (found in the end-to-end
    conversion proof, `docs/evidence/conversion-limits/`); with a set-once rule it ran with no ceiling for the rest of the step.
-   The ceiling is in force again about 8 ms after the reset; a step is only without it for that long. The private-memory ceiling
-   applies to a new member from creation, as a property of the job.
+   The ceiling came back within 7.8 ms of the reset the probe saw: the child's ceiling read flags 10 (the inherited soft limit) at
+   9.3 ms and flags 6 (the hard ceiling) at 17.1 ms (`docs/evidence/conversion-limits/probe-after-fix.txt`). **That is the value
+   observed once on this PC, not a bound.** How long a reset goes unnoticed depends on Windows scheduling, on when the
+   completion-port message for the new member arrives and on the next poll, and none of the three has an 8 ms worst case; a reset
+   could be seen later, and the watcher's next read, not a clock, is what ends the interval. What holds the whole time is the job's
+   8 GiB private-memory (commit) limit: it is a property of the job, so a member has it from creation and keeps it across a reset of
+   the working-set ceiling (that is a per-process setting, which is why the working-set ceiling, not this one, has to be re-applied).
 
 ## When a limit cannot be applied
 
