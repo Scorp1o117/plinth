@@ -66,11 +66,146 @@ pub struct Pinned {
 
 /// The pinned tiers.
 ///
-/// coordinates from Gemini酱, filled when the 11 tiers are verified on HF: 9 tiers of
-/// `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` and 2 of `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF`, one entry each with the
-/// repository, the shard 1 file name and size, the old and new SHA-256, and the patch path, size and SHA-256. Filling it is a
+/// Filled from Gemini酱's verification on Hugging Face (2026-12-08): 9 tiers of
+/// `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` (HEAD `adc42b50ad912f36717a5c8836bd1922a18caac7`) and 2 of
+/// `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` (HEAD `4c39dde13d1b3a25f31e68e5464f377631d808e3`), one entry per tier with
+/// the repository, the shard 1 path and size, the old and new SHA-256, and the patch path, size and SHA-256. Filling it was a
 /// data-only change: nothing else in Plinth names a tier.
-pub const TIERS: &[Pinned] = &[];
+pub const TIERS: &[Pinned] = &[
+    Pinned {
+        tier: "IQ2_S",
+        repo: "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF",
+        revision: "4c39dde13d1b3a25f31e68e5464f377631d808e3",
+        file: "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf",
+        size: 13_386_391_840,
+        old_sha256: "91fd3071ef9aaf1aa9eb39dc9bef13357ce8ea1fa4a9ae8f92b15bc50bac9a53",
+        new_sha256: "e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38",
+        patch_path: "mtp_patch/IQ2_S-mtp-20261207.bin",
+        patch_size: 486_792_760,
+        patch_sha256: "a12fbcadca74d49bcd6d5ff123ee3834205596c322c9928b8913a5bdce2ab8b0",
+    },
+    Pinned {
+        tier: "IQ3_XXS",
+        repo: "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF",
+        revision: "4c39dde13d1b3a25f31e68e5464f377631d808e3",
+        file: "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf",
+        size: 15_537_914_144,
+        old_sha256: "2904df7370cc8d29e40ed27c240528baee0c058b63bc128181b5a6f15a825be2",
+        new_sha256: "8c10000e08a4c97def0fdddf0aeda3bb9c801c832eb256d56aee03c0b5e4b4f3",
+        patch_path: "mtp_patch/IQ3_XXS-mtp-20261207.bin",
+        patch_size: 486_792_760,
+        patch_sha256: "1d58a8c7921e29824de9710a214426dc5f447b620c935b6048b1346c59c0c01b",
+    },
+    Pinned {
+        tier: "UD-IQ2_XS",
+        repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+        revision: "adc42b50ad912f36717a5c8836bd1922a18caac7",
+        file: "UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00001-of-00002.gguf",
+        size: 12_954_108_000,
+        old_sha256: "6a87c51d3d7480882821c2afeceff9df9791484526e0caacbc729d20dc4087bb",
+        new_sha256: "e26fdebdf2c17325c33a98760aabfa2f3f5e4ebcca2097b8b9c89f03ff2e4839",
+        patch_path: "mtp_patch/UD-IQ2_XS-mtp-20261207.bin",
+        patch_size: 486_792_760,
+        patch_sha256: "95bdf1a4ea71bff7a21e80800429967dad17884cd821619c9a72e29ff279c602",
+    },
+    Pinned {
+        tier: "UD-IQ4_XS",
+        repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+        revision: "adc42b50ad912f36717a5c8836bd1922a18caac7",
+        file: "UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf",
+        size: 20_516_282_464,
+        old_sha256: "ba74a00bd2cecd3c64af682668fc7d28175765f769c020b8026a37d998c0b50e",
+        new_sha256: "7cfc30e5159a67346061c2084cf4e65f068b2b0ad17c12f255903767acdf317f",
+        patch_path: "mtp_patch/UD-IQ4_XS-mtp-20261207.bin",
+        patch_size: 593_886_776,
+        patch_sha256: "3d8f427ad2f4c7fb3071c696a4276257cc7913eafb1844b5c5ab8795f41d9b13",
+    },
+    Pinned {
+        tier: "UD-Q2_K_XL",
+        repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+        revision: "adc42b50ad912f36717a5c8836bd1922a18caac7",
+        file: "UD-Q2_K_XL/Qwen4-35B-A3B-abliterated-UD-Q2_K_XL-00001-of-00002.gguf",
+        size: 16_161_538_144,
+        old_sha256: "3ab905d27f14f94ec895c537f969e1989ec7c5901967f9047c24c5a74399ad13",
+        new_sha256: "d0ddbf1635bbb9fc23172aeb1d9782d3634bab620a6869268a13f3fe01218339",
+        patch_path: "mtp_patch/UD-Q2_K_XL-mtp-20261207.bin",
+        patch_size: 486_792_760,
+        patch_sha256: "45dbc326972eb944bdfa140ff55c6bdd979be5ed687534c85276419d8a3fbe53",
+    },
+    Pinned {
+        tier: "UD-Q3_K_XL",
+        repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+        revision: "adc42b50ad912f36717a5c8836bd1922a18caac7",
+        file: "UD-Q3_K_XL/Qwen4-35B-A3B-abliterated-UD-Q3_K_XL-00001-of-00002.gguf",
+        size: 19_360_743_520,
+        old_sha256: "bf31f8e2b48fc6776471413c2d23ce49f23de60d65439616440051ebdafd6d4e",
+        new_sha256: "4abe69b9844d2e5ec4f1eb91af014cf32d789277d19cc67126c8b149ce5bc9e7",
+        patch_path: "mtp_patch/UD-Q3_K_XL-mtp-20261207.bin",
+        patch_size: 486_792_760,
+        patch_sha256: "16cc7857c6f04942eb67a15d5c10e352b33ee634fd0e89dd2f5508470343bf9a",
+    },
+    Pinned {
+        tier: "UD-Q4_K_M",
+        repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+        revision: "adc42b50ad912f36717a5c8836bd1922a18caac7",
+        file: "UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00001-of-00002.gguf",
+        size: 23_664_328_800,
+        old_sha256: "2289d497f1037acc3880248f80f426b38cbde6ffaac2a7ca833c2c031b4c053b",
+        new_sha256: "93808e18f16e4b34ed3a40d016f1eaa4464e520ccc4b247cba1d842d71137f4a",
+        patch_path: "mtp_patch/UD-Q4_K_M-mtp-20261207.bin",
+        patch_size: 593_886_776,
+        patch_sha256: "ae4bc2993148419b3933a1d48ddf183c61b29198fd71d78f74bab39d6a6c47d3",
+    },
+    Pinned {
+        tier: "UD-Q4_K_XL",
+        repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+        revision: "adc42b50ad912f36717a5c8836bd1922a18caac7",
+        file: "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf",
+        size: 24_719_106_144,
+        old_sha256: "aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511",
+        new_sha256: "a61b69570bf33ed81ba1b6c43e634df5c3c89bcb9ac954b3b2c5f81b2060eb7d",
+        patch_path: "mtp_patch/UD-Q4_K_XL-mtp-20261207.bin",
+        patch_size: 593_886_776,
+        patch_sha256: "e2ae5f480d59cdbe4e05b0048aea3c0bf3a6a8fd1e4f5a4e73c3f6bb83009463",
+    },
+    Pinned {
+        tier: "UD-Q5_K_XL",
+        repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+        revision: "adc42b50ad912f36717a5c8836bd1922a18caac7",
+        file: "UD-Q5_K_XL/Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00001-of-00002.gguf",
+        size: 27_838_636_640,
+        old_sha256: "fac4ee28a6f6e2a77a35c79c4107bf461a9132e5a6ae102bef54bd784f6ddb69",
+        new_sha256: "2b7f55d6115eb64d3fefa73ff98a590feb1f52ea37ca2d0fb2fd1c43028e91f5",
+        patch_path: "mtp_patch/UD-Q5_K_XL-mtp-20261207.bin",
+        patch_size: 707_674_168,
+        patch_sha256: "438c1419856831f3d5cfca664b28bbc5e840121150defb0831f6390898437ee9",
+    },
+    Pinned {
+        tier: "UD-Q6_K_XL",
+        repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+        revision: "adc42b50ad912f36717a5c8836bd1922a18caac7",
+        file: "UD-Q6_K_XL/Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00001-of-00002.gguf",
+        size: 30_450_999_392,
+        old_sha256: "408243acd4cf5ac1f1c9c41086cd64b32d96560347fd5c5685a4dc554497c53e",
+        new_sha256: "220d5281bcbc33e5efdd568163f38e7e36bae3bbd2cc59803ddc5b35bdef3f66",
+        patch_path: "mtp_patch/UD-Q6_K_XL-mtp-20261207.bin",
+        patch_size: 915_168_824,
+        patch_sha256: "23ee33367cb8ee19ebefb6f1f8d9c2b111dcc95216c4520c8d998295c421ade4",
+    },
+    Pinned {
+        tier: "UD-Q8_K_XL",
+        repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+        revision: "adc42b50ad912f36717a5c8836bd1922a18caac7",
+        file: "UD-Q8_K_XL/Qwen4-35B-A3B-abliterated-UD-Q8_K_XL-00001-of-00002.gguf",
+        size: 40_530_169_952,
+        old_sha256: "c4ad2fd95951cf43f2e4fcddb65160b3fa7a1217caf0619fe8fe3affdcf47b0b",
+        new_sha256: "547cc05a95fef0ba62db3e4fb516025509f27e09ee9f6f86fd031a3841ecd967",
+        patch_path: "mtp_patch/UD-Q8_K_XL-mtp-20261207.bin",
+        patch_size: 1_718_373_944,
+        patch_sha256: "ecde0e73e0d9821f5785c71143272be43e8acdfb882cda5f15f835d84dea5a9e",
+    },
+];
+
 
 /// The tier with this shard 1 file name and size, if any (the name's last path part, compared without case; the size exactly).
 pub fn matching(file_name: &str, size: u64) -> Option<&'static Pinned> {
@@ -849,7 +984,7 @@ pub fn recover_all(lib: &Library, sink: &dyn Progress) -> Result<Vec<Recovery>> 
     recover_all_in(TIERS, lib, sink)
 }
 
-/// [`recover_all`] with the tier table given (tests use a fixture tier; the shipped table is empty).
+/// [`recover_all`] with the tier table given (tests use a fixture tier; the shipped table is [`TIERS`]).
 pub(crate) fn recover_all_in(tiers: &'static [Pinned], lib: &Library, sink: &dyn Progress) -> Result<Vec<Recovery>> {
     let mut done = Vec::new();
     let mut first: Option<Error> = None;
