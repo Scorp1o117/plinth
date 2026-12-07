@@ -731,3 +731,177 @@ mod conversion {
         assert!(e.total_bytes.is_some_and(|n| n > 0) && e.message.as_deref().is_some_and(|m| m.contains("SHA-256") && m.contains("m.gguf") && m.contains("GB")), "{e:?}");
     }
 }
+
+// ---- the native Strata pack's tokenizer is a conversion like the others ----------------------------------------------------
+
+/// The tokenizer conversion of a native pack goes through the executor that holds every conversion to the approved write cap, the
+/// free-space reserve and the disk budget, and the plan says it needs a conversion (so it is asked for like any other).
+///
+/// The converter is a stand-in `strata_tokenizer.py` that writes a sparse `tokenizer.json` of the size in `size.txt` next to
+/// the tokenizer files, run by a real Python: `PLINTH_TEST_PYTHON`, else `python` or `py` on the PATH; with none the tests say so
+/// and pass. Nothing reads a model.
+mod native_tokenizer {
+    use super::*;
+    use crate::convert;
+
+    const FAKE_TOKENIZER_PY: &str = "import os, pathlib\n\ndef extract_hf(s, o, pre=None):\n    n = int((pathlib.Path(s) / 'size.txt').read_text())\n    d = pathlib.Path(o) / 'tokenizer'\n    d.mkdir(parents=True, exist_ok=True)\n    with open(d / 'tokenizer.json', 'wb') as f:\n        f.truncate(n)\n";
+
+    fn python() -> Option<PathBuf> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(p) = std::env::var("PLINTH_TEST_PYTHON") {
+            candidates.push(p);
+        }
+        candidates.extend(["python".to_string(), "py".to_string()]);
+        candidates.into_iter().find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)).map(PathBuf::from)
+    }
+
+    struct Fx {
+        _t: tempfile::TempDir,
+        lib: Library,
+        strata: StrataAdapter,
+        model: ModelFiles,
+    }
+
+    /// A library with a fake Strata build whose Python is `python`, and a native pack whose tokenizer converts to `tokenizer_bytes`.
+    fn fixture(python: &Path, tokenizer_bytes: u64) -> Fx {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let scratch = t.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        install(&lib, &scratch, EngineId::Strata, "0.1.74", "strata-q4-lite.exe", &["strata_tokenizer.py"]);
+        let ej = lib.build_dir(EngineId::Strata, "0.1.74-cuda13").join("engine.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&ej).unwrap()).unwrap();
+        v["components"]["python"] = serde_json::json!(python.to_string_lossy());
+        std::fs::write(&ej, v.to_string()).unwrap();
+        std::fs::write(scratch.join("ctl-strata").join("tools").join("strata_tokenizer.py"), FAKE_TOKENIZER_PY).unwrap();
+        // the pack, its PLE table and the four tokenizer files
+        let dir = t.path().join("model");
+        std::fs::create_dir_all(dir.join("tokenizer")).unwrap();
+        let pack = dir.join("m.strata");
+        std::fs::write(&pack, b"pack").unwrap();
+        let ple = dir.join(qwen4::NATIVE_PLE.file_name());
+        std::fs::write(&ple, b"ple").unwrap();
+        let companions: Vec<PathBuf> = qwen4::NATIVE_TOKENIZER
+            .iter()
+            .map(|p| {
+                let f = dir.join("tokenizer").join(p.file_name());
+                std::fs::write(&f, format!("tokenizer file {}", p.file_name())).unwrap();
+                f
+            })
+            .collect();
+        std::fs::write(dir.join("tokenizer").join("size.txt"), tokenizer_bytes.to_string()).unwrap();
+        let model = ModelFiles { name: "m".into(), shards: vec![pack, ple], total_bytes: 7, facts: Default::default(), companions };
+        let strata = StrataAdapter::new(lib.clone());
+        Fx { _t: t, lib, strata, model }
+    }
+
+    fn cap_code(e: &Error) -> Code {
+        e.coded().code
+    }
+
+    #[test]
+    fn a_native_pack_without_its_converted_tokenizer_plans_a_conversion_that_asks_for_approval() {
+        let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+        let fx = fixture(&py, 3_000_000);
+        let plan = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
+        // `derived` is what the desktop's start check and the CLI's cap read: without it the conversion would not be asked for
+        let d = plan.derived.as_ref().expect("a missing tokenizer is a conversion with a plan of its own");
+        assert_eq!(d.state, "missing");
+        assert!(!d.write_exact, "no size of the tokenizer was measured exactly: it is an estimate");
+        let read: u64 = fx.model.companions.iter().map(|p| std::fs::metadata(p).unwrap().len()).sum();
+        assert_eq!(d.needs_bytes, read * 3 + (16 << 20), "an upper bound from the files it reads");
+        assert_eq!(plan.extra_disk_bytes, d.needs_bytes);
+        assert!(plan.steps.iter().any(|s| s.contains("approval") || s.contains("Conversion step")), "{:?}", plan.steps);
+        // once it is converted and stamped the plan has nothing to ask
+        let dir = convert::run_capped(&fx.lib, &fx.strata.native_tokenizer_job(&plan.build, &fx.model).unwrap(), &NoProgress, Some(d.needs_bytes + convert::CAP_SLACK)).unwrap();
+        assert!(dir.join("tokenizer").join("tokenizer.json").is_file());
+        let again = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
+        assert!(again.derived.is_none() && again.extra_disk_bytes == 0, "{again:?}");
+    }
+
+    #[test]
+    fn a_small_write_cap_stops_the_native_tokenizer_and_nothing_is_stamped() {
+        let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+        let fx = fixture(&py, 5_000_000);
+        let mut plan = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
+        plan.write_cap = Some(1_000_000);
+        let e = fx.strata.prepare(&plan, &NoProgress).unwrap_err();
+        assert_eq!(cap_code(&e), Code::ConvertWriteCapReached, "{e}");
+        assert_eq!(e.coded().params["cap"], 1_000_000u64);
+        assert!(e.coded().params["written"].as_u64().unwrap() >= 5_000_000, "{:?}", e.coded().params);
+        let (_, st) = crate::derived::lookup(&fx.lib, EngineId::Strata, "native-tokenizer", &StrataAdapter::tokenizer_inputs_for(&plan.build, Some(&fx.model)).unwrap()).unwrap();
+        assert!(matches!(st, plinth_core::fingerprint::Status::Missing), "not stamped, so not used");
+        // approving enough continues: the same plan with a cap that holds the tokenizer converts it
+        plan.write_cap = Some(5_000_000 + convert::CAP_SLACK);
+        let prepared = fx.strata.prepare(&plan, &NoProgress).unwrap();
+        assert!(prepared.artifacts["tokenizer"].join("tokenizer.json").is_file());
+    }
+
+    #[test]
+    fn the_global_disk_budget_applies_to_the_native_tokenizer() {
+        let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+        let fx = fixture(&py, 50_000_000);
+        let plan = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
+        let job = fx.strata.native_tokenizer_job(&plan.build, &fx.model).unwrap();
+        // a budget below the estimate is refused before anything runs
+        let small = plinth_runtime::budget::Budget::new(fx.lib.root(), 1_000_000);
+        let e = convert::run_with_budget(&fx.lib, &job, &NoProgress, Some(&small)).unwrap_err().to_string();
+        assert!(e.contains("budget") || e.contains("Budget"), "{e}");
+        assert!(!job.partial_dir(&fx.lib).unwrap().exists());
+        // a budget that holds the estimate (about 17 MB) but not what the program really writes (50 MB) stops the program
+        let tight = plinth_runtime::budget::Budget::new(fx.lib.root(), 20_000_000);
+        let e = convert::run_with_budget(&fx.lib, &job, &NoProgress, Some(&tight)).unwrap_err().to_string();
+        assert!(e.contains("exceeded while writing"), "{e}");
+        assert!(!job.final_dir(&fx.lib).unwrap().exists());
+    }
+
+    #[test]
+    fn a_drive_below_the_reserve_stops_the_native_tokenizer_too() {
+        let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+        let fx = fixture(&py, 3_000_000);
+        let plan = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
+        let job = fx.strata.native_tokenizer_job(&plan.build, &fx.model).unwrap();
+        // a drive that has 10 MB less than the files in the folder take: the 1.5 GB reserve cannot be kept
+        let limits = convert::WriteLimits::default().with_free_space(|_| Some(10_000_000));
+        let e = convert::run_with_limits(&fx.lib, &job, &NoProgress, None, &limits).unwrap_err();
+        assert!(e.to_string().contains("Not enough free space"), "{e}");
+        assert!(!job.final_dir(&fx.lib).unwrap().exists());
+    }
+    #[test]
+    fn the_plan_of_a_native_pack_carries_the_identity_of_its_tokenizer_files_and_prepare_holds_them_to_it() {
+        let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+        let fx = fixture(&py, 1_000_000);
+        let plan = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
+        let id = plan.input_identity.clone().expect("a native plan carries the identity of what it converts");
+        assert!(id.hashed, "the four files are small and read to plan: the identity is of their content");
+        // a plan with no identity of content is not carried out: nothing is converted
+        let mut bare = plan.clone();
+        bare.input_identity = None;
+        bare.write_cap = Some(1 << 30);
+        let e = fx.strata.prepare(&bare, &NoProgress).unwrap_err();
+        assert_eq!(cap_code(&e), Code::PlanInputsUnresolved, "{e}");
+        let mut preview = plan.clone();
+        preview.input_identity = Some(identity_of(id.id.clone(), false));
+        preview.write_cap = Some(1 << 30);
+        assert_eq!(cap_code(&fx.strata.prepare(&preview, &NoProgress).unwrap_err()), Code::PlanInputsUnresolved);
+        let job = fx.strata.native_tokenizer_job(&plan.build, &fx.model).unwrap();
+        assert!(!job.partial_dir(&fx.lib).unwrap().exists() && !job.final_dir(&fx.lib).unwrap().exists(), "nothing was converted");
+        // a tokenizer file replaced after the approval: refused, and the plan says to plan again
+        let mut approved = plan.clone();
+        approved.write_cap = Some(1 << 30);
+        std::fs::write(&fx.model.companions[0], b"another template").unwrap();
+        let e = fx.strata.prepare(&approved, &NoProgress).unwrap_err();
+        assert_eq!(cap_code(&e), Code::PlanInputChanged, "{e}");
+        assert!(!fx.lib.root().join("derived").join("strata").exists() || std::fs::read_dir(fx.lib.root().join("derived").join("strata")).unwrap().next().is_none(), "nothing was converted");
+        // planning again shows the files as they are now, and that plan converts
+        let mut again = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
+        assert_ne!(again.input_identity, approved.input_identity);
+        assert_eq!(qwen4::check_against_approved(&id, &again).unwrap_err().coded().code, Code::PlanInputChanged);
+        again.write_cap = Some(1 << 30);
+        assert!(fx.strata.prepare(&again, &NoProgress).unwrap().artifacts["tokenizer"].join("tokenizer.json").is_file());
+    }
+
+    fn identity_of(id: String, hashed: bool) -> crate::types::InputIdentity {
+        crate::types::InputIdentity { id, hashed }
+    }
+}

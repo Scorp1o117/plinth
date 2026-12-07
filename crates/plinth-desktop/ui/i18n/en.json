@@ -750,6 +750,8 @@
   "msg.cli_path_failed": "Could not change your PATH: {detail}",
   "msg.convert_memory_exceeded.what": "The conversion used too much memory and was stopped",
   "msg.convert_memory_exceeded.why": "A conversion program asked for more than {limit, mem} of private memory, the limit Plinth sets so a runaway step cannot freeze your PC. Nothing was kept from this step. Close other programs and try again, or report it with the log.",
+  "msg.convert_free_space_unreadable.what": "The conversion did not run because the free disk space could not be read",
+  "msg.convert_free_space_unreadable.why": "Plinth could not read how much space is free on the drive of {dir}, so it cannot promise to keep the free space it reserves, and it does not convert without that promise. Check that the drive is connected and readable, or choose another location, then prepare the model again. Steps that had finished are kept.",
   "msg.convert_memory_limit_unavailable.what": "The conversion did not start",
   "msg.convert_memory_limit_unavailable.why": "Plinth could not put its memory limit on the conversion program ({detail}), and it does not run a conversion without it. Nothing was written.",
   "msg.convert_space_reserve_reached.what": "The conversion stopped to keep free disk space",

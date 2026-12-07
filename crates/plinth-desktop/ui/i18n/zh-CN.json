@@ -750,6 +750,8 @@
   "msg.cli_path_failed": "没能修改 PATH：{detail}",
   "msg.convert_memory_exceeded.what": "转换占用的内存过多，已停止",
   "msg.convert_memory_exceeded.why": "转换程序申请的专用内存超过了 {limit, mem}，这是 Plinth 设的上限，防止失控的步骤把电脑卡死。这一步没有保留任何结果。请关掉其他程序后重试，或带上日志反馈",
+  "msg.convert_free_space_unreadable.what": "读不到磁盘剩余空间，转换没有运行",
+  "msg.convert_free_space_unreadable.why": "Plinth 读不到 {dir} 所在磁盘还剩多少空间，无法保证留出它预留的空间，没有这个保证它不会转换。请检查磁盘是否已连接、能否读取，或者换一个位置，然后再次准备这个模型。已经完成的步骤会保留",
   "msg.convert_memory_limit_unavailable.what": "转换没有开始",
   "msg.convert_memory_limit_unavailable.why": "Plinth 没能给转换程序加上内存上限（{detail}），没有上限就不会运行转换。没有写入任何文件",
   "msg.convert_space_reserve_reached.what": "为了保留磁盘空闲空间，转换已停止",

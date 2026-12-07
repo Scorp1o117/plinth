@@ -159,11 +159,8 @@ pub fn model_files(path: &Path) -> Result<ModelFiles, UiErr> {
 /// What the conversion of this model is expected to write, when no build is installed yet and the adapter cannot plan: the
 /// verified file set (content proven by its SHA-256) has its measured sizes, any other file or files that only have its sizes the upper bound of its own tensors (never the reference model's
 /// size). The plan made after the install is the one the approval is held to.
-fn estimated_write(lib: &EngLibrary, id: EngineId, native: bool, model: &ModelFiles) -> u64 {
-    match (id, native) {
-        (EngineId::Strata, true) => 15 << 20,
-        _ => plinth_engines::write_estimate::preview(lib, id, model).map_or(15 << 20, |e| e.bytes),
-    }
+fn estimated_write(lib: &EngLibrary, id: EngineId, model: &ModelFiles) -> u64 {
+    plinth_engines::write_estimate::preview(lib, id, model).map_or(15 << 20, |e| e.bytes)
 }
 
 /// The most the run may have written in its conversion folder: what the user approved in the plan (the conversion's size, an
@@ -246,11 +243,16 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         warnings.push(Coded::new(Code::QengModelUnverified).with("engine", label(id)).to_json());
     }
     let mut exact = false;
+    // the identity of a native pack's tokenizer files, from the plan of the installed engine (none before it is installed)
+    let mut native_inputs: Option<plinth_engines::types::InputIdentity> = None;
     if !installed.is_empty() {
         let plan: PrepPlan = a.plan(&model, &LaunchOptions::default()).map_err(|e| errors::from_engines(&e))?;
         steps = plan.steps.iter().map(|s| json!(s)).collect();
         warnings.extend(plan.warnings.iter().filter(|w| !sup.warnings.contains(w)).map(|w| json!(w)));
         exact = plan.derived.as_ref().is_none_or(|d| d.state == "ready" || d.write_exact);
+        if native {
+            native_inputs = plan.input_identity.clone();
+        }
         if let Some(d) = &plan.derived {
             let need = if d.state == "ready" { 0 } else { d.needs_bytes };
             write_bytes = need;
@@ -260,7 +262,7 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         }
     } else {
         warnings.extend(sup.warnings.iter().skip(1).map(|w| json!(w)));
-        write_bytes = estimated_write(&lib, id, native, &model);
+        write_bytes = estimated_write(&lib, id, &model);
         steps.push(if linkable { mp(Code::QengStepInstallLink, &[("engine", json!(label(id)))]) } else { mp(Code::QengStepInstallDl, &[("engine", json!(label(id))), ("size", json!(install_bytes))]) });
         steps.push(m(Code::QengStepSizesApprox));
     }
@@ -290,7 +292,7 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         "derived": derived_json, "write_gb": gb(write_bytes), "write_exact": exact, "model_gb": gb(model.total_bytes), "native": native,
         // the identity of the model files the user approves (digests when Plinth has them, else a preview of path, size and time);
         // the run holds the files to it
-        "inputs": (!native).then(|| plinth_engines::qwen4::input_identity(&lib, &model)),
+        "inputs": if native { json!(native_inputs) } else { json!(plinth_engines::qwen4::input_identity(&lib, &model)) },
         "steps_detail": steps, "warnings": warnings, "problems": problems,
     });
     Ok(QPlan { json, big })
@@ -716,13 +718,18 @@ mod write_cap_tests {
         std::fs::write(&f, b"GGUF").unwrap();
         let m = ModelFiles { name: "other".into(), shards: vec![f], total_bytes: 4, facts: Default::default(), companions: vec![] };
         let lib = EngLibrary::new(t.path().join("lib"));
-        let basalt_size = estimated_write(&lib, EngineId::Basalt, false, &m);
+        let basalt_size = estimated_write(&lib, EngineId::Basalt, &m);
         assert_ne!(basalt_size, basalt::PACK_BYTES);
         assert!(basalt_size < basalt::PACK_BYTES, "a 4-byte file does not need the reference model's 36.9 GB: {basalt_size}");
-        let strata_size = estimated_write(&lib, EngineId::Strata, false, &m);
+        let strata_size = estimated_write(&lib, EngineId::Strata, &m);
         assert!(strata_size < 24_900_000_000, "{strata_size}");
-        // a Strata native pack needs only its small tokenizer conversion
-        assert_eq!(estimated_write(&lib, EngineId::Strata, true, &m), 15 << 20);
+        // a Strata native pack needs only its small tokenizer conversion, sized from the files it reads
+        let pack = t.path().join("p.strata");
+        std::fs::write(&pack, b"x").unwrap();
+        let tok = t.path().join("tokenizer.json");
+        std::fs::write(&tok, vec![0u8; 1_000_000]).unwrap();
+        let native = ModelFiles { name: "p".into(), shards: vec![pack], total_bytes: 1, facts: Default::default(), companions: vec![tok] };
+        assert_eq!(estimated_write(&lib, EngineId::Strata, &native), 3_000_000 + (16 << 20));
     }
 
     #[test]
@@ -730,8 +737,155 @@ mod write_cap_tests {
         let approved = json!({ "q4": { "inputs": { "id": "ab", "hashed": true } } });
         let i = approved_inputs(&approved).unwrap();
         assert_eq!((i.id.as_str(), i.hashed), ("ab", true));
-        // a native pack, or a plan made before the identity existed, has none: nothing to compare
+        // a plan made before the identity existed, or one of an engine that is not installed yet, has none: nothing to compare
         assert!(approved_inputs(&json!({ "q4": { "inputs": null } })).is_none());
         assert!(approved_inputs(&json!({ "q4": {} })).is_none());
+    }
+}
+
+// ---- a native pack's tokenizer is asked for before it is converted, and held to the approved cap -------------------------------
+
+/// The start check (`ready_or_explain`) and the prepare run (`plan` + the cap the user approved + `prepare`) of a Strata native pack
+/// whose tokenizer is not converted yet. A stand-in `strata_tokenizer.py` writes a sparse `tokenizer.json` of a chosen size, run by a
+/// real Python (`PLINTH_TEST_PYTHON`, else `python` or `py`; with none the tests say so and pass). No model is read.
+#[cfg(test)]
+mod native_tokenizer_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// `PLINTH_MAX_NEW_BYTES` is read from the process environment: these tests run one at a time so that the one that sets it does not
+    /// reach the others.
+    static BUDGET_ENV: Mutex<()> = Mutex::new(());
+
+    const FAKE_TOKENIZER_PY: &str = "import os, pathlib\n\ndef extract_hf(s, o, pre=None):\n    n = int((pathlib.Path(s) / 'size.txt').read_text())\n    d = pathlib.Path(o) / 'tokenizer'\n    d.mkdir(parents=True, exist_ok=True)\n    with open(d / 'tokenizer.json', 'wb') as f:\n        f.truncate(n)\n";
+
+    fn python() -> Option<PathBuf> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(p) = std::env::var("PLINTH_TEST_PYTHON") {
+            candidates.push(p);
+        }
+        candidates.extend(["python".to_string(), "py".to_string()]);
+        candidates.into_iter().find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)).map(PathBuf::from)
+    }
+
+    struct Fx {
+        _t: tempfile::TempDir,
+        root: PathBuf,
+        pack: PathBuf,
+    }
+
+    fn fixture(python: &Path, tokenizer_bytes: u64) -> Fx {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let build = root.join("engines").join("strata").join("0.1.74-cuda13");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("strata-q4-lite.exe"), b"exe").unwrap();
+        let ctl = t.path().join("ctl-strata");
+        std::fs::create_dir_all(ctl.join("tools")).unwrap();
+        std::fs::create_dir_all(ctl.join("serve")).unwrap();
+        std::fs::write(ctl.join("tools").join("strata_tokenizer.py"), FAKE_TOKENIZER_PY).unwrap();
+        std::fs::write(ctl.join("serve").join("server.py"), "# strata-poly").unwrap();
+        std::fs::write(
+            build.join("engine.json"),
+            json!({
+                "engine": "strata", "version": "0.1.74", "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-q4-lite.exe", "bin_dir": "",
+                "components": { "python": python.to_string_lossy(), "control_dir": ctl.to_string_lossy() }, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(build.join("derived-identity.json"), json!({ "control_version": "strata-control 0.1.74" }).to_string()).unwrap();
+        let dir = t.path().join("model");
+        std::fs::create_dir_all(dir.join("tokenizer")).unwrap();
+        let pack = dir.join("m.strata");
+        std::fs::write(&pack, b"pack").unwrap();
+        let mut header = b"GGUF".to_vec();
+        header.extend(3u32.to_le_bytes());
+        header.extend(0u64.to_le_bytes());
+        header.extend(0u64.to_le_bytes());
+        std::fs::write(dir.join(plinth_engines::qwen4::NATIVE_PLE.file_name()), header).unwrap();
+        for p in plinth_engines::qwen4::NATIVE_TOKENIZER.iter() {
+            std::fs::write(dir.join("tokenizer").join(p.file_name()), format!("tokenizer file {}", p.file_name())).unwrap();
+        }
+        std::fs::write(dir.join("tokenizer").join("size.txt"), tokenizer_bytes.to_string()).unwrap();
+        Fx { _t: t, root, pack }
+    }
+
+    #[test]
+    fn a_start_with_the_tokenizer_not_converted_is_refused_until_it_was_approved_and_converted() {
+        let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+        let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fx = fixture(&py, 3_000_000);
+        let app = App::for_test(&fx.root);
+        // no approval was given: a start does not begin the conversion by itself
+        let e = ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack).unwrap_err();
+        assert_eq!(e.coded.code, Code::QengNeedsConvert, "{}", e.plain());
+        assert!(e.coded.params["size"].as_u64().unwrap() >= 16 << 20, "the plan names the size to approve: {:?}", e.coded.params);
+        assert!(!fx.root.join("derived").join("strata").exists() || std::fs::read_dir(fx.root.join("derived").join("strata")).unwrap().next().is_none(), "nothing was converted");
+        // the plan the dialog shows has the conversion in it, with a size to approve
+        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
+        let q = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.pack, &facts, None).unwrap_or_else(|e| panic!("{}", e.plain()));
+        assert_eq!(q.json["derived"]["state"], "missing", "{}", q.json);
+        assert!(q.json["needs_convert"].as_bool().unwrap_or(false) && q.big.write_bytes >= 16 << 20, "{}", q.json);
+        // the identity of the tokenizer files is part of what the user approves
+        let approved = approved_inputs(&json!({ "q4": q.json.clone() })).expect("a native plan's identity reaches the approval");
+        assert!(approved.hashed);
+        // approved at the plan's own size: the conversion runs, and the start check passes afterwards
+        let a = make(&app, &fx.root, EngineId::Strata).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let model = model_files(&fx.pack).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let mut plan = a.plan(&model, &LaunchOptions::default()).unwrap();
+        let need = plan.derived.as_ref().expect("a conversion to approve").needs_bytes;
+        plan.write_cap = Some(approved_write_cap(&json!({ "confirm": { "write_bytes": need }, "q4": { "derived": { "written_bytes": 0 } } })));
+        plinth_engines::qwen4::check_against_approved(&approved, &plan).unwrap_or_else(|e| panic!("the files are the ones approved: {e}"));
+        a.prepare(&plan, &plinth_engines::NoProgress).unwrap();
+        assert!(ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack).is_ok());
+        // a tokenizer file replaced after the approval is not the approved one: the run is refused before it converts
+        std::fs::write(&model.companions[0], b"another template").unwrap();
+        let later = a.plan(&model, &LaunchOptions::default()).unwrap();
+        let e = plinth_engines::qwen4::check_against_approved(&approved, &later).unwrap_err();
+        assert_eq!(errors::from_engines(&e).coded.code, Code::PlanInputChanged, "{e}");
+    }
+
+    #[test]
+    fn a_small_approved_cap_stops_the_native_tokenizer_and_nothing_is_stamped() {
+        let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+        let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fx = fixture(&py, 5_000_000);
+        let app = App::for_test(&fx.root);
+        let a = make(&app, &fx.root, EngineId::Strata).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let model = model_files(&fx.pack).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let mut plan = a.plan(&model, &LaunchOptions::default()).unwrap();
+        // the user approved 1 MB: the run stops past it
+        plan.write_cap = Some(approved_write_cap(&json!({ "confirm": { "write_bytes": 1_000_000 }, "q4": { "derived": { "written_bytes": 0 } } })) - plinth_engines::convert::CAP_SLACK);
+        let e = a.prepare(&plan, &plinth_engines::NoProgress).unwrap_err();
+        let u = errors::from_engines(&e);
+        assert_eq!(u.coded.code, Code::ConvertWriteCapReached, "{}", u.plain());
+        let err = ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack).unwrap_err();
+        assert_eq!(err.coded.code, Code::QengNeedsConvert, "a stopped conversion is not used: {}", err.plain());
+    }
+
+    #[test]
+    fn the_global_disk_budget_applies_to_the_native_tokenizer_started_from_the_app() {
+        let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+        let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let fx = fixture(&py, 50_000_000);
+        let app = App::for_test(&fx.root);
+        let a = make(&app, &fx.root, EngineId::Strata).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let model = model_files(&fx.pack).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let mut plan = a.plan(&model, &LaunchOptions::default()).unwrap();
+        plan.write_cap = Some(approved_write_cap(&json!({ "confirm": { "write_bytes": plan.derived.as_ref().unwrap().needs_bytes }, "q4": { "derived": { "written_bytes": 0 } } })));
+        let result = {
+            // SAFETY: the one test that sets it holds the lock; the variable is removed before the lock is released
+            unsafe { std::env::set_var("PLINTH_MAX_NEW_BYTES", "1000000") };
+            let r = a.prepare(&plan, &plinth_engines::NoProgress);
+            unsafe { std::env::remove_var("PLINTH_MAX_NEW_BYTES") };
+            r
+        };
+        let e = result.unwrap_err();
+        let u = errors::from_engines(&e);
+        assert!(u.coded.code.as_str().starts_with("budget_"), "{} ({:?})", u.plain(), u.coded.code);
+        let err = ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack).unwrap_err();
+        assert_eq!(err.coded.code, Code::QengNeedsConvert);
     }
 }

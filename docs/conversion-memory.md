@@ -80,6 +80,12 @@ Plinth starts no conversion by itself: `run`, `serve`, `quickstart` and a restar
 header by the PolyStrata tokenizer converter into the library. PolyStrata makes it again at the first start after an update
 changes the control bundle. It goes through the same launcher and limits as any other step.
 
+The tokenizer of a Strata **native pack** (`.strata`) is not part of that exception. It is a conversion like the others (job
+`native-tokenizer`): the plan lists it as a conversion that needs approval (an upper bound of about three times the tokenizer files
+plus 16 MiB), `plinth engine prepare m.strata --engine strata --max-write-bytes N` and the desktop's confirmation hold it to the
+approved cap, the free-space reserve and `PLINTH_MAX_NEW_BYTES`, and a start or a restart after an update that finds it missing is
+refused with the same sentence as any other conversion.
+
 A restart that follows an engine update (`EngineHost::update_engine`) checks the plan of the start before it stops or prepares
 anything: if the plan needs a conversion other than that tokenizer, the restart is refused with a sentence that says so, nothing is
 prepared, and the person starts the model themselves (which shows what will be converted before it starts). When the update did not switch builds, the

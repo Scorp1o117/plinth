@@ -108,6 +108,7 @@ codes! {
     ConvertMemoryExceeded = "convert_memory_exceeded" ["limit"] WhatWhy;
     ConvertWriteCapReached = "convert_write_cap_reached" ["written", "cap"] WhatWhy;
     ConvertSpaceReserveReached = "convert_space_reserve_reached" ["written", "free", "reserve"] WhatWhy;
+    ConvertFreeSpaceUnreadable = "convert_free_space_unreadable" ["dir"] WhatWhy;
     StartFailed = "start_failed" ["reason", "detail"] WhatWhy;
     NotEnoughVram = "not_enough_vram" ["needed", "available"] WhatWhy;
     NotEnoughRam = "not_enough_ram" ["needed", "available"] WhatWhy;

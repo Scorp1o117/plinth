@@ -33,6 +33,8 @@ pub const BASALT_SLACK: u64 = 1 << 30;
 pub const TOKENIZER_BYTES: u64 = 128 << 20;
 /// The verified Strata outputs: trunk, pack, expert profile (measured on the real conversion).
 pub const STRATA_VERIFIED: [u64; 3] = [24_125_226_112, 809_652_736, 81_944];
+/// Room for the files a tokenizer conversion writes besides the converted tokenizer (a few small ones).
+const NATIVE_TOKENIZER_SLACK: u64 = 16 << 20;
 /// The verified PolyStrata tokenizer output.
 pub const POLYSTRATA_VERIFIED: u64 = 14_000_000;
 /// The expert profile has a fixed shape (`--n-layer 40 --n-expert 256`), whatever the model.
@@ -123,11 +125,20 @@ pub fn polystrata_tokenizer_bytes(lib: &Library, model: &ModelFiles) -> Estimate
     }
 }
 
+/// The native Strata pack's tokenizer conversion: Strata's own converter turns the four tokenizer files next to the pack into a
+/// folder of the same kind (about 13 MB for the verified pack). No size was measured exactly, so this is always an upper bound
+/// from the sizes of the files it reads (three times their size, and a margin), never marked exact.
+pub fn native_tokenizer_bytes(model: &ModelFiles) -> Estimate {
+    let read: u64 = model.companions.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
+    Estimate { bytes: read.saturating_mul(3).saturating_add(NATIVE_TOKENIZER_SLACK), exact: false }
+}
+
 /// What converting `model` for `engine` is expected to write when no build is installed yet and no job can be planned: the
 /// route's estimate without the steps that depend on the build (the requantize and drafter steps of Basalt). The plan made
 /// once the build is there is the one the user's approval is held to; if it is larger the run asks again.
 pub fn preview(lib: &Library, engine: EngineId, model: &ModelFiles) -> Option<Estimate> {
     match engine {
+        EngineId::Strata if qwen4::is_strata_native(model.first()) => Some(native_tokenizer_bytes(model)),
         EngineId::Strata => {
             let (steps, exact) = strata_gguf_steps(lib, model);
             Some(Estimate { bytes: steps.iter().sum(), exact })

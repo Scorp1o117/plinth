@@ -26,6 +26,16 @@
 //!   reserve. A run past either is stopped cleanly: the program is ended, the step's files are deleted, finished steps stay, and
 //!   a coded error says how much was written and what the cap was. The next plan asks for more than a step had written when it
 //!   was stopped at its cap. The budget above stays as an extra, global ceiling.
+//!
+//!   **How closely a limit is watched.** A program of another process (the Python converters) cannot be asked before each write,
+//!   so it is polled: the work folder is measured every [`POLL_INTERVAL`] (250 ms, the loop sleeps 100 ms between looks), so
+//!   such a program can go past the cap or into the reserve by what it writes between two looks (at 1 GB/s that is up to about
+//!   0.35 GB) before it is stopped. A step of Plinth's own reports each write ([`NativeCtx::wrote`]) and is held to the cap
+//!   at every report, and to the reserve at every look. Whatever happened between two looks is caught when the step ends: the
+//!   cap and the reserve are checked again at the end of each step (a step that crossed either is not counted as done and its
+//!   files are removed), and once more right before the folder is stamped, so a result that went past a limit is never stamped,
+//!   even by a last step that was finished before the next look. A drive whose free space cannot be read is a refusal
+//!   (`convert_free_space_unreadable`): the reserve cannot be promised without knowing it.
 
 use std::fs::File;
 use std::io::Read;
@@ -52,6 +62,8 @@ pub const SPACE_MARGIN: u64 = 1_500_000_000;
 /// A caller that approved `n` bytes of output hands `n + CAP_SLACK` to [`WriteLimits::capped`].
 pub const CAP_SLACK: u64 = 128 << 20;
 const WORK_TOKEN: &str = "{work}";
+/// How often the work folder is measured while a step runs (the limits of a program of another process are polled, see the module doc).
+pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 type FreeProbe = std::sync::Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 
@@ -114,12 +126,12 @@ impl WriteLimits {
     }
 
     /// `Err` when the folder already holds more than the cap or the drive is below the reserve. `held` is what the folder holds.
+    /// A drive whose free space cannot be read is an error too: the reserve cannot be promised without it.
     fn check(&self, work: &Path, held: u64) -> Result<()> {
         self.check_cap(held)?;
-        if let Some(free) = self.free_space(work) {
-            if free < self.reserve {
-                return Err(space_reserve_reached(held, free, self.reserve));
-            }
+        let free = self.free_space(work).ok_or_else(|| free_space_unreadable(work))?;
+        if free < self.reserve {
+            return Err(space_reserve_reached(held, free, self.reserve));
         }
         Ok(())
     }
@@ -143,6 +155,17 @@ fn write_cap_reached(written: u64, cap: u64) -> Error {
             written as f64 / 1e9,
             cap as f64 / 1e9
         ),
+        params,
+    )
+}
+
+/// The drive's free space cannot be read: the reserve cannot be kept by a run that does not know it.
+fn free_space_unreadable(dir: &Path) -> Error {
+    let mut params = serde_json::Map::new();
+    params.insert("dir".into(), dir.display().to_string().into());
+    Error::refused(
+        plinth_core::msg::Code::ConvertFreeSpaceUnreadable,
+        format!("Plinth could not read the free space of the drive of {}, so it cannot guarantee the space it keeps free and does not convert without that guarantee.", dir.display()),
         params,
     )
 }
@@ -177,6 +200,9 @@ pub enum Accept {
     PackReport { min_located: u32, split_tensors: u32 },
     /// The output holds `"problem_count": 0`.
     NoProblems,
+    /// The output of the split check (`verify_split.py`) is accepted by [`split_report_accepted`]: it read all `parts` of the
+    /// source model, checked every split tensor it lists as `ok`, and reconciled that list with the pack verifier's report.
+    SplitChecked { parts: u32 },
     /// The process exits with code 0 and says it did its work (`native_step::OK_LINE`): a step of Plinth's own that runs in a
     /// helper process (see [`crate::native_step`]). A program that is not the helper exits without saying it.
     NativeStepOk,
@@ -248,7 +274,7 @@ impl NativeCtx<'_> {
             t.wrote(n).map_err(Error::from)?;
         }
         let mut h = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        if h.looked.elapsed() >= Duration::from_millis(250) {
+        if h.looked.elapsed() >= POLL_INTERVAL {
             h.base = dir_bytes(self.work);
             h.added = 0;
             h.looked = Instant::now();
@@ -317,6 +343,13 @@ impl Job {
 fn marker(partial: &Path, step: &str) -> PathBuf {
     partial.join("steps").join(format!("{step}.done"))
 }
+
+/// Where a step that ran a program leaves what the program printed (the last [`REPORT_KEEP_BYTES`] of it).
+pub fn output_of(partial: &Path, step: &str) -> PathBuf {
+    partial.join("steps").join(format!("{step}.out"))
+}
+
+const REPORT_KEEP_BYTES: usize = 1 << 20;
 
 /// Where a step that was stopped at the write cap leaves how much it had written by then.
 fn reached(partial: &Path, step: &str) -> PathBuf {
@@ -527,11 +560,43 @@ pub fn pack_report_accepted(text: &str, min_located: u32, split_tensors: u32) ->
         && s > 0
 }
 
+/// Whether the printed report of the split check (`verify_split.py`, JSON) shows that every split tensor of the model was proved.
+///
+/// Accepted only when the script read all `parts` of the source model, found no problem, lists every tensor it checked with the
+/// outcome `ok`, and its own reconciliation with the pack verifier's report holds: every tensor the pack does not hold by its own
+/// name (`nowhere.derived`) is among the tensors checked and good, the verifier's count of tensors it could not find is 0 or
+/// exactly that list, and the names the verifier printed are in it. Anything missing from the report (a key, a list, a count that
+/// does not add up) is not enough information, so it is not accepted.
+pub fn split_report_accepted(text: &str, parts: u32) -> bool {
+    use serde_json::Value;
+    let (Some(a), Some(b)) = (text.find('{'), text.rfind('}')) else { return false };
+    let Ok(v) = serde_json::from_str::<Value>(&text[a..=b]) else { return false };
+    let num = |k: &str| v.get(k).and_then(Value::as_u64);
+    let (Some(problems), Some(checked_count), Some(read_parts)) = (num("problem_count"), num("checked_count"), num("parts")) else { return false };
+    if problems != 0 || read_parts != u64::from(parts) || parts == 0 || v.get("reconciled") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    let Some(checked) = v.get("checked").and_then(Value::as_array) else { return false };
+    if checked.len() as u64 != checked_count {
+        return false;
+    }
+    let mut good = std::collections::BTreeSet::new();
+    for e in checked {
+        let (Some(name), Some("ok")) = (e.get("tensor").and_then(Value::as_str), e.get("outcome").and_then(Value::as_str)) else { return false };
+        good.insert(name);
+    }
+    let Some(nowhere) = v.get("nowhere") else { return false };
+    let names = |k: &str| nowhere.get(k).and_then(Value::as_array).map(|a| a.iter().map(|n| n.as_str()).collect::<Option<Vec<&str>>>());
+    let (Some(Some(derived)), Some(Some(listed)), Some(reported)) = (names("derived"), names("verifier_listed"), nowhere.get("verifier_count").and_then(Value::as_u64)) else { return false };
+    derived.iter().all(|n| good.contains(n)) && listed.iter().all(|n| derived.contains(n)) && (reported == 0 || reported == derived.len() as u64)
+}
+
 fn accepted(rule: Accept, success: bool, text: &str) -> bool {
     match rule {
         Accept::ExitZero => success,
         Accept::PackReport { min_located, split_tensors } => pack_report_accepted(text, min_located, split_tensors),
         Accept::NoProblems => text.contains("\"problem_count\": 0"),
+        Accept::SplitChecked { parts } => success && split_report_accepted(text, parts),
         Accept::NativeStepOk => success && text.lines().any(|l| l.trim() == crate::native_step::OK_LINE),
     }
 }
@@ -633,7 +698,20 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
             held: std::sync::Mutex::new(Held { base: held_at_start, added: 0, looked: Instant::now() }),
         };
         return match (native.0)(&ctx) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                // the step is finished: what it holds is looked at once more, the cap and the reserve both, before it counts as done
+                let now = dir_bytes(work);
+                match write_limits.check(work, now) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        stop_for_limit(&e, now);
+                        if let Some(t) = &tally {
+                            t.refund();
+                        }
+                        Err(e)
+                    }
+                }
+            }
             Err(e) => {
                 let held = dir_bytes(work);
                 stop_for_limit(&e, held);
@@ -714,7 +792,7 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
         match child.try_wait().at(&step.program)? {
             Some(s) => break s,
             None => {
-                if last_look.elapsed() >= Duration::from_millis(250) {
+                if last_look.elapsed() >= POLL_INTERVAL {
                     last_look = Instant::now();
                     let now = dir_bytes(work);
                     // the disk budget counts what the program wrote since the last look; the write limits look at what the whole
@@ -768,6 +846,12 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
         lines.push(l);
     }
     let text = lines.join("\n");
+    // what the program printed stays next to the step's marker for the checks that follow (the split check reads the verifier's
+    // report from it); the folder of steps is removed with the finished conversion
+    {
+        let keep: String = if text.len() > REPORT_KEEP_BYTES { text.chars().rev().take(REPORT_KEEP_BYTES).collect::<Vec<_>>().into_iter().rev().collect() } else { text.clone() };
+        let _ = std::fs::write(output_of(work, step.name), keep);
+    }
     // what the program wrote after the last look
     {
         let now = dir_bytes(work);
@@ -780,8 +864,9 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
             }
         }
         if stop.is_none() {
-            // only the cap here: the step is finished, and the reserve is looked at before the next one starts
-            if let Err(e) = write_limits.check_cap(now) {
+            // The step is finished, and what it wrote between the last two looks is only known now: the cap and the reserve are both
+            // checked, so a step that crossed either between two samples is not counted as done (and so never stamped)
+            if let Err(e) = write_limits.check(work, now) {
                 stop = Some(e);
             }
         }
@@ -817,47 +902,6 @@ fn conversion_limits() -> MemoryLimits {
         return l;
     }
     MemoryLimits::for_conversion(crate::hardware::total_ram_bytes())
-}
-
-/// Runs a program Plinth starts for a conversion outside the steps of a [`Job`] (Strata's tokenizer converter) under the same
-/// limits and the same way: created suspended inside a job with its ceiling, so no work is done before the limits hold; a limit
-/// that cannot be applied is an error (`convert_memory_limit_unavailable`) and the program does not run. Waits for it and returns
-/// what it printed; whatever it started is ended with it.
-pub(crate) fn run_limited_output(cmd: &mut std::process::Command, what: &str) -> Result<std::process::Output> {
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    let jobobj = JobObject::with_memory_limits(conversion_limits()).map_err(|e| memory_limit_unavailable(&e))?;
-    let mut child = match jobobj.spawn(cmd, CREATE_NO_WINDOW) {
-        Ok(c) => c,
-        Err(SpawnError::Start(e)) => return Err(Error::Unsupported(format!("Could not start {what}: {e}"))),
-        Err(SpawnError::Limit(e)) => return Err(memory_limit_unavailable(&e)),
-    };
-    let read = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || {
-        let mut v = Vec::new();
-        if let Some(mut r) = r {
-            let _ = r.read_to_end(&mut v);
-        }
-        v
-    });
-    let (out, err) = (read(child.stdout.take().map(|s| Box::new(s) as _)), read(child.stderr.take().map(|s| Box::new(s) as _)));
-    let status = loop {
-        if let Err(why) = jobobj.limit_working_sets() {
-            jobobj.terminate();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(memory_limit_unavailable(&std::io::Error::other(why)));
-        }
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => {
-                jobobj.terminate();
-                return Err(Error::Unsupported(format!("Waiting for {what} failed: {e}")));
-            }
-        }
-    };
-    // a worker that outlived the program must not keep running
-    jobobj.terminate();
-    Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
 }
 
 fn memory_limit_unavailable(e: &std::io::Error) -> Error {
@@ -931,7 +975,7 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
 
     let parent = partial.parent().unwrap_or(lib.root()).to_path_buf();
     std::fs::create_dir_all(&parent).at(&parent)?;
-    let free = limits.free_space(&parent).ok_or_else(|| Error::Unsupported(format!("could not read the free space of {}", parent.display())))?;
+    let free = limits.free_space(&parent).ok_or_else(|| free_space_unreadable(&parent))?;
     if free < todo + limits.reserve {
         return Err(Error::Unsupported(format!(
             "Not enough free space to convert: {:.1} GB needed ({:.1} GB for the converted files and {:.1} GB left free), {:.1} GB free on the drive of {}. Nothing was written.",
@@ -978,6 +1022,9 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
         }
         // the stamp names the content the files were made from: it is written only if that is still the content on disk
         verify_sources(lib, job, sink)?;
+        // and only if the folder is still within what was approved and the drive still has what Plinth keeps free: the last
+        // look before the files become the result
+        limits.check(&partial, dir_bytes(&partial))?;
         Ok(())
     })();
 
@@ -1063,30 +1110,6 @@ mod tests {
         assert!(e.to_string().contains("does not run a conversion without it"), "{e}");
         std::thread::sleep(Duration::from_millis(500));
         assert!(!j.partial_dir(&lib).unwrap().join("a.txt").exists() && !j.final_dir(&lib).unwrap().exists(), "the program ran although it had no limit");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_program_outside_the_steps_runs_under_the_same_limits_and_refuses_without_them() {
-        use plinth_core::msg::HasCode;
-        let mut cmd = std::process::Command::new("cmd.exe");
-        cmd.args(["/C", "echo hello"]);
-        let out = run_limited_output(&mut cmd, "cmd").unwrap();
-        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("hello"));
-        LIMITS_OVERRIDE.with(|c| c.set(Some(unappliable_limits())));
-        let t = tempfile::tempdir().unwrap();
-        let marker = t.path().join("ran.txt");
-        let mut cmd = std::process::Command::new("cmd.exe");
-        cmd.args(["/C", &format!("echo x> {}", marker.display())]);
-        let e = run_limited_output(&mut cmd, "cmd");
-        LIMITS_OVERRIDE.with(|c| c.set(None));
-        assert_eq!(e.unwrap_err().coded().code, plinth_core::msg::Code::ConvertMemoryLimitUnavailable);
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(!marker.exists());
-        // a program that does not exist is not a limit problem
-        let mut missing = std::process::Command::new("plinth-no-such-program.exe");
-        let e = run_limited_output(&mut missing, "the missing program").unwrap_err();
-        assert_ne!(e.coded().code, plinth_core::msg::Code::ConvertMemoryLimitUnavailable, "{e}");
     }
 
     fn step(name: &'static str, script: &str, out: &'static str) -> Step {
@@ -1503,6 +1526,125 @@ mod tests {
         // without the cap the same step runs to the end
         let dir = run_with_limits(&lib, &j, &NoProgress, None, &WriteLimits::default().with_reserve(0)).unwrap();
         assert_eq!(std::fs::metadata(dir.join("out.bin")).unwrap().len(), 10_000_000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_last_step_that_crosses_the_reserve_between_two_looks_is_not_stamped() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        // the step ends within milliseconds, long before the first look of the loop (every 250 ms): nothing but the check at the
+        // end of the step can see what it did to the drive
+        let j = job(vec![step("only", "echo a> {out}", "a.txt")], vec!["a.txt"]);
+        let limits = WriteLimits::default().with_reserve(1000).with_free_space(|d| Some(if d.join("a.txt").is_file() { 10 } else { 1 << 40 }));
+        let e = run_with_limits(&lib, &j, &NoProgress, None, &limits).unwrap_err();
+        assert_eq!(code_of(&e), MsgCode::ConvertSpaceReserveReached, "{e}");
+        assert!(!j.final_dir(&lib).unwrap().exists(), "no folder, so no stamp");
+        assert!(!j.partial_dir(&lib).unwrap().join("a.txt").exists(), "the files of the step that crossed the reserve are removed");
+        assert!(matches!(derived::lookup(&lib, j.engine, j.kind, &j.inputs).unwrap().1, Status::Missing));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_result_that_crosses_the_reserve_after_its_last_step_is_not_stamped_and_the_finished_step_is_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let j = job(vec![step("one", "echo a> {out}", "a.txt")], vec!["a.txt"]);
+        // fine while the step runs and right after it; the drive is down once the step is marked done, which is the moment before the stamp
+        let limits = WriteLimits::default().with_reserve(1000).with_free_space(|d| Some(if d.join("steps").join("one.done").is_file() { 10 } else { 1 << 40 }));
+        let e = run_with_limits(&lib, &j, &NoProgress, None, &limits).unwrap_err();
+        assert_eq!(code_of(&e), MsgCode::ConvertSpaceReserveReached, "{e}");
+        assert!(!j.final_dir(&lib).unwrap().exists(), "not stamped");
+        let partial = j.partial_dir(&lib).unwrap();
+        assert!(marker(&partial, "one").is_file() && partial.join("a.txt").is_file(), "the finished step is kept for a run that has the space");
+        // with the space back, the run stamps without running the step again
+        let dir = run_with_limits(&lib, &j, &NoProgress, None, &WriteLimits::default().with_reserve(0)).unwrap();
+        assert!(dir.join("a.txt").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_native_step_that_ends_over_the_reserve_without_reporting_it_is_not_counted_as_done() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let native = Step {
+            name: "native",
+            label: "native writer".into(),
+            program: PathBuf::new(),
+            args: vec![],
+            env: vec![],
+            est_bytes: 10,
+            outputs: vec!["n.bin"],
+            accept: Accept::ExitZero,
+            script: None,
+            native: Some(NativeStep::new(|ctx| {
+                // writes and says nothing: no `wrote` call, so only the check at the end of the step can see it
+                std::fs::write(ctx.work.join("n.bin"), [0u8; 10]).map_err(|e| Error::Unsupported(e.to_string()))?;
+                Ok("done".into())
+            })),
+        };
+        let j = job(vec![native], vec!["n.bin"]);
+        let limits = WriteLimits::default().with_reserve(1000).with_free_space(|d| Some(if d.join("n.bin").is_file() { 10 } else { 1 << 40 }));
+        let e = run_with_limits(&lib, &j, &NoProgress, None, &limits).unwrap_err();
+        assert_eq!(code_of(&e), MsgCode::ConvertSpaceReserveReached, "{e}");
+        assert!(!j.final_dir(&lib).unwrap().exists());
+        assert!(!j.partial_dir(&lib).unwrap().join("n.bin").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_whose_free_space_cannot_be_read_stops_the_run_with_its_own_code() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let j = job(vec![step("one", "echo a> {out}", "a.txt")], vec!["a.txt"]);
+        // nothing can be read: refused before anything runs
+        let e = run_with_limits(&lib, &j, &NoProgress, None, &WriteLimits::default().with_free_space(|_| None)).unwrap_err();
+        assert_eq!(code_of(&e), MsgCode::ConvertFreeSpaceUnreadable, "{e}");
+        assert!(e.coded().missing().is_empty() && e.coded().params["dir"].as_str().is_some());
+        assert!(!j.partial_dir(&lib).unwrap().exists());
+        // the drive of the library reads fine at first and not from the work folder: the step does not start
+        let limits = WriteLimits::default().with_reserve(0).with_free_space(|d| if d.extension().is_some_and(|x| x == "partial") { None } else { Some(1 << 40) });
+        let e = run_with_limits(&lib, &j, &NoProgress, None, &limits).unwrap_err();
+        assert_eq!(code_of(&e), MsgCode::ConvertFreeSpaceUnreadable, "{e}");
+        assert!(!j.partial_dir(&lib).unwrap().join("a.txt").exists(), "the step never ran");
+    }
+
+    /// What the split check prints for a model of two parts whose later part holds the split tensors `names`.
+    fn split_report(parts: u32, outcomes: &[(&str, &str)], derived: &[&str], verifier_count: u64, listed: &[&str], reconciled: bool, problems: u64) -> String {
+        let checked: Vec<_> = outcomes.iter().map(|(n, o)| serde_json::json!({ "tensor": n, "part": 1, "file": "m-2.gguf", "outcome": o, "detail": "" })).collect();
+        serde_json::json!({
+            "pack": "p.basalt", "parts": parts, "checked_count": checked.len(), "checked": checked,
+            "nowhere": { "verifier_count": verifier_count, "verifier_listed": listed, "derived": derived, "report": "verify: OK in 3 s" },
+            "reconciled": reconciled, "problem_count": problems, "problems": [], "warning_count": 0,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_split_report_is_accepted_only_when_every_tensor_the_pack_check_let_through_was_proved() {
+        let a = "blk.0.ssm_beta_alpha.weight";
+        let b = "blk.1.attn_qkv_gate.weight";
+        // all good, the verifier found nothing missing
+        assert!(split_report_accepted(&split_report(2, &[(a, "ok"), (b, "ok")], &[a, b], 0, &[], true, 0), 2));
+        // all good, an older verifier reports both as nowhere in the pack and lists them
+        assert!(split_report_accepted(&split_report(2, &[(a, "ok"), (b, "ok")], &[a, b], 2, &[a, b], true, 0), 2));
+        // noise around the JSON (a warning on the error stream) does not matter
+        let noisy = format!("warning: something\n{}\ndone", split_report(2, &[(a, "ok"), (b, "ok")], &[a, b], 0, &[], true, 0));
+        assert!(split_report_accepted(&noisy, 2));
+        // a tensor the pack lets through as missing that the split check did not prove
+        assert!(!split_report_accepted(&split_report(2, &[(a, "ok")], &[a, b], 2, &[a, b], true, 0), 2), "b is in the derived list but not in the checked list");
+        assert!(!split_report_accepted(&split_report(2, &[(a, "ok"), (b, "half_missing")], &[a, b], 2, &[a, b], true, 1), 2));
+        assert!(!split_report_accepted(&split_report(2, &[(a, "ok"), (b, "bytes_differ")], &[a, b], 0, &[], true, 0), 2), "an outcome that is not ok never passes, whatever else says");
+        // a count that is not the list, a listed name that is not in it, a reconciliation that did not hold
+        assert!(!split_report_accepted(&split_report(2, &[(a, "ok"), (b, "ok")], &[a, b], 1, &[a], true, 0), 2));
+        assert!(!split_report_accepted(&split_report(2, &[(a, "ok"), (b, "ok")], &[a], 0, &["blk.9.ssm_beta_alpha.weight"], true, 0), 2));
+        assert!(!split_report_accepted(&split_report(2, &[(a, "ok"), (b, "ok")], &[a, b], 0, &[], false, 0), 2));
+        // a run that read fewer parts than the model has, or none; text that is not a report
+        assert!(!split_report_accepted(&split_report(1, &[(a, "ok"), (b, "ok")], &[a, b], 0, &[], true, 0), 2));
+        assert!(!split_report_accepted(&split_report(2, &[(a, "ok")], &[a], 0, &[], true, 0), 0));
+        assert!(!split_report_accepted("verify: OK", 2) && !split_report_accepted("{}", 2) && !split_report_accepted("", 2));
+        // a count that does not add up (checked_count says more than the list holds)
+        assert!(!split_report_accepted(&split_report(2, &[(a, "ok")], &[a], 0, &[], true, 0).replace("\"checked_count\":1", "\"checked_count\":2"), 2));
     }
 
     #[test]

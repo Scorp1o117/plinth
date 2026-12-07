@@ -137,7 +137,7 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `engine check-updates` (before) | `{engines:[...]}` | a small cache file | no | asks GitHub, cached 24 h |
 | `engine update E` (before) | the update report | **downloads** a new build beside the old (0.2 to 0.7 GB), smoke test, switch | yes | `--dry-run`; exit 6 failed, 4 busy |
 | `engine rollback E` (before) | the rollback report | switches the active-build pointer | no | exit 4 when it runs |
-| `engine prepare --engine E GGUF` | `{prepared,fingerprint,artifacts,plan,...}` | **converts**: derived files, up to tens of GB (the 35B Strata pack is about 23 GB) | yes | the only command that converts, never automatically; `--dry-run` (= `--plan-only`); exit 5 cancelled |
+| `engine prepare --engine E GGUF` (a Strata native `.strata` pack is accepted too: its tokenizer is a conversion held to `--max-write-bytes`) | `{prepared,fingerprint,artifacts,plan,...}` | **converts**: derived files, up to tens of GB (the 35B Strata pack is about 23 GB) | yes | the only command that converts, never automatically; `--dry-run` (= `--plan-only`); exit 5 cancelled |
 | `run MODEL` | events (below) | a run folder with logs (KBs) | until stopped | `--dry-run` (= `--print-only`) prints the command and writes nothing |
 | `serve` | events (below) | run folders for models it auto-loads | until stopped | |
 | `gateway --backend-port P` | events (below) | nothing | until stopped | in front of an engine you started yourself |

@@ -11,18 +11,18 @@
 
 use std::path::{Path, PathBuf};
 
-use plinth_core::fingerprint::{self, Inputs, SourceInput, Status};
+use plinth_core::fingerprint::{Inputs, SourceInput, Status};
 use plinth_core::hash::sha256_file;
 use serde_json::Value;
 
-use crate::adapter::{EngineAdapter, Progress, ProgressEvent};
+use crate::adapter::{EngineAdapter, Progress};
 use crate::control::{self, ControlConfig, PyEnv};
 use crate::convert::{self, Accept, Job, Step};
 use crate::derived::{self, AdoptReport, OutFile, Ready};
 use crate::download::Downloader;
 use crate::install;
 use crate::engine_build::{self, BuildMeta, LinkItem};
-use crate::error::{Error, IoContext, Result};
+use crate::error::{Error, Result};
 use crate::hardware::HardwareFacts;
 use crate::library::Library;
 use crate::model_digest;
@@ -231,7 +231,14 @@ impl StrataAdapter {
 
     /// The tokenizer identity for one native pack: the four tokenizer files by their own hashes (the
     /// verified files hash to the published values, so the pinned pack's folder keeps its name).
-    fn tokenizer_inputs_for(build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
+    /// The identity of what the native tokenizer conversion reads: its four files by content, with the converter and control version
+    /// (the fingerprint of the derived folder). Always of content, since the files are small and hashed to plan.
+    pub(crate) fn native_input_identity(build: &InstalledBuild, model: &ModelFiles) -> Result<crate::types::InputIdentity> {
+        let id = Self::tokenizer_inputs_for(build, Some(model))?.fingerprint().map_err(|e| Error::Unsupported(e.to_string()))?;
+        Ok(crate::types::InputIdentity { id, hashed: true })
+    }
+
+    pub(crate) fn tokenizer_inputs_for(build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
         let env = PyEnv::from_build(build)?;
         let mut sources: Vec<SourceInput> = match model {
             Some(m) => m
@@ -324,71 +331,37 @@ impl StrataAdapter {
         derived::adopt(&self.library, EngineId::Strata, GGUF_KIND, &recorded, &expected, &ready, &outs, verify_output_hash, notes, sink)
     }
 
-    /// Converts the tokenizer files of the native pack once and stamps the result.
-    fn native_tokenizer(&self, build: &InstalledBuild, model: &ModelFiles, sink: &dyn Progress) -> Result<(PathBuf, String)> {
+    /// The conversion that makes the tokenizer folder of a native pack: Strata's own converter reads the four tokenizer files next
+    /// to the pack. It is a [`Job`] like the GGUF route's, so it is planned as derived files (the plan says it needs a conversion,
+    /// how much it may write and that the size is an estimate), asks for the user's approval like any other conversion, and runs in
+    /// the executor that holds it to the approved write cap, the free-space reserve and the disk budget.
+    pub fn native_tokenizer_job(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Job> {
         let env = PyEnv::from_build(build)?;
         let inputs = Self::tokenizer_inputs_for(build, Some(model))?;
-        let (dir, st) = derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &inputs)?;
-        let fp = inputs.fingerprint().map_err(|e| Error::Unsupported(e.to_string()))?;
-        if st.usable() {
-            return Ok((dir.join("tokenizer"), fp));
-        }
-        // the four files are the ones next to this pack; the identity above names them by hash
+        // the four files are the ones next to this pack; the identity names them by hash
         let source = model.companions.first().and_then(|p| p.parent()).unwrap_or(Path::new(".")).to_path_buf();
-        let partial = PathBuf::from(format!("{}.partial", dir.display()));
-        for d in [&partial, &dir] {
-            if d.exists() {
-                std::fs::remove_dir_all(d).at(d)?;
-            }
-        }
-        std::fs::create_dir_all(&partial).at(&partial)?;
-        sink.event(ProgressEvent { task: "convert tokenizer".into(), done_bytes: 0, total_bytes: None, message: Some("Strata's own tokenizer converter".into()) });
-        // like every conversion program: created suspended inside the memory-limited job, never run without the limits
-        let mut cmd = std::process::Command::new(&env.python);
-        cmd.arg("-c")
-            .arg(TOKENIZER_SCRIPT)
-            .arg(&env.control_dir)
-            .arg(&source)
-            .arg(&partial)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("PYTHONNOUSERSITE", "1")
-            .env("PYTHONUTF8", "1");
-        let out = match crate::convert::run_limited_output(&mut cmd, "Strata's tokenizer converter") {
-            Ok(o) => o,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&partial);
-                return Err(e);
-            }
+        let est = crate::write_estimate::native_tokenizer_bytes(model);
+        // The program starts suspended inside the memory-limited job like every conversion program (see `convert::run_step`).
+        let step = Step {
+            name: "tokenizer",
+            label: "Convert the four tokenizer files with Strata's own converter".to_string(),
+            program: env.python.clone(),
+            args: vec!["-c".to_string(), TOKENIZER_SCRIPT.to_string(), env.control_dir.to_string_lossy().into_owned(), source.to_string_lossy().into_owned(), "{work}".to_string()],
+            env: vec![],
+            est_bytes: est.bytes,
+            outputs: vec!["tokenizer"],
+            accept: Accept::ExitZero,
+            script: None,
+            native: None,
         };
-        if !out.status.success() || !partial.join("tokenizer").join("tokenizer.json").is_file() {
-            let _ = std::fs::remove_dir_all(&partial);
-            return Err(Error::Unsupported(format!(
-                "Strata's tokenizer converter failed ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
-            )));
-        }
-        std::fs::rename(&partial, &dir).at(&dir)?;
-        let mut files = Vec::new();
-        list_files(&dir.join("tokenizer"), Path::new("tokenizer"), &mut files);
-        fingerprint::write_stamp(&dir, &inputs, &files).map_err(|e| Error::Unsupported(format!("could not write the stamp: {e}")))?;
-        Ok((dir.join("tokenizer"), fp))
+        let sources = model
+            .companions
+            .iter()
+            .map(|p| (format!("tokenizer:{}", p.file_name().and_then(|n| n.to_str()).unwrap_or("tokenizer")), p.clone(), None))
+            .collect();
+        Ok(Job { engine: EngineId::Strata, kind: TOKENIZER_KIND, inputs, steps: vec![step], required: vec!["tokenizer/tokenizer.json"], sources, write_exact: est.exact })
     }
 }
-
-fn list_files(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let r = rel.join(e.file_name());
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                list_files(&e.path(), &r, out);
-            } else {
-                out.push(r);
-            }
-        }
-    }
-}
-
 /// `device` is the card number the engine is told to use: [`HardwareFacts::launch_gpu_index`], the same card the memory
 /// estimate reads.
 pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device: usize) -> Vec<String> {
@@ -601,8 +574,13 @@ impl EngineAdapter for StrataAdapter {
                 if st.usable() {
                     steps.push("The tokenizer is already converted (stamped copy in the library).".into());
                 } else {
-                    steps.push("Convert the four tokenizer files with Strata's own converter (about 13 MB, a few seconds).".into());
-                    extra = 15 << 20;
+                    // a conversion like the GGUF route's: planned as derived files, so it asks for approval, is held to the write cap
+                    // and shows its size as an estimate
+                    let d = convert::plan(&self.library, &self.native_tokenizer_job(&build, model)?)?;
+                    steps.push("Convert the four tokenizer files with Strata's own converter (small: the estimate below is an upper bound, about 13 MB for the verified pack). Plinth makes it once, into the library, and never writes next to your model files.".into());
+                    steps.extend(d.conversion_steps.iter().map(|s| format!("Conversion step: {s}")));
+                    extra = d.needs_bytes;
+                    derived_plan = Some(d);
                 }
             }
             Route::Gguf => {
@@ -621,7 +599,12 @@ impl EngineAdapter for StrataAdapter {
             }
         }
         steps.push(format!("Start Strata engine {} through its control server.", build.build.version));
-        let input_identity = (route == Route::Gguf).then(|| qwen4::input_identity(&self.library, model));
+        // the files the plan was made for: the GGUF files by their digests, and for a native pack the four tokenizer files it converts
+        // (small, hashed here), so that both routes are held to what the user approved
+        let input_identity = Some(match route {
+            Route::Gguf => qwen4::input_identity(&self.library, model),
+            Route::Native => Self::native_input_identity(&build, model)?,
+        });
         Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity })
     }
 
@@ -640,15 +623,34 @@ impl EngineAdapter for StrataAdapter {
             Route::Gguf => qwen4::gguf_ple_source(&plan.model)?,
             Route::Native => qwen4::native_ple(&plan.model),
         };
-        if route == Route::Gguf {
-            // the files must be the ones the plan was approved for, before anything is looked up, reused, read or converted
-            qwen4::check_approved_inputs(&self.library, plan)?;
+        // the files must be the ones the plan was approved for, before anything is looked up, reused, read or converted
+        match route {
+            Route::Gguf => qwen4::check_approved_inputs(&self.library, plan)?,
+            Route::Native => qwen4::check_identity(plan, || Self::native_input_identity(&plan.build, &plan.model))?,
         }
         artifacts.insert("ple".to_string(), ple);
         let fingerprint = match route {
             Route::Native => {
-                let (tok, fp) = self.native_tokenizer(&plan.build, &plan.model, sink)?;
-                artifacts.insert("tokenizer".to_string(), tok);
+                let inputs = Self::tokenizer_inputs_for(&plan.build, Some(&plan.model))?;
+                let fp = inputs.fingerprint().map_err(|e| Error::Unsupported(e.to_string()))?;
+                let (mut dir, mut st) = derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &inputs)?;
+                if matches!(st, Status::Missing) {
+                    // the same executor as every other conversion: the approved write cap, the free-space reserve and the disk budget
+                    dir = convert::run_capped(&self.library, &self.native_tokenizer_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
+                    st = derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &inputs)?.1;
+                }
+                match st {
+                    Status::Fresh { .. } => {}
+                    Status::Missing => return Err(Error::Unsupported("The conversion finished but its stamp is not readable, so the files are not used.".into())),
+                    Status::Stale { changes } => {
+                        return Err(Error::Unsupported(format!(
+                            "The converted tokenizer in {} no longer matches its inputs ({}); it will not be used.",
+                            dir.display(),
+                            changes.iter().map(|c| c.to_string()).collect::<Vec<_>>().join("; ")
+                        )))
+                    }
+                }
+                artifacts.insert("tokenizer".to_string(), dir.join("tokenizer"));
                 fp
             }
             Route::Gguf => {
