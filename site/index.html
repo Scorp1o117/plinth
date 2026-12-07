@@ -1,0 +1,897 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Plinth — Windows 本地大模型一站式推理平台</title>
+  <meta name="description" content="Plinth 是面向 Windows x64 的开源本地大模型推理平台（Rust + Tauri），选定 Hugging Face 模型后自动判断硬件兼容性、匹配推理引擎、校验下载并提供固定本机地址 127.0.0.1:17870/v1" />
+  <meta name="theme-color" content="#EEEFEF" />
+  <link rel="canonical" href="https://scorp1o117.github.io/plinth/" />
+
+  <!-- OpenGraph & Twitter Card (self-hosted, zero third-party requests) -->
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://scorp1o117.github.io/plinth/" />
+  <meta property="og:title" content="Plinth — One Base for Every Local Engine" />
+  <meta property="og:description" content="One-click local LLM inference platform for Windows x64 with hardware fit checks, four on-demand engines, real-time monitoring, and an agent-ready CLI." />
+  <meta property="og:image" content="https://scorp1o117.github.io/plinth/assets/brand/og-image.png" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="640" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Plinth — One Base for Every Local Engine" />
+  <meta name="twitter:description" content="One-click local LLM inference for Windows x64. Hardware fit checks, four engines, OpenAI + Anthropic local API, and plinth.exe for agents." />
+  <meta name="twitter:image" content="https://scorp1o117.github.io/plinth/assets/brand/og-image.png" />
+
+  <!-- Adaptive Favicon -->
+  <link rel="icon" type="image/svg+xml" href="./assets/brand/favicon.svg" />
+  <link rel="icon" type="image/x-icon" href="./assets/brand/favicon.ico" />
+
+  <!-- Preload primary UI font weights -->
+  <link rel="preload" href="./assets/fonts/ResourceHanRounded-Regular.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="./assets/fonts/ResourceHanRounded-Bold.woff2" as="font" type="font/woff2" crossorigin />
+
+  <link rel="stylesheet" href="./styles.css" />
+
+  <!-- Prevent theme/language flash before first paint -->
+  <script>
+    (function () {
+      try {
+        var root = document.documentElement;
+        var savedTheme = localStorage.getItem("plinth-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var theme = savedTheme === "dark" || savedTheme === "light" ? savedTheme : (prefersDark ? "dark" : "light");
+        root.setAttribute("data-theme", theme);
+        var metaTheme = document.querySelector('meta[name="theme-color"]');
+        if (metaTheme) metaTheme.setAttribute("content", theme === "dark" ? "#111213" : "#EEEFEF");
+
+        var params = new URLSearchParams(window.location.search);
+        var urlLang = params.get("lang");
+        var savedLang = localStorage.getItem("plinth-lang");
+        var lang = (urlLang === "en" || urlLang === "zh")
+          ? urlLang
+          : (savedLang === "en" || savedLang === "zh" ? savedLang : "zh");
+        root.setAttribute("data-lang", lang);
+        root.setAttribute("lang", lang === "en" ? "en" : "zh-CN");
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content" data-i18n="skip">跳到正文</a>
+
+  <!-- Top Navigation -->
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="#top" aria-label="Plinth">
+        <img class="brand-icon brand-icon--light" src="./assets/brand/plinth-app-slab.svg" alt="" width="34" height="34" />
+        <img class="brand-icon brand-icon--dark" src="./assets/brand/plinth-app-slab-edge.svg" alt="" width="34" height="34" />
+        <span class="brand-wordmark">plinth.</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a class="nav-link" href="#workflow" data-i18n="nav.workflow">工作流</a>
+        <a class="nav-link" href="#interface" data-i18n="nav.interface">界面预览</a>
+        <a class="nav-link" href="#engines" data-i18n="nav.engines">推理引擎</a>
+        <a class="nav-link" href="#cli" data-i18n="nav.cli">命令行</a>
+        <a class="nav-link" href="#requirements" data-i18n="nav.requirements">系统要求</a>
+      </nav>
+
+      <div class="header-actions">
+        <div class="lang-switch" role="group" aria-label="Language switcher">
+          <button type="button" class="lang-btn" data-set-lang="zh" aria-pressed="true">中文</button>
+          <button type="button" class="lang-btn" data-set-lang="en" aria-pressed="false">EN</button>
+        </div>
+
+        <button type="button" class="icon-pill-btn icon-pill-btn--square" id="theme-toggle" aria-label="切换深色或浅色主题" title="切换主题">
+          <svg class="theme-icon theme-icon--moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z" />
+          </svg>
+          <svg class="theme-icon theme-icon--sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+          </svg>
+        </button>
+
+        <a class="icon-pill-btn icon-pill-btn--github" href="https://github.com/Scorp1o117/plinth" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.18-3.37-1.18-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.35 1.08 2.92.83.09-.65.35-1.08.63-1.33-2.22-.25-4.56-1.11-4.56-4.95 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02A9.56 9.56 0 0 1 12 6.84c.85 0 1.71.11 2.51.33 1.91-1.29 2.75-1.02 2.75-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.59 1.03 2.68 0 3.85-2.34 4.7-4.57 4.95.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2Z" />
+          </svg>
+          <span class="header-github-label">GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- Hero Section: Signature Basalt Slab + Editorial Overview -->
+    <section class="hero" id="top">
+      <div class="container hero-grid">
+        <!-- The One Signature Basalt Slab -->
+        <div class="basalt-slab">
+          <svg class="slab-emblem" viewBox="0 0 512 512" role="img" aria-label="Plinth emblem">
+            <path fill="#FFFFFF" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z" />
+            <rect x="112" y="360" width="288" height="56" rx="16" fill="#6E7072" />
+          </svg>
+          <p class="slab-eyebrow">LOCAL INFERENCE BASE · BY SC117</p>
+          <p class="slab-headline" data-i18n="hero.slabHeadline">本地大模型的一站式底座</p>
+
+          <div class="slab-specs">
+            <span class="slab-chip">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="14" rx="2" />
+                <path d="M8 21h8M12 18v3" />
+              </svg>
+              <span>Windows x64</span>
+            </span>
+            <span class="slab-chip mono">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+              </svg>
+              <span>:17870/v1</span>
+            </span>
+            <span class="slab-chip">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+              </svg>
+              <span>Apache-2.0</span>
+            </span>
+          </div>
+
+          <div class="slab-cta-wrap">
+            <a class="btn btn--slab-white" href="https://github.com/Scorp1o117/plinth/releases" target="_blank" rel="noopener noreferrer">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span data-i18n="hero.ctaPrimary">即将发布 · 查看 Releases</span>
+            </a>
+            <p class="slab-cta-note" data-i18n="hero.ctaNote">v0.1.0 正在最终独立评审中，当前 v0.1.0-rc.5 仅用于自更新测试</p>
+          </div>
+        </div>
+
+        <!-- Editorial Product Overview Pebble -->
+        <div class="hero-content">
+          <div class="hero-top">
+            <div class="hero-badges">
+              <span class="pill-badge pill-badge--sand">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" />
+                  <polyline points="12 7 12 12 15 14" />
+                </svg>
+                <span data-i18n="hero.badgeSoon">即将发布 · v0.1.0</span>
+              </span>
+              <span class="pill-badge pill-badge--mist">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <rect x="4" y="4" width="16" height="16" rx="2" />
+                  <rect x="9" y="9" width="6" height="6" />
+                </svg>
+                <span>Rust + Tauri</span>
+              </span>
+              <span class="pill-badge pill-badge--sage">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+                <span data-i18n="hero.badgeZero">零遥测 · 纯本地</span>
+              </span>
+            </div>
+
+            <h1 class="hero-title" data-i18n="hero.title">选好模型，交给 Plinth</h1>
+            <p class="hero-lead" data-i18n="hero.lead">
+              在 Windows 上挑选任意 Hugging Face 模型，Plinth 仅读取文件头就能判断这台电脑能不能跑、推荐合适量化并自动匹配推理引擎，随后断点续传校验下载、一键启动，并把稳定的本机接口统一交给所有聊天软件与编程 Agent
+            </p>
+
+            <!-- Copyable Unified API Pill -->
+            <div class="api-bar">
+              <div class="api-bar-left">
+                <span class="api-bar-label">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="16 18 22 12 16 6" />
+                    <polyline points="8 6 2 12 8 18" />
+                  </svg>
+                  <span data-i18n="hero.apiLabel">统一本机地址</span>
+                </span>
+                <code class="api-url" id="hero-api-url">http://127.0.0.1:17870/v1</code>
+              </div>
+              <button type="button" class="copy-mini-btn" id="copy-api-btn" data-copy="http://127.0.0.1:17870/v1">
+                <svg class="copy-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+                <span data-i18n="common.copy">复制地址</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="hero-bottom">
+            <div class="protocol-chips">
+              <span class="pill-badge pill-badge--neutral">OpenAI API</span>
+              <span class="pill-badge pill-badge--neutral">Anthropic Messages</span>
+              <span class="pill-badge pill-badge--neutral">plinth.exe CLI</span>
+            </div>
+
+            <div class="hero-links">
+              <a class="btn btn--basalt" href="https://github.com/Scorp1o117/plinth" target="_blank" rel="noopener noreferrer">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                </svg>
+                <span data-i18n="hero.ctaStar">查看源码 / Star</span>
+              </a>
+              <a class="btn btn--pebble" href="https://github.com/Scorp1o117/plinth/issues" target="_blank" rel="noopener noreferrer">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                </svg>
+                <span data-i18n="hero.ctaIssues">反馈与建议</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 1: 4-Step Workflow -->
+    <section class="section reveal" id="workflow">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-heading-group">
+            <p class="section-eyebrow">WORKFLOW · 4 STEPS</p>
+            <h2 class="section-title" data-i18n="workflow.title">从挑模型到接入应用，四步走通</h2>
+          </div>
+          <p class="section-desc" data-i18n="workflow.desc">不用先下载几十 GB 试错，也不必手动拼接引擎参数与端口</p>
+        </div>
+
+        <div class="grid-4">
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--sage" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="11" cy="11" r="8" />
+                  <path d="m21 21-4.3-4.3" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--sage" data-i18n="workflow.s1.badge">01 硬件预判</span>
+            </div>
+            <h3 class="card-title" data-i18n="workflow.s1.title">先算显存，再决定下不下</h3>
+            <p class="card-body" data-i18n="workflow.s1.body">直接读取 Hugging Face 仓库的 GGUF / safetensors 文件头，结合本机显存、内存与磁盘空间给出流畅、较慢或放不下的结论</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta mono" data-i18n="workflow.s1.meta">仅读文件头</span>
+              <span class="card-meta" data-i18n="workflow.s1.meta2">不浪费流量</span>
+            </div>
+          </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--mist" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2L2 7l10 5 10-5-10-5Z" />
+                  <path d="m2 17 10 5 10-5" />
+                  <path d="m2 12 10 5 10-5" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--mist" data-i18n="workflow.s2.badge">02 匹配引擎</span>
+            </div>
+            <h3 class="card-title" data-i18n="workflow.s2.title">自动挑选引擎与量化档位</h3>
+            <p class="card-body" data-i18n="workflow.s2.body">根据模型架构与本机硬件自动选择合适引擎与量化文件，引擎按需下载且不随安装包捆绑，更新前先跑启动冒烟测试</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta mono" data-i18n="workflow.s2.meta">4 套引擎</span>
+              <span class="card-meta" data-i18n="workflow.s2.meta2">支持一键回滚</span>
+            </div>
+          </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--sand" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--sand" data-i18n="workflow.s3.badge">03 校验下载</span>
+            </div>
+            <h3 class="card-title" data-i18n="workflow.s3.title">断点续传与硬链接去重</h3>
+            <p class="card-body" data-i18n="workflow.s3.body">下载全程 SHA-256 校验，损坏文件自动隔离，已存在的本地模型文件夹可直接按内容寻址硬链接导入，不重复占空间</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta mono">SHA-256</span>
+              <span class="card-meta" data-i18n="workflow.s3.meta2">磁盘预算守护</span>
+            </div>
+          </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--lavender" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--lavender" data-i18n="workflow.s4.badge">04 统一接口</span>
+            </div>
+            <h3 class="card-title" data-i18n="workflow.s4.title">换模型不改端口，直接接入</h3>
+            <p class="card-body" data-i18n="workflow.s4.body">固定在 127.0.0.1:17870/v1 提供 OpenAI 与 Anthropic Messages 接口，直接对接 Cherry Studio、Chatbox、VS Code 与 Claude Code</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta mono">:17870/v1</span>
+              <span class="card-meta" data-i18n="workflow.s4.meta2">可选局域网密钥</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Real Desktop Interface Gallery -->
+    <section class="section reveal" id="interface">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-heading-group">
+            <p class="section-eyebrow">DESKTOP INTERFACE · REAL SCREENSHOTS</p>
+            <h2 class="section-title" data-i18n="gallery.title">桌面端真实界面一览</h2>
+          </div>
+          <p class="section-desc" data-i18n="gallery.desc">切换上方语言或明暗主题，下方真机截图也会同步切换</p>
+        </div>
+
+        <div class="showcase-shell">
+          <div class="showcase-topbar">
+            <div class="segmented-bar" role="tablist" aria-label="Interface views" id="gallery-tabs">
+              <button type="button" class="seg-btn" role="tab" id="tab-studio" aria-selected="true" aria-controls="gallery-panel" data-gallery="studio">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <rect x="3" y="3" width="18" height="18" rx="4" />
+                  <path d="M9 9h6M9 14h4" />
+                </svg>
+                <span data-i18n="gallery.tabs.studio">工作台</span>
+              </button>
+              <button type="button" class="seg-btn" role="tab" id="tab-monitor" aria-selected="false" aria-controls="gallery-panel" data-gallery="monitor" tabindex="-1">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+                </svg>
+                <span data-i18n="gallery.tabs.monitor">实时监控</span>
+              </button>
+              <button type="button" class="seg-btn" role="tab" id="tab-tuning" aria-selected="false" aria-controls="gallery-panel" data-gallery="tuning" tabindex="-1">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <line x1="4" y1="21" x2="4" y2="14" /><line x1="4" y1="10" x2="4" y2="3" />
+                  <line x1="12" y1="21" x2="12" y2="12" /><line x1="12" y1="8" x2="12" y2="3" />
+                  <line x1="20" y1="21" x2="20" y2="16" /><line x1="20" y1="12" x2="20" y2="3" />
+                  <line x1="2" y1="14" x2="6" y2="14" /><line x1="10" y1="8" x2="14" y2="8" /><line x1="18" y1="16" x2="22" y2="16" />
+                </svg>
+                <span data-i18n="gallery.tabs.tuning">显存预估与参数</span>
+              </button>
+              <button type="button" class="seg-btn" role="tab" id="tab-bench" aria-selected="false" aria-controls="gallery-panel" data-gallery="bench" tabindex="-1">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <path d="M12 14l4-4" />
+                  <path d="M3.34 19a10 10 0 1 1 17.32 0" />
+                </svg>
+                <span data-i18n="gallery.tabs.bench">内建测速</span>
+              </button>
+            </div>
+
+            <span class="pill-badge pill-badge--sage" id="gallery-badge" data-i18n="gallery.liveBadge">真实后端截图</span>
+          </div>
+
+          <div class="showcase-frame" id="gallery-panel" role="tabpanel" aria-labelledby="tab-studio">
+            <img
+              id="gallery-img"
+              class="showcase-img"
+              src="./assets/screenshots/workspace-zh-light.png"
+              alt="Plinth 桌面端工作台界面，显示运行中的 Qwen3-0.6B 模型、实时生成速度与统一本机接口地址"
+              width="1280"
+              height="800"
+              loading="eager"
+              decoding="sync"
+            />
+          </div>
+
+          <div class="showcase-caption-bar">
+            <div class="showcase-caption-text">
+              <h3 class="showcase-caption-title" id="gallery-caption-title">工作台 · 一眼看清运行状态与接口地址</h3>
+              <p class="showcase-caption-desc" id="gallery-caption-desc">玄武岩主卡集中呈现当前模型、显存占用、实时生成速度与停止/对话入口，下方一键复制固定网关地址</p>
+            </div>
+            <span class="pill-badge pill-badge--neutral mono" id="gallery-meta">RTX 5070 Ti · llama.cpp · :17870</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Interactive 4-Engine Showcase -->
+    <section class="section reveal" id="engines">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-heading-group">
+            <p class="section-eyebrow">INFERENCE ENGINES · ON DEMAND</p>
+            <h2 class="section-title" data-i18n="engines.title">四套推理引擎，按需下载与一键更新</h2>
+          </div>
+          <p class="section-desc" data-i18n="engines.desc">点击下方任意引擎卡片查看适用范围、文件格式与真实校验状态</p>
+        </div>
+
+        <div class="engine-showcase">
+          <div class="engine-grid" role="tablist" aria-label="Inference engines" id="engine-tabs">
+            <button type="button" class="engine-card" role="tab" id="eng-tab-llama" aria-selected="true" aria-controls="engine-detail-panel" data-engine="llama">
+              <div class="engine-card-head">
+                <h3 class="engine-name">llama.cpp</h3>
+                <span class="pill-badge pill-badge--sage" data-i18n="engines.llama.badge">主力引擎</span>
+              </div>
+              <p class="engine-short" data-i18n="engines.llama.short">通用 GGUF 引擎，直接读取文件，覆盖绝大多数热门开源模型</p>
+              <span class="engine-format mono">GGUF · CUDA 12 / 13</span>
+            </button>
+
+            <button type="button" class="engine-card" role="tab" id="eng-tab-strata" aria-selected="false" aria-controls="engine-detail-panel" data-engine="strata" tabindex="-1">
+              <div class="engine-card-head">
+                <h3 class="engine-name">Strata</h3>
+                <span class="pill-badge pill-badge--mist" data-i18n="engines.strata.badge">原生包</span>
+              </div>
+              <p class="engine-short" data-i18n="engines.strata.short">面向 Qwen4-35B-A3B 的原生格式推理引擎，转换需用户显式确认</p>
+              <span class="engine-format mono">Native Pack</span>
+            </button>
+
+            <button type="button" class="engine-card" role="tab" id="eng-tab-polystrata" aria-selected="false" aria-controls="engine-detail-panel" data-engine="polystrata" tabindex="-1">
+              <div class="engine-card-head">
+                <h3 class="engine-name">PolyStrata</h3>
+                <span class="pill-badge pill-badge--lavender" data-i18n="engines.polystrata.badge">实验功能</span>
+              </div>
+              <p class="engine-short" data-i18n="engines.polystrata.short">面向 Qwen4-35B-A3B 的双分片直读引擎，启动需至少 12 GB 空闲内存</p>
+              <span class="engine-format mono">Dual-Shard Direct</span>
+            </button>
+
+            <button type="button" class="engine-card" role="tab" id="eng-tab-basalt" aria-selected="false" aria-controls="engine-detail-panel" data-engine="basalt" tabindex="-1">
+              <div class="engine-card-head">
+                <h3 class="engine-name">Basalt</h3>
+                <span class="pill-badge pill-badge--lavender" data-i18n="engines.basalt.badge">实验功能</span>
+              </div>
+              <p class="engine-short" data-i18n="engines.basalt.short">默认隐藏于设置中，固定官方 v0.7.1 并支持 Qwen4 MTP 草稿模型</p>
+              <span class="engine-format mono">.basalt Pack · MTP</span>
+            </button>
+          </div>
+
+          <div class="engine-detail-panel" id="engine-detail-panel" role="tabpanel" aria-labelledby="eng-tab-llama">
+            <div class="engine-detail-left">
+              <div class="engine-detail-header">
+                <h3 class="engine-detail-title" id="eng-detail-name">llama.cpp</h3>
+                <span class="pill-badge pill-badge--sage" id="eng-detail-badge">主力引擎</span>
+              </div>
+              <p class="engine-detail-desc" id="eng-detail-desc">
+                Plinth 的默认主力推理引擎，直接加载标准 GGUF 模型文件，无需格式转换，适合从 0.5B 到 30B+ 的主流开源对话、代码与视觉模型，支持一键检查更新、启动前冒烟验证与随时回退上一版本
+              </p>
+            </div>
+            <div class="engine-detail-specs">
+              <div class="spec-box">
+                <span class="spec-label" data-i18n="engines.spec.format">文件格式</span>
+                <span class="spec-value mono" id="eng-spec-format">GGUF 直接读取</span>
+              </div>
+              <div class="spec-box">
+                <span class="spec-label" data-i18n="engines.spec.scope">模型范围</span>
+                <span class="spec-value" id="eng-spec-scope">绝大多数 Hugging Face GGUF</span>
+              </div>
+              <div class="spec-box">
+                <span class="spec-label" data-i18n="engines.spec.update">更新保护</span>
+                <span class="spec-value" id="eng-spec-update">冒烟测试通过才切换，可回滚</span>
+              </div>
+              <div class="spec-box">
+                <span class="spec-label" data-i18n="engines.spec.status">当前状态</span>
+                <span class="spec-value" id="eng-spec-status">默认启用 · 推荐日常使用</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="engine-note-strip">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" />
+              <line x1="12" y1="16" x2="12" y2="12" />
+              <line x1="12" y1="8" x2="12.01" y2="8" />
+            </svg>
+            <span data-i18n="engines.note">所有推理引擎均按需下载并校验官方 SHA-256，不随安装包分发；若新版本要求重新转换已生成文件，Plinth 会提前告知耗时与磁盘占用，绝不擅自后台转换</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Core Capabilities Grid (6 strictly aligned cards) -->
+    <section class="section reveal" id="features">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-heading-group">
+            <p class="section-eyebrow">CORE CAPABILITIES · BUILT IN RUST</p>
+            <h2 class="section-title" data-i18n="features.title">为日常顺手与工程可控而打磨</h2>
+          </div>
+          <p class="section-desc" data-i18n="features.desc">原生 Tauri 2 + Rust 架构，无冗余框架，所有状态透明可查</p>
+        </div>
+
+        <div class="grid-3">
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--sage" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="10" />
+                  <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--sage" data-i18n="features.f1.badge">新手引导</span>
+            </div>
+            <h3 class="card-title" data-i18n="features.f1.title">8 步开箱向导</h3>
+            <p class="card-body" data-i18n="features.f1.body">首次打开自动扫描本机显卡与内存，按档位推荐入门模型，一路带你下载、试聊并把接口填进 Cherry Studio、VS Code 或 Claude Code</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta" data-i18n="features.f1.meta">随时暂停与跳过</span>
+              <span class="card-meta mono">8 steps</span>
+            </div>
+          </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--mist" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--mist" data-i18n="features.f2.badge">实时监控</span>
+            </div>
+            <h3 class="card-title" data-i18n="features.f2.title">性能、显存与测速面板</h3>
+            <p class="card-body" data-i18n="features.f2.body">通过 NVML 每秒采样显卡显存、内存与 GPU 利用率，同步记录预填充速度、解码 tok/s、首字延迟与历史请求曲线，支持一键跑内建测速</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta mono">NVML · 1 Hz</span>
+              <span class="card-meta" data-i18n="features.f2.meta">历史记录可导出</span>
+            </div>
+          </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--sand" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="23 4 23 10 17 10" />
+                  <polyline points="1 20 1 14 7 14" />
+                  <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--sand" data-i18n="features.f3.badge">安全更新</span>
+            </div>
+            <h3 class="card-title" data-i18n="features.f3.title">引擎一键更新 + 应用自更新</h3>
+            <p class="card-body" data-i18n="features.f3.body">四套引擎都可检查更新并先做启动测试，失败自动保留旧版，随时可回滚；应用本体内建签名验证的自动更新通道</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta" data-i18n="features.f3.meta">启动冒烟验证</span>
+              <span class="card-meta mono">Rollback</span>
+            </div>
+          </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--lavender" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <ellipse cx="12" cy="5" rx="9" ry="3" />
+                  <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3" />
+                  <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--lavender" data-i18n="features.f4.badge">内容寻址</span>
+            </div>
+            <h3 class="card-title" data-i18n="features.f4.title">文件指纹去重与多套配置</h3>
+            <p class="card-body" data-i18n="features.f4.body">同一份权重只存一次，其余位置通过硬链接指向，避免磁盘重复占用；每个模型都可保存多组上下文长度、层数与 KV 缓存配置并按需自动加载</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta mono">CAS Hardlinks</span>
+              <span class="card-meta" data-i18n="features.f4.meta">支持模型自动加载</span>
+            </div>
+          </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--mist" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="11" width="18" height="11" rx="2" />
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--mist" data-i18n="features.f5.badge">局域网访问</span>
+            </div>
+            <h3 class="card-title" data-i18n="features.f5.title">可选局域网共享，密钥托管</h3>
+            <p class="card-body" data-i18n="features.f5.body">默认仅监听本机 127.0.0.1，打开局域网访问后启用独立访问密钥保护；Hugging Face Token 与网关密钥统一存入 Windows 凭据管理器，不写明文</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta" data-i18n="features.f5.meta">默认关闭远程</span>
+              <span class="card-meta mono">CredMan</span>
+            </div>
+          </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--sage" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="2" y1="12" x2="22" y2="12" />
+                  <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--sage" data-i18n="features.f6.badge">中英双语</span>
+            </div>
+            <h3 class="card-title" data-i18n="features.f6.title">简中 / English 与零遥测</h3>
+            <p class="card-body" data-i18n="features.f6.body">桌面界面完整支持简体中文与英文即时切换，明暗主题自适应；问题反馈附带脱敏预览，全程零埋点、零统计、不上传隐私</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta" data-i18n="features.f6.meta">简中 / English</span>
+              <span class="card-meta mono">0 Telemetry</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: Interactive Agent CLI Command Deck -->
+    <section class="section reveal" id="cli">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-heading-group">
+            <p class="section-eyebrow">AGENT CLI · PLINTH.EXE</p>
+            <h2 class="section-title" data-i18n="cli.title">随包附带 plinth.exe，专为 Agent 与脚本打造</h2>
+          </div>
+          <p class="section-desc" data-i18n="cli.desc">与应用共用同一份模型库与端口设置，每条命令均支持 --json、稳定退出码与无交互执行</p>
+        </div>
+
+        <div class="cli-deck">
+          <div class="cli-header">
+            <div class="segmented-bar" role="tablist" aria-label="CLI command recipes" id="cli-tabs">
+              <button type="button" class="seg-btn" role="tab" id="cli-tab-probe" aria-selected="true" aria-controls="cli-panel" data-cli="probe">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <rect x="4" y="4" width="16" height="16" rx="2" /><rect x="9" y="9" width="6" height="6" />
+                </svg>
+                <span data-i18n="cli.tabs.probe">探测硬件与模型</span>
+              </button>
+              <button type="button" class="seg-btn" role="tab" id="cli-tab-download" aria-selected="false" aria-controls="cli-panel" data-cli="download" tabindex="-1">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                <span data-i18n="cli.tabs.download">预检与下载</span>
+              </button>
+              <button type="button" class="seg-btn" role="tab" id="cli-tab-run" aria-selected="false" aria-controls="cli-panel" data-cli="run" tabindex="-1">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <polygon points="5 3 19 12 5 21 5 3" />
+                </svg>
+                <span data-i18n="cli.tabs.run">启动与调用</span>
+              </button>
+              <button type="button" class="seg-btn" role="tab" id="cli-tab-bench" aria-selected="false" aria-controls="cli-panel" data-cli="bench" tabindex="-1">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <path d="M12 14l4-4" /><path d="M3.34 19a10 10 0 1 1 17.32 0" />
+                </svg>
+                <span data-i18n="cli.tabs.bench">测速与采样</span>
+              </button>
+              <button type="button" class="seg-btn" role="tab" id="cli-tab-status" aria-selected="false" aria-controls="cli-panel" data-cli="status" tabindex="-1">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <polyline points="4 17 10 11 4 5" /><line x1="12" y1="19" x2="20" y2="19" />
+                </svg>
+                <span data-i18n="cli.tabs.status">状态与停止</span>
+              </button>
+            </div>
+
+            <a class="icon-pill-btn" href="https://github.com/Scorp1o117/plinth/blob/main/docs/cli-for-agents.md" target="_blank" rel="noopener noreferrer">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+              </svg>
+              <span data-i18n="cli.docLink">完整 CLI 契约</span>
+            </a>
+          </div>
+
+          <div class="cli-panes" id="cli-panel" role="tabpanel" aria-labelledby="cli-tab-probe">
+            <div class="terminal-card">
+              <div class="terminal-bar">
+                <span class="terminal-title">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <polyline points="4 17 10 11 4 5" /><line x1="12" y1="19" x2="20" y2="19" />
+                  </svg>
+                  <span id="cli-cmd-title">PowerShell · 探测本机与 Hugging Face 仓库</span>
+                </span>
+                <button type="button" class="terminal-copy-btn" id="cli-copy-btn">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                  <span data-i18n="common.copyCmd">复制命令</span>
+                </button>
+              </div>
+              <pre class="terminal-pre"><code id="cli-cmd-code">plinth hw --json
+plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
+              <div class="terminal-foot" id="cli-cmd-note">仅读取 GGUF / safetensors 文件头，不下载模型本体，适合 Claude Code、Codex 与自动化脚本直接判断</div>
+            </div>
+
+            <div class="terminal-card">
+              <div class="terminal-bar">
+                <span class="terminal-title">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1" />
+                    <path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1" />
+                  </svg>
+                  <span id="cli-out-title">结构化输出示例 (stdout)</span>
+                </span>
+                <span class="pill-badge pill-badge--mist mono" id="cli-exit-badge">exit 0</span>
+              </div>
+              <pre class="terminal-pre"><code id="cli-out-code">{
+  "schema": 1,
+  "os": "Windows 11 x64",
+  "gpus": [{ "name": "RTX 5070 Ti", "vram_gb": 16.0 }],
+  "summary": "high_tier_16gb"
+}</code></pre>
+              <div class="terminal-foot mono" id="cli-out-note">%LOCALAPPDATA%\Plinth\plinth.exe · Settings 可一键加入用户 PATH</div>
+            </div>
+          </div>
+
+          <div class="cli-contracts">
+            <span class="pill-badge pill-badge--sage mono">--json / PLINTH_JSON=1</span>
+            <span class="pill-badge pill-badge--mist" data-i18n="cli.c2">无交互 stdin 提示</span>
+            <span class="pill-badge pill-badge--sand mono" data-i18n="cli.c3">稳定退出码 0/1/2/3/4/5/6/64</span>
+            <span class="pill-badge pill-badge--lavender mono">--dry-run &amp; PLINTH_MAX_NEW_BYTES</span>
+            <span class="pill-badge pill-badge--neutral" data-i18n="cli.c5">内附 skills/plinth-cli 技能说明</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 6: Honest System Requirements & Known Limits -->
+    <section class="section reveal" id="requirements">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-heading-group">
+            <p class="section-eyebrow">REQUIREMENTS &amp; HONEST LIMITS</p>
+            <h2 class="section-title" data-i18n="limits.title">系统要求与现阶段坦诚说明</h2>
+          </div>
+          <p class="section-desc" data-i18n="limits.desc">我们把边界和已知限制写在前面，方便你评估是否适合自己的设备</p>
+        </div>
+
+        <div class="grid-2">
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--mist" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="2" y="3" width="20" height="14" rx="2" />
+                  <line x1="8" y1="21" x2="16" y2="21" />
+                  <line x1="12" y1="17" x2="12" y2="21" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--mist" data-i18n="limits.l1.badge">平台与显卡</span>
+            </div>
+            <h3 class="card-title" data-i18n="limits.l1.title">仅支持 Windows x64，推荐 NVIDIA CUDA 显卡</h3>
+            <p class="card-body" data-i18n="limits.l1.body">目前只提供 Windows 10 / 11 x64 版本，暂无 macOS 或 Linux 构建；安装包为每用户目录安装，无需管理员权限，推荐使用 NVIDIA 显卡（CUDA）以获得最佳速度</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta mono">Windows 10/11 x64</span>
+              <span class="card-meta" data-i18n="limits.l1.meta">每用户安装 · 免管理员</span>
+            </div>
+          </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--lavender" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 3h6" />
+                  <path d="M10 3v6.5L4.5 19a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 9.5V3" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--lavender" data-i18n="limits.l2.badge">实验功能</span>
+            </div>
+            <h3 class="card-title" data-i18n="limits.l2.title">Basalt 与 PolyStrata 为实验引擎</h3>
+            <p class="card-body" data-i18n="limits.l2.body">llama.cpp 为通用主力引擎；Strata、PolyStrata 与 Basalt 当前仅针对 Qwen4-35B-A3B（SC117 文件集）并在单台 RTX 5070 Ti 16 GB 机器上验证，Basalt 默认隐藏需在设置中开启</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta" data-i18n="limits.l2.meta">不兼容组合会直接拒绝</span>
+              <span class="card-meta mono">Qwen4-35B-A3B</span>
+            </div>
+          </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--sand" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+                  <line x1="12" y1="8" x2="12" y2="12" />
+                  <line x1="12" y1="16" x2="12.01" y2="16" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--sand" data-i18n="limits.l3.badge">SmartScreen 提示</span>
+            </div>
+            <h3 class="card-title" data-i18n="limits.l3.title">0.1.0 安装包暂未购买 Windows 代码签名</h3>
+            <p class="card-body" data-i18n="limits.l3.body">首次运行安装包时 Windows SmartScreen 会弹出保护提示，请先对照 Releases 页面核对 SHA-256 哈希，确认一致后点击「更多信息 → 仍要运行」继续安装（应用自更新已具备独立签名保护）</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta" data-i18n="limits.l3.meta">建议先核对 SHA-256</span>
+              <span class="card-meta mono">Get-FileHash</span>
+            </div>
+          </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--sage" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                  <line x1="9" y1="15" x2="15" y2="15" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--sage" data-i18n="limits.l4.badge">版本与协议</span>
+            </div>
+            <h3 class="card-title" data-i18n="limits.l4.title">v0.1.0 评审收尾中，Apache-2.0 开源</h3>
+            <p class="card-body" data-i18n="limits.l4.body">正式版 0.1.0 正在进行最终独立评审，尚未开放面向用户的安装包（v0.1.0-rc.5 仅为自更新流程测试包）；全部源码已在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta mono">Apache-2.0</span>
+              <span class="card-meta" data-i18n="limits.l4.meta">欢迎 Star 与反馈</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 7: Community & Releases CTA -->
+    <section class="section reveal" id="community">
+      <div class="container">
+        <div class="cta-band">
+          <div class="cta-band-copy">
+            <div class="hero-badges">
+              <span class="pill-badge pill-badge--sand" data-i18n="cta.badge">v0.1.0 即将发布</span>
+              <span class="pill-badge pill-badge--sage">Apache-2.0 · Open Source</span>
+            </div>
+            <h2 class="cta-band-title" data-i18n="cta.title">关注 Plinth 0.1.0 发布动态，或直接参与反馈</h2>
+            <p class="cta-band-desc" data-i18n="cta.desc">点亮仓库 Star 即可第一时间跟进正式安装包上线，遇到兼容或使用问题也欢迎在 Issues 里告诉我们</p>
+          </div>
+
+          <div class="cta-band-actions">
+            <a class="btn btn--basalt" href="https://github.com/Scorp1o117/plinth/releases" target="_blank" rel="noopener noreferrer">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span data-i18n="cta.releases">Releases（即将发布）</span>
+            </a>
+            <a class="btn btn--pebble" href="https://github.com/Scorp1o117/plinth" target="_blank" rel="noopener noreferrer">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+              </svg>
+              <span data-i18n="cta.star">GitHub Star</span>
+            </a>
+            <a class="btn btn--pebble" href="https://github.com/Scorp1o117/plinth/issues" target="_blank" rel="noopener noreferrer">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10" />
+                <line x1="12" y1="8" x2="12" y2="12" />
+                <line x1="12" y1="16" x2="12.01" y2="16" />
+              </svg>
+              <span data-i18n="cta.issues">提交问题 / 建议</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <div class="footer-brand-row">
+          <span class="brand-wordmark">plinth.</span>
+          <span class="pill-badge pill-badge--neutral">by SC117</span>
+        </div>
+        <p class="footer-meta" data-i18n="footer.meta">Apache-2.0 开源协议 · Resource Han Rounded（SIL OFL 1.1）· 纯静态零遥测</p>
+      </div>
+
+      <nav class="footer-links" aria-label="Footer links">
+        <a class="footer-link" href="https://github.com/Scorp1o117/plinth" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="footer-link" href="https://github.com/Scorp1o117/plinth/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a class="footer-link" href="https://github.com/Scorp1o117/plinth/issues" target="_blank" rel="noopener noreferrer" data-i18n="footer.issues">问题反馈</a>
+        <a class="footer-link" href="https://github.com/Scorp1o117/plinth/blob/main/docs/release-notes-0.1.0.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.notes">0.1.0 发布说明</a>
+        <a class="footer-link" href="https://github.com/Scorp1o117/plinth/blob/main/docs/cli-for-agents.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.cli">Agent CLI 文档</a>
+      </nav>
+    </div>
+  </footer>
+
+  <!-- Live Toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <polyline points="20 6 9 17 4 12" />
+    </svg>
+    <span id="toast-msg">已复制到剪贴板</span>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

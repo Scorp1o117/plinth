@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Plinth app icon, pebble edition">
+
+  <rect x="2" y="2" width="508" height="508" rx="114" fill="#FFFFFF" stroke="#D6D8D8" stroke-width="4"/>
+
+  <path fill="#1C1D1E" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/>
+  <rect x="112" y="360" width="288" height="56" rx="16" fill="#A6A8AA"/>
+</svg>
