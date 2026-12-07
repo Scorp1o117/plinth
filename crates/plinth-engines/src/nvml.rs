@@ -7,10 +7,13 @@
 //!
 //! Only the driver's own places are used, each a full path of a file that exists: `%SystemRoot%\System32\nvml.dll` (where current drivers
 //! install it), the folder the driver's registration names (`HKLM\SOFTWARE\NVIDIA Corporation\Global\NVSMI`, the `NVML` or `InstallDir`
-//! value), then the tools folder older drivers use (`%ProgramW6432%\NVIDIA Corporation\NVSMI\nvml.dll`). The library is also loaded here
-//! with the loader's search limited to its own folder and the system folder, so its *dependencies* cannot come from the application folder
-//! or the current directory either; the wrapper then opens the same full path, which the loader answers from the module already in the
-//! process. When none of the places has the library, the caller takes its "unknown" path.
+//! value), then the tools folder older drivers use, under the program folder Windows itself names (`SHGetKnownFolderPath`, asking for
+//! `FOLDERID_ProgramFilesX64` and then `FOLDERID_ProgramFiles`). No path here is ever taken from an environment variable: `ProgramW6432` and
+//! `ProgramFiles` are whatever the process was started with, so a process whose environment was altered there must not be able to move this
+//! load. When Windows cannot name the program folder, that place is not tried at all. The library is also loaded here with the loader's
+//! search limited to its own folder and the system folder, so its *dependencies* cannot come from the application folder or the current
+//! directory either; the wrapper then opens the same full path, which the loader answers from the module already in the process. When none of
+//! the places has the library, the caller takes its "unknown" path.
 //!
 //! Do not call `nvml_wrapper::Nvml::init()` (it loads the bare name) or `LoadLibraryExW` with a path that is not absolute: both go through
 //! the search order this module exists to avoid.
@@ -18,8 +21,11 @@
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::FreeLibrary;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows_sys::core::GUID;
 
 /// The library's name. The only name this module ever builds a path with.
 const NVML: &str = "nvml.dll";
@@ -31,6 +37,11 @@ const NVSMI_KEY: &str = r"SOFTWARE\NVIDIA Corporation\Global\NVSMI";
 /// files that are there. Empty when this PC has no NVIDIA driver. Never the application's folder and never the current directory, and
 /// never a relative path (see the module comment).
 pub fn library_paths() -> Vec<PathBuf> {
+    library_paths_from(windows_dir(), registered(), known_folder)
+}
+
+/// [`library_paths`] with every source passed in, so a test can see what is left when one of them answers nothing.
+fn library_paths_from(windows: Option<PathBuf>, registered: Vec<PathBuf>, known: impl Fn(&GUID) -> Option<PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
         // a full path of a file that is there; a relative path is never taken, whatever the driver's registration says
@@ -43,15 +54,15 @@ pub fn library_paths() -> Vec<PathBuf> {
         }
     };
     // 1. the system folder, where current drivers install it (the copy `nvidia-smi` itself uses)
-    if let Some(win) = windows_dir() {
+    if let Some(win) = windows {
         push(win.join("System32").join(NVML));
     }
     // 2. what the driver's own registration names, either the library itself or the folder it is in
-    for p in registered() {
+    for p in registered {
         push(p);
     }
-    // 3. the tools folder older drivers use
-    if let Some(pf) = program_files() {
+    // 3. the tools folder older drivers use, under the program folder Windows itself names
+    if let Some(pf) = program_files(known) {
         push(pf.join("NVIDIA Corporation").join("NVSMI").join(NVML));
     }
     out
@@ -60,7 +71,13 @@ pub fn library_paths() -> Vec<PathBuf> {
 /// NVML from the first of [`library_paths`] that answers, with the full path it was read from; `None` when this PC has no NVIDIA driver or
 /// its library does not initialise. Nothing is started, and no library is loaded from the application's folder or the current directory.
 pub fn open() -> Option<(nvml_wrapper::Nvml, PathBuf)> {
-    for path in library_paths() {
+    open_in(library_paths())
+}
+
+/// [`open`] for a list of candidates: the first one that loads is answered, and a list with nothing in it is the `None` the caller reads as
+/// "unknown".
+fn open_in(paths: impl IntoIterator<Item = PathBuf>) -> Option<(nvml_wrapper::Nvml, PathBuf)> {
+    for path in paths {
         if let Some(nvml) = open_at(&path) {
             return Some((nvml, path));
         }
@@ -122,9 +139,40 @@ fn windows_dir() -> Option<PathBuf> {
     }
 }
 
-/// The 64-bit program folder: where the driver keeps its tools on installs that ship `nvml.dll` next to `nvidia-smi.exe`.
-fn program_files() -> Option<PathBuf> {
-    std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles")).map(PathBuf::from).filter(|p| p.is_absolute())
+/// The program folder older drivers keep their tools under (`<ProgramFiles>\NVIDIA Corporation\NVSMI`), from the shell's known-folder API:
+/// Windows reads it from its own registry and profile, so nothing in this process's environment can move it. `None` when Windows cannot name
+/// it, and then that place is not tried at all: a folder that cannot be confirmed is not a place to load a library from.
+fn program_files(known: impl Fn(&GUID) -> Option<PathBuf>) -> Option<PathBuf> {
+    // the 64-bit folder first: a 32-bit process asking for `FOLDERID_ProgramFiles` would be handed the x86 folder, where a 64-bit driver is
+    // not installed; a full path is still required whatever the API answers
+    [FOLDERID_ProgramFilesX64, FOLDERID_ProgramFiles].iter().find_map(|id| known(id)).filter(|p| p.is_absolute())
+}
+
+/// One of the shell's known folders, by its `FOLDERID_*` id, as `SHGetKnownFolderPath` gives it: never a value from an environment variable.
+/// `None` when the call fails.
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `raw` is written by the call and nothing else is passed to it: a null token asks for the calling user's folders, and the default
+    // flag asks for the verified path. On success `raw` is a null-terminated string allocated with `CoTaskMemAlloc`, which is copied below and
+    // then freed exactly once with the allocator the shell used.
+    let hr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, std::ptr::null_mut(), &mut raw) };
+    if hr < 0 || raw.is_null() {
+        return None;
+    }
+    // SAFETY: the call succeeded, so `raw` points at a null-terminated string this process owns and nothing else refers to; the length is
+    // read up to that null, the string is copied into an `OsString`, and only then is the buffer released.
+    let dir = unsafe {
+        let mut len = 0;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        let dir = OsString::from_wide(std::slice::from_raw_parts(raw, len));
+        CoTaskMemFree(raw.cast());
+        dir
+    };
+    Some(PathBuf::from(dir))
 }
 
 /// The paths the driver's registration names: the `NVML` value (the library itself, or the folder it is in) and `InstallDir`.
@@ -149,6 +197,46 @@ fn registered() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{OsStr, OsString};
+    use std::sync::Mutex;
+
+    /// Tests that change the process environment run one at a time (as `plinth-runtime`'s hardware tests do it), so a folder a variable
+    /// names for one test cannot leak into another.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A folder shaped like an old driver's tools folder under `root`, holding a file named `nvml.dll` that is not one. Returns the fake
+    /// library's path.
+    fn fake_old_driver(root: &Path) -> PathBuf {
+        let nvsmi = root.join("NVIDIA Corporation").join("NVSMI");
+        std::fs::create_dir_all(&nvsmi).expect("the fake driver's tools folder");
+        let fake = nvsmi.join(NVML);
+        std::fs::write(&fake, b"not a library").expect("the fake library");
+        fake
+    }
+
+    /// Sets an environment variable for the rest of the scope and puts the previous value (or its absence) back when dropped, so an
+    /// assertion that fails still leaves the process as it was.
+    struct EnvVar {
+        name: &'static str,
+        old: Option<OsString>,
+    }
+
+    impl EnvVar {
+        fn set(name: &'static str, value: &OsStr) -> Self {
+            let old = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self { name, old }
+        }
+    }
+
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            match self.old.take() {
+                Some(old) => std::env::set_var(self.name, old),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
 
     /// The rule of the module, checked without a card: every candidate is a full path of a file named `nvml.dll`, and the two places the
     /// loader would search first — the application's folder and the current directory — are never among them.
@@ -171,5 +259,57 @@ mod tests {
     #[test]
     fn a_bare_name_is_never_loaded() {
         assert!(open_at(Path::new(NVML)).is_none(), "a bare name would be searched for; it is refused here");
+    }
+
+    /// The old driver's folder is the one Windows names, not one an environment variable names: `ProgramW6432` and `ProgramFiles` are set to
+    /// a temporary folder holding a fake `nvml.dll`, and nothing in it becomes a candidate — so nothing in it is ever loaded.
+    #[test]
+    fn a_driver_folder_named_by_the_environment_is_never_a_candidate() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let tag = format!("plinth-nvml-env-{}", std::process::id());
+        let root = tempfile::Builder::new().prefix(&tag).tempdir().expect("a temporary folder for the fake driver");
+        let fake = fake_old_driver(root.path());
+        let _restore = [EnvVar::set("ProgramW6432", root.path().as_os_str()), EnvVar::set("ProgramFiles", root.path().as_os_str())];
+        let paths = library_paths();
+        assert!(fake.is_file(), "the fake library is there: {}", fake.display());
+        assert!(
+            !paths.iter().any(|p| p.to_string_lossy().contains(&tag)),
+            "a folder an environment variable named is never a candidate, and so is never loaded: {:?}",
+            paths
+        );
+    }
+
+    /// The program folder the old drivers' tools folder sits under comes from Windows' own known-folder API: a real, absolute directory,
+    /// answered for both of the ids this module asks for without reading the environment.
+    #[test]
+    fn the_program_folder_is_a_known_folder_windows_answers() {
+        for id in [FOLDERID_ProgramFilesX64, FOLDERID_ProgramFiles] {
+            if let Some(dir) = known_folder(&id) {
+                assert!(dir.is_absolute(), "a known folder is a full path: {}", dir.display());
+                assert!(dir.is_dir(), "a known folder is a directory that is there: {}", dir.display());
+            }
+        }
+        let program_files = program_files(known_folder).expect("every Windows PC names its program folder");
+        assert!(program_files.is_absolute() && program_files.is_dir(), "{}", program_files.display());
+    }
+
+    /// The old drivers' folder is only used when Windows names the program folder: with the call failing, that place contributes nothing
+    /// (the driver then stays `unknown` unless another place answers), and with the call answering, the folder under it is a candidate.
+    #[test]
+    fn a_program_folder_windows_cannot_name_leaves_the_old_driver_out() {
+        let tag = format!("plinth-nvml-known-{}", std::process::id());
+        let root = tempfile::Builder::new().prefix(&tag).tempdir().expect("a temporary folder for the fake driver");
+        let fake = fake_old_driver(root.path());
+        // Windows naming the folder the driver's tools are in makes its `nvml.dll` a candidate, at the resolved full path
+        let named = library_paths_from(None, Vec::new(), |_| Some(root.path().to_path_buf()));
+        let expected = resolved(&fake).expect("the fake library resolves");
+        assert!(named.contains(&expected), "{:?} should hold {}", named, expected.display());
+        // a failed lookup answers no folder at all: it is not replaced by one the environment names, and nothing under it is tried
+        assert!(program_files(|_| None).is_none(), "a failed known-folder lookup names no program folder");
+        let unnamed = library_paths_from(None, Vec::new(), |_| None);
+        assert!(!unnamed.iter().any(|p| p.to_string_lossy().contains(&tag)), "a folder Windows did not name is never a candidate: {:?}", unnamed);
+        // nothing confirmed anywhere leaves no candidate to try, which is exactly the `None` the caller reads as "unknown"
+        assert!(unnamed.is_empty(), "{:?}", unnamed);
+        assert!(open_in(unnamed).is_none(), "a driver that cannot be confirmed is unknown, and no library is loaded");
     }
 }
