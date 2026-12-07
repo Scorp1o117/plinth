@@ -11,17 +11,16 @@
 //! * A lock file keeps two runs from working in the same folder.
 //! * The converters run as child processes inside a Windows job object, so cancelling (or Plinth
 //!   exiting) ends them and their worker processes.
-//! * The source files are checked against their published SHA-256 before any step runs, so a
-//!   truncated or modified file stops here with a clear message instead of producing a bad pack.
-//!   The result is cached by size and modification time in `derived/.source-verified.json`, so the
-//!   hash of 36 GB is paid once.
+//! * The source files are identified by the SHA-256 of their content (see [`crate::model_digest`]) before any step runs and
+//!   again right before each step: against the published hash when they are the verified set, else against the digest the job
+//!   was planned for. A truncated, modified or replaced file stops here with a clear message instead of producing a bad pack
+//!   or a pack of another model. The digest is cached by path, size and modification time, so 36 GB is read once.
 //! * Free space is checked first: the output estimate of the steps still to run plus 1.5 GB.
 //! * With a disk budget (`PLINTH_MAX_NEW_BYTES`, see `plinth_runtime::budget`) the estimate of the
 //!   steps still to run is asked for before anything starts, each step asks for its own estimate,
 //!   and while a step runs the size of the work folder is counted every half second: when the real
 //!   total passes the budget the step is ended and its output deleted.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -30,8 +29,6 @@ use std::time::{Duration, Instant};
 
 use plinth_core::fingerprint::{self, Inputs, Status};
 use plinth_runtime::budget::Budget;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::adapter::{Progress, ProgressEvent};
 use crate::derived;
@@ -39,6 +36,7 @@ use crate::engine_build::tree_size;
 use crate::error::{Error, IoContext, Result};
 use crate::job::{JobObject, MemoryLimits, SpawnError};
 use crate::library::Library;
+use crate::model_digest;
 use crate::qwen4::Pinned;
 use crate::types::{DerivedPlan, EngineId};
 
@@ -192,89 +190,69 @@ pub fn plan(lib: &Library, job: &Job) -> Result<DerivedPlan> {
         .collect();
     if state != "missing" {
         steps.clear();
+    } else {
+        // content nobody has hashed yet: reading it once comes before everything else
+        let reads: Vec<String> = job
+            .sources
+            .iter()
+            .filter(|(role, ..)| role.starts_with(crate::qwen4::UNHASHED))
+            .map(|(_, p, _)| model_digest::hashing_sentence(p, std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
+            .collect();
+        steps.splice(0..0, reads);
     }
     let probe = dir.parent().unwrap_or(lib.root());
     let free = std::fs::create_dir_all(probe).ok().and_then(|()| fs4::available_space(probe).ok());
     Ok(DerivedPlan { dir, fingerprint: fp, state: state.into(), needs_bytes: needs, free_bytes: free, conversion_steps: steps })
 }
 
-#[derive(Serialize, Deserialize, Default)]
-struct VerifiedCache {
-    /// path -> (size, modified ms, sha256)
-    files: BTreeMap<String, (u64, i64, String)>,
-}
-
-fn cache_path(lib: &Library) -> PathBuf {
-    lib.root().join("derived").join(".source-verified.json")
-}
-
-/// Hashes with progress and cancel checks.
-fn hash_with_progress(path: &Path, task: &str, sink: &dyn Progress) -> Result<String> {
-    let total = std::fs::metadata(path).at(path)?.len();
-    let mut f = File::open(path).at(path)?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 4 << 20];
-    let mut done = 0u64;
-    let mut last = Instant::now() - Duration::from_secs(1);
-    loop {
-        if sink.cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let n = f.read(&mut buf).at(path)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-        done += n as u64;
-        if last.elapsed() >= Duration::from_millis(250) {
-            last = Instant::now();
-            sink.event(ProgressEvent { task: task.into(), done_bytes: done, total_bytes: Some(total), message: Some("checking the model file against its published SHA-256".into()) });
-        }
-    }
-    Ok(hex::encode(h.finalize()))
-}
-
-/// Every source must be the published file, when it has one. Cached by size and modification time.
+/// Every source must be what the job was planned for, by the SHA-256 of its content: the published hash when it has one, else
+/// the digest its role carries in the job's identity. A digest Plinth already has (cached by path, size and modification time,
+/// or recorded when the model was downloaded or imported) costs nothing; otherwise the file is read once, with progress.
+///
+/// A source whose identity is only a preview (`unhashed:`) is refused: nothing is converted, resumed or stamped for content
+/// nobody has looked at. A source that is not the planned content is refused with the digest it has now.
 pub fn verify_sources(lib: &Library, job: &Job, sink: &dyn Progress) -> Result<()> {
-    let cp = cache_path(lib);
-    let mut cache: VerifiedCache = std::fs::read(&cp).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let mut changed = false;
     for (role, path, pin) in &job.sources {
         let size = std::fs::metadata(path).at(path)?.len();
-        let Some(pin) = pin else {
-            if size == 0 {
-                return Err(Error::Unsupported(format!("{role}: {} is empty, so no converter can read it. Nothing is converted.", path.display())));
+        if role.starts_with(crate::qwen4::UNHASHED) {
+            return Err(Error::Unsupported(format!("{role}: the content of {} has not been hashed yet, so nothing is converted for it.", path.display())));
+        }
+        let expected = match pin {
+            Some(pin) => {
+                if size != pin.size {
+                    return Err(Error::Unsupported(format!(
+                        "{role}: {} is {size} bytes but the published file is {} bytes. It is incomplete or not the verified model file, so nothing is converted.",
+                        path.display(),
+                        pin.size
+                    )));
+                }
+                pin.sha256.to_string()
             }
-            continue;
+            None => {
+                if size == 0 {
+                    return Err(Error::Unsupported(format!("{role}: {} is empty, so no converter can read it. Nothing is converted.", path.display())));
+                }
+                // a role the identity does not name has nothing to compare with: it is checked to exist
+                match job.inputs.sources.iter().find(|s| &s.role == role) {
+                    Some(s) => s.sha256.to_ascii_lowercase(),
+                    None => continue,
+                }
+            }
         };
-        if size != pin.size {
-            return Err(Error::Unsupported(format!(
-                "{role}: {} is {size} bytes but the published file is {} bytes. It is incomplete or not the verified model file, so nothing is converted.",
-                path.display(),
-                pin.size
-            )));
+        let sha = model_digest::ensure(lib, role, path, sink)?;
+        if sha != expected {
+            return Err(Error::Unsupported(if pin.is_some() {
+                format!(
+                    "{role}: {} has SHA-256 {sha} but the published file has {expected}. The file is damaged or a different version; download it again. Nothing is converted.",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "{role}: {} has SHA-256 {sha} but this conversion was planned for the file with {expected}. The file was replaced or changed after the plan; plan again. Nothing is converted.",
+                    path.display()
+                )
+            }));
         }
-        let mtime = derived::mtime_ms(path).unwrap_or(0);
-        let key = path.to_string_lossy().to_lowercase();
-        if cache.files.get(&key).is_some_and(|(s, m, h)| *s == size && *m == mtime && h == pin.sha256) {
-            continue;
-        }
-        let sha = hash_with_progress(path, &format!("hash {role}"), sink)?;
-        if sha != pin.sha256 {
-            return Err(Error::Unsupported(format!(
-                "{role}: {} has SHA-256 {sha} but the published file has {}. The file is damaged or a different version; download it again. Nothing is converted.",
-                path.display(),
-                pin.sha256
-            )));
-        }
-        cache.files.insert(key, (size, mtime, sha));
-        changed = true;
-    }
-    if changed {
-        if let Some(p) = cp.parent() {
-            std::fs::create_dir_all(p).at(p)?;
-        }
-        std::fs::write(&cp, serde_json::to_vec_pretty(&cache).expect("json")).at(&cp)?;
     }
     Ok(())
 }
@@ -677,6 +655,9 @@ pub fn run_with_budget(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
                 base += step.est_bytes;
                 continue;
             }
+            // The inputs are checked again right before the step that reads them: a file replaced since the plan, or since the
+            // step before, is never read.
+            verify_sources(lib, job, sink)?;
             // whatever an interrupted earlier run left of this step
             remove_outputs(&partial, step);
             sink.event(ProgressEvent { task: format!("convert {}", job.engine.as_str()), done_bytes: base, total_bytes: Some(job.total_bytes()), message: Some(format!("starting: {}", step.label)) });
@@ -689,6 +670,8 @@ pub fn run_with_budget(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
                 return Err(Error::Unsupported(format!("The conversion finished but {r} is missing, so the result is not used.")));
             }
         }
+        // the stamp names the content the files were made from: it is written only if that is still the content on disk
+        verify_sources(lib, job, sink)?;
         Ok(())
     })();
 
@@ -728,6 +711,7 @@ mod tests {
         pub(super) static LIMITS_OVERRIDE: std::cell::Cell<Option<MemoryLimits>> = const { std::cell::Cell::new(None) };
     }
     use plinth_core::fingerprint::SourceInput;
+    use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn inputs() -> Inputs {
@@ -959,7 +943,7 @@ mod tests {
         let mut j = job(vec![], vec![]);
         j.sources = vec![("weights:shard-1".into(), f.clone(), Some(Pinned { name: "m.gguf", size: 3, sha256: sha }))];
         verify_sources(&lib, &j, &NoProgress).unwrap();
-        assert!(cache_path(&lib).is_file());
+        assert!(model_digest::cache_path(&lib).is_file());
         // a cached source is not hashed again: a pin whose hash is wrong still passes while size and mtime match...
         let mut j2 = j.clone();
         j2.sources[0].2.as_mut().unwrap().sha256 = "ff";

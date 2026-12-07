@@ -11,6 +11,8 @@ use std::path::Path;
 use plinth_core::fingerprint::SourceInput;
 
 use crate::hardware::{GpuVendor, HardwareFacts};
+use crate::library::Library;
+use crate::model_digest;
 use crate::types::{ModelFiles, Support, SupportLevel};
 
 pub const MODEL: &str = "Qwen4-35B-A3B";
@@ -112,20 +114,53 @@ pub fn gguf_sources() -> Vec<SourceInput> {
         .collect()
 }
 
-/// Is this exactly the verified GGUF file set (two parts, their published sizes)? Header-level and
-/// cheap; the published hashes are checked by a conversion's own source check.
+/// Do these files have the sizes of the verified GGUF file set (two parts, their published sizes)? Header-level and cheap, and
+/// it says nothing about the content: another model can have the same sizes. Whether the files are the verified ones is
+/// [`set_state`], which compares the digest of their content with the published hashes.
 pub fn is_pinned_set(model: &ModelFiles) -> bool {
     model.shards.len() == GGUF_SHARDS.len()
         && model.shards.iter().zip(GGUF_SHARDS.iter()).all(|(p, pin)| std::fs::metadata(p).is_ok_and(|m| m.len() == pin.size))
+}
+
+/// What is known about a file set against the verified one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetState {
+    /// Sizes and the SHA-256 of every part equal the published ones.
+    Verified,
+    /// The sizes are the verified ones, but at least one part has no digest yet, so the content is not known. A plan may
+    /// say so; nothing is reused or stamped until the digests exist (see [`resolve_content`]).
+    SizesOnly,
+    /// Not the verified set: other sizes, or the same sizes with another content.
+    Other,
+}
+
+/// [`SetState`] of these files, from digests Plinth already has (nothing is read from the model files).
+pub fn set_state(lib: &Library, model: &ModelFiles) -> SetState {
+    if !is_pinned_set(model) {
+        return SetState::Other;
+    }
+    let mut unknown = false;
+    for (p, pin) in model.shards.iter().zip(GGUF_SHARDS.iter()) {
+        match model_digest::known(lib, p) {
+            Some(sha) if sha == pin.sha256 => {}
+            Some(_) => return SetState::Other,
+            None => unknown = true,
+        }
+    }
+    if unknown {
+        SetState::SizesOnly
+    } else {
+        SetState::Verified
+    }
 }
 
 fn mib(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
-/// A stable 64-hex identity for a model file that has no published hash: its path, size and
-/// modification time. A plan can be drawn without hashing tens of GB first, and a changed file
-/// changes the identity.
+/// A stable 64-hex preview identity for a model file whose content has not been hashed: its path, size and modification time.
+/// A plan can be drawn with it without reading tens of GB, but it is never a reason to reuse a derived folder or to write a
+/// stamp: its role starts with [`UNHASHED`], and no lookup finds anything for such an identity.
 pub fn file_identity(p: &Path) -> String {
     let meta = std::fs::metadata(p).ok();
     let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -137,26 +172,81 @@ pub fn file_identity(p: &Path) -> String {
     plinth_core::hash::sha256_bytes(format!("{}|{size}|{mtime}", p.to_string_lossy().to_lowercase()).as_bytes())
 }
 
-/// The identity of a conversion's model inputs. The verified set keeps its two published hashes, so
-/// stamps and derived folders written before this stay valid; any other file is named by
-/// [`file_identity`].
-pub fn conversion_sources(model: &ModelFiles) -> Vec<SourceInput> {
-    if is_pinned_set(model) {
-        return gguf_sources();
-    }
-    model.shards.iter().enumerate().map(|(i, p)| SourceInput::new(format!("weights:shard-{}", i + 1), file_identity(p))).collect()
-}
+/// Prefix of the role of a model file whose content digest is not known yet (a preview identity).
+pub const UNHASHED: &str = "unhashed:";
 
-/// The files a conversion reads, with the published hash when they are the verified set. A file
-/// without one is still checked to exist before a step reads it.
-pub fn conversion_files(model: &ModelFiles) -> Vec<(String, std::path::PathBuf, Option<Pinned>)> {
-    let pinned = is_pinned_set(model);
+/// Role, identity and whether it is a content digest, for each part: `weights:shard-N` with the published hash when the content
+/// is the verified set, `content:shard-N` with the file's own SHA-256 for any other file whose digest is known, and
+/// `unhashed:shard-N` with the preview identity when it is not.
+fn shard_identities(lib: &Library, model: &ModelFiles) -> Vec<(String, String, bool)> {
+    let verified = set_state(lib, model) == SetState::Verified;
     model
         .shards
         .iter()
         .enumerate()
-        .map(|(i, p)| (format!("weights:shard-{}", i + 1), p.clone(), pinned.then(|| GGUF_SHARDS[i])))
+        .map(|(i, p)| {
+            let n = i + 1;
+            if verified {
+                return (format!("weights:shard-{n}"), GGUF_SHARDS[i].sha256.to_string(), true);
+            }
+            match model_digest::known(lib, p) {
+                Some(sha) => (format!("content:shard-{n}"), sha, true),
+                None => (format!("{UNHASHED}shard-{n}"), file_identity(p), false),
+            }
+        })
         .collect()
+}
+
+/// The identity of a conversion's model inputs, by content. The verified set keeps its two published hashes (stamps and derived
+/// folders written for it stay valid) once its content is shown to have them; any other file is named by its own SHA-256. A
+/// file whose digest is not known yet gets a preview identity that no stamp can match.
+pub fn conversion_sources(lib: &Library, model: &ModelFiles) -> Vec<SourceInput> {
+    shard_identities(lib, model).into_iter().map(|(role, id, _)| SourceInput::new(role, id)).collect()
+}
+
+/// The files a conversion reads, under the roles of [`conversion_sources`], with the published hash when they are the verified
+/// set. [`crate::convert::verify_sources`] compares the content of each with the identity its role carries.
+pub fn conversion_files(lib: &Library, model: &ModelFiles) -> Vec<(String, std::path::PathBuf, Option<Pinned>)> {
+    let verified = set_state(lib, model) == SetState::Verified;
+    shard_identities(lib, model)
+        .into_iter()
+        .zip(model.shards.iter())
+        .enumerate()
+        .map(|(i, ((role, _, _), p))| (role, p.clone(), verified.then(|| GGUF_SHARDS[i])))
+        .collect()
+}
+
+/// The content id of each part for names that must tell models apart (the key of Basalt's side file): its SHA-256, or the
+/// preview identity while it is not known.
+pub fn content_ids(lib: &Library, model: &ModelFiles) -> Vec<String> {
+    shard_identities(lib, model).into_iter().map(|(_, id, _)| id).collect()
+}
+
+/// Makes sure every part has a digest: parts Plinth already has one for cost nothing, the others are read once (see
+/// [`model_digest::ensure`]), with progress events that say what is read and how big it is.
+pub fn resolve_content(lib: &Library, model: &ModelFiles, sink: &dyn crate::adapter::Progress) -> crate::Result<()> {
+    for (i, p) in model.shards.iter().enumerate() {
+        model_digest::ensure(lib, &format!("weights:shard-{}", i + 1), p, sink)?;
+    }
+    Ok(())
+}
+
+/// What a plan says about reading the model files once: one sentence per part that has no digest yet.
+pub fn hashing_sentences(lib: &Library, model: &ModelFiles) -> Vec<String> {
+    model_digest::unhashed(lib, model.shards.iter()).iter().map(|(p, size)| model_digest::hashing_sentence(p, *size)).collect()
+}
+
+/// A warning for files that have exactly the sizes of the verified set and another content. A digest proves content only: it
+/// never turns a file into the verified one, and it never removes a warning.
+pub fn content_warnings(lib: &Library, engine: &str, model: &ModelFiles) -> Vec<String> {
+    if is_pinned_set(model) && set_state(lib, model) == SetState::Other {
+        return vec![format!(
+            "Only verified with {MODEL}: the UD-Q4_K_XL files from SC117. These files have the same sizes, but their SHA-256 is not \
+             the published one, so they are another file and {engine} may not run them: Plinth starts it anyway and shows the \
+             engine's own error if it cannot."
+        )];
+    }
+    Vec::new()
 }
 
 pub fn is_strata_native(p: &Path) -> bool {
@@ -203,6 +293,65 @@ pub fn gguf_warnings(engine: &str, model: &ModelFiles) -> Vec<String> {
     Vec::new()
 }
 
+/// [`model_support`] for a GGUF file set: the content warnings join the others, and the "verified" line is written only when the
+/// content was shown to have the published hashes. Files that have the verified sizes but no digest yet get a sentence that says
+/// so instead; the label is never a claim Plinth has not checked.
+pub fn gguf_support(lib: &Library, mut base: Support, model: &ModelFiles, engine: &str, mut warnings: Vec<String>) -> Support {
+    warnings.extend(content_warnings(lib, engine, model));
+    if warnings.is_empty() {
+        match set_state(lib, model) {
+            SetState::Verified => base.reasons.push(format!("This is the verified {MODEL} file set (the SHA-256 of every part is the published one).")),
+            SetState::SizesOnly => base.reasons.push(format!(
+                "These files have the sizes of the verified {MODEL} file set. Their content has not been checked yet: Plinth computes the SHA-256 once before it converts or uses anything."
+            )),
+            SetState::Other => {}
+        }
+    }
+    base.warnings.extend(warnings);
+    base
+}
+
+/// The PLE table of a Strata native pack: the second file of the model when it has one, else the table next to the pack.
+pub fn native_ple(model: &ModelFiles) -> std::path::PathBuf {
+    model.shards.get(1).cloned().unwrap_or_else(|| model.shards.first().and_then(|p| p.parent()).unwrap_or(Path::new(".")).join(NATIVE_PLE.file_name()))
+}
+
+/// The tensor Strata's `--ple-gguf` reads.
+pub const PLE_TENSOR: &str = "per_layer_token_embd.weight";
+
+/// The GGUF file that holds the PLE table of a GGUF model: what the Strata GGUF route passes as `--ple-gguf`.
+///
+/// What the pinned engine says (`strata.exe --help`, 0.1.74): `--ple-gguf PATH` is the n-gram/PLE shard, "the model's shard that
+/// holds per_layer_token_embd.weight", and without it the first layer's PLE is silently skipped, which changes every number. It
+/// takes a GGUF file by tensor name, not a second part by number, so a single file that holds the tensor is passed as it is, and
+/// of a multi-part set the part whose header lists the tensor is passed (the second part of the verified set). The converted
+/// trunk leaves the table out (`qwen4_split_gguf.py`), so it always comes from the original file.
+///
+/// A set none of whose files holds the tensor has no PLE source: that is an error that names the file expected, returned before
+/// anything is converted.
+pub fn gguf_ple_source(model: &ModelFiles) -> crate::Result<std::path::PathBuf> {
+    if let Some(p) = model.shards.iter().find(|p| crate::gguf::read_facts(p).is_ok_and(|f| f.has_per_layer_token_embd)) {
+        return Ok(p.clone());
+    }
+    let first = model.shards.first().cloned().unwrap_or_default();
+    let dir = first.parent().unwrap_or(Path::new("."));
+    let n = model.shards.len() as u32 + 1;
+    let file = dir.join(format!("{}-{n:05}-of-{n:05}.gguf", model.name));
+    let mut params = serde_json::Map::new();
+    params.insert("model".into(), first.to_string_lossy().into_owned().into());
+    params.insert("tensor".into(), PLE_TENSOR.into());
+    params.insert("file".into(), file.to_string_lossy().into_owned().into());
+    Err(crate::Error::refused(
+        plinth_core::msg::Code::StrataNoPleSource,
+        format!(
+            "Strata reads the per-layer token table ({PLE_TENSOR}) from a GGUF file with --ple-gguf, and without it the first layer's table is silently skipped. {} holds no {PLE_TENSOR}, and there is no other part that does ({} expected next to it). Nothing is converted.",
+            first.display(),
+            file.display()
+        ),
+        params,
+    ))
+}
+
 /// What the Strata native route cannot do at all: `Err` names the missing file. The control server
 /// reads the pack, the PLE table next to it and the four tokenizer files.
 pub fn native_requirement(model: &ModelFiles) -> Result<(), String> {
@@ -213,7 +362,7 @@ pub fn native_requirement(model: &ModelFiles) -> Result<(), String> {
         return Err(format!("The Strata native route needs a .strata pack file, and {} is not one.", pack.display()));
     }
     let dir = pack.parent().unwrap_or(Path::new("."));
-    let ple = model.shards.get(1).cloned().unwrap_or_else(|| dir.join(NATIVE_PLE.file_name()));
+    let ple = native_ple(model);
     if !ple.is_file() {
         return Err(format!("{} is missing: the Strata native route reads the PLE table next to the pack ({}, {}).", ple.display(), NATIVE_PLE.file_name(), mib(NATIVE_PLE.size)));
     }

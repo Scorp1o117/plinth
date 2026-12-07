@@ -87,6 +87,11 @@ pub fn derived_dir(lib: &Library, engine: EngineId, kind: &str, inputs: &Inputs)
 /// The folder for these inputs and what its stamp says about it.
 pub fn lookup(lib: &Library, engine: EngineId, kind: &str, expected: &Inputs) -> Result<(PathBuf, Status)> {
     let dir = derived_dir(lib, engine, kind, expected)?;
+    // An identity with a preview of a model file's content (path, size and time, see `qwen4::file_identity`) finds nothing:
+    // no stamp is reused for content nobody has hashed.
+    if expected.sources.iter().any(|s| s.role.starts_with(crate::qwen4::UNHASHED)) {
+        return Ok((dir, Status::Missing));
+    }
     let st = fingerprint::check(&dir, expected).map_err(|e| Error::Unsupported(format!("stamp check failed: {e}")))?;
     Ok((dir, st))
 }

@@ -25,6 +25,7 @@ use crate::engine_build::{self, BuildMeta, LinkItem};
 use crate::error::{Error, IoContext, Result};
 use crate::hardware::HardwareFacts;
 use crate::library::Library;
+use crate::model_digest;
 use crate::qwen4::{self, Gate, GGUF_SHARDS, NATIVE_TOKENIZER};
 use crate::supervisor::free_port;
 use crate::types::*;
@@ -166,7 +167,7 @@ impl StrataAdapter {
     pub fn gguf_inputs_for(&self, build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
         let env = PyEnv::from_build(build)?;
         let mut sources = match model {
-            Some(m) => qwen4::conversion_sources(m),
+            Some(m) => qwen4::conversion_sources(&self.library, m),
             None => qwen4::gguf_sources(),
         };
         for (name, sha) in control::tool_shas(&env.control_dir, &GGUF_TOOLS)? {
@@ -210,7 +211,7 @@ impl StrataAdapter {
                 ),
             ],
             required: vec!["trunk40.gguf", "expert-profile.bin", "pack/dense.bin", "pack/tokenizer/tokenizer.json"],
-            sources: qwen4::conversion_files(model),
+            sources: qwen4::conversion_files(&self.library, model),
         })
     }
 
@@ -292,6 +293,8 @@ impl StrataAdapter {
             let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
             let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
             let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin, rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
+            // the digest was confirmed here: later plans need not read the file again
+            model_digest::record(&self.library, &path, &c.sha256, model_digest::Origin::Import)?;
             notes.push(format!("{}: {}", c.role, c.how));
         }
 
@@ -474,7 +477,7 @@ impl EngineAdapter for StrataAdapter {
             }
         } else {
             match qwen4::require_gguf("Strata", model) {
-                Ok(()) => qwen4::model_support(base, qwen4::gguf_warnings("Strata", model)),
+                Ok(()) => qwen4::gguf_support(&self.library, base, model, "Strata", qwen4::gguf_warnings("Strata", model)),
                 Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why], warnings: Vec::new() },
             }
         }
@@ -568,10 +571,18 @@ impl EngineAdapter for StrataAdapter {
             Route::Gguf => qwen4::require_gguf("Strata", model).map(|()| qwen4::gguf_warnings("Strata", model)),
         }
         .map_err(|why| Error::Unsupported(why))?;
+        // The PLE source comes first: with none there is nothing to convert for, and the answer names the file.
+        let ple = match route {
+            Route::Gguf => qwen4::gguf_ple_source(model)?,
+            Route::Native => qwen4::native_ple(model),
+        };
         let (build, other_build) = self.pick_build_for(route, model, opts)?;
         PyEnv::from_build(&build)?;
         let mut steps = Vec::new();
         let mut warnings: Vec<String> = model_warnings;
+        if route == Route::Gguf {
+            warnings.extend(qwen4::content_warnings(&self.library, "Strata", model));
+        }
         warnings.extend(crate::vision::ignored_warning("Strata", model.first(), opts.mmproj.as_ref()));
         warnings.extend(other_build);
         let mut extra = 0u64;
@@ -589,7 +600,8 @@ impl EngineAdapter for StrataAdapter {
                 }
             }
             Route::Gguf => {
-                steps.push("Use the two GGUF files where they are stored; nothing is copied or moved.".to_string());
+                steps.push("Use the GGUF files where they are stored; nothing is copied or moved.".to_string());
+                steps.push(format!("Give Strata {} as its PLE table (--ple-gguf): it holds {}.", ple.display(), qwen4::PLE_TENSOR));
                 let (dir, st) = self.gguf_status_for(&build, model)?;
                 if st.usable() {
                     steps.push(format!("Use the converted trunk, pack and expert profile in {} (stamp checked).", dir.display()));
@@ -609,6 +621,12 @@ impl EngineAdapter for StrataAdapter {
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
         let route = if qwen4::is_strata_native(plan.model.first()) { Route::Native } else { Route::Gguf };
         let mut artifacts = std::collections::BTreeMap::new();
+        // the PLE source first, so a model without one is refused before anything is read or converted
+        let ple = match route {
+            Route::Gguf => qwen4::gguf_ple_source(&plan.model)?,
+            Route::Native => qwen4::native_ple(&plan.model),
+        };
+        artifacts.insert("ple".to_string(), ple);
         let fingerprint = match route {
             Route::Native => {
                 let (tok, fp) = self.native_tokenizer(&plan.build, &plan.model, sink)?;
@@ -616,6 +634,9 @@ impl EngineAdapter for StrataAdapter {
                 fp
             }
             Route::Gguf => {
+                // The content of the model files is identified before any derived folder is looked up or reused: files Plinth
+                // has no digest for are read once, with progress.
+                qwen4::resolve_content(&self.library, &plan.model, sink)?;
                 let (mut dir, mut st) = self.gguf_status_for(&plan.build, &plan.model)?;
                 if matches!(st, Status::Missing) {
                     dir = convert::run(&self.library, &self.gguf_job(&plan.build, &plan.model)?, sink)?;
@@ -654,7 +675,7 @@ impl EngineAdapter for StrataAdapter {
         let cfg = if qwen4::is_strata_native(prepared.model.first()) {
             ControlConfig {
                 exe: prepared.build.server_exe.clone(),
-                args: native_args(&prepared.model.shards[0], &prepared.model.shards[1], ctx, device),
+                args: native_args(&prepared.model.shards[0], &ple_of(prepared), ctx, device),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 arch: "qwen4exp_q4_lite",
@@ -666,7 +687,7 @@ impl EngineAdapter for StrataAdapter {
             let gguf_exe = prepared.build.components.get("gguf_exe").cloned().unwrap_or_else(|| prepared.build.bin_dir.join("strata.exe"));
             ControlConfig {
                 exe: gguf_exe,
-                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &prepared.model.shards[1], &prepared.artifacts["profile"], ctx, device),
+                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 arch: "qwen4exp_q4_lite",
@@ -677,6 +698,18 @@ impl EngineAdapter for StrataAdapter {
         };
         control::control_spec(EngineId::Strata, &env, &cfg, prepared.port, alias)
     }
+}
+
+/// The file passed as `--ple-gguf`: what `prepare` resolved (`artifacts["ple"]`), else resolved again from the model files. It is
+/// never an index into the parts: a model has exactly the parts it has.
+fn ple_of(prepared: &Prepared) -> PathBuf {
+    prepared.artifacts.get("ple").cloned().unwrap_or_else(|| {
+        if qwen4::is_strata_native(prepared.model.first()) {
+            qwen4::native_ple(&prepared.model)
+        } else {
+            qwen4::gguf_ple_source(&prepared.model).unwrap_or_else(|_| prepared.model.first().to_path_buf())
+        }
+    })
 }
 
 /// Native pack model from the path of the `.strata` file.
