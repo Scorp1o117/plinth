@@ -2,6 +2,7 @@
 //! gateway, benchmark and monitor them. Every command can print JSON (`--json`), see `out.rs` and
 //! `docs/cli-for-agents.md`.
 
+mod defaults;
 mod engine_update;
 mod engines;
 mod hub;

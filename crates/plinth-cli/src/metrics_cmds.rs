@@ -37,7 +37,7 @@ pub struct LiveArgs {
 
 #[derive(Args)]
 pub struct HistoryArgs {
-    /// Library root (the history is in `<library>/metrics`). Also read from PLINTH_LIBRARY.
+    /// Library root (the history is in `<library>/metrics`). Also read from PLINTH_LIBRARY; default: the library the Plinth app uses.
     #[arg(long, env = "PLINTH_LIBRARY")]
     library: Option<PathBuf>,
     /// How far back: `30m`, `1h`, `7d`, `2w`, `1h30m`.
@@ -167,7 +167,7 @@ fn sample_line(s: &Sample) -> String {
 }
 
 fn history(args: HistoryArgs) -> Res<u8> {
-    let lib = args.library.ok_or_else(|| crate::out::usage("no library folder: pass --library <dir> or set PLINTH_LIBRARY"))?;
+    let lib = crate::defaults::library(&args.library)?;
     let dir = lib.join("metrics");
     if !dir.is_dir() {
         return Err(Box::new(crate::out::CliError::new(plinth_core::msg::Coded::new(plinth_core::msg::Code::InvalidRequest).with("detail", format!("no history yet: {} does not exist", dir.display())), format!("no history yet: {} does not exist", dir.display())).with_exit(crate::out::exit::MISSING)));

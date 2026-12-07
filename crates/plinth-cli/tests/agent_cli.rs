@@ -49,6 +49,8 @@ fn command(args: &[&str]) -> Command {
     for k in ["PLINTH_JSON", "PLINTH_MAX_NEW_BYTES", "PLINTH_LIBRARY", "PLINTH_MANAGEMENT_KEY", "PLINTH_ENGINE_SCAN"] {
         c.env_remove(k);
     }
+    // never the real profile of whoever runs the tests: no settings file here, so no app library and the default port
+    c.env("PLINTH_DATA_DIR", Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-app-data"));
     c
 }
 
@@ -364,9 +366,114 @@ fn status_and_stop_follow_the_port_in_the_shared_settings_and_see_the_desktop_ga
     drop(server);
 }
 
+fn app_settings(data: &Path, lib: Option<&Path>, port: Option<u16>) {
+    let mut o = serde_json::json!({ "schema": 1 });
+    if let Some(l) = lib {
+        o["active_library"] = serde_json::json!(l.to_str().unwrap());
+    }
+    if let Some(p) = port {
+        o["gateway_port"] = serde_json::json!(p);
+    }
+    std::fs::write(data.join("settings.json"), o.to_string()).unwrap();
+}
+
 #[test]
-fn hub_starters_wraps_the_picks_in_an_object() {
-    let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plinth-hub/data/catalog.json");
+fn with_no_flags_the_cli_uses_the_apps_library_and_says_which() {
+    let data = scratch("lib-data");
+    let app_lib = scratch("app-lib");
+    let other = scratch("other-lib");
+    let show = |env_lib: Option<&Path>, flag: Option<&Path>| {
+        let mut args = vec!["autoload", "show", "--json"];
+        if let Some(f) = flag {
+            args.push("--library");
+            args.push(s(f));
+        }
+        let mut c = command(&args);
+        c.env("PLINTH_DATA_DIR", &data);
+        if let Some(e) = env_lib {
+            c.env("PLINTH_LIBRARY", e);
+        }
+        finish(&mut c)
+    };
+    // the app has not picked a library: a usage error that names where it looks
+    let o = show(None, None);
+    assert_eq!(o.code, 64, "{}", o.stdout);
+    let e = o.error();
+    let m = e["error"]["message"].as_str().unwrap();
+    assert!(m.contains("no library folder") && m.contains("active_library") && m.contains("PLINTH_LIBRARY"), "{e}");
+    // the app picked one: no flag needed, and the result says it
+    app_settings(&data, Some(&app_lib), None);
+    let o = show(None, None);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    assert_eq!(v["library_used"]["source"], "settings", "{v}");
+    assert_eq!(v["library_used"]["path"], app_lib.to_str().unwrap(), "{v}");
+    // PLINTH_LIBRARY and --library both win over the app's library
+    let v = show(Some(&other), None).json();
+    assert_eq!((v["library_used"]["source"].as_str(), v["library_used"]["path"].as_str()), (Some("env"), other.to_str()), "{v}");
+    let v = show(Some(&app_lib), Some(&other)).json();
+    assert_eq!((v["library_used"]["source"].as_str(), v["library_used"]["path"].as_str()), (Some("flag"), other.to_str()), "{v}");
+    // the library commands that took a required --library work the same way
+    let o = finish(command(&["library", "import", s(&scratch("nothing-to-import")), "--json"]).env("PLINTH_DATA_DIR", &data));
+    assert_ne!(o.code, 64, "the library must not be reported missing: {}{}", o.stdout, o.stderr);
+}
+
+/// Reads stdout lines until the `ready` event.
+fn ready_event(child: &mut std::process::Child) -> serde_json::Value {
+    use std::io::{BufRead, BufReader};
+    let out = child.stdout.take().unwrap();
+    let t = Instant::now();
+    for line in BufReader::new(out).lines() {
+        let line = line.unwrap();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+            if v["event"] == "ready" {
+                return v;
+            }
+        }
+        assert!(t.elapsed() < Duration::from_secs(60), "no ready event");
+    }
+    panic!("the command ended without a ready event");
+}
+
+#[test]
+fn serve_with_no_flags_listens_on_the_apps_port_and_uses_its_library() {
+    let data = scratch("serve-data");
+    let app_lib = scratch("serve-app-lib");
+    let port = free_port();
+    app_settings(&data, Some(&app_lib), Some(port));
+    let mut c = command(&["serve", "--json"]);
+    c.env("PLINTH_DATA_DIR", &data).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = c.spawn().expect("start plinth serve");
+    let ready = ready_event(&mut child);
+    assert_eq!(ready["port"], port, "{ready}");
+    assert_eq!(ready["url"], format!("http://127.0.0.1:{port}"), "{ready}");
+    assert_eq!(ready["library_used"]["source"], "settings", "{ready}");
+    assert_eq!(ready["library_used"]["path"], app_lib.to_str().unwrap(), "{ready}");
+    // `plinth status` with no flags finds it on that port, then `plinth stop` ends it
+    let o = finish(command(&["status", "--json"]).env("PLINTH_DATA_DIR", &data));
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["running"], true);
+    let o = finish(command(&["stop", "--json"]).env("PLINTH_DATA_DIR", &data));
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let t = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(t.elapsed() < Duration::from_secs(30), "serve did not end after `plinth stop`");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // --listen still wins over the app's port
+    let other = free_port();
+    let mut c = command(&["serve", "--json", "--listen", &format!("127.0.0.1:{other}")]);
+    c.env("PLINTH_DATA_DIR", &data).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = c.spawn().expect("start plinth serve");
+    let ready = ready_event(&mut child);
+    assert_eq!(ready["port"], other, "{ready}");
+    let o = finish(command(&["stop", "--json", "--url", &format!("http://127.0.0.1:{other}")]).env("PLINTH_DATA_DIR", &data));
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let _ = child.wait();
+}
+
+#[test]
+fn hub_starters_wraps_the_picks_in_an_object() {    let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plinth-hub/data/catalog.json");
     let o = jplinth(&["hub", "starters", s(&catalog), "--vram-gib", "16", "--ram-gib", "32", "--cc", "8.9"]);
     assert_eq!(o.code, 0, "{}", o.stderr);
     let v = o.json();

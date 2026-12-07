@@ -31,8 +31,22 @@ The CLI and the desktop app are one installation, not two. They read and write t
 token and the remote keys; `PLINTH_DATA_DIR` moves both to another folder (tests and throw-away profiles). While the desktop app
 is open, its gateway answers on the port in that file (17870 by default), so `plinth status --json` shows the app's gateway and
 its model (`running: true`), and `plinth stop --model-only` unloads the app's model. `plinth stop` without `--model-only` refuses
-for a gateway the desktop app hosts (it says so, exit 1): the command line does not close the app. Starting `plinth run` or
-`plinth run` and `plinth serve` listen on `127.0.0.1:17870` by default (they do not follow the app's port setting), so while the app is open they cannot start there: the address is taken. Pass `--listen 127.0.0.1:<other port>` to get a second gateway, or talk to the app's gateway instead.
+for a gateway the desktop app hosts (it says so, exit 1): the command line does not close the app.
+
+With no flags the command line also picks up the app's choices, so an agent can run it as it is:
+
+- **Library.** `--library`, else `PLINTH_LIBRARY`, else the library the app uses (`active_library` in that `settings.json`). The
+  `--json` result (and the `ready` line of `run`, `serve`) says which one it used: `"library_used": {"path": "...", "source": "flag" | "env" | "settings"}`
+  (a command that prints a bare list has no such field). If the app has not picked a library yet, the command fails with a usage error
+  (exit 64) that names `active_library` and that file; the command line never makes a library folder by itself. `plinth gateway` keeps its
+  history in memory unless `--library` is given.
+- **Gateway address.** `plinth run`, `plinth serve` and `plinth gateway` listen on `127.0.0.1:<the app's gateway port>` (17870 unless
+  changed in the app); `plinth status`, `stop`, `bench run` and `net` use the same port. A saved bind address is taken over only when it is
+  a loopback one: a LAN address saved for remote access is never opened by a command that did not ask for it (pass `--listen` and an access
+  key for that). `--listen` and `--url` always win.
+
+While the app's gateway is up on that port, `plinth run` and `plinth serve` cannot start there (the address is taken, OS error 10048). Pass
+`--listen 127.0.0.1:<other port>` to get a second gateway, or talk to the app's gateway (`plinth status --json` shows its address).
 ## The five rules
 
 1. `--json` is a global flag, accepted by every command. `PLINTH_JSON=1` turns it on for the whole session.

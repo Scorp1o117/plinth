@@ -13,7 +13,7 @@ use plinth_engines::autoload::AutoLoadConfig;
 use plinth_engines::bench::{self, BenchResult};
 use plinth_core::msg::Code;
 use plinth_engines::fit;
-use plinth_engines::gateway::{self, Gateway, GatewayConfig};
+use plinth_engines::gateway::{Gateway, GatewayConfig};
 use plinth_engines::host::EngineHost;
 use plinth_engines::manage::{self, HostManager};
 use plinth_engines::modelmeta::{self, AutoLoadPolicy, LaunchProfile, MmprojSetting, ModelStore};
@@ -48,9 +48,9 @@ fn yes(b: bool) -> &'static str {
 pub struct ServeArgs {
     #[command(flatten)]
     lib: LibraryArgs,
-    /// Gateway address. Loopback by default; 0.0.0.0 or a LAN address needs an access key.
-    #[arg(long, default_value = gateway::DEFAULT_ADDR)]
-    listen: SocketAddr,
+    /// Gateway address. Default: the gateway port saved by the Plinth app (17870 unless changed there) on 127.0.0.1; 0.0.0.0 or a LAN address needs an access key.
+    #[arg(long)]
+    listen: Option<SocketAddr>,
     #[command(flatten)]
     remote: crate::remote::RemoteArgs,
     /// Seconds a request waits for an auto-loaded model (saved in <library>/autoload.json).
@@ -68,12 +68,13 @@ pub struct ServeArgs {
 /// `allow` starts it.
 pub fn serve(args: ServeArgs) -> Res<u8> {
     let lib = args.lib.library()?;
-    let security = crate::remote::resolve(&args.remote, args.listen)?;
+    let listen = crate::defaults::listen(args.listen);
+    let security = crate::remote::resolve(&args.remote, listen)?;
     let remote = security.remote;
     let as_json = out::json();
     let rt = runtime()?;
     rt.block_on(async move {
-        let gw = Gateway::start(GatewayConfig { listen: args.listen, security, ..Default::default() }).await?;
+        let gw = Gateway::start(GatewayConfig { listen, security, ..Default::default() }).await?;
         // `plinth stop` (POST /plinth/v1/shutdown, this PC only) ends this process like Ctrl+C does
         let shutdown = crate::instance::install_shutdown(&gw);
         let host = Arc::new(EngineHost::new(lib.clone(), gw));

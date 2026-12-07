@@ -66,9 +66,25 @@ pub fn with_schema(mut v: Value) -> Value {
     match &mut v {
         Value::Object(m) => {
             m.entry("schema").or_insert(json!(SCHEMA));
+            add_library_used(m);
             v
         }
         other => json!({ "schema": SCHEMA, "value": other.take() }),
+    }
+}
+
+/// The library a command ended up using (`--library`, `PLINTH_LIBRARY`, or the desktop app's library from the shared settings).
+static LIBRARY_USED: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+
+/// Remembers the library of this run; `--json` results and the `ready` event then carry `"library_used": {"path", "source"}`
+/// (`source` is `flag`, `env` or `settings`), so an agent that passed no flag can see which library was meant.
+pub fn set_library_used(path: &Path, source: crate::defaults::Source) {
+    *LIBRARY_USED.lock().unwrap() = Some(crate::defaults::library_used_json(path, source));
+}
+
+fn add_library_used(m: &mut Map<String, Value>) {
+    if let Some(u) = LIBRARY_USED.lock().unwrap().clone() {
+        m.entry("library_used").or_insert(u);
     }
 }
 
@@ -100,6 +116,9 @@ fn event_line(name: &str, fields: Value) -> String {
     };
     m.insert("schema".into(), json!(SCHEMA));
     m.insert("event".into(), json!(name));
+    if name == "ready" {
+        add_library_used(&mut m);
+    }
     Value::Object(m).to_string()
 }
 

@@ -166,9 +166,9 @@ pub fn print_remote_info(listen: SocketAddr) {
 
 #[derive(Args)]
 pub struct NetArgs {
-    /// Gateway port to check.
-    #[arg(long, default_value_t = 17870)]
-    pub port: u16,
+    /// Gateway port to check. Default: the port saved by the Plinth app (17870 unless changed there).
+    #[arg(long)]
+    pub port: Option<u16>,
 }
 
 /// What other devices can use to reach `listen`, and the firewall state of its port, as JSON (the `remote`
@@ -191,12 +191,13 @@ pub fn remote_info(listen: SocketAddr) -> serde_json::Value {
 
 /// `plinth net`: LAN addresses and the firewall rule for the gateway port.
 pub fn net_cmd(args: NetArgs) -> Res<u8> {
+    let port = crate::defaults::port(args.port);
     if crate::out::json() {
         let exe = std::env::current_exe().ok();
         let v = serde_json::json!({
             "addresses": net::lan_ipv4_addresses(),
-            "urls": net::base_urls(&net::lan_ipv4_addresses().into_iter().filter(|a| a.recommended()).collect::<Vec<_>>(), args.port),
-            "firewall": net::check_firewall(args.port, exe.as_deref()),
+            "urls": net::base_urls(&net::lan_ipv4_addresses().into_iter().filter(|a| a.recommended()).collect::<Vec<_>>(), port),
+            "firewall": net::check_firewall(port, exe.as_deref()),
         });
         crate::out::print_json(v)?;
         return Ok(0);
@@ -205,7 +206,7 @@ pub fn net_cmd(args: NetArgs) -> Res<u8> {
     for a in net::lan_ipv4_addresses() {
         println!("  {:<16} {}{}{}", a.ip, a.adapter, if a.default_route { "  (default route)" } else { "" }, if a.recommended() { "" } else { "  (virtual or link-local)" });
     }
-    print_remote_info(SocketAddr::new(IpAddr::from([0, 0, 0, 0]), args.port));
+    print_remote_info(SocketAddr::new(IpAddr::from([0, 0, 0, 0]), port));
     Ok(0)
 }
 

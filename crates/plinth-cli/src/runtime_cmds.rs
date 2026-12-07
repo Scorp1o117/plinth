@@ -22,9 +22,9 @@ pub struct DownloadArgs {
     pub repo: String,
     /// File path inside the repo, e.g. `tokenizer.json`.
     pub file: String,
-    /// Library root (holds store/, models/, downloads/ ...). Also read from PLINTH_LIBRARY.
+    /// Library root (holds store/, models/, downloads/ ...). Also read from PLINTH_LIBRARY; default: the library the Plinth app uses.
     #[arg(long, env = "PLINTH_LIBRARY")]
-    pub library: PathBuf,
+    pub library: Option<PathBuf>,
     #[arg(long, default_value = "main")]
     pub revision: String,
     /// Endpoint to try, in order (repeatable). Default: settings, i.e. hf-mirror.com then huggingface.co.
@@ -56,9 +56,9 @@ pub enum LibraryCommand {
     /// Hash and hardlink an existing model folder into the library (the folder is never modified).
     Import {
         folder: PathBuf,
-        /// Library root. Also read from PLINTH_LIBRARY.
+        /// Library root. Also read from PLINTH_LIBRARY; default: the library the Plinth app uses.
         #[arg(long, env = "PLINTH_LIBRARY")]
-        library: PathBuf,
+        library: Option<PathBuf>,
     },
 }
 
@@ -118,7 +118,15 @@ pub fn hw() -> CliResult {
     Ok(exit::OK)
 }
 
-pub fn download(args: DownloadArgs) -> CliResult {
+impl DownloadArgs {
+    /// The library folder, once download has resolved it (flag, PLINTH_LIBRARY, or the app's library).
+    fn lib_dir(&self) -> &PathBuf {
+        self.library.as_ref().expect("download() resolves the library before anything reads it")
+    }
+}
+
+pub fn download(mut args: DownloadArgs) -> CliResult {
+    args.library = Some(crate::defaults::library(&args.library)?);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(download_async(args))
 }
@@ -158,7 +166,7 @@ async fn download_async(args: DownloadArgs) -> CliResult {
         }
     }
 
-    let library = Library::open(&args.library)?;
+    let library = Library::open(args.lib_dir())?;
     let crash_after = args.crash_after;
     let exiting = Arc::new(AtomicBool::new(false));
     let last = std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(5));
@@ -243,14 +251,14 @@ async fn download_dry_run(args: &DownloadArgs, cfg: &DownloaderConfig) -> CliRes
     let sha = args.sha256.clone().or(r.sha256.clone());
     // already in the store? read the index without opening (and so creating) the library
     let in_store = sha.as_deref().is_some_and(|h| {
-        plinth_core::cas::Index::load(&args.library.join("store").join("index.json")).is_ok_and(|i| i.blobs.contains_key(h))
+        plinth_core::cas::Index::load(&args.lib_dir().join("store").join("index.json")).is_ok_and(|i| i.blobs.contains_key(h))
     });
     let would_write = if in_store { 0 } else { r.size };
-    let guards = out::guards(&args.library, would_write, if in_store { 0 } else { cfg.space_reserve_bytes })?;
+    let guards = out::guards(args.lib_dir(), would_write, if in_store { 0 } else { cfg.space_reserve_bytes })?;
     let ok = guards["ok"].as_bool().unwrap_or(true);
     if out::json() {
         out::print_json(json!({
-            "dry_run": true, "repo": args.repo, "revision": args.revision, "file": args.file, "library": args.library.display().to_string(),
+            "dry_run": true, "repo": args.repo, "revision": args.revision, "file": args.file, "library": args.lib_dir().display().to_string(),
             "bytes": r.size, "sha256": sha, "endpoint": r.endpoint, "already_in_store": in_store,
             "would_write_bytes": would_write, "guards": guards,
         }))?;
@@ -260,7 +268,7 @@ async fn download_dry_run(args: &DownloadArgs, cfg: &DownloaderConfig) -> CliRes
         if in_store {
             println!("  already in the store: nothing would be downloaded");
         } else {
-            println!("  would write {} bytes into {}", would_write, args.library.display());
+            println!("  would write {} bytes into {}", would_write, args.lib_dir().display());
         }
         println!("{}", out::guards_text(&guards));
         if !ok {
@@ -273,6 +281,7 @@ async fn download_dry_run(args: &DownloadArgs, cfg: &DownloaderConfig) -> CliRes
 pub fn library(cmd: LibraryCommand) -> CliResult {
     match cmd {
         LibraryCommand::Import { folder, library } => {
+            let library = crate::defaults::library(&library)?;
             let lib = Library::open(&library)?;
             let sink = FnSink(|p: &TaskProgress| {
                 if out::json() {

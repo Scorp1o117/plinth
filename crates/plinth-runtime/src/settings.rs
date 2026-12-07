@@ -43,13 +43,48 @@ pub fn configured_gateway_port() -> u16 {
 }
 
 fn gateway_port_in(settings_file: &Path) -> u16 {
-    std::fs::read(settings_file)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("gateway_port").and_then(|p| p.as_u64()))
-        .and_then(|p| u16::try_from(p).ok())
-        .filter(|p| *p >= 1024)
-        .unwrap_or(DEFAULT_GATEWAY_PORT)
+    saved_json(settings_file).map(|v| gateway_port_of(&v)).unwrap_or(DEFAULT_GATEWAY_PORT)
+}
+
+/// `settings.json` as plain JSON. Only the few plain fields below are looked at; no secret is read from it.
+fn saved_json(settings_file: &Path) -> Option<serde_json::Value> {
+    std::fs::read(settings_file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+}
+
+fn gateway_port_of(v: &serde_json::Value) -> u16 {
+    v.get("gateway_port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024).unwrap_or(DEFAULT_GATEWAY_PORT)
+}
+
+/// The address `plinth run`, `serve` and `gateway` bind when no `--listen` is given: the app's saved gateway port on this PC's
+/// loopback address. The app's saved bind address is honoured only when it is a loopback one; a saved LAN address (remote
+/// access) is never taken over silently, because opening the gateway to other devices needs an access key and an explicit
+/// `--listen`.
+pub fn default_gateway_listen() -> std::net::SocketAddr {
+    let v = data_dir().ok().and_then(|d| saved_json(&d.join("settings.json")));
+    listen_of(v.as_ref())
+}
+
+fn listen_of(v: Option<&serde_json::Value>) -> std::net::SocketAddr {
+    let port = v.map(gateway_port_of).unwrap_or(DEFAULT_GATEWAY_PORT);
+    let ip = v
+        .and_then(|v| v.get("remote"))
+        .and_then(|r| r.get("listen"))
+        .and_then(|l| l.as_str())
+        .and_then(|l| l.trim().parse::<std::net::IpAddr>().ok())
+        .filter(|ip| ip.is_loopback())
+        .unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]));
+    std::net::SocketAddr::new(ip, port)
+}
+
+/// The library folder the desktop app uses for new files: `active_library` in the shared `settings.json`. `None` when the app
+/// has not picked one (it then proposes the disk with the most free space, which the command line never creates by itself).
+pub fn configured_library() -> Option<PathBuf> {
+    let v = saved_json(&data_dir().ok()?.join("settings.json"))?;
+    library_of(&v)
+}
+
+fn library_of(v: &serde_json::Value) -> Option<PathBuf> {
+    v.get("active_library").and_then(|p| p.as_str()).map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
 /// `http://127.0.0.1:<configured gateway port>`: where the desktop app's gateway (or `plinth run`) listens by default.
@@ -598,8 +633,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_cli_reads_the_gateway_port_the_app_saved() {
+    fn the_cli_defaults_follow_the_saved_library_and_bind() {
         let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("settings.json");
+        let lib = dir.path().join("my lib");
+        let store = SettingsStore::at(f.clone());
+        let mut s = Settings::default();
+        s.gateway_port = 17999;
+        s.active_library = Some(lib.clone());
+        store.save(&s).unwrap();
+        let v = saved_json(&f).unwrap();
+        assert_eq!(library_of(&v), Some(lib));
+        assert_eq!(listen_of(Some(&v)).to_string(), "127.0.0.1:17999");
+        // no file, or no library picked: nothing invented
+        assert_eq!(listen_of(None).to_string(), "127.0.0.1:17870");
+        assert_eq!(library_of(&serde_json::json!({})), None);
+        assert_eq!(library_of(&serde_json::json!({ "active_library": "  " })), None);
+        // a LAN bind saved for remote access is not taken over; a loopback one is
+        let lan = serde_json::json!({ "gateway_port": 18000, "remote": { "enabled": true, "listen": "0.0.0.0" } });
+        assert_eq!(listen_of(Some(&lan)).to_string(), "127.0.0.1:18000");
+        let lo = serde_json::json!({ "gateway_port": 18001, "remote": { "listen": "::1" } });
+        assert_eq!(listen_of(Some(&lo)).to_string(), "[::1]:18001");
+    }
+
+    #[test]
+    fn the_cli_reads_the_gateway_port_the_app_saved() {        let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("settings.json");
         assert_eq!(gateway_port_in(&f), DEFAULT_GATEWAY_PORT, "no file");
         // the file the store writes is the file the CLI reads

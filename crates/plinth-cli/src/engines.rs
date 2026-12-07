@@ -28,7 +28,7 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Args, Clone)]
 pub struct LibraryArgs {
-    /// Library root (engines, runs, downloads live under it). Also read from PLINTH_LIBRARY.
+    /// Library root (engines, runs, downloads live under it). Also read from PLINTH_LIBRARY; default: the library the Plinth app uses.
     #[arg(long, env = "PLINTH_LIBRARY")]
     library: Option<PathBuf>,
     /// Extra folder to search for an existing engine build (repeatable). Also PLINTH_ENGINE_SCAN.
@@ -79,10 +79,7 @@ impl Adapter {
 
 impl LibraryArgs {
     pub(crate) fn library(&self) -> Res<Library> {
-        match &self.library {
-            Some(p) => Ok(Library::new(p)),
-            None => Err(out::usage("no library folder: pass --library <dir> or set PLINTH_LIBRARY")),
-        }
+        Ok(Library::new(crate::defaults::library(&self.library)?))
     }
 
     fn scan_dirs(&self) -> Vec<PathBuf> {
@@ -250,9 +247,9 @@ pub struct RunArgs {
     preset: String,
     #[command(flatten)]
     lib: LibraryArgs,
-    /// Gateway address. Loopback by default; 0.0.0.0 or a LAN address needs an access key (see --access-key).
-    #[arg(long, default_value = gateway::DEFAULT_ADDR)]
-    listen: SocketAddr,
+    /// Gateway address. Default: the gateway port saved by the Plinth app (17870 unless changed there) on 127.0.0.1; 0.0.0.0 or a LAN address needs an access key (see --access-key).
+    #[arg(long)]
+    listen: Option<SocketAddr>,
     #[command(flatten)]
     remote: crate::remote::RemoteArgs,
     /// Name clients use in the `model` field.
@@ -282,10 +279,10 @@ pub struct RunArgs {
 
 #[derive(Args)]
 pub struct GatewayArgs {
-    /// Address to serve on. Loopback by default; 0.0.0.0:17870 (all adapters) or one LAN address works
+    /// Address to serve on. Default: the gateway port saved by the Plinth app (17870 unless changed there) on 127.0.0.1; 0.0.0.0:<port> (all adapters) or one LAN address works
     /// only with an access key (--access-key, PLINTH_ACCESS_KEY, or --generate-key).
-    #[arg(long, default_value = gateway::DEFAULT_ADDR)]
-    listen: SocketAddr,
+    #[arg(long)]
+    listen: Option<SocketAddr>,
     #[command(flatten)]
     remote: crate::remote::RemoteArgs,
     /// Library root: the request history goes to <library>/metrics. Also read from PLINTH_LIBRARY.
@@ -1042,7 +1039,8 @@ pub fn run_model(args: RunArgs) -> Res<u8> {
         }
         return Ok(exit::OK);
     }
-    let security = crate::remote::resolve(&args.remote, args.listen)?;
+    let listen = crate::defaults::listen(args.listen);
+    let security = crate::remote::resolve(&args.remote, listen)?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(run_async(args, p, security))
 }
@@ -1075,7 +1073,8 @@ async fn run_async(args: RunArgs, p: Prepared, security: gateway::SecurityConfig
     let lib = p.adapter.library();
     let remote = security.remote;
     let as_json = out::json();
-    let gw = Gateway::start(GatewayConfig { listen: args.listen, security, ..Default::default() }).await?;
+    let listen = crate::defaults::listen(args.listen);
+    let gw = Gateway::start(GatewayConfig { listen, security, ..Default::default() }).await?;
     // `plinth stop` (POST /plinth/v1/shutdown, this PC only) ends this process like Ctrl+C does
     let shutdown = crate::instance::install_shutdown(&gw);
     let host = Arc::new(EngineHost::new(lib.clone(), gw));
@@ -1305,11 +1304,12 @@ fn extract_text(body: &str, path: &str, stream: bool) -> (String, usize) {
 }
 
 pub fn run_gateway(args: GatewayArgs) -> Res<u8> {
-    let security = crate::remote::resolve(&args.remote, args.listen)?;
+    let listen = crate::defaults::listen(args.listen);
+    let security = crate::remote::resolve(&args.remote, listen)?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
         let cfg = GatewayConfig {
-            listen: args.listen,
+            listen,
             access_log: args.access_log.clone(),
             messages_mode: if args.translate_messages { MessagesMode::Translate } else { MessagesMode::Auto },
             security,

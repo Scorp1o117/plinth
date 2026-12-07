@@ -364,9 +364,9 @@ pub struct QuickstartArgs {
     /// Quantisation or part of a file name to use (default: the variant the probe recommends).
     #[arg(long)]
     pub variant: Option<String>,
-    /// Library root (store, models, engines). Also read from PLINTH_LIBRARY.
+    /// Library root (store, models, engines). Also read from PLINTH_LIBRARY; default: the library the Plinth app uses.
     #[arg(long, env = "PLINTH_LIBRARY")]
-    pub library: PathBuf,
+    pub library: Option<PathBuf>,
     /// Context size in tokens (default: what the probe recommends, at most --max-context).
     #[arg(long)]
     pub context: Option<u32>,
@@ -379,7 +379,7 @@ pub struct QuickstartArgs {
     /// Extra folder to search for an existing llama.cpp build (repeatable). Also PLINTH_ENGINE_SCAN.
     #[arg(long = "scan")]
     pub scan: Vec<PathBuf>,
-    /// Gateway address (default 127.0.0.1:17870). Use another port when something else already listens there.
+    /// Gateway address (default: the app's saved gateway port on 127.0.0.1, 17870 unless changed). Use another port when something else already listens there.
     #[arg(long)]
     pub listen: Option<std::net::SocketAddr>,
     /// Probe and print the plan, then stop before downloading.
@@ -409,6 +409,7 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
     use plinth_runtime::Library;
     use std::sync::Arc;
 
+    let library = crate::defaults::library(&a.library)?;
     let stream = out::json() && !a.dry_run;
     let step = |n: u32, text: String| {
         if stream {
@@ -457,7 +458,7 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
         cfg.endpoints = a.net.endpoints.iter().map(|e| e.trim_end_matches('/').to_string()).collect();
     }
     if a.dry_run {
-        let guards = out::guards(&a.library, v.total_bytes, cfg.space_reserve_bytes)?;
+        let guards = out::guards(&library, v.total_bytes, cfg.space_reserve_bytes)?;
         let ok = guards["ok"].as_bool().unwrap_or(true);
         if out::json() {
             out::print_json(json!({
@@ -472,7 +473,7 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
         return Ok(if ok { 0 } else { exit::CHECK_FAILED });
     }
 
-    step(2, format!("Downloading into {} (resumable, SHA-256 checked) ...", a.library.display()));
+    step(2, format!("Downloading into {} (resumable, SHA-256 checked) ...", library.display()));
     let last_pct = std::sync::Mutex::new((String::new(), 101u64));
     let sink = Arc::new(FnSink(move |p: &TaskProgress| {
         let pct = if p.bytes_total > 0 { p.bytes_done * 100 / p.bytes_total } else { 0 };
@@ -486,7 +487,7 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
             }
         }
     }));
-    let dl = Downloader::new(Library::open(&a.library)?, cfg, sink)?;
+    let dl = Downloader::new(Library::open(&library)?, cfg, sink)?;
     let mut first_model: Option<PathBuf> = None;
     for f in &v.files {
         let mut req = DownloadRequest::new(&repo, &f.path);
@@ -505,7 +506,7 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
     drop(rt);
 
     step(3, format!("Starting llama.cpp on {} (context {ctx}) and chatting through the gateway ...", model.display()));
-    let mut argv: Vec<std::ffi::OsString> = vec!["plinth-run".into(), model.into_os_string(), "--library".into(), a.library.clone().into_os_string(), "--context".into(), ctx.to_string().into(), "--smoke".into()];
+    let mut argv: Vec<std::ffi::OsString> = vec!["plinth-run".into(), model.into_os_string(), "--library".into(), library.clone().into_os_string(), "--context".into(), ctx.to_string().into(), "--smoke".into()];
     if let Some(l) = a.listen {
         argv.push("--listen".into());
         argv.push(l.to_string().into());

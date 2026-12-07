@@ -18,7 +18,7 @@ unless the person turned on Settings, Command line, "Add plinth to my PATH". Do 
 
 The command line and the desktop app share one `%APPDATA%\Plinth\settings.json` and one library. If the app is open,
 `plinth status --json` shows its gateway (`running: true`) and `plinth stop --model-only` unloads its model; `plinth stop`
-alone does not close the app and says so. See "Where plinth.exe is" in the full contract.
+alone does not close the app and says so. With no `--library` and no `PLINTH_LIBRARY` the commands use the app's library (the `--json` result says so in `library_used`, source `settings`), and `run`, `serve` and `gateway` listen on the app's gateway port on 127.0.0.1 (`--listen` overrides). See "Where plinth.exe is" in the full contract.
 ## Rules
 
 - Add `--json` to every command. stdout is one JSON object with `"schema": 1` (one object per line for `run`, `serve`,

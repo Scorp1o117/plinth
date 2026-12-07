@@ -191,10 +191,14 @@ try {
   saveEv('cli-stop-refused.txt', `exit ${st1.code}\n${st1.out}\n${st1.err}`);
   check('CLI: "plinth stop" does not close the desktop app: it is refused, with the --model-only hint', st1.code !== 0 && /desktop app/i.test(st1.out + st1.err) && /--model-only/.test(st1.out + st1.err), `exit ${st1.code}, ${(st1.out + st1.err).replace(/\s+/g, ' ').slice(0, 160)}`);
   check('CLI: the app and its model are still running after the refused stop', (await inv('instance_status')).instance.state === 'running' && (await fetch('http://127.0.0.1:17870/v1/models').then((r) => r.ok).catch(() => false)));
-  const sv = cli(['serve', '--library', win(lib), '--listen', '127.0.0.1:17870', '--json']);
+  const sv = cli(['serve', '--json']); // no --library, no --listen: both come from the app's settings
   saveEv('cli-serve-port-taken.txt', `exit ${sv.code}\n${sv.out}\n${sv.err}`);
-  check('CLI: "plinth serve" cannot take the app\'s port 17870 while the app runs (the address is taken), and the app is not disturbed', sv.code !== 0 && sv.code !== null && /in use|10048|only one usage|address/i.test(sv.out + sv.err) && (await inv('instance_status')).instance.state === 'running', `exit ${sv.code}, ${(sv.out + sv.err).replace(/\s+/g, ' ').slice(0, 200)}`);  const cl = cli(['models', 'list', '--json', '--library', win(lib)]); const clj = json(cl.out);
-  check('CLI: models list shows the model the app imported (same library)', cl.code === 0 && /Qwen3-0\.6B/.test(cl.out), `exit ${cl.code}`);
+  check('CLI: "plinth serve" with no flags aims at the app\'s own gateway address (127.0.0.1:17870) and cannot take it while the app runs (the address is taken), and the app is not disturbed', sv.code !== 0 && sv.code !== null && /127\.0\.0\.1:17870/.test(sv.out + sv.err) && /in use|10048|only one usage|address/i.test(sv.out + sv.err) && (await inv('instance_status')).instance.state === 'running', `exit ${sv.code}, ${(sv.out + sv.err).replace(/\s+/g, ' ').slice(0, 200)}`);
+  const cl = cli(['models', 'list', '--json']); // no --library: the app's library comes from the shared settings
+  check('CLI: models list with no --library shows the model the app imported (the app\'s library)', cl.code === 0 && /Qwen3-0\.6B/.test(cl.out), `exit ${cl.code}`);
+  const al = cli(['autoload', 'show', '--json']); const alj = json(al.out);
+  saveEv('cli-library-used.json', al.out);
+  check('CLI: the JSON result says which library it used: the app\'s, source settings', al.code === 0 && alj?.library_used?.source === 'settings' && win(String(alj?.library_used?.path)).toLowerCase() === win(lib).toLowerCase(), JSON.stringify(alj?.library_used));
   const ci = await inv('cli_info');
   check('Settings card data: cli_info gives the installed plinth.exe path and says the PATH switch is off', ci.installed === true && win(String(ci.path)).toLowerCase() === win(`${inst}/plinth.exe`).toLowerCase() && ci.on_path === false && ci.added_by_plinth === false, JSON.stringify({ installed: ci.installed, on_path: ci.on_path, added: ci.added_by_plinth }));
   check('PATH switch is off after a fresh install: the user PATH is exactly as before the proof, and nothing is recorded', samePath(envPath(), pathBefore) && !pathRecord());
