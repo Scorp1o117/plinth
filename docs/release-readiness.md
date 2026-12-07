@@ -23,6 +23,17 @@ closes the review's remaining gaps: engine update in the desktop, the top-50 sna
 | 6 | Engine update, app self-update, two languages, item-6 features | Partial (engine update only in the CLI) | **One-click engine update for all four engines is in the desktop** (Settings), proven on the **debug build** against a **local fake release server**, 46 of 46 checks (llama.cpp, PolyStrata and Basalt through the UI; not on the release build). The three non-llama.cpp engines were also updated once for real from github.com on this PC with the CLI (section 6). App self-update still has only the test-key proof and no update source |
 | 7 | Independent review, release notes | Not met | Release notes written (zh-CN and English). **Independent review of the new commit is still to do**, so this stays not met |
 
+## The full test run
+
+The full test run is `cargo test --workspace --no-fail-fast`; the release proof runs it once with `PLINTH_TEST_WIDE_BIND=1` set, next to the
+normal run whose passing count is recorded above and below. Without the variable every test that would listen on all adapters prints
+`skipped: set PLINTH_TEST_WIDE_BIND=1 (binds all adapters, Windows Firewall will ask)` and passes, so nothing listens off loopback and
+Windows Firewall never asks. The variable is opt-in because those tests (`0.0.0.0`) must act like a phone on the network; Windows
+Firewall asks once for every test executable path, and the test binaries (the desktop crate's too) carry Plinth's icon and publisher, so
+each worktree and each rebuild would ask again. The tests are not `#[ignore]`d: the ignored tests are counted separately, and these are
+ordinary passing tests. With the variable set they run, and an unanswered firewall prompt does not fail them: the requests to this PC's
+own LAN address still take the loopback path.
+
 ## 1. Installer, empty profile, onboarding
 
 Evidence from the earlier setup (`Plinth_0.1.0_x64-setup.exe`, 9,788,293 bytes, built from the packaging commit): `tools/proof-install.mjs`,

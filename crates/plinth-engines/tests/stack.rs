@@ -303,7 +303,7 @@ async fn start_up_failures_carry_the_log_tail() {
 #[tokio::test(flavor = "multi_thread")]
 async fn gateway_security_checks_and_access_log() {
     let t = tempfile::tempdir().unwrap();
-    // only loopback may be bound
+    // only loopback may be bound (the rules are checked before any socket is opened, so this refusal never binds all adapters)
     let bad = Gateway::start(GatewayConfig { listen: "0.0.0.0:0".parse().unwrap(), ..Default::default() }).await;
     assert!(matches!(bad, Err(Error::Gateway(_))));
 

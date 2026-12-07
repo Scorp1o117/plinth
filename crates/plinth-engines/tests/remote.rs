@@ -75,8 +75,10 @@ async fn remote_mode_never_starts_without_a_key() {
     // an address that is not one of this PC's is refused even with a key
     let r = Gateway::start(GatewayConfig { listen: "203.0.113.9:0".parse().unwrap(), security: SecurityConfig::remote_with_key(KEY), ..Default::default() }).await;
     assert!(matches!(r, Err(Error::Gateway(_))));
-    // with a key, 0.0.0.0 is fine
-    let g = Gateway::start(GatewayConfig { listen: "0.0.0.0:0".parse().unwrap(), security: SecurityConfig::remote_with_key(KEY), ..Default::default() }).await.unwrap();
+    // with a key, remote mode starts. Loopback shows it without a wide bind; the wide case is in the opt-in tests
+    // (the rules are checked before any socket is opened, so the refusals above never bound all adapters).
+    let g = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), security: SecurityConfig::remote_with_key(KEY), ..Default::default() }).await.unwrap();
+    assert!(g.remote_enabled());
     g.shutdown().await;
 }
 
@@ -227,6 +229,7 @@ async fn the_body_limit_answers_413_before_the_engine_sees_anything() {
 /// phone on the network looks to the gateway.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_on_the_lan_address_is_remote_and_management_stays_local() {
+    let Some(()) = wide_bind() else { return };
     let Some(lan) = plinth_engines::net::lan_ipv4_addresses().into_iter().find(|a| a.recommended()) else {
         eprintln!("no LAN address on this machine; skipped");
         return;
@@ -428,6 +431,7 @@ async fn the_history_is_written_to_disk_and_survives_a_restart() {
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remote_gateway_holds_its_port_exclusively_and_can_restart_on_it() {
+    let Some(()) = wide_bind() else { return };
     let cfg = || GatewayConfig { listen: "0.0.0.0:0".parse().unwrap(), security: SecurityConfig::remote_with_key(KEY), ..Default::default() };
     let g = Gateway::start(cfg()).await.unwrap();
     let port = g.addr().port();
@@ -593,14 +597,14 @@ async fn rebind_turns_remote_access_on_and_off_and_the_model_keeps_running() {
     assert_eq!(status_of(&c, &base, None).await.unwrap(), 200);
     let first = h.gateway.addr();
 
-    // on: another address, a key is now needed, the old port is closed
-    let wide = h.gateway.rebind(rebind_probe("0.0.0.0:0"), SecurityConfig::remote_with_key(KEY)).await.unwrap();
-    assert!(wide.ip().is_unspecified() && wide.port() != first.port());
-    assert_eq!(h.gateway.addr(), wide);
+    // on: another port, a key is now needed, the old port is closed (the move to a wide address is opt-in, elsewhere)
+    let keyed = h.gateway.rebind(rebind_probe("127.0.0.1:0"), SecurityConfig::remote_with_key(KEY)).await.unwrap();
+    assert!(keyed.ip().is_loopback() && keyed.port() != first.port());
+    assert_eq!(h.gateway.addr(), keyed);
     assert!(h.gateway.remote_enabled());
-    let wide_base = format!("http://127.0.0.1:{}", wide.port());
-    assert_eq!(status_of(&c, &wide_base, None).await.unwrap(), 401);
-    assert_eq!(status_of(&c, &wide_base, Some(KEY)).await.unwrap(), 200);
+    let keyed_base = format!("http://127.0.0.1:{}", keyed.port());
+    assert_eq!(status_of(&c, &keyed_base, None).await.unwrap(), 401);
+    assert_eq!(status_of(&c, &keyed_base, Some(KEY)).await.unwrap(), 200);
     assert!(status_of(&c, &base, None).await.is_err(), "the old port no longer answers");
     // the engine process was not touched
     assert_eq!(h.supervisor.status().await.unwrap().pid, pid);
@@ -612,7 +616,7 @@ async fn rebind_turns_remote_access_on_and_off_and_the_model_keeps_running() {
     assert!(!h.gateway.remote_enabled());
     let narrow_base = format!("http://127.0.0.1:{}", narrow.port());
     assert_eq!(status_of(&c, &narrow_base, None).await.unwrap(), 200);
-    assert!(status_of(&c, &wide_base, None).await.is_err());
+    assert!(status_of(&c, &keyed_base, None).await.is_err());
     assert_eq!(h.supervisor.status().await.unwrap().pid, pid);
     // the status route reports the new address
     let v: Value = c.get(format!("{narrow_base}/plinth/v1/status")).send().await.unwrap().json().await.unwrap();
@@ -620,21 +624,12 @@ async fn rebind_turns_remote_access_on_and_off_and_the_model_keeps_running() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rebind_keeps_the_port_when_only_the_address_changes_and_a_failed_rebind_changes_nothing() {
+async fn a_failed_rebind_changes_nothing_and_the_same_address_only_swaps_the_settings() {
     let t = tempfile::tempdir().unwrap();
     let (h, base) = host(t.path(), "127.0.0.1:0", SecurityConfig::default()).await;
     run(&h, FakeAdapter::new(&h.library, "alpha")).await;
     let c = client();
-    let port = h.gateway.addr().port();
-
-    // 127.0.0.1:P -> 0.0.0.0:P: Windows refuses two listeners on one port, so the old one closes first
-    let wide = h.gateway.rebind(rebind_probe(&format!("0.0.0.0:{port}")), SecurityConfig::remote_with_key(KEY)).await.unwrap();
-    assert_eq!(wide.port(), port);
-    assert_eq!(status_of(&c, &base, None).await.unwrap(), 401);
-    assert_eq!(status_of(&c, &base, Some(KEY)).await.unwrap(), 200);
-    let narrow = h.gateway.rebind(rebind_probe(&format!("127.0.0.1:{port}")), SecurityConfig::default()).await.unwrap();
-    assert_eq!((narrow.port(), narrow.ip().is_loopback()), (port, true));
-    assert_eq!(status_of(&c, &base, None).await.unwrap(), 200);
+    let narrow = h.gateway.addr();
 
     // refused: a port someone else holds. The gateway stays where it was, with its old settings.
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -653,10 +648,31 @@ async fn rebind_keeps_the_port_when_only_the_address_changes_and_a_failed_rebind
     let same = h.gateway.rebind(narrow, SecurityConfig::remote_with_key(KEY)).await.unwrap();
     assert_eq!(same, narrow);
     assert_eq!(status_of(&c, &base, None).await.unwrap(), 401);
+    assert_eq!(status_of(&c, &base, Some(KEY)).await.unwrap(), 200);
+}
+
+/// On Windows two listeners cannot share one port, so a move from `127.0.0.1:P` to `0.0.0.0:P` closes the old listener
+/// first and still keeps the port. Opt-in: it binds all adapters (see `wide_bind`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebind_that_only_widens_the_address_keeps_the_port() {
+    let Some(()) = wide_bind() else { return };
+    let t = tempfile::tempdir().unwrap();
+    let (h, base) = host(t.path(), "127.0.0.1:0", SecurityConfig::default()).await;
+    run(&h, FakeAdapter::new(&h.library, "alpha")).await;
+    let c = client();
+    let port = h.gateway.addr().port();
+    let wide = h.gateway.rebind(rebind_probe(&format!("0.0.0.0:{port}")), SecurityConfig::remote_with_key(KEY)).await.unwrap();
+    assert_eq!((wide.port(), wide.ip().is_unspecified()), (port, true));
+    assert_eq!(status_of(&c, &base, None).await.unwrap(), 401);
+    assert_eq!(status_of(&c, &base, Some(KEY)).await.unwrap(), 200);
+    let narrow = h.gateway.rebind(rebind_probe(&format!("127.0.0.1:{port}")), SecurityConfig::default()).await.unwrap();
+    assert_eq!((narrow.port(), narrow.ip().is_loopback()), (port, true));
+    assert_eq!(status_of(&c, &base, None).await.unwrap(), 200);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refusing_remote_turns_other_devices_away_before_the_key_is_looked_at_and_a_rebind_lifts_it() {
+    let Some(()) = wide_bind() else { return };
     let gw = Gateway::start(GatewayConfig { listen: "0.0.0.0:0".parse().unwrap(), security: SecurityConfig::remote_with_key(KEY), ..Default::default() }).await.unwrap();
     let addr = gw.addr();
     let local = format!("http://127.0.0.1:{}", addr.port());
@@ -684,6 +700,7 @@ async fn refusing_remote_turns_other_devices_away_before_the_key_is_looked_at_an
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_move_to_this_pc_that_cannot_bind_leaves_the_gateway_closed_and_never_returns_to_the_remote_address() {
+    let Some(()) = wide_bind() else { return };
     let gw = Gateway::start(GatewayConfig { listen: "0.0.0.0:0".parse().unwrap(), security: SecurityConfig::remote_with_key(KEY), ..Default::default() }).await.unwrap();
     let port = gw.addr().port();
     let local = format!("http://127.0.0.1:{port}");
