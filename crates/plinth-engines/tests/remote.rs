@@ -31,13 +31,8 @@ fn fast() -> StartOptions {
     StartOptions { ready_timeout: Duration::from_secs(30), poll_interval: Duration::from_millis(50) }
 }
 
-/// Sends the local management token (state-changing management calls need it from this PC).
+/// A plain client. What changes something on the management API goes through [`signed`].
 fn client() -> reqwest::Client {
-    client_with_token()
-}
-
-/// A client without the token: any other program on this PC.
-fn client_without_token() -> reqwest::Client {
     plinth_engines::download::http_client_builder().no_proxy().build().unwrap()
 }
 
@@ -146,12 +141,12 @@ async fn management_is_split_from_inference() {
 
     // an unknown or path-escaping model is refused before anything runs
     for id in ["../../etc/passwd", "C:/Windows/x.gguf", "/abs.gguf", "acme/missing.gguf"] {
-        let r = c.post(format!("{base}/plinth/v1/models/load")).bearer_auth(KEY).json(&json!({"model": id})).send().await.unwrap();
+        let r = signed(&c, &base, "POST", "/plinth/v1/models/load", Some(&json!({"model": id}))).await.bearer_auth(KEY).send().await.unwrap();
         assert!(r.status() == 400 || r.status() == 404, "{id}: {}", r.status());
     }
 
     // stop works and the state follows
-    let r = c.post(format!("{base}/plinth/v1/stop")).bearer_auth(KEY).send().await.unwrap();
+    let r = signed(&c, &base, "POST", "/plinth/v1/stop", None).await.bearer_auth(KEY).send().await.unwrap();
     assert_eq!(r.status(), 200);
     let t0 = Instant::now();
     while h.metrics.model_status().state != ModelState::Idle && t0.elapsed() < Duration::from_secs(5) {
@@ -172,13 +167,13 @@ async fn shutdown_asks_the_host_to_stop_and_answers_501_when_nobody_listens() {
     let v: Value = c.get(format!("{base}/plinth/v1/status")).send().await.unwrap().json().await.unwrap();
     assert_eq!(v["pid"], std::process::id(), "{v}");
     // nothing hooked in: the route does not pretend
-    assert_eq!(c.post(format!("{base}/plinth/v1/shutdown")).send().await.unwrap().status(), 501);
+    assert_eq!(signed(&c, &base, "POST", "/plinth/v1/shutdown", None).await.send().await.unwrap().status(), 501);
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let h2 = hits.clone();
     h.gateway.set_shutdown_hook(Some(Arc::new(move || {
         h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     })));
-    let r = c.post(format!("{base}/plinth/v1/shutdown")).send().await.unwrap();
+    let r = signed(&c, &base, "POST", "/plinth/v1/shutdown", None).await.send().await.unwrap();
     assert_eq!(r.status(), 200);
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["stopping"], true, "{v}");

@@ -8,8 +8,9 @@
 //! * By default only loopback addresses can be bound, requests with a foreign `Host` or a non-local
 //!   `Origin` are refused (DNS rebinding and drive-by browser pages).
 //! * The management API (`/plinth/v1/...`) takes browser requests only from the app's own origin (`tauri.localhost`), not
-//!   from other localhost ports, and every request that changes something needs the Windows user's local management token
-//!   (header `x-plinth-local-token`, see [`plinth_runtime::local_token`]) also from this PC. Reading status stays open on loopback.
+//!   from other localhost ports, and every request that changes something needs a proof that the caller knows the Windows user's
+//!   local management token (header `x-plinth-local-proof`, answered from a challenge, see [`plinth_runtime::local_peer`]; the
+//!   token itself is never sent) also from this PC. Reading status stays open on loopback.
 //! * **Remote access** is an opt-in ([`SecurityConfig`], see [`security`]): the gateway may then
 //!   listen on `0.0.0.0` or one local interface address, every request needs the access key, and
 //!   the management API (`/plinth/v1/...`) stays loopback-only unless separately enabled with its own key.
@@ -167,6 +168,8 @@ struct GwState {
     shutdown_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// See [`GatewayConfig::local_token`]. Kept apart from `security`, so changing remote access never drops it.
     local_token: RwLock<Option<LocalToken>>,
+    /// The challenges handed out to programs on this PC that want to change something (see [`plinth_runtime::local_peer`]).
+    challenges: plinth_runtime::local_peer::Challenges,
     /// Inference requests being served now, and when the last one started or ended (for the idle timer).
     in_flight: AtomicU64,
     last_activity: Mutex<Instant>,
@@ -267,6 +270,7 @@ impl Gateway {
             management: RwLock::new(None),
             shutdown_hook: RwLock::new(None),
             local_token: RwLock::new(cfg.local_token.clone()),
+            challenges: plinth_runtime::local_peer::Challenges::default(),
             in_flight: AtomicU64::new(0),
             last_activity: Mutex::new(Instant::now()),
         });
@@ -511,6 +515,12 @@ impl Gateway {
     /// Sets (or removes) the local management token after the gateway started. See [`GatewayConfig::local_token`].
     pub fn set_local_token(&self, t: Option<LocalToken>) {
         *self.state.local_token.write().unwrap() = t;
+    }
+
+    /// How long a challenge for a state-changing request stays valid (30 s). Tests use a short time.
+    #[doc(hidden)]
+    pub fn set_challenge_ttl(&self, ttl: Duration) {
+        self.state.challenges.set_ttl(ttl);
     }
 
     /// Starts a new access log file (append mode). `None` turns logging off.
@@ -892,6 +902,20 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
         }
     }
 
+    // The challenge of a program on this PC that wants to change something (see `plinth_runtime::local_peer`). It carries no
+    // credentials and is answered before any key check, so no key is ever sent to a listener that has not proved itself.
+    if method == Method::GET && path == plinth_runtime::local_peer::CHALLENGE_PATH && from_this_pc {
+        let Some(token) = st.local_token.read().unwrap().clone() else {
+            g.entry.auth = Some("denied");
+            return openai_error(503, Coded::new(Code::NotImplementedHere).with("what", "changing anything through the management API (this program has no local management token)"), "changing anything through the management API is not available: this program has no local management token", "not_implemented", &mut g);
+        };
+        let nonce = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("c=")));
+        return match nonce.and_then(|c| st.challenges.issue(&token, c, Instant::now())) {
+            Some(i) => json_response(200, json!({ "server_nonce": i.server_nonce, "server_proof": i.server_proof, "expires_in": i.expires_in_secs }), &mut g),
+            None => openai_error(400, Coded::new(Code::InvalidRequest).with("detail", "c must be 32 random bytes, base64url"), "c must be 32 random bytes, base64url", "invalid_request", &mut g),
+        };
+    }
+
     // access control (a CORS preflight carries no credentials and gets no data)
     if method != Method::OPTIONS {
         match security::decide(&sec, &st.limiter, peer.ip(), class, &headers, Instant::now()) {
@@ -924,24 +948,6 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
             }
         }
     }
-    // Anything that changes something through the management API needs the Windows user's own token, from this PC too: any
-    // program on the PC can reach 127.0.0.1, only this user's programs can read the token. Another device uses the management
-    // key (checked above) and never needs the token. Reading status stays open on this PC.
-    if method != Method::OPTIONS && class == RouteClass::Management && from_this_pc && changes_state(&method) {
-        let expected = st.local_token.read().unwrap().clone();
-        let presented = headers.get(plinth_runtime::local_token::HEADER).and_then(|v| v.to_str().ok());
-        match (expected, presented) {
-            (None, _) => {
-                g.entry.auth = Some("denied");
-                return openai_error(503, Coded::new(Code::NotImplementedHere).with("what", "changing anything through the management API (this program has no local management token)"), "changing anything through the management API is not available: this program has no local management token", "not_implemented", &mut g);
-            }
-            (Some(t), Some(p)) if plinth_runtime::local_token::matches(t.expose(), p.trim()) => {}
-            _ => {
-                g.entry.auth = Some("failed");
-                return openai_error(401, Coded::new(Code::LocalTokenRequired), "this request changes something and needs the local management token of the Windows user who runs Plinth (header x-plinth-local-token)", "unauthorized", &mut g);
-            }
-        }
-    }
     // body size, before anything is read
     let declared = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     let limit = if class == RouteClass::Management { MAX_MANAGEMENT_BODY } else { sec.max_body_bytes };
@@ -949,7 +955,30 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
         return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", &mut g);
     }
 
-    let mut resp = route(&st, g, method, &path, &query, &headers, req.into_body(), limit, admitted).await;
+    // Anything that changes something through the management API needs proof that the caller knows the Windows user's local
+    // management token, from this PC too: any program on the PC can reach 127.0.0.1, only this user's programs can read the
+    // token. The proof answers a challenge, is bound to this method, path and body, and works once; the token itself is never
+    // sent. Another device uses the management key (checked above) and needs no proof. Reading status stays open on this PC.
+    let mut body = req.into_body();
+    if method != Method::OPTIONS && class == RouteClass::Management && from_this_pc && changes_state(&method) {
+        let Some(token) = st.local_token.read().unwrap().clone() else {
+            g.entry.auth = Some("denied");
+            return openai_error(503, Coded::new(Code::NotImplementedHere).with("what", "changing anything through the management API (this program has no local management token)"), "changing anything through the management API is not available: this program has no local management token", "not_implemented", &mut g);
+        };
+        // the proof covers the body, so it is read here and handed on
+        let bytes = match axum::body::to_bytes(body, limit).await {
+            Ok(b) => b,
+            Err(_) => return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", &mut g),
+        };
+        let proof = headers.get(plinth_runtime::local_peer::PROOF_HEADER).and_then(|v| v.to_str().ok());
+        if let Err(why) = st.challenges.check(&token, proof, method.as_str(), &format!("{path}{query}"), &bytes, Instant::now()) {
+            g.entry.auth = Some("failed");
+            return openai_error(401, Coded::new(Code::LocalTokenRequired), &format!("this request changes something and needs proof that it comes from the Windows user who runs Plinth ({}); use the Plinth app or the plinth command of that user", why.reason()), "unauthorized", &mut g);
+        }
+        body = Body::from(bytes);
+    }
+
+    let mut resp = route(&st, g, method, &path, &query, &headers, body, limit, admitted).await;
     if let Some(o) = origin {
         let h = resp.headers_mut();
         if let Ok(v) = HeaderValue::from_str(&o) {

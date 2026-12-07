@@ -344,6 +344,9 @@ fn a_local_url_with_user_info_path_or_query_is_refused_without_echoing_it() {
 fn fake_desktop_gateway(port: u16) -> std::thread::JoinHandle<()> {
     use std::io::Write;
     let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    // the app's gateway knows the user's token, so it can answer the challenge `plinth stop` starts with
+    let token = fixture_token();
+    let challenges = plinth_runtime::local_peer::Challenges::default();
     std::thread::spawn(move || {
         for _ in 0..4 {
             let Ok((mut c, _)) = l.accept() else { return };
@@ -351,15 +354,111 @@ fn fake_desktop_gateway(port: u16) -> std::thread::JoinHandle<()> {
             let n = c.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
             let (code, body) = if req.starts_with("GET /plinth/v1/status") {
-                ("200 OK", r#"{"uptime_secs":5,"pid":4242,"listen":"127.0.0.1:0","model":{"state":"running","alias":"fake","engine":"llama_cpp","pid":1,"requests_in_flight":0,"requests_total":0}}"#)
+                ("200 OK", r#"{"uptime_secs":5,"pid":4242,"listen":"127.0.0.1:0","model":{"state":"running","alias":"fake","engine":"llama_cpp","pid":1,"requests_in_flight":0,"requests_total":0}}"#.to_string())
+            } else if let Some(rest) = req.strip_prefix("GET /plinth/v1/auth/challenge?c=") {
+                let nonce = rest.split_whitespace().next().unwrap_or("");
+                let i = challenges.issue(&fixture_token(), nonce, Instant::now()).expect("a valid client nonce");
+                ("200 OK", serde_json::json!({"server_nonce": i.server_nonce, "server_proof": i.server_proof, "expires_in": 30}).to_string())
             } else if req.starts_with("POST /plinth/v1/shutdown") {
-                ("501 Not Implemented", r#"{"error":{"code":"unavailable","message":"stopping the program is not available here"}}"#)
+                assert!(req.to_ascii_lowercase().contains("x-plinth-local-proof:"), "the request carries a proof: {req}");
+                assert!(!req.contains(token.expose()), "the token itself is never sent");
+                ("501 Not Implemented", r#"{"error":{"code":"unavailable","message":"stopping the program is not available here"}}"#.to_string())
             } else {
-                ("404 Not Found", "{}")
+                ("404 Not Found", "{}".to_string())
             };
             let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         }
     })
+}
+
+/// The token of the throw-away profile the tests run in (`PLINTH_DATA_DIR` set: Credential Manager prefix `Plinth-fixture`),
+/// created when there is none, like the app or `plinth serve` would on their first start.
+fn fixture_token() -> plinth_runtime::local_token::LocalToken {
+    plinth_runtime::local_token::load_or_create(&plinth_runtime::secrets::CredentialStore::new("Plinth-fixture")).unwrap()
+}
+
+/// A listener on a free port that records every request head and body it gets and answers each with `answer(head)`, a complete
+/// HTTP response. It stands for whatever else may listen on the gateway's port.
+fn capture_listener(answer: impl Fn(&str) -> String + Send + 'static) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::Write;
+    let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let s2 = seen.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut c, _)) = l.accept() {
+            c.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            let mut buf = [0u8; 8192];
+            let n = c.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            s2.lock().unwrap().push(req.clone());
+            let _ = c.write_all(answer(&req).as_bytes());
+        }
+    });
+    (port, seen)
+}
+
+fn json_reply(status: &str, body: &str) -> String {
+    format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+}
+
+/// Something else listens on the gateway's port. It answers the challenge with a proof it cannot have (it does not know the
+/// token). The command line must send it nothing but the challenge, no token, no key, and say what is wrong.
+#[test]
+fn a_listener_that_cannot_prove_it_knows_the_token_gets_the_challenge_and_nothing_else() {
+    let token = fixture_token();
+    let nonce = |b: u8| plinth_runtime::settings::base64url(&[b; 32]);
+    let wrong = json_reply("200 OK", &serde_json::json!({"server_nonce": nonce(1), "server_proof": nonce(2), "expires_in": 30}).to_string());
+    for cmd in [vec!["status"], vec!["stop"], vec!["stop", "--model-only"], vec!["bench", "run"]] {
+        let wrong = wrong.clone();
+        let (port, seen) = capture_listener(move |_| wrong.clone());
+        let url = format!("http://127.0.0.1:{port}");
+        let mut args = cmd.clone();
+        args.extend(["--url", &url, "--key", "hunter2-management-key", "--json"]);
+        let o = finish(command(&args).env("PLINTH_DATA_DIR", scratch("peer-data")));
+        assert_ne!(o.code, 0, "{cmd:?}: {}{}", o.stdout, o.stderr);
+        let e = o.error();
+        assert_eq!(e["error"]["code"], "local_peer_unverified", "{cmd:?}: {e}");
+        assert!(e["error"]["message"].as_str().unwrap().contains("Something else is listening"), "{e}");
+        std::thread::sleep(Duration::from_millis(300));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{cmd:?}: only the challenge reaches it: {seen:?}");
+        assert!(seen[0].starts_with("GET /plinth/v1/auth/challenge?c="), "{}", seen[0]);
+        let all = seen.join("\n").to_ascii_lowercase();
+        for secret in [token.expose().to_ascii_lowercase(), "hunter2".into(), "authorization".into(), "x-plinth-local".into()] {
+            assert!(!all.contains(&secret), "{cmd:?}: {secret} reached the listener: {all}");
+        }
+        let shown = format!("{}{}", o.stdout, o.stderr);
+        assert!(!shown.contains(token.expose()) && !shown.contains("hunter2"), "{shown}");
+    }
+}
+
+/// A listener that redirects to another port: nothing follows, so the other port hears nothing, and nothing secret is sent.
+#[test]
+fn a_redirect_from_the_management_address_is_not_followed() {
+    let token = fixture_token();
+    let (target, target_seen) = capture_listener(|_| json_reply("200 OK", "{}"));
+    for status in ["301 Moved Permanently", "302 Found", "307 Temporary Redirect", "308 Permanent Redirect"] {
+        let to = format!("http://127.0.0.1:{target}/plinth/v1/status");
+        let (port, seen) = capture_listener(move |_| format!("HTTP/1.1 {status}\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let url = format!("http://127.0.0.1:{port}");
+        for cmd in [vec!["status"], vec!["stop"], vec!["bench", "run"]] {
+            let mut args = cmd.clone();
+            args.extend(["--url", &url, "--key", "hunter2-management-key", "--json"]);
+            let o = finish(command(&args).env("PLINTH_DATA_DIR", scratch("redirect-data")));
+            assert_ne!(o.code, 0, "{status} {cmd:?}: {}{}", o.stdout, o.stderr);
+            let shown = format!("{}{}", o.stdout, o.stderr);
+            assert!(!shown.contains(token.expose()) && !shown.contains("hunter2"), "{shown}");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        // `status --key` is a plain read: it carries the management key to the address it was told to use, and only there
+        let all = seen.lock().unwrap().join("\n").to_ascii_lowercase();
+        assert!(!all.contains(&token.expose().to_ascii_lowercase()) && !all.contains("x-plinth-local"), "{all}");
+    }
+    assert!(target_seen.lock().unwrap().is_empty(), "the redirect target got a request: {:?}", target_seen.lock().unwrap());
 }
 
 #[test]
@@ -440,16 +539,36 @@ fn with_no_flags_the_cli_uses_the_apps_library_and_says_which() {
     assert_ne!(o.code, 64, "the library must not be reported missing: {}{}", o.stdout, o.stderr);
 }
 
-/// One plain HTTP POST to `127.0.0.1:<port>`, the way any other program on this PC could send it. The status code.
-fn raw_post(port: u16, path: &str, token: Option<&str>) -> u16 {
+/// One plain HTTP request to `127.0.0.1:<port>`, the way any other program on this PC could send it. The status code and the
+/// body. `header` is one extra header line (name, value).
+fn raw_request(port: u16, method: &str, target: &str, header: Option<(&str, &str)>, body: &str) -> (u16, String) {
     use std::io::Write;
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    let tok = token.map(|t| format!("x-plinth-local-token: {t}\r\n")).unwrap_or_default();
-    write!(s, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{tok}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+    let extra = header.map(|(n, v)| format!("{n}: {v}\r\n")).unwrap_or_default();
+    write!(s, "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     let mut buf = String::new();
     let _ = s.read_to_string(&mut buf);
-    buf.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+    let status = buf.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, buf.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
+}
+
+fn raw_post(port: u16, path: &str, header: Option<(&str, &str)>) -> u16 {
+    raw_request(port, "POST", path, header, "{}").0
+}
+
+/// What the user's own program does: ask for a challenge, check the gateway's proof, send the request with its proof.
+fn proven_post(port: u16, path: &str, token: &plinth_runtime::local_token::LocalToken) -> u16 {
+    use plinth_runtime::local_peer::{base64url_decode, client_proof, server_proof};
+    let cn = [9u8; 32];
+    let (st, body) = raw_request(port, "GET", &format!("/plinth/v1/auth/challenge?c={}", plinth_runtime::settings::base64url(&cn)), None, "");
+    assert_eq!(st, 200, "{body}");
+    assert!(!body.contains(token.expose()), "the challenge shows the token");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let sn: [u8; 32] = base64url_decode(v["server_nonce"].as_str().unwrap()).unwrap().try_into().unwrap();
+    assert_eq!(base64url_decode(v["server_proof"].as_str().unwrap()).unwrap(), server_proof(token, &cn, &sn), "the gateway proves it knows the token");
+    let proof = format!("{}.{}", plinth_runtime::settings::base64url(&sn), plinth_runtime::settings::base64url(&client_proof(token, &sn, &cn, "POST", path, b"{}")));
+    raw_post(port, path, Some(("x-plinth-local-proof", &proof)))
 }
 
 /// Reads stdout lines until the `ready` event.
@@ -488,8 +607,9 @@ fn serve_with_no_flags_listens_on_the_apps_port_and_uses_its_library() {
     assert!(!ready.to_string().contains(&token), "the ready event must not print the token");
     assert_eq!(raw_post(port, "/plinth/v1/autoload", None), 401);
     assert_eq!(raw_post(port, "/plinth/v1/shutdown", None), 401);
-    assert_eq!(raw_post(port, "/plinth/v1/stop", Some("not-the-token-0123456789-abcdefghijklmnop")), 401);
-    assert_eq!(raw_post(port, "/plinth/v1/autoload", Some(&token)), 200);
+    assert_eq!(raw_post(port, "/plinth/v1/stop", Some(("x-plinth-local-proof", "not-a-proof"))), 401);
+    assert_eq!(raw_post(port, "/plinth/v1/stop", Some(("x-plinth-local-token", &token))), 401, "the token itself is no longer accepted");
+    assert_eq!(proven_post(port, "/plinth/v1/autoload", &plinth_runtime::local_token::LocalToken::parse(&token).unwrap()), 200);
     // `plinth status` with no flags finds it on that port, then `plinth stop` ends it
     let o = finish(command(&["status", "--json"]).env("PLINTH_DATA_DIR", &data));
     assert_eq!(o.code, 0, "{}", o.stderr);

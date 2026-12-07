@@ -26,18 +26,34 @@ Plinth runs as you, on your PC, and opens a local HTTP gateway (`127.0.0.1:17870
 
 | Who | Inference API (`/v1/...`) | Management API: reads (`/plinth/v1/status`, `/models`, `/metrics`) | Management API: anything that changes something |
 |---|---|---|---|
-| You (the Windows user who runs Plinth): the app, `plinth.exe` | yes | yes | yes, with your local management token |
-| **Another Windows user on the same PC**, or a program running as another account | yes while Remote access is off (any local TCP client can reach loopback; nothing in the request says who sent it) | yes | **no**: `401` without the token, which they cannot read |
+| You (the Windows user who runs Plinth): the app, `plinth.exe` | yes | yes | yes, by proving that you know your local management token |
+| **Another Windows user on the same PC**, or a program running as another account | yes while Remote access is off (any local TCP client can reach loopback; nothing in the request says who sent it) | yes | **no**: `401` without a proof of the token, which they cannot read. If they take the port while Plinth is not running, `plinth` refuses to talk to them (below) |
 | Another program running as you | yes | yes | yes, if it reads your Credential Manager. This is the boundary: a program that already runs as you can do what you can. Out of scope. |
-| A web page in your browser (any origin) | only pages on `localhost` / `127.0.0.1`; other origins get `403` | only the app's own origin (`tauri.localhost`) | only the app's own origin, and still with the token |
+| A web page in your browser (any origin) | only pages on `localhost` / `127.0.0.1`; other origins get `403` | only the app's own origin (`tauri.localhost`) | only the app's own origin, and still with a proof of the token |
 | A web page on another localhost port (a dev server, a chat web UI) | yes, as before | `403` | `403` |
 | Another device on the network | only with Remote access on, and the access key | only with remote management on, and the management key | the same, with the management key. `shutdown` is never remote. |
 
 What the **local management token** is: 32 random bytes created on first start and stored in Windows Credential Manager, which
 only your Windows user can read. Stopping the program, unloading or loading a model, changing settings, profiles, auto-load or
-running the speed test all need it, also from this PC. It is sent in the header `x-plinth-local-token` by the app and the
-command line, never printed, never written to a log, a diagnostics bundle or `settings.json`. The remote access key and the
-management key are separate secrets for other devices; the token does not replace them.
+running the speed test all need a proof that the caller knows it, also from this PC. The token itself **never goes over the
+wire**, not even to 127.0.0.1, and is never printed, never written to a log, a diagnostics bundle or `settings.json`. The
+remote access key and the management key are separate secrets for other devices; the token does not replace them.
+
+How the proof works, and why: a long-lived secret sent as a header goes to whoever listens on the port. While Plinth is not
+running, another Windows user can bind `127.0.0.1:17870` and wait for `plinth stop`. So both sides prove it, in a challenge
+that carries no credential: `GET /plinth/v1/auth/challenge?c=<32 random bytes>` returns a single-use server nonce (30 s, at
+most 256 open) and `HMAC-SHA256(token, "plinth-server-v1" | client nonce | server nonce)`. The command line or the app checks
+that proof first. If it is wrong, it stops, sends nothing else (no key, no body) and reports `local_peer_unverified`: something
+else is listening on that port. Only then does the request go out, with `x-plinth-local-proof` =
+`<server nonce>.<HMAC-SHA256(token, "plinth-client-v1" | server nonce | client nonce | METHOD | path?query | SHA-256(body))>`.
+The gateway checks it and uses the nonce up, so a recorded request cannot be replayed, and a proof made for one request is
+useless for any other path, method, query or body. The management key is checked the same way: a request that carries it (a read such as `plinth status --key` included) goes out
+only after the gateway has passed the challenge. Every client of the management API (the command line and the app) follows
+no redirects and uses no proxy.
+
+What this does not give you: the proof is not encryption. A program that sits between you and a real gateway can still read
+the traffic and pass the one request you made on once (it cannot make another, and it never learns the token). Another program
+that runs as you can read your Credential Manager entry, which is out of scope.
 
 What is **not** protected: the inference API on loopback while Remote access is off. Another Windows user on the same PC can
 send chat requests to the model you loaded (they use your GPU, they cannot read your files or change your settings). If that

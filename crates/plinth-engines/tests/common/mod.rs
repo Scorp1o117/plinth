@@ -326,9 +326,15 @@ pub fn local_token() -> plinth_runtime::local_token::LocalToken {
     plinth_runtime::local_token::LocalToken::parse(LOCAL_TOKEN).unwrap()
 }
 
-/// An HTTP client that sends [`LOCAL_TOKEN`] with every request, like the app and the command line do.
-pub fn client_with_token() -> reqwest::Client {
-    let mut h = reqwest::header::HeaderMap::new();
-    h.insert(plinth_runtime::local_token::HEADER, reqwest::header::HeaderValue::from_static(LOCAL_TOKEN));
-    plinth_engines::download::http_client_builder().no_proxy().default_headers(h).build().unwrap()
+/// A request that changes something on the management API of the gateway at `base` (`http://127.0.0.1:<port>`), made the way the
+/// app and the command line make it: the gateway proves that it knows [`LOCAL_TOKEN`] first, and the request carries a proof
+/// bound to this method, target (path and query) and body. The token itself is not sent. The caller adds a key and sends it.
+pub async fn signed(c: &reqwest::Client, base: &str, method: &str, target: &str, body: Option<&serde_json::Value>) -> reqwest::RequestBuilder {
+    let bytes = body.map(|v| serde_json::to_vec(v).unwrap()).unwrap_or_default();
+    let proof = plinth_runtime::local_peer::prove(c, base, &local_token(), method, target, &bytes).await.unwrap_or_else(|e| panic!("{e}"));
+    let rb = c.request(method.parse().unwrap(), format!("{base}{target}")).header(plinth_runtime::local_peer::PROOF_HEADER, proof);
+    match body {
+        Some(_) => rb.header("content-type", "application/json").body(bytes),
+        None => rb,
+    }
 }
