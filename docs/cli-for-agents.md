@@ -24,7 +24,9 @@ Find the program in this order and keep the first hit:
 
 The desktop app shows the same path in Settings, Command line, with a copy button. Then call it by the full path:
 `& $plinth hw --json`. The "Add plinth to my PATH" switch edits only the user's PATH (`HKCU\Environment`), is off by default, and
-uninstalling Plinth removes the entry again if the app added it.
+uninstalling Plinth removes the entry again if the app added it. The app records the exact entry it appended
+(`HKCU\Software\SC117\Plinth\CliPathEntry`) before it writes the PATH, and turning the switch off, or uninstalling, removes only that
+entry: an entry you put there yourself stays, even when it names the same folder, and every other entry keeps its place.
 
 The CLI and the desktop app are one installation, not two. They read and write the same `%APPDATA%\Plinth\settings.json`
 (library folders, mirrors, proxy, gateway port, remote switch) and use the same Credential Manager entries for the Hugging Face
@@ -198,7 +200,8 @@ starts the gateway with no model; a request that names a model with auto-load `a
     plinth metrics live --count 3 --json            # three samples, one JSON object per line
     plinth metrics history --library D:\Plinth --json --since 1h
 
-**Status and stop.** Both talk to the management API of the gateway on this PC (default `http://127.0.0.1:17870`).
+**Status and stop.** Both talk to the management API of the gateway on this PC (default `http://127.0.0.1:17870`). `--url` takes
+a clean origin only (see "Local only" below). `stop` sends the local management token by itself.
 
     plinth status --json                   # exit 0 and running:true, or exit 3 and running:false
     plinth stop --json                     # asks the process to shut down, waits until the port is free; exit 0
@@ -258,12 +261,50 @@ These hold for every command and cannot be switched off from the command line.
 - **Never converts by itself.** Only `engine prepare` converts, and only when you run it. `run`, `serve` and
   `quickstart` never start a conversion.
 - **Downloads are verified** by SHA-256 and resumable; a bad file is quarantined, not used.
-- **Local only.** `status` and `stop` accept only `127.0.0.1`, `::1` or `localhost`, and use the same management key
-  rules as the management API (`--key` or `PLINTH_MANAGEMENT_KEY`). A device on the network cannot call
-  `POST /plinth/v1/shutdown`: management routes answer 403 to non-loopback peers, and the shutdown route refuses
+- **Local only.** `status`, `stop` and `bench run` accept only a clean address of this PC: `http://` and `127.0.0.1`, `::1` or
+  `localhost`, a port, nothing else. A user name or password, a path other than `/`, a query or a fragment is refused with a
+  message that names the wrong part and does not repeat what you typed (it may hold a secret). The management key
+  (`--key` or `PLINTH_MANAGEMENT_KEY`) and the local management token are sent only to such an address. A device on the network
+  cannot call `POST /plinth/v1/shutdown`: management routes answer 403 to non-loopback peers, and the shutdown route refuses
   remote entries on its own.
+- **Changing anything through the management API needs the local management token.** Every management request that is not a
+  plain read (`stop`, `shutdown`, load, unload, settings, profiles, auto-load, speed test) must carry it, also from this PC.
+  See "The local management token" below. Reading `status` needs no token.
 - **No hidden writes.** `--dry-run` creates nothing, not even the library folder.
-- **Keys** are never printed except by `--show-key`.
+- **Keys are secrets.** They are never printed, except by `--show-key` (`run`, `serve`, `gateway`), which prints the access key
+  and the management key in clear text (a `keys` event under `--json`). Treat that output as a secret: do not paste it into a
+  chat, an issue, a log or a pipeline that stores output. The local management token is never printed at all, not even by
+  `--show-key` and not in `--json`.
+- **`hub probe` is the one schema 2.** Every other `--json` object says `"schema": 1`; the probe report is a versioned file
+  format that other tools read, so it keeps `"schema": 2` (see the table above).
+
+## The local management token
+
+Any program on this PC can open `127.0.0.1:17870`, so "the request came from loopback" does not show that the Windows user who
+runs Plinth sent it. The management API (`/plinth/v1/...`) therefore wants a secret that only this Windows user can read for
+every request that changes something.
+
+- **What it is.** 32 random bytes (base64url, 43 characters), created the first time the app, `plinth run`, `serve` or
+  `gateway` starts, and kept in **Windows Credential Manager** (target `Plinth/secret/local_management_token`, or under
+  `PLINTH_CRED_TARGET`), which only the signed-in Windows user can read. It is not in `settings.json` and no file holds it.
+- **Who sends it.** The desktop app and every CLI command that calls management (`stop`, `bench run`) read it themselves and
+  send it in the header `x-plinth-local-token`. You do not pass it. It is a different header from the access key
+  (`Authorization: Bearer`, `x-api-key`) so the two cannot be mixed up.
+- **What happens without it.** `401` with `error.code` `local_token_required` on every state-changing management route
+  (`POST`, `PUT`, `PATCH`, `DELETE`), including `shutdown` and `stop`. A gateway that has no token (Credential Manager could
+  not give one) answers `503` there and still serves models and reads. Reads (`GET /plinth/v1/status`, `/models`, `/metrics`
+  ...) stay open on loopback and do not show the token, a key or a path beyond what they showed before.
+- **Remote mode keeps its own rules.** The access key and the management key work as before for other devices and, while remote
+  access is on, for this PC; from this PC a state-changing call needs the key and the token. Other devices never need the token.
+- **Browsers.** A web page may call the management API only when its origin is the app's own (`http://tauri.localhost`,
+  `https://tauri.localhost`, `tauri://localhost`). A page on another localhost port (`http://localhost:5173`, a dev server, a
+  chat web UI) gets `403 origin_not_allowed` on every management route, token or not. The inference routes (`/v1/...`) keep
+  accepting local pages as before.
+- **Never printed.** Not by the CLI (not with `--json`, not in errors), not in the access log, not in diagnostics bundles (the
+  value is on the redaction list, and a header line `x-plinth-local-token: ...` is blanked too).
+- **If you script against the API yourself** (not through `plinth`), read the token as the same Windows user, for example
+  with the Win32 `CredRead` call for the target above, and send it in `x-plinth-local-token`. Another Windows user, a service
+  under another account or a sandbox without access to your Credential Manager cannot, which is the point.
 
 ## Using the doc in tests
 

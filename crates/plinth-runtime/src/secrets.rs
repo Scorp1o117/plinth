@@ -18,6 +18,8 @@ use crate::error::{Error, Result};
 pub const HF_TOKEN: &str = "hf_token";
 pub const REMOTE_ACCESS_KEY: &str = "remote_access_key";
 pub const REMOTE_MANAGEMENT_KEY: &str = "remote_management_key";
+/// The Windows user's own secret for state-changing management calls (see [`local_token`](crate::local_token)).
+pub const LOCAL_MANAGEMENT_TOKEN: &str = "local_management_token";
 /// A counter, not a secret: how often remote access was turned off or a save withdrew its confirmation. It lives in the store
 /// because a file that cannot be removed or overwritten does not stop the store from taking a new number (see
 /// [`SettingsStore::remote_confirmed`](crate::SettingsStore::remote_confirmed)).

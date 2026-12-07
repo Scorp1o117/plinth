@@ -3,6 +3,9 @@
 // --conf names another config to read the public key from (the tests use it with a key pair they generate); the default is ../tauri.conf.json.
 // Prints the key id, the file name and version from the trusted comment, and whether the signature and the trusted comment verify.
 // Also flips one byte in memory and checks that verification then fails.
+// everything this tool prints (and any .txt/.md/.log it writes) goes through scrub(): no user name, workspace path, temp folder or LAN address reaches an evidence file
+// (see scrub.mjs; set PLINTH_RAW_LOGS=1 to switch it off)
+import './clean-logs.mjs';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';

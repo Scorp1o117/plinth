@@ -81,7 +81,7 @@ before(() => {
   copyFileSync(path.join(real, 'crates/plinth-desktop/release-config.env'), path.join(desktop, 'release-config.env'));
   put('crates/plinth-desktop/scripts-env.ps1', '# fake: no MSVC needed\n');
   put('crates/plinth-desktop/gen/schema.json', '{}\n');
-  for (const f of ['make-latest-json.mjs', 'verify-updater-sig.mjs', 'version-lib.mjs', 'updater-fixture.mjs']) { mkdirSync(path.join(desktop, 'tools'), { recursive: true }); copyFileSync(path.join(here, f), path.join(desktop, 'tools', f)); }
+  for (const f of ['make-latest-json.mjs', 'verify-updater-sig.mjs', 'version-lib.mjs', 'updater-fixture.mjs', 'clean-logs.mjs', 'scrub.mjs']) { mkdirSync(path.join(desktop, 'tools'), { recursive: true }); copyFileSync(path.join(here, f), path.join(desktop, 'tools', f)); }
   mkdirSync(path.join(repo, 'scripts/test-release'), { recursive: true });
   copyFileSync(path.join(real, 'scripts/release-build.ps1'), path.join(repo, 'scripts/release-build.ps1'));
   for (const f of readdirSync(path.join(real, 'scripts/test-release'))) copyFileSync(path.join(real, 'scripts/test-release', f), path.join(repo, 'scripts/test-release', f));

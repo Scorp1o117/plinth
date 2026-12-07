@@ -18,7 +18,7 @@ cargo build -p plinth-cli
 .\target\debug\plinth.exe hub probe <repo> --quick                    # early stop: tens of KB instead of 6 to 16 MB
 .\target\debug\plinth.exe hub probe <repo> --variant Q4_K_M --context 8192 [--cpu-moe 25 | --gpu-layers 20 | --cpu-only]   # estimate for one exact setting (plan_at)
 .\target\debug\plinth.exe hub catalog --top 50 --out crates\plinth-hub\data\catalog.json   # top 50 of each list; early stop by default; --full-headers for the exact read; --max-mb 50 is the read limit
-.\target\debug\plinth.exe quickstart Qwen/Qwen3-0.6B-GGUF --library D:\plinth-lib --scan <folder with llama-server.exe>   # probe, download, run, chat, stop
+.\target\debug\plinth.exe quickstart Qwen/Qwen3-0.6B-GGUF --library D:\Plinth --scan <folder with llama-server.exe>   # probe, download, run, chat, stop
 .\target\debug\plinth.exe hub starters crates\plinth-hub\data\catalog.json --vram-gib 8 --ram-gib 16
 ```
 

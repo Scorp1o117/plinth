@@ -179,6 +179,7 @@ mod windows_test {
             .arg(&build)
             .arg("--listen")
             .arg(format!("127.0.0.1:{gw_port}"))
+            .env("PLINTH_CRED_TARGET", "Plinth-test-cli")
             .creation_flags(CREATE_NEW_CONSOLE)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -7,6 +7,9 @@
 //! * Switching the engine changes [`Gateway::set_backend`]; the client address never changes.
 //! * By default only loopback addresses can be bound, requests with a foreign `Host` or a non-local
 //!   `Origin` are refused (DNS rebinding and drive-by browser pages).
+//! * The management API (`/plinth/v1/...`) takes browser requests only from the app's own origin (`tauri.localhost`), not
+//!   from other localhost ports, and every request that changes something needs the Windows user's local management token
+//!   (header `x-plinth-local-token`, see [`plinth_runtime::local_token`]) also from this PC. Reading status stays open on loopback.
 //! * **Remote access** is an opt-in ([`SecurityConfig`], see [`security`]): the gateway may then
 //!   listen on `0.0.0.0` or one local interface address, every request needs the access key, and
 //!   the management API (`/plinth/v1/...`) stays loopback-only unless separately enabled with its own key.
@@ -35,6 +38,7 @@ use axum::Router;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use plinth_core::msg::{Code, Coded};
+use plinth_runtime::local_token::LocalToken;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -67,11 +71,14 @@ pub struct GatewayConfig {
     pub messages_mode: MessagesMode,
     /// Remote access settings. The default is "off": loopback only, no key.
     pub security: SecurityConfig,
+    /// The Windows user's own secret that state-changing management routes need, from this PC too (see
+    /// [`plinth_runtime::local_token`]). Without one those routes answer 503 and nothing can change through the API.
+    pub local_token: Option<LocalToken>,
 }
 
 impl Default for GatewayConfig {
     fn default() -> Self {
-        Self { listen: DEFAULT_ADDR.parse().unwrap(), access_log: None, messages_mode: MessagesMode::Auto, security: SecurityConfig::default() }
+        Self { listen: DEFAULT_ADDR.parse().unwrap(), access_log: None, messages_mode: MessagesMode::Auto, security: SecurityConfig::default(), local_token: None }
     }
 }
 
@@ -158,6 +165,8 @@ struct GwState {
     /// What `POST /plinth/v1/shutdown` calls: the program that hosts the gateway (the CLI) asks itself to stop. Without
     /// one the route answers 501. See [`Gateway::set_shutdown_hook`].
     shutdown_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// See [`GatewayConfig::local_token`]. Kept apart from `security`, so changing remote access never drops it.
+    local_token: RwLock<Option<LocalToken>>,
     /// Inference requests being served now, and when the last one started or ended (for the idle timer).
     in_flight: AtomicU64,
     last_activity: Mutex<Instant>,
@@ -256,7 +265,8 @@ impl Gateway {
             limiter: FailureLimiter::default(),
             metrics: RwLock::new(None),
             management: RwLock::new(None),
-        shutdown_hook: RwLock::new(None),
+            shutdown_hook: RwLock::new(None),
+            local_token: RwLock::new(cfg.local_token.clone()),
             in_flight: AtomicU64::new(0),
             last_activity: Mutex::new(Instant::now()),
         });
@@ -496,6 +506,11 @@ impl Gateway {
     /// switching on remote management does not let a remote device end the process. `None` removes the hook.
     pub fn set_shutdown_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.state.shutdown_hook.write().unwrap() = hook;
+    }
+
+    /// Sets (or removes) the local management token after the gateway started. See [`GatewayConfig::local_token`].
+    pub fn set_local_token(&self, t: Option<LocalToken>) {
+        *self.state.local_token.write().unwrap() = t;
     }
 
     /// Starts a new access log file (append mode). `None` turns logging off.
@@ -799,6 +814,17 @@ fn allowed_origin(o: &str) -> bool {
     rest.is_some_and(is_local_host)
 }
 
+/// The origins the app's own window has (Tauri on Windows serves the page from `http://tauri.localhost`, `https://` when
+/// configured so, `tauri://localhost` on other systems). Not any other localhost port.
+fn allowed_management_origin(o: &str) -> bool {
+    matches!(o, "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost")
+}
+
+/// A request that is not a pure read. (`HEAD` and `OPTIONS` do not reach a route that changes anything.)
+fn changes_state(m: &Method) -> bool {
+    !matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS)
+}
+
 fn json_response(status: u16, body: Value, g: &mut LogGuard) -> Response {
     g.entry.status = status;
     g.done = true;
@@ -856,15 +882,19 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
         }
     }
     let origin = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()).map(String::from);
+    let class = security::classify(&path);
     if let Some(o) = &origin {
-        if !allowed_origin(o) {
+        // Inference routes accept any page of this PC (a chat web UI on its own localhost port). The management API changes
+        // things, so only the app's own page may use it from a browser: a page served from another localhost port is not the app.
+        let ok = if class == RouteClass::Management { allowed_management_origin(o) } else { allowed_origin(o) };
+        if !ok {
             return openai_error(403, Coded::new(Code::OriginNotAllowed), "this page is not allowed to use the local Plinth API", "forbidden", &mut g);
         }
     }
 
     // access control (a CORS preflight carries no credentials and gets no data)
     if method != Method::OPTIONS {
-        match security::decide(&sec, &st.limiter, peer.ip(), security::classify(&path), &headers, Instant::now()) {
+        match security::decide(&sec, &st.limiter, peer.ip(), class, &headers, Instant::now()) {
             Decision::Allow(a) => {
                 g.entry.auth = Some(a.as_str());
                 admitted = Some(a);
@@ -894,9 +924,27 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
             }
         }
     }
+    // Anything that changes something through the management API needs the Windows user's own token, from this PC too: any
+    // program on the PC can reach 127.0.0.1, only this user's programs can read the token. Another device uses the management
+    // key (checked above) and never needs the token. Reading status stays open on this PC.
+    if method != Method::OPTIONS && class == RouteClass::Management && from_this_pc && changes_state(&method) {
+        let expected = st.local_token.read().unwrap().clone();
+        let presented = headers.get(plinth_runtime::local_token::HEADER).and_then(|v| v.to_str().ok());
+        match (expected, presented) {
+            (None, _) => {
+                g.entry.auth = Some("denied");
+                return openai_error(503, Coded::new(Code::NotImplementedHere).with("what", "changing anything through the management API (this program has no local management token)"), "changing anything through the management API is not available: this program has no local management token", "not_implemented", &mut g);
+            }
+            (Some(t), Some(p)) if plinth_runtime::local_token::matches(t.expose(), p.trim()) => {}
+            _ => {
+                g.entry.auth = Some("failed");
+                return openai_error(401, Coded::new(Code::LocalTokenRequired), "this request changes something and needs the local management token of the Windows user who runs Plinth (header x-plinth-local-token)", "unauthorized", &mut g);
+            }
+        }
+    }
     // body size, before anything is read
     let declared = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    let limit = if security::classify(&path) == RouteClass::Management { MAX_MANAGEMENT_BODY } else { sec.max_body_bytes };
+    let limit = if class == RouteClass::Management { MAX_MANAGEMENT_BODY } else { sec.max_body_bytes };
     if declared.is_some_and(|n| n > limit as u64) {
         return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", &mut g);
     }
