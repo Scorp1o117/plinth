@@ -201,7 +201,7 @@ starts the gateway with no model; a request that names a model with auto-load `a
     plinth metrics history --library D:\Plinth --json --since 1h
 
 **Status and stop.** Both talk to the management API of the gateway on this PC (default `http://127.0.0.1:17870`). `--url` takes
-a clean origin only (see "Local only" below). `stop` sends the local management token by itself.
+a clean origin only (see "Local only" below). `stop` proves that it knows the local management token by itself (the token is not sent).
 
     plinth status --json                   # exit 0 and running:true, or exit 3 and running:false
     plinth stop --json                     # asks the process to shut down, waits until the port is free; exit 0
@@ -264,12 +264,12 @@ These hold for every command and cannot be switched off from the command line.
 - **Local only.** `status`, `stop` and `bench run` accept only a clean address of this PC: `http://` and `127.0.0.1`, `::1` or
   `localhost`, a port, nothing else. A user name or password, a path other than `/`, a query or a fragment is refused with a
   message that names the wrong part and does not repeat what you typed (it may hold a secret). The management key
-  (`--key` or `PLINTH_MANAGEMENT_KEY`) and the local management token are sent only to such an address. A device on the network
+  (`--key` or `PLINTH_MANAGEMENT_KEY`) is sent only to such an address, and the local management token is not sent at all. No redirect is followed and no proxy is used: a gateway does not redirect, so a redirect is treated as "not Plinth". A device on the network
   cannot call `POST /plinth/v1/shutdown`: management routes answer 403 to non-loopback peers, and the shutdown route refuses
   remote entries on its own.
-- **Changing anything through the management API needs the local management token.** Every management request that is not a
-  plain read (`stop`, `shutdown`, load, unload, settings, profiles, auto-load, speed test) must carry it, also from this PC.
-  See "The local management token" below. Reading `status` needs no token.
+- **Changing anything through the management API needs a proof of the local management token.** Every management request that
+  is not a plain read (`stop`, `shutdown`, load, unload, settings, profiles, auto-load, speed test) must carry one, also from this
+  PC. See "The local management token" below. Reading `status` needs none.
 - **No hidden writes.** `--dry-run` creates nothing, not even the library folder.
 - **Keys are secrets.** They are never printed, except by `--show-key` (`run`, `serve`, `gateway`), which prints the access key
   and the management key in clear text (a `keys` event under `--json`). Treat that output as a secret: do not paste it into a
@@ -287,10 +287,9 @@ every request that changes something.
 - **What it is.** 32 random bytes (base64url, 43 characters), created the first time the app, `plinth run`, `serve` or
   `gateway` starts, and kept in **Windows Credential Manager** (target `Plinth/secret/local_management_token`, or under
   `PLINTH_CRED_TARGET`), which only the signed-in Windows user can read. It is not in `settings.json` and no file holds it.
-- **Who sends it.** The desktop app and every CLI command that calls management (`stop`, `bench run`) read it themselves and
-  send it in the header `x-plinth-local-token`. You do not pass it. It is a different header from the access key
-  (`Authorization: Bearer`, `x-api-key`) so the two cannot be mixed up.
-- **What happens without it.** `401` with `error.code` `local_token_required` on every state-changing management route
+- **Who proves it.** The desktop app and every CLI command that calls management (`stop`, `bench run`) read the token themselves
+  and prove they know it. You do not pass it. The token never goes over the wire (see "How the proof works" below).
+- **What happens without a proof.** `401` with `error.code` `local_token_required` on every state-changing management route
   (`POST`, `PUT`, `PATCH`, `DELETE`), including `shutdown` and `stop`. A gateway that has no token (Credential Manager could
   not give one) answers `503` there and still serves models and reads. Reads (`GET /plinth/v1/status`, `/models`, `/metrics`
   ...) stay open on loopback and do not show the token, a key or a path beyond what they showed before.
@@ -300,11 +299,25 @@ every request that changes something.
   `https://tauri.localhost`, `tauri://localhost`). A page on another localhost port (`http://localhost:5173`, a dev server, a
   chat web UI) gets `403 origin_not_allowed` on every management route, token or not. The inference routes (`/v1/...`) keep
   accepting local pages as before.
+- **When something else listens on the port.** If the program that answers cannot prove that it knows the token (another
+  Windows user took the port while Plinth was not running, or any other server), `stop` and `bench run` stop after the
+  challenge, send it nothing else (no key, no body), and fail with `error.code` `local_peer_unverified`: "Something else is
+  listening on that port". Close that program or use the gateway port Plinth uses. A reply that is a redirect is treated the same
+  way and is not followed.
+- **How the proof works.** (1) The client sends `GET /plinth/v1/auth/challenge?c=<32 random bytes, base64url>` with no credential.
+  The gateway answers a single-use `server_nonce` (32 bytes, valid 30 s, at most 256 open) and
+  `server_proof = HMAC-SHA256(token, "plinth-server-v1" | client_nonce | server_nonce)`. (2) The client checks `server_proof` in
+  constant time; if it is wrong, nothing else is sent. (3) The client sends the request with the header
+  `x-plinth-local-proof: <server_nonce>.<client_proof>`, where
+  `client_proof = HMAC-SHA256(token, "plinth-client-v1" | server_nonce | client_nonce | METHOD | path?query | SHA-256(body))`.
+  (4) The gateway recomputes it, compares in constant time and uses the nonce up (also when the proof is wrong), so a replay, an
+  expired nonce, or a proof reused for another method, path, query or body gets `401`. All values are base64url without padding.
 - **Never printed.** Not by the CLI (not with `--json`, not in errors), not in the access log, not in diagnostics bundles (the
-  value is on the redaction list, and a header line `x-plinth-local-token: ...` is blanked too).
+  value is on the redaction list, and a `token: ...` line is blanked too). It is never sent either.
 - **If you script against the API yourself** (not through `plinth`), read the token as the same Windows user, for example
-  with the Win32 `CredRead` call for the target above, and send it in `x-plinth-local-token`. Another Windows user, a service
-  under another account or a sandbox without access to your Credential Manager cannot, which is the point.
+  with the Win32 `CredRead` call for the target above, and do the exchange above. Verify `server_proof` before you send
+  anything else, and do not follow redirects. Another Windows user, a service under another account or a sandbox without
+  access to your Credential Manager cannot, which is the point.
 
 ## Using the doc in tests
 

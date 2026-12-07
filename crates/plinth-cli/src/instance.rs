@@ -1,8 +1,8 @@
 //! `plinth status` and `plinth stop`: ask the gateway that `plinth run`, `plinth serve` or `plinth gateway` started in
 //! another process how it is doing, and stop it. They use the gateway's management API (`/plinth/v1/status`,
 //! `/plinth/v1/stop`, `/plinth/v1/shutdown`) on this PC only, with the same keys as every other management call. `stop` also
-//! sends the local management token of the Windows user (read from Credential Manager, never printed); `status` is a read and
-//! needs none.
+//! proves that it knows the local management token of the Windows user (read from Credential Manager, never printed and never
+//! sent): the gateway has to prove the same first, see [`plinth_runtime::local_peer`]. `status` is a read and needs none.
 //! Nothing new listens for them: the gateway already serves these routes.
 //!
 //! Also here: what `run`, `serve` and `gateway` use to say they are ready and to stop on request.
@@ -53,8 +53,10 @@ fn runtime() -> Res<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
 }
 
-fn client(timeout: Duration) -> Res<reqwest::Client> {
-    Ok(plinth_engines::download::http_client_builder().no_proxy().timeout(timeout).build()?)
+/// A client for a gateway on this PC: no proxy, and no redirect is followed (a redirect would send what the request carries
+/// to another address, and a gateway does not redirect).
+pub fn client(timeout: Duration) -> Res<reqwest::Client> {
+    Ok(plinth_runtime::local_peer::client_builder().timeout(timeout).build()?)
 }
 
 /// `http://127.0.0.1:17870`: the clean origin of a gateway on this PC, built from what the user passed. Only `http`, a
@@ -89,12 +91,37 @@ pub fn local_base(raw: &str) -> Res<String> {
     Ok(format!("http://{host}:{port}"))
 }
 
-/// Adds the local management token of this Windows user, when there is one, to a request that changes something. The token goes
-/// only to an address that [`local_base`] cleaned. It is read from Windows Credential Manager and never printed.
-pub fn with_local_token(rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    match plinth_runtime::local_token::read_for_user() {
-        Ok(Some(t)) => rb.header(plinth_runtime::local_token::HEADER, t.expose()),
-        _ => rb,
+/// Sends a request that changes something to the gateway at `base` (a cleaned [`local_base`]): the gateway proves first that it
+/// knows the local management token of this Windows user (read from Windows Credential Manager; it is never sent), then the
+/// request goes out with a proof of its own. If the program at that address cannot prove it, nothing else is sent to it. `key`
+/// (the management key of remote mode) goes only with the request itself, after the proof.
+pub async fn send_signed(c: &reqwest::Client, base: &str, method: reqwest::Method, target: String, body: Option<&Value>, key: Option<&str>) -> Result<reqwest::Response, plinth_runtime::local_peer::PeerError> {
+    use plinth_runtime::local_peer::{self, PeerError};
+    let token = match plinth_runtime::local_token::read_for_user() {
+        Ok(Some(t)) => t,
+        Ok(None) => return Err(PeerError::Local("there is no local management token for this Windows user yet: start Plinth (the app, or `plinth serve`) once as this user".into())),
+        Err(e) => return Err(PeerError::Local(format!("the local management token cannot be read from Windows Credential Manager: {e}"))),
+    };
+    local_peer::send_signed(c, base, &token, method, &target, body, |rb| match key {
+        Some(k) => rb.bearer_auth(k),
+        None => rb,
+    })
+    .await
+}
+
+/// A [`PeerError`](plinth_runtime::local_peer::PeerError) as the command line reports it. A connection that failed is for the
+/// caller to look at first (see `is_down`).
+pub fn peer_error(e: plinth_runtime::local_peer::PeerError) -> Box<dyn std::error::Error> {
+    use plinth_core::msg::{Code, Coded};
+    use plinth_runtime::local_peer::PeerError;
+    match e {
+        PeerError::Unverified(why) => {
+            let message = format!("Something else is listening on that port: the program that answers there did not prove that it is Plinth ({why}). Nothing was sent to it except the check itself. Close that program, or use the gateway port that Plinth uses.");
+            Box::new(out::CliError::new(Coded::new(Code::LocalPeerUnverified), message))
+        }
+        PeerError::Refused { status, body } => out::api_error(status, &body, "the gateway refused the request"),
+        PeerError::Local(m) => Box::new(out::CliError::new(Coded::new(Code::LocalTokenRequired), m)),
+        PeerError::Transport(e) => Box::new(e),
     }
 }
 
@@ -172,14 +199,10 @@ pub fn stop(a: StopArgs) -> Res<u8> {
     runtime()?.block_on(async move {
         let c = client(Duration::from_secs(30))?;
         let route = if a.model_only { "stop" } else { "shutdown" };
-        let mut rb = with_local_token(c.post(format!("{base}/plinth/v1/{route}")).json(&json!({})));
-        if let Some(k) = &a.key {
-            rb = rb.bearer_auth(k);
-        }
         let t = Instant::now();
-        let r = match rb.send().await {
+        let r = match send_signed(&c, &base, reqwest::Method::POST, format!("/plinth/v1/{route}"), Some(&json!({})), a.key.as_deref()).await {
             Ok(r) => r,
-            Err(e) if is_down(&e) => {
+            Err(plinth_runtime::local_peer::PeerError::Transport(e)) if is_down(&e) => {
                 if out::json() {
                     out::print_json(json!({ "stopped": false, "running": false, "url": base, "reason": e.to_string() }))?;
                 } else {
@@ -187,7 +210,7 @@ pub fn stop(a: StopArgs) -> Res<u8> {
                 }
                 return Ok(exit::MISSING);
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(peer_error(e)),
         };
         let code = r.status();
         let body: Value = r.json().await.unwrap_or(Value::Null);

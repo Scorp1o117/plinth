@@ -33,7 +33,7 @@ fn fast() -> StartOptions {
 }
 
 fn client() -> reqwest::Client {
-    client_with_token()
+    plinth_engines::download::http_client_builder().no_proxy().build().unwrap()
 }
 
 /// A small llama-shaped GGUF header: enough for the estimator.
@@ -115,7 +115,12 @@ fn chat(model: &str) -> Value {
 }
 
 async fn post(c: &reqwest::Client, url: String, body: &Value) -> (u16, Value) {
-    let r = c.post(url).json(body).send().await.unwrap();
+    // what changes something on the management API carries a proof; the rest is plain
+    let rb = match url.find("/plinth/v1/") {
+        Some(i) => signed(c, &url[..i], "POST", &url[i..], Some(body)).await,
+        None => c.post(url).json(body),
+    };
+    let r = rb.send().await.unwrap();
     (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
 }
 
@@ -346,7 +351,7 @@ async fn a_request_from_another_device_needs_the_permission_to_start_a_model() {
     let lan_base = format!("http://{}:{port}", lan.ip);
     // this PC allows it with its key; a remote request needs the remote switch as well
     let auth = |b: reqwest::RequestBuilder| b.bearer_auth(KEY);
-    let r1 = auth(c.post(format!("{}/plinth/v1/models/settings", r.base))).json(&json!({"model": ALPHA, "auto_load": "allow"})).send().await.unwrap();
+    let r1 = auth(signed(&c, &r.base, "POST", "/plinth/v1/models/settings", Some(&json!({"model": ALPHA, "auto_load": "allow"}))).await).send().await.unwrap();
     assert_eq!(r1.status(), 200);
     // not listed for the remote client, and refused
     let v: Value = auth(c.get(format!("{lan_base}/v1/models"))).send().await.unwrap().json().await.unwrap();
@@ -359,7 +364,7 @@ async fn a_request_from_another_device_needs_the_permission_to_start_a_model() {
     // the key is still required
     assert_eq!(c.post(format!("{lan_base}/v1/chat/completions")).json(&chat("alpha")).send().await.unwrap().status(), 401);
     // with the separate switch on, the remote request starts it
-    let r2 = auth(c.post(format!("{}/plinth/v1/autoload", r.base))).json(&json!({"allow_remote": true})).send().await.unwrap();
+    let r2 = auth(signed(&c, &r.base, "POST", "/plinth/v1/autoload", Some(&json!({"allow_remote": true}))).await).send().await.unwrap();
     assert_eq!(r2.status(), 200);
     let resp = auth(c.post(format!("{lan_base}/v1/chat/completions"))).json(&chat("alpha")).send().await.unwrap();
     assert_eq!(resp.status(), 200);
@@ -514,7 +519,7 @@ async fn remote_auto_load_follows_the_requests_own_key_not_the_global_management
     let port = r.base.rsplit(':').next().unwrap().to_string();
     let lan_base = format!("http://{}:{port}", lan.ip);
     // with a management key configured only it opens the management routes, also from this PC
-    let rs = c.post(format!("{}/plinth/v1/models/settings", r.base)).bearer_auth(MKEY).json(&json!({"model": ALPHA, "auto_load": "allow"})).send().await.unwrap();
+    let rs = signed(&c, &r.base, "POST", "/plinth/v1/models/settings", Some(&json!({"model": ALPHA, "auto_load": "allow"}))).await.bearer_auth(MKEY).send().await.unwrap();
     assert_eq!(rs.status(), 200);
 
     for management_remote in [false, true] {

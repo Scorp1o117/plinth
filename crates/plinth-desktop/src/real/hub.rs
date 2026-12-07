@@ -81,14 +81,6 @@ pub fn local_token() -> Option<plinth_runtime::local_token::LocalToken> {
         .clone()
 }
 
-/// The local management token as a request header.
-fn with_token(rq: reqwest::RequestBuilder, token: Option<&plinth_runtime::local_token::LocalToken>) -> reqwest::RequestBuilder {
-    match token {
-        Some(t) => rq.header(plinth_runtime::local_token::HEADER, t.expose()),
-        None => rq,
-    }
-}
-
 /// `{ status, body }` of the management route. A refusal (4xx, 5xx) is an answer, not an error: the UI turns its
 /// `error.code` into a sentence. `Err` is only for "the gateway did not answer at all".
 #[tauri::command]
@@ -107,17 +99,37 @@ pub async fn hub_call(app: A<'_>, req: HubReq) -> R<Value> {
         url.push('?');
         url.push_str(&req.query);
     }
-    let mut rq = if method == "POST" { app.http.post(&url) } else { app.http.get(&url) };
-    rq = rq.timeout(Duration::from_secs(40));
-    if let Some(k) = local_key(&app.settings()) {
-        rq = rq.bearer_auth(k);
-    }
-    // POST changes something: it carries the local token (a read does not need it)
-    if method == "POST" {
-        rq = with_token(rq, local_token().as_ref());
-        rq = rq.json(&req.body.unwrap_or_else(|| json!({})));
-    }
-    let resp = rq.send().await.map_err(|e| super::errors::err(Code::GatewayUnreachable, &[("detail", json!(e.to_string()))]))?;
+    let key = local_key(&app.settings());
+    let sent = if method == "POST" {
+        // POST changes something: the gateway has to prove that it knows the local token first, then the request carries a
+        // proof of its own (the token is never sent). Without a token the gateway keeps these routes closed.
+        let Some(token) = local_token() else {
+            return Err(super::errors::err(Code::LocalTokenRequired, &[]));
+        };
+        let target = format!("/plinth/v1{}{}", req.path, if req.query.is_empty() { String::new() } else { format!("?{}", req.query) });
+        let body = req.body.unwrap_or_else(|| json!({}));
+        plinth_runtime::local_peer::send_signed(&app.http, &format!("http://{addr}"), &token, reqwest::Method::POST, &target, Some(&body), |rq| {
+            let rq = rq.timeout(Duration::from_secs(40));
+            match &key {
+                Some(k) => rq.bearer_auth(k),
+                None => rq,
+            }
+        })
+        .await
+    } else {
+        let mut rq = app.http.get(&url).timeout(Duration::from_secs(40));
+        if let Some(k) = &key {
+            rq = rq.bearer_auth(k);
+        }
+        rq.send().await.map_err(plinth_runtime::local_peer::PeerError::Transport)
+    };
+    let resp = match sent {
+        Ok(r) => r,
+        // the gateway refused the challenge itself (a key is needed, too many attempts): an answer, like any refusal
+        Err(plinth_runtime::local_peer::PeerError::Refused { status, body }) => return Ok(json!({ "status": status, "body": body })),
+        Err(plinth_runtime::local_peer::PeerError::Unverified(_)) => return Err(super::errors::err(Code::LocalPeerUnverified, &[])),
+        Err(e) => return Err(super::errors::err(Code::GatewayUnreachable, &[("detail", json!(e.to_string()))])),
+    };
     let status = resp.status().as_u16();
     let text = resp.text().await.map_err(|e| super::errors::err(Code::GatewayReadFailed, &[("detail", json!(e.to_string()))]))?;
     let body: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
@@ -172,16 +184,11 @@ mod tests {
     }
 
     #[test]
-    fn the_app_has_one_token_per_run_the_gateway_gets_it_and_a_post_sends_it() {
+    fn the_app_has_one_token_per_run_and_the_gateway_it_starts_knows_it() {
         let t = local_token().expect("a token in tests");
         assert_eq!(local_token().as_ref(), Some(&t), "one token for the whole run");
         let cfg = super::super::remote::gateway_config(&plinth_runtime::Settings::default()).unwrap();
         assert_eq!(cfg.local_token.as_ref(), Some(&t), "the gateway the app starts knows it");
-        let c = reqwest::Client::new();
-        let sent = with_token(c.post("http://127.0.0.1:1/plinth/v1/autoload"), Some(&t)).build().unwrap();
-        assert_eq!(sent.headers().get(plinth_runtime::local_token::HEADER).and_then(|v| v.to_str().ok()), Some(t.expose()));
-        let none = with_token(c.post("http://127.0.0.1:1/plinth/v1/autoload"), None).build().unwrap();
-        assert!(none.headers().get(plinth_runtime::local_token::HEADER).is_none());
         // the token is not in the Debug text of the config
         assert!(!format!("{cfg:?}").contains(t.expose()));
     }

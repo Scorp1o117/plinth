@@ -560,18 +560,19 @@ pub fn bench_cmd(cmd: BenchCommand) -> Res<u8> {
 }
 
 async fn bench_run(url: Option<String>, key: Option<String>) -> Res<u8> {
-    // the management key and the local token go only to a gateway on this PC, at a clean address
+    // the management key goes only to a gateway on this PC, at a clean address; the local token goes nowhere
     let url = crate::instance::local_base(&url.unwrap_or_else(plinth_runtime::settings::default_gateway_url))?;
     let as_json = out::json();
-    let c = plinth_engines::download::http_client_builder().no_proxy().timeout(Duration::from_secs(30)).build()?;
+    let c = crate::instance::client(Duration::from_secs(30))?;
     let base = format!("{url}/plinth/v1");
-    // reads need no token; the start and the cancel change something and send it
+    // reads need no proof; the start and the cancel change something and carry one (the token itself is never sent)
     let auth = |b: reqwest::RequestBuilder| match &key {
         Some(k) => b.bearer_auth(k),
         None => b,
     };
-    let auth_write = |b: reqwest::RequestBuilder| auth(crate::instance::with_local_token(b));
-    let r = auth_write(c.post(format!("{base}/bench"))).json(&json!({})).send().await?;
+    let empty = json!({});
+    let write = |route: &str| crate::instance::send_signed(&c, &url, reqwest::Method::POST, format!("/plinth/v1/{route}"), Some(&empty), key.as_deref());
+    let r = write("bench").await.map_err(crate::instance::peer_error)?;
     let status = r.status();
     let body: Value = r.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
@@ -589,7 +590,7 @@ async fn bench_run(url: Option<String>, key: Option<String>) -> Res<u8> {
         tokio::select! {
             _ = &mut cancel, if !cancelled => {
                 cancelled = true;
-                let _ = auth_write(c.post(format!("{base}/bench/cancel"))).json(&json!({})).send().await;
+                let _ = write("bench/cancel").await;
                 if !as_json { println!("Cancelling ..."); }
             }
             _ = tokio::time::sleep(Duration::from_millis(700)) => {}

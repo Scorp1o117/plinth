@@ -3,7 +3,7 @@
 //! Other programs on this PC can open `127.0.0.1:<port>`, and so can a browser page or another Windows user's process.
 //! The loopback address alone therefore does not prove that a request to **change** something (stop, shut down, load,
 //! unload, settings, profiles, auto-load, engine actions) comes from this user's own Plinth app or CLI. Those routes need
-//! this token, sent in the [`HEADER`] header. It is 32 random bytes (base64url, 43 characters), created on first start and
+//! proof that the caller knows this token (see [`crate::local_peer`]: the token itself never goes over the wire). It is 32 random bytes (base64url, 43 characters), created on first start and
 //! kept in Windows Credential Manager (target `<prefix>/secret/local_management_token`), which only the signed-in Windows
 //! user can read. No file holds it.
 //!
@@ -17,9 +17,6 @@ use std::fmt;
 
 use crate::error::{Error, Result};
 use crate::secrets::{CredentialStore, SecretStore, LOCAL_MANAGEMENT_TOKEN};
-
-/// The request header that carries the token. Not `Authorization`, so it cannot be mistaken for an access key.
-pub const HEADER: &str = "x-plinth-local-token";
 
 /// Shortest value accepted from the store. The generated token is 43 characters.
 const MIN_LEN: usize = 32;
@@ -40,7 +37,7 @@ impl LocalToken {
         (s.len() >= MIN_LEN && s.chars().all(|c| c.is_ascii_graphic())).then(|| LocalToken(s.to_string()))
     }
 
-    /// The value, for the header. Do not log or print it.
+    /// The value, to compute proofs with. Do not log, print or send it.
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -92,13 +89,6 @@ pub fn load_or_create_for_user() -> Result<LocalToken> {
     load_or_create(&user_store())
 }
 
-/// Whether `presented` is `expected`, compared without an early exit (the digests of both are compared).
-pub fn matches(expected: &str, presented: &str) -> bool {
-    use sha2::{Digest, Sha256};
-    let (x, y) = (Sha256::digest(expected.as_bytes()), Sha256::digest(presented.as_bytes()));
-    x.iter().zip(y.iter()).fold(0u8, |acc, (p, q)| acc | (p ^ q)) == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,14 +128,6 @@ mod tests {
         s.fail_writes.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(load_or_create(&s).is_err());
         assert_eq!(read(&s).unwrap(), None);
-    }
-
-    #[test]
-    fn comparison() {
-        let t = LocalToken::generate().unwrap();
-        assert!(matches(t.expose(), t.expose()));
-        assert!(!matches(t.expose(), ""));
-        assert!(!matches(t.expose(), &format!("{}x", t.expose())));
     }
 
     /// The real Credential Manager under a throw-away prefix: the token is stored there (a generic credential of the signed-in
