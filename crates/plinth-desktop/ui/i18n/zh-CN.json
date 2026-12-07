@@ -1426,6 +1426,7 @@
   "settings.cant_read_the_key": "读不到密钥",
   "settings.cant_read_the_state_of": "暂时读不到这项设置的状态",
   "settings.chat_app_settings": "聊天软件配置",
+  "settings.charged_paths_that_are_gone": "有 {count} 个计费路径已经不在磁盘上，但不是清理删掉的（模型还在用那份内容的存储链接、在资源管理器里删掉的文件夹、旧版本改名没有记录），约 {bytes} 仍然计在账上：Plinth 无法判断这些字节去了哪里。再清理也不会变；删掉磁盘预算文件可以重新开始计数",
   "settings.check_again": "重新检查",
   "settings.check_for_updates": "检查更新",
   "settings.checking": "正在检查…",

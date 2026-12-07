@@ -11,7 +11,9 @@
 //! The disk budget (`.budget.json`) is only given back what it charged: the ledger keeps the paths it charged (the store blob
 //! of a download, the folder a conversion wrote), and this module refunds exactly the bytes of those paths that it really
 //! deleted. A blob that was in the library before the ledger existed, an untracked store temp file or anything else this
-//! ledger never charged frees disk space but refunds nothing.
+//! ledger never charged frees disk space but refunds nothing. A charged path that is gone without this cleanup deleting it
+//! stays counted (the ledger cannot tell what happened to its bytes) and the reply names it in `budget_dead_records` once, so a
+//! total that does not go down has a visible reason.
 
 use super::state::App;
 use plinth_core::msg::Code;
@@ -162,6 +164,11 @@ fn delete_stale_dir(p: &Path) -> Result<u64, String> {
     std::fs::remove_dir_all(p).map(|()| freed).map_err(|e| format!("{}: {e}", p.display()))
 }
 
+/// The library's disk budget as the cleanup sees it (the limit only matters to steps, not to a refund).
+fn disk_budget(root: &Path) -> budget::Budget {
+    budget::Budget::new(root, budget::limit_from_env().ok().flatten().unwrap_or(0))
+}
+
 /// Give the disk budget back the bytes it charged for paths that are now really gone. Only what the ledger recorded for those
 /// paths is refunded (see `Budget::give_back_deleted`), and only for a path that was deleted successfully: the caller passes
 /// what it removed. Returns what was really taken out of the ledger, which can be less than `freed_bytes` or nothing at all.
@@ -169,8 +176,7 @@ pub(crate) fn give_back(root: &Path, deleted: &[Deleted]) -> Result<budget::Refu
     if deleted.is_empty() {
         return Ok(budget::Refund::default());
     }
-    let limit = budget::limit_from_env().ok().flatten().unwrap_or(0);
-    budget::Budget::new(root, limit)
+    disk_budget(root)
         .give_back_deleted(deleted, "cache cleanup: unreferenced store blobs and unfinished derived folders")
         .map_err(|e| super::errors::from_runtime(&plinth_runtime::Error::Budget(e)).plain())
 }
@@ -200,6 +206,9 @@ pub fn clean_blocking(root: &Path) -> Result<Value, String> {
     // The bytes of the paths above that this ledger charged come out of the disk budget; the rest only freed disk space.
     let freed = blob_reclaim + der_reclaim;
     let refund = give_back(root, &deleted)?;
+    // Charged paths that are not on disk any more without this cleanup deleting them: their bytes stay counted (the ledger cannot
+    // tell what happened to them), so the reply names them once instead of silently keeping a total that never goes down.
+    let dead = disk_budget(root).dead_records().map_err(|e| super::errors::from_runtime(&plinth_runtime::Error::Budget(e)).plain())?;
     Ok(json!({
         "blobs_removed": rep.items.len(),
         "blob_reclaim_bytes": blob_reclaim,
@@ -208,6 +217,11 @@ pub fn clean_blocking(root: &Path) -> Result<Value, String> {
         "freed_bytes": freed,
         "budget_given_back_bytes": refund.bytes,
         "budget_given_back_paths": refund.paths,
+        "budget_dead_records": {
+            "count": dead.count,
+            "bytes": dead.bytes,
+            "paths": dead.paths.iter().take(20).collect::<Vec<_>>(),
+        },
         "failed": failed,
         "deleted": rep.deleted,
     }))
@@ -242,6 +256,103 @@ mod tests {
         let o = cas.import(&src, &plinth_core::cas::ImportOptions::default()).unwrap();
         std::fs::remove_file(&src).unwrap();
         o.blob
+    }
+
+    /// A conversion Plinth runs itself: one native step that writes an `a.bin` of `bytes` into the work folder and reports it, so
+    /// the disk budget charges it (no program, no engine, no model).
+    fn write_job(bytes: usize) -> plinth_engines::convert::Job {
+        use plinth_engines::convert::{Accept, Job, NativeStep, Step};
+        let step = Step {
+            name: "write",
+            label: "write the pack".into(),
+            program: PathBuf::new(),
+            args: vec![],
+            env: vec![],
+            est_bytes: bytes as u64,
+            outputs: vec!["a.bin"],
+            accept: Accept::ExitZero,
+            script: None,
+            native: Some(NativeStep::new(move |ctx| {
+                std::fs::write(ctx.work.join("a.bin"), vec![7u8; bytes]).expect("write a.bin");
+                ctx.wrote(bytes as u64)?;
+                Ok("wrote a.bin".into())
+            })),
+        };
+        Job {
+            engine: plinth_engines::types::EngineId::Strata,
+            kind: "gguf",
+            inputs: plinth_core::fingerprint::Inputs {
+                engine_id: "strata".into(),
+                engine_version: "t 1".into(),
+                format_version: 1,
+                prep_flags: vec!["x".into()],
+                sources: vec![plinth_core::fingerprint::SourceInput::new("weights:a", "ab".repeat(32))],
+            },
+            steps: vec![step],
+            required: vec!["a.bin"],
+            sources: vec![],
+            write_exact: false,
+            verify: None,
+        }
+    }
+
+    /// The review's follow-up: a finished conversion's charge follows the stamp step's rename, so the cache page can delete the
+    /// finished folder (its stamp gone) and give its bytes back exactly once; a second cleanup gives nothing more.
+    #[test]
+    fn a_finished_conversion_is_refunded_once_when_the_cleanup_deletes_it() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        // the cache page's library and the engines' own view of the same folder
+        Library::open(root).unwrap();
+        let budget = Budget::new(root, 1_000_000);
+        let job = write_job(1000);
+        let dir = plinth_engines::convert::run_with_budget(&plinth_engines::Library::new(root), &job, &plinth_engines::adapter::NoProgress, Some(&budget)).unwrap();
+        assert!(dir.is_dir() && dir.join("a.bin").is_file(), "the conversion finished into {}", dir.display());
+        let used = budget.used().unwrap();
+        assert_eq!(used, 1000, "the step's bytes are charged");
+        assert_eq!(budget.dead_records().unwrap().count, 0, "the charge moved with the folder: {:?}", budget.charged_paths().unwrap());
+        assert_eq!(budget.charged_paths().unwrap().iter().map(|(_, n)| *n).sum::<u64>(), used, "the whole charge is on the finished folder");
+        // a finished folder whose stamp is gone is what the cache page lists as unrecorded
+        std::fs::remove_file(dir.join(plinth_core::fingerprint::STAMP_FILE)).unwrap();
+        let out = clean_blocking(root).unwrap();
+        assert_eq!(out["derived_removed"], json!(1), "{out}");
+        assert_eq!(out["budget_given_back_bytes"], json!(1000), "{out}");
+        assert_eq!(out["budget_dead_records"]["count"], json!(0), "{out}");
+        assert_eq!(budget.used().unwrap(), 0);
+        // and a second cleanup has nothing left to refund
+        let again = clean_blocking(root).unwrap();
+        assert_eq!((again["freed_bytes"].clone(), again["budget_given_back_bytes"].clone()), (json!(0), json!(0)));
+        assert_eq!(budget.used().unwrap(), 0);
+    }
+
+    /// A charged path that is gone without a cleanup removing it stays counted (the ledger cannot tell what happened to its
+    /// bytes) and the reply names it once, rather than silently keeping a total that never goes down.
+    #[test]
+    fn a_charged_path_that_vanished_is_reported_and_never_refunded() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        Library::open(root).unwrap();
+        let gone = root.join("derived/strata/gguf-old.partial");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join("a.bin"), vec![1u8; 400]).unwrap();
+        {
+            let b = Budget::new(root, 10_000);
+            let m = b.begin("an old conversion", 400).unwrap();
+            m.wrote(400).unwrap();
+            m.charge_path(&gone, 400).unwrap();
+        }
+        // removed without Plinth (Explorer), so the cleanup has nothing to delete and nothing to refund
+        std::fs::remove_dir_all(&gone).unwrap();
+        let out = clean_blocking(root).unwrap();
+        assert_eq!(out["budget_given_back_bytes"], json!(0), "{out}");
+        assert_eq!(out["budget_dead_records"]["count"], json!(1), "{out}");
+        assert_eq!(out["budget_dead_records"]["bytes"], json!(400), "{out}");
+        assert_eq!(out["budget_dead_records"]["paths"], json!(["derived/strata/gguf-old.partial"]));
+        assert_eq!(Budget::new(root, 10_000).used().unwrap(), 400, "the bytes stay counted");
+        // the note is per reply; nothing is cleared and nothing is refunded on a later cleanup either
+        let again = clean_blocking(root).unwrap();
+        assert_eq!((again["budget_given_back_bytes"].clone(), again["budget_dead_records"]["count"].clone()), (json!(0), json!(1)));
+        assert_eq!(Budget::new(root, 10_000).used().unwrap(), 400);
     }
 
     /// P1-2 of the eighth review: a cleanup gives back only the bytes this ledger charged for paths it really deleted. A blob that

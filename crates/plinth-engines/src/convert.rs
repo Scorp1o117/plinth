@@ -1062,6 +1062,10 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
 
     if reopen {
         reopen_as_partial(job, &final_dir, &partial)?;
+        // the charge record follows the folder back to the name it is worked on under
+        if let Some(b) = budget {
+            let _ = b.rename_charged(&final_dir, &partial);
+        }
     }
     std::fs::create_dir_all(partial.join("steps")).at(&partial)?;
     let lock_path = partial.join(".lock");
@@ -1120,6 +1124,12 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
                 std::fs::remove_dir_all(&final_dir).at(&final_dir)?;
             }
             std::fs::rename(&partial, &final_dir).at(&final_dir)?;
+            // the charge record follows the folder to its final name, in one ledger write: a cleanup of the finished folder can
+            // give its bytes back, and the ledger keeps no record on the `.partial` path that is gone. A ledger that cannot be
+            // written leaves the record behind, which the cleanup reports as a dead record instead of refunding it.
+            if let Some(b) = budget {
+                let _ = b.rename_charged(&partial, &final_dir);
+            }
             let rules = job.verify.as_ref().map(|r| std::collections::BTreeMap::from([(VERIFY_RULE_KEY.to_string(), r.id.clone())])).unwrap_or_default();
             fingerprint::write_stamp_with(&final_dir, &job.inputs, &files, rules).map_err(|e| Error::Unsupported(format!("could not write the stamp: {e}")))?;
             Ok(final_dir)
@@ -1840,6 +1850,32 @@ mod tests {
         assert_eq!(plan(&lib, &new).unwrap().state, "ready");
         run(&lib, &new, &NoProgress).unwrap();
         assert_eq!((ran(&c, "convert"), ran(&c, "check")), (1, 2), "a pack under the current rule is not checked again");
+    }
+
+    /// Eighth review follow-up: a conversion's charge follows the folder through the stamp step's rename, and back when a folder
+    /// made under an older check rule is reopened (`….partial`), so the ledger keeps no record on a path that is gone and a
+    /// cleanup that deletes the finished folder can give its bytes back.
+    #[cfg(windows)]
+    #[test]
+    fn a_conversions_charge_follows_the_folder_through_the_rename() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let c = t.path().join("counters");
+        std::fs::create_dir_all(&c).unwrap();
+        let b = Budget::new(lib.root(), 1_000_000);
+        let first = rule_job("r1", &c, "0");
+        let dir = run_with_budget(&lib, &first, &NoProgress, Some(&b)).unwrap();
+        assert!(dir.is_dir());
+        let used = b.used().unwrap();
+        assert!(used > 0, "the steps charged something");
+        assert_eq!(b.dead_records().unwrap().count, 0, "the record moved to the finished folder: {:?}", b.charged_paths().unwrap());
+        assert_eq!(b.charged_paths().unwrap().iter().map(|(_, n)| *n).sum::<u64>(), used, "the whole charge is recorded against the folder that exists");
+        // an older-rule folder is reopened (final -> .partial), its check runs, and the finish renames it back
+        let second = rule_job("r2", &c, "0");
+        let dir = run_with_budget(&lib, &second, &NoProgress, Some(&b)).unwrap();
+        assert_eq!(stamped_verify_rule(&dir).as_deref(), Some("r2"));
+        assert_eq!(b.dead_records().unwrap().count, 0, "the record followed the folder back and forth: {:?}", b.charged_paths().unwrap());
+        assert_eq!(b.charged_paths().unwrap().len(), 1, "one record, on the folder that exists");
     }
 
     #[cfg(windows)]

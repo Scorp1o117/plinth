@@ -19,9 +19,13 @@
 //!   wrote), and a cleanup gives back only the charged bytes of paths it really deleted. Files that
 //!   were in the library before the ledger existed, or that something else put there, are never
 //!   given back. A step that fails calls [`Tally::refund`], which also drops what that step charged;
-//!   a cleanup through Plinth (the desktop's cache page) calls [`Budget::give_back_deleted`]. A
-//!   folder the user deletes in Explorer is not noticed, so every refusal says that deleting
-//!   `.budget.json` starts a new budget.
+//!   a cleanup through Plinth (the desktop's cache page) calls [`Budget::give_back_deleted`]. When
+//!   Plinth renames a charged folder (a finished conversion's `….partial` folder becomes its
+//!   final folder) the record follows it in one ledger write ([`Budget::rename_charged`]). A path
+//!   that disappears without Plinth deleting it keeps its charge: the ledger cannot tell what
+//!   happened to those bytes, the refusal still speaks of the total, and the cleanup reply names
+//!   the record once ([`Budget::dead_records`]). A folder the user deletes in Explorer is not
+//!   noticed, so every refusal says that deleting `.budget.json` starts a new budget.
 //! * Planned bytes of steps that run at the same time inside one process are held back, so two
 //!   parallel steps cannot both claim the same remaining room. Other processes see only the bytes
 //!   already written.
@@ -205,6 +209,45 @@ impl Budget {
 
     pub fn remaining(&self) -> Result<u64, BudgetError> {
         Ok(self.limit.saturating_sub(self.used()?))
+    }
+
+    /// The paths this ledger charged, sorted, with the bytes it records for each (library-relative, as the cleanup reports them).
+    pub fn charged_paths(&self) -> Result<Vec<(String, u64)>, BudgetError> {
+        self.with_ledger(false, |l| (l.charged.iter().map(|(p, b)| (p.clone(), *b)).collect(), false))
+    }
+
+    /// Charged paths that are not on disk any more. Plinth did not delete them through a cleanup, so nothing was refunded: their
+    /// bytes stay counted, because the ledger cannot tell what happened to them (a folder removed in Explorer, a rename an older
+    /// build never recorded, a store link removed while a model still hardlinks those bytes). The cache page reports them once per
+    /// cleanup and clears nothing; deleting `.budget.json` is the only way to drop them.
+    pub fn dead_records(&self) -> Result<DeadRecords, BudgetError> {
+        let Some(root) = self.root() else { return Ok(DeadRecords::default()) };
+        let mut out = DeadRecords::default();
+        for (key, bytes) in self.charged_paths()? {
+            if !root.join(&key).exists() {
+                out.count += 1;
+                out.bytes = out.bytes.saturating_add(bytes);
+                out.paths.push(key);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Plinth renamed a charged path (a finished conversion leaves its `….partial` folder for the folder it becomes): the charge
+    /// record moves with it, in one ledger write, so a cleanup of the new path can still refund it and no record is left on a path
+    /// that no longer exists. A record already on `to` is replaced: the rename replaced what was there. Returns the bytes moved
+    /// (0 when `from` was never charged). Nothing is written when the ledger does not exist.
+    pub fn rename_charged(&self, from: &Path, to: &Path) -> Result<u64, BudgetError> {
+        let (Some(from_key), Some(to_key)) = (self.key_of(from), self.key_of(to)) else { return Ok(0) };
+        if from_key == to_key || !self.path.exists() {
+            return Ok(0);
+        }
+        self.with_ledger(true, |l| {
+            let Some(bytes) = l.charged.remove(&from_key) else { return (0, false) };
+            l.charged.remove(&to_key);
+            l.charged.insert(to_key.clone(), bytes);
+            (bytes, true)
+        })
     }
 
     /// The library root the charged paths are relative to (the folder the ledger sits in).
@@ -412,6 +455,16 @@ pub struct Refund {
     /// Bytes taken out of the total: only bytes this ledger charged for a path that is now gone.
     pub bytes: u64,
     /// The charged paths whose record was cleared (a path refunded only in part keeps what it still holds).
+    pub paths: Vec<String>,
+}
+
+/// Charged paths of a ledger that are not on disk any more (see [`Budget::dead_records`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeadRecords {
+    pub count: usize,
+    /// Bytes those paths still count in the ledger. Nothing refunds them; the note in the cleanup reply says so.
+    pub bytes: u64,
+    /// The library-relative paths, sorted.
     pub paths: Vec<String>,
 }
 
@@ -829,6 +882,63 @@ mod tests {
         let refund = b.give_back_deleted(&[Deleted { path: p, freed: 5000 }], "cache cleanup").unwrap();
         assert_eq!(refund.bytes, 100, "the ledger gives back only what it counted");
         assert_eq!(b.used().unwrap(), 0);
+    }
+
+    /// A rename of a charged folder moves the record in one ledger write: the bytes stay counted, the old path keeps nothing, and a
+    /// cleanup of the new path can refund them (this is the conversion stamp step's `….partial` -> final rename).
+    #[test]
+    fn a_rename_moves_the_charge_record_to_the_new_path() {
+        let d = lib();
+        let b = Budget::new(d.path(), 10_000);
+        let partial = d.path().join("derived/strata/pack-1.partial");
+        let final_dir = d.path().join("derived/strata/pack-1");
+        std::fs::create_dir_all(&final_dir).unwrap();
+        {
+            let m = b.begin("a conversion", 900).unwrap();
+            m.wrote(900).unwrap();
+            m.charge_path(&partial, 900).unwrap();
+        }
+        assert_eq!(b.charged_paths().unwrap(), vec![("derived/strata/pack-1.partial".to_string(), 900)]);
+        assert_eq!(b.rename_charged(&partial, &final_dir).unwrap(), 900);
+        assert_eq!(b.used().unwrap(), 900, "a rename moves bytes, it does not change the total");
+        assert_eq!(b.charged_paths().unwrap(), vec![("derived/strata/pack-1".to_string(), 900)]);
+        assert_eq!(b.dead_records().unwrap().count, 0);
+        // back and forth, as a reopened folder does, and a record already on the destination is replaced
+        assert_eq!(b.rename_charged(&final_dir, &partial).unwrap(), 900);
+        assert_eq!(b.rename_charged(&partial, &final_dir).unwrap(), 900);
+        assert_eq!(b.charged_paths().unwrap().len(), 1);
+        // renaming a path that was never charged writes nothing
+        assert_eq!(b.rename_charged(&d.path().join("derived/other"), &d.path().join("derived/other2")).unwrap(), 0);
+        // the cleanup of the final folder is refunded from the moved record
+        let r = b.give_back_deleted(&[Deleted { path: final_dir, freed: 900 }], "cache cleanup").unwrap();
+        assert_eq!((r.bytes, b.used().unwrap()), (900, 0));
+    }
+
+    /// A charged path that disappeared without Plinth deleting it stays counted and is reported, so a total that does not go down
+    /// has a visible reason; a cleanup of a live folder still refunds only what it deleted.
+    #[test]
+    fn a_dead_record_is_reported_and_stays_counted() {
+        let d = lib();
+        let b = Budget::new(d.path(), 10_000);
+        let live = d.path().join("derived/strata/live.partial");
+        let gone = d.path().join("derived/strata/gone.partial");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&gone).unwrap();
+        {
+            let m = b.begin("a conversion", 150).unwrap();
+            m.wrote(150).unwrap();
+            m.charge_path(&live, 100).unwrap();
+            m.charge_path(&gone, 50).unwrap();
+        }
+        std::fs::remove_dir_all(&gone).unwrap();
+        let dead = b.dead_records().unwrap();
+        assert_eq!((dead.count, dead.bytes), (1, 50));
+        assert_eq!(dead.paths, vec!["derived/strata/gone.partial".to_string()]);
+        assert_eq!(b.used().unwrap(), 150, "a dead record stays counted");
+        let r = b.give_back_deleted(&[Deleted { path: live, freed: 700 }], "cache cleanup").unwrap();
+        assert_eq!(r.bytes, 100);
+        assert_eq!(b.used().unwrap(), 50);
+        assert_eq!(b.dead_records().unwrap().count, 1, "the dead one is still there");
     }
 
     #[test]

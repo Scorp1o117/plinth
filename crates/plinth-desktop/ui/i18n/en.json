@@ -1426,6 +1426,7 @@
   "settings.cant_read_the_key": "Can't read the key",
   "settings.cant_read_the_state_of": "Can't read the state of this setting right now",
   "settings.chat_app_settings": "Chat app settings",
+  "settings.charged_paths_that_are_gone": "About {bytes} stay charged for {count, plural, one {# path} other {# paths}} that are not on disk any more and were not deleted by a cleanup (a store link whose bytes a model still uses, a folder removed in Explorer, a rename an older build did not record): the ledger cannot tell what happened to those bytes. Cleaning again changes nothing; deleting the disk budget file starts a new total.",
   "settings.check_again": "Check again",
   "settings.check_for_updates": "Check for updates",
   "settings.checking": "Checking…",

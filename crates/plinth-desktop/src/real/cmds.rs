@@ -504,7 +504,13 @@ pub async fn cache_clean(handle: AppHandle, app: A<'_>, req: ConfirmReq) -> R<Va
     let freed = v["freed_bytes"].as_u64().unwrap_or(0);
     let refunded = v["budget_given_back_bytes"].as_u64().unwrap_or(0);
     let paths = v["budget_given_back_paths"].as_array().map_or(0, |a| a.len());
-    app.log(&handle, "info", "cache", format!("Cleaning done: about {freed} bytes freed, {refunded} bytes given back to the disk budget ({paths} charged paths)"));
+    let dead = v["budget_dead_records"]["count"].as_u64().unwrap_or(0);
+    app.log(
+        &handle,
+        "info",
+        "cache",
+        format!("Cleaning done: about {freed} bytes freed, {refunded} bytes given back to the disk budget ({paths} charged paths); {dead} charged paths are gone and stay counted"),
+    );
     Ok(v)
 }
 
