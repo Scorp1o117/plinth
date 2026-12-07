@@ -315,7 +315,13 @@ that and what the caller measured.
 **The host must be attached.** Auto-load and the new routes work only when `HostManager::attach(&host, factory)` was
 called with the app's adapter factory (the CLI's `plinth serve` and `plinth run` call `attach_llama_cpp`).
 `EngineHost::running()` returns a `RunInfo` (engine, build, model, options, preset, hardware, origin `manual|auto`).
-`switch_to` keeps its signature and counts as `manual`; `switch_to_with(..., LoadOrigin)` sets the origin.
+`switch_to` keeps its signature and counts as `manual`; `switch_to_with(..., LoadOrigin, estimated)` sets the origin and the
+estimate's files, and `switch_to_checked` is `switch_to` with them. **An estimate names its files.** The gateway's auto-load, the
+management load and the CLI's `models run` choose an engine and run `fit::check_auto` (or read the headers) from files opened
+before the Host takes its shared locks, so each records their identities (`host::EstimatedFiles::open`: identities first, the model
+with its headers second) and hands them to the Host. Under the locks the Host compares them with the files the locks hold and
+refuses a start with `plan_input_changed` when a same-name download replaced one in between - the new file is never started on the
+old file's estimate. The desktop's prepare already carries an approved plan identity, which the Host checks the same way.
 
 **Per-model settings** live in `plinth.model.json` next to the model (schema 1, keyed by file name, written
 atomically, validated when read; one bad entry does not hide the others): `auto_load`, `mmproj`
@@ -915,7 +921,11 @@ digits is an error, never "no limit". The implementation is `plinth_runtime::bud
    processes (or cannot be queried) after the cleanup timeout is `CleanupStuck` with the count, is retried in the background,
    and refuses a new start, and the locks are never let go before the kernel accounts for no process at all. A crashed instance is
    only replaced once its cleanup has finished (checked without blocking on the task's completion); until then the start is
-   refused and the crashed or stuck state stays visible.
+   refused and the crashed or stuck state stays visible. The completion is a shared `CleanupPhase` a `watch` channel carries (every
+   stop waits on its own clone; nothing consumes it), so a second stop, a dropped wait or a start cannot take "not finished" for
+   "finished"; a Host switch whose `stop()` does not confirm the old job empty refuses instead of starting beside it. A Host-level
+   guard stops the instance when a start is dropped after the supervisor said ready but before publishing (warm-up, the native API
+   probe, `switch.probing`), so no unpublished engine keeps the model's locks.
 10. **Metrics and remote gateway** (this change, not in the ADR text): `EngineHost` gained a public
     `metrics` field and creates the service itself (`EngineHost::new(library, gateway)` is unchanged;
     `with_metrics` takes your own). `GatewayConfig` gained `security`; `ActiveBackend` gained

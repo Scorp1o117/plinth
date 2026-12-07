@@ -1,6 +1,7 @@
 //! Ties adapter, supervisor and gateway together: "run this model and serve it on the gateway".
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -13,6 +14,90 @@ use crate::metrics::{MetricsConfig, MetricsService};
 use crate::supervisor::{EngineEvent, InstanceState, InstanceStatus, StartOptions, Supervisor};
 use crate::types::*;
 use plinth_core::msg::Code;
+
+/// The file identities an estimate (the engine choice, `fit::check_auto`, the headers and sizes a caller read) was made from. The Host
+/// compares them with the files its locks hold before it plans or starts anything, so an estimate of one file is never carried out on
+/// another that legally replaced it: the downloader's same-name replace makes a new file with a new identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EstimatedFiles {
+    /// `ModelFiles::shards` then `ModelFiles::companions`, in that order.
+    identities: Vec<crate::mtp::FileIdentity>,
+}
+
+impl EstimatedFiles {
+    /// Opens `path` for an estimate: the identities are read from the first opening and the model (the headers and sizes the estimate
+    /// reads) from a second one, so a file replaced in between pairs no old facts with a new identity - the Host then refuses it.
+    pub fn open(path: &Path) -> Result<(ModelFiles, EstimatedFiles)> {
+        let first = ModelFiles::open(path)?;
+        let identities = Self::of(&first)?;
+        let model = ModelFiles::open(path)?;
+        Ok((model, identities))
+    }
+
+    /// The identities of the files `model` names now.
+    pub fn of(model: &ModelFiles) -> Result<Self> {
+        let mut identities = Vec::with_capacity(model.shards.len() + model.companions.len());
+        for p in model.shards.iter().chain(model.companions.iter()) {
+            identities.push(plinth_runtime::filelock::identity_of(p)?);
+        }
+        Ok(Self { identities })
+    }
+
+    /// Whether `model` still names exactly the files this estimate was made from.
+    fn is_of(&self, model: &ModelFiles) -> bool {
+        let paths: Vec<&PathBuf> = model.shards.iter().chain(model.companions.iter()).collect();
+        if paths.len() != self.identities.len() {
+            return false;
+        }
+        paths.iter().zip(self.identities.iter()).all(|(p, id)| plinth_runtime::filelock::identity_of(p).ok() == Some(*id))
+    }
+}
+
+/// Refuses a start whose estimate names other files than the ones its locks hold: a same-name replacement between the caller's
+/// estimate and the start would otherwise run the new file on the old estimate. `None` is a caller that estimates nothing.
+fn check_estimates(estimated: Option<&EstimatedFiles>, model: &ModelFiles) -> Result<()> {
+    let Some(estimated) = estimated else { return Ok(()) };
+    if estimated.is_of(model) {
+        return Ok(());
+    }
+    let mut params = serde_json::Map::new();
+    params.insert("model".into(), model.name.clone().into());
+    Err(crate::error::Error::refused(
+        Code::PlanInputChanged,
+        format!(
+            "The files of {} are not the ones Plinth estimated for this start: a file with the same name was replaced in the meantime. Nothing was started; load it again.",
+            model.name
+        ),
+        params,
+    ))
+}
+
+/// Stops the engine a Host start made when the start ends without publishing it: an error or a dropped future during warm-up, the
+/// native API probe or publishing. Armed after the supervisor said ready, disarmed once the backend and the running model are set.
+struct StartStop<'a> {
+    supervisor: &'a Supervisor,
+    id: String,
+    armed: bool,
+}
+
+impl<'a> StartStop<'a> {
+    fn new(supervisor: &'a Supervisor, id: String) -> Self {
+        Self { supervisor, id, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartStop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            // no await in Drop: the cleanup task is asked to stop and owns the child, the job and the model's locks from there
+            self.supervisor.request_stop(&self.id);
+        }
+    }
+}
 
 /// Runs a blocking call without stalling the async runtime when there is a multi-threaded one.
 fn blocking<T>(f: impl FnOnce() -> T) -> T {
@@ -45,10 +130,12 @@ pub struct EngineHost {
 /// A pause point inside the host's start and stop sequences, for tests that must hit one interleaving exactly.
 /// Register one with [`EngineHost::gate`]; the next time the host reaches that point it announces itself
 /// ([`Gate::reached`]) and waits until the test calls [`Gate::open`]. Points: `switch.locked` (a start or switch
-/// holds the lock and has not touched anything), `start.locked` (the same for an auto-load start), `switch.started`
+/// holds the lock and has not touched anything), `start.locked` (the same for an auto-load start), `switch.probing`
+/// (the engine is ready and about to be asked for its native API, before anything is published), `switch.started`
 /// (the new instance is live and the lock is still held), `stop.locked`, `idle.observed` and `idle.done`
-/// (the idle timer decided to stop what it saw / has finished its attempt). `switch.requested`, `start.requested`
-/// and `stop.requested` are the moments just before the lock is asked for.
+/// (the idle timer decided to stop what it saw / has finished its attempt), and `autoload.estimated` (the resource
+/// check is done and the Host has not taken its locks yet). `switch.requested`, `start.requested` and
+/// `stop.requested` are the moments just before the lock is asked for.
 #[doc(hidden)]
 pub struct Gate {
     reached: tokio::sync::Semaphore,
@@ -310,7 +397,26 @@ impl EngineHost {
         start: &StartOptions,
         sink: &dyn Progress,
     ) -> Result<RunReport> {
-        self.switch_to_with(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual).await
+        self.switch_to_with(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, None).await
+    }
+
+    /// [`switch_to`](Self::switch_to) for a caller that made its estimate (the engine choice, the fit check, the headers it read) from
+    /// files opened before the Host took its locks: `estimated` are those files' identities. Under its shared locks the Host compares
+    /// them with the files the locks hold and refuses with [`Code::PlanInputChanged`](plinth_core::msg::Code) if a same-name
+    /// replacement happened in between, instead of starting the new file on the old estimate.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn switch_to_checked(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        preset: PresetId,
+        hw: &HardwareFacts,
+        start: &StartOptions,
+        sink: &dyn Progress,
+        estimated: Option<&EstimatedFiles>,
+    ) -> Result<RunReport> {
+        self.switch_to_with(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, estimated).await
     }
 
     /// [`switch_to`](Self::switch_to) for a start whose plan a person approved: `approved` is the identity of the model files the
@@ -334,7 +440,7 @@ impl EngineHost {
         self.sync_point("switch.requested").await;
         let _op = self.op.lock().await;
         self.sync_point("switch.locked").await;
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, Conversions::Approved, approved).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, Conversions::Approved, approved, None).await
     }
 
     /// [`switch_to`](Self::switch_to) that also records who started the model. The gateway's auto-load uses
@@ -353,11 +459,12 @@ impl EngineHost {
         start: &StartOptions,
         sink: &dyn Progress,
         origin: LoadOrigin,
+        estimated: Option<&EstimatedFiles>,
     ) -> Result<RunReport> {
         self.sync_point("switch.requested").await;
         let _op = self.op.lock().await;
         self.sync_point("switch.locked").await;
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved, None).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved, None, estimated).await
     }
 
     /// The start for a request that named a model (auto-load): checks under the operation lock that nothing is
@@ -375,6 +482,7 @@ impl EngineHost {
         start: &StartOptions,
         sink: &dyn Progress,
         origin: LoadOrigin,
+        estimated: Option<&EstimatedFiles>,
     ) -> Result<RunReport> {
         self.sync_point("start.requested").await;
         let _op = self.op.lock().await;
@@ -384,7 +492,7 @@ impl EngineHost {
                 return Err(crate::error::Error::another_model_running(&s.alias));
             }
         }
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved, None).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved, None, estimated).await
     }
 
     /// The body of a start. The operation lock is held by the caller.
@@ -401,6 +509,7 @@ impl EngineHost {
         origin: LoadOrigin,
         conversions: Conversions,
         approved: Option<&InputIdentity>,
+        estimated: Option<&EstimatedFiles>,
     ) -> Result<RunReport> {
         // Occupancy: a shared lock per shard, taken before the plan and handed to the supervisor with the spawn, so the process
         // lifecycle owns it until the engine has exited (a running engine keeps its files mapped, and Plinth never upgrades a file in
@@ -411,6 +520,8 @@ impl EngineHost {
         if let Some(why) = crate::mtp::start_refusal(model) {
             return Err(crate::error::Error::Unsupported(why));
         }
+        // Nothing estimated from unlocked files reaches a start: the locked files must be the ones the estimate was made from.
+        check_estimates(estimated, model)?;
         let preset = adapter
             .presets()
             .into_iter()
@@ -430,7 +541,12 @@ impl EngineHost {
 
         self.gateway.set_backend(None);
         *self.running.lock().unwrap() = None;
-        let _ = self.supervisor.stop().await;
+        // A stop that did not confirm the old engine's job empty must not be followed by a start: its processes may still hold the
+        // model. `NotRunning` is the one news that is fine (there was nothing to stop).
+        match self.supervisor.stop().await {
+            Ok(_) | Err(crate::error::Error::NotRunning) => {}
+            Err(e) => return Err(e),
+        }
         let mut started = None;
         let mut last_error: Option<crate::error::Error> = None;
         let model_file = model.shards.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| model.name.clone());
@@ -449,6 +565,7 @@ impl EngineHost {
                     if let Some(why) = crate::mtp::start_refusal(model) {
                         return Err(crate::error::Error::Unsupported(why));
                     }
+                    check_estimates(estimated, model)?;
                     let failure = last_error.as_ref().map(|e| e.to_string()).unwrap_or_default();
                     let (again_plan, again_prepared) = self.plan_and_prepare(&*adapter, model, opts, approved, conversions, sink)?;
                     plan = again_plan;
@@ -485,8 +602,12 @@ impl EngineHost {
                 }
                 Err(e @ crate::error::Error::StartFailed { .. }) if attempt == 0 => {
                     // The failed attempt's instance is stopped before the retry takes its locks; whether a retry is possible at all
-                    // is decided at the top of the next attempt, from the fresh plan and the failure that is remembered here.
-                    let _ = self.supervisor.stop().await;
+                    // is decided at the top of the next attempt, from the fresh plan and the failure that is remembered here. A stop
+                    // that did not confirm the job empty refuses the retry: the old engine's processes may still hold the model.
+                    match self.supervisor.stop().await {
+                        Ok(_) | Err(crate::error::Error::NotRunning) => {}
+                        Err(stop_error) => return Err(stop_error),
+                    }
                     last_error = Some(e);
                 }
                 Err(e) => {
@@ -496,12 +617,16 @@ impl EngineHost {
             }
         }
         let status = started.ok_or_else(|| crate::error::Error::StartFailed { reason: "the engine was not started".into(), log_tail: String::new() })?;
+        // From here on the start can fail or be dropped after the supervisor said ready: warm-up, the native API probe and publishing.
+        // The guard stops the instance if that happens, so an engine nobody published never keeps running with the model's locks.
+        let mut start_guard = StartStop::new(&self.supervisor, status.id.clone());
         // The engine is running now. A failure here (the access log cannot be opened) must stop it, not leave it running: the stop
         // reaps the process, and its exit watcher then lets go of the model's locks.
         if let Err(e) = self.gateway.set_access_log(Some(&status.run_dir.join("access.jsonl"))) {
             let _ = self.supervisor.stop().await;
             return Err(e);
         }
+        self.sync_point("switch.probing").await;
         let native = gateway::probe_native_messages(spec.endpoint.port).await;
         // Publishing the backend and the running model is conditional on that instance still being the current, alive one: its exit
         // watcher records a crash under the supervisor's lock, and this check takes the same lock, so an engine that died during the
@@ -557,6 +682,8 @@ impl EngineHost {
             let _ = self.supervisor.stop().await;
             return Err(crate::error::Error::StartFailed { reason, log_tail });
         }
+        // The backend and the running model are published: from here a dropped future leaves a published engine, not an unpublished one.
+        start_guard.disarm();
         // a model that just became ready has not been idle yet
         self.gateway.touch_activity();
         self.sync_point("switch.started").await;
@@ -664,7 +791,7 @@ impl EngineHost {
         if let Some(r) = restart {
             let launch = restart_options(&r.opts, update.as_ref());
             let start = StartOptions { ready_timeout: r.ready_timeout, ..StartOptions::default() };
-            match self.switch_locked(r.adapter.clone(), &r.model, &launch, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None).await {
+            match self.switch_locked(r.adapter.clone(), &r.model, &launch, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None).await {
                 Ok(_) => restarted = Some(true),
                 Err(e) => {
                     restarted = Some(false);
@@ -679,7 +806,7 @@ impl EngineHost {
                             Ok(()) => {
                                 rolled_back = Some(true);
                                 mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
-                                match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None).await {
+                                match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None).await {
                                     Ok(_) => old_build_restarted = Some(true),
                                     Err(e2) => {
                                         old_build_restarted = Some(false);

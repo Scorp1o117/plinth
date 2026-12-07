@@ -18,10 +18,10 @@ use serde_json::{json, Value};
 use crate::adapter::{EngineAdapter, NoProgress};
 use crate::error::Error;
 use crate::hardware::HardwareFacts;
-use crate::host::EngineHost;
+use crate::host::{EngineHost, EstimatedFiles};
 use crate::library::Library;
 use crate::supervisor::StartOptions;
-use crate::types::{EngineId, LaunchOptions, ModelFiles, PresetId};
+use crate::types::{EngineId, LaunchOptions, PresetId};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -539,15 +539,16 @@ impl Management for HostManager {
             let task = tokio::spawn(async move {
                 let result: Result<(Option<String>, Vec<String>), ManageError> = async {
                     let load_failed = |e: String| ManageError::new(500, Code::LoadFailed, e);
-                    let (hw, model) = {
+                    let (hw, model, estimates) = {
                         let p = path.clone();
                         let hw = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.map_err(|e| load_failed(e.to_string()))?;
-                        let model = tokio::task::spawn_blocking(move || ModelFiles::open(&p)).await.map_err(|e| load_failed(e.to_string()))?.map_err(|e| load_failed(plain(&e)))?;
-                        (hw, model)
+                        // the estimate this load carries is made from these files; the Host refuses to start another file under it
+                        let (model, estimates) = tokio::task::spawn_blocking(move || EstimatedFiles::open(&p)).await.map_err(|e| load_failed(e.to_string()))?.map_err(|e| load_failed(plain(&e)))?;
+                        (hw, model, estimates)
                     };
                     // a refusal (the engine's RAM floor, another model) keeps its own code
                     let rep = host
-                        .switch_to(adapter, &model, &opts, preset, &hw, &StartOptions::configured(), &NoProgress)
+                        .switch_to_checked(adapter, &model, &opts, preset, &hw, &StartOptions::configured(), &NoProgress, Some(&estimates))
                         .await
                         .map_err(|e| manage_error(&e, 500, Code::LoadFailed))?;
                     Ok((Some(rep.spec.endpoint.alias.clone()), rep.notes))

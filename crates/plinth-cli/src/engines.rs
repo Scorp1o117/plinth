@@ -1268,6 +1268,9 @@ struct Prepared {
     order: Vec<EngineChoice>,
     /// `--engine` named the engine, so the order only lists the alternatives: the choice still wins.
     explicit: bool,
+    /// The files this preparation's engine choice and facts were read from; the Host refuses a start if its locks hold other files
+    /// (a same-name download may replace one before the start).
+    estimates: plinth_engines::host::EstimatedFiles,
 }
 
 fn prepare_run(args: &RunArgs) -> Res<Prepared> {
@@ -1278,19 +1281,14 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     // start would run for them. A real start keeps the full probe (`nvidia-smi`), which is the same answer. See `preview_run`.
     let hw_preview = if args.print_only { Some(HardwareFacts::probe_without_processes()) } else { None };
     let hw = hw_preview.as_ref().map_or_else(HardwareFacts::probe_basic, |p| p.facts.clone());
-    let is_pack = args.gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     let is_basalt_pack = args.gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
     if is_basalt_pack && explicit.is_some_and(|id| id != EngineId::Basalt) {
         let id = explicit.expect("checked above");
         return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt for it.", id.label(), args.gguf.display())).into());
     }
-    let model = if is_pack {
-        plinth_engines::strata::native_model(&args.gguf)?
-    } else if is_basalt_pack {
-        plinth_engines::basalt::native_pack::model_files(&args.gguf)?
-    } else {
-        ModelFiles::from_gguf(&args.gguf)?
-    };
+    // Two openings: the identities are read first and the headers the choice and estimates use after them, so a file replaced in
+    // between is refused by the Host instead of being started on the facts of the file it replaced.
+    let (model, estimates) = plinth_engines::host::EstimatedFiles::open(&args.gguf)?;
     // What can run this model here, best first: the owner's order (on an RTX 50 Basalt, PolyStrata, Strata, then llama.cpp; on any
     // other NVIDIA card PolyStrata, Strata, then llama.cpp; llama.cpp alone otherwise), filtered by each engine's own answer about
     // this model on this PC. Without `--engine` the first entry is the engine; with it, the choice always wins. A Basalt pack is read
@@ -1364,7 +1362,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         build: if would_import.is_some() { None } else { named_build(&adapter.installed(), engine, args.build.as_deref())? },
         ..Default::default()
     };
-    Ok(Prepared { adapter: ad, model, opts, preset, hw, hw_preview, warnings, would_import, notices, order, explicit: explicit.is_some() })
+    Ok(Prepared { adapter: ad, model, opts, preset, hw, hw_preview, warnings, would_import, notices, order, explicit: explicit.is_some(), estimates })
 }
 
 /// The engines that can run this model on this PC, best first (see [`plinth_engines::recommend`]), and each engine's own
@@ -1642,7 +1640,7 @@ async fn run_async(args: RunArgs, p: Prepared, security: gateway::SecurityConfig
     let t = Instant::now();
     let start = StartOptions { ready_timeout: Duration::from_secs(args.ready_timeout), ..Default::default() };
     let engine = p.adapter.dynamic().id();
-    let rep = match host.switch_to(p.adapter.dynamic(), &p.model, &p.opts, p.preset, &p.hw, &start, &progress()).await {
+    let rep = match host.switch_to_checked(p.adapter.dynamic(), &p.model, &p.opts, p.preset, &p.hw, &start, &progress(), Some(&p.estimates)).await {
         Ok(r) => r,
         Err(e) => {
             shutdown_host(host).await;
