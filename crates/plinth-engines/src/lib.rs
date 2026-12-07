@@ -38,6 +38,7 @@ pub mod gateway;
 pub mod gguf;
 pub mod hardware;
 pub mod host;
+pub mod inputs;
 pub mod job;
 pub mod library;
 pub mod llama_cpp;

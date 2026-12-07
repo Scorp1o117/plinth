@@ -44,7 +44,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::adapter::NoProgress;
-use crate::host::{EstimatedFiles, LoadOrigin};
+use crate::host::LoadOrigin;
+use crate::inputs::ResolvedInputs;
 use crate::library::Library;
 use crate::manage::{plain, AdapterFactory, Inner, LibraryModel, LoadState, ManageError};
 use crate::modelmeta::{resolve_launch, AutoLoadPolicy};
@@ -330,10 +331,11 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
         .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))??;
     let hw = me.hardware().await;
     let path = launch.model_path.clone();
-    // The estimate below (the engine choice, `fit::check_auto`, the headers and sizes it reads) is made from these files:
-    // `EstimatedFiles::open` reads their identities and then the model itself, and the Host refuses the start if the files it locks
-    // are not those any more - a same-name download may legally replace one between the estimate and the Host's locks.
-    let (model, estimates) = tokio::task::spawn_blocking(move || EstimatedFiles::open(&path).map_err(|e| plain(&e)))
+    // The launch's files are resolved once here - the model's shards and companions, the vision projector (or the decision that there
+    // is none) and the draft model - with the identities read before the facts the choice and the fit use. The estimate counts those
+    // exact files, and the Host locks and checks them; a projector or draft model that appears or is replaced in between is refused.
+    let resolve_opts = launch.options.clone();
+    let (model, inputs) = tokio::task::spawn_blocking(move || ResolvedInputs::open(&path, &resolve_opts).map_err(|e| plain(&e)))
         .await
         .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))?
         .map_err(|e| ManageError::new(422, Code::ModelUnreadable, e))?;
@@ -348,9 +350,9 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
 
     // the resource check, with the same estimator the model hub uses
     let report = {
-        let (a, m, o, h) = (adapter.clone(), model.clone(), launch.options.clone(), hw.clone());
+        let (a, m, o, h, i) = (adapter.clone(), model.clone(), launch.options.clone(), hw.clone(), inputs.clone());
         let preset = launch.preset;
-        tokio::task::spawn_blocking(move || crate::fit::check_auto(&*a, &m, &o, preset, &h)).await.map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))?
+        tokio::task::spawn_blocking(move || crate::fit::check_auto(&*a, &m, &o, preset, &h, &i)).await.map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))?
     };
     if !report.fits {
         let code = report.code.as_deref().and_then(Code::parse).unwrap_or(Code::NotEnoughRam);
@@ -395,7 +397,7 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
         &StartOptions::configured(),
         &NoProgress,
         LoadOrigin::Auto,
-        Some(&estimates),
+        Some(&inputs),
     )
     .await
     .map(|_| ())

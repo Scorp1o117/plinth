@@ -126,9 +126,25 @@ pub fn check(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOptio
 
 /// [`check`] for a start nobody is watching (auto-load): a GPU start must be tied to the card whose free memory was
 /// read ([`GpuBinding`]), and when the estimate settles on the processor plan the report says so (`cpu_fallback`) and
-/// the start has to run with no part on the card.
-pub fn check_auto(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOptions, preset: PresetId, hw: &HardwareFacts) -> FitReport {
-    check_mode(adapter, model, opts, preset, hw, true)
+/// the start has to run with no part on the card. `inputs` is the launch's resolved set (the projector and draft model the
+/// estimate must count, decided once, see [`crate::inputs::ResolvedInputs`]): the estimate uses its options, so it measures the
+/// files the Host will lock and the launch will read, not whatever a fresh pairing would find now.
+pub fn check_auto(
+    adapter: &dyn EngineAdapter,
+    model: &ModelFiles,
+    opts: &LaunchOptions,
+    preset: PresetId,
+    hw: &HardwareFacts,
+    inputs: &crate::inputs::ResolvedInputs,
+) -> FitReport {
+    let effective = inputs.options(opts);
+    let mut r = check_mode(adapter, model, &effective, preset, hw, true);
+    for w in inputs.warnings() {
+        if !r.notes.contains(w) {
+            r.notes.push(w.clone());
+        }
+    }
+    r
 }
 
 fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOptions, preset: PresetId, hw: &HardwareFacts, auto: bool) -> FitReport {

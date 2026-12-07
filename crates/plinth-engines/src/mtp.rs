@@ -637,9 +637,10 @@ pub fn maintenance_lock(path: &Path) -> Result<FileLock> {
     plinth_runtime::filelock::maintenance_lock(path).map_err(Into::into)
 }
 
-/// The shared locks of every shard of `model`, taken in path order (two starts cannot deadlock) and released together.
-pub fn start_locks(model: &ModelFiles) -> Result<Vec<FileLock>> {
-    let mut paths: Vec<PathBuf> = model.shards.clone();
+/// The shared locks of `paths`, taken in path order (two starts cannot deadlock) and released together. Every file the launch reads
+/// is locked, not only the shards: a projector or a draft model can be replaced or upgraded like any other file.
+pub fn lock_paths(paths: &[PathBuf]) -> Result<Vec<FileLock>> {
+    let mut paths: Vec<PathBuf> = paths.to_vec();
     paths.sort();
     paths.dedup();
     let mut held = Vec::with_capacity(paths.len());
@@ -649,22 +650,39 @@ pub fn start_locks(model: &ModelFiles) -> Result<Vec<FileLock>> {
     Ok(held)
 }
 
-/// Why a start of `model` must wait: one of its files is being upgraded or restored right now, or an unfinished journal waits for a
-/// recovery. Called from the shared start path (`EngineHost`), so a person's start, the management API and the gateway's auto-load
-/// are all refused the same way.
-pub fn start_refusal(model: &ModelFiles) -> Option<String> {
-    for shard in &model.shards {
-        if jobs().lock().unwrap_or_else(|p| p.into_inner()).contains_key(&job_key(shard)) {
-            return Some(format!("{} is being upgraded (an MTP job is running); wait for it to finish.", shard.display()));
+/// The shared locks of every shard of `model` (and its companions), taken in path order and released together.
+pub fn start_locks(model: &ModelFiles) -> Result<Vec<FileLock>> {
+    let mut paths: Vec<PathBuf> = model.shards.clone();
+    paths.extend(model.companions.iter().cloned());
+    lock_paths(&paths)
+}
+
+/// Why a start of these files must wait: one of them is being upgraded or restored right now, or an unfinished journal waits for a
+/// recovery. Called from the shared start path (`EngineHost`) with every file of the resolved set, so a person's start, the
+/// management API and the gateway's auto-load are all refused the same way.
+pub fn start_refusal_for(paths: &[PathBuf]) -> Option<String> {
+    let mut paths: Vec<&PathBuf> = paths.iter().collect();
+    paths.sort();
+    paths.dedup();
+    for path in paths {
+        if jobs().lock().unwrap_or_else(|p| p.into_inner()).contains_key(&job_key(path)) {
+            return Some(format!("{} is being upgraded (an MTP job is running); wait for it to finish.", path.display()));
         }
-        if journal_path(shard).is_file() {
+        if journal_path(path).is_file() {
             return Some(format!(
                 "An unfinished MTP upgrade left a journal at {}; the file must be restored (Plinth does it at start, or from the model's MTP notice) before the model can be loaded.",
-                journal_path(shard).display()
+                journal_path(path).display()
             ));
         }
     }
     None
+}
+
+/// [`start_refusal_for`] for a model's own files (its shards and companions).
+pub fn start_refusal(model: &ModelFiles) -> Option<String> {
+    let mut paths: Vec<PathBuf> = model.shards.clone();
+    paths.extend(model.companions.iter().cloned());
+    start_refusal_for(&paths)
 }
 
 /// The journal of an in-place upgrade of `path`: `<file>.mtp-journal`, beside it (same volume, so a restore is a seek and a write).

@@ -210,6 +210,107 @@ async fn autoload_refuses_a_model_replaced_between_its_estimate_and_the_host_loc
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn autoload_refuses_a_projector_that_appeared_after_its_estimate() {
+    let t = tempfile::tempdir().unwrap();
+    // llama.cpp is the engine that reads a projector, so the fake presents itself as it: the estimate pairs and counts the file
+    let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp)).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    let model_path = t.path().join("lib").join("models").join(ALPHA.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let gate = r.h.gate("autoload.estimated");
+    let url = format!("{}/v1/chat/completions", r.base);
+    let body = chat("alpha");
+    let request = tokio::spawn(async move { c.post(url).json(&body).send().await.unwrap().json::<Value>().await.unwrap() });
+    gate.reached().await;
+    // a projector arrived next to the model after the estimate: the launch decided there was none, and starting now would either
+    // ignore a file the user put there or use one nobody estimated - it is refused, and loading again resolves it
+    std::fs::write(model_path.with_file_name("mmproj-alpha.gguf"), tiny_gguf()).unwrap();
+    gate.open();
+    let v = request.await.unwrap();
+    assert_eq!(v["error"]["type"], "plan_input_changed", "{v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 0, "the model was started on a configuration nobody estimated");
+    assert!(r.h.running().is_none());
+    assert!(r.h.supervisor.status().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn autoload_refuses_a_projector_replaced_after_its_estimate() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp)).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    let model_path = t.path().join("lib").join("models").join(ALPHA.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let mmproj = model_path.with_file_name("mmproj-alpha.gguf");
+    std::fs::write(&mmproj, tiny_gguf()).unwrap();
+    let gate = r.h.gate("autoload.estimated");
+    let url = format!("{}/v1/chat/completions", r.base);
+    let body = chat("alpha");
+    let request = tokio::spawn(async move { c.post(url).json(&body).send().await.unwrap().json::<Value>().await.unwrap() });
+    gate.reached().await;
+    // a same-name download replaced the projector with a larger one: the estimate counted the old file, the launch would read the new
+    let replacement = model_path.with_file_name("mmproj-alpha.new.gguf");
+    std::fs::write(&replacement, big_gguf()).unwrap();
+    std::fs::rename(&replacement, &mmproj).unwrap();
+    gate.open();
+    let v = request.await.unwrap();
+    assert_eq!(v["error"]["type"], "plan_input_changed", "{v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 0, "the new projector was started on the estimate of the old one");
+    assert!(r.h.running().is_none());
+    assert!(r.h.supervisor.status().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn autoload_refuses_a_draft_model_replaced_after_its_estimate() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp)).await;
+    let c = client();
+    // the saved profile names a draft model (speculative decoding): a file of the launch like any other
+    put_model(t.path(), "o/shared/main/draft.gguf");
+    let draft = t.path().join("lib").join("models").join("o").join("shared").join("main").join("draft.gguf");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/profiles", r.base), &json!({"model": ALPHA, "profile": {"name": "Draft", "draft_model": "o/shared/main/draft.gguf"}})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": ALPHA, "auto_load": "allow", "default_profile": "Draft"})).await;
+    assert_eq!(s, 200, "{v}");
+    let gate = r.h.gate("autoload.estimated");
+    let url = format!("{}/v1/chat/completions", r.base);
+    let body = chat("alpha");
+    let request = tokio::spawn(async move { c.post(url).json(&body).send().await.unwrap().json::<Value>().await.unwrap() });
+    gate.reached().await;
+    // the draft model was replaced under the same name: the estimate sized the old one, the launch would decode with the new
+    let replacement = draft.with_extension("gguf.new");
+    std::fs::write(&replacement, big_gguf()).unwrap();
+    std::fs::rename(&replacement, &draft).unwrap();
+    gate.open();
+    let v = request.await.unwrap();
+    assert_eq!(v["error"]["type"], "plan_input_changed", "{v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 0, "the new draft model was started on the estimate of the old one");
+    assert!(r.h.running().is_none());
+    assert!(r.h.supervisor.status().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_model_keeps_its_projector_locked() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp)).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    let model_path = t.path().join("lib").join("models").join(ALPHA.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let mmproj = model_path.with_file_name("mmproj-alpha.gguf");
+    std::fs::write(&mmproj, tiny_gguf()).unwrap();
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(r.h.running().is_some());
+    // the engine holds the projector with the start's shared locks: no upgrade or restore may rewrite it under the running model
+    assert!(
+        plinth_engines::mtp::maintenance_lock(&mmproj).is_err(),
+        "a maintenance lock was taken on a projector a running engine holds"
+    );
+    r.h.stop().await.unwrap();
+    // the model's files are released once its processes are gone
+    assert!(plinth_engines::mtp::maintenance_lock(&mmproj).is_ok(), "the projector stayed locked after the engine exited");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_model_that_does_not_allow_it_is_never_started() {
     let t = tempfile::tempdir().unwrap();
     let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
