@@ -125,8 +125,17 @@ impl PolyStrataAdapter {
 
     /// The identity the tokenizer folder must have to be used with this build.
     pub fn tokenizer_inputs(&self, build: &InstalledBuild) -> Result<Inputs> {
+        self.tokenizer_inputs_for(build, None)
+    }
+
+    /// The same identity for one model: the verified file set keeps its published hashes, any other file
+    /// is named by its own size and modification time so two models never share a converted tokenizer.
+    pub fn tokenizer_inputs_for(&self, build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
         let env = PyEnv::from_build(build)?;
-        let mut sources = qwen4::gguf_sources();
+        let mut sources = match model {
+            Some(m) => qwen4::conversion_sources(m),
+            None => qwen4::gguf_sources(),
+        };
         for (name, sha) in control::tool_shas(&env.control_dir, &["strata_tokenizer.py"])? {
             sources.push(SourceInput::new(format!("tool:{name}"), sha));
         }
@@ -151,7 +160,7 @@ impl PolyStrataAdapter {
         Ok(Job {
             engine: EngineId::Polystrata,
             kind: KIND,
-            inputs: self.tokenizer_inputs(build)?,
+            inputs: self.tokenizer_inputs_for(build, Some(model))?,
             steps: vec![Step {
                 name: "tokenizer",
                 label: "Extract the tokenizer from the first GGUF file (strata_tokenizer.py)".into(),
@@ -165,12 +174,17 @@ impl PolyStrataAdapter {
                 native: None,
             }],
             required: vec!["tokenizer/tokenizer/tokenizer.json"],
-            sources: GGUF_SHARDS.iter().enumerate().map(|(i, p)| (format!("weights:shard-{}", i + 1), model.shards[i].clone(), *p)).collect(),
+            sources: qwen4::conversion_files(model),
         })
     }
 
     pub fn tokenizer_status(&self, build: &InstalledBuild) -> Result<(PathBuf, Status)> {
         derived::lookup(&self.library, EngineId::Polystrata, KIND, &self.tokenizer_inputs(build)?)
+    }
+
+    /// The same for one model (see [`Self::tokenizer_inputs_for`]).
+    pub fn tokenizer_status_for(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<(PathBuf, Status)> {
+        derived::lookup(&self.library, EngineId::Polystrata, KIND, &self.tokenizer_inputs_for(build, Some(model))?)
     }
 
     /// Adopts the tokenizer folder from an earlier build's `ready.json`. Same rules as
@@ -251,7 +265,11 @@ impl EngineAdapter for PolyStrataAdapter {
     }
 
     fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
-        qwen4::model_support("PolyStrata", self.probe_support(hw), qwen4::check_gguf("PolyStrata", model))
+        let base = self.probe_support(hw);
+        match qwen4::require_gguf("PolyStrata", model) {
+            Ok(()) => qwen4::model_support(base, qwen4::gguf_warnings("PolyStrata", model)),
+            Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why], warnings: Vec::new() },
+        }
     }
 
     fn discover_existing(&self) -> Vec<FoundBuild> {
@@ -327,14 +345,15 @@ impl EngineAdapter for PolyStrataAdapter {
     }
 
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
-        qwen4::check_gguf("PolyStrata", model).map_err(|why| Error::Unsupported(format!("{} {why}", qwen4::scope_sentence("PolyStrata", WHAT))))?;
+        qwen4::require_gguf("PolyStrata", model).map_err(|why| Error::Unsupported(why))?;
         let build = self.pick_build(opts)?;
         PyEnv::from_build(&build)?;
-        let mut steps = vec!["Read the two GGUF files where they are stored; nothing is copied or moved.".to_string()];
-        let warnings: Vec<String> = crate::vision::ignored_warning("PolyStrata", model.first(), opts.mmproj.as_ref()).into_iter().collect();
+        let mut steps = vec!["Read the GGUF files where they are stored; nothing is copied or moved.".to_string()];
+        let mut warnings: Vec<String> = qwen4::gguf_warnings("PolyStrata", model);
+        warnings.extend(crate::vision::ignored_warning("PolyStrata", model.first(), opts.mmproj.as_ref()));
         let mut extra = 0;
         let mut derived_plan = None;
-        let (dir, st) = self.tokenizer_status(&build)?;
+        let (dir, st) = self.tokenizer_status_for(&build, model)?;
         if st.usable() {
             steps.push(format!("Use the converted tokenizer in {} (stamp checked).", dir.display()));
         } else {
@@ -348,10 +367,10 @@ impl EngineAdapter for PolyStrataAdapter {
     }
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
-        let (mut dir, mut st) = self.tokenizer_status(&plan.build)?;
+        let (mut dir, mut st) = self.tokenizer_status_for(&plan.build, &plan.model)?;
         if matches!(st, Status::Missing) {
             dir = convert::run(&self.library, &self.tokenizer_job(&plan.build, &plan.model)?, sink)?;
-            st = self.tokenizer_status(&plan.build)?.1;
+            st = self.tokenizer_status_for(&plan.build, &plan.model)?.1;
         }
         let fingerprint = match st {
             Status::Fresh { fingerprint } => fingerprint,
@@ -432,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_refuses_other_models_in_plain_words() {
+    fn probe_warns_about_other_models_and_offers_the_engine() {
         let t = tempfile::tempdir().unwrap();
         let a = PolyStrataAdapter::new(Library::new(t.path()));
         let m = ModelFiles {
@@ -443,8 +462,15 @@ mod tests {
             companions: vec![],
         };
         let s = a.probe_model(&m, &HardwareFacts::default());
-        assert_eq!(s.level, SupportLevel::Unsupported);
-        assert!(s.reasons[0].contains("\"gemma4\"") && s.reasons[0].contains("Qwen4-35B-A3B"), "{:?}", s.reasons);
+        assert_eq!(s.level, SupportLevel::Unsupported, "no NVIDIA card here, so the hardware gate is what refuses");
+        assert!(!s.reasons.iter().any(|r| r.contains("gemma4")), "the model is a warning now: {:?}", s.reasons);
+        assert!(s.warnings[0].contains("Only verified with Qwen4-35B-A3B") && s.warnings[0].contains("gemma4"), "{:?}", s.warnings);
         assert!(a.probe_support(&HardwareFacts::default()).reasons[0].contains("only been verified with one model"));
+        // with a card that passes the gate, the same model is offered (level is not Unsupported)
+        let gpu = crate::hardware::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::hardware::GpuVendor::Nvidia, vram_total_mib: 16303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let hw = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
+        let s = a.probe_model(&m, &hw);
+        assert_ne!(s.level, SupportLevel::Unsupported, "{:?}", s.reasons);
+        assert!(s.warnings[0].contains("may not run this model"), "{:?}", s.warnings);
     }
 }

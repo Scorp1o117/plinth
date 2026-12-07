@@ -24,7 +24,7 @@ pub fn ui_defaults() -> Value {
         "feedback_repo": "", "hf_discussion_repo": super::feedback::DEFAULT_HF_REPO,
         "github_client_id": "", "github_api_base": "https://api.github.com", "github_login_base": "https://github.com",
         // everyday behaviour
-        "close_to_tray": true, "auto_load_last": false, "notifications": true, "hf_update_check": true, "experimental_basalt": false,
+        "close_to_tray": true, "auto_load_last": false, "notifications": true, "hf_update_check": true,
     })
 }
 
@@ -36,6 +36,10 @@ pub fn load_ui(path: &std::path::Path) -> Value {
                 base[k] = v;
             }
         }
+    }
+    // Basalt has no switch any more. A file written by an older build still loads; the old key is dropped and ignored.
+    if let Value::Object(m) = &mut base {
+        m.remove("experimental_basalt");
     }
     base
 }
@@ -188,4 +192,24 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
 pub fn apply_language_at_start(app: &App) {
     let setting = app.ui.lock().unwrap().get("ui_language").and_then(|v| v.as_str()).unwrap_or("system").to_string();
     crate::i18n::set_from_setting(&setting);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_settings_file_with_the_basalt_switch_still_loads_and_the_key_is_ignored() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("desktop-ui.json");
+        std::fs::write(&p, r#"{"theme":"dark","experimental_basalt":true,"hf_update_check":false}"#).unwrap();
+        let ui = load_ui(&p);
+        assert_eq!(ui["theme"], "dark");
+        assert_eq!(ui["hf_update_check"], false);
+        assert!(ui.get("experimental_basalt").is_none(), "the switch key is dropped, not read: {ui}");
+        // a file that does not hold a key still gets the default
+        assert_eq!(ui["close_to_tray"], true);
+        // and a settings file of the runtime crate (settings.json) ignores the key on its own: `Settings` has no such field
+        // and serde's default is to ignore unknown keys, so an old file keeps loading. The desktop file is where it lived.
+    }
 }

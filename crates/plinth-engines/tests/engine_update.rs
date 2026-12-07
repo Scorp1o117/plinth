@@ -250,6 +250,20 @@ fn install_old_basalt(lib: &Library) {
     write_engine_json(&d, "basalt", "v0.6.2", "src/bin/basalt.exe", "src/bin", serde_json::json!({ "runtime_dir": "root:runtime", "converter_dir": "root:converter", "python": example("fake_engine.exe").to_string_lossy() }));
 }
 
+/// A model that is exactly the verified file set, by size (the files hold nothing; nothing reads them here).
+fn pinned_model(dir: &Path) -> ModelFiles {
+    let shards: Vec<PathBuf> = plinth_engines::qwen4::GGUF_SHARDS
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let f = dir.join(format!("pinned-{i}.gguf"));
+            std::fs::File::create(&f).unwrap().set_len(p.size).unwrap();
+            f
+        })
+        .collect();
+    ModelFiles { name: "m".into(), shards, total_bytes: 0, facts: Default::default(), companions: vec![] }
+}
+
 fn setup() -> (tempfile::TempDir, Library, Fake) {
     let t = tempfile::tempdir().unwrap();
     let lib = Library::new(t.path().join("lib"));
@@ -444,7 +458,7 @@ fn a_converted_pack_made_by_the_old_basalt_needs_conversion_for_the_new_release_
     assert_eq!(builds[0].build.version, "v0.7.2");
     assert!(!ad.pack_status(&builds[0]).unwrap().1.usable());
     assert!(ad.pack_status(&builds[1]).unwrap().1.usable(), "the old pack still belongs to the old build");
-    assert_eq!(ad.pick_build_for(&LaunchOptions::default()).unwrap().0.build.version, "v0.6.2");
+    assert_eq!(ad.pick_build_for(&LaunchOptions::default(), &pinned_model(_t.path())).unwrap().0.build.version, "v0.6.2");
 }
 #[test]
 fn a_release_whose_name_and_size_disagree_with_the_pinned_one_is_refused() {

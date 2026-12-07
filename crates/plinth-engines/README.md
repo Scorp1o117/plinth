@@ -2,8 +2,9 @@
 
 Engine adapters, a process supervisor and the unified local API gateway (ADR 0002, section
 "plinth-engines"). llama.cpp is the general engine. Strata (native pack and GGUF-derived routes),
-PolyStrata and Basalt (experimental) are ported from the Node prototype and are verified with one
-model only: Qwen4-35B-A3B from SC117 (see "Qwen4 engines" below).
+PolyStrata and Basalt are ported from the Node prototype and are verified with one model only:
+Qwen4-35B-A3B from SC117 (see "Qwen4 engines" below). Their checks for other models are warnings, not
+refusals.
 
 ```
 src/adapter.rs      EngineAdapter trait (with `probe_model`), Progress
@@ -18,7 +19,7 @@ src/derived.rs      derived-artifact folders with a `plinth-core` stamp; adoptio
 src/control.rs      what Strata and PolyStrata share: the Python control server, run config JSON, presets
 src/strata/         Strata adapter (native pack and GGUF-derived routes)
 src/polystrata/     PolyStrata adapter
-src/basalt/         Basalt adapter (experimental gate)
+src/basalt/         Basalt adapter (convert once, then run; no gate)
 src/download.rs     Downloader trait + plain reqwest stand-in (resume, SHA-256 check)
 src/supervisor.rs   start/stop/status, free port, health polling, run folder logs, crash capture,
                     pushed `EngineEvent`s (started, ready, crashed, stopped)
@@ -37,7 +38,7 @@ plinth engine list    [--library DIR] [--scan DIR]... [--json]
 plinth engine import  [--engine llama_cpp|strata|polystrata|basalt] [DIR] [--python P] [--control DIR] [--converter DIR]
 plinth engine adopt   strata-gguf|polystrata|basalt <ready.json> [--skip-output-hash]
 plinth engine install [--backend cpu|vulkan|cuda12|cuda13]      # llama.cpp only
-plinth run <gguf|.strata> --engine llama_cpp|strata|polystrata|basalt [--experimental]
+plinth run <gguf|.strata> --engine llama_cpp|strata|polystrata|basalt
           [--preset balanced|long_context|low_vram] [--print-only | --smoke]
 plinth engine check-updates [--engine E] [--refresh] [--json] [--settings FILE]
 plinth engine update   llama_cpp [--to <b12971|12971|v1.1.1>] [--backend B] [--smoke-model GGUF] [--json]
@@ -350,18 +351,20 @@ have to reconnect (the desktop's own address is `host.gateway.addr()`).
 
 **Scope.** All three were proven with one model on one PC: Qwen4-35B-A3B from SC117 (UD-Q4_K_XL GGUF
 shards, or the Strata Compact pack with the PLE-Q4 table), RTX 5070 Ti 16 GB, 32 GB RAM, driver 580+.
-`probe_support` starts with that sentence for every engine, `probe_model` answers "unsupported" with a
-plain reason for any other model (other architecture, other quantization, other pack), and `plan`
-returns the same wording as an error before anything starts. The model check is by GGUF header
-(`architecture == "qwen4exp"`) and exact file sizes; the SHA-256 values are pinned in `qwen4.rs` and
-used for stamps, not re-hashed on every start (36 GB).
+`probe_support` starts with that sentence for every engine. It is a warning, not a gate: `probe_model`
+puts the model-scope warning in `Support::warnings`, the plan puts it in `PrepPlan::warnings`, the CLI
+prints it on stderr and in `--json` (a `warnings` field), and the user may start anyway. The warning is
+by GGUF header (`architecture == "qwen4exp"`) and exact file sizes; the SHA-256 values are pinned in
+`qwen4.rs` and used for stamps, not re-hashed on every start (36 GB). A file an engine cannot read at
+all (a `.strata` pack given to a GGUF route, a native pack without its PLE table or tokenizer files) is
+still refused, and the message names the file.
 
 | Engine | Route | Command | Build accepted when |
 |---|---|---|---|
 | Strata native | `.strata` pack + PLE-Q4 GGUF | `python server.py --engine strata --config <run>/strata-run.json ...` launching `strata-q4-lite.exe` | both exes match the hashes in `engine-component.json` |
 | Strata GGUF | the two shards, via derived trunk/pack/profile | same, launching `strata.exe` | same build |
 | PolyStrata | the two shards read directly | same control server (the PolyStrata fork), launching `strata-poly.exe` | exe size and SHA-256 pinned, `BUILD.json` CUDA 13, three CUDA DLLs, `server.py` names `strata-poly` |
-| Basalt (experimental) | `.basalt` pack | `basalt.exe serve --config <run>/basalt_config.json` | `BUILD-RECEIPT.json` says v0.6.2 / commit 5772b8e8 and `basalt.exe` equals the receipt and the pin |
+| Basalt | `.basalt` pack | `basalt.exe serve --config <run>/basalt_config.json` | `BUILD-RECEIPT.json` says v0.6.2 / commit 5772b8e8 and `basalt.exe` equals the receipt and the pin |
 
 Parameters are the prototype's verified ones (see the tests in each module): Strata native
 `--device 0 --kv int8 --vram-reserve 1536 --max-ctx N`; Strata GGUF `--gpu 0 --kv int8
@@ -396,13 +399,14 @@ written last, then checked as fresh. A missing or stale artifact is converted by
 section), into the same folder. The Strata native tokenizer (the four JSON/Jinja files through
 Strata's own `extract_hf`, a few seconds) is cached and stamped the same way.
 
-**Basalt gate.** `BasaltAdapter::with_experimental(true)` (CLI `--experimental` or
-`PLINTH_EXPERIMENTAL=1`). Without it `plan` refuses and `probe_support` says so. The official v0.7.1
-release (the pinned one) loads this model from a pack Plinth converts for it with two steps of its own:
-the trunk adapter (`basalt/trunk_adapter.py`, hides the file's next-token layer) and the requantize step
+**No Basalt gate.** `BasaltAdapter::new(...)` plans and runs like the others; the old `--experimental`
+flag is still accepted and ignored, so scripts and recorded commands keep working. The official v0.7.1
+release (the pinned one) loads this model from a pack Plinth converts for it with steps of its own: the
+trunk adapter (`basalt/trunk_adapter.py`, hides the file's next-token layer), the requantize step
 (`basalt/requant.rs`, re-encodes the 24 Q6_K down-expert tensors of layers 16 to 39 as Q8_0 into a side file
-that the adapter shows to the unchanged `convert.py`; the file is deleted after the checks). Builds before
-v0.7.0 stop with "the layer count is not whole groups of 4". Basalt is not built from source.
+that the adapter shows to the unchanged `convert.py`; the file is deleted after the checks) and the MTP
+drafter step. A file whose layer count or expert types a build is known to refuse is converted anyway
+with a warning; the engine decides at start. Basalt is not built from source.
 
 ## Install, prepare and the Basalt RAM budget
 

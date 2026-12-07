@@ -78,10 +78,10 @@ const I18N = {
     "engines.llama.short": "通用 GGUF 引擎，直接读取文件，覆盖绝大多数热门开源模型",
     "engines.strata.badge": "原生包",
     "engines.strata.short": "面向 Qwen4-35B-A3B 的原生格式推理引擎，转换需用户显式确认",
-    "engines.polystrata.badge": "实验功能",
-    "engines.polystrata.short": "面向 Qwen4-35B-A3B 的双分片直读引擎，启动需至少 12 GB 空闲内存",
-    "engines.basalt.badge": "实验功能",
-    "engines.basalt.short": "默认隐藏于设置中，固定官方 v0.7.1 并支持 Qwen4 MTP 草稿模型",
+    "engines.polystrata.badge": "专用引擎",
+    "engines.polystrata.short": "面向 Qwen4-35B-A3B 的双分片直读引擎，启动需至少 12 GB 空闲内存；默认列出、可直接启动",
+    "engines.basalt.badge": "专用引擎",
+    "engines.basalt.short": "和 PolyStrata 一样直接列出、可直接启动，固定官方 v0.7.1 并支持 Qwen4 MTP 草稿模型",
     "engines.spec.format": "文件格式",
     "engines.spec.scope": "模型范围",
     "engines.spec.update": "更新保护",
@@ -133,9 +133,9 @@ const I18N = {
     "limits.l1.title": "仅支持 Windows x64，推荐 NVIDIA CUDA 显卡",
     "limits.l1.body": "目前只提供 Windows 10 / 11 x64 版本，暂无 macOS 或 Linux 构建；安装包为每用户目录安装，无需管理员权限，推荐使用 NVIDIA 显卡（CUDA）以获得最佳速度",
     "limits.l1.meta": "每用户安装 · 免管理员",
-    "limits.l2.badge": "实验功能",
-    "limits.l2.title": "Basalt 与 PolyStrata 为实验引擎",
-    "limits.l2.body": "llama.cpp 为通用主力引擎；Strata、PolyStrata 与 Basalt 当前仅针对 Qwen4-35B-A3B（SC117 文件集）并在单台 RTX 5070 Ti 16 GB 机器上验证，Basalt 默认隐藏需在设置中开启",
+    "limits.l2.badge": "单机验证",
+    "limits.l2.title": "三个专用引擎只在 Qwen4-35B-A3B 上验证过",
+    "limits.l2.body": "llama.cpp 为通用主力引擎；Strata、PolyStrata 与 Basalt 都直接列出、可以直接启动，但只在单台 RTX 5070 Ti 16 GB 机器上用 Qwen4-35B-A3B（SC117 文件集）验证过。其他模型会先给出警告，由引擎决定能不能跑；不兼容的组合会显示引擎自己的错误。Basalt 转换约 37 GB，只有你确认后才会开始；PolyStrata 启动需至少 12 GB 空闲内存",
     "limits.l2.meta": "不兼容组合会直接拒绝",
     "limits.l3.badge": "SmartScreen 提示",
     "limits.l3.title": "0.1.0 安装包暂未购买 Windows 代码签名",
@@ -222,10 +222,10 @@ const I18N = {
     "engines.llama.short": "General GGUF engine reading files directly for most popular open models.",
     "engines.strata.badge": "NATIVE",
     "engines.strata.short": "Native pack engine for Qwen4-35B-A3B with explicit user-confirmed conversion.",
-    "engines.polystrata.badge": "EXPERIMENTAL",
-    "engines.polystrata.short": "Dual-shard direct engine for Qwen4-35B-A3B requiring at least 12 GB free RAM.",
-    "engines.basalt.badge": "EXPERIMENTAL",
-    "engines.basalt.short": "Hidden by default in Settings. Pins official v0.7.1 with Qwen4 MTP draft support.",
+    "engines.polystrata.badge": "SPECIALIST",
+    "engines.polystrata.short": "Dual-shard direct engine for Qwen4-35B-A3B requiring at least 12 GB free RAM; listed and startable like llama.cpp.",
+    "engines.basalt.badge": "SPECIALIST",
+    "engines.basalt.short": "Listed and startable like PolyStrata. Pins official v0.7.1 with Qwen4 MTP draft support.",
     "engines.spec.format": "Format",
     "engines.spec.scope": "Model scope",
     "engines.spec.update": "Update safety",
@@ -277,9 +277,9 @@ const I18N = {
     "limits.l1.title": "Windows x64 only, NVIDIA CUDA recommended",
     "limits.l1.body": "Currently supports Windows 10 and 11 x64 only (no macOS or Linux build). Per-user NSIS installation requires no administrator rights. An NVIDIA CUDA GPU is recommended.",
     "limits.l1.meta": "Per-user install · No admin",
-    "limits.l2.badge": "EXPERIMENTAL",
-    "limits.l2.title": "Basalt & PolyStrata are experimental",
-    "limits.l2.body": "llama.cpp is the main general engine. Strata, PolyStrata, and Basalt currently target Qwen4-35B-A3B (SC117 file set) verified on one RTX 5070 Ti 16 GB PC. Basalt stays hidden until enabled in Settings.",
+    "limits.l2.badge": "VERIFIED ON ONE PC",
+    "limits.l2.title": "The three specialist engines are verified on Qwen4-35B-A3B only",
+    "limits.l2.body": "llama.cpp is the main general engine. Strata, PolyStrata, and Basalt are all listed and can be started; they were verified only with Qwen4-35B-A3B (SC117 file set) on one RTX 5070 Ti 16 GB PC. Another model is offered with a warning and the engine decides; an incompatible combination shows the engine's own error. A Basalt conversion writes about 37 GB and starts only after you agree; PolyStrata needs at least 12 GB of free RAM.",
     "limits.l2.meta": "Refuses unsupported models",
     "limits.l3.badge": "SMARTSCREEN",
     "limits.l3.title": "0.1.0 installer is not code-signed yet",
@@ -420,40 +420,40 @@ const ENGINE_DATA = {
     name: "PolyStrata",
     badgeClass: "pill-badge--lavender",
     zh: {
-      badge: "实验功能",
-      desc: "面向 Qwen4-35B-A3B 的双分片直读引擎，启动需至少 12 GB 空闲系统内存；目前已完成引擎层验证，桌面端全流程运行记录仍在持续补齐中，因此明确标注为实验功能",
+      badge: "专用引擎",
+      desc: "面向 Qwen4-35B-A3B 的双分片直读引擎，启动需至少 12 GB 空闲系统内存；和 llama.cpp 一样默认列出、可直接启动，其他模型会先给出警告，由引擎决定能不能跑",
       format: "双分片直接读取",
       scope: "Qwen4-35B-A3B（SC117）",
       update: "支持一键更新与版本回退",
-      status: "实验功能 · 需 ≥12 GB 空闲内存"
+      status: "默认列出 · 需 ≥12 GB 空闲内存"
     },
     en: {
-      badge: "EXPERIMENTAL",
-      desc: "Dual-shard direct-read engine for Qwen4-35B-A3B requiring at least 12 GB of free system RAM to start. Engine-level runs are verified while full desktop proof runs are still being completed.",
+      badge: "SPECIALIST",
+      desc: "Dual-shard direct-read engine for Qwen4-35B-A3B requiring at least 12 GB of free system RAM to start. Listed and startable like llama.cpp; another model is offered with a warning and the engine decides.",
       format: "Dual-shard direct read",
       scope: "Qwen4-35B-A3B (SC117 set)",
       update: "One-click update & rollback",
-      status: "Experimental · >= 12 GB free RAM"
+      status: "Listed by default · >= 12 GB free RAM"
     }
   },
   basalt: {
     name: "Basalt",
     badgeClass: "pill-badge--lavender",
     zh: {
-      badge: "实验功能",
-      desc: "默认隐藏，需在设置中主动开启；当前固定官方 v0.7.1 构建并内置校验值，针对 Qwen4-35B-A3B 自动构建隔离的 .basalt 包与 MTP 草稿模型（约 0.3 GB 显存），保留旧版包互不干扰",
+      badge: "专用引擎",
+      desc: "和 PolyStrata 一样默认列出、可直接启动；转换约 37 GB，只有你确认后才会开始。当前固定官方 v0.7.1 构建并内置校验值，针对 Qwen4-35B-A3B 自动构建隔离的 .basalt 包与 MTP 草稿模型（约 0.3 GB 显存），保留旧版包互不干扰",
       format: ".basalt 包 + MTP 草稿",
       scope: "Qwen4-35B-A3B（SC117）",
       update: "官方 v0.7.1 固定校验值",
-      status: "实验功能 · 默认在设置中隐藏"
+      status: "默认列出 · 转换前需确认"
     },
     en: {
-      badge: "EXPERIMENTAL",
-      desc: "Hidden until switched on in Settings. Pins official v0.7.1 with verified checksums, builds version-scoped .basalt packs and MTP draft models (~0.3 GB VRAM) for Qwen4-35B-A3B while keeping older packs intact.",
+      badge: "SPECIALIST",
+      desc: "Listed and startable like PolyStrata. A conversion writes about 37 GB and starts only after you agree. Pins official v0.7.1 with verified checksums, builds version-scoped .basalt packs and MTP draft models (~0.3 GB VRAM) for Qwen4-35B-A3B while keeping older packs intact.",
       format: ".basalt pack + MTP drafter",
       scope: "Qwen4-35B-A3B (SC117 set)",
       update: "Pinned v0.7.1 checksum",
-      status: "Experimental · Opt-in in Settings"
+      status: "Listed by default · conversion confirmed first"
     }
   }
 };

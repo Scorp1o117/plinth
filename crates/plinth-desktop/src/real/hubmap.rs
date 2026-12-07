@@ -220,7 +220,7 @@ pub fn card_from_probe(rep: &ProbeReport, hw: &Hardware) -> Result<Value, String
         "task": task_label(rep.info.pipeline_tag.as_deref(), m.multimodal_projector),
         "summary": summary_line(params_b, moe, &quant, variants[rec].total_bytes, verdict_v["level"].as_str().unwrap_or("")),
         "downloads": rep.info.downloads.unwrap_or(0), "likes": rep.info.likes.unwrap_or(0),
-        "verified": verified, "engines": if verdict_v["level"] == "unsupported" { json!([]) } else if m.architecture == "qwen4exp" { json!(["llama_cpp", "strata", "polystrata", "basalt"]) } else { json!(["llama_cpp"]) },
+        "verified": verified, "engines": if verdict_v["level"] == "unsupported" { json!([]) } else { json!(["llama_cpp", "strata", "polystrata", "basalt"]) },
         "files": files, "recommended": rec, "verdict": verdict_v, "moe": moe, "offline": false,
         "revision": rep.revision,
     }))
@@ -263,7 +263,7 @@ pub fn card_from_entry(e: &CatalogEntry, hw: &Hardware, prefer_variant: Option<&
         "params_b": params_b, "arch": e.architecture, "task": task_label(e.pipeline_tag.as_deref(), e.multimodal),
         "summary": summary_line(params_b, moe, files[best]["quant"].as_str().unwrap_or(""), e.variants.get(best).map(|v| v.bytes).unwrap_or(0), verdict_v["level"].as_str().unwrap_or("")),
         "downloads": e.downloads, "likes": e.likes, "verified": false,
-        "engines": if verdict_v["level"] == "unsupported" { json!([]) } else { json!(["llama_cpp"]) },
+        "engines": if verdict_v["level"] == "unsupported" { json!([]) } else { json!(["llama_cpp", "strata", "polystrata", "basalt"]) },
         "files": files, "recommended": best, "verdict": verdict_v, "moe": moe, "offline": true,
     })
 }

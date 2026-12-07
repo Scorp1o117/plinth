@@ -85,7 +85,7 @@ impl EngineAdapter for LlamaCppAdapter {
         };
         let mut reasons = c.reasons;
         reasons.push(format!("llama.cpp runs most GGUF models. Pinned release: {}.", catalog::RELEASE));
-        Support { level, reasons }
+        Support { level, reasons, warnings: Vec::new() }
     }
 
     fn discover_existing(&self) -> Vec<FoundBuild> {

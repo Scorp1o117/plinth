@@ -40,14 +40,13 @@ function engineRows() {
     const e = S.engines.find((x) => x.id === id);
     if (!e) return '';
     const sel = cur.engine === id;
-    const gated = e.gated;
     const ramLow = e.ram?.ok === false;
     const unsup = e.support?.level === 'unsupported' || ramLow;
     const ramNote = e.ram ? th('studio.needs_about_gb_of_free', { need_gb: raw(e.ram.need_gb.toFixed(0)), GB: raw(e.ram.free_gb == null ? t('common.unknown') : `${e.ram.free_gb.toFixed(1)} GB`) }) : '';
     const why = ramLow ? t('studio.not_enough_free_memory_close') : unsup ? (e.support.reasons?.[0] || t('studio.this_pc_cant_run_it')) : '';
-    return `<button class="row${sel ? ' sel' : ''}" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${lock || gated || unsup ? 'aria-disabled="true"' : ''}>
+    return `<button class="row${sel ? ' sel' : ''}" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${lock || unsup ? 'aria-disabled="true"' : ''}>
       <span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span>
-      <span class="grow"><span class="t-item">${esc(e.name)}${gated ? t('studio.experimental') : ''}</span><span class="t-meta">${esc(msgText(e.note))}${ramNote}${why ? th('studio.cant_be_used_now', { why }) : ''}</span></span>
+      <span class="grow"><span class="t-item">${esc(e.name)}</span><span class="t-meta">${esc(msgText(e.note))}${ramNote}${why ? th('studio.cant_be_used_now', { why }) : ''}</span></span>
       <span class="tail"><span class="badge ${e.installed ? 'sage' : 'mist'}">${ico(e.installed ? 'check' : 'download', true)}${e.installed ? t('studio.installed') : t('studio.not_installed_mb', { size_mb: e.size_mb })}</span></span>
     </button>`;
   }).join('') + engineInstallPanel(c);
@@ -56,7 +55,7 @@ function engineRows() {
 /** Install buttons for the specialist engines (Strata, PolyStrata, Basalt) with progress and cancel. */
 function engineInstallPanel(c) {
   const et = S.engineTask;
-  const todo = c.engines.map((id) => S.engines.find((x) => x.id === id)).filter((e) => e && e.id !== 'llama_cpp' && !e.gated && !e.installed && e.support?.level !== 'unsupported');
+  const todo = c.engines.map((id) => S.engines.find((x) => x.id === id)).filter((e) => e && e.id !== 'llama_cpp' && !e.installed && e.support?.level !== 'unsupported');
   if (!todo.length && !et) return '';
   const parts = (e) => (e.install_parts || []).map((p) => `${p.label || p.name} ${p.present ? t('studio.already_here') : fmtGb(p.bytes / 1e9)}`).join(t('common.text_2')) || t('studio.needs_install');
   const row = (e) => {
@@ -287,7 +286,6 @@ export const actions = {
   async 'select-engine'(btn) {
     if (S.instance.state !== 'stopped') return bad(btn, t('studio.stop_the_current_instance_first'));
     const id = btn.dataset.eng, e = S.engines.find((x) => x.id === id);
-    if (e?.gated) return bad(btn, t('studio.the_experimental_engine_is_off'));
     if (e?.support?.level === 'unsupported') return bad(btn, e.support.reasons?.[0] || t('studio.this_pc_cant_run_this'));
     await setCurrent({ ...S.current, engine: id });
     toast(t('studio.selected', { id: ENGINE_NAME[id] }), 'engine-llama');

@@ -292,15 +292,15 @@ pub fn download_cancel(m: M<'_>, req: TaskReq) -> R<()> {
 #[tauri::command]
 pub fn engine_list(m: M<'_>) -> Value {
     let inst = m.inner.lock().unwrap().engines_installed.clone();
-    let mk = |id: &str, role: &str, note: Value, gated: bool| {
+    let mk = |id: &str, role: &str, note: Value| {
         let (name, label, mb, conv) = engine_label(id);
-        json!({ "id": id, "name": name, "role": role, "note": note, "build": label, "size_mb": mb, "needs_convert": conv, "installed": inst.contains(id), "gated": gated })
+        json!({ "id": id, "name": name, "role": role, "note": note, "build": label, "size_mb": mb, "needs_convert": conv, "installed": inst.contains(id) })
     };
     json!([
-        mk("llama_cpp", "general", mj(Code::EngineNoteLlama), false),
-        mk("strata", "specialist", mj(Code::EngineNoteStrata), false),
-        mk("polystrata", "specialist", mj(Code::EngineNotePolystrata), false),
-        mk("basalt", "experimental", mj(Code::EngineNoteBasalt), true)
+        mk("llama_cpp", "general", mj(Code::EngineNoteLlama)),
+        mk("strata", "specialist", mj(Code::EngineNoteStrata)),
+        mk("polystrata", "specialist", mj(Code::EngineNotePolystrata)),
+        mk("basalt", "specialist", mj(Code::EngineNoteBasalt))
     ])
 }
 

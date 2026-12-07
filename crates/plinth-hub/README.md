@@ -59,7 +59,8 @@ with the new tag and commit the new `llama-archs.json`; nothing else in the crat
 
 ## Verified combinations
 
-Strata, PolyStrata and Basalt (Basalt is experimental) are reported as supported only for the files in `data/verified.json`:
+Strata, PolyStrata and Basalt are verified for the files in `data/verified.json`. A file outside that set is reported
+`Runnable` but not verified, with a warning in `reasons`; Plinth offers the engine and the engine decides:
 
 * `UD-Q4_K_XL` first shard of `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` (SHA-256 `aeb7f031...cf511`): llama.cpp, Strata, PolyStrata, Basalt.
 * The Compact `.strata` pack of `SC117/Qwen4-35B-A3B-abliterated-Strata` (SHA-256 `38360e9a...b4e3b`): Strata.

@@ -1,7 +1,7 @@
 // Strata, PolyStrata and Basalt from the UI (Qwen4-35B-A3B only).
 //   node tools/proof-q4.mjs cancel strata     prepare Strata (GGUF route) on an empty library: plan, confirm dialog with the exact size,
 //                                             start, cancel after a few seconds; nothing big may be left behind
-//   node tools/proof-q4.mjs cancel basalt     same for Basalt (experimental)
+//   node tools/proof-q4.mjs cancel basalt     same for Basalt
 //   node tools/proof-q4.mjs start strata-native | strata | polystrata
 //                                             start from the adopted artifacts in an existing library and send one chat, then stop
 // Always runs with PLINTH_MAX_NEW_BYTES=5000000000. Needs a debug build (cargo build -p plinth-desktop --features custom-protocol).
@@ -54,9 +54,9 @@ rmSync(profile, { recursive: true, force: true });
 mkdirSync(profile, { recursive: true });
 say(ps1(['-Lib', lib, ...(which === 'strata-native' ? ['-Native'] : []), ...(mode === 'cancel' ? ['-EnginesFrom', `${WORK_WIN}\\engines-test-library\\engines`] : [])]));
 writeFileSync(`${profile}/settings.json`, JSON.stringify({ schema: 1, library_roots: [lib], active_library: lib, endpoints: ['https://hf-mirror.com', 'https://huggingface.co'], gateway_port: 17870, language: 'zh-CN', telemetry: false }));
-writeFileSync(`${profile}/desktop-ui.json`, JSON.stringify({ theme: 'system', onboarding: { done: true, step: 8, choices: {} }, current_model: current, experimental_basalt: engine === 'basalt' }));
+writeFileSync(`${profile}/desktop-ui.json`, JSON.stringify({ theme: 'system', onboarding: { done: true, step: 8, choices: {} }, current_model: current }));
 
-const app = await launch({ data: profile, port: 9261, env: { PLINTH_ENGINE_SCAN: scan, PLINTH_MAX_NEW_BYTES: CAP, PLINTH_EXPERIMENTAL: '1', PLINTH_CHECK_DELAY_SECS: '99999' } });
+const app = await launch({ data: profile, port: 9261, env: { PLINTH_ENGINE_SCAN: scan, PLINTH_MAX_NEW_BYTES: CAP, PLINTH_CHECK_DELAY_SECS: '99999' } });
 const { page } = app;
 const inv = (c, r) => page.evaluate(([c2, r2]) => window.__TAURI_INTERNALS__.invoke(c2, r2), [c, r]);
 const shot = (n) => page.screenshot({ path: `${shots}/${mode}-${which}-${n}.png` });

@@ -1,6 +1,7 @@
-//! Strata (native pack and GGUF-derived), PolyStrata and Basalt (experimental) through plinth-engines.
-//! All three were verified with one model only (Qwen4-35B-A3B from SC117); the adapters refuse everything else with a
-//! plain sentence, and so does this module before anything is downloaded or converted.
+//! Strata (native pack and GGUF-derived), PolyStrata and Basalt through plinth-engines.
+//! All three were verified with one model only (Qwen4-35B-A3B from SC117); a model outside that set is
+//! planned with a warning and the engine decides, and this module refuses only what cannot be built
+//! (a missing file the engine reads).
 //!
 //! Install and prepare are blocking calls in plinth-engines. They run in `spawn_blocking`, report through `Progress`
 //! (events out, `cancelled()` in) and are watched by the size guard.
@@ -50,10 +51,7 @@ pub fn label(id: EngineId) -> &'static str {
     }
 }
 
-/// The Basalt gate: a setting, or `PLINTH_EXPERIMENTAL=1`.
-pub fn experimental(app: &App) -> bool {
-    std::env::var("PLINTH_EXPERIMENTAL").is_ok_and(|v| v == "1") || app.ui.lock().unwrap().get("experimental_basalt").and_then(|v| v.as_bool()).unwrap_or(false)
-}
+/// The Basalt gate is gone: nothing here reads a switch or `PLINTH_EXPERIMENTAL`.
 
 fn downloader(app: &App, root: &Path) -> Option<Arc<dyn Downloader>> {
     RuntimeDownloader::with_config(root, DownloaderConfig::from_settings(&app.settings())).ok().map(|d| Arc::new(d) as Arc<dyn Downloader>)
@@ -87,7 +85,7 @@ pub fn make(app: &App, root: &Path, id: EngineId) -> Result<Arc<dyn EngineAdapte
             Arc::new(a)
         }
         EngineId::Basalt => {
-            let mut a = BasaltAdapter::new(lib).with_experimental(experimental(app));
+            let mut a = BasaltAdapter::new(lib);
             if let Some(d) = dl {
                 a = a.with_downloader(d);
             }
@@ -119,14 +117,13 @@ fn build_version(id: EngineId) -> &'static str {
 
 /// One engine row for `engine_list`. Reads the library and the hardware facts only; nothing is scanned or downloaded.
 pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Value {
-    let (role, name) = (if id == EngineId::Basalt { "experimental" } else { "specialist" }, label(id));
-    let Ok(a) = make(app, root, id) else { return json!({ "id": id.as_str(), "name": name, "role": role, "installed": false, "gated": true, "note": Value::Null, "size_mb": 0 }) };
+    let (role, name) = ("specialist", label(id));
+    let Ok(a) = make(app, root, id) else { return json!({ "id": id.as_str(), "name": name, "role": role, "installed": false, "note": Value::Null, "size_mb": 0 }) };
     let sup = a.probe_support(facts);
     let installed = a.installed();
     let lib = EngLibrary::new(root);
     let plan = install::plan_install(&lib, id).ok();
     let missing: u64 = plan.as_ref().map(|p| p.download_bytes()).unwrap_or(0);
-    let gated = id == EngineId::Basalt && !experimental(app);
     let note = match id {
         EngineId::Strata => m(Code::EngineNoteStrata),
         EngineId::Polystrata => m(Code::EngineNotePolystrata),
@@ -136,7 +133,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         "id": id.as_str(), "name": name, "role": role, "note": note,
         "build": installed.first().map(|b| format!("{} {} · {}", name, b.build.version, b.build.backend.label())).unwrap_or_default(),
         "size_mb": missing / 1_000_000, "needs_convert": id != EngineId::Polystrata, "installed": !installed.is_empty(),
-        "gated": gated, "experimental": id == EngineId::Basalt, "ram": ram_json(id, ram_now(id)),
+        "ram": ram_json(id, ram_now(id)),
         "support": { "level": level(sup.level), "reasons": sup.reasons },
         "install_parts": plan.as_ref().map(|p| p.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|a| a.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>()).unwrap_or_default(),
         "install_note": plan.as_ref().and_then(|p| p.note.clone()),
@@ -147,9 +144,6 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
 pub fn engines_for(app: &App, root: &Path, model: &ModelFiles, facts: &HardwareFacts) -> Vec<(EngineId, Support)> {
     Q4.iter()
         .filter_map(|id| {
-            if *id == EngineId::Basalt && !experimental(app) {
-                return None;
-            }
             let a = make(app, root, *id).ok()?;
             let s = a.probe_model(model, facts);
             (s.level != SupportLevel::Unsupported).then_some((*id, s))
@@ -229,12 +223,18 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
     let install_bytes = if installed.is_empty() && !linkable { ip.download_bytes() } else { 0 };
     let mut steps: Vec<Value> = vec![];
     #[allow(unused_assignments)]
-    let (mut write_bytes, mut derived_json, mut warnings) = (0u64, Value::Null, Vec::<String>::new());
+    let (mut write_bytes, mut derived_json) = (0u64, Value::Null);
+    // One coded warning for a model outside the verified set (worded by the UI in both languages) and the plain engine
+    // warnings that give the details. None of them refuses the plan: the engine decides at start.
+    let mut warnings: Vec<Value> = Vec::new();
+    if !sup.warnings.is_empty() {
+        warnings.push(Coded::new(Code::QengModelUnverified).with("engine", label(id)).to_json());
+    }
     let mut exact = false;
     if !installed.is_empty() {
         let plan: PrepPlan = a.plan(&model, &LaunchOptions::default()).map_err(|e| errors::from_engines(&e))?;
         steps = plan.steps.iter().map(|s| json!(s)).collect();
-        warnings = plan.warnings.clone();
+        warnings.extend(plan.warnings.iter().filter(|w| !sup.warnings.contains(w)).map(|w| json!(w)));
         exact = true;
         if let Some(d) = &plan.derived {
             let need = if d.state == "ready" { 0 } else { d.needs_bytes };
@@ -244,6 +244,7 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
             write_bytes = plan.extra_disk_bytes;
         }
     } else {
+        warnings.extend(sup.warnings.iter().skip(1).map(|w| json!(w)));
         write_bytes = estimated_write(id, native);
         steps.push(if linkable { mp(Code::QengStepInstallLink, &[("engine", json!(label(id)))]) } else { mp(Code::QengStepInstallDl, &[("engine", json!(label(id))), ("size", json!(install_bytes))]) });
         steps.push(m(Code::QengStepSizesApprox));
@@ -572,7 +573,8 @@ pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBu
     }
 }
 /// Before a start: the converted files must already be there. A start never begins a conversion by itself.
-pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path) -> Result<(), UiErr> {
+/// `Ok` holds the model-scope warnings to show at the start; the engine decides whether it can run the model.
+pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path) -> Result<Vec<String>, UiErr> {
     let a = make(app, root, id)?;
     let model = model_files(model_path)?;
     if a.installed().is_empty() {
@@ -588,12 +590,58 @@ pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path)
             ));
         }
     }
-    Ok(())
+    Ok(plan.warnings)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basalt_is_listed_and_startable_with_a_default_settings_file() {
+        let t = tempfile::tempdir().unwrap();
+        // the files the app writes when nothing was changed, plus the key an older build left behind
+        std::fs::write(t.path().join("settings.json"), r#"{"schema":1,"gateway_port":17870}"#).unwrap();
+        std::fs::write(t.path().join("desktop-ui.json"), r#"{"theme":"system","experimental_basalt":true}"#).unwrap();
+        let app = App::for_test(t.path());
+        assert!(app.ui.lock().unwrap().get("experimental_basalt").is_none(), "the old switch is ignored");
+        let facts = HardwareFacts::default();
+        let row = info(&app, t.path(), &facts, EngineId::Basalt);
+        assert_eq!((row["id"].as_str(), row["name"].as_str(), row["role"].as_str()), (Some("basalt"), Some("Basalt"), Some("specialist")));
+        assert!(row.get("gated").is_none() && row.get("experimental").is_none(), "no gate fields: {row}");
+        assert_eq!(row["note"]["code"].as_str(), Some("engine_note_basalt"));
+        // the start path builds its adapter without any switch (it stops at no build installed, not at a gate)
+        let a = match make(&app, t.path(), EngineId::Basalt) {
+            Ok(a) => a,
+            Err(e) => panic!("a Basalt adapter without a setting: {}", e.plain()),
+        };
+        let f = t.path().join("m.gguf");
+        std::fs::write(&f, b"GGUF").unwrap();
+        let m = ModelFiles { name: "m".into(), shards: vec![f], total_bytes: 4, facts: Default::default(), companions: vec![] };
+        let e = a.plan(&m, &LaunchOptions::default()).unwrap_err().to_string();
+        assert!(!e.contains("experimental") && !e.to_lowercase().contains("switch"), "{e}");
+        let s = a.probe_support(&facts);
+        assert!(!s.reasons.join(" ").to_lowercase().contains("experimental"), "{:?}", s.reasons);
+        // a model outside the verified set is offered by all three engines, not hidden
+        let gpu = plinth_engines::GpuFacts {
+            name: "RTX 5070 Ti".into(),
+            vendor: plinth_engines::GpuVendor::Nvidia,
+            vram_total_mib: 16_303,
+            vram_free_mib: None,
+            compute_capability: Some((12, 0)),
+            driver_version: Some("621.40".into()),
+        };
+        let hw = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
+        let other = ModelFiles {
+            name: "m".into(),
+            shards: vec![t.path().join("m.gguf")],
+            total_bytes: 4,
+            facts: plinth_engines::gguf::GgufFacts { architecture: Some("llama".into()), ..Default::default() },
+            companions: vec![],
+        };
+        let ids: Vec<&str> = engines_for(&app, t.path(), &other, &hw).iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["strata", "polystrata", "basalt"], "a non-Qwen4 model is offered to all three");
+    }
 
     #[test]
     fn polystrata_refuses_below_twelve_gb_free_and_says_how_much() {

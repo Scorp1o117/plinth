@@ -1,16 +1,15 @@
-//! Basalt adapter (experimental). `basalt.exe serve --config <run folder>/basalt_config.json`
-//! loads a `.basalt` pack that the Basalt converter made from the two UD-Q4_K_XL GGUF shards of
-//! Qwen4-35B-A3B (SC117). Verified only with that model, and only with the experimental build
-//! v0.6.2 (commit 5772b8e8). The official v0.7.0 release lists Qwen4-35B-A3B as supported and is the build Plinth installs
+//! Basalt adapter. `basalt.exe serve --config <run folder>/basalt_config.json` loads a `.basalt`
+//! pack that the Basalt converter made from the two UD-Q4_K_XL GGUF shards of Qwen4-35B-A3B (SC117),
+//! the only file set these readings cover. The official v0.7.1 release is the build Plinth installs
 //! and updates to, but it refuses the pack that v0.6.2 made with the SC117 Qwen4 converter (`the layer count is not whole groups
 //! of 4) although the file format version in the header is 2 for both. A pack therefore belongs to the Basalt version that made it:
 //! the stamp records that version, the converter files and the preparation flags, and a build uses only a pack whose stamp names the
 //! build's own version ([BasaltAdapter::pack_inputs]).
 //!
-//! The adapter refuses to plan a run unless the caller turns the experimental gate on
-//! ([`BasaltAdapter::with_experimental`]). The pack takes hours to convert, so it is adopted from
-//! an earlier build and stamped ([`BasaltAdapter::adopt_pack`]); this adapter does not convert and
-//! does not build Basalt from source.
+//! There is no gate: the adapter plans and runs like the others. A model outside the verified
+//! file set is planned with a warning and the engine decides. The pack takes minutes to convert, so
+//! it can also be adopted from an earlier build and stamped ([`BasaltAdapter::adopt_pack`]); this
+//! adapter does not build Basalt from source.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -131,6 +130,46 @@ pub fn requant_plan(version: &str, shards: &[PathBuf]) -> Result<requant::Plan> 
     requant::plan(version, &shard_tables(shards)?).map_err(|why| Error::Unsupported(format!("Basalt {} cannot run this model file and Plinth cannot make it runnable: {why}.", version.trim_start_matches('v'))))
 }
 
+/// The same plan for a model outside the verified set: a layer the step cannot fix is reported as a warning and
+/// the tensor is left as it is. The engine decides at load; nothing is refused before the conversion.
+pub fn requant_plan_lenient(version: &str, shards: &[PathBuf]) -> (requant::Plan, Option<String>) {
+    match requant_plan(version, shards) {
+        Ok(p) => (p, None),
+        Err(e) => (
+            requant::Plan::default(),
+            Some(format!("{} Plinth leaves the expert tensors as they are and the engine decides at start.", e)),
+        ),
+    }
+}
+
+/// What this build's conversion of this model does: the trunk adapter, the Q6_K-to-Q8_0 requantize step, the MTP
+/// drafter, and the warnings to show before the user agrees. A step that cannot be planned for this file is left
+/// out with a warning; only a file the converter cannot read at all is an error.
+fn pack_decisions(version: &str, model: &ModelFiles) -> Result<(bool, requant::Plan, Option<mtp::Plan>, Vec<String>)> {
+    let mut warnings = qwen4::gguf_warnings("Basalt", model);
+    if let Some(g) = layer_groups_problem(version, &model.facts) {
+        warnings.push(format!("{} Plinth converts the file anyway and the engine decides at start.", layer_groups_sentence(version, g)));
+    }
+    let adapter = trunk_adapter_for(version, &model.facts);
+    let (rq, rq_warning) = requant_plan_lenient(version, &model.shards);
+    warnings.extend(rq_warning);
+    let mtp = match mtp_layer_for(version, &model.facts) {
+        Some(layer) if adapter => match mtp::plan(&shard_tables(&model.shards)?, layer) {
+            Ok(p) => Some(p),
+            Err(why) => {
+                warnings.push(format!("Plinth cannot make the MTP drafter from this file ({why}); the pack is made without one."));
+                None
+            }
+        },
+        Some(_) => {
+            warnings.push("This file needs no trunk adapter, so the MTP drafter is left out; the pack is made without one.".into());
+            None
+        }
+        None => None,
+    };
+    Ok((adapter, rq, mtp, warnings))
+}
+
 /// Whether Basalt `version` refuses the model file with these header facts for its layer count, even with the trunk adapter. Only
 /// the header is read (it is in `facts` already); nothing is hashed or converted.
 pub fn layer_groups_problem(version: &str, facts: &crate::gguf::GgufFacts) -> Option<LayerGroups> {
@@ -226,7 +265,6 @@ pub struct BasaltAdapter {
     scan_dirs: Vec<(PathBuf, String)>,
     python: Option<PathBuf>,
     converter: Option<PathBuf>,
-    experimental: bool,
     downloader: Option<std::sync::Arc<dyn Downloader>>,
 }
 
@@ -267,7 +305,7 @@ fn find_converter(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
 
 impl BasaltAdapter {
     pub fn new(library: Library) -> Self {
-        Self { library, scan_dirs: vec![], python: None, converter: None, experimental: false, downloader: None }
+        Self { library, scan_dirs: vec![], python: None, converter: None, downloader: None }
     }
 
     /// Downloader used by [`install`](EngineAdapter::install); default is the `plinth-runtime` one.
@@ -291,12 +329,6 @@ impl BasaltAdapter {
         self
     }
 
-    /// Basalt only plans and runs when this is on.
-    pub fn with_experimental(mut self, on: bool) -> Self {
-        self.experimental = on;
-        self
-    }
-
     pub fn library(&self) -> &Library {
         &self.library
     }
@@ -313,27 +345,19 @@ impl BasaltAdapter {
     /// The build whose pack this model uses. An explicit `opts.build` wins. Otherwise the first installed build (the active one
     /// first) that can read the prepared pack: the pack's stamp names the build's own Basalt version (and the converter files and settings), and the pack format version in its header is the one the
     /// build's `tools/model_file.py` writes. The format version alone is not enough. With none, the active build (the pack would be converted for it).
-    pub fn pick_build_for(&self, opts: &LaunchOptions) -> Result<(InstalledBuild, Option<String>)> {
+    pub fn pick_build_for(&self, opts: &LaunchOptions, model: &ModelFiles) -> Result<(InstalledBuild, Option<String>)> {
         if opts.build.is_some() {
             return Ok((self.pick_build(opts)?, None));
         }
         let installed = self.installed();
         let first = installed.first().cloned().ok_or_else(|| Error::NoBuild { engine: "Basalt".into() })?;
-        let usable = |b: &InstalledBuild| match self.pack_status(b) {
+        let usable = |b: &InstalledBuild| match self.pack_status_for(b, model) {
             Ok((dir, st)) if st.usable() => match (find_pack(&dir).and_then(|p| pack_format_version(&p)), build_format_version(b)) {
                 (Some(p), Some(r)) => p == r,
                 _ => false,
             },
             _ => false,
         };
-        // a build that cannot take this model's layer count is skipped for the first build that can (it may still need its pack)
-        if let Some(g) = pinned_layer_groups_problem(&first.build.version) {
-            if let Some(b) = installed.iter().find(|b| pinned_layer_groups_problem(&b.build.version).is_none()) {
-                let why = format!("Basalt {} is the newest build but cannot run this model: {} This model runs on {}.", first.build.version, layer_groups_sentence(&first.build.version, g), b.build.version);
-                return Ok((b.clone(), Some(why)));
-            }
-            return Ok((first, None));
-        }
         if usable(&first) {
             return Ok((first, None));
         }
@@ -366,33 +390,11 @@ impl BasaltAdapter {
     /// The conversion that makes the `.basalt` pack from the two GGUF shards (about 37 GB):
     /// convert, verify the tensors against the GGUF, then check the four split tensors by hash.
     pub fn pack_job(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Job> {
-        if let Some(g) = layer_groups_problem(&build.build.version, &model.facts) {
-            return Err(layer_groups_refusal(&build.build.version, g));
-        }
-        // the identity of the pack names the adapter by the pinned files; the file given must need it in the same way
-        let adapter = trunk_adapter_for(&build.build.version, &model.facts);
-        if adapter != trunk_adapter_for(&build.build.version, &pinned_facts()) {
-            return Err(Error::Unsupported("This model file is not the pinned file (its layers differ), so the pack identity of this build does not describe a conversion of it.".into()));
-        }
-        // the same for the requantize step: the stamp names it by the pinned files, so the files given must need it the same way
-        let rq = requant_plan(&build.build.version, &model.shards)?;
-        if !rq.is_empty() != requant_for_pinned(&build.build.version) {
-            return Err(Error::Unsupported("This model file is not the pinned file (its expert tensors differ), so the pack identity of this build does not describe a conversion of it.".into()));
-        }
+        // A file outside the verified set is converted as it is: a step that cannot be planned for it is left out
+        // with a warning (see `pack_decisions`), and the engine decides at start whether it can run the pack.
+        let (adapter, rq, mtp_plan, _) = pack_decisions(&build.build.version, model)?;
         let requant_on = !rq.is_empty();
-        // and the drafter step: the stamp names it by the pinned files
-        let mtp_layer = mtp_layer_for(&build.build.version, &model.facts);
-        if mtp_layer.is_some() != mtp_for_pinned(&build.build.version) {
-            return Err(Error::Unsupported("This model file is not the pinned file (it has no next-token layer for the drafter), so the pack identity of this build does not describe a conversion of it.".into()));
-        }
-        let mtp_plan = match mtp_layer {
-            Some(layer) => Some(mtp::plan(&shard_tables(&model.shards)?, layer).map_err(|why| Error::Unsupported(format!("Plinth cannot make the MTP drafter of Basalt {} from this model file: {why}.", build.build.version.trim_start_matches('v'))))?),
-            None => None,
-        };
         let mtp_on = mtp_plan.is_some();
-        if mtp_on && !adapter {
-            return Err(Error::Unsupported("The drafter step needs the trunk adapter (it takes the next-token layer from the file and the converter must not see it).".into()));
-        }
         let conv = build.components.get("converter_dir").ok_or_else(|| Error::Unsupported("The Basalt build records no converter folder.".into()))?;
         let python = build.components.get("python").ok_or_else(|| Error::Unsupported("The Basalt build records no Python interpreter.".into()))?;
         let conv_s = conv.to_string_lossy().into_owned();
@@ -570,10 +572,10 @@ impl BasaltAdapter {
         Ok(Job {
             engine: EngineId::Basalt,
             kind: KIND,
-            inputs: self.pack_inputs(build)?,
+            inputs: self.pack_inputs_for(build, model)?,
             steps,
             required: vec![PACK_NAME],
-            sources: GGUF_SHARDS.iter().enumerate().map(|(i, p)| (format!("weights:shard-{}", i + 1), model.shards[i].clone(), *p)).collect(),
+            sources: qwen4::conversion_files(model),
         })
     }
 
@@ -582,12 +584,22 @@ impl BasaltAdapter {
     /// refuses the pack v0.6.2 made), so the identity names the build's own version and a pack made by another version is not
     /// this build's pack.
     pub fn pack_inputs(&self, build: &InstalledBuild) -> Result<Inputs> {
-        self.pack_inputs_with(build, &CodeDigests::current())
+        self.pack_inputs_with(build, &CodeDigests::current(), None)
     }
 
-    fn pack_inputs_with(&self, build: &InstalledBuild, code: &CodeDigests) -> Result<Inputs> {
+    /// The same identity for one model: the verified file set keeps its published hashes and its exact step list, so
+    /// packs in existing libraries stay valid; any other file is named by its own size and modification time and the
+    /// steps are the ones this build's conversion actually applies to it.
+    pub fn pack_inputs_for(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Inputs> {
+        self.pack_inputs_with(build, &CodeDigests::current(), Some(model))
+    }
+
+    fn pack_inputs_with(&self, build: &InstalledBuild, code: &CodeDigests, model: Option<&ModelFiles>) -> Result<Inputs> {
         let conv = build.components.get("converter_dir").ok_or_else(|| Error::Unsupported("The Basalt build records no converter folder.".into()))?;
-        let mut sources = qwen4::gguf_sources();
+        let mut sources = match model {
+            Some(m) => qwen4::conversion_sources(m),
+            None => qwen4::gguf_sources(),
+        };
         // the converter of v0.6.2 makes the pack that v0.7.0 refuses; a v0.7.0 build with it gets no conversion
         if !has_parallel_key(&build.build.version) && sha256_file(&conv.join("convert.py")).is_ok_and(|(s, _)| s == V062_CONVERT_PY_SHA256) {
             return Err(Error::Unsupported(format!(
@@ -599,37 +611,49 @@ impl BasaltAdapter {
             let (sha, _) = sha256_file(&conv.join(f)).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", conv.join(f).display())))?;
             sources.push(SourceInput::new(format!("converter:{f}"), sha));
         }
-        // a build that needs the trunk adapter for the pinned files makes its pack with it: the adapter is part of the converter
-        if trunk_adapter_for(&build.build.version, &pinned_facts()) {
+        // the steps this build's conversion applies to this file (the pinned file set: the verified ones; the
+        // constants keep every stamp in an existing library valid and read no model header)
+        let pinned_steps = || (trunk_adapter_for(&build.build.version, &pinned_facts()), requant_for_pinned(&build.build.version), mtp_for_pinned(&build.build.version));
+        let (adapter, requant_on, mtp_on) = match model {
+            Some(m) if qwen4::is_pinned_set(m) => pinned_steps(),
+            Some(m) => {
+                let (adapter, rq, mtp, _) = pack_decisions(&build.build.version, m)?;
+                (adapter, !rq.is_empty(), mtp.is_some())
+            }
+            None => pinned_steps(),
+        };
+        // a build that needs the trunk adapter for this file makes its pack with it: the adapter is part of the converter
+        if adapter {
             sources.push(SourceInput::new("converter:plinth-trunk-adapter.py", plinth_core::hash::sha256_bytes(TRUNK_ADAPTER_PY.replace("
 ", "\n").as_bytes())));
         }
         // and the GGUF reader both steps plan with, by its code: it decides where a tensor starts and what type it is, so a change
         // here changes the pack those steps make. Named for the steps' plans only; a build that makes its pack without them has no
         // such source.
-        if requant_for_pinned(&build.build.version) || mtp_for_pinned(&build.build.version) {
+        if requant_on || mtp_on {
             sources.push(SourceInput::new("converter:plinth-gguf", plinth_core::hash::sha256_bytes(crate::gguf::identity_text_with(&code.gguf).as_bytes())));
         }
         // and the requantize step, by its code version and the pair table it decided with
-        if requant_for_pinned(&build.build.version) {
+        if requant_on {
             if let Some(t) = requant::table_for(&build.build.version) {
                 sources.push(SourceInput::new("converter:plinth-requant", plinth_core::hash::sha256_bytes(t.identity_text_with(&code.requant).as_bytes())));
             }
         }
         // and the drafter step, by its code version, its tensor mapping and the draft vocabulary it uses
-        if mtp_for_pinned(&build.build.version) {
+        if mtp_on {
             sources.push(SourceInput::new("converter:plinth-mtp", plinth_core::hash::sha256_bytes(mtp::identity_text_with(&code.mtp).as_bytes())));
         }
         Ok(Inputs { engine_id: "basalt".into(), engine_version: Self::pack_engine_version(build), format_version: 1, prep_flags: prep_flags_for(&build.build.version), sources })
     }
 
     pub fn pack_status(&self, build: &InstalledBuild) -> Result<(PathBuf, Status)> {
-        let (dir, st) = derived::lookup(&self.library, EngineId::Basalt, KIND, &self.pack_inputs(build)?)?;
-        // a pack of the pinned files for a build that refuses their layer count is never fresh, whatever its stamp says
-        if pinned_layer_groups_problem(&build.build.version).is_some() {
-            return Ok((dir, Status::Missing));
-        }
-        Ok((dir, st))
+        derived::lookup(&self.library, EngineId::Basalt, KIND, &self.pack_inputs(build)?)
+    }
+
+    /// The same for one model. The old rule that hid a pinned pack from a build that refuses its layer count is gone:
+    /// the pack is offered and the engine decides at start.
+    pub fn pack_status_for(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<(PathBuf, Status)> {
+        derived::lookup(&self.library, EngineId::Basalt, KIND, &self.pack_inputs_for(build, model)?)
     }
 
     /// Every stamped pack in the library and what its stamp says made it (version, settings, converter files). Packs whose
@@ -885,21 +909,29 @@ impl EngineAdapter for BasaltAdapter {
         let (level, why) = GATE.check(hw);
         let mut reasons = vec![
             format!(
-                "Experimental. The official release v0.7.1 loaded this model here from a pack of its own, which Plinth converts with two steps of its own (the trunk adapter and the Q8_0 re-encoding of 24 down-expert tensors); it refuses the pack v0.6.2 made. The build {VERSION} (commit {}) is the one the first checks used and stays installed.",
+                "The official release v0.7.1 loaded this model here from a pack of its own, which Plinth converts with steps of its own (the trunk adapter, the Q8_0 re-encoding of 24 down-expert tensors and the MTP drafter); it refuses the pack v0.6.2 made. The build {VERSION} (commit {}) is the one the first checks used and stays installed.",
                 &COMMIT[..8]
             ),
             "The build was compiled only for RTX 50-series cards.".to_string(),
         ];
-        if !self.experimental {
-            reasons.push("The experimental switch is off; Basalt will not start until it is turned on (--experimental).".to_string());
-        }
         reasons.extend(why);
         let level = if level == SupportLevel::Works { SupportLevel::Limited } else { level };
         qwen4::support(level, qwen4::scope_sentence("Basalt", WHAT), reasons)
     }
 
     fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
-        qwen4::model_support("Basalt", self.probe_support(hw), qwen4::check_gguf("Basalt", model))
+        let base = self.probe_support(hw);
+        match qwen4::require_gguf("Basalt", model) {
+            Ok(()) => {
+                let mut warnings = qwen4::gguf_warnings("Basalt", model);
+                let version = self.installed().first().map(|b| b.build.version.clone()).unwrap_or_else(|| VERSION.to_string());
+                if let Some(g) = layer_groups_problem(&version, &model.facts) {
+                    warnings.push(format!("{} Plinth converts the file anyway and the engine decides at start.", layer_groups_sentence(&version, g)));
+                }
+                qwen4::model_support(base, warnings)
+            }
+            Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why], warnings: Vec::new() },
+        }
     }
 
     fn discover_existing(&self) -> Vec<FoundBuild> {
@@ -1004,19 +1036,13 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
-        if !self.experimental {
-            return Err(Error::Unsupported(
-                "Basalt is experimental and is switched off. Turn on the experimental switch (--experimental) to use it; it has only been verified with one model and one build.".into(),
-            ));
-        }
-        qwen4::check_gguf("Basalt", model).map_err(|why| Error::Unsupported(format!("{} {why}", qwen4::scope_sentence("Basalt", WHAT))))?;
-        let (build, other_build) = self.pick_build_for(opts)?;
-        if let Some(g) = layer_groups_problem(&build.build.version, &model.facts) {
-            return Err(layer_groups_refusal(&build.build.version, g));
-        }
-        let (dir, st) = self.pack_status(&build)?;
+        qwen4::require_gguf("Basalt", model).map_err(|why| Error::Unsupported(why))?;
+        let (build, other_build) = self.pick_build_for(opts, model)?;
+        let (adapter, rq, mtp_plan, model_warnings) = pack_decisions(&build.build.version, model)?;
+        let (dir, st) = self.pack_status_for(&build, model)?;
         let mut steps = vec!["Basalt reads the converted pack; the GGUF files are not needed while it runs.".to_string()];
-        let mut warnings = vec!["Experimental engine: results are recorded as they are, including a failed load.".to_string()];
+        let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
+        warnings.extend(model_warnings);
         warnings.extend(other_build);
         warnings.extend(crate::vision::ignored_warning("Basalt", model.first(), opts.mmproj.as_ref()));
         let mut extra = 0;
@@ -1030,8 +1056,8 @@ impl EngineAdapter for BasaltAdapter {
             } else {
                 "The converted .basalt pack (about 37 GB, converted in about an hour) is needed. Plinth makes it once, into the library; your model files are only read.".to_string()
             });
-            if let Some(trunk) = model.facts.block_count.zip(model.facts.nextn_predict_layers).map(|(b, n)| b - n).filter(|_| trunk_adapter_for(&build.build.version, &model.facts)) {
-                let drafter = if mtp_layer_for(&build.build.version, &model.facts).is_some() {
+            if let Some(trunk) = model.facts.block_count.zip(model.facts.nextn_predict_layers).map(|(b, n)| b - n).filter(|_| adapter) {
+                let drafter = if mtp_plan.is_some() {
                     "The next-token layer is not lost: Plinth writes it as the MTP drafter (next step)."
                 } else {
                     "The pack has no MTP drafter."
@@ -1041,13 +1067,13 @@ impl EngineAdapter for BasaltAdapter {
                     build.build.version
                 ));
             }
-            if let Some(layer) = mtp_layer_for(&build.build.version, &model.facts) {
+            if let Some(layer) = mtp_plan.as_ref().map(|p| p.layer) {
                 steps.push(format!(
                     "Basalt {} has no way to read an MTP drafter from this kind of file, and the official one needs the 70 GB checkpoint. Plinth takes the drafter from the file's own next-token layer (blk.{layer}, 30 tensors, the same layer as the checkpoint's): it dequantizes the tensors as ggml does into a temporary folder of about 1.7 GB (BF16, deleted when the pack has passed its checks), and the converter builds the drafter sections from them with its own Q8_0 and 2-bit rounding, so the drafter is a little less exact than one made from the checkpoint. The pack gets about 0.3 GB bigger.",
                     build.build.version
                 ));
             }
-            if let Some(rq) = requant_plan(&build.build.version, &model.shards).ok().filter(|p| !p.is_empty()) {
+            if !rq.is_empty() {
                 let src_total: u64 = rq.tensors.iter().map(|t| t.src_bytes).sum();
                 steps.push(format!(
                     "Basalt {} has no fast kernel for Q6_K down experts next to Q4_K or Q5_K gate/up experts, and {} layers of this file have them. Plinth re-encodes only those {} down tensors (layers {} to {}) as Q8_0, the way ggml does it, into a temporary file of {:.1} GB that it deletes when the pack has passed its checks. The pack gets about {:.1} GB bigger; nothing else in the model changes.",
@@ -1069,10 +1095,10 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
-        let (mut dir, mut st) = self.pack_status(&plan.build)?;
+        let (mut dir, mut st) = self.pack_status_for(&plan.build, &plan.model)?;
         if matches!(st, Status::Missing) {
             dir = convert::run(&self.library, &self.pack_job(&plan.build, &plan.model)?, sink)?;
-            st = self.pack_status(&plan.build)?.1;
+            st = self.pack_status_for(&plan.build, &plan.model)?.1;
         }
         let fingerprint = match st {
             Status::Fresh { fingerprint } => fingerprint,
@@ -1153,6 +1179,20 @@ impl BasaltAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model that is exactly the verified file set, by size (the files hold nothing; no test reads them).
+    fn pinned_model(dir: &Path) -> ModelFiles {
+        let shards: Vec<PathBuf> = GGUF_SHARDS
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let f = dir.join(format!("pinned-{i}.gguf"));
+                std::fs::File::create(&f).unwrap().set_len(p.size).unwrap();
+                f
+            })
+            .collect();
+        ModelFiles { name: "m".into(), shards, total_bytes: 0, facts: Default::default(), companions: vec![] }
+    }
 
     #[test]
     fn config_is_the_verified_one() {
@@ -1281,24 +1321,24 @@ Connection: close
     }
 
     #[test]
-    fn basalt_stays_off_until_the_experimental_gate_is_on() {
+    fn basalt_plans_without_a_switch_and_only_warns_about_an_unverified_model() {
         let t = tempfile::tempdir().unwrap();
         let m = ModelFiles { name: "x".into(), shards: vec![PathBuf::from("x.gguf")], total_bytes: 1, facts: Default::default(), companions: vec![] };
-        let off = BasaltAdapter::new(Library::new(t.path()));
-        let e = off.plan(&m, &LaunchOptions::default()).unwrap_err().to_string();
-        assert!(e.contains("experimental") && e.contains("--experimental"), "{e}");
-        // with the gate on, the model check is what refuses a model that is not Qwen4
-        let on = BasaltAdapter::new(Library::new(t.path())).with_experimental(true);
-        let e = on.plan(&m, &LaunchOptions::default()).unwrap_err().to_string();
-        assert!(e.contains("only been verified with one model"), "{e}");
+        let a = BasaltAdapter::new(Library::new(t.path()));
+        let e = a.plan(&m, &LaunchOptions::default()).unwrap_err().to_string();
+        assert!(!e.contains("experimental") && !e.contains("--experimental"), "{e}");
+        // the warning is what says the model is outside the verified set; the plan does not refuse for that
+        let w = qwen4::gguf_warnings("Basalt", &m).join(" ");
+        assert!(w.contains("Only verified with Qwen4-35B-A3B") && w.contains("may not run this model"), "{w}");
     }
 
     #[test]
-    fn support_says_experimental_and_names_the_official_release_that_is_not_yet_shown_to_load_it() {
+    fn support_names_the_official_release_and_says_what_was_verified() {
         let t = tempfile::tempdir().unwrap();
         let s = BasaltAdapter::new(Library::new(t.path())).probe_support(&HardwareFacts::default());
         let all = s.reasons.join(" ");
         assert!(all.contains("only been verified with one model") && all.contains("v0.7.1") && all.contains("5772b8e8"), "{all}");
+        assert!(!all.contains("experimental") && !all.contains("switch"), "{all}");
         assert_eq!(s.level, SupportLevel::Unsupported);
     }
 
@@ -1397,7 +1437,7 @@ Connection: close
         b.build.version = "v0.7.1".into();
         let digests = |requant: &str, mtp: &str, gguf: &str| CodeDigests { requant: requant.into(), mtp: mtp.into(), gguf: gguf.into() };
         // a pack made while the code digests were A, M and G
-        let made_with = ad.pack_inputs_with(&b, &digests("A", "M", "G")).unwrap();
+        let made_with = ad.pack_inputs_with(&b, &digests("A", "M", "G"), None).unwrap();
         let dir = derived::derived_dir(&lib, EngineId::Basalt, KIND, &made_with).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let pack = dir.join(PACK_NAME);
@@ -1406,7 +1446,7 @@ Connection: close
         head.extend_from_slice(&[0u8; 52]);
         std::fs::write(&pack, head).unwrap();
         plinth_core::fingerprint::write_stamp(&dir, &made_with, &[pack]).unwrap();
-        let fresh = |d: &CodeDigests| derived::lookup(&lib, EngineId::Basalt, KIND, &ad.pack_inputs_with(&b, d).unwrap()).unwrap().1.usable();
+        let fresh = |d: &CodeDigests| derived::lookup(&lib, EngineId::Basalt, KIND, &ad.pack_inputs_with(&b, d, None).unwrap()).unwrap().1.usable();
         assert!(fresh(&digests("A", "M", "G")), "the same code finds its pack");
         assert!(!fresh(&digests("B", "M", "G")), "a changed requantize step makes the pack stale");
         assert!(!fresh(&digests("A", "N", "G")), "a changed drafter step makes the pack stale");
@@ -1420,13 +1460,13 @@ Connection: close
         assert!(crate::gguf::identity_text_with(crate::gguf::code_digest()).contains(crate::gguf::code_digest()));
         // the GGUF reader is one source of the identity, named next to the two steps, and the running code is in it
         let source_of = |d: &CodeDigests| {
-            let inputs = ad.pack_inputs_with(&b, d).unwrap();
+            let inputs = ad.pack_inputs_with(&b, d, None).unwrap();
             let s = inputs.sources.iter().find(|s| s.role == "converter:plinth-gguf").unwrap_or_else(|| panic!("the GGUF reader is a source: {inputs:?}"));
             s.sha256.clone()
         };
         assert_eq!(source_of(&digests("A", "M", "G")), plinth_core::hash::sha256_bytes(crate::gguf::identity_text_with("G").as_bytes()));
         assert_ne!(source_of(&digests("A", "M", "G")), source_of(&digests("A", "M", "H")));
-        assert_eq!(ad.pack_inputs(&b).unwrap().fingerprint().unwrap(), ad.pack_inputs_with(&b, &CodeDigests::current()).unwrap().fingerprint().unwrap());
+        assert_eq!(ad.pack_inputs(&b).unwrap().fingerprint().unwrap(), ad.pack_inputs_with(&b, &CodeDigests::current(), None).unwrap().fingerprint().unwrap());
         // the digest of source text ignores line endings and the tests that follow the code
         assert_eq!(source_digest("a
 b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
@@ -1462,14 +1502,14 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert_eq!((made.made_by.as_str(), made.converter_files, made.prep_flags.len()), ("v0.6.2", 15, 3));
         assert!(ad.pack_made_by_other(&old).is_none(), "v0.6.2 has its own pack");
         // the model is started on v0.6.2, with the reason in words; nothing is converted
-        let (b, why) = ad.pick_build_for(&LaunchOptions::default()).unwrap();
+        let (b, why) = ad.pick_build_for(&LaunchOptions::default(), &pinned_model(t.path())).unwrap();
         assert_eq!(b.build.version, "v0.6.2");
         let why = why.unwrap();
         assert!(why.contains("v0.7.0") && why.contains("made by Basalt v0.6.2") && why.contains("37 GB") && why.contains("never does that by itself"), "{why}");
         // naming the build explicitly still reaches the check at start: v0.7.0 has no pack
         let on_new = LaunchOptions { build: Some(new.build.clone()), ..LaunchOptions::default() };
-        assert_eq!(ad.pick_build_for(&on_new).unwrap().0.build.version, "v0.7.0");
-        assert!(!ad.pack_status(&ad.pick_build_for(&on_new).unwrap().0).unwrap().1.usable());
+        assert_eq!(ad.pick_build_for(&on_new, &pinned_model(t.path())).unwrap().0.build.version, "v0.7.0");
+        assert!(!ad.pack_status(&ad.pick_build_for(&on_new, &pinned_model(t.path())).unwrap().0).unwrap().1.usable());
     }
 
     fn fake_qwen4exp_gguf(dir: &Path, blocks: u32, interval: Option<u32>, nextn: Option<u32>, arch: &str) -> ModelFiles {
@@ -1562,10 +1602,12 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         other.build.version = "v0.7.0".into();
         assert!(!ad.pack_inputs(&other).unwrap().sources.iter().any(|s| s.role == "converter:plinth-mtp"));
         assert_ne!(ad.pack_inputs(&b71).unwrap().fingerprint().unwrap(), ad.pack_inputs(&other).unwrap().fingerprint().unwrap());
-        // a file with a next-token layer that has not the tensors the step reads is refused in words, not converted without a drafter
+        // a file whose next-token layer has not the tensors the step reads is converted without a drafter, and says so
         let plain = fake_pinned_gguf(t.path());
-        let e = ad.pack_job(&b71, &plain).unwrap_err().to_string();
-        assert!(e.contains("cannot make the MTP drafter") && e.contains("blk.40"), "{e}");
+        let w = pack_decisions(&b71.build.version, &plain).unwrap().3.join(" ");
+        assert!(w.contains("cannot make the MTP drafter") && w.contains("blk.40"), "{w}");
+        let jp = ad.pack_job(&b71, &plain).unwrap();
+        assert!(!jp.steps.iter().any(|s| s.name == "mtp"), "{:?}", jp.steps.iter().map(|s| s.name).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1661,29 +1703,33 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert_eq!(job62.steps.iter().map(|s| s.name).collect::<Vec<_>>(), ["convert", "verify", "split-check"]);
         assert!(!job62.inputs.sources.iter().any(|s| s.role == "converter:plinth-requant"));
         assert_eq!(job62.steps[0].script, None);
-        // a file with the pinned layers but other expert types is not the pinned file either
+        assert!(!job62.inputs.sources.iter().any(|s| s.role == "converter:plinth-trunk-adapter.py"));
+        // a file with the pinned layers but other expert types gets its own identity, not the pinned one
         let mut m41_other = fake_qwen4exp_gguf(t.path(), 41, Some(4), Some(1), "qwen4exp");
         m41_other.shards.push(m41_other.shards[0].clone());
-        assert!(ad.pack_job(&new, &m41_other).unwrap_err().to_string().contains("expert tensors differ"));
-        assert!(!job62.inputs.sources.iter().any(|s| s.role == "converter:plinth-trunk-adapter.py"));
-        // a file that is not the pinned file in the way the identity says is not converted under the pinned identity
+        let other_job = ad.pack_job(&new, &m41_other).expect("a file outside the verified set is converted as it is");
+        assert_ne!(other_job.inputs.fingerprint().unwrap(), job.inputs.fingerprint().unwrap());
+        // a file with another layer count likewise
         let mut m40 = fake_qwen4exp_gguf(t.path(), 40, Some(4), Some(0), "qwen4exp");
         m40.shards.push(m40.shards[0].clone());
-        assert!(ad.pack_job(&new, &m40).unwrap_err().to_string().contains("not the pinned file"));
+        let job40 = ad.pack_job(&new, &m40).expect("the layer count is a warning, not a refusal");
+        assert_ne!(job40.inputs.fingerprint().unwrap(), job.inputs.fingerprint().unwrap());
     }
 
     #[test]
-    fn no_conversion_is_offered_for_a_file_the_adapter_cannot_fix() {
+    fn a_file_outside_the_verified_set_is_converted_with_a_warning_not_refused_for_its_layer_count() {
         let t = tempfile::tempdir().unwrap();
         let (_lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
         let (old, new) = (build_of(&ad, "v0.6.2"), build_of(&ad, "v0.7.0"));
         let m42 = fake_qwen4exp_gguf(t.path(), 42, Some(4), Some(1), "qwen4exp");
-        // the conversion job is refused before any step exists (nothing is hashed, nothing runs)
-        let e = ad.pack_job(&new, &m42).unwrap_err();
-        assert_eq!(plinth_core::msg::HasCode::coded(&e).code, plinth_core::msg::Code::BasaltLayersNotGroups, "{e}");
-        // v0.6.2 is not refused for the layer count (this fake library has no Python, so its job stops at that instead)
-        if let Err(e) = ad.pack_job(&old, &m42) {
-            assert_ne!(plinth_core::msg::HasCode::coded(&e).code, plinth_core::msg::Code::BasaltLayersNotGroups, "{e}");
+        // the layer count is a warning before the conversion, and the engine decides at start
+        let w = pack_decisions(&new.build.version, &m42).unwrap().3.join(" ");
+        assert!(w.contains("42 layers") && w.contains("the engine decides at start"), "{w}");
+        // the job is still offered (this fake library has no Python, so it may stop at that instead)
+        for b in [&old, &new] {
+            if let Err(e) = ad.pack_job(b, &m42) {
+                assert_ne!(plinth_core::msg::HasCode::coded(&e).code, plinth_core::msg::Code::BasaltLayersNotGroups, "{e}");
+            }
         }
     }
     #[test]
@@ -1707,7 +1753,7 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert!(!ad.pack_status(&other).unwrap().1.usable());
         // with no usable pack at all the plan is for the newest build (it can take the file with the adapter)
         std::fs::write(&conv, "# changed").unwrap();
-        let (b, why) = ad.pick_build_for(&LaunchOptions::default()).unwrap();
+        let (b, why) = ad.pick_build_for(&LaunchOptions::default(), &pinned_model(t.path())).unwrap();
         assert_eq!(b.build.version, "v0.7.0");
         assert!(why.is_none());
     }

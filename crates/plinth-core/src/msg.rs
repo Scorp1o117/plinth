@@ -246,6 +246,7 @@ codes! {
 
     QengRamShortfall = "qeng_ram_shortfall" ["engine", "needed", "free"] WhatWhy;
     QengUnsupported = "qeng_unsupported" ["engine", "reason"] WhatWhy;
+    QengModelUnverified = "qeng_model_unverified" ["engine"] WhatWhy;
     EngineNoteStrata = "engine_note_strata" [] Text;
     EngineNotePolystrata = "engine_note_polystrata" [] Text;
     EngineNoteBasalt = "engine_note_basalt" [] Text;
