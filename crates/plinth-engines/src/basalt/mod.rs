@@ -31,6 +31,7 @@ use crate::hardware::HardwareFacts;
 use crate::library::Library;
 use crate::qwen4::{self, Gate, GGUF_SHARDS};
 
+pub mod mtp;
 pub mod requant;
 use crate::supervisor::free_port;
 use crate::types::*;
@@ -48,6 +49,10 @@ pub const PACK_NAME: &str = "qwen4-35b-a3b-ud-q4-k-xl.basalt";
 const PACK_ALIAS: &str = "qwen4-35b-a3b-ud-q4-k-xl";
 /// Size of the pack the verified conversion makes.
 pub const PACK_BYTES: u64 = 36_880_329_671;
+/// What the drafter adds to the pack (`mtp/dense` with the hyper-connection matrices as BF16, `mtp/experts`, the index, the vocabulary
+/// and the hc8 copies of the drafter's matrices), and the draft vocabulary file of the drafter step.
+const MTP_SECTIONS_BYTES: u64 = 330_000_000;
+const MTP_VOCAB_BYTES: u64 = 424_224;
 /// `convert.py --verify` reports "located N" for the tensors it matched; 754 is what the verified
 /// pack gives (the four split families are covered by the split check).
 const MIN_LOCATED_TENSORS: u32 = 754;
@@ -95,6 +100,20 @@ pub fn trunk_adapter_for(version: &str, facts: &crate::gguf::GgufFacts) -> bool 
 /// tensors of some layers (see [`requant`]).
 pub fn requant_for_pinned(version: &str) -> bool {
     requant::table_for(version).is_some_and(|t| qwen4::pinned_expert_types().iter().any(|&(_, g, u, d)| t.decide(g, u, d) == requant::LayerFix::DownToQ8_0))
+}
+
+/// The next-token layer of the model file that the drafter step ([`mtp`]) reads for Basalt `version`: the layer index, or none for a
+/// build without the step or a file without such a layer.
+pub fn mtp_layer_for(version: &str, facts: &crate::gguf::GgufFacts) -> Option<u64> {
+    if !mtp::for_build(version) || facts.architecture.as_deref() != Some("qwen4exp") {
+        return None;
+    }
+    mtp::layer_of(facts.block_count?, facts.nextn_predict_layers?)
+}
+
+/// Whether the pinned files get the drafter step for Basalt `version`.
+pub fn mtp_for_pinned(version: &str) -> bool {
+    mtp_layer_for(version, &pinned_facts()).is_some()
 }
 
 /// The tensor directories of the model's shards, for the requantize plan.
@@ -336,6 +355,19 @@ impl BasaltAdapter {
             return Err(Error::Unsupported("This model file is not the pinned file (its expert tensors differ), so the pack identity of this build does not describe a conversion of it.".into()));
         }
         let requant_on = !rq.is_empty();
+        // and the drafter step: the stamp names it by the pinned files
+        let mtp_layer = mtp_layer_for(&build.build.version, &model.facts);
+        if mtp_layer.is_some() != mtp_for_pinned(&build.build.version) {
+            return Err(Error::Unsupported("This model file is not the pinned file (it has no next-token layer for the drafter), so the pack identity of this build does not describe a conversion of it.".into()));
+        }
+        let mtp_plan = match mtp_layer {
+            Some(layer) => Some(mtp::plan(&shard_tables(&model.shards)?, layer).map_err(|why| Error::Unsupported(format!("Plinth cannot make the MTP drafter of Basalt {} from this model file: {why}.", build.build.version.trim_start_matches('v'))))?),
+            None => None,
+        };
+        let mtp_on = mtp_plan.is_some();
+        if mtp_on && !adapter {
+            return Err(Error::Unsupported("The drafter step needs the trunk adapter (it takes the next-token layer from the file and the converter must not see it).".into()));
+        }
         let conv = build.components.get("converter_dir").ok_or_else(|| Error::Unsupported("The Basalt build records no converter folder.".into()))?;
         let python = build.components.get("python").ok_or_else(|| Error::Unsupported("The Basalt build records no Python interpreter.".into()))?;
         let conv_s = conv.to_string_lossy().into_owned();
@@ -349,8 +381,11 @@ impl BasaltAdapter {
             args: std::iter::once("-u".to_string()).chain(args).collect(),
             env: {
                 let mut e = vec![("PLINTH_BASALT_CONVERTER".to_string(), conv_s.clone())];
-                if (adapter || requant_on) && with_adapter {
+                if (adapter || requant_on || mtp_on) && with_adapter {
                     e.push(("PYTHONPATH".into(), "{work}/steps".into()));
+                    if mtp_on {
+                        e.push(("PLINTH_MTP_SHAPE".into(), mtp::SHAPE_ENV.into()));
+                    }
                     if adapter {
                         e.push(("PLINTH_TRUNK_ADAPTER".into(), "1".into()));
                     }
@@ -373,15 +408,19 @@ impl BasaltAdapter {
             est_bytes: est,
             outputs,
             accept,
-            script: if (adapter || requant_on) && with_adapter { Some(("sitecustomize.py", TRUNK_ADAPTER_PY)) } else { script },
+            script: if (adapter || requant_on || mtp_on) && with_adapter { Some(("sitecustomize.py", TRUNK_ADAPTER_PY)) } else { script },
             native: None,
         };
         let mut convert_args: Vec<String> = vec![convert_py.clone(), "--gguf".into(), shard1.clone(), "--out".into(), pack.clone()];
         convert_args.extend(prep_flags_for(&build.build.version));
         convert_args.extend(["--name".to_string(), PACK_ALIAS.into(), "--workers".into(), "4".into()]);
-        // the Q8_0 down experts are bigger than the Q6_K ones they replace
+        if mtp_on {
+            // the drafter: the BF16 tensors of the layer Plinth wrote from the file, and the draft vocabulary of the Basalt source
+            convert_args.extend(["--mtp-source".to_string(), format!("{{work}}/{}", mtp::DIR_NAME), "--draft-vocab".into(), format!("{{work}}/{}/{}", mtp::DIR_NAME, mtp::DRAFT_VOCAB_NAME)]);
+        }
+        // the Q8_0 down experts are bigger than the Q6_K ones they replace; the drafter adds its three sections
         let src_total: u64 = rq.tensors.iter().map(|t| t.src_bytes).sum();
-        let pack_bytes = PACK_BYTES + rq.side_bytes.saturating_sub(src_total);
+        let pack_bytes = PACK_BYTES + rq.side_bytes.saturating_sub(src_total) + if mtp_on { MTP_SECTIONS_BYTES } else { 0 };
         let mut steps = vec![
                 step(
                     "convert",
@@ -414,6 +453,51 @@ impl BasaltAdapter {
                     false,
                 ),
         ];
+        if let Some(mp) = mtp_plan {
+            let (shards, vocab_txt) = (model.shards.clone(), conv.join(mtp::DRAFT_VOCAB_TXT));
+            let bytes = mp.total_bytes + MTP_VOCAB_BYTES;
+            steps.insert(
+                0,
+                Step {
+                    name: "mtp",
+                    label: format!("Write the BF16 tensors of the MTP drafter layer (blk.{}) and its draft vocabulary into a temporary folder (Plinth)", mp.layer),
+                    program: PathBuf::new(),
+                    args: vec![],
+                    env: vec![],
+                    est_bytes: bytes,
+                    outputs: vec![mtp::DIR_NAME, mtp::REPORT_NAME],
+                    accept: Accept::ExitZero,
+                    script: None,
+                    native: Some(NativeStep::new(move |ctx| {
+                        let hooks = requant::Hooks { cancelled: &|| ctx.cancelled(), progress: &|d, t, w| ctx.progress(d, t, w), wrote: &|n| ctx.wrote(n) };
+                        let r = mtp::run(&mp, &shards, ctx.work, &vocab_txt, &hooks)?;
+                        Ok(format!("mtp: {} tensors, {} bytes BF16, {} draft vocabulary ids", r.tensors.len(), r.bf16_bytes, r.draft_vocab_ids))
+                    })),
+                },
+            );
+            steps.push(Step {
+                name: "mtp-clean",
+                label: "Delete the temporary BF16 folder of the drafter (the pack passed its checks)".into(),
+                program: PathBuf::new(),
+                args: vec![],
+                env: vec![],
+                est_bytes: 0,
+                outputs: vec![],
+                accept: Accept::ExitZero,
+                script: None,
+                native: Some(NativeStep::new(|ctx| {
+                    let report = ctx.work.join(mtp::REPORT_NAME);
+                    if let Ok(bytes) = std::fs::read(&report) {
+                        if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
+                            v["side_folder_deleted"] = json!(true);
+                            let _ = std::fs::write(&report, serde_json::to_vec_pretty(&v).unwrap_or_default());
+                        }
+                    }
+                    let freed = mtp::remove_side_files(ctx.work)?;
+                    Ok(format!("deleted {freed} bytes"))
+                })),
+            });
+        }
         if requant_on {
             let table = requant::table_for(&build.build.version).expect("a plan exists only for a build with a table");
             let hashes: Vec<&str> = GGUF_SHARDS.iter().map(|p| p.sha256).collect();
@@ -500,6 +584,10 @@ impl BasaltAdapter {
             if let Some(t) = requant::table_for(&build.build.version) {
                 sources.push(SourceInput::new("converter:plinth-requant", plinth_core::hash::sha256_bytes(t.identity_text().as_bytes())));
             }
+        }
+        // and the drafter step, by its code version, its tensor mapping and the draft vocabulary it uses
+        if mtp_for_pinned(&build.build.version) {
+            sources.push(SourceInput::new("converter:plinth-mtp", plinth_core::hash::sha256_bytes(mtp::identity_text().as_bytes())));
         }
         Ok(Inputs { engine_id: "basalt".into(), engine_version: Self::pack_engine_version(build), format_version: 1, prep_flags: prep_flags_for(&build.build.version), sources })
     }
@@ -904,8 +992,19 @@ impl EngineAdapter for BasaltAdapter {
                 "The converted .basalt pack (about 37 GB, converted in about an hour) is needed. Plinth makes it once, into the library; your model files are only read.".to_string()
             });
             if let Some(trunk) = model.facts.block_count.zip(model.facts.nextn_predict_layers).map(|(b, n)| b - n).filter(|_| trunk_adapter_for(&build.build.version, &model.facts)) {
+                let drafter = if mtp_layer_for(&build.build.version, &model.facts).is_some() {
+                    "The next-token layer is not lost: Plinth writes it as the MTP drafter (next step)."
+                } else {
+                    "The pack has no MTP drafter."
+                };
                 steps.push(format!(
-                    "Basalt {} needs whole groups of layers, so Plinth's trunk adapter presents the {trunk} trunk layers of this file to the converter and leaves out the next-token (MTP) layer. The pack has no MTP drafter; the converter itself is not changed.",
+                    "Basalt {} needs whole groups of layers, so Plinth's trunk adapter presents the {trunk} trunk layers of this file to the converter and leaves out the next-token (MTP) layer. {drafter} The converter itself is not changed.",
+                    build.build.version
+                ));
+            }
+            if let Some(layer) = mtp_layer_for(&build.build.version, &model.facts) {
+                steps.push(format!(
+                    "Basalt {} has no way to read an MTP drafter from this kind of file, and the official one needs the 70 GB checkpoint. Plinth takes the drafter from the file's own next-token layer (blk.{layer}, 30 tensors, the same layer as the checkpoint's): it dequantizes the tensors as ggml does into a temporary folder of about 1.7 GB (BF16, deleted when the pack has passed its checks), and the converter builds the drafter sections from them with its own Q8_0 and 2-bit rounding, so the drafter is a little less exact than one made from the checkpoint. The pack gets about 0.3 GB bigger.",
                     build.build.version
                 ));
             }
@@ -1293,19 +1392,80 @@ mod tests {
 
     /// A small file that has the pinned file's layer count, next-token block and expert types (the data is not there; nothing reads it).
     fn fake_pinned_gguf(dir: &Path) -> ModelFiles {
+        fake_pinned_gguf_with(dir, false)
+    }
+
+    /// The same, with the tensors of the next-token layer the drafter step reads (and the token embedding) when `drafter` is set.
+    fn fake_pinned_gguf_with(dir: &Path, drafter: bool) -> ModelFiles {
         let mut b = crate::gguf::testutil::Builder::new()
             .str("general.architecture", "qwen4exp")
             .u32("qwen4exp.block_count", qwen4::PINNED_BLOCK_COUNT as u32)
             .u32("qwen4exp.full_attention_interval", qwen4::PINNED_ATTENTION_INTERVAL as u32)
             .u32("qwen4exp.nextn_predict_layers", qwen4::PINNED_NEXTN_LAYERS as u32);
         for (l, g, u, d) in qwen4::pinned_expert_types() {
+            if drafter && l == qwen4::PINNED_BLOCK_COUNT - 1 {
+                continue; // the layer's own, full-size tensors come with the drafter's below
+            }
             b = b.tensor_typed(&format!("blk.{l}.ffn_gate_exps.weight"), &[256, 2, 2], g, 0).tensor_typed(&format!("blk.{l}.ffn_up_exps.weight"), &[256, 2, 2], u, 0).tensor_typed(&format!("blk.{l}.ffn_down_exps.weight"), &[256, 2, 2], d, 0);
         }
-        let p = dir.join("pinned-like.gguf");
+        if drafter {
+            for (name, dims, ty) in mtp::pinned_layer_tensors(qwen4::PINNED_BLOCK_COUNT - 1) {
+                b = b.tensor_typed(&name, &dims, ty, 0);
+            }
+            b = b.tensor_typed("token_embd.weight", &[2048, 248_320], 12, 0);
+        }
+        let p = dir.join(if drafter { "pinned-like-with-layer.gguf" } else { "pinned-like.gguf" });
         std::fs::write(&p, b.build()).unwrap();
         let mut m = ModelFiles::from_gguf(&p).unwrap();
-        m.shards.push(m.shards[0].clone()); // the job names both pinned shards
+        if drafter {
+            // the second shard is a file of its own (a tensor is in one shard only)
+            let p2 = dir.join("pinned-like-with-layer-2.gguf");
+            std::fs::write(&p2, crate::gguf::testutil::Builder::new().str("general.architecture", "qwen4exp").build()).unwrap();
+            m.shards.push(p2);
+        } else {
+            m.shards.push(m.shards[0].clone()); // the job names both pinned shards
+        }
         m
+    }
+
+    #[test]
+    fn the_conversion_for_v0_7_1_writes_the_drafter_from_the_files_next_token_layer_and_hands_it_to_the_converter() {
+        let t = tempfile::tempdir().unwrap();
+        let (_lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let mut b71 = build_of(&ad, "v0.7.0");
+        b71.build.version = "v0.7.1".into();
+        b71.components.insert("python".into(), t.path().join("python.exe"));
+        let m = fake_pinned_gguf_with(t.path(), true);
+        let job = ad.pack_job(&b71, &m).unwrap();
+        let names: Vec<&str> = job.steps.iter().map(|s| s.name).collect();
+        assert_eq!(names, ["requant", "mtp", "convert", "verify", "split-check", "mtp-clean", "requant-clean"]);
+        assert!(job.steps[1].native.is_some() && job.steps[5].native.is_some() && job.steps[6].native.is_some() && job.steps[2].native.is_none());
+        assert_eq!(job.steps[1].outputs, [mtp::DIR_NAME, mtp::REPORT_NAME]);
+        let step = |n: &str| job.steps.iter().find(|s| s.name == n).unwrap();
+        // the converter is the pinned one, given the drafter's directory and vocabulary; the adapter gives it the drafter's sizes
+        let args = &step("convert").args;
+        let at = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
+        assert_eq!(at("--mtp-source").as_deref(), Some("{work}/mtp-src"));
+        assert_eq!(at("--draft-vocab").as_deref(), Some("{work}/mtp-src/draft-vocab.i32"));
+        for n in ["convert", "verify"] {
+            assert!(step(n).env.contains(&("PLINTH_MTP_SHAPE".to_string(), "2048,512,256".to_string())), "{n}");
+            assert_eq!(step(n).script.map(|(n, _)| n), Some("sitecustomize.py"));
+        }
+        assert!(!step("split-check").env.iter().any(|(k, _)| k == "PLINTH_MTP_SHAPE"));
+        assert!(!step("verify").args.iter().any(|a| a.starts_with("--mtp")), "the verifier is given no drafter input");
+        // the step is part of the identity, by its mapping and the vocabulary
+        let src = job.inputs.sources.iter().find(|s| s.role == "converter:plinth-mtp").expect("the drafter step is named in the stamp");
+        assert_eq!(src.sha256, plinth_core::hash::sha256_bytes(mtp::identity_text().as_bytes()));
+        assert_eq!(ad.pack_inputs(&b71).unwrap().sources.last().unwrap().role, "converter:plinth-mtp");
+        // the pack is a different pack from the one without a drafter, and v0.7.0 does not get the step
+        let mut other = b71.clone();
+        other.build.version = "v0.7.0".into();
+        assert!(!ad.pack_inputs(&other).unwrap().sources.iter().any(|s| s.role == "converter:plinth-mtp"));
+        assert_ne!(ad.pack_inputs(&b71).unwrap().fingerprint().unwrap(), ad.pack_inputs(&other).unwrap().fingerprint().unwrap());
+        // a file with a next-token layer that has not the tensors the step reads is refused in words, not converted without a drafter
+        let plain = fake_pinned_gguf(t.path());
+        let e = ad.pack_job(&b71, &plain).unwrap_err().to_string();
+        assert!(e.contains("cannot make the MTP drafter") && e.contains("blk.40"), "{e}");
     }
 
     #[test]

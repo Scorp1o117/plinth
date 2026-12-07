@@ -1794,7 +1794,7 @@
   "engupd.derived.compatible": "你的模型已经转换好的文件在新版本上继续可用",
   "engupd.derived.small_rebuild": "转换好的分词器（{size}）会在下次启动时自动重新生成，只要几秒钟",
   "engupd.derived.needs_conversion": "你的模型已经转换好的文件在新版本上不能用。重新转换大约需要 {minutes} 分钟和 {size} 磁盘空间。Plinth 不会自动开始转换，转换之前模型继续使用旧版本",
-  "engupd.derived.needs_conversion_requant": "你的模型已经转换好的文件在新版本上不能用。重新转换时，Plinth 会先把模型里 24 个 Q6_K 的 down 专家张量重新编码成 Q8_0，因为新版本没有它们的快速内核。大约需要 {minutes} 分钟，峰值占用 {size} 磁盘空间，其中包含约 7 GB 的临时文件，检查通过后会删除。Plinth 不会自动开始转换，转换之前模型继续使用旧版本",
+  "engupd.derived.needs_conversion_requant": "你的模型已经转换好的文件在新版本上不能用。重新转换时，Plinth 会先把模型里 24 个 Q6_K 的 down 专家张量重新编码成 Q8_0，因为新版本没有它们的快速内核。大约需要 {minutes} 分钟，峰值占用 {size} 磁盘空间，其中包含约 9 GB 的临时文件，检查通过后会删除。Plinth 不会自动开始转换，转换之前模型继续使用旧版本",
   "engupd.derived.unknown": "暂时无法判断转换好的文件是否仍可用。下载完成后 Plinth 会再检查一次，并且不会自动转换",
   "engupd.derived.kept_old": "你的模型继续使用旧版本 {version}",
   "engupd.derived.cannot_run": "新版本跑不了你的模型文件：它的层数不是 4 的整数倍，转换也没有用，所以 Plinth 不提供转换。你的模型继续使用旧版本。可以改用 Basalt 0.6.2，或者用 Basalt 官方发布的这个模型的包",

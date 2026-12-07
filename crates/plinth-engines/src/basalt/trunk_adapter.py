@@ -16,13 +16,19 @@ converter files or in the GGUF is touched or copied:
   * `split.tensors.count` drops by the number of hidden tensors;
   * the tensors `blk.<n>.*` with n >= trunk layers are hidden from the converter and its verifier.
 
-The pack then has no MTP drafter: the engine runs without one (a pack needs `mtp/dense`, `mtp/dense.index` and `mtp/experts`
-to have a drafter, and the converter builds those only from the Hugging Face checkpoint's `mtp.*` tensors).
+Without the third job the pack has no MTP drafter: the engine runs without one (a pack needs `mtp/dense`, `mtp/dense.index` and
+`mtp/experts` to have a drafter, and the converter builds those only from the Hugging Face checkpoint's `mtp.*` tensors).
 
 Second job, only when PLINTH_REQUANT_MAP names the index of Plinth's requantize step (`requant.json`): the Q6_K down-expert tensors
 that step re-encoded as Q8_0 into a side file are shown to the converter as Q8_0 tensors at the side file's offsets
 (`SourceModel.where` maps a tensor name to (file, tensor info, path); only those entries change). Everything else is read from
 the GGUF as before. The converter then packs Q8_0 down experts for those layers, which Basalt's expert check accepts.
+
+Third job, only when PLINTH_MTP_SHAPE is "<width>,<expert width>,<experts>" (the drafter step of Plinth wrote the next-token layer's
+BF16 tensors as the converter's `--mtp-source` directory): the pinned `model_sections.py` has the drafter's sizes of another model
+(`MTP_H, MTP_FF, MTP_NE = 2560, 640, 512`) and refuses other expert shapes. This sets the three module constants, in memory, to the
+sizes of this model. The converter's Q8_0 and Q2_0 code runs as it is; the worker processes get the same values (they import this
+module too).
 
 The trunk part does nothing unless PLINTH_TRUNK_ADAPTER=1 and PLINTH_BASALT_CONVERTER names the converter folder, and only for a file
 whose architecture is qwen4exp with nextn_predict_layers > 0 and a block_count that is not whole groups while the trunk is.
@@ -86,6 +92,20 @@ def _install_requant(conv: str) -> None:
         sys.stderr.write(f"plinth requant adapter: {len(index['tensors'])} tensors are read as Q8_0 from {side.name}\n")
 
 
+def _install_mtp_shape() -> None:
+    """Sets the drafter sizes of `model_sections` to the model's (PLINTH_MTP_SHAPE = "2048,512,256": width, expert width, experts)."""
+    shape = os.environ.get("PLINTH_MTP_SHAPE")
+    if not shape:
+        return
+    h, ff, ne = (int(x) for x in shape.split(","))
+    import model_sections as S
+
+    if (S.MTP_H, S.MTP_FF, S.MTP_NE) != (h, ff, ne):
+        S.MTP_H, S.MTP_FF, S.MTP_NE = h, ff, ne
+    if "multiprocessing" not in sys.modules or sys.modules["multiprocessing"].current_process().name == "MainProcess":
+        sys.stderr.write(f"plinth mtp adapter: the drafter is {h} wide, {ne} experts of {ff}\n")
+
+
 def _install() -> None:
     conv = os.environ.get("PLINTH_BASALT_CONVERTER")
     if not conv:
@@ -93,6 +113,7 @@ def _install() -> None:
     if conv not in sys.path:
         sys.path.insert(0, conv)
     _install_requant(conv)
+    _install_mtp_shape()
     if os.environ.get("PLINTH_TRUNK_ADAPTER") != "1":
         return
     import gguf_reader as G
@@ -149,7 +170,8 @@ try:
     _install()
 except Exception as e:  # never break the interpreter; the split check refuses a pack that is not whole groups
     sys.stderr.write(f"plinth trunk adapter: not installed ({e!r})\n")
-    if os.environ.get("PLINTH_REQUANT_MAP"):
-        # a conversion without the re-encoded tensors would make a pack the engine refuses: stop here
+    if os.environ.get("PLINTH_REQUANT_MAP") or os.environ.get("PLINTH_MTP_SHAPE"):
+        # a conversion without the re-encoded tensors would make a pack the engine refuses, and one without the drafter's sizes
+        # fails later in a worker: stop here
         sys.stderr.flush()
         os._exit(97)

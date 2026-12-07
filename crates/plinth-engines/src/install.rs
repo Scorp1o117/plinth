@@ -358,10 +358,14 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
                 if let Some(r) = rest.strip_prefix("tools/convert/") {
                     return Some(Path::new("converter").join(r));
                 }
+                // the draft vocabulary the converter reads from data/draft-vocab/, which Plinth's drafter step writes as the pack's
+                if rest == "data/draft-vocab/qwen4-mtp.txt" {
+                    return Some(Path::new("converter").join(crate::basalt::mtp::DRAFT_VOCAB_TXT));
+                }
                 matches!(rest, "tools/tokenizer.py" | "tools/model_file.py" | "tools/gguf_reader.py" | "tools/ggufq.py" | "LICENSE").then(|| Path::new("converter").join(file))
             };
             extract::extract_zip(&zip, partial, &conv, "unpack basalt-converter", ctx.sink, ctx.budget.as_ref())?;
-            for f in crate::basalt::CONVERTER_FILES {
+            for f in crate::basalt::CONVERTER_FILES.iter().copied().chain([crate::basalt::mtp::DRAFT_VOCAB_TXT]) {
                 if !partial.join("converter").join(f).is_file() {
                     return Err(Error::Archive { archive: zip.clone(), reason: format!("the converter has no {f}") });
                 }
@@ -393,6 +397,9 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
                 }
                 if let Some(r) = rest.strip_prefix("tools/convert/") {
                     return Some(Path::new("converter").join(r));
+                }
+                if rest == "data/draft-vocab/qwen4-mtp.txt" {
+                    return Some(Path::new("converter").join(crate::basalt::mtp::DRAFT_VOCAB_TXT));
                 }
                 matches!(rest, "tools/tokenizer.py" | "tools/model_file.py" | "tools/gguf_reader.py" | "tools/ggufq.py").then(|| Path::new("converter").join(file))
             };

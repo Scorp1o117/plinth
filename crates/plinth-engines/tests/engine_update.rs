@@ -389,7 +389,7 @@ fn a_converted_pack_made_by_the_old_basalt_needs_conversion_for_the_new_release_
     let u = fake.updater(&lib);
     let d = u.check(EngineId::Basalt, true).derived.expect("the pack is looked at");
     assert_eq!(d.status, CompatStatus::NeedsConversionRequant, "{}", d.detail);
-    assert_eq!(d.conversion_bytes, Some(45_200_000_000));
+    assert_eq!(d.conversion_bytes, Some(47_300_000_000));
     assert!(d.detail.contains("made by Basalt v0.6.2") && d.detail.contains("never does that by itself"), "{}", d.detail);
     // the update goes through, says the same, converts nothing, and the model stays on the build its pack belongs to
     let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();

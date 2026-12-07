@@ -1,0 +1,33 @@
+# the 31 mtp.* tensors of Qwen/Qwen4-35B-A3B (revision 849378c8db0d4537b7c6731738147378729d8920): name, shape, bytes (all BF16)
+# read from the safetensors headers of shards 31-33 by range request; total 1717249536 bytes
+mtp.fc_embedding.weight 2048x2048 8388608
+mtp.fc_hidden.weight 2048x2048 8388608
+mtp.hyper_connection_mixer.hc_norm.weight 8192 16384
+mtp.hyper_connection_mixer.input_mix_weight_down.weight 256x8192 4194304
+mtp.hyper_connection_mixer.input_mix_weight_up.weight 8192x256 4194304
+mtp.layers.0.attn_hyper_connection.block_inject_weight.weight 4x8192 65536
+mtp.layers.0.attn_hyper_connection.hc_norm.weight 8192 16384
+mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight 256x8192 4194304
+mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight 8192x256 4194304
+mtp.layers.0.mlp.experts.down_proj 256x2048x512 536870912
+mtp.layers.0.mlp.experts.gate_up_proj 256x1024x2048 1073741824
+mtp.layers.0.mlp.gate.weight 256x2048 1048576
+mtp.layers.0.mlp.shared_expert.down_proj.weight 2048x512 2097152
+mtp.layers.0.mlp.shared_expert.gate_proj.weight 512x2048 2097152
+mtp.layers.0.mlp.shared_expert.up_proj.weight 512x2048 2097152
+mtp.layers.0.mlp.shared_expert_gate.weight 1x2048 4096
+mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight 4x8192 65536
+mtp.layers.0.mlp_hyper_connection.hc_norm.weight 8192 16384
+mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight 256x8192 4194304
+mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight 8192x256 4194304
+mtp.layers.0.self_attn.indexer.index_qk_proj.weight 640x2048 2621440
+mtp.layers.0.self_attn.indexer.k_layernorm.weight 128 256
+mtp.layers.0.self_attn.indexer.q_layernorm.weight 128 256
+mtp.layers.0.self_attn.k_norm.weight 256 512
+mtp.layers.0.self_attn.k_proj.weight 512x2048 2097152
+mtp.layers.0.self_attn.o_proj.weight 2048x4096 16777216
+mtp.layers.0.self_attn.q_norm.weight 256 512
+mtp.layers.0.self_attn.q_proj.weight 8192x2048 33554432
+mtp.layers.0.self_attn.v_proj.weight 512x2048 2097152
+mtp.pre_fc_norm_embedding.weight 2048 4096
+mtp.pre_fc_norm_hidden.weight 8192 16384

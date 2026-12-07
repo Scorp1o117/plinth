@@ -41,8 +41,8 @@ pub const IDENTITY_FILE: &str = "derived-identity.json";
 const STRATA_GGUF_BYTES: u64 = 25_000_000_000;
 const BASALT_PACK_BYTES: u64 = 36_880_329_671;
 const CONVERSION_MINUTES: u32 = 60;
-/// The Basalt pack with the Q8_0 down experts (about 38 GB) and the side file of the requantize step (about 7 GB) that exists at the same time.
-const BASALT_REQUANT_BYTES: u64 = 45_200_000_000;
+/// The Basalt pack with the Q8_0 down experts and the drafter (38.7 GB), the side file of the requantize step (6.9 GB) and the drafter's BF16 folder (1.7 GB) that exist at the same time (the plan of the real run said 47.3 GB).
+const BASALT_REQUANT_BYTES: u64 = 47_300_000_000;
 const REQUANT_CONVERSION_MINUTES: u32 = 10;
 const TOKENIZER_BYTES: u64 = 14_000_000;
 
