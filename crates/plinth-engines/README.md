@@ -454,6 +454,7 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
 | Engine | Steps | Output | Size |
 |---|---|---|---|
 | Strata GGUF | `qwen4_split_gguf.py`, `iq_pack.py --compat-bf16`, `make_profile.py --no-base` | `trunk40.gguf`, `pack/`, `expert-profile.bin` | 24.9 GB |
+| Strata native pack (`.strata`) | `strata_tokenizer.py` (job `native-tokenizer`) | `tokenizer/tokenizer.json` | about 3x the tokenizer files read + 16 MiB (an upper bound) |
 | PolyStrata | `strata_tokenizer.py` | `tokenizer/tokenizer/` | 14 MB |
 | Basalt | `convert.py ... --no-vision --no-draft --compat-bf16`, `convert.py --verify`, `verify_split.py` | `*.basalt` pack | 36.9 GB |
 
@@ -473,11 +474,31 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
   located in the pack or is one of its split families, none differs, no `FAIL` or `sha256 MISMATCH` line; the reference model's
   754 is the lower bound only for the verified set), `"problem_count": 0` for `verify_split.py` (a layer group or Q6_K input is a
   `warnings` entry there, not a problem). The upstream pinned-hash `.bad` checks are not used.
+* The split check gets every source part, not the first one. `verify_split.py` indexes the tensors of all parts and reports, as JSON, every
+  split tensor it checked with its outcome (`ok`, `half_missing`, `bytes_differ`, `size_mismatch`, `rows_mismatch`, `unreadable`). It
+  reads the verifier's report (`steps/verify.out`, via `PLINTH_VERIFY_REPORT`), which lists only six names, and derives the full list of
+  tensors the pack check let through as missing from the pack and the sources. Both lists must agree: every such tensor has to be
+  checked and `ok` in the split check, and the model's own list of split tensors (`PLINTH_SPLIT_EXPECTED`, read by Plinth from all parts)
+  has to equal what the script found. `Accept::SplitChecked { parts }` (`convert::split_report_accepted`) accepts the step only when
+  `problem_count` is 0, the part count is right, `reconciled` is true and every count adds up. Anything missing or unreadable means no
+  stamp. The report format is taken from `verify_pack.py`'s source and from fixtures, not from a live Basalt run.
+* A step's printed output is kept in `steps/<name>.out` (the last 1 MiB), which is how a later step reads a verifier's report.
 * Write limits: the user approves a write cap (`plinth engine prepare --max-write-bytes`, the desktop's confirmed size plus what an
   interrupted run left). `run_capped` holds the whole work folder (temp files, finished and resumed steps) to the cap and to a
   free-space reserve while a step runs, and stops with `ConvertWriteCapReached` / `ConvertSpaceReserveReached`, naming what was
   written. Finished steps stay; a re-approval resumes. Only the verified set has exact sizes; every other model gets an upper bound
   from its own tensor table, marked as an estimate (`write_estimate.rs`). `PLINTH_MAX_NEW_BYTES` stays as a global budget on top.
+  The Strata native tokenizer (`StrataAdapter::native_tokenizer_job`) goes through the same executor: its plan has `derived` (so the CLI
+  applies `--max-write-bytes` and the desktop asks before it runs), a missing tokenizer is never built without an approved cap (the
+  host sets the plan's own size plus `CAP_SLACK` for a start that converts), and a restart after an update refuses it like any other
+  conversion. Its plan carries the identity of the four tokenizer files (their content, with the converter and control version), and
+  `prepare` refuses `PlanInputsUnresolved` / `PlanInputChanged` on it exactly as on a GGUF plan; the desktop compares it with what the
+  user approved.
+* Polling and overshoot. While an external step runs, the work folder is measured every `convert::POLL_INTERVAL` (250 ms). A program can
+  therefore write past the cap or the reserve by what it writes between two looks (about 0.35 GB at 1 GB/s) before it is stopped. Two
+  more checks close that gap: the cap and the reserve are checked again when each step ends and once more right before the stamp, so a
+  run that crossed a limit between looks is never stamped (the finished steps stay). A drive whose free space cannot be read stops the
+  run with `ConvertFreeSpaceUnreadable` instead of going on blind.
 * Events: `ProgressEvent` with the step label, the percentage and the tool's own last line.
 
 The stamp's inputs include the converter files and the control version. A Plinth-installed Strata

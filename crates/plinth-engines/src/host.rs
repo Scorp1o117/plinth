@@ -385,7 +385,13 @@ impl EngineHost {
         // model that is running now, and must not spend time preparing.
         self.enforce_ram_floor(adapter.id(), hw)?;
         // Plan and prepare first: a bad request must not stop the model that is running now.
-        let plan = adapter.plan(model, opts)?;
+        let mut plan = adapter.plan(model, opts)?;
+        // A start that is allowed to convert has approved what its plan said, and no more: the executor holds the conversion to the
+        // size the plan names (plus what an interrupted run left, and the folder's small files) and to the free-space reserve. The
+        // desktop's prepare passes the amount the person confirmed on the page; this is the same bound for every other start.
+        if plan.write_cap.is_none() {
+            plan.write_cap = plan.derived.as_ref().filter(|d| d.state == "missing").map(|d| d.needs_bytes.saturating_add(d.written_bytes).saturating_add(crate::convert::CAP_SLACK));
+        }
         // A restart after an update never starts a conversion nobody approved (the model that ran is not stopped for it either).
         if conversions == Conversions::SmallRebuildOnly && plan.derived.is_some() && adapter.id() != EngineId::Polystrata {
             return Err(crate::error::Error::Unsupported(format!(

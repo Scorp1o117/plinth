@@ -80,6 +80,15 @@ fn is_split_family(name: &str) -> bool {
 fn split_family_tensors(shards: &[PathBuf]) -> u32 {
     shard_tables(shards).map(|ts| ts.iter().flat_map(|t| &t.tensors).filter(|e| is_split_family(&e.name)).count() as u32).unwrap_or(0)
 }
+
+/// The names of the split tensors of every part, read by Plinth's own reader (`None` when a directory cannot be read). The split
+/// check compares this list with what it found in the parts it read, so a part it did not read cannot go unnoticed.
+fn split_family_names(shards: &[PathBuf]) -> Option<Vec<String>> {
+    let tables = shard_tables(shards).ok()?;
+    let mut names: Vec<String> = tables.iter().flat_map(|t| &t.tensors).filter(|e| is_split_family(&e.name)).map(|e| e.name.clone()).collect();
+    names.sort();
+    Some(names)
+}
 /// Equivalence check of the four split tensors (the prototype's `basalt-verify-split.py`).
 const VERIFY_SPLIT_PY: &str = include_str!("verify_split.py");
 /// Plinth's trunk adapter (`sitecustomize.py` of the convert and verify steps): it runs the pinned `convert.py` unchanged and
@@ -474,6 +483,22 @@ impl BasaltAdapter {
         // the verified file set has the measured pack size; any other file gets the upper bound of its own tensors
         let base = crate::write_estimate::basalt_pack_bytes(&self.library, model);
         let pack_bytes = base.bytes + rq.side_bytes.saturating_sub(src_total) + if mtp_on { MTP_SECTIONS_BYTES } else { 0 };
+        // The split check is given every part of the model and the verifier's printed report (the verify step leaves it next to its
+        // marker, see `convert::output_of`), and the list of split tensors of the model's own parts as Plinth's reader sees them.
+        let mut split_args: Vec<String> = vec!["{work}/steps/verify_split.py".into(), pack.clone()];
+        split_args.extend(model.shards.iter().map(|s| s.to_string_lossy().into_owned()));
+        let mut split_check = step(
+            "split-check",
+            "Check every split tensor of every part byte by byte (verify_split.py)",
+            split_args,
+            0,
+            vec![],
+            Accept::SplitChecked { parts: model.shards.len() as u32 },
+            Some(("verify_split.py", VERIFY_SPLIT_PY)),
+            false,
+        );
+        split_check.env.push(("PLINTH_VERIFY_REPORT".into(), "{work}/steps/verify.out".into()));
+        split_check.env.push(("PLINTH_SPLIT_EXPECTED".into(), split_family_names(&model.shards).map_or_else(|| "?".to_string(), |n| n.join(","))));
         let mut steps = vec![
                 step(
                     "convert",
@@ -497,16 +522,7 @@ impl BasaltAdapter {
                     None,
                     true,
                 ),
-                step(
-                    "split-check",
-                    "Check the four split tensors byte by byte (verify_split.py)",
-                    vec!["{work}/steps/verify_split.py".into(), pack, shard1],
-                    0,
-                    vec![],
-                    Accept::NoProblems,
-                    Some(("verify_split.py", VERIFY_SPLIT_PY)),
-                    false,
-                ),
+                split_check,
         ];
         if let Some(mp) = mtp_plan {
             let vocab_txt = conv.join(mtp::DRAFT_VOCAB_TXT);
@@ -1693,6 +1709,43 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
             m.shards.push(m.shards[0].clone()); // the job names both pinned shards
         }
         m
+    }
+
+    #[test]
+    fn the_split_check_is_given_every_part_the_verifiers_report_and_the_models_own_list_of_split_tensors() {
+        let t = tempfile::tempdir().unwrap();
+        let (_lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let mut b71 = build_of(&ad, "v0.7.0");
+        b71.build.version = "v0.7.1".into();
+        b71.components.insert("python".into(), t.path().join("python.exe"));
+        let part = |name: &str, tensors: &[&str]| {
+            let mut b = crate::gguf::testutil::Builder::new().str("general.architecture", "qwen4exp").u32("qwen4exp.block_count", 8).u32("qwen4exp.full_attention_interval", 4);
+            for n in tensors {
+                b = b.tensor(n);
+            }
+            let p = t.path().join(name);
+            std::fs::write(&p, b.build()).unwrap();
+            p
+        };
+        let first = part("m-1.gguf", &["blk.0.attn_qkv_gate.weight", "blk.0.attn_q.weight"]);
+        let second = part("m-2.gguf", &["blk.5.ssm_beta_alpha.weight", "blk.6.hc_ffn_down_inject.weight", "blk.6.attn_k.weight"]);
+        let mut m = ModelFiles::from_gguf(&first).unwrap();
+        m.shards.push(second.clone());
+        let job = ad.pack_job(&b71, &m).unwrap();
+        let split = job.steps.iter().find(|s| s.name == "split-check").unwrap();
+        let verify = job.steps.iter().find(|s| s.name == "verify").unwrap();
+        // every part is an argument of the script, not only the first
+        assert_eq!(&split.args[split.args.len() - 2..], [first.to_string_lossy().into_owned(), second.to_string_lossy().into_owned()]);
+        assert!(matches!(split.accept, Accept::SplitChecked { parts: 2 }), "{:?}", split.accept);
+        let env = |k: &str| split.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        // the report of the verify step is the file the executor leaves for it
+        assert_eq!(env("PLINTH_VERIFY_REPORT").as_deref(), Some("{work}/steps/verify.out"));
+        assert_eq!(verify.name, "verify");
+        // the models own list, from every part, sorted
+        assert_eq!(env("PLINTH_SPLIT_EXPECTED").as_deref(), Some("blk.0.attn_qkv_gate.weight,blk.5.ssm_beta_alpha.weight,blk.6.hc_ffn_down_inject.weight"));
+        // a part whose tensor directory cannot be read gives no list, and the script refuses to pass without one
+        std::fs::write(&second, b"not a gguf").unwrap();
+        assert_eq!(split_family_names(&m.shards), None);
     }
 
     #[test]

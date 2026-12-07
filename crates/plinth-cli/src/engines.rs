@@ -725,7 +725,8 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     }
     let ad = lib.adapter_for(id)?;
     let a = ad.dynamic();
-    let model = ModelFiles::from_gguf(&gguf)?;
+    // a Strata native pack (`.strata`) is prepared like a GGUF: its tokenizer is a conversion that needs approval
+    let model = if gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata")) { plinth_engines::strata::native_model(&gguf)? } else { ModelFiles::from_gguf(&gguf)? };
     if a.installed().is_empty() {
         return Err(missing_error(
             plinth_core::msg::Coded::new(plinth_core::msg::Code::NoBuild).with("engine", id.as_str()),

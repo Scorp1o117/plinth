@@ -251,6 +251,13 @@ fn plan_refusal(code: plinth_core::msg::Code, model: &ModelFiles, message: Strin
 /// still have the identity the plan was approved with. A file replaced, restored or edited since is refused with a coded
 /// error that tells the user to plan again.
 pub fn check_approved_inputs(lib: &Library, plan: &PrepPlan) -> crate::Result<()> {
+    check_identity(plan, || Ok(input_identity(lib, &plan.model)))
+}
+
+/// [`check_approved_inputs`] with the identity of the files as they are now given by `now_of`: the same two refusals for a plan
+/// without an identity of content (`PlanInputsUnresolved`) and for files that are not the ones approved (`PlanInputChanged`).
+/// The Strata native route uses it with the identity of its tokenizer files.
+pub fn check_identity(plan: &PrepPlan, now_of: impl FnOnce() -> crate::Result<InputIdentity>) -> crate::Result<()> {
     let model = &plan.model;
     let Some(approved) = plan.input_identity.as_ref().filter(|a| a.hashed) else {
         return Err(plan_refusal(
@@ -259,7 +266,7 @@ pub fn check_approved_inputs(lib: &Library, plan: &PrepPlan) -> crate::Result<()
             format!("Plinth has not read {} to find out exactly which files it is, so this plan cannot be carried out yet. Nothing was converted. Plan again: the files are read once, and then the plan can be approved.", model.name),
         ));
     };
-    let now = input_identity(lib, model);
+    let now = now_of()?;
     if !now.hashed || now.id != approved.id {
         return Err(plan_refusal(
             plinth_core::msg::Code::PlanInputChanged,
