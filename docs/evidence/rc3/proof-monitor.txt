@@ -22,14 +22,14 @@
 [47.1s] PASS  CSV exported  -- 6 rows; header: time_utc,client,remote,model,requested_model,engine,method,path,stream,translated,prompt_tokens,completion_tokens,cached_tokens,tokens_estimated,ttft_ms,ttft_source,prefill_tps,decode_tps,speed_source,total_ms,status,error,client_aborted,result
 [83.9s] PASS  monitor page idle CPU (app + its webview processes, % of one core)  -- 3.46 % over 20 s on the monitor page, 1.36 % over 10 s on the static help page (7 processes)
 [83.9s] PASS  DOM updates at most once per sample  -- 21 mutation batches (395 records) in 20 s, one sample per second
-[83.9s] sampler status {"gpu_source":"nvml","history_bytes":3191,"history_dir":"D:\\Workspace\\plinth\\monitor-test-library\\metrics","interval_ms":1000,"overhead_busy_ms":6.8972,"overhead_busy_percent_of_one_core":0.00830547661480661,"overhead_cpu_ms":62.5,"overhead_cpu_percent_of_one_core":0.07526130725880256,"requests_recorded":6,"retention_days":30,"samples_taken":84,"uptime_ms":83044}
+[83.9s] sampler status {"gpu_source":"nvml","history_bytes":3191,"history_dir":"<work>\\monitor-test-library\\metrics","interval_ms":1000,"overhead_busy_ms":6.8972,"overhead_busy_percent_of_one_core":0.00830547661480661,"overhead_cpu_ms":62.5,"overhead_cpu_percent_of_one_core":0.07526130725880256,"requests_recorded":6,"retention_days":30,"samples_taken":84,"uptime_ms":83044}
 [91.5s] PASS  at most one sample reaches the page while the window is minimised, and it resyncs on return  -- minimised=True; sample ts before 1796612166265, while minimised 1796612166265 (+0 ms), after restore 1796612173265
 [94.1s] PASS  remote is off by default
 [95.5s] PASS  confirm dialog explains the risk and says the running model is not stopped
 [95.5s] PASS  remote still off while the dialog is open
 [96.0s] PASS  cancel leaves remote off and the switch off
 [96.0s] PASS  a model is running before remote is switched on  -- pid 39488
-[98.3s] remote_status {"addresses":3,"bound":"0.0.0.0:17870","enabled":true,"has_access_key":true,"has_management_key":false,"host_up":true,"listen":"0.0.0.0","listening":true,"live_remote":true,"loopback_url":"http://127.0.0.1:17870/v1","management_remote":false,"port":17870,"remote_refused":false,"survives_restart":true,"urls":["http://192.168.1.160:17870/v1","http://100.83.252.4:17870/v1"]}
+[98.3s] remote_status {"addresses":3,"bound":"0.0.0.0:17870","enabled":true,"has_access_key":true,"has_management_key":false,"host_up":true,"listen":"0.0.0.0","listening":true,"live_remote":true,"loopback_url":"http://127.0.0.1:17870/v1","management_remote":false,"port":17870,"remote_refused":false,"survives_restart":true,"urls":["http://192.168.x.x:17870/v1","http://100.x.x.x:17870/v1"]}
 [98.3s] PASS  remote on, gateway rebound to all adapters  -- bound 0.0.0.0:17870
 [98.3s] PASS  status shows live_remote (listening, not refused) and not only enabled  -- live_remote true, listening true, remote_refused false
 [98.3s] PASS  an access key was generated  -- 43 characters
@@ -37,7 +37,7 @@
 [100.1s] PASS  eye button reveals the key
 [100.1s] PASS  revealing the key also shows it in the chat-app guides
 [100.9s] PASS  the running model keeps running with the same process id after remote is switched on  -- state running, pid 39488 -> 39488
-[102.4s] LAN url http://192.168.1.160:17870/v1
+[102.4s] LAN url http://192.168.x.x:17870/v1
 [102.7s] PASS  LAN address with the key returns 200  -- HTTP 200
 [102.7s] PASS  LAN address without the key returns 401  -- HTTP 401
 [102.7s] PASS  LAN address with a wrong key returns 401  -- HTTP 401
@@ -46,7 +46,7 @@
 [103.8s] PASS  in-app chat still works with remote on  -- Qwen3-0.6B ok
 [103.8s] PASS  requests from the LAN address are marked as other-device  -- remote=1 of 8
 [108.3s] PASS  chat-app guides show the LAN address; the key is masked on screen and the copy buttons carry the real one  -- LAN address shown, key masked, copy has both
-[108.6s] firewall_check {"checked":true,"rule_exists":false,"port":17870,"command":"netsh advfirewall firewall add rule name=\"Plinth gateway TCP 17870\" dir=in action=allow protocol=TCP localport=17870 profile=private remoteip=localsubnet program=D:\\Workspace\\plinth\\tmp\\install-rc3\\app\\plinth-desktop.exe"}
+[108.6s] firewall_check {"checked":true,"rule_exists":false,"port":17870,"command":"netsh advfirewall firewall add rule name=\"Plinth gateway TCP 17870\" dir=in action=allow protocol=TCP localport=17870 profile=private remoteip=localsubnet program=<work>\\tmp\\install-rc3\\app\\plinth-desktop.exe"}
 [111.3s] PASS  firewall confirm shows the exact command and the UAC note
 [112.1s] PASS  cancelled: the firewall is unchanged  -- rule_exists false -> false
 [116.1s] PASS  management key differs from the access key
@@ -54,7 +54,7 @@
 [116.1s] PASS  management API with the management key returns 200  -- HTTP 200
 [119.0s] PASS  regenerate changes the access key and the old one stops working  -- old key HTTP 401, new key HTTP 200
 [119.0s] PASS  settings_get does not contain keys
-[119.0s] diagnostics D:/Workspace/plinth/tmp/mon-profile\diagnostics\plinth-diagnostics-20261207-025641.zip
+[119.0s] diagnostics <work>/tmp/mon-profile\diagnostics\plinth-diagnostics-20261207-025641.zip
 [119.0s] PASS  diagnostics zip contains no keys  -- files: app.log, desktop-ui.json, gateway-access.jsonl, hardware.json, launch.txt, README.txt, settings.json, summary.txt
 [119.0s] PASS  desktop-ui.json contains no keys
 [122.1s] PASS  turning remote off rebinds to loopback and clears management  -- bound 127.0.0.1:17870

@@ -42,7 +42,7 @@
 [118.8s] PASS  remote-on confirm: no sentence-final 銆?in the dialog
 [122.0s] PASS  remote on: the model process is the same and still running  -- pid 36628 -> 36628, running
 [122.1s] PASS  remote on: the same gateway answers a request with the key (no restart)  -- status 200
-[122.1s] PASS  remote on: reachable on the LAN address  -- 192.168.1.160: 200
+[122.1s] PASS  remote on: reachable on the LAN address  -- 192.168.x.x: 200
 [123.3s] PASS  remote on: the "other devices may trigger auto-load" switch appears
 [125.4s] PASS  row audit: settings with remote on
 [125.4s] PASS  no sentence-final 銆?in the rendered text: settings with remote on

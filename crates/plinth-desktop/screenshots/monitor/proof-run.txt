@@ -26,7 +26,7 @@
 [92.1s] PASS  confirm dialog explains the risk and the model stop
 [92.1s] PASS  remote still off while the dialog is open
 [92.7s] PASS  cancel leaves remote off and the switch off
-[97.3s] remote_status {"addresses":3,"bound":"0.0.0.0:17870","enabled":true,"has_access_key":true,"has_management_key":false,"host_up":true,"listen":"0.0.0.0","loopback_url":"http://127.0.0.1:17870/v1","management_remote":false,"port":17870,"urls":["http://192.168.x.x:17870/v1","http://100.83.252.4:17870/v1"]}
+[97.3s] remote_status {"addresses":3,"bound":"0.0.0.0:17870","enabled":true,"has_access_key":true,"has_management_key":false,"host_up":true,"listen":"0.0.0.0","loopback_url":"http://127.0.0.1:17870/v1","management_remote":false,"port":17870,"urls":["http://192.168.x.x:17870/v1","http://100.x.x.x:17870/v1"]}
 [97.3s] PASS  remote on, gateway rebound to all adapters  -- bound 0.0.0.0:17870
 [97.3s] PASS  an access key was generated  -- 43 characters
 [98.6s] PASS  key is hidden by default  -- not in the visible text of the page, the guides included

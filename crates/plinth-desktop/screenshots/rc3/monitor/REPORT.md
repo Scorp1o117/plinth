@@ -10,7 +10,7 @@ cargo build -p plinth-desktop --features custom-protocol        # ok, 7 to 33 s
 cargo test -p plinth-desktop                                    # 35 passed, 0 failed (5 are the new monitor/remote tests)
 node design\mockups\tools\check-tokens.mjs                      # ok
 node design\mockups\tools\check-stops.mjs                       # ok (51 files)
-$env:PLINTH_PLAYWRIGHT_FROM='D:\Workspace\design-director\package.json'
+$env:PLINTH_PLAYWRIGHT_FROM='<workspace>\design-director\package.json'
 node crates\plinth-desktop\tools\proof-monitor.mjs qwen         # 49/49 checks passed, 126 s
 ```
 
@@ -18,7 +18,7 @@ node crates\plinth-desktop\tools\proof-monitor.mjs qwen         # 49/49 checks p
 
 - Samples and history: state idle -> ready -> generating (during a 3000-token stream) -> ready. 6 requests recorded (3 curl, 1 streamed and aborted by the client, 2 typed in the app chat), the abort shows as a client abort. Table rows equal the `metrics_history` rows. The 1 h filter and the model filter work. The empty state reads "这个时间范围里没有请求" / "还没有请求记录".
 - CSV: written through `PLINTH_EXPORT_PATH`, 6 rows plus the header (`export-head.csv`).
-- Remote: off by default. Confirm dialog says who can reach the PC, that data is not encrypted and that a running model is stopped. Cancel leaves it off. After "打开并生成密钥": gateway bound to 0.0.0.0:17870, 43-character key. `POST http://192.168.1.160:17870/v1/chat/completions` with the key returns 200, without it 401, with a wrong key 401. The management API returns 403 while remote management is off, 401 with the access key and 200 with the management key once it is on. Regenerating makes the old key return 401 and the new one 200. The app's own chat works with remote on. The LAN request shows in history as "其他设备". Turning remote off rebinds to 127.0.0.1 and the LAN address refuses the connection.
+- Remote: off by default. Confirm dialog says who can reach the PC, that data is not encrypted and that a running model is stopped. Cancel leaves it off. After "打开并生成密钥": gateway bound to 0.0.0.0:17870, 43-character key. `POST http://192.168.x.x:17870/v1/chat/completions` with the key returns 200, without it 401, with a wrong key 401. The management API returns 403 while remote management is off, 401 with the access key and 200 with the management key once it is on. Regenerating makes the old key return 401 and the new one 200. The app's own chat works with remote on. The LAN request shows in history as "其他设备". Turning remote off rebinds to 127.0.0.1 and the LAN address refuses the connection.
 - Keys are not in `settings_get`, `desktop-ui.json` or the diagnostics zip, and are not visible text on the settings page while hidden (the guides show a masked key and the copy buttons carry the real one).
 - Firewall: `firewall_check` says no rule. The button opens the confirm with the exact `netsh` command and the UAC note. It was cancelled, and `rule_exists` stayed false. `netsh` was never run.
 - Cost of the page: 0.15 % of one core over 20 s for the app plus its 7 webview processes (static help page measured at 1.5 % in the same run, so the page is within noise). Sampler overhead reported by the engine: 0.1 % of one core. 21 DOM mutation batches in 20 s, one per sample. With the window minimised no samples reach the page; after restore the page resyncs (`winstate.ps1`).
@@ -52,4 +52,4 @@ node crates\plinth-desktop\tools\proof-monitor.mjs qwen         # 49/49 checks p
 
 ## Disk
 
-New bytes: about 6.3 MB of screenshots and a few KB of metrics. The test library `D:\Workspace\plinth\monitor-test-library` is hardlinks to `metrics-test-library` (0 bytes). `target\` is 18 GB after the debug builds (shared). D: free: 1597 GB.
+New bytes: about 6.3 MB of screenshots and a few KB of metrics. The test library `<work>\monitor-test-library` is hardlinks to `metrics-test-library` (0 bytes). `target\` is 18 GB after the debug builds (shared). D: free: 1597 GB.

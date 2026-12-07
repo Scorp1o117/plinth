@@ -40,7 +40,7 @@ PASS  remote-on confirm says the running model is not stopped  -- 让局域网�
 PASS  remote-on confirm: no sentence-final 。 in the dialog
 PASS  remote on: the model process is the same and still running  -- pid 36628 -> 36628, running
 PASS  remote on: the same gateway answers a request with the key (no restart)  -- status 200
-PASS  remote on: reachable on the LAN address  -- 192.168.1.160: 200
+PASS  remote on: reachable on the LAN address  -- 192.168.x.x: 200
 PASS  remote on: the "other devices may trigger auto-load" switch appears
 PASS  row audit: settings with remote on
 PASS  no sentence-final 。 in the rendered text: settings with remote on
