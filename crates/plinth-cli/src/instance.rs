@@ -1,8 +1,8 @@
 //! `plinth status` and `plinth stop`: ask the gateway that `plinth run`, `plinth serve` or `plinth gateway` started in
 //! another process how it is doing, and stop it. They use the gateway's management API (`/plinth/v1/status`,
-//! `/plinth/v1/stop`, `/plinth/v1/shutdown`) on this PC only, with the same keys as every other management call. `stop` also
-//! proves that it knows the local management token of the Windows user (read from Credential Manager, never printed and never
-//! sent): the gateway has to prove the same first, see [`plinth_runtime::local_peer`]. `status` is a read and needs none.
+//! `/plinth/v1/stop`, `/plinth/v1/shutdown`) on this PC only. Each request proves that it comes from the Windows user who runs
+//! Plinth, with the local management token (read from Credential Manager, never printed and never sent): the gateway has to prove
+//! the same first, see [`plinth_runtime::local_peer`]. **No key goes to a local address**, so a program in the middle finds none.
 //! Nothing new listens for them: the gateway already serves these routes.
 //!
 //! Also here: what `run`, `serve` and `gateway` use to say they are ready and to stop on request.
@@ -27,8 +27,11 @@ pub struct StatusArgs {
     /// (17870 unless changed in the desktop app), which is where the desktop app's gateway listens too.
     #[arg(long)]
     url: Option<String>,
-    /// Management key, when the gateway needs one for /plinth/v1 (remote mode).
+    /// Accepted and ignored. This command only talks to a gateway on this PC, and it proves itself with the local management
+    /// token of your Windows user (the token is not sent either); a management key is never sent to a local address. The option
+    /// stays so that scripts that set it (or PLINTH_MANAGEMENT_KEY) keep working.
     #[arg(long, env = "PLINTH_MANAGEMENT_KEY", hide_env_values = true)]
+    #[allow(dead_code)]
     key: Option<String>,
 }
 
@@ -38,8 +41,11 @@ pub struct StopArgs {
     /// (17870 unless changed in the desktop app), which is where the desktop app's gateway listens too.
     #[arg(long)]
     url: Option<String>,
-    /// Management key, when the gateway needs one for /plinth/v1 (remote mode).
+    /// Accepted and ignored. This command only talks to a gateway on this PC, and it proves itself with the local management
+    /// token of your Windows user (the token is not sent either); a management key is never sent to a local address. The option
+    /// stays so that scripts that set it (or PLINTH_MANAGEMENT_KEY) keep working.
     #[arg(long, env = "PLINTH_MANAGEMENT_KEY", hide_env_values = true)]
+    #[allow(dead_code)]
     key: Option<String>,
     /// Unload the model only: the gateway (and `plinth serve`) keeps running with no model.
     #[arg(long)]
@@ -91,22 +97,18 @@ pub fn local_base(raw: &str) -> Res<String> {
     Ok(format!("http://{host}:{port}"))
 }
 
-/// Sends a request that changes something to the gateway at `base` (a cleaned [`local_base`]): the gateway proves first that it
-/// knows the local management token of this Windows user (read from Windows Credential Manager; it is never sent), then the
-/// request goes out with a proof of its own. If the program at that address cannot prove it, nothing else is sent to it. `key`
-/// (the management key of remote mode) goes only with the request itself, after the proof.
-pub async fn send_signed(c: &reqwest::Client, base: &str, method: reqwest::Method, target: String, body: Option<&Value>, key: Option<&str>) -> Result<reqwest::Response, plinth_runtime::local_peer::PeerError> {
+/// Sends a request to the gateway at `base` (a cleaned [`local_base`]): the gateway proves first that it knows the local management
+/// token of this Windows user (read from Windows Credential Manager; it is never sent), then the request goes out with a proof of
+/// its own, bound to this one request. If the program at that address cannot prove it, nothing else is sent to it. No key goes
+/// with the request: the gateway admits the proof on this PC without one.
+pub async fn send_signed(c: &reqwest::Client, base: &str, method: reqwest::Method, target: String, body: Option<&Value>) -> Result<reqwest::Response, plinth_runtime::local_peer::PeerError> {
     use plinth_runtime::local_peer::{self, PeerError};
     let token = match plinth_runtime::local_token::read_for_user() {
         Ok(Some(t)) => t,
         Ok(None) => return Err(PeerError::Local("there is no local management token for this Windows user yet: start Plinth (the app, or `plinth serve`) once as this user".into())),
         Err(e) => return Err(PeerError::Local(format!("the local management token cannot be read from Windows Credential Manager: {e}"))),
     };
-    local_peer::send_signed(c, base, &token, method, &target, body, |rb| match key {
-        Some(k) => rb.bearer_auth(k),
-        None => rb,
-    })
-    .await
+    local_peer::send_signed(c, base, &token, method, &target, body, |rb| rb).await
 }
 
 /// A [`PeerError`](plinth_runtime::local_peer::PeerError) as the command line reports it. A connection that failed is for the
@@ -125,21 +127,15 @@ pub fn peer_error(e: plinth_runtime::local_peer::PeerError) -> Box<dyn std::erro
     }
 }
 
-/// A read of the gateway at `base` (a cleaned [`local_base`]), `target` being the path and query. Without `key` it is a plain
-/// request. A request that carries the management key goes out only after the gateway has proved that it knows the local
-/// management token of this Windows user (see [`plinth_runtime::local_peer::verify`]): the key is a secret too, and another
-/// program may have taken the port. If the program cannot prove it, nothing else is sent to it.
-pub async fn read(c: &reqwest::Client, base: &str, target: &str, key: Option<&str>) -> Result<reqwest::Response, plinth_runtime::local_peer::PeerError> {
+/// A read of the gateway at `base`, `target` being the path and query. With a local management token on this PC it carries a proof like
+/// every other request (the gateway then needs no key, and none is sent). Without one (the app never ran as this user) it is a
+/// plain request, which a gateway that is not in remote mode answers as well.
+pub async fn read(c: &reqwest::Client, base: &str, target: &str) -> Result<reqwest::Response, plinth_runtime::local_peer::PeerError> {
     use plinth_runtime::local_peer::{self, PeerError};
-    let token = if key.is_some() {
-        match plinth_runtime::local_token::read_for_user() {
-            Ok(t) => t,
-            Err(e) => return Err(PeerError::Local(format!("the local management token cannot be read from Windows Credential Manager: {e}"))),
-        }
-    } else {
-        None
-    };
-    local_peer::send_read(c, base, token.as_ref(), target, key, None).await
+    match plinth_runtime::local_token::read_for_user() {
+        Ok(Some(token)) => local_peer::send_signed(c, base, &token, reqwest::Method::GET, target, None, |rb| rb).await,
+        _ => c.get(format!("{base}{target}")).send().await.map_err(PeerError::Transport),
+    }
 }
 
 /// The token for a gateway this process hosts: read, or created on the first start. When it cannot be had, the gateway still
@@ -163,7 +159,7 @@ pub fn status(a: StatusArgs) -> Res<u8> {
     let base = local_base(&a.url.clone().unwrap_or_else(plinth_runtime::settings::default_gateway_url))?;
     runtime()?.block_on(async move {
         let c = client(Duration::from_secs(10))?;
-        let r = match read(&c, &base, "/plinth/v1/status", a.key.as_deref()).await {
+        let r = match read(&c, &base, "/plinth/v1/status").await {
             Ok(r) => r,
             Err(plinth_runtime::local_peer::PeerError::Transport(e)) if is_down(&e) => {
                 if out::json() {
@@ -213,7 +209,7 @@ pub fn stop(a: StopArgs) -> Res<u8> {
         let c = client(Duration::from_secs(30))?;
         let route = if a.model_only { "stop" } else { "shutdown" };
         let t = Instant::now();
-        let r = match send_signed(&c, &base, reqwest::Method::POST, format!("/plinth/v1/{route}"), Some(&json!({})), a.key.as_deref()).await {
+        let r = match send_signed(&c, &base, reqwest::Method::POST, format!("/plinth/v1/{route}"), Some(&json!({}))).await {
             Ok(r) => r,
             Err(plinth_runtime::local_peer::PeerError::Transport(e)) if is_down(&e) => {
                 if out::json() {

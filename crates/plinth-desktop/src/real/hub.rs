@@ -45,15 +45,6 @@ pub fn route_allowed(method: &str, path: &str) -> bool {
     ROUTES.iter().any(|(p, ms)| *p == path && ms.contains(&method))
 }
 
-/// The key the management API wants from this PC while remote access is on: the management key when there is one,
-/// otherwise the access key. Nothing is needed while remote access is off.
-fn local_key(s: &plinth_runtime::Settings) -> Option<String> {
-    if !s.remote.enabled || s.remote.loopback_exempt {
-        return None;
-    }
-    s.remote.management_key.clone().or_else(|| s.remote.access_key.clone())
-}
-
 /// The Windows user's own token for state-changing management calls, shared by this app and the command line through Windows
 /// Credential Manager (created on the first start). Loaded once per run. `None` when Credential Manager cannot give one: the
 /// gateway then keeps every state-changing management route closed (503). The value is added to the diagnostics redaction
@@ -97,26 +88,17 @@ pub async fn hub_call(app: A<'_>, req: HubReq) -> R<Value> {
     // The path and query as the gateway will read them: they are signed (a POST) as they go on the wire, see `local_peer::wire_target`.
     let target = format!("/plinth/v1{}{}", req.path, if req.query.is_empty() { String::new() } else { format!("?{}", req.query) });
     let origin = format!("http://{addr}");
-    let key = local_key(&app.settings());
-    let sent = if method == "POST" {
-        // POST changes something: the gateway has to prove that it knows the local token first, then the request carries a
-        // proof of its own (the token is never sent). Without a token the gateway keeps these routes closed.
-        let Some(token) = local_token() else {
-            return Err(super::errors::err(Code::LocalTokenRequired, &[]));
-        };
-        let body = req.body.unwrap_or_else(|| json!({}));
-        plinth_runtime::local_peer::send_signed(&app.http, &origin, &token, reqwest::Method::POST, &target, Some(&body), |rq| {
-            let rq = rq.timeout(Duration::from_secs(40));
-            match &key {
-                Some(k) => rq.bearer_auth(k),
-                None => rq,
-            }
-        })
-        .await
-    } else {
-        // A read without a key is a plain request. A read that carries the key is sent only after the gateway proved that it
-        // knows the local token: the key is a secret too, and another program may have taken the port.
-        plinth_runtime::local_peer::send_read(&app.http, &origin, local_token().as_ref(), &target, key.as_deref(), Some(Duration::from_secs(40))).await
+    // Every call proves that it comes from this Windows user (the gateway proves the same first) and carries no key: the gateway
+    // admits the proof from this PC without the remote keys, so nothing a program in the middle could read goes out. Without a
+    // token the gateway keeps its writes closed, and a read goes out plain (it needs no key unless remote access is on).
+    let timeout = Duration::from_secs(40);
+    let sent = match local_token() {
+        Some(token) => {
+            let (m, body) = if method == "POST" { (reqwest::Method::POST, Some(req.body.unwrap_or_else(|| json!({})))) } else { (reqwest::Method::GET, None) };
+            plinth_runtime::local_peer::send_signed(&app.http, &origin, &token, m, &target, body.as_ref(), |rq| rq.timeout(timeout)).await
+        }
+        None if method == "POST" => return Err(super::errors::err(Code::LocalTokenRequired, &[])),
+        None => app.http.get(format!("{origin}{target}")).timeout(timeout).send().await.map_err(plinth_runtime::local_peer::PeerError::Transport),
     };
     let resp = match sent {
         Ok(r) => r,
@@ -167,16 +149,6 @@ mod tests {
         let (repo, file, id) = split_model_path(root, &p).unwrap();
         assert_eq!((repo.as_str(), file.as_str(), id.as_str()), ("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf", "Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf"));
         assert!(split_model_path(root, Path::new(r"D:\elsewhere\m.gguf")).is_none());
-    }
-
-    #[test]
-    fn this_pc_needs_a_key_only_while_remote_access_is_on() {
-        let mut s = plinth_runtime::Settings::default();
-        assert_eq!(local_key(&s), None);
-        s.enable_remote(None).unwrap();
-        assert!(local_key(&s).is_some());
-        s.remote.loopback_exempt = true;
-        assert_eq!(local_key(&s), None);
     }
 
     #[test]

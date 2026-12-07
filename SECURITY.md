@@ -26,7 +26,7 @@ Plinth runs as you, on your PC, and opens a local HTTP gateway (`127.0.0.1:17870
 
 | Who | Inference API (`/v1/...`) | Management API: reads (`/plinth/v1/status`, `/models`, `/metrics`) | Management API: anything that changes something |
 |---|---|---|---|
-| You (the Windows user who runs Plinth): the app, `plinth.exe` | yes | yes | yes, by proving that you know your local management token |
+| You (the Windows user who runs Plinth): the app, `plinth.exe` | yes | yes | yes, by proving that you know your local management token (no key, also in remote mode) |
 | **Another Windows user on the same PC**, or a program running as another account | yes while Remote access is off (any local TCP client can reach loopback; nothing in the request says who sent it) | yes | **no**: `401` without a proof of the token, which they cannot read. If they take the port while Plinth is not running, `plinth` refuses to talk to them (below) |
 | Another program running as you | yes | yes | yes, if it reads your Credential Manager. This is the boundary: a program that already runs as you can do what you can. Out of scope. |
 | A web page in your browser (any origin) | only pages on `localhost` / `127.0.0.1`; other origins get `403` | only the app's own origin (`tauri.localhost`) | only the app's own origin, and still with a proof of the token |
@@ -37,7 +37,7 @@ What the **local management token** is: 32 random bytes created on first start a
 only your Windows user can read. Stopping the program, unloading or loading a model, changing settings, profiles, auto-load or
 running the speed test all need a proof that the caller knows it, also from this PC. The token itself **never goes over the
 wire**, not even to 127.0.0.1, and is never printed, never written to a log, a diagnostics bundle or `settings.json`. The
-remote access key and the management key are separate secrets for other devices; the token does not replace them.
+remote access key and the management key are for **other devices**; the token does not replace them.
 
 How the proof works, and why: a long-lived secret sent as a header goes to whoever listens on the port. While Plinth is not
 running, another Windows user can bind `127.0.0.1:17870` and wait for `plinth stop`. So both sides prove it, in a challenge
@@ -47,8 +47,15 @@ that proof first. If it is wrong, it stops, sends nothing else (no key, no body)
 else is listening on that port. Only then does the request go out, with `x-plinth-local-proof` =
 `<server nonce>.<HMAC-SHA256(token, "plinth-client-v1" | server nonce | client nonce | METHOD | path?query | SHA-256(body))>`.
 The gateway checks it and uses the nonce up, so a recorded request cannot be replayed, and a proof made for one request is
-useless for any other path, method, query or body. The management key is checked the same way: a request that carries it (a read such as `plinth status --key` included) goes out
-only after the gateway has passed the challenge. Every client of the management API (the command line and the app) follows
+useless for any other path, method, query or body. **Two guarantees, kept apart.** (1) *This PC*: a request from this PC that carries a valid proof is admitted by the gateway without
+any key, whatever the remote settings are (remote access on or off, remote management on or off, loopback exemption on or off).
+The command line and the app therefore **never send the remote access key or the management key to an address on this PC**: a
+program that passes the challenge through and reads the rest finds neither the token nor a key, only a proof that is good for
+that one request. This holds for writes, for reads (`plinth status`, speed-test polling) and for the app's own chat. A request
+from this PC without a proof keeps the key rules it had (and a change still needs the proof). (2) *Other devices*: they have no
+token and use the keys, as before; the management key is for remote use only, and the proof is never accepted from another
+device. `--key` and `PLINTH_MANAGEMENT_KEY` are accepted by the local-only commands and ignored.
+Every client of the management API (the command line and the app) follows
 no redirects and uses no proxy.
 
 What this does not give you: the proof is not encryption. A program that sits between you and a real gateway can still read

@@ -500,8 +500,11 @@ pub enum BenchCommand {
         /// Gateway base address. Default: the gateway port in the shared settings.json (17870 unless changed in the desktop app).
         #[arg(long)]
         url: Option<String>,
-        /// Management key, when the gateway needs one for /plinth/v1.
+        /// Accepted and ignored. This command only talks to a gateway on this PC and proves itself with the local management token of
+        /// your Windows user; a management key is never sent to a local address. Kept so that scripts that set it (or
+        /// PLINTH_MANAGEMENT_KEY) keep working.
         #[arg(long, env = "PLINTH_MANAGEMENT_KEY", hide_env_values = true)]
+        #[allow(dead_code)]
         key: Option<String>,
     },
     /// Stored results of earlier runs, newest first.
@@ -555,18 +558,18 @@ pub fn bench_cmd(cmd: BenchCommand) -> Res<u8> {
             }
             Ok(exit::OK)
         }
-        BenchCommand::Run { url, key } => runtime()?.block_on(bench_run(url, key)),
+        BenchCommand::Run { url, key: _ } => runtime()?.block_on(bench_run(url)),
     }
 }
 
-async fn bench_run(url: Option<String>, key: Option<String>) -> Res<u8> {
-    // the management key goes only to a gateway on this PC, at a clean address; the local token goes nowhere
+async fn bench_run(url: Option<String>) -> Res<u8> {
+    // a clean address of this PC only; every request proves itself with the local token, and no key is sent
     let url = crate::instance::local_base(&url.unwrap_or_else(plinth_runtime::settings::default_gateway_url))?;
     let as_json = out::json();
     let c = crate::instance::client(Duration::from_secs(30))?;
-    // the start and the cancel change something and carry a proof (the token itself is never sent); a read that carries the key is sent only after the gateway has proved itself
+    // every request carries a proof (the token itself is never sent), and none carries a key
     let empty = json!({});
-    let write = |route: &str| crate::instance::send_signed(&c, &url, reqwest::Method::POST, format!("/plinth/v1/{route}"), Some(&empty), key.as_deref());
+    let write = |route: &str| crate::instance::send_signed(&c, &url, reqwest::Method::POST, format!("/plinth/v1/{route}"), Some(&empty));
     let r = write("bench").await.map_err(crate::instance::peer_error)?;
     let status = r.status();
     let body: Value = r.json().await.unwrap_or(Value::Null);
@@ -590,7 +593,7 @@ async fn bench_run(url: Option<String>, key: Option<String>) -> Res<u8> {
             }
             _ = tokio::time::sleep(Duration::from_millis(700)) => {}
         }
-        let st: Value = crate::instance::read(&c, &url, "/plinth/v1/bench", key.as_deref()).await.map_err(crate::instance::peer_error)?.json().await?;
+        let st: Value = crate::instance::read(&c, &url, "/plinth/v1/bench").await.map_err(crate::instance::peer_error)?.json().await?;
         if st.get("running").and_then(Value::as_bool).unwrap_or(false) {
             let step = st.pointer("/progress/step").and_then(Value::as_str).unwrap_or("").to_string();
             if step != last_step {

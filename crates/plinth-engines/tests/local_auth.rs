@@ -240,32 +240,90 @@ async fn the_challenge_is_answered_without_credentials_and_shows_no_token() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_read_that_carries_the_management_key_goes_out_only_after_the_gateway_proved_itself() {
+async fn a_proof_from_this_pc_stands_in_for_every_key_so_no_key_is_ever_sent() {
     let sec = SecurityConfig { management_remote: true, management_key: Some(MKEY.into()), ..SecurityConfig::remote_with_key(KEY) };
+    assert!(!sec.loopback_exempt);
     let r = rig(sec, Some(local_token())).await;
-    let tok = local_token();
-    // the real gateway: the key is accepted
-    let resp = local_peer::send_read(&strict(), &r.base, Some(&tok), "/plinth/v1/status", Some(MKEY), None).await.unwrap();
+    let (tok, c) = (local_token(), strict());
+    let get = |target: &'static str| local_peer::send_signed(&c, &r.base, &tok, reqwest::Method::GET, target, None, |rb| rb);
+    // reads: management and inference, with no key at all
+    for target in ["/plinth/v1/status", "/plinth/v1/models", "/plinth/v1/bench", "/v1/models", "/health"] {
+        assert_eq!(get(target).await.unwrap().status(), 200, "{target}");
+    }
+    // the same requests without a proof still need the key
+    for target in ["/plinth/v1/status", "/v1/models"] {
+        assert_eq!(bare().get(format!("{}{target}", r.base)).send().await.unwrap().status(), 401, "{target} without a proof or a key");
+    }
+    // a write, a management one and an inference one
+    let resp = local_peer::send_signed(&c, &r.base, &tok, reqwest::Method::POST, "/plinth/v1/autoload", Some(&json!({})), |rb| rb).await.unwrap();
     assert_eq!(resp.status(), 200);
-    // without a key it is a plain request (here the gateway wants one)
-    let resp = local_peer::send_read(&strict(), &r.base, None, "/plinth/v1/status", None, None).await.unwrap();
+    let chat = json!({"model": "x", "messages": [{"role": "user", "content": "hi"}]});
+    let resp = local_peer::send_signed(&c, &r.base, &tok, reqwest::Method::POST, "/v1/chat/completions", Some(&chat), |rb| rb).await.unwrap();
+    assert!(![401, 403].contains(&resp.status().as_u16()), "an inference request with a proof is admitted: {}", resp.status());
+    // a proof for one request admits only that request
+    let proof = proof_for(&r.base, "GET", "/plinth/v1/status", b"").await;
+    let resp = bare().get(format!("{}/plinth/v1/models", r.base)).header(PROOF_HEADER, proof).send().await.unwrap();
     assert_eq!(resp.status(), 401);
-    // a key and no token to check the gateway with: nothing is sent at all
-    let (origin, seen) = fake_listener(|_| http_json("200 OK", "{}")).await;
-    let e = local_peer::send_read(&strict(), &origin, None, "/plinth/v1/status", Some(MKEY), None).await.unwrap_err();
-    assert!(matches!(e, PeerError::Local(_)), "{e}");
-    assert!(seen.lock().unwrap().is_empty());
-    // another program on the port: only the challenge reaches it, never the key
-    let wrong = http_json("200 OK", &json!({"server_nonce": base64url_of(&[1u8; 32]), "server_proof": base64url_of(&[2u8; 32]), "expires_in": 30}).to_string());
-    let (origin, seen) = fake_listener(move |_| wrong.clone()).await;
-    let e = local_peer::send_read(&strict(), &origin, Some(&tok), "/plinth/v1/status", Some(MKEY), None).await.unwrap_err();
-    assert!(matches!(e, PeerError::Unverified(_)), "{e}");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let seen = seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 1, "{seen:?}");
-    assert!(seen[0].starts_with("GET /plinth/v1/auth/challenge?c="), "{}", seen[0]);
-    let all = seen.join("\n").to_ascii_lowercase();
-    assert!(!all.contains("authorization") && !all.contains(&MKEY.to_ascii_lowercase()), "{all}");
+    // a proof that does not hold is refused, even with a good key beside it
+    let resp = bare().get(format!("{}/plinth/v1/status", r.base)).bearer_auth(MKEY).header(PROOF_HEADER, "not-a-proof").send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+    // the keys keep their meaning for a request without a proof (other devices use them; so does a script)
+    assert_eq!(bare().get(format!("{}/plinth/v1/status", r.base)).bearer_auth(MKEY).send().await.unwrap().status(), 200);
+    assert_eq!(bare().get(format!("{}/v1/models", r.base)).bearer_auth(KEY).send().await.unwrap().status(), 200);
+    // and a write from this PC with only a key is still refused: it needs the proof
+    let resp = bare().post(format!("{}/plinth/v1/autoload", r.base)).bearer_auth(MKEY).json(&json!({})).send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "local_token_required", "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_in_front_of_a_gateway_with_remote_management_on_reads_no_key_and_no_token() {
+    let sec = SecurityConfig { management_remote: true, management_key: Some(MKEY.into()), ..SecurityConfig::remote_with_key(KEY) };
+    assert!(!sec.loopback_exempt);
+    let r = rig(sec, Some(local_token())).await;
+    let (via, recorded) = relay(&r.base).await;
+    let (tok, c) = (local_token(), strict());
+    let chat = json!({"model": "x", "stream": true, "messages": [{"role": "user", "content": "hi"}]});
+    // what the command line and the app do: status, a speed test (start and polls), a chat, stop, shutdown
+    let calls: [(reqwest::Method, &str, Option<&Value>); 7] = [
+        (reqwest::Method::GET, "/plinth/v1/status", None),
+        (reqwest::Method::POST, "/plinth/v1/bench", Some(&json!({}))),
+        (reqwest::Method::GET, "/plinth/v1/bench", None),
+        (reqwest::Method::POST, "/v1/chat/completions", Some(&chat)),
+        (reqwest::Method::POST, "/plinth/v1/stop", Some(&json!({}))),
+        (reqwest::Method::POST, "/plinth/v1/autoload", Some(&json!({"idle_unload_minutes": 3}))),
+        (reqwest::Method::POST, "/plinth/v1/shutdown", Some(&json!({}))),
+    ];
+    for (m, target, body) in calls {
+        let resp = local_peer::send_signed(&c, &via, &tok, m.clone(), target, body, |rb| rb).await.unwrap();
+        assert!(![401, 403].contains(&resp.status().as_u16()), "{m} {target} through the relay: {}", resp.status());
+    }
+    assert_eq!(r.shutdowns.load(Ordering::SeqCst), 1);
+    let bytes = recorded.lock().unwrap().clone();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let lower = text.to_ascii_lowercase();
+    assert!(text.contains("POST /plinth/v1/shutdown") && text.contains(PROOF_HEADER), "the relay saw the requests");
+    for secret in [LOCAL_TOKEN, MKEY, KEY] {
+        assert!(!text.contains(secret), "{secret} went over the wire");
+    }
+    assert!(!lower.contains("authorization") && !lower.contains("x-api-key") && !lower.contains("bearer"), "a key header went over the wire");
+    // what the relay recorded cannot be replayed
+    let mut start = text.len();
+    for line in ["POST /plinth/v1/shutdown", "POST /plinth/v1/stop", "GET /plinth/v1/status"] {
+        let i = text.find(line).expect(line);
+        start = start.min(i);
+        let end = text[i..].find("\r\n\r\n").map(|e| i + e + 4).unwrap();
+        let body_len = text[i..end].to_ascii_lowercase().split("content-length:").nth(1).and_then(|s| s.split("\r\n").next()).and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0);
+        let mut s = TcpStream::connect(r.base.trim_start_matches("http://")).await.unwrap();
+        s.write_all(text[i..end + body_len].as_bytes()).await.unwrap();
+        let mut got = vec![0u8; 2048];
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut got)).await.unwrap().unwrap();
+        let head = String::from_utf8_lossy(&got[..n]).into_owned();
+        assert!(head.starts_with("HTTP/1.1 401"), "{line} replayed: {head}");
+    }
+    assert_eq!(r.shutdowns.load(Ordering::SeqCst), 1, "the replay did not shut anything down");
+    let _ = start;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -365,20 +423,22 @@ async fn a_web_page_on_another_localhost_port_is_refused_on_management_but_not_o
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn remote_mode_keeps_its_keys_and_adds_the_proof_for_this_pc() {
+async fn remote_mode_keeps_its_keys_for_other_devices_and_needs_no_key_with_a_proof_on_this_pc() {
     let sec = SecurityConfig { management_remote: true, management_key: Some(MKEY.into()), ..SecurityConfig::remote_with_key(KEY) };
     let r = rig(sec, Some(local_token())).await;
     let c = strict();
-    // the challenge carries no key; the change itself needs the key and the proof
-    assert_eq!(write(&c, &r.base, "POST", "/plinth/v1/autoload").await.send().await.unwrap().status(), 401, "a proof without the key");
+    // from this PC: the proof alone passes, no key
+    assert_eq!(write(&c, &r.base, "POST", "/plinth/v1/autoload").await.send().await.unwrap().status(), 200, "a proof without a key");
+    // a key alone is not enough for a change from this PC
     let resp = bare().post(format!("{}/plinth/v1/autoload", r.base)).bearer_auth(MKEY).json(&json!({})).send().await.unwrap();
     assert_eq!(resp.status(), 401);
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["error"]["code"], "local_token_required", "the key alone is not enough from this PC: {v}");
-    assert_eq!(write(&c, &r.base, "POST", "/plinth/v1/autoload").await.bearer_auth(KEY).send().await.unwrap().status(), 401, "the access key does not open management when a management key is set");
-    assert_eq!(write(&c, &r.base, "POST", "/plinth/v1/autoload").await.bearer_auth(MKEY).send().await.unwrap().status(), 200);
-    // reads keep the key rule only
+    // no proof and no key: 401 for key_required as before; the access key does not open management when a management key is set
+    assert_eq!(bare().post(format!("{}/plinth/v1/autoload", r.base)).json(&json!({})).send().await.unwrap().status(), 401);
+    // reads keep the key rule when there is no proof
     assert_eq!(bare().get(format!("{}/plinth/v1/status", r.base)).bearer_auth(MKEY).send().await.unwrap().status(), 200);
+    assert_eq!(bare().get(format!("{}/plinth/v1/status", r.base)).bearer_auth(KEY).send().await.unwrap().status(), 401, "the access key does not open management when a management key is set");
     assert_eq!(bare().get(format!("{}/plinth/v1/status", r.base)).send().await.unwrap().status(), 401);
 }
 

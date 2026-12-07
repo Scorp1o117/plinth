@@ -128,6 +128,10 @@ pub enum Auth {
     /// A correct management key, on a management route. Only this admission carries management rights
     /// (see [`Auth::is_management`]).
     ManagementKey,
+    /// A request from this PC with a valid one-time proof that its sender knows the local management token (see
+    /// `plinth_runtime::local_peer`). It stands in for every key on this PC, so the built-in clients never send a key to a
+    /// local address, and carries the rights of the management key.
+    LocalProof,
 }
 
 impl Auth {
@@ -137,13 +141,14 @@ impl Auth {
             Auth::Exempt => "loopback_exempt",
             Auth::Key => "key",
             Auth::ManagementKey => "management_key",
+            Auth::LocalProof => "local_proof",
         }
     }
 
     /// The request itself passed management authentication. What the global `management_remote` switch says
     /// does not matter here: a request that presented the ordinary access key never has management rights.
     pub fn is_management(self) -> bool {
-        self == Auth::ManagementKey
+        matches!(self, Auth::ManagementKey | Auth::LocalProof)
     }
 }
 
