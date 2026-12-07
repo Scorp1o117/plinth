@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::adapter::NoProgress;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn sha(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
@@ -100,6 +100,70 @@ fn record(f: &Fx, digest: &str) {
     model_digest::record(&f.lib, &f.path, digest, model_digest::Origin::Local).unwrap();
 }
 
+fn patch_in_downloads(f: &Fx) -> PathBuf {
+    let p = f.lib.downloads_dir().join("fixture.bin");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, &f.patch).unwrap();
+    p
+}
+
+/// The journal a real in-place upgrade writes, without running the upgrade: the model is the old shard.
+fn write_valid_journal(f: &Fx) -> (PathBuf, Vec<Record>) {
+    let p = patch_in_downloads(f);
+    let header = bpd::read_header(&p).unwrap();
+    let records = bpd::read_records(&p, &header).unwrap();
+    let journal = journal_path(&f.path);
+    let file = File::open(&f.path).unwrap();
+    write_journal(&file, &f.path, &journal, &header, &records, &NoProgress, None).unwrap();
+    (p, records)
+}
+
+/// Patches one range in place, as a crash in the middle of an upgrade would leave it.
+fn patch_one_range(patch: &Path, model: &Path) {
+    let mut pf = File::open(patch).unwrap();
+    pf.seek(SeekFrom::Start(bpd::HEADER_BYTES + bpd::RECORD_BYTES)).unwrap();
+    let mut payload = vec![0u8; SPANS[0].1 as usize];
+    pf.read_exact(&mut payload).unwrap();
+    let mut m = OpenOptions::new().write(true).open(model).unwrap();
+    m.seek(SeekFrom::Start(SPANS[0].0)).unwrap();
+    m.write_all(&payload).unwrap();
+    m.sync_all().unwrap();
+}
+
+/// Cancels when a progress message says `needle`, once, and (optionally) deletes the journal at that moment (a rollback that
+/// cannot find its journal).
+struct CancelOn {
+    needle: &'static str,
+    once: AtomicBool,
+    remove: Option<PathBuf>,
+}
+
+impl CancelOn {
+    fn new(needle: &'static str) -> Self {
+        Self { needle, once: AtomicBool::new(true), remove: None }
+    }
+    fn removing(needle: &'static str, path: PathBuf) -> Self {
+        Self { needle, once: AtomicBool::new(true), remove: Some(path) }
+    }
+}
+
+impl Progress for CancelOn {
+    fn event(&self, e: ProgressEvent) {
+        if e.message.as_deref().is_some_and(|m| m.contains(self.needle)) && self.once.swap(false, Ordering::SeqCst) {
+            if let Some(p) = &self.remove {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    fn cancelled(&self) -> bool {
+        !self.once.load(Ordering::SeqCst)
+    }
+}
+
+fn model_files(path: &Path) -> ModelFiles {
+    ModelFiles { name: "demo".into(), shards: vec![path.to_path_buf()], total_bytes: 1, facts: crate::gguf::GgufFacts::default(), companions: Vec::new() }
+}
+
 #[test]
 fn a_tier_matches_by_file_name_and_size() {
     let f = fx();
@@ -152,17 +216,19 @@ fn a_safe_upgrade_replaces_the_file_and_gives_the_patch_back() {
 }
 
 #[test]
-fn a_wrong_output_leaves_the_original_and_removes_the_temp() {
+fn a_wrong_output_leaves_the_original_and_removes_the_temp_with_its_charge() {
     let f = fx();
     let mut bad = f.dst.clone();
     bad[1000] ^= 0xff;
     // the header promises the pinned new hash, the payload rebuilds something else
     let patch = patch_with(&f.src, &bad, &SPANS, Some(f.tier.new_sha256));
-    let d = FakeDownloader { body: patch, budget: None };
-    let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, None, &d, &NoProgress).unwrap_err();
+    let budget = Budget::new(f.lib.root(), 1 << 30);
+    let d = FakeDownloader { body: patch.clone(), budget: Some(budget.clone()) };
+    let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, Some(budget.clone()), &d, &NoProgress).unwrap_err();
     assert!(matches!(e, Error::HashMismatch { .. }), "{e}");
     assert_eq!(std::fs::read(&f.path).unwrap(), f.src, "the original is untouched");
     assert!(!temp_path(&f.path).exists(), "the temp file is removed");
+    assert_eq!(budget.used().unwrap(), patch.len() as u64, "the temp file's bytes went back; the kept patch's stay counted");
     assert_eq!(model_digest::known(&f.lib, &f.path).as_deref(), Some(f.tier.old_sha256), "the source digest is what is recorded, never the new one");
 }
 
@@ -177,61 +243,277 @@ fn an_in_place_upgrade_patches_the_file_and_leaves_no_journal() {
     assert!(!journal_path(&f.path).exists(), "the journal is deleted once the result is verified");
     assert_eq!(budget.used().unwrap(), 0, "the patch and the journal both went back");
     assert_eq!(model_digest::known(&f.lib, &f.path).as_deref(), Some(f.tier.new_sha256));
+    assert_eq!(hard_links(&f.path), Some(1), "the fixture is its own file");
 }
 
 #[test]
 fn recover_restores_the_bytes_of_an_unfinished_in_place_upgrade() {
     let f = fx();
     // the journal of an upgrade that started, then the crash: one range already patched, the rest untouched
-    let patch_file = f.lib.downloads_dir().join("fixture.bin");
-    std::fs::create_dir_all(patch_file.parent().unwrap()).unwrap();
-    std::fs::write(&patch_file, &f.patch).unwrap();
-    let header = bpd::read_header(&patch_file).unwrap();
-    let records = bpd::read_records(&patch_file, &header).unwrap();
-    let journal = journal_path(&f.path);
-    write_journal(&f.path, &journal, &header, &records, &NoProgress, None).unwrap();
-    // the first payload written in place, then the process dies
-    let mut pf = File::open(&patch_file).unwrap();
-    pf.seek(SeekFrom::Start(bpd::HEADER_BYTES + bpd::RECORD_BYTES)).unwrap();
-    let mut payload = vec![0u8; SPANS[0].1 as usize];
-    pf.read_exact(&mut payload).unwrap();
-    let mut model = OpenOptions::new().write(true).open(&f.path).unwrap();
-    model.seek(SeekFrom::Start(SPANS[0].0)).unwrap();
-    model.write_all(&payload).unwrap();
-    drop(model);
+    let (patch, _) = write_valid_journal(&f);
+    patch_one_range(&patch, &f.path);
     assert_ne!(std::fs::read(&f.path).unwrap(), f.src, "the crash left a patched range behind");
 
-    let r = recover(&f.lib, &f.path, &NoProgress).unwrap().expect("a journal was found");
+    let r = recover_with(f.tiers, &f.lib, &f.path, &NoProgress).unwrap().expect("a journal was found");
     assert_eq!(r.sha256, f.tier.old_sha256);
     assert_eq!(std::fs::read(&f.path).unwrap(), f.src, "every original byte is back");
-    assert!(!journal.exists());
+    assert!(!journal_path(&f.path).exists());
     assert_eq!(model_digest::known(&f.lib, &f.path).as_deref(), Some(f.tier.old_sha256), "the old digest is recorded again");
-    assert!(recover(&f.lib, &f.path, &NoProgress).unwrap().is_none(), "nothing is left to recover");
+    assert!(recover_with(f.tiers, &f.lib, &f.path, &NoProgress).unwrap().is_none(), "nothing is left to recover");
 }
 
 #[test]
-fn a_cancelled_in_place_upgrade_restores_the_original() {
-    struct CancelAfter {
-        after: usize,
-        seen: AtomicUsize,
-    }
-    impl Progress for CancelAfter {
-        fn event(&self, _: ProgressEvent) {
-            self.seen.fetch_add(1, Ordering::SeqCst);
-        }
-        fn cancelled(&self) -> bool {
-            self.seen.load(Ordering::SeqCst) >= self.after
-        }
-    }
+fn a_cancelled_in_place_upgrade_rolls_the_written_ranges_back() {
     let f = fx();
     let budget = Budget::new(f.lib.root(), 1 << 30);
     let d = FakeDownloader { body: f.patch.clone(), budget: Some(budget.clone()) };
-    let sink = CancelAfter { after: 2, seen: AtomicUsize::new(0) };
+    // the cancel arrives once the patch has started writing ranges, so the rollback has something to undo
+    let sink = CancelOn::new("Writing the new MTP weights");
     let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::InPlace, Some(budget.clone()), &d, &sink).unwrap_err();
     assert!(matches!(e, Error::Cancelled), "{e}");
     assert_eq!(std::fs::read(&f.path).unwrap(), f.src, "a cancelled upgrade leaves the old bytes");
     assert!(!journal_path(&f.path).exists(), "and no journal");
+    assert_eq!(budget.used().unwrap(), f.tier.patch_size, "the journal's bytes went back; only the kept patch is counted");
     assert_eq!(model_digest::known(&f.lib, &f.path), None);
+}
+
+#[test]
+fn a_rollback_that_cannot_finish_reports_that_the_file_needs_recovery() {
+    let f = fx();
+    let d = FakeDownloader { body: f.patch.clone(), budget: None };
+    // the cancel deletes the journal, so the rollback cannot read it: the file is half patched and Plinth must say so
+    let sink = CancelOn::removing("Writing the new MTP weights", journal_path(&f.path));
+    let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::InPlace, None, &d, &sink).unwrap_err();
+    match &e {
+        Error::NeedsRecovery { path, journal, reason } => {
+            assert_eq!(path, &f.path);
+            assert_eq!(journal, &journal_path(&f.path));
+            assert!(reason.contains("restoring the original bytes failed"), "{reason}");
+        }
+        other => panic!("expected NeedsRecovery, got {other}"),
+    }
+    assert_ne!(std::fs::read(&f.path).unwrap(), f.src, "the file really is half patched, so saying 'untouched' would be a lie");
+    assert!(e.to_string().contains("needs recovery"));
+}
+
+#[test]
+fn a_leftover_unpublished_journal_is_deleted_and_its_charge_given_back() {
+    let f = fx();
+    let budget = Budget::new(f.lib.root(), 1 << 30);
+    // a crash while the journal was written: only the `.tmp` exists (never published, never replayed)
+    let tmp = journal_tmp_path(&f.path);
+    std::fs::write(&tmp, b"partial journal").unwrap();
+    let t = budget.begin("mtp journal", 0).unwrap();
+    t.wrote(15).unwrap();
+    t.charge_path(&tmp, 15).unwrap();
+    t.finish().unwrap();
+    assert_eq!(budget.used().unwrap(), 15);
+    assert!(recover_with_budget(f.tiers, &f.lib, &f.path, Some(budget.clone()), &NoProgress).unwrap().is_none());
+    assert!(!tmp.exists() && !journal_path(&f.path).exists(), "the unpublished journal is deleted");
+    assert_eq!(std::fs::read(&f.path).unwrap(), f.src, "the model was never touched");
+    assert_eq!(budget.used().unwrap(), 0, "its bytes go back with it");
+}
+
+#[test]
+fn a_journal_for_another_file_of_the_same_size_is_left_alone() {
+    let f = fx();
+    let (patch, _) = write_valid_journal(&f);
+    patch_one_range(&patch, &f.path);
+    // the same path now holds different bytes of the same length (a re-download, a user's copy)
+    let other: Vec<u8> = f.src.iter().map(|b| b.wrapping_add(1)).collect();
+    std::fs::write(&f.path, &other).unwrap();
+    let e = recover_with(f.tiers, &f.lib, &f.path, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("does not restore this file"), "{e}");
+    assert_eq!(std::fs::read(&f.path).unwrap(), other, "nothing is written to a file that does not verify first");
+    assert!(journal_path(&f.path).exists(), "the journal is kept");
+}
+
+#[test]
+fn a_truncated_journal_is_left_alone() {
+    let f = fx();
+    let (patch, _) = write_valid_journal(&f);
+    patch_one_range(&patch, &f.path);
+    let journal = journal_path(&f.path);
+    let len = std::fs::metadata(&journal).unwrap().len();
+    let fh = OpenOptions::new().write(true).open(&journal).unwrap();
+    fh.set_len(len - 100).unwrap();
+    drop(fh);
+    let e = recover_with(f.tiers, &f.lib, &f.path, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("truncated"), "{e}");
+    assert_ne!(std::fs::read(&f.path).unwrap(), f.src, "the patched range is still there (nothing was replayed)");
+    assert!(journal.exists(), "the journal is kept for a person to look at");
+}
+
+#[test]
+fn with_the_shipped_empty_table_an_unknown_journal_is_reported_and_never_replayed() {
+    let f = fx();
+    let (patch, _) = write_valid_journal(&f);
+    patch_one_range(&patch, &f.path);
+    let patched = std::fs::read(&f.path).unwrap();
+    // the shipped table is empty, so this journal belongs to no tier Plinth knows: it must not be replayed
+    assert!(TIERS.is_empty());
+    let e = recover(&f.lib, &f.path, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("unknown journal"), "{e}");
+    assert_eq!(std::fs::read(&f.path).unwrap(), patched, "nothing was written");
+    assert!(journal_path(&f.path).exists());
+    let e = recover_all_in(TIERS, &f.lib, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("unknown journal"), "{e}");
+}
+
+#[test]
+fn a_start_is_refused_while_an_upgrade_runs_or_a_journal_waits() {
+    let f = fx();
+    let model = model_files(&f.path);
+    assert!(start_refusal(&model).is_none());
+    let job = begin_job(&f.path).unwrap();
+    let why = start_refusal(&model).expect("a start during a job is refused");
+    assert!(why.contains("being upgraded"), "{why}");
+    drop(job);
+    assert!(start_refusal(&model).is_none(), "the job is gone");
+    std::fs::write(journal_path(&f.path), b"x").unwrap();
+    let why = start_refusal(&model).expect("a start with a waiting journal is refused");
+    assert!(why.contains("journal"), "{why}");
+    assert!(why.contains("must be restored"), "{why}");
+    // another model's file is not affected
+    assert!(start_refusal(&model_files(&f.lib.root().join("models/other.gguf"))).is_none());
+}
+
+#[test]
+fn two_jobs_of_the_same_file_never_overlap() {
+    let f = fx();
+    let a = begin_job(&f.path).unwrap();
+    let e = begin_job(&f.path).unwrap_err();
+    assert!(e.to_string().contains("already being upgraded"), "{e}");
+    let g = fx();
+    let b = begin_job(&g.path).unwrap();
+    drop(a);
+    assert!(begin_job(&f.path).is_ok(), "after the first job ends the file can be worked on again");
+    drop(b);
+}
+
+#[test]
+fn a_budget_that_runs_out_while_the_journal_is_written_leaves_nothing_behind() {
+    let f = fx();
+    let budget = Budget::new(f.lib.root(), 1000);
+    let p = patch_in_downloads(&f);
+    let header = bpd::read_header(&p).unwrap();
+    let records = bpd::read_records(&p, &header).unwrap();
+    let journal = journal_path(&f.path);
+    // the step starts with its claim (as if a big journal fitted), then its own writes cross the limit
+    let t = budget.begin("mtp journal", 0).unwrap();
+    let file = File::open(&f.path).unwrap();
+    let e = write_journal(&file, &f.path, &journal, &header, &records, &NoProgress, Some(&t)).unwrap_err();
+    assert!(matches!(e, Error::Budget(_)), "{e}");
+    let _ = t.finish();
+    // this is what `patch_in_place` does with a failed journal write: delete the unpublished `.tmp` and give its bytes back
+    assert!(delete_and_give_back(Some(&budget), &journal_tmp_path(&f.path), "an unfinished MTP journal was deleted"));
+    assert!(!journal_tmp_path(&f.path).exists() && !journal.exists(), "no journal, no temp");
+    assert_eq!(std::fs::read(&f.path).unwrap(), f.src, "the model was never written to");
+    assert_eq!(budget.used().unwrap(), 0, "the ledger equals where it started");
+    // every byte of the journal was counted: the header, each range's 16 bytes and its payload
+    let planned = journal_bytes(&records);
+    assert_eq!(planned, JOURNAL_HEADER + 3 * bpd::RECORD_BYTES + 4096 + 8192 + 1024);
+}
+
+#[test]
+fn a_sharing_violation_while_the_transaction_opens_the_file_is_reported_as_in_use() {
+    // `hold_model` is the transaction's exclusion (not a check before a later open): a file another program keeps closed cannot be
+    // opened at all, and the sentence is the same one `in_use` gives.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = fx();
+        let held = OpenOptions::new().read(true).share_mode(0).open(&f.path).unwrap();
+        assert!(in_use(&f.path).is_some());
+        let e = hold_model(&f.path).unwrap_err();
+        assert!(e.to_string().contains("open by another program"), "{e}");
+        drop(held);
+        assert!(hold_model(&f.path).is_ok());
+    }
+}
+
+#[test]
+fn the_plan_refuses_a_shared_file_and_the_safe_route_keeps_its_other_links() {
+    let f = fx();
+    record(&f, f.tier.old_sha256);
+    // a model the downloader materialised from the content store: the model and the store's blob are one file with two names
+    let blob = f.lib.root().join("store/ab/abcdef");
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::hard_link(&f.path, &blob).unwrap();
+    assert_eq!(hard_links(&f.path), Some(2));
+    // the plan says why in place cannot be used, and names the safe route
+    let e = plan_in(f.tiers, &f.lib, &f.path, true, Some(u64::MAX)).unwrap_err();
+    assert!(e.to_string().contains("hard links"), "{e}");
+    assert!(e.to_string().contains("safe route"), "{e}");
+    let p = plan_in(f.tiers, &f.lib, &f.path, false, Some(u64::MAX)).unwrap();
+    assert_eq!((p.mode, p.in_place_available, p.links), (Mode::Safe, false, Some(2)));
+    assert!(p.in_place_refused.as_deref().unwrap_or("").contains("hard links"));
+    assert_eq!(p.json()["safe_frees_nothing"], true);
+    // asking for in place explicitly is refused before the patch is downloaded
+    let d = FakeDownloader { body: f.patch.clone(), budget: None };
+    let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::InPlace, None, &d, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("hard links"), "{e}");
+    assert!(!patch_file(&f.lib, f.tier).exists(), "nothing was downloaded");
+    assert_eq!(std::fs::read(&f.path).unwrap(), f.src);
+    // the safe route replaces this path's entry: the blob keeps the old bytes, the model gets the new ones
+    let d = FakeDownloader { body: f.patch.clone(), budget: None };
+    upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, None, &d, &NoProgress).unwrap();
+    assert_eq!(std::fs::read(&f.path).unwrap(), f.dst);
+    assert_eq!(std::fs::read(&blob).unwrap(), f.src, "the other link still hashes to the old shard");
+    assert_eq!(hard_links(&blob), Some(1), "the model is a new file of its own now; the blob is not shared with it");
+    assert_eq!(sha(&std::fs::read(&blob).unwrap()), f.tier.old_sha256, "the content store's bytes are unchanged");
+}
+
+#[test]
+fn a_file_that_is_not_old_or_new_is_never_offered_a_patch() {
+    let f = fx();
+    record(&f, &"1".repeat(64));
+    let d = FakeDownloader { body: f.patch.clone(), budget: None };
+    let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, None, &d, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("neither the old nor the new shard"), "{e}");
+    assert_eq!(std::fs::read(&f.path).unwrap(), f.src);
+    assert!(!patch_file(&f.lib, f.tier).exists());
+}
+
+#[test]
+fn the_plan_offers_in_place_only_when_the_second_copy_does_not_fit() {
+    let f = fx();
+    record(&f, f.tier.old_sha256);
+    let safe = safe_needs(f.tier.size, f.tier.patch_size);
+    let in_place = in_place_needs(f.tier.patch_size);
+    let p = plan_in(f.tiers, &f.lib, &f.path, false, Some(safe)).unwrap();
+    assert_eq!((p.mode, p.needs_bytes), (Mode::Safe, safe));
+    let p = plan_in(f.tiers, &f.lib, &f.path, false, Some(safe - 1)).unwrap();
+    assert_eq!(p.mode, Mode::InPlace, "the second copy does not fit");
+    assert_eq!((p.needs_bytes, p.in_place_available), (in_place, true));
+    let p = plan_in(f.tiers, &f.lib, &f.path, true, Some(safe)).unwrap();
+    assert_eq!(p.mode, Mode::InPlace, "asked for explicitly");
+    assert_eq!(p.links, Some(1), "the fixture is its own file, so in place is allowed");
+    let e = plan_in(f.tiers, &f.lib, &f.path, false, Some(in_place - 1)).unwrap_err();
+    assert!(e.to_string().contains("Free some space"), "{e}");
+    // no record: the plan says how to get one instead of guessing
+    let g = fx();
+    let e = plan_in(g.tiers, &g.lib, &g.path, false, Some(safe)).unwrap_err();
+    assert!(e.to_string().contains("mtp-check --hash"), "{e}");
+}
+
+#[test]
+fn pending_journals_finds_a_journal_below_models() {
+    let f = fx();
+    assert!(pending_journals(&f.lib).is_empty());
+    let (patch, _) = write_valid_journal(&f);
+    patch_one_range(&patch, &f.path);
+    assert_eq!(pending_journals(&f.lib), vec![f.path.clone()], "the model to recover, not the journal file");
+    let done = recover_all_in(f.tiers, &f.lib, &NoProgress).expect("the journal is replayed");
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].path, f.path);
+    assert_eq!(std::fs::read(&f.path).unwrap(), f.src);
+    assert!(pending_journals(&f.lib).is_empty());
+    // a journal that is not a journal at all is reported, and kept
+    std::fs::write(journal_path(&f.path), b"not a real journal").unwrap();
+    let e = recover_with(f.tiers, &f.lib, &f.path, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("shorter than an MTP journal header") || e.to_string().contains("not an MTP journal"), "{e}");
+    assert!(journal_path(&f.path).exists());
 }
 
 #[cfg(windows)]
@@ -261,44 +543,24 @@ fn an_upgrade_is_refused_while_another_program_has_the_file_open() {
 }
 
 #[test]
-fn the_plan_offers_in_place_only_when_the_second_copy_does_not_fit() {
+fn a_journal_that_could_not_be_deleted_keeps_its_charge() {
+    // the post-upgrade delete can fail (a program opened the journal); its bytes are still on the disk, so its charge stays
     let f = fx();
-    record(&f, f.tier.old_sha256);
-    let safe = safe_needs(f.tier.size, f.tier.patch_size);
-    let in_place = in_place_needs(f.tier.patch_size);
-    let p = plan_in(f.tiers, &f.lib, &f.path, false, Some(safe)).unwrap();
-    assert_eq!((p.mode, p.needs_bytes), (Mode::Safe, safe));
-    let p = plan_in(f.tiers, &f.lib, &f.path, false, Some(safe - 1)).unwrap();
-    assert_eq!(p.mode, Mode::InPlace, "the second copy does not fit");
-    assert_eq!((p.needs_bytes, p.in_place_available), (in_place, true));
-    let p = plan_in(f.tiers, &f.lib, &f.path, true, Some(safe)).unwrap();
-    assert_eq!(p.mode, Mode::InPlace, "asked for explicitly");
-    let e = plan_in(f.tiers, &f.lib, &f.path, false, Some(in_place - 1)).unwrap_err();
-    assert!(e.to_string().contains("Free some space"), "{e}");
-    // no record: the plan says how to get one instead of guessing
-    let g = fx();
-    let e = plan_in(g.tiers, &g.lib, &g.path, false, Some(safe)).unwrap_err();
-    assert!(e.to_string().contains("mtp-check --hash"), "{e}");
-}
-
-#[test]
-fn the_upgrade_refuses_a_file_that_is_not_the_old_shard() {
-    let f = fx();
-    record(&f, &"1".repeat(64));
-    let d = FakeDownloader { body: f.patch.clone(), budget: None };
-    let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, None, &d, &NoProgress).unwrap_err();
-    assert!(e.to_string().contains("neither the old nor the new shard"), "{e}");
-    assert_eq!(std::fs::read(&f.path).unwrap(), f.src);
-}
-
-#[test]
-fn pending_journals_finds_a_journal_below_models() {
-    let f = fx();
-    assert!(pending_journals(&f.lib).is_empty());
-    std::fs::write(journal_path(&f.path), b"not a real journal").unwrap();
-    assert_eq!(pending_journals(&f.lib), vec![journal_path(&f.path)]);
-    // a file that cannot be restored is reported, and the journal is kept
-    let e = recover(&f.lib, &f.path, &NoProgress).unwrap_err();
-    assert!(e.to_string().contains("not an MTP journal"), "{e}");
-    assert!(journal_path(&f.path).exists());
+    let budget = Budget::new(f.lib.root(), 1 << 30);
+    let tmp = journal_path(&f.path);
+    std::fs::write(&tmp, b"0123456789").unwrap();
+    let t = budget.begin("mtp journal", 0).unwrap();
+    t.wrote(10).unwrap();
+    t.charge_path(&tmp, 10).unwrap();
+    t.finish().unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = OpenOptions::new().read(true).share_mode(0).open(&tmp).unwrap();
+        assert!(!delete_and_give_back(Some(&budget), &tmp, "the MTP journal was deleted after the upgrade"));
+        assert_eq!(budget.used().unwrap(), 10, "a file that is still there keeps its charge");
+        drop(held);
+    }
+    assert!(delete_and_give_back(Some(&budget), &tmp, "the MTP journal was deleted after the upgrade"));
+    assert_eq!(budget.used().unwrap(), 0);
 }

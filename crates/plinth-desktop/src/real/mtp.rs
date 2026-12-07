@@ -235,8 +235,13 @@ pub async fn mtp_upgrade(handle: AppHandle, app: A<'_>, req: UpgradeReq) -> R<Va
                 ev(&h, &t, "apply", "done", json!({ "pct": 1.0, "message": m(Code::QengReady), "outcome": out.json() }));
             }
             Ok(Err(e)) => {
-                if stopped {
-                    a.log(&h, "warn", "mtp", format!("The MTP upgrade of {} was cancelled; the original is untouched", path.display()));
+                // A rollback that could not finish must not be reported as a clean cancel: the file is half patched and its journal
+                // is what restores it, so the app says so and the model cannot be started until it is replayed.
+                if matches!(e, plinth_engines::Error::NeedsRecovery { .. }) {
+                    a.log(&h, "error", "mtp", format!("The MTP upgrade of {} needs recovery: {}", path.display(), e));
+                    ev_err(&h, &t, "apply", &errors::from_engines(&e));
+                } else if stopped {
+                    a.log(&h, "warn", "mtp", format!("The MTP upgrade of {} was cancelled; the original is back", path.display()));
                     ev(&h, &t, "apply", "cancelled", json!({ "message": m(Code::PrepCancelledCleaned) }));
                 } else {
                     a.log(&h, "error", "mtp", format!("The MTP upgrade of {} failed: {}", path.display(), e));
@@ -294,24 +299,22 @@ pub async fn mtp_not_now(app: A<'_>, req: NotNowReq) -> R<()> {
 }
 
 /// Recover every unfinished in-place upgrade of the library (a crash left a journal): put the old bytes back and verify them.
-pub fn recover_at_start(app: &Arc<App>, h: &AppHandle, root: PathBuf) {
+pub async fn recover_at_start(app: &Arc<App>, h: &AppHandle, root: PathBuf) {
     let a = app.clone();
     let h = h.clone();
-    tauri::async_runtime::spawn(async move {
-        let r = tokio::task::spawn_blocking(move || {
-            let lib = lib_of(&root);
-            plinth_engines::mtp::recover_all(&lib, &plinth_engines::adapter::NoProgress)
-        })
-        .await;
-        match r {
-            Ok(Ok(v)) if !v.is_empty() => {
-                for x in v {
-                    a.log(&h, "warn", "mtp", format!("An unfinished MTP upgrade of {} was rolled back from its journal; the old shard is verified", x.path.display()));
-                }
+    let r = tokio::task::spawn_blocking(move || {
+        let lib = lib_of(&root);
+        plinth_engines::mtp::recover_all(&lib, &plinth_engines::adapter::NoProgress)
+    })
+    .await;
+    match r {
+        Ok(Ok(v)) if !v.is_empty() => {
+            for x in v {
+                a.log(&h, "warn", "mtp", format!("An unfinished MTP upgrade of {} was rolled back from its journal; the old shard is verified", x.path.display()));
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => a.log(&h, "error", "mtp", format!("An MTP journal could not be replayed: {e}")),
-            Err(e) => a.log(&h, "error", "mtp", format!("The MTP journal check could not run: {e}")),
         }
-    });
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => a.log(&h, "error", "mtp", format!("An MTP journal could not be replayed: {e}")),
+        Err(e) => a.log(&h, "error", "mtp", format!("The MTP journal check could not run: {e}")),
+    }
 }

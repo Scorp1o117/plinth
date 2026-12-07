@@ -499,11 +499,26 @@ program has the file open (a running engine keeps it open; the desktop also refu
 the patch through the library's resumable downloader (charged to `PLINTH_MAX_NEW_BYTES`), checks the patch's SHA-256 and the
 `BPDELTA1` header against the pinned old/new hashes, and then applies it in one of two ways. **Safe** (default): the patched
 file is written beside the original, verified, and the original is replaced in one `MoveFileExW` with replace-existing, so a
-failure leaves the original untouched. **In place** (only when a second copy does not fit, and only when asked for): the
-original bytes of every patched range are first written to `<file>.mtp-journal` and fsynced (the journal is charged like any
-other write and given back when it is deleted), then the ranges are patched in place while the result is hashed; a failure
-restores from the journal at once, and a crash is undone by `recover` / `recover_all`, which the app runs at start and which
-verifies the restored file against the journal's source hash before deleting it. `pending_journals` (and so `recover_all`) only looks below `<library>/models`: a journal exists only beside a model file, because only a model file is patched, and the library's other folders are never walked. The new digest is recorded (`Origin::Patch`),
+failure leaves the original untouched. **In place** (only when a second copy does not fit, the file is not shared, and only when
+asked for): the whole transaction holds the file with a handle that on Windows shares nothing, so no engine can open it while
+it runs - the in-use check is the handle, not a window before a later open. A file with more than one hard link (a model the
+downloader materialised from the content store) is refused: patching it in place would change the store's blob and every other
+link, so only the safe route may modify it (it replaces this path's entry; the blob and the other links keep the old bytes and
+nothing is freed until they are deleted), and the plan says why. The original bytes of every patched range are written to
+`<file>.mtp-journal.tmp` (the header, each range's 16 bytes and its payload are all charged to the ledger, and a budget or
+ledger error fails the step), fsynced, and only then renamed to `<file>.mtp-journal`: a crash before the rename leaves an
+unpublished `.tmp`, which is deleted with its charge given back and is never replayed. Then the ranges are patched in place
+while the result is hashed; a failure restores from the journal at once, with a sink that cannot be cancelled, so a cancelled
+upgrade still ends with a whole file. A rollback that cannot finish returns `Error::NeedsRecovery` with the journal kept (the
+app reports that instead of "the original was untouched", and a start of the model is refused while the journal exists). A
+replay (`recover`) is bound to a pinned tier (its old and new hashes) and to this file's size, validates the whole journal
+(magic, version, ascending non-overlapping ranges inside the file, no truncated or trailing bytes), and hashes the file as it
+would be after the replay - the journal's bytes standing in for the ranges - before writing one byte: a file that would not
+come out as the journal's source is left untouched and the journal is kept. `pending_journals` returns the model paths to
+recover, and it (and so `recover_all`) only looks below `<library>/models`: a journal exists only beside a model file, because
+only a model file is patched, and the library's other folders are never walked. An upgrade or recovery of a file holds one
+in-process job, and every start (a person's, the management API's, the gateway's auto-load) is refused while a job runs or a
+journal waits (`start_refusal`, called from `EngineHost`). The new digest is recorded (`Origin::Patch`),
 the patch file is deleted and its ledger charge given back. The CLI is `plinth models mtp-check [M] [--hash]` (read-only) and
 `plinth models mtp-upgrade M [--in-place]` (a plan without `--yes`, the upgrade with it).
 

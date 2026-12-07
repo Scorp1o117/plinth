@@ -113,6 +113,7 @@ function mtpConfirmHtml(path, s) {
       ${opt('in-place', t('models.mtp_mode_in_place'), p.in_place_needs_bytes, inplace, true)}
     </div>
     <p class="t-meta">${t('models.mtp_free_now', { gb: fmtGb(p.free_bytes / 1e9) })}</p>
+    ${p.in_place_refused && !inplace ? `<p class="t-meta">${esc(p.in_place_refused)}</p>` : ''}
     <div class="acts-row"><button class="btn btn-ghost sm" data-action="mtp-close">${t('common.cancel')}</button><button class="btn btn-primary sm" data-action="mtp-go" ${mode === 'safe' && !safe ? 'aria-disabled="true"' : mode === 'in-place' && !inplace ? 'aria-disabled="true"' : ''}>${t('models.mtp_start')}</button></div></div>`;
 }
 
@@ -266,6 +267,44 @@ export const actions = {
   async 'model-use'(b) { if (!(await useModel(b.dataset.repo, null))) bad(b, t('models.this_model_cant_be_used')); },
   async 'imp-pick'() { const p = await api.pickFolder(); if (p) { $('#imp-path') && ($('#imp-path').value = p); M.imp = { path: p }; await scan(); } },
   async 'imp-scan'() { M.imp = { path: $('#imp-path').value.trim() }; await scan(); },
+  async 'mtp-check'(b) {
+    try {
+      const r = await api.mtpCheck(b.dataset.path);
+      M.mtpConfirm = null;
+      M.mtpTask = { id: r.task_id, path: b.dataset.path, pct: 0, message: t('models.mtp_checking') };
+      loadMtp(M.detail);
+    } catch (e) { toast(e.message, 'error'); }
+  },
+  async 'mtp-upgrade'(b) {
+    try {
+      const r = await api.mtpPlan(b.dataset.path, false);
+      if (r.refused) { toast(r.refused, 'info'); return; }
+      // the safe route is the default; in place only when the plan says it fits (a second copy does not)
+      M.mtpMode = r.plan.safe_available ? 'safe' : 'in-place';
+      M.mtpConfirm = { path: b.dataset.path, plan: r.plan };
+      loadMtp(M.detail);
+    } catch (e) { toast(e.message, 'error'); }
+  },
+  'mtp-mode'(b) { M.mtpMode = b.dataset.mode; loadMtp(M.detail); },
+  'mtp-close'() { M.mtpConfirm = null; loadMtp(M.detail); },
+  async 'mtp-go'() {
+    const c = M.mtpConfirm; if (!c) return;
+    try {
+      const r = await api.mtpUpgrade(c.path, M.mtpMode, true);
+      M.mtpConfirm = null;
+      M.mtpTask = { id: r.task_id, path: c.path, pct: 0, message: t('models.mtp_working') };
+      loadMtp(M.detail);
+    } catch (e) { toast(e.message, 'error'); }
+  },
+  async 'mtp-cancel'() {
+    if (!M.mtpTask) return;
+    try { await api.mtpCancel(M.mtpTask.id); } catch (e) { toast(e.message, 'error'); }
+  },
+  async 'mtp-not-now'(b) {
+    const s = M.mtp.get(b.dataset.path); if (!s?.digest) return;
+    try { await api.mtpNotNow(s.digest, true); M.mtp.set(b.dataset.path, { ...s, dismissed: true }); loadMtp(M.detail); }
+    catch (e) { toast(e.message, 'error'); }
+  },
   async 'imp-add'() {
     if (S.importing) return;
     S.importing = { pct: 0, message: null }; draw();

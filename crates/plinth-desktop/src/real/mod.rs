@@ -255,15 +255,11 @@ pub fn run() {
                 }
             }
             let (st, h) = (setup_state.clone(), app.handle().clone());
-            // A crash during an in-place MTP upgrade left a journal: put the old bytes back before any model is started.
-            {
-                let (a, hh) = (st.clone(), h.clone());
-                tauri::async_runtime::spawn(async move {
-                    let root = a.library_root().await;
-                    mtp::recover_at_start(&a, &hh, root);
-                });
-            }
             tauri::async_runtime::spawn(async move {
+                // A crash during an in-place MTP upgrade left a journal: put the old bytes back, and verify them, before the gateway
+                // exists - so its auto-load cannot race a replay (and the host refuses a start while a journal waits, anyway).
+                let root = st.library_root().await;
+                mtp::recover_at_start(&st, &h, root).await;
                 let slot = state::start_gateway(&st).await;
                 match &slot {
                     Slot::Failed => {
