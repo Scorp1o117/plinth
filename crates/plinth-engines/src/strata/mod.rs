@@ -232,7 +232,8 @@ impl StrataAdapter {
 
     /// The tokenizer inputs of one native pack for the derived folder's fingerprint: the four tokenizer files by their own hashes
     /// (the verified files hash to the published values, so the pinned pack's folder keeps its name), with the converter and
-    /// control-package versions. The identity the user approves is the files alone ([`qwen4::native_tokenizer_identity`]).
+    /// control-package versions. This is the identity of the derived cache alone; what the user approves is the pack, its PLE table
+    /// and its tokenizer files, by content ([`qwen4::native_input_identity`]).
     pub(crate) fn tokenizer_inputs_for(build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
         let env = PyEnv::from_build(build)?;
         let mut sources: Vec<SourceInput> = match model {
@@ -594,19 +595,18 @@ impl EngineAdapter for StrataAdapter {
             }
         }
         steps.push(format!("Start Strata engine {} through its control server.", build.build.version));
-        // the files the plan was made for: the GGUF files by their digests, and for a native pack the four tokenizer files it converts
-        // (small, hashed here), so that both routes are held to what the user approved
+        // the files the plan was made for: the GGUF files by their digests, and for a native pack its pack, its PLE table and its
+        // four tokenizer files by content, so that both routes are held to what the user approved
         let input_identity = Some(match route {
             Route::Gguf => qwen4::input_identity(&self.library, model),
-            Route::Native => qwen4::native_tokenizer_identity(model)?,
+            Route::Native => qwen4::native_input_identity(&self.library, model)?,
         });
         Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity })
     }
 
     fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {
-        if qwen4::is_strata_native(plan.model.first()) {
-            return Ok(plan);
-        }
+        // both routes: a native pack reads its pack and PLE table once (until Plinth holds a digest for that version of them) and
+        // its tokenizer files on every plan, so the plan that is carried out names the files by their content
         qwen4::resolve_plan(&self.library, plan, |m, o| self.plan(m, o), sink)
     }
 
@@ -621,7 +621,7 @@ impl EngineAdapter for StrataAdapter {
         // the files must be the ones the plan was approved for, before anything is looked up, reused, read or converted
         match route {
             Route::Gguf => qwen4::check_approved_inputs(&self.library, plan)?,
-            Route::Native => qwen4::check_identity(plan, || qwen4::native_tokenizer_identity(&plan.model))?,
+            Route::Native => qwen4::check_identity(plan, || qwen4::native_input_identity(&self.library, &plan.model))?,
         }
         artifacts.insert("ple".to_string(), ple);
         let fingerprint = match route {

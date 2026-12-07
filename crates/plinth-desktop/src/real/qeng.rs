@@ -177,8 +177,10 @@ pub fn approved_inputs(plan: &Value) -> Option<plinth_engines::types::InputIdent
     serde_json::from_value(plan["q4"]["inputs"].clone()).ok()
 }
 
-/// The identity of the model files as they are now, from what Plinth holds (no model file is read, and no engine is needed): a
-/// GGUF model by the digests recorded for it, a native pack by its four tokenizer files.
+/// The identity of the model files as they are now, from what Plinth holds (no model file is read that has a digest on record, and
+/// no engine is needed): a GGUF model by the digests recorded for its parts, a native pack by the digests recorded for its pack and
+/// its PLE table plus its four tokenizer files. A part whose record no longer fits the file (it was replaced, restored or edited)
+/// makes the whole a preview, which is never the approved content.
 fn identity_now(lib: &EngLibrary, model: &ModelFiles) -> Result<plinth_engines::types::InputIdentity, UiErr> {
     plinth_engines::qwen4::identity_now(lib, model).map_err(|e| errors::from_engines(&e))
 }
@@ -197,13 +199,12 @@ pub fn hold_to_approved(root: &Path, model_path: &Path, approved: Option<&plinth
 }
 
 /// Before a plan is shown for approval: reads the model files that Plinth has no digest for (once, with progress), so that the
-/// identity in the plan is of content and not a preview. A native pack needs nothing (its four files are hashed to plan).
-pub fn resolve_for_approval(root: &Path, model_path: &Path, sink: &dyn plinth_engines::adapter::Progress) -> Result<(), UiErr> {
-    let model = model_files(model_path)?;
-    if plinth_engines::qwen4::is_strata_native(model.first()) {
-        return Ok(());
-    }
-    plinth_engines::qwen4::resolve_content(&EngLibrary::new(root), &model, sink).map_err(|e| errors::from_engines(&e))
+/// identity in the plan is of content and not a preview. A GGUF model's parts and a native pack's `.strata` pack and PLE table are
+/// large and are read here exactly once (the record remembers them while size and time stay the same); the tokenizer files are read
+/// by every plan. The caller loads the model first, so that its sink can name each part of the set (the prepare screen shows
+/// "part n of m").
+pub fn resolve_model_for_approval(root: &Path, model: &ModelFiles, sink: &dyn plinth_engines::adapter::Progress) -> Result<(), UiErr> {
+    plinth_engines::qwen4::resolve_content(&EngLibrary::new(root), model, sink).map_err(|e| errors::from_engines(&e))
 }
 
 fn existing_builds(a: &dyn EngineAdapter, root: &Path) -> Vec<FoundBuild> {
@@ -1012,6 +1013,12 @@ mod approved_identity_tests {
         u.coded.code
     }
 
+    /// The read the desktop does before a plan is shown: the files Plinth has no digest for, once, by content.
+    fn read_model(root: &Path, model_path: &Path) {
+        let model = model_files(model_path).unwrap_or_else(|u| panic!("{}", u.plain()));
+        resolve_model_for_approval(root, &model, &plinth_engines::NoProgress).unwrap_or_else(|u| panic!("{}", u.plain()));
+    }
+
     #[test]
     fn a_first_install_plan_has_an_identity_of_content_and_a_changed_input_is_refused() {
         let t = tempfile::tempdir().unwrap();
@@ -1020,6 +1027,8 @@ mod approved_identity_tests {
         let app = App::for_test(&root);
         let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
         let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
+        // the read the desktop does before it makes a plan: the pack, its PLE table and its tokenizer files, once, by content
+        read_model(&root, &pack);
         // no engine is installed: the plan still names the files by content
         let q = plan_blocking(&app, &root, EngineId::Strata, &pack, &facts, None).unwrap_or_else(|e| panic!("{}", e.plain()));
         assert_eq!(q.json["engine_install"]["needed"], json!(true), "{}", q.json);
@@ -1041,6 +1050,45 @@ mod approved_identity_tests {
     }
 
     #[test]
+    fn a_native_pack_or_a_ple_replaced_after_approval_is_refused_on_reuse_and_at_the_start() {
+        for which in ["pack", "ple"] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().join("lib");
+            let pack = native_pack(t.path(), "a");
+            let app = App::for_test(&root);
+            let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+            let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
+            read_model(&root, &pack);
+            let q = plan_blocking(&app, &root, EngineId::Strata, &pack, &facts, None).unwrap_or_else(|e| panic!("{}", e.plain()));
+            let approved = check_approvable(&json!({ "q4": q.json.clone() }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));
+            let model = model_files(&pack).unwrap_or_else(|u| panic!("{}", u.plain()));
+            assert!(approved.hashed);
+            // the package as approved: the run's reuse path (its check step) and the start that looks the model up again agree
+            hold_to_approved(&root, &pack, Some(&approved)).unwrap_or_else(|u| panic!("{which}: {}", u.plain()));
+            // only that file replaced, the four tokenizer files untouched (`plan_q4` read it, so its size and time are on record)
+            match which {
+                "pack" => std::fs::write(&model.shards[0], b"another model, another content").unwrap(),
+                // the PLE table is a GGUF file: the replacement is another valid one (other bytes, other time)
+                _ => {
+                    gguf(model.shards[1].parent().unwrap(), plinth_engines::qwen4::NATIVE_PLE.file_name(), 2);
+                }
+            }
+            // reuse: the files on disk are no longer the ones the plan was approved for
+            let e = hold_to_approved(&root, &pack, Some(&approved)).unwrap_err();
+            assert_eq!(code(&e), Code::PlanInputChanged, "{which}: {}", e.plain());
+            assert_eq!(e.coded.params["model"], "m", "{which}");
+            // read again (a fresh plan reads it), it is content, and still not the approved content
+            read_model(&root, &pack);
+            let now = identity_now(&EngLibrary::new(&root), &model_files(&pack).unwrap_or_else(|u| panic!("{}", u.plain()))).unwrap_or_else(|u| panic!("{which}: {}", u.plain()));
+            assert!(now.hashed && now != approved, "{which}: the new file has a digest and it is another one");
+            // the start after prepare: the start finds the model by name and holds it to the same approval, and the host holds its
+            // own plan to it under its lock (the engines' host test covers that half)
+            let e = hold_to_approved(&root, &pack, Some(&approved)).unwrap_err();
+            assert_eq!(code(&e), Code::PlanInputChanged, "{which}: {}", e.plain());
+        }
+    }
+
+    #[test]
     fn a_gguf_model_is_read_before_it_is_approved_and_a_swapped_file_is_refused_afterwards() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("lib");
@@ -1054,7 +1102,7 @@ mod approved_identity_tests {
         assert_eq!(code(&e), Code::PlanInputsUnresolved, "{}", e.plain());
         assert_eq!(code(&hold_to_approved(&root, &f, Some(&preview)).unwrap_err()), Code::PlanInputsUnresolved);
         // read once before the plan is shown, it can be approved, and it is the same identity at every later step
-        resolve_for_approval(&root, &f, &plinth_engines::NoProgress).unwrap_or_else(|u| panic!("{}", u.plain()));
+        read_model(&root, &f);
         let approved = check_approvable(&json!({ "q4": { "inputs": identity_now(&lib, &model).unwrap_or_else(|u| panic!("{}", u.plain())) } }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));
         assert!(approved.hashed);
         hold_to_approved(&root, &f, Some(&approved)).unwrap_or_else(|u| panic!("{}", u.plain()));

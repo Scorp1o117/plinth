@@ -359,7 +359,7 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     app.log(handle, "info", "engines", format!("Starting {} ({}, {}), preset {}", model.name, eng_label, path.display(), preset_id.as_str()));
     set_instance(app, handle, |i| i.message = Some(Coded::new(Code::InstLoading)));
     let rep = host
-        .switch_to(adapter_dyn, &model, &opts, preset_id, &facts, &StartOptions::default(), &Fwd(|_| {}))
+        .switch_to_approved(adapter_dyn, &model, &opts, preset_id, &facts, &StartOptions::default(), approved.as_ref(), &Fwd(|_| {}))
         .await
         .map_err(|e| errors::from_engines(&e))
         .map_err(fail)?;

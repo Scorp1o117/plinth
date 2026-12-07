@@ -61,7 +61,7 @@ pub struct PlanReq {
     pub library_root: Option<String>,
 }
 
-pub async fn plan(app: &Arc<App>, req: PlanReq) -> Result<Value, String> {
+pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, String> {
     let q4 = req.engine.as_deref().and_then(qeng::engine_id).filter(|i| qeng::Q4.contains(i));
     if let Some(e) = req.engine.as_deref().filter(|e| !e.is_empty() && *e != "llama_cpp" && q4.is_none()) {
         return Err(err(Code::PlanUnknownEngine, &[("engine", json!(e))]));
@@ -90,7 +90,7 @@ pub async fn plan(app: &Arc<App>, req: PlanReq) -> Result<Value, String> {
         let files = v.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect::<Vec<_>>();
         // A folder the user imported is always preferred over a Hub download of the same files.
         if let Some(local) = super::library::matching_import(&root, &files) {
-            let mut j = Box::pin(plan(app, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone() })).await?;
+            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone() })).await?;
             j["preferred_local"] = json!(local);
             j["hub_repo"] = json!(req.repo);
             return Ok(j);
@@ -101,7 +101,7 @@ pub async fn plan(app: &Arc<App>, req: PlanReq) -> Result<Value, String> {
         return Err(err(Code::PlanUnsupported, &[]));
     }
     if let Some(id) = q4 {
-        return plan_q4(app, &req, id, &hw, &root, name, quant, verdict).await;
+        return plan_q4(app, h, &req, id, &hw, &root, name, quant, verdict).await;
     }
     let (owner, rname) = req.repo.split_once('/').unwrap_or(("_", &req.repo));
     let model_dir = root.join("models").join(owner).join(rname).join(&revision);
@@ -416,20 +416,62 @@ fn path_rel(_lib: &Library, p: &Path, plan: &PlanRec) -> Option<String> {
     if parts.is_empty() { None } else { Some(parts.join("/")) }
 }
 
+/// The read that makes a plan approvable, shown on the prepare screen: the same `task://progress` channel as a run, under
+/// `kind: "plan"`, carrying the file, its part of the set, and the bytes read of it. The plan is not approved before this read has
+/// named the files by their content; the screen only shows that it is going on.
+pub struct PlanRead {
+    h: AppHandle,
+    shards: Vec<PathBuf>,
+}
+
+impl PlanRead {
+    /// The read is over (however it ended): the screen stops showing it.
+    fn finish(&self) {
+        let _ = self.h.emit("task://progress", json!({ "task_id": "plan", "kind": "plan", "step": "check", "state": "done", "ts_ms": now_ms() }));
+    }
+}
+
+impl plinth_engines::adapter::Progress for PlanRead {
+    fn event(&self, e: plinth_engines::adapter::ProgressEvent) {
+        if let Some(p) = plan_read_event(&e, &self.shards) {
+            let _ = self.h.emit("task://progress", p);
+        }
+    }
+}
+
+/// The event that shows one part of a plan's read: `None` for an event that is not about a part of this model set (`task` is
+/// `hash weights:shard-N`, see [`plinth_engines::model_digest`]). `shards` names each part, so the screen shows the file, its
+/// part and how many parts the set has, next to the bytes read.
+pub fn plan_read_event(e: &plinth_engines::adapter::ProgressEvent, shards: &[PathBuf]) -> Option<Value> {
+    let n = e.task.rsplit_once("shard-").and_then(|(_, s)| s.parse::<usize>().ok()).filter(|n| *n > 0)?;
+    let file = shards.get(n - 1)?.file_name().map(|f| f.to_string_lossy().into_owned())?;
+    let pct = e.total_bytes.filter(|t| *t > 0).map(|t| (e.done_bytes as f64 / t as f64).clamp(0.0, 1.0)).unwrap_or(0.0);
+    Some(json!({
+        "task_id": "plan", "kind": "plan", "step": "check", "state": "running",
+        "file": file, "part": n, "parts": shards.len(), "bytes_done": e.done_bytes, "bytes_total": e.total_bytes,
+        "pct": pct, "message": e.message, "ts_ms": now_ms(),
+    }))
+}
+
 /// The plan for Strata, PolyStrata or Basalt. The model files must already be in the library (imported or downloaded):
 /// the conversion reads them in place and writes only into `derived/` of the library.
-async fn plan_q4(app: &Arc<App>, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
+async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
     let file = req.file.clone().unwrap_or_default();
     let Some(model_path) = find_model_path(root, &req.repo, &file) else {
         return Err(err(Code::PlanNeedsFiles, &[("engine", json!(qeng::label(id)))]));
     };
     let facts = engine_facts(hw);
     let free = free_bytes_for(hw, root);
-    let (a, r, mpath, f) = (app.clone(), root.to_path_buf(), model_path.clone(), facts);
+    let (a, r, mpath, f, h2) = (app.clone(), root.to_path_buf(), model_path.clone(), facts, h.clone());
     let qp = tokio::task::spawn_blocking(move || {
         // A plan is approved by the content of the model files, so the files Plinth has no digest for are read once here (those
-        // it imported or downloaded are not), before the plan is made and shown.
-        qeng::resolve_for_approval(&r, &mpath, &plinth_engines::adapter::NoProgress)?;
+        // it imported or downloaded are not), before the plan is made and shown. The read tells the prepare screen which file and
+        // which part it is on, and how many bytes of it are done.
+        let model = qeng::model_files(&mpath)?;
+        let sink = PlanRead { h: h2, shards: model.shards.clone() };
+        let read = qeng::resolve_model_for_approval(&r, &model, &sink);
+        sink.finish();
+        read?;
         qeng::plan_blocking(&a, &r, id, &mpath, &f, free)
     })
     .await
@@ -483,4 +525,35 @@ async fn plan_q4(app: &Arc<App>, req: &PlanReq, id: plinth_engines::EngineId, hw
         PlanRec { id: id_s, repo: req.repo.clone(), revision: "imported".into(), file_label: file_name, engine: id.as_str().into(), library_root: root.to_path_buf(), files: vec![], json: pj.clone() },
     );
     Ok(pj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_engines::adapter::ProgressEvent;
+
+    #[test]
+    fn a_plan_read_of_a_multi_part_model_says_which_file_and_part_it_is_on() {
+        let shards: Vec<PathBuf> = ["m-00001-of-00003.gguf", "m-00002-of-00003.gguf", "m-00003-of-00003.gguf"].iter().map(|n| Path::new(r"D:\models").join(n)).collect();
+        let e = ProgressEvent { task: "hash weights:shard-2".into(), done_bytes: 50, total_bytes: Some(200), message: Some("Computing the SHA-256 of m-00002-of-00003.gguf".into()) };
+        let p = plan_read_event(&e, &shards).expect("a part of this set has a progress line");
+        assert_eq!(p["kind"], "plan");
+        assert_eq!(p["state"], "running");
+        assert_eq!(p["file"], "m-00002-of-00003.gguf");
+        assert_eq!(p["part"], 2);
+        assert_eq!(p["parts"], 3);
+        assert_eq!(p["bytes_done"], 50);
+        assert_eq!(p["bytes_total"], 200);
+        assert_eq!(p["pct"], 0.25);
+        // a first part at the start, and the end of a read
+        let first = ProgressEvent { task: "hash weights:shard-1".into(), done_bytes: 0, total_bytes: Some(100), message: None };
+        assert_eq!(plan_read_event(&first, &shards).unwrap()["pct"], 0.0);
+        let done = ProgressEvent { task: "hash weights:shard-1".into(), done_bytes: 100, total_bytes: Some(100), message: None };
+        assert_eq!(plan_read_event(&done, &shards).unwrap()["pct"], 1.0);
+        // events of other steps, and parts this set does not have, are not shown as a plan read
+        let other = ProgressEvent { task: "convert strata".into(), done_bytes: 1, total_bytes: None, message: None };
+        assert!(plan_read_event(&other, &shards).is_none());
+        assert!(plan_read_event(&e, &shards[..1]).is_none(), "there is no part 2 in a one-part set");
+        assert!(plan_read_event(&ProgressEvent { task: "hash weights:shard-0".into(), done_bytes: 0, total_bytes: None, message: None }, &shards).is_none());
+    }
 }

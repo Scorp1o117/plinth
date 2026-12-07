@@ -312,6 +312,30 @@ impl EngineHost {
         self.switch_to_with(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual).await
     }
 
+    /// [`switch_to`](Self::switch_to) for a start whose plan a person approved: `approved` is the identity of the model files the
+    /// plan that was shown stands for (a Qwen4 engine's prepare plan, see `PrepPlan::input_identity`). The host plans again inside
+    /// its operation lock, from the files as they are at that moment, and holds that plan to `approved` before anything is prepared
+    /// or started: files that are not the approved ones are refused with [`Code::PlanInputChanged`](plinth_core::msg::Code), and an
+    /// approval that is not of content with [`Code::PlanInputsUnresolved`](plinth_core::msg::Code). `None` is a start nobody
+    /// approved a plan for (the model list, the lifecycle): there is nothing to compare, and the start goes ahead as before.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn switch_to_approved(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        preset: PresetId,
+        hw: &HardwareFacts,
+        start: &StartOptions,
+        approved: Option<&InputIdentity>,
+        sink: &dyn Progress,
+    ) -> Result<RunReport> {
+        self.sync_point("switch.requested").await;
+        let _op = self.op.lock().await;
+        self.sync_point("switch.locked").await;
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, Conversions::Approved, approved).await
+    }
+
     /// [`switch_to`](Self::switch_to) that also records who started the model. The gateway's auto-load uses
     /// [`LoadOrigin::Auto`]; the idle timer only ever stops such a model.
     ///
@@ -332,7 +356,7 @@ impl EngineHost {
         self.sync_point("switch.requested").await;
         let _op = self.op.lock().await;
         self.sync_point("switch.locked").await;
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved, None).await
     }
 
     /// The start for a request that named a model (auto-load): checks under the operation lock that nothing is
@@ -359,7 +383,7 @@ impl EngineHost {
                 return Err(crate::error::Error::another_model_running(&s.alias));
             }
         }
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved, None).await
     }
 
     /// The body of a start. The operation lock is held by the caller.
@@ -375,6 +399,7 @@ impl EngineHost {
         sink: &dyn Progress,
         origin: LoadOrigin,
         conversions: Conversions,
+        approved: Option<&InputIdentity>,
     ) -> Result<RunReport> {
         let preset = adapter
             .presets()
@@ -402,7 +427,17 @@ impl EngineHost {
         }
         // Preparation can run a converter for an hour; it must not hold up the async runtime. Model files Plinth has not hashed
         // yet are read once first (with progress), and the plan that is carried out is the one made for them.
+        //
+        // A start somebody approved a plan for is held to the files that plan named, under this lock: the host's own plan (made
+        // from the files as they are *now*) must stand for the same content. It is checked before the read below as well, so files
+        // that cannot be the approved ones (no digest names them any more: they were replaced) are refused without being read.
+        if let Some(approved) = approved {
+            crate::qwen4::check_against_approved(approved, &plan)?;
+        }
         let plan = blocking(|| adapter.resolve_inputs(plan, sink))?;
+        if let Some(approved) = approved {
+            crate::qwen4::check_against_approved(approved, &plan)?;
+        }
         let prepared = blocking(|| adapter.prepare(&plan, sink))?;
         let mut spec = adapter.launch_spec(&prepared, &preset, hw);
         let mut notes = adapter.launch_notes(&prepared, hw);
@@ -532,7 +567,7 @@ impl EngineHost {
         if let Some(r) = restart {
             let launch = restart_options(&r.opts, update.as_ref());
             let start = StartOptions { ready_timeout: r.ready_timeout, ..StartOptions::default() };
-            match self.switch_locked(r.adapter.clone(), &r.model, &launch, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly).await {
+            match self.switch_locked(r.adapter.clone(), &r.model, &launch, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None).await {
                 Ok(_) => restarted = Some(true),
                 Err(e) => {
                     restarted = Some(false);
@@ -547,7 +582,7 @@ impl EngineHost {
                             Ok(()) => {
                                 rolled_back = Some(true);
                                 mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
-                                match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly).await {
+                                match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None).await {
                                     Ok(_) => old_build_restarted = Some(true),
                                     Err(e2) => {
                                         old_build_restarted = Some(false);

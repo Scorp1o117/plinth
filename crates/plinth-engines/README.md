@@ -500,9 +500,11 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
   The Strata native tokenizer (`StrataAdapter::native_tokenizer_job`) goes through the same executor: its plan has `derived` (so the CLI
   applies `--max-write-bytes` and the desktop asks before it runs), a missing tokenizer is never built without an approved cap (the
   host sets the plan's own size plus `CAP_SLACK` for a start that converts), and a restart after an update refuses it like any other
-  conversion. Its plan carries the identity of the four tokenizer files (their content, with the converter and control version), and
+  conversion. Its plan carries the identity of the `.strata` pack, its PLE table and the four tokenizer files (their content: the
+  two large files by Plinth's digest records, read once and trusted while size and time stay the same), and
   `prepare` refuses `PlanInputsUnresolved` / `PlanInputChanged` on it exactly as on a GGUF plan; the desktop compares it with what the
-  user approved.
+  user approved, and the host compares its own plan with the same approval under its lock. The converter and control version are the
+  derived folder's identity (its stamp), not the approval's.
 * Polling and overshoot. While an external step runs, the work folder is measured every `convert::POLL_INTERVAL` (250 ms). A program can
   therefore write past the cap or the reserve by what it writes between two looks (about 0.35 GB at 1 GB/s) before it is stopped. Two
   more checks close that gap: the cap and the reserve are checked again when each step ends and once more right before the stamp, so a

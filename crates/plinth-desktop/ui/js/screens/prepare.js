@@ -67,6 +67,16 @@ export function stepNotes(run) {
   return `<ol class="step-notes">${STEPS.map(([k, label, note], i) => `<li class="${pillState(run?.steps[k]?.state)}"><span class="t-item">${i + 1}. ${label}</span><span class="t-meta">${note}</span></li>`).join('')}</ol>`;
 }
 
+/** The read a plan does before it can be approved (a large model file or a native pack): the file, its part of the set and the
+ *  bytes read of it. Shown while the plan is being made; the plan itself appears when the read is done. */
+function planReadBlock(r) {
+  if (!r) return '';
+  const pct = Math.min(1, r.pct || 0);
+  return `<div class="notice">${ico('loader').replace('class="icon', 'class="icon spin')}<span>${th('prepare.reading_model_files', { file: r.file || '', part: raw(r.part || 1), parts: raw(r.parts || 1) })}</span></div>
+  <div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('prepare.reading_progress')}"><i></i></div>
+  <div class="split t-meta"><span>${t('prepare.reading_bytes', { done: fmtGb((r.bytes_done || 0) / 1e9), total: fmtGb((r.bytes_total || 0) / 1e9) })}</span><span>${esc(r.file || '')}</span></div>`;
+}
+
 export function planHtml(plan) {
   if (!plan) return '';
   return `<dl class="stat-grid">
@@ -161,6 +171,7 @@ export async function render() {
     <section class="card" aria-labelledby="h-prev">
       <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t('prepare.ready_to_start') : plan.q4?.ram?.ok === false ? t('prepare.not_enough_memory') : t('prepare.not_enough_space')}</span>` : ''}</header>
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
+      ${S.planRead ? planReadBlock(S.planRead) : ''}
       ${planHtml(plan)}
     </section>
   </div>
@@ -170,7 +181,7 @@ export async function render() {
 
 export function update(what) {
   if (what === 'run') { const sy = $('#main').scrollTop; render().then(() => { $('#main').scrollTop = sy; }); }
-  else if (what === 'current' || what === 'refresh') render();
+  else if (what === 'plan' || what === 'current' || what === 'refresh') render();
 }
 
 export const actions = {
