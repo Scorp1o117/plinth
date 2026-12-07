@@ -261,6 +261,23 @@ fn pinned_model(dir: &Path) -> ModelFiles {
             f
         })
         .collect();
+    // the published hashes as a download records them, so the content counts as shown
+    let files = plinth_engines::qwen4::GGUF_SHARDS
+        .iter()
+        .enumerate()
+        .map(|(i, p)| plinth_core::manifest::ManifestFile { path: format!("pinned-{i}.gguf"), role: plinth_core::manifest::Role::Weights, size: p.size, sha256: p.sha256.to_string(), shared: false })
+        .collect();
+    plinth_core::manifest::Variant {
+        schema: plinth_core::manifest::MANIFEST_SCHEMA,
+        id: "pinned".into(),
+        family: "qwen4".into(),
+        variant: plinth_core::manifest::VariantTag::Custom,
+        name: "UD-Q4_K_XL".into(),
+        engines: vec![],
+        files,
+    }
+    .save(&dir.join(plinth_runtime::library::MANIFEST_FILE))
+    .unwrap();
     ModelFiles { name: "m".into(), shards, total_bytes: 0, facts: Default::default(), companions: vec![] }
 }
 

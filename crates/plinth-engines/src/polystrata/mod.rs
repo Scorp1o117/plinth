@@ -24,6 +24,7 @@ use crate::engine_build::{self, BuildMeta, LinkItem};
 use crate::error::{Error, Result};
 use crate::hardware::HardwareFacts;
 use crate::library::Library;
+use crate::model_digest;
 use crate::qwen4::{self, Gate, GGUF_SHARDS};
 use crate::supervisor::free_port;
 use crate::types::*;
@@ -133,7 +134,7 @@ impl PolyStrataAdapter {
     pub fn tokenizer_inputs_for(&self, build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
         let env = PyEnv::from_build(build)?;
         let mut sources = match model {
-            Some(m) => qwen4::conversion_sources(m),
+            Some(m) => qwen4::conversion_sources(&self.library, m),
             None => qwen4::gguf_sources(),
         };
         for (name, sha) in control::tool_shas(&env.control_dir, &["strata_tokenizer.py"])? {
@@ -174,7 +175,7 @@ impl PolyStrataAdapter {
                 native: None,
             }],
             required: vec!["tokenizer/tokenizer/tokenizer.json"],
-            sources: qwen4::conversion_files(model),
+            sources: qwen4::conversion_files(&self.library, model),
         })
     }
 
@@ -222,6 +223,8 @@ impl PolyStrataAdapter {
             let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
             let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
             let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin, rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
+            // the digest was confirmed here: later plans need not read the file again
+            model_digest::record(&self.library, &path, &c.sha256, model_digest::Origin::Import)?;
             notes.push(format!("{}: {}", c.role, c.how));
         }
         let mut outs = Vec::new();
@@ -267,7 +270,7 @@ impl EngineAdapter for PolyStrataAdapter {
     fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
         let base = self.probe_support(hw);
         match qwen4::require_gguf("PolyStrata", model) {
-            Ok(()) => qwen4::model_support(base, qwen4::gguf_warnings("PolyStrata", model)),
+            Ok(()) => qwen4::gguf_support(&self.library, base, model, "PolyStrata", qwen4::gguf_warnings("PolyStrata", model)),
             Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why], warnings: Vec::new() },
         }
     }
@@ -350,6 +353,7 @@ impl EngineAdapter for PolyStrataAdapter {
         PyEnv::from_build(&build)?;
         let mut steps = vec!["Read the GGUF files where they are stored; nothing is copied or moved.".to_string()];
         let mut warnings: Vec<String> = qwen4::gguf_warnings("PolyStrata", model);
+        warnings.extend(qwen4::content_warnings(&self.library, "PolyStrata", model));
         warnings.extend(crate::vision::ignored_warning("PolyStrata", model.first(), opts.mmproj.as_ref()));
         let mut extra = 0;
         let mut derived_plan = None;
@@ -367,6 +371,8 @@ impl EngineAdapter for PolyStrataAdapter {
     }
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
+        // the content of the model files is identified before any derived folder is looked up or reused
+        qwen4::resolve_content(&self.library, &plan.model, sink)?;
         let (mut dir, mut st) = self.tokenizer_status_for(&plan.build, &plan.model)?;
         if matches!(st, Status::Missing) {
             dir = convert::run(&self.library, &self.tokenizer_job(&plan.build, &plan.model)?, sink)?;

@@ -43,10 +43,13 @@ pub mod llama_cpp;
 pub mod manage;
 pub mod metrics;
 pub mod native_step;
+pub mod model_digest;
 pub mod modelmeta;
 pub mod net;
 pub mod polystrata;
 pub mod qwen4;
+#[cfg(test)]
+mod qwen4_tests;
 pub mod routes;
 pub mod strata;
 pub mod supervisor;

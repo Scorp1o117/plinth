@@ -703,6 +703,8 @@
   "msg.bad_index.why": "{path}: {reason}",
   "msg.basalt_layers_not_groups.what": "This Basalt cannot run this model file",
   "msg.basalt_layers_not_groups.why": "The file has {layers} layers. Basalt {version} needs a number of layers that is a multiple of {group}, so it cannot run this file, and converting the file again would not change that. Use Basalt 0.6.2 or the official Basalt pack of this model.",
+  "msg.strata_no_ple_source.what": "Strata has no file to read the per-layer table from",
+  "msg.strata_no_ple_source.why": "Strata reads the per-layer token table ({tensor}) from a GGUF file with --ple-gguf, and without it the first layer's table is silently skipped, which changes every number. {model} holds no {tensor}, and there is no other part that does ({file} expected next to it). Nothing is converted.",
   "msg.bench_running": "A speed test is already running ({step}).",
   "msg.blob_missing.what": "A file is missing from the library",
   "msg.blob_missing.why": "No content with fingerprint {hash} was found. Download or import the model again.",

@@ -28,6 +28,7 @@ use crate::engine_build::{self, BuildMeta, LinkItem};
 use crate::error::{Error, Result};
 use crate::hardware::HardwareFacts;
 use crate::library::Library;
+use crate::model_digest;
 use crate::native_step;
 use crate::qwen4::{self, Gate, GGUF_SHARDS};
 
@@ -526,7 +527,9 @@ impl BasaltAdapter {
         }
         if requant_on {
             let table = requant::table_for(&build.build.version).expect("a plan exists only for a build with a table");
-            let hashes: Vec<&str> = GGUF_SHARDS.iter().map(|p| p.sha256).collect();
+            // named by the content of the files being re-encoded (the published hashes when they are the verified set)
+            let ids = qwen4::content_ids(&self.library, model);
+            let hashes: Vec<&str> = ids.iter().map(String::as_str).collect();
             let key = requant::side_key(&hashes, table);
             let layers = rq.tensors.len();
             let spec = native_step::Spec::Requant { version: build.build.version.clone(), shards: model.shards.clone(), key };
@@ -575,7 +578,7 @@ impl BasaltAdapter {
             inputs: self.pack_inputs_for(build, model)?,
             steps,
             required: vec![PACK_NAME],
-            sources: qwen4::conversion_files(model),
+            sources: qwen4::conversion_files(&self.library, model),
         })
     }
 
@@ -597,7 +600,7 @@ impl BasaltAdapter {
     fn pack_inputs_with(&self, build: &InstalledBuild, code: &CodeDigests, model: Option<&ModelFiles>) -> Result<Inputs> {
         let conv = build.components.get("converter_dir").ok_or_else(|| Error::Unsupported("The Basalt build records no converter folder.".into()))?;
         let mut sources = match model {
-            Some(m) => qwen4::conversion_sources(m),
+            Some(m) => qwen4::conversion_sources(&self.library, m),
             None => qwen4::gguf_sources(),
         };
         // the converter of v0.6.2 makes the pack that v0.7.0 refuses; a v0.7.0 build with it gets no conversion
@@ -615,7 +618,7 @@ impl BasaltAdapter {
         // constants keep every stamp in an existing library valid and read no model header)
         let pinned_steps = || (trunk_adapter_for(&build.build.version, &pinned_facts()), requant_for_pinned(&build.build.version), mtp_for_pinned(&build.build.version));
         let (adapter, requant_on, mtp_on) = match model {
-            Some(m) if qwen4::is_pinned_set(m) => pinned_steps(),
+            Some(m) if qwen4::set_state(&self.library, m) == qwen4::SetState::Verified => pinned_steps(),
             Some(m) => {
                 let (adapter, rq, mtp, _) = pack_decisions(&build.build.version, m)?;
                 (adapter, !rq.is_empty(), mtp.is_some())
@@ -724,6 +727,8 @@ impl BasaltAdapter {
             let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
             let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
             let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin, rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
+            // the digest was confirmed here: later plans need not read the file again
+            model_digest::record(&self.library, &path, &c.sha256, model_digest::Origin::Import)?;
             notes.push(format!("{}: {}", c.role, c.how));
         }
         let pack = ready.str_at("/pack").ok_or_else(|| Error::Unsupported("The record names no pack file.".into()))?;
@@ -928,7 +933,7 @@ impl EngineAdapter for BasaltAdapter {
                 if let Some(g) = layer_groups_problem(&version, &model.facts) {
                     warnings.push(format!("{} Plinth converts the file anyway and the engine decides at start.", layer_groups_sentence(&version, g)));
                 }
-                qwen4::model_support(base, warnings)
+                qwen4::gguf_support(&self.library, base, model, "Basalt", warnings)
             }
             Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why], warnings: Vec::new() },
         }
@@ -1043,6 +1048,7 @@ impl EngineAdapter for BasaltAdapter {
         let mut steps = vec!["Basalt reads the converted pack; the GGUF files are not needed while it runs.".to_string()];
         let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
         warnings.extend(model_warnings);
+        warnings.extend(qwen4::content_warnings(&self.library, "Basalt", model));
         warnings.extend(other_build);
         warnings.extend(crate::vision::ignored_warning("Basalt", model.first(), opts.mmproj.as_ref()));
         let mut extra = 0;
@@ -1095,6 +1101,8 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
+        // the content of the model files is identified before any derived folder is looked up or reused
+        qwen4::resolve_content(&self.library, &plan.model, sink)?;
         let (mut dir, mut st) = self.pack_status_for(&plan.build, &plan.model)?;
         if matches!(st, Status::Missing) {
             dir = convert::run(&self.library, &self.pack_job(&plan.build, &plan.model)?, sink)?;
@@ -1180,7 +1188,8 @@ impl BasaltAdapter {
 mod tests {
     use super::*;
 
-    /// A model that is exactly the verified file set, by size (the files hold nothing; no test reads them).
+    /// A model that is exactly the verified file set: the sizes, and the published hashes as a download records them
+    /// (`plinth.manifest.json` next to the files). The files hold nothing and no test reads them.
     fn pinned_model(dir: &Path) -> ModelFiles {
         let shards: Vec<PathBuf> = GGUF_SHARDS
             .iter()
@@ -1191,6 +1200,22 @@ mod tests {
                 f
             })
             .collect();
+        let files = GGUF_SHARDS
+            .iter()
+            .enumerate()
+            .map(|(i, p)| plinth_core::manifest::ManifestFile { path: format!("pinned-{i}.gguf"), role: plinth_core::manifest::Role::Weights, size: p.size, sha256: p.sha256.to_string(), shared: false })
+            .collect();
+        plinth_core::manifest::Variant {
+            schema: plinth_core::manifest::MANIFEST_SCHEMA,
+            id: "pinned".into(),
+            family: "qwen4".into(),
+            variant: plinth_core::manifest::VariantTag::Custom,
+            name: "UD-Q4_K_XL".into(),
+            engines: vec![],
+            files,
+        }
+        .save(&dir.join(plinth_runtime::library::MANIFEST_FILE))
+        .unwrap();
         ModelFiles { name: "m".into(), shards, total_bytes: 0, facts: Default::default(), companions: vec![] }
     }
 
@@ -1510,6 +1535,31 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         let on_new = LaunchOptions { build: Some(new.build.clone()), ..LaunchOptions::default() };
         assert_eq!(ad.pick_build_for(&on_new, &pinned_model(t.path())).unwrap().0.build.version, "v0.7.0");
         assert!(!ad.pack_status(&ad.pick_build_for(&on_new, &pinned_model(t.path())).unwrap().0).unwrap().1.usable());
+    }
+
+    #[test]
+    fn basalt_never_shares_a_pack_between_files_of_the_same_sizes() {
+        let t = tempfile::tempdir().unwrap();
+        let (lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let b = build_of(&ad, "v0.7.0");
+        let s = crate::qwen4_tests::pinned_size_sets(t.path(), &lib);
+        // a pack stamped for the verified set (the published hashes, shown by the download record)
+        let iv = ad.pack_inputs_for(&b, &s.verified).unwrap();
+        assert_eq!(iv.fingerprint().unwrap(), ad.pack_inputs(&b).unwrap().fingerprint().unwrap(), "stamps written before this stay valid");
+        let (dir_v, _) = ad.pack_status_for(&b, &s.verified).unwrap();
+        std::fs::create_dir_all(&dir_v).unwrap();
+        std::fs::write(dir_v.join(PACK_NAME), b"pack").unwrap();
+        plinth_core::fingerprint::write_stamp(&dir_v, &iv, &[PathBuf::from(PACK_NAME)]).unwrap();
+        assert!(ad.pack_status_for(&b, &s.verified).unwrap().1.usable());
+        // another file of the same sizes, and one nobody has hashed: neither finds that pack
+        for (name, m) in [("another content", &s.other), ("content not looked at", &s.unhashed)] {
+            let (dir, st) = ad.pack_status_for(&b, m).unwrap();
+            assert!(!st.usable(), "Basalt reused the pack of the verified set for {name}");
+            assert_ne!(dir, dir_v, "{name}");
+        }
+        // the side file of the requantize step is named by the content too, not by the published hashes
+        assert_eq!(qwen4::content_ids(&lib, &s.verified), GGUF_SHARDS.iter().map(|p| p.sha256.to_string()).collect::<Vec<_>>());
+        assert_ne!(qwen4::content_ids(&lib, &s.other), qwen4::content_ids(&lib, &s.verified));
     }
 
     fn fake_qwen4exp_gguf(dir: &Path, blocks: u32, interval: Option<u32>, nextn: Option<u32>, arch: &str) -> ModelFiles {

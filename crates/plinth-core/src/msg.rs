@@ -101,6 +101,7 @@ codes! {
     StartModelUnreadable = "start_model_unreadable" ["detail"] WhatWhy;
     StartPackTooOld = "start_pack_too_old" [] WhatWhy;
     BasaltLayersNotGroups = "basalt_layers_not_groups" ["version", "layers", "group"] WhatWhy;
+    StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file"] WhatWhy;
     ConvertMemoryLimitUnavailable = "convert_memory_limit_unavailable" ["detail"] WhatWhy;
     ConvertMemoryExceeded = "convert_memory_exceeded" ["limit"] WhatWhy;
     StartFailed = "start_failed" ["reason", "detail"] WhatWhy;

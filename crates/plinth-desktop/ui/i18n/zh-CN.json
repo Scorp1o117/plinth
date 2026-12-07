@@ -703,6 +703,8 @@
   "msg.bad_index.why": "{path}：{reason}",
   "msg.basalt_layers_not_groups.what": "这个 Basalt 跑不了这个模型文件",
   "msg.basalt_layers_not_groups.why": "这个文件有 {layers} 层，Basalt {version} 要求层数是 {group} 的整数倍，所以它跑不了这个文件，重新转换也不会改变这一点。请改用 Basalt 0.6.2，或者用 Basalt 官方发布的这个模型的包",
+  "msg.strata_no_ple_source.what": "Strata \u627e\u4e0d\u5230\u8bfb\u53d6\u9010\u5c42\u8868\u7684\u6587\u4ef6",
+  "msg.strata_no_ple_source.why": "Strata \u8981\u7528 --ple-gguf \u4ece GGUF \u6587\u4ef6\u8bfb\u53d6\u9010\u5c42 token \u8868\uff08{tensor}\uff09\uff0c\u7f3a\u4e86\u5b83\u7b2c\u4e00\u5c42\u7684\u8868\u4f1a\u88ab\u6084\u6084\u8df3\u8fc7\uff0c\u6240\u6709\u6570\u503c\u90fd\u4f1a\u53d8\u3002{model} \u91cc\u6ca1\u6709 {tensor}\uff0c\u65c1\u8fb9\u4e5f\u6ca1\u6709\u5b58\u653e\u5b83\u7684\u5176\u4ed6\u5206\u7247\uff08\u5e94\u4e3a {file}\uff09\u3002\u6ca1\u6709\u8f6c\u6362\u4efb\u4f55\u4e1c\u897f",
   "msg.bench_running": "已经有一个测速在进行（{step}）",
   "msg.blob_missing.what": "模型库里缺少一个文件",
   "msg.blob_missing.why": "找不到指纹为 {hash} 的内容。重新下载或导入这个模型",
