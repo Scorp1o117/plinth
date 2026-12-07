@@ -816,6 +816,9 @@ impl Job {
         job.emit(TaskState::Verifying);
         let digest = hasher.finish().await?;
         let final_endpoint = job.endpoint.clone();
+        // The step's meter stays here: the store blob that the import below links is charged to this ledger before the tally is
+        // finished, so a cleanup that deletes the blob gives back exactly these bytes.
+        let tally = job.tally.take();
         drop(job); // closes the file handles
 
         let verified = req.expected_sha256.is_some();
@@ -896,6 +899,13 @@ impl Job {
         })
         .await
         .map_err(|e| Error::Internal(e.to_string()))??;
+
+        // What was charged for this file as its bytes came in is now the store blob at `blob`: record that, so the cache page can
+        // give those bytes back if it deletes that blob (and only then). A ledger that cannot be written leaves the charge
+        // unrecorded, which costs a refund, never room.
+        if let Some(t) = &tally {
+            let _ = t.charge_path(&blob, size);
+        }
 
         Ok(DownloadOutcome {
             task_id,

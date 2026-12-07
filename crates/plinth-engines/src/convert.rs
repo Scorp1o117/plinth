@@ -272,6 +272,9 @@ impl NativeCtx<'_> {
     pub fn wrote(&self, n: u64) -> Result<()> {
         if let Some(t) = self.tally {
             t.wrote(n).map_err(Error::from)?;
+            // What this step wrote into its folder is charged to that folder, so a cleanup of the folder can give the charged
+            // bytes back (and never a byte it did not charge).
+            t.charge_path(self.work, n).map_err(Error::from)?;
         }
         let mut h = self.held.lock().unwrap_or_else(|p| p.into_inner());
         if h.looked.elapsed() >= POLL_INTERVAL {
@@ -865,7 +868,7 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
                         if now > counted {
                             let grew = now - counted;
                             counted = now;
-                            if let Err(e) = t.wrote(grew) {
+                            if let Err(e) = t.wrote(grew).and_then(|()| t.charge_path(work, grew)) {
                                 stop = Some(e.into());
                             }
                         }
@@ -921,7 +924,7 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
         let mut stop: Option<Error> = None;
         if let Some(t) = &tally {
             if now > counted {
-                if let Err(e) = t.wrote(now - counted) {
+                if let Err(e) = t.wrote(now - counted).and_then(|()| t.charge_path(work, now - counted)) {
                     stop = Some(e.into());
                 }
             }

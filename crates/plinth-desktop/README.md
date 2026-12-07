@@ -111,7 +111,7 @@ Commands (`src/real/cmds.rs`): `hardware_profile`, `hub_search`, `hub_probe`, `h
 | `prepare.rs` | plan (live probe: exact files, sizes, SHA-256, reuse) and run (check, engine, download with pause/cancel, launch) |
 | `engine.rs` | llama.cpp build (installed, hardlinked from `PLINTH_ENGINE_SCAN`, or the pinned download), `EngineHost`, start/stop, crash watcher, quit |
 | `library.rs` | listing, folder import with progress, `local/<folder>` cards for imported files |
-| `chat.rs` | streaming chat through the gateway (sends the access key when remote access is on); the reply length and the thinking switch are settings (`chat.max_tokens`, `chat.thinking`), and a model's thinking streams as its own quiet text above the answer |
+| `chat.rs` | streaming chat through the gateway like any other client, but each request carries a per-request local proof signed with this Windows user's local token and **no access key**; with no local token nothing is sent at all (the connection is not even opened). The reply length and the thinking switch are settings (`chat.max_tokens`, `chat.thinking`), and a model's thinking streams as its own quiet text above the answer |
 | `monitor.rs` | metrics snapshot, history, CSV export (`PLINTH_EXPORT_PATH=<file>` skips the save dialog, for scripted proofs), the event pump |
 | `remote.rs` | remote access: keys, gateway rebind, management API, firewall check and elevated rule |
 | `errors.rs` | backend errors to `{what, why, next:[{label, action}]}` (task events, chat) or one plain sentence (command errors) |

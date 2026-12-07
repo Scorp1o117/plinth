@@ -7,10 +7,16 @@
 //! A file that is also hard-linked from somewhere else (an imported model folder, another library) gives no space back
 //! when its store link is removed, so only files with a link count of 1 count as reclaimable. Nothing is deleted without
 //! `confirm: true`, and nothing while a download, conversion or engine install is running.
+//!
+//! The disk budget (`.budget.json`) is only given back what it charged: the ledger keeps the paths it charged (the store blob
+//! of a download, the folder a conversion wrote), and this module refunds exactly the bytes of those paths that it really
+//! deleted. A blob that was in the library before the ledger existed, an untracked store temp file or anything else this
+//! ledger never charged frees disk space but refunds nothing.
 
 use super::state::App;
 use plinth_core::msg::Code;
 use plinth_core::cas::GcKind;
+use plinth_runtime::budget::{self, Deleted};
 use plinth_runtime::{link_count, Library};
 use serde_json::{json, Value};
 use std::{
@@ -149,16 +155,23 @@ pub async fn clean(app: &Arc<App>, confirm: bool) -> Result<Value, String> {
     Ok(out)
 }
 
-/// Bytes that left the disk come out of the library's disk budget (`.budget.json`), so a cleanup gives the room back instead of
-/// spending it for ever. `reclaimable` counts only files nobody links to any more, which is exactly what left the disk.
-pub(crate) fn give_back(root: &Path, freed: u64) -> Result<(), String> {
-    if freed == 0 {
-        return Ok(());
+/// Deletes one stale derived folder and reports the bytes the disk really gave back for it. A folder that cannot be deleted is
+/// an error and gives nothing back: the caller only refunds what this returned.
+fn delete_stale_dir(p: &Path) -> Result<u64, String> {
+    let freed = reclaimable(p);
+    std::fs::remove_dir_all(p).map(|()| freed).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// Give the disk budget back the bytes it charged for paths that are now really gone. Only what the ledger recorded for those
+/// paths is refunded (see `Budget::give_back_deleted`), and only for a path that was deleted successfully: the caller passes
+/// what it removed. Returns what was really taken out of the ledger, which can be less than `freed_bytes` or nothing at all.
+pub(crate) fn give_back(root: &Path, deleted: &[Deleted]) -> Result<budget::Refund, String> {
+    if deleted.is_empty() {
+        return Ok(budget::Refund::default());
     }
-    let limit = plinth_runtime::budget::limit_from_env().ok().flatten().unwrap_or(0);
-    plinth_runtime::budget::Budget::new(root, limit)
-        .give_back(freed, "cache cleanup: unreferenced store blobs and unfinished derived folders")
-        .map(|_| ())
+    let limit = budget::limit_from_env().ok().flatten().unwrap_or(0);
+    budget::Budget::new(root, limit)
+        .give_back_deleted(deleted, "cache cleanup: unreferenced store blobs and unfinished derived folders")
         .map_err(|e| super::errors::from_runtime(&plinth_runtime::Error::Budget(e)).plain())
 }
 
@@ -167,28 +180,43 @@ pub fn clean_blocking(root: &Path) -> Result<Value, String> {
     let _lock = lib.lock_store();
     let mut cas = lib.open_cas().map_err(|e| super::errors::from_runtime(&e).plain())?;
     let preview = cas.gc(false).map_err(|e| super::errors::err(Code::CacheScanFailed, &[("detail", json!(e.to_string()))]))?;
-    let blob_reclaim: u64 = preview.items.iter().map(|i| reclaimable(&i.path)).sum();
+    // What the disk will really give back for each store leftover, measured before anything is deleted: a blob another hardlink
+    // still holds gives 0. These are the only paths this cleanup may ask the disk budget to refund.
+    let mut deleted: Vec<Deleted> = preview.items.iter().map(|i| Deleted { path: i.path.clone(), freed: reclaimable(&i.path) }).collect();
+    let blob_reclaim: u64 = deleted.iter().map(|d| d.freed).sum();
+    // A store deletion that fails ends the cleanup here: nothing is refunded for a path that is still there.
     let rep = cas.gc(true).map_err(|e| super::errors::err(Code::CacheCleanFailed, &[("detail", json!(e.to_string()))]))?;
     let (mut der_removed, mut der_reclaim, mut failed) = (0usize, 0u64, vec![]);
     for (p, _) in stale_derived(root) {
-        let r = reclaimable(&p);
-        match std::fs::remove_dir_all(&p) {
-            Ok(()) => {
+        match delete_stale_dir(&p) {
+            Ok(freed) => {
                 der_removed += 1;
-                der_reclaim += r;
+                der_reclaim += freed;
+                deleted.push(Deleted { path: p, freed });
             }
-            Err(e) => failed.push(format!("{}: {e}", p.display())),
+            Err(why) => failed.push(why),
         }
     }
-    // The bytes that left the disk come out of the library's disk budget, so a cleanup gives the room back.
+    // The bytes of the paths above that this ledger charged come out of the disk budget; the rest only freed disk space.
     let freed = blob_reclaim + der_reclaim;
-    give_back(root, freed)?;
-    Ok(json!({ "blobs_removed": rep.items.len(), "blob_reclaim_bytes": blob_reclaim, "derived_removed": der_removed, "derived_reclaim_bytes": der_reclaim, "freed_bytes": freed, "budget_given_back_bytes": freed, "failed": failed, "deleted": rep.deleted }))
+    let refund = give_back(root, &deleted)?;
+    Ok(json!({
+        "blobs_removed": rep.items.len(),
+        "blob_reclaim_bytes": blob_reclaim,
+        "derived_removed": der_removed,
+        "derived_reclaim_bytes": der_reclaim,
+        "freed_bytes": freed,
+        "budget_given_back_bytes": refund.bytes,
+        "budget_given_back_paths": refund.paths,
+        "failed": failed,
+        "deleted": rep.deleted,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plinth_runtime::budget::Budget;
 
     #[test]
     fn stale_derived_finds_partial_and_unstamped_but_not_stamped() {
@@ -204,21 +232,124 @@ mod tests {
         assert_eq!(got, vec![("gguf-bbbb.partial".to_string(), "partial"), ("gguf-cccc".to_string(), "no_stamp")]);
     }
 
-    /// Rows 46 and 47: a cleanup through the app gives the deleted bytes back, so the next conversion is not refused for room
-    /// the disk has again.
+    /// A library whose store holds one blob of `bytes`, imported from a temporary file that is then removed (so the blob is the
+    /// only hardlink and its deletion really gives the space back). The blob has no manifest, so the GC lists it as unreferenced.
+    fn lib_with_blob(root: &Path, bytes: &[u8]) -> PathBuf {
+        let lib = Library::open(root).unwrap();
+        let src = root.join(format!("source-{}.bin", bytes.len()));
+        std::fs::write(&src, bytes).unwrap();
+        let mut cas = lib.open_cas().unwrap();
+        let o = cas.import(&src, &plinth_core::cas::ImportOptions::default()).unwrap();
+        std::fs::remove_file(&src).unwrap();
+        o.blob
+    }
+
+    /// P1-2 of the eighth review: a cleanup gives back only the bytes this ledger charged for paths it really deleted. A blob that
+    /// was in the library before the ledger existed and an untracked store temp file free space but refund nothing.
     #[test]
-    fn a_cleanup_gives_its_bytes_back_to_the_librarys_disk_budget() {
+    fn a_cleanup_refunds_only_what_the_ledger_charged() {
         let t = tempfile::tempdir().unwrap();
-        let b = plinth_runtime::budget::Budget::new(t.path(), 1000);
-        b.begin("an earlier conversion", 700).unwrap().wrote(700).unwrap();
-        give_back(t.path(), 400).unwrap();
-        assert_eq!(plinth_runtime::budget::Budget::new(t.path(), 1000).used().unwrap(), 300);
-        give_back(t.path(), 0).unwrap();
-        assert_eq!(plinth_runtime::budget::Budget::new(t.path(), 1000).used().unwrap(), 300, "nothing deleted, nothing given back");
-        // a library with no ledger is not given one by a cleanup
-        let empty = tempfile::tempdir().unwrap();
-        give_back(empty.path(), 100).unwrap();
-        assert!(!empty.path().join(plinth_runtime::budget::FILE_NAME).exists());
+        let root = t.path();
+        let charged = lib_with_blob(root, &[7u8; 1000]);
+        let uncharged = lib_with_blob(root, &[8u8; 500]);
+        // a blob file the index never knew about (an interrupted import): the GC removes it as untracked
+        let untracked = root.join("store/sha256/fe").join("fe".repeat(32));
+        std::fs::create_dir_all(untracked.parent().unwrap()).unwrap();
+        std::fs::write(&untracked, vec![5u8; 200]).unwrap();
+        let leftover = root.join("store/tmp/leftover");
+        std::fs::write(&leftover, vec![9u8; 50]).unwrap();
+        {
+            let b = Budget::new(root, 10_000);
+            let m = b.begin("a model", 1000).unwrap();
+            m.wrote(1000).unwrap();
+            m.charge_path(&charged, 1000).unwrap();
+        }
+        assert_eq!(Budget::new(root, 10_000).used().unwrap(), 1000);
+        let out = clean_blocking(root).unwrap();
+        assert!(out["failed"].as_array().unwrap().is_empty(), "{out}");
+        assert_eq!(out["freed_bytes"], json!(1750), "the disk really gave all of it back: {out}");
+        assert_eq!(out["budget_given_back_bytes"], json!(1000), "only the charged blob is refunded: {out}");
+        let paths = out["budget_given_back_paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 1, "{out}");
+        let recorded = paths[0].as_str().unwrap();
+        let name = charged.file_name().unwrap().to_string_lossy().to_lowercase();
+        assert!(recorded.starts_with("store/sha256/") && recorded.ends_with(&name), "the ledger names the blob it refunded: {recorded}");
+        assert_eq!(Budget::new(root, 10_000).used().unwrap(), 0);
+        assert!(!charged.exists() && !uncharged.exists() && !untracked.exists() && !leftover.exists());
+        // a second cleanup has nothing left to delete and nothing left to refund
+        let again = clean_blocking(root).unwrap();
+        assert_eq!((again["freed_bytes"].clone(), again["budget_given_back_bytes"].clone()), (json!(0), json!(0)));
+        assert_eq!(Budget::new(root, 10_000).used().unwrap(), 0);
+    }
+
+    /// A charged conversion folder that the cleanup deletes is refunded once, and only after the folder is really gone.
+    #[test]
+    fn a_charged_derived_folder_is_refunded_once_when_it_is_really_deleted() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        Library::open(root).unwrap();
+        let folder = root.join("derived/strata/gguf-aaaa.partial");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("x.bin"), vec![1u8; 700]).unwrap();
+        {
+            let b = Budget::new(root, 10_000);
+            let m = b.begin("a conversion", 700).unwrap();
+            m.wrote(700).unwrap();
+            m.charge_path(&folder, 700).unwrap();
+        }
+        let out = clean_blocking(root).unwrap();
+        assert_eq!(out["derived_reclaim_bytes"], json!(700), "{out}");
+        assert_eq!(out["freed_bytes"], json!(700), "{out}");
+        assert_eq!(out["budget_given_back_bytes"], json!(700), "{out}");
+        assert_eq!(Budget::new(root, 10_000).used().unwrap(), 0);
+        let again = clean_blocking(root).unwrap();
+        assert_eq!((again["freed_bytes"].clone(), again["budget_given_back_bytes"].clone()), (json!(0), json!(0)));
+    }
+
+    /// The regression the review asks for: a delete that fails gives nothing back, because the caller only passes the paths the
+    /// helper really deleted. `remove_dir_all` on a path that is not a folder is the cheapest real failure.
+    #[test]
+    fn a_delete_that_fails_gives_nothing_back() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let not_a_dir = root.join("derived/strata/not-a-folder.partial");
+        std::fs::create_dir_all(not_a_dir.parent().unwrap()).unwrap();
+        std::fs::write(&not_a_dir, vec![2u8; 300]).unwrap();
+        let e = delete_stale_dir(&not_a_dir).expect_err("a regular file cannot be removed as a folder");
+        assert!(e.contains("not-a-folder.partial"), "{e}");
+        assert!(not_a_dir.exists(), "a failed delete leaves the path where it was");
+        // the budget was charged for it (bad luck), yet the failed delete contributes no entry to refund
+        let b = Budget::new(root, 10_000);
+        {
+            let m = b.begin("a conversion", 300).unwrap();
+            m.wrote(300).unwrap();
+            m.charge_path(&not_a_dir, 300).unwrap();
+        }
+        let refund = give_back(root, &[]).unwrap();
+        assert_eq!(refund.bytes, 0);
+        assert_eq!(b.used().unwrap(), 300, "the charge stays counted: nothing was deleted");
+        // a cleanup of the same library passes no entry for a folder it did not remove (the file is not even a stale folder), so
+        // nothing is refunded and the file is still there
+        let out = clean_blocking(root).unwrap();
+        assert_eq!(out["freed_bytes"], json!(0), "{out}");
+        assert_eq!(out["budget_given_back_bytes"], json!(0), "{out}");
+        assert!(not_a_dir.exists());
+        assert_eq!(b.used().unwrap(), 300);
+    }
+
+    /// A cleanup of a library with no ledger (no `PLINTH_MAX_NEW_BYTES` run yet) frees space and refunds nothing: it must not
+    /// create a ledger either.
+    #[test]
+    fn a_cleanup_without_a_ledger_frees_space_and_writes_no_ledger() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let blob = lib_with_blob(root, &[3u8; 400]);
+        std::fs::write(root.join("store/tmp/x"), vec![4u8; 30]).unwrap();
+        let out = clean_blocking(root).unwrap();
+        assert_eq!(out["freed_bytes"], json!(430), "{out}");
+        assert_eq!(out["budget_given_back_bytes"], json!(0));
+        assert!(!blob.exists());
+        assert!(!root.join(budget::FILE_NAME).exists(), "no ledger is invented by a cleanup");
     }
 
     #[test]

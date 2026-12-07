@@ -715,7 +715,10 @@ digits is an error, never "no limit". The implementation is `plinth_runtime::bud
 
 * *Per library.* The ledger belongs to one library folder. Two libraries have two budgets.
 * *Cumulative.* It counts every byte written over all runs, until `.budget.json` is deleted; a deleted file is not
-  given back, and a step that deletes what it wrote and calls `refund` is.
+  given back, and a step that deletes what it wrote and calls `refund` is. The ledger also records the paths it charged
+  (the store blob of a download, the folder of a conversion), and the desktop's cache cleanup gives back only the bytes
+  charged for a path it really deleted: a file that was there before the ledger, or that the ledger never charged, frees
+  disk space but no room.
 * *Ask before write.* An engine update asks for download plus unpacking (about three times the zips) before it
   fetches anything; the download then asks for the size of each file before the first byte, and the unpack asks for
   the exact size of its entries before the first file. A refusal writes nothing. Bytes are counted as they are

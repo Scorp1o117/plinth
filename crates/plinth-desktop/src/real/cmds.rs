@@ -500,7 +500,11 @@ pub struct ConfirmReq {
 #[tauri::command]
 pub async fn cache_clean(handle: AppHandle, app: A<'_>, req: ConfirmReq) -> R<Value> {
     let v = cache::clean(app.inner(), req.confirm).await?;
-    app.log(&handle, "info", "cache", format!("Cleaning done: about {} bytes freed", v["freed_bytes"]));
+    // Two numbers on purpose: the disk space freed, and what the disk budget really got back (only charged paths it deleted).
+    let freed = v["freed_bytes"].as_u64().unwrap_or(0);
+    let refunded = v["budget_given_back_bytes"].as_u64().unwrap_or(0);
+    let paths = v["budget_given_back_paths"].as_array().map_or(0, |a| a.len());
+    app.log(&handle, "info", "cache", format!("Cleaning done: about {freed} bytes freed, {refunded} bytes given back to the disk budget ({paths} charged paths)"));
     Ok(v)
 }
 

@@ -273,9 +273,12 @@ These hold for every command and cannot be switched off from the command line.
 
 - **`PLINTH_MAX_NEW_BYTES`** is a hard cap on new bytes one library may add, counted over all its runs (a plain number of bytes such as `5000000000`; `5GB` is rejected, never read as "no limit"). A download,
   an engine install or update, or a conversion that would pass it is refused before it starts (exit 2, `budget_exceeded`).
-  The desktop app reads the same number with the same meaning, from `<library>/.budget.json`. Bytes Plinth deletes itself (a
-  cleanup, a failed step) are given back; bytes deleted in Explorer are not, so a refusal says to delete that ledger file to
-  start a new budget. `--dry-run` shows `guards.budget` with what is left.
+  The desktop app reads the same number with the same meaning, from `<library>/.budget.json`, which also records the paths
+  Plinth charged (the store blob of a download, the folder of a conversion). Bytes are given back only for a charged path that
+  Plinth itself deletes and that really leaves the disk (the cache page's cleanup, or a failed step that deletes its output); a
+  file that was in the library before the ledger existed, an untracked store temp file, or anything else this ledger never
+  charged frees space but gives no room back. Bytes deleted in Explorer are not noticed, so a refusal says to delete that ledger
+  file to start a new budget. `--dry-run` shows `guards.budget` with what is left.
 - **Free space.** A write needs its size plus a reserve (512 MiB) free on the drive. `--dry-run` reports it
   as `guards.disk`.
 - **Never converts by itself.** Only `engine prepare` converts, and only when you run it. `run`, `serve` and
