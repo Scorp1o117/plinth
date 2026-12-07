@@ -1253,6 +1253,9 @@ impl EngineAdapter for NeedsConversion {
     fn discover_existing(&self) -> Vec<FoundBuild> {
         self.inner.discover_existing()
     }
+    fn discover_existing_readonly(&self) -> Vec<FoundBuild> {
+        self.inner.discover_existing_readonly()
+    }
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
         self.inner.recommend_build(hw)
     }
@@ -1276,6 +1279,9 @@ impl EngineAdapter for NeedsConversion {
     fn prepare(&self, plan: &PrepPlan, sink: &dyn plinth_engines::adapter::Progress) -> Result<Prepared> {
         self.prepared.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.prepare(plan, sink)
+    }
+    fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
+        self.inner.prepared_readonly(plan)
     }
     fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
         self.inner.launch_spec(prepared, preset, hw)

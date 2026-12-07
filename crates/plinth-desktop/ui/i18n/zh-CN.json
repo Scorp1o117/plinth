@@ -997,6 +997,7 @@
   "msg.plan_step_check": "确认空间、来源和已有文件",
   "msg.plan_step_check_q4": "确认引擎只用于已验证的模型、空间够用",
   "msg.plan_step_convert_reuse": "已有指纹一致的转换文件，直接复用",
+  "msg.plan_step_convert_recheck": "在 {path} 按当前规则重新校验已转换的文件（文件保留，不会再次转换），通过后即可开始",
   "msg.plan_step_convert_write": "{approx, select, true {（约）} other {}}写入约 {size, size} 到 {path}\\derived，期间可以取消",
   "msg.plan_step_dl_reuse": "文件已在库里，直接复用",
   "msg.plan_step_download": "下载 {size, size}，已有的相同文件直接复用",

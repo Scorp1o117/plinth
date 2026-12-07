@@ -494,6 +494,11 @@ impl EngineAdapter for StrataAdapter {
         out
     }
 
+    /// The scan reads the builds' receipts and never runs one: the same list, nothing executed.
+    fn discover_existing_readonly(&self) -> Vec<FoundBuild> {
+        self.discover_existing()
+    }
+
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
         (GATE.check(hw).0 != SupportLevel::Unsupported).then(|| BuildRef { engine: EngineId::Strata, version: ENGINE_VERSION.into(), backend: Backend::Cuda13 })
     }
@@ -612,13 +617,44 @@ impl EngineAdapter for StrataAdapter {
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
         let route = if qwen4::is_strata_native(plan.model.first()) { Route::Native } else { Route::Gguf };
-        let mut artifacts = std::collections::BTreeMap::new();
         // the PLE source first, so a model without one is refused before anything is read or converted
+        if route == Route::Gguf {
+            qwen4::gguf_ple_source(&plan.model)?;
+        }
+        // the files must be the ones the plan was approved for (a native pack by its pack, its PLE table and its tokenizer files),
+        // before anything is looked up, reused, read or converted
+        match route {
+            Route::Gguf => qwen4::check_approved_inputs(&self.library, plan)?,
+            Route::Native => qwen4::check_identity(plan, || qwen4::native_input_identity(&self.library, &plan.model))?,
+        }
+        // only a conversion that is not there yet runs; everything else is looked up by `prepared_readonly`
+        let missing = match route {
+            Route::Native => {
+                let inputs = Self::tokenizer_inputs_for(&plan.build, Some(&plan.model))?;
+                matches!(derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &inputs)?.1, Status::Missing)
+            }
+            Route::Gguf => matches!(self.gguf_status_for(&plan.build, &plan.model)?.1, Status::Missing),
+        };
+        if missing {
+            let job = match route {
+                Route::Native => self.native_tokenizer_job(&plan.build, &plan.model)?,
+                Route::Gguf => self.gguf_job(&plan.build, &plan.model)?,
+            };
+            // the same executor as every other conversion: the approved write cap, the free-space reserve and the disk budget
+            convert::run_capped(&self.library, &job, sink, plan.write_cap)?;
+        }
+        self.prepared_readonly(plan)
+    }
+
+    fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
+        let route = if qwen4::is_strata_native(plan.model.first()) { Route::Native } else { Route::Gguf };
+        let mut artifacts = std::collections::BTreeMap::new();
+        // the PLE source first, so a model without one is refused before anything is read
         let ple = match route {
             Route::Gguf => qwen4::gguf_ple_source(&plan.model)?,
             Route::Native => qwen4::native_ple(&plan.model),
         };
-        // the files must be the ones the plan was approved for, before anything is looked up, reused, read or converted
+        // the files must be the ones the plan was approved for, before anything is looked up or read
         match route {
             Route::Gguf => qwen4::check_approved_inputs(&self.library, plan)?,
             Route::Native => qwen4::check_identity(plan, || qwen4::native_input_identity(&self.library, &plan.model))?,
@@ -628,15 +664,15 @@ impl EngineAdapter for StrataAdapter {
             Route::Native => {
                 let inputs = Self::tokenizer_inputs_for(&plan.build, Some(&plan.model))?;
                 let fp = inputs.fingerprint().map_err(|e| Error::Unsupported(e.to_string()))?;
-                let (mut dir, mut st) = derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &inputs)?;
-                if matches!(st, Status::Missing) {
-                    // the same executor as every other conversion: the approved write cap, the free-space reserve and the disk budget
-                    dir = convert::run_capped(&self.library, &self.native_tokenizer_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
-                    st = derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &inputs)?.1;
-                }
+                let (dir, st) = derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &inputs)?;
                 match st {
                     Status::Fresh { .. } => {}
-                    Status::Missing => return Err(Error::Unsupported("The conversion finished but its stamp is not readable, so the files are not used.".into())),
+                    Status::Missing => {
+                        return Err(Error::Unsupported(format!(
+                            "The converted tokenizer is not in {} yet; it has to be made once (`plinth engine prepare`) before a start can use it. Nothing was converted.",
+                            dir.display()
+                        )))
+                    }
                     Status::Stale { changes } => {
                         return Err(Error::Unsupported(format!(
                             "The converted tokenizer in {} no longer matches its inputs ({}); it will not be used.",
@@ -649,11 +685,7 @@ impl EngineAdapter for StrataAdapter {
                 fp
             }
             Route::Gguf => {
-                let (mut dir, mut st) = self.gguf_status_for(&plan.build, &plan.model)?;
-                if matches!(st, Status::Missing) {
-                    dir = convert::run_capped(&self.library, &self.gguf_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
-                    st = self.gguf_status_for(&plan.build, &plan.model)?.1;
-                }
+                let (dir, st) = self.gguf_status_for(&plan.build, &plan.model)?;
                 match st {
                     Status::Fresh { fingerprint } => {
                         artifacts.insert("trunk".to_string(), dir.join("trunk40.gguf"));
@@ -662,7 +694,12 @@ impl EngineAdapter for StrataAdapter {
                         artifacts.insert("profile".to_string(), dir.join("expert-profile.bin"));
                         fingerprint
                     }
-                    Status::Missing => return Err(Error::Unsupported("The conversion finished but its stamp is not readable, so the files are not used.".into())),
+                    Status::Missing => {
+                        return Err(Error::Unsupported(format!(
+                            "The converted Strata trunk, pack and expert profile are not in {} yet; they have to be made once (`plinth engine prepare`) before a start can use them. Nothing was converted.",
+                            dir.display()
+                        )))
+                    }
                     Status::Stale { changes } => {
                         return Err(Error::Unsupported(format!(
                             "The converted Strata files in {} no longer match their inputs ({}); they will not be used.",

@@ -160,8 +160,59 @@ pub fn detect(dir: &Path, origin: &str) -> Option<FoundBuild> {
     })
 }
 
-/// Scans each folder and its direct sub-folders.
+/// The version of a build from what is on disk, without running it: the receipt an import writes (`engine.json`), else the
+/// release-style name of the folder (`llama-b12971-bin-win-cuda-12.4-x64`).
+fn version_from_disk(dir: &Path) -> Option<String> {
+    if let Some(j) = std::fs::read(dir.join(ENGINE_JSON)).ok().and_then(|b| serde_json::from_slice::<EngineJson>(&b).ok()) {
+        if !j.version.trim().is_empty() {
+            return Some(j.version);
+        }
+    }
+    let names = [dir.file_name(), dir.parent().and_then(Path::file_name)];
+    names.into_iter().flatten().find_map(|n| {
+        let name = n.to_string_lossy();
+        name.split(|c: char| !c.is_ascii_alphanumeric()).find_map(|t| {
+            let digits = t.strip_prefix(['b', 'B'])?;
+            (digits.len() >= 3 && digits.chars().all(|c| c.is_ascii_digit())).then(|| format!("b{digits}"))
+        })
+    })
+}
+
+/// Looks at one folder from what is on disk alone: the executable's name, the receipt or the release-style folder name for the
+/// version, the runtime DLLs for the backend. It runs nothing.
+pub fn detect_static(dir: &Path, origin: &str) -> Option<FoundBuild> {
+    let exe = dir.join(SERVER_EXE);
+    if !exe.is_file() {
+        return None;
+    }
+    Some(FoundBuild {
+        engine: EngineId::LlamaCpp,
+        version: version_from_disk(dir).unwrap_or_else(|| UNKNOWN_VERSION.to_string()),
+        backend: backend_of(dir),
+        root: dir.to_path_buf(),
+        server_exe: exe,
+        commit: None,
+        origin: origin.to_string(),
+        size_bytes: dir_size(dir),
+        components: Default::default(),
+    })
+}
+
+/// The version [`detect_static`] lists for a build whose receipt and folder name name none: only a real start or an import reads it,
+/// by running `llama-server --version` (a preview runs nothing).
+pub const UNKNOWN_VERSION: &str = "unknown";
+
+/// Scans each folder and its direct sub-folders, running each build it finds (`detect`).
 pub fn scan(dirs: &[(PathBuf, String)]) -> Vec<FoundBuild> {
+    scan_with(dirs, detect)
+}
+
+/// [`scan`] from what is on disk alone: no build is started ([`detect_static`]).
+pub fn scan_static(dirs: &[(PathBuf, String)]) -> Vec<FoundBuild> {
+    scan_with(dirs, detect_static)
+}
+
+fn scan_with(dirs: &[(PathBuf, String)], detect: impl Fn(&Path, &str) -> Option<FoundBuild>) -> Vec<FoundBuild> {
     let mut out: Vec<FoundBuild> = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut check = |d: &Path, origin: &str, out: &mut Vec<FoundBuild>| {

@@ -997,6 +997,7 @@
   "msg.plan_step_check": "Check space, sources and existing files",
   "msg.plan_step_check_q4": "Check that the engine is used only for a verified model and that there is enough space",
   "msg.plan_step_convert_reuse": "A converted copy with the same fingerprint already exists and is reused",
+  "msg.plan_step_convert_recheck": "Check the converted files in {path} again under the current rule (they are kept, nothing is converted again), then start",
   "msg.plan_step_convert_write": "Write {approx, select, true {about } other {}}{size, size} to {path}\\derived. You can cancel while it runs",
   "msg.plan_step_dl_reuse": "The files are already in the library and are reused",
   "msg.plan_step_download": "Download {size, size}; identical files that are already there are reused",

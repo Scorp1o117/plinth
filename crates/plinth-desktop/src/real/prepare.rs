@@ -499,10 +499,14 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
     let file_name = model_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let install_bytes = qp.big.download_bytes;
     let write_bytes = qp.big.write_bytes;
-    let derived_ready = pj["derived"]["state"] == "ready" || (pj["derived"].is_null() && write_bytes == 0);
+    // The state and the steps left decide whether the convert step does anything; the bytes are only the cap and the text. An older-rule
+    // Basalt pack keeps its body, needs 0 new bytes and still has its checks run again.
+    let derived_ready = pj["derived"].is_null() || pj["derived"]["state"] == "ready";
     let id_s = app.next_id("plan");
-    let convert_detail = if write_bytes == 0 {
+    let convert_detail = if !qp.needs_prepare {
         m(Code::PlanStepConvertReuse)
+    } else if write_bytes == 0 {
+        mp(Code::PlanStepConvertRecheck, &[("path", json!(root.display().to_string()))])
     } else {
         mp(Code::PlanStepConvertWrite, &[("approx", json!(pj["write_exact"] != json!(true))), ("size", json!(write_bytes)), ("path", json!(root.display().to_string()))])
     };
@@ -511,7 +515,7 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
         "id": id_s, "repo": req.repo, "name": name, "file": file_name, "quant": quant, "engine": id.as_str(), "engine_name": qeng::label(id),
         "library_root": root.to_string_lossy(), "downloads": [{ "name": file_name, "size_gb": model_gb, "reuse": true }],
         "download_gb": gb(install_bytes), "reuse_gb": model_gb, "disk_needed_gb": gb(install_bytes + write_bytes), "free_gb": free.map(gb).unwrap_or(0.0),
-        "ok": problems.is_empty(), "problems": problems, "needs_convert": write_bytes > 0, "convert_ready": derived_ready, "verdict": verdict,
+        "ok": problems.is_empty(), "problems": problems, "needs_convert": qp.needs_prepare, "convert_ready": derived_ready, "verdict": verdict,
         "engine_install": q["engine_install"], "confirm": big_json, "q4": q,
         "steps": [
             { "key": "check", "label_key": "prepare.step.check", "detail": m(Code::PlanStepCheckQ4) },

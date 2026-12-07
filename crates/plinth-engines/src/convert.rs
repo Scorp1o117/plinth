@@ -1168,6 +1168,26 @@ mod tests {
         PathBuf::from("cmd.exe")
     }
 
+    /// The byte estimate never decides whether a preparation is carried out: a Basalt pack checked under an older rule keeps its body,
+    /// needs 0 new bytes and still has its checks run again, so its plan has work. `convert::plan` says the same with `missing` and the
+    /// steps it lists ([`DerivedPlan::conversion_steps`]).
+    #[test]
+    fn a_derived_plan_with_no_new_bytes_still_has_work_while_its_checks_are_left() {
+        let d = |state: &str, bytes: u64, steps: &[&str]| DerivedPlan {
+            dir: PathBuf::from("derived/x"),
+            fingerprint: "f".repeat(64),
+            state: state.into(),
+            needs_bytes: bytes,
+            write_exact: true,
+            written_bytes: 0,
+            free_bytes: None,
+            conversion_steps: steps.iter().map(|s| s.to_string()).collect(),
+        };
+        assert!(!d("ready", 0, &[]).work_left(), "a folder of the rule in force has nothing left");
+        assert!(d("missing", 0, &["run the checks again"]).work_left(), "0 new bytes, and its checks are still to do");
+        assert!(d("stale", 1, &[]).work_left(), "a folder that no longer matches its inputs is not used");
+    }
+
     #[test]
     fn the_memory_refusals_carry_the_parameters_their_codes_declare() {
         use plinth_core::msg::HasCode;

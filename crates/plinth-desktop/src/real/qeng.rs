@@ -246,6 +246,10 @@ pub fn ram_coded(id: EngineId, free: u64) -> Coded {
 pub struct QPlan {
     pub json: Value,
     pub big: Big,
+    /// Whether `prepare` has work to do for this plan: the derived folder's state and the steps left
+    /// ([`plinth_engines::types::DerivedPlan::work_left`]). The byte estimate never decides it — a Basalt pack that was checked under
+    /// an older rule keeps its body, needs 0 new bytes and still has its checks run again.
+    pub needs_prepare: bool,
 }
 
 /// The prepare plan for a Qwen4 engine. Blocking: call from `spawn_blocking`.
@@ -266,6 +270,7 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
     let mut steps: Vec<Value> = vec![];
     #[allow(unused_assignments)]
     let (mut write_bytes, mut derived_json) = (0u64, Value::Null);
+    let mut needs_prepare = false;
     // One coded warning for a model outside the verified set (worded by the UI in both languages) and the plain engine
     // warnings that give the details. None of them refuses the plan: the engine decides at start.
     let mut warnings: Vec<Value> = Vec::new();
@@ -283,6 +288,8 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         if let Some(d) = &plan.derived {
             let need = if d.state == "ready" { 0 } else { d.needs_bytes };
             write_bytes = need;
+            // the state and the steps decide whether there is work; the bytes are only the cap and the text
+            needs_prepare = d.work_left();
                         derived_json = json!({ "dir": d.dir.to_string_lossy(), "fingerprint": d.fingerprint, "state": d.state, "needs_bytes": d.needs_bytes, "write_exact": d.write_exact, "written_bytes": d.written_bytes, "free_bytes": d.free_bytes, "steps": d.conversion_steps });
         } else {
             write_bytes = plan.extra_disk_bytes;
@@ -290,6 +297,8 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
     } else {
         warnings.extend(sup.warnings.iter().skip(1).map(|w| json!(w)));
         write_bytes = estimated_write(&lib, id, &model);
+        // no build yet, so nothing can be planned: the estimate is the only sign of work, and the run plans again after the install
+        needs_prepare = write_bytes > 0;
         steps.push(if linkable { mp(Code::QengStepInstallLink, &[("engine", json!(label(id)))]) } else { mp(Code::QengStepInstallDl, &[("engine", json!(label(id))), ("size", json!(install_bytes))]) });
         steps.push(m(Code::QengStepSizesApprox));
     }
@@ -308,7 +317,7 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
     }
     let json = json!({
         "ram": ram,
-        "engine": id.as_str(), "engine_name": label(id), "needs_convert": write_bytes > 0 || !derived_json.is_null(),
+        "engine": id.as_str(), "engine_name": label(id), "needs_convert": needs_prepare,
         "support": { "level": level(sup.level), "reasons": sup.reasons },
         "engine_install": {
             "needed": installed.is_empty(), "label": if let Some(b) = installed.first() { format!("{} {}", label(id), b.build.version) } else { format!("{} {}", label(id), build_version(id)) },
@@ -323,7 +332,7 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         "inputs": inputs,
         "steps_detail": steps, "warnings": warnings, "problems": problems,
     });
-    Ok(QPlan { json, big })
+    Ok(QPlan { json, big, needs_prepare })
 }
 
 /// Progress that forwards events and answers `cancelled()` from the task controls.
@@ -513,50 +522,52 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         ev_err(&h, &task, "convert", &UiErr::new(r, &[]));
         return;
     }
-    let need_convert = qp.big.write_bytes > 0;
+    // What is left to do decides whether `prepare` runs — the derived folder's state and its steps, never the size estimate: an
+    // older-rule Basalt pack keeps its body, needs 0 new bytes and still has its checks run again.
+    let need_convert = qp.needs_prepare;
     if need_convert {
-        app.log(&h, "info", "prepare", format!("Converting for {}: about {:.1} GB into {}", name, gb(qp.big.write_bytes), qp.json["derived"]["dir"].as_str().unwrap_or("")));
-        let (a2, r2, m2, c2, h2, t2, approved2) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone(), approved.clone());
-        let res = tokio::task::spawn_blocking(move || -> Result<(), plinth_engines::Error> {
-            let a = make(&a2, &r2, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-            let model = model_files(&m2).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-            let sink = Sink {
-                ctl: c2,
-                f: move |e: &ProgressEvent| {
-                    ev(&h2, &t2, "convert", "running", json!({ "message": e.message.clone().unwrap_or_else(|| e.task.clone()), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
-                },
-            };
-            let plan = a.plan(&model, &LaunchOptions::default())?;
-            // The files must be the ones the user approved, by content. A file Plinth holds no digest for (it changed since it
-            // was read) is read once (the sink shows the file and its size), and its digest is then compared with the approved
-            // one. The plan is not used before that.
-            let mut plan = a.resolve_inputs(plan, &sink)?;
-            plinth_engines::qwen4::check_against_approved(&approved2, &plan)?;
-            // the conversion may not write more than the user approved, whatever its steps estimated
-            plan.write_cap = Some(write_cap);
-            a.prepare(&plan, &sink).map(|_| ())
-        })
-        .await;
-        match res {
-            Ok(Ok(())) => ev(&h, &task, "convert", "done", json!({ "pct": 1.0, "message": m(Code::QengConvertDone) })),
-            Ok(Err(plinth_engines::Error::Cancelled)) => return end_cancelled(&app, &h, &root, &task, "convert", &ctl),
-            Ok(Err(e)) => {
-                app.log(&h, "error", "prepare", format!("Conversion failed: {e}"));
-                ev_err(&h, &task, "convert", &errors::from_engines(&e));
-                    return;
-            }
-            Err(e) => {
-                ev_err(&h, &task, "convert", &ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]));
+        app.log(
+            &h,
+            "info",
+            "prepare",
+            if qp.big.write_bytes > 0 {
+                format!("Converting for {}: about {:.1} GB into {}", name, gb(qp.big.write_bytes), qp.json["derived"]["dir"].as_str().unwrap_or(""))
+            } else {
+                format!("Checking the converted files of {} again under the current rule, in {} (the files are kept; nothing is converted again)", name, qp.json["derived"]["dir"].as_str().unwrap_or(""))
+            },
+        );
+    }
+    let (a2, r2, m2, c2, h2, t2, approved2) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone(), approved.clone());
+    let res = tokio::task::spawn_blocking(move || -> Result<bool, plinth_engines::Error> {
+        let sink = Sink {
+            ctl: c2,
+            f: move |e: &ProgressEvent| {
+                ev(&h2, &t2, "convert", "running", json!({ "message": e.message.clone().unwrap_or_else(|| e.task.clone()), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
+            },
+        };
+        prepare_step(&a2, &r2, id, &m2, &approved2, write_cap, &sink)
+    })
+    .await;
+    match res {
+        Ok(Ok(true)) => ev(&h, &task, "convert", "done", json!({ "pct": 1.0, "message": m(Code::QengConvertDone) })),
+        Ok(Ok(false)) => {
+            // nothing is converted and what is reused is only the one that belongs to these files: they are still the approved ones
+            if let Err(u) = held(&root, &model_path, &approved).await {
+                ev_err(&h, &task, "convert", &u);
                 return;
             }
+            ev(&h, &task, "convert", "skipped", json!({ "message": m(Code::QengConvertReuse) }));
         }
-    } else {
-        // nothing is converted, and what is reused is only the one that belongs to these files: they are still the approved ones
-        if let Err(u) = held(&root, &model_path, &approved).await {
-            ev_err(&h, &task, "convert", &u);
+        Ok(Err(plinth_engines::Error::Cancelled)) => return end_cancelled(&app, &h, &root, &task, "convert", &ctl),
+        Ok(Err(e)) => {
+            app.log(&h, "error", "prepare", format!("Conversion failed: {e}"));
+            ev_err(&h, &task, "convert", &errors::from_engines(&e));
             return;
         }
-        ev(&h, &task, "convert", "skipped", json!({ "message": m(Code::QengConvertReuse) }));
+        Err(e) => {
+            ev_err(&h, &task, "convert", &ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]));
+            return;
+        }
     }
 
     // 4. launch
@@ -576,6 +587,36 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
 async fn held(root: &Path, model_path: &Path, approved: &plinth_engines::types::InputIdentity) -> Result<(), UiErr> {
     let (r, p, a) = (root.to_path_buf(), model_path.to_path_buf(), approved.clone());
     tokio::task::spawn_blocking(move || hold_to_approved(&r, &p, Some(&a))).await.map_err(|e| ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]))?
+}
+
+/// The convert step of a run, blocking. Plans again now that a build exists, reads the model files Plinth has no digest for (the sink
+/// shows them) and holds them to the identity the user approved; then carries the plan out **when there is work to do** — the derived
+/// folder's state and its steps ([`plinth_engines::types::DerivedPlan::work_left`]), never the byte count: a Basalt pack checked under an
+/// older rule keeps its body, needs 0 new bytes and still has its checks run again. Returns whether `prepare` ran.
+pub(crate) fn prepare_step(
+    app: &Arc<App>,
+    root: &Path,
+    id: EngineId,
+    model_path: &Path,
+    approved: &plinth_engines::types::InputIdentity,
+    write_cap: u64,
+    sink: &dyn Progress,
+) -> Result<bool, plinth_engines::Error> {
+    let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    let model = model_files(model_path).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    let plan = a.plan(&model, &LaunchOptions::default())?;
+    // The files must be the ones the user approved, by content. A file Plinth holds no digest for (it changed since it was read) is
+    // read once (the sink shows the file and its size), and its digest is then compared with the approved one. The plan is not used
+    // before that.
+    let mut plan = a.resolve_inputs(plan, sink)?;
+    plinth_engines::qwen4::check_against_approved(approved, &plan)?;
+    if !plan.derived.as_ref().is_some_and(|d| d.work_left()) {
+        return Ok(false);
+    }
+    // the conversion (or the recheck of an older-rule pack) may not write more than the user approved, whatever its steps estimated
+    plan.write_cap = Some(write_cap);
+    a.prepare(&plan, sink)?;
+    Ok(true)
 }
 
 fn end_cancelled(app: &Arc<App>, h: &AppHandle, root: &Path, task: &str, step: &str, ctl: &TaskCtl) {
@@ -1130,5 +1171,144 @@ mod approved_identity_tests {
         let t = tempfile::tempdir().unwrap();
         let f = gguf(t.path(), "m.gguf", 1);
         assert_eq!(code(&hold_to_approved(t.path(), &f, None).unwrap_err()), Code::PlanInputsUnresolved);
+    }
+}
+
+// ---- a Basalt pack checked under an older rule needs 0 new bytes and is still checked again -------------------------------
+
+/// A pack whose stamp names no verify rule is planned as `missing` with 0 new bytes (the body is kept and only its checks are left).
+/// Both prepare modes must run those checks: the convert step is decided from the derived state and the steps left, never from the byte
+/// count. No engine is started and no model is converted: the checks are run by `examples/fake_python.rs` (plinth-engines), and only the
+/// pack's bytes and modification time are looked at.
+#[cfg(test)]
+mod old_rule_pack_tests {
+    use super::*;
+    use plinth_engines::basalt::{self, BasaltAdapter, CONVERTER_FILES, PACK_NAME};
+
+    /// A GGUF file with only a header (the three counts are zero) and `fill` after it.
+    fn gguf(dir: &Path, name: &str, fill: u8) -> PathBuf {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(vec![fill; 64]);
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    /// The stand-in Python a Basalt build's checks are run with (`crates/plinth-engines/examples/fake_python.rs`).
+    fn fake_python() -> PathBuf {
+        let me = std::env::current_exe().unwrap();
+        for a in me.ancestors().skip(1) {
+            let p = a.join("examples").join("fake_python.exe");
+            if p.is_file() {
+                return p;
+            }
+        }
+        panic!("fake_python.exe was not found above {}: run `cargo build --examples -p plinth-engines` first (cargo test -p plinth-engines builds it too)", me.display());
+    }
+
+    /// A library with the Basalt v0.7.0 build (whose Python is the stand-in) and a model, with a pack stamped the way an older build
+    /// left it: its files are there and the stamp names no verify rule.
+    fn library_with_an_old_rule_pack(t: &Path, python: &Path) -> (PathBuf, PathBuf) {
+        let root = t.join("lib");
+        let lib = EngLibrary::new(&root);
+        let build = lib.build_dir(EngineId::Basalt, "v0.7.0-cuda13");
+        std::fs::create_dir_all(build.join("src").join("bin")).unwrap();
+        std::fs::write(build.join("src").join("bin").join("basalt.exe"), b"exe").unwrap();
+        std::fs::create_dir_all(build.join("tools")).unwrap();
+        std::fs::write(build.join("tools").join("model_file.py"), "VERSION = 2\n").unwrap();
+        let conv = build.join("converter");
+        for f in CONVERTER_FILES {
+            let p = conv.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, format!("# {f}")).unwrap();
+        }
+        std::fs::write(
+            build.join("engine.json"),
+            json!({
+                "engine": "basalt", "version": "v0.7.0", "backend": "cuda13", "commit": null, "mode": "downloaded",
+                "server_exe": "src/bin/basalt.exe", "bin_dir": "src/bin",
+                "components": { "converter_dir": conv.to_string_lossy(), "python": python.to_string_lossy() },
+                "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let model = gguf(&t.join("m"), "m.gguf", 1);
+        // the files the plan is approved for are read once, as the plan page does before it shows the approval
+        let m = model_files(&model).unwrap_or_else(|u| panic!("{}", u.plain()));
+        resolve_model_for_approval(&root, &m, &plinth_engines::NoProgress).unwrap_or_else(|u| panic!("{}", u.plain()));
+        let a = BasaltAdapter::new(lib.clone());
+        let b = a.installed().into_iter().next().expect("the build is in the library");
+        let (dir, _) = a.pack_status_for(&b, &m).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack = dir.join(PACK_NAME);
+        let mut head = b"BASALTMF".to_vec();
+        head.extend(2u32.to_le_bytes());
+        head.extend([0u8; 52]);
+        std::fs::write(&pack, &head).unwrap();
+        // the stamp of a build that did not know the verify rule: its files are there, and its checks have to run again
+        plinth_core::fingerprint::write_stamp(&dir, &a.pack_inputs_for(&b, &m).unwrap_or_else(|e| panic!("{e}")), &[pack]).unwrap();
+        assert!(!basalt::pack_verified(&dir), "a stamp without the rule is not a pack the current checks accepted");
+        (root, model)
+    }
+
+    fn facts() -> HardwareFacts {
+        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None }
+    }
+
+    /// `(bytes, modification time)` of the pack of this model: the body must be the same file after the checks, not a converted one.
+    fn pack_body(root: &Path, model_path: &Path) -> (Vec<u8>, std::time::SystemTime) {
+        let lib = EngLibrary::new(root);
+        let a = BasaltAdapter::new(lib);
+        let b = a.installed().into_iter().next().expect("the build");
+        let m = model_files(model_path).unwrap_or_else(|u| panic!("{}", u.plain()));
+        let dir = a.pack_status_for(&b, &m).unwrap_or_else(|e| panic!("{e}")).0;
+        let pack = dir.join(PACK_NAME);
+        (std::fs::read(&pack).unwrap(), std::fs::metadata(&pack).unwrap().modified().unwrap())
+    }
+
+    #[test]
+    fn both_prepare_modes_check_an_old_rule_pack_again_without_touching_its_body() {
+        let python = fake_python();
+        for mode in ["prepare_only", "prepare_and_start"] {
+            let t = tempfile::tempdir().unwrap();
+            let (root, model) = library_with_an_old_rule_pack(t.path(), &python);
+            let app = std::sync::Arc::new(App::for_test(&root));
+            let before = pack_body(&root, &model);
+            // the plan the person approves: the checks are left (0 new bytes), so the conversion step has work
+            let q = plan_blocking(&app, &root, EngineId::Basalt, &model, &facts(), None).unwrap_or_else(|u| panic!("{}", u.plain()));
+            assert_eq!(q.big.write_bytes, 0, "{mode}: an older-rule pack needs no new bytes: {}", q.json);
+            assert_eq!(q.json["derived"]["state"], "missing", "{mode}: {}", q.json);
+            assert!(q.needs_prepare, "{mode}: the state and the steps say there is work, not the byte count: {}", q.json);
+            assert_eq!(q.json["needs_convert"], json!(true), "{mode}: {}", q.json);
+            // a start does not begin the checks itself: the pack is not a result until they ran
+            let e = ready_or_explain(&app, &root, EngineId::Basalt, &model).unwrap_err();
+            assert_eq!(e.coded.code, Code::QengNeedsConvert, "{mode}: {}", e.plain());
+            let approved = check_approvable(&json!({ "q4": q.json.clone() }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));
+            // the convert step of both modes: the same plan, the same cap, the same work decision
+            let worked = prepare_step(&app, &root, EngineId::Basalt, &model, &approved, approved_write_cap(&q.json), &plinth_engines::NoProgress)
+                .unwrap_or_else(|e| panic!("{mode}: {e}"));
+            assert!(worked, "{mode}: the checks ran, although the plan needs 0 new bytes");
+            // the pack is stamped under the rule in force, and its body is the same file
+            let lib = EngLibrary::new(&root);
+            let a = BasaltAdapter::new(lib);
+            let b = a.installed().into_iter().next().expect("the build");
+            let m = model_files(&model).unwrap_or_else(|u| panic!("{}", u.plain()));
+            let dir = a.pack_status_for(&b, &m).unwrap_or_else(|e| panic!("{e}")).0;
+            assert!(basalt::pack_verified(&dir), "{mode}: the stamp names the rule in force");
+            assert_eq!(pack_body(&root, &model), before, "{mode}: the pack's bytes and modification time are unchanged");
+            // the start check both modes need passes now, and the plan has nothing left to do
+            ready_or_explain(&app, &root, EngineId::Basalt, &model).unwrap_or_else(|u| panic!("{mode}: {}", u.plain()));
+            let again = plan_blocking(&app, &root, EngineId::Basalt, &model, &facts(), None).unwrap_or_else(|u| panic!("{}", u.plain()));
+            assert!(again.json["derived"].is_null() && !again.needs_prepare, "{mode}: {}", again.json);
+            // running the convert step again does nothing
+            let approved = check_approvable(&json!({ "q4": again.json.clone() }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));
+            assert!(!prepare_step(&app, &root, EngineId::Basalt, &model, &approved, approved_write_cap(&again.json), &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{mode}: {e}")));
+        }
     }
 }

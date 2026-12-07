@@ -48,6 +48,12 @@ pub trait EngineAdapter: Send + Sync {
     /// Read-only scan of the known places an existing build may live.
     fn discover_existing(&self) -> Vec<FoundBuild>;
 
+    /// The same scan, with no program run: an external build is listed by its path and what is already on disk (the files' names, a
+    /// receipt, a release-style folder name), never by starting it. A preview (`plinth run --dry-run`) uses this, so that nothing of
+    /// a build is executed before the user agrees to import it or to start it; a real start and an import may probe it (a
+    /// `llama-server --version`, which is how a llama.cpp build without a receipt gets its version).
+    fn discover_existing_readonly(&self) -> Vec<FoundBuild>;
+
     /// Added to the ADR: the build Plinth would install for this PC (pinned asset choice).
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef>;
 
@@ -91,8 +97,22 @@ pub trait EngineAdapter: Send + Sync {
     /// only while the files still have it, see [`PrepPlan::input_identity`].
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared>;
 
+    /// The result a start would use, read from the files that are already there: the derived folder's stamp and files are checked
+    /// read-only, and nothing is made — no program runs, no folder and no lock is created. `Err` names what is missing or no longer
+    /// matches, so a preview can say why it is not ready. A preview calls this instead of [`prepare`](Self::prepare), which may
+    /// convert.
+    fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared>;
+
     /// The exact command line for a prepared model.
     fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec;
+
+    /// [`launch_spec`](Self::launch_spec) for a preview: the command line a start would use, decided from `hw` alone. It runs no
+    /// program of the engine (no device probe) and writes nothing; `probes` says what a real start would find out by running the
+    /// engine's program, and what this preview therefore left undecided. Default: nothing to probe, the same spec as
+    /// [`launch_spec`](Self::launch_spec).
+    fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
+        LaunchPreview { spec: self.launch_spec(prepared, preset, hw), probes: Vec::new() }
+    }
 
     /// Plain-language remarks about this launch on this PC (for example "only 2 GB of RAM is free,
     /// so part of the model is read from disk"). Default: none.

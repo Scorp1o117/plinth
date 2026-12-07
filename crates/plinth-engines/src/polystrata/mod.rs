@@ -312,6 +312,11 @@ impl EngineAdapter for PolyStrataAdapter {
         out
     }
 
+    /// The scan reads the builds' receipts and never runs one: the same list, nothing executed.
+    fn discover_existing_readonly(&self) -> Vec<FoundBuild> {
+        self.discover_existing()
+    }
+
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
         (GATE.check(hw).0 != SupportLevel::Unsupported).then(|| BuildRef { engine: EngineId::Polystrata, version: ENGINE_VERSION.into(), backend: Backend::Cuda13 })
     }
@@ -383,14 +388,25 @@ impl EngineAdapter for PolyStrataAdapter {
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
         // the files must be the ones the plan was approved for, before any derived folder is looked up or reused
         qwen4::check_approved_inputs(&self.library, plan)?;
-        let (mut dir, mut st) = self.tokenizer_status_for(&plan.build, &plan.model)?;
-        if matches!(st, Status::Missing) {
-            dir = convert::run_capped(&self.library, &self.tokenizer_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
-            st = self.tokenizer_status_for(&plan.build, &plan.model)?.1;
+        // only a tokenizer that is not there yet is converted; everything else is looked up by `prepared_readonly`
+        if matches!(self.tokenizer_status_for(&plan.build, &plan.model)?.1, Status::Missing) {
+            convert::run_capped(&self.library, &self.tokenizer_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
         }
+        self.prepared_readonly(plan)
+    }
+
+    fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
+        // the files must be the ones the plan was approved for, before any derived folder is looked up or read
+        qwen4::check_approved_inputs(&self.library, plan)?;
+        let (dir, st) = self.tokenizer_status_for(&plan.build, &plan.model)?;
         let fingerprint = match st {
             Status::Fresh { fingerprint } => fingerprint,
-            Status::Missing => return Err(Error::Unsupported("The conversion finished but its stamp is not readable, so the tokenizer is not used.".into())),
+            Status::Missing => {
+                return Err(Error::Unsupported(format!(
+                    "The converted tokenizer is not in {} yet; it has to be made once (`plinth engine prepare`) before a start can use it. Nothing was converted.",
+                    dir.display()
+                )))
+            }
             Status::Stale { changes } => {
                 return Err(Error::Unsupported(format!(
                     "The PolyStrata tokenizer folder in {} no longer matches its inputs ({}); it will not be used.",
