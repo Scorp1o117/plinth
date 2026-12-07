@@ -20,6 +20,9 @@
 //!   `{"mode": "file", "file": "<model id>"}`, a projector anywhere below `<library>/models` (see [`crate::vision`]).
 //! * **`profiles`**: named sets of launch options on top of the engine's presets (Balanced, Long context, Low
 //!   video memory). `default_profile` is the one a plain load or an auto-load uses.
+//! * **`basalt_down_experts`** (`as_is`, `q5_1` or `q8_0`): how Basalt's requantize step treats this file's Q5_K down experts when it
+//!   converts it for Basalt. `as_is` leaves them as they are (the engine's device-planned MoE tail stays off for those layers); the
+//!   other two switch it on and add error. Absent: [`crate::basalt::requant::DEFAULT_DOWN_CHOICE`], which the evidence measured.
 //!
 //! The file is checked whenever it is read and before it is written: a newer `schema` than this version knows,
 //! bad profile names, out-of-range numbers and ids that leave the library are refused with a plain message. An
@@ -132,6 +135,10 @@ pub struct ModelMeta {
     /// The profile a load without an explicit choice uses. Must be one of `profiles`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_profile: Option<String>,
+    /// How Basalt's requantize step treats the Q5_K down experts of this file when it converts it (`as_is`, `q5_1`, `q8_0`). `None`
+    /// is the default choice; it decides how good and how big the pack is, never whether the model runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basalt_down_experts: Option<crate::basalt::requant::DownChoice>,
 }
 
 fn has_control(s: &str) -> bool {
@@ -579,6 +586,23 @@ mod tests {
         assert_eq!(raw["models"]["m-Q4_K_M.gguf"]["auto_load"], "maybe", "the bad entry is kept for the user to fix");
         let all = read_dir_entries(file.parent().unwrap());
         assert!(all["m-Q4_K_M.gguf"].is_err() && all["b.gguf"].is_ok());
+    }
+
+    #[test]
+    fn the_basalt_down_expert_choice_is_read_and_kept_when_another_setting_is_saved() {
+        let (d, lib) = lib_with(&[M]);
+        let s = ModelStore::new(&lib);
+        let file = d.path().join("models/o/r/main").join(FILE_NAME);
+        let name = M.rsplit('/').next().unwrap();
+        std::fs::write(&file, format!(r#"{{"schema":1,"models":{{"{name}":{{"basalt_down_experts":"q5_1"}}}}}}"#)).unwrap();
+        assert_eq!(s.get(M).unwrap().basalt_down_experts, Some(crate::basalt::requant::DownChoice::Q5_1));
+        // a known field: saving another setting rewrites the entry and keeps this one
+        s.set_auto_load(M, AutoLoadPolicy::Allow).unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["models"][name]["basalt_down_experts"], "q5_1");
+        // and the default file (no entry) has no choice, so the step's default is used
+        std::fs::write(&file, br#"{"schema":1,"models":{}}"#).unwrap();
+        assert_eq!(s.get(M).unwrap().basalt_down_experts, None);
     }
 
     #[test]

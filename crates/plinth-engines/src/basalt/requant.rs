@@ -11,9 +11,12 @@
 //! (`quantize_row_q8_0_ref`: scale = amax / 127, round half away from zero, scale stored as f16) or as Q5_1 (`quantize_row_q5_1_ref`:
 //! scale = (max - min) / 31 and the minimum, both stored as f16). Nothing else in the file is touched.
 //!
-//! Q8_0 and Q5_1 are both implemented and both measured; [`DOWN_ENCODING`] is the one the step writes. The target is chosen per tensor
-//! from the GGUF header: the preferred encoding when the layer's gate/up format has a kernel pair for it, else the other one (Q5_1
-//! down exists next to IQ gate/up formats only in part of `DM_PAIRS`, Q8_0 down next to Q4_K, Q5_K and Q6_K).
+//! Q8_0 and Q5_1 are both implemented and both measured ([`DEFAULT_DOWN_CHOICE`], the measured trade-off in its doc comment). The
+//! Q6_K downs are always re-encoded as Q8_0: the engine's start check refuses a Q6_K down with every gate/up format it has a pair
+//! for, so the pack would not load at all. The Q5_K downs only switch the device-planned tail on, so a model chooses what happens to
+//! them in its `plinth.model.json` ([`DownChoice`]): as they are (`AsIs`, the pack stays small and the tail stays off), or Q5_1 /
+//! Q8_0. The target is decided per tensor from the GGUF header, and a layer whose gate/up has no pair for the chosen format falls
+//! back to Q8_0 (Q5_1 down exists next to IQ gate/up formats only in part of `DM_PAIRS`, Q8_0 down next to Q4_K, Q5_K and Q6_K).
 //!
 //! The result goes to a side file next to the pack being made (`requant-<key>.bin`) with an index (`requant.json`) that the trunk
 //! adapter reads: it shows these tensors to the pinned converter at the side file's offsets and types. No copy of the GGUF is made,
@@ -87,19 +90,20 @@ pub const TABLE_V07: PairTable = PairTable {
 impl PairTable {
     /// The table as text, hashed into the pack identity together with [`STEP_VERSION`] and [`code_digest`].
     pub fn identity_text(&self) -> String {
-        self.identity_text_with(code_digest())
+        self.identity_text_with(code_digest(), DEFAULT_DOWN_CHOICE)
     }
 
-    /// [`identity_text`](Self::identity_text) for a given digest of the step's code (tests change it to show that a changed
-    /// implementation changes the identity).
-    pub fn identity_text_with(&self, code: &str) -> String {
+    /// [`identity_text`](Self::identity_text) for a given digest of the step's code and a given choice (tests change them to show
+    /// that a changed implementation or another choice changes the identity).
+    pub fn identity_text_with(&self, code: &str, choice: DownChoice) -> String {
         let pairs: Vec<String> = self.pairs.iter().map(|(g, d)| format!("{g}/{d}")).collect();
         let downs: Vec<String> = self.downs.iter().map(|d| d.to_string()).collect();
         format!(
-            "plinth-requant {STEP_VERSION} code {code}\nthe down tensor of a layer whose type the device-planned MoE tail does not read ({}) is re-encoded as {} when the layer's gate/up has a kernel pair for it, else as {}\n{}\n{}\n{}",
+            "plinth-requant {STEP_VERSION} code {code}\nthe down tensor of a layer whose type the device-planned MoE tail does not read ({}) is re-encoded: a Q6_K one as Q8_0 (the engine refuses it at start); a Q5_K one as {} (the model's choice, default {}), or as {} when its gate/up has no kernel pair for that; a type the tail reads is left as it is\n{}\n{}\n{}",
             downs.join(" "),
-            DOWN_ENCODING.name(),
-            DOWN_ENCODING.other().name(),
+            choice.text(),
+            DEFAULT_DOWN_CHOICE.text(),
+            DownEncoding::Q8_0.name(),
             self.versions,
             self.source,
             pairs.join(" ")
@@ -120,7 +124,7 @@ impl PairTable {
     }
 
     /// What this step does with one layer: nothing, a down tensor to re-encode as `target`, or no fix.
-    pub fn decide(&self, gate: u32, up: u32, down: u32) -> LayerFix {
+    pub fn decide(&self, gate: u32, up: u32, down: u32, choice: DownChoice) -> LayerFix {
         // a Q6_K gate/up expert is refused at the engine's start check (`qfn_run.cpp`) unless its pair is covered, and this step
         // cannot change a gate/up tensor
         if (gate == GGML_Q6_K || up == GGML_Q6_K) && !(gate == up && self.covered(gate, down)) {
@@ -134,8 +138,17 @@ impl PairTable {
         if gate != up || !self.gate_up_covered(gate) || source_block(down).is_none() {
             return LayerFix::Unfixable;
         }
-        // the preferred encoding when this gate/up has a pair for it, else the other one
-        for target in [DOWN_ENCODING, DOWN_ENCODING.other()] {
+        let target = match down {
+            // the engine refuses a Q6_K down at start: it has to become a format the tail reads, next to this gate/up
+            GGML_Q6_K => DownEncoding::Q8_0,
+            // the Q5_K downs only turn the device-planned tail on, and the model chooses whether to pay for that
+            _ => match choice {
+                DownChoice::AsIs => return LayerFix::None,
+                DownChoice::Q5_1 => DownEncoding::Q5_1,
+                DownChoice::Q8_0 => DownEncoding::Q8_0,
+            },
+        };
+        for target in [target, target.other()] {
             if self.covered(gate, target.ggml_type()) {
                 return LayerFix::DownTo(target);
             }
@@ -180,22 +193,73 @@ impl DownEncoding {
         }
     }
 
-    /// The other one: what the step writes when the layer's gate/up has no pair for [`DOWN_ENCODING`].
+    /// The other one: what the step writes when the layer's gate/up has no pair for the chosen one.
     pub const fn other(self) -> DownEncoding {
         match self {
             DownEncoding::Q8_0 => DownEncoding::Q5_1,
             DownEncoding::Q5_1 => DownEncoding::Q8_0,
         }
     }
+
+    /// The choice that writes this format, for the `plinth.model.json` value.
+    pub const fn choice(self) -> DownChoice {
+        match self {
+            DownEncoding::Q8_0 => DownChoice::Q8_0,
+            DownEncoding::Q5_1 => DownChoice::Q5_1,
+        }
+    }
 }
 
-/// The format this step writes when the layer's gate/up format has a kernel pair for it.
+/// What happens to the Q5_K down experts of a GGUF converted for Basalt: the ones that only switch the device-planned MoE tail on
+/// (the Q6_K downs are always re-encoded as Q8_0, because the engine refuses them at start).
 ///
-/// Measured on the real L0-L15 Q5_K down tensors of the SC117 file (all 16, 4.3 G values; `docs/evidence/basalt-official-vs-ours`):
-/// relative RMS error 0.5567 % as Q8_0 and 2.6333 % as Q5_1, 4.7 times as much. That is more than twice, so Q8_0 it is: it keeps
-/// 8.5 bits per weight against 6.56 for Q5_K, where Q5_1 would keep 6. The pack grows by about 1.6 GB, and the engine's own RAM plan
-/// decides how much of it stays resident.
-pub const DOWN_ENCODING: DownEncoding = DownEncoding::Q8_0;
+/// A model sets this in its `plinth.model.json` (`"basalt_down_experts"`); [`DEFAULT_DOWN_CHOICE`] is what it gets otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownChoice {
+    /// Leave them as the file has them: the pack stays the size it was before this step, and the device-planned MoE tail stays off
+    /// for the layers that have them (the engine runs its slower host-planned tail).
+    AsIs,
+    /// Re-encode them as Q5_1: the tail on, almost no growth (about 6 bits per weight), 4.6 times the added error of Q8_0.
+    Q5_1,
+    /// Re-encode them as Q8_0: the tail on, the least added error, about 1.6 GB bigger for the 16 layers of the SC117 file.
+    Q8_0,
+}
+
+impl DownChoice {
+    /// The text the pack identity carries: the choice is part of what makes a pack the pack it is.
+    pub const fn text(self) -> &'static str {
+        match self {
+            DownChoice::AsIs => "left as they are",
+            DownChoice::Q5_1 => "Q5_1",
+            DownChoice::Q8_0 => "Q8_0",
+        }
+    }
+
+    /// The format the choice writes, or nothing for [`DownChoice::AsIs`].
+    pub const fn encoding(self) -> Option<DownEncoding> {
+        match self {
+            DownChoice::AsIs => None,
+            DownChoice::Q5_1 => Some(DownEncoding::Q5_1),
+            DownChoice::Q8_0 => Some(DownEncoding::Q8_0),
+        }
+    }
+}
+
+/// The choice a model gets when its `plinth.model.json` says nothing.
+///
+/// Decided by measurement on this PC (`docs/evidence/basalt-official-vs-ours`, "Round 7"): Q5_1 turns the device-planned MoE tail
+/// on for the 16 Q5_K layers at almost no growth, and its decode is measured against the pack that leaves the Q5_K downs as they
+/// are; Q8_0 costs 1.61 GB more and does not fit this 32 GB PC. The error Q5_1 adds over Q8_0 on those tensors is 2.6333 % against
+/// 0.5567 % relative RMS (4.64 times).
+pub const DEFAULT_DOWN_CHOICE: DownChoice = DownChoice::Q5_1;
+
+impl Default for DownChoice {
+    fn default() -> Self {
+        DEFAULT_DOWN_CHOICE
+    }
+}
+
 
 /// The elements and the bytes of one source block, for the types the encoders read.
 pub fn source_block(ggml_type: u32) -> Option<(usize, usize)> {
@@ -580,8 +644,9 @@ pub fn expert_types(tables: &[TensorTable]) -> Vec<(u64, u32, u32, u32)> {
 /// nothing the device-planned MoE tail cannot read; an error when a layer has experts the engine refuses and this step cannot fix.
 ///
 /// `trunk` is the number of layers the pack keeps (the trunk), when the trunk adapter hides next-token layers: their experts are not
-/// in the pack, so re-encoding them would be wasted work and a side file the converter never reads.
-pub fn plan(version: &str, tables: &[TensorTable], trunk: Option<u64>) -> std::result::Result<Plan, String> {
+/// in the pack, so re-encoding them would be wasted work and a side file the converter never reads. `choice` is what happens to
+/// the Q5_K downs ([`DownChoice`]).
+pub fn plan(version: &str, tables: &[TensorTable], trunk: Option<u64>, choice: DownChoice) -> std::result::Result<Plan, String> {
     let Some(table) = table_for(version) else { return Ok(Plan::default()) };
     let mut p = Plan::default();
     for (layer, [g, u, d]) in layer_experts(tables) {
@@ -589,7 +654,7 @@ pub fn plan(version: &str, tables: &[TensorTable], trunk: Option<u64>) -> std::r
             continue;
         }
         let (Some((_, g, _)), Some((_, u, _)), Some((si, d, data_start))) = (g, u, d) else { continue };
-        match table.decide(g.ggml_type, u.ggml_type, d.ggml_type) {
+        match table.decide(g.ggml_type, u.ggml_type, d.ggml_type, choice) {
             LayerFix::None => {}
             LayerFix::Unfixable => {
                 return Err(format!(
@@ -655,9 +720,9 @@ pub struct IndexEntry {
 /// Name of the index file in the work folder.
 pub const INDEX_NAME: &str = "requant.json";
 
-/// The key of a side file: the pinned source hashes and this step's code and table.
-pub fn side_key(source_sha256: &[&str], table: &PairTable) -> String {
-    let mut text = table.identity_text();
+/// The key of a side file: the pinned source hashes and this step's code, table and choice.
+pub fn side_key(source_sha256: &[&str], table: &PairTable, choice: DownChoice) -> String {
+    let mut text = table.identity_text_with(code_digest(), choice);
     for s in source_sha256 {
         text.push('\n');
         text.push_str(s);
@@ -796,6 +861,7 @@ pub fn remove_side_files(dir: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::basalt::requant::DownChoice::{AsIs, Q5_1, Q8_0};
     use crate::gguf::testutil::Builder;
 
     struct Fixture {
@@ -1038,30 +1104,44 @@ mod tests {
         for d in [13u32, 14, 12, 19] {
             assert!(!t.down_covered(d), "{d}");
         }
-        // the SC117 file: Q4_K/Q4_K/Q5_K, Q4_K/Q4_K/Q6_K, Q5_K/Q5_K/Q6_K, and the next-token layer Q5_K/Q5_K/Q5_K
-        assert_eq!(t.decide(12, 12, 13), LayerFix::DownTo(DownEncoding::Q8_0));
-        assert_eq!(t.decide(12, 12, 14), LayerFix::DownTo(DownEncoding::Q8_0));
-        assert_eq!(t.decide(13, 13, 14), LayerFix::DownTo(DownEncoding::Q8_0));
-        // Q8_0 is covered next to Q4_K, Q5_K and Q6_K gate/up; a Q5_K gate/up with a Q5_K down is re-encoded too
-        assert_eq!(t.decide(13, 13, 13), LayerFix::DownTo(DownEncoding::Q8_0));
+        // the SC117 file: Q4_K/Q4_K/Q5_K (layers 0-15), Q4_K/Q4_K/Q6_K (16-23), Q5_K/Q5_K/Q6_K (24-39)
+        // a Q5_K down is what the model's choice decides: left alone, or Q5_1/Q8_0 (the pair (12, x) covers both)
+        assert_eq!(t.decide(12, 12, 13, AsIs), LayerFix::None);
+        assert_eq!(t.decide(12, 12, 13, Q5_1), LayerFix::DownTo(DownEncoding::Q5_1));
+        assert_eq!(t.decide(12, 12, 13, Q8_0), LayerFix::DownTo(DownEncoding::Q8_0));
+        // a Q6_K down cannot stay: the engine's start check refuses it with every covered gate/up, so it is Q8_0 whatever the choice
+        for choice in [AsIs, Q5_1, Q8_0] {
+            assert_eq!(t.decide(12, 12, 14, choice), LayerFix::DownTo(DownEncoding::Q8_0), "{choice:?}");
+            assert_eq!(t.decide(13, 13, 14, choice), LayerFix::DownTo(DownEncoding::Q8_0), "{choice:?}");
+        }
+        // Q5_K gate/up has no Q5_1 pair: the choice falls back to Q8_0 for it
+        assert_eq!(t.decide(13, 13, 13, AsIs), LayerFix::None);
+        assert_eq!(t.decide(13, 13, 13, Q5_1), LayerFix::DownTo(DownEncoding::Q8_0));
+        assert_eq!(t.decide(13, 13, 13, Q8_0), LayerFix::DownTo(DownEncoding::Q8_0));
         // a pair the engine covers is left alone, and so is a down type the tail reads
-        assert_eq!(t.decide(14, 14, 8), LayerFix::None);
-        assert_eq!(t.decide(12, 12, 8), LayerFix::None);
-        assert_eq!(t.decide(22, 16, 42), LayerFix::None, "a mixed gate/up layer the engine covers");
+        assert_eq!(t.decide(14, 14, 8, Q8_0), LayerFix::None);
+        assert_eq!(t.decide(12, 12, 8, Q5_1), LayerFix::None);
+        assert_eq!(t.decide(22, 16, 42, Q8_0), LayerFix::None, "a mixed gate/up layer the engine covers");
         // Q6_K gate/up, or a gate and up that differ, or a down this step cannot decode
-        assert_eq!(t.decide(14, 14, 14), LayerFix::Unfixable);
-        assert_eq!(t.decide(14, 14, 13), LayerFix::Unfixable);
-        assert_eq!(t.decide(12, 13, 14), LayerFix::Unfixable);
-        assert_eq!(t.decide(12, 12, 12), LayerFix::Unfixable, "Q4_K down: no encoder for it here");
+        assert_eq!(t.decide(14, 14, 14, Q8_0), LayerFix::Unfixable);
+        assert_eq!(t.decide(14, 14, 13, Q8_0), LayerFix::Unfixable);
+        assert_eq!(t.decide(12, 13, 14, Q8_0), LayerFix::Unfixable);
+        assert_eq!(t.decide(12, 12, 12, Q5_1), LayerFix::Unfixable, "Q4_K down: no encoder for it here");
         // a gate/up type that has no pair (IQ1_S is 19) is not made Q8_0 down
-        assert_eq!(t.decide(19, 19, 14), LayerFix::Unfixable);
+        assert_eq!(t.decide(19, 19, 14, Q8_0), LayerFix::Unfixable);
         // the target follows the pair: Q4_K gate/up has a pair for both, IQ4_XS (23) has one for Q8_0 and Q5_1
         assert!(t.covered(12, DownEncoding::Q5_1.ggml_type()) && t.covered(12, DownEncoding::Q8_0.ggml_type()));
         assert!(!t.covered(13, DownEncoding::Q5_1.ggml_type()), "Q5_K gate/up with Q5_1 down is not a covered pair");
         assert!(t.covered(13, DownEncoding::Q8_0.ggml_type()));
         assert!(t.identity_text().contains("12/8") && t.identity_text().contains("dec_moe.cuh:1065") && t.identity_text().contains("20 42 40 7 6 8"));
-        assert_ne!(side_key(&["a", "b"], t), side_key(&["a", "c"], t));
-        assert_eq!(side_key(&["a", "b"], t).len(), 16);
+        // the choice is part of the identity: two choices make two packs
+        assert!(t.identity_text().contains(DEFAULT_DOWN_CHOICE.text()));
+        assert_ne!(t.identity_text_with("A", AsIs), t.identity_text_with("A", Q5_1));
+        assert_ne!(t.identity_text_with("A", Q5_1), t.identity_text_with("A", Q8_0));
+        assert_ne!(t.identity_text_with("A", Q5_1), t.identity_text_with("B", Q5_1));
+        assert_ne!(side_key(&["a", "b"], t, Q5_1), side_key(&["a", "c"], t, Q5_1));
+        assert_ne!(side_key(&["a", "b"], t, Q5_1), side_key(&["a", "b"], t, AsIs));
+        assert_eq!(side_key(&["a", "b"], t, Q5_1).len(), 16);
     }
 
     /// A shard with expert tensors of the given (gate, up, down) types per layer; the data is bytes of the tensor's own type, and a
@@ -1111,28 +1191,35 @@ mod tests {
         let p = fake_shard(t.path(), "a.gguf", &[(12, 12, 13), (12, 12, 14), (13, 13, 14)]);
         let tables = vec![crate::gguf::read_tensor_table(&p).unwrap()];
         assert_eq!(expert_types(&tables), vec![(0, 12, 12, 13), (1, 12, 12, 14), (2, 13, 13, 14)]);
-        let p = plan("v0.7.1", &tables, None).unwrap();
+        let p = plan("v0.7.1", &tables, None, Q5_1).unwrap();
         assert_eq!(p.tensors.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["blk.0.ffn_down_exps.weight", "blk.1.ffn_down_exps.weight", "blk.2.ffn_down_exps.weight"]);
         // 4 Q5_K blocks (704 bytes) become 32 Q8_0 blocks (1088 bytes); 4 Q6_K blocks (840) likewise
-        assert_eq!((p.tensors[0].src_bytes, p.tensors[0].dst_bytes, p.tensors[0].source_type, p.tensors[0].target), (704, 1088, GGML_Q5_K, DownEncoding::Q8_0));
+        assert_eq!((p.tensors[0].src_bytes, p.tensors[0].dst_bytes, p.tensors[0].source_type, p.tensors[0].target), (704, 768, GGML_Q5_K, DownEncoding::Q5_1));
         assert_eq!((p.tensors[1].src_bytes, p.tensors[1].dst_bytes, p.tensors[1].source_type), (840, 1088, GGML_Q6_K));
-        assert_eq!((p.tensors[2].dst_offset, p.side_bytes, p.tensors[2].layer), (2176, 3264, 2));
+        assert_eq!((p.tensors[2].dst_offset, p.side_bytes, p.tensors[2].layer), (1856, 2944, 2));
         assert_eq!(p.tensors[0].src_offset, tables[0].data_start + 2 * 4 * 210);
         // the next-token layer is not in the pack: nothing to re-encode for it
-        let one = plan("v0.7.1", &tables, Some(1)).unwrap();
+        let one = plan("v0.7.1", &tables, Some(1), Q5_1).unwrap();
         assert_eq!(one.tensors.iter().map(|t| t.layer).collect::<Vec<_>>(), [0]);
-        assert!(plan("v0.7.1", &tables, Some(0)).unwrap().is_empty());
+        assert!(plan("v0.7.1", &tables, Some(0), Q5_1).unwrap().is_empty());
+        // left as they are: only the Q6_K downs are in the plan (layers 1 and 2), and nothing on the Q5_K layer
+        let kept = plan("v0.7.1", &tables, None, AsIs).unwrap();
+        assert_eq!(kept.tensors.iter().map(|t| t.layer).collect::<Vec<_>>(), [1, 2]);
+        assert!(kept.tensors.iter().all(|t| t.target == DownEncoding::Q8_0 && t.source_type == GGML_Q6_K));
+        // Q8_0 for everything: the Q5_K down becomes 1088 bytes too
+        let wide = plan("v0.7.1", &tables, None, Q8_0).unwrap();
+        assert!(wide.tensors.iter().all(|t| t.target == DownEncoding::Q8_0) && wide.side_bytes == 3264);
         // nothing for a build with no such check, nothing for a file whose down types the tail reads
-        assert!(super::plan("v0.6.2", &tables, None).unwrap().is_empty());
+        assert!(super::plan("v0.6.2", &tables, None, Q5_1).unwrap().is_empty());
         let q = fake_shard(t.path(), "b.gguf", &[(12, 12, 13), (12, 12, 8)]);
-        let only = super::plan("v0.7.1", &[crate::gguf::read_tensor_table(&q).unwrap()], None).unwrap();
+        let only = super::plan("v0.7.1", &[crate::gguf::read_tensor_table(&q).unwrap()], None, Q5_1).unwrap();
         assert_eq!(only.tensors.iter().map(|t| t.layer).collect::<Vec<_>>(), [0]);
         // a layer the step cannot fix is an error that names the layer
         let u = fake_shard(t.path(), "c.gguf", &[(12, 12, 13), (14, 14, 14)]);
-        let e = super::plan("v0.7.1", &[crate::gguf::read_tensor_table(&u).unwrap()], None).unwrap_err();
+        let e = super::plan("v0.7.1", &[crate::gguf::read_tensor_table(&u).unwrap()], None, Q5_1).unwrap_err();
         assert!(e.contains("layer 1") && e.contains("14/14/14"), "{e}");
         let v = fake_shard(t.path(), "d.gguf", &[(12, 12, 12)]);
-        let e = super::plan("v0.7.1", &[crate::gguf::read_tensor_table(&v).unwrap()], None).unwrap_err();
+        let e = super::plan("v0.7.1", &[crate::gguf::read_tensor_table(&v).unwrap()], None, Q5_1).unwrap_err();
         assert!(e.contains("12/12/12") && e.contains("Q5_K or Q6_K"), "{e}");
     }
 
@@ -1141,7 +1228,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = fake_shard(t.path(), "a.gguf", &[(12, 12, 13), (13, 13, 14)]);
         let tables = vec![crate::gguf::read_tensor_table(&p).unwrap()];
-        let pl = plan("v0.7.0", &tables, None).unwrap();
+        let pl = plan("v0.7.0", &tables, None, Q5_1).unwrap();
         let wrote = std::cell::Cell::new(0u64);
         let hooks = Hooks { cancelled: &|| false, progress: &|_, _, _| {}, wrote: &|n| { wrote.set(wrote.get() + n); Ok(()) } };
         let key = "0123456789abcdef";
@@ -1157,7 +1244,8 @@ mod tests {
             let mut want = vec![0u8; job.dst_bytes as usize];
             requant(job.source_type, job.target, src, &mut want);
             let e = &idx.tensors[&job.name];
-            assert_eq!((e.type_id, e.type_name.as_str(), e.offset, e.bytes), (8, "Q8_0", job.dst_offset, job.dst_bytes));
+            assert_eq!((e.type_id, e.type_name.as_str(), e.offset, e.bytes), (job.target.ggml_type(), job.target.name(), job.dst_offset, job.dst_bytes));
+            assert_eq!(e.source_type, if job.source_type == GGML_Q5_K { "Q5_K" } else { "Q6_K" });
             assert_eq!(&side[e.offset as usize..(e.offset + e.bytes) as usize], &want[..]);
         }
         assert_eq!((idx.tensors["blk.0.ffn_down_exps.weight"].source_type.as_str(), idx.tensors["blk.1.ffn_down_exps.weight"].source_type.as_str()), ("Q5_K", "Q6_K"));
@@ -1191,7 +1279,7 @@ mod tests {
         };
         let t = tempfile::tempdir().unwrap();
         let p = fake_shard(t.path(), "a.gguf", &[(12, 12, 13), (12, 12, 14), (12, 12, 8)]);
-        let pl = plan("v0.7.1", &[crate::gguf::read_tensor_table(&p).unwrap()], None).unwrap();
+        let pl = plan("v0.7.1", &[crate::gguf::read_tensor_table(&p).unwrap()], None, Q5_1).unwrap();
         let hooks = Hooks { cancelled: &|| false, progress: &|_, _, _| {}, wrote: &|_| Ok(()) };
         let work = t.path().join("work");
         std::fs::create_dir_all(work.join("steps")).unwrap();
@@ -1223,13 +1311,16 @@ mod tests {
         let seen: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         // the tensor the tail reads (Q8_0 down) stays where it was, in the GGUF
         assert_eq!(seen["blk.2.ffn_down_exps.weight"], serde_json::json!([1000, 8, "Q8_0", 0, [256, 2, 2], "orig.gguf"]));
-        // the two that were re-encoded are Q8_0 in the side file: no data start, the side file's own offsets, the same shape
+        // the two that were re-encoded are in the side file with the format they were written as: no data start, the side file's own
+        // offsets, the same shape (the Q5_K down as Q5_1, the Q6_K one as Q8_0)
         let side = work.join(&idx.file).to_string_lossy().into_owned();
         for name in ["blk.0.ffn_down_exps.weight", "blk.1.ffn_down_exps.weight"] {
             let e = &idx.tensors[name];
-            assert_eq!(seen[name], serde_json::json!([0, 8, "Q8_0", e.offset, [256, 2, 2], side]), "{name}");
+            assert_eq!(seen[name], serde_json::json!([0, e.type_id, e.type_name, e.offset, [256, 2, 2], side]), "{name}");
         }
-        assert_eq!(idx.tensors["blk.1.ffn_down_exps.weight"].offset, 1088);
+        assert_eq!((idx.tensors["blk.0.ffn_down_exps.weight"].type_id, idx.tensors["blk.0.ffn_down_exps.weight"].type_name.as_str()), (7, "Q5_1"));
+        // blk.0's Q5_K down is 768 bytes as Q5_1, so blk.1's Q6_K down starts there as Q8_0
+        assert_eq!((idx.tensors["blk.1.ffn_down_exps.weight"].offset, idx.tensors["blk.1.ffn_down_exps.weight"].type_id), (768, 8));
         // a side file that is not the size the index says stops the interpreter's start-up with the adapter's own exit code
         std::fs::OpenOptions::new().append(true).open(work.join(&idx.file)).unwrap().write_all(b"x").unwrap();
         let bad = std::process::Command::new(&python)
