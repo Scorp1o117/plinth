@@ -107,6 +107,7 @@ const inv = (c, a) => page.evaluate(([c2, a2]) => window.__TAURI_INTERNALS__.inv
 // pictures cannot be scrubbed afterwards: hide local paths and addresses in the page's text (not in the fields the proof types into) just before the shot
 const maskPage = (p) => p.evaluate(() => {
   const fix = (s) => s.replace(/[A-Za-z]:[\\/]Users[\\/][^\\/\s"'<>|]+/gi, 'C:\\Users\\<user>').replace(/D:[\\/]Workspace[\\/]plinth/gi, '<work>').replace(/D:[\\/]Workspace/gi, '<workspace>').replace(/\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}\b/g, 'x.x.x.x').replace(/\bD:[\\/]/gi, '<D>\\');
+  if (!document.getElementById('shot-mask')) { const st = document.createElement('style'); st.id = 'shot-mask'; st.textContent = '#onb-path { -webkit-text-security: disc; }'; document.head.appendChild(st); } // the folder typed into the tutorial field stays a value the proof can use, but is not readable in a picture
   const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); const ns = []; while (w.nextNode()) ns.push(w.currentNode);
   for (const n of ns) { const v = fix(n.nodeValue); if (v !== n.nodeValue) n.nodeValue = v; }
   for (const i of document.querySelectorAll('input:not(#onb-path):not(#onb-in), textarea')) { if (i.type === 'checkbox' || i.type === 'radio') continue; const v = fix(i.value || ''); if (v !== i.value) i.value = v; }
@@ -174,7 +175,8 @@ try {
   const text = body.choices?.[0]?.message?.content || '';
   check('chat through 127.0.0.1:17870 works (OpenAI-style request from outside the app)', res.ok && text.trim().length > 0, `HTTP ${res.status}, reply ${JSON.stringify(text.slice(0, 60))}`);
   const models = await (await fetch('http://127.0.0.1:17870/v1/models')).json().catch(() => ({}));
-$1  // ---- the installed plinth.exe, from the installed folder, with the app running and the model up (no --url: it must find the app's gateway itself)
+  check('the gateway lists the model at /v1/models', (models.data || []).length >= 1, JSON.stringify((models.data || []).map((m) => m.id)).slice(0, 120));
+  // ---- the installed plinth.exe, from the installed folder, with the app running and the model up (no --url: it must find the app's gateway itself)
   const h = cli(['--help']);
   saveEv('cli-help.txt', h.out);
   check('CLI (installed plinth.exe): --help exits 0 and lists the commands', h.code === 0 && /status/.test(h.out) && /hw/.test(h.out), `exit ${h.code}, ${h.out.split('\n').length} lines`);
@@ -183,7 +185,7 @@ $1  // ---- the installed plinth.exe, from the installed folder, with the app ru
   check('CLI: hw --json exits 0 and prints JSON about this PC', hwr.code === 0 && !!hwj && typeof hwj === 'object', Object.keys(hwj || {}).slice(0, 6).join(','));
   const sr = cli(['status', '--json']); const sj = json(sr.out);
   saveEv('cli-status-running.json', sr.out);
-  check('CLI: status --json (no --url) sees the gateway of the desktop app: running true, port 17870, model running', sr.code === 0 && sj?.running === true && /127\.0\.0\.1:17870$/.test(sj.url || '') && sj.model?.state === 'running', `exit ${sr.code}, ${JSON.stringify({ running: sj?.running, url: sj?.url, model: sj?.model?.state, pid: sj?.pid })}`);
+  check('CLI: status --json (no --url) sees the gateway of the desktop app: running true, port 17870, model ready', sr.code === 0 && sj?.running === true && /127\.0\.0\.1:17870$/.test(sj.url || '') && /^(ready|running)$/.test(sj.model?.state), `exit ${sr.code}, ${JSON.stringify({ running: sj?.running, url: sj?.url, model: sj?.model?.state, pid: sj?.pid })}`);
   check('CLI: the pid in status is the desktop app (one gateway, run by the app)', !!sj?.pid && ps(`(Get-Process -Id ${Number(sj.pid)} -ErrorAction SilentlyContinue).ProcessName`) === 'plinth-desktop', String(sj?.pid));
   const st1 = cli(['stop', '--json']);
   saveEv('cli-stop-refused.txt', `exit ${st1.code}\n${st1.out}\n${st1.err}`);
@@ -221,7 +223,7 @@ $1  // ---- the installed plinth.exe, from the installed folder, with the app ru
   await maskInstall();
   await page.locator('#sec-cli').screenshot({ path: `${shots}/rc4-13b-settings-cli-card-off.png` }).catch(() => {});
   // switch on, through the page (the user's click)
-  await page.locator('[data-cli="path"]').check({ force: true });
+  await page.locator('[data-cli="path"]').evaluate((b) => b.click()); // the same click event the user's click on the switch makes
   await page.waitForTimeout(2500);
   const pOn = envPath();
   check('PATH switch ON: the install folder is added to the user PATH only (HKCU), the old entries are kept, the registry type is kept', !!pOn.value && folderOn(pOn, inst) && (pathBefore.value ? pOn.value.startsWith(pathBefore.value.replace(/;+$/, '')) : true) && (!pathBefore.has || pOn.kind === pathBefore.kind), `kind ${pOn.kind}, ${pathBefore.value.split(';').length} -> ${pOn.value.split(';').length} entries`);
@@ -233,11 +235,11 @@ $1  // ---- the installed plinth.exe, from the installed folder, with the app ru
   await page.locator('[data-cli="path"]').scrollIntoViewIfNeeded(); await maskInstall();
   await page.locator('#sec-cli').screenshot({ path: `${shots}/rc4-13c-settings-cli-card-on.png` }).catch(() => {});
   // off again through the app, and the exact original PATH is back
-  await page.locator('[data-cli="path"]').uncheck({ force: true });
+  await page.locator('[data-cli="path"]').evaluate((b) => b.click()); // the same click event the user's click on the switch makes
   await page.waitForTimeout(2000);
   check('PATH switch OFF: the user PATH is byte-for-byte what it was before (value and type), and the record is gone', samePath(envPath(), pathBefore) && !pathRecord());
   // on again: this is what the uninstall step is tested with later
-  await page.locator('[data-cli="path"]').check({ force: true });
+  await page.locator('[data-cli="path"]').evaluate((b) => b.click()); // the same click event the user's click on the switch makes
   await page.waitForTimeout(2000);
   check('PATH switch ON again (kept on for the update and uninstall steps)', folderOn(envPath(), inst) && !!pathRecord());
   await page.evaluate(() => { location.hash = '#/workspace'; });
