@@ -120,7 +120,7 @@ impl GithubClient {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30));
         if let Some(p) = proxy {
-            b = b.proxy(reqwest::Proxy::all(p).map_err(|e| Error::Unsupported(format!("the proxy address {p:?} is not valid: {e}")))?);
+            b = b.proxy(reqwest::Proxy::all(p).map_err(|e| Error::Unsupported(format!("the proxy address {} is not valid ({})", plinth_core::redact::url_for_message(p), proxy_error_kind(&e))))?);
         }
         let http = b.build().map_err(|e| Error::Download { url: String::new(), reason: e.to_string() })?;
         Ok(Self {
@@ -411,6 +411,11 @@ impl GithubClient {
     }
 }
 
+/// What is wrong with a proxy address, without repeating it (the error of the HTTP library may carry the address).
+fn proxy_error_kind(e: &reqwest::Error) -> &'static str {
+    if e.is_builder() { "it cannot be used as a proxy" } else { "it was refused" }
+}
+
 fn short(base: &str) -> String {
     base.trim_start_matches("https://").trim_start_matches("http://").split("/https://").next().unwrap_or(base).to_string()
 }
@@ -477,6 +482,17 @@ impl GithubClient {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_bad_proxy_address_is_not_repeated_in_the_error() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        for bad in ["http://user:hunter2@proxy.example:8080/x?token=abc d", "user:hunter2@not a url"] {
+            if let Err(e) = GithubClient::new(&lib, &[], Some(bad)) {
+                let m = e.to_string();
+                assert!(!m.contains("hunter2") && !m.contains("token=abc"), "{m}");
+            }
+        }
+    }
     #[test]
     fn digest_parsing() {
         let a = GhAsset { name: "x".into(), size: 1, digest: Some(format!("sha256:{}", "AB".repeat(32))), browser_download_url: String::new() };
