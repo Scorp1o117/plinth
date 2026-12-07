@@ -328,3 +328,9 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .save-bar .chips { margin-left: auto; }.est-raw { margin-top: var(--space-4); }
 .est-raw summary { cursor: pointer; width: fit-content; }
 .est-raw p { margin-top: var(--space-4); overflow-wrap: anywhere; }
+
+/* the MTP update notice on a model's file row (screens/models.js): inside the card, never a modal or a toast */
+.mtp-notice { display: grid; gap: var(--space-8, 8px); margin-top: var(--space-8, 8px); padding: var(--space-12, 12px); border: var(--layout-hairline, 1px) solid var(--color-hairline, rgba(127, 127, 127, 0.3)); border-radius: var(--radius-md, 10px); background: var(--color-surface-2, rgba(127, 127, 127, 0.06)); }
+.mtp-notice .acts-row { display: flex; flex-wrap: wrap; gap: var(--space-8, 8px); }
+.mtp-notice .meter { height: 6px; border-radius: 3px; overflow: hidden; background: var(--color-hairline, rgba(127, 127, 127, 0.25)); }
+.mtp-notice .meter > span { display: block; height: 100%; background: var(--color-accent, #4c8dff); transition: width 0.2s linear; }

@@ -146,6 +146,8 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `models auto-load / vision / profile save,delete,default` | `{model,...}` | the model's settings file (KBs) | no | |
 | `models projectors`, `models profile list` | `{projectors:[...]}`, `{model,profiles,...}` | nothing | no | |
 | `models fit M` (before) | `{report,profile,fits,engine,engine_order}` | nothing | no | exit 0 fits, 2 does not |
+| `models mtp-check [M] [--hash]` | `{models:[{path,state,...}]}` | nothing; `--hash` reads a candidate once and records its SHA-256 | a 12-38 GB read with `--hash`, otherwise seconds | `state`: `old`, `up_to_date`, `unknown` (no digest yet) or `not_ours`; the pinned table is empty until the tiers are published |
+| `models mtp-upgrade M [--in-place]` | `{dry_run,plan}` | nothing (the plan); with `--yes` the patch download and the patched shard | minutes | downloads the patch (charged to `PLINTH_MAX_NEW_BYTES`), verifies it and the result, and replaces the shard atomically (or patches in place with a journal); without `--yes` nothing is written |
 | `autoload show / set` | `{timeout_secs,idle_unload_minutes,allow_remote}` | `autoload.json` (KBs) | no | |
 | `bench run` (before: results only) | the result object | one result file (KBs) | about a minute | needs a running gateway; the model must be loaded |
 | `bench results` (before) | `{results:[...]}` | nothing | no | |
@@ -259,6 +261,8 @@ The fields below are the ones to rely on; more may be added, none will be rename
 - `models list`: `models[]` with `id`, `api_name`, `auto_load`, `vision`, `profiles`, ...
 - `models fit`: `report` (what was checked), `profile`, `fits`, `engine` (the one the answer is for) and `engine_order` (the same order as `run`, each entry with `needs_preparation` when that engine would have to convert first).
   Without a saved profile the answer is for the engine a request would really start: the order's first entry that can start right now (a request never converts), so llama.cpp when the better ones would still have to make their files.
+- `models mtp-check`: `models[]` with `path`, `state`, `tier`, `repo`, `file`, `digest`, `size_bytes`, `patch_bytes`, `patch_sha256`, `old_sha256`, `new_sha256`.
+- `models mtp-upgrade` (dry run): `dry_run`, `writes_nothing`, `plan{path,tier,repo,patch_path,patch_bytes,patch_sha256,shard_bytes,mode,free_bytes,needs_bytes,safe_needs_bytes,in_place_needs_bytes,safe_available,in_place_available}`; with `--yes`: `ok`, `outcome{path,tier,mode,shard_bytes,patch_bytes,recovered,seconds}`.
 - `stamp check`: `status` (`fresh`, `stale`, `missing`), `usable`, `fingerprint`, `changes[]`, `dir`.
 - `status`: `running`, `url`, `pid`, `uptime_secs`, `listen`, `model{state,alias,engine,pid,requests_in_flight,requests_total,...}`, `remote{enabled}`.
 - `stop`: `stopped`, `mode` (`shutdown` or `model_only`), `url`, `waited_ms`.

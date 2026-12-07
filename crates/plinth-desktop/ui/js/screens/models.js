@@ -1,12 +1,12 @@
 // Models: find any Hugging Face model, see in plain words whether this PC can run it, pick a file, import your own.
 import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, errorBlock, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, authorLabel, quantLabel } from '../util.js';
-import { S, setCurrent, live } from '../store.js';
+import { S, setCurrent, live, refresh } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, modelSettingsBlock } from '../hub.js';
-import { api } from '../api.js';
+import { api, listen } from '../api.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=models]');
-const M = { tab: 'rec', tier: null, query: '', list: [], picks: null, loading: false, error: null, imp: null, detail: null, sel: null, probe: null };
+const M = { tab: 'rec', tier: null, query: '', list: [], picks: null, loading: false, error: null, imp: null, detail: null, sel: null, probe: null, mtp: new Map(), mtpTask: null, mtpConfirm: null, mtpMode: 'safe' };
 const TIERS = [[4, '4 GB'], [8, '8 GB'], [12, '12 GB'], [16, '16 GB'], [24, lz('models.24_gb_and_up')]];
 let started = false;
 
@@ -51,6 +51,76 @@ function cardHtml(c) {
   </article>`;
 }
 
+
+/* ---------- MTP updates of a local GGUF shard (item 112) ---------- */
+/** The path of a file of the library: the revision folder and the file's name. */
+function pathOf(repo, file) {
+  const l = S.library.find((x) => x.repo === repo); if (!l) return null;
+  if (!l.files.some((x) => x.name === file)) return null;
+  return l.path + '\\' + file.replace(/\//g, '\\');
+}
+
+/** The cheap MTP status of a repository's local shard files (name, size and the recorded digest; no file is read). */
+async function loadMtp(repo) {
+  const l = S.library.find((x) => x.repo === repo); if (!l) return;
+  const paths = l.files.filter((f) => f.kind !== 'mmproj').map((f) => pathOf(repo, f.name)).filter(Boolean);
+  if (!paths.length) return;
+  try {
+    const r = await api.mtpStatus(paths);
+    r.files.forEach((f) => M.mtp.set(f.path, f));
+  } catch { /* no notice without an answer */ }
+  redrawDetail();
+}
+
+function redrawDetail() {
+  if (M.detail && $('#dlg-model').open) { const open = $('#dlg-model details')?.open; drawDetail(); if (open) $('#dlg-model details').open = true; }
+}
+
+/** The notice of one file: the update, the one-time check, the confirm block or the running job. */
+function mtpHtml(c, f) {
+  const path = pathOf(c.repo, f.name); if (!path) return '';
+  const s = M.mtp.get(path); if (!s) return '';
+  const task = M.mtpTask && M.mtpTask.path === path ? M.mtpTask : null;
+  if (task) {
+    return `<div class="mtp-notice"><p class="t-item">${esc(task.message || t('models.mtp_working'))}</p>
+      <div class="meter"><span style="width:${Math.round((task.pct || 0) * 100)}%"></span></div>
+      <div class="acts-row"><button class="btn btn-ghost sm" data-action="mtp-cancel">${t('common.cancel')}</button></div></div>`;
+  }
+  if (M.mtpConfirm && M.mtpConfirm.path === path) return mtpConfirmHtml(path, s);
+  if (s.state === 'old' && !s.dismissed) {
+    return `<div class="mtp-notice"><p class="t-item">${t('models.mtp_new_weights')}</p>
+      <p class="t-meta">${t('models.mtp_patch_replaces_download', { patch_gb: fmtGb(s.patch_bytes / 1e9), shard_gb: fmtGb(s.size_bytes / 1e9) })}</p>
+      ${s.running ? `<p class="t-meta">${t('models.mtp_running')}</p>` : ''}
+      <div class="acts-row"><button class="btn btn-primary sm" data-action="mtp-upgrade" data-path="${esc(path)}" ${s.running ? 'aria-disabled="true"' : ''}>${ico('download', true)}${t('models.mtp_upgrade')}</button><button class="btn btn-ghost sm" data-action="mtp-not-now" data-path="${esc(path)}">${t('models.mtp_not_now')}</button></div></div>`;
+  }
+  if (s.state === 'unknown' && !s.dismissed) {
+    return `<div class="mtp-notice"><p class="t-meta">${t('models.mtp_unknown')}</p>
+      <div class="acts-row"><button class="btn btn-outline sm" data-action="mtp-check" data-path="${esc(path)}">${ico('search', true)}${t('models.mtp_check')}</button></div></div>`;
+  }
+  return '';
+}
+
+/** The confirm block: what is downloaded, the two routes with their space, and the user's yes. */
+function mtpConfirmHtml(path, s) {
+  const p = M.mtpConfirm.plan, mode = M.mtpMode;
+  const safe = p.safe_available, inplace = p.in_place_available;
+  const opt = (m, label, needs, on, warn) => `<button class="row${mode === m ? ' sel' : ''}" role="radio" aria-checked="${mode === m}" data-action="mtp-mode" data-mode="${m}" ${on ? '' : 'aria-disabled="true"'}>
+      <span class="grow"><span class="t-item">${label}</span><span class="t-meta">${t('models.mtp_needs_free', { gb: fmtGb(needs / 1e9) })}${warn ? ' ' + t('models.mtp_in_place_warning') : ''}</span></span></button>`;
+  return `<div class="mtp-notice"><p class="t-item">${t('models.mtp_confirm_title')}</p>
+    <p class="t-meta mono">${esc(p.patch_path)} · ${fmtGb(p.patch_bytes / 1e9)}</p>
+    <div class="file-list" role="radiogroup" aria-label="${ta('models.mtp_mode')}">
+      ${opt('safe', t('models.mtp_mode_safe'), p.safe_needs_bytes, safe, false)}
+      ${opt('in-place', t('models.mtp_mode_in_place'), p.in_place_needs_bytes, inplace, true)}
+    </div>
+    <p class="t-meta">${t('models.mtp_free_now', { gb: fmtGb(p.free_bytes / 1e9) })}</p>
+    <div class="acts-row"><button class="btn btn-ghost sm" data-action="mtp-close">${t('common.cancel')}</button><button class="btn btn-primary sm" data-action="mtp-go" ${mode === 'safe' && !safe ? 'aria-disabled="true"' : mode === 'in-place' && !inplace ? 'aria-disabled="true"' : ''}>${t('models.mtp_start')}</button></div></div>`;
+}
+
+function mtpChip(c, f) {
+  const path = pathOf(c.repo, f.name); if (!path) return '';
+  const s = M.mtp.get(path);
+  return s && s.state === 'old' && !s.dismissed ? `<span class="chip">${ico('download', true)}${t('models.mtp_update')}</span>` : '';
+}
 function importHtml() {
   const i = M.imp;
   return `<section class="card" aria-labelledby="h-imp">
@@ -95,7 +165,33 @@ function draw() {
   applyVars(el());
 }
 
-export function render() { started = true; ensureModels(); if (!M.list.length && !M.loading) load(); else draw(); }
+let mtpWired = false;
+function wireMtp() {
+  if (mtpWired) return;
+  mtpWired = true;
+  listen('task://progress', (p) => {
+    if (!M.mtpTask || p.task_id !== M.mtpTask.id) return;
+    const t0 = M.mtpTask;
+    if (p.state === 'done') {
+      M.mtpTask = null;
+      if (p.check) M.mtp.set(t0.path, { ...p.check, path: t0.path, dismissed: false, running: false });
+      refresh(['library']);
+      loadMtp(M.detail);
+      toast(t('models.mtp_done'), 'success');
+      return;
+    }
+    if (p.state === 'error') {
+      M.mtpTask = null;
+      toast(t('models.mtp_failed', { why: msgText(p.message || p.error) }), 'error');
+      loadMtp(M.detail);
+      return;
+    }
+    if (p.state === 'cancelled') { M.mtpTask = null; loadMtp(M.detail); return; }
+    M.mtpTask = { ...t0, pct: p.pct ?? t0.pct, message: p.message || t0.message };
+    drawDetail();
+  });
+}
+export function render() { started = true; wireMtp(); ensureModels(); if (!M.list.length && !M.loading) load(); else draw(); }
 export function update(what) {
   if (what === 'hub') {
     if (started) draw();
@@ -123,7 +219,8 @@ function detailHtml() {
     <h3 class="t-card">${t('models.pick_a_file')} ${hint('quant', t('models.what_is_quantization'))}</h3>
     <div class="file-list" role="radiogroup" aria-label="${ta('models.file_version')}">${c.files.map((x) => `<button class="row${x.name === f.name ? ' sel' : ''}" role="radio" aria-checked="${x.name === f.name}" data-action="model-file" data-file="${esc(x.name)}">
       <span class="grow"><span class="t-item">${esc(quantLabel(x.quant))}${x.recommended ? t('models.recommended') : ''}</span><span class="t-meta mono">${esc(x.name)}${x.split > 1 ? t('models.other_2', { split: x.split }) : ''}</span></span>
-      <span class="tail"><span class="t-item">${fmtGb(x.size_gb)}</span>${verdictBadge(x.verdict)}</span></button>`).join('')}</div>
+      <span class="tail"><span class="t-item">${fmtGb(x.size_gb)}</span>${mtpChip(c, x)}${verdictBadge(x.verdict)}</span></button>`).join('')}</div>
+    ${mtpHtml(c, f)}
     <dl class="stat-grid">
       <div class="stat"><span class="t-meta">${t('models.estimated_vram')}${v.estimate ? t('common.estimate') : ''}</span><b>${gb(v.vram_gb)} GB</b></div>
       <div class="stat"><span class="t-meta">${t('models.estimated_memory')}</span><b>${gb(v.ram_gb)} GB</b></div>

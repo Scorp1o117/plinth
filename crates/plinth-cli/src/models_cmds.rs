@@ -192,6 +192,31 @@ pub enum ModelsCommand {
         #[arg(long)]
         context: Option<u32>,
     },
+    /// Is this GGUF shard 1 the old MTP shard, and does a small patch upgrade it? Read-only.
+    #[command(after_long_help = "Example:\n  plinth models mtp-check --library D:\\Plinth\n  plinth models mtp-check Qwen4-35B-A3B-UD-Q4_K_XL/main/model-00001-of-00005.gguf --hash --json")]
+    MtpCheck {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        /// A model id as `plinth models list` prints it, or the path of a shard file. Default: every model in the library.
+        model: Option<String>,
+        /// Read a candidate's bytes once when Plinth has no valid SHA-256 for it (a full hash of 12-38 GB).
+        #[arg(long)]
+        hash: bool,
+    },
+    /// Upgrade an old shard 1 with the pinned BPDELTA1 patch: download it, verify it, patch, verify the result.
+    #[command(after_long_help = "Example:\n  plinth models mtp-upgrade Qwen4-35B-A3B-UD-Q4_K_XL/main/model-00001-of-00005.gguf --library D:\\Plinth\n  plinth models mtp-upgrade ... --in-place --yes")]
+    MtpUpgrade {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        /// The model id (as `plinth models list` prints it) or the shard file's path.
+        model: String,
+        /// Patch the file in place: needs the patch size twice as free (the safe route needs a second copy of the shard).
+        #[arg(long)]
+        in_place: bool,
+        /// Do it. Without this the plan is printed and nothing is written.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -342,7 +367,108 @@ pub fn models(cmd: ModelsCommand) -> Res<u8> {
         }
         ModelsCommand::Profile { command } => profile(command),
         ModelsCommand::Fit { lib, model, profile, context } => fit_cmd(lib, &model, profile.as_deref(), context),
+        ModelsCommand::MtpCheck { lib, model, hash } => mtp_check(lib, model.as_deref(), hash),
+        ModelsCommand::MtpUpgrade { lib, model, in_place, yes } => mtp_upgrade(lib, &model, in_place, yes),
     }
+}
+
+/// A model id or a file path, as the MTP commands take them.
+fn mtp_path(lib: &plinth_engines::Library, model: &str) -> Res<std::path::PathBuf> {
+    let p = std::path::PathBuf::from(model);
+    if p.is_file() {
+        return Ok(p);
+    }
+    manage::resolve_model(lib, model).map_err(err)
+}
+
+/// Progress for a 12-38 GB read and a patch download: one line per event, on stderr, so `--json` stays clean.
+struct CliProgress;
+
+impl plinth_engines::adapter::Progress for CliProgress {
+    fn event(&self, e: plinth_engines::adapter::ProgressEvent) {
+        let pct = e.total_bytes.filter(|t| *t > 0).map(|t| e.done_bytes as f64 * 100.0 / t as f64).unwrap_or(0.0);
+        eprintln!("  {:5.1}%  {}", pct, e.message.unwrap_or(e.task));
+    }
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+fn mtp_check(lib: LibraryArgs, model: Option<&str>, hash: bool) -> Res<u8> {
+    let lib = lib.library()?;
+    let paths: Vec<std::path::PathBuf> = match model {
+        Some(m) => vec![mtp_path(&lib, m)?],
+        None => manage::list_library_models(&lib).into_iter().filter_map(|m| manage::resolve_model(&lib, &m.id).ok()).collect(),
+    };
+    let mut rows = Vec::new();
+    for path in paths {
+        let c = if hash {
+            plinth_engines::mtp::check_hashed(&lib, &path, &CliProgress)?
+        } else {
+            plinth_engines::mtp::check(&lib, &path)?
+        };
+        if c.state == plinth_engines::mtp::State::NotOurs && model.is_none() {
+            continue;
+        }
+        let mut v = c.json();
+        v["path"] = json!(path.display().to_string());
+        rows.push(v);
+    }
+    if out::json() {
+        out::print_json(json!({ "models": rows }))?;
+        return Ok(exit::OK);
+    }
+    if rows.is_empty() {
+        println!("No shard 1 of a tier with a pinned MTP patch is in {}.", lib.root().join("models").display());
+        return Ok(exit::OK);
+    }
+    for r in &rows {
+        let state = r["state"].as_str().unwrap_or("unknown");
+        println!("{}  {state}", r["path"].as_str().unwrap_or_default());
+        match state {
+            "old" => println!(
+                "    old MTP shard of {}: a {} patch upgrades it in place of a {} re-download (patch SHA-256 {})",
+                r["tier"].as_str().unwrap_or_default(),
+                gb(r["patch_bytes"].as_u64().unwrap_or(0)),
+                gb(r["size_bytes"].as_u64().unwrap_or(0)),
+                r["patch_sha256"].as_str().unwrap_or_default()
+            ),
+            "up_to_date" => println!("    already has the new MTP weights; nothing to do"),
+            "unknown" => println!("    no valid SHA-256 yet: run again with --hash to read the file once ({} to read)", gb(r["size_bytes"].as_u64().unwrap_or(0))),
+            "not_ours" => println!("    not a shard of a tier Plinth has an MTP patch for (or a file the user changed): left alone"),
+            _ => {}
+        }
+    }
+    Ok(exit::OK)
+}
+
+fn mtp_upgrade(lib: LibraryArgs, model: &str, in_place: bool, yes: bool) -> Res<u8> {
+    let lib = lib.library()?;
+    let path = mtp_path(&lib, model)?;
+    let mode = if in_place { plinth_engines::mtp::Mode::InPlace } else { plinth_engines::mtp::Mode::Safe };
+    if !yes {
+        // The dry run: the plan, from the recorded digest only (nothing is read, nothing is written).
+        let p = plinth_engines::mtp::plan(&lib, &path, in_place)?;
+        if out::json() {
+            out::print_json(json!({ "dry_run": true, "writes_nothing": true, "plan": p.json() }))?;
+            return Ok(exit::OK);
+        }
+        println!("Would upgrade {}", path.display());
+        println!("  download {} (SHA-256 {}, from {})", gb(p.patch_bytes), p.tier.patch_sha256, p.tier.repo);
+        println!("  mode {}: needs {} free, {} is free", p.mode.as_str(), gb(p.needs_bytes), gb(p.free_bytes));
+        println!("  the file becomes {} bytes with SHA-256 {} (checked after the patch)", p.shard_bytes, p.tier.new_sha256);
+        println!("Nothing was downloaded or written. Run it with --yes.");
+        return Ok(exit::OK);
+    }
+    let dl = plinth_engines::download::RuntimeDownloader::new(lib.root())?;
+    let out = plinth_engines::mtp::upgrade(&lib, &path, mode, &dl, &CliProgress)?;
+    if out::json() {
+        out::print_json(json!({ "ok": true, "outcome": out.json() }))?;
+    } else {
+        println!("The MTP upgrade of {} is done ({}): the new shard was verified.", out.path.display(), out.mode.as_str());
+    }
+    Ok(exit::OK)
 }
 
 fn profile(cmd: ProfileCommand) -> Res<u8> {

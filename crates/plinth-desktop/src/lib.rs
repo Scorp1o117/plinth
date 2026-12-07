@@ -127,6 +127,12 @@ pub fn run() {
             cmds::logs_tail,
             cmds::chat_send,
             cmds::chat_cancel,
+            cmds::mtp_status,
+            cmds::mtp_check,
+            cmds::mtp_plan,
+            cmds::mtp_upgrade,
+            cmds::mtp_cancel,
+            cmds::mtp_not_now,
         ])
         .setup(move |app| {
             i18n::set_from_setting(mock.inner.lock().unwrap().settings["ui_language"].as_str().unwrap_or("system"));

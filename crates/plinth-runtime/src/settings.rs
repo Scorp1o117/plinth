@@ -178,6 +178,9 @@ pub struct Settings {
     /// How long an engine may take to become ready before the start fails, in seconds. 0 (the default) is Plinth's own
     /// [`DEFAULT_READY_TIMEOUT_SECS`]; a 38 GB pack on a slow or external disk is what needs more.
     pub engine_ready_timeout_secs: u32,
+    /// MTP notices the user put away with "Not now": the SHA-256 of the shard whose notice stays hidden until the user asks again
+    /// (the model card's "Check for an MTP update" removes it). Compared without case.
+    pub mtp_not_now: Vec<String>,
 }
 
 impl Default for Settings {
@@ -199,6 +202,7 @@ impl Default for Settings {
             conversion_working_set_mib: 0,
             conversion_private_mib: 0,
             engine_ready_timeout_secs: 0,
+            mtp_not_now: vec![],
         }
     }
 }
@@ -222,6 +226,7 @@ impl fmt::Debug for Settings {
             .field("conversion_working_set_mib", &self.conversion_working_set_mib)
             .field("conversion_private_mib", &self.conversion_private_mib)
             .field("engine_ready_timeout_secs", &self.engine_ready_timeout_secs)
+            .field("mtp_not_now", &self.mtp_not_now)
             .finish()
     }
 }
@@ -291,6 +296,18 @@ impl Settings {
         // cannot hold anything is refused at the settings screen instead of in the middle of a conversion.
         check_mib("conversion_working_set_mib", &mut self.conversion_working_set_mib, 512)?;
         check_mib("conversion_private_mib", &mut self.conversion_private_mib, 512)?;
+        // "Not now" on an MTP notice: lower-case hex digests only, no duplicates, the newest 256 kept.
+        let mut not_now: Vec<String> = Vec::new();
+        for d in self.mtp_not_now.drain(..) {
+            let d = d.trim().to_ascii_lowercase();
+            if d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()) && !not_now.contains(&d) {
+                not_now.push(d);
+            }
+        }
+        if not_now.len() > 256 {
+            not_now.drain(..not_now.len() - 256);
+        }
+        self.mtp_not_now = not_now;
         if self.engine_ready_timeout_secs != 0 && !(30..=86_400).contains(&self.engine_ready_timeout_secs) {
             return Err(Error::Settings(format!(
                 "engine_ready_timeout_secs must be 0 (Plinth's default) or a number of seconds from 30 to 86400; it is {}",
@@ -802,6 +819,17 @@ mod tests {
             s.remote.max_body_mib = v;
             assert_eq!(s.validate().is_ok(), ok, "{v}");
         }
+    }
+
+    #[test]
+    fn mtp_not_now_keeps_only_lower_case_hex_digests_once() {
+        let mut s = Settings::default();
+        s.mtp_not_now = vec!["AB".repeat(32), "ab".repeat(32), "not-hex".into(), String::new()];
+        s.validate().unwrap();
+        assert_eq!(s.mtp_not_now, vec!["ab".repeat(32)], "one lower-case digest, the duplicates and the junk dropped");
+        // the field is optional in an older settings.json
+        let old: Settings = serde_json::from_str(r#"{"schema": 1}"#).unwrap();
+        assert!(old.mtp_not_now.is_empty());
     }
 
     #[test]

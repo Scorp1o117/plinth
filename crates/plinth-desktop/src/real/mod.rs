@@ -21,6 +21,7 @@ mod migrate;
 mod library;
 mod lifecycle;
 mod monitor;
+mod mtp;
 mod notify;
 mod prepare;
 mod qeng;
@@ -180,6 +181,12 @@ pub fn run() {
             cmds::prepare_plan,
             cmds::prepare_run,
             cmds::basalt_pack_run,
+            mtp::mtp_status,
+            mtp::mtp_check,
+            mtp::mtp_plan,
+            mtp::mtp_upgrade,
+            mtp::mtp_cancel,
+            mtp::mtp_not_now,
             cmds::instance_start,
             cmds::instance_stop,
             cmds::instance_status,
@@ -248,6 +255,14 @@ pub fn run() {
                 }
             }
             let (st, h) = (setup_state.clone(), app.handle().clone());
+            // A crash during an in-place MTP upgrade left a journal: put the old bytes back before any model is started.
+            {
+                let (a, hh) = (st.clone(), h.clone());
+                tauri::async_runtime::spawn(async move {
+                    let root = a.library_root().await;
+                    mtp::recover_at_start(&a, &hh, root);
+                });
+            }
             tauri::async_runtime::spawn(async move {
                 let slot = state::start_gateway(&st).await;
                 match &slot {
