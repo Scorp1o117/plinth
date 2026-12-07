@@ -22,6 +22,16 @@ pub fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// Tests that listen on all adapters are opt-in (`PLINTH_TEST_WIDE_BIND=1`): Windows Firewall asks once per test
+/// executable path, and the test binaries carry Plinth's icon and publisher. Everything else stays on loopback.
+pub fn wide_bind() -> Option<()> {
+    if std::env::var("PLINTH_TEST_WIDE_BIND").ok().as_deref() == Some("1") {
+        return Some(());
+    }
+    eprintln!("skipped: set PLINTH_TEST_WIDE_BIND=1 (binds all adapters, Windows Firewall will ask)");
+    None
+}
+
 /// Body of the hidden test: serves a tiny OpenAI-style (and optionally Anthropic-style) API.
 pub fn run_fake_engine() {
     let port: u16 = env_or("PLINTH_FAKE_PORT", "0").parse().unwrap();

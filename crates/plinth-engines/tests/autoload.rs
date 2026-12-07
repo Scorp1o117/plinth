@@ -340,6 +340,7 @@ async fn idle_unload_stops_only_what_auto_load_started() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_from_another_device_needs_the_permission_to_start_a_model() {
+    let Some(()) = wide_bind() else { return };
     let Some(lan) = plinth_engines::net::lan_ipv4_addresses().into_iter().find(|a| a.recommended()) else {
         eprintln!("no LAN address on this machine; skipped");
         return;
@@ -508,6 +509,7 @@ async fn two_switches_at_once_run_one_after_the_other() {
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_auto_load_follows_the_requests_own_key_not_the_global_management_switch() {
     const MKEY: &str = "management-key-0123456789abcdefghij";
+    let Some(()) = wide_bind() else { return };
     let Some(lan) = plinth_engines::net::lan_ipv4_addresses().into_iter().find(|a| a.recommended()) else {
         eprintln!("no LAN address on this machine; skipped");
         return;

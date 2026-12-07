@@ -516,6 +516,15 @@ pub async fn firewall_open(handle: AppHandle, app: A<'_>, req: ConfirmReq) -> R<
 mod tests {
     use super::*;
 
+    /// Wide-bind tests listen on all adapters; Windows Firewall asks once per test executable path, so they are opt-in.
+    fn wide_bind() -> Option<()> {
+        if std::env::var("PLINTH_TEST_WIDE_BIND").ok().as_deref() == Some("1") {
+            return Some(());
+        }
+        eprintln!("skipped: set PLINTH_TEST_WIDE_BIND=1 (binds all adapters, Windows Firewall will ask)");
+        None
+    }
+
     #[test]
     fn the_elevated_command_is_exactly_the_built_netsh_command() {
         let c = net::firewall_add_rule_command(17870, net::FirewallProfile::Private, Some(std::path::Path::new(r"D:\a b\it's\plinth.exe")));
@@ -532,11 +541,13 @@ mod tests {
         let mut s = plinth_runtime::Settings::default();
         s.enable_remote(Some(IpAddr::from([0, 0, 0, 0]))).unwrap();
         let mut want = gateway_config(&s).unwrap();
-        want.listen.set_port(0);
+        // The settings choose the wide address; the rebind itself stays on this PC (the wide move is opt-in in the engines tests).
+        assert!(want.listen.ip().is_unspecified() && want.security.remote);
+        want.listen = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 0);
         let on = gw.rebind(want.listen, want.security.clone()).await.unwrap();
-        assert!(on.ip().is_unspecified());
+        assert!(on.ip().is_loopback() && gw.addr() == on && gw.remote_enabled());
         let off = gw.rebind(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 0), SecurityConfig::default()).await.unwrap();
-        assert!(off.ip().is_loopback() && gw.addr() == off);
+        assert!(off.ip().is_loopback() && gw.addr() == off && !gw.remote_enabled());
         gw.shutdown().await;
     }
 
@@ -544,14 +555,27 @@ mod tests {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
-    /// A gateway that is open to the network, a settings path that cannot be written, and the open settings.
+    /// A gateway that the settings call open to the network (remote mode with its key) but that listens on this PC only, and
+    /// those settings. No test here needs a wide bind: that is opt-in.
     async fn open_gateway_and_settings() -> (tokio::sync::Mutex<Slot>, plinth_runtime::Settings) {
         let mut s = plinth_runtime::Settings::default();
         s.gateway_port = free_port();
         s.enable_remote(Some(IpAddr::from([0, 0, 0, 0]))).unwrap();
         let open = gateway_config(&s).unwrap();
-        let gw = Gateway::start(GatewayConfig { listen: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), s.gateway_port), ..GatewayConfig::default() }).await.unwrap();
-        gw.rebind(open.listen, open.security.clone()).await.unwrap();
+        assert!(open.listen.ip().is_unspecified(), "the settings choose the wide address");
+        let listen = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), s.gateway_port);
+        let gw = Gateway::start(GatewayConfig { listen, security: open.security, ..GatewayConfig::default() }).await.unwrap();
+        assert!(gw.addr().ip().is_loopback() && gw.remote_enabled());
+        (tokio::sync::Mutex::new(Slot::Pending(gw)), s)
+    }
+
+    /// [`open_gateway_and_settings`] with the gateway really open to the network. Opt-in: it binds all adapters.
+    async fn wide_gateway_and_settings() -> (tokio::sync::Mutex<Slot>, plinth_runtime::Settings) {
+        let mut s = plinth_runtime::Settings::default();
+        s.gateway_port = free_port();
+        s.enable_remote(Some(IpAddr::from([0, 0, 0, 0]))).unwrap();
+        let open = gateway_config(&s).unwrap();
+        let gw = Gateway::start(open).await.unwrap();
         assert!(gw.addr().ip().is_unspecified());
         (tokio::sync::Mutex::new(Slot::Pending(gw)), s)
     }
@@ -594,7 +618,8 @@ mod tests {
 
     #[tokio::test]
     async fn save_fails_and_the_move_to_this_pc_fails_too_the_gateway_is_closed_and_never_the_old_remote_address() {
-        let (slot, open) = open_gateway_and_settings().await;
+        let Some(()) = wide_bind() else { return };
+        let (slot, open) = wide_gateway_and_settings().await;
         let port = open.gateway_port;
         // the settings cannot be written ...
         let dir = tempfile::tempdir().unwrap();
@@ -623,7 +648,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_status_shows_what_is_live_not_only_what_is_switched_on() {
-        let (slot, open) = open_gateway_and_settings().await;
+        let Some(()) = wide_bind() else { return };
+        let (slot, open) = wide_gateway_and_settings().await;
         let live = |slot: &tokio::sync::Mutex<Slot>| {
             let g = slot.try_lock().unwrap();
             match &*g {
@@ -808,11 +834,12 @@ mod tests {
     #[tokio::test]
     async fn a_good_save_keeps_the_gateway_open_and_publishes_the_new_settings() {
         let (slot, open) = open_gateway_and_settings().await;
+        let before = bound(&slot).await;
         let dir = tempfile::tempdir().unwrap();
         let store = plinth_runtime::SettingsStore::at(dir.path().join("settings.json"));
         let published = std::sync::Mutex::new(plinth_runtime::Settings::default());
         save_or_close(&store, &published, &slot, open.clone()).await.map_err(|e| e.0.to_string()).unwrap();
-        assert!(bound(&slot).await.ip().is_unspecified());
+        assert_eq!(bound(&slot).await, before, "the gateway keeps listening where it was");
         assert!(published.lock().unwrap().remote.enabled);
         assert!(store.load().unwrap().remote.enabled);
         assert!(store.remote_confirmed(), "a save of the on state that worked is confirmed");
