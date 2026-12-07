@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
+use plinth_core::msg::Coded;
 use plinth_engines::adapter::{EngineAdapter, Progress, ProgressEvent};
 use plinth_engines::download::RuntimeDownloader;
 use plinth_engines::gateway::{self, ActiveBackend, Gateway, GatewayConfig, MessagesMode};
@@ -741,6 +742,12 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     }
     let opts = LaunchOptions { build: named_build(&a.installed(), id, build.as_deref())?, ..Default::default() };
     let mut plan = a.plan(&model, &opts)?;
+    // A GGUF on Basalt is converted first and runs slower than a native pack: said here, in the plan card of the UI too, as a
+    // coded warning (also when the converted pack is already there and reused). It never blocks anything.
+    let notices: Vec<Coded> = if id == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
+    for n in &notices {
+        out::note(format!("warning: {n}"));
+    }
     let p = cancellable_progress(cancel_after);
     if !plan_only {
         // Model files whose content nobody has hashed yet are read once now (with progress that names the file and its size), and
@@ -779,6 +786,7 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
             "margin_bytes": plinth_engines::convert::SPACE_MARGIN, "free_bytes": d.free_bytes,
         })),
         "warnings": plan.warnings,
+        "notices": notices,
         "guards": guards,
     });
     if !as_json {
@@ -800,6 +808,9 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
         }
         for w in &plan.warnings {
             println!("  ! {w}");
+        }
+        for n in &notices {
+            println!("  ! {n}");
         }
     }
     if plan_only {
@@ -979,6 +990,9 @@ struct Prepared {
     hw_preview: Option<plinth_engines::PreviewProbe>,
     /// Model-scope warnings shown before the start; the engine decides whether it can run the model.
     warnings: Vec<String>,
+    /// Coded warnings with their codes, for the JSON output (`warnings` keeps the plain sentences): a GGUF on Basalt is a
+    /// compatibility route.
+    notices: Vec<Coded>,
     /// A preview (`--dry-run`) of an engine with no build in the library: the build a real start would import. Nothing is imported.
     would_import: Option<plinth_engines::types::FoundBuild>,
 }
@@ -1009,6 +1023,12 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         }
     }
     let mut would_import = None;
+    // A GGUF on Basalt is converted first and runs slower than a native pack. The user sees it before anything starts, also when the
+    // converted pack is already there and reused; it blocks nothing.
+    let notices: Vec<Coded> = if engine == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
+    for n in &notices {
+        out::note(format!("warning: {n}"));
+    }
     if adapter.installed().is_empty() {
         // A preview runs nothing: the build a start would import is listed by its path and what is on disk (no `--version` probe of an
         // external build). A real start and an import may run it.
@@ -1032,7 +1052,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         build: if would_import.is_some() { None } else { named_build(&adapter.installed(), engine, args.build.as_deref())? },
         ..Default::default()
     };
-    Ok(Prepared { adapter: ad, model, opts, preset, hw, hw_preview, warnings, would_import })
+    Ok(Prepared { adapter: ad, model, opts, preset, hw, hw_preview, warnings, would_import, notices })
 }
 
 /// The id `plinth models list` prints for a model file in the library (`owner/repo/revision/file.gguf`), when it is one.
@@ -1091,7 +1111,7 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
     // what a real start finds out by running the engine's own program (a device probe), which a preview does not run
     let mut would_probe: Vec<String> = Vec::new();
     let mut body = json!({
-        "dry_run": true, "writes_nothing": true, "model": model, "engine": engine.as_str(), "preset": p.preset.as_str(), "warnings": p.warnings,
+        "dry_run": true, "writes_nothing": true, "model": model, "engine": engine.as_str(), "preset": p.preset.as_str(), "warnings": p.warnings, "notices": p.notices,
         "hardware": p.hw_preview.as_ref().map(|h| json!({
             "preview": true, "started_a_program": false, "gpu_read": h.gpu_read,
             "gpus": h.facts.gpus, "ram_total_bytes": h.facts.ram_total_bytes, "ram_free_bytes": h.facts.ram_free_bytes,
@@ -1261,7 +1281,7 @@ async fn run_async(args: RunArgs, p: Prepared, security: gateway::SecurityConfig
             "starting",
             json!({
                 "model": model_json(&p.model, &args.gguf, &model_id), "engine": p.adapter.dynamic().id().as_str(), "preset": p.preset.as_str(),
-                "warnings": p.warnings, "ready_timeout_secs": args.ready_timeout, "url": crate::instance::base_url(host.gateway.addr()),
+                "warnings": p.warnings, "notices": p.notices, "ready_timeout_secs": args.ready_timeout, "url": crate::instance::base_url(host.gateway.addr()),
             }),
         );
     } else {

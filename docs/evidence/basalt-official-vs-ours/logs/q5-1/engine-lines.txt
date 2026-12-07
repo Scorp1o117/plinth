@@ -1,0 +1,20 @@
+# The engine's own lines from the two runs on the Q5_1 pack (basalt v0.7.1, `logs/q5-1/bench-q5-1-*/engine.log`),
+# copied as they are. The full logs are not kept: they name the model folder of this PC.
+
+## `--drafter mtp`
+
+basalt generate: experts Q4_K/Q5_1, layers 0-15: decode device-planned tail + grouped kernels, prefill MMQ, CPU tier dot
+basalt generate: experts Q4_K/Q8_0, layers 16-23: decode device-planned tail + grouped kernels, prefill MMQ, CPU tier dot
+basalt generate: experts Q5_K/Q8_0, layers 24-39: decode device-planned tail + grouped kernels, prefill MMQ, CPU tier dot
+basalt generate: expert cache auto: 10.55 GiB free, 700 MiB reserved (+7 MiB for the draft head, +158 MiB for what loads after) -> 4074 slots
+basalt generate: warning: the whole complement does not fit in RAM (FileExpertSource: resident complement 11.93 GiB exceeds pinnable RAM (13.21 GiB) minus the 7 GiB safety headroom); the hottest 6.07 GiB are kept in RAM
+basalt verify: the MoE tail planned on the device
+
+## `--spec 0`
+
+basalt generate: experts Q4_K/Q5_1, layers 0-15: decode device-planned tail + grouped kernels, prefill MMQ, CPU tier dot
+basalt generate: experts Q4_K/Q8_0, layers 16-23: decode device-planned tail + grouped kernels, prefill MMQ, CPU tier dot
+basalt generate: experts Q5_K/Q8_0, layers 24-39: decode device-planned tail + grouped kernels, prefill MMQ, CPU tier dot
+basalt generate: expert cache auto: 10.83 GiB free, 700 MiB reserved (+0 MiB for the draft head, +158 MiB for what loads after) -> 4197 slots
+basalt generate: warning: the whole complement does not fit in RAM (FileExpertSource: resident complement 11.63 GiB exceeds pinnable RAM (13.77 GiB) minus the 6 GiB safety headroom); the hottest 7.42 GiB are kept in RAM
+basalt verify: the MoE tail planned on the device

@@ -101,6 +101,9 @@ codes! {
     StartModelUnreadable = "start_model_unreadable" ["detail"] WhatWhy;
     StartPackTooOld = "start_pack_too_old" [] WhatWhy;
     BasaltLayersNotGroups = "basalt_layers_not_groups" ["version", "layers", "group"] WhatWhy;
+    BasaltGgufCompat = "basalt_gguf_compat" [] Text;
+    BasaltNativePackSoon = "basalt_native_pack_soon" [] Text;
+    BasaltNativePackLink = "basalt_native_pack_link" ["repo", "file", "size", "sha256"] Text;
     StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file"] WhatWhy;
     PlanInputChanged = "plan_input_changed" ["model"] WhatWhy;
     PlanInputsUnresolved = "plan_inputs_unresolved" ["model"] WhatWhy;

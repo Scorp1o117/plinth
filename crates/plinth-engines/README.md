@@ -274,7 +274,9 @@ called with the app's adapter factory (the CLI's `plinth serve` and `plinth run`
 
 **Per-model settings** live in `plinth.model.json` next to the model (schema 1, keyed by file name, written
 atomically, validated when read; one bad entry does not hide the others): `auto_load`, `mmproj`
-(`auto` | `none` | a library file), up to 32 named launch profiles and a default profile. Global settings are in
+(`auto` | `none` | a library file), up to 32 named launch profiles, a default profile, and `basalt_down_experts`
+(`as_is` | `q5_1` | `q8_0`, the Basalt conversion's choice for a file's Q5_K down experts; absent = `as_is`).
+Global settings are in
 `<library>/autoload.json`. `modelmeta::resolve_launch` turns a profile (or the default, or plain llama.cpp/Balanced)
 into launch options; `POST /models/load` takes `profile` and still lets `engine`, `preset`, `context` and `alias`
 override it.
@@ -403,10 +405,27 @@ Strata's own `extract_hf`, a few seconds) is cached and stamped the same way.
 flag is still accepted and ignored, so scripts and recorded commands keep working. The official v0.7.1
 release (the pinned one) loads this model from a pack Plinth converts for it with steps of its own: the
 trunk adapter (`basalt/trunk_adapter.py`, hides the file's next-token layer), the requantize step
-(`basalt/requant.rs`, re-encodes the 24 Q6_K down-expert tensors of layers 16 to 39 as Q8_0 into a side file
-that the adapter shows to the unchanged `convert.py`; the file is deleted after the checks) and the MTP
+(`basalt/requant.rs`, re-encodes every down-expert tensor whose ggml type the device-planned MoE tail of
+v0.7.x does not read (`DM_D_FMTS`: IQ4_NL, Q2_0, NVFP4, Q5_1, Q5_0, Q8_0) into a type it does, decided per
+tensor from the GGUF header: the SC117 file's 24 Q6_K downs of layers 16 to 39 as Q8_0 — the engine's start
+check refuses them otherwise — and the 16 Q5_K downs of layers 0 to 15 as the model's setting says, into a
+side file that the adapter shows to the unchanged `convert.py`; the file is deleted after the checks) and the MTP
 drafter step. A file whose layer count or expert types a build is known to refuse is converted anyway
 with a warning; the engine decides at start. Basalt is not built from source.
+
+**What happens to the Q5_K downs: the model's choice, left as they are by default.** The Q6_K downs have no
+choice: the engine refuses them at start, so they are always Q8_0. The Q5_K downs only switch the
+device-planned MoE tail on, and turning it on was measured slower on this PC, so the default
+(`requant::DEFAULT_DOWN_CHOICE` = `AsIs`) leaves them exactly as before this step existed: the pack stays
+38.7 GB and the engine runs its host-planned tail for those 16 layers. A model that wants the tail puts
+`"basalt_down_experts": "q5_1"` or `"q8_0"` in its own `plinth.model.json` (next to its GGUF, schema 1;
+`ModelMeta::basalt_down_experts`), which converts it into another pack (the choice is part of the pack
+identity). Both encoders are implemented and bit-exact against ggml's `quantize_row_q8_0_ref` and
+`quantize_row_q5_1_ref`; on the real L0-L15 tensors Q5_1 adds 2.6333 % relative RMS error against Q8_0's
+0.5567 % (4.64 times) for 0.27 GB of pack instead of 1.61 GB. Q8_0 down next to Q4_K, Q5_K or Q6_K gate/up is
+a pair the kernels cover (`DM_PAIRS`); a Q5_K gate/up has no Q5_1 pair, so such a layer gets Q8_0 even with
+`q5_1`. The measured pack sizes, both benchmarks and the tail's log line are in
+`docs/evidence/basalt-official-vs-ours` ("Round 8").
 
 ## Install, prepare and the Basalt RAM budget
 
@@ -472,8 +491,8 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
   first time, then recorded in `derived/.model-digests.json` with the size and the modification time to the nanosecond; see the notes of `plinth_runtime::digests` for what that can and cannot detect). A step is
   accepted by its own rule: exit code 0, the verifier's report for `convert.py --verify` (every tensor of the model's own GGUF is
   located in the pack or is one of its split families, none differs, no `FAIL` or `sha256 MISMATCH` line; the reference model's
-  754 is the lower bound only for the verified set), `"problem_count": 0` for `verify_split.py` (a layer group or Q6_K input is a
-  `warnings` entry there, not a problem). The upstream pinned-hash `.bad` checks are not used.
+  754 is the lower bound only for the verified set), `"problem_count": 0` for `verify_split.py` (a layer group or a down-expert type the MoE
+  tail does not read is a `warnings` entry there, not a problem). The upstream pinned-hash `.bad` checks are not used.
 * The split check gets every source part, not the first one. `verify_split.py` indexes the tensors of all parts and reports, as JSON, every
   split tensor it checked with its outcome (`ok`, `half_missing`, `bytes_differ`, `size_mismatch`, `rows_mismatch`, `unreadable`). It
   reads the verifier's report (`steps/verify.out`, via `PLINTH_VERIFY_REPORT`), which lists only six names, and derives the full list of

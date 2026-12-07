@@ -487,6 +487,12 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
             }
         }
     }
+    // And a GGUF on Basalt is a compatibility route: the notice is part of the confirmation the conversion is approved with.
+    if let Some(r) = big_json["reasons"].as_array_mut() {
+        for n in pj["notices"].as_array().cloned().unwrap_or_default() {
+            r.push(n);
+        }
+    }
     let mut problems: Vec<Value> = pj["problems"].as_array().cloned().unwrap_or_default();
     if let Some(r) = qp.big.refused() {
         problems.push(r.to_json());

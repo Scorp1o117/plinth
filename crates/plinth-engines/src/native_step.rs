@@ -34,8 +34,17 @@ pub const OK_LINE: &str = "plinth-native-step: ok";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Spec {
-    /// Re-encode the Q6_K down experts the build's expert check refuses as Q8_0 into a side file ([`requant`]).
-    Requant { version: String, shards: Vec<PathBuf>, key: String },
+    /// Re-encode the down experts the engine's fast MoE tail cannot read into a side file ([`requant`]). `trunk` is the number of
+    /// layers the pack keeps, when the trunk adapter hides next-token layers; `down` is what happens to the Q5_K downs.
+    Requant {
+        version: String,
+        shards: Vec<PathBuf>,
+        key: String,
+        #[serde(default)]
+        trunk: Option<u64>,
+        #[serde(default)]
+        down: crate::basalt::requant::DownChoice,
+    },
     /// Write the BF16 tensors of the drafter layer and its draft vocabulary ([`crate::basalt::mtp`]).
     Mtp { shards: Vec<PathBuf>, layer: u64, vocab_txt: PathBuf },
 }
@@ -95,8 +104,8 @@ pub fn run(spec: &Spec, work: &Path) -> Result<String> {
         wrote: &|_| Ok(()), // the converter counts the work folder against the disk budget while the process runs
     };
     match spec {
-        Spec::Requant { version, shards, key } => {
-            let plan = crate::basalt::requant_plan(version, shards)?;
+        Spec::Requant { version, shards, key, trunk, down } => {
+            let plan = crate::basalt::requant_plan(version, shards, *trunk, *down)?;
             let idx = requant::run(&plan, shards, work, key, &hooks)?;
             Ok(format!("requant: {} tensors, {} bytes, worst error {:.3} steps, relative rms {:.5}", idx.tensors.len(), idx.file_bytes, idx.quality.max_error_steps, idx.quality.relative_rms()))
         }
@@ -118,7 +127,13 @@ mod tests {
         let (k, v) = s.env();
         assert_eq!(k, SPEC_ENV);
         assert_eq!(serde_json::from_str::<Spec>(&v).unwrap(), s);
-        let r = Spec::Requant { version: "v0.7.1".into(), shards: vec![PathBuf::from("a")], key: "k".into() };
+        let r = Spec::Requant {
+            version: "v0.7.1".into(),
+            shards: vec![PathBuf::from("a")],
+            key: "k".into(),
+            trunk: Some(40),
+            down: crate::basalt::requant::DownChoice::Q5_1,
+        };
         assert_eq!(serde_json::from_str::<Spec>(&r.env().1).unwrap(), r);
         assert!(r.env().1.contains("\"op\":\"requant\""));
     }

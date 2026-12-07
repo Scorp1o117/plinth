@@ -1,0 +1,18 @@
+{
+    "tag":  "convert-q5-1",
+    "exe":  "<work>\\piddock\\target\\release\\plinth.exe",
+    "args":  "engine prepare \"<work>\\engines-test-library\\models\\local\\sc117\\main\\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf\" --engine basalt --build v0.7.1 --library \"<work>\\engines-test-library\" --json",
+    "exit_code":  0,
+    "stopped":  null,
+    "elapsed_s":  224.7,
+    "waits":  [
+
+              ],
+    "avail_ram_gb_at_start":  15.54,
+    "lowest_avail_ram_gb":  6.13,
+    "gpu_used_mib_before":  1930,
+    "gpu_used_mib_peak":  2593,
+    "gpu_used_mib_peak_delta":  663,
+    "engine_ws_gb_peak":  7.91,
+    "engine_private_gb_peak":  2.67
+}

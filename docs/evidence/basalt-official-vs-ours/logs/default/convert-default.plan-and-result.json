@@ -1,0 +1,82 @@
+{
+  "artifacts": {
+    "pack": "<work>\\engines-test-library\\derived\\basalt\\pack-dd083698611b6933\\qwen4-35b-a3b-ud-q4-k-xl.basalt"
+  },
+  "dry_run": false,
+  "fingerprint": "dd083698611b6933447dfed25ea9e68f6011066bd54f2a53bbf01745a62700a5",
+  "library_used": {
+    "path": "<work>\\engines-test-library",
+    "source": "flag"
+  },
+  "plan": {
+    "derived": {
+      "already_written_bytes": 0,
+      "dir": "<work>\\engines-test-library\\derived\\basalt\\pack-dd083698611b6933",
+      "fingerprint": "dd083698611b6933447dfed25ea9e68f6011066bd54f2a53bbf01745a62700a5",
+      "free_bytes": 1377965752320,
+      "margin_bytes": 1500000000,
+      "needs_bytes": 47333388647,
+      "needs_exact": true,
+      "state": "missing",
+      "write_cap_bytes": 47467606375
+    },
+    "guards": {
+      "budget": {
+        "enough": true,
+        "env": "PLINTH_MAX_NEW_BYTES",
+        "limit_bytes": 480600000000,
+        "remaining_bytes": 48371523791,
+        "used_bytes": 432228476209
+      },
+      "disk": {
+        "dir": "<work>\\engines-test-library",
+        "enough": true,
+        "free_bytes": 1377965752320,
+        "needs_free_bytes": 48833388647
+      },
+      "needed_bytes": 47333388647,
+      "ok": true,
+      "reserve_bytes": 1500000000
+    },
+    "inputs": {
+      "hashed": true,
+      "id": "c3efe83e29dd6a3e025d84df9f8f740581c7fb550e580bfdfea12fcea457123e"
+    },
+    "model": {
+      "bytes": 36239364384,
+      "name": "Qwen4-35B-A3B-abliterated-UD-Q4_K_XL",
+      "parts": 2
+    },
+    "notices": [
+      {
+        "code": "basalt_gguf_compat",
+        "params": {}
+      },
+      {
+        "code": "basalt_native_pack_soon",
+        "params": {}
+      }
+    ],
+    "steps": [
+      "Basalt reads the converted pack; the GGUF files are not needed while it runs.",
+      "The converted .basalt pack (about 38 GB, converted in about 10 minutes) is needed. Plinth makes it once, into the library; your model files are only read.",
+      "Basalt v0.7.1 needs whole groups of layers, so Plinth's trunk adapter presents the 40 trunk layers of this file to the converter and leaves out the next-token (MTP) layer. The next-token layer is not lost: Plinth writes it as the MTP drafter (next step). The converter itself is not changed.",
+      "Basalt v0.7.1 has no way to read an MTP drafter from this kind of file, and the official one needs the 70 GB checkpoint. Plinth takes the drafter from the file's own next-token layer (blk.40, 30 tensors, the same layer as the checkpoint's): it dequantizes the tensors as ggml does into a temporary folder of about 1.7 GB (BF16, deleted when the pack has passed its checks), and the converter builds the drafter sections from them with its own Q8_0 and 2-bit rounding, so the drafter is a little less exact than one made from the checkpoint. The pack gets about 0.3 GB bigger.",
+      "Basalt v0.7.1's device-planned MoE tail reads a layer's down experts only as one of the formats its kernels cover (IQ4_NL, Q2_0, NVFP4, Q5_1, Q5_0, Q8_0), and its start check refuses Q6_K down experts next to these gate/up formats. Plinth re-encodes 24 down tensors of this file (layers 16 to 39) the way ggml does it, into a temporary file of 6.8 GB that it deletes when the pack has passed its checks: 24 as Q8_0 (6.8 GB). The file's Q5_K down tensors, where it has them, are left as they are (the model's setting, or the default when it says nothing): the device-planned MoE tail stays off for those layers, so the engine reads their experts with its slower host-planned tail. The pack gets about 1.6 GB bigger; nothing else in the model changes.",
+      "Conversion step 1 of 7: Re-encode the down experts the engine's fast MoE tail cannot read (24 tensors: 24 as Q8_0) into a temporary file (Plinth)",
+      "Conversion step 2 of 7: Write the BF16 tensors of the MTP drafter layer (blk.40) and its draft vocabulary into a temporary folder (Plinth)",
+      "Conversion step 3 of 7: Convert the GGUF files to a Basalt pack (convert.py)",
+      "Conversion step 4 of 7: Check every tensor of the pack against the GGUF (convert.py --verify)",
+      "Conversion step 5 of 7: Check every split tensor of every part byte by byte (verify_split.py)",
+      "Conversion step 6 of 7: Delete the temporary BF16 folder of the drafter (the pack passed its checks)",
+      "Conversion step 7 of 7: Delete the temporary file of the re-encoded down experts (the pack passed its checks)",
+      "Start Basalt v0.7.1 with a generated basalt_config.json."
+    ],
+    "warnings": [
+      "The engine's result is recorded as it is, including a failed load."
+    ]
+  },
+  "prepared": true,
+  "schema": 1,
+  "seconds": 195.2727205
+}

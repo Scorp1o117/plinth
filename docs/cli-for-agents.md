@@ -198,6 +198,14 @@ start. A file the engine cannot even be given (a missing PLE table next to a `.s
 `.strata` pack passed to an engine that reads GGUF) is still refused, and the message names the file. The old
 `--experimental` flag is accepted and does nothing; Basalt needs no switch.
 
+**A GGUF on Basalt is a compatibility route, and the CLI says so every time.** Such a model is converted into a `.basalt` pack
+first, and that pack can be much slower than a native Basalt pack (decode, and especially reading long prompts). `run`,
+`run --dry-run` and `engine prepare` print it as a warning on stderr, and in `--json` the same two messages appear as
+`notices`: an array of `{code, params}` with the codes `basalt_gguf_compat` and then either `basalt_native_pack_soon` (the
+native pack is being prepared) or `basalt_native_pack_link` (`repo`, `file`, `size`, `sha256`) once it is published. The
+notice is repeated when the converted pack already exists and is reused, and it never blocks the conversion or the start. A
+native `.basalt` pack gets no such notice.
+
 **Benchmark.** With the gateway running:
 
     plinth bench run --json                # about a minute; exit 0 when it completed, 1 when it did not

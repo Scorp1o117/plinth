@@ -137,6 +137,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         "support": { "level": level(sup.level), "reasons": sup.reasons },
         "install_parts": plan.as_ref().map(|p| p.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|a| a.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>()).unwrap_or_default(),
         "install_note": plan.as_ref().and_then(|p| p.note.clone()),
+        "native_pack": basalt::notice::NATIVE_PACK.json(),
     })
 }
 
@@ -277,6 +278,9 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
     if !sup.warnings.is_empty() {
         warnings.push(Coded::new(Code::QengModelUnverified).with("engine", label(id)).to_json());
     }
+    // A GGUF on Basalt is converted first and runs slower than a native pack: the user is told so next to the engine choice and on
+    // the approval card, every time, also when the converted pack is already there and reused. A native pack gets no such notice.
+    let notices = if id == EngineId::Basalt { basalt::notice::gguf_notices(&model) } else { Vec::new() };
     let mut exact = false;
     // the identity of the model's files, whether or not an engine is installed: the approval is of the files, not of a build
     let inputs = identity_now(&lib, &model)?;
@@ -330,7 +334,7 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         // digests Plinth holds for it, a native pack by its four tokenizer files. Only an identity of content (`hashed`) can be
         // approved; the run holds the files to it at every step, and the start too.
         "inputs": inputs,
-        "steps_detail": steps, "warnings": warnings, "problems": problems,
+        "steps_detail": steps, "warnings": warnings, "problems": problems, "notices": notices,
     });
     Ok(QPlan { json, big, needs_prepare })
 }

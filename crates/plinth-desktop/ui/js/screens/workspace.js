@@ -44,12 +44,23 @@ function engineRows() {
     const unsup = e.support?.level === 'unsupported' || ramLow;
     const ramNote = e.ram ? th('studio.needs_about_gb_of_free', { need_gb: raw(e.ram.need_gb.toFixed(0)), GB: raw(e.ram.free_gb == null ? t('common.unknown') : `${e.ram.free_gb.toFixed(1)} GB`) }) : '';
     const why = ramLow ? t('studio.not_enough_free_memory_close') : unsup ? (e.support.reasons?.[0] || t('studio.this_pc_cant_run_it')) : '';
+    // A GGUF on Basalt is converted first and runs slower than a native pack; a native .basalt pack is read as it is, no notice.
+    const gguf = id === 'basalt' && /\.gguf$/i.test(cur.file || '');
+    const compat = gguf ? msgText({ code: 'basalt_gguf_compat' }) : '';
+    const native = gguf ? msgText(nativePackMessage(e.native_pack)) : '';
     return `<button class="row${sel ? ' sel' : ''}" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${lock || unsup ? 'aria-disabled="true"' : ''}>
       <span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span>
-      <span class="grow"><span class="t-item">${esc(e.name)}</span><span class="t-meta">${esc(msgText(e.note))}${ramNote}${why ? th('studio.cant_be_used_now', { why }) : ''}</span></span>
+      <span class="grow"><span class="t-item">${esc(e.name)}</span><span class="t-meta">${esc(msgText(e.note))}${ramNote}${why ? th('studio.cant_be_used_now', { why }) : ''}</span>
+      ${compat ? `<span class="t-meta">${esc(compat)} ${esc(native)}</span>` : ''}</span>
       <span class="tail"><span class="badge ${e.installed ? 'sage' : 'mist'}">${ico(e.installed ? 'check' : 'download', true)}${e.installed ? t('studio.installed') : t('studio.not_installed_mb', { size_mb: e.size_mb })}</span></span>
     </button>`;
   }).join('') + engineInstallPanel(c);
+}
+
+/** The native-pack half of the Basalt notice: a link once the pack is published, "being prepared" before that. */
+function nativePackMessage(np) {
+  if (!np || !np.known) return { code: 'basalt_native_pack_soon' };
+  return { code: 'basalt_native_pack_link', params: { repo: np.repo, file: np.file, size: np.size_bytes, sha256: np.sha256 } };
 }
 
 /** Install buttons for the specialist engines (Strata, PolyStrata, Basalt) with progress and cancel. */

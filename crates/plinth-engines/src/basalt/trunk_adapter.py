@@ -19,10 +19,11 @@ converter files or in the GGUF is touched or copied:
 Without the third job the pack has no MTP drafter: the engine runs without one (a pack needs `mtp/dense`, `mtp/dense.index` and
 `mtp/experts` to have a drafter, and the converter builds those only from the Hugging Face checkpoint's `mtp.*` tensors).
 
-Second job, only when PLINTH_REQUANT_MAP names the index of Plinth's requantize step (`requant.json`): the Q6_K down-expert tensors
-that step re-encoded as Q8_0 into a side file are shown to the converter as Q8_0 tensors at the side file's offsets
-(`SourceModel.where` maps a tensor name to (file, tensor info, path); only those entries change). Everything else is read from
-the GGUF as before. The converter then packs Q8_0 down experts for those layers, which Basalt's expert check accepts.
+Second job, only when PLINTH_REQUANT_MAP names the index of Plinth's requantize step (`requant.json`): the down-expert tensors
+that step re-encoded into a side file (Q5_K or Q6_K in the file, as Q8_0 or Q5_1 in the side file) are shown to the converter as
+tensors of the side file's type at its offsets (`SourceModel.where` maps a tensor name to (file, tensor info, path); only those
+entries change). Everything else is read from the GGUF as before. The converter then packs down experts in a format the engine's
+device-planned MoE tail reads.
 
 Third job, only when PLINTH_MTP_SHAPE is "<width>,<expert width>,<experts>" (the drafter step of Plinth wrote the next-token layer's
 BF16 tensors as the converter's `--mtp-source` directory): the pinned `model_sections.py` has the drafter's sizes of another model
@@ -60,7 +61,7 @@ def _shards(path: pathlib.Path) -> list:
 
 
 def _install_requant(conv: str) -> None:
-    """Shows the tensors of Plinth's requantize step to the converter as Q8_0 tensors read from the side file."""
+    """Shows the tensors of Plinth's requantize step to the converter at the side file's offsets and types."""
     map_path = os.environ.get("PLINTH_REQUANT_MAP")
     if not map_path:
         return
@@ -89,7 +90,8 @@ def _install_requant(conv: str) -> None:
     S.SourceModel.__init__ = patched
     S.SourceModel._plinth_requant = True
     if "multiprocessing" not in sys.modules or sys.modules["multiprocessing"].current_process().name == "MainProcess":
-        sys.stderr.write(f"plinth requant adapter: {len(index['tensors'])} tensors are read as Q8_0 from {side.name}\n")
+        kinds = sorted({f"{e['source_type']} as {e['type_name']}" for e in index["tensors"].values()})
+        sys.stderr.write(f"plinth requant adapter: {len(index['tensors'])} down-expert tensors are re-encoded for the engine ({', '.join(kinds)}) in {side.name}\n")
 
 
 def _install_mtp_shape() -> None:
