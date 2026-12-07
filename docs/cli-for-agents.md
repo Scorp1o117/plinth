@@ -138,6 +138,7 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `engine update E` (before) | the update report | **downloads** a new build beside the old (0.2 to 0.7 GB), smoke test, switch | yes | `--dry-run`; exit 6 failed, 4 busy |
 | `engine rollback E` (before) | the rollback report | switches the active-build pointer | no | exit 4 when it runs |
 | `engine prepare --engine E GGUF` (a Strata native `.strata` pack is accepted too: its tokenizer is a conversion held to `--max-write-bytes`) | `{prepared,fingerprint,artifacts,plan,...}` | **converts**: derived files, up to tens of GB (the 35B Strata pack is about 23 GB) | yes | the only command that converts, never automatically; `--dry-run` (= `--plan-only`); exit 5 cancelled |
+| `engine get-pack [basalt]` | `{engine,dry_run,writes_nothing,ok,plan,guards}` | **downloads** the native pack: 34.4 GB, or the 4.17 GB patch when the official base is in the library; writes it into `official/basalt/` and records its digest | yes | `--dry-run` writes nothing; `--patch`/`--base` take local files (the base is still checked against its published SHA-256); exit 2 when a guard refuses, 5 cancelled |
 | `run MODEL` | events (below) | a run folder with logs (KBs) | until stopped | `--dry-run` (= `--print-only`) prints the command and writes nothing: it imports no build, reads no model file to hash it, records no digest and converts nothing (see below) |
 | `serve` | events (below) | run folders for models it auto-loads | until stopped | |
 | `gateway --backend-port P` | events (below) | nothing | until stopped | in front of an engine you started yourself |
@@ -251,6 +252,7 @@ The fields below are the ones to rely on; more may be added, none will be rename
 - `net`: `addresses[]`, `urls[]`, `firewall`.
 - `engine list`: `engines[]` (`id`, `installed[]`, `found[]`, `presets[]`, `derived`), `hardware`.
 - `engine install --dry-run`: `dry_run`, `engine`, `version`, `backend`, `assets[]` (`file`, `bytes`, `sha256`, `url`),
+- `engine get-pack --dry-run`: `engine`, `dry_run`, `writes_nothing`, `ok`, `plan` (`route` `full` or `patch`, `repo`, `file`, `size_bytes`, `download_bytes`, `write_bytes`, `sha256`, `patch{file,bytes,sha256,chunks}`, `speed`, `requires`), `guards`.
   `download_bytes`, `would_write_bytes`, `guards`, `ok`.
 - `download --dry-run`: `repo`, `revision`, `file`, `bytes`, `sha256`, `endpoint`, `already_in_store`,
   `would_write_bytes`, `guards`.

@@ -257,6 +257,12 @@ pub fn prepare_run(app: AppHandle, m: M<'_>, req: RunReq) -> R<String> {
     spawn_prepare(app, &m, &req.plan_id, mode)
 }
 
+/// The mock has no library and no pack: the button is never offered (the mock plan carries no `native_pack`).
+#[tauri::command]
+pub fn basalt_pack_run(_app: AppHandle, _m: M<'_>, _req: RunReq) -> R<String> {
+    Err(err(Code::PlanExpired, &[]))
+}
+
 #[tauri::command]
 pub fn download_start(app: AppHandle, m: M<'_>, req: PlanReq) -> R<Value> {
     let plan = prepare_plan(m.clone(), req)?;

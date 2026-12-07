@@ -83,6 +83,24 @@ export function noticesHtml(plan) {
   return list.map((n) => `<div class="notice">${ico('warning')}<span>${esc(msgText(n))}</span></div>`).join('');
 }
 
+/** The native Basalt pack of Qwen4-35B-A3B: the recommended choice on Basalt, its route, size, speed line and requirement. */
+function nativePackBlock(plan) {
+  const np = plan?.q4?.native_pack;
+  if (!np) return '';
+  const ready = np.state === 'ready';
+  const refused = np.confirm?.refused;
+  const s = np.speed || {};
+  const speed = th('prepare.basalt_native_speed', { a: raw(s.decode_tok_s?.[0] ?? '?'), b: raw(s.decode_tok_s?.[1] ?? '?'), c: raw(s.decode_tok_s?.[2] ?? '?'), d: raw(s.prefill_tok_s ?? '?'), e: raw(s.experts_gib ?? '?') });
+  const route = np.route === 'patch'
+    ? th('prepare.basalt_native_patch', { download: raw(fmtGb((np.download_bytes || 0) / 1e9)), write: raw(fmtGb((np.write_bytes || 0) / 1e9)) })
+    : th('prepare.basalt_native_full', { download: raw(fmtGb((np.download_bytes || 0) / 1e9)) });
+  return `<div class="notice">${ico('download')}<div class="grow"><p class="t-item">${t('prepare.basalt_native_title')} · ${esc(fmtGb((np.size_bytes || 0) / 1e9))}</p>
+    <p class="t-meta">${speed}</p>
+    <p class="t-meta">${ready ? t('prepare.basalt_native_ready') : route}</p>
+    <p class="t-meta">${th('prepare.basalt_native_requires', { requires: np.requires || '' })}</p>
+    ${refused ? `<p class="t-meta">${esc(msgText(refused))}</p>` : ready ? '' : `<div class="chips"><button class="btn btn-primary sm" data-action="prep-get-pack">${ico('download', true)}${t('prepare.basalt_native_get')}</button></div>`}</div></div>`;
+}
+
 export function planHtml(plan) {
   if (!plan) return '';
   return `<dl class="stat-grid">
@@ -179,6 +197,7 @@ export async function render() {
     <section class="card" aria-labelledby="h-prev">
       <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t('prepare.ready_to_start') : plan.q4?.ram?.ok === false ? t('prepare.not_enough_memory') : t('prepare.not_enough_space')}</span>` : ''}</header>
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
+      ${nativePackBlock(plan)}
       ${S.planRead ? planReadBlock(S.planRead) : ''}
       ${planHtml(plan)}
     </section>
@@ -188,7 +207,11 @@ export async function render() {
 }
 
 export function update(what) {
-  if (what === 'run') { const sy = $('#main').scrollTop; render().then(() => { $('#main').scrollTop = sy; }); }
+  if (what === 'run') {
+    // the native pack task is not the prepare run: once it finished, the plan is made again and shows the pack ready
+    if (S.run?.finished && S.run.mode === 'pack_only') P.key = '';
+    const sy = $('#main').scrollTop; render().then(() => { $('#main').scrollTop = sy; });
+  }
   else if (what === 'plan' || what === 'current' || what === 'refresh') render();
 }
 
@@ -201,6 +224,20 @@ export const actions = {
   async 'prep-cancel'() { await api.downloadCancel(S.run.task_id); },
   'prep-focus-loc'() { $('#loc')?.focus(); },
   async 'prep-recheck'() { await ensurePlan(true); render(); },
+  async 'prep-get-pack'() {
+    const plan = P.plan;
+    const np = plan?.q4?.native_pack;
+    if (!np) return;
+    if (S.run && !S.run.finished && !S.run.error && !S.run.cancelled) return;
+    if (np.confirm?.refused) { toast(msgText(np.confirm.refused), 'error'); return; }
+    const yes = await confirmBig(np.confirm, { title: t('prepare.basalt_native_title'), intro: t('prepare.basalt_native_confirm'), ok: t('common.confirm_and_start') });
+    if (!yes) return;
+    try {
+      const task = await api.basaltPack(plan.id, true);
+      newRun(task, plan, 'pack_only');
+      render();
+    } catch (e) { toast(e.message, 'error'); }
+  },
 };
 
 export async function onChange(e) {

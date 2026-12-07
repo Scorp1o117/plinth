@@ -153,6 +153,13 @@ pub fn prepare_run(handle: AppHandle, app: A<'_>, req: RunReq) -> R<String> {
     prepare::spawn_run(app.inner(), handle, &req.plan_id, mode, req.confirm)
 }
 
+/// Get the native Basalt pack the prepare plan recommends (the patch from the official base, or the full download). The plan's
+/// `q4.native_pack` block is the approval; `confirm` carries the user's yes for a big one.
+#[tauri::command]
+pub fn basalt_pack_run(handle: AppHandle, app: A<'_>, req: RunReq) -> R<String> {
+    super::basalt_pack::spawn_run(app.inner(), handle, &req.plan_id, req.confirm)
+}
+
 #[tauri::command]
 pub async fn download_start(handle: AppHandle, app: A<'_>, req: PlanArgs) -> R<Value> {
     let confirm = req.confirm;

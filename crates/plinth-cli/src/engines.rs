@@ -13,7 +13,7 @@ use plinth_engines::adapter::{EngineAdapter, Progress, ProgressEvent};
 use plinth_engines::download::RuntimeDownloader;
 use plinth_engines::gateway::{self, ActiveBackend, Gateway, GatewayConfig, MessagesMode};
 use plinth_engines::host::EngineHost;
-use plinth_engines::basalt::BasaltAdapter;
+use plinth_engines::basalt::{native_pack, BasaltAdapter};
 use plinth_engines::llama_cpp::LlamaCppAdapter;
 use plinth_engines::polystrata::PolyStrataAdapter;
 use plinth_engines::strata::StrataAdapter;
@@ -235,6 +235,26 @@ pub enum EngineCommand {
         /// finished steps, and says how much was written. Raise it to continue after such a stop.
         #[arg(long, value_name = "BYTES")]
         max_write_bytes: Option<u64>,
+    },
+    /// Get the native Basalt pack of Qwen4-35B-A3B into the library: the published 34.4 GB pack, or the 4.17 GB patch applied
+    /// to the official base pack the library already has. Both are checked by size and SHA-256; the result is recorded so Plinth
+    /// never hashes it again. `--dry-run` prints the plan and the guards and writes nothing. `--json` for scripts.
+    GetPack {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        /// basalt (only Basalt has a native pack).
+        #[arg(default_value = "basalt")]
+        engine: String,
+        /// Print the route, the exact bytes, the disk space and the guards, then stop. Nothing is downloaded, written or recorded
+        /// (a base pack with no digest record is read to check it, and nothing is recorded for it).
+        #[arg(long)]
+        dry_run: bool,
+        /// Use this local patch file instead of downloading the published one (offline use and the one proof).
+        #[arg(long)]
+        patch: Option<PathBuf>,
+        /// Use this official base pack instead of the one found in the library (it is still checked against the published SHA-256).
+        #[arg(long)]
+        base: Option<PathBuf>,
     },
 }
 
@@ -543,6 +563,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
         EngineCommand::Update(a) => crate::engine_update::update(a),
         EngineCommand::Rollback(a) => crate::engine_update::rollback(a),
         EngineCommand::Prepare { lib, gguf, engine, plan_only, cancel_after, build, max_write_bytes } => prepare_cmd(lib, gguf, engine, plan_only, cancel_after, build, max_write_bytes),
+        EngineCommand::GetPack { lib, engine, dry_run, patch, base } => get_pack_cmd(lib, engine, dry_run, patch, base),
     }
 }
 
@@ -872,6 +893,145 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
             Ok(exit::CANCELLED)
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// `plinth engine get-pack basalt`: the native NVFP4 pack of Qwen4-35B-A3B into `<library>/official/basalt`, from the full
+/// download or from the patch applied to the official base pack.
+fn get_pack_cmd(lib: LibraryArgs, engine: String, dry_run: bool, patch: Option<PathBuf>, base: Option<PathBuf>) -> Res<u8> {
+    let id: EngineId = parse_word(&engine)?;
+    if id != EngineId::Basalt {
+        return Err(out::usage(format!("{} has no native pack; only basalt does", id.label())));
+    }
+    let library = lib.library()?;
+    let p = cancellable_progress(None);
+    // `--dry-run` writes nothing: the plan may still read a base pack Plinth has no digest for, but it records nothing
+    let mut plan = native_pack::plan(&library, None, !dry_run, &p)?;
+    // a base given on the command line has to be the published one, checked the same way
+    if let Some(b) = &base {
+        if !b.is_file() {
+            return Err(missing_error(
+                plinth_core::msg::Coded::new(plinth_core::msg::Code::ModelFilesMissing).with("path", json!(b.display().to_string())).with("repo", json!(native_pack::BASE_REPO)),
+                format!("the official base pack {} does not exist", b.display()),
+            ));
+        }
+        let sha = native_pack::digest(&library, b, !dry_run, &p)?;
+        if sha != native_pack::BASE_SHA256 {
+            let c = plinth_core::msg::Coded::new(plinth_core::msg::Code::CoreHashMismatch)
+                .with("path", json!(b.display().to_string()))
+                .with("expected", json!(native_pack::BASE_SHA256))
+                .with("actual", json!(sha.clone()));
+            return Err(Box::new(out::CliError::new(c, format!("{} is not the official base pack: its SHA-256 is {sha}, not {}", b.display(), native_pack::BASE_SHA256)).with_exit(exit::CHECK_FAILED)));
+        }
+        if !plan.ready {
+            plan.route = native_pack::Route::Patch { base: b.clone() };
+            plan.base = Some(b.clone());
+            plan.download_bytes = native_pack::PATCH_SIZE_BYTES;
+            plan.write_bytes = native_pack::SIZE_BYTES;
+            plan.peak_bytes = plan.download_bytes.saturating_add(plan.write_bytes);
+        }
+    }
+    if patch.is_some() && !plan.ready && !matches!(plan.route, native_pack::Route::Patch { .. }) {
+        return Err(out::usage(format!(
+            "a local patch needs the official base pack: pass --base <file>, or put {} into {}",
+            native_pack::BASE_FILE,
+            native_pack::official_dir(&library).display()
+        )));
+    }
+    if patch.is_some() {
+        // a local patch is not downloaded: the output is the only new file, so that is what the budget and the peak are
+        plan.download_bytes = 0;
+        plan.peak_bytes = plan.write_bytes;
+    }
+    // what the drive must hold while it runs: the download plus the output (the full route is only the download)
+    let guards = out::guards(library.root(), plan.peak_bytes, plinth_engines::convert::SPACE_MARGIN)?;
+    let guards_ok = guards["ok"].as_bool().unwrap_or(true);
+    let as_json = out::json();
+    if dry_run {
+        if as_json {
+            out::print_json(json!({ "dry_run": true, "writes_nothing": true, "engine": id.as_str(), "plan": plan.json(), "guards": guards, "ok": guards_ok }))?;
+        } else {
+            pack_plan_text(&plan);
+            println!("{}", out::guards_text(&guards));
+            if !guards_ok {
+                println!("  the pack would be refused");
+            }
+        }
+        return Ok(if guards_ok { exit::OK } else { exit::CHECK_FAILED });
+    }
+    if !guards_ok {
+        if as_json {
+            out::print_json(json!({ "dry_run": false, "engine": id.as_str(), "plan": plan.json(), "guards": guards, "ok": false }))?;
+        } else {
+            pack_plan_text(&plan);
+            println!("{}", out::guards_text(&guards));
+            println!("  refused: there is not enough room for it");
+        }
+        return Ok(exit::CHECK_FAILED);
+    }
+    if plan.ready {
+        if as_json {
+            out::print_json(json!({ "engine": id.as_str(), "ready": true, "path": plan.target.display().to_string(), "plan": plan.json(), "guards": guards }))?;
+        } else {
+            println!("The native Basalt pack is already in the library: {}", plan.target.display());
+        }
+        return Ok(exit::OK);
+    }
+    if !as_json {
+        pack_plan_text(&plan);
+    }
+    let dl = RuntimeDownloader::new(library.root())?;
+    let budget = plinth_runtime::budget::Budget::from_env(library.root())?;
+    let limits = native_pack::Limits::capped(plan.write_bytes).with_budget(budget);
+    let started = Instant::now();
+    match native_pack::get(&library, &plan, &dl, patch.as_deref(), &limits, &p) {
+        Ok(r) => {
+            if as_json {
+                out::print_json(json!({
+                    "engine": id.as_str(), "ready": true, "pack": r.json(), "plan": plan.json(),
+                    "seconds": started.elapsed().as_secs_f64(), "guards": guards,
+                }))?;
+            } else {
+                println!();
+                println!("The native Basalt pack is in place: {}", r.path.display());
+                println!("  {} · {} · {:.1}s", r.route, gb(r.written_bytes.max(r.downloaded_bytes)), r.seconds);
+                println!("  SHA-256 {} (checked)", native_pack::SHA256);
+            }
+            Ok(exit::OK)
+        }
+        Err(plinth_engines::Error::Cancelled) => {
+            if as_json {
+                out::print_json(json!({ "engine": id.as_str(), "cancelled": true, "writes_nothing": false, "path": plan.target.display().to_string() }))?;
+            } else {
+                println!("Cancelled. The unfinished output was removed; the library is as it was.");
+            }
+            Ok(exit::CANCELLED)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn pack_plan_text(plan: &native_pack::PackPlan) {
+    println!("Native Basalt pack of Qwen4-35B-A3B");
+    println!("  {}", native_pack::SPEED);
+    println!("  {}", native_pack::REQUIRES);
+    println!("  repository: {}@{} / {}", plan.spec.repo, plan.spec.revision, plan.spec.file);
+    println!("  size: {}  SHA-256: {}", gb(plan.spec.size), plan.spec.sha256);
+    println!("  target: {}", plan.target.display());
+    match &plan.route {
+        native_pack::Route::Patch { base } => {
+            if plan.download_bytes == 0 {
+                println!("  route: patch from the local file (not downloaded), applied to {}", base.display());
+            } else {
+                println!("  route: patch, {} downloaded and applied to {}", gb(plan.patch.size_bytes), base.display());
+            }
+            println!("  the result is bit-identical to the full pack");
+        }
+        native_pack::Route::Full => println!("  route: full download, {}", gb(plan.spec.size)),
+    }
+    println!("  writes: {} (output); patch: {} chunks, SHA-256 {}", gb(plan.write_bytes), plan.patch.chunks, plan.patch.sha256);
+    if plan.ready {
+        println!("  already in the library");
     }
 }
 

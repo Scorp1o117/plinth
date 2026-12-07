@@ -401,6 +401,23 @@ written last, then checked as fresh. A missing or stale artifact is converted by
 section), into the same folder. The Strata native tokenizer (the four JSON/Jinja files through
 Strata's own `extract_hf`, a few seconds) is cached and stamped the same way.
 
+**The native NVFP4 pack is the recommended route.** `basalt/native_pack.rs` pins the pack this model should run
+on: `SC117/Qwen4-35B-A3B-abliterated-Basalt` / `Qwen4-35B-A3B-abliterated-NVFP4.basalt`, 34,384,266,513 bytes,
+SHA-256 `e61ae948…a057` (`NATIVE`; the GGUF notice's `NATIVE_PACK` reads the same constants, so the link and the
+fetched file cannot disagree). Basalt reads it as it is — no conversion and no derived folder — once it is in
+`<library>/official/basalt/` and its digest is recorded. When the library holds the official base pack
+(`jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-NVFP4.basalt`, SHA-256 `82d6bdee…9371`) the plan offers the
+4.17 GB `BPDELTA1` patch instead of the 34.4 GB download: the applier is pure Rust and streaming, reads the source
+read-only, checks the header, the source length, the source and output hashes, the record order and bounds (each record
+names a span of the base and carries the bytes that replace it) and that no byte follows the last record, writes
+`<name>.partial` while hashing both sides, and renames it only when the output is the pinned SHA-256; the base stays as
+it was and the downloaded patch is deleted after. Both routes are
+approved plans with exact download and write bytes, the target disk and its free space; the desktop shows the
+recommendation (measured 235.7 / 337.8 / 200.7 tok/s decode, 9,603 tok/s prefill, 16.9 GiB experts, RTX 50 / sm_120)
+and the CLI is `plinth engine get-pack [basalt]` (`--dry-run` writes nothing; `--patch` and `--base` take local
+files for an offline apply, the base is still checked against its published SHA-256). A GGUF converted to a pack
+remains the compatibility route, and its notice says so.
+
 **No Basalt gate.** `BasaltAdapter::new(...)` plans and runs like the others; the old `--experimental`
 flag is still accepted and ignored, so scripts and recorded commands keep working. The official v0.7.1
 release (the pinned one) loads this model from a pack Plinth converts for it with steps of its own: the

@@ -117,6 +117,7 @@ pub fn run() {
             cmds::engine_install,
             cmds::prepare_plan,
             cmds::prepare_run,
+            cmds::basalt_pack_run,
             cmds::instance_start,
             cmds::instance_stop,
             cmds::instance_status,

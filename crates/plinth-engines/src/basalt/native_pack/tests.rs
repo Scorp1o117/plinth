@@ -1,0 +1,442 @@
+use super::*;
+use crate::adapter::NoProgress;
+use plinth_core::msg::HasCode;
+use crate::download::RuntimeDownloader;
+use plinth_runtime::budget::Budget;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+
+fn sha(b: &[u8]) -> String {
+    hex::encode(Sha256::digest(b))
+}
+
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// A syntactically valid patch for `src` -> `dst`, with the named records (offsets and lengths) whose payloads come from `dst`.
+fn patch_for(src: &[u8], dst: &[u8], records: &[(u64, u64)]) -> Vec<u8> {
+    patch_with(src, dst, records, None)
+}
+
+fn patch_with(src: &[u8], dst: &[u8], records: &[(u64, u64)], dst_sha: Option<&str>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&Sha256::digest(src));
+    let dh = dst_sha.map_or_else(|| sha(dst), str::to_string);
+    out.extend_from_slice(&hex::decode(dh).unwrap());
+    out.extend_from_slice(&(dst.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(records.len() as u64).to_le_bytes());
+    for (at, len) in records {
+        // each record header is followed by the payload that replaces those source bytes
+        out.extend_from_slice(&at.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&dst[*at as usize..(*at + *len) as usize]);
+    }
+
+    out
+}
+
+/// A free space reading no real drive has to meet, so the reserve check is never the thing a test trips over.
+fn roomy() -> Limits {
+    Limits::default().with_free_space(1 << 50)
+}
+
+fn files(src: &[u8], patch: &[u8]) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let t = tempfile::tempdir().unwrap();
+    let s = t.path().join("base.basalt");
+    let p = t.path().join("delta.bin");
+    let d = t.path().join("out.basalt");
+    std::fs::write(&s, src).unwrap();
+    std::fs::write(&p, patch).unwrap();
+    (t, s, p, d)
+}
+
+#[test]
+fn a_good_patch_reconstructs_the_file_and_leaves_no_partial() {
+    let src = b"hello world, this is the official base pack";
+    // only the recorded spans differ: every byte they do not cover comes from the source
+    let mut dst = src.to_vec();
+    dst[0..5].copy_from_slice(b"HELLO");
+    dst[12..18].copy_from_slice(b" WORLD");
+    dst[25..33].copy_from_slice(b"OFFICIAL");
+    let patch = patch_for(src, &dst, &[(0, 5), (12, 6), (25, 8)]);
+    let (_t, s, p, d) = files(src, &patch);
+    let r = apply(&s, &p, &d, &sha(&dst), Some(&sha(src)), &roomy(), &NoProgress).unwrap();
+    assert_eq!(std::fs::read(&d).unwrap(), dst);
+    assert_eq!(r.dst_sha256, sha(&dst));
+    assert_eq!(r.src_sha256, sha(src));
+    assert!(!partial_path(&d).exists());
+    // the source is only read
+    assert_eq!(std::fs::read(&s).unwrap(), src);
+}
+
+#[test]
+fn a_patch_without_records_copies_the_whole_source() {
+    let src = b"the same file, unchanged";
+    let patch = patch_for(src, src, &[]);
+    let (_t, s, p, d) = files(src, &patch);
+    apply(&s, &p, &d, &sha(src), Some(&sha(src)), &roomy(), &NoProgress).unwrap();
+    assert_eq!(std::fs::read(&d).unwrap(), src);
+}
+
+#[test]
+fn a_wrong_magic_is_refused_and_nothing_is_written() {
+    let src = b"0123456789abcdef";
+    let mut patch = patch_for(src, src, &[(0, 2)]);
+    patch[0] = b'X';
+    let (_t, s, p, d) = files(src, &patch);
+    let e = apply(&s, &p, &d, &sha(src), None, &roomy(), &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("BPDELTA1"), "{e}");
+    assert!(!d.exists() && !partial_path(&d).exists());
+}
+
+#[test]
+fn a_patch_for_another_source_hash_is_refused() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let mut patch = patch_for(src, dst, &[(0, 2)]);
+    patch[8..40].fill(0);
+    let (_t, s, p, d) = files(src, &patch);
+    let e = apply(&s, &p, &d, &sha(dst), Some(&sha(src)), &roomy(), &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("not the official base pack") || matches!(e, Error::HashMismatch { .. }), "{e}");
+    assert!(!d.exists() && !partial_path(&d).exists());
+}
+
+#[test]
+fn overlapping_or_out_of_order_records_are_refused() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let patch = patch_for(src, dst, &[(10, 5), (8, 2)]);
+    let (_t, s, p, d) = files(src, &patch);
+    let e = apply(&s, &p, &d, &sha(dst), None, &roomy(), &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("overlap") || e.to_string().contains("out of order"), "{e}");
+    assert!(!d.exists() && !partial_path(&d).exists());
+}
+
+#[test]
+fn a_record_past_the_end_of_the_file_is_refused() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    // the record names four bytes at 14, past the 16-byte file, with its four payload bytes after it
+    let mut patch = Vec::new();
+    patch.extend_from_slice(MAGIC);
+    patch.extend_from_slice(&Sha256::digest(src));
+    patch.extend_from_slice(&hex::decode(sha(dst)).unwrap());
+    patch.extend_from_slice(&16u64.to_le_bytes());
+    patch.extend_from_slice(&1u64.to_le_bytes());
+    patch.extend_from_slice(&14u64.to_le_bytes());
+    patch.extend_from_slice(&4u64.to_le_bytes());
+    patch.extend_from_slice(b"WXYZ");
+    let (_t, s, p, d) = files(src, &patch);
+    let e = apply(&s, &p, &d, &sha(dst), None, &roomy(), &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("past the"), "{e}");
+    assert!(!d.exists() && !partial_path(&d).exists());
+}
+
+#[test]
+fn trailing_bytes_after_the_last_payload_are_refused() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let mut patch = patch_for(src, dst, &[(0, 16)]);
+    patch.push(0);
+    let (_t, s, p, d) = files(src, &patch);
+    let e = apply(&s, &p, &d, &sha(dst), None, &roomy(), &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("trailing"), "{e}");
+    assert!(!d.exists() && !partial_path(&d).exists());
+}
+
+#[test]
+fn a_truncated_patch_is_refused() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let mut patch = patch_for(src, dst, &[(0, 16)]);
+    patch.pop();
+    let (_t, s, p, d) = files(src, &patch);
+    let e = apply(&s, &p, &d, &sha(dst), None, &roomy(), &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("truncated") || e.to_string().contains("ends before") || e.to_string().contains("cut short"), "{e}");
+    assert!(!d.exists() && !partial_path(&d).exists());
+}
+
+#[test]
+fn a_zero_length_record_is_refused() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let patch = patch_for(src, dst, &[(0, 0)]);
+    let (_t, s, p, d) = files(src, &patch);
+    let e = apply(&s, &p, &d, &sha(dst), None, &roomy(), &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("no length"), "{e}");
+}
+
+#[test]
+fn an_output_that_does_not_hash_to_the_published_value_leaves_no_file() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    // the header names another output: the bytes written are verified against it and do not match
+    let patch = patch_with(src, dst, &[(0, 16)], Some(&sha(b"another output!!")));
+    let (_t, s, p, d) = files(src, &patch);
+    let e = apply(&s, &p, &d, &sha(b"another output!!"), None, &roomy(), &NoProgress).unwrap_err();
+    assert!(matches!(e, Error::HashMismatch { .. }), "{e}");
+    assert!(!d.exists() && !partial_path(&d).exists());
+}
+
+#[test]
+fn a_patch_naming_another_pack_than_the_pinned_one_is_refused_before_writing() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let patch = patch_for(src, dst, &[(0, 16)]);
+    let (_t, s, p, d) = files(src, &patch);
+    let e = apply(&s, &p, &d, &sha(b"not the pack"), None, &roomy(), &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("not to the published pack"), "{e}");
+    assert!(!d.exists() && !partial_path(&d).exists());
+}
+
+#[test]
+fn the_write_cap_and_the_free_space_reserve_stop_the_patch_before_it_writes() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let patch = patch_for(src, dst, &[(0, 16)]);
+    let (_t, s, p, d) = files(src, &patch);
+    let capped = Limits { cap: Some(8), ..roomy() };
+    let e = apply(&s, &p, &d, &sha(dst), None, &capped, &NoProgress).unwrap_err();
+    assert_eq!(e.coded().code, plinth_core::msg::Code::ConvertWriteCapReached, "{e}");
+    assert!(!d.exists() && !partial_path(&d).exists());
+    let reserved = Limits { reserve: 1 << 49, ..Limits::default().with_free_space(1 << 40) };
+    let e = apply(&s, &p, &d, &sha(dst), None, &reserved, &NoProgress).unwrap_err();
+    assert_eq!(e.coded().code, plinth_core::msg::Code::ConvertSpaceReserveReached, "{e}");
+    assert!(!d.exists() && !partial_path(&d).exists());
+}
+
+#[test]
+fn the_disk_budget_counts_the_output_and_a_failed_run_gives_its_bytes_back() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let patch = patch_for(src, dst, &[(0, 16)]);
+    let (t, s, p, d) = files(src, &patch);
+    let budget = Budget::new(t.path(), 8);
+    let limits = roomy().with_budget(Some(budget.clone()));
+    let e = apply(&s, &p, &d, &sha(dst), None, &limits, &NoProgress).unwrap_err();
+    assert!(matches!(e, Error::Budget(_)), "{e}");
+    assert!(!d.exists() && !partial_path(&d).exists());
+    let used = budget.used().unwrap();
+    assert_eq!(used, 0, "what the failed run wrote is given back");
+}
+
+#[test]
+fn a_cancelled_run_leaves_neither_the_final_file_nor_the_partial() {
+    struct Stop;
+    impl Progress for Stop {
+        fn event(&self, _: ProgressEvent) {}
+        fn cancelled(&self) -> bool {
+            true
+        }
+    }
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let patch = patch_for(src, dst, &[(0, 16)]);
+    let (_t, s, p, d) = files(src, &patch);
+    let e = apply(&s, &p, &d, &sha(dst), None, &roomy(), &Stop).unwrap_err();
+    assert!(matches!(e, Error::Cancelled), "{e}");
+    assert!(!d.exists() && !partial_path(&d).exists());
+}
+
+// ---- the plan and the get ---------------------------------------------------------------------------------------------------
+
+/// A small stand-in for the published pack: same fields, small files. `sha`/`base_sha` are leaked so the spec can hold them.
+struct Small {
+    base: Vec<u8>,
+    pack: Vec<u8>,
+    patch: Vec<u8>,
+    spec: Spec,
+}
+
+fn small() -> Small {
+    let base = b"the official base pack, sixteen".to_vec();
+    // the pack keeps the base's bytes outside the two recorded spans
+    let mut pack = base.clone();
+    pack[0..4].copy_from_slice(b"THE ");
+    pack[10..18].copy_from_slice(b"PACK NOW");
+    let records = [(0u64, 4u64), (10, 8)];
+    let patch = patch_for(&base, &pack, &records);
+    let spec = Spec {
+        repo: "o/native",
+        revision: "main",
+        file: "native.basalt",
+        size: pack.len() as u64,
+        sha256: leak(sha(&pack)),
+        patch_file: "delta/p.bin",
+        patch_size: patch.len() as u64,
+        patch_sha256: leak(sha(&patch)),
+        patch_chunks: records.len() as u64,
+        base_repo: "o/base",
+        base_file: "base.basalt",
+        base_size: base.len() as u64,
+        base_sha256: leak(sha(&base)),
+    };
+    Small { base, pack, patch, spec }
+}
+
+fn lib_with_base(s: &Small) -> (tempfile::TempDir, Library) {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    std::fs::create_dir_all(official_dir(&lib)).unwrap();
+    std::fs::write(official_dir(&lib).join(s.spec.base_file), &s.base).unwrap();
+    (t, lib)
+}
+
+#[test]
+fn the_plan_takes_the_patch_route_when_the_official_base_is_there_and_its_digest_matches() {
+    let s = small();
+    let (_t, lib) = lib_with_base(&s);
+    let p = plan_with(&s.spec, &lib, Some(1 << 40), true, &NoProgress).unwrap();
+    assert_eq!(p.route, Route::Patch { base: official_dir(&lib).join(s.spec.base_file) });
+    assert!(!p.ready);
+    assert_eq!((p.download_bytes, p.write_bytes), (s.patch.len() as u64, s.pack.len() as u64));
+    assert_eq!(p.peak_bytes, p.download_bytes + p.write_bytes);
+    assert!(model_digest::known(&lib, &official_dir(&lib).join(s.spec.base_file)).is_some(), "the base was read once and its digest recorded");
+    // a second plan answers from the record
+    let again = plan_with(&s.spec, &lib, None, false, &NoProgress).unwrap();
+    assert_eq!(again.route, p.route);
+    assert_eq!(again.download_bytes, p.download_bytes);
+}
+
+#[test]
+fn the_plan_takes_the_full_route_when_the_base_is_missing_or_another_file() {
+    let s = small();
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let p = plan_with(&s.spec, &lib, None, true, &NoProgress).unwrap();
+    assert_eq!(p.route, Route::Full);
+    assert_eq!((p.download_bytes, p.write_bytes), (s.pack.len() as u64, 0));
+    // a file with the base's name and size but another content is not the official base
+    std::fs::create_dir_all(official_dir(&lib)).unwrap();
+    let mut other = s.base.clone();
+    other[0] ^= 0xff;
+    std::fs::write(official_dir(&lib).join(s.spec.base_file), &other).unwrap();
+    let p = plan_with(&s.spec, &lib, None, true, &NoProgress).unwrap();
+    assert_eq!(p.route, Route::Full, "the digest decides, not the name");
+}
+
+#[test]
+fn the_plan_is_ready_when_the_published_pack_is_already_recorded() {
+    let s = small();
+    let (_t, lib) = lib_with_base(&s);
+    std::fs::create_dir_all(official_dir(&lib)).unwrap();
+    std::fs::write(official_dir(&lib).join(s.spec.file), &s.pack).unwrap();
+    model_digest::record(&lib, &official_dir(&lib).join(s.spec.file), s.spec.sha256, model_digest::Origin::Download).unwrap();
+    let p = plan_with(&s.spec, &lib, None, true, &NoProgress).unwrap();
+    assert!(p.ready && p.download_bytes == 0 && p.write_bytes == 0);
+    assert_eq!(p.target, official_dir(&lib).join(s.spec.file));
+}
+
+#[test]
+fn installed_answers_only_for_the_published_size_and_the_record_of_that_file() {
+    let s = small();
+    let (_t, lib) = lib_with_base(&s);
+    assert!(installed_with(&lib, &s.spec).is_none());
+    std::fs::create_dir_all(official_dir(&lib)).unwrap();
+    let target = official_dir(&lib).join(s.spec.file);
+    std::fs::write(&target, &s.pack).unwrap();
+    assert!(installed_with(&lib, &s.spec).is_none(), "no record yet");
+    model_digest::record(&lib, &target, s.spec.sha256, model_digest::Origin::Download).unwrap();
+    assert_eq!(installed_with(&lib, &s.spec), Some(target.clone()));
+    // another size is not the published pack, even with a record under the same path
+    std::fs::write(&target, b"short").unwrap();
+    model_digest::record(&lib, &target, s.spec.sha256, model_digest::Origin::Download).unwrap();
+    assert!(installed_with(&lib, &s.spec).is_none());
+}
+
+/// A server that answers HEAD and GET with the whole body, as the download tests use.
+fn serve(body: Vec<u8>) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let body = body.clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut head = false;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head |= line.starts_with("HEAD");
+                }
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                if !head {
+                    let _ = s.write_all(&body);
+                }
+            });
+        }
+    });
+    format!("http://{addr}/file.bin")
+}
+
+#[test]
+fn the_full_route_downloads_the_pack_checks_it_and_records_its_digest() {
+    let s = small();
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let mut plan = plan_with(&s.spec, &lib, None, true, &NoProgress).unwrap();
+    assert_eq!(plan.route, Route::Full);
+    plan.urls = Some(vec![serve(s.pack.clone())]);
+    let d = RuntimeDownloader::new(lib.root()).unwrap();
+    let r = get(&lib, &plan, &d, None, &roomy(), &NoProgress).unwrap();
+    assert_eq!(r.route, "full");
+    assert_eq!(std::fs::read(&plan.target).unwrap(), s.pack);
+    assert_eq!(model_digest::known(&lib, &plan.target).as_deref(), Some(s.spec.sha256));
+    assert_eq!(r.downloaded_bytes, s.pack.len() as u64);
+    // what was got is what the plan then says is ready
+    let after = plan_with(&s.spec, &lib, None, false, &NoProgress).unwrap();
+    assert!(after.ready);
+}
+
+struct NoDownloader;
+impl Downloader for NoDownloader {
+    fn download(&self, req: &DownloadRequest, _: &dyn Progress) -> crate::error::Result<()> {
+        panic!("no download was expected, but {} was asked for", req.dest.display())
+    }
+}
+
+#[test]
+fn the_patch_route_applies_the_downloaded_patch_and_records_the_output() {
+    let s = small();
+    let (_t, lib) = lib_with_base(&s);
+    let mut plan = plan_with(&s.spec, &lib, None, true, &NoProgress).unwrap();
+    assert!(matches!(plan.route, Route::Patch { .. }));
+    // the patch is served, downloaded to the library's downloads and applied; the result is the published pack
+    plan.urls = Some(vec![serve(s.patch.clone())]);
+    let d = RuntimeDownloader::new(lib.root()).unwrap();
+    let r = get(&lib, &plan, &d, None, &Limits::capped(s.spec.size), &NoProgress).unwrap();
+    assert_eq!(r.route, "patch");
+    assert_eq!(std::fs::read(&plan.target).unwrap(), s.pack);
+    assert_eq!(model_digest::known(&lib, &plan.target).as_deref(), Some(s.spec.sha256));
+    assert!(!lib.downloads_dir().join("basalt-p3-delta.bin").exists(), "the patch is removed once the pack is there");
+    assert!(plan_with(&s.spec, &lib, None, false, &NoProgress).unwrap().ready);
+    // a local patch file is used as it is (the one real proof)
+    let t2 = tempfile::tempdir().unwrap();
+    let lib2 = Library::new(t2.path().join("lib"));
+    std::fs::create_dir_all(official_dir(&lib2)).unwrap();
+    std::fs::write(official_dir(&lib2).join(s.spec.base_file), &s.base).unwrap();
+    let p2 = plan_with(&s.spec, &lib2, None, true, &NoProgress).unwrap();
+    let patch_file = t2.path().join("local-patch.bin");
+    std::fs::write(&patch_file, &s.patch).unwrap();
+    let r2 = get(&lib2, &p2, &NoDownloader, Some(&patch_file), &roomy(), &NoProgress).unwrap();
+    assert_eq!(r2.downloaded_bytes, 0);
+    assert_eq!(std::fs::read(&p2.target).unwrap(), s.pack);
+    assert!(patch_file.exists(), "a local patch is not the library's to delete");
+}
+
+#[test]
+fn the_hash_of_a_file_is_the_same_read_only_and_recorded() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let f = t.path().join("a.bin");
+    std::fs::write(&f, b"abc").unwrap();
+    assert_eq!(hash_file(&f, &NoProgress).unwrap(), sha(b"abc"));
+    assert!(model_digest::known(&lib, &f).is_none(), "the read-only form records nothing");
+    assert_eq!(digest(&lib, &f, true, &NoProgress).unwrap(), sha(b"abc"));
+    assert_eq!(model_digest::known(&lib, &f), Some(sha(b"abc")));
+}

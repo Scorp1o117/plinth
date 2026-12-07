@@ -333,7 +333,7 @@ fn a_single_file_gguf_without_a_ple_table_is_refused_at_plan_time_and_names_the_
     assert!(e.to_string().contains("single-00002-of-00002.gguf") && e.to_string().contains("Nothing is converted"), "{e}");
     assert!(!lib.root().join("derived").exists(), "nothing was written");
     // starting it gets the same answer instead of a panic
-    let again = strata.prepare(&PrepPlan { engine: EngineId::Strata, model: m.clone(), options: Default::default(), build: strata.installed().remove(0), steps: vec![], extra_disk_bytes: 0, warnings: vec![], derived: None, write_cap: None, input_identity: None }, &NoProgress);
+    let again = strata.prepare(&PrepPlan { engine: EngineId::Strata, model: m.clone(), options: Default::default(), build: strata.installed().remove(0), steps: vec![], extra_disk_bytes: 0, warnings: vec![], derived: None, write_cap: None, input_identity: None, native_pack: None }, &NoProgress);
     assert_eq!(again.unwrap_err().coded().code, Code::StrataNoPleSource);
     assert!(matches!(e, Error::Refused { .. }));
 }
