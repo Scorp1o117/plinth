@@ -227,6 +227,10 @@ fn json_asked_for() -> bool {
 }
 
 fn main() -> ExitCode {
+    // a conversion step of Plinth's own runs as this program started again, inside the conversion's job (see plinth_engines::native_step)
+    if let Some(code) = plinth_engines::native_step::maybe_run() {
+        return ExitCode::from(code as u8);
+    }
     let cli = match parse() {
         Ok(c) => c,
         Err(e) => return ExitCode::from(out::report_usage(&e, json_asked_for())),

@@ -37,7 +37,7 @@ use crate::adapter::{Progress, ProgressEvent};
 use crate::derived;
 use crate::engine_build::tree_size;
 use crate::error::{Error, IoContext, Result};
-use crate::job::{JobObject, MemoryLimits};
+use crate::job::{JobObject, MemoryLimits, SpawnError};
 use crate::library::Library;
 use crate::qwen4::Pinned;
 use crate::types::{DerivedPlan, EngineId};
@@ -57,6 +57,9 @@ pub enum Accept {
     LocatedAtLeast(u32),
     /// The output holds `"problem_count": 0`.
     NoProblems,
+    /// The process exits with code 0 and says it did its work (`native_step::OK_LINE`): a step of Plinth's own that runs in a
+    /// helper process (see [`crate::native_step`]). A program that is not the helper exits without saying it.
+    NativeStepOk,
 }
 
 /// One program run of a conversion. `{work}` in arguments, environment values and paths is
@@ -311,6 +314,7 @@ fn accepted(rule: Accept, success: bool, text: &str) -> bool {
             })
             .any(|n| n >= min),
         Accept::NoProblems => text.contains("\"problem_count\": 0"),
+        Accept::NativeStepOk => success && text.lines().any(|l| l.trim() == crate::native_step::OK_LINE),
     }
 }
 
@@ -414,32 +418,16 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
     for (k, v) in &step.env {
         cmd.env(k, substitute(v, work));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = cmd.spawn().map_err(|e| Error::Unsupported(format!("Could not start {} for the step \"{}\": {e}", step.program.display(), step.label)))?;
-    // every conversion runs with a working-set ceiling and a private-memory limit; without them it does not run
-    let limits = MemoryLimits::for_conversion(crate::hardware::total_ram_bytes());
-    let jobobj = match JobObject::with_memory_limits(limits) {
-        Ok(j) => j,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(memory_limit_unavailable(&e));
-        }
+    // Every conversion program runs with a working-set ceiling and a private-memory limit, and without them it does not run:
+    // it is created suspended, put under the limits, and only then let go (`JobObject::spawn`), so they hold from its first
+    // instruction. What it starts is in the job and limited the moment it joins.
+    let limits = conversion_limits();
+    let jobobj = JobObject::with_memory_limits(limits).map_err(|e| memory_limit_unavailable(&e))?;
+    let mut child = match jobobj.spawn(&mut cmd, CREATE_NO_WINDOW) {
+        Ok(c) => c,
+        Err(SpawnError::Start(e)) => return Err(Error::Unsupported(format!("Could not start {} for the step \"{}\": {e}", step.program.display(), step.label))),
+        Err(SpawnError::Limit(e)) => return Err(memory_limit_unavailable(&e)),
     };
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        if let Err(e) = jobobj.assign(child.as_raw_handle()) {
-            jobobj.terminate();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(memory_limit_unavailable(&e));
-        }
-    }
     let (tx, rx) = mpsc::channel();
     if let Some(o) = child.stdout.take() {
         pump(o, tx.clone());
@@ -472,7 +460,18 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
             }
             return Err(Error::Cancelled);
         }
-        jobobj.limit_working_sets();
+        // the backstop of the job's watcher: a member that has no ceiling and cannot get one ends the conversion
+        if let Err(why) = jobobj.limit_working_sets() {
+            jobobj.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            std::thread::sleep(Duration::from_millis(150));
+            remove_outputs(work, step);
+            if let Some(t) = &tally {
+                t.refund();
+            }
+            return Err(memory_limit_unavailable(&std::io::Error::other(why)));
+        }
         match child.try_wait().at(&step.program)? {
             Some(s) => break s,
             None => {
@@ -538,6 +537,59 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
         return Err(memory_exceeded(limits.private_max));
     }
     Err(Error::Unsupported(format!("The step \"{}\" failed ({status}). Last output: {}", step.label, last_lines(&lines, 8))))
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The limits of a conversion program: a quarter of the RAM as the working-set ceiling (2 GiB at least, 8 GiB at most) and 8 GiB
+/// of private memory. See `docs/conversion-memory.md`.
+fn conversion_limits() -> MemoryLimits {
+    #[cfg(test)]
+    if let Some(l) = tests::LIMITS_OVERRIDE.with(|c| c.get()) {
+        return l;
+    }
+    MemoryLimits::for_conversion(crate::hardware::total_ram_bytes())
+}
+
+/// Runs a program Plinth starts for a conversion outside the steps of a [`Job`] (Strata's tokenizer converter) under the same
+/// limits and the same way: created suspended inside a job with its ceiling, so no work is done before the limits hold; a limit
+/// that cannot be applied is an error (`convert_memory_limit_unavailable`) and the program does not run. Waits for it and returns
+/// what it printed; whatever it started is ended with it.
+pub(crate) fn run_limited_output(cmd: &mut std::process::Command, what: &str) -> Result<std::process::Output> {
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let jobobj = JobObject::with_memory_limits(conversion_limits()).map_err(|e| memory_limit_unavailable(&e))?;
+    let mut child = match jobobj.spawn(cmd, CREATE_NO_WINDOW) {
+        Ok(c) => c,
+        Err(SpawnError::Start(e)) => return Err(Error::Unsupported(format!("Could not start {what}: {e}"))),
+        Err(SpawnError::Limit(e)) => return Err(memory_limit_unavailable(&e)),
+    };
+    let read = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || {
+        let mut v = Vec::new();
+        if let Some(mut r) = r {
+            let _ = r.read_to_end(&mut v);
+        }
+        v
+    });
+    let (out, err) = (read(child.stdout.take().map(|s| Box::new(s) as _)), read(child.stderr.take().map(|s| Box::new(s) as _)));
+    let status = loop {
+        if let Err(why) = jobobj.limit_working_sets() {
+            jobobj.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(memory_limit_unavailable(&std::io::Error::other(why)));
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                jobobj.terminate();
+                return Err(Error::Unsupported(format!("Waiting for {what} failed: {e}")));
+            }
+        }
+    };
+    // a worker that outlived the program must not keep running
+    jobobj.terminate();
+    Ok(std::process::Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
 }
 
 fn memory_limit_unavailable(e: &std::io::Error) -> Error {
@@ -663,6 +715,11 @@ pub fn run_with_budget(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
 mod tests {
     use super::*;
     use crate::adapter::NoProgress;
+
+    thread_local! {
+        /// Limits a test runs its steps with, on this thread, instead of the ones of the RAM.
+        pub(super) static LIMITS_OVERRIDE: std::cell::Cell<Option<MemoryLimits>> = const { std::cell::Cell::new(None) };
+    }
     use plinth_core::fingerprint::SourceInput;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -686,6 +743,53 @@ mod tests {
     }
 
 
+
+    /// Limits the working set of a process cannot be set to: Windows refuses a ceiling below its 200 KiB minimum.
+    #[cfg(windows)]
+    fn unappliable_limits() -> MemoryLimits {
+        MemoryLimits { working_set_max: 100 * 1024, private_max: 1 << 30 }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_step_whose_limits_cannot_be_applied_fails_with_the_limit_code_and_never_runs() {
+        use plinth_core::msg::HasCode;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let j = job(vec![step("one", "echo a> {out}", "a.txt")], vec!["a.txt"]);
+        LIMITS_OVERRIDE.with(|c| c.set(Some(unappliable_limits())));
+        let e = run(&lib, &j, &NoProgress);
+        LIMITS_OVERRIDE.with(|c| c.set(None));
+        let e = e.unwrap_err();
+        assert_eq!(e.coded().code, plinth_core::msg::Code::ConvertMemoryLimitUnavailable, "{e}");
+        assert!(e.to_string().contains("does not run a conversion without it"), "{e}");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!j.partial_dir(&lib).unwrap().join("a.txt").exists() && !j.final_dir(&lib).unwrap().exists(), "the program ran although it had no limit");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_outside_the_steps_runs_under_the_same_limits_and_refuses_without_them() {
+        use plinth_core::msg::HasCode;
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/C", "echo hello"]);
+        let out = run_limited_output(&mut cmd, "cmd").unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("hello"));
+        LIMITS_OVERRIDE.with(|c| c.set(Some(unappliable_limits())));
+        let t = tempfile::tempdir().unwrap();
+        let marker = t.path().join("ran.txt");
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/C", &format!("echo x> {}", marker.display())]);
+        let e = run_limited_output(&mut cmd, "cmd");
+        LIMITS_OVERRIDE.with(|c| c.set(None));
+        assert_eq!(e.unwrap_err().coded().code, plinth_core::msg::Code::ConvertMemoryLimitUnavailable);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!marker.exists());
+        // a program that does not exist is not a limit problem
+        let mut missing = std::process::Command::new("plinth-no-such-program.exe");
+        let e = run_limited_output(&mut missing, "the missing program").unwrap_err();
+        assert_ne!(e.coded().code, plinth_core::msg::Code::ConvertMemoryLimitUnavailable, "{e}");
+    }
 
     fn step(name: &'static str, script: &str, out: &'static str) -> Step {
         Step {
@@ -726,6 +830,10 @@ mod tests {
         assert!(accepted(Accept::NoProblems, false, "{\n  \"problem_count\": 0\n}"));
         assert!(!accepted(Accept::NoProblems, true, "\"problem_count\": 3"));
         assert!(accepted(Accept::ExitZero, true, "") && !accepted(Accept::ExitZero, false, ""));
+        // a step that runs in the helper process is done only when the helper says so (a program that is not the helper does not)
+        let ok = crate::native_step::OK_LINE;
+        assert!(accepted(Accept::NativeStepOk, true, &format!("requant: 24 tensors\n{ok}")));
+        assert!(!accepted(Accept::NativeStepOk, true, "the window opened") && !accepted(Accept::NativeStepOk, false, ok));
     }
 
     #[cfg(windows)]

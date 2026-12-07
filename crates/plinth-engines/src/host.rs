@@ -76,6 +76,15 @@ impl Gate {
     }
 }
 
+/// Which conversions a start may run. A person's own start has approved what the plan said; the restart that follows an engine
+/// update has not approved anything, so it runs no conversion at all, except the one the documentation names: PolyStrata's
+/// tokenizer (about 14 MB, a few seconds), which that engine makes again at its first start after an update by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Conversions {
+    Approved,
+    SmallRebuildOnly,
+}
+
 struct Restart {
     adapter: Arc<dyn EngineAdapter>,
     model: ModelFiles,
@@ -323,7 +332,7 @@ impl EngineHost {
         self.sync_point("switch.requested").await;
         let _op = self.op.lock().await;
         self.sync_point("switch.locked").await;
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved).await
     }
 
     /// The start for a request that named a model (auto-load): checks under the operation lock that nothing is
@@ -350,7 +359,7 @@ impl EngineHost {
                 return Err(crate::error::Error::another_model_running(&s.alias));
             }
         }
-        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin).await
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved).await
     }
 
     /// The body of a start. The operation lock is held by the caller.
@@ -365,6 +374,7 @@ impl EngineHost {
         start: &StartOptions,
         sink: &dyn Progress,
         origin: LoadOrigin,
+        conversions: Conversions,
     ) -> Result<RunReport> {
         let preset = adapter
             .presets()
@@ -376,6 +386,14 @@ impl EngineHost {
         self.enforce_ram_floor(adapter.id(), hw)?;
         // Plan and prepare first: a bad request must not stop the model that is running now.
         let plan = adapter.plan(model, opts)?;
+        // A restart after an update never starts a conversion nobody approved (the model that ran is not stopped for it either).
+        if conversions == Conversions::SmallRebuildOnly && plan.derived.is_some() && adapter.id() != EngineId::Polystrata {
+            return Err(crate::error::Error::Unsupported(format!(
+                "{} needs converted files that are not there for build {}, and Plinth does not start a conversion as part of an update. Start the model yourself to convert it.",
+                adapter.id().label(),
+                plan.build.build.version
+            )));
+        }
         // Preparation can run a converter for an hour; it must not hold up the async runtime.
         let prepared = blocking(|| adapter.prepare(&plan, sink))?;
         let mut spec = adapter.launch_spec(&prepared, &preset, hw);
@@ -504,10 +522,9 @@ impl EngineHost {
         let (mut restarted, mut restart_error) = (None, None);
         let (mut rolled_back, mut rollback_error, mut old_build_restarted, mut old_build_restart_error) = (None, None, None, None);
         if let Some(r) = restart {
-            let mut launch = r.opts.clone();
-            launch.build = None; // the build that is active now
+            let launch = restart_options(&r.opts, update.as_ref());
             let start = StartOptions { ready_timeout: r.ready_timeout, ..StartOptions::default() };
-            match self.switch_locked(r.adapter.clone(), &r.model, &launch, r.preset, &r.hw, &start, sink, r.origin).await {
+            match self.switch_locked(r.adapter.clone(), &r.model, &launch, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly).await {
                 Ok(_) => restarted = Some(true),
                 Err(e) => {
                     restarted = Some(false);
@@ -522,7 +539,7 @@ impl EngineHost {
                             Ok(()) => {
                                 rolled_back = Some(true);
                                 mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
-                                match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin).await {
+                                match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly).await {
                                     Ok(_) => old_build_restarted = Some(true),
                                     Err(e2) => {
                                         old_build_restarted = Some(false);
@@ -618,6 +635,18 @@ impl EngineHost {
         self.gateway.shutdown().await;
         self.metrics.shutdown(); // writes the minute in progress
     }
+}
+
+/// The launch options for the restart after an update. When the update switched to another build, the model follows the active
+/// build (a pinned build is only the old one the update just left). When it did not switch (it failed, there was nothing newer, or
+/// it could not even ask), the model starts again exactly as it was started, a build the person pinned included.
+fn restart_options(original: &LaunchOptions, update: Option<&crate::update::UpdateReport>) -> LaunchOptions {
+    let switched = update.is_some_and(|u| matches!(u.outcome, crate::update::UpdateOutcome::Updated | crate::update::UpdateOutcome::SwitchedToExisting));
+    let mut launch = original.clone();
+    if switched {
+        launch.build = None;
+    }
+    launch
 }
 
 /// Rewrites an update report whose new build did not start the user's model: the update failed at step `restart`.

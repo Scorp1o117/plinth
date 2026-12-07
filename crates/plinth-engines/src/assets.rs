@@ -129,6 +129,13 @@ pub const BASALT_SOURCE_071: Asset = Asset {
     sha256: "be92ad3ad27c37ac60f55ff30575cd8f00694a1db44682a78d2bdd1d7568a551",
 };
 
+/// The pinned source zip with the official converter of a Basalt release Plinth has verified. A Basalt build and the converter
+/// that makes its packs have to come from the same release (the converter of v0.6.2 makes packs v0.7.x refuses), so an update to
+/// a release without such a pin is not offered.
+pub fn basalt_converter_pin(release_tag: &str) -> Option<Asset> {
+    (release_tag == BASALT_RELEASE_VERSION).then_some(BASALT_SOURCE_071)
+}
+
 pub const CUDART_13_2: Asset = Asset {
     name: "cuda_cudart-windows-x86_64-13.2.51-archive.zip",
     url: "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.51-archive.zip",

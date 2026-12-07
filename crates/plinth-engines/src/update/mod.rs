@@ -309,6 +309,8 @@ pub struct Updater {
     pub(crate) budget: Option<Option<plinth_runtime::budget::Budget>>,
     /// The downloader is the one `new` made (so `with_budget` can hand it the budget); `with_downloader` clears this.
     default_dl: bool,
+    /// Converter pins added by a test for a stand-in Basalt release (see [`with_basalt_converter_pin`](Self::with_basalt_converter_pin)).
+    basalt_converter_pins: Vec<(String, assets::Asset)>,
 }
 
 impl Updater {
@@ -316,7 +318,7 @@ impl Updater {
     pub fn new(lib: Library, mirrors: &[String], proxy: Option<&str>) -> Result<Self> {
         let gh = GithubClient::new(&lib, mirrors, proxy)?;
         let dl = Arc::new(RuntimeDownloader::new(lib.root())?);
-        Ok(Self { lib, gh, dl, compat_tag: None, budget: None, default_dl: true })
+        Ok(Self { lib, gh, dl, compat_tag: None, budget: None, default_dl: true, basalt_converter_pins: Vec::new() })
     }
 
     /// The tag Plinth's llama.cpp architecture list was generated from (`LlamaCppBuild::pinned().tag`).
@@ -360,6 +362,19 @@ impl Updater {
 
     pub fn library(&self) -> &Library {
         &self.lib
+    }
+
+    /// Adds a pin for the converter source of a Basalt release, next to the one Plinth ships. For tests that publish a stand-in
+    /// release from a local server; the pin is what the converter download is checked against, as the shipped one is.
+    #[doc(hidden)]
+    pub fn with_basalt_converter_pin(mut self, release_tag: &str, asset: assets::Asset) -> Self {
+        self.basalt_converter_pins.push((release_tag.to_string(), asset));
+        self
+    }
+
+    /// The pinned converter source for a Basalt release, if Plinth has one.
+    pub(crate) fn basalt_converter_pin(&self, release_tag: &str) -> Option<assets::Asset> {
+        self.basalt_converter_pins.iter().find(|(t, _)| t == release_tag).map(|(_, a)| *a).or_else(|| assets::basalt_converter_pin(release_tag))
     }
 
     // ---- checking ------------------------------------------------------------------------
@@ -589,7 +604,7 @@ impl Updater {
     }
 }
 
-fn release_of_url(url: &str) -> Option<String> {
+pub(crate) fn release_of_url(url: &str) -> Option<String> {
     url.split("/releases/download/").nth(1)?.split('/').next().map(str::to_string)
 }
 

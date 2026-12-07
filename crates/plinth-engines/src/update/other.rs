@@ -98,6 +98,14 @@ impl EngineTarget {
     fn engine_file(&self) -> &TargetFile {
         &self.files[0]
     }
+    /// The files of the release as the install manifest records them.
+    fn upstream_assets(&self) -> Vec<crate::build_manifest::UpstreamAsset> {
+        self.files.iter().map(|f| crate::build_manifest::UpstreamAsset { name: f.name.clone(), size: f.size, sha256: f.sha256.clone().unwrap_or_default() }).collect()
+    }
+    /// Where a build made from this target came from.
+    fn upstream(&self) -> crate::build_manifest::Upstream {
+        crate::build_manifest::Upstream::new(self.repo, self.release_tag.clone(), self.upstream_assets(), self.checksum_trust())
+    }
 }
 
 /// Whether the files prepared for a model still work with the new build.
@@ -354,6 +362,16 @@ impl Updater {
             file.size = pin.size;
             file.trust = ChecksumTrust::Pinned;
         }
+        // A Basalt build and the converter that makes its packs come from the same release: the converter of v0.6.2 makes packs
+        // v0.7.x refuses. So the converter of the new release is part of the update (a pinned source zip, checked like the
+        // engine), and a release Plinth has no such pin for is not offered.
+        let Some(conv) = self.basalt_converter_pin(&rel.tag_name) else {
+            return Err(Error::Unsupported(format!(
+                "Basalt {} is out, but Plinth has no verified converter for it. A Basalt build needs the converter of its own release (the converter of an older release makes packs it refuses), so Plinth does not offer this update.",
+                rel.tag_name
+            )));
+        };
+        let converter = TargetFile { name: conv.name.into(), url: conv.url.into(), size: conv.size, sha256: Some(conv.sha256.into()), trust: ChecksumTrust::Pinned };
         Ok(EngineTarget {
             engine: EngineId::Basalt,
             version: rel.tag_name.clone(),
@@ -361,7 +379,7 @@ impl Updater {
             notes_url: rel.html_url.clone(),
             published_at: rel.published_at.clone(),
             notes: rel.body.clone(),
-            files: vec![file],
+            files: vec![file, converter],
             backend: Backend::Cuda13,
             other_gpus: other_gpus_note(EngineId::Basalt),
             metadata_via: f.via.clone(),
@@ -585,17 +603,28 @@ impl Updater {
         if opts.engine_running || crate::update::apply::exe_in_use(&current.server_exe) {
             return Err(Error::AlreadyRunning { id: format!("{} {}", engine.label(), current.build.version) });
         }
-        // The wanted build is already in the library (an update that was gone back from): test it again and switch, no download.
+        // The checksums first: a build already in the library is reused only against checksums nobody but GitHub or Plinth could give.
+        step(sink, "verify", "getting the checksums from GitHub itself");
+        if let Err(f) = self.establish_other_trust(&mut target) {
+            return Ok(self.failed_other(&current, Some(&target), f, t0, None));
+        }
+        // The wanted build is already in the library (an update that was gone back from). Nothing in it is started, and no
+        // script of it is run, before its files have been checked against the manifest the trusted install wrote and the manifest
+        // against this release. A build that does not check out is not reused: the release is installed again from the verified
+        // download, beside it. A folder that was put there by hand is no update target at all, whatever its version says.
         if let Some(existing) = installed.iter().find(|b| b.root != current.root && is_target_build(b, &target)) {
-            return Ok(self.switch_to_existing(&current, existing, &target, opts, t0));
+            step(sink, "verify", format!("checking the files of {} against its install manifest", active::dir_name(existing)));
+            match self.reusable(existing, &target) {
+                Ok(()) => return Ok(self.switch_to_existing(&current, existing, &target, opts, t0)),
+                Err(why) => step(sink, "verify", format!("{} is not reused ({why}); the release is installed again", active::dir_name(existing))),
+            }
+        }
+        if let Some(f) = self.hand_made_at_target(&target) {
+            return Ok(self.failed_other(&current, Some(&target), f, t0, None));
         }
         let total = target.download_bytes();
         if total > opts.max_download_bytes {
             return Err(Error::Unsupported(format!("This update is a {} download, above the {} limit, so Plinth did not start it.", gb(total), gb(opts.max_download_bytes))));
-        }
-        step(sink, "verify", "getting the checksums from GitHub itself");
-        if let Err(f) = self.establish_other_trust(&mut target) {
-            return Ok(self.failed_other(&current, Some(&target), f, t0, None));
         }
         let log_dir = self.lib.root().join("updates").join(format!("{}-{}-{}", crate::library::utc_compact(SystemTime::now()), engine.as_str(), target.version));
         std::fs::create_dir_all(&log_dir).at(&log_dir)?;
@@ -758,15 +787,18 @@ impl Updater {
         };
         let to_ref = BuildRef { version: meta.build.version.clone(), ..to_ref };
         let dest = self.lib.build_dir(engine, &to_ref.dir_name());
-        if dest.exists() {
-            cleanup(&staging);
-            return Err(OFail::new(
-                "switch",
-                Coded::new(Code::UpdateSwitchFailed).with("detail", format!("{} is already in the library", to_ref.dir_name())),
-                format!("{} is already in the library, but it is not the active build and Plinth will not reuse it without checking it again. Remove that folder, or switch back to it by hand.", to_ref.dir_name()),
-            )
-            .into());
-        }
+        // A folder of this name that is Plinth's own earlier install of this release, and did not check out above, is set aside
+        // when the new build goes in (and removed once it is active). Any other folder of this name is left alone and refused.
+        let replaces = if dest.exists() {
+            let own = engine_build::installed_from(&dest).is_some_and(|b| is_target_build(&b, target));
+            if !own {
+                cleanup(&staging);
+                return Err(Self::hand_made_fail(&to_ref.dir_name()).into());
+            }
+            Some(dest.with_file_name(format!(".replaced-{}-{}", crate::library::utc_compact(SystemTime::now()), to_ref.dir_name())))
+        } else {
+            None
+        };
         if let Err(e) = engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded) {
             cleanup(&staging);
             return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The new build could not be recorded: {e}.")).into());
@@ -792,6 +824,18 @@ impl Updater {
             derived: derived.clone(),
         };
         let _ = std::fs::write(staging.join(UPDATE_RECORD), serde_json::to_vec_pretty(&record).unwrap_or_default());
+        // the components of the new build have to be the ones of its own release (Basalt: its own converter), checked before anything runs
+        if engine == EngineId::Basalt {
+            if let Err(why) = self.check_basalt_components(&staged, target) {
+                cleanup(&staging);
+                return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", why.clone()), format!("The new build does not match its components, so Plinth did not switch to it: {why}")).into());
+            }
+        }
+        // what was unpacked and where it came from, recorded before anything in the folder is run
+        if let Err(e) = crate::build_manifest::write(&staging, engine, &meta.build.version, target.upstream()) {
+            cleanup(&staging);
+            return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The new build could not be recorded: {e}.")).into());
+        }
         if cancelled() {
             cleanup(&staging);
             return Err(UpdateOtherError::Cancelled);
@@ -807,14 +851,26 @@ impl Updater {
         }
         // switch
         step(sink, "switch", format!("making {} the active build", to_ref.dir_name()));
+        if let Some(aside) = &replaces {
+            if let Err(e) = rename_with_retry(&dest, aside) {
+                cleanup(&staging);
+                return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The earlier folder {} could not be set aside: {e}.", to_ref.dir_name())).into());
+            }
+        }
         if let Err(e) = rename_with_retry(&staging, &dest) {
             cleanup(&staging);
+            if let Some(aside) = &replaces {
+                let _ = rename_with_retry(aside, &dest);
+            }
             return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The new build could not be put in place: {e}.")).into());
         }
         let new_dir = to_ref.dir_name();
         let note = format!("update {from} -> {}", target.version);
         if let Err(e) = active::write(&self.lib, engine, &new_dir, Some(&old_dir), &note) {
             return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The active build could not be changed: {e}.")).into());
+        }
+        if let Some(aside) = &replaces {
+            let _ = std::fs::remove_dir_all(aside);
         }
         for p in &paths {
             let _ = std::fs::remove_file(p);
@@ -995,13 +1051,16 @@ impl Updater {
         }
         let missing = |what: &str| OFail::new("unpack", Coded::new(Code::UpdateUnpackFailed).with("name", name.clone()).with("detail", format!("the installed Basalt build has no {what} to reuse")), format!("The installed Basalt build has no {what} to reuse. Install Basalt again with `plinth engine install` first."));
         let runtime = current.components.get("runtime_dir").filter(|p| p.is_dir()).cloned().ok_or_else(|| missing("CUDA runtime folder"))?;
-        // a release Plinth has the converter for brings its own (v0.7.0); any other release keeps the old build's converter
-        let converter = crate::install::basalt_converter_for(&self.lib, &t.version)
-            .filter(|p| p.is_dir())
-            .or_else(|| current.components.get("converter_dir").filter(|p| p.is_dir()).cloned())
-            .ok_or_else(|| missing("converter folder"))?;
         link_tree(&runtime, &staging.join("runtime")).map_err(|e| Self::unpack_error("runtime", e))?;
-        link_tree(&converter, &staging.join("converter")).map_err(|e| Self::unpack_error("converter", e))?;
+        // The converter is the new release's own: its pinned source zip was downloaded and checked with the engine, in this same
+        // update. The old build's converter is never carried over (it makes packs the new build refuses), and when the zip is
+        // missing or does not unpack, there is no new build.
+        let (Some(conv_file), Some(conv_zip)) = (t.files.get(1), paths.get(1)) else {
+            return Err(OFail::new("unpack", Coded::new(Code::UpdateUnpackFailed).with("name", name.clone()).with("detail", "the update has no converter".to_string()), format!("The update to Basalt {} has no converter for it, so it was not installed.", t.version)));
+        };
+        step(sink, "unpack", conv_file.name.clone());
+        extract::extract_zip(conv_zip, staging, &crate::install::basalt_071_converter_entry, "unpack basalt-converter", sink, budget).map_err(|e| Self::unpack_error(&conv_file.name, e))?;
+        crate::install::check_converter_files(staging, conv_zip).map_err(|e| Self::unpack_error(&conv_file.name, e))?;
         let (library_components, external_components) = self.carry_components(current, &["python"]);
         let meta = BuildMeta {
             build: BuildRef { engine: EngineId::Basalt, version: t.version.clone(), backend: Backend::Cuda13 },
@@ -1075,6 +1134,67 @@ impl Updater {
             }
             EngineId::LlamaCpp => None,
         }
+    }
+
+    // ---- reusing a build that is already in the library ---------------------------------------------
+
+    /// Is the build in the library what a trusted install of this release made, byte for byte? Nothing of it is started to find
+    /// out. The reason is a sentence for the person.
+    fn reusable(&self, existing: &InstalledBuild, t: &EngineTarget) -> std::result::Result<(), String> {
+        let m = crate::build_manifest::verify(&existing.root)?;
+        m.check_source(t.engine, &t.release_tag, &t.upstream_assets())?;
+        if t.engine == EngineId::Basalt {
+            self.check_basalt_components(existing, t)?;
+        }
+        Ok(())
+    }
+
+    /// A folder already holds the build this update would unpack, and it is not Plinth's own install of that release: it was put
+    /// there by hand. It is neither used nor replaced. (PolyStrata's folder name is known only after unpacking; `run_update_other`
+    /// checks it again then.)
+    fn hand_made_at_target(&self, t: &EngineTarget) -> Option<OFail> {
+        if t.engine == EngineId::Polystrata {
+            return None;
+        }
+        let name = BuildRef { engine: t.engine, version: t.version.clone(), backend: t.backend }.dir_name();
+        let dest = self.lib.build_dir(t.engine, &name);
+        if !dest.exists() || engine_build::installed_from(&dest).is_some_and(|b| is_target_build(&b, t)) {
+            return None;
+        }
+        Some(Self::hand_made_fail(&name))
+    }
+
+    fn hand_made_fail(name: &str) -> OFail {
+        OFail::new(
+            "verify",
+            Coded::new(Code::UpdateSwitchFailed).with("detail", format!("{name} was put in the library by hand")),
+            format!("{name} is already in the library, but it was put there by hand (it has no install manifest from a trusted install of this release), so Plinth neither uses it as the update nor replaces it. Remove that folder, or switch to it by hand."),
+        )
+    }
+
+    /// The parts of a Basalt build belong together: it is the version the release says, and its converter is its own (inside the
+    /// build, made from the converter source pinned for this release, not the older build's). Run before the build is tested or
+    /// switched to.
+    fn check_basalt_components(&self, b: &InstalledBuild, t: &EngineTarget) -> std::result::Result<(), String> {
+        if b.build.version != t.version {
+            return Err(format!("the build is {}, not {}.", b.build.version, t.version));
+        }
+        let pin = self.basalt_converter_pin(&t.release_tag).ok_or_else(|| format!("Plinth has no verified converter for Basalt {}.", t.release_tag))?;
+        let conv_file = t.files.get(1).filter(|f| f.name == pin.name && f.sha256.as_deref() == Some(pin.sha256) && f.size == pin.size);
+        if conv_file.is_none() {
+            return Err("the update does not carry the converter pinned for this release.".into());
+        }
+        let own = b.root.join("converter");
+        if b.components.get("converter_dir").map(|p| p.as_path()) != Some(own.as_path()) {
+            return Err("its converter is not the one inside the build (it would be another build's converter).".into());
+        }
+        if let Some(m) = crate::build_manifest::read(&b.root) {
+            if !m.upstream.assets.iter().any(|a| a.name == pin.name && a.sha256 == pin.sha256 && a.size == pin.size) {
+                return Err(format!("its converter was not made from {}.", pin.name));
+            }
+        }
+        // the converter has to be one the new build's packs may be made with (the identity of a pack is made from its files)
+        crate::basalt::BasaltAdapter::new(self.lib.clone()).pack_inputs(b).map(|_| ()).map_err(|e| e.to_string())
     }
 
     // ---- the start-up test ------------------------------------------------------------------------
@@ -1156,6 +1276,12 @@ impl Updater {
         if engine_running || crate::update::apply::exe_in_use(&current.server_exe) {
             return Err(Error::AlreadyRunning { id: format!("{} {}", engine.label(), current.build.version) });
         }
+        // a build with an install manifest is checked against it before it is started again (an older install has none)
+        if crate::build_manifest::read(&prev.root).is_some() {
+            if let Err(why) = crate::build_manifest::verify(&prev.root) {
+                return Err(Error::Unsupported(format!("The earlier build {} is not what Plinth installed ({why}), so Plinth stayed on {}.", prev.build.version, current.build.version)));
+            }
+        }
         let probe = EngineTarget {
             engine,
             version: prev.build.version.clone(),
@@ -1216,12 +1342,21 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     Err(last.expect("at least one attempt"))
 }
 
-/// Is `b` the build an update to `t` would make? (The update record names the release; a build put in by hand or by an install
-/// is told by its version.)
+/// Is `b` a build Plinth itself made from the release `t` offers? The install manifest (written by a trusted install) or the
+/// update record names the release. A build that was installed by Plinth before manifests existed (`Downloaded`, no record) counts
+/// when its version is the offered one; it has no manifest, so it is not reused, but the release can be installed again over it.
+/// A folder put into the library by hand (`plinth engine import`: hardlinked or referenced) is never an update target, whatever
+/// its version says.
 fn is_target_build(b: &InstalledBuild, t: &EngineTarget) -> bool {
+    if b.build.engine != t.engine {
+        return false;
+    }
+    if let Some(m) = crate::build_manifest::read(&b.root) {
+        return m.upstream.release_tag == t.release_tag;
+    }
     match read_record(&b.root) {
         Some(r) => r.release_tag == t.release_tag,
-        None => t.engine != EngineId::Polystrata && b.build.version == t.version,
+        None => b.mode == InstallMode::Downloaded && t.engine != EngineId::Polystrata && b.build.version == t.version,
     }
 }
 

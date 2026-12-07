@@ -1,0 +1,76 @@
+# Memory and process limits of a conversion
+
+Every program Plinth starts to convert a model (the Python converter and its helper scripts, and Plinth's own requantize and
+drafter steps for Basalt) runs inside a Windows Job Object with memory limits. This page is the contract: what is limited, from
+which moment, and what happens when a limit cannot be applied. The code is `crates/plinth-engines/src/job.rs` (the job),
+`convert.rs` (the steps) and `native_step.rs` (Plinth's own heavy steps).
+
+## The budget
+
+| Limit | Value | Applies to |
+|---|---|---|
+| Working-set ceiling | one quarter of the PC's RAM, **never below 2 GiB, never above 8 GiB** | every process of the conversion, children included |
+| Private-memory (commit) ceiling | 8 GiB | every process of the conversion, children included |
+| Disk | `PLINTH_MAX_NEW_BYTES` and the free-space reserve | the conversion as a whole (checked before it starts and while it runs) |
+
+* The **2 GiB floor** (`WORKING_SET_FLOOR`) exists because a conversion program needs about that much for its interpreter, its
+  libraries and its buffers. On a PC with less than 8 GiB of RAM the ceiling is therefore more than a quarter of the RAM; below
+  2 GiB a program only pages itself to death. The **8 GiB ceiling** (`WORKING_SET_CEILING`) exists because the mapped GGUF shards
+  are read once and need not stay in RAM.
+* The working-set ceiling is a *hard* one (Windows trims the process when it is above it), so the clean pages of a mapped source
+  file go back to the standby list early and do not drain free RAM. The private-memory ceiling is the job's own
+  (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`): a step that really needs more fails with `convert_memory_exceeded`.
+* The numbers come from `MemoryLimits::for_conversion(total RAM)`; a test can replace them, a product run cannot.
+
+## From the first instruction
+
+A limit that is applied after a program has started is not a limit: a program that maps a big file in its first milliseconds is
+already over it. So:
+
+1. **Plinth's main process is never in the job.** It is the one that has to stay alive and answer the user.
+2. **External programs** (Python converter steps, the Strata tokenizer) are created **suspended**, assigned to the job (which sets
+   the working-set ceiling on the new process), and resumed only after that. The program's first instruction runs under the limit.
+3. **Plinth's own heavy steps** (Basalt requantize, MTP drafter) are not run in the main process. The main process starts itself
+   again as a helper (`<plinth> __plinth-native-step`, the step described in the `PLINTH_NATIVE_STEP` environment variable) through
+   the same launcher as the external programs, so the helper is in the job from its first instruction. The `plinth` CLI and the
+   desktop app both call `native_step::maybe_run` at the top of `main` for this. (A host that does not call it fails the step with
+   an error instead of running it unlimited.) Only the file clean-up steps, which read no model data, still run in the main process.
+4. **The Strata tokenizer path** (`strata_tokenizer.py`, which also reads the model) goes through the same launcher
+   (`convert::run_limited_output`): same job, same limits, same failure rule.
+5. **Grandchildren keep the job** (a job is inherited). The ceiling for a *new member* does not depend on polling: the job reports
+   every new member through an I/O completion port the moment it joins, and a watcher thread sets the ceiling on it then. A
+   poll of the job's members (several times a second, while the step runs) is only the backstop. The private-memory ceiling applies to a new member
+   from creation, as a property of the job.
+
+## When a limit cannot be applied
+
+Nothing runs unlimited. If the job cannot be created, the limits cannot be set on a process, or the ceiling of a new member
+cannot be set:
+
+* before the program ran: the program is killed without having run any code and the step fails;
+* afterwards (a grandchild whose ceiling could not be set): the whole job is ended and the step fails.
+
+The failure code is **`convert_memory_limit_unavailable`** (plain words: Plinth could not limit the memory of the conversion, so it
+did not run or stopped it). The conversion stops there, the partial folder is kept like any failed step, and no pack is stamped.
+A person can start it again; nothing is retried without limits.
+
+## What this does not do
+
+* The limits protect the PC's RAM. They do not make a conversion faster, and a conversion that needs more private memory than
+  8 GiB in one process fails (`convert_memory_exceeded`) rather than swapping.
+* The disk budget is counted from the size of the work folder while the step runs (the main process looks at it), not from what
+  the helper says it wrote.
+* A conversion is still a long job: about 10 minutes for Basalt with the requantize step, an hour or more for the other routes.
+  Plinth never starts one by itself, with one documented exception (below).
+
+## The one automatic step
+
+Plinth starts no conversion by itself: `run`, `serve`, `quickstart` and a restart after an engine update never convert. The single exception is **PolyStrata's tokenizer**: about 14 MB, a few seconds, made from the model's own GGUF
+header by the PolyStrata tokenizer converter into the library. PolyStrata makes it again at the first start after an update
+changes the control bundle. It goes through the same launcher and limits as any other step.
+
+A restart that follows an engine update (`EngineHost::update_engine`) checks the plan of the start before it stops or prepares
+anything: if the plan needs a conversion other than that tokenizer, the restart is refused with a sentence that says so, nothing is
+prepared, and the person starts the model themselves (which shows what will be converted before it starts). When the update did not switch builds, the
+model restarts with the launch options it had, including a build the person pinned; when it did switch, the model follows the
+active build.

@@ -23,6 +23,13 @@ use crate::gguf::{TensorEntry, TensorTable};
 /// The version of this step's code. It is part of the pack identity: another version is another pack.
 pub const STEP_VERSION: u32 = 1;
 
+/// A digest of this step's own code (this file without its tests). It is part of the pack identity next to [`STEP_VERSION`], so a
+/// change to the implementation makes the packs it made not fresh without anyone having to remember to raise the version.
+pub fn code_digest() -> &'static str {
+    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| super::source_digest(include_str!("requant.rs")))
+}
+
 pub const GGML_Q8_0: u32 = 8;
 pub const GGML_Q6_K: u32 = 14;
 const Q6K_ELEMS: usize = 256;
@@ -60,10 +67,16 @@ pub const TABLE_V07: PairTable = PairTable {
 };
 
 impl PairTable {
-    /// The table as text, hashed into the pack identity together with [`STEP_VERSION`].
+    /// The table as text, hashed into the pack identity together with [`STEP_VERSION`] and [`code_digest`].
     pub fn identity_text(&self) -> String {
+        self.identity_text_with(code_digest())
+    }
+
+    /// [`identity_text`](Self::identity_text) for a given digest of the step's code (tests change it to show that a changed
+    /// implementation changes the identity).
+    pub fn identity_text_with(&self, code: &str) -> String {
         let pairs: Vec<String> = self.pairs.iter().map(|(g, d)| format!("{g}/{d}")).collect();
-        format!("plinth-requant {STEP_VERSION}\nq6_k -> q8_0 for the down tensor of a layer whose pair is not covered\n{}\n{}\n{}", self.versions, self.source, pairs.join(" "))
+        format!("plinth-requant {STEP_VERSION} code {code}\nq6_k -> q8_0 for the down tensor of a layer whose pair is not covered\n{}\n{}\n{}", self.versions, self.source, pairs.join(" "))
     }
 
     fn covered(&self, gate_up: u32, down: u32) -> bool {
