@@ -1,6 +1,7 @@
 //! GPU numbers, in order of preference:
 //!
-//! 1. **NVML** (`nvml.dll`, loaded at run time by `nvml-wrapper`): a few direct calls per GPU per
+//! 1. **NVML** (`nvml.dll`, loaded at run time by `nvml-wrapper` from the driver's own folders, by full path — see
+//!    [`crate::nvml`]): a few direct calls per GPU per
 //!    sample, no process. This is what `nvidia-smi` itself uses.
 //! 2. **One long-running `nvidia-smi -lms`** child that prints a CSV line per GPU every interval;
 //!    a reader thread keeps the latest values. Never one process per sample.
@@ -73,7 +74,9 @@ pub struct NvmlSource {
 
 impl NvmlSource {
     pub fn open() -> Option<Self> {
-        let nvml = nvml_wrapper::Nvml::init().ok()?;
+        // by full path from the driver's folders: a bare name is resolved through this application's folder before the system folders,
+        // and a sampler is no better a way in than a preview
+        let (nvml, _path) = crate::nvml::open()?;
         let n = nvml.device_count().ok()?;
         if n == 0 {
             return None;
