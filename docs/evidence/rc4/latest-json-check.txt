@@ -1,15 +1,15 @@
 PASS  manifest address it is served from  -- https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json
 PASS  version equals tauri.conf.json version  -- 0.1.0
-PASS  pub_date is an RFC 3339 time  -- 2026-12-07T03:52:37Z
+PASS  pub_date is an RFC 3339 time  -- 2026-12-07T04:07:20Z
 PASS  windows-x86_64 entry has a signature and an https url
 PASS  url is the release asset of tag v0.1.0  -- https://github.com/Scorp1o117/plinth/releases/download/v0.1.0/Plinth_0.1.0_x64-setup.exe
 PASS  manifest signature is the .sig file, byte for byte
 PASS  signature taken from latest.json verifies against the public key in tauri.conf.json (file, trusted comment, tamper test)
       public key id (tauri.conf.json): C2D89A694B2AB48B
       signature key id:                C2D89A694B2AB48B
-      trusted comment: timestamp:1796615194	file:Plinth_0.1.0_x64-setup.exe	version:0.1.0
+      trusted comment: timestamp:1796616122	file:Plinth_0.1.0_x64-setup.exe	version:0.1.0
       file signature verifies:          true
       trusted comment signature verifies: true
       one flipped byte is rejected:     true
 PASS  trusted comment names this file and this version  -- Plinth_0.1.0_x64-setup.exe 0.1.0
-setup size 15282895 bytes; wrote C:\Users\<user>\AppData\Local\Temp\latest-check.json
+setup size 15332533 bytes; wrote C:\Users\<user>\AppData\Local\Temp\latest-check.json

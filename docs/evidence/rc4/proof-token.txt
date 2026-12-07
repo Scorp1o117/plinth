@@ -11,7 +11,7 @@ PASS  desktop-ui.json exists and does not contain the token  -- <work>\tmp\proof
 PASS  the token is in Windows Credential Manager and settings.json does not contain it  -- credential: true, settings.json files with the token: 0
 PASS  the log (logs_tail) does not contain the token
 PASS  no file the app wrote contains the token
-PASS  diagnostics zip written  -- <work>/tmp/proof-token-profile\diagnostics\plinth-diagnostics-20261207-035145.zip
+PASS  diagnostics zip written  -- <work>/tmp/proof-token-profile\diagnostics\plinth-diagnostics-20261207-040712.zip
 PASS  the zip holds settings.json, desktop-ui.json and the log  -- app.log, desktop-ui.json, gateway-access.jsonl, hardware.json, launch.txt, README.txt, settings.json, summary.txt
 PASS  the zip does not contain the token
 PASS  ...and settings.json in the zip shows <redacted> in its place

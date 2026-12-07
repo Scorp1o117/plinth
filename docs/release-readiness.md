@@ -332,12 +332,12 @@ Token-weighted over the three short prompts the first time: on 70.8 and off 72.3
 
 ## rc4 build and proof (plinth.exe in the installer)
 
-Setup `Plinth_0.1.0_x64-setup.exe` built from `c8cb1a8` (same sources as the local commit `a20dc46` it was built at; branch `Scorp1o117/bundle-cli`, from public `main` at `cfcf8f9`; clean tree, real updater key):
-**15,282,895 bytes, SHA-256 `9e56c8e052f87e317dd22dfd1823564e6951d74a8ad11abc3360c817cf3d447d`**, built in 120 s (warm build; a first build of 202 s was discarded after the proof found a bug in the PATH switch, fixed before this one). The updater signature (`.sig`, 436 bytes) verifies against
+Setup `Plinth_0.1.0_x64-setup.exe` built from `2dfb913` (branch `Scorp1o117/bundle-cli`, rebased onto public `main` at `6d602bf`, so it includes the Basalt MTP drafter step; clean tree, real updater key):
+**15,332,533 bytes, SHA-256 `c1af512b8b082f8b11d0ea273c62caa94a4ba5941956090f3eecff107921bd4e`**, built in 198 s (warm build; two earlier builds were discarded: the first after the proof found a bug in the PATH switch, the second because `origin/main` gained `6d602bf`). The updater signature (`.sig`, 436 bytes) verifies against
 the public key in `tauri.conf.json` (key id `C2D89A694B2AB48B`; a flipped byte is rejected). No Authenticode signature. This replaces the rc3 setup (`b447a0fb...`). Details: [build-record-0.1.0-rc4.md](build-record-0.1.0-rc4.md).
 The same SHA-256 is in [release-notes-0.1.0.md](release-notes-0.1.0.md) (zh-CN and English).
 
-- **`plinth.exe` is now in the setup**, next to `plinth-desktop.exe` (18,044,928 bytes, the same file as the release build of `plinth-cli`). It replaces the rc3 note "the setup does not contain `plinth.exe`".
+- **`plinth.exe` is now in the setup**, next to `plinth-desktop.exe` (18,121,728 bytes, the same file as the release build of `plinth-cli`). It replaces the rc3 note "the setup does not contain `plinth.exe`".
 - **Installer proof on the installed build**, `tools/proof-install-rc4.mjs`, **61 of 61** (`screenshots/install-rc4/install-rc4-proof.txt`): the rc3 walk (without the Basalt card phase, whose code did not change) plus: `plinth.exe` in the folder; from the installed folder `--help`, `hw --json`, `status --json` with the app running (sees the app's gateway on 17870, model ready, pid of the app) and with the app closed (exit 3, `running: false`); `stop` refused for the app's gateway, `stop --model-only` unloads its model; `serve` cannot take the app's port; the Settings card and the "Add plinth to my PATH" switch (off by default; on adds only the user PATH entry and a record; off restores the PATH byte for byte; a silent `/UPDATE` keeps it; the uninstaller removes it; the reinstall leaves PATH alone).
 - **Token proof** on the installed build: 25 of 25 (`docs/evidence/rc4/proof-token.txt`). Monitor and hub-feature proofs were not rerun; nothing they cover changed.
 - **`latest.json`** regenerated and checked, 8 of 8 (`docs/evidence/rc4/latest-json-check.txt`, copy in `docs/evidence/rc4/latest.json`).

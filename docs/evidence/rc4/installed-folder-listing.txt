@@ -1,6 +1,6 @@
            1  licenses
-  36,702,720  plinth-desktop.exe
-  18,044,928  plinth.exe
+  36,790,784  plinth-desktop.exe
+  18,121,728  plinth.exe
      189,161  uninstall.exe
       11,560  licenses\LICENSE.txt
           94  licenses\NOTICE.txt

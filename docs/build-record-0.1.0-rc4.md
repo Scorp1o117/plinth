@@ -1,6 +1,6 @@
 # Build record: Plinth 0.1.0 release candidate 4 (plinth.exe in the installer)
 
-Two release builds of the Windows setup from branch `Scorp1o117/bundle-cli`. The first was thrown away after the install proof found a bug in the new PATH switch; the second is the candidate. Nothing was pushed, published or uploaded.
+Three release builds of the Windows setup from branch `Scorp1o117/bundle-cli`. The first was thrown away after the install proof found a bug in the new PATH switch. The second was superseded when `origin/main` gained `6d602bf` (Basalt MTP drafter), which RC4 has to include. The third is the candidate. Nothing was pushed, published or uploaded.
 
 ## What changed against rc3
 
@@ -15,9 +15,9 @@ Two release builds of the Windows setup from branch `Scorp1o117/bundle-cli`. The
 | | |
 |---|---|
 | Branch | `Scorp1o117/bundle-cli`, from `origin/main` at `cfcf8f9` |
-| Source commit of the candidate build | `c8cb1a8` (`git rev-parse c8cb1a8`). The setup was built from local commit `a20dc46`, which had the same program, UI and installer sources; the only difference is `tools/proof-install-rc4.mjs` (a picture-masking line added after the run). `a20dc46` also held first-run evidence files with pictures that showed local paths, so it was replaced by `c8cb1a8` before anything left this PC |
+| Source commit of the candidate build | `2dfb913` (the branch rebased onto `origin/main` `6d602bf`; `git rev-parse 2dfb913`). Commits `2dfb913` and the two before it are the same changes as the earlier local `2bcb4bf`, `c8cb1a8` and the evidence commit, replayed on `6d602bf` (a rebase, nothing pushed) |
 | Working tree at build time | clean. The build rewrites two files under `crates/plinth-desktop/gen/schemas/` (line endings only); the script restores them |
-| Workspace tests at this source (debug) | 720 passed, 0 failed, 6 ignored (`cargo test --workspace --no-fail-fast`, before the builds). The commit after it only changed one line of `ui/js/api.js` and the proof script |
+| Workspace tests at this source (debug) | 730 passed, 1 failed, 6 ignored in the first run of `cargo test --workspace --no-fail-fast`; the failure is `idle_unload_stops_only_what_auto_load_started` (`plinth-engines`, tests/autoload.rs), a timing test that passed 3 of 3 times when `cargo test -p plinth-engines --test autoload` was rerun alone (23 passed, 1 ignored). Before the rebase the same workspace gave 720 passed, 0 failed, 6 ignored |
 | `check-i18n`, `check-stops` | ok (1868 keys), ok |
 
 ## Toolchain
@@ -26,24 +26,25 @@ Unchanged from rc3: rustc/cargo 1.100.1, Tauri CLI and crate 2.13.0, Node v24.22
 
 ## Builds
 
-Free RAM before each build was 17.4 to 17.7 GB, and no cargo, rustc, basalt or python process of another workspace was running (checked with `tmp/preflight.ps1` before each build and before each GUI proof; one other workspace's `cargo test -p plinth-engines` was running earlier and I waited until it ended). The `target/` folder of this worktree already held the rc3 build, so these were warm builds.
+Free RAM before each build was 17.1 to 17.7 GB, and no cargo, rustc, basalt or python process of another workspace was running (checked with `tmp/preflight.ps1` before each build and before each GUI proof; one other workspace's `cargo test -p plinth-engines` was running earlier and I waited until it ended, and the Basalt worker finished before the rebase). The `target/` folder already held earlier builds, so these were warm builds.
 
 | | Source | Time | Result |
 |---|---|---|---|
 | Build 1 (discarded) | `2bcb4bf` | 202 s (CLI 52 s, desktop 2 min 16 s) | 15,284,755 bytes, SHA-256 `722892e5...103604`. The proof found that the PATH switch could not turn on: `ui/js/api.js` sent `{ req: { on } }` while its `call` helper already wraps the arguments in `req`, so the command got no `on` field (`invalid args req for command cli_set_path: missing field on`). all 5 failing checks of that run came from this one bug (the switch, the record, the shell lookup, switching on again, and the update step that depends on it) |
-| Build 2 (candidate) | `a20dc46` (= `c8cb1a8`) | 120 s (the CLI was reused; the desktop crate was rebuilt) | below |
+| Build 2 (superseded) | `a20dc46` (same changes before the rebase) | 120 s | 15,282,895 bytes, SHA-256 `9e56c8e0...447d`. Passed the install proof 61 of 61 and `proof-token` 25 of 25; replaced because it did not contain `6d602bf` |
 
+| Build 3 (candidate) | `2dfb913` | 198 s (`plinth-cli` and `plinth-engines` recompiled, then the desktop crate) | below |
 ## Artifact
 
 | | |
 |---|---|
 | File | `target\release\bundle\nsis\Plinth_0.1.0_x64-setup.exe` |
-| Size | **15,282,895 bytes** (14.57 MiB); rc3: 10,410,808 (+4,872,087 for `plinth.exe`) |
-| SHA-256 | **`9e56c8e052f87e317dd22dfd1823564e6951d74a8ad11abc3360c817cf3d447d`** |
+| Size | **15,332,533 bytes** (14.62 MiB); rc3: 10,410,808 (+4,921,725: `plinth.exe` and the MTP drafter code) |
+| SHA-256 | **`c1af512b8b082f8b11d0ea273c62caa94a4ba5941956090f3eecff107921bd4e`** |
 | Updater signature | `Plinth_0.1.0_x64-setup.exe.sig`, 436 bytes (copy in `docs/evidence/rc4/`), key id `C2D89A694B2AB48B` |
-| Installed files | `plinth-desktop.exe` 36,702,720 bytes, `plinth.exe` 18,044,928 bytes (identical to `target\release\plinth.exe`, same hash), `uninstall.exe`, `licenses\` (`docs/evidence/rc4/installed-folder-listing.txt`) |
+| Installed files | `plinth-desktop.exe` 36,790,784 bytes, `plinth.exe` 18,121,728 bytes (identical to `target\release\plinth.exe`, same hash), `uninstall.exe`, `licenses\` (`docs/evidence/rc4/installed-folder-listing.txt`) |
 | Authenticode | not signed; SmartScreen will warn, as before |
-| Manifest | `target\release\bundle\nsis\latest.json`, `pub_date` 2026-12-07T03:46:34Z (copy: `docs/evidence/rc4/latest.json`) |
+| Manifest | `target\release\bundle\nsis\latest.json`, `pub_date` 2026-12-07T04:02:02Z (copy: `docs/evidence/rc4/latest.json`) |
 
 `latest.json` was regenerated by `tools/make-latest-json.mjs` and checked: 8 of 8, signature verifies against the public key in `tauri.conf.json`, trusted comment names this file and version 0.1.0, a flipped byte is rejected (`docs/evidence/rc4/latest-json-check.txt`). URL: the asset of tag `v0.1.0` of `Scorp1o117/plinth`. The rc3 setup (`b447a0fb...`) is replaced by this one.
 
@@ -60,7 +61,7 @@ Run on the setup installed through its own GUI into a throw-away folder, with th
 
 New checks, all passed:
 
-- `plinth.exe` is in the installed folder (18,044,928 bytes).
+- `plinth.exe` is in the installed folder (18,121,728 bytes).
 - Run from the installed folder, with the app's data folder and no `--url`: `--help` exit 0 (`cli-help.txt`); `hw --json` exit 0 (`cli-hw.json`).
 - **App running, model up:** `status --json` exit 0, `running: true`, `url` `http://127.0.0.1:17870`, model `ready`, and `pid` is the `plinth-desktop` process (`cli-status-running.json`). `stop --json` is refused with exit 1 and the `--model-only` hint, the app and its model keep running (`cli-stop-refused.txt`). `plinth serve --listen 127.0.0.1:17870` cannot start (OS error 10048, address taken) and does not disturb the app (`cli-serve-port-taken.txt`). `models list --json --library <the app's library>` lists the app's model. `stop --model-only --json` exit 0, the app's model is `stopped`, and `status` then still shows the gateway with no model (`cli-stop-model-only.json`).
 - **App closed:** `status --json` exit 3, `running: false` (`cli-status-stopped.json`).
@@ -71,7 +72,7 @@ The user PATH on this PC is a plain string (`REG_SZ`), so the `REG_EXPAND_SZ` ca
 
 ## Scrubbing
 
-Logs the proofs write now pass through `scrub()` (`tools/scrub.mjs`: private IPv4 and IPv6 ranges (LAN and tailnet) become `x.x` placeholders, user-profile paths, the workspace folder as `<work>`, `<workspace>`, `<D>` and `<host>` placeholders). `tools/clean-logs.mjs` is imported by `drive.mjs` and wraps stdout, stderr and the `.txt/.md/.log` files a proof writes; `proof-install-rc4.mjs` scrubs the CLI outputs it saves and the installer GUI logs. `node tools/scrub.mjs --check` finds nothing in the committed rc4 evidence. Pictures cannot be scrubbed afterwards: the proof hides paths and addresses in the page text before each shot, the installer's own GUI pictures (they show the install folder) are not committed, and two tutorial pictures that showed the typed model folder in an input field (`rc4-04`, `rc4-05`) were left out. The proof script now also hides that field in pictures; that last edit was made after the run, so the pictures from a rerun will differ in that one respect.
+Logs the proofs write now pass through `scrub()` (`tools/scrub.mjs`: private IPv4 and IPv6 ranges (LAN and tailnet) become `x.x` placeholders, user-profile paths, the workspace folder as `<work>`, `<workspace>`, `<D>` and `<host>` placeholders). `tools/clean-logs.mjs` is imported by `drive.mjs` and wraps stdout, stderr and the `.txt/.md/.log` files a proof writes; `proof-install-rc4.mjs` scrubs the CLI outputs it saves and the installer GUI logs. `node tools/scrub.mjs --check` finds nothing in the committed rc4 evidence. Pictures cannot be scrubbed afterwards: the proof hides paths and addresses in the page text before each shot, the installer's own GUI pictures (they show the install folder) are not committed, and two tutorial pictures that showed the typed model folder in an input field (`rc4-04`, `rc4-05`) were left out. The proof script hides that field in pictures since `c27457e`/`2dfb913`; I removed these two pictures anyway rather than review them.
 
 ## Limits
 
