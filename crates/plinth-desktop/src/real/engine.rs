@@ -15,7 +15,7 @@ use plinth_engines::{
     host::EngineHost,
     llama_cpp::{catalog as lcat, LlamaCppAdapter},
     supervisor::{EngineEvent, InstanceState, StartOptions},
-    BuildRef, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, MmprojChoice, ModelFiles, PresetId,
+    BuildRef, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, MmprojChoice, ModelFiles, PresetId, Tuning,
 };
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
@@ -218,7 +218,37 @@ fn preset_from(preset: &Value) -> (PresetId, LaunchOptions) {
     if let Some(n) = preset.get("ngl").and_then(|v| v.as_u64()).filter(|n| *n < 99) {
         o.gpu_layers = Some(n as u32);
     }
+    o.tuning = tuning_from(preset);
     (id, o)
+}
+
+/// The engine tuning the parameters screen saved for this file. An absent or empty value is Plinth's default, which is why a
+/// missing field stays `None` here; the four controls the screen shows are the ones every engine may take (which of them an
+/// engine really has is said by [`plinth_engines::types::Tuning::supported`] and the screen disables the others).
+fn tuning_from(preset: &Value) -> Tuning {
+    let mut t = Tuning::default();
+    if let Some(s) = preset.get("kv").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        t.cache_type = s.parse().ok();
+    }
+    match preset.get("fa") {
+        Some(Value::Bool(b)) => t.flash_attn = Some(*b),
+        Some(Value::String(s)) if s == "on" => t.flash_attn = Some(true),
+        Some(Value::String(s)) if s == "off" => t.flash_attn = Some(false),
+        _ => {}
+    }
+    let n = |k: &str| preset.get(k).and_then(|v| v.as_u64()).and_then(|x| u32::try_from(x).ok()).filter(|x| *x > 0);
+    t.batch = n("batch");
+    t.threads = n("threads");
+    t.parallel = n("parallel");
+    t.ram_keep_gib = n("ram_keep_gib");
+    t.prefill = n("prefill");
+    // 0 is a real value for these three (leave nothing free / no worker pool / cache off), so only an absent or empty control
+    // is Plinth's default; the screen sends '' for an empty box.
+    let zero = |k: &str| preset.get(k).and_then(|v| v.as_u64()).and_then(|x| u32::try_from(x).ok());
+    t.vram_reserve_mib = zero("vram_reserve_mib");
+    t.pool_workers = zero("pool_workers");
+    t.conversation_cache_mib = zero("conversation_cache_mib");
+    t
 }
 
 /// The vision setting a model has saved, as the launch options want it (`None` = use a projector from the folder if there is one).
@@ -259,13 +289,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     if !engine.is_empty() && engine != "llama_cpp" && q4.is_none() {
         return Err(fail(ui(Code::EngineUnknown, &[("engine", json!(engine))], &[GO_WORKSPACE])));
     }
-    // Before anything is installed or loaded: an engine with a RAM need is refused at once when the machine cannot meet it.
-    if let Some(id) = q4.filter(|i| qeng::ram_need(*i).is_some()) {
-        let free = tokio::task::spawn_blocking(move || qeng::ram_now(id)).await.unwrap_or(None);
-        if let Some(u) = qeng::ram_shortfall(id, free) {
-            return Err(fail(u));
-        }
-    }
+    // Nothing here refuses a start on a RAM figure: PolyStrata's 11.5 GB table is mapped and pageable, and the engine
+    // decides whether it runs (audit row 22). The plan and the engine list show the figure as a label.
     let root = app.library_root().await;
     // Files the user imported are used before anything else; a Hub repository name resolves to them when the file is there.
     let (repo, path) = match find_model_path(&root, repo, file) {
@@ -352,14 +377,11 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         }
     };
     let facts = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
-    if let Some(u) = q4.and_then(|id| qeng::ram_shortfall(id, facts.ram_free_bytes)) {
-        return Err(fail(u));
-    }
     let vram_before = facts.primary_gpu().and_then(|g| g.vram_free_mib);
     app.log(handle, "info", "engines", format!("Starting {} ({}, {}), preset {}", model.name, eng_label, path.display(), preset_id.as_str()));
     set_instance(app, handle, |i| i.message = Some(Coded::new(Code::InstLoading)));
     let rep = host
-        .switch_to_approved(adapter_dyn, &model, &opts, preset_id, &facts, &StartOptions::default(), approved.as_ref(), &Fwd(|_| {}))
+        .switch_to_approved(adapter_dyn, &model, &opts, preset_id, &facts, &StartOptions::configured(), approved.as_ref(), &Fwd(|_| {}))
         .await
         .map_err(|e| errors::from_engines(&e))
         .map_err(fail)?;
@@ -488,4 +510,34 @@ pub fn engine_list_json(app: &App, root: &Path, facts: &HardwareFacts) -> Value 
         v.push(qeng::info(app, root, facts, id));
     }
     Value::Array(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_engines::CacheType;
+
+    #[test]
+    fn the_parameters_screen_options_become_the_launch_tuning_and_an_empty_one_adds_nothing() {
+        let (id, o) = preset_from(&json!({"preset": "balanced", "ctx": 8192, "ngl": 99}));
+        assert_eq!((id, o.context, o.gpu_layers), (PresetId::Balanced, Some(8192), None));
+        assert_eq!(o.tuning, Tuning::default(), "an empty control is Plinth's default");
+        let (_, o) = preset_from(&json!({"preset": "long_context", "kv": "q8_0", "fa": "on", "batch": 1024, "threads": 6, "parallel": 2}));
+        assert_eq!(
+            o.tuning,
+            Tuning { cache_type: Some(CacheType::Q8_0), flash_attn: Some(true), batch: Some(1024), threads: Some(6), parallel: Some(2), ..Default::default() }
+        );
+        // a set saved by an older build from the decorative controls (f16, on, 512, 8) is honoured, not dropped
+        let (_, o) = preset_from(&json!({"kv": "f16", "fa": true, "batch": 512, "threads": 8}));
+        assert_eq!((o.tuning.cache_type, o.tuning.flash_attn, o.tuning.batch, o.tuning.threads), (Some(CacheType::F16), Some(true), Some(512), Some(8)));
+        // the Strata-family options come from the same screen; 0 is a real value there and an empty box is none
+        let (_, o) = preset_from(&json!({"vram_reserve_mib": 0, "conversation_cache_mib": 4096, "pool_workers": 0, "prefill": 512, "ram_keep_gib": 3}));
+        assert_eq!(
+            (o.tuning.vram_reserve_mib, o.tuning.conversation_cache_mib, o.tuning.pool_workers, o.tuning.prefill, o.tuning.ram_keep_gib),
+            (Some(0), Some(4096), Some(0), Some(512), Some(3))
+        );
+        // empty or null is no setting, never a zero
+        let (_, o) = preset_from(&json!({"threads": "", "batch": null, "kv": "", "fa": ""}));
+        assert_eq!(o.tuning, Tuning::default());
+    }
 }

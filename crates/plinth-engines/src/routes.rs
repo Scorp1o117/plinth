@@ -10,7 +10,7 @@
 //! | `POST /models/profiles` | `{model, profile: {name, engine?, preset?, context?, gpu_layers?, n_cpu_moe?, alias?, embedding?, draft_model?, mtp?}}` | `{settings, model}` |
 //! | `POST /models/profiles/delete` | `{model, name}` | `{settings, model}` |
 //! | `GET /models/projectors` | | `{data: [id ...]}` all `mmproj*.gguf` files, for the override |
-//! | `POST /models/fit` | `{model, profile?, engine?, preset?, context?, embedding?}` | a [`FitReport`](crate::fit::FitReport) |
+//! | `POST /models/fit` | `{model, profile?, engine?, preset?, context?, tuning?, embedding?}` | a [`FitReport`](crate::fit::FitReport) |
 //! | `GET /autoload`, `POST /autoload` | `{timeout_secs?, idle_unload_minutes?, allow_remote?}` | the settings |
 //! | `GET /running` | | what is loaded now (engine, build, model, options, who loaded it) or `null` |
 //! | `POST /bench`, `POST /bench/cancel` | | the speed test status |
@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use crate::bench;
 use crate::manage::{Inner, ManageError};
 use crate::modelmeta::{AutoLoadPolicy, LaunchProfile, MmprojSetting, ModelStore};
-use crate::types::{ModelFiles, PresetId};
+use crate::types::{ModelFiles, PresetId, Tuning};
 
 type Reply = Option<Result<(u16, Value), ManageError>>;
 
@@ -223,6 +223,13 @@ async fn fit(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Value), Manag
     }
     if let Some(c) = b.get("context").and_then(Value::as_u64) {
         launch.options.context = u32::try_from(c).ok();
+    }
+    // The engine tuning the caller is about to start with (the Studio's parameters: cache type, Flash Attention, batch, threads,
+    // the Strata reserves). A field left out keeps the profile's value; the estimate is then made for what will start, not for
+    // f16 KV while the launch uses q8_0.
+    if let Some(t) = b.get("tuning") {
+        let asked: Tuning = serde_json::from_value(t.clone()).map_err(|e| ManageError::new(422, Code::InvalidModelSettings, format!("the tuning is not valid: {e}")))?;
+        launch.options.tuning.merge_from(&asked);
     }
     let adapter = match (me.factory)(launch.engine) {
         Ok(a) => a,

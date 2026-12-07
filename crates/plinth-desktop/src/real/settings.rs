@@ -80,6 +80,10 @@ pub async fn get(app: &Arc<App>) -> Value {
     out.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
     out.insert("speed_limit_supported".into(), json!(false));
     out.insert("max_new_bytes".into(), json!(super::guard::max_new_bytes()));
+    // The engine and conversion numbers a person can raise: 0 is Plinth's own default.
+    out.insert("conversion_working_set_mib".into(), json!(s.conversion_working_set_mib));
+    out.insert("conversion_private_mib".into(), json!(s.conversion_private_mib));
+    out.insert("engine_ready_timeout_secs".into(), json!(s.engine_ready_timeout_secs));
     out.insert("data_dir".into(), json!(app.store.path().parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()));
     Value::Object(out)
 }
@@ -90,6 +94,18 @@ pub fn apply_language(app: &App, h: &tauri::AppHandle) {
     crate::i18n::set_from_setting(&setting);
     crate::refresh_tray_menu(h);
     app.emit_instance(h);
+}
+
+/// A MiB setting from the UI: a number (or a number in a string), 0 or more; the range rules are in `Settings::validate`.
+fn mib(v: &Value) -> Result<u32, String> {
+    let n = match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(t) if t.trim().is_empty() => Some(0),
+        Value::String(t) => t.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| err(Code::SettingsBadFormat, &[]))?;
+    u32::try_from(n).map_err(|_| err(Code::SettingsBadFormat, &[]))
 }
 
 /// Apply a patch. Runtime keys go to `settings.json`, the rest to the desktop file.
@@ -139,6 +155,16 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             "gateway_port" => {
                 let n = v.as_u64().filter(|n| (1024..=65535).contains(n)).ok_or_else(|| err(Code::SettingsBadPort, &[]))?;
                 s.gateway_port = n as u16;
+            }
+            // 0 is "Plinth's default"; a real value is checked where every settings file is checked (Settings::validate).
+            "conversion_working_set_mib" => s.conversion_working_set_mib = mib(&v)?,
+            "conversion_private_mib" => s.conversion_private_mib = mib(&v)?,
+            "engine_ready_timeout_secs" => {
+                let n = v.as_u64().unwrap_or(u64::MAX);
+                if n != 0 && !(30..=86_400).contains(&n) {
+                    return Err(err(Code::SettingsBadFormat, &[]));
+                }
+                s.engine_ready_timeout_secs = n as u32;
             }
             "language" => s.language = v.as_str().unwrap_or("zh-CN").to_string(),
             // The language of the interface: `system`, `zh-CN` or `en`. It applies at once, also to the tray menu.

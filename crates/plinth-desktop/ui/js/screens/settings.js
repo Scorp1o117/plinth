@@ -345,6 +345,23 @@ async function autoChange(box) {
   render();
 }
 
+// The numbers that bound a conversion and a start. 0 everywhere is Plinth's own default, worked out from this PC: half the
+// installed RAM for a conversion's working set (2 GiB at least), 8 GiB of private memory, 30 minutes to become ready. They used
+// to be compiled in (a flat 8 GiB ceiling, 600 s), so a PC that could give more could not (audit rows 19, 20, 71).
+function engineCard() {
+  const s = S.settings || {};
+  const field = (id, key, label, value, hint) => `<div class="field"><label for="${id}">${label}</label><input class="input mono" id="${id}" type="number" min="0" step="1" data-s="${key}" value="${value || 0}"><span class="hint">${hint}</span></div>`;
+  return `<section class="card" aria-labelledby="h-eng-limits">
+    <header><h2 class="t-card" id="h-eng-limits">${t('settings.engines_and_memory')}</h2></header>
+    <p class="t-meta">${t('settings.conversion_and_start_limits')}</p>
+    <div class="stack-sm">
+      ${field('s-conv-working-set', 'conversion_working_set_mib', t('settings.conversion_memory_ceiling'), s.conversion_working_set_mib, t('settings.zero_means_half_the_installed'))}
+      ${field('s-conv-private', 'conversion_private_mib', t('settings.conversion_private_memory'), s.conversion_private_mib, t('settings.zero_means_eight_gib'))}
+      ${field('s-ready-timeout', 'engine_ready_timeout_secs', t('settings.engine_ready_timeout'), s.engine_ready_timeout_secs, t('settings.zero_means_1800_seconds'))}
+    </div>
+  </section>`;
+}
+
 function advancedCard() {
   const s = S.settings || {};
   return `<section class="card" aria-labelledby="h-adv">
@@ -372,7 +389,7 @@ export function render() {
     <p class="t-meta">${t('settings.updates_startup_network_disk_cleanup')}</p>
   </div>
   ${legacyBanner()}
-  <div class="grid g-2">${updateCard()}${startupCard()}${cliCard()}${engUpdCard()}${cacheCard()}${diagCard()}${networkCard()}<div class="stack">${autoLoadCard()}${snippetCard()}</div>${advancedCard().replace('<section class="card"', '<section class="card span-all"')}</div>`;
+  <div class="grid g-2">${updateCard()}${startupCard()}${cliCard()}${engUpdCard()}${engineCard()}${cacheCard()}${diagCard()}${networkCard()}<div class="stack">${autoLoadCard()}${snippetCard()}</div>${advancedCard().replace('<section class="card"', '<section class="card span-all"')}</div>`;
   applyVars(el());
   if (!H.auto && !H.autoAsked) { H.autoAsked = true; loadAuto(); }
   if (S.remote?.enabled && T.fw === undefined) loadFw();
@@ -524,9 +541,12 @@ export async function onChange(e) {
   }
   if (box.dataset?.s && el().contains(box)) {
     const k = box.dataset.s;
-    const v = k === 'endpoints' ? box.value.split('\n').map((x) => x.trim()).filter(Boolean) : k === 'gateway_port' ? +box.value : box.value.trim();
+    const NUMERIC = new Set(['gateway_port', 'conversion_working_set_mib', 'conversion_private_mib', 'engine_ready_timeout_secs']);
+    const v = k === 'endpoints' ? box.value.split('\n').map((x) => x.trim()).filter(Boolean) : NUMERIC.has(k) ? (box.value.trim() === '' ? 0 : +box.value) : box.value.trim();
     if (k === 'endpoints' && !v.every((x) => /^https?:\/\//.test(x))) return bad(box, t('settings.the_address_must_start_with'));
     if (k === 'gateway_port' && !(v >= 1024 && v <= 65535)) return bad(box, t('settings.the_port_must_be_between'));
+    if ((k === 'conversion_working_set_mib' || k === 'conversion_private_mib') && !(v === 0 || v >= 512)) return bad(box, t('settings.zero_or_at_least_512_mib'));
+    if (k === 'engine_ready_timeout_secs' && !(v === 0 || (v >= 30 && v <= 86400))) return bad(box, t('settings.zero_or_30_to_86400_seconds'));
     if (k === 'update_endpoint' && v && !/^https:\/\/[^\s@\/]+|^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(v)) return bad(box, t('settings.the_update_address_must_start'));
     if ((k === 'feedback_repo' || k === 'hf_discussion_repo') && v && !/^[\w.-]+\/[\w.-]+$/.test(v)) return bad(box, t('settings.the_repository_name_must_look'));
     return patch({ [k]: v });

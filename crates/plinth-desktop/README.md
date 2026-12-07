@@ -37,7 +37,7 @@ The UI is embedded at build time: rebuild after editing `ui/`.
 
 | Thing | Where |
 | --- | --- |
-| Runtime settings (library roots, active library, endpoints, proxy, token, gateway port) | `<data dir>\settings.json`, owned by `plinth-runtime` |
+| Runtime settings (library roots, active library, endpoints, proxy, token, gateway port, conversion memory ceilings, engine ready timeout) | `<data dir>\settings.json`, owned by `plinth-runtime` |
 | Desktop-only preferences (theme, tutorial progress, current model, saved parameter sets) | `<data dir>\desktop-ui.json` |
 | Refreshed model catalog | `<data dir>\catalog.json` (the committed `plinth-hub/data/catalog.json` is compiled in for offline starters) |
 | Models, engines, downloads, store | the active library (`Library` layout of `plinth-runtime`) |

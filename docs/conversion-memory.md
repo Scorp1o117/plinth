@@ -9,18 +9,26 @@ which moment, and what happens when a limit cannot be applied. The code is `crat
 
 | Limit | Value | Applies to |
 |---|---|---|
-| Working-set ceiling | one quarter of the PC's RAM, **never below 2 GiB, never above 8 GiB** | every process of the conversion, children included |
-| Private-memory (commit) ceiling | 8 GiB | every process of the conversion, children included |
+| Working-set ceiling | half the PC's RAM, **never below 2 GiB** (a setting may raise or lower it) | every process of the conversion, children included |
+| Private-memory (commit) ceiling | 8 GiB (a setting may raise it) | every process of the conversion, children included |
+| Free RAM | a stop when less than 3 GiB is left free for about 3 s | the conversion as a whole, while a step runs |
 | Disk | `PLINTH_MAX_NEW_BYTES` (the library's total over all runs) and the free-space reserve | the conversion as a whole (checked before it starts and while it runs) |
 
 * The **2 GiB floor** (`WORKING_SET_FLOOR`) exists because a conversion program needs about that much for its interpreter, its
-  libraries and its buffers. On a PC with less than 8 GiB of RAM the ceiling is therefore more than a quarter of the RAM; below
-  2 GiB a program only pages itself to death. The **8 GiB ceiling** (`WORKING_SET_CEILING`) exists because the mapped GGUF shards
-  are read once and need not stay in RAM.
+  libraries and its buffers; below it a program only pages itself to death. The ceiling is **half the installed RAM**
+  (`WORKING_SET_CEILING_SHARE`). It used to be a flat 8 GiB, and the evidence in `docs/release-readiness.md` shows it *active for
+  a whole conversion* (7.9 GiB against a 7.8997 GiB ceiling), i.e. the converter re-read from disk what it could have kept mapped.
+  Half the RAM with the same floor and the free-RAM stop protects the PC just as well, and a 128 GB machine no longer throttles its
+  converter.
+* The **free-RAM stop** (`CONVERSION_FREE_RAM_FLOOR`, 3 GiB) is the rule the proofs used by hand, now in the product: free RAM is
+  read at every look of the write-limit poll, and twelve looks in a row (about 3 s) below the floor end the step with
+  `convert_free_ram_low`. A momentary dip is not a reason to throw away an hour of work; a real shortage is. A system that will not
+  report free RAM says nothing and no stop is made on that figure.
 * The working-set ceiling is a *hard* one (Windows trims the process when it is above it), so the clean pages of a mapped source
   file go back to the standby list early and do not drain free RAM. The private-memory ceiling is the job's own
   (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`): a step that really needs more fails with `convert_memory_exceeded`.
-* The numbers come from `MemoryLimits::for_conversion(total RAM)`; a test can replace them, a product run cannot.
+* The numbers come from `MemoryLimits::with_settings(total RAM, EngineLimits::read())`: Plinth's defaults above, or the person's
+  `conversion_working_set_mib` / `conversion_private_mib` in `settings.json` (0 = the default). A test can replace them as well.
 
 ## From the first instruction
 
@@ -68,7 +76,8 @@ A person can start it again; nothing is retried without limits.
 ## What this does not do
 
 * The limits protect the PC's RAM. They do not make a conversion faster, and a conversion that needs more private memory than
-  8 GiB in one process fails (`convert_memory_exceeded`) rather than swapping.
+  the private ceiling in one process fails (`convert_memory_exceeded`) rather than swapping. That ceiling is 8 GiB unless the
+  person raises it in the settings screen, which is what a Strata step that needs more than 8 GiB needs.
 * The disk budget is counted from the size of the work folder while the step runs (the main process looks at it), not from what
   the helper says it wrote.
 * A conversion is still a long job: about 10 minutes for Basalt with the requantize step, an hour or more for the other routes.

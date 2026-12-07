@@ -12,7 +12,9 @@ read it, build it and report problems.
 - **Engines are downloaded on demand, never bundled.** llama.cpp is the main engine. Strata, PolyStrata and Basalt are
   listed and can be started like it; they are only verified with one model family (Qwen4-35B-A3B from SC117, on one NVIDIA PC,
   RTX 5070 Ti 16 GB), so another model is offered with a warning and the engine decides. Basalt converts the model once (about
-  37 GB, only after you agree); PolyStrata needs about 12 GB of free RAM.
+  37 GB, only after you agree); PolyStrata maps an 11.5 GB table into RAM and pages it from disk when RAM is short, so that is a
+  warning rather than a gate. Memory, context length and the engines' own options are worked out from this PC, and Plinth warns
+  where a model is tight instead of refusing to start it.
 - The interface is in English and Simplified Chinese.
 - The installer will not be code-signed in 0.1.0 (Windows SmartScreen will warn). App updates are signed with a separate key.
 - Remote access is off by default. When you turn it on it is plain HTTP for a trusted local network.

@@ -223,6 +223,21 @@ pub(crate) fn total_ram_bytes() -> u64 {
     ram::total_and_free().0
 }
 
+/// The RAM available to programs right now, in bytes, when the system will say. The conversion reads it for its free-RAM stop.
+pub(crate) fn free_ram_bytes() -> Option<u64> {
+    match ram::total_and_free() {
+        (0, _) | (_, 0) => None,
+        (_, free) => Some(free),
+    }
+}
+
+/// Physical CPU cores (not hardware threads) of this PC; the number of logical processors when the system will not say.
+/// What "all cores" means for an engine's thread count: two threads on one core's two hardware threads only fight over it.
+/// The probe lives in `plinth-runtime`, where the hardware profile reads the same records.
+pub fn physical_cores() -> u32 {
+    plinth_runtime::hardware::physical_cores()
+}
+
 mod ram {
     #[cfg(windows)]
     pub fn total_and_free() -> (u64, u64) {

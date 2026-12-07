@@ -84,7 +84,20 @@ pub struct StartOptions {
 
 impl Default for StartOptions {
     fn default() -> Self {
-        Self { ready_timeout: Duration::from_secs(600), poll_interval: Duration::from_millis(250) }
+        Self { ready_timeout: DEFAULT_READY_TIMEOUT, poll_interval: Duration::from_millis(250) }
+    }
+}
+
+/// How long a start may take when nothing else says: 30 minutes (it was 600 s). A 38 GB pack is 320 s of pure reading on a
+/// spinning disk before the engine has even started, and an external or busy disk gets close to the old limit; the failure there
+/// (`load_timeout`) left the model stopped with no way to wait longer.
+pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(1800);
+
+impl StartOptions {
+    /// [`StartOptions::default`] with the ready timeout a person set in `settings.json` (`engine_ready_timeout_secs`; 0 there is
+    /// Plinth's [`DEFAULT_READY_TIMEOUT`]). Reads plain settings only, never a secret.
+    pub fn configured() -> Self {
+        Self { ready_timeout: plinth_runtime::EngineLimits::read().ready_timeout(), ..Self::default() }
     }
 }
 
@@ -348,6 +361,18 @@ mod tests {
         let p = free_port().unwrap();
         assert!(p > 1023);
         TcpListener::bind((Ipv4Addr::LOCALHOST, p)).unwrap();
+    }
+
+    #[test]
+    fn the_ready_timeout_is_thirty_minutes_unless_a_person_set_one() {
+        // audit row 71: 600 s was sized for a fast disk; a 38 GB pack on a slow one gets close to it (the old failure code
+        // load_timeout left the model stopped with no way to wait longer)
+        assert_eq!(StartOptions::default().ready_timeout, Duration::from_secs(1800));
+        assert_eq!(DEFAULT_READY_TIMEOUT, Duration::from_secs(1800));
+        // a setting in settings.json replaces it; 0 there is the default
+        let set = plinth_runtime::EngineLimits { ready_timeout_secs: Some(3600), ..Default::default() };
+        assert_eq!(set.ready_timeout(), Duration::from_secs(3600));
+        assert_eq!(plinth_runtime::EngineLimits::default().ready_timeout(), DEFAULT_READY_TIMEOUT);
     }
 
     #[test]

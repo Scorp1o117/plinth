@@ -29,14 +29,32 @@ pub struct MemoryLimits {
 /// The least a working-set ceiling can be: a conversion program needs about this much for its interpreter, the libraries and its
 /// buffers before it can do anything, and a ceiling below it only makes the program page itself to death.
 pub const WORKING_SET_FLOOR: u64 = 2 * GIB;
-/// The most a working-set ceiling is, whatever the RAM: the mapped GGUF shards are read once and need not stay resident.
-pub const WORKING_SET_CEILING: u64 = 8 * GIB;
+/// The most a working-set ceiling is when nobody set one: half the installed RAM. It used to be a flat 8 GiB, and the evidence
+/// in `docs/release-readiness.md` shows that ceiling **active for a whole conversion** (the converter sat at 7.9 GiB against it),
+/// i.e. it re-read from disk what it could have kept mapped. Half the RAM with the same 2 GiB floor and the free-RAM stop
+/// (`CONVERSION_FREE_RAM_FLOOR`) protects the PC just as well, and a person can raise it in `settings.json`.
+pub const WORKING_SET_CEILING_SHARE: u64 = 2;
+/// The private-memory (commit) ceiling when nobody set one. The measured peak of a conversion was 3.19 GiB, so this is 2.5x the
+/// worst observed; a Strata step that needs more can be given more in `settings.json` (it used to fail with
+/// `convert_memory_exceeded` and could not be raised).
+pub const DEFAULT_PRIVATE_MAX: u64 = 8 * GIB;
 
 impl MemoryLimits {
-    /// The limits of a conversion: working set a quarter of the RAM, never below [`WORKING_SET_FLOOR`] (2 GiB, which on a PC with
-    /// less than 8 GiB of RAM is more than a quarter) and never above [`WORKING_SET_CEILING`] (8 GiB); private memory 8 GiB.
+    /// The limits of a conversion with Plinth's own defaults: working set half the RAM, never below [`WORKING_SET_FLOOR`] (2 GiB,
+    /// which on a PC with less than 4 GiB of RAM is more than half) and private memory [`DEFAULT_PRIVATE_MAX`].
     pub fn for_conversion(total_ram: u64) -> Self {
-        Self { working_set_max: (total_ram / 4).clamp(WORKING_SET_FLOOR, WORKING_SET_CEILING), private_max: 8 * GIB }
+        Self::with_settings(total_ram, &plinth_runtime::EngineLimits::default())
+    }
+
+    /// [`MemoryLimits::for_conversion`] with the person's settings (`settings.json`): a MiB value replaces the share of the RAM
+    /// or the private ceiling; an absent one (0 in the file) leaves Plinth's default. The floor and the installed RAM still bound
+    /// the working-set ceiling.
+    pub fn with_settings(total_ram: u64, s: &plinth_runtime::EngineLimits) -> Self {
+        let working_set_max = match s.conversion_working_set_mib {
+            Some(mib) => (mib << 20).max(WORKING_SET_FLOOR),
+            None => (total_ram / WORKING_SET_CEILING_SHARE).max(WORKING_SET_FLOOR),
+        };
+        Self { working_set_max, private_max: s.conversion_private_mib.map_or(DEFAULT_PRIVATE_MAX, |mib| mib << 20) }
     }
 }
 
@@ -541,11 +559,18 @@ mod tests {
     #[test]
     fn the_conversion_limits_follow_the_ram() {
         let gib = 1u64 << 30;
-        assert_eq!(MemoryLimits::for_conversion(64 * gib), MemoryLimits { working_set_max: 8 * gib, private_max: 8 * gib });
-        assert_eq!(MemoryLimits::for_conversion(16 * gib).working_set_max, 4 * gib);
+        assert_eq!(MemoryLimits::for_conversion(64 * gib), MemoryLimits { working_set_max: 32 * gib, private_max: 8 * gib });
+        assert_eq!(MemoryLimits::for_conversion(16 * gib).working_set_max, 8 * gib);
         assert_eq!(MemoryLimits::for_conversion(4 * gib).working_set_max, 2 * gib, "never under 2 GiB");
         assert_eq!(MemoryLimits::for_conversion(0).working_set_max, 2 * gib);
-        assert_eq!(MemoryLimits::for_conversion(32 * gib).working_set_max, 8 * gib);
+        assert_eq!(MemoryLimits::for_conversion(32 * gib).working_set_max, 16 * gib, "the old flat 8 GiB ceiling is gone");
+        // a setting replaces the share of the RAM, and the floor still holds
+        let set = plinth_runtime::EngineLimits { conversion_working_set_mib: Some(12288), conversion_private_mib: Some(24576), ready_timeout_secs: None };
+        assert_eq!(MemoryLimits::with_settings(32 * gib, &set), MemoryLimits { working_set_max: 12 * gib, private_max: 24 * gib });
+        let tiny = plinth_runtime::EngineLimits { conversion_working_set_mib: Some(100), ..Default::default() };
+        assert_eq!(MemoryLimits::with_settings(32 * gib, &tiny).working_set_max, 2 * gib, "no ceiling below the floor");
+        // an empty setting is Plinth's default, never 0
+        assert_eq!(MemoryLimits::with_settings(32 * gib, &plinth_runtime::EngineLimits::default()), MemoryLimits::for_conversion(32 * gib));
     }
 
     /// The child of the two tests below: this test binary again, told by `PLINTH_JOB_CHILD` what to do. It waits for a line on

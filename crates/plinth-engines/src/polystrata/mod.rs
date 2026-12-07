@@ -30,7 +30,10 @@ use crate::supervisor::free_port;
 use crate::types::*;
 
 const WHAT: &str = "the UD-Q4_K_XL GGUF files, read directly";
-const GATE: Gate = Gate { engine: "PolyStrata", min_vram_mib: 12_000, min_driver: 580, cc_major: None, min_ram_bytes: 30_000_000_000 };
+/// The gate is informational for the memory figures: a shortfall is a warning, never `Unsupported`, because the free-memory
+/// check at start and the engine itself decide whether the model runs (audit rows 6 and 7). The driver is still a refusal
+/// (`check_advisory`), and the verified run's numbers stay in the reasons.
+const GATE: Gate = Gate { engine: "PolyStrata", min_vram_mib: 12_000, min_driver: 580, cc_major: None, min_ram_bytes: 0 };
 
 /// The `strata-poly.exe` that was verified (build 0.1.66, CUDA 13.0).
 pub const EXE_SIZE: u64 = 152_366_592;
@@ -254,9 +257,9 @@ fn resolve_tokenizer(dir: &Path) -> Option<PathBuf> {
     [dir.join("tokenizer").join("tokenizer"), dir.join("tokenizer")].into_iter().find(|p| p.join("tokenizer.json").is_file())
 }
 
-pub(crate) fn engine_args(shard1: &Path, ctx: u32) -> Vec<String> {
+pub(crate) fn engine_args(shard1: &Path, ctx: u32, t: &control::EngineTuning) -> Vec<String> {
     let mut a = vec!["--model".to_string(), shard1.to_string_lossy().into_owned(), "--max-context".into(), ctx.to_string()];
-    a.extend(["--threads", "8", "--vram-reserve-mib", "1536", "--kv", "fp16", "--conversation-cache-mib", "0"].map(String::from));
+    a.extend(["--threads", &t.threads.to_string(), "--vram-reserve-mib", &t.vram_reserve_mib.to_string(), "--kv", t.kv, "--conversation-cache-mib", &t.conversation_cache_mib.to_string()].map(String::from));
     a
 }
 
@@ -266,10 +269,12 @@ impl EngineAdapter for PolyStrataAdapter {
     }
 
     fn probe_support(&self, hw: &HardwareFacts) -> Support {
-        let (level, why) = GATE.check(hw);
+        let (level, why, warnings) = GATE.check_advisory(hw);
         let mut reasons = vec!["The verified run used about 12 GB of video memory and 30 GB of RAM (it keeps the expert weights in RAM).".to_string()];
         reasons.extend(why);
-        qwen4::support(level, qwen4::scope_sentence("PolyStrata", WHAT), reasons)
+        let mut s = qwen4::support(level, qwen4::scope_sentence("PolyStrata", WHAT), reasons);
+        s.warnings.splice(0..0, warnings);
+        s
     }
 
     fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
@@ -318,7 +323,7 @@ impl EngineAdapter for PolyStrataAdapter {
     }
 
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
-        (GATE.check(hw).0 != SupportLevel::Unsupported).then(|| BuildRef { engine: EngineId::Polystrata, version: ENGINE_VERSION.into(), backend: Backend::Cuda13 })
+        (GATE.check_advisory(hw).0 != SupportLevel::Unsupported).then(|| BuildRef { engine: EngineId::Polystrata, version: ENGINE_VERSION.into(), backend: Backend::Cuda13 })
     }
 
     fn install(&self, version: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {
@@ -365,6 +370,10 @@ impl EngineAdapter for PolyStrataAdapter {
         let mut warnings: Vec<String> = qwen4::gguf_warnings("PolyStrata", model);
         warnings.extend(qwen4::content_warnings(&self.library, "PolyStrata", model));
         warnings.extend(crate::vision::ignored_warning("PolyStrata", model.first(), opts.mmproj.as_ref()));
+        // a tuning field PolyStrata has no option for is said, never silently dropped
+        if let Some(w) = opts.tuning.ignored_warning(EngineId::Polystrata, false) {
+            warnings.push(w);
+        }
         let mut extra = 0;
         let mut derived_plan = None;
         let (dir, st) = self.tokenizer_status_for(&build, model)?;
@@ -428,13 +437,14 @@ impl EngineAdapter for PolyStrataAdapter {
         })
     }
 
-    fn launch_spec(&self, prepared: &Prepared, preset: &Preset, _hw: &HardwareFacts) -> LaunchSpec {
+    fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
         let env = PyEnv::from_build(&prepared.build).expect("checked in plan");
-        let ctx = control::context_for(preset.id, &prepared.options, 1536);
+        let t = control::EngineTuning::for_engine(EngineId::Polystrata, &prepared.options, hw);
+        let ctx = control::engine_context(preset.id, &prepared.options, &prepared.model, hw, &t);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
         let cfg = ControlConfig {
             exe: prepared.build.server_exe.clone(),
-            args: engine_args(prepared.model.first(), ctx),
+            args: engine_args(prepared.model.first(), ctx, &t),
             tokenizer: prepared.artifacts["tokenizer"].clone(),
             model_name: alias.clone(),
             arch: "qwen4exp",
@@ -451,9 +461,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn engine_arguments_are_the_verified_ones() {
-        let j = engine_args(Path::new("s1.gguf"), 1536).join(" ");
+    fn engine_arguments_are_the_verified_ones_when_nothing_is_tuned() {
+        let t = control::EngineTuning { kv: "fp16", kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
+        let j = engine_args(Path::new("s1.gguf"), 1536, &t).join(" ");
         assert_eq!(j, "--model s1.gguf --max-context 1536 --threads 8 --vram-reserve-mib 1536 --kv fp16 --conversation-cache-mib 0");
+    }
+
+    #[test]
+    fn the_defaults_are_worked_out_from_this_pc_and_a_setting_wins() {
+        // 32 GB installed, 14 GB free: what is left after the OS room is 9 GiB of model kept in RAM, not a fixed 8
+        let hw = HardwareFacts { ram_total_bytes: 32 << 30, ram_free_bytes: Some(14 << 30), ..Default::default() };
+        let t = control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &hw);
+        assert_eq!(t.threads, crate::hardware::physical_cores(), "all physical cores unless set");
+        assert!(t.threads >= 2);
+        assert_eq!((t.vram_reserve_mib, t.conversation_cache_mib, t.kv, t.kv_bytes), (512, 0, "fp16", 2.0));
+        assert_eq!(t.ram_keep_gib, 9);
+        // a PC that will not say how much RAM is free keeps the value the verified run used
+        let blind = HardwareFacts { ram_total_bytes: 32 << 30, ..Default::default() };
+        assert_eq!(control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &blind).ram_keep_gib, 8);
+        // every value a person set wins, and the cache type is the engine's own word for it
+        let o = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q8_0), threads: Some(6), vram_reserve_mib: Some(1024), conversation_cache_mib: Some(4096), ram_keep_gib: Some(3), ..Default::default() }, ..Default::default() };
+        let t = control::EngineTuning::for_engine(EngineId::Polystrata, &o, &hw);
+        assert_eq!((t.kv, t.threads, t.vram_reserve_mib, t.conversation_cache_mib, t.ram_keep_gib), ("int8", 6, 1024, 4096, 3));
+        assert_eq!(t.kv_bytes, CacheType::Q8_0.bytes_per_element());
     }
 
     #[test]

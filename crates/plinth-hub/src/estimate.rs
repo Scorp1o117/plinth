@@ -1037,9 +1037,14 @@ impl<'a> Estimator<'a> {
     }
 
     /// The recommended context and offload for this hardware.
+    ///
+    /// The context is the longest that fits with the same offload class. The ceiling is the model's **own training length** (it
+    /// used to be a policy 32768 on a full card and 16384 otherwise, which hid a 131072-token model's selling point);
+    /// [`same_class`] and the design that a longer context may not push more of the model onto the processor decide the rest, and
+    /// the rungs of [`CONTEXT_LADDER`] are tried from the top down.
     pub fn recommend(&self) -> Recommendation {
         let train = self.shape.context_train;
-        let top_ok = |cap: u64| train.map(|t| t.min(cap)).unwrap_or(cap.min(32768));
+        let ceiling = train.unwrap_or(32_768);
         let floor = train.map(|t| t.min(4096)).unwrap_or(4096).max(2048);
         let mut notes = Vec::new();
 
@@ -1057,7 +1062,7 @@ impl<'a> Estimator<'a> {
             base
         } else {
             // 2. raise the context while the offload class does not get worse
-            let cap = if matches!(base.offload, Offload::FullGpu) { top_ok(32768) } else { top_ok(16384) };
+            let cap = ceiling;
             let mut chosen = base.clone();
             for c in CONTEXT_LADDER.iter().rev().copied().filter(|c| *c <= cap && *c > base.context) {
                 let p = self.best_at(c);
@@ -1268,7 +1273,8 @@ mod tests {
         let r = Estimator::new(&s, &w, &hw).recommend();
         assert!(r.plan.fits);
         assert_eq!(r.plan.offload, Offload::FullGpu);
-        assert_eq!(r.plan.context, 32768);
+        // the model was trained for 131072; the old policy cap of 32768 is gone, so the recommendation is longer than that
+        assert!(r.plan.context > 32_768 && r.plan.context <= 131_072, "{}", r.plan.context);
         assert!(r.plan.vram_bytes < hw.usable_vram());
         assert_eq!(r.plan.label, "estimate");
         assert!(!r.plan.reasons.is_empty());
@@ -1285,7 +1291,8 @@ mod tests {
             o => panic!("expected partial offload, got {o:?}"),
         }
         assert!(r.plan.vram_bytes <= hw.usable_vram());
-        assert!(r.plan.context <= 16384);
+        // partial offload: the old cap was 16384, and a rung is only taken when the offload class stays
+        assert!(r.plan.context > 0 && r.plan.context <= 131_072, "{}", r.plan.context);
     }
 
     #[test]

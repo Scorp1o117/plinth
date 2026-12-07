@@ -9,7 +9,19 @@ const el = () => $('[data-view=tuning]');
 const T = { repo: '', vals: null, saved: '', probe: null };
 const KV_BYTES = { f16: 2, q8_0: 1.0625, q4_0: 0.5625 };
 
-const defaults = (c, f) => ({ ctx: f.verdict.ctx, ngl: f.verdict.gpu_layers ?? 99, cpu_moe: !!f.verdict.cpu_moe, kv: 'f16', fa: true, batch: 512, threads: 8 });
+// Every tuning value the person did not choose is '' : an empty value is "Plinth's default", worked out for this PC and this
+// engine at launch. The four controls used to show fixed numbers from the audit (f16, Flash Attention on, batch 512, 8
+// threads) that were saved and never passed; now they are passed, and the empty option keeps Plinth's own choice (row 84).
+const defaults = (c, f) => ({ ctx: f.verdict.ctx, ngl: f.verdict.gpu_layers ?? 99, cpu_moe: !!f.verdict.cpu_moe, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '' });
+
+// Which of the four controls each engine really has (plinth-engines' Tuning::supported): a control an engine has no option for
+// is shown disabled with the reason, never as a switch that does nothing.
+const TUNING_OF = {
+  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true },
+  strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true },
+  polystrata: { kv: true, threads: true, vram_reserve_mib: true, conversation_cache_mib: true },
+  basalt: {},
+};
 
 async function ensure() {
   const cur = S.current, c = cur && cardOf(cur.repo);
@@ -27,19 +39,22 @@ async function ensure() {
 function estimate(c, f) {
   const v = T.vals, p = T.probe, total = S.hw?.gpus?.[0]?.vram_gb ?? 16;
   const frac = c.moe && v.cpu_moe ? 0.18 : Math.min(1, v.ngl / (p?.layers || 48));
-  const kv = p ? 2 * p.layers * v.ctx * p.kv_heads * p.head_dim * KV_BYTES[v.kv] / 1e9 : 1;
+  const kv = p ? 2 * p.layers * v.ctx * p.kv_heads * p.head_dim * (KV_BYTES[v.kv] ?? 2) / 1e9 : 1;
   const w = f.size_gb * (f.verdict.verified && f.quant === 'q4-lite' ? 0.8 : frac);
   return { w, kv, other: 0.9, total, used: w + kv + 0.9 };
 }
 
 export function argv() {
   const cur = S.current, c = cardOf(cur.repo), f = fileOf(c, cur.file), v = T.vals;
-  const exe = cur.engine === 'llama_cpp' ? 'llama-server.exe' : `${cur.engine}.exe`;
-  const a = [exe, '-m', `"${f.name}"`, '-c', v.ctx];
-  if (c.moe && v.cpu_moe) a.push('--cpu-moe'); else a.push('-ngl', v.ngl);
-  if (v.kv !== 'f16') a.push('--cache-type-k', v.kv, '--cache-type-v', v.kv);
-  if (v.fa) a.push('--flash-attn');
-  a.push('--batch-size', v.batch, '--threads', v.threads, '--host', '127.0.0.1', '--port', cur.engine === 'llama_cpp' ? 18081 : 18082);
+  const llama = cur.engine === 'llama_cpp', sup = TUNING_OF[cur.engine] || {};
+  // Only what is set is shown: an empty value is Plinth's default and adds no flag (the audit's row 84).
+  const a = llama ? ['llama-server.exe', '-m', `"${f.name}"`, '-c', v.ctx] : [`${cur.engine}.exe`, '--model', `"${f.name}"`, '--max-context', v.ctx];
+  if (llama) { if (c.moe && v.cpu_moe) a.push('--cpu-moe'); else a.push('-ngl', v.ngl); }
+  if (sup.kv && v.kv) a.push(...(llama ? ['--cache-type-k', v.kv, '--cache-type-v', v.kv] : ['--kv', v.kv]));
+  if (llama && sup.fa && v.fa) a.push('-fa', v.fa);
+  if (llama && sup.batch && v.batch) a.push('-b', v.batch, '-ub', Math.min(256, Number(v.batch)));
+  if (sup.threads && v.threads) a.push(llama ? '-t' : '--threads', v.threads);
+  a.push('--host', '127.0.0.1', '--port', llama ? 18081 : 18082);
   return a.join(' ');
 }
 
@@ -60,7 +75,7 @@ const fail = (where, msg) => { P.err = msg; P.errAt = where; };
 
 function profileRow(p, def, lock) {
   if (P.editing === p.name) {
-    return `<li class="prof-row"><span class="grow"><label class="sr" for="prof-rename">${t('tuning.new_name')}</label><input class="input" id="prof-rename" value="${esc(p.name)}" maxlength="48" data-prof-old="${esc(p.name)}" autocomplete="off"></span>
+    return `<li class="prof-row"><span class="grow"><label class="sr" for="prof-rename">${t('tuning.new_name')}</label><input class="input" id="prof-rename" value="${esc(p.name)}" maxlength="96" data-prof-old="${esc(p.name)}" autocomplete="off"></span>
       <span class="chips"><button class="btn btn-primary sm" data-action="prof-rename-ok" data-name="${esc(p.name)}">${ico('check', true)}${t('tuning.save')}</button><button class="btn btn-ghost sm" data-action="prof-rename-cancel">${t('common.cancel')}</button></span></li>${P.errAt === p.name ? errLine(P.err) : ''}`;
   }
   const isDef = def === p.name;
@@ -82,7 +97,7 @@ function profileBar() {
     <p class="t-meta">${t('tuning.a_profile_is_a_combination')}</p>
     ${ps.length ? `<ul class="items prof-list">${ps.map((p) => profileRow(p, def, lock)).join('')}</ul>` : `<p class="t-meta">${t('tuning.no_profile_saved_yet_set')}</p>`}
     <div class="prof-new">
-      <div class="field"><label for="prof-name">${t('tuning.name_of_the_new_profile')}</label><input class="input" id="prof-name" value="${esc(P.name)}" maxlength="48" placeholder="${ta('tuning.for_example_long_chats')}" autocomplete="off"></div>
+      <div class="field"><label for="prof-name">${t('tuning.name_of_the_new_profile')}</label><input class="input" id="prof-name" value="${esc(P.name)}" maxlength="96" placeholder="${ta('tuning.for_example_long_chats')}" autocomplete="off"></div>
       <div class="field"><label for="prof-preset">${t('tuning.preset')}</label><select class="input" id="prof-preset">${Object.entries(PRESET_NAME).map(([k, l]) => `<option value="${k}"${P.preset === k ? ' selected' : ''}>${l}</option>`).join('')}</select></div>
       <button class="btn btn-outline" data-action="prof-create">${ico('plus', true)}${t('tuning.save_the_current_options_as')}</button>
     </div>
@@ -91,12 +106,26 @@ function profileBar() {
   </div>`;
 }
 
+/** The tuning the profile keeps: only what the engine has an option for, and only what the person set (empty = default). */
+function tuningOf(v) {
+  const sup = TUNING_OF[S.current.engine] || {}, t = {};
+  if (sup.kv && v.kv) t.cache_type = v.kv;
+  if (sup.fa && v.fa) t.flash_attn = v.fa === 'on';
+  const nums = { batch: 'batch', threads: 'threads', parallel: 'parallel', vram_reserve_mib: 'vram_reserve_mib', ram_keep_gib: 'ram_keep_gib', pool_workers: 'pool_workers', prefill: 'prefill', conversation_cache_mib: 'conversation_cache_mib' };
+  for (const [k, field] of Object.entries(nums)) {
+    if (sup[k] && v[k] !== '' && v[k] != null) t[field] = Number(v[k]);
+  }
+  return t;
+}
+
 /** The profile that "Save as a new profile" would make from the sliders: only what a profile can hold. */
 function profileFromOptions(name) {
   const v = T.vals, c = cardOf(S.current.repo), L = T.probe?.layers || 0;
   const p = { name, engine: S.current.engine, preset: P.preset, context: v.ctx };
   if (c?.moe && v.cpu_moe) { if (L) p.n_cpu_moe = L; }
   else if (v.ngl < 99) p.gpu_layers = Math.min(v.ngl, L || v.ngl);
+  const t = tuningOf(v);
+  if (Object.keys(t).length) p.tuning = t;
   return p;
 }
 
@@ -116,9 +145,28 @@ export async function render() {
   const cur = S.current, c = cardOf(cur.repo), f = fileOf(c, cur.file), v = T.vals, p = T.probe, L = p?.layers || 48;
   const e = estimate(c, f), lock = locked(), d = lock ? 'disabled' : '';
   // What a projector (vision), a draft model and MTP blocks add, from the engine's own resource check.
-  const rep = fitNow(curId(), { engine: cur.engine, context: v.ctx }), exr = extraRows(rep), fv = fitText(rep), exGb = exr.reduce((a, r) => a + Number(r[2]), 0);
+  // The verdict card asks with exactly what will start: the context and the engine tuning of these controls (an empty value is
+  // Plinth's default and adds nothing), so a q8_0 cache is not estimated as f16.
+  const rep = fitNow(curId(), { engine: cur.engine, context: v.ctx, tuning: tuningOf(v) }), exr = extraRows(rep), fv = fitText(rep), exGb = exr.reduce((a, r) => a + Number(r[2]), 0);
   e.used += exGb;
-  const maxCtx = Math.min(p?.ctx_train || 32768, 65536);
+  // The slider reaches the model's whole trained length: a 131072- or 262144-token model is a selling point, and the old
+  // 65536 cap hid it (audit row 40). Memory is the limit Plinth warns about, not a policy number.
+  const maxCtx = Math.max(2048, p?.ctx_train || 32768);
+  const has = (k) => !!(TUNING_OF[cur.engine] || {})[k];
+  const off = (k) => (has(k) ? '' : ' disabled');
+  const whyOr = (k, why) => (has(k) ? why : th('tuning.engine_works_this_out_itself', { engine: ENGINE_NAME[cur.engine] || cur.engine }));
+  // The engine options this screen has no slider for: empty is Plinth's default, and a control the engine has no option for is
+  // not shown at all (it would do nothing).
+  const opt = (k, label) =>
+    has(k) ? param(k, label, t('tuning.empty_is_the_default'), `<input class="input" id="p-${k}" type="number" min="0" step="1" value="${esc(String(v[k] ?? ''))}" placeholder="${ta('tuning.plinths_default')}" data-p="${k}" ${d}>`) : '';
+  const engineOpts = [
+    opt('vram_reserve_mib', t('tuning.reserved_video_memory')),
+    opt('ram_keep_gib', t('tuning.model_in_ram')),
+    opt('pool_workers', t('tuning.pool_workers')),
+    opt('prefill', t('tuning.prefill_batch')),
+    opt('conversation_cache_mib', t('tuning.conversation_cache')),
+    opt('parallel', t('tuning.requests_at_once')),
+  ].filter(Boolean);
   const over = e.used > e.total;
   el().innerHTML = `
   <div class="page-head">
@@ -135,11 +183,12 @@ export async function render() {
         ${param('ctx', th('tuning.context_length', { ctx: raw(v.ctx) }), t('tuning.how_long_a_conversation_it'), `<input id="p-ctx" type="range" min="2048" max="${maxCtx}" step="1024" value="${v.ctx}" data-p="ctx" ${d}>`, 'context')}
         ${c.moe ? param('cpu_moe', t('tuning.expert_weights_in_memory'), t('tuning.puts_the_large_weights_of'), `<label class="switch"><input id="p-cpu_moe" type="checkbox" data-p="cpu_moe" ${v.cpu_moe ? 'checked' : ''} ${d}><span class="track"></span><span>${v.cpu_moe ? t('tuning.on') : t('tuning.off')}</span></label>`, 'moe')
           : param('ngl', th('tuning.layers_on_the_gpu', { L: raw(Math.min(v.ngl, L)), L2: raw(L) }), t('tuning.more_is_faster_if_vram'), `<input id="p-ngl" type="range" min="0" max="${L}" step="1" value="${Math.min(v.ngl, L)}" data-p="ngl" ${d}>`, 'offload')}
-        ${param('kv', t('tuning.chat_cache_precision'), t('tuning.f16_is_the_most_accurate'), `<select class="input" id="p-kv" data-p="kv" ${d}>${['f16', 'q8_0', 'q4_0'].map((k) => `<option${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv')}
-        ${param('fa', 'Flash Attention', t('tuning.a_faster_computation_method_that'), `<label class="switch"><input id="p-fa" type="checkbox" data-p="fa" ${v.fa ? 'checked' : ''} ${d}><span class="track"></span><span>${v.fa ? t('tuning.on') : t('tuning.off')}</span></label>`)}
-        ${param('batch', t('tuning.batch_size'), t('tuning.how_many_tokens_are_processed'), `<select class="input" id="p-batch" data-p="batch" ${d}>${[128, 256, 512, 1024, 2048].map((k) => `<option${v.batch === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`)}
-        ${param('threads', t('tuning.cpu_threads'), t('tuning.the_part_kept_in_memory'), `<input class="input" id="p-threads" type="number" min="1" max="64" value="${v.threads}" data-p="threads" ${d}>`)}
+        ${param('kv', t('tuning.chat_cache_precision'), whyOr('kv', t('tuning.f16_is_the_most_accurate')), `<select class="input" id="p-kv" data-p="kv" ${d}${off('kv')}><option value=""${v.kv === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option>${['f16', 'q8_0', 'q4_0'].map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv')}
+        ${param('fa', 'Flash Attention', whyOr('fa', t('tuning.a_faster_computation_method_that')), `<select class="input" id="p-fa" data-p="fa" ${d}${off('fa')}><option value=""${v.fa === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.fa === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.fa === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`)}
+        ${param('batch', t('tuning.batch_size'), whyOr('batch', t('tuning.how_many_tokens_are_processed')), `<select class="input" id="p-batch" data-p="batch" ${d}${off('batch')}>${[['', t('tuning.plinths_default')], [128, 128], [256, 256], [512, 512], [1024, 1024], [2048, 2048]].map(([k, l]) => `<option value="${k}"${String(v.batch) === String(k) ? ' selected' : ''}>${l}</option>`).join('')}</select>`)}
+        ${param('threads', t('tuning.cpu_threads'), whyOr('threads', t('tuning.the_part_kept_in_memory')), `<input class="input" id="p-threads" type="number" min="0" max="64" value="${esc(v.threads)}" placeholder="${ta('tuning.all_physical_cores')}" data-p="threads" ${d}${off('threads')}>`)}
       </div>
+      ${engineOpts.length ? `<details class="more" id="engine-opts"><summary class="t-meta">${t('tuning.engine_options')}</summary><p class="t-meta">${t('tuning.engine_options_hint')}</p><div class="param-grid">${engineOpts.join('')}</div></details>` : ''}
     </section>
     <div class="stack">
       <section class="card" aria-labelledby="h-est">
@@ -227,6 +276,7 @@ export const actions = {
   async 'tune-reset'() { const c = cardOf(S.current.repo); T.vals = defaults(c, fileOf(c, S.current.file)); render(); toast(t('tuning.restored_recommended_values'), 'reset'); },
   async 'tune-copy'(b) { copyButton(b, argv()); },
   async 'tune-save'(b) { await save(); toast(t('tuning.parameters_saved')); render(); },
+  // A tuning control the engine has no option for is disabled, and the reason is in its `why` line; nothing to do here.
   async 'tune-start'(b) {
     await save();
     try { await api.start(S.current.repo, S.current.file, S.current.engine, T.vals); go('workspace'); } catch (e) { bad(b, e.message); }
@@ -238,7 +288,11 @@ export function onInput(e) {
   if (e.target.id === 'prof-preset' && el().contains(e.target)) { P.preset = e.target.value; return; }
   const k = e.target.dataset?.p; if (!k || !T.vals || !e.target.closest('[data-view=tuning]')) return;
   const box = e.target;
-  T.vals[k] = box.type === 'checkbox' ? box.checked : box.type === 'range' || box.type === 'number' ? +box.value : isNaN(+box.value) ? box.value : +box.value;
+  if (box.type === 'checkbox') T.vals[k] = box.checked;
+  // an empty tuning control is "Plinth's default", so it must stay empty and never become 0; a batch is a number when set
+  else if (box.value === '') T.vals[k] = '';
+  else if (box.type === 'range' || box.type === 'number' || k === 'batch') T.vals[k] = +box.value;
+  else T.vals[k] = box.value;
   if (k === 'ctx') $('#v-ctx').textContent = box.value;
   if (k === 'ngl') $('#v-ngl').textContent = box.value;
   if (box.type === 'checkbox') box.parentElement.lastElementChild.textContent = box.checked ? t('tuning.on') : t('tuning.off');

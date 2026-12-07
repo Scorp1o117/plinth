@@ -236,13 +236,13 @@ impl EngineHost {
         *self.free_ram_override.lock().unwrap() = v;
     }
 
-    /// The engine's fixed free-RAM floor, checked before anything of the running instance is touched. Every way
-    /// of starting a model goes through [`switch_locked`](Self::switch_locked), so the desktop, the management API,
-    /// auto-load and the CLI all get it. It reads free RAM now and also looks at what the caller measured
-    /// (`hw`), and goes by the lower number. When neither can be read it refuses with
-    /// [`Code::MemoryUnreadable`](plinth_core::msg::Code) instead of guessing.
-    fn enforce_ram_floor(&self, engine: EngineId, hw: &HardwareFacts) -> Result<()> {
-        let Some(needed) = crate::fit::ram_floor(engine) else { return Ok(()) };
+    /// The engine's own free-RAM figure, as a note for the report. It is a note and never a refusal: PolyStrata maps a table of
+    /// about 11.5 GB and the pages of a mapping are file-backed and clean, so the OS can drop them under pressure and the
+    /// engine can read them back from disk (audit row 22). Plinth says what it knows; the engine decides whether it runs.
+    /// Every way of starting a model goes through [`switch_locked`](Self::switch_locked), so the desktop, the CLI, the
+    /// management API and auto-load all see the same note. A figure that cannot be read says nothing at all.
+    fn ram_floor_note(&self, engine: EngineId, hw: &HardwareFacts) -> Option<String> {
+        let needed = crate::fit::ram_floor(engine)?;
         let now = match *self.free_ram_override.lock().unwrap() {
             Some(v) => v,
             None => HardwareFacts::probe_free_ram(),
@@ -250,25 +250,16 @@ impl EngineHost {
         let free = match (now, hw.ram_free_bytes) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
-        };
-        let Some(free) = free else {
-            return Err(crate::error::Error::refused(
-                Code::MemoryUnreadable,
-                format!("{engine} needs {:.1} GB of free RAM to start and Plinth could not read how much is free.", needed as f64 / 1e9),
-                serde_json::Map::new(),
-            ));
-        };
-        if free < needed {
-            let mut params = serde_json::Map::new();
-            params.insert("needed".into(), needed.into());
-            params.insert("available".into(), free.into());
-            return Err(crate::error::Error::refused(
-                Code::RamFloor,
-                format!("{engine} needs {:.1} GB of free RAM to start and only {:.1} GB is free.", needed as f64 / 1e9, free as f64 / 1e9),
-                params,
-            ));
-        }
-        Ok(())
+        }?;
+        (free < needed).then(|| {
+            format!(
+                "{} maps a table of about {:.1} GB and {:.1} GB of free RAM was read: below the {:.1} GB the verified run had. It pages from disk instead of refusing.",
+                engine.label(),
+                needed as f64 / 1e9,
+                free as f64 / 1e9,
+                needed as f64 / 1e9
+            )
+        })
     }
 
     /// Registers a pause point for the next time the host reaches `point`. For tests; see [`Gate`].
@@ -406,9 +397,9 @@ impl EngineHost {
             .into_iter()
             .find(|p| p.id == preset)
             .ok_or_else(|| crate::error::Error::Unsupported(format!("{} has no preset {}", adapter.id(), preset.as_str())))?;
-        // The engine's memory floor, before anything else: a start that cannot have enough RAM must not stop the
-        // model that is running now, and must not spend time preparing.
-        self.enforce_ram_floor(adapter.id(), hw)?;
+        // The engine's own memory figure, before anything else: it is a note for the report, not a gate (see
+        // `ram_floor_note`), and it must not stop the model that is running now.
+        let ram_note = self.ram_floor_note(adapter.id(), hw);
         // Plan and prepare first: a bad request must not stop the model that is running now.
         let mut plan = adapter.plan(model, opts)?;
         // A start that is allowed to convert has approved what its plan said, and no more: the executor holds the conversion to the
@@ -441,6 +432,9 @@ impl EngineHost {
         let prepared = blocking(|| adapter.prepare(&plan, sink))?;
         let mut spec = adapter.launch_spec(&prepared, &preset, hw);
         let mut notes = adapter.launch_notes(&prepared, hw);
+        if let Some(n) = ram_note {
+            notes.push(n);
+        }
 
         self.gateway.set_backend(None);
         *self.running.lock().unwrap() = None;

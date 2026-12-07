@@ -134,6 +134,8 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         "build": installed.first().map(|b| format!("{} {} · {}", name, b.build.version, b.build.backend.label())).unwrap_or_default(),
         "size_mb": missing / 1_000_000, "needs_convert": id != EngineId::Polystrata, "installed": !installed.is_empty(),
         "ram": ram_json(id, ram_now(id)),
+        // The plain sentence of the RAM figure when it is below the verified one: a label beside the engine, never a refusal.
+        "ram_note": ram_label(id, ram_now(id)).map_or(Value::Null, |c| c.to_json()),
         "support": { "level": level(sup.level), "reasons": sup.reasons },
         "install_parts": plan.as_ref().map(|p| p.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|a| a.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>()).unwrap_or_default(),
         "install_note": plan.as_ref().and_then(|p| p.note.clone()),
@@ -233,15 +235,13 @@ pub fn ram_json(id: EngineId, free: Option<u64>) -> Value {
     json!({ "need_gb": (gb(need) * 10.0).round() / 10.0, "free_gb": free.map(|f| (gb(f) * 10.0).round() / 10.0), "ok": free.map_or(true, |f| f >= need) })
 }
 
-/// Refuses to start an engine when there is not enough free RAM. The words say what it needs and what is free.
-pub fn ram_shortfall(id: EngineId, free: Option<u64>) -> Option<UiErr> {
+/// The label for an engine's RAM figure, in words. There is no refusal: PolyStrata's 11.5 GB table is mapped and pageable, so
+/// a start below the figure the verified run had is started and noted (audit row 22), by the desktop, the CLI and auto-load
+/// alike. The figure stays for the label beside the engine and in the plan.
+pub fn ram_label(id: EngineId, free: Option<u64>) -> Option<Coded> {
     let need = ram_need(id)?;
     let free = free?;
-    (free < need).then(|| UiErr::new(ram_coded(id, free), &[]))
-}
-
-pub fn ram_coded(id: EngineId, free: u64) -> Coded {
-    Coded::new(Code::QengRamShortfall).with("engine", label(id)).with("needed", ram_need(id).unwrap_or(0)).with("free", free)
+    (free < need).then(|| Coded::new(Code::QengRamShortfall).with("engine", label(id)).with("needed", need).with("free", free))
 }
 
 pub struct QPlan {
@@ -329,11 +329,9 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
             problems.push(mp(Code::PlanDiskLow, &[("drive", json!(root.to_string_lossy().chars().next().unwrap_or('D').to_ascii_uppercase().to_string())), ("free", json!(f)), ("needed", json!(need))]));
         }
     }
+    // The RAM figure is a label, not a problem: the table is pageable and the engine decides (audit row 22).
     let free_ram = ram_now(id);
     let ram = ram_json(id, free_ram);
-    if ram["ok"] == json!(false) {
-        problems.push(ram_coded(id, free_ram.unwrap_or(0)).to_json());
-    }
     let json = json!({
         "ram": ram,
         "engine": id.as_str(), "engine_name": label(id), "needs_convert": needs_prepare,
@@ -809,12 +807,14 @@ mod tests {
     }
 
     #[test]
-    fn polystrata_refuses_below_twelve_gb_free_and_says_how_much() {
-        let u = ram_shortfall(EngineId::Polystrata, Some(8_000_000_000)).expect("8 GB free is not enough");
-        assert_eq!(u.coded.code, Code::QengRamShortfall);
-        assert_eq!((u.coded.params["needed"].as_u64(), u.coded.params["free"].as_u64()), (Some(12_000_000_000), Some(8_000_000_000)));
-        assert!(ram_shortfall(EngineId::Polystrata, Some(12_000_000_000)).is_none());
-        assert!(ram_shortfall(EngineId::Polystrata, None).is_none(), "an unknown figure does not block");
+    fn polystrata_names_the_ram_the_verified_run_had_as_a_label_only() {
+        let l = ram_label(EngineId::Polystrata, Some(8_000_000_000)).expect("8 GB free is below the verified figure");
+        assert_eq!(l.code, Code::QengRamShortfall);
+        assert_eq!((l.params["needed"].as_u64(), l.params["free"].as_u64()), (Some(12_000_000_000), Some(8_000_000_000)));
+        assert!(ram_label(EngineId::Polystrata, Some(12_000_000_000)).is_none(), "at the figure there is nothing to say");
+        assert!(ram_label(EngineId::Polystrata, None).is_none(), "an unknown figure says nothing");
+        // the label never becomes a refusal: no function here returns an error for it any more
+        assert!(ram_label(EngineId::Strata, Some(1)).is_none());
     }
 
     #[test]
