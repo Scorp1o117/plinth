@@ -77,11 +77,11 @@ const I18N = {
     "engines.llama.badge": "主力引擎",
     "engines.llama.short": "通用 GGUF 引擎，直接读取文件，覆盖绝大多数热门开源模型",
     "engines.strata.badge": "原生包",
-    "engines.strata.short": "面向 Qwen4-35B-A3B 的原生格式推理引擎，转换需用户显式确认",
+    "engines.strata.short": "原生打包推理引擎，已验证 Qwen4-35B-A3B，转换需用户确认",
     "engines.polystrata.badge": "双分片",
-    "engines.polystrata.short": "面向 Qwen4-35B-A3B 的双分片直读引擎，启动需至少 12 GB 空闲内存",
+    "engines.polystrata.short": "双分片直读引擎，已验证 Qwen4-35B-A3B，启动需 ≥12 GB 内存",
     "engines.basalt.badge": "MTP 加速",
-    "engines.basalt.short": "固定官方 v0.7.1，面向 Qwen4-35B-A3B 并支持 MTP 草稿模型",
+    "engines.basalt.short": "固定官方 v0.7.1，已验证 Qwen4-35B-A3B 并支持 MTP 草稿模型",
     "engines.spec.format": "文件格式",
     "engines.spec.scope": "模型范围",
     "engines.spec.update": "更新保护",
@@ -134,9 +134,9 @@ const I18N = {
     "limits.l1.body": "目前只提供 Windows 10 / 11 x64 版本，暂无 macOS 或 Linux 构建；安装包为每用户目录安装，无需管理员权限，推荐使用 NVIDIA 显卡（CUDA）以获得最佳速度",
     "limits.l1.meta": "每用户安装 · 免管理员",
     "limits.l2.badge": "引擎范围",
-    "limits.l2.title": "Basalt 与 PolyStrata 目前仅适配 Qwen4-35B-A3B",
-    "limits.l2.body": "Basalt 与 PolyStrata 当前仅支持 Qwen4-35B-A3B，并仅在一台 RTX 5070 Ti 16 GB 机器上完成验证；不兼容的模型与引擎组合会被直接拒绝，Basalt 首次转换约需 37 GB 空间，仅在用户明确同意后才开始",
-    "limits.l2.meta": "不兼容组合会直接拒绝",
+    "limits.l2.title": "Strata / PolyStrata / Basalt 仅保证 Qwen4-35B-A3B",
+    "limits.l2.body": "三套引擎目前仅在一台 RTX 5070 Ti 16 GB 机器上验证并保证兼容 Qwen4-35B-A3B；其他模型也可尝试，启动前会提示仅验证过 Qwen4-35B-A3B，能否运行由引擎决定，失败直接展示引擎报错；保留内存与磁盘检查，Basalt 首次约 37 GB 转换需用户明确同意后才开始",
+    "limits.l2.meta": "其他模型可尝试 · 透传引擎报错",
     "limits.l3.badge": "SmartScreen 提示",
     "limits.l3.title": "0.1.0 安装包暂未购买 Windows 代码签名",
     "limits.l3.body": "首次运行安装包时 Windows SmartScreen 会弹出保护提示，请先对照 Releases 页面核对 SHA-256 哈希，确认一致后点击「更多信息 → 仍要运行」继续安装（应用自更新已具备独立签名保护）",
@@ -221,11 +221,11 @@ const I18N = {
     "engines.llama.badge": "STABLE",
     "engines.llama.short": "General GGUF engine reading files directly for most popular open models.",
     "engines.strata.badge": "NATIVE",
-    "engines.strata.short": "Native pack engine for Qwen4-35B-A3B with explicit user-confirmed conversion.",
+    "engines.strata.short": "Native pack engine verified on Qwen4-35B-A3B with explicit conversion consent.",
     "engines.polystrata.badge": "DUAL-SHARD",
-    "engines.polystrata.short": "Dual-shard direct engine for Qwen4-35B-A3B requiring at least 12 GB free RAM.",
+    "engines.polystrata.short": "Dual-shard direct engine verified on Qwen4-35B-A3B, needing >= 12 GB free RAM.",
     "engines.basalt.badge": "MTP DRAFT",
-    "engines.basalt.short": "Pins official v0.7.1 for Qwen4-35B-A3B with .basalt packs and MTP draft support.",
+    "engines.basalt.short": "Pins official v0.7.1, verified on Qwen4-35B-A3B with MTP draft support.",
     "engines.spec.format": "Format",
     "engines.spec.scope": "Model scope",
     "engines.spec.update": "Update safety",
@@ -278,9 +278,9 @@ const I18N = {
     "limits.l1.body": "Currently supports Windows 10 and 11 x64 only (no macOS or Linux build). Per-user NSIS installation requires no administrator rights. An NVIDIA CUDA GPU is recommended.",
     "limits.l1.meta": "Per-user install · No admin",
     "limits.l2.badge": "ENGINE SCOPE",
-    "limits.l2.title": "Basalt & PolyStrata target Qwen4-35B-A3B only",
-    "limits.l2.body": "Both Basalt and PolyStrata currently support Qwen4-35B-A3B only and have been verified on one RTX 5070 Ti 16 GB machine. Incompatible model and engine combinations are rejected directly, and Basalt's ~37 GB first-time conversion only starts after explicit user consent.",
-    "limits.l2.meta": "Rejects incompatible combos",
+    "limits.l2.title": "Strata, PolyStrata & Basalt verified on Qwen4-35B-A3B",
+    "limits.l2.body": "Compatibility is currently guaranteed only on Qwen4-35B-A3B (verified on one RTX 5070 Ti 16 GB PC). Other models can also be tried: Plinth warns before launch, lets the engine decide, and surfaces its own error on failure. RAM/disk checks remain, and Basalt's ~37 GB first conversion waits for explicit consent.",
+    "limits.l2.meta": "Other models allowed · Engine decides",
     "limits.l3.badge": "SMARTSCREEN",
     "limits.l3.title": "0.1.0 installer is not code-signed yet",
     "limits.l3.body": "Because the 0.1.0 installer lacks an Authenticode certificate, Windows SmartScreen will show a warning on first run. Verify the SHA-256 hash on the Release page, then choose More info -> Run anyway. App self-updates carry a separate updater signature.",
@@ -401,19 +401,19 @@ const ENGINE_DATA = {
     badgeClass: "pill-badge--mist",
     zh: {
       badge: "原生包",
-      desc: "面向 Qwen4-35B-A3B（SC117 文件集）的原生打包推理引擎，在测试机 RTX 5070 Ti 16 GB 上完成验证；其他不兼容模型会被明确拒绝，任何格式转换都需用户确认空间与耗时后才会执行",
+      desc: "原生打包推理引擎，目前在测试机 RTX 5070 Ti 16 GB 上保证兼容 Qwen4-35B-A3B（SC117 文件集）；其他模型也可自由尝试，启动前会提示仅在 Qwen4-35B-A3B 上验证过，能否运行由引擎决定，失败直接展示引擎报错，格式转换需用户确认空间与耗时",
       format: "Native 转换包",
-      scope: "Qwen4-35B-A3B（SC117）",
+      scope: "已验证 Qwen4-35B-A3B · 可试其他模型",
       update: "变更转换工具时提前提示",
-      status: "专用验证 · 单机 16 GB 显存"
+      status: "默认开放 · 保留磁盘安全检查"
     },
     en: {
       badge: "NATIVE",
-      desc: "Native-pack inference engine targeting Qwen4-35B-A3B (SC117 file set), verified on an RTX 5070 Ti 16 GB PC. Other models are refused cleanly, and conversions run only after explicit user confirmation.",
+      desc: "Native-pack inference engine verified on Qwen4-35B-A3B (SC117 file set) on an RTX 5070 Ti 16 GB PC. Other models can also be tried after a pre-launch notice; the engine decides whether it runs and its own error is surfaced on failure. Conversions require explicit user confirmation.",
       format: "Native converted pack",
-      scope: "Qwen4-35B-A3B (SC117 set)",
+      scope: "Verified: Qwen4-35B-A3B · Others open",
       update: "Warns before reconversion",
-      status: "Verified on 16 GB RTX 5070 Ti"
+      status: "Open by default · Disk guard active"
     }
   },
   polystrata: {
@@ -421,17 +421,17 @@ const ENGINE_DATA = {
     badgeClass: "pill-badge--lavender",
     zh: {
       badge: "双分片",
-      desc: "面向 Qwen4-35B-A3B（SC117 文件集）的双分片直读引擎，无需事先格式转换，启动需至少 12 GB 空闲系统内存；已在单台 RTX 5070 Ti 16 GB 机器上完成验证，不兼容模型会被直接拒绝",
+      desc: "双分片直读引擎，无需事先格式转换，保留至少 12 GB 空闲内存安全检查；目前在单台 RTX 5070 Ti 16 GB 机器上保证兼容 Qwen4-35B-A3B（SC117 文件集），其他模型也可尝试，启动前提示仅验证过 Qwen4-35B-A3B，能否运行由引擎决定，失败直接展示引擎报错",
       format: "双分片直接读取",
-      scope: "Qwen4-35B-A3B（SC117）",
+      scope: "已验证 Qwen4-35B-A3B · 可试其他模型",
       update: "支持一键更新与版本回退",
       status: "默认开放 · 需 ≥12 GB 空闲内存"
     },
     en: {
       badge: "DUAL-SHARD",
-      desc: "Dual-shard direct-read engine for Qwen4-35B-A3B (SC117 file set) with no pre-conversion required. Verified on one RTX 5070 Ti 16 GB PC; needs at least 12 GB free RAM and rejects unsupported models directly.",
+      desc: "Dual-shard direct-read engine with no pre-conversion and a >= 12 GB free RAM check. Guaranteed on Qwen4-35B-A3B (SC117 set) on one RTX 5070 Ti 16 GB PC; other models can be tried after a pre-launch notice, with the engine deciding and its own error shown on failure.",
       format: "Dual-shard direct read",
-      scope: "Qwen4-35B-A3B (SC117 set)",
+      scope: "Verified: Qwen4-35B-A3B · Others open",
       update: "One-click update & rollback",
       status: "Open by default · >= 12 GB free RAM"
     }
@@ -441,17 +441,17 @@ const ENGINE_DATA = {
     badgeClass: "pill-badge--sand",
     zh: {
       badge: "MTP 加速",
-      desc: "默认开放可选，固定官方 v0.7.1 构建并内置校验值，面向 Qwen4-35B-A3B 构建版本隔离的 .basalt 包与 MTP 草稿模型（约 0.3 GB 显存）；首次转换约需 37 GB 空间，仅在用户明确同意后开始",
+      desc: "默认开放可选，固定官方 v0.7.1 构建并内置校验值，目前在 RTX 5070 Ti 16 GB 上保证兼容 Qwen4-35B-A3B 并支持 MTP 草稿模型（约 0.3 GB 显存）；其他模型也可尝试，启动前提示仅验证过 Qwen4-35B-A3B 并展示引擎报错，保留磁盘检查，首次约 37 GB 转换需用户明确同意后开始",
       format: ".basalt 包 + MTP 草稿",
-      scope: "Qwen4-35B-A3B（SC117）",
+      scope: "已验证 Qwen4-35B-A3B · 可试其他模型",
       update: "官方 v0.7.1 固定校验值",
       status: "默认开放 · 首次转换需确认"
     },
     en: {
       badge: "MTP DRAFT",
-      desc: "Open by default. Pins official v0.7.1 with verified checksums, building version-scoped .basalt packs and MTP draft models (~0.3 GB VRAM) for Qwen4-35B-A3B. The ~37 GB first-time conversion only starts after explicit user consent.",
+      desc: "Open by default. Pins official v0.7.1 with verified checksums and MTP draft support (~0.3 GB VRAM), guaranteed on Qwen4-35B-A3B. Other models can be tried after a pre-launch notice, surfacing the engine's own error on failure; disk checks remain and the ~37 GB first conversion waits for explicit consent.",
       format: ".basalt pack + MTP drafter",
-      scope: "Qwen4-35B-A3B (SC117 set)",
+      scope: "Verified: Qwen4-35B-A3B · Others open",
       update: "Pinned v0.7.1 checksum",
       status: "Open by default · Consent to convert"
     }
