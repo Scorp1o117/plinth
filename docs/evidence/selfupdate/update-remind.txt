@@ -1,0 +1,39 @@
+phase update, 2026-12-07T05:47:35.980Z
+Windows: Microsoft Windows 11 ��ͥ�� ���İ� 10.0.26300.0
+Windows uninstall entry: {"DisplayName":"Plinth","Publisher":"SC117","DisplayVersion":"0.1.0-rc.4"}
+Entries named exactly Plinth in Installed apps (HKCU; the old 0.3.1 entry has another name): 1
+Credential Manager before the start: {"Plinth/secret/local_management_token":"present sha256:42a7df5099b2 bytes:43 written:2026-12-07T05:39:47Z","Plinth/secret/hf_token":"present sha256:db385f1a4ba4 bytes:43 written:2026-12-07T05:39:51Z"}
+PASS  the app says the installed version: 0.1.0-rc.4  -- update_status.current 0.1.0-rc.4, about 0.1.0-rc.4, uninstall entry 0.1.0-rc.4
+PASS  app, About, Windows entry and the bundled plinth --version agree  -- plinth --version: plinth 0.1.0-rc.4
+update address in the app: https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json; key configured: true; mode: remind
+PASS  rc.4 is what is installed and running  -- 0.1.0-rc.4
+update mode of this run: remind
+found after 2.1 s: state available, version 0.1.0-rc.5
+PASS  "update available" with version 0.1.0-rc.5 and the test-build notes (English and Chinese)  -- state available, notes "TEST BUILD 0.1.0-rc.5, only for checking the app's self-update. This is NOT the 0.1.0 release. Do not install it for normal use."
+what the Updates card says: "New version availableNew version 0.1.0-rc.5 TEST BUILD 0.1.0-rc.5, only for checking the app's self-update. This is NOT the 0.1.0 release. Do not install it for normal use. 测试版本 0.1.0-rc.5，仅用于检查应用的自动更新。这不是 0.1.0 正式版，请不要作为日常使用版本安装。"
+PASS  notify mode: nothing was downloaded before the user pressed the button
+the app exited by itself after 9 s (exit code 0)
+PASS  the app downloaded, verified and handed over to the installer, then exited by itself  -- exit code 0
+update lines seen in the process that ran the installer:
+  log: 05:47:45Z [info] Found version 0.1.0-rc.5 (current 0.1.0-rc.4)
+  log: 05:47:45Z [info] Downloading 0.1.0-rc.5: https://github.com/Scorp1o117/plinth/releases/download/v0.1.0-rc.5/Plinth_0.1.0-rc.5_x64-setup.exe
+PASS  log, in this order: found, downloading from the GitHub asset URL (the lines after it are lost to the exit of the process, see the auto-mode run)
+Windows entry reads 0.1.0-rc.5 11 s after the button press
+PASS  the installer replaced rc.4 by rc.5 (Windows entry)
+PASS  the installer relaunched the program (the debug port of the first one is inherited)
+from the close/press to rc.5 running: 15 s
+PASS  rc.5 is running: update_status.current, About, Windows entry, bundled plinth --version  -- 0.1.0-rc.5 / 0.1.0-rc.5 / 0.1.0-rc.5 / plinth 0.1.0-rc.5
+PASS  one Plinth entry in Installed apps, install folder unchanged
+update lines in the log of the new process:
+pending files after the update: bin false, json false
+PASS  "Check for updates" again on rc.5: already the latest version  -- state none, {"code":"app_update_latest","params":{}}
+  log: 05:48:05Z [info] Already the latest version
+PASS  settings survived: every setting the app reports is unchanged (32 values; language "en", update mode "remind", library, gateway port, token_set true)
+PASS  the settings files keep every key they had (settings.json, desktop-ui.json)  -- settings.json 10 -> 10 keys, ui.json 20 -> 20 keys
+Credential Manager after the update: {"Plinth/secret/local_management_token":"present sha256:42a7df5099b2 bytes:43 written:2026-12-07T05:39:47Z","Plinth/secret/hf_token":"present sha256:db385f1a4ba4 bytes:43 written:2026-12-07T05:39:51Z"}
+PASS  Credential Manager: local management token and Hugging Face token entry are still there with the same stored values (fingerprint and write time)  -- local_management_token: same, hf_token: same
+library in use: the test library copy
+PASS  the model started on the new version  -- running after 2 s, Qwen3-0.6B-Q8_0.gguf
+PASS  chat through the app's gateway works  -- HTTP 200, reply "The sea is a vast, endless body of water that plays a crucial role in shaping th"
+
+17 of 17 checks passed

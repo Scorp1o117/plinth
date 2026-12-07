@@ -1,0 +1,11 @@
+{
+  "version": "0.1.0-rc.5",
+  "notes": "TEST BUILD 0.1.0-rc.5, only for checking the app's self-update. This is NOT the 0.1.0 release. Do not install it for normal use.\r\n测试版本 0.1.0-rc.5，仅用于检查应用的自动更新。这不是 0.1.0 正式版，请不要作为日常使用版本安装。",
+  "pub_date": "2026-12-07T05:32:14Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQzJKcHBTeXEwaTN3SmhxTWM2OWNXdzdMdnNWeW1jWlBPanFFbWcrM1o0Z1RTNG0yTEhNeFdWSGlZY0V6MHU3R3hvUVQveitqWUFZRjR0OHRva2RKNGxYZjJ2ODUwUUFFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjIxNTM0CWZpbGU6UGxpbnRoXzAuMS4wLXJjLjVfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMS4wLXJjLjUKUFNHMzdzeUMyc2ZHNEcxRXdNZ0VXdUpseklCRGl4ZDE4NnQxZE1YcXhWRGp4MTQxSXpNcmhYbGdtbEFCc2RXSGs1a0N4aXBCWHFEL3dJZXc5T2RHQkE9PQo=",
+      "url": "https://github.com/Scorp1o117/plinth/releases/download/v0.1.0-rc.5/Plinth_0.1.0-rc.5_x64-setup.exe"
+    }
+  }
+}
