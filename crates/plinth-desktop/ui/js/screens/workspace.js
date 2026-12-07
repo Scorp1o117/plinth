@@ -40,6 +40,8 @@ function engineRows() {
     const e = S.engines.find((x) => x.id === id);
     if (!e) return '';
     const sel = cur.engine === id;
+    // Why this engine is here, and whether it is the last fallback (the shared order in plinth-engines: RTX 50 -> Basalt first).
+    const o = (c.engine_order || []).find((x) => x.engine === id);
     const ramLow = e.ram?.ok === false;
     const unsup = e.support?.level === 'unsupported' || ramLow;
     const ramNote = e.ram ? th('studio.needs_about_gb_of_free', { need_gb: raw(e.ram.need_gb.toFixed(0)), GB: raw(e.ram.free_gb == null ? t('common.unknown') : `${e.ram.free_gb.toFixed(1)} GB`) }) : '';
@@ -51,8 +53,9 @@ function engineRows() {
     return `<button class="row${sel ? ' sel' : ''}" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${lock || unsup ? 'aria-disabled="true"' : ''}>
       <span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span>
       <span class="grow"><span class="t-item">${esc(e.name)}</span><span class="t-meta">${esc(msgText(e.note))}${ramNote}${why ? th('studio.cant_be_used_now', { why }) : ''}</span>
+      ${o ? `<span class="t-meta">${esc(msgText(o.reason))}</span>` : ''}
       ${compat ? `<span class="t-meta">${esc(compat)} ${esc(native)}</span>` : ''}</span>
-      <span class="tail"><span class="badge ${e.installed ? 'sage' : 'mist'}">${ico(e.installed ? 'check' : 'download', true)}${e.installed ? t('studio.installed') : t('studio.not_installed_mb', { size_mb: e.size_mb })}</span></span>
+      <span class="tail">${o?.fallback ? `<span class="badge mist">${t('studio.engine_fallback')}</span>` : ''}<span class="badge ${e.installed ? 'sage' : 'mist'}">${ico(e.installed ? 'check' : 'download', true)}${e.installed ? t('studio.installed') : t('studio.not_installed_mb', { size_mb: e.size_mb })}</span></span>
     </button>`;
   }).join('') + engineInstallPanel(c);
 }
@@ -196,6 +199,9 @@ export function render() {
   const vramRows = on ? [['c1', t('common.model_weights'), gb(wGb, 2)], ['c2', t('common.chat_cache'), gb(usedGb * 0.15, 2)], ...exRows, ['c3', t('studio.reserved_by_the_system'), '0.90']] : [['c1', t('common.model_weights'), '0.00'], ['c2', t('common.chat_cache'), '0.00'], ['c3', t('studio.reserved_by_the_system'), '0.90']];
   const attention = [];
   if (i.state === 'error') attention.push({ what: t('studio.the_engine_didnt_start'), why: msgText(i.message), next: [{ label: t('studio.try_again'), action: 'ws-main' }, { label: t('studio.view_logs'), action: 'open-logs' }] });
+  // A failed start offers the next engine of the order ([`plinth_engines::recommend`], one button, never automatic): the Studio shows
+  // it before the logs line, so the way forward is the first thing seen.
+  if (i.state === 'error' && i.fallback) attention.push({ what: th('studio.try_engine_offer', { engine: i.fallback.name }), why: msgText(i.fallback.reason), next: [{ label: t('studio.try_engine', { engine: i.fallback.name }), action: 'start-fallback' }] });
   if (S.gateway && !S.gateway.listening) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
   if (verdict?.level === 'slow' && cur && !on) attention.push({ what: t('studio.this_combination_will_be_slower'), why: msgText(verdict.reason), next: [{ label: t('studio.see_smaller_versions'), action: 'choose-file' }] });
   if (cur && !haveFiles(cur) && !on) attention.push({ what: t('studio.the_model_file_isnt_downloaded'), why: t('studio.click_prepare_and_start_and'), next: [{ label: t('common.go_to_prepare'), action: 'choose-location' }] });
@@ -298,6 +304,13 @@ export const actions = {
     if (!cur) return go('models');
     if (!haveFiles(cur)) return go('prepare');
     try { await api.start(cur.repo, cur.file, cur.engine, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, cur.engine)); } catch (e) { bad(btn, e.message); }
+  },
+  async 'start-fallback'(btn) {
+    const i = S.instance, cur = S.current, next = i.fallback?.engine;
+    if (!cur || !next) return;
+    // The person picked the offer, so it becomes their choice for this model (remembered like any other engine pick).
+    await setCurrent({ ...cur, engine: next });
+    try { await api.start(cur.repo, cur.file, next, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, next)); } catch (e) { bad(btn, e.message); }
   },
   async 'select-engine'(btn) {
     if (S.instance.state !== 'stopped') return bad(btn, t('studio.stop_the_current_instance_first'));

@@ -97,12 +97,13 @@ async fn rig_full(dir: &std::path::Path, listen: &str, security: SecurityConfig,
     let loads = Arc::new(AtomicUsize::new(0));
     let (l2, lib2) = (loads.clone(), lib.clone());
     let factory: AdapterFactory = Arc::new(move |_| {
-        l2.fetch_add(1, Ordering::SeqCst);
         let mut a = FakeAdapter::new(&lib2, "fake-engine");
         a.load_ms = load_ms;
         a.engine = engine;
         a.backend = backend;
         a.devices = devices.clone();
+        // the counter is how often a model really starts: the recommendation asks the factory for adapters without starting anything
+        a.starts = Some(l2.clone());
         Ok(Arc::new(a))
     });
     let m = HostManager::attach(&h, factory);

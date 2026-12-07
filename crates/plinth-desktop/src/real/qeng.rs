@@ -20,7 +20,7 @@ use plinth_engines::{
     install,
     polystrata::{self, PolyStrataAdapter},
     strata::{self, StrataAdapter},
-    Backend, BuildRef, EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPlan, Support, SupportLevel,
+    Backend, BuildRef, EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPlan, SupportLevel,
 };
 use plinth_core::msg::{Code, Coded};
 use plinth_runtime::DownloaderConfig;
@@ -143,15 +143,13 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     })
 }
 
-/// Which engines can run this model. Header and file sizes decide (the adapters' own check), not the name.
-pub fn engines_for(app: &App, root: &Path, model: &ModelFiles, facts: &HardwareFacts) -> Vec<(EngineId, Support)> {
-    Q4.iter()
-        .filter_map(|id| {
-            let a = make(app, root, *id).ok()?;
-            let s = a.probe_model(model, facts);
-            (s.level != SupportLevel::Unsupported).then_some((*id, s))
-        })
-        .collect()
+/// Which engines can run this model on this PC, best first ([`plinth_engines::recommend`]): llama.cpp last, and only the engines whose
+/// kernels were built for this model's architecture with it. Header and file sizes decide (the adapters' own check), not the name; a
+/// file set outside an engine's verified set stays listed with its warning.
+#[cfg(test)]
+fn engines_for(app: &App, root: &Path, model: &ModelFiles, facts: &HardwareFacts) -> Vec<(EngineId, plinth_engines::Support)> {
+    let of = |id: EngineId| make(app, root, id).ok();
+    plinth_engines::recommend::engine_order_with(facts, model, &of).into_iter().map(|c| (c.engine, c.support)).collect()
 }
 
 pub fn model_files(path: &Path) -> Result<ModelFiles, UiErr> {
@@ -803,7 +801,15 @@ mod tests {
             companions: vec![],
         };
         let ids: Vec<&str> = engines_for(&app, t.path(), &other, &hw).iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids, ["strata", "polystrata", "basalt"], "a non-Qwen4 model is offered to all three");
+        // another architecture: the three Qwen4 kernels were built for qwen4exp, so they are not choices for it (their own probe still
+        // warns about it where they are shown); llama.cpp is the only one left
+        assert_eq!(ids, ["llama_cpp"], "an engine whose kernels were built for another architecture is not a choice");
+        // a file set of the right architecture that is not the verified one stays listed, with the warning
+        let q4 = ModelFiles { facts: plinth_engines::gguf::GgufFacts { architecture: Some(plinth_engines::qwen4::ARCH.into()), ..Default::default() }, ..other.clone() };
+        let ids: Vec<&str> = engines_for(&app, t.path(), &q4, &hw).iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["basalt", "polystrata", "strata", "llama_cpp"], "the verified family on an RTX 50: best first, llama.cpp last");
+        let warnings: Vec<String> = engines_for(&app, t.path(), &q4, &hw).iter().flat_map(|(_, s)| s.warnings.clone()).collect();
+        assert!(warnings.iter().any(|w| w.contains("Only verified with Qwen4-35B-A3B")), "another quantization warns instead of disappearing: {warnings:?}");
     }
 
     #[test]

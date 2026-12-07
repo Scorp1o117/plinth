@@ -289,7 +289,9 @@ pub struct ProbeReport {
     pub variants: Vec<Variant>,
     pub recommended_variant: Option<String>,
     pub recommendation: Option<Recommendation>,
-    /// Verdicts for the recommended variant, one per engine.
+    /// Verdicts for the recommended variant, one per engine, in [`EngineId::ALL`] order: a fact per engine, not a recommendation.
+    /// The order Plinth recommends engines in (RTX 50 -> Basalt first, llama.cpp last) is decided in `plinth-engines`'s
+    /// `recommend` module, which every place that offers a choice uses.
     pub compat: Vec<EngineCompat>,
     pub mmproj: Vec<GgufGroup>,
     pub other_gguf: Vec<GgufGroup>,

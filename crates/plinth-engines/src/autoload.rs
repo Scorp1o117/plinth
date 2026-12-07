@@ -46,10 +46,11 @@ use tokio::sync::watch;
 use crate::adapter::NoProgress;
 use crate::host::LoadOrigin;
 use crate::library::Library;
-use crate::manage::{plain, Inner, LibraryModel, LoadState, ManageError};
+use crate::manage::{plain, AdapterFactory, Inner, LibraryModel, LoadState, ManageError};
 use crate::modelmeta::{resolve_launch, AutoLoadPolicy};
+use crate::recommend;
 use crate::supervisor::StartOptions;
-use crate::types::ModelFiles;
+use crate::types::{EngineId, LaunchOptions, ModelFiles};
 
 pub const CONFIG_FILE: &str = "autoload.json";
 pub const CONFIG_SCHEMA: u32 = 1;
@@ -304,6 +305,21 @@ async fn wait_for_manual_load(me: &Arc<Inner>, id: &str, wait: Duration) -> Auto
     }
 }
 
+/// The engine a request-driven start uses when no saved profile names one: the recommendation order's first entry that has
+/// nothing left to convert (a request never converts), so llama.cpp when nothing better can start right now. `None` when the
+/// order has no such entry, and the caller keeps the saved default.
+pub(crate) async fn recommended_start_engine(factory: AdapterFactory, hw: crate::hardware::HardwareFacts, model: ModelFiles, opts: LaunchOptions) -> Option<EngineId> {
+    tokio::task::spawn_blocking(move || {
+        let of = |engine: EngineId| factory(engine).ok();
+        let order = recommend::engine_order_with(&hw, &model, &of);
+        let startable = recommend::startable_now(&order, &model, &opts, &of);
+        recommend::first_ready(&order, |engine| startable.contains(&engine)).map(|c| c.engine)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// The load itself: the saved launch, the resource check, then the start.
 async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), ManageError> {
     let host = me.host.upgrade().ok_or_else(|| ManageError::new(503, Code::Unavailable, "Plinth is shutting down"))?;
@@ -312,13 +328,20 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
     let mut launch = tokio::task::spawn_blocking(move || resolve_launch(&lib, &id2, None, embeddings))
         .await
         .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))??;
-    let adapter = (me.factory)(launch.engine).map_err(|e| ManageError::new(503, Code::EngineUnavailable, plain(&e)))?;
-    let path = launch.model_path.clone();
     let hw = me.hardware().await;
+    let path = launch.model_path.clone();
     let model = tokio::task::spawn_blocking(move || ModelFiles::from_gguf(&path).map_err(|e| plain(&e)))
         .await
         .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))?
         .map_err(|e| ManageError::new(422, Code::ModelUnreadable, e))?;
+    // A saved profile names the engine and wins. Without one, the recommendation order decides ([`crate::recommend`]): its first
+    // entry that can start now, since a request never converts files. It is chosen once, here; nothing switches engine by itself.
+    if launch.profile.is_none() {
+        if let Some(engine) = recommended_start_engine(me.factory.clone(), hw.clone(), model.clone(), launch.options.clone()).await {
+            launch.engine = engine;
+        }
+    }
+    let adapter = (me.factory)(launch.engine).map_err(|e| ManageError::new(503, Code::EngineUnavailable, plain(&e)))?;
 
     // the resource check, with the same estimator the model hub uses
     let report = {

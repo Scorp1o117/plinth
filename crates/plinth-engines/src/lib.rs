@@ -52,6 +52,7 @@ pub mod polystrata;
 pub mod qwen4;
 #[cfg(test)]
 mod qwen4_tests;
+pub mod recommend;
 pub mod routes;
 pub mod strata;
 pub mod supervisor;

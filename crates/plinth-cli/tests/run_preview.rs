@@ -229,3 +229,90 @@ fn a_preview_with_only_an_external_build_imports_nothing() {
     assert!(v["estimate"]["bytes"].as_u64().unwrap() > 0, "{v}");
     assert!(!lib.exists(), "nothing was imported and the library folder was not created");
 }
+
+/// Without `--engine` the start uses the first engine of the order, and the order is in the JSON. The order is the owner's rule (RTX 50:
+/// Basalt, PolyStrata, Strata, llama.cpp; another NVIDIA card: PolyStrata, Strata, llama.cpp; otherwise llama.cpp), filtered by what each
+/// engine says about this model on this PC. `--engine` always wins. On a PC where the recommended engine has no build yet the preview names
+/// it instead of quietly using another one — a start would import it (or the person passes `--engine`).
+#[test]
+fn without_an_engine_the_preview_uses_the_first_of_the_order_and_reports_it() {
+    let r = root("order");
+    let model = r.join("model");
+    std::fs::create_dir_all(&model).unwrap();
+    let gguf = model.join("m.gguf");
+    gguf_with_ple(&gguf);
+    // a llama.cpp build a start could import, so the fallback is a real choice on any PC (nothing is started: `--version` is not run)
+    let ext = r.join("external").join("llama-b12971-bin-win-cpu-x64");
+    std::fs::create_dir_all(&ext).unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), ext.join("llama-server.exe")).unwrap();
+    let lib = r.join("lib");
+    let scans = r.join("external");
+    // the explicit choice wins, and the preview still reports the whole order
+    let Some(v) = preview_writes_nothing(&[gguf.to_str().unwrap(), "--engine", "llama_cpp", "--scan", scans.to_str().unwrap()], &lib, &r, &[&r]) else { return };
+    assert_eq!(v["engine"].as_str(), Some("llama_cpp"), "an explicit --engine is the engine: {v}");
+    assert_eq!(v["engine_explicit"], true, "{v}");
+    let order = v["engine_order"].as_array().expect("the order is in the JSON");
+    assert!(!order.is_empty(), "{v}");
+    assert_eq!(order[0]["recommended"], true, "the first entry is the recommended one: {v}");
+    assert_eq!(order[0]["engine"].as_str(), v["engine_default"].as_str(), "the default is the first entry: {v}");
+    assert_eq!(order.last().unwrap()["engine"].as_str(), Some("llama_cpp"), "llama.cpp is always last: {v}");
+    assert_eq!(order.last().unwrap()["fallback"], true, "and it is the fallback: {v}");
+    for e in order {
+        let code = e["reason"]["code"].as_str().unwrap_or_default();
+        assert!(code.starts_with("engine_choice_"), "every entry says why it is there: {e}");
+    }
+
+    // without --engine: the first entry of that same order decides
+    let a = vec![gguf.to_str().unwrap(), "--scan", scans.to_str().unwrap(), "--dry-run"];
+    let o = run(&a, &lib, &r);
+    let want = v["engine_default"].as_str().expect("a default engine");
+    let want_name = order[0]["name"].as_str().unwrap_or(want).to_string();
+    if o.code == 0 {
+        let v = o.json();
+        assert_eq!(v["engine"].as_str(), Some(want), "the recommended engine is the default: {v}");
+        assert_eq!(v["engine_explicit"], false, "{v}");
+    } else {
+        // no build of the recommended engine yet: the preview names which one it would install, and never falls back by itself (the
+        // person passes `--engine`, which the first half of this test proves wins)
+        assert!(o.stderr.contains(&format!("no {want_name} build available")), "the refusal names the recommended engine ({want_name}): {}\n{}", o.stdout, o.stderr);
+        assert!(o.stderr.contains(&format!("--engine {want}")), "and points at installing it: {}", o.stderr);
+    }
+}
+
+/// Another command of the same binary, with this library and no app data (like [`run`], but not `plinth run`).
+fn cli(args: &[&str], lib: &Path, scratch: &Path) -> Out {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_plinth"));
+    c.args(args).args(["--library", lib.to_str().unwrap(), "--json"]);
+    for k in ["PLINTH_JSON", "PLINTH_LIBRARY", "PLINTH_MANAGEMENT_KEY", "PLINTH_ENGINE_SCAN"] {
+        c.env_remove(k);
+    }
+    c.env("PLINTH_DATA_DIR", scratch.join("no-app-data")).env("PLINTH_MAX_NEW_BYTES", "5000000000");
+    let o = c.stdin(Stdio::null()).output().expect("start plinth");
+    Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
+}
+
+/// An engine a person chose for a model and saved as its default profile wins over the order: `models fit` answers for that engine
+/// (and would start it), while the order stays visible next to it.
+#[test]
+fn a_saved_profile_keeps_its_engine_over_the_recommended_one() {
+    let r = root("fit-profile");
+    let lib = r.join("lib");
+    let dir = lib.join("models").join("o").join("m").join("main");
+    std::fs::create_dir_all(&dir).unwrap();
+    // a GGUF of the verified family: on an RTX 50 the order would put Basalt first
+    gguf_with_ple(&dir.join("m.gguf"));
+    let id = "o/m/main/m.gguf";
+    let saved = cli(&["models", "profile", "save", id, "mine", "--engine", "llama_cpp", "--default"], &lib, &r);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    let fit = cli(&["models", "fit", id], &lib, &r);
+    // the report itself may refuse (no llama.cpp build here); the engine it answers for is the point
+    assert!(fit.code == 0 || fit.code == 2, "{}", fit.stderr);
+    let v = fit.json();
+    assert_eq!(v["engine"].as_str(), Some("llama_cpp"), "the saved profile's engine wins over the order: {v}");
+    assert_eq!(v["profile"].as_str(), Some("mine"), "{v}");
+    let order = v["engine_order"].as_array().expect("the order is still reported");
+    assert_eq!(order[0]["recommended"], true, "{v}");
+    if order.len() > 1 {
+        assert_ne!(order[0]["engine"].as_str(), Some("llama_cpp"), "llama.cpp is not the first entry on a PC with an NVIDIA card: {v}");
+    }
+}

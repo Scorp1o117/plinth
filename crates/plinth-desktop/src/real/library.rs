@@ -272,25 +272,36 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     };
     let first = if native { files.iter().find_map(|f| f["name"].as_str().filter(|n| n.to_ascii_lowercase().ends_with(".strata"))).unwrap_or("").to_string() } else { ggufs[0]["name"].as_str().unwrap_or("").to_string() };
     let mut verdict = json!({ "level": level, "reason": reason, "vram_gb": size_gb.min(vram), "ram_gb": (size_gb - vram).max(0.0), "disk_gb": size_gb, "ctx": 4096, "engine": "llama_cpp", "engine_note": Coded::new(Code::LocalEngineNote), "verified": false, "estimate": true, "gpu_layers": Value::Null, "total_layers": 0, "cpu_moe": false });
-    // Which engines can run it: llama.cpp for any GGUF, and the Qwen4 engines when the adapters accept the files.
-    let mut engines: Vec<String> = if native { vec![] } else { vec!["llama_cpp".into()] };
-    if let Some(path) = find_model_path(&root, repo, "") {
-        let (a, r, facts) = (app.clone(), root.clone(), super::hw::engine_facts(&*app.hardware().await));
-        let found = tokio::task::spawn_blocking(move || super::qeng::model_files(&path).ok().map(|m| super::qeng::engines_for(&a, &r, &m, &facts))).await.ok().flatten().unwrap_or_default();
-        for (id, _) in &found {
-            engines.push(id.as_str().to_string());
+    // Which engines can run it, best first, llama.cpp last ([`plinth_engines::recommend`]): the adapters' own answer for the files on
+    // disk, so a native pack is Strata's route and a GGUF of another architecture is llama.cpp's alone.
+    let facts = super::hw::engine_facts(&*app.hardware().await);
+    let order = match find_model_path(&root, repo, "") {
+        Some(path) => {
+            let (a, r, f) = (app.clone(), root.clone(), facts.clone());
+            tokio::task::spawn_blocking(move || {
+                let model = super::qeng::model_files(&path).ok()?;
+                let of = |id: plinth_engines::EngineId| super::qeng::make(&a, &r, id).ok();
+                Some(plinth_engines::recommend::engine_order_with(&f, &model, &of))
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
         }
-        if native && !found.is_empty() {
-            verdict = json!({ "level": "smooth", "level_label": "verified", "reason": Coded::new(Code::LocalVerdictStrata), "vram_gb": 14.0, "ram_gb": (size_gb - 14.0).max(0.0), "disk_gb": size_gb, "ctx": 1536, "engine": "strata", "engine_note": Coded::new(Code::LocalEngineVerified), "verified": true, "estimate": false, "gpu_layers": Value::Null, "total_layers": 0, "cpu_moe": false });
-        }
+        None => Vec::new(),
+    };
+    if native && !order.is_empty() {
+        verdict = json!({ "level": "smooth", "level_label": "verified", "reason": Coded::new(Code::LocalVerdictStrata), "vram_gb": 14.0, "ram_gb": (size_gb - 14.0).max(0.0), "disk_gb": size_gb, "ctx": 1536, "engine": "strata", "engine_note": Coded::new(Code::LocalEngineVerified), "verified": true, "estimate": false, "gpu_layers": Value::Null, "total_layers": 0, "cpu_moe": false });
     }
-    if engines.is_empty() {
+    if order.is_empty() {
         return Err(errors::err(Code::LibStrataRefused, &[]));
     }
+    let fields = super::hubmap::engine_fields(&order);
     let name = repo.rsplit('/').next().unwrap_or(repo).to_string();
     Ok(json!({
         "repo": repo, "name": name, "author": "", "params_b": 0.0, "arch": "", "task": "text",
-        "summary": Coded::new(Code::LocalSummary), "downloads": 0, "likes": 0, "verified": native, "engines": engines,
+        "summary": Coded::new(Code::LocalSummary), "downloads": 0, "likes": 0, "verified": native,
+        "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": [{ "name": first, "quant": plinth_runtime::library::guess_quant(&name, &[PathBuf::from(&first)]).unwrap_or_default(), "size_gb": size_gb, "split": ggufs.len(), "recommended": true, "verdict": verdict.clone(), "variant_id": "" }],
         "recommended": 0, "verdict": verdict, "moe": false, "offline": false, "local": true,
     }))

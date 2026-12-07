@@ -402,7 +402,7 @@
             <p class="section-eyebrow">INFERENCE ENGINES · ON DEMAND</p>
             <h2 class="section-title" data-i18n="engines.title">四套推理引擎，按需下载与一键更新</h2>
           </div>
-          <p class="section-desc" data-i18n="engines.desc">点击下方任意引擎卡片查看适用范围、文件格式与真实校验状态</p>
+          <p class="section-desc" data-i18n="engines.desc">Plinth 按显卡推荐引擎：RTX 50 依次是 Basalt、PolyStrata、Strata、llama.cpp；其他 NVIDIA 显卡是 PolyStrata、Strata、llama.cpp；没有 NVIDIA 显卡或模型不是这三者验证过的架构时只用 llama.cpp</p>
         </div>
 
         <div class="engine-showcase">
@@ -410,9 +410,9 @@
             <button type="button" class="engine-card" role="tab" id="eng-tab-llama" aria-selected="true" aria-controls="engine-detail-panel" data-engine="llama">
               <div class="engine-card-head">
                 <h3 class="engine-name">llama.cpp</h3>
-                <span class="pill-badge pill-badge--sage" data-i18n="engines.llama.badge">主力引擎</span>
+                <span class="pill-badge pill-badge--sage" data-i18n="engines.llama.badge">兜底引擎</span>
               </div>
-              <p class="engine-short" data-i18n="engines.llama.short">通用 GGUF 引擎，直接读取文件，覆盖绝大多数热门开源模型</p>
+              <p class="engine-short" data-i18n="engines.llama.short">通用 GGUF 引擎，直接读取文件，覆盖绝大多数热门开源模型；推荐顺序里的最后一项</p>
               <span class="engine-format mono">GGUF · CUDA 12 / 13</span>
             </button>
 
@@ -437,9 +437,9 @@
             <button type="button" class="engine-card" role="tab" id="eng-tab-basalt" aria-selected="false" aria-controls="engine-detail-panel" data-engine="basalt" tabindex="-1">
               <div class="engine-card-head">
                 <h3 class="engine-name">Basalt</h3>
-                <span class="pill-badge pill-badge--sand" data-i18n="engines.basalt.badge">MTP 加速</span>
+                <span class="pill-badge pill-badge--sand" data-i18n="engines.basalt.badge">RTX 50 首选</span>
               </div>
-              <p class="engine-short" data-i18n="engines.basalt.short">固定官方 v0.7.1，已验证 Qwen4-35B-A3B 并支持 MTP 草稿模型</p>
+              <p class="engine-short" data-i18n="engines.basalt.short">固定官方 v0.7.1，已验证 Qwen4-35B-A3B 并支持 MTP 草稿模型；RTX 50 上推荐顺序第一</p>
               <span class="engine-format mono">.basalt Pack · MTP</span>
             </button>
           </div>
@@ -448,10 +448,10 @@
             <div class="engine-detail-left">
               <div class="engine-detail-header">
                 <h3 class="engine-detail-title" id="eng-detail-name">llama.cpp</h3>
-                <span class="pill-badge pill-badge--sage" id="eng-detail-badge">主力引擎</span>
+                <span class="pill-badge pill-badge--sage" id="eng-detail-badge">兜底引擎</span>
               </div>
               <p class="engine-detail-desc" id="eng-detail-desc">
-                Plinth 的默认主力推理引擎，直接加载标准 GGUF 模型文件，无需格式转换，适合从 0.5B 到 30B+ 的主流开源对话、代码与视觉模型，支持一键检查更新、启动前冒烟验证与随时回退上一版本
+                Plinth 的兜底推理引擎：直接加载标准 GGUF 模型文件，无需格式转换，适合从 0.5B 到 30B+ 的主流开源对话、代码与视觉模型；RTX 50 上排在 Basalt、PolyStrata、Strata 之后，没有 NVIDIA 显卡时默认用它
               </p>
             </div>
             <div class="engine-detail-specs">

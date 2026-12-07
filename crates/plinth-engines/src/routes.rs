@@ -215,7 +215,8 @@ async fn fit(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Value), Manag
     let profile = b.get("profile").and_then(Value::as_str).map(String::from);
     let embedding = b.get("embedding").and_then(Value::as_bool).unwrap_or(false);
     let mut launch = crate::modelmeta::resolve_launch(&me.library, &id, profile.as_deref(), embedding)?;
-    if let Some(e) = b.get("engine").and_then(Value::as_str) {
+    let asked_engine = b.get("engine").and_then(Value::as_str);
+    if let Some(e) = asked_engine {
         launch.engine = e.parse().map_err(|e: String| ManageError::new(400, Code::InvalidEngine, e))?;
     }
     if let Some(p) = b.get("preset").and_then(Value::as_str) {
@@ -230,6 +231,19 @@ async fn fit(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Value), Manag
     if let Some(t) = b.get("tuning") {
         let asked: Tuning = serde_json::from_value(t.clone()).map_err(|e| ManageError::new(422, Code::InvalidModelSettings, format!("the tuning is not valid: {e}")))?;
         launch.options.tuning.merge_from(&asked);
+    }
+    // "Will it load if a request asks for it now?" with no saved profile and no engine asked for means the engine a request would use:
+    // the recommendation order's first entry that can start right now (a request never converts), llama.cpp when nothing is ready.
+    let asked_engine = asked_engine.is_some();
+    if launch.profile.is_none() && !asked_engine {
+        let path = launch.model_path.clone();
+        let model = tokio::task::spawn_blocking(move || ModelFiles::from_gguf(&path).ok()).await.ok().flatten();
+        if let Some(model) = model {
+            let hw = me.hardware().await;
+            if let Some(engine) = crate::autoload::recommended_start_engine(me.factory.clone(), hw, model, launch.options.clone()).await {
+                launch.engine = engine;
+            }
+        }
     }
     let adapter = match (me.factory)(launch.engine) {
         Ok(a) => a,

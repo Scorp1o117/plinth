@@ -19,7 +19,8 @@ use plinth_engines::polystrata::PolyStrataAdapter;
 use plinth_engines::strata::StrataAdapter;
 use plinth_engines::supervisor::StartOptions;
 use plinth_engines::{
-    Backend, EngineId, HardwareFacts, LaunchOptions, Library, ModelFiles, PresetId, SupportLevel,
+    recommend::{self, EngineChoice, ModelShape},
+    Backend, EngineId, HardwareFacts, LaunchOptions, Library, ModelFiles, PresetId, Support, SupportLevel,
 };
 use serde_json::{json, Value};
 
@@ -262,9 +263,11 @@ pub enum EngineCommand {
 pub struct RunArgs {
     /// A .gguf file (the first part of a split model is enough), or a Strata .strata pack.
     gguf: PathBuf,
-    /// llama_cpp, strata, polystrata or basalt (the last three only run Qwen4-35B-A3B from SC117).
-    #[arg(long, default_value = "llama_cpp")]
-    engine: String,
+    /// llama_cpp, strata, polystrata or basalt. Default: the engine Plinth recommends for this model and this PC — Basalt,
+    /// PolyStrata, Strata, then llama.cpp on an RTX 50; PolyStrata, Strata, then llama.cpp on any other NVIDIA card; llama.cpp
+    /// otherwise. The order is in the output (`engine_order`), and a choice given here always wins.
+    #[arg(long)]
+    engine: Option<String>,
     /// balanced, long_context or low_vram.
     #[arg(long, default_value = "balanced")]
     preset: String,
@@ -1058,6 +1061,68 @@ fn level_word(l: SupportLevel) -> &'static str {
     }
 }
 
+/// The recommendation order as JSON: one entry per engine that can run this model here, best first, llama.cpp last. `needs_preparation`
+/// says, for callers that planned each entry, whether that engine would have to convert files before it could start.
+pub(crate) fn order_json(order: &[EngineChoice], needs_preparation: Option<&dyn Fn(EngineId) -> bool>) -> Value {
+    Value::Array(
+        order
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut v = json!({
+                    "engine": c.engine.as_str(), "name": c.engine.label(), "tier": c.tier, "reason": c.reason,
+                    "level": level_word(c.level), "fallback": c.fallback(), "recommended": i == 0,
+                    "warnings": c.support.warnings,
+                });
+                if let Some(f) = needs_preparation {
+                    v["needs_preparation"] = json!(f(c.engine));
+                }
+                v
+            })
+            .collect(),
+    )
+}
+
+/// The order in one line for a person: `Basalt (RTX 50: ...), PolyStrata (...), llama.cpp (fallback)`.
+/// The reason of an entry without the full stop the catalog sentence ends with, for the places that put it inside parentheses.
+pub(crate) fn reason_inline(c: &EngineChoice) -> String {
+    let text = c.reason.english();
+    text.strip_suffix('.').unwrap_or(&text).to_string()
+}
+
+pub(crate) fn order_line(order: &[EngineChoice], needs: Option<&dyn Fn(EngineId) -> bool>) -> String {
+    order
+        .iter()
+        .map(|c| {
+            let mut s = format!("{} ({}", c.engine.label(), reason_inline(c));
+            if c.fallback() {
+                s.push_str("; the fallback");
+            }
+            if needs.is_some_and(|f| f(c.engine)) {
+                s.push_str("; needs preparation first");
+            }
+            s.push(')');
+            s
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What a failed start says next: the following engine of the order, named with its reason - offered, never started (the switch is the
+/// person's, in the desktop's one button or with `--engine` here). llama.cpp is the last offer.
+fn next_engine_note(order: &[EngineChoice], failed: EngineId) -> String {
+    match recommend::next_after(order, failed) {
+        Some(n) => format!(
+            "The start with {} failed. {} Try {} instead: plinth run <model> --engine {}",
+            failed.label(),
+            n.reason.english(),
+            n.engine.label(),
+            n.engine.as_str()
+        ),
+        None => format!("The start with {} failed, and it is the last engine in the order for this model.", failed.label()),
+    }
+}
+
 /// What the stamp of the derived files of a Qwen4 engine says, one line, for `engine list`.
 fn derived_line(ad: &Adapter) -> Option<String> {
     use plinth_engines::derived::status_text as txt;
@@ -1169,13 +1234,15 @@ struct Prepared {
     notices: Vec<Coded>,
     /// A preview (`--dry-run`) of an engine with no build in the library: the build a real start would import. Nothing is imported.
     would_import: Option<plinth_engines::types::FoundBuild>,
+    /// Every engine that can run this model on this PC, best first, llama.cpp last ([`plinth_engines::recommend`]).
+    order: Vec<EngineChoice>,
+    /// `--engine` named the engine, so the order only lists the alternatives: the choice still wins.
+    explicit: bool,
 }
 
 fn prepare_run(args: &RunArgs) -> Res<Prepared> {
-    let engine: EngineId = parse_word(&args.engine)?;
+    let explicit: Option<EngineId> = args.engine.as_deref().map(parse_word).transpose()?;
     let preset: PresetId = parse_word(&args.preset)?;
-    let ad = args.lib.adapter_for(engine)?;
-    let adapter = ad.dynamic();
     // A preview starts no program at all, the hardware probe included: it reads the memory from the operating system and the card from
     // the NVIDIA driver's own library (NVML, in this process), and reports in its output which facts were left out and which probe a real
     // start would run for them. A real start keeps the full probe (`nvidia-smi`), which is the same answer. See `preview_run`.
@@ -1183,11 +1250,24 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     let hw = hw_preview.as_ref().map_or_else(HardwareFacts::probe_basic, |p| p.facts.clone());
     let is_pack = args.gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     let model = if is_pack { plinth_engines::strata::native_model(&args.gguf)? } else { ModelFiles::from_gguf(&args.gguf)? };
+    // What can run this model here, best first: the owner's order (on an RTX 50 Basalt, PolyStrata, Strata, then llama.cpp; on any
+    // other NVIDIA card PolyStrata, Strata, then llama.cpp; llama.cpp alone otherwise), filtered by each engine's own answer about
+    // this model on this PC. Without `--engine` the first entry is the engine; with it, the choice always wins.
+    let (order, support) = engine_order(&args.lib, &model, &hw)?;
+    let engine = match explicit {
+        Some(id) => id,
+        None => match order.first() {
+            Some(first) => first.engine,
+            None => return Err(nothing_can_run(&model, &support).into()),
+        },
+    };
+    let ad = args.lib.adapter_for(engine)?;
+    let adapter = ad.dynamic();
     // Say plainly, before anything is imported or started, what this engine was verified with. A model outside that
     // set is a warning, not a refusal: the engine decides. Only a file the engine cannot be given at all stops here.
     let mut warnings: Vec<String> = Vec::new();
     if engine != EngineId::LlamaCpp {
-        let s = adapter.probe_model(&model, &hw);
+        let s = order.iter().find(|c| c.engine == engine).map(|c| c.support.clone()).unwrap_or_else(|| adapter.probe_model(&model, &hw));
         warnings = s.warnings.clone();
         for w in &warnings {
             out::note(format!("warning: {w}"));
@@ -1242,7 +1322,31 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         build: if would_import.is_some() { None } else { named_build(&adapter.installed(), engine, args.build.as_deref())? },
         ..Default::default()
     };
-    Ok(Prepared { adapter: ad, model, opts, preset, hw, hw_preview, warnings, would_import, notices })
+    Ok(Prepared { adapter: ad, model, opts, preset, hw, hw_preview, warnings, would_import, notices, order, explicit: explicit.is_some() })
+}
+
+/// The engines that can run this model on this PC, best first (see [`plinth_engines::recommend`]), and each engine's own
+/// answer about it — the second list names the refusals when nothing fits.
+fn engine_order(lib: &LibraryArgs, model: &ModelFiles, hw: &HardwareFacts) -> Res<(Vec<EngineChoice>, Vec<(EngineId, Support)>)> {
+    let mut support = Vec::new();
+    for id in EngineId::ALL {
+        let s = lib.adapter_for(id)?.dynamic().probe_model(model, hw);
+        support.push((id, s));
+    }
+    let shape = ModelShape::of(model);
+    let of = |id: EngineId| support.iter().find(|(i, _)| *i == id).map(|(_, s)| s.clone()).expect("every engine was asked");
+    Ok((recommend::engine_order(hw, &shape, &of), support))
+}
+
+/// Why the order is empty: what each engine that reads this kind of file answered.
+fn nothing_can_run(model: &ModelFiles, support: &[(EngineId, Support)]) -> String {
+    let mut s = format!("Nothing on this PC can run {}: no engine accepts this file here.", model.name);
+    for (id, sup) in support.iter().filter(|(_, s)| s.level == SupportLevel::Unsupported) {
+        for r in &sup.reasons {
+            s.push_str(&format!("\n  - {}: {r}", id.label()));
+        }
+    }
+    s
 }
 
 /// The id `plinth models list` prints for a model file in the library (`owner/repo/revision/file.gguf`), when it is one.
@@ -1271,6 +1375,11 @@ pub fn run_model(args: RunArgs) -> Res<u8> {
             p.model.facts.architecture.as_deref().unwrap_or("unknown"),
             if p.model.facts.is_moe() { " (mixture of experts)" } else { "" }
         );
+        // which engine a start uses, and why it is this one (the same order decides the default as the desktop)
+        let engine = p.adapter.dynamic().id();
+        let reason = p.order.iter().find(|c| c.engine == engine).map(reason_inline).unwrap_or_default();
+        let order = if p.order.is_empty() { String::new() } else { format!("\nEngines, best first: {}", order_line(&p.order, None)) };
+        println!("Engine {} ({reason}; {}){order}", engine.label(), if p.explicit { "chosen with --engine" } else { "recommended" });
     }
     if args.print_only {
         return preview_run(&args, &p);
@@ -1302,6 +1411,8 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
     let mut would_probe: Vec<String> = Vec::new();
     let mut body = json!({
         "dry_run": true, "writes_nothing": true, "model": model, "engine": engine.as_str(), "preset": p.preset.as_str(), "warnings": p.warnings, "notices": p.notices,
+        "engine_order": order_json(&p.order, None), "engine_explicit": p.explicit,
+        "engine_default": p.order.first().map(|c| c.engine.as_str()),
         "hardware": p.hw_preview.as_ref().map(|h| json!({
             "preview": true, "started_a_program": false, "gpu_read": h.gpu_read,
             "nvml_path": h.nvml_path.as_ref().map(|p| p.display().to_string()),
@@ -1380,6 +1491,7 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
         out::print_json(body)?;
         return Ok(exit::OK);
     }
+    // The order this engine came from is printed once, by `run_model`, for a preview and a real start alike; the steps follow.
     for s in &steps {
         println!("  - {s}");
     }
@@ -1479,17 +1591,28 @@ async fn run_async(args: RunArgs, p: Prepared, security: gateway::SecurityConfig
             json!({
                 "model": model_json(&p.model, &args.gguf, &model_id), "engine": p.adapter.dynamic().id().as_str(), "preset": p.preset.as_str(),
                 "warnings": p.warnings, "notices": p.notices, "ready_timeout_secs": args.ready_timeout, "url": crate::instance::base_url(host.gateway.addr()),
+                "engine_order": order_json(&p.order, None), "engine_explicit": p.explicit, "engine_default": p.order.first().map(|c| c.engine.as_str()),
             }),
         );
     } else {
-        println!("Starting {} with the \"{}\" preset ... (large models can take a minute)", p.model.name, p.preset.as_str());
+        println!("Starting {} on {} with the \"{}\" preset ... (large models can take a minute)", p.model.name, p.adapter.dynamic().id().label(), p.preset.as_str());
     }
     let t = Instant::now();
     let start = StartOptions { ready_timeout: Duration::from_secs(args.ready_timeout), ..Default::default() };
+    let engine = p.adapter.dynamic().id();
     let rep = match host.switch_to(p.adapter.dynamic(), &p.model, &p.opts, p.preset, &p.hw, &start, &progress()).await {
         Ok(r) => r,
         Err(e) => {
             shutdown_host(host).await;
+            // The next engine of the order is offered, never started: the choice stays the person's. llama.cpp is the last offer.
+            if as_json {
+                if let Some(next) = recommend::next_after(&p.order, engine) {
+                    out::event("start_failed", json!({ "engine": engine.as_str(), "error": e.to_string(), "next": { "engine": next.engine.as_str(), "name": next.engine.label(), "reason": next.reason } }));
+                } else {
+                    out::event("start_failed", json!({ "engine": engine.as_str(), "error": e.to_string(), "next": Value::Null }));
+                }
+            }
+            out::note(next_engine_note(&p.order, engine));
             return Err(e.into());
         }
     };
@@ -1759,4 +1882,64 @@ pub fn run_gateway(args: GatewayArgs) -> Res<u8> {
         }
         Ok(exit::OK)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plinth_core::msg::Code;
+    use plinth_engines::recommend::Tier;
+    use plinth_engines::Support;
+
+    fn choice(engine: EngineId, tier: Tier, code: Code) -> EngineChoice {
+        let support = Support { level: SupportLevel::Works, reasons: Vec::new(), warnings: Vec::new() };
+        EngineChoice { engine, tier, reason: Coded::new(code), level: SupportLevel::Works, support }
+    }
+
+    fn rtx50_order() -> Vec<EngineChoice> {
+        vec![
+            choice(EngineId::Basalt, Tier::Rtx50, Code::EngineChoiceBasalt),
+            choice(EngineId::Polystrata, Tier::Rtx50, Code::EngineChoicePolystrata),
+            choice(EngineId::Strata, Tier::Rtx50, Code::EngineChoiceStrata),
+            choice(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+        ]
+    }
+
+    #[test]
+    fn a_failed_start_names_the_next_engine_and_offers_it_never_starts_it() {
+        // the note only names the next engine and the command: nothing here starts anything
+        let note = next_engine_note(&rtx50_order(), EngineId::Basalt);
+        assert!(note.contains("The start with Basalt failed."), "{note}");
+        assert!(note.contains("PolyStrata") && note.contains("--engine polystrata"), "{note}");
+        // llama.cpp is the last offer: after it there is nothing to offer
+        let last = next_engine_note(&rtx50_order(), EngineId::LlamaCpp);
+        assert!(last.contains("last engine in the order") && !last.contains("--engine"), "{last}");
+        // an engine that is not in the order at all gets the same answer as the last one
+        assert!(next_engine_note(&rtx50_order()[..1], EngineId::Basalt).contains("last engine"));
+    }
+
+    #[test]
+    fn the_order_json_marks_the_first_recommended_and_the_last_fallback() {
+        let j = order_json(&rtx50_order(), None);
+        let a = j.as_array().expect("an array");
+        assert_eq!(a.len(), 4);
+        assert_eq!((a[0]["engine"].as_str(), a[0]["recommended"].as_bool(), a[0]["fallback"].as_bool()), (Some("basalt"), Some(true), Some(false)));
+        assert_eq!((a[3]["engine"].as_str(), a[3]["fallback"].as_bool(), a[3]["recommended"].as_bool()), (Some("llama_cpp"), Some(true), Some(false)));
+        assert_eq!(a[0]["reason"]["code"].as_str(), Some("engine_choice_basalt"));
+        assert!(a.iter().all(|e| e["needs_preparation"].is_null()), "without a plan nothing claims it would convert");
+        let j = order_json(&rtx50_order(), Some(&|id: EngineId| id != EngineId::LlamaCpp));
+        assert_eq!((j[0]["needs_preparation"].as_bool(), j[3]["needs_preparation"].as_bool()), (Some(true), Some(false)));
+        // the line a person reads names each engine, its reason, and llama.cpp as the fallback
+        let line = order_line(&rtx50_order(), None);
+        assert!(line.contains("Basalt (RTX 50") && line.contains("llama.cpp (Fallback") && line.contains("the fallback"), "{line}");
+    }
+
+    #[test]
+    fn a_nothing_can_run_message_names_every_refusal() {
+        let unsupported = Support { level: SupportLevel::Unsupported, reasons: vec!["needs an NVIDIA graphics card; none was found.".into()], warnings: Vec::new() };
+        let model = ModelFiles { name: "m".into(), shards: Vec::new(), total_bytes: 0, facts: Default::default(), companions: Vec::new() };
+        let text = nothing_can_run(&model, &[(EngineId::Strata, unsupported.clone()), (EngineId::LlamaCpp, Support { level: SupportLevel::Works, ..unsupported })]);
+        assert!(text.contains("Nothing on this PC can run m") && text.contains("Strata: needs an NVIDIA graphics card"), "{text}");
+        assert!(!text.contains("llama.cpp"), "an engine that is not refused is not in the list: {text}");
+    }
 }

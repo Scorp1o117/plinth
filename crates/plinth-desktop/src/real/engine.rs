@@ -6,7 +6,7 @@ use super::{
     hw::engine_facts,
     library::find_model_path,
     qeng,
-    state::{now_ms, App, Instance, Slot},
+    state::{now_ms, App, FallbackOffer, Instance, Slot},
 };
 use plinth_engines::{
     adapter::{EngineAdapter, Progress, ProgressEvent},
@@ -275,16 +275,18 @@ pub async fn start_instance(app: &Arc<App>, handle: &AppHandle, repo: &str, file
 /// approval is not of content). `None` is a start nobody approved a plan for (the model list, the lifecycle).
 #[allow(clippy::too_many_arguments)]
 pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
-    let fail = |u: UiErr| -> UiErr {
+    let fail_with = |u: UiErr, offer: Option<FallbackOffer>| -> UiErr {
         app.log(handle, "error", "engines", format!("Start failed: {}", u.english()));
         super::notify::send_coded(app, handle, "error", "model_failed", &u.coded);
         let c = u.coded.clone();
         set_instance(app, handle, |i| {
             i.state = "error";
             i.message = Some(c);
+            i.fallback = offer;
         });
         u
     };
+    let fail = |u: UiErr| fail_with(u, None);
     let q4 = qeng::engine_id(engine).filter(|i| qeng::Q4.contains(i));
     if !engine.is_empty() && engine != "llama_cpp" && q4.is_none() {
         return Err(fail(ui(Code::EngineUnknown, &[("engine", json!(engine))], &[GO_WORKSPACE])));
@@ -378,13 +380,27 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     };
     let facts = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
     let vram_before = facts.primary_gpu().and_then(|g| g.vram_free_mib);
+    // The engine a failed start offers next: the shared order for this model, one step after the engine being started. The offer is
+    // shown, never started: the person picks it (and it is then remembered as their choice). llama.cpp is the last offer.
+    let offer = {
+        let (a2, r2, f2, m2) = (app.clone(), root.clone(), facts.clone(), model.clone());
+        let started = q4.unwrap_or(plinth_engines::EngineId::LlamaCpp);
+        tokio::task::spawn_blocking(move || {
+            let of = |id: plinth_engines::EngineId| qeng::make(&a2, &r2, id).ok();
+            let order = plinth_engines::recommend::engine_order_with(&f2, &m2, &of);
+            plinth_engines::recommend::next_after(&order, started).map(|c| FallbackOffer { engine: c.engine.as_str().into(), name: c.engine.label().into(), reason: c.reason.clone() })
+        })
+        .await
+        .ok()
+        .flatten()
+    };
     app.log(handle, "info", "engines", format!("Starting {} ({}, {}), preset {}", model.name, eng_label, path.display(), preset_id.as_str()));
     set_instance(app, handle, |i| i.message = Some(Coded::new(Code::InstLoading)));
     let rep = host
         .switch_to_approved(adapter_dyn, &model, &opts, preset_id, &facts, &StartOptions::configured(), approved.as_ref(), &Fwd(|_| {}))
         .await
         .map_err(|e| errors::from_engines(&e))
-        .map_err(fail)?;
+        .map_err(|u| fail_with(u, offer.clone()))?;
     let cmd = rep.spec.command_line();
     app.log(handle, "info", "engines", format!("Command line: {cmd}"));
     for s in &rep.explanation_steps {
@@ -505,7 +521,7 @@ pub async fn shutdown(app: &Arc<App>, handle: &AppHandle) {
 pub fn engine_list_json(app: &App, root: &Path, facts: &HardwareFacts) -> Value {
     let info = build_info(app, root, facts);
     let installed = info.installed;
-    let mut v = vec![json!({ "id": "llama_cpp", "name": "llama.cpp", "role": "general", "note": Coded::new(Code::EngineNoteLlama), "build": info.label, "linked": info.found_existing.is_some(), "size_mb": info.size_mb, "needs_convert": false, "installed": installed, "support": { "level": "recommended", "reasons": [] } })];
+    let mut v = vec![json!({ "id": "llama_cpp", "name": "llama.cpp", "role": "general", "note": Coded::new(Code::EngineNoteLlama), "build": info.label, "linked": info.found_existing.is_some(), "size_mb": info.size_mb, "needs_convert": false, "installed": installed, "support": { "level": "works", "reasons": [] } })];
     for id in qeng::Q4 {
         v.push(qeng::info(app, root, facts, id));
     }

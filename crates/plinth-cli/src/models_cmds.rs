@@ -17,10 +17,12 @@ use plinth_engines::gateway::{Gateway, GatewayConfig};
 use plinth_engines::host::EngineHost;
 use plinth_engines::manage::{self, HostManager};
 use plinth_engines::modelmeta::{self, AutoLoadPolicy, LaunchProfile, MmprojSetting, ModelStore};
+use plinth_engines::recommend::{self, EngineChoice};
+use plinth_engines::types::LaunchOptions;
 use plinth_engines::{EngineId, HardwareFacts, ModelFiles, PresetId};
 use serde_json::{json, Value};
 
-use crate::engines::{gb, parse_word, shutdown_host, stop_signal, LibraryArgs};
+use crate::engines::{gb, order_json, order_line, parse_word, shutdown_host, stop_signal, LibraryArgs};
 use crate::out::{self, exit};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -443,6 +445,21 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
         launch.options.context = context;
     }
     let hw = HardwareFacts::probe_basic();
+    // A saved profile (an engine the person chose) wins. Without one this is the question auto-load asks, so the engine is the order's
+    // first entry that can start right now: a request never starts a conversion. The whole order is in the output, with the entries that
+    // would have to convert first marked, so the recommendation is visible even when it cannot be used yet.
+    let mut order: Vec<EngineChoice> = Vec::new();
+    let mut needs: Vec<EngineId> = Vec::new();
+    let mut chosen = launch.engine;
+    if let Ok(m) = ModelFiles::from_gguf(&launch.model_path) {
+        let (o, ready) = order_for(&lib_args, &m, &hw, &launch.options);
+        if launch.profile.is_none() {
+            chosen = recommend::first_ready(&o, |id| ready.contains(&id)).map(|c| c.engine).unwrap_or(EngineId::LlamaCpp);
+        }
+        needs = o.iter().map(|c| c.engine).filter(|id| !ready.contains(id)).collect();
+        order = o;
+    }
+    launch.engine = chosen;
     let report = match lib_args.adapter_for(launch.engine) {
         Ok(a) => match ModelFiles::from_gguf(&launch.model_path) {
             Ok(m) => fit::check(&*a.dynamic(), &m, &launch.options, launch.preset, &hw),
@@ -450,9 +467,17 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
         },
         Err(e) => refused(launch.engine, Code::EngineUnavailable, e.to_string()),
     };
+    let needs_fn = |id: EngineId| needs.contains(&id);
     if out::json() {
-        out::print_json(json!({"report": report, "profile": launch.profile, "fits": report.fits}))?;
+        out::print_json(json!({
+            "report": report, "profile": launch.profile, "fits": report.fits,
+            "engine": launch.engine.as_str(), "engine_order": order_json(&order, if order.is_empty() { None } else { Some(&needs_fn) }),
+        }))?;
     } else {
+        if !order.is_empty() {
+            println!("Engine {} ({}{}; {})", launch.engine.label(), order.iter().find(|c| c.engine == launch.engine).map(crate::engines::reason_inline).unwrap_or_default(), if needs_fn(launch.engine) { "needs preparation first" } else { "ready now" }, if launch.profile.is_some() { "the saved profile's engine" } else { "the engine a request would use" });
+            println!("  order: {}", order_line(&order, Some(&needs_fn)));
+        }
         println!("{}", report.message);
         if let Some(c) = &report.code {
             println!("  code: {c}");
@@ -472,6 +497,18 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
         }
     }
     Ok(if report.fits { exit::OK } else { exit::CHECK_FAILED })
+}
+
+// ---------------------------------------------------------------- the order a start uses
+
+/// The recommendation order for a model on this PC ([`plinth_engines::recommend`]), and the engines a start would use *now*:
+/// those whose plan has nothing left to convert and no files missing. The same two things the gateway's auto-load applies, so
+/// `models fit` answers for the engine a request would really start.
+fn order_for(lib: &LibraryArgs, model: &ModelFiles, hw: &HardwareFacts, opts: &LaunchOptions) -> (Vec<EngineChoice>, Vec<EngineId>) {
+    let of = |id: EngineId| lib.adapter_for(id).ok().map(|a| a.dynamic());
+    let order = recommend::engine_order_with(hw, model, &of);
+    let ready = recommend::startable_now(&order, model, opts, &of);
+    (order, ready)
 }
 
 // ---------------------------------------------------------------- autoload settings

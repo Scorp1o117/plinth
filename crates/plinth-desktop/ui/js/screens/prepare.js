@@ -175,6 +175,10 @@ export async function render() {
   if (!busy) await ensurePlan();
   const plan = busy ? run.plan : P.plan;
   const root = (plan?.library_root) || S.settings?.library_root;
+  // The order the choices are listed in ([`plinth_engines::recommend`]): the plan's (made by the backend) or the card's. The last entry is
+  // llama.cpp, labelled as the fallback, and each choice says why it is there.
+  const order = plan?.engine_order || c.engine_order || [];
+  const engReason = order.find((x) => x.engine === cur.engine);
   el().innerHTML = `
   <div class="page-head">
     <div><p class="t-eyebrow">${t('prepare.eyebrow')}</p><h1 class="t-display" id="h-prepare" tabindex="-1">${t('common.prepare')}</h1></div>
@@ -185,7 +189,7 @@ export async function render() {
     <section class="card" aria-labelledby="h-plan">
       <header><h2 class="t-card" id="h-plan">${t('prepare.what_to_prepare')}</h2>${f ? verdictBadge(f.verdict) : ''}</header>
       <div class="hl-row"><span class="thumb th-sand">${ico('engine-llama')}</span><div class="grow"><p class="t-item">${esc(c.name)} · ${esc(quantLabel(f?.quant))}</p><p class="t-meta">${esc(c.repo)}</p></div><button class="btn btn-ghost sm" data-action="goto" data-to="models">${ico('discover', true)}${t('prepare.change')}</button></div>
-      <div class="field"><label for="eng">${t('common.engine')} ${hint('engine', '?')}</label><select class="input" id="eng" ${busy ? 'disabled' : ''}>${c.engines.map((id) => `<option value="${id}"${cur.engine === id ? ' selected' : ''}>${esc(ENGINE_NAME[id] || id)}</option>`).join('')}</select></div>
+      <div class="field"><label for="eng">${t('common.engine')} ${hint('engine', '?')}</label><select class="input" id="eng" ${busy ? 'disabled' : ''}>${c.engines.map((id) => { const o = order.find((x) => x.engine === id); return `<option value="${id}"${cur.engine === id ? ' selected' : ''}>${esc(ENGINE_NAME[id] || id)}${o?.fallback ? ` (${t('studio.engine_fallback')})` : ''}</option>`; }).join('')}</select>${engReason ? `<p class="t-meta">${esc(msgText(engReason.reason))}</p>` : ''}</div>
       ${noticesHtml(plan)}
       <div class="field"><label for="loc">${t('common.location')} <span class="hint">${t('prepare.models_and_temporary_download_files')}</span></label><select class="input" id="loc" ${busy ? 'disabled' : ''}>${volumeOptions(root)}</select></div>
       <div class="chips">

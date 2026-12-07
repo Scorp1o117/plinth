@@ -64,6 +64,18 @@ pub struct Instance {
     pub origin: &'static str,
     /// The saved launch profile it was started with, if any.
     pub profile: String,
+    /// When a start failed, the next engine of the recommendation order ([`plinth_engines::recommend::next_after`]) and why it is
+    /// next: the UI offers one button that starts it. Nothing switches engine by itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<FallbackOffer>,
+}
+
+/// The engine a failed start offers next, in words the UI can show in either language.
+#[derive(Clone, Serialize)]
+pub struct FallbackOffer {
+    pub engine: String,
+    pub name: String,
+    pub reason: Coded,
 }
 
 impl Instance {
@@ -85,6 +97,7 @@ impl Instance {
             alias: String::new(),
             origin: "manual",
             profile: String::new(),
+            fallback: None,
         }
     }
 }

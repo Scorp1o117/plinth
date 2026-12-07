@@ -260,6 +260,12 @@ codes! {
     EngineNoteStrata = "engine_note_strata" [] Text;
     EngineNotePolystrata = "engine_note_polystrata" [] Text;
     EngineNoteBasalt = "engine_note_basalt" [] Text;
+    // Why an engine is in the recommendation order (see plinth_engines::recommend), and the retry a failed start offers.
+    EngineChoiceBasalt = "engine_choice_basalt" [] Text;
+    EngineChoicePolystrata = "engine_choice_polystrata" [] Text;
+    EngineChoiceStrata = "engine_choice_strata" [] Text;
+    EngineChoiceFallback = "engine_choice_fallback" [] Text;
+    EngineTryNextOffer = "engine_try_next_offer" ["engine"] Text;
     QengStepInstallLink = "qeng_step_install_link" ["engine"] Text;
     QengStepInstallDl = "qeng_step_install_dl" ["engine", "size"] Text;
     QengStepSizesApprox = "qeng_step_sizes_approx" [] Text;
