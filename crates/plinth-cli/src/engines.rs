@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
+use plinth_core::msg::Coded;
 use plinth_engines::adapter::{EngineAdapter, Progress, ProgressEvent};
 use plinth_engines::download::RuntimeDownloader;
 use plinth_engines::gateway::{self, ActiveBackend, Gateway, GatewayConfig, MessagesMode};
@@ -20,7 +21,6 @@ use plinth_engines::supervisor::StartOptions;
 use plinth_engines::{
     Backend, EngineId, HardwareFacts, LaunchOptions, Library, ModelFiles, PresetId, SupportLevel,
 };
-use plinth_core::msg::Coded;
 use serde_json::{json, Value};
 
 use crate::out::{self, exit};

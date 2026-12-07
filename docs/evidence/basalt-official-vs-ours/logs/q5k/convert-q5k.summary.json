@@ -1,0 +1,25 @@
+﻿{
+    "tag":  "convert-q5k",
+    "exe":  "<work>\\piddock\\target\\release\\plinth.exe",
+    "args":  "engine prepare <work>\\models\\SC117\\Qwen4-35B-A3B-abliterated-UD-GGUF\\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf --engine basalt --build v0.7.1",
+    "exit_code":  0,
+    "stopped":  null,
+    "elapsed_s":  250.9,
+    "waits":  [
+                  {
+                      "at":  "2026-12-07T19:11:20.5360267+08:00",
+                      "why":  "cargo or rustc running"
+                  },
+                  {
+                      "at":  "2026-12-07T19:13:20.5508071+08:00",
+                      "why":  "cargo or rustc running"
+                  }
+              ],
+    "avail_ram_gb_at_start":  13.43,
+    "lowest_avail_ram_gb":  5.35,
+    "gpu_used_mib_before":  2171,
+    "gpu_used_mib_peak":  2300,
+    "gpu_used_mib_peak_delta":  129,
+    "engine_ws_gb_peak":  7.91,
+    "engine_private_gb_peak":  2.66
+}

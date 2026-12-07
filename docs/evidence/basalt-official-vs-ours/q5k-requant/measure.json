@@ -1,0 +1,203 @@
+{
+ "layers16": {
+  "src_bytes": 2952790016,
+  "q8_0_bytes": 4563402752,
+  "q5_1_bytes": 3221225472,
+  "q8_0_relative_rms": 0.0054657034197268676,
+  "q5_1_relative_rms": 0.025367505878717944,
+  "ratio": 4.641215216171683
+ },
+ "q6k_layer16_q8_0": {
+  "relative_rms": 0.005342405133913851,
+  "src_bytes": 220200960,
+  "q8_0_bytes": 285212672,
+  "q5_1_bytes": 201326592,
+  "max_error_steps": 0.5558087910107156
+ },
+ "pack_delta_bytes": {
+  "q8_0": 1610612736,
+  "q5_1": 268435456
+ },
+ "per_layer": [
+  {
+   "tensor": "blk.0.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.00556691110032322,
+   "q5_1_relative_rms": 0.02633250007509456,
+   "q8_0_max_error_steps": 0.5582572010367884,
+   "q5_1_max_error_steps": 0.5165784832451499,
+   "q8_0_max_error_vs_bound": 1.0,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.1.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.0054351823969231725,
+   "q5_1_relative_rms": 0.025435619870281454,
+   "q8_0_max_error_steps": 0.5587277056872091,
+   "q5_1_max_error_steps": 0.5170688839197882,
+   "q8_0_max_error_vs_bound": 1.0000063437090434,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.2.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.005527881232612067,
+   "q5_1_relative_rms": 0.02557417088566534,
+   "q8_0_max_error_steps": 0.5584746363165137,
+   "q5_1_max_error_steps": 0.5161565176747368,
+   "q8_0_max_error_vs_bound": 1.000012913920879,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.3.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.005488506782558355,
+   "q5_1_relative_rms": 0.02547356135157237,
+   "q8_0_max_error_steps": 0.5586708704551485,
+   "q5_1_max_error_steps": 0.5162257495590828,
+   "q8_0_max_error_vs_bound": 1.0,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.4.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.005470872631478342,
+   "q5_1_relative_rms": 0.02553386610535728,
+   "q8_0_max_error_steps": 0.5571797338037325,
+   "q5_1_max_error_steps": 0.5160015545083214,
+   "q8_0_max_error_vs_bound": 1.000019682734206,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.5.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.005482173951567859,
+   "q5_1_relative_rms": 0.025360888757745323,
+   "q8_0_max_error_steps": 0.5584099682420522,
+   "q5_1_max_error_steps": 0.5154267372419505,
+   "q8_0_max_error_vs_bound": 1.0,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.6.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.005399415456383002,
+   "q5_1_relative_rms": 0.025222352195147704,
+   "q8_0_max_error_steps": 0.5601897474904546,
+   "q5_1_max_error_steps": 0.5168061390484598,
+   "q8_0_max_error_vs_bound": 1.000019682734206,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.7.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.005399173126063979,
+   "q5_1_relative_rms": 0.025229931285727814,
+   "q8_0_max_error_steps": 0.5592294707576209,
+   "q5_1_max_error_steps": 0.5155717761557178,
+   "q8_0_max_error_vs_bound": 1.0,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.8.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.005406409223028727,
+   "q5_1_relative_rms": 0.02508744009385182,
+   "q8_0_max_error_steps": 0.5577447093003192,
+   "q5_1_max_error_steps": 0.5167764916355849,
+   "q8_0_max_error_vs_bound": 1.0,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.9.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.005409724793427404,
+   "q5_1_relative_rms": 0.02503680689667077,
+   "q8_0_max_error_steps": 0.5589907112158603,
+   "q5_1_max_error_steps": 0.5166666723794984,
+   "q8_0_max_error_vs_bound": 1.0,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.10.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.005395448702147345,
+   "q5_1_relative_rms": 0.02496662033647673,
+   "q8_0_max_error_steps": 0.5592294707576209,
+   "q5_1_max_error_steps": 0.5155717761557178,
+   "q8_0_max_error_vs_bound": 1.0,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.11.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.005404153569272187,
+   "q5_1_relative_rms": 0.024971561786065632,
+   "q8_0_max_error_steps": 0.5584746363165137,
+   "q5_1_max_error_steps": 0.5162257495590828,
+   "q8_0_max_error_vs_bound": 1.0,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.12.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.0054301997142725,
+   "q5_1_relative_rms": 0.02504530997377462,
+   "q8_0_max_error_steps": 0.5592294707576209,
+   "q5_1_max_error_steps": 0.5166217283661895,
+   "q8_0_max_error_vs_bound": 1.000012913920879,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.13.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.005475773889762257,
+   "q5_1_relative_rms": 0.025158936414907088,
+   "q8_0_max_error_steps": 0.5584746363165137,
+   "q5_1_max_error_steps": 0.5170906226300189,
+   "q8_0_max_error_vs_bound": 1.0,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.14.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.005716091087047776,
+   "q5_1_relative_rms": 0.026352491823736977,
+   "q8_0_max_error_steps": 0.5589891575912515,
+   "q5_1_max_error_steps": 0.515371767995956,
+   "q8_0_max_error_vs_bound": 1.0,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.15.ffn_down_exps.weight",
+   "kind": "q5k",
+   "q8_0_relative_rms": 0.0054272613936209154,
+   "q5_1_relative_rms": 0.025024075667418884,
+   "q8_0_max_error_steps": 0.5592294707576209,
+   "q5_1_max_error_steps": 0.515779245517829,
+   "q8_0_max_error_vs_bound": 1.000019682734206,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.16.ffn_down_exps.weight",
+   "kind": "q6k",
+   "q8_0_relative_rms": 0.005342405133913851,
+   "q5_1_relative_rms": 0.03832818517700763,
+   "q8_0_max_error_steps": 0.5558087910107156,
+   "q5_1_max_error_steps": 0.5215130023640662,
+   "q8_0_max_error_vs_bound": 1.0,
+   "q5_1_max_error_vs_bound": 1.0
+  },
+  {
+   "tensor": "blk.16.ffn_down_exps.weight",
+   "kind": "q6k",
+   "q8_0_relative_rms": 0.005342405133913851,
+   "q5_1_relative_rms": 0.03832818517700763,
+   "q8_0_max_error_steps": 0.5558087910107156,
+   "q5_1_max_error_steps": 0.5215130023640662,
+   "q8_0_max_error_vs_bound": 1.0,
+   "q5_1_max_error_vs_bound": 1.0
+  }
+ ]
+}

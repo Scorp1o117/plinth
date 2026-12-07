@@ -1,0 +1,18 @@
+﻿{
+    "tag":  "ours-q5k-mtp",
+    "exe":  "<work>\\engines-test-library\\engines\\basalt\\v0.7.1-cuda13\\bin\\basalt-bench.exe",
+    "args":  "--model <work>\\engines-test-library\\derived\\basalt\\pack-b1547bca0ce8a415\\qwen4-35b-a3b-ud-q4-k-xl.basalt -t conv,struct,prose -p 1024,4096,16000 -r 3 --kv int8 --max-context 16384 --ple-io direct --max-running 1 -o json --logs <work>\\piddock\\docs\\evidence\\basalt-official-vs-ours\\logs\\q5k\\bench-ours-q5k-mtp --drafter mtp",
+    "exit_code":  -1,
+    "stopped":  "stopped: available RAM below 1.5 GB for 10 s (now 0.66 GB)",
+    "elapsed_s":  132.3,
+    "waits":  [
+
+              ],
+    "avail_ram_gb_at_start":  18.02,
+    "lowest_avail_ram_gb":  0.6,
+    "gpu_used_mib_before":  993,
+    "gpu_used_mib_peak":  15826,
+    "gpu_used_mib_peak_delta":  14833,
+    "engine_ws_gb_peak":  15.19,
+    "engine_private_gb_peak":  17.61
+}
