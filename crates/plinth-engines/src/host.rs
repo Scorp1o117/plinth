@@ -1,7 +1,6 @@
 //! Ties adapter, supervisor and gateway together: "run this model and serve it on the gateway".
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -15,61 +14,20 @@ use crate::supervisor::{EngineEvent, InstanceState, InstanceStatus, StartOptions
 use crate::types::*;
 use plinth_core::msg::Code;
 
-/// The file identities an estimate (the engine choice, `fit::check_auto`, the headers and sizes a caller read) was made from. The Host
-/// compares them with the files its locks hold before it plans or starts anything, so an estimate of one file is never carried out on
-/// another that legally replaced it: the downloader's same-name replace makes a new file with a new identity.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EstimatedFiles {
-    /// `ModelFiles::shards` then `ModelFiles::companions`, in that order.
-    identities: Vec<crate::mtp::FileIdentity>,
-}
+/// The files a start reads, resolved once (the model's shards and companions, the vision projector, the draft model). Where the
+/// Host's callers name it: `host::ResolvedInputs`, defined in [`crate::inputs`].
+pub use crate::inputs::ResolvedInputs;
 
-impl EstimatedFiles {
-    /// Opens `path` for an estimate: the identities are read from the first opening and the model (the headers and sizes the estimate
-    /// reads) from a second one, so a file replaced in between pairs no old facts with a new identity - the Host then refuses it.
-    pub fn open(path: &Path) -> Result<(ModelFiles, EstimatedFiles)> {
-        let first = ModelFiles::open(path)?;
-        let identities = Self::of(&first)?;
-        let model = ModelFiles::open(path)?;
-        Ok((model, identities))
-    }
-
-    /// The identities of the files `model` names now.
-    pub fn of(model: &ModelFiles) -> Result<Self> {
-        let mut identities = Vec::with_capacity(model.shards.len() + model.companions.len());
-        for p in model.shards.iter().chain(model.companions.iter()) {
-            identities.push(plinth_runtime::filelock::identity_of(p)?);
-        }
-        Ok(Self { identities })
-    }
-
-    /// Whether `model` still names exactly the files this estimate was made from.
-    fn is_of(&self, model: &ModelFiles) -> bool {
-        let paths: Vec<&PathBuf> = model.shards.iter().chain(model.companions.iter()).collect();
-        if paths.len() != self.identities.len() {
-            return false;
-        }
-        paths.iter().zip(self.identities.iter()).all(|(p, id)| plinth_runtime::filelock::identity_of(p).ok() == Some(*id))
-    }
-}
-
-/// Refuses a start whose estimate names other files than the ones its locks hold: a same-name replacement between the caller's
-/// estimate and the start would otherwise run the new file on the old estimate. `None` is a caller that estimates nothing.
-fn check_estimates(estimated: Option<&EstimatedFiles>, model: &ModelFiles) -> Result<()> {
-    let Some(estimated) = estimated else { return Ok(()) };
-    if estimated.is_of(model) {
-        return Ok(());
-    }
+/// Refuses a start whose resolved files are not the ones the estimate was made from: a same-name replacement, a projector that
+/// appeared, or a draft model the launch would use and the estimate did not see. Nothing is started on files nobody estimated.
+fn inputs_refusal(model: &ModelFiles, why: &str) -> crate::error::Error {
     let mut params = serde_json::Map::new();
     params.insert("model".into(), model.name.clone().into());
-    Err(crate::error::Error::refused(
+    crate::error::Error::refused(
         Code::PlanInputChanged,
-        format!(
-            "The files of {} are not the ones Plinth estimated for this start: a file with the same name was replaced in the meantime. Nothing was started; load it again.",
-            model.name
-        ),
+        format!("The files of {} are not the ones Plinth estimated for this start: {why}. Nothing was started; load it again.", model.name),
         params,
-    ))
+    )
 }
 
 /// Stops the engine a Host start made when the start ends without publishing it: an error or a dropped future during warm-up, the
@@ -414,7 +372,7 @@ impl EngineHost {
         hw: &HardwareFacts,
         start: &StartOptions,
         sink: &dyn Progress,
-        estimated: Option<&EstimatedFiles>,
+        estimated: Option<&ResolvedInputs>,
     ) -> Result<RunReport> {
         self.switch_to_with(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual, estimated).await
     }
@@ -459,7 +417,7 @@ impl EngineHost {
         start: &StartOptions,
         sink: &dyn Progress,
         origin: LoadOrigin,
-        estimated: Option<&EstimatedFiles>,
+        estimated: Option<&ResolvedInputs>,
     ) -> Result<RunReport> {
         self.sync_point("switch.requested").await;
         let _op = self.op.lock().await;
@@ -482,7 +440,7 @@ impl EngineHost {
         start: &StartOptions,
         sink: &dyn Progress,
         origin: LoadOrigin,
-        estimated: Option<&EstimatedFiles>,
+        estimated: Option<&ResolvedInputs>,
     ) -> Result<RunReport> {
         self.sync_point("start.requested").await;
         let _op = self.op.lock().await;
@@ -509,19 +467,50 @@ impl EngineHost {
         origin: LoadOrigin,
         conversions: Conversions,
         approved: Option<&InputIdentity>,
-        estimated: Option<&EstimatedFiles>,
+        estimated: Option<&ResolvedInputs>,
     ) -> Result<RunReport> {
-        // Occupancy: a shared lock per shard, taken before the plan and handed to the supervisor with the spawn, so the process
-        // lifecycle owns it until the engine has exited (a running engine keeps its files mapped, and Plinth never upgrades a file in
-        // use). The lock file is found by the file's identity in the user's local data folder, so the app's gateway and a CLI in
-        // another process - even in another library - refuse each other's starts and upgrades; the in-process check below adds the
-        // friendlier message and catches a journal still waiting to be replayed.
-        let mut start_locks = Some(crate::mtp::start_locks(model)?);
-        if let Some(why) = crate::mtp::start_refusal(model) {
-            return Err(crate::error::Error::Unsupported(why));
-        }
-        // Nothing estimated from unlocked files reaches a start: the locked files must be the ones the estimate was made from.
-        check_estimates(estimated, model)?;
+        // The launch reads more than the shards: a vision projector and a draft model are part of the resolved set (see
+        // `ResolvedInputs`), and every file of it is locked, its identity checked and its journals checked before anything is planned
+        // or started. The planner and the launch use the set's options, so nothing re-resolves a projector or a draft model after this
+        // point. A caller with no record (the update restart, a test) gets one built here: resolve, lock, and resolve again, so the
+        // files it locks are the files it uses.
+        let (record, locks) = match estimated {
+            Some(record) => {
+                let locks = crate::mtp::lock_paths(&record.lock_paths())?;
+                if let Some(why) = crate::mtp::start_refusal_for(&record.lock_paths()) {
+                    return Err(crate::error::Error::Unsupported(why));
+                }
+                if let Err(why) = record.check(model) {
+                    return Err(inputs_refusal(model, &why));
+                }
+                (None, locks)
+            }
+            None => {
+                let mut built = None;
+                for _ in 0..3 {
+                    let candidate = ResolvedInputs::resolve(model, opts)?;
+                    let locks = crate::mtp::lock_paths(&candidate.lock_paths())?;
+                    if let Some(why) = crate::mtp::start_refusal_for(&candidate.lock_paths()) {
+                        return Err(crate::error::Error::Unsupported(why));
+                    }
+                    if candidate.check(model).is_ok() {
+                        built = Some((candidate, locks));
+                        break;
+                    }
+                    drop(locks);
+                }
+                match built {
+                    Some((record, locks)) => (Some(record), locks),
+                    None => return Err(inputs_refusal(model, "they kept changing while the start resolved them")),
+                }
+            }
+        };
+        let inputs: &ResolvedInputs = record.as_ref().or(estimated).expect("one of them is set");
+        // The options the estimate, the plan and the launch use: the projector the set decided (an explicit file, or off when there
+        // is none) and the draft model it decided. A projector that appears later is not picked up by the plan or the launch.
+        let effective = inputs.options(opts);
+        let opts = &effective;
+        let mut start_locks = Some(locks);
         let preset = adapter
             .presets()
             .into_iter()
@@ -561,11 +550,13 @@ impl EngineHost {
             let locks = match start_locks.take() {
                 Some(l) => l,
                 None => {
-                    let locks = crate::mtp::start_locks(model)?;
-                    if let Some(why) = crate::mtp::start_refusal(model) {
+                    let locks = crate::mtp::lock_paths(&inputs.lock_paths())?;
+                    if let Some(why) = crate::mtp::start_refusal_for(&inputs.lock_paths()) {
                         return Err(crate::error::Error::Unsupported(why));
                     }
-                    check_estimates(estimated, model)?;
+                    if let Err(why) = inputs.check(model) {
+                        return Err(inputs_refusal(model, &why));
+                    }
                     let failure = last_error.as_ref().map(|e| e.to_string()).unwrap_or_default();
                     let (again_plan, again_prepared) = self.plan_and_prepare(&*adapter, model, opts, approved, conversions, sink)?;
                     plan = again_plan;

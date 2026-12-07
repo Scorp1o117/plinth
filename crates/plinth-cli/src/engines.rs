@@ -1268,9 +1268,9 @@ struct Prepared {
     order: Vec<EngineChoice>,
     /// `--engine` named the engine, so the order only lists the alternatives: the choice still wins.
     explicit: bool,
-    /// The files this preparation's engine choice and facts were read from; the Host refuses a start if its locks hold other files
-    /// (a same-name download may replace one before the start).
-    estimates: plinth_engines::host::EstimatedFiles,
+    /// The launch's resolved files (the model, its vision projector or the decision that there is none, the draft model) and their
+    /// identities; the Host locks and checks them, and refuses a start if they are not the ones this preparation was made from.
+    estimates: plinth_engines::host::ResolvedInputs,
 }
 
 fn prepare_run(args: &RunArgs) -> Res<Prepared> {
@@ -1286,9 +1286,12 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         let id = explicit.expect("checked above");
         return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt for it.", id.label(), args.gguf.display())).into());
     }
-    // Two openings: the identities are read first and the headers the choice and estimates use after them, so a file replaced in
-    // between is refused by the Host instead of being started on the facts of the file it replaced.
-    let (model, estimates) = plinth_engines::host::EstimatedFiles::open(&args.gguf)?;
+    // Two openings: the model's identities are read first and the headers the choice uses after them, so a file replaced in between
+    // is refused by the Host instead of being started on the facts of the file it replaced. The launch's other files (the projector,
+    // the draft model) are part of the record resolved below, once the options exist.
+    let first = ModelFiles::open(&args.gguf)?;
+    let model_files = plinth_engines::host::ResolvedInputs::model_identities(&first)?;
+    let model = ModelFiles::open(&args.gguf)?;
     // What can run this model here, best first: the owner's order (on an RTX 50 Basalt, PolyStrata, Strata, then llama.cpp; on any
     // other NVIDIA card PolyStrata, Strata, then llama.cpp; llama.cpp alone otherwise), filtered by each engine's own answer about
     // this model on this PC. Without `--engine` the first entry is the engine; with it, the choice always wins. A Basalt pack is read
@@ -1362,6 +1365,9 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         build: if would_import.is_some() { None } else { named_build(&adapter.installed(), engine, args.build.as_deref())? },
         ..Default::default()
     };
+    // One resolved set for the estimate, the plan and the launch: the Host locks these files and checks their identities, and the plan
+    // uses the projector and draft model it names - nothing pairs a projector again after this point.
+    let estimates = plinth_engines::host::ResolvedInputs::resolve_with(&model, &opts, model_files)?;
     Ok(Prepared { adapter: ad, model, opts, preset, hw, hw_preview, warnings, would_import, notices, order, explicit: explicit.is_some(), estimates })
 }
 

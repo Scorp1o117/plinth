@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 use crate::adapter::{EngineAdapter, NoProgress};
 use crate::error::Error;
 use crate::hardware::HardwareFacts;
-use crate::host::{EngineHost, EstimatedFiles};
+use crate::host::EngineHost;
+use crate::inputs::ResolvedInputs;
 use crate::library::Library;
 use crate::supervisor::StartOptions;
 use crate::types::{EngineId, LaunchOptions, PresetId};
@@ -541,9 +542,11 @@ impl Management for HostManager {
                     let load_failed = |e: String| ManageError::new(500, Code::LoadFailed, e);
                     let (hw, model, estimates) = {
                         let p = path.clone();
+                        let o = opts.clone();
                         let hw = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.map_err(|e| load_failed(e.to_string()))?;
-                        // the estimate this load carries is made from these files; the Host refuses to start another file under it
-                        let (model, estimates) = tokio::task::spawn_blocking(move || EstimatedFiles::open(&p)).await.map_err(|e| load_failed(e.to_string()))?.map_err(|e| load_failed(plain(&e)))?;
+                        // the launch's files (the model, its projector or the decision that there is none, the draft model) are resolved
+                        // once here; the Host locks and checks the same files before it starts anything
+                        let (model, estimates) = tokio::task::spawn_blocking(move || ResolvedInputs::open(&p, &o)).await.map_err(|e| load_failed(e.to_string()))?.map_err(|e| load_failed(plain(&e)))?;
                         (hw, model, estimates)
                     };
                     // a refusal (the engine's RAM floor, another model) keeps its own code

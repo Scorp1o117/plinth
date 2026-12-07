@@ -316,12 +316,18 @@ that and what the caller measured.
 called with the app's adapter factory (the CLI's `plinth serve` and `plinth run` call `attach_llama_cpp`).
 `EngineHost::running()` returns a `RunInfo` (engine, build, model, options, preset, hardware, origin `manual|auto`).
 `switch_to` keeps its signature and counts as `manual`; `switch_to_with(..., LoadOrigin, estimated)` sets the origin and the
-estimate's files, and `switch_to_checked` is `switch_to` with them. **An estimate names its files.** The gateway's auto-load, the
-management load and the CLI's `models run` choose an engine and run `fit::check_auto` (or read the headers) from files opened
-before the Host takes its shared locks, so each records their identities (`host::EstimatedFiles::open`: identities first, the model
-with its headers second) and hands them to the Host. Under the locks the Host compares them with the files the locks hold and
-refuses a start with `plan_input_changed` when a same-name download replaced one in between - the new file is never started on the
-old file's estimate. The desktop's prepare already carries an approved plan identity, which the Host checks the same way.
+estimate's files, and `switch_to_checked` is `switch_to` with them. **An estimate names all its files, including the ones a
+launch picks by itself.** A launch reads more than the model's shards: llama.cpp also reads a vision projector paired from the
+model's folder (or the saved decision that there is none) and the draft model the launch names. `host::ResolvedInputs` resolves
+them once - the shards, the companions, the projector (`Some(path)` or `None`, a decision), the draft model - with every identity
+(`ResolvedInputs::open`: identities first, the model with its headers second), and its `options` are the options the estimate, the
+plan and the launch use, so nothing re-pairs a projector after the estimate. The gateway's auto-load, the management load and the
+CLI's `models run` hand it to the Host; a caller without one (the desktop's prepare, the update restart) has the Host resolve it
+under the locks it takes, retrying while the pairing settles. Under the locks the Host locks every file of the set, checks the
+journals of every file, compares the identities, and re-runs an automatic projector pairing - a same-name replacement, a projector
+that appeared where the estimate saw none, or a different draft model is refused with `plan_input_changed` instead of being
+started on the old estimate. The engine's cleanup keeps those locks until its processes are gone. The desktop's prepare already
+carries an approved plan identity, which the Host checks the same way.
 
 **Per-model settings** live in `plinth.model.json` next to the model (schema 1, keyed by file name, written
 atomically, validated when read; one bad entry does not hide the others): `auto_load`, `mmproj`
