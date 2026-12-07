@@ -1413,27 +1413,106 @@ fn quarantine(lib: &Library, part: &Path, state_path: &Path, req: &DownloadReque
     Ok(dest)
 }
 
-/// Link the blob at `models/<owner>/<repo>/<revision>/<file>`. A stale link from an older
-/// version of the same path is replaced (it is only a hardlink; the blob it points at stays).
+/// Link the blob at `models/<owner>/<repo>/<revision>/<file>`. A same-name entry with another content is replaced under the lock
+/// protocol (see [`plinth_runtime::filelock`]): the downloader holds the entry's exclusive lock across the replace, so an engine
+/// start that holds the file is told to stop first, and a start that comes after the replace sees the new identity. The old entry is
+/// only a link into the store; the blob it points at stays.
 fn materialize_into_models(lib: &Library, cas: &plinth_core::cas::Cas, req: &DownloadRequest, hash: &str) -> Result<PathBuf> {
     let (owner, repo) = req.owner_repo();
     let mut dest = lib.model_dir(owner, repo, &req.revision.replace('/', "_"))?;
     for part in req.file.split('/') {
         dest.push(part);
     }
-    match cas.materialize(hash, &dest, CopyPolicy::forbid()) {
-        Ok(o) => Ok(o.dest),
-        Err(plinth_core::Error::DestinationExists { .. }) => {
-            std::fs::remove_file(&dest).at(&dest)?;
-            Ok(cas.materialize(hash, &dest, CopyPolicy::forbid())?.dest)
+    for _ in 0..3 {
+        match cas.materialize(hash, &dest, CopyPolicy::forbid()) {
+            Ok(o) => return Ok(o.dest),
+            Err(plinth_core::Error::DestinationExists { .. }) => {}
+            Err(e) => return Err(e.into()),
         }
-        Err(e) => Err(e.into()),
+        // The name is taken by another file. Making this blob the entry changes the directory entry, so it happens only while
+        // holding the exclusive lock of the identity the path names now; then the new file is locked before it becomes the entry.
+        let old = match crate::filelock::maintenance_lock(&dest) {
+            Ok(l) => l,
+            // the entry was replaced (or removed) between the check and the lock: start over on what the path names now
+            Err(crate::filelock::LockError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        // The new file is made beside the entry (same volume, so the replace is one rename) and its identity is locked by the
+        // protocol before the rename, so the new entry is never opened under an identity nobody holds.
+        let tmp = download_temp_path(&dest, hash);
+        let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = cas.materialize(hash, &tmp, CopyPolicy::forbid()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        let new_lock = crate::filelock::replace_locked(&dest, &tmp, &old);
+        if new_lock.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        let new_lock = new_lock?;
+        drop(new_lock); // the entry is the new file now; a start can take it
+        drop(old);
+        return Ok(dest);
     }
+    Err(Error::InvalidRequest(format!(
+        "{} kept being replaced while the download tried to put the new file in place; the download was not used. Try again when nothing else is changing it.",
+        dest.display()
+    )))
+}
+
+/// The file a download writes beside its destination before the replace: same folder (one volume), a name no plan or engine uses.
+fn download_temp_path(dest: &Path, hash: &str) -> PathBuf {
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("model");
+    let suffix: String = hash.chars().take(12).collect();
+    dest.with_file_name(format!(".{name}.plinth-new-{suffix}.tmp"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A same-name model entry is only replaced while holding the entry's exclusive lock, and the new file is locked before it becomes
+    /// the entry: a start that holds the file (the shared lock) makes the download refuse, and while the download holds the exclusive
+    /// lock a start refuses. The next start then finds the new identity.
+    #[test]
+    fn a_same_name_model_entry_is_replaced_only_under_the_lock_protocol() {
+        use plinth_core::cas::{CopyPolicy, ImportOptions};
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::open(t.path().join("lib")).unwrap();
+        let mut cas = lib.open_cas().unwrap();
+        let blob = t.path().join("blob.bin");
+        std::fs::write(&blob, b"the new model bytes").unwrap();
+        let imported = cas
+            .import(&blob, &ImportOptions { copy: CopyPolicy::forbid(), expect_sha256: None, manifest: None })
+            .unwrap();
+        let req = DownloadRequest {
+            repo: "owner/repo".into(),
+            revision: "main".into(),
+            file: "model.gguf".into(),
+            expected_sha256: None,
+            expected_size: None,
+        };
+        let dest = lib.model_dir("owner", "repo", "main").unwrap().join("model.gguf");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"the old model bytes").unwrap();
+        // a start holds the file: the replace must refuse and leave the entry as it was
+        let start = crate::filelock::start_lock(&dest).unwrap();
+        let e = materialize_into_models(&lib, &cas, &req, &imported.hash).unwrap_err();
+        assert!(e.to_string().contains("in use"), "a start's lock did not stop the replace: {e}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"the old model bytes");
+        drop(start);
+        // with the start gone the replace goes ahead, and the entry is the blob's content
+        let replaced = materialize_into_models(&lib, &cas, &req, &imported.hash).unwrap();
+        assert_eq!(replaced, dest);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"the new model bytes");
+        // and while a replace holds the entry, a start refuses instead of opening the identity being replaced
+        let maintenance = crate::filelock::maintenance_lock(&dest).unwrap();
+        let e = crate::filelock::start_lock(&dest).unwrap_err();
+        assert!(e.to_string().contains("being replaced"), "{e}");
+        drop(maintenance);
+        let start = crate::filelock::start_lock(&dest).unwrap();
+        assert_eq!(start.identity(), crate::filelock::identity_of(&dest).unwrap());
+    }
 
     /// Row 51 of the limits audit: one half-GiB reserve in all three places (here, the engine download in the CLI and the
     /// content store's copy), not a whole one.

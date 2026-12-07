@@ -419,36 +419,9 @@ impl EngineHost {
         // The engine's own memory figure, before anything else: it is a note for the report, not a gate (see
         // `ram_floor_note`), and it must not stop the model that is running now.
         let ram_note = self.ram_floor_note(adapter.id(), hw);
-        // Plan and prepare first: a bad request must not stop the model that is running now.
-        let mut plan = adapter.plan(model, opts)?;
-        // A start that is allowed to convert has approved what its plan said, and no more: the executor holds the conversion to the
-        // size the plan names (plus what an interrupted run left, and the folder's small files) and to the free-space reserve. The
-        // desktop's prepare passes the amount the person confirmed on the page; this is the same bound for every other start.
-        if plan.write_cap.is_none() {
-            plan.write_cap = plan.derived.as_ref().filter(|d| d.state == "missing").map(|d| d.needs_bytes.saturating_add(d.written_bytes).saturating_add(crate::convert::CAP_SLACK));
-        }
-        // A restart after an update never starts a conversion nobody approved (the model that ran is not stopped for it either).
-        if conversions == Conversions::SmallRebuildOnly && plan.derived.is_some() && adapter.id() != EngineId::Polystrata {
-            return Err(crate::error::Error::Unsupported(format!(
-                "{} needs converted files that are not there for build {}, and Plinth does not start a conversion as part of an update. Start the model yourself to convert it.",
-                adapter.id().label(),
-                plan.build.build.version
-            )));
-        }
-        // Preparation can run a converter for an hour; it must not hold up the async runtime. Model files Plinth has not hashed
-        // yet are read once first (with progress), and the plan that is carried out is the one made for them.
-        //
-        // A start somebody approved a plan for is held to the files that plan named, under this lock: the host's own plan (made
-        // from the files as they are *now*) must stand for the same content. It is checked before the read below as well, so files
-        // that cannot be the approved ones (no digest names them any more: they were replaced) are refused without being read.
-        if let Some(approved) = approved {
-            crate::qwen4::check_against_approved(approved, &plan)?;
-        }
-        let mut plan = blocking(|| adapter.resolve_inputs(plan, sink))?;
-        if let Some(approved) = approved {
-            crate::qwen4::check_against_approved(approved, &plan)?;
-        }
-        let prepared = blocking(|| adapter.prepare(&plan, sink))?;
+        // Plan and prepare first: a bad request must not stop the model that is running now. It is made under the locks taken above,
+        // and it is made again from scratch for a retry, under that attempt's locks (see the loop).
+        let (mut plan, mut prepared) = self.plan_and_prepare(&*adapter, model, opts, approved, conversions, sink)?;
         let mut spec = adapter.launch_spec(&prepared, &preset, hw);
         let mut notes = adapter.launch_notes(&prepared, hw);
         if let Some(n) = ram_note {
@@ -459,15 +432,41 @@ impl EngineHost {
         *self.running.lock().unwrap() = None;
         let _ = self.supervisor.stop().await;
         let mut started = None;
+        let mut last_error: Option<crate::error::Error> = None;
         let model_file = model.shards.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| model.name.clone());
         for attempt in 0..2 {
             // the progress estimate of the loading bar is worked out from how long loads of this file took before
             self.metrics.set_load_hint(&model_file, model.total_bytes);
-            // The first attempt takes the locks held since before the plan; a retry takes them again (the failed attempt's locks are
-            // already with its exit watcher, and shared locks do not exclude each other).
+            // Every attempt, first and retry alike: hold the shared locks, then refuse a file whose journal still waits for a replay,
+            // then hold the plan to the approved content, and only then use a spec made from those files. A retry takes the locks
+            // again (shared locks do not exclude the failed attempt's, which its exit watcher still owns) before anything is
+            // re-read or re-planned, so maintenance can neither replace a file between the checks and the start nor leave a journal
+            // the start never looks at. Nothing of the previous attempt's plan, preparation or spec is reused.
             let locks = match start_locks.take() {
                 Some(l) => l,
-                None => crate::mtp::start_locks(model)?,
+                None => {
+                    let locks = crate::mtp::start_locks(model)?;
+                    if let Some(why) = crate::mtp::start_refusal(model) {
+                        return Err(crate::error::Error::Unsupported(why));
+                    }
+                    let failure = last_error.as_ref().map(|e| e.to_string()).unwrap_or_default();
+                    let (again_plan, again_prepared) = self.plan_and_prepare(&*adapter, model, opts, approved, conversions, sink)?;
+                    plan = again_plan;
+                    prepared = again_prepared;
+                    match adapter.retry_launch(&prepared, &preset, hw, &failure) {
+                        Some((again, why)) => {
+                            notes.push(why);
+                            spec = again;
+                        }
+                        None => {
+                            return Err(last_error.take().unwrap_or_else(|| crate::error::Error::StartFailed {
+                                reason: "the engine was not started".into(),
+                                log_tail: String::new(),
+                            }))
+                        }
+                    }
+                    locks
+                }
             };
             let tried = match self.supervisor.start(&spec, start, locks).await {
                 Ok(s) => match blocking(|| adapter.warm_up(&spec, start.ready_timeout)) {
@@ -485,21 +484,10 @@ impl EngineHost {
                     break;
                 }
                 Err(e @ crate::error::Error::StartFailed { .. }) if attempt == 0 => {
-                    let Some((again, why)) = adapter.retry_launch(&prepared, &preset, hw, &e.to_string()) else {
-                        self.metrics.engine_error(first_line(&e));
-                        return Err(e);
-                    };
-                    notes.push(why);
-                    spec = again;
+                    // The failed attempt's instance is stopped before the retry takes its locks; whether a retry is possible at all
+                    // is decided at the top of the next attempt, from the fresh plan and the failure that is remembered here.
                     let _ = self.supervisor.stop().await;
-                    // A retry does not start on files that changed while the first attempt was failing: the locks are taken again
-                    // with the identity check above, and a start somebody approved a plan for is held to that content again (which
-                    // re-reads what changed). A file maintenance replaced in between is a plan-input change, not a start on it.
-                    let refreshed = blocking(|| adapter.resolve_inputs(plan.clone(), sink))?;
-                    if let Some(approved) = approved {
-                        crate::qwen4::check_against_approved(approved, &refreshed)?;
-                    }
-                    plan = refreshed;
+                    last_error = Some(e);
                 }
                 Err(e) => {
                     self.metrics.engine_error(first_line(&e));
@@ -573,6 +561,51 @@ impl EngineHost {
         self.gateway.touch_activity();
         self.sync_point("switch.started").await;
         Ok(RunReport { status, spec, explanation_steps: plan.steps, native_messages: native, notes })
+    }
+
+    /// Plans and prepares one start attempt from the files as they are **now**, under the model's shared locks (the caller holds
+    /// them): the plan, the inputs the plan is held to and the prepared launch all name the files that were locked, and a start
+    /// somebody approved a plan for is held to that content before and after the inputs are read. Nothing of a previous attempt is
+    /// reused: a retry calls this again, after it has taken its own locks.
+    fn plan_and_prepare(
+        &self,
+        adapter: &dyn EngineAdapter,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        approved: Option<&InputIdentity>,
+        conversions: Conversions,
+        sink: &dyn Progress,
+    ) -> Result<(crate::types::PrepPlan, crate::types::Prepared)> {
+        let mut plan = adapter.plan(model, opts)?;
+        // A start that is allowed to convert has approved what its plan said, and no more: the executor holds the conversion to the
+        // size the plan names (plus what an interrupted run left, and the folder's small files) and to the free-space reserve. The
+        // desktop's prepare passes the amount the person confirmed on the page; this is the same bound for every other start.
+        if plan.write_cap.is_none() {
+            plan.write_cap = plan.derived.as_ref().filter(|d| d.state == "missing").map(|d| d.needs_bytes.saturating_add(d.written_bytes).saturating_add(crate::convert::CAP_SLACK));
+        }
+        // A restart after an update never starts a conversion nobody approved (the model that ran is not stopped for it either).
+        if conversions == Conversions::SmallRebuildOnly && plan.derived.is_some() && adapter.id() != EngineId::Polystrata {
+            return Err(crate::error::Error::Unsupported(format!(
+                "{} needs converted files that are not there for build {}, and Plinth does not start a conversion as part of an update. Start the model yourself to convert it.",
+                adapter.id().label(),
+                plan.build.build.version
+            )));
+        }
+        // Preparation can run a converter for an hour; it must not hold up the async runtime. Model files Plinth has not hashed
+        // yet are read once first (with progress), and the plan that is carried out is the one made for them.
+        //
+        // A start somebody approved a plan for is held to the files that plan named, under this lock: the host's own plan (made
+        // from the files as they are *now*) must stand for the same content. It is checked before the read below as well, so files
+        // that cannot be the approved ones (no digest names them any more: they were replaced) are refused without being read.
+        if let Some(approved) = approved {
+            crate::qwen4::check_against_approved(approved, &plan)?;
+        }
+        let plan = blocking(|| adapter.resolve_inputs(plan, sink))?;
+        if let Some(approved) = approved {
+            crate::qwen4::check_against_approved(approved, &plan)?;
+        }
+        let prepared = blocking(|| adapter.prepare(&plan, sink))?;
+        Ok((plan, prepared))
     }
 
     /// Updates an engine while this host may be running it.

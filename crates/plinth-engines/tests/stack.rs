@@ -290,7 +290,11 @@ async fn start_up_failures_carry_the_log_tail() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(sup.status().await.is_none());
+    // A crashed instance stays visible until its cleanup has finished and the model's locks are gone (a start checks that); with no
+    // helper process left the cleanup is done at once, and `stop` lets go of the crashed instance for the second part.
+    let st = sup.status().await.expect("the crashed instance stays visible until its cleanup is done");
+    assert!(matches!(st.state, InstanceState::Crashed { .. }), "{:?}", st.state);
+    sup.stop().await.unwrap();
 
     // never becomes ready: times out, kills the process, still returns the log
     let mut b = FakeAdapter::new(&lib, "slow");
@@ -543,20 +547,20 @@ async fn a_failed_job_assignment_returns_only_after_the_engine_is_gone_and_frees
     let held = t.path().join("held-by-engine.bin");
     std::fs::write(&held, b"x").unwrap();
     let mut a = FakeAdapter::new(&lib, "assign-fails");
-    // the engine holds this file closed to everyone while it runs, and says when it holds it
+    // the engine would hold this file closed to everyone while it runs, if it were ever resumed
     a.hold_file = Some(held.clone());
     let model = own_model(t.path());
     let plan = a.plan(&model, &LaunchOptions::default()).unwrap();
     let p = a.prepare(&plan, &NoProgress).unwrap();
     let lock = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
-    // the process starts and takes the file, then the assignment into its job fails: the error must come back only after the engine
-    // has been killed and reaped (the old branch dropped the kill/wait futures and returned at once)
+    // the process is created suspended and its assignment into its job fails: it is never resumed, and the error must come back only
+    // after the cleanup task killed and reaped it and let the model's lock go
     sup.fail_next_job_assign_after(Duration::from_millis(2500));
     let e = sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast(), vec![lock]).await.unwrap_err();
     assert!(e.to_string().contains("assignment"), "{e}");
-    assert!(held.with_extension("ready").is_file(), "the engine never took its file: the test did not exercise a running process");
+    assert!(!held.with_extension("ready").is_file(), "a process that never entered its job was resumed and ran");
     let opened = std::fs::OpenOptions::new().read(true).share_mode(0).open(&held);
-    assert!(opened.is_ok(), "the engine was still running (holding its file) when the error came back: {opened:?}");
+    assert!(opened.is_ok(), "the suspended process was still alive (holding its file) when the error came back: {opened:?}");
     drop(opened);
     assert!(plinth_engines::mtp::maintenance_lock(&model.shards[0]).is_ok(), "the model's lock was not released");
 }
@@ -593,6 +597,57 @@ async fn the_lock_is_held_while_a_helper_of_the_engine_still_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_instance_whose_cleanup_is_unfinished_refuses_the_next_start() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let sup = Arc::new(supervisor::Supervisor::new(lib.clone()));
+    let mut a = FakeAdapter::new(&lib, "crash-with-helper");
+    // the root exits on its own while a helper it started stays in its job, and the terminate keeps failing for a while: the crashed
+    // instance's cleanup (and its model locks) outlives the crash state
+    a.exit_after_ms = Some(1200);
+    a.helper_ms = Some(10_000);
+    let model = own_model(t.path());
+    let plan = a.plan(&model, &LaunchOptions::default()).unwrap();
+    let p = a.prepare(&plan, &NoProgress).unwrap();
+    let lock = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
+    sup.set_cleanup_timeout(Duration::from_millis(300));
+    sup.fail_next_job_terminate_for(Duration::from_millis(3000));
+    sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast(), vec![lock]).await.unwrap();
+    let mut crashed = false;
+    for _ in 0..200 {
+        match sup.status().await.map(|s| s.state) {
+            Some(InstanceState::Crashed { .. }) | Some(InstanceState::CleanupStuck { .. }) => {
+                crashed = true;
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    assert!(crashed, "the crash was never recorded");
+    // a second start must refuse: the crashed instance's helper is still in its job and the model is still locked
+    let b = FakeAdapter::new(&lib, "second");
+    let plan2 = b.plan(&model, &LaunchOptions::default()).unwrap();
+    let p2 = b.prepare(&plan2, &NoProgress).unwrap();
+    let lock2 = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
+    let e = sup.start(&b.launch_spec(&p2, &b.presets()[0], &HardwareFacts::default()), &fast(), vec![lock2]).await.unwrap_err();
+    assert!(e.to_string().contains("still being cleaned up"), "a start ran beside the previous engine's cleanup: {e}");
+    assert!(sup.status().await.is_some(), "the crashed instance was dropped although its cleanup is unfinished");
+    // once the terminate works, the helper is killed, the job empties and the locks go; the crashed instance may then be replaced
+    let mut freed = false;
+    for _ in 0..400 {
+        if plinth_engines::mtp::maintenance_lock(&model.shards[0]).is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(freed, "the crashed instance's cleanup never let the model go");
+    let lock3 = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
+    sup.start(&b.launch_spec(&p2, &b.presets()[0], &HardwareFacts::default()), &fast(), vec![lock3]).await.unwrap();
+    sup.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dropping_the_start_future_still_cleans_up_and_releases_the_model() {
     let t = tempfile::tempdir().unwrap();
     let lib = Library::new(t.path().join("lib"));
@@ -610,9 +665,57 @@ async fn dropping_the_start_future_still_cleans_up_and_releases_the_model() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     task.abort();
     let _ = task.await;
-    // the exit watcher (spawned with the process) owns the child, the job and the locks, not the start call: stopping the instance
-    // still reaps the process and lets go of the model
-    let _ = sup.stop().await;
+    // the drop guard of the start told the cleanup task to stop the instance: nobody calls `stop` here, and the instance must leave
+    // `Starting` and let the model go on its own
+    let mut freed = false;
+    let mut left_starting = false;
+    for _ in 0..400 {
+        if !matches!(sup.status().await.map(|s| s.state), Some(InstanceState::Starting)) {
+            left_starting = true;
+        }
+        if plinth_engines::mtp::maintenance_lock(&model.shards[0]).is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(freed, "the locks of a cancelled start were never released");
+    assert!(left_starting, "the instance stayed in Starting after the start call was dropped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_cannot_be_queried_keeps_the_locks_and_says_so_until_it_answers_again() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let sup = Arc::new(supervisor::Supervisor::new(lib.clone()));
+    let mut a = FakeAdapter::new(&lib, "query-fails");
+    // the engine exits on its own; the job's process count fails for a while, which must read as "not empty"
+    a.exit_after_ms = Some(1200);
+    let model = own_model(t.path());
+    let plan = a.plan(&model, &LaunchOptions::default()).unwrap();
+    let p = a.prepare(&plan, &NoProgress).unwrap();
+    let lock = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
+    sup.fail_next_job_query_for(Duration::from_millis(3000));
+    sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast(), vec![lock]).await.unwrap();
+    // the root exits; the query fails, so the cleanup reports the instance as stuck and does not let the model go
+    let mut state = None;
+    for _ in 0..200 {
+        state = sup.status().await.map(|s| s.state);
+        if matches!(state, Some(InstanceState::CleanupStuck { .. })) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    match &state {
+        Some(InstanceState::CleanupStuck { active, since }) => {
+            assert_eq!(*active, None, "a failing query must be reported as unknown, not as a count");
+            assert!(!since.is_empty());
+        }
+        other => panic!("the stuck cleanup was not reported: {other:?}"),
+    }
+    let e = plinth_engines::mtp::maintenance_lock(&model.shards[0]).unwrap_err();
+    assert!(e.to_string().contains("in use"), "{e}");
+    // once the query answers again, the job is empty and the locks are let go
     let mut freed = false;
     for _ in 0..200 {
         if plinth_engines::mtp::maintenance_lock(&model.shards[0]).is_ok() {
@@ -621,7 +724,111 @@ async fn dropping_the_start_future_still_cleans_up_and_releases_the_model() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(freed, "the locks of a cancelled start were never released");
+    assert!(freed, "the locks were not released after the query answered again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_terminate_fails_is_retried_past_the_timeout_and_only_then_release_the_locks() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let sup = Arc::new(supervisor::Supervisor::new(lib.clone()));
+    let mut a = FakeAdapter::new(&lib, "stuck-helper");
+    // the root exits, its helper stays in the job, and the first terminates fail: the cleanup must keep the locks and keep trying
+    a.exit_after_ms = Some(1200);
+    a.helper_ms = Some(10_000);
+    let model = own_model(t.path());
+    let plan = a.plan(&model, &LaunchOptions::default()).unwrap();
+    let p = a.prepare(&plan, &NoProgress).unwrap();
+    let lock = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
+    sup.set_cleanup_timeout(Duration::from_millis(300));
+    sup.fail_next_job_terminate_for(Duration::from_millis(2500));
+    sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast(), vec![lock]).await.unwrap();
+    let mut state = None;
+    for _ in 0..200 {
+        state = sup.status().await.map(|s| s.state);
+        if matches!(state, Some(InstanceState::CleanupStuck { .. })) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(matches!(state, Some(InstanceState::CleanupStuck { .. })), "the stuck cleanup was not reported: {state:?}");
+    // past the timeout, with the helper still alive and the terminate still failing, the model stays locked
+    let e = plinth_engines::mtp::maintenance_lock(&model.shards[0]).unwrap_err();
+    assert!(e.to_string().contains("in use"), "{e}");
+    // when the terminate starts working the helper is killed and the job empties; only then are the locks let go
+    let mut freed = false;
+    for _ in 0..400 {
+        if plinth_engines::mtp::maintenance_lock(&model.shards[0]).is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(freed, "the locks were not released after the job finally emptied");
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_dropped_during_the_assign_failure_cleanup_releases_the_locks_only_after_the_child_exited() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let sup = Arc::new(supervisor::Supervisor::new(lib.clone()));
+    let a = FakeAdapter::new(&lib, "assign-fails-cancel");
+    let model = own_model(t.path());
+    let plan = a.plan(&model, &LaunchOptions::default()).unwrap();
+    let p = a.prepare(&plan, &NoProgress).unwrap();
+    let spec = a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default());
+    let lock = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
+    // the child is created suspended and the assignment into its job is made to fail after 1.5 s
+    sup.fail_next_job_assign_after(Duration::from_millis(1500));
+    let s2 = sup.clone();
+    let task = tokio::spawn(async move { s2.start(&spec, &fast(), vec![lock]).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    task.abort();
+    let _ = task.await;
+    // the start is gone but its cleanup task owns the child and the model's locks: the suspended process is not resumed, and the
+    // locks are still held while the assignment is still being attempted
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let e = plinth_engines::mtp::maintenance_lock(&model.shards[0]).unwrap_err();
+    assert!(e.to_string().contains("in use"), "the locks were dropped before the child was reaped: {e}");
+    // after the fail hook returns, the task kills and waits for the suspended process and only then lets the locks go
+    let mut freed = false;
+    for _ in 0..400 {
+        if plinth_engines::mtp::maintenance_lock(&model.shards[0]).is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(freed, "the locks of a start dropped during the assign failure were never released");
+    assert!(sup.engine_pids().is_empty(), "a process of the failed start is still in the job");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journal_that_appeared_between_attempts_refuses_the_retry() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, _base) = host(t.path(), local_cfg()).await;
+    let mut a = FakeAdapter::new(&h.library, "retry-journal");
+    // the first attempt fails after a successful start and leaves a journal on the model, as a cross-process maintenance job that
+    // wrote one after the first attempt's own journal check would; a retry would be possible, but it must refuse before planning
+    a.fail_first_warm_up = true;
+    a.journal_on_first_failure = true;
+    a.retry_input_change = Some(Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    let model = own_model(t.path());
+    let e = h
+        .switch_to(
+            Arc::new(a),
+            &model,
+            &LaunchOptions::default(),
+            PresetId::Balanced,
+            &HardwareFacts::default(),
+            &fast(),
+            &NoProgress,
+        )
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("journal"), "the retry started although a journal waited for a replay: {e}");
+    assert!(h.supervisor.status().await.is_none(), "nothing may be left running after the refusal");
 }
 
 #[tokio::test(flavor = "multi_thread")]

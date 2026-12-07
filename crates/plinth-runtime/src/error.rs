@@ -27,6 +27,10 @@ pub enum Error {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    /// A refusal with the sentence the person should read (a model in use, a path that kept changing).
+    #[error("{0}")]
+    Unsupported(String),
+
     #[error("settings error: {0}")]
     Settings(String),
 
@@ -67,6 +71,15 @@ pub enum Error {
     Budget(#[from] crate::budget::BudgetError),
 }
 
+impl From<crate::filelock::LockError> for Error {
+    fn from(e: crate::filelock::LockError) -> Self {
+        match e {
+            crate::filelock::LockError::Io { path, source } => Error::Io { path, source },
+            crate::filelock::LockError::Refused(m) => Error::Unsupported(m),
+        }
+    }
+}
+
 impl Error {
     pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Error::Io { path: path.into(), source }
@@ -88,6 +101,7 @@ impl plinth_core::msg::HasCode for Error {
             Error::Core(c) => c.coded(),
             Error::Json { path, source } => Coded::new(C::JsonUnreadable).path("path", path).with("detail", source.to_string()),
             Error::InvalidRequest(m) => Coded::new(C::InvalidRequest).with("detail", m.clone()),
+            Error::Unsupported(m) => Coded::new(C::Unsupported).with("detail", m.clone()),
             Error::Settings(m) => Coded::new(C::SettingsInvalid).with("detail", m.clone()),
             Error::RemoteRevokeUnwritten(_) => Coded::new(C::RemoteRevokeUnwritten),
             Error::InsufficientSpace { dir, needed, available } => {

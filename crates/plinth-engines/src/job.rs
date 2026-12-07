@@ -205,6 +205,9 @@ mod imp {
         watcher: Option<std::thread::JoinHandle<()>>,
         /// For tests: the next assignment waits this long and fails.
         fail_assign: Option<std::time::Duration>,
+        /// For tests: the query (and the terminate) fail until these instants.
+        query_failure_until: Option<std::time::Instant>,
+        terminate_failure_until: Option<std::time::Instant>,
     }
 
     // SAFETY: a job handle is a kernel object handle, usable from any thread.
@@ -245,7 +248,7 @@ mod imp {
                     return Err(e);
                 }
                 let shared = Arc::new(Shared { limits, failure: Default::default() });
-                let mut me = Self { h, shared, port: std::ptr::null_mut(), watcher: None, fail_assign: None };
+                let mut me = Self { h, shared, port: std::ptr::null_mut(), watcher: None, fail_assign: None, query_failure_until: None, terminate_failure_until: None };
                 if limits.is_some() {
                     // a failure here drops `me`, which closes the job
                     me.start_watcher()?;
@@ -396,12 +399,30 @@ mod imp {
             job_pids(self.h)
         }
 
-        /// Kills every process in the job now.
-        pub fn terminate(&self) {
-            // SAFETY: valid job handle.
-            unsafe {
-                TerminateJobObject(self.h, 1);
+        /// Kills every process in the job now. A failure is returned, never hidden: the caller keeps the model's locks and tries
+        /// again instead of taking "nothing was killed" for "nothing is running".
+        pub fn terminate(&self) -> std::io::Result<()> {
+            if self.terminate_failure_until.is_some_and(|until| std::time::Instant::now() < until) {
+                return Err(std::io::Error::other("TerminateJobObject was made to fail for a test"));
             }
+            // SAFETY: valid job handle.
+            let ok = unsafe { TerminateJobObject(self.h, 1) };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        /// For tests: every query call fails until this time has passed.
+        #[doc(hidden)]
+        pub fn fail_query_for_tests(&mut self, age: std::time::Duration) {
+            self.query_failure_until = Some(std::time::Instant::now() + age);
+        }
+
+        /// For tests: every terminate call fails until this time has passed.
+        #[doc(hidden)]
+        pub fn fail_terminate_for_tests(&mut self, age: std::time::Duration) {
+            self.terminate_failure_until = Some(std::time::Instant::now() + age);
         }
 
         /// For tests: the next [`assign`](Self::assign) waits `delay` and fails, as if the process could not be joined to its job.
@@ -412,7 +433,10 @@ mod imp {
 
         /// How many processes the job holds right now, as the kernel accounts for them: 0 when every engine process - the root and
         /// any helper it spawned - has gone. The supervisor holds a model's locks until this is 0.
-        pub fn active_processes(&self) -> u32 {
+        pub fn active_processes(&self) -> std::io::Result<u32> {
+            if self.query_failure_until.is_some_and(|until| std::time::Instant::now() < until) {
+                return Err(std::io::Error::other("QueryInformationJobObject was made to fail for a test"));
+            }
             let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
             let mut len = 0u32;
             // SAFETY: a valid job handle, and `info` is a sized out parameter this call fills.
@@ -426,14 +450,14 @@ mod imp {
                 )
             };
             if ok == 0 {
-                return 0;
+                return Err(std::io::Error::last_os_error());
             }
-            info.ActiveProcesses
+            Ok(info.ActiveProcesses)
         }
     }
 
     /// Lets a process that was created suspended run: its one thread is resumed.
-    fn resume_process(pid: u32) -> std::io::Result<()> {
+    pub fn resume_process(pid: u32) -> std::io::Result<()> {
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
         use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
         // SAFETY: plain FFI calls; every handle opened here is closed here.
@@ -492,13 +516,16 @@ mod imp {
     pub struct JobObject {
         /// For tests: the next assignment waits this long and fails.
         fail_assign: Option<std::time::Duration>,
+        /// For tests: the query (and the terminate) fail until these instants.
+        query_failure_until: Option<std::time::Instant>,
+        terminate_failure_until: Option<std::time::Instant>,
     }
     impl JobObject {
         pub fn new() -> std::io::Result<Self> {
-            Ok(Self { fail_assign: None })
+            Ok(Self { fail_assign: None, query_failure_until: None, terminate_failure_until: None })
         }
         pub fn with_memory_limits(_limits: super::MemoryLimits) -> std::io::Result<Self> {
-            Ok(Self { fail_assign: None })
+            Ok(Self { fail_assign: None, query_failure_until: None, terminate_failure_until: None })
         }
         /// For tests: the next [`assign`](Self::assign) waits `delay` and fails.
         #[doc(hidden)]
@@ -527,13 +554,31 @@ mod imp {
         pub fn spawn(&self, cmd: &mut Command, _creation_flags: u32) -> Result<Child, SpawnError> {
             cmd.spawn().map_err(SpawnError::Start)
         }
-        pub fn terminate(&self) {}
+        /// For tests: every query call fails until this time has passed.
+        #[doc(hidden)]
+        pub fn fail_query_for_tests(&mut self, age: std::time::Duration) {
+            self.query_failure_until = Some(std::time::Instant::now() + age);
+        }
+        /// For tests: every terminate call fails until this time has passed.
+        #[doc(hidden)]
+        pub fn fail_terminate_for_tests(&mut self, age: std::time::Duration) {
+            self.terminate_failure_until = Some(std::time::Instant::now() + age);
+        }
+        pub fn terminate(&self) -> std::io::Result<()> {
+            if self.terminate_failure_until.is_some_and(|until| std::time::Instant::now() < until) {
+                return Err(std::io::Error::other("TerminateJobObject was made to fail for a test"));
+            }
+            Ok(())
+        }
         pub fn pids(&self) -> Vec<u32> {
             Vec::new()
         }
         /// Nothing to account for without a job object: the direct child is what this platform tracks (see the Windows job above).
-        pub fn active_processes(&self) -> u32 {
-            0
+        pub fn active_processes(&self) -> std::io::Result<u32> {
+            if self.query_failure_until.is_some_and(|until| std::time::Instant::now() < until) {
+                return Err(std::io::Error::other("QueryInformationJobObject was made to fail for a test"));
+            }
+            Ok(0)
         }
     }
 }
@@ -559,6 +604,9 @@ impl std::fmt::Display for SpawnError {
 impl std::error::Error for SpawnError {}
 
 pub use imp::JobObject;
+#[cfg(windows)]
+#[doc(hidden)]
+pub use imp::resume_process;
 
 /// Whether a process id is still running. Windows asks the process object (`GetExitCodeProcess`); elsewhere there is no job object and
 /// the supervisor's watcher is the check, so this answers `true` and never refuses a start.
@@ -616,7 +664,7 @@ mod tests {
         let mut child = Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
         let job = JobObject::new().unwrap();
         job.assign(child.as_raw_handle()).unwrap();
-        job.terminate();
+        job.terminate().unwrap();
         let t = Instant::now();
         while child.try_wait().unwrap().is_none() {
             assert!(t.elapsed() < Duration::from_secs(5));
@@ -631,7 +679,7 @@ mod tests {
         assert!(job.pids().is_empty());
         job.assign(child.as_raw_handle()).unwrap();
         assert_eq!(job.pids(), vec![child.id()]);
-        job.terminate();
+        job.terminate().unwrap();
         let _ = child.wait();
     }
 
@@ -847,7 +895,7 @@ mod tests {
                 worst = Some((t.elapsed(), bad));
             }
         }
-        job.terminate();
+        job.terminate().unwrap();
         let _ = child.wait();
         assert!(most_members >= 1);
         assert!(worst.is_none(), "a member of the job lost its ceiling: {worst:?}");

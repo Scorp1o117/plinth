@@ -673,7 +673,7 @@ fn a_start_and_a_maintenance_never_hold_the_same_file_together() {
     assert_eq!(maint.kind(), LockKind::Maintenance);
     // a start is refused while maintenance holds it
     let e = start_lock(&f.path).unwrap_err();
-    assert!(e.to_string().contains("being upgraded"), "{e}");
+    assert!(e.to_string().contains("being replaced"), "{e}");
     drop(maint);
     assert!(start_lock(&f.path).is_ok(), "the lock is released with the guard");
     // the model-level entry the host uses takes one shared lock per shard
@@ -744,7 +744,7 @@ fn a_lock_holds_across_processes_in_both_directions() {
     // and a maintenance in another process refuses this process's start
     let mut child = spawn_lock_holder(&external, "maintenance");
     let e = start_lock(&external).unwrap_err();
-    assert!(e.to_string().contains("being upgraded"), "{e}");
+    assert!(e.to_string().contains("being replaced"), "{e}");
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -762,7 +762,7 @@ fn the_same_file_through_a_hard_link_or_another_library_has_one_lock() {
     drop(start);
     let maint = maintenance_lock(&link).unwrap();
     let e = start_lock(&f.path).unwrap_err();
-    assert!(e.to_string().contains("being upgraded"), "{e}");
+    assert!(e.to_string().contains("being replaced"), "{e}");
     drop(maint);
     // and the path goes through another library, which makes no difference
     let other_lib = tempfile::tempdir().unwrap();
@@ -848,7 +848,7 @@ fn a_lock_taken_while_the_path_is_replaced_locks_the_file_the_path_names_now() {
     let new_identity = identity_of(&replacement).unwrap();
     assert_ne!(old_identity, new_identity, "a new file is a new identity");
     let pause = std::sync::Arc::new(test_hooks::Pause::default());
-    test_hooks::pause_next_acquire(pause.clone());
+    test_hooks::pause_next_acquire(&f.path, pause.clone());
     let path = f.path.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let t = std::thread::spawn(move || {
