@@ -974,6 +974,9 @@ struct Prepared {
     opts: LaunchOptions,
     preset: PresetId,
     hw: HardwareFacts,
+    /// A preview (`--dry-run`) reads the hardware without starting a program; this says what it could not read and what a real start
+    /// would probe instead. `None` for a real start, which reads everything with [`HardwareFacts::probe_basic`].
+    hw_preview: Option<plinth_engines::PreviewProbe>,
     /// Model-scope warnings shown before the start; the engine decides whether it can run the model.
     warnings: Vec<String>,
     /// A preview (`--dry-run`) of an engine with no build in the library: the build a real start would import. Nothing is imported.
@@ -985,7 +988,11 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     let preset: PresetId = parse_word(&args.preset)?;
     let ad = args.lib.adapter_for(engine)?;
     let adapter = ad.dynamic();
-    let hw = HardwareFacts::probe_basic();
+    // A preview starts no program at all, the hardware probe included: it reads the memory from the operating system and the card from
+    // the NVIDIA driver's own library (NVML, in this process), and reports in its output which facts were left out and which probe a real
+    // start would run for them. A real start keeps the full probe (`nvidia-smi`), which is the same answer. See `preview_run`.
+    let hw_preview = if args.print_only { Some(HardwareFacts::probe_without_processes()) } else { None };
+    let hw = hw_preview.as_ref().map_or_else(HardwareFacts::probe_basic, |p| p.facts.clone());
     let is_pack = args.gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     let model = if is_pack { plinth_engines::strata::native_model(&args.gguf)? } else { ModelFiles::from_gguf(&args.gguf)? };
     // Say plainly, before anything is imported or started, what this engine was verified with. A model outside that
@@ -1025,7 +1032,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         build: if would_import.is_some() { None } else { named_build(&adapter.installed(), engine, args.build.as_deref())? },
         ..Default::default()
     };
-    Ok(Prepared { adapter: ad, model, opts, preset, hw, warnings, would_import })
+    Ok(Prepared { adapter: ad, model, opts, preset, hw, hw_preview, warnings, would_import })
 }
 
 /// The id `plinth models list` prints for a model file in the library (`owner/repo/revision/file.gguf`), when it is one.
@@ -1064,10 +1071,13 @@ pub fn run_model(args: RunArgs) -> Res<u8> {
     rt.block_on(run_async(args, p, security))
 }
 
-/// `plinth run --dry-run` (`--print-only`): what a start would do, and nothing written, converted or run. It never imports a build and
-/// never reads model files to hash them. For a plan with nothing left to make it looks the files up read-only (`prepared_readonly`,
-/// which runs no program and creates no folder); a plan with a conversion left, or with files that are not there, is reported as not
-/// ready. The command line is decided without the engine's own device probe, and the output says which values a real start probes.
+/// `plinth run --dry-run` (`--print-only`): what a start would do, and nothing written, converted or run — no program of an engine and
+/// no hardware probe either: the memory is read from the operating system and the graphics card from the NVIDIA driver's own library, and
+/// the output says which hardware facts were left out and which probe a real start would run for them (`hardware`). It never imports a
+/// build and never reads model files to hash them. For a plan with nothing left to make it looks the files up read-only
+/// (`prepared_readonly`, which runs no program and creates no folder); a plan with a conversion left, or with files that are not there, is
+/// reported as not ready. The command line is decided without the engine's own device probe, and the output says which values a real start
+/// probes.
 fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
     let a = p.adapter.dynamic();
     let lib = p.adapter.library();
@@ -1076,10 +1086,17 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
     let engine = a.id();
     let estimate = plinth_engines::write_estimate::preview(&lib, engine, &p.model).map(|e| json!({ "bytes": e.bytes, "exact": e.exact }));
     let mut steps: Vec<String> = Vec::new();
+    // the hardware this preview read without starting a program, and what it could not read
+    let unknown = p.hw_preview.as_ref().map(|h| h.unknown.clone()).unwrap_or_default();
     // what a real start finds out by running the engine's own program (a device probe), which a preview does not run
     let mut would_probe: Vec<String> = Vec::new();
     let mut body = json!({
         "dry_run": true, "writes_nothing": true, "model": model, "engine": engine.as_str(), "preset": p.preset.as_str(), "warnings": p.warnings,
+        "hardware": p.hw_preview.as_ref().map(|h| json!({
+            "preview": true, "started_a_program": false, "gpu_read": h.gpu_read,
+            "gpus": h.facts.gpus, "ram_total_bytes": h.facts.ram_total_bytes, "ram_free_bytes": h.facts.ram_free_bytes,
+            "unknown": h.unknown, "probed_by_a_real_start": [plinth_engines::NVIDIA_SMI_QUERY],
+        })),
         "ready": false, "import": null, "derived": null, "inputs": null, "estimate": estimate,
         "explain": [], "notes": [], "would_probe": [], "command_line": null, "bat": null, "files": [],
     });
@@ -1154,6 +1171,18 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
     }
     for s in &steps {
         println!("  - {s}");
+    }
+    // Say plainly that no program was started for the hardware either, and which facts that left out (and what a real start runs for them).
+    if let Some(h) = &p.hw_preview {
+        let read = match (h.gpu_read, h.facts.gpus.is_empty()) {
+            (true, true) => "the memory, and the graphics card (NVIDIA's driver library reports none on this PC)",
+            (true, false) => "the memory and the graphics card, through NVIDIA's driver library in this process",
+            (false, _) => "the memory",
+        };
+        println!("  hardware in a preview: read {read}; no program was started");
+        for u in &unknown {
+            println!("  ! not read here: {u}");
+        }
     }
     match &launch {
         Some((cmd, bat, files, explain, notes)) => {
