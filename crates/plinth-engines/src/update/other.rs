@@ -1501,6 +1501,7 @@ fn run_probe(exe: &Path, args: &[&str], extra: &[PathBuf], log_dir: &Path, name:
     path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
     let path = std::env::join_paths(path).map_err(|e| e.to_string())?;
     let (so, se) = (log_dir.join(format!("{name}.stdout.log")), log_dir.join(format!("{name}.stderr.log")));
+    plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .env("PATH", path)

@@ -789,6 +789,7 @@ mod tests {
 
     fn test_python() -> Option<String> {
         let candidates = std::env::var("PLINTH_TEST_PYTHON").ok().into_iter().chain(["python".to_string(), "python3".to_string()]);
+        plinth_runtime::dialogs::no_system_error_dialogs();
         candidates.into_iter().find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).starts_with("Python 3")))
     }
 

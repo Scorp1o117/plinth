@@ -190,6 +190,7 @@ pub fn run(o: &SmokeOptions<'_>) -> SmokeReport {
         args.extend(["-ngl".into(), if o.backend == Backend::Cpu { "0".into() } else { "99".into() }]);
     }
     let mut cmd = Command::new(o.exe);
+    plinth_runtime::dialogs::no_system_error_dialogs();
     cmd.args(&args).current_dir(std::env::temp_dir()).stdin(Stdio::null()).stdout(out_f).stderr(err_f);
     #[cfg(windows)]
     {

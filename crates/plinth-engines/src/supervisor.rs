@@ -148,6 +148,9 @@ impl Supervisor {
             let stdout = std::fs::File::create(run_dir.join("stdout.log")).at(run_dir.join("stdout.log"))?;
             let stderr = std::fs::File::create(run_dir.join("stderr.log")).at(run_dir.join("stderr.log"))?;
             let mut cmd = Command::new(&spec.command);
+            // An engine command that is not a program (a wrong interpreter path in the build) must fail the start, never wait on
+            // a Windows message box: the box blocks `CreateProcessW` and, behind std's start lock, every other program start.
+            plinth_runtime::dialogs::no_system_error_dialogs();
             cmd.args(&spec.args)
                 .envs(&spec.env)
                 .current_dir(&spec.cwd)

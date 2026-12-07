@@ -995,6 +995,7 @@ mod native_tokenizer_tests {
             candidates.push(p);
         }
         candidates.extend(["python".to_string(), "py".to_string()]);
+        plinth_runtime::dialogs::no_system_error_dialogs();
         candidates.into_iter().find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)).map(PathBuf::from)
     }
 

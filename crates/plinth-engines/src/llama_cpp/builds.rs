@@ -90,6 +90,7 @@ fn backend_of(dir: &Path) -> Backend {
 
 /// Runs `llama-server --version` with a timeout and returns (build number, commit).
 pub(crate) fn read_version(exe: &Path) -> Option<(String, Option<String>)> {
+    plinth_runtime::dialogs::no_system_error_dialogs();
     let mut child = Command::new(exe)
         .arg("--version")
         .current_dir(std::env::temp_dir())
