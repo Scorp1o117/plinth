@@ -15,13 +15,16 @@
 //! * The ledger counts bytes *written*, not bytes still on disk. A download that is paused or
 //!   fails keeps its partial file and its bytes stay counted. Bytes that leave the disk are given
 //!   back only when Plinth deletes them itself **and** the ledger charged them: the ledger keeps a
-//!   record of every path it charged (a blob a download put in the store, the folder a conversion
-//!   wrote), and a cleanup gives back only the charged bytes of paths it really deleted. Files that
-//!   were in the library before the ledger existed, or that something else put there, are never
-//!   given back. A step that fails calls [`Tally::refund`], which also drops what that step charged;
-//!   a cleanup through Plinth (the desktop's cache page) calls [`Budget::give_back_deleted`]. When
-//!   Plinth renames a charged folder (a finished conversion's `….partial` folder becomes its
-//!   final folder) the record follows it in one ledger write ([`Budget::rename_charged`]). A path
+//!   record of every path it charged (the partial file of a download, the folder a conversion
+//!   wrote), and a cleanup gives back only the charged bytes of paths it really deleted. A write
+//!   charges the path it writes, so the record of a file holds exactly the bytes this ledger
+//!   charged for it: a resumed download adds only the bytes it writes to the record an earlier run
+//!   left on the same partial file, bytes that were on disk before the ledger existed have no
+//!   record, and the record follows the file when Plinth renames it onto its destination
+//!   ([`Budget::rename_charged`], or [`Tally::rename_charged`] through the writing step's meter).
+//!   A step that fails gives back only what it really deleted, and only what was charged to that
+//!   path; a cleanup through Plinth (the desktop's cache page) calls [`Budget::give_back_deleted`].
+//!   A path
 //!   that disappears without Plinth deleting it keeps its charge: the ledger cannot tell what
 //!   happened to those bytes, the refusal still speaks of the total, and the cleanup reply names
 //!   the record once ([`Budget::dead_records`]). A folder the user deletes in Explorer is not
@@ -36,7 +39,8 @@
 //! * One budget per library (the ledger sits in the library root). The total is cumulative over
 //!   all runs, not per run and not per file.
 //! * Counted: model downloads, pinned asset downloads (engine builds, tools), unpacking of
-//!   archives, output of conversions, and engine updates (download and unpack).
+//!   archives, output of conversions, the native Basalt pack (its 34.4 GB download, or the 4.17 GB
+//!   patch and the pack it rebuilds) and engine updates (download and unpack).
 //!
 //! ## What it does not cover
 //!
@@ -247,26 +251,6 @@ impl Budget {
             l.charged.remove(&to_key);
             l.charged.insert(to_key.clone(), bytes);
             (bytes, true)
-        })
-    }
-
-    /// Records that `bytes` a finished step already added to the total belong to `path` (the native pack's download: the
-    /// blocking downloader adds the bytes through its own meter, which is gone by the time the caller learns where the file
-    /// landed, so there is no meter left to call [`Tally::charge_path`] on). The record never exceeds what the ledger counts
-    /// for that path (the same clamp as a meter's charges), so a later refund cannot give back more than was charged, and
-    /// nothing is recorded for a path whose bytes the ledger does not hold. Returns the bytes recorded (0 when none).
-    pub fn record_charged(&self, path: &Path, bytes: u64) -> Result<u64, BudgetError> {
-        if bytes == 0 || !self.path.exists() {
-            return Ok(0);
-        }
-        let Some(key) = self.key_of(path) else { return Ok(0) };
-        let mut charges = BTreeMap::new();
-        charges.insert(key.clone(), bytes);
-        self.with_ledger(true, |l| {
-            let before = l.charged.get(&key).copied().unwrap_or(0);
-            add_charges(l, &charges);
-            let after = l.charged.get(&key).copied().unwrap_or(0);
-            (after.saturating_sub(before), true)
         })
     }
 
@@ -979,33 +963,6 @@ mod tests {
         assert_eq!(r.bytes, 100);
         assert_eq!(b.used().unwrap(), 50);
         assert_eq!(b.dead_records().unwrap().count, 1, "the dead one is still there");
-    }
-
-    /// A step whose bytes another component added (the native pack's download, behind the blocking downloader whose meter is gone
-    /// by the time the caller knows where the file landed) records where they went afterwards: the record never exceeds what the
-    /// ledger counts, a cleanup gives it back once, and nothing is invented for bytes the ledger does not hold.
-    #[test]
-    fn a_record_made_after_the_step_attributes_bytes_the_ledger_already_counts() {
-        let d = lib();
-        let b = Budget::new(d.path(), 10_000);
-        let pack = d.path().join("official/basalt/native.basalt");
-        std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
-        std::fs::write(&pack, b"ab").unwrap();
-        {
-            // the downloader's meter: the bytes go into the total and no path is recorded with them
-            let m = b.begin("download native.basalt", 800).unwrap();
-            m.wrote(800).unwrap();
-        }
-        assert_eq!(b.used().unwrap(), 800);
-        assert!(b.charged_paths().unwrap().is_empty(), "the downloader's meter records no path");
-        assert_eq!(b.record_charged(&pack, 800).unwrap(), 800);
-        assert_eq!(b.charged_paths().unwrap(), vec![("official/basalt/native.basalt".to_string(), 800)]);
-        assert_eq!(b.used().unwrap(), 800, "recording where bytes went adds none");
-        assert_eq!(b.record_charged(&pack, 800).unwrap(), 0, "a record never exceeds what is counted");
-        assert_eq!(b.charged_paths().unwrap().len(), 1, "and it does not grow the record either");
-        let r = b.give_back_deleted(&[Deleted { path: pack.clone(), freed: 800 }], "cache cleanup").unwrap();
-        assert_eq!((r.bytes, b.used().unwrap()), (800, 0));
-        assert_eq!(b.give_back_deleted(&[Deleted { path: pack, freed: 800 }], "cache cleanup").unwrap().bytes, 0, "nothing twice");
     }
 
     #[test]

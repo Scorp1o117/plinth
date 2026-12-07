@@ -274,8 +274,9 @@ These hold for every command and cannot be switched off from the command line.
 - **`PLINTH_MAX_NEW_BYTES`** is a hard cap on new bytes one library may add, counted over all its runs (a plain number of bytes such as `5000000000`; `5GB` is rejected, never read as "no limit"). A download,
   an engine install or update, or a conversion that would pass it is refused before it starts (exit 2, `budget_exceeded`).
   The desktop app reads the same number with the same meaning, from `<library>/.budget.json`, which also records the paths
-  Plinth charged (the store blob of a download, the folder of a conversion, the native Basalt pack and the patch it was built
-  from). Bytes are given back only for a charged path that
+  Plinth charged (the partial file of a download and, once it lands, the store blob it became; the folder of a conversion; the
+  native Basalt pack and the patch it was built from). The record of a file holds exactly the bytes the ledger charged for it,
+  so a resumed download records (and later gives back) only the bytes it wrote. Bytes are given back only for a charged path that
   Plinth itself deletes and that really leaves the disk (the cache page's cleanup, or a failed step that deletes its output); a
   file that was in the library before the ledger existed, an untracked store temp file, or anything else this ledger never
   charged frees space but gives no room back. Bytes deleted in Explorer are not noticed, so a refusal says to delete that ledger

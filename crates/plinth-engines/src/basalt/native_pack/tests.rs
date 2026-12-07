@@ -485,6 +485,81 @@ fn the_patch_route_records_the_pack_and_gives_the_patch_back_when_it_is_deleted(
     assert!(!lib.downloads_dir().join("basalt-p3-delta.bin").exists());
 }
 
+/// A downloader that behaves like the real one for an asset resumed from a part written before the ledger: it writes the file and
+/// charges only the bytes this run wrote (the real downloader leaves that record on its part file and moves it to the destination).
+struct ResumedPatch {
+    budget: Budget,
+    charged: u64,
+    body: Vec<u8>,
+}
+
+impl Downloader for ResumedPatch {
+    fn download(&self, req: &DownloadRequest, _: &dyn Progress) -> crate::error::Result<()> {
+        let m = self.budget.begin("download the Basalt patch", self.charged).unwrap();
+        m.wrote(self.charged).unwrap();
+        m.charge_path(&req.dest, self.charged).unwrap();
+        drop(m); // finish: the bytes and their record reach the ledger
+        if let Some(p) = req.dest.parent() {
+            std::fs::create_dir_all(p).map_err(|e| crate::error::Error::Io { path: p.to_path_buf(), source: e })?;
+        }
+        std::fs::write(&req.dest, &self.body).map_err(|e| crate::error::Error::Io { path: req.dest.clone(), source: e })?;
+        Ok(())
+    }
+}
+
+/// A patch download that was resumed from a part written before the ledger charged only what this run wrote: deleting the patch
+/// after the pack is built gives back exactly that, and the rest of the file was never charged and is never refunded.
+#[test]
+fn a_patch_download_that_charged_part_of_it_is_given_back_for_that_part_only() {
+    let s = small();
+    let (_t, lib) = lib_with_base(&s);
+    let plan = plan_with(&s.spec, &lib, None, true, &NoProgress).unwrap();
+    assert!(matches!(plan.route, Route::Patch { .. }));
+    let budget = Budget::new(lib.root(), 1 << 30);
+    let charged = s.patch.len() as u64 / 2;
+    let d = ResumedPatch { budget: budget.clone(), charged, body: s.patch.clone() };
+    get(&lib, &plan, &d, None, &Limits::capped(s.spec.size).with_budget(Some(budget.clone())), &NoProgress).unwrap();
+    // with a record of the whole patch size this would be pack minus half the patch
+    assert_eq!(budget.used().unwrap(), s.pack.len() as u64, "only the rebuilt pack stays counted");
+    assert_eq!(budget.charged_paths().unwrap(), vec![("official/basalt/native.basalt".to_string(), s.pack.len() as u64)]);
+    assert_eq!(budget.dead_records().unwrap().count, 0);
+    assert!(!lib.downloads_dir().join("basalt-p3-delta.bin").exists());
+}
+
+/// A partial that cannot be deleted still holds its bytes: nothing is given back for it and its record stays, so a byte is never
+/// counted as gone while it is still on disk (and a later delete or cleanup gives it back once).
+#[cfg(windows)]
+#[test]
+fn a_partial_that_could_not_be_deleted_keeps_its_bytes_and_its_record() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let patch = patch_for(src, dst, &[(0, 16)]);
+    let (t, _s, _p, d) = files(src, &patch);
+    let budget = Budget::new(t.path(), 10_000);
+    let limits = roomy().with_budget(Some(budget.clone()));
+    let partial = partial_path(&d);
+    std::fs::write(&partial, vec![0u8; 16]).unwrap();
+    {
+        // the run that wrote into the partial, and what its meter charged for it
+        let m = budget.begin("basalt native pack", 16).unwrap();
+        m.wrote(16).unwrap();
+        m.charge_path(&partial, 16).unwrap();
+    }
+    // an open handle that shares nothing keeps the file from being deleted, as another program holding it would
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&partial).unwrap();
+    delete_unfinished(&limits, &partial, None, "a failed Basalt patch output was deleted");
+    assert!(partial.exists(), "the delete failed, so the file is still there");
+    assert_eq!(budget.used().unwrap(), 16, "bytes that are still on disk stay counted");
+    assert_eq!(budget.charged_paths().unwrap(), vec![("out.basalt.partial".to_string(), 16)], "and keep their record");
+    // once nothing holds it, the bytes really leave the disk and go back, once
+    drop(held);
+    delete_unfinished(&limits, &partial, None, "a failed Basalt patch output was deleted");
+    assert!(!partial.exists());
+    assert_eq!(budget.used().unwrap(), 0);
+    assert!(budget.charged_paths().unwrap().is_empty());
+}
+
 #[test]
 fn the_hash_of_a_file_is_the_same_read_only_and_recorded() {
     let t = tempfile::tempdir().unwrap();
