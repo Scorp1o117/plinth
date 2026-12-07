@@ -799,7 +799,7 @@ impl Updater {
         } else {
             None
         };
-        if let Err(e) = engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded) {
+        if let Err(e) = engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded, true) {
             cleanup(&staging);
             return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The new build could not be recorded: {e}.")).into());
         }
@@ -1278,9 +1278,10 @@ impl Updater {
         }
         // The earlier build is checked before it is started again. A manifest that is there but cannot be read, or whose folder no
         // longer matches it, is refused: the folder is not what Plinth installed, whatever its version says. A build with no
-        // manifest at all is only accepted through the one legacy path, an install record older than the manifest feature (a build
-        // installed before manifests existed); every install and update since writes one, so a missing manifest on a newer install
-        // is refused too. The refusal carries its own code and the reason.
+        // manifest at all is only accepted through the one legacy path: its install record does not claim a manifest was written,
+        // and its recorded install time is a valid RFC 3339 time before the manifest feature (a build installed before Plinth wrote
+        // manifests). Every install and update since writes both the record field and the manifest, so a missing one there, or a
+        // record without a usable time, is refused too. The refusal carries its own code and the reason.
         match crate::build_manifest::read(&prev.root) {
             crate::build_manifest::ManifestState::Present(_) => match crate::build_manifest::verify(&prev.root) {
                 Ok(m) => {
@@ -1292,12 +1293,8 @@ impl Updater {
             },
             crate::build_manifest::ManifestState::Bad(why) => return Err(rollback_refused(prev, current, &why)),
             crate::build_manifest::ManifestState::Missing => {
-                if !crate::build_manifest::installed_before_manifests(&prev.root) {
-                    return Err(rollback_refused(
-                        prev,
-                        current,
-                        "it has no install manifest, and its install record is newer than the manifest feature, so it was not installed the way this Plinth installs a build",
-                    ));
+                if let Err(why) = crate::build_manifest::installed_before_manifests(&prev.root) {
+                    return Err(rollback_refused(prev, current, &why));
                 }
             }
         }

@@ -38,6 +38,11 @@ struct EngineJson {
     components: BTreeMap<String, String>,
     imported_from: Option<PathBuf>,
     created_at: String,
+    /// `Some(true)` when the Plinth that wrote this record wrote the install manifest next to it (every trusted install and update
+    /// from the manifest feature on); `Some(false)` for a folder put in by hand, which has none; absent in records from before the
+    /// field, which is what the legacy path is recognised from. Keeping the field optional keeps those records readable.
+    #[serde(default)]
+    manifest: Option<bool>,
 }
 
 /// One file or folder to hardlink into the build folder.
@@ -98,11 +103,21 @@ pub fn installed_from(dir: &Path) -> Option<InstalledBuild> {
     })
 }
 
-/// When the install record of the build in `dir` (`engine.json`) was written, ISO-8601 UTC: the moment it was installed (the record
-/// is written into the staging folder right before it is renamed into place). `None` when the record cannot be read as one.
-pub fn installed_at(dir: &Path) -> Option<String> {
+/// When the install record of the build in `dir` (`engine.json`) was written, and whether it says an install manifest was written
+/// next to it. This is what the legacy no-manifest path is decided from (see `build_manifest::installed_before_manifests`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallRecord {
+    /// As Plinth writes it (`utc_iso`), to be parsed as an RFC 3339 time by whoever compares it.
+    pub created_at: String,
+    /// `Some(true)` when the record says a manifest was written next to it, `Some(false)` for a folder put in by hand, `None` for a
+    /// record from before the field existed.
+    pub manifest: Option<bool>,
+}
+
+/// The install record of the build in `dir` (`engine.json`), or `None` when it cannot be read as one.
+pub fn install_record(dir: &Path) -> Option<InstallRecord> {
     let j: EngineJson = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).ok()?).ok()?;
-    Some(j.created_at)
+    Some(InstallRecord { created_at: j.created_at, manifest: j.manifest })
 }
 
 /// Builds of `engine` in the library: the active one first (`active.json`, written by an update or a rollback), then
@@ -149,14 +164,16 @@ pub fn import_build(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &
         made.push(target);
         sink.event(ProgressEvent { task: task.clone(), done_bytes: i as u64 + 1, total_bytes: Some(total), message: None });
     }
-    write_engine_json(&dest, meta, InstallMode::Hardlinked)?;
+    write_engine_json(&dest, meta, InstallMode::Hardlinked, false)?;
     installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: meta.build.engine.label().into() })
 }
 
 /// Writes `engine.json` into `dir` (which must already hold the build files). Used by the
 /// importer, and by the installers on their staging folder before it is renamed into place.
 /// For an installed build `meta.imported_from` is ignored when `mode` is `Downloaded`.
-pub fn write_engine_json(dir: &Path, meta: &BuildMeta, mode: InstallMode) -> Result<()> {
+/// `manifest` says whether the caller writes the install manifest next to it right away: `true` for a trusted install or update
+/// (from the manifest feature on), `false` for a folder imported by hand, which has none.
+pub fn write_engine_json(dir: &Path, meta: &BuildMeta, mode: InstallMode, manifest: bool) -> Result<()> {
     let mut components = BTreeMap::new();
     for (name, rel) in &meta.linked_components {
         components.insert(name.clone(), format!("{ROOT_PREFIX}{}", rel_string(rel)));
@@ -179,6 +196,7 @@ pub fn write_engine_json(dir: &Path, meta: &BuildMeta, mode: InstallMode) -> Res
         components,
         imported_from: (mode != InstallMode::Downloaded).then(|| meta.imported_from.clone()),
         created_at: utc_iso(std::time::SystemTime::now()),
+        manifest: Some(manifest),
     };
     let path = dir.join(ENGINE_JSON);
     std::fs::create_dir_all(dir).at(dir)?;
@@ -293,6 +311,33 @@ mod tests {
         // idempotent
         assert_eq!(import_build(&lib, &meta(), &items, &NoProgress).unwrap().root, b.root);
         assert_eq!(installed_builds(&lib, EngineId::Basalt).len(), 1);
+        // a folder put in by hand has no install manifest, and its record says so
+        assert_eq!(install_record(&b.root).unwrap().manifest, Some(false));
+    }
+
+    #[test]
+    fn the_record_says_whether_the_install_manifest_was_written_and_old_records_still_read() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("v1-cuda13");
+        std::fs::create_dir_all(dir.join("src/bin")).unwrap();
+        std::fs::write(dir.join("src/bin/basalt.exe"), b"exe").unwrap();
+        // a trusted install or update: the record says the manifest was written next to it
+        write_engine_json(&dir, &meta(), InstallMode::Downloaded, true).unwrap();
+        assert_eq!(install_record(&dir).unwrap().manifest, Some(true));
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).unwrap()).unwrap();
+        assert_eq!(raw["manifest"], serde_json::json!(true));
+        // a hand import writes no manifest, and says so
+        write_engine_json(&dir, &meta(), InstallMode::Hardlinked, false).unwrap();
+        assert_eq!(install_record(&dir).unwrap().manifest, Some(false));
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).unwrap()).unwrap();
+        assert_eq!(raw["manifest"], serde_json::json!(false));
+        // a record from before the field existed still reads, and does not claim a manifest
+        let old = serde_json::json!({ "engine": "basalt", "version": "v1", "backend": "cuda13", "commit": null, "mode": "downloaded",
+            "server_exe": "src/bin/basalt.exe", "bin_dir": "src/bin", "components": {}, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z" });
+        std::fs::write(dir.join(ENGINE_JSON), old.to_string()).unwrap();
+        let b = installed_from(&dir).expect("an old record still makes a build");
+        assert_eq!(b.build.version, "v1");
+        assert_eq!(install_record(&dir), Some(InstallRecord { created_at: "2026-01-01T00:00:00.000Z".into(), manifest: None }));
     }
 
     #[test]

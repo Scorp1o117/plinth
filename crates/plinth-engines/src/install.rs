@@ -472,7 +472,7 @@ fn install_engine_files(
         let archive = ctx.fetch(asset)?;
         unpack(&archive, &staging)?;
         let (meta, dir_name) = finish(&staging)?;
-        engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded)?;
+        engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded, true)?;
         // what the pinned checksums made, recorded before anything in the folder is run: an update that meets this build again
         // checks its files against it before it reuses it
         crate::build_manifest::write(&staging, engine, &meta.build.version, upstream.clone())?;
