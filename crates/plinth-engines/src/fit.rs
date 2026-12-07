@@ -38,7 +38,7 @@ use crate::adapter::EngineAdapter;
 use crate::devices::GpuBinding;
 use crate::hardware::HardwareFacts;
 use crate::llama_cpp::{resolve_parts, CpuMoe, Offload as LlamaOffload};
-use crate::types::{Backend, EngineId, LaunchOptions, ModelFiles, PresetId};
+use crate::types::{Backend, EngineId, LaunchOptions, ModelFiles, PresetId, SupportLevel};
 use crate::vision;
 
 /// PolyStrata maps its 11.5 GB per-layer embedding table into memory. This is the free RAM the verified run had, and it is a
@@ -133,10 +133,21 @@ pub fn check_auto(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &Launch
 
 fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOptions, preset: PresetId, hw: &HardwareFacts, auto: bool) -> FitReport {
     let engine = adapter.id();
+    // The native Basalt pack is a model of its own, and only Basalt reads it. A fit question that would send it to llama.cpp (the
+    // default when nothing was chosen) says what it needs instead of reading the pack as a GGUF.
+    if is_basalt_pack(model) && engine != EngineId::Basalt {
+        return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, "This is SC117's native Basalt pack, a model of its own; it needs Basalt on an RTX 50 with a Basalt build, not a GGUF engine. Nothing is started.");
+    }
     let plan = match adapter.plan(model, opts) {
         Ok(p) => p,
         Err(e) => return FitReport::refuse(engine, Code::EngineUnavailable, e.to_string()).with("detail", e.to_string()),
     };
+    if is_basalt_pack(model) {
+        let support = adapter.probe_model(model, hw);
+        if support.level == SupportLevel::Unsupported {
+            return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, format!("This native Basalt pack needs Basalt on an RTX 50 with a Basalt build: {}", support.reasons.join(" "))).with("detail", support.reasons.join(" "));
+        }
+    }
     let derived_not_ready = plan.derived.as_ref().is_some_and(|d| d.state != "ready");
     if plan.extra_disk_bytes > 0 || derived_not_ready {
         let mut r = FitReport::refuse(
@@ -192,6 +203,17 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     let resolved = resolve_parts(model, &effective, backend, preset, hw);
     notes.extend(resolved.notes.iter().cloned());
 
+    // The native Basalt pack is not a GGUF and has no tensor table to size: it runs as it is (Basalt owns its memory planning), and it
+    // is never sent through the GGUF reader for an estimate. Its own engine's limits and the card check still apply.
+    if is_basalt_pack(model) {
+        notes.push("The native Basalt pack is run as it is; its memory is not estimated from a GGUF header.".into());
+        let mut r = unestimated(engine, hw, &resolved.context, notes, mode.auto);
+        if let Some(message) = gpu_refusal(hw, launch_uses_gpu(engine, backend, opts, false)) {
+            refuse_vram_unreadable(&mut r, message);
+        }
+        return r;
+    }
+
     let parsed = match read_model(model) {
         Ok(p) => p,
         Err(why) => {
@@ -222,6 +244,10 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
 
     let mut est = Estimator::new(&shape, &weights, &est_hw);
     if llama {
+        // The same numbers the start will pass: the micro-batch from resolve_parts (the -ub build_args writes) and the Flash
+        // Attention setting (-fa on/off); with no -fa the engine keeps its own default, which follows the card.
+        est.ubatch = u64::from(resolved.ubatch);
+        est.flash_attention = resolved.flash_attn.unwrap_or_else(|| est.hw.flash_attention_supported());
         notes.push("The estimate is calibrated for plain llama.cpp models.".into());
     } else {
         est.overhead = overhead_for("strata");
@@ -291,7 +317,10 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     // no part on the card, so there is no card to read and nothing else to compare.
     let mut cpu_fallback = false;
     if needs_gpu && matches!(offload, Offload::CpuOnly) {
-        if mode.auto && gpu.is_some() {
+        // Only llama.cpp has a launch that can keep the whole model on the processor (-ngl 0); the specialist engines are GPU engines
+        // and do not honour force_cpu, so a CpuOnly estimate waives nothing for them. Their card requirement is checked as before,
+        // and a plan with no video memory for a card-using start is refused in judge.
+        if mode.auto && gpu.is_some() && engine == EngineId::LlamaCpp {
             cpu_fallback = true;
             needs_gpu = false;
             notes.push("The memory estimate settled on running on the processor, so this start runs with nothing on the graphics card.".into());
@@ -491,6 +520,11 @@ fn unestimated(engine: EngineId, hw: &HardwareFacts, context: &u32, notes: Vec<S
     r
 }
 
+/// Whether this model is the native Basalt pack (a .basalt file), which only Basalt reads.
+pub(crate) fn is_basalt_pack(model: &ModelFiles) -> bool {
+    model.shards.first().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")))
+}
+
 fn label_of(p: &Path) -> String {
     p.file_name().and_then(|n| n.to_str()).unwrap_or("model").to_string()
 }
@@ -582,6 +616,7 @@ fn hub_offload(o: &LlamaOffload, shape: &ModelShape, est: &Estimator<'_>, ctx: u
 mod tests {
     use super::*;
     use crate::hardware::{GpuFacts, GpuVendor};
+    use crate::types::Tuning;
     use plinth_hub::gguf::builder::{GgufBuilder, V};
     use std::path::PathBuf;
 
@@ -1028,5 +1063,89 @@ mod tests {
         assert_eq!(run(&m, &full, &h, Backend::Cuda12, EngineId::LlamaCpp).offload.as_deref(), Some("fully on the GPU"));
         let moe = LaunchOptions { n_cpu_moe: Some(2), ..Default::default() };
         assert_eq!(run(&m, &moe, &h, Backend::Cuda12, EngineId::LlamaCpp).offload.as_deref(), Some("experts of 2/8 layers in RAM"));
+    }
+
+    #[test]
+    fn the_estimate_uses_the_flash_attention_and_micro_batch_the_launch_will_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let h = hw(Some(12000), Some(20 << 30));
+        let base = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::LlamaCpp);
+        // -fa off materialises the score matrices, so the same launch needs more video memory
+        let off = LaunchOptions { tuning: Tuning { flash_attn: Some(false), ..Default::default() }, ..Default::default() };
+        let no_fa = run(&m, &off, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(no_fa.need_vram_bytes > base.need_vram_bytes, "FA off has to cost more: {} vs {}", no_fa.need_vram_bytes, base.need_vram_bytes);
+        // a larger micro-batch (Balanced 256 vs LowVram 128 at the same context) is a larger estimate
+        let low = estimate(EngineId::LlamaCpp, &m, &LaunchOptions { context: Some(4096), ..Default::default() }, PresetId::LowVram, Backend::Cuda12, &h);
+        assert!(base.need_vram_bytes > low.need_vram_bytes, "Balanced -ub 256 has to cost more than LowVram -ub 128: {} vs {}", base.need_vram_bytes, low.need_vram_bytes);
+        // a long context with FA off can stop fitting where FA on fits: the score matrices are real bytes
+        let long = LaunchOptions { context: Some(8192), gpu_layers: Some(99), ..Default::default() };
+        let on_long = run(&m, &long, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        let mut off_long = long.clone();
+        off_long.tuning.flash_attn = Some(false);
+        let no_fa_long = run(&m, &off_long, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        let free = no_fa_long.need_vram_bytes + VRAM_HEADROOM_BYTES - 1;
+        let mut tight = hw(Some(free / (1 << 20)), Some(20 << 30));
+        tight.gpus[0].vram_total_mib = 16384;
+        assert!(run(&m, &long, &tight, Backend::Cuda12, EngineId::LlamaCpp).fits, "FA on has to fit: {on_long:?}");
+        let r = run(&m, &off_long, &tight, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(!r.fits, "FA off at the same context must not fit: {r:?}");
+        assert_eq!(r.code.as_deref(), Some("not_enough_vram"));
+        // -b 64 caps -ub at 64, and the compute and sliding-window buffers follow it
+        let small = LaunchOptions { tuning: Tuning { batch: Some(64), ..Default::default() }, ..Default::default() };
+        let less = run(&m, &small, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(less.need_vram_bytes < base.need_vram_bytes, "a smaller micro-batch has to cost less: {} vs {}", less.need_vram_bytes, base.need_vram_bytes);
+        // and the estimate's context is the launch's own, not a hard-coded one
+        assert_eq!(base.context, Some(4096));
+    }
+
+    #[test]
+    fn only_llama_cpp_waives_the_card_for_a_processor_estimate() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let mode = Mode { auto: true, binding: GpuBinding::Unneeded };
+        // a card too small for any plan: the estimator's best plan is the processor
+        let mut tiny = hw(None, Some(20 << 30));
+        tiny.gpus[0].vram_total_mib = 1;
+        // llama.cpp can run that plan (-ngl 0), so the auto-load may keep the whole model on the processor
+        let llama = estimate_with(EngineId::LlamaCpp, &m, &LaunchOptions::default(), PresetId::Balanced, Backend::Cuda12, &tiny, &mode);
+        assert!(llama.fits && llama.cpu_fallback, "{llama:?}");
+        // PolyStrata is a card engine and does not honour it: the card requirement stays, and with no reading it is refused
+        let poly = estimate_with(EngineId::Polystrata, &m, &LaunchOptions::default(), PresetId::Balanced, Backend::Cuda12, &tiny, &mode);
+        assert!(!poly.fits && !poly.cpu_fallback, "{poly:?}");
+        assert_eq!(poly.code.as_deref(), Some("vram_unreadable"));
+        // a real reading is compared with the real need, never waived
+        let mut low = hw(Some(100), Some(20 << 30));
+        low.gpus[0].vram_total_mib = 1;
+        let poly = estimate_with(EngineId::Polystrata, &m, &LaunchOptions::default(), PresetId::Balanced, Backend::Cuda12, &low, &mode);
+        assert_eq!(poly.code.as_deref(), Some("not_enough_vram"), "{poly:?}");
+    }
+
+    #[test]
+    fn a_basalt_pack_is_never_read_as_a_gguf_by_the_fit_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("p.basalt");
+        std::fs::write(&p, b"not a gguf, and never read as one").unwrap();
+        let m = ModelFiles { name: "m".into(), shards: vec![p.clone()], total_bytes: std::fs::metadata(&p).unwrap().len(), facts: Default::default(), companions: vec![] };
+        let h = hw(Some(12000), Some(20 << 30));
+        // the models page and the gateway build the model by its file, not with a GGUF parser
+        let opened = ModelFiles::open(&p).unwrap();
+        assert_eq!(opened.shards, vec![p.clone()]);
+        assert_eq!(opened.facts.architecture.as_deref(), Some("qwen4exp"));
+        // a llama.cpp fit question says what the pack needs instead of reading it as a GGUF
+        let llama = crate::llama_cpp::LlamaCppAdapter::new(
+            crate::library::Library::new(dir.path()),
+            std::sync::Arc::new(crate::download::RuntimeDownloader::new(dir.path()).unwrap()),
+        );
+        let r = check(&llama, &m, &LaunchOptions::default(), PresetId::Balanced, &h);
+        assert!(!r.fits);
+        assert_eq!(r.engine, EngineId::Basalt);
+        assert!(r.message.contains("not a GGUF engine"), "{}", r.message);
+        // Basalt itself refuses a .basalt it cannot identify, and says why, not "not a GGUF"
+        let basalt = crate::basalt::BasaltAdapter::new(crate::library::Library::new(dir.path()));
+        let r = check(&basalt, &m, &LaunchOptions::default(), PresetId::Balanced, &h);
+        assert!(!r.fits);
+        assert_eq!(r.engine, EngineId::Basalt);
+        assert!(r.message.contains("not the published"), "{}", r.message);
     }
 }

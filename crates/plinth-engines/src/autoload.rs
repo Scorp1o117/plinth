@@ -330,7 +330,7 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
         .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))??;
     let hw = me.hardware().await;
     let path = launch.model_path.clone();
-    let model = tokio::task::spawn_blocking(move || ModelFiles::from_gguf(&path).map_err(|e| plain(&e)))
+    let model = tokio::task::spawn_blocking(move || ModelFiles::open(&path).map_err(|e| plain(&e)))
         .await
         .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))?
         .map_err(|e| ManageError::new(422, Code::ModelUnreadable, e))?;

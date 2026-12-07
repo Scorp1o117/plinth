@@ -395,6 +395,9 @@ pub(crate) struct Resolved {
     pub context: u32,
     pub batch: u32,
     pub ubatch: u32,
+    /// The Flash Attention setting the launch passes on (`-fa on/off`), when the user chose one. The same value feeds the
+    /// memory estimate, so it cannot estimate an FA-on launch for a start that turns FA off.
+    pub flash_attn: Option<bool>,
     pub offload: Offload,
     pub ple_to_cpu: bool,
     pub notes: Vec<String>,
@@ -615,7 +618,7 @@ pub(crate) fn resolve_parts(model: &ModelFiles, o: &LaunchOptions, backend: Back
     let ple_to_cpu = f.has_per_layer_token_embd;
     let placed = basis.place(context);
     notes.extend(placed.notes);
-    Resolved { context, batch, ubatch, offload: placed.offload, ple_to_cpu, notes }
+    Resolved { context, batch, ubatch, flash_attn: o.tuning.flash_attn, offload: placed.offload, ple_to_cpu, notes }
 }
 
 fn build_args(p: &Prepared, preset: PresetId, hw: &HardwareFacts) -> Vec<String> {
@@ -634,7 +637,7 @@ fn build_args(p: &Prepared, preset: PresetId, hw: &HardwareFacts) -> Vec<String>
     if let Some(n) = t.threads.filter(|n| *n > 0) {
         a.extend(["-t".into(), n.to_string()]);
     }
-    if let Some(fa) = t.flash_attn {
+    if let Some(fa) = r.flash_attn {
         a.extend(["-fa".into(), if fa { "on" } else { "off" }.into()]);
     }
     if let Some(ct) = t.cache_type {

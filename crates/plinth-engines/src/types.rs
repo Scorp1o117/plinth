@@ -243,6 +243,19 @@ impl ModelFiles {
         Ok(Self { name: stem, shards, total_bytes: total, facts, companions: Vec::new() })
     }
 
+    /// Opens a model by what its file is: a `.strata` native pack, the published `.basalt` Basalt pack, or a GGUF. One constructor
+    /// for the gateway, the adapters and the desktop, so a registered native pack is never parsed as a GGUF.
+    pub fn open(path: &Path) -> Result<Self> {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+        if ext.eq_ignore_ascii_case("strata") {
+            crate::strata::native_model(path)
+        } else if ext.eq_ignore_ascii_case("basalt") {
+            crate::basalt::native_pack::model_files(path)
+        } else {
+            Self::from_gguf(path)
+        }
+    }
+
     pub fn first(&self) -> &Path {
         &self.shards[0]
     }

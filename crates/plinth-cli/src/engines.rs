@@ -1984,4 +1984,60 @@ mod tests {
         assert!(text.contains("Nothing on this PC can run m") && text.contains("Strata: needs an NVIDIA graphics card"), "{text}");
         assert!(!text.contains("llama.cpp"), "an engine that is not refused is not in the list: {text}");
     }
+
+    fn run_args(gguf: PathBuf, engine: Option<&str>, library: &std::path::Path) -> RunArgs {
+        RunArgs {
+            gguf,
+            engine: engine.map(String::from),
+            preset: "balanced".into(),
+            lib: LibraryArgs { library: Some(library.into()), scan: Vec::new(), python: None, control: None, converter: None, experimental: false },
+            listen: None,
+            remote: crate::remote::RemoteArgs {
+                access_key: None,
+                settings: None,
+                generate_key: false,
+                show_key: false,
+                require_key: false,
+                loopback_exempt: false,
+                management_remote: false,
+                management_key: None,
+                max_body_mib: None,
+            },
+            alias: None,
+            context: None,
+            gpu_layers: None,
+            n_cpu_moe: None,
+            ready_timeout: 1,
+            cache_type: None,
+            flash_attn: None,
+            batch_size: None,
+            threads: None,
+            build: None,
+            print_only: true,
+            smoke: false,
+        }
+    }
+
+    #[test]
+    fn a_basalt_pack_is_not_given_to_llama_cpp_and_is_chosen_by_itself() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("p.basalt");
+        std::fs::write(&p, b"BASALTMF, not a GGUF").unwrap();
+        // a chosen GGUF engine is a usage error before any pack is read or converted
+        let args = run_args(p.clone(), Some("llama_cpp"), d.path());
+        let err = match prepare_run(&args) {
+            Ok(_) => panic!("a .basalt with --engine llama_cpp has to be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("Basalt pack") && err.contains("--engine basalt"), "{err}");
+        // with no engine, the pack is offered to Basalt: no llama.cpp conversion is planned, and the refusal is Basalt's own
+        let args = run_args(p, None, d.path());
+        let err = match prepare_run(&args) {
+            Ok(_) => panic!("a .basalt has to be answered for Basalt"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("Basalt"), "{err}");
+        assert!(err.contains("another .basalt file") || err.to_ascii_lowercase().contains("basalt build"), "{err}");
+        assert!(!err.contains("llama.cpp"), "a .basalt is not planned as a llama.cpp model: {err}");
+    }
 }

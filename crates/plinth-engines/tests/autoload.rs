@@ -316,6 +316,28 @@ async fn the_fit_route_estimates_the_tuning_that_will_start_and_refuses_a_bad_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_registered_basalt_pack_is_answered_for_basalt_and_never_read_as_a_gguf() {
+    let t = tempfile::tempdir().unwrap();
+    // the fake engine presents itself as Basalt, so the fit answer names the engine the real one would use
+    let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::Basalt)).await;
+    let c = client();
+    let id = "SC117/Qwen4-35B-A3B-abliterated-Basalt/main/Qwen4-35B-A3B-abliterated-NVFP4.basalt";
+    let p = t.path().join("lib").join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, b"BASALTMF, not a GGUF header").unwrap();
+    let url = format!("{}/plinth/v1/models/fit", r.base);
+    // no engine was named and no profile was saved: the order (which now knows a .basalt is Basalt's own pack) picks Basalt
+    let (s, v) = post(&c, url.clone(), &json!({"model": id})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["report"]["engine"], "basalt", "{v}");
+    assert_ne!(v["report"]["code"], "estimate_unavailable", "a .basalt is not a GGUF read failure: {v}");
+    // the pack has no GGUF tensor table, so the estimator says so and leaves it unestimated; the card check still ran
+    assert_eq!(v["report"]["estimated"], false, "{v}");
+    assert!(v["report"]["notes"].as_array().is_some_and(|n| n.iter().any(|x| x.as_str().is_some_and(|s| s.contains("native Basalt pack")))), "{v}");
+    assert!(!v["report"]["notes"].as_array().unwrap().iter().any(|x| x.as_str().is_some_and(|s| s.contains("invalid GGUF header"))), "a .basalt is not a GGUF read failure: {v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn embeddings_requests_load_the_model_as_an_embeddings_model() {
     let t = tempfile::tempdir().unwrap();
     let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
@@ -861,7 +883,7 @@ async fn auto_load_of_a_gpu_start_needs_the_probed_card_to_be_the_device_the_bac
 async fn auto_load_runs_the_processor_plan_when_the_estimate_chose_it_and_otherwise_compares_the_card() {
     use plinth_engines::{GpuFacts, GpuVendor};
     let t = tempfile::tempdir().unwrap();
-    let r = rig_with(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, None, plinth_engines::Backend::Cuda12).await;
+    let r = rig_with(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp), plinth_engines::Backend::Cuda12).await;
     let c = client();
     allow(&c, &r.base, ALPHA).await;
     let url = format!("{}/v1/chat/completions", r.base);

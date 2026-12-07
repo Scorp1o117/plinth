@@ -30,6 +30,8 @@ pub struct ModelShape {
     pub architecture: Option<String>,
     /// The first file is a `.strata` pack: only Strata reads it.
     pub native_pack: bool,
+    /// The first file is the native Basalt `.basalt` pack: only Basalt reads it.
+    pub basalt_pack: bool,
 }
 
 impl ModelShape {
@@ -37,12 +39,13 @@ impl ModelShape {
         ModelShape {
             architecture: model.facts.architecture.clone(),
             native_pack: model.shards.first().is_some_and(|p| qwen4::is_strata_native(p)),
+            basalt_pack: model.shards.first().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt"))),
         }
     }
 
     /// A GGUF of the one family Strata, PolyStrata and Basalt were built for (`qwen4exp`).
     pub fn qwen4(&self) -> bool {
-        !self.native_pack && self.architecture.as_deref() == Some(qwen4::ARCH)
+        !self.native_pack && !self.basalt_pack && self.architecture.as_deref() == Some(qwen4::ARCH)
     }
 }
 
@@ -177,9 +180,10 @@ fn seats(hw: &HardwareFacts) -> &'static [(EngineId, Tier)] {
 /// in the list as a warning.
 fn reads(engine: EngineId, shape: &ModelShape) -> bool {
     match engine {
-        EngineId::LlamaCpp => !shape.native_pack,
+        EngineId::LlamaCpp => !shape.native_pack && !shape.basalt_pack,
         EngineId::Strata => shape.native_pack || shape.qwen4(),
-        EngineId::Polystrata | EngineId::Basalt => shape.qwen4(),
+        EngineId::Polystrata => shape.qwen4(),
+        EngineId::Basalt => shape.basalt_pack || shape.qwen4(),
     }
 }
 
@@ -249,15 +253,19 @@ mod tests {
     }
 
     fn qwen4_gguf() -> ModelShape {
-        ModelShape { architecture: Some(qwen4::ARCH.into()), native_pack: false }
+        ModelShape { architecture: Some(qwen4::ARCH.into()), native_pack: false, basalt_pack: false }
     }
 
     fn native_pack() -> ModelShape {
-        ModelShape { architecture: Some(qwen4::ARCH.into()), native_pack: true }
+        ModelShape { architecture: Some(qwen4::ARCH.into()), native_pack: true, basalt_pack: false }
     }
 
     fn generic_gguf() -> ModelShape {
-        ModelShape { architecture: Some("llama".into()), native_pack: false }
+        ModelShape { architecture: Some("llama".into()), native_pack: false, basalt_pack: false }
+    }
+
+    fn basalt_pack() -> ModelShape {
+        ModelShape { architecture: Some(qwen4::ARCH.into()), native_pack: false, basalt_pack: true }
     }
 
     /// What the real adapters answer, without a library: the three Qwen4 engines only on an RTX 50 for the verified
@@ -269,7 +277,7 @@ mod tests {
                 let has_card = hw.gpus.iter().any(|g| g.vendor == GpuVendor::Nvidia);
                 let cc_ok = hw.primary_gpu().and_then(|g| g.compute_capability).is_some_and(|(m, _)| m == 12);
                 let needs_rtx = id == EngineId::Basalt;
-                if !has_card || (needs_rtx && !cc_ok) || (!shape.qwen4() && !shape.native_pack) {
+                if !has_card || (needs_rtx && !cc_ok) || (!shape.qwen4() && !shape.native_pack && !shape.basalt_pack) {
                     Support { level: SupportLevel::Unsupported, reasons: vec![format!("{} cannot run this.", id.label())], warnings: Vec::new() }
                 } else {
                     Support { level: SupportLevel::Works, reasons: vec![format!("{} can run this.", id.label())], warnings: Vec::new() }
@@ -340,6 +348,28 @@ mod tests {
             let shape = native_pack();
             let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
             assert_eq!(ids(&order), ["strata"], "llama.cpp cannot read a .strata pack");
+        }
+    }
+
+    #[test]
+    fn a_native_basalt_pack_is_basalt_only_and_only_on_an_rtx50() {
+        let hw = rtx5070ti();
+        let shape = basalt_pack();
+        let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
+        assert_eq!(ids(&order), ["basalt"], "only Basalt reads a .basalt pack, and only on an RTX 50");
+        assert!(order[0].tier == Tier::Rtx50);
+        for hw in [rtx4090(), radeon()] {
+            let shape = basalt_pack();
+            let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
+            assert!(order.is_empty(), "no engine on this PC can read the native Basalt pack: {:?}", ids(&order));
+        }
+        // the shape reads the file, not the name: architecture qwen4exp with a .basalt first file is the pack, not a GGUF
+        let model = ModelFiles { name: "m".into(), shards: vec![PathBuf::from(r"D:\m\p.basalt")], total_bytes: 1, facts: GgufFacts { architecture: Some(qwen4::ARCH.into()), ..Default::default() }, companions: vec![] };
+        let shape = ModelShape::of(&model);
+        assert!(shape.basalt_pack && !shape.qwen4() && !shape.native_pack);
+        assert!(reads(EngineId::Basalt, &shape));
+        for id in [EngineId::LlamaCpp, EngineId::Strata, EngineId::Polystrata] {
+            assert!(!reads(id, &shape), "{} must not take a .basalt pack", id.as_str());
         }
     }
 

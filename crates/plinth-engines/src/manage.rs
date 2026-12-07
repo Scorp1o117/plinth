@@ -170,7 +170,8 @@ fn collect(dir: &Path, root: &Path, depth: u32, out: &mut Vec<LibraryModel>) {
             }
             continue;
         }
-        if !name.to_ascii_lowercase().ends_with(".gguf") || name.to_ascii_lowercase().contains("mmproj") {
+        let lower = name.to_ascii_lowercase();
+        if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || lower.contains("mmproj") {
             continue;
         }
         let (shards, size) = match shard_of(&name) {
@@ -306,7 +307,7 @@ pub fn resolve_model(lib: &Library, id: &str) -> Result<PathBuf, ManageError> {
     let (Ok(p), Ok(r)) = (path.canonicalize(), root.canonicalize()) else {
         return Err(ManageError::new(404, Code::ModelNotFound, format!("no model {id:?} in the library")).with("id", id));
     };
-    if !p.starts_with(&r) || !p.is_file() || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+    if !p.starts_with(&r) || !p.is_file() || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt")) {
         return Err(ManageError::new(404, Code::ModelNotFound, format!("no model {id:?} in the library")).with("id", id));
     }
     Ok(path)
@@ -541,7 +542,7 @@ impl Management for HostManager {
                     let (hw, model) = {
                         let p = path.clone();
                         let hw = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.map_err(|e| load_failed(e.to_string()))?;
-                        let model = tokio::task::spawn_blocking(move || ModelFiles::from_gguf(&p)).await.map_err(|e| load_failed(e.to_string()))?.map_err(|e| load_failed(plain(&e)))?;
+                        let model = tokio::task::spawn_blocking(move || ModelFiles::open(&p)).await.map_err(|e| load_failed(e.to_string()))?.map_err(|e| load_failed(plain(&e)))?;
                         (hw, model)
                     };
                     // a refusal (the engine's RAM floor, another model) keeps its own code
