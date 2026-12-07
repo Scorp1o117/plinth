@@ -237,6 +237,14 @@ fn arg_after(args: &[String], flag: &str) -> Option<String> {
 /// Start (or switch to) a model. The instance state is pushed to the UI as it changes.
 /// A start never begins a download or a conversion that needs confirmation: those go through the prepare plan.
 pub async fn start_instance(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>) -> Result<(), UiErr> {
+    start_instance_approved(app, handle, repo, file, engine, preset, profile, None).await
+}
+
+/// [`start_instance`] for a model that was approved by its identity (a Qwen4 engine's prepare plan): the model is found by name as
+/// always, and the files found must be the ones approved (`plan_input_changed` otherwise; `plan_inputs_unresolved` when the
+/// approval is not of content). `None` is a start nobody approved a plan for (the model list, the lifecycle).
+#[allow(clippy::too_many_arguments)]
+pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
     let fail = |u: UiErr| -> UiErr {
         app.log(handle, "error", "engines", format!("Start failed: {}", u.english()));
         super::notify::send_coded(app, handle, "error", "model_failed", &u.coded);
@@ -312,6 +320,15 @@ pub async fn start_instance(app: &Arc<App>, handle: &AppHandle, repo: &str, file
         .map_err(fail)?
         .map_err(|e| errors::from_engines(&e))
         .map_err(fail)?;
+    // The model this start loads is the one that was approved, by its content: looked up again by name, it may be another file now.
+    if q4.is_some() && approved.is_some() {
+        let (r2, p2, a2) = (root.clone(), path.clone(), approved.clone());
+        tokio::task::spawn_blocking(move || qeng::hold_to_approved(&r2, &p2, a2.as_ref()))
+            .await
+            .map_err(|e| internal_plain(e.to_string()))
+            .map_err(fail)?
+            .map_err(fail)?;
+    }
     let lib = EngLibrary::new(&root);
     let model_id = super::hub::split_model_path(&root, &path).map(|t| t.2);
     let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty());

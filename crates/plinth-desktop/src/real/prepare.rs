@@ -165,6 +165,11 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
     if qeng::is_q4(&plan.engine) && qeng::engine_id(&plan.engine).is_none() {
         return Err(err(Code::PlanEngineChanged, &[("engine", json!(plan.engine))]));
     }
+    // A plan is approved by the identity of its model files, by content: a plan without one is not approved, whatever it shows.
+    if qeng::is_q4(&plan.engine) {
+        let stem = std::path::Path::new(&plan.file_label).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        qeng::check_approvable(&plan.json, &stem).map_err(|u| u.plain())?;
+    }
     if !plan.library_root.is_dir() {
         return Err(err(Code::PlanRootGone, &[("path", json!(plan.library_root.display().to_string()))]));
     }
@@ -421,7 +426,15 @@ async fn plan_q4(app: &Arc<App>, req: &PlanReq, id: plinth_engines::EngineId, hw
     let facts = engine_facts(hw);
     let free = free_bytes_for(hw, root);
     let (a, r, mpath, f) = (app.clone(), root.to_path_buf(), model_path.clone(), facts);
-    let qp = tokio::task::spawn_blocking(move || qeng::plan_blocking(&a, &r, id, &mpath, &f, free)).await.map_err(|e| e.to_string())?.map_err(|u| u.plain())?;
+    let qp = tokio::task::spawn_blocking(move || {
+        // A plan is approved by the content of the model files, so the files Plinth has no digest for are read once here (those
+        // it imported or downloaded are not), before the plan is made and shown.
+        qeng::resolve_for_approval(&r, &mpath, &plinth_engines::adapter::NoProgress)?;
+        qeng::plan_blocking(&a, &r, id, &mpath, &f, free)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|u| u.plain())?;
     let mut pj = qp.json.clone();
     let mut big_json = qp.big.json();
     // A model outside the verified set says so in the same confirmation that asks for the download or the conversion.
@@ -435,6 +448,10 @@ async fn plan_q4(app: &Arc<App>, req: &PlanReq, id: plinth_engines::EngineId, hw
     let mut problems: Vec<Value> = pj["problems"].as_array().cloned().unwrap_or_default();
     if let Some(r) = qp.big.refused() {
         problems.push(r.to_json());
+    }
+    // a plan whose files have no identity of content cannot be approved (the run would refuse it too)
+    if qeng::check_approvable(&json!({ "q4": pj }), &name).is_err() {
+        problems.push(Coded::new(Code::PlanInputsUnresolved).with("model", name.clone()).to_json());
     }
     let model_gb = pj["model_gb"].as_f64().unwrap_or(0.0);
     let file_name = model_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

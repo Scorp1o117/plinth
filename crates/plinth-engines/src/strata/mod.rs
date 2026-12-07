@@ -229,15 +229,9 @@ impl StrataAdapter {
         derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &self.gguf_inputs_for(build, Some(model))?)
     }
 
-    /// The tokenizer identity for one native pack: the four tokenizer files by their own hashes (the
-    /// verified files hash to the published values, so the pinned pack's folder keeps its name).
-    /// The identity of what the native tokenizer conversion reads: its four files by content, with the converter and control version
-    /// (the fingerprint of the derived folder). Always of content, since the files are small and hashed to plan.
-    pub(crate) fn native_input_identity(build: &InstalledBuild, model: &ModelFiles) -> Result<crate::types::InputIdentity> {
-        let id = Self::tokenizer_inputs_for(build, Some(model))?.fingerprint().map_err(|e| Error::Unsupported(e.to_string()))?;
-        Ok(crate::types::InputIdentity { id, hashed: true })
-    }
-
+    /// The tokenizer inputs of one native pack for the derived folder's fingerprint: the four tokenizer files by their own hashes
+    /// (the verified files hash to the published values, so the pinned pack's folder keeps its name), with the converter and
+    /// control-package versions. The identity the user approves is the files alone ([`qwen4::native_tokenizer_identity`]).
     pub(crate) fn tokenizer_inputs_for(build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
         let env = PyEnv::from_build(build)?;
         let mut sources: Vec<SourceInput> = match model {
@@ -603,7 +597,7 @@ impl EngineAdapter for StrataAdapter {
         // (small, hashed here), so that both routes are held to what the user approved
         let input_identity = Some(match route {
             Route::Gguf => qwen4::input_identity(&self.library, model),
-            Route::Native => Self::native_input_identity(&build, model)?,
+            Route::Native => qwen4::native_tokenizer_identity(model)?,
         });
         Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity })
     }
@@ -626,7 +620,7 @@ impl EngineAdapter for StrataAdapter {
         // the files must be the ones the plan was approved for, before anything is looked up, reused, read or converted
         match route {
             Route::Gguf => qwen4::check_approved_inputs(&self.library, plan)?,
-            Route::Native => qwen4::check_identity(plan, || Self::native_input_identity(&plan.build, &plan.model))?,
+            Route::Native => qwen4::check_identity(plan, || qwen4::native_tokenizer_identity(&plan.model))?,
         }
         artifacts.insert("ple".to_string(), ple);
         let fingerprint = match route {
