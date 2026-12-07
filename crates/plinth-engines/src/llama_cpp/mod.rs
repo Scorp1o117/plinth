@@ -34,6 +34,21 @@ impl LlamaCppAdapter {
         Self { library, downloader, scan_dirs: Vec::new() }
     }
 
+    /// The places a build may live, listed with `scan`: [`builds::scan`] runs each build it finds (`--version`), [`builds::scan_static`]
+    /// runs none. The library's own folder comes first, then the folders the user added, then `PATH` (the least specific place).
+    fn discovery(&self, scan: fn(&[(PathBuf, String)]) -> Vec<FoundBuild>) -> Vec<FoundBuild> {
+        let mut dirs: Vec<(PathBuf, String)> = vec![(self.library.engines_dir(EngineId::LlamaCpp), "already in the Plinth library".into())];
+        dirs.extend(self.scan_dirs.iter().cloned());
+        let mut found = scan(&dirs);
+        let path_dirs: Vec<(PathBuf, String)> = builds::path_dirs().into_iter().map(|d| (d, "found on your PATH".to_string())).collect();
+        for b in scan(&path_dirs) {
+            if !found.iter().any(|f| f.root == b.root) {
+                found.push(b);
+            }
+        }
+        found
+    }
+
     /// Adds a folder to look in (it and its direct sub-folders) for an existing build.
     pub fn with_scan_dir(mut self, dir: impl Into<PathBuf>, origin: impl Into<String>) -> Self {
         self.scan_dirs.push((dir.into(), origin.into()));
@@ -89,23 +104,11 @@ impl EngineAdapter for LlamaCppAdapter {
     }
 
     fn discover_existing(&self) -> Vec<FoundBuild> {
-        let mut dirs: Vec<(PathBuf, String)> = vec![(
-            self.library.engines_dir(EngineId::LlamaCpp),
-            "already in the Plinth library".into(),
-        )];
-        dirs.extend(self.scan_dirs.iter().cloned());
-        let mut found = builds::scan(&dirs);
-        // llama-server.exe on PATH is checked last; it is the least specific place.
-        let path_dirs: Vec<(PathBuf, String)> = builds::path_dirs()
-            .into_iter()
-            .map(|d| (d, "found on your PATH".to_string()))
-            .collect();
-        for b in builds::scan(&path_dirs) {
-            if !found.iter().any(|f| f.root == b.root) {
-                found.push(b);
-            }
-        }
-        found
+        self.discovery(builds::scan)
+    }
+
+    fn discover_existing_readonly(&self) -> Vec<FoundBuild> {
+        self.discovery(builds::scan_static)
     }
 
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
@@ -196,7 +199,7 @@ impl EngineAdapter for LlamaCppAdapter {
         })
     }
 
-    fn prepare(&self, plan: &PrepPlan, _sink: &dyn Progress) -> Result<Prepared> {
+    fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
         for s in &plan.model.shards {
             if !s.is_file() {
                 return Err(Error::Io { path: s.clone(), source: std::io::Error::from(std::io::ErrorKind::NotFound) });
@@ -223,6 +226,11 @@ impl EngineAdapter for LlamaCppAdapter {
         })
     }
 
+    /// llama.cpp reads the model where it is: carrying out the plan is the same read-only lookup a preview makes.
+    fn prepare(&self, plan: &PrepPlan, _sink: &dyn Progress) -> Result<Prepared> {
+        self.prepared_readonly(plan)
+    }
+
     fn gpu_binding(&self, build: &InstalledBuild, hw: &HardwareFacts) -> crate::devices::GpuBinding {
         crate::devices::bind_llama_build(build.build.backend, &build.server_exe, hw)
     }
@@ -236,6 +244,30 @@ impl EngineAdapter for LlamaCppAdapter {
             self.gpu_binding(&prepared.build, hw)
         };
         self.launch_spec_bound(prepared, preset, hw, &binding)
+    }
+
+    fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
+        let mut probes = Vec::new();
+        let binding = if resolve(prepared, preset.id, hw).offload == Offload::CpuOnly {
+            crate::devices::GpuBinding::Unneeded
+        } else if prepared.build.build.backend == Backend::Cpu || hw.launch_gpu_index().is_none() {
+            // a real start runs no probe here either
+            crate::devices::GpuBinding::Unneeded
+        } else if prepared.build.build.backend == Backend::Vulkan {
+            // the refusal is decided from the backend alone; nothing is run
+            crate::devices::bind_llama_build(prepared.build.build.backend, &prepared.build.server_exe, hw)
+        } else {
+            // a real start lists this build's devices (`--list-devices`) to find which of them is the card the probe read. A preview
+            // runs nothing, so it starts like a build whose device list did not answer: no `--device`, and it says so.
+            probes.push(format!(
+                "a real start lists the graphics devices of this CUDA build (`{} --list-devices`, a few seconds) to find which of them is the {} card{} Plinth read, and then starts it with `--device CUDA<n>` and CUDA_DEVICE_ORDER=PCI_BUS_ID when they match; this preview runs nothing and shows the command line without a chosen device",
+                prepared.build.server_exe.display(),
+                hw.gpus.len(),
+                if hw.gpus.len() == 1 { "" } else { "s" }
+            ));
+            crate::devices::GpuBinding::Unneeded
+        };
+        LaunchPreview { spec: self.launch_spec_bound(prepared, preset, hw, &binding), probes }
     }
 }
 

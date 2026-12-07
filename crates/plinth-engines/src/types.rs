@@ -419,6 +419,16 @@ pub struct DerivedPlan {
     pub conversion_steps: Vec<String>,
 }
 
+impl DerivedPlan {
+    /// Is there work for the preparation? The folder's state and the steps left decide, never the size: a pack that was checked
+    /// under an older rule keeps its body and needs 0 new bytes, and its checks still have to run (`missing`, with the steps in
+    /// [`conversion_steps`](Self::conversion_steps)). `stale` has work too: the preparation refuses it with that reason. The byte
+    /// estimate only feeds the write cap and the text.
+    pub fn work_left(&self) -> bool {
+        self.state != "ready"
+    }
+}
+
 /// A model ready to launch. `fingerprint` changes when any input that affects the launch changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Prepared {
@@ -460,6 +470,18 @@ pub struct LaunchSpec {
     /// run folder's path.
     #[serde(default)]
     pub files: Vec<SpecFile>,
+}
+
+/// The command line of a launch for a preview (`plinth run --dry-run`), and what a real start would find out by running the
+/// engine's own program to build it ([`EngineAdapter::launch_spec_preview`](crate::adapter::EngineAdapter::launch_spec_preview)).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LaunchPreview {
+    /// The command line, `.bat` and files a start would use, decided without running a program.
+    pub spec: LaunchSpec,
+    /// What a real start probes by running the engine's program (for example the device list of a CUDA build), in words: a
+    /// preview decides without it, and says what it therefore did not decide.
+    #[serde(default)]
+    pub probes: Vec<String>,
 }
 
 /// Placeholder for the run folder inside a [`LaunchSpec`]; replaced by [`LaunchSpec::resolve`].

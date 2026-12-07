@@ -289,6 +289,7 @@ codes! {
     PlanStepEngineReady = "plan_step_engine_ready" [] Text;
     PlanStepEngineDownload = "plan_step_engine_download" ["size"] Text;
     PlanStepConvertReuse = "plan_step_convert_reuse" [] Text;
+    PlanStepConvertRecheck = "plan_step_convert_recheck" ["path"] Text;
     PlanStepConvertWrite = "plan_step_convert_write" ["approx", "size", "path"] Text;
     PrepChecking = "prep_checking" [] Text;
     PrepCheckDone = "prep_check_done" [] Text;

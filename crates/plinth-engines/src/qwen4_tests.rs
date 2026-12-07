@@ -827,6 +827,27 @@ mod native_tokenizer {
     }
 
     #[test]
+    fn a_ready_plan_whose_derived_folder_disappeared_is_reported_read_only_and_nothing_is_created() {
+        let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+        let fx = fixture(&py, 3_000_000);
+        // the tokenizer is converted, so the plan is ready and a preview looks the files up without a conversion
+        let missing = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
+        let d = missing.derived.clone().expect("a conversion to run once");
+        convert::run_capped(&fx.lib, &fx.strata.native_tokenizer_job(&missing.build, &fx.model).unwrap(), &NoProgress, Some(d.needs_bytes + convert::CAP_SLACK)).unwrap();
+        let plan = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
+        assert!(plan.derived.is_none() && plan.input_identity.as_ref().is_some_and(|i| i.hashed), "ready, and its identity is of content");
+        let prepared = fx.strata.prepared_readonly(&plan).unwrap();
+        assert!(prepared.artifacts["tokenizer"].join("tokenizer.json").is_file());
+        // the folder disappears between the plan and the lookup a preview makes: reported, and nothing is made (no folder, no lock)
+        let derived_root = fx.lib.root().join("derived");
+        std::fs::remove_dir_all(&derived_root).unwrap();
+        let e = fx.strata.prepared_readonly(&plan).unwrap_err().to_string();
+        assert!(e.contains("has to be made once") && e.contains(&d.dir.display().to_string()), "the refusal names what is missing: {e}");
+        assert!(!derived_root.exists(), "a preview makes nothing, not even the folder");
+        assert!(!PathBuf::from(format!("{}.partial", d.dir.display())).exists(), "no work folder either");
+    }
+
+    #[test]
     fn a_small_write_cap_stops_the_native_tokenizer_and_nothing_is_stamped() {
         let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
         let fx = fixture(&py, 5_000_000);

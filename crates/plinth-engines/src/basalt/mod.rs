@@ -1044,6 +1044,11 @@ impl EngineAdapter for BasaltAdapter {
         out
     }
 
+    /// The scan reads the receipt and the folder's files (and hashes the executable) but never runs one: the same list, nothing executed.
+    fn discover_existing_readonly(&self) -> Vec<FoundBuild> {
+        self.discover_existing()
+    }
+
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
         (GATE.check(hw).0 != SupportLevel::Unsupported).then(|| BuildRef { engine: EngineId::Basalt, version: crate::assets::BASALT_RELEASE_VERSION.into(), backend: Backend::Cuda13 })
     }
@@ -1176,15 +1181,27 @@ impl EngineAdapter for BasaltAdapter {
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
         // the files must be the ones the plan was approved for, before any derived folder is looked up or reused
         qwen4::check_approved_inputs(&self.library, plan)?;
-        let (mut dir, mut st) = self.pack_status_for(&plan.build, &plan.model)?;
-        // a pack that was checked under an older rule is not used as it is: the executor keeps its files and runs the checks again
+        let (dir, st) = self.pack_status_for(&plan.build, &plan.model)?;
+        // a pack that is not there is converted; a pack that was checked under an older rule is kept and its checks run again. Either
+        // way the pack is used only when the checks of the rule in force passed (`prepared_readonly` says so).
         if matches!(st, Status::Missing) || (st.usable() && !pack_verified(&dir)) {
-            dir = convert::run_capped(&self.library, &self.pack_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
-            st = self.pack_status_for(&plan.build, &plan.model)?.1;
+            convert::run_capped(&self.library, &self.pack_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
         }
+        self.prepared_readonly(plan)
+    }
+
+    fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
+        // the files must be the ones the plan was approved for, before any derived folder is looked up or read
+        qwen4::check_approved_inputs(&self.library, plan)?;
+        let (dir, st) = self.pack_status_for(&plan.build, &plan.model)?;
         let fingerprint = match st {
             Status::Fresh { fingerprint } => fingerprint,
-            Status::Missing => return Err(Error::Unsupported("The conversion finished but its stamp is not readable, so the pack is not used.".into())),
+            Status::Missing => {
+                return Err(Error::Unsupported(format!(
+                    "The converted Basalt pack is not in {} yet; it has to be made once (`plinth engine prepare`) before a start can use it. Nothing was converted.",
+                    dir.display()
+                )))
+            }
             Status::Stale { changes } => {
                 return Err(Error::Unsupported(format!(
                     "The Basalt pack in {} no longer matches its inputs ({}); it will not be used.",
@@ -1193,6 +1210,13 @@ impl EngineAdapter for BasaltAdapter {
                 )))
             }
         };
+        // a pack whose stamp was written under another rule is not a result until its checks passed again
+        if !pack_verified(&dir) {
+            return Err(Error::Unsupported(format!(
+                "The Basalt pack in {} was checked under an older rule and has to be checked again before a start can use it (the checks run over its files; the pack is not converted again). Nothing was converted.",
+                dir.display()
+            )));
+        }
         let pack = std::fs::read_dir(&dir)
             .map_err(|source| Error::Io { path: dir.clone(), source })?
             .flatten()

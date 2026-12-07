@@ -36,3 +36,8 @@ tempfile.workspace = true
 name = "run_json"
 path = "tests/run_json.rs"
 harness = false
+
+[[test]]
+name = "preview_no_program"
+path = "tests/preview_no_program.rs"
+harness = false

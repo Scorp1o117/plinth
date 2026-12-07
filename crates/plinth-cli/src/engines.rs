@@ -899,7 +899,9 @@ fn list(lib: LibraryArgs) -> Res<u8> {
     for id in EngineId::ALL {
         let ad = lib.adapter_for(id)?;
         let a = ad.dynamic();
-        engines.push((id, a.probe_support(&hw), a.recommend_build(&hw), a.installed(), a.discover_existing(), a.presets(), derived_line(&ad)));
+        // A listing runs nothing: a build is shown by the path it is in and what the receipt or the folder name says about its version. Only a
+        // real start or an import runs `llama-server.exe --version` (a build whose version is not on disk says "unknown" until then).
+        engines.push((id, a.probe_support(&hw), a.recommend_build(&hw), a.installed(), a.discover_existing_readonly(), a.presets(), derived_line(&ad)));
     }
     if out::json() {
         let v = json!({
@@ -950,7 +952,12 @@ fn list(lib: LibraryArgs) -> Res<u8> {
             println!("      none");
         }
         for f in found {
-            println!("      {} {}  {}  [{}]  {}", f.version, f.backend.label(), gb(f.size_bytes), f.origin, f.root.display());
+            let version = if f.version == plinth_engines::llama_cpp::builds::UNKNOWN_VERSION {
+                format!("{} (a start reads its version from the program itself)", f.version)
+            } else {
+                f.version.clone()
+            };
+            println!("      {} {}  {}  [{}]  {}", version, f.backend.label(), gb(f.size_bytes), f.origin, f.root.display());
         }
         println!("    presets:");
         for p in presets {
@@ -996,7 +1003,9 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     }
     let mut would_import = None;
     if adapter.installed().is_empty() {
-        let found = adapter.discover_existing();
+        // A preview runs nothing: the build a start would import is listed by its path and what is on disk (no `--version` probe of an
+        // external build). A real start and an import may run it.
+        let found = if args.print_only { adapter.discover_existing_readonly() } else { adapter.discover_existing() };
         let best = found.into_iter().max_by_key(|f| f.backend.rank());
         match best {
             // a preview writes nothing: it names the build a start would import and imports none
@@ -1055,10 +1064,10 @@ pub fn run_model(args: RunArgs) -> Res<u8> {
     rt.block_on(run_async(args, p, security))
 }
 
-/// `plinth run --dry-run` (`--print-only`): what a start would do, and nothing written. It never imports a build, never reads model
-/// files to hash them, never converts and never calls `prepare` for a plan that has anything left to make: such a plan is shown with
-/// its conversion and its write estimate, and the command line only appears when the files are all there (ready, and their identity
-/// already known), because then `prepare` only looks them up (and is given a write cap of 0, so that it could not write if it tried).
+/// `plinth run --dry-run` (`--print-only`): what a start would do, and nothing written, converted or run. It never imports a build and
+/// never reads model files to hash them. For a plan with nothing left to make it looks the files up read-only (`prepared_readonly`,
+/// which runs no program and creates no folder); a plan with a conversion left, or with files that are not there, is reported as not
+/// ready. The command line is decided without the engine's own device probe, and the output says which values a real start probes.
 fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
     let a = p.adapter.dynamic();
     let lib = p.adapter.library();
@@ -1067,16 +1076,24 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
     let engine = a.id();
     let estimate = plinth_engines::write_estimate::preview(&lib, engine, &p.model).map(|e| json!({ "bytes": e.bytes, "exact": e.exact }));
     let mut steps: Vec<String> = Vec::new();
+    // what a real start finds out by running the engine's own program (a device probe), which a preview does not run
+    let mut would_probe: Vec<String> = Vec::new();
     let mut body = json!({
         "dry_run": true, "writes_nothing": true, "model": model, "engine": engine.as_str(), "preset": p.preset.as_str(), "warnings": p.warnings,
         "ready": false, "import": null, "derived": null, "inputs": null, "estimate": estimate,
-        "explain": [], "notes": [], "command_line": null, "bat": null, "files": [],
+        "explain": [], "notes": [], "would_probe": [], "command_line": null, "bat": null, "files": [],
     });
     let mut not_ready: Option<String> = None;
     let mut launch: Option<(String, String, Vec<(String, String)>, Vec<String>, Vec<String>)> = None;
     if let Some(f) = &p.would_import {
         steps.push(format!("No build in the library yet: a start would import {} {} from {} (hardlink, nothing is copied). A preview imports nothing.", f.version, f.backend.label(), f.root.display()));
         body["import"] = json!({ "version": f.version, "backend": f.backend.label(), "root": f.root.display().to_string(), "origin": f.origin, "bytes": f.size_bytes });
+        if f.version == plinth_engines::llama_cpp::builds::UNKNOWN_VERSION {
+            would_probe.push(format!(
+                "a start runs `{} --version` to read the build's version and commit before it imports it; this preview runs nothing and lists the build by its path and the files there",
+                f.server_exe.display()
+            ));
+        }
         not_ready = Some("no build is in the library yet, so nothing can be planned or launched; the sizes above are an estimate from the model file".into());
     } else {
         let plan = a.plan(&p.model, &p.opts)?;
@@ -1087,28 +1104,43 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
                 "dir": d.dir, "fingerprint": d.fingerprint, "state": d.state.to_string(), "needs_bytes": d.needs_bytes, "needs_exact": d.write_exact,
                 "already_written_bytes": d.written_bytes, "free_bytes": d.free_bytes, "steps": d.conversion_steps,
             });
-            not_ready = Some(format!("{} files still have to be made (about {}{}); a preview converts nothing. Run `plinth engine prepare` (it asks for a write cap), then start", d.dir.display(), gb(d.needs_bytes), if d.write_exact { "" } else { ", an estimate" }));
+            // a pack checked under an older rule keeps its body and needs no new bytes, and its checks still have to run: the state and
+            // the steps say there is work, never the size
+            not_ready = Some(if d.state == "stale" {
+                format!("{} no longer matches its inputs, so it will not be used. A preview removes nothing; move it away and run `plinth engine prepare`", d.dir.display())
+            } else if d.needs_bytes == 0 {
+                format!("{} holds its files, but {} step(s) are still to do (no new bytes); a preview converts and checks nothing. Run `plinth engine prepare`, then start", d.dir.display(), d.conversion_steps.len())
+            } else {
+                format!("{} files still have to be made (about {}{}); a preview converts nothing. Run `plinth engine prepare` (it asks for a write cap), then start", d.dir.display(), gb(d.needs_bytes), if d.write_exact { "" } else { ", an estimate" })
+            });
         } else if plan.input_identity.as_ref().is_some_and(|i| !i.hashed) {
             not_ready = Some("the model files have not been read yet to find out exactly which files they are (done once, by the start or by `plinth engine prepare`); a preview reads and records nothing".into());
         }
         if not_ready.is_none() {
-            let mut plan = plan;
-            // nothing is left to make: `prepare` only looks the files up. A cap of 0 makes sure that it could not write anything.
-            plan.write_cap = Some(0);
-            let prepared = a.prepare(&plan, &progress())?;
-            let preset = a.presets().into_iter().find(|x| x.id == p.preset).ok_or("this engine has no such preset")?;
-            let spec = a.launch_spec(&prepared, &preset, &p.hw);
-            let explain: Vec<String> = match &p.adapter {
-                Adapter::Llama(l) => l.explain_launch(&prepared, &preset, &p.hw),
-                _ => Vec::new(),
-            };
-            let notes = a.launch_notes(&prepared, &p.hw);
-            launch = Some((spec.command_line(), spec.to_bat(), spec.files.iter().map(|f| (f.name.clone(), f.contents.clone())).collect(), explain, notes));
+            // nothing is left to make: the files are looked up read-only. `prepared_readonly` runs no program and creates no folder; when
+            // a file that the plan counted on is gone, it says so and the preview reports not ready instead of making anything.
+            match a.prepared_readonly(&plan) {
+                Ok(prepared) => {
+                    let preset = a.presets().into_iter().find(|x| x.id == p.preset).ok_or("this engine has no such preset")?;
+                    // the command line a start would use, decided from the hardware facts alone (no device probe)
+                    let preview = a.launch_spec_preview(&prepared, &preset, &p.hw);
+                    would_probe.extend(preview.probes.clone());
+                    let spec = preview.spec;
+                    let explain: Vec<String> = match &p.adapter {
+                        Adapter::Llama(l) => l.explain_launch(&prepared, &preset, &p.hw),
+                        _ => Vec::new(),
+                    };
+                    let notes = a.launch_notes(&prepared, &p.hw);
+                    launch = Some((spec.command_line(), spec.to_bat(), spec.files.iter().map(|f| (f.name.clone(), f.contents.clone())).collect(), explain, notes));
+                }
+                Err(e) => not_ready = Some(format!("{e}. Nothing was converted, checked or written")),
+            }
         }
     }
     body["ready"] = json!(launch.is_some());
     body["steps"] = json!(steps);
     body["not_ready"] = json!(not_ready);
+    body["would_probe"] = json!(would_probe);
     if let Some((cmd, bat, files, explain, notes)) = &launch {
         body["command_line"] = json!(cmd);
         body["bat"] = json!(bat);
@@ -1131,6 +1163,9 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
             for n in notes {
                 println!("  ! {n}");
             }
+            for w in &would_probe {
+                println!("  ? a real start would also find out: {w}");
+            }
             println!("\n{cmd}\n\n{bat}");
             for (name, contents) in files {
                 println!("--- {name} (written to the run folder) ---\n{contents}");
@@ -1139,6 +1174,9 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
         None => {
             if let Some(e) = &estimate_text(&body) {
                 println!("  write estimate: {e}");
+            }
+            for w in &would_probe {
+                println!("  ? a real start would also find out: {w}");
             }
             println!("Not ready to start: {}.", not_ready.unwrap_or_default());
             println!("Nothing was imported, read, converted or written.");

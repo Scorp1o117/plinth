@@ -251,6 +251,9 @@ impl EngineAdapter for FakeAdapter {
     fn discover_existing(&self) -> Vec<FoundBuild> {
         vec![]
     }
+    fn discover_existing_readonly(&self) -> Vec<FoundBuild> {
+        self.discover_existing()
+    }
     fn recommend_build(&self, _: &HardwareFacts) -> Option<BuildRef> {
         None
     }
@@ -289,6 +292,9 @@ impl EngineAdapter for FakeAdapter {
         })
     }
     fn prepare(&self, plan: &PrepPlan, _: &dyn Progress) -> Result<Prepared> {
+        self.prepared_readonly(plan)
+    }
+    fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
         Ok(Prepared {
             engine: self.id(),
             model: plan.model.clone(),
