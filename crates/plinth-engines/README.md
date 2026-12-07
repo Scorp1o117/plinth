@@ -471,6 +471,31 @@ with exact download and write bytes, the target disk and its free space; the off
 offline apply, the base is still checked against its published SHA-256). A GGUF converted to a pack remains the
 compatibility route, and its notice says so.
 
+**The `BPDELTA1` applier is shared.** The header and record parsing and the streaming applier live in `bpdelta.rs`; the native
+pack and the MTP upgrade of a GGUF shard (`mtp.rs`, next paragraph) both use it, and the native pack re-exports the names it
+always had, so its behaviour and tests are unchanged. Nothing is written for a malformed patch, the output is written to
+`<name>.partial` and hashed while it is written, and it is renamed only when the output is the expected SHA-256.
+
+**An old GGUF shard gets its new MTP weights from a small patch (item 112).** Official `Qwen/Qwen4-35B-A3B` changed its MTP
+weights on 2026-12-07 (commit `e45bb952`): only `mtp.*` / `blk.40.*` changed, the L0-L39 weights and the file size are
+byte-identical. `mtp.rs` pins one entry per tier (repository, revision, shard 1 name and size, old and new SHA-256, patch path,
+size and SHA-256) in [`TIERS`], which ships **empty** until Gemini酱's 11 tiers are verified on HF; filling it is a data-only
+change. Detection is cheap first: a file is a candidate only when its name and size match a tier's shard 1, and it is the old
+shard only when Plinth's recorded SHA-256 for that version of the file is the old one (the new one means up to date; anything
+else is not ours and is never offered a patch). A candidate without a valid record is read once (`hash mtp shard`, cancellable,
+with progress, recorded by path, size and modification time) - never a library-wide sweep. The upgrade refuses while another
+program has the file open (a running engine keeps it open; the desktop also refuses while its own instance runs it), downloads
+the patch through the library's resumable downloader (charged to `PLINTH_MAX_NEW_BYTES`), checks the patch's SHA-256 and the
+`BPDELTA1` header against the pinned old/new hashes, and then applies it in one of two ways. **Safe** (default): the patched
+file is written beside the original, verified, and the original is replaced in one `MoveFileExW` with replace-existing, so a
+failure leaves the original untouched. **In place** (only when a second copy does not fit, and only when asked for): the
+original bytes of every patched range are first written to `<file>.mtp-journal` and fsynced (the journal is charged like any
+other write and given back when it is deleted), then the ranges are patched in place while the result is hashed; a failure
+restores from the journal at once, and a crash is undone by `recover` / `recover_all`, which the app runs at start and which
+verifies the restored file against the journal's source hash before deleting it. `pending_journals` (and so `recover_all`) only looks below `<library>/models`: a journal exists only beside a model file, because only a model file is patched, and the library's other folders are never walked. The new digest is recorded (`Origin::Patch`),
+the patch file is deleted and its ledger charge given back. The CLI is `plinth models mtp-check [M] [--hash]` (read-only) and
+`plinth models mtp-upgrade M [--in-place]` (a plan without `--yes`, the upgrade with it).
+
 **No Basalt gate.** `BasaltAdapter::new(...)` plans and runs like the others; the old `--experimental`
 flag is still accepted and ignored, so scripts and recorded commands keep working. The official v0.7.1
 release (the pinned one) loads this model from a pack Plinth converts for it with steps of its own: the

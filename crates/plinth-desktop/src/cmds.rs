@@ -462,3 +462,40 @@ pub fn chat_cancel(m: M<'_>, req: IdReq) {
     m.inner.lock().unwrap().chat_cancel.insert(req.id);
 }
 
+
+// ---- MTP updates (item 112): the mock has no pinned patches, so every file is "not ours" and nothing can be upgraded.
+#[derive(Deserialize)]
+pub struct MtpPathsReq {
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
+#[tauri::command]
+pub fn mtp_status(_m: M<'_>, req: MtpPathsReq) -> R<Value> {
+    Ok(json!({ "files": req.paths.iter().map(|p| json!({ "path": p, "state": "not_ours", "dismissed": false, "running": false })).collect::<Vec<_>>() }))
+}
+
+#[tauri::command]
+pub fn mtp_check(_m: M<'_>, _req: Value) -> R<Value> {
+    Err(err(Code::Unsupported, &[("detail", json!("The mock backend has no MTP patches."))]))
+}
+
+#[tauri::command]
+pub fn mtp_plan(_m: M<'_>, _req: Value) -> R<Value> {
+    Ok(json!({ "refused": "The mock backend has no MTP patches." }))
+}
+
+#[tauri::command]
+pub fn mtp_upgrade(_m: M<'_>, _req: Value) -> R<Value> {
+    Err(err(Code::Unsupported, &[("detail", json!("The mock backend has no MTP patches."))]))
+}
+
+#[tauri::command]
+pub fn mtp_cancel(_m: M<'_>, _req: Value) -> R<()> {
+    Ok(())
+}
+
+#[tauri::command]
+pub fn mtp_not_now(_m: M<'_>, _req: Value) -> R<()> {
+    Ok(())
+}

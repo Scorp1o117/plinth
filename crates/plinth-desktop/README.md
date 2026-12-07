@@ -183,6 +183,15 @@ The app follows the Windows UI language on first run. Settings → 外观 → �
 Checks: `node tools/check-i18n.mjs` (CJK literals outside the catalogs, key gaps, quote rule), `node ../../design/mockups/tools/check-stops.mjs`, `node tools/check-routes.mjs --lang en|zh-CN`, `node tools/shoot-layout.mjs --lang en|zh-CN` (also checks that labels do not wrap or stick out), `node tools/shoot-i18n-states.mjs` (mock, error and running states in both languages), `node tools/real-proof-i18n.mjs` (real backend with Qwen3-0.6B). Screenshots are in `screenshots/i18n/`.
 ## Hub features (profiles, auto-load, speed test, vision)
 
+**MTP updates of a GGUF shard** (item 112) show on the file row of a model's detail dialog (模型 › 详情): the update sentence,
+"升级" and "暂不", or "检查 MTP 更新" when Plinth has no SHA-256 for the file yet. Nothing is hashed on a library sweep: the check
+runs from the card, is cancellable and reports progress; "暂不" keeps the notice hidden for that file's digest
+(`settings.mtp_not_now`) until the user asks again. The upgrade is a confirm block with the download and both routes (安全: a
+verified copy, then one atomic replace; 原地: a journal first, offered only when the second copy does not fit) and never starts
+without the user's yes or while the model runs or another program has the file open. `real/mtp.rs` binds `plinth_engines::mtp`
+to the app; at start it replays any journal a crash left behind (`recover_all`), logging what it restored. There is no hub route
+for it: the commands are Tauri commands like the rest of the library screen.
+
 All of it goes through one Rust command, `hub_call {method, path, query, body}` (`src/real/hub.rs`), which calls the loopback management API (`/plinth/v1`) of the gateway. Only an allow-list of routes passes (models, settings, profiles, projectors, fit, autoload, running, bench); loading and stopping a model are not on it and still go through `instance_start` and `instance_stop`. `ui/js/hub.js` turns a refusal into a plain sentence chosen by the error code. Where it shows: saved profiles in 工作台 › 参数; the per-model 允许自动加载 switch and 视觉 setting in 模型 › 已下载 and in the model detail; the global auto-load card in 设置; the 测速 panel and the running configuration in 工作台 and 监控 › 实时; speed-test records and cancelled/error rows in 监控 › 历史请求; the 自动加载 and 视觉 badges (mist) in 工作台, 监控 and the model lists. The memory estimate in 参数 adds the projector (and draft or MTP weights when a model has them) from the engine's own resource check. `monitor.rs` reads `host.running()` so a model loaded by the gateway shows as auto-loaded.
 
 ## Disk use

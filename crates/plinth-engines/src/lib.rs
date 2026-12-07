@@ -20,6 +20,7 @@ pub mod autoload;
 pub mod bench;
 pub mod adapter;
 pub mod basalt;
+pub mod bpdelta;
 pub mod build_manifest;
 pub mod control;
 pub mod convert;
@@ -44,6 +45,7 @@ pub mod manage;
 pub mod metrics;
 pub mod native_step;
 pub mod model_digest;
+pub mod mtp;
 pub mod modelmeta;
 pub mod net;
 #[cfg(windows)]

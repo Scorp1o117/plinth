@@ -40,6 +40,8 @@ pub enum Origin {
     Download,
     /// Verified when the model was imported.
     Import,
+    /// Verified after a binary patch rebuilt the file (the MTP upgrade of a GGUF shard, `plinth_engines::mtp`).
+    Patch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

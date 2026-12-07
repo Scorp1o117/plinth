@@ -59,6 +59,13 @@ export const api = {
   plan: (repo, file, engine, library_root) => call('prepare_plan', { repo, file, engine, library_root }),
   run: (plan_id, mode = 'prepare_and_start', confirm = false) => call('prepare_run', { plan_id, mode, confirm }),
   basaltPack: (plan_id, confirm = false) => call('basalt_pack_run', { plan_id, confirm }),
+  // MTP updates of a GGUF shard (item 112): cheap status, the one-time hash job, the plan, the upgrade and "Not now"
+  mtpStatus: (paths) => call('mtp_status', { paths }),
+  mtpCheck: (path) => call('mtp_check', { path }),
+  mtpPlan: (path, in_place = false) => call('mtp_plan', { path, in_place }),
+  mtpUpgrade: (path, mode, confirmed) => call('mtp_upgrade', { path, mode, confirmed }),
+  mtpCancel: (task_id) => call('mtp_cancel', { task_id }),
+  mtpNotNow: (digest, hide = true) => call('mtp_not_now', { digest, hide }),
   start: (repo, file, engine, preset, profile) => call('instance_start', { repo, file, engine, preset: preset ?? null, profile: profile ?? null }),
   stop: () => call('instance_stop'),
   status: () => call('instance_status'),
