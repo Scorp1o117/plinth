@@ -28,7 +28,7 @@ use std::path::Path;
 use plinth_core::msg::Code;
 use plinth_hub::compat::LlamaCppBuild;
 use plinth_hub::estimate::{
-    overhead_for, Estimator, ExtraCost, ExtraModel, Hardware, KvType, ModelShape, Offload, WeightProfile,
+    overhead_for, Estimator, ExtraCost, ExtraModel, Hardware, KvType, ModelShape, Offload, Overhead, WeightProfile,
 };
 use plinth_hub::gguf::{parse_header, GgufHeader, ParseOutcome};
 use plinth_hub::probe::offload_label;
@@ -242,15 +242,16 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         free_disk_bytes: None,
     };
 
-    let mut est = Estimator::new(&shape, &weights, &est_hw);
+    // The estimate parameters of the launch, decided in one place (below) so the table and the micro-batch its compute buffer
+    // and sliding-window KV are sized for always come together.
+    let (overhead, ubatch) = launch_overhead(engine, &resolved, opts);
+    let mut est = Estimator::for_engine(&shape, &weights, &est_hw, overhead.engine, ubatch);
     if llama {
         // The same numbers the start will pass: the micro-batch from resolve_parts (the -ub build_args writes) and the Flash
         // Attention setting (-fa on/off); with no -fa the engine keeps its own default, which follows the card.
-        est.ubatch = u64::from(resolved.ubatch);
         est.flash_attention = resolved.flash_attn.unwrap_or_else(|| est.hw.flash_attention_supported());
         notes.push("The estimate is calibrated for plain llama.cpp models.".into());
     } else {
-        est.overhead = overhead_for("strata");
         notes.push(format!("The memory figures for {} are not measured; they use the Strata defaults.", engine.as_str()));
     }
     est.kv = match opts.tuning.cache_type {
@@ -410,6 +411,30 @@ fn refuse_vram_unreadable(r: &mut FitReport, message: String) {
     r.fits = false;
     r.code = Some(Code::VramUnreadable.as_str().into());
     r.message = message;
+}
+
+/// The overhead table and the micro-batch of the launch being estimated: the two the compute buffer and the sliding-window KV
+/// cache are sized for, and so what the estimate is accurate for. Every path comes through [`estimate_with`] (`/models/fit`,
+/// auto-load, the desktop), which makes this the one place that decides them.
+///
+/// * llama.cpp: its measured table, and the `-ub` [`resolve_parts`] writes for this launch (256 when the build picked nothing).
+/// * The specialist engines: the Strata table and the micro-batch that table is the conservative value for (512). The Strata
+///   GGUF launch passes `--prefill` as its chunk when a person set one, so the estimate follows it: a larger chunk needs a larger
+///   compute buffer and a wider sliding window, and keeping 512 would under-estimate such a start. PolyStrata and Basalt pass no
+///   chunk of their own and keep the table value. The table's 512 never falls back to llama.cpp's 256 — the table's compute and
+///   context terms were declared for 512, and 256 under-estimates what these engines hold (`Estimator.ubatch` sizes both).
+///
+/// The KV cache type is not decided here: it stays the launch's own `cache_type`, with f16 when a person set none, which is an
+/// upper bound for the specialist engines (Strata's default `--kv int8` and PolyStrata's `fp16` hold no more than f16).
+fn launch_overhead(engine: EngineId, resolved: &crate::llama_cpp::Resolved, opts: &LaunchOptions) -> (&'static Overhead, u64) {
+    if engine == EngineId::LlamaCpp {
+        return (overhead_for("llama_cpp"), u64::from(resolved.ubatch));
+    }
+    let table = overhead_for("strata");
+    // `--prefill` is the Strata GGUF route's chunk ([`crate::control::EngineTuning::prefill`]); the other specialists launch
+    // without one (the tuner does not offer it for them, and a saved profile is per engine).
+    let chunk = (engine == EngineId::Strata).then_some(opts.tuning.prefill).flatten();
+    (table, chunk.map_or(table.ubatch, u64::from))
 }
 
 /// `needed` and `available`, in bytes.
@@ -1119,6 +1144,94 @@ mod tests {
         low.gpus[0].vram_total_mib = 1;
         let poly = estimate_with(EngineId::Polystrata, &m, &LaunchOptions::default(), PresetId::Balanced, Backend::Cuda12, &low, &mode);
         assert_eq!(poly.code.as_deref(), Some("not_enough_vram"), "{poly:?}");
+    }
+
+    /// The estimator's own hardware view, as [`estimate_with`] builds it for a card start: the card's total, not the free
+    /// reading (the free reading is compared with the plan afterwards).
+    fn est_hardware(h: &HardwareFacts) -> Hardware {
+        let gpu = h.primary_gpu().unwrap();
+        Hardware {
+            gpu_name: Some(gpu.name.clone()),
+            vram_bytes: gpu.vram_total_mib * MIB,
+            ram_bytes: h.ram_total_bytes,
+            compute_capability: gpu.compute_capability,
+            free_disk_bytes: None,
+        }
+    }
+
+    /// The specialist engines are sized for the Strata table's micro-batch (512), never llama.cpp's 256: the compute buffer and
+    /// the sliding-window KV read `Estimator.ubatch`, so switching the table alone used to lower them.
+    #[test]
+    fn a_specialist_estimate_uses_the_strata_tables_micro_batch_and_not_llamas() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let h = hw(Some(12000), Some(20 << 30));
+        let ehw = est_hardware(&h);
+        let parsed = read_model(&m).unwrap_or_else(|e| panic!("the fixture has to be readable: {e}"));
+        let table = overhead_for("strata");
+        assert_eq!(table.ubatch, 512, "the conservative value this test is about");
+        let at512 = Estimator::for_engine(&parsed.shape, &parsed.weights, &ehw, table.engine, 512);
+        let at256 = Estimator::for_engine(&parsed.shape, &parsed.weights, &ehw, table.engine, 256);
+        // the report the fit question gives a specialist with nothing set, at the context the launch works out
+        let strata = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::Strata);
+        assert!(strata.fits, "{strata:?}");
+        let ctx = u64::from(strata.context.expect("a specialist report carries its context"));
+        let plan512 = at512.plan_for(ctx, Offload::FullGpu);
+        let plan256 = at256.plan_for(ctx, Offload::FullGpu);
+        assert!(plan512.vram_bytes > plan256.vram_bytes, "512 has to cost more than 256: {} vs {}", plan512.vram_bytes, plan256.vram_bytes);
+        assert_eq!(strata.need_vram_bytes, plan512.vram_bytes, "the specialist report has to be the table's 512 plan, not llama.cpp's 256");
+        assert!(strata.need_vram_bytes > plan256.vram_bytes, "the specialist report used llama.cpp's 256: {} vs {}", strata.need_vram_bytes, plan256.vram_bytes);
+        // `--prefill` above the table raises the estimate; it is the chunk the Strata launch passes
+        let big = LaunchOptions { tuning: Tuning { prefill: Some(1024), ..Default::default() }, ..Default::default() };
+        let raised = run(&m, &big, &h, Backend::Cuda12, EngineId::Strata);
+        assert!(raised.fits, "{raised:?}");
+        assert!(raised.need_vram_bytes > strata.need_vram_bytes, "a 1024 prefill has to cost more than 512: {} vs {}", raised.need_vram_bytes, strata.need_vram_bytes);
+    }
+
+    /// An auto-load near the video-memory threshold: the 512 estimate is refused where the old 256 one was let through.
+    #[test]
+    fn an_auto_load_near_the_threshold_is_refused_for_a_specialist_because_of_the_tables_micro_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let mode = Mode { auto: true, binding: GpuBinding::Unneeded };
+        // the old estimate is the same launch with llama.cpp's 256 as an explicit chunk
+        let old = LaunchOptions { tuning: Tuning { prefill: Some(256), ..Default::default() }, ..Default::default() };
+        let roomy = hw(Some(12000), Some(20 << 30));
+        let (old_need, new_need) = (
+            estimate_with(EngineId::Strata, &m, &old, PresetId::Balanced, Backend::Cuda12, &roomy, &mode).need_vram_bytes,
+            estimate_with(EngineId::Strata, &m, &LaunchOptions::default(), PresetId::Balanced, Backend::Cuda12, &roomy, &mode).need_vram_bytes,
+        );
+        assert!(new_need > old_need, "the table's 512 has to cost more than the old 256: {new_need} vs {old_need}");
+        // a free reading that holds the old estimate (with the headroom) and not the new one
+        let free_mib = (old_need + VRAM_HEADROOM_BYTES).div_ceil(MIB);
+        assert!(free_mib * MIB >= old_need + VRAM_HEADROOM_BYTES && free_mib * MIB < new_need + VRAM_HEADROOM_BYTES, "the reading has to separate the two: {free_mib} MiB, {old_need} / {new_need}");
+        let mut tight = hw(Some(free_mib), Some(20 << 30));
+        tight.gpus[0].vram_total_mib = 16384;
+        let before = estimate_with(EngineId::Strata, &m, &old, PresetId::Balanced, Backend::Cuda12, &tight, &mode);
+        assert!(before.fits, "the old 256 estimate was let through: {before:?}");
+        let now = estimate_with(EngineId::Strata, &m, &LaunchOptions::default(), PresetId::Balanced, Backend::Cuda12, &tight, &mode);
+        assert!(!now.fits, "the 512 estimate has to be refused at this reading: {now:?}");
+        assert_eq!(now.code.as_deref(), Some("not_enough_vram"), "{now:?}");
+    }
+
+    /// llama.cpp keeps exactly the parameters it had: its measured table and the `-ub` `resolve_parts` writes for this launch.
+    #[test]
+    fn the_llama_cpp_estimate_keeps_its_own_table_and_micro_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let h = hw(Some(12000), Some(20 << 30));
+        let o = LaunchOptions::default();
+        let resolved = resolve_parts(&m, &o, Backend::Cuda12, PresetId::Balanced, &h);
+        assert_eq!(resolved.ubatch, 256, "the default llama.cpp launch passes -ub 256");
+        let (table, ubatch) = launch_overhead(EngineId::LlamaCpp, &resolved, &o);
+        assert_eq!((table.engine, ubatch), ("llama_cpp", u64::from(resolved.ubatch)));
+        // the same launch through the fit question is the plan of that table and micro-batch
+        let report = run(&m, &o, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        let ehw = est_hardware(&h);
+        let parsed = read_model(&m).unwrap_or_else(|e| panic!("the fixture has to be readable: {e}"));
+        let mut est = Estimator::for_engine(&parsed.shape, &parsed.weights, &ehw, table.engine, ubatch);
+        est.flash_attention = resolved.flash_attn.unwrap_or_else(|| est.hw.flash_attention_supported());
+        assert_eq!(report.need_vram_bytes, est.plan_for(u64::from(resolved.context), Offload::FullGpu).vram_bytes, "llama.cpp's estimate changed");
     }
 
     #[test]

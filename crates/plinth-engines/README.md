@@ -111,7 +111,9 @@ or closing the console window.
 * **The fit estimate is the launch's own.** `fit` takes the Flash Attention setting (`-fa on/off`) and the
   micro-batch (`-ub`) from the same resolved launch the adapter builds its arguments from: FA off materialises
   the score matrices and costs video memory, and a smaller `-b`/`-ub` shrinks the compute and sliding-window
-  buffers. It never estimates an FA-on launch for a start that turns FA off. An estimate that settles on the
+  buffers. It never estimates an FA-on launch for a start that turns FA off. The specialist engines take the
+  Strata table together with the micro-batch that table is the conservative value for (512), or the `--prefill` a
+  person set, and never llama.cpp's 256 (see the Estimator note below). An estimate that settles on the
   processor (`CpuOnly`) is only turned into a processor start for llama.cpp, which has `-ngl 0`; the specialist
   engines are card engines and keep their real video-memory check.
 * Flags proven by the prototype on this machine: `-np 1`, small `-b/-ub`, explicit `-c`,
@@ -331,8 +333,12 @@ override it.
 checked to parse with llama-server b12971; they were not run with a real draft model.
 
 **Estimator.** `plinth_hub::estimate` takes `ExtraModel` (mmproj, draft, MTP) and reports them in `Plan.extras`. The
-caller sets `Estimator::flash_attention` and `Estimator::ubatch` from the launch the adapter resolved (`-fa` and `-ub`),
-so the fit question and the start describe the same buffers; the calibration bounds are otherwise unchanged. `fit::POLYSTRATA_FREE_RAM_BYTES` repeats the constant in the desktop
+caller sets the whole parameter set from the launch the adapter resolved, in one place (`fit::launch_overhead`):
+`Estimator::flash_attention` and `Estimator::ubatch` come from `-fa` and `-ub` for llama.cpp, and for the Strata family
+the Strata overhead table comes with the micro-batch that table is the conservative value for (512), or with the
+`--prefill` a person set (Strata's chunk). The table and its micro-batch are set together (`Estimator::for_engine`), so
+no estimate can mix llama.cpp's 256 with the Strata table; the fit question and the start describe the same buffers, and
+the calibration bounds are otherwise unchanged. `fit::POLYSTRATA_FREE_RAM_BYTES` repeats the constant in the desktop
 (`plinth-desktop/src/real/qeng.rs`); the desktop can re-export this one.
 
 **Interrupted requests.** Before this work the log guard already wrote a record with `client_aborted` when the client
