@@ -192,6 +192,7 @@ impl EngineAdapter for LlamaCppAdapter {
             warnings,
             derived: None,
             write_cap: None,
+            input_identity: None,
         })
     }
 

@@ -59,6 +59,17 @@ const MTP_VOCAB_BYTES: u64 = 424_224;
 /// GGUF holds, see [`convert::pack_report_accepted`].
 const MIN_LOCATED_TENSORS: u32 = 754;
 
+/// The least number of located tensors the verifier must report for this model: 754 only when the content of its files is proven to
+/// be the verified set ([`qwen4::SetState::Verified`], by SHA-256), 0 for every other file, including files that only have the
+/// verified sizes (those are accepted by what their own GGUF holds).
+pub(crate) fn located_floor(lib: &Library, model: &ModelFiles) -> u32 {
+    if crate::write_estimate::basalt_pack_bytes(lib, model).exact {
+        MIN_LOCATED_TENSORS
+    } else {
+        0
+    }
+}
+
 /// Whether a tensor name is one of the fused families that the pack stores as two halves (`verify_split.py` checks them).
 fn is_split_family(name: &str) -> bool {
     name.strip_prefix("blk.").and_then(|r| r.split_once('.')).map(|(_, r)| r.trim_end_matches(".weight")).is_some_and(|f| convert::SPLIT_FAMILIES.contains(&f))
@@ -461,7 +472,7 @@ impl BasaltAdapter {
         // the Q8_0 down experts are bigger than the Q6_K ones they replace; the drafter adds its three sections
         let src_total: u64 = rq.tensors.iter().map(|t| t.src_bytes).sum();
         // the verified file set has the measured pack size; any other file gets the upper bound of its own tensors
-        let base = crate::write_estimate::basalt_pack_bytes(model);
+        let base = crate::write_estimate::basalt_pack_bytes(&self.library, model);
         let pack_bytes = base.bytes + rq.side_bytes.saturating_sub(src_total) + if mtp_on { MTP_SECTIONS_BYTES } else { 0 };
         let mut steps = vec![
                 step(
@@ -481,8 +492,8 @@ impl BasaltAdapter {
                     0,
                     vec![],
                     // accepted by the verifier's own report of this file's tensors and its integrity results; the 754 of the
-                    // reference model is a floor only for the verified file set
-                    Accept::PackReport { min_located: if base.exact { MIN_LOCATED_TENSORS } else { 0 }, split_tensors: split_family_tensors(&model.shards) },
+                    // reference model is a floor only for files whose content is proven to be the verified set
+                    Accept::PackReport { min_located: located_floor(&self.library, model), split_tensors: split_family_tensors(&model.shards) },
                     None,
                     true,
                 ),
@@ -744,8 +755,10 @@ impl BasaltAdapter {
             let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
             let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
             let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin, rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
-            // the digest was confirmed here: later plans need not read the file again
-            model_digest::record(&self.library, &path, &c.sha256, model_digest::Origin::Import)?;
+            // a digest Plinth computed here is remembered for this version of the file; one only read from a record is not
+            if let Some(at) = c.hashed_at {
+                model_digest::record_at(&self.library, &path, &c.sha256, model_digest::Origin::Import, at)?;
+            }
             notes.push(format!("{}: {}", c.role, c.how));
         }
         let pack = ready.str_at("/pack").ok_or_else(|| Error::Unsupported("The record names no pack file.".into()))?;
@@ -1114,12 +1127,17 @@ impl EngineAdapter for BasaltAdapter {
             derived_plan = Some(d);
         }
         steps.push(format!("Start Basalt {} with a generated basalt_config.json.", build.build.version));
-        Ok(PrepPlan { engine: EngineId::Basalt, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None })
+        let input_identity = Some(qwen4::input_identity(&self.library, model));
+        Ok(PrepPlan { engine: EngineId::Basalt, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity })
+    }
+
+    fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {
+        qwen4::resolve_plan(&self.library, plan, |m, o| self.plan(m, o), sink)
     }
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
-        // the content of the model files is identified before any derived folder is looked up or reused
-        qwen4::resolve_content(&self.library, &plan.model, sink)?;
+        // the files must be the ones the plan was approved for, before any derived folder is looked up or reused
+        qwen4::check_approved_inputs(&self.library, plan)?;
         let (mut dir, mut st) = self.pack_status_for(&plan.build, &plan.model)?;
         if matches!(st, Status::Missing) {
             dir = convert::run_capped(&self.library, &self.pack_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
@@ -1205,9 +1223,9 @@ impl BasaltAdapter {
 mod tests {
     use super::*;
 
-    /// A model that is exactly the verified file set: the sizes, and the published hashes as a download records them
-    /// (`plinth.manifest.json` next to the files). The files hold nothing and no test reads them.
-    fn pinned_model(dir: &Path) -> ModelFiles {
+    /// A model that is exactly the verified file set: the sizes, and the published hashes on record for these versions of the files, as
+    /// a download leaves them. The files hold nothing and no test reads them.
+    fn pinned_model(lib: &Library, dir: &Path) -> ModelFiles {
         let shards: Vec<PathBuf> = GGUF_SHARDS
             .iter()
             .enumerate()
@@ -1217,22 +1235,9 @@ mod tests {
                 f
             })
             .collect();
-        let files = GGUF_SHARDS
-            .iter()
-            .enumerate()
-            .map(|(i, p)| plinth_core::manifest::ManifestFile { path: format!("pinned-{i}.gguf"), role: plinth_core::manifest::Role::Weights, size: p.size, sha256: p.sha256.to_string(), shared: false })
-            .collect();
-        plinth_core::manifest::Variant {
-            schema: plinth_core::manifest::MANIFEST_SCHEMA,
-            id: "pinned".into(),
-            family: "qwen4".into(),
-            variant: plinth_core::manifest::VariantTag::Custom,
-            name: "UD-Q4_K_XL".into(),
-            engines: vec![],
-            files,
+        for (f, p) in shards.iter().zip(GGUF_SHARDS.iter()) {
+            crate::model_digest::record(lib, f, p.sha256, crate::model_digest::Origin::Download).unwrap();
         }
-        .save(&dir.join(plinth_runtime::library::MANIFEST_FILE))
-        .unwrap();
         ModelFiles { name: "m".into(), shards, total_bytes: 0, facts: Default::default(), companions: vec![] }
     }
 
@@ -1544,14 +1549,14 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert_eq!((made.made_by.as_str(), made.converter_files, made.prep_flags.len()), ("v0.6.2", 15, 3));
         assert!(ad.pack_made_by_other(&old).is_none(), "v0.6.2 has its own pack");
         // the model is started on v0.6.2, with the reason in words; nothing is converted
-        let (b, why) = ad.pick_build_for(&LaunchOptions::default(), &pinned_model(t.path())).unwrap();
+        let (b, why) = ad.pick_build_for(&LaunchOptions::default(), &pinned_model(&ad.library, t.path())).unwrap();
         assert_eq!(b.build.version, "v0.6.2");
         let why = why.unwrap();
         assert!(why.contains("v0.7.0") && why.contains("made by Basalt v0.6.2") && why.contains("37 GB") && why.contains("never does that by itself"), "{why}");
         // naming the build explicitly still reaches the check at start: v0.7.0 has no pack
         let on_new = LaunchOptions { build: Some(new.build.clone()), ..LaunchOptions::default() };
-        assert_eq!(ad.pick_build_for(&on_new, &pinned_model(t.path())).unwrap().0.build.version, "v0.7.0");
-        assert!(!ad.pack_status(&ad.pick_build_for(&on_new, &pinned_model(t.path())).unwrap().0).unwrap().1.usable());
+        assert_eq!(ad.pick_build_for(&on_new, &pinned_model(&ad.library, t.path())).unwrap().0.build.version, "v0.7.0");
+        assert!(!ad.pack_status(&ad.pick_build_for(&on_new, &pinned_model(&ad.library, t.path())).unwrap().0).unwrap().1.usable());
     }
 
     #[test]
@@ -1579,6 +1584,66 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert_ne!(qwen4::content_ids(&lib, &s.other), qwen4::content_ids(&lib, &s.verified));
     }
 
+    #[test]
+    fn the_reference_floor_of_located_tensors_is_for_proven_content_only() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let s = crate::qwen4_tests::pinned_size_sets(t.path(), &lib);
+        let with_arch = |m: &ModelFiles| {
+            let mut m = m.clone();
+            m.facts.architecture = Some("qwen4exp".into());
+            m
+        };
+        assert_eq!(located_floor(&lib, &with_arch(&s.verified)), MIN_LOCATED_TENSORS, "the SHA-256 of every part is the published one");
+        // the same sizes with another content, and the same sizes nobody has looked at: the verifier's report of their own tensors decides
+        assert_eq!(located_floor(&lib, &with_arch(&s.other)), 0);
+        assert_eq!(located_floor(&lib, &with_arch(&s.unhashed)), 0);
+        // the exact pack size goes the same way: an estimate for them
+        assert!(crate::write_estimate::basalt_pack_bytes(&lib, &with_arch(&s.verified)).exact);
+        assert!(!crate::write_estimate::basalt_pack_bytes(&lib, &with_arch(&s.other)).exact);
+        assert!(!crate::write_estimate::basalt_pack_bytes(&lib, &with_arch(&s.unhashed)).exact);
+    }
+
+    #[test]
+    fn basalt_refuses_a_preview_plan_and_a_file_replaced_after_approval() {
+        use plinth_core::msg::{Code, HasCode};
+        let t = tempfile::tempdir().unwrap();
+        let (lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let mut build = build_of(&ad, "v0.7.0");
+        build.components.insert("python".into(), t.path().join("python.exe"));
+        let m = fake_pinned_gguf(t.path());
+        let f = m.shards[0].clone();
+        let plan_with = |id: InputIdentity| PrepPlan {
+            engine: EngineId::Basalt,
+            model: m.clone(),
+            options: Default::default(),
+            build: build.clone(),
+            steps: vec![],
+            extra_disk_bytes: 0,
+            warnings: vec![],
+            derived: None,
+            write_cap: None,
+            input_identity: Some(id),
+        };
+        // nobody has read the file: the plan carries a preview, and prepare refuses it
+        let preview = qwen4::input_identity(&lib, &m);
+        assert!(!preview.hashed);
+        let e = ad.prepare(&plan_with(preview), &crate::adapter::NoProgress).unwrap_err();
+        assert_eq!(e.coded().code, Code::PlanInputsUnresolved, "{e}");
+        // read once, the plan carries the content identity the user approves
+        qwen4::resolve_content(&lib, &m, &crate::adapter::NoProgress).unwrap();
+        let approved = plan_with(qwen4::input_identity(&lib, &m));
+        assert!(approved.input_identity.as_ref().unwrap().hashed);
+        // another file of the same size takes the place of the model after the approval
+        let mut bytes = std::fs::read(&f).unwrap();
+        *bytes.last_mut().unwrap() ^= 0xff;
+        std::fs::write(&f, bytes).unwrap();
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30)).unwrap();
+        let derived_before = std::fs::read_dir(lib.root().join("derived").join("basalt")).map(|d| d.count()).unwrap_or(0);
+        let e = ad.prepare(&approved, &crate::adapter::NoProgress).unwrap_err();
+        assert_eq!(e.coded().code, Code::PlanInputChanged, "{e}");
+        assert_eq!(std::fs::read_dir(lib.root().join("derived").join("basalt")).map(|d| d.count()).unwrap_or(0), derived_before, "nothing was written");
+    }
     fn fake_qwen4exp_gguf(dir: &Path, blocks: u32, interval: Option<u32>, nextn: Option<u32>, arch: &str) -> ModelFiles {
         let mut b = crate::gguf::testutil::Builder::new().str("general.architecture", arch).u32(&format!("{arch}.block_count"), blocks);
         if let Some(i) = interval {
@@ -1820,7 +1885,7 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert!(!ad.pack_status(&other).unwrap().1.usable());
         // with no usable pack at all the plan is for the newest build (it can take the file with the adapter)
         std::fs::write(&conv, "# changed").unwrap();
-        let (b, why) = ad.pick_build_for(&LaunchOptions::default(), &pinned_model(t.path())).unwrap();
+        let (b, why) = ad.pick_build_for(&LaunchOptions::default(), &pinned_model(&ad.library, t.path())).unwrap();
         assert_eq!(b.build.version, "v0.7.0");
         assert!(why.is_none());
     }

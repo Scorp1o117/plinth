@@ -360,6 +360,32 @@ pub struct PrepPlan {
     /// space reserve and `PLINTH_MAX_NEW_BYTES` still apply).
     #[serde(default)]
     pub write_cap: Option<u64>,
+    /// The identity of the model files this plan was made for, by their content, when the engine converts from them (Strata
+    /// GGUF route, PolyStrata, Basalt). `prepare` compares it with the files it is about to read and refuses when they differ
+    /// ([`Code::PlanInputChanged`](plinth_core::msg::Code::PlanInputChanged)); a plan whose files have not been hashed yet is
+    /// a preview, and `prepare` refuses it until [`EngineAdapter::resolve_inputs`](crate::adapter::EngineAdapter::resolve_inputs)
+    /// has hashed them. `None` for engines that read the files as they are.
+    #[serde(default)]
+    pub input_identity: Option<InputIdentity>,
+}
+
+/// The identity of a model's input files at one moment: one id for all of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputIdentity {
+    /// The SHA-256 of the files' content digests (in their order) once every file has been hashed; before that a preview made
+    /// of each file's path, size and modification time. The two forms never equal each other.
+    pub id: String,
+    /// True when `id` is made of content digests.
+    pub hashed: bool,
+}
+
+impl InputIdentity {
+    /// Is a plan made for `self` still the plan for `now`? Only the same kind of identity can be compared: a preview (path, size
+    /// and time) against a preview, digests against digests. A preview against digests is not a difference, it is a plan that
+    /// has not been resolved yet, and the caller compares again after it has.
+    pub fn same_inputs(&self, now: &InputIdentity) -> bool {
+        self.hashed != now.hashed || self.id == now.id
+    }
 }
 
 /// The derived files one preparation makes, before it makes them.

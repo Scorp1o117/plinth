@@ -158,7 +158,7 @@ impl PolyStrataAdapter {
     pub fn tokenizer_job(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Job> {
         let env = PyEnv::from_build(build)?;
         let tool = env.tools_dir().join("strata_tokenizer.py").to_string_lossy().into_owned();
-        let tok_est = crate::write_estimate::polystrata_tokenizer_bytes(model);
+        let tok_est = crate::write_estimate::polystrata_tokenizer_bytes(&self.library, model);
         Ok(Job {
             engine: EngineId::Polystrata,
             kind: KIND,
@@ -225,8 +225,10 @@ impl PolyStrataAdapter {
             let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
             let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
             let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin, rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
-            // the digest was confirmed here: later plans need not read the file again
-            model_digest::record(&self.library, &path, &c.sha256, model_digest::Origin::Import)?;
+            // a digest Plinth computed here is remembered for this version of the file; one only read from a record is not
+            if let Some(at) = c.hashed_at {
+                model_digest::record_at(&self.library, &path, &c.sha256, model_digest::Origin::Import, at)?;
+            }
             notes.push(format!("{}: {}", c.role, c.how));
         }
         let mut outs = Vec::new();
@@ -369,12 +371,17 @@ impl EngineAdapter for PolyStrataAdapter {
             derived_plan = Some(d);
         }
         steps.push(format!("Start PolyStrata {} through the PolyStrata control server.", build.build.version));
-        Ok(PrepPlan { engine: EngineId::Polystrata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None })
+        let input_identity = Some(qwen4::input_identity(&self.library, model));
+        Ok(PrepPlan { engine: EngineId::Polystrata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity })
+    }
+
+    fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {
+        qwen4::resolve_plan(&self.library, plan, |m, o| self.plan(m, o), sink)
     }
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
-        // the content of the model files is identified before any derived folder is looked up or reused
-        qwen4::resolve_content(&self.library, &plan.model, sink)?;
+        // the files must be the ones the plan was approved for, before any derived folder is looked up or reused
+        qwen4::check_approved_inputs(&self.library, plan)?;
         let (mut dir, mut st) = self.tokenizer_status_for(&plan.build, &plan.model)?;
         if matches!(st, Status::Missing) {
             dir = convert::run_capped(&self.library, &self.tokenizer_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;

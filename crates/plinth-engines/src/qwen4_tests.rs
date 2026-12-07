@@ -23,9 +23,14 @@ use crate::types::*;
 /// A GGUF file a few hundred bytes long: the architecture, a block count and a tensor list that has the PLE table when `ple` is
 /// set. `fill` is the last 32 bytes, so two files with the same size can differ in content.
 pub(crate) fn gguf(dir: &Path, name: &str, ple: bool, fill: u8) -> PathBuf {
+    gguf_with(dir, name, if ple { &["per_layer_token_embd.weight"] } else { &[] }, fill)
+}
+
+/// [`gguf`] with the tensors named (after `blk.0.attn_q.weight`).
+pub(crate) fn gguf_with(dir: &Path, name: &str, tensors: &[&str], fill: u8) -> PathBuf {
     let mut b = crate::gguf::testutil::Builder::new().str("general.architecture", "qwen4exp").u32("qwen4exp.block_count", 41).tensor("blk.0.attn_q.weight");
-    if ple {
-        b = b.tensor("per_layer_token_embd.weight");
+    for t in tensors {
+        b = b.tensor(t);
     }
     let mut bytes = b.build();
     bytes.extend(vec![fill; 32]);
@@ -33,6 +38,18 @@ pub(crate) fn gguf(dir: &Path, name: &str, ple: bool, fill: u8) -> PathBuf {
     let p = dir.join(name);
     std::fs::write(&p, bytes).unwrap();
     p
+}
+
+/// A file of `len` bytes that holds nothing and takes no disk: marked sparse before it is given its size (on Windows an unmarked file
+/// of 36 GB reserves its space, and several tests at once would fill the drive).
+pub(crate) fn sparse_file(f: &Path, len: u64) {
+    let file = std::fs::File::create(f).unwrap();
+    #[cfg(windows)]
+    {
+        let ok = std::process::Command::new("fsutil").args(["sparse", "setflag"]).arg(f).output().is_ok_and(|o| o.status.success());
+        assert!(ok, "fsutil could not mark {} sparse", f.display());
+    }
+    file.set_len(len).unwrap();
 }
 
 /// Sparse files with the sizes of the verified set (they hold nothing).
@@ -43,7 +60,7 @@ fn pinned_size_files(dir: &Path, tag: &str) -> Vec<PathBuf> {
         .enumerate()
         .map(|(i, p)| {
             let f = dir.join(format!("{tag}-{i}.gguf"));
-            std::fs::File::create(&f).unwrap().set_len(p.size).unwrap();
+            sparse_file(&f, p.size);
             f
         })
         .collect()
@@ -65,25 +82,11 @@ pub(crate) struct Sets {
 }
 
 pub(crate) fn pinned_size_sets(root: &Path, lib: &Library) -> Sets {
-    // verified: the published hashes in the manifest of the download, written after the files
-    let vdir = root.join("verified");
-    let vfiles = pinned_size_files(&vdir, "v");
-    let files = GGUF_SHARDS
-        .iter()
-        .enumerate()
-        .map(|(i, p)| plinth_core::manifest::ManifestFile { path: format!("v-{i}.gguf"), role: plinth_core::manifest::Role::Weights, size: p.size, sha256: p.sha256.to_string(), shared: false })
-        .collect();
-    plinth_core::manifest::Variant {
-        schema: plinth_core::manifest::MANIFEST_SCHEMA,
-        id: "v".into(),
-        family: "qwen4".into(),
-        variant: plinth_core::manifest::VariantTag::Custom,
-        name: "UD-Q4_K_XL".into(),
-        engines: vec![],
-        files,
+    // verified: the published hashes, on record as a download leaves them (the digest of this version of each file)
+    let vfiles = pinned_size_files(&root.join("verified"), "v");
+    for (f, pin) in vfiles.iter().zip(GGUF_SHARDS.iter()) {
+        model_digest::record(lib, f, pin.sha256, Origin::Download).unwrap();
     }
-    .save(&vdir.join(plinth_runtime::library::MANIFEST_FILE))
-    .unwrap();
     // other: same sizes, a digest that is not the published one
     let ofiles = pinned_size_files(&root.join("other"), "o");
     for (i, f) in ofiles.iter().enumerate() {
@@ -300,7 +303,7 @@ fn plan_prepare_and_launch(lib: &Library, scratch: &Path, m: &ModelFiles) -> cra
         std::fs::write(dir.join(f), b"x").unwrap();
     }
     write_stamp(&dir, &inputs, &["trunk40.gguf", "expert-profile.bin", "pack/dense.bin", "pack/tokenizer/tokenizer.json"].map(PathBuf::from)).unwrap();
-    let plan = strata.plan(m, &LaunchOptions::default())?;
+    let plan = strata.resolve_inputs(strata.plan(m, &LaunchOptions::default())?, &NoProgress)?;
     assert!(plan.derived.is_none(), "the stamped folder is used, nothing is converted");
     assert!(plan.steps.iter().any(|s| s.contains("--ple-gguf")), "{:?}", plan.steps);
     let _ = first;
@@ -330,7 +333,7 @@ fn a_single_file_gguf_without_a_ple_table_is_refused_at_plan_time_and_names_the_
     assert!(e.to_string().contains("single-00002-of-00002.gguf") && e.to_string().contains("Nothing is converted"), "{e}");
     assert!(!lib.root().join("derived").exists(), "nothing was written");
     // starting it gets the same answer instead of a panic
-    let again = strata.prepare(&PrepPlan { engine: EngineId::Strata, model: m.clone(), options: Default::default(), build: strata.installed().remove(0), steps: vec![], extra_disk_bytes: 0, warnings: vec![], derived: None, write_cap: None }, &NoProgress);
+    let again = strata.prepare(&PrepPlan { engine: EngineId::Strata, model: m.clone(), options: Default::default(), build: strata.installed().remove(0), steps: vec![], extra_disk_bytes: 0, warnings: vec![], derived: None, write_cap: None, input_identity: None }, &NoProgress);
     assert_eq!(again.unwrap_err().coded().code, Code::StrataNoPleSource);
     assert!(matches!(e, Error::Refused { .. }));
 }
@@ -395,6 +398,235 @@ fn a_strata_native_pack_with_only_the_pack_in_its_parts_uses_the_ple_table_next_
     assert_eq!(qwen4::native_ple(&with), t.path().join("other-ple.gguf"));
 }
 
+// ---- the plan carries the identity of the files it was approved for -------------------------------------------------------------
+
+/// The Qwen4 engines that convert from the model files, each with a build installed in `lib`.
+fn converting_engines(lib: &Library, scratch: &Path) -> Vec<(&'static str, Box<dyn EngineAdapter>)> {
+    strata_build(lib, scratch);
+    poly_build(lib, scratch);
+    vec![("Strata", Box::new(StrataAdapter::new(lib.clone()))), ("PolyStrata", Box::new(PolyStrataAdapter::new(lib.clone())))]
+}
+
+/// Another file of the same size takes the place of `f` (same name), with a modification time 30 seconds on.
+fn replace_with_another_file_of_the_same_size(f: &Path, fill: u8) {
+    let again = gguf(f.parent().unwrap(), f.file_name().unwrap().to_str().unwrap(), true, fill);
+    assert_eq!(again, f);
+    std::fs::File::options().write(true).open(f).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30)).unwrap();
+}
+
+/// Every file and folder below `dir`, as relative paths.
+fn tree(dir: &Path) -> Vec<String> {
+    fn walk(base: &Path, d: &Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            out.push(p.strip_prefix(base).unwrap().to_string_lossy().into_owned());
+            if p.is_dir() {
+                walk(base, &p, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+struct Events(std::sync::Mutex<Vec<crate::adapter::ProgressEvent>>);
+
+impl crate::adapter::Progress for Events {
+    fn event(&self, ev: crate::adapter::ProgressEvent) {
+        self.0.lock().unwrap().push(ev);
+    }
+}
+
+#[test]
+fn a_plan_of_files_nobody_has_hashed_is_a_preview_and_prepare_refuses_it_until_it_is_resolved() {
+    for engine in ["Strata", "PolyStrata"] {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let a = converting_engines(&lib, t.path()).into_iter().find(|(n, _)| *n == engine).unwrap().1;
+        let m = model_of(vec![gguf(t.path(), "m.gguf", true, 1)]);
+        let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
+        let preview = plan.input_identity.clone().expect("a plan of these engines carries the identity of its files");
+        assert!(!preview.hashed, "{engine}: nobody has read the content");
+        // the real prepare entry refuses it, and reads and writes nothing
+        let e = a.prepare(&plan, &NoProgress).unwrap_err();
+        assert_eq!(e.coded().code, Code::PlanInputsUnresolved, "{engine}: {e}");
+        assert!(e.coded().missing().is_empty() && e.coded().params["model"] == "m", "{engine}");
+        assert!(!model_digest::cache_path(&lib).exists(), "{engine}: nothing was hashed by a refused prepare");
+        // resolving reads the file once, where progress is shown, and gives the plan its content identity
+        let log = Events(Default::default());
+        let resolved = a.resolve_inputs(plan, &log).unwrap();
+        let id = resolved.input_identity.clone().unwrap();
+        assert!(id.hashed && id.id != preview.id && id == qwen4::input_identity(&lib, &m), "{engine}");
+        assert!(log.0.lock().unwrap().iter().any(|e| e.task == "hash weights:shard-1" && e.message.as_deref().is_some_and(|m| m.contains("m.gguf") && m.contains("GB"))), "{engine}");
+        // the plan is made again for the files as they are: a second resolve changes nothing
+        assert_eq!(a.resolve_inputs(resolved.clone(), &NoProgress).unwrap().input_identity, resolved.input_identity, "{engine}");
+        // and the write cap that was set on the plan stays
+        let mut capped = resolved.clone();
+        capped.write_cap = Some(123);
+        assert_eq!(a.resolve_inputs(capped, &NoProgress).unwrap().write_cap, Some(123), "{engine}");
+    }
+}
+
+#[test]
+fn a_file_replaced_after_approval_is_refused_at_prepare_and_nothing_is_written() {
+    for engine in ["Strata", "PolyStrata"] {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let a = converting_engines(&lib, t.path()).into_iter().find(|(n, _)| *n == engine).unwrap().1;
+        let f = gguf(t.path(), "m.gguf", true, 1);
+        let m = model_of(vec![f.clone()]);
+        // the plan the user approves: its files hashed, its identity in it
+        let approved = a.resolve_inputs(a.plan(&m, &LaunchOptions::default()).unwrap(), &NoProgress).unwrap();
+        assert!(approved.input_identity.as_ref().unwrap().hashed);
+        let before = std::fs::read(model_digest::cache_path(&lib)).unwrap();
+        let tree_before = tree(&lib.root().join("derived"));
+        // another file of the same size takes the place of the model after the approval
+        replace_with_another_file_of_the_same_size(&f, 2);
+        let e = a.prepare(&approved, &NoProgress).unwrap_err();
+        let c = e.coded();
+        assert_eq!(c.code, Code::PlanInputChanged, "{engine}: {e}");
+        assert!(c.missing().is_empty() && c.params["model"] == "m", "{engine}");
+        assert!(matches!(e, Error::Refused { .. }), "{engine}");
+        // it did not hash the new file, look up a folder for it, or write anything
+        assert_eq!(std::fs::read(model_digest::cache_path(&lib)).unwrap(), before, "{engine}");
+        assert_eq!(tree(&lib.root().join("derived")), tree_before, "{engine}: nothing was written");
+        // planning again shows what the files are now, and that plan is a new approval
+        let again = a.resolve_inputs(a.plan(&m, &LaunchOptions::default()).unwrap(), &NoProgress).unwrap();
+        assert_ne!(again.input_identity, approved.input_identity, "{engine}");
+        assert_eq!(qwen4::check_approved_inputs(&lib, &again).map_err(|e| e.to_string()), Ok(()), "{engine}");
+    }
+}
+
+#[test]
+fn the_identity_the_user_was_shown_is_compared_with_the_same_kind_of_identity_only() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let strata = StrataAdapter::new(lib.clone());
+    strata_build(&lib, t.path());
+    let f = gguf(t.path(), "m.gguf", true, 1);
+    let m = model_of(vec![f.clone()]);
+    // approved as a preview (path, size, time), then the same file is planned again: no difference
+    let preview = strata.plan(&m, &LaunchOptions::default()).unwrap();
+    let shown = preview.input_identity.clone().unwrap();
+    assert!(qwen4::check_against_approved(&shown, &strata.plan(&m, &LaunchOptions::default()).unwrap()).is_ok());
+    // it is resolved: a preview and digests are not comparable, so this is not a difference
+    let resolved = strata.resolve_inputs(preview, &NoProgress).unwrap();
+    assert!(qwen4::check_against_approved(&shown, &resolved).is_ok());
+    // approved as digests: the same files agree, another file does not
+    let shown_hashed = resolved.input_identity.clone().unwrap();
+    assert!(qwen4::check_against_approved(&shown_hashed, &resolved).is_ok());
+    replace_with_another_file_of_the_same_size(&f, 2);
+    // planned again, the new file is a preview: against the preview that was shown it is a difference (the time moved), against
+    // digests it is not comparable yet
+    let fresh = strata.plan(&m, &LaunchOptions::default()).unwrap();
+    assert!(!fresh.input_identity.as_ref().unwrap().hashed);
+    assert_eq!(qwen4::check_against_approved(&shown, &fresh).unwrap_err().coded().code, Code::PlanInputChanged);
+    assert!(qwen4::check_against_approved(&shown_hashed, &fresh).is_ok());
+    // read, it is digests against digests, and they differ
+    let other = strata.resolve_inputs(fresh, &NoProgress).unwrap();
+    assert_eq!(qwen4::check_against_approved(&shown_hashed, &other).unwrap_err().coded().code, Code::PlanInputChanged);
+}
+
+#[test]
+fn a_copy_with_an_older_time_and_an_old_manifest_digest_is_not_trusted_by_the_plan() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let strata = StrataAdapter::new(lib.clone());
+    let sb = strata_build(&lib, t.path());
+    let f = gguf(t.path(), "m.gguf", true, 1);
+    let m = model_of(vec![f.clone()]);
+    // the first file was converted: its folder is stamped for its digest, and a manifest lists that digest for the file
+    qwen4::resolve_content(&lib, &m, &NoProgress).unwrap();
+    let old = model_digest::known(&lib, &f).unwrap();
+    let inputs = strata.gguf_inputs_for(&sb, Some(&m)).unwrap();
+    let (old_dir, _) = strata.gguf_status_for(&sb, &m).unwrap();
+    stamp(&old_dir, &inputs, "trunk40.gguf");
+    assert!(strata.gguf_status_for(&sb, &m).unwrap().1.usable());
+    plinth_core::manifest::Variant {
+        schema: plinth_core::manifest::MANIFEST_SCHEMA,
+        id: "m".into(),
+        family: "m".into(),
+        variant: plinth_core::manifest::VariantTag::Custom,
+        name: "m".into(),
+        engines: vec![],
+        files: vec![plinth_core::manifest::ManifestFile { path: "m.gguf".into(), role: plinth_core::manifest::Role::Weights, size: std::fs::metadata(&f).unwrap().len(), sha256: old.clone(), shared: false }],
+    }
+    .save(&t.path().join(plinth_runtime::library::MANIFEST_FILE))
+    .unwrap();
+    // a copy of another file of the same size takes its place, with a time older than everything above
+    gguf(t.path(), "m.gguf", true, 2);
+    std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(86_400)).unwrap();
+    // the old digest is not taken for the file: its plan is a preview, which prepare refuses until the file is read
+    let plan = strata.plan(&m, &LaunchOptions::default()).unwrap();
+    assert!(!plan.input_identity.as_ref().unwrap().hashed);
+    assert_eq!(strata.prepare(&plan, &NoProgress).unwrap_err().coded().code, Code::PlanInputsUnresolved);
+    // read, it is the new content, and the stamped folder of the old file is not its folder
+    let plan = strata.resolve_inputs(plan, &NoProgress).unwrap();
+    let new = model_digest::known(&lib, &f).unwrap();
+    assert_ne!(new, old);
+    assert_eq!(new, plinth_core::hash::sha256_bytes(&std::fs::read(&f).unwrap()));
+    let d = plan.derived.expect("a folder for this content does not exist");
+    assert_eq!(d.state, "missing");
+    assert_ne!(d.dir, old_dir);
+}
+
+// ---- the PLE table is the tensor of that exact name -------------------------------------------------------------------------
+
+#[test]
+fn an_earlier_part_with_only_a_same_prefix_tensor_does_not_hide_the_later_part_that_has_the_real_one() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("set");
+    let p1 = gguf_with(&dir, "set-00001-of-00002.gguf", &["per_layer_token_embd_scale.weight", "per_layer_token_embd.bias"], 1);
+    let p2 = gguf_with(&dir, "set-00002-of-00002.gguf", &["per_layer_token_embd.weight"], 1);
+    assert!(!crate::gguf::read_facts(&p1).unwrap().has_per_layer_token_embd, "a tensor whose name only starts the same way is not the table");
+    assert!(crate::gguf::read_facts(&p2).unwrap().has_per_layer_token_embd);
+    let m = ModelFiles::from_gguf(&p1).unwrap();
+    assert_eq!(m.shards, vec![p1.clone(), p2.clone()]);
+    assert_eq!(qwen4::gguf_ple_source(&m).unwrap(), p2);
+    assert!(m.facts.has_per_layer_token_embd);
+    // and a file that has only the look-alike has no PLE source at all
+    let only = gguf_with(&t.path().join("only"), "only.gguf", &["per_layer_token_embd_scale.weight"], 1);
+    let m = ModelFiles::from_gguf(&only).unwrap();
+    assert!(!m.facts.has_per_layer_token_embd);
+    assert_eq!(qwen4::gguf_ple_source(&m).unwrap_err().coded().code, Code::StrataNoPleSource);
+}
+
+// ---- reference-only figures need proven content ------------------------------------------------------------------------------
+
+#[test]
+fn only_files_whose_content_is_proven_get_the_exact_write_size_and_the_reference_floor() {
+    use crate::write_estimate::{is_verified, preview};
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let s = pinned_size_sets(t.path(), &lib);
+    let with_arch = |m: &ModelFiles| {
+        let mut m = m.clone();
+        m.facts.architecture = Some("qwen4exp".into());
+        m
+    };
+    let (v, o, u) = (with_arch(&s.verified), with_arch(&s.other), with_arch(&s.unhashed));
+    assert!(is_verified(&lib, &v));
+    assert!(!is_verified(&lib, &o) && !is_verified(&lib, &u), "the sizes alone are not the verified set");
+    for engine in [EngineId::Strata, EngineId::Basalt, EngineId::Polystrata] {
+        let exact = preview(&lib, engine, &v).unwrap();
+        assert!(exact.exact, "{engine:?}");
+        for (what, m) in [("same sizes, another content", &o), ("same sizes, content not looked at", &u)] {
+            let e = preview(&lib, engine, m).unwrap();
+            assert!(!e.exact, "{engine:?} {what}: an estimate, not the measured size");
+            assert_ne!(e.bytes, exact.bytes, "{engine:?} {what}");
+        }
+    }
+    // the measured sizes of the reference conversion are for the proven content only
+    assert_eq!(crate::write_estimate::strata_gguf_steps(&lib, &v), (crate::write_estimate::STRATA_VERIFIED, true));
+    assert_ne!(crate::write_estimate::strata_gguf_steps(&lib, &o).0, crate::write_estimate::STRATA_VERIFIED);
+    // after the unhashed files were read and found to be the published ones, they are the verified set
+    for (f, pin) in s.unhashed.shards.iter().zip(GGUF_SHARDS.iter()) {
+        model_digest::record(&lib, f, pin.sha256, Origin::Local).unwrap();
+    }
+    assert!(is_verified(&lib, &u));
+}
 // ---- a source that is replaced between the plan and the steps --------------------------------------------------------------
 
 #[cfg(windows)]

@@ -196,7 +196,7 @@ impl StrataAdapter {
         };
         let shard1 = model.shards[0].to_string_lossy().into_owned();
         // the verified file set has measured sizes; any other file gets the upper bounds of its own tensors
-        let (est, write_exact) = crate::write_estimate::strata_gguf_steps(model);
+        let (est, write_exact) = crate::write_estimate::strata_gguf_steps(&self.library, model);
         Ok(Job {
             engine: EngineId::Strata,
             kind: GGUF_KIND,
@@ -297,8 +297,10 @@ impl StrataAdapter {
             let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
             let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
             let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin, rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
-            // the digest was confirmed here: later plans need not read the file again
-            model_digest::record(&self.library, &path, &c.sha256, model_digest::Origin::Import)?;
+            // a digest Plinth computed here is remembered for this version of the file; one only read from a record is not
+            if let Some(at) = c.hashed_at {
+                model_digest::record_at(&self.library, &path, &c.sha256, model_digest::Origin::Import, at)?;
+            }
             notes.push(format!("{}: {}", c.role, c.how));
         }
 
@@ -619,7 +621,15 @@ impl EngineAdapter for StrataAdapter {
             }
         }
         steps.push(format!("Start Strata engine {} through its control server.", build.build.version));
-        Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None })
+        let input_identity = (route == Route::Gguf).then(|| qwen4::input_identity(&self.library, model));
+        Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity })
+    }
+
+    fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {
+        if qwen4::is_strata_native(plan.model.first()) {
+            return Ok(plan);
+        }
+        qwen4::resolve_plan(&self.library, plan, |m, o| self.plan(m, o), sink)
     }
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
@@ -630,6 +640,10 @@ impl EngineAdapter for StrataAdapter {
             Route::Gguf => qwen4::gguf_ple_source(&plan.model)?,
             Route::Native => qwen4::native_ple(&plan.model),
         };
+        if route == Route::Gguf {
+            // the files must be the ones the plan was approved for, before anything is looked up, reused, read or converted
+            qwen4::check_approved_inputs(&self.library, plan)?;
+        }
         artifacts.insert("ple".to_string(), ple);
         let fingerprint = match route {
             Route::Native => {
@@ -638,9 +652,6 @@ impl EngineAdapter for StrataAdapter {
                 fp
             }
             Route::Gguf => {
-                // The content of the model files is identified before any derived folder is looked up or reused: files Plinth
-                // has no digest for are read once, with progress.
-                qwen4::resolve_content(&self.library, &plan.model, sink)?;
                 let (mut dir, mut st) = self.gguf_status_for(&plan.build, &plan.model)?;
                 if matches!(st, Status::Missing) {
                     dir = convert::run_capped(&self.library, &self.gguf_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;

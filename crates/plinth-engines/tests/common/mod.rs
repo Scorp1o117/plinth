@@ -273,7 +273,7 @@ impl EngineAdapter for FakeAdapter {
             extra_disk_bytes: 0,
             warnings: vec![],
             derived: None,
-            write_cap: None,
+            write_cap: None, input_identity: None,
         })
     }
     fn prepare(&self, plan: &PrepPlan, _: &dyn Progress) -> Result<Prepared> {

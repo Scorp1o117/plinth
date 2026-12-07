@@ -127,6 +127,10 @@ The source is never moved, renamed or written; its only change is a higher link 
   `engines: []` until plinth-hub or plinth-engines fill it in).
 * hardlinks of the store blobs under their relative paths next to the manifest;
 * `plinth.import.json`: the files that are only referenced in place (absolute path, size, hash).
+* `derived/.model-digests.json` (module `digests`): the SHA-256 of each file this import hashed, with the size and modification
+  time the file had then. The downloader writes the same record for a file it downloaded and hashed. A digest answers for a file
+  only while its path, size and modification time are those; a copy, a restored backup or an edited file has no entry, and the
+  manifest next to a file is never a record of this kind.
 
 Not in the ADR, chosen here: the `local/<folder>/imported` path for folders without an owner,
 repo or revision.

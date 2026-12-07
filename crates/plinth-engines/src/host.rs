@@ -394,7 +394,9 @@ impl EngineHost {
                 plan.build.build.version
             )));
         }
-        // Preparation can run a converter for an hour; it must not hold up the async runtime.
+        // Preparation can run a converter for an hour; it must not hold up the async runtime. Model files Plinth has not hashed
+        // yet are read once first (with progress), and the plan that is carried out is the one made for them.
+        let plan = blocking(|| adapter.resolve_inputs(plan, sink))?;
         let prepared = blocking(|| adapter.prepare(&plan, sink))?;
         let mut spec = adapter.launch_spec(&prepared, &preset, hw);
         let mut notes = adapter.launch_notes(&prepared, hw);

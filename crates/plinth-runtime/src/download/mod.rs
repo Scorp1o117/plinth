@@ -856,6 +856,8 @@ impl Job {
         let (blob, dest) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf)> {
             let _g = lib2.lock_store();
             let mut cas = lib2.open_cas()?;
+            // the version of the file that was hashed while it came in: its size and modification time now, before it is linked
+            let hashed_version = crate::digests::stat(&part2);
             let o = cas.import(
                 &part2,
                 &ImportOptions { copy: CopyPolicy::forbid(), expect_sha256: Some(digest2.clone()), manifest: Some(manifest_id2) },
@@ -864,6 +866,11 @@ impl Job {
             let _ = std::fs::remove_file(&part2);
             let _ = std::fs::remove_file(&state2);
             let dest = materialize_into_models(&lib2, &cas, &req2, &digest2)?;
+            // Plinth hashed this file as it downloaded it and the store checked the hash again: the digest is recorded for
+            // that version of the file. A link to a blob that was already in the store is another file and records nothing.
+            if let Some(at) = hashed_version {
+                let _ = crate::digests::record_at(lib2.root(), &dest, &digest2, crate::digests::Origin::Download, at);
+            }
             Ok((o.blob, dest))
         })
         .await

@@ -49,14 +49,14 @@ pub struct GgufFacts {
     pub split_count: Option<u64>,
     pub split_no: Option<u64>,
     pub tensor_count: u64,
-    /// A `per_layer_token_embd` tensor is present (huge embedding table that belongs in RAM).
+    /// The tensor named exactly `per_layer_token_embd.weight` is present (huge embedding table that belongs in RAM). A tensor whose name only starts the same way is not it.
     pub has_per_layer_token_embd: bool,
     pub head_count: Option<u64>,
     pub head_count_kv: Option<u64>,
     pub key_length: Option<u64>,
     /// Bytes of tensor data (file size minus header).
     pub data_bytes: u64,
-    /// Bytes of the per_layer_token_embd tensor (0 when absent).
+    /// Bytes of the `per_layer_token_embd.weight` tensor (0 when absent).
     pub ple_bytes: u64,
     /// Bytes of the mixture-of-experts weight tensors (*_exps*).
     pub expert_bytes: u64,
@@ -276,7 +276,7 @@ pub fn read_facts(path: &Path) -> Result<GgufFacts> {
         }
         r.skip(u64::from(n_dims) * 8 + 4)?;
         let offset = r.u64()?;
-        let ple = name.starts_with("per_layer_token_embd");
+        let ple = name == crate::qwen4::PLE_TENSOR;
         facts.has_per_layer_token_embd |= ple;
         tensors.push((offset, ple, name.contains("_exps")));
     }
