@@ -665,6 +665,7 @@ mod conversion {
             required,
             sources: qwen4::conversion_files(lib, m),
             write_exact: false,
+        verify: None,
         }
     }
 

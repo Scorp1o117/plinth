@@ -216,6 +216,7 @@ impl StrataAdapter {
             required: vec!["trunk40.gguf", "expert-profile.bin", "pack/dense.bin", "pack/tokenizer/tokenizer.json"],
             sources: qwen4::conversion_files(&self.library, model),
             write_exact,
+        verify: None,
         })
     }
 
@@ -353,7 +354,7 @@ impl StrataAdapter {
             .iter()
             .map(|p| (format!("tokenizer:{}", p.file_name().and_then(|n| n.to_str()).unwrap_or("tokenizer")), p.clone(), None))
             .collect();
-        Ok(Job { engine: EngineId::Strata, kind: TOKENIZER_KIND, inputs, steps: vec![step], required: vec!["tokenizer/tokenizer.json"], sources, write_exact: est.exact })
+        Ok(Job { engine: EngineId::Strata, kind: TOKENIZER_KIND, inputs, steps: vec![step], required: vec!["tokenizer/tokenizer.json"], sources, write_exact: est.exact, verify: None })
     }
 }
 /// `device` is the card number the engine is told to use: [`HardwareFacts::launch_gpu_index`], the same card the memory

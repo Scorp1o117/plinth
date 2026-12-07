@@ -91,6 +91,23 @@ fn split_family_names(shards: &[PathBuf]) -> Option<Vec<String>> {
 }
 /// Equivalence check of the four split tensors (the prototype's `basalt-verify-split.py`).
 const VERIFY_SPLIT_PY: &str = include_str!("verify_split.py");
+
+/// The version of the rules a pack is accepted by: what `Accept::PackReport` and `Accept::SplitChecked` require of the verifier's report
+/// and the split check's report. 1 was the first six names of the verifier and the first part only; 2 is every part, every split tensor
+/// listed and reconciled with the verifier's report. Raise it whenever those rules change. The code of `verify_split.py` is part of
+/// the rule too ([`verify_rule_id`]), so a changed checker also makes older packs and markers check again.
+const VERIFY_RULE_VERSION: u32 = 2;
+
+/// The rule a Basalt pack is accepted by now, as a stamp and a step marker record it.
+pub fn verify_rule_id() -> String {
+    let code = plinth_core::hash::sha256_bytes(VERIFY_SPLIT_PY.replace("\r\n", "\n").as_bytes());
+    format!("basalt-verify-{VERIFY_RULE_VERSION}+{}", &code[..12])
+}
+
+/// Whether the finished pack in `dir` was accepted under the rule in force (a pack stamped before the rule existed was not).
+pub fn pack_verified(dir: &Path) -> bool {
+    convert::stamped_verify_rule(dir).as_deref() == Some(verify_rule_id().as_str())
+}
 /// Plinth's trunk adapter (`sitecustomize.py` of the convert and verify steps): it runs the pinned `convert.py` unchanged and
 /// presents the GGUF with the trunk layers only (the file's next-token block is hidden), because Basalt v0.7.0 refuses a layer count
 /// that is not whole groups. Its hash is part of the pack's identity.
@@ -623,6 +640,7 @@ impl BasaltAdapter {
             required: vec![PACK_NAME],
             sources: qwen4::conversion_files(&self.library, model),
             write_exact: base.exact,
+            verify: Some(convert::VerifyRule { id: verify_rule_id(), body: vec!["convert"] }),
         })
     }
 
@@ -1099,11 +1117,15 @@ impl EngineAdapter for BasaltAdapter {
         warnings.extend(crate::vision::ignored_warning("Basalt", model.first(), opts.mmproj.as_ref()));
         let mut extra = 0;
         let mut derived_plan = None;
-        if st.usable() {
+        // a pack stamped under an older verify rule is kept and checked again: its body is not converted again
+        let reverify = st.usable() && !pack_verified(&dir);
+        if st.usable() && !reverify {
             steps.push(format!("Use the converted pack in {} (stamp checked).", dir.display()));
         } else {
             let d = convert::plan(&self.library, &self.pack_job(&build, model)?)?;
-            steps.push(if requant_for_pinned(&build.build.version) {
+            steps.push(if reverify {
+                format!("The converted pack in {} was checked under an older rule. Plinth keeps it and runs the checks again over every part of the model (the pack is not converted again); it is used only when they pass.", dir.display())
+            } else if requant_for_pinned(&build.build.version) {
                 "The converted .basalt pack (about 38 GB, converted in about 10 minutes) is needed. Plinth makes it once, into the library; your model files are only read.".to_string()
             } else {
                 "The converted .basalt pack (about 37 GB, converted in about an hour) is needed. Plinth makes it once, into the library; your model files are only read.".to_string()
@@ -1155,7 +1177,8 @@ impl EngineAdapter for BasaltAdapter {
         // the files must be the ones the plan was approved for, before any derived folder is looked up or reused
         qwen4::check_approved_inputs(&self.library, plan)?;
         let (mut dir, mut st) = self.pack_status_for(&plan.build, &plan.model)?;
-        if matches!(st, Status::Missing) {
+        // a pack that was checked under an older rule is not used as it is: the executor keeps its files and runs the checks again
+        if matches!(st, Status::Missing) || (st.usable() && !pack_verified(&dir)) {
             dir = convert::run_capped(&self.library, &self.pack_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
             st = self.pack_status_for(&plan.build, &plan.model)?.1;
         }
@@ -1961,5 +1984,63 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         std::fs::write(t.path().join("src/bin/basalt.exe"), b"x").unwrap();
         std::fs::write(t.path().join("BUILD-RECEIPT.json"), br#"{"version":"v0.7.0","commit":"abc"}"#).unwrap();
         assert!(detect_build(t.path()).is_none());
+    }
+    #[test]
+    fn the_pack_job_names_the_verify_rule_and_keeps_the_conversion_as_its_body() {
+        let t = tempfile::tempdir().unwrap();
+        let (lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let mut b = build_of(&ad, "v0.7.0");
+        b.components.insert("python".into(), t.path().join("python.exe"));
+        let s = crate::qwen4_tests::pinned_size_sets(t.path(), &lib);
+        let job = ad.pack_job(&b, &s.verified).unwrap();
+        let rule = job.verify.as_ref().expect("the pack job carries the rule its checks are accepted by");
+        assert_eq!(rule.id, verify_rule_id());
+        assert_eq!(rule.body, ["convert"], "the conversion is the body that an older pack keeps; every checking step runs again");
+        assert!(rule.id.starts_with("basalt-verify-") && rule.id.contains(&VERIFY_RULE_VERSION.to_string()));
+        // the checks that accept a pack are the steps that are not part of the body
+        let checking: Vec<&str> = job.steps.iter().filter(|s| matches!(s.accept, Accept::PackReport { .. } | Accept::SplitChecked { .. })).map(|s| s.name).collect();
+        assert_eq!(checking, ["verify", "split-check"]);
+        // a changed checker is another rule
+        assert_ne!(verify_rule_id(), format!("basalt-verify-{VERIFY_RULE_VERSION}+{}", "0".repeat(12)));
+    }
+
+    #[test]
+    fn a_pack_stamped_before_the_verify_rule_is_planned_for_its_checks_and_is_ready_when_they_passed() {
+        let t = tempfile::tempdir().unwrap();
+        let (lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        // the plan builds the conversion job, which needs the build's Python
+        let ej = lib.build_dir(EngineId::Basalt, "v0.7.0-cuda13").join("engine.json");
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&ej).unwrap()).unwrap();
+        v["components"]["python"] = json!(t.path().join("python.exe").to_string_lossy());
+        std::fs::write(&ej, v.to_string()).unwrap();
+        let b = build_of(&ad, "v0.7.0");
+        let s = crate::qwen4_tests::pinned_size_sets(t.path(), &lib);
+        let iv = ad.pack_inputs_for(&b, &s.verified).unwrap();
+        let (dir, _) = ad.pack_status_for(&b, &s.verified).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(PACK_NAME), b"pack").unwrap();
+        // a stamp from before the rule existed
+        plinth_core::fingerprint::write_stamp(&dir, &iv, &[PathBuf::from(PACK_NAME)]).unwrap();
+        assert!(ad.pack_status_for(&b, &s.verified).unwrap().1.usable() && !pack_verified(&dir));
+        let opts = LaunchOptions { build: Some(b.build.clone()), ..LaunchOptions::default() };
+        let mut m = s.verified.clone();
+        m.facts.architecture = Some("qwen4exp".into());
+        let plan = ad.plan(&m, &opts).unwrap();
+        let d = plan.derived.as_ref().expect("an unchecked pack is not ready: its checks are planned");
+        assert_eq!(d.state, "missing");
+        assert!(d.conversion_steps[0].contains("older rule") && d.conversion_steps.iter().any(|s| s.contains("already done")), "{:?}", d.conversion_steps);
+        assert!(d.written_bytes >= 4, "the kept pack counts toward the cap");
+        assert!(plan.steps.iter().any(|s| s.contains("checked under an older rule") && s.contains("not converted again")), "{:?}", plan.steps);
+        let converting = d.conversion_steps.iter().filter(|s| s.contains("Convert the GGUF files") && !s.contains("already done")).count();
+        assert_eq!(converting, 0, "the conversion step is kept, not planned again: {:?}", d.conversion_steps);
+        // stamped under the rule in force, as a run that passed the checks leaves it: ready
+        plinth_core::fingerprint::write_stamp_with(&dir, &iv, &[PathBuf::from(PACK_NAME)], std::collections::BTreeMap::from([(convert::VERIFY_RULE_KEY.to_string(), verify_rule_id())])).unwrap();
+        assert!(pack_verified(&dir));
+        let plan = ad.plan(&m, &opts).unwrap();
+        assert!(plan.derived.is_none(), "{:?}", plan.derived);
+        // a rule of an older version of the checker is not the rule in force
+        plinth_core::fingerprint::write_stamp_with(&dir, &iv, &[PathBuf::from(PACK_NAME)], std::collections::BTreeMap::from([(convert::VERIFY_RULE_KEY.to_string(), "basalt-verify-1+000000000000".to_string())])).unwrap();
+        assert!(!pack_verified(&dir));
+        assert!(ad.plan(&m, &opts).unwrap().derived.is_some());
     }
 }

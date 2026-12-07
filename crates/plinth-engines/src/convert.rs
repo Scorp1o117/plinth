@@ -318,6 +318,60 @@ pub struct Job {
     /// Whether the steps' `est_bytes` are exact sizes. Only the verified file set has them; for any other file they are
     /// conservative estimates worked out from its own tensors (see [`crate::write_estimate`]) and the plan says so.
     pub write_exact: bool,
+    /// The rule the job's checking steps (`PackReport`, `NoProblems`, `SplitChecked`) are accepted by, when it has one. A step marker
+    /// and a stamp record it; a marker or a stamp without it, or with another one, was made under other checks: its checking steps
+    /// run again (the steps in [`VerifyRule::body`] are kept) and the stamp gets the current rule only when they pass.
+    pub verify: Option<VerifyRule>,
+}
+
+/// The version of the checks a conversion is accepted by (see [`Job::verify`]).
+#[derive(Debug, Clone)]
+pub struct VerifyRule {
+    /// Names the checks in force: a version number, and the code of the checker when that is part of the rule.
+    pub id: String,
+    /// The steps that made the files (not the checks): kept, not run again, when a folder made under an older rule is checked again.
+    pub body: Vec<&'static str>,
+}
+
+/// The key of a stamp's `rules` that holds [`VerifyRule::id`].
+pub const VERIFY_RULE_KEY: &str = "verify_rule";
+
+/// The verify rule a finished folder was stamped with.
+pub fn stamped_verify_rule(dir: &Path) -> Option<String> {
+    fingerprint::read_stamp(dir)?.rules.get(VERIFY_RULE_KEY).cloned()
+}
+
+fn is_checking(a: &Accept) -> bool {
+    matches!(a, Accept::PackReport { .. } | Accept::NoProblems | Accept::SplitChecked { .. })
+}
+
+impl Job {
+    /// Whether `step` finished in `partial` under the rule in force: its marker exists, and a checking step's marker names the
+    /// current rule (a marker an older version wrote does not), and the pack verifier's printed report, which the split check
+    /// reads, is there.
+    fn step_done(&self, partial: &Path, step: &Step) -> bool {
+        let m = marker(partial, step.name);
+        if !m.is_file() {
+            return false;
+        }
+        let Some(rule) = &self.verify else { return true };
+        if !is_checking(&step.accept) {
+            return true;
+        }
+        let text = std::fs::read_to_string(&m).unwrap_or_default();
+        text.lines().any(|l| l == format!("verify-rule={}", rule.id)) && (!matches!(step.accept, Accept::PackReport { .. }) || output_of(partial, step.name).is_file())
+    }
+
+    /// A finished folder whose stamp was written under another rule (or none): the checks have to run again over it.
+    pub fn needs_verification(&self, final_dir: &Path) -> bool {
+        self.verify.as_ref().is_some_and(|r| stamped_verify_rule(final_dir).as_deref() != Some(r.id.as_str()))
+    }
+
+    /// What the steps outside the kept body would write, for a folder that is checked again.
+    fn todo_after_reopen(&self) -> u64 {
+        let body = self.verify.as_ref().map(|r| r.body.clone()).unwrap_or_default();
+        self.steps.iter().filter(|s| !body.contains(&s.name)).map(|s| s.est_bytes).sum()
+    }
 }
 
 impl Job {
@@ -336,7 +390,7 @@ impl Job {
     /// The bytes the steps that are not finished in `partial` still have to write: their estimates, raised for a step that an
     /// earlier run stopped at its cap after it had already written more than its estimate.
     fn todo_bytes(&self, partial: &Path) -> u64 {
-        self.steps.iter().filter(|s| !marker(partial, s.name).is_file()).map(|s| est_now(partial, s)).sum()
+        self.steps.iter().filter(|s| !self.step_done(partial, s)).map(|s| est_now(partial, s)).sum()
     }
 }
 
@@ -364,7 +418,7 @@ fn est_now(partial: &Path, s: &Step) -> u64 {
 
 /// Steps already finished in the partial folder.
 fn steps_done(partial: &Path, job: &Job) -> Vec<&'static str> {
-    job.steps.iter().filter(|s| marker(partial, s.name).is_file()).map(|s| s.name).collect()
+    job.steps.iter().filter(|s| job.step_done(partial, s)).map(|s| s.name).collect()
 }
 
 /// What the job would do now. Changes nothing.
@@ -372,8 +426,12 @@ pub fn plan(lib: &Library, job: &Job) -> Result<DerivedPlan> {
     let fp = job.inputs.fingerprint().map_err(|e| Error::Unsupported(e.to_string()))?;
     let (dir, st) = derived::lookup(lib, job.engine, job.kind, &job.inputs)?;
     let partial = job.partial_dir(lib)?;
-    let done = steps_done(&partial, job);
+    // a finished folder stamped under another verify rule keeps its files and runs the checks again: it is planned like a folder
+    // whose body is done
+    let reopen = matches!(st, Status::Fresh { .. }) && job.needs_verification(&dir);
+    let done: Vec<&'static str> = if reopen { job.verify.as_ref().map(|r| r.body.clone()).unwrap_or_default() } else { steps_done(&partial, job) };
     let (state, needs) = match &st {
+        Status::Fresh { .. } if reopen => ("missing", job.todo_after_reopen()),
         Status::Fresh { .. } => ("ready", 0),
         Status::Stale { .. } => ("stale", 0),
         Status::Missing => ("missing", job.todo_bytes(&partial)),
@@ -394,10 +452,15 @@ pub fn plan(lib: &Library, job: &Job) -> Result<DerivedPlan> {
             .map(|(_, p, _)| model_digest::hashing_sentence(p, std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
             .collect();
         steps.splice(0..0, reads);
+        if reopen {
+            let was = stamped_verify_rule(&dir).map_or("no rule recorded".to_string(), |r| format!("rule {r}"));
+            steps.insert(0, format!("The files in {} were checked under an older rule ({was}). They are kept, and the checks run again under the current one ({}); nothing is converted again.", dir.display(), job.verify.as_ref().map_or("", |r| r.id.as_str())));
+        }
     }
     let probe = dir.parent().unwrap_or(lib.root());
-    let free = std::fs::create_dir_all(probe).ok().and_then(|()| fs4::available_space(probe).ok());
-    let written = if state == "missing" && partial.is_dir() { dir_bytes(&partial) } else { 0 };
+    // the drive of the folder the files would go to, asked at the nearest folder that exists: a plan creates nothing
+    let free = probe.ancestors().find(|p| p.is_dir()).and_then(|p| fs4::available_space(p).ok());
+    let written = if reopen { dir_bytes(&dir) } else if state == "missing" && partial.is_dir() { dir_bytes(&partial) } else { 0 };
     Ok(DerivedPlan { dir, fingerprint: fp, state: state.into(), needs_bytes: needs, write_exact: job.write_exact, written_bytes: written, free_bytes: free, conversion_steps: steps })
 }
 
@@ -946,7 +1009,11 @@ pub fn run_with_budget(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
 /// ceiling on top.
 pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Option<&Budget>, limits: &WriteLimits) -> Result<PathBuf> {
     let (final_dir, st) = derived::lookup(lib, job.engine, job.kind, &job.inputs)?;
+    let mut reopen = false;
     match st {
+        // finished and checked under the rule in force: used as it is. Finished under another rule: its files are kept and the
+        // checks run again (below); the folder is used only when they pass.
+        Status::Fresh { .. } if job.needs_verification(&final_dir) => reopen = true,
         Status::Fresh { .. } => return Ok(final_dir),
         Status::Stale { changes } => {
             return Err(Error::Unsupported(format!(
@@ -959,8 +1026,11 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
     }
     // what an interrupted earlier run left counts toward the cap, so starting again does not give a fresh allowance
     let partial = job.partial_dir(lib)?;
-    let existing = if partial.is_dir() { dir_bytes(&partial) } else { 0 };
-    let todo = job.todo_bytes(&partial);
+    if reopen && partial.exists() {
+        return Err(Error::Unsupported(format!("{} is finished, and another unfinished conversion folder ({}) is next to it. Remove the one that is not wanted, then run again.", final_dir.display(), partial.display())));
+    }
+    let existing = if reopen { dir_bytes(&final_dir) } else if partial.is_dir() { dir_bytes(&partial) } else { 0 };
+    let todo = if reopen { job.todo_after_reopen() } else { job.todo_bytes(&partial) };
     if let Some(cap) = limits.cap {
         if existing > cap || (job.write_exact && existing.saturating_add(todo) > cap) {
             // the sizes are exact, or the folder is full already: refused before a program starts or a file is hashed
@@ -987,6 +1057,9 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
         )));
     }
 
+    if reopen {
+        reopen_as_partial(job, &final_dir, &partial)?;
+    }
     std::fs::create_dir_all(partial.join("steps")).at(&partial)?;
     let lock_path = partial.join(".lock");
     let lock = File::create(&lock_path).at(&lock_path)?;
@@ -997,7 +1070,7 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
     let outcome = (|| -> Result<()> {
         let mut base = 0u64;
         for (i, step) in job.steps.iter().enumerate() {
-            if marker(&partial, step.name).is_file() {
+            if job.step_done(&partial, step) {
                 base += step.est_bytes;
                 continue;
             }
@@ -1011,7 +1084,12 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
             remove_outputs(&partial, step);
             sink.event(ProgressEvent { task: format!("convert {}", job.engine.as_str()), done_bytes: base, total_bytes: Some(job.total_bytes()), message: Some(format!("starting: {}", step.label)) });
             run_step(job, step, &partial, i, base, sink, budget, limits)?;
-            std::fs::write(marker(&partial, step.name), b"done").at(marker(&partial, step.name))?;
+            // a checking step's marker names the rule it passed under
+            let mark = match &job.verify {
+                Some(r) if is_checking(&step.accept) => format!("done\nverify-rule={}\n", r.id),
+                _ => "done".to_string(),
+            };
+            std::fs::write(marker(&partial, step.name), mark).at(marker(&partial, step.name))?;
             let _ = std::fs::remove_file(reached(&partial, step.name));
             base += step.est_bytes;
         }
@@ -1039,7 +1117,8 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
                 std::fs::remove_dir_all(&final_dir).at(&final_dir)?;
             }
             std::fs::rename(&partial, &final_dir).at(&final_dir)?;
-            fingerprint::write_stamp(&final_dir, &job.inputs, &files).map_err(|e| Error::Unsupported(format!("could not write the stamp: {e}")))?;
+            let rules = job.verify.as_ref().map(|r| std::collections::BTreeMap::from([(VERIFY_RULE_KEY.to_string(), r.id.clone())])).unwrap_or_default();
+            fingerprint::write_stamp_with(&final_dir, &job.inputs, &files, rules).map_err(|e| Error::Unsupported(format!("could not write the stamp: {e}")))?;
             Ok(final_dir)
         }
         Err(e) => {
@@ -1053,6 +1132,19 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
             Err(e)
         }
     }
+}
+
+/// A finished folder that is to be checked again becomes the partial folder of the job: its stamp is taken away (it is not a result
+/// until the checks pass again) and the steps of the kept body are marked done. Nothing is converted again.
+fn reopen_as_partial(job: &Job, final_dir: &Path, partial: &Path) -> Result<()> {
+    std::fs::rename(final_dir, partial).at(final_dir)?;
+    let stamp = partial.join(fingerprint::STAMP_FILE);
+    std::fs::remove_file(&stamp).at(&stamp)?;
+    std::fs::create_dir_all(partial.join("steps")).at(partial)?;
+    for name in job.verify.as_ref().map(|r| r.body.clone()).unwrap_or_default() {
+        std::fs::write(marker(partial, name), b"done").at(marker(partial, name))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1128,7 +1220,7 @@ mod tests {
     }
 
     fn job(steps: Vec<Step>, required: Vec<&'static str>) -> Job {
-        Job { engine: EngineId::Strata, kind: "gguf", inputs: inputs(), steps, required, sources: vec![], write_exact: false }
+        Job { engine: EngineId::Strata, kind: "gguf", inputs: inputs(), steps, required, sources: vec![], write_exact: false, verify: None }
     }
 
     #[test]
@@ -1672,5 +1764,145 @@ mod tests {
         let b = Budget::new(t.path(), 15);
         let e = run_with_limits(&lib, &j, &NoProgress, Some(&b), &WriteLimits::capped(1 << 30).with_reserve(0)).unwrap_err();
         assert!(e.to_string().contains("Disk budget"), "{e}");
+    }
+    // ---- the verify rule: an older pack or an older partial folder is checked again, and its files are kept ------------------------
+
+    /// A job of two steps: `convert` (writes `a.bin`, counted in `ran-convert.txt`) and `check` (a checking step that prints
+    /// `"problem_count": <result>`, counted in `ran-check.txt`), under the verify rule `rule`.
+    #[cfg(windows)]
+    fn rule_job(rule: &str, counters: &Path, result: &str) -> Job {
+        let convert = step("convert", &format!("echo x>> {} & echo a> {{out}}", counters.join("ran-convert.txt").display()), "a.bin");
+        let check = Step {
+            name: "check",
+            label: "check".into(),
+            program: cmd_exe(),
+            args: vec!["/C".into(), "{work}\\steps\\check.bat".into()],
+            env: vec![("COUNTER".into(), counters.join("ran-check.txt").display().to_string()), ("RESULT".into(), result.into())],
+            est_bytes: 5,
+            outputs: vec![],
+            accept: Accept::NoProblems,
+            script: Some(("check.bat", "@echo off\r\necho x>> \"%COUNTER%\"\r\necho \"problem_count\": %RESULT%\r\n")),
+            native: None,
+        };
+        Job { verify: Some(VerifyRule { id: rule.into(), body: vec!["convert"] }), ..job(vec![convert, check], vec!["a.bin"]) }
+    }
+
+    #[cfg(windows)]
+    fn ran(counters: &Path, what: &str) -> usize {
+        std::fs::read_to_string(counters.join(format!("ran-{what}.txt"))).map(|t| t.lines().count()).unwrap_or(0)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pack_stamped_under_an_older_rule_is_checked_again_and_its_files_are_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let c = t.path().join("counters");
+        std::fs::create_dir_all(&c).unwrap();
+        let old = rule_job("r1", &c, "0");
+        let dir = run(&lib, &old, &NoProgress).unwrap();
+        assert_eq!((ran(&c, "convert"), ran(&c, "check")), (1, 1));
+        assert_eq!(stamped_verify_rule(&dir).as_deref(), Some("r1"));
+        // the same job under the rule in force now: the stamp is for the same inputs, so the folder is found, and it is not ready
+        let new = rule_job("r2", &c, "0");
+        let p = plan(&lib, &new).unwrap();
+        assert_eq!(p.state, "missing", "a pack checked under an older rule is not used as it is");
+        assert_eq!(p.needs_bytes, 5, "only the checking step is left to run: the body is not converted again");
+        assert!(p.written_bytes > 0, "the files that are kept count toward the cap");
+        assert!(p.conversion_steps[0].contains("older rule") && p.conversion_steps[1].contains("already done"), "{:?}", p.conversion_steps);
+        let dir = run(&lib, &new, &NoProgress).unwrap();
+        assert_eq!((ran(&c, "convert"), ran(&c, "check")), (1, 2), "the body was reused and the check ran again");
+        assert!(dir.join("a.bin").is_file() && !dir.join("steps").exists() && !dir.join(".lock").exists());
+        assert_eq!(stamped_verify_rule(&dir).as_deref(), Some("r2"), "after the checks passed the stamp carries the new rule");
+        assert_eq!(plan(&lib, &new).unwrap().state, "ready");
+        run(&lib, &new, &NoProgress).unwrap();
+        assert_eq!((ran(&c, "convert"), ran(&c, "check")), (1, 2), "a pack under the current rule is not checked again");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pack_with_no_rule_in_its_stamp_is_checked_and_a_failing_check_rejects_it() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let c = t.path().join("counters");
+        std::fs::create_dir_all(&c).unwrap();
+        // a pack of a build from before the rule existed: files and a stamp with no rule
+        let j = rule_job("r2", &c, "3");
+        let dir = j.final_dir(&lib).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.bin"), b"pack").unwrap();
+        fingerprint::write_stamp(&dir, &j.inputs, &[PathBuf::from("a.bin")]).unwrap();
+        assert!(derived::lookup(&lib, j.engine, j.kind, &j.inputs).unwrap().1.usable(), "the stamp alone says it is fine");
+        assert_eq!(stamped_verify_rule(&dir), None);
+        // the check says there are problems: the pack is rejected, nothing was converted, and the files stay for the next run
+        let e = run(&lib, &j, &NoProgress).unwrap_err().to_string();
+        assert!(e.contains("problem"), "{e}");
+        assert_eq!((ran(&c, "convert"), ran(&c, "check")), (0, 1));
+        assert!(!derived::lookup(&lib, j.engine, j.kind, &j.inputs).unwrap().1.usable(), "a pack that failed the check has no stamp");
+        let partial = j.partial_dir(&lib).unwrap();
+        assert!(partial.join("a.bin").is_file(), "the converted body is kept");
+        // checked again and passing: stamped under the new rule, still without converting
+        let j = rule_job("r2", &c, "0");
+        let dir = run(&lib, &j, &NoProgress).unwrap();
+        assert_eq!((ran(&c, "convert"), ran(&c, "check")), (0, 2));
+        assert_eq!(stamped_verify_rule(&dir).as_deref(), Some("r2"));
+        assert!(dir.join("a.bin").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_partial_folder_of_an_older_rule_runs_its_checks_again_and_keeps_the_body() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let c = t.path().join("counters");
+        std::fs::create_dir_all(&c).unwrap();
+        let j = rule_job("r2", &c, "0");
+        let partial = j.partial_dir(&lib).unwrap();
+        let steps = partial.join("steps");
+        std::fs::create_dir_all(&steps).unwrap();
+        std::fs::write(partial.join("a.bin"), b"pack").unwrap();
+        // an interrupted run of an older version: the body is done and so is the check, but the check carries no rule
+        std::fs::write(steps.join("convert.done"), b"done").unwrap();
+        std::fs::write(steps.join("check.done"), b"done").unwrap();
+        assert_eq!(steps_done(&partial, &j), ["convert"], "the old check marker does not count");
+        assert_eq!(j.todo_bytes(&partial), 5);
+        // a marker of another rule does not count either; one of the rule in force does
+        std::fs::write(steps.join("check.done"), b"done\nverify-rule=r1\n").unwrap();
+        assert_eq!(steps_done(&partial, &j), ["convert"]);
+        let dir = run(&lib, &j, &NoProgress).unwrap();
+        assert_eq!((ran(&c, "convert"), ran(&c, "check")), (0, 1), "the body was reused, the check ran");
+        assert_eq!(stamped_verify_rule(&dir).as_deref(), Some("r2"));
+        // a marker of the current rule is kept: nothing runs again
+        let j2 = rule_job("r3", &c, "0");
+        let partial = j2.partial_dir(&lib).unwrap();
+        std::fs::create_dir_all(partial.join("steps")).unwrap();
+        std::fs::write(partial.join("a.bin"), b"pack").unwrap();
+        std::fs::write(partial.join("steps").join("convert.done"), b"done").unwrap();
+        std::fs::write(partial.join("steps").join("check.done"), b"done\nverify-rule=r3\n").unwrap();
+        assert_eq!(steps_done(&partial, &j2), ["convert", "check"]);
+    }
+
+    #[test]
+    fn a_pack_verifier_marker_counts_only_with_the_printed_report_the_split_check_reads() {
+        let t = tempfile::tempdir().unwrap();
+        let partial = t.path().join("p");
+        let steps = partial.join("steps");
+        std::fs::create_dir_all(&steps).unwrap();
+        let mut verify = step("verify", "rem", "x");
+        verify.accept = Accept::PackReport { min_located: 0, split_tensors: 0 };
+        let j = Job { verify: Some(VerifyRule { id: "r2".into(), body: vec![] }), ..job(vec![verify.clone()], vec![]) };
+        // an older marker (no rule, no report)
+        std::fs::write(steps.join("verify.done"), b"done").unwrap();
+        assert!(!j.step_done(&partial, &verify));
+        // the rule of today but no report: the split check could not be reconciled with it, so the verifier runs again
+        std::fs::write(steps.join("verify.done"), b"done\nverify-rule=r2\n").unwrap();
+        assert!(!j.step_done(&partial, &verify));
+        std::fs::write(output_of(&partial, "verify"), b"verify: ok").unwrap();
+        assert!(j.step_done(&partial, &verify));
+        // a job with no rule counts a marker as it always did
+        let plain = job(vec![verify.clone()], vec![]);
+        std::fs::remove_file(output_of(&partial, "verify")).unwrap();
+        std::fs::write(steps.join("verify.done"), b"done").unwrap();
+        assert!(plain.step_done(&partial, &verify));
     }
 }

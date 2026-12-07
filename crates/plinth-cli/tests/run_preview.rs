@@ -1,0 +1,231 @@
+//! `plinth run --dry-run` / `--print-only` writes nothing: it does not import a build, does not read the model files to record their
+//! digests and does not convert. The folders are listed (path, size, modification time of every file) before and after, and the
+//! lists must be equal.
+//!
+//! The engines are fakes: a Strata build whose Python is a real one (`PLINTH_TEST_PYTHON`, else `python` or `py` on the PATH; with
+//! none the tests say so and pass), and models that are a few bytes. `run` first asks whether this PC can start the engine at all
+//! (an NVIDIA card); on a PC that cannot, the tests say so and pass. No engine is started, nothing is downloaded.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+const FAKE_TOKENIZER_PY: &str = "import os, pathlib\n\ndef extract_hf(s, o, pre=None):\n    n = int((pathlib.Path(s) / 'size.txt').read_text())\n    d = pathlib.Path(o) / 'tokenizer'\n    d.mkdir(parents=True, exist_ok=True)\n    with open(d / 'tokenizer.json', 'wb') as f:\n        f.truncate(n)\n";
+const PLE: &str = "Qwen4-35B-A3B-PLE-Q4.gguf";
+const COMPANIONS: [&str; 4] = ["chat_template.jinja", "generation_config.json", "tokenizer.json", "tokenizer_config.json"];
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Out {
+    fn json(&self) -> Value {
+        serde_json::from_str(self.stdout.trim()).unwrap_or_else(|e| panic!("stdout is not one JSON object ({e}): {:?}\nstderr: {}", self.stdout, self.stderr))
+    }
+}
+
+fn python() -> Option<PathBuf> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(p) = std::env::var("PLINTH_TEST_PYTHON") {
+        candidates.push(p);
+    }
+    candidates.extend(["python".to_string(), "py".to_string()]);
+    candidates.into_iter().find(|c| Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)).map(PathBuf::from)
+}
+
+fn root(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("run-preview-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Every file under `dir` with its size and modification time, and every folder: what a command left behind.
+fn tree(dir: &Path) -> BTreeMap<String, String> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                out.insert(format!("{rel}/"), String::new());
+                walk(base, &p, out);
+            } else {
+                out.insert(rel, format!("{} bytes, modified {:?}", m.len(), m.modified().ok()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+fn gguf_with_ple(path: &Path) {
+    fn s(out: &mut Vec<u8>, v: &str) {
+        out.extend((v.len() as u64).to_le_bytes());
+        out.extend(v.as_bytes());
+    }
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes()); // tensors
+    b.extend(1u64.to_le_bytes()); // key-values
+    s(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    s(&mut b, "qwen4exp");
+    s(&mut b, "per_layer_token_embd.weight");
+    b.extend(2u32.to_le_bytes());
+    b.extend(4u64.to_le_bytes());
+    b.extend(4u64.to_le_bytes());
+    b.extend(0u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.resize(b.len().div_ceil(32) * 32, 0);
+    b.extend(vec![7u8; 64]);
+    std::fs::write(path, b).unwrap();
+}
+
+/// A library with a fake Strata build whose Python is `python`.
+fn library_with_build(root: &Path, python: &Path, tokenizer_bytes: u64) -> PathBuf {
+    let lib = root.join("lib");
+    let build = lib.join("engines").join("strata").join("0.1.74-cuda13");
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("strata-q4-lite.exe"), b"exe").unwrap();
+    let ctl = root.join("ctl-strata");
+    std::fs::create_dir_all(ctl.join("tools")).unwrap();
+    std::fs::create_dir_all(ctl.join("serve")).unwrap();
+    std::fs::write(ctl.join("tools").join("strata_tokenizer.py"), FAKE_TOKENIZER_PY).unwrap();
+    std::fs::write(ctl.join("serve").join("server.py"), "# strata-poly").unwrap();
+    for t in ["qwen4_split_gguf.py", "iq_pack.py", "make_profile.py"] {
+        std::fs::write(ctl.join("tools").join(t), format!("# {t}")).unwrap();
+    }
+    std::fs::write(
+        build.join("engine.json"),
+        serde_json::json!({
+            "engine": "strata", "version": "0.1.74", "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-q4-lite.exe", "bin_dir": "",
+            "components": { "python": python.to_string_lossy(), "control_dir": ctl.to_string_lossy() }, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(build.join("derived-identity.json"), serde_json::json!({ "control_version": "strata-control 0.1.74" }).to_string()).unwrap();
+    let _ = tokenizer_bytes;
+    lib
+}
+
+/// A native pack with its PLE table (a GGUF header) and the four tokenizer files, none converted.
+fn native_pack(dir: &Path, tokenizer_bytes: u64) -> PathBuf {
+    std::fs::create_dir_all(dir.join("tokenizer")).unwrap();
+    let pack = dir.join("m.strata");
+    std::fs::write(&pack, b"pack").unwrap();
+    let mut header = b"GGUF".to_vec();
+    header.extend(3u32.to_le_bytes());
+    header.extend(0u64.to_le_bytes());
+    header.extend(0u64.to_le_bytes());
+    std::fs::write(dir.join(PLE), header).unwrap();
+    for f in COMPANIONS {
+        std::fs::write(dir.join("tokenizer").join(f), format!("tokenizer file {f}")).unwrap();
+    }
+    std::fs::write(dir.join("tokenizer").join("size.txt"), tokenizer_bytes.to_string()).unwrap();
+    pack
+}
+
+fn run(args: &[&str], lib: &Path, scratch: &Path) -> Out {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_plinth"));
+    c.arg("run").args(args).args(["--library", lib.to_str().unwrap(), "--json"]);
+    for k in ["PLINTH_JSON", "PLINTH_LIBRARY", "PLINTH_MANAGEMENT_KEY", "PLINTH_ENGINE_SCAN"] {
+        c.env_remove(k);
+    }
+    c.env("PLINTH_DATA_DIR", scratch.join("no-app-data")).env("PLINTH_MAX_NEW_BYTES", "5000000000");
+    let o = c.stdin(Stdio::null()).output().expect("start plinth");
+    Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
+}
+
+/// `true` when this PC cannot start the engine at all (no NVIDIA card): `run` says so before it plans anything.
+fn not_startable_here(o: &Out) -> bool {
+    let gate = o.code != 0 && o.stderr.contains("cannot be started on this PC");
+    if gate {
+        eprintln!("this PC cannot start the engine (no supported graphics card): skipped");
+    }
+    gate
+}
+
+/// A preview of `args` with each of the two spellings of the flag; nothing under `watched` may change.
+fn preview_writes_nothing(args: &[&str], lib: &Path, scratch: &Path, watched: &[&Path]) -> Option<Value> {
+    let before: Vec<_> = watched.iter().map(|d| tree(d)).collect();
+    let mut last = None;
+    for flag in ["--dry-run", "--print-only"] {
+        let mut a = args.to_vec();
+        a.push(flag);
+        let o = run(&a, lib, scratch);
+        if not_startable_here(&o) {
+            return None;
+        }
+        assert_eq!(o.code, 0, "{flag}: {}\n{}", o.stdout, o.stderr);
+        let after: Vec<_> = watched.iter().map(|d| tree(d)).collect();
+        assert_eq!(before, after, "{flag} changed the files on disk");
+        let v = o.json();
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(v["writes_nothing"], true);
+        last = Some(v);
+    }
+    last
+}
+
+#[test]
+fn a_preview_of_a_native_pack_whose_tokenizer_is_not_converted_reports_the_conversion_and_converts_nothing() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let r = root("native");
+    let lib = library_with_build(&r, &py, 3_000_000);
+    let pack = native_pack(&r.join("model"), 3_000_000);
+    let Some(v) = preview_writes_nothing(&[pack.to_str().unwrap(), "--engine", "strata"], &lib, &r, &[&r]) else { return };
+    assert_eq!(v["ready"], false, "{v}");
+    assert_eq!(v["derived"]["state"], "missing", "{v}");
+    assert!(v["derived"]["needs_bytes"].as_u64().unwrap() > 0 && v["derived"]["needs_exact"] == false, "the plan names what would be converted and its estimate: {v}");
+    assert!(v["command_line"].is_null() && v["not_ready"].is_string(), "{v}");
+    assert!(!lib.join("derived").exists(), "no derived folder, not even a partial one");
+}
+
+#[test]
+fn a_preview_of_a_gguf_with_no_digest_record_and_no_converted_files_reads_nothing_and_records_nothing() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let r = root("gguf");
+    let lib = library_with_build(&r, &py, 0);
+    let model = r.join("model");
+    std::fs::create_dir_all(&model).unwrap();
+    let gguf = model.join("m.gguf");
+    gguf_with_ple(&gguf);
+    let Some(v) = preview_writes_nothing(&[gguf.to_str().unwrap(), "--engine", "strata"], &lib, &r, &[&r]) else { return };
+    assert_eq!(v["ready"], false, "{v}");
+    assert_eq!(v["inputs"]["hashed"], false, "the files were not read, so no digest is known: {v}");
+    assert_eq!(v["derived"]["state"], "missing", "{v}");
+    assert!(v["estimate"]["bytes"].as_u64().unwrap() > 0, "{v}");
+    assert!(!lib.join("derived").exists(), "no digest record and no conversion folder was made");
+    assert!(std::fs::read_dir(&lib).unwrap().flatten().all(|e| e.file_name() == "engines"), "the library holds only the build that was there");
+}
+
+#[test]
+fn a_preview_with_only_an_external_build_imports_nothing() {
+    let r = root("external");
+    // a build folder Strata's scan recognizes (engine-component.json with the size and SHA-256 of both programs)
+    let ext = r.join("external").join("strata-build");
+    std::fs::create_dir_all(&ext).unwrap();
+    let mut files = Vec::new();
+    for (name, body) in [("strata-q4-lite.exe", &b"lite"[..]), ("strata.exe", &b"gguf"[..])] {
+        std::fs::write(ext.join(name), body).unwrap();
+        let (sha, _) = plinth_core::hash::sha256_file(&ext.join(name)).unwrap();
+        files.push(serde_json::json!({ "path": name, "bytes": body.len(), "sha256": sha }));
+    }
+    std::fs::write(ext.join("engine-component.json"), serde_json::json!({ "version": "0.1.74", "files": files }).to_string()).unwrap();
+    let model = r.join("model");
+    let pack = native_pack(&model, 1_000_000);
+    let lib = r.join("lib"); // does not exist: a preview does not even create it
+    let Some(v) = preview_writes_nothing(&[pack.to_str().unwrap(), "--engine", "strata", "--scan", r.join("external").to_str().unwrap()], &lib, &r, &[&r]) else { return };
+    assert_eq!(v["ready"], false, "{v}");
+    assert_eq!(v["import"]["version"], "0.1.74", "the preview names the build a start would import: {v}");
+    assert!(v["estimate"]["bytes"].as_u64().unwrap() > 0, "{v}");
+    assert!(!lib.exists(), "nothing was imported and the library folder was not created");
+}
