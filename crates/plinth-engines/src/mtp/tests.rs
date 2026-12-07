@@ -1,4 +1,4 @@
-//! Fixture tiers, a small shard and a real `BPDELTA1` patch built in the test: no network and no model of 38 GB.
+//! Fixture tiers, a small shard and a real `BPDELTA1` patch built in the test: no network and no model of 40.5 GB.
 
 use super::*;
 use crate::adapter::NoProgress;
@@ -595,4 +595,210 @@ fn a_journal_that_could_not_be_deleted_keeps_its_charge() {
     }
     assert!(delete_and_give_back(Some(&budget), &tmp, "the MTP journal was deleted after the upgrade"));
     assert_eq!(budget.used().unwrap(), 0);
+}
+
+// ---- round 11: links read from the held handle, one occupancy lock, one journal handle, the retired journal's charge ----
+
+/// A downloader that also adds a hard link to the model while it "downloads" the patch: the state a plan saw can change before the
+/// write, so the write must look again.
+struct LinkingDownloader {
+    body: Vec<u8>,
+    link: PathBuf,
+    to: PathBuf,
+}
+
+impl Downloader for LinkingDownloader {
+    fn download(&self, req: &DownloadRequest, _: &dyn Progress) -> crate::error::Result<()> {
+        std::fs::create_dir_all(req.dest.parent().unwrap()).unwrap();
+        std::fs::write(&req.dest, &self.body).unwrap();
+        std::fs::create_dir_all(self.link.parent().unwrap()).unwrap();
+        std::fs::hard_link(&self.to, &self.link).unwrap();
+        Ok(())
+    }
+}
+
+#[test]
+fn a_link_added_after_the_plan_refuses_the_in_place_write() {
+    let f = fx();
+    record(&f, f.tier.old_sha256);
+    let p = plan_in(f.tiers, &f.lib, &f.path, true, Some(u64::MAX)).unwrap();
+    assert_eq!(p.mode, Mode::InPlace, "the plan saw an unshared file");
+    let blob = f.lib.root().join("store/ab/late-new-shard");
+    let d = LinkingDownloader { body: f.patch.clone(), link: blob.clone(), to: f.path.clone() };
+    let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::InPlace, None, &d, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("hard links"), "{e}");
+    assert!(e.to_string().contains("safe route"), "{e}");
+    assert_eq!(std::fs::read(&f.path).unwrap(), f.src, "nothing was written to the model");
+    assert!(!journal_path(&f.path).exists(), "the journal of a refused write is not left behind");
+    assert_eq!(std::fs::read(&blob).unwrap(), f.src, "the other link is the same untouched bytes");
+}
+
+#[test]
+fn a_journal_that_meets_a_shared_new_shard_is_refused_and_left_alone() {
+    let f = fx();
+    let (_patch, _) = write_valid_journal(&f);
+    // the crash left the whole new shard behind, and the path is now a store blob's hard link (a re-downloaded shard materialised by
+    // the downloader): the dry run could reconstruct the old digest, but writing would change the blob and every other link
+    std::fs::write(&f.path, &f.dst).unwrap();
+    let blob = f.lib.root().join("store/ab/new-shard");
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::hard_link(&f.path, &blob).unwrap();
+    let e = recover_with(f.tiers, &f.lib, &f.path, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("not applicable"), "{e}");
+    assert!(e.to_string().contains("hard links"), "{e}");
+    assert!(e.to_string().contains("can be deleted"), "{e}");
+    assert_eq!(std::fs::read(&f.path).unwrap(), f.dst, "no byte was written");
+    assert_eq!(std::fs::read(&blob).unwrap(), f.dst, "the store's blob is unchanged");
+    assert!(journal_path(&f.path).exists(), "the journal is kept as not applicable");
+    // with the other link gone the same journal is the file's own again and restores it
+    std::fs::remove_file(&blob).unwrap();
+    let r = recover_with(f.tiers, &f.lib, &f.path, &NoProgress).unwrap().expect("the journal is replayed");
+    assert_eq!(r.sha256, f.tier.old_sha256);
+    assert_eq!(std::fs::read(&f.path).unwrap(), f.src);
+    assert!(!journal_path(&f.path).exists());
+}
+
+#[test]
+fn a_start_and_a_maintenance_never_hold_the_same_file_together() {
+    let f = fx();
+    let start = start_lock(&f.lib, &f.path).unwrap();
+    assert_eq!(start.kind(), LockKind::Start);
+    // maintenance first is refused while the start holds it
+    let e = maintenance_lock(&f.lib, &f.path).unwrap_err();
+    assert!(e.to_string().contains("in use"), "{e}");
+    // two starts share the lock (Plinth allows one instance, but the lock itself is a shared one)
+    let second = start_lock(&f.lib, &f.path).unwrap();
+    drop((start, second));
+    let maint = maintenance_lock(&f.lib, &f.path).unwrap();
+    assert_eq!(maint.kind(), LockKind::Maintenance);
+    // a start is refused while maintenance holds it
+    let e = start_lock(&f.lib, &f.path).unwrap_err();
+    assert!(e.to_string().contains("being upgraded"), "{e}");
+    drop(maint);
+    assert!(start_lock(&f.lib, &f.path).is_ok(), "the lock is released with the guard");
+    // the model-level entry the host uses takes one shared lock per shard
+    let locks = start_locks(&f.lib, &model_files(&f.path)).unwrap();
+    assert_eq!(locks.len(), 1);
+    assert!(maintenance_lock(&f.lib, &f.path).is_err());
+    // another file is not affected
+    let other = f.path.with_file_name("other.gguf");
+    std::fs::write(&other, b"x").unwrap();
+    assert!(maintenance_lock(&f.lib, &other).is_ok());
+}
+
+/// The cross-process half: this test binary, started again with `MTP_LOCK_HELPER_*` set, takes a lock and prints `held`; as a normal
+/// test (no environment) it does nothing.
+#[test]
+fn lock_holder_child() {
+    let Ok(path) = std::env::var("MTP_LOCK_HELPER_PATH") else { return };
+    let lib = Library::new(std::env::var("MTP_LOCK_HELPER_LIB").expect("the helper library"));
+    let kind = std::env::var("MTP_LOCK_HELPER_KIND").unwrap_or_else(|_| "start".into());
+    let lock = if kind == "maintenance" {
+        maintenance_lock(&lib, Path::new(&path)).expect("the helper takes the exclusive lock")
+    } else {
+        start_lock(&lib, Path::new(&path)).expect("the helper takes the shared lock")
+    };
+    println!("held {}", lock.kind() as u8);
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(20));
+    drop(lock);
+}
+
+fn spawn_lock_holder(f: &Fx, kind: &str) -> std::process::Child {
+    use std::io::BufRead;
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["mtp::tests::lock_holder_child", "--exact", "--nocapture"])
+        .env("MTP_LOCK_HELPER_PATH", &f.path)
+        .env("MTP_LOCK_HELPER_LIB", f.lib.root())
+        .env("MTP_LOCK_HELPER_KIND", kind)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the lock helper");
+    let out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut lines = out.lines();
+    for line in &mut lines {
+        let line = line.unwrap_or_default();
+        if line.contains("held") {
+            return child;
+        }
+        if line.contains("panicked") {
+            panic!("the lock helper panicked: {line}");
+        }
+    }
+    panic!("the lock helper exited before taking the lock");
+}
+
+#[test]
+fn a_lock_holds_across_processes_in_both_directions() {
+    let f = fx();
+    // a start in another process refuses this process's maintenance
+    let mut child = spawn_lock_holder(&f, "start");
+    let e = maintenance_lock(&f.lib, &f.path).unwrap_err();
+    assert!(e.to_string().contains("in use"), "{e}");
+    let _ = child.kill();
+    let _ = child.wait();
+    // and a maintenance in another process refuses this process's start
+    let mut child = spawn_lock_holder(&f, "maintenance");
+    let e = start_lock(&f.lib, &f.path).unwrap_err();
+    assert!(e.to_string().contains("being upgraded"), "{e}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Tries to replace the journal while the recovery runs: while the protected handle is held the rename must fail (Windows), and the
+/// bytes that are written are the verified ones.
+struct ReplaceJournal {
+    journal: PathBuf,
+    replaced: AtomicBool,
+}
+
+impl Progress for ReplaceJournal {
+    fn event(&self, _: ProgressEvent) {
+        if std::fs::rename(&self.journal, self.journal.with_extension("bak")).is_ok() {
+            self.replaced.store(true, Ordering::SeqCst);
+        }
+    }
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_journal_cannot_be_replaced_between_the_check_and_the_replay() {
+    let f = fx();
+    let (patch, _) = write_valid_journal(&f);
+    patch_one_range(&patch, &f.path);
+    let sink = ReplaceJournal { journal: journal_path(&f.path), replaced: AtomicBool::new(false) };
+    let r = recover_with(f.tiers, &f.lib, &f.path, &sink).unwrap().expect("the journal is replayed");
+    assert_eq!(r.sha256, f.tier.old_sha256);
+    assert_eq!(std::fs::read(&f.path).unwrap(), f.src, "the verified bytes are the ones that were written");
+    #[cfg(windows)]
+    {
+        assert!(!sink.replaced.load(Ordering::SeqCst), "the protected journal handle refuses the replace");
+        assert!(!journal_path(&f.path).exists());
+    }
+}
+
+#[test]
+fn a_retired_journal_takes_its_charge_and_the_deferred_delete_refunds_it_once() {
+    let f = fx();
+    let budget = Budget::new(f.lib.root(), 1 << 30);
+    let journal = journal_path(&f.path);
+    let done = journal_done_path(&f.path);
+    std::fs::write(&journal, b"0123456789").unwrap();
+    let t = budget.begin("mtp journal", 0).unwrap();
+    t.wrote(10).unwrap();
+    t.charge_path(&journal, 10).unwrap();
+    t.finish().unwrap();
+    assert!(retire_journal(Some(&budget), &journal, &f.path));
+    assert!(!journal.exists() && done.exists(), "the used journal went to .done");
+    let charged = budget.charged_paths().unwrap();
+    let ends = |p: &str, s: &str| p.to_lowercase().ends_with(s);
+    assert!(!charged.iter().any(|(p, _)| ends(p, ".gguf.mtp-journal")), "the old path has no record any more: {charged:?}");
+    assert!(charged.iter().any(|(p, b)| ends(p, ".gguf.mtp-journal.done") && *b == 10), "the charge moved with the file: {charged:?}");
+    // the deferred delete gives back exactly the charged bytes, and a second delete gives back nothing
+    assert!(delete_and_give_back(Some(&budget), &done, "an MTP journal that was already used was deleted"));
+    assert_eq!(budget.used().unwrap(), 0);
+    let _ = delete_and_give_back(Some(&budget), &done, "an MTP journal that was already used was deleted");
+    assert_eq!(budget.used().unwrap(), 0, "never refunded twice");
 }
