@@ -145,7 +145,7 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `models list` (before) | `{models:[...]}` | nothing | no | |
 | `models auto-load / vision / profile save,delete,default` | `{model,...}` | the model's settings file (KBs) | no | |
 | `models projectors`, `models profile list` | `{projectors:[...]}`, `{model,profiles,...}` | nothing | no | |
-| `models fit M` (before) | `{report,profile,fits}` | nothing | no | exit 0 fits, 2 does not |
+| `models fit M` (before) | `{report,profile,fits,engine,engine_order}` | nothing | no | exit 0 fits, 2 does not |
 | `autoload show / set` | `{timeout_secs,idle_unload_minutes,allow_remote}` | `autoload.json` (KBs) | no | |
 | `bench run` (before: results only) | the result object | one result file (KBs) | about a minute | needs a running gateway; the model must be loaded |
 | `bench results` (before) | `{results:[...]}` | nothing | no | |
@@ -191,11 +191,9 @@ and `model` from it; keep the process running (start it in the background).
 starts the gateway with no model; a request that names a model with auto-load `allow` starts it.
 `plinth quickstart REPO --json` does probe, download, run, one chat, stop in one go (`--dry-run` first).
 
-**Strata, PolyStrata and Basalt take any model, with a warning.** Plinth offers these three engines for any GGUF (and
-the Strata native pack); it only guarantees Qwen4-35B-A3B, which is the one model they were verified with. A model outside
-that set is a warning, not a refusal: `run` prints it on stderr, `run --json` puts it in the `warnings` field of the
-`starting` line (and of `--dry-run`), `engine prepare --plan-only --json` puts it in `warnings`, and the engine decides at
-start. A file the engine cannot even be given (a missing PLE table next to a `.strata` pack, missing tokenizer files, a
+`plinth run` starts the model on the engine Plinth recommends for it on this PC when `--engine` is not given: on an RTX 50 (an NVIDIA card reporting compute capability 12.x) **Basalt, PolyStrata, Strata, then llama.cpp**; on any other NVIDIA card **PolyStrata, Strata, then llama.cpp**; on a PC without an NVIDIA card, and for a model the three specialists were not built for (another GGUF architecture, or nothing at all), **llama.cpp alone**. llama.cpp is always the last fallback, and `--engine` always wins over the order. The `starting` line carries `engine_order` (one entry per engine that can run this model here, best first: `engine`, `name`, `tier` `rtx_50`/`nvidia`/`fallback`, `reason` as a message code, `fallback`, `recommended`), `engine_explicit` and `engine_default`; `--dry-run` has the same three fields and prints the order in text too. A start that fails before the model is ready adds a `start_failed` line naming `next` (the following engine of the order) and a `plinth run … --engine <next>` hint on stderr: it never switches engine by itself, and the desktop's Studio shows the same offer as one button. `plinth models fit` answers for the engine a request would use.
+
+**Strata, PolyStrata and Basalt take any model, with a warning.** Plinth lists these three engines as choices only for the file set their kernels were built for (the Qwen4-35B-A3B family, `qwen4exp`, and a `.strata` pack for Strata); `--engine strata` (or `polystrata`, `basalt`) on another GGUF is still accepted and warns — `run` prints it on stderr, `run --json` puts it in the `warnings` field of the `starting` line (and of `--dry-run`), `engine prepare --plan-only --json` puts it in `warnings`, and the engine decides at start. A file the engine cannot even be given (a missing PLE table next to a `.strata` pack, missing tokenizer files, a
 `.strata` pack passed to an engine that reads GGUF) is still refused, and the message names the file. The old
 `--experimental` flag is accepted and does nothing; Basalt needs no switch.
 
@@ -259,7 +257,8 @@ The fields below are the ones to rely on; more may be added, none will be rename
 - `guards` (every dry run): `needed_bytes`, `reserve_bytes`, `disk{dir,free_bytes,needs_free_bytes,enough}`,
   `budget` (`null` when `PLINTH_MAX_NEW_BYTES` is not set, else `{env,limit_bytes,used_bytes,remaining_bytes,enough}`), `ok`.
 - `models list`: `models[]` with `id`, `api_name`, `auto_load`, `vision`, `profiles`, ...
-- `models fit`: `report` (what was checked), `profile`, `fits`.
+- `models fit`: `report` (what was checked), `profile`, `fits`, `engine` (the one the answer is for) and `engine_order` (the same order as `run`, each entry with `needs_preparation` when that engine would have to convert first).
+  Without a saved profile the answer is for the engine a request would really start: the order's first entry that can start right now (a request never converts), so llama.cpp when the better ones would still have to make their files.
 - `stamp check`: `status` (`fresh`, `stale`, `missing`), `usable`, `fingerprint`, `changes[]`, `dir`.
 - `status`: `running`, `url`, `pid`, `uptime_secs`, `listen`, `model{state,alias,engine,pid,requests_in_flight,requests_total,...}`, `remote{enabled}`.
 - `stop`: `stopped`, `mode` (`shutdown` or `model_only`), `url`, `waited_ms`.

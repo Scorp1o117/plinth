@@ -398,7 +398,8 @@ struct RunWrap {
 }
 
 /// probe (early stop) -> pick the file -> download into the library (verified) -> `plinth run --smoke`:
-/// start on llama.cpp, one non-streaming and one streaming chat on each API path, stop.
+/// start on the engine Plinth recommends for this model and this PC (see [`plinth_engines::recommend`]), one non-streaming and one
+/// streaming chat on each API path, stop.
 ///
 /// With `--json` stdout is one JSON object per line (`step`, `probe`, `downloaded`, the `run` events, `done`);
 /// with `--json --dry-run` it is a single object.
@@ -505,7 +506,7 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
     let model = first_model.ok_or("the variant has no files")?;
     drop(rt);
 
-    step(3, format!("Starting llama.cpp on {} (context {ctx}) and chatting through the gateway ...", model.display()));
+    step(3, format!("Starting the recommended engine on {} (context {ctx}) and chatting through the gateway ...", model.display()));
     let mut argv: Vec<std::ffi::OsString> = vec!["plinth-run".into(), model.into_os_string(), "--library".into(), library.clone().into_os_string(), "--context".into(), ctx.to_string().into(), "--smoke".into()];
     if let Some(l) = a.listen {
         argv.push("--listen".into());

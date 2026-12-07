@@ -17,6 +17,10 @@ use crate::types::{InputIdentity, ModelFiles, PrepPlan, Support, SupportLevel};
 
 pub const MODEL: &str = "Qwen4-35B-A3B";
 
+/// The GGUF architecture the three Qwen4 engines' kernels were built for. Another architecture is a warning for them (they
+/// may still try), and the recommendation order leaves them out of the choices for it (see [`crate::recommend`]).
+pub const ARCH: &str = "qwen4exp";
+
 /// A published file: its path in the repository, size and SHA-256.
 #[derive(Debug, Clone, Copy)]
 pub struct Pinned {
@@ -394,9 +398,9 @@ pub fn gguf_warnings(engine: &str, model: &ModelFiles) -> Vec<String> {
         return Vec::new();
     }
     let arch = model.facts.architecture.as_deref().unwrap_or("unknown");
-    if arch != "qwen4exp" {
+    if arch != ARCH {
         return vec![format!(
-            "Only verified with {MODEL} (its file says qwen4exp; this file says \"{arch}\"). {engine} may not \
+            "Only verified with {MODEL} (its file says {ARCH}; this file says \"{arch}\"). {engine} may not \
              run this model: Plinth starts it anyway and shows the engine's own error if it cannot."
         )];
     }

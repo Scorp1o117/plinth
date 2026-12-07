@@ -219,11 +219,13 @@ pub struct FakeAdapter {
     pub devices: Option<Vec<plinth_engines::devices::BackendDevice>>,
     /// The identity of the model files the plan reports (what a user approved). `None`: the plan names none.
     pub identity: Option<InputIdentity>,
+    /// Counts real starts of this engine (`launch_spec` is asked once per start, and never by a plan, a probe or the recommendation).
+    pub starts: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl FakeAdapter {
     pub fn new(library: &Library, name: &str) -> Self {
-        Self { library: library.clone(), name: name.into(), messages: true, load_ms: 0, exit_after_ms: None, slow_ms: 0, token_ms: 0, llama: false, break_stream: false, engine: None, backend: Backend::Cpu, devices: None, identity: None }
+        Self { library: library.clone(), name: name.into(), messages: true, load_ms: 0, exit_after_ms: None, slow_ms: 0, token_ms: 0, llama: false, break_stream: false, engine: None, backend: Backend::Cpu, devices: None, identity: None, starts: None }
     }
 }
 
@@ -306,6 +308,9 @@ impl EngineAdapter for FakeAdapter {
         })
     }
     fn launch_spec(&self, p: &Prepared, _: &Preset, _: &HardwareFacts) -> LaunchSpec {
+        if let Some(n) = &self.starts {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let mut env: BTreeMap<String, String> = BTreeMap::new();
         env.insert("PLINTH_FAKE_PORT".into(), p.port.to_string());
         env.insert("PLINTH_FAKE_NAME".into(), self.name.clone());

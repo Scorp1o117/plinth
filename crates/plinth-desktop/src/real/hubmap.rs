@@ -4,10 +4,13 @@
 
 use super::{
     errors,
-    hw::hub_hardware,
+    hw::{engine_facts, hub_hardware},
+    qeng,
     state::{gb, gib, App},
 };
 use plinth_core::msg::{Code, Coded};
+use plinth_engines::recommend::{self, EngineChoice, ModelShape};
+use plinth_engines::{EngineId, HardwareFacts, Support, SupportLevel};
 use plinth_hub::{
     catalog::{Catalog, CatalogEntry},
     compat::{LlamaCppBuild, ModelKind},
@@ -165,12 +168,40 @@ fn summary_line(params_b: f64, moe: bool, quant: &str, size_bytes: u64, level: &
         .to_json()
 }
 
+/// The engines that can run a model with this architecture on this PC, best first ([`plinth_engines::recommend`]): the PC side comes
+/// from the adapters' own `probe_support` (an NVIDIA card, video memory, the driver, the compute capability), the model side from the
+/// architecture the header declared. The card only shows the choices; the plan screen and the Studio use the same order.
+pub fn engine_order(app: &Arc<App>, root: &std::path::Path, facts: &HardwareFacts, shape: &ModelShape) -> Vec<EngineChoice> {
+    let of = |id: EngineId| match id {
+        // llama.cpp reads any GGUF; whether it knows the architecture is the verdict's business (it is only listed while it is not unsupported)
+        EngineId::LlamaCpp => Support { level: SupportLevel::Recommended, reasons: Vec::new(), warnings: Vec::new() },
+        _ => qeng::make(app, root, id)
+            .map(|a| a.probe_support(facts))
+            .unwrap_or_else(|_| Support { level: SupportLevel::Unsupported, reasons: Vec::new(), warnings: Vec::new() }),
+    };
+    recommend::engine_order(facts, shape, &of)
+}
+
+/// The three card fields the UI reads: `engines` (ids, best first), `engine_default` (the first entry, or `null`) and `engine_order`
+/// (each entry with its reason and whether it is the fallback). `verdict.engine` keeps naming the engine the numbers are from.
+pub(crate) fn engine_fields(order: &[EngineChoice]) -> Value {
+    let entries: Vec<Value> = order
+        .iter()
+        .map(|c| json!({ "engine": c.engine.as_str(), "name": c.engine.label(), "tier": c.tier, "reason": c.reason, "fallback": c.fallback() }))
+        .collect();
+    json!({
+        "engines": order.iter().map(|c| c.engine.as_str()).collect::<Vec<_>>(),
+        "engine_default": order.first().map(|c| c.engine.as_str()),
+        "engine_order": entries,
+    })
+}
+
 fn card_err(c: Coded) -> String {
     errors::coded_string(&c)
 }
 
 /// A card from a live probe. The errors are codes for repositories that cannot be used.
-pub fn card_from_probe(rep: &ProbeReport, hw: &Hardware) -> Result<Value, String> {
+pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport, hw: &Hardware, facts: &HardwareFacts) -> Result<Value, String> {
     let name = card_name(&rep.repo);
     match rep.kind {
         RepoKind::Gguf => {}
@@ -214,13 +245,15 @@ pub fn card_from_probe(rep: &ProbeReport, hw: &Hardware) -> Result<Value, String
     let quant = files[rec]["quant"].as_str().unwrap_or("").to_string();
     let moe = m.experts.unwrap_or(0) > 1;
     let verified = variants.iter().any(|v| !v.verified_engines.is_empty());
+    // Best first, llama.cpp last ([`plinth_engines::recommend`]): the same order the prepare screen and the Studio use.
+    let fields = engine_fields(&engine_order(app, root, facts, &ModelShape { architecture: Some(m.architecture.clone()), native_pack: false }));
     Ok(json!({
         "repo": rep.repo, "name": name, "author": rep.repo.split('/').next().unwrap_or(""),
         "params_b": params_b, "arch": m.architecture,
         "task": task_label(rep.info.pipeline_tag.as_deref(), m.multimodal_projector),
         "summary": summary_line(params_b, moe, &quant, variants[rec].total_bytes, verdict_v["level"].as_str().unwrap_or("")),
         "downloads": rep.info.downloads.unwrap_or(0), "likes": rep.info.likes.unwrap_or(0),
-        "verified": verified, "engines": if verdict_v["level"] == "unsupported" { json!([]) } else { json!(["llama_cpp", "strata", "polystrata", "basalt"]) },
+        "verified": verified, "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": files, "recommended": rec, "verdict": verdict_v, "moe": moe, "offline": false,
         "revision": rep.revision,
     }))
@@ -228,7 +261,7 @@ pub fn card_from_probe(rep: &ProbeReport, hw: &Hardware) -> Result<Value, String
 
 /// A card from the catalog snapshot (no network). File names are variant ids; the exact file names come from a probe
 /// when the model is picked.
-pub fn card_from_entry(e: &CatalogEntry, hw: &Hardware, prefer_variant: Option<&str>) -> Value {
+pub fn card_from_entry(app: &Arc<App>, root: &std::path::Path, e: &CatalogEntry, hw: &Hardware, facts: &HardwareFacts, prefer_variant: Option<&str>) -> Value {
     let shape = e.shape.to_shape();
     let mut files: Vec<Value> = Vec::new();
     for v in &e.variants {
@@ -258,12 +291,14 @@ pub fn card_from_entry(e: &CatalogEntry, hw: &Hardware, prefer_variant: Option<&
     let verdict_v = files[best]["verdict"].clone();
     let params_b = (e.parameters as f64 / 1e7).round() / 100.0;
     let moe = e.experts.unwrap_or(0) > 1;
+    // Best first, llama.cpp last ([`plinth_engines::recommend`]), the same order the live probe gives a card.
+    let fields = engine_fields(&engine_order(app, root, facts, &ModelShape { architecture: Some(e.architecture.clone()), native_pack: false }));
     json!({
         "repo": e.repo, "name": card_name(&e.repo), "author": e.repo.split('/').next().unwrap_or(""),
         "params_b": params_b, "arch": e.architecture, "task": task_label(e.pipeline_tag.as_deref(), e.multimodal),
         "summary": summary_line(params_b, moe, files[best]["quant"].as_str().unwrap_or(""), e.variants.get(best).map(|v| v.bytes).unwrap_or(0), verdict_v["level"].as_str().unwrap_or("")),
         "downloads": e.downloads, "likes": e.likes, "verified": false,
-        "engines": if verdict_v["level"] == "unsupported" { json!([]) } else { json!(["llama_cpp", "strata", "polystrata", "basalt"]) },
+        "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": files, "recommended": best, "verdict": verdict_v, "moe": moe, "offline": true,
     })
 }
@@ -292,14 +327,17 @@ pub fn offline_error(e: &str) -> bool {
 }
 
 pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value>, String> {
-    let hw = hub_hardware(&*app.hardware().await);
+    let prof = app.hardware().await;
+    let hw = hub_hardware(&prof);
+    let facts = engine_facts(&prof);
+    let root = app.library_root().await;
     let cat = app.catalog.lock().unwrap().clone();
     let q = query.trim();
     if q.is_empty() {
         let ids = if sort == "downloads" { &cat.top_downloads } else { &cat.trending };
-        let mut out: Vec<Value> = ids.iter().filter_map(|id| cat.entries.iter().find(|e| &e.repo == id)).map(|e| card_from_entry(e, &hw, None)).collect();
+        let mut out: Vec<Value> = ids.iter().filter_map(|id| cat.entries.iter().find(|e| &e.repo == id)).map(|e| card_from_entry(app, &root, e, &hw, &facts, None)).collect();
         if out.is_empty() {
-            out = cat.entries.iter().map(|e| card_from_entry(e, &hw, None)).collect();
+            out = cat.entries.iter().map(|e| card_from_entry(app, &root, e, &hw, &facts, None)).collect();
         }
         out.truncate(24);
         return Ok(out);
@@ -309,7 +347,7 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
             return super::library::local_card(app, &repo).await.map(|c| vec![c]);
         }
         let (rep, _) = probe_cached(app, &repo).await?;
-        return card_from_probe(&rep, &hw).map(|c| vec![c]);
+        return card_from_probe(app, &root, &rep, &hw, &facts).map(|c| vec![c]);
     }
     // Free text: ask the Hub for GGUF repositories, then probe the best few in parallel.
     let client = app.hub_client()?;
@@ -320,7 +358,7 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
             let msg = errors::from_hub(&e);
             if offline_error(&msg) {
                 let low = q.to_lowercase();
-                let hits: Vec<Value> = cat.entries.iter().filter(|e| e.repo.to_lowercase().contains(&low)).map(|e| card_from_entry(e, &hw, None)).collect();
+                let hits: Vec<Value> = cat.entries.iter().filter(|e| e.repo.to_lowercase().contains(&low)).map(|e| card_from_entry(app, &root, e, &hw, &facts, None)).collect();
                 if !hits.is_empty() {
                     return Ok(hits);
                 }
@@ -341,7 +379,7 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
     let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     loop {
         match tokio::time::timeout_at(deadline, set.join_next()).await {
-            Ok(Some(Ok((i, Ok((rep, _)))))) => match card_from_probe(&rep, &hw) {
+            Ok(Some(Ok((i, Ok((rep, _)))))) => match card_from_probe(app, &root, &rep, &hw, &facts) {
                 Ok(c) => got.push((i, c)),
                 Err(e) => last_err = e,
             },
@@ -387,6 +425,8 @@ pub async fn probe_json(app: &Arc<App>, repo: &str) -> Result<Value, String> {
 pub async fn starters(app: &Arc<App>, vram_override: Option<f64>) -> Value {
     let prof = app.hardware().await;
     let mut hw = hub_hardware(&prof);
+    let facts = engine_facts(&prof);
+    let root = app.library_root().await;
     let detected = hw.vram_bytes as f64 / 1073741824.0;
     let vram = vram_override.unwrap_or(detected);
     if vram_override.is_some() {
@@ -418,7 +458,7 @@ pub async fn starters(app: &Arc<App>, vram_override: Option<f64>) -> Value {
     let out: Vec<Value> = chosen
         .iter()
         .enumerate()
-        .filter_map(|(i, p)| cat.entries.iter().find(|e| e.repo == p.repo).map(|e| json!({ "role": roles(i, n), "card": card_from_entry(e, &hw, Some(&p.variant)) })))
+        .filter_map(|(i, p)| cat.entries.iter().find(|e| e.repo == p.repo).map(|e| json!({ "role": roles(i, n), "card": card_from_entry(app, &root, e, &hw, &facts, Some(&p.variant)) })))
         .collect();
     json!({ "tier": label, "tier_vram_gb": tier, "detected_vram_gb": (detected * 10.0).round() / 10.0, "picks": out, "catalog_date": cat.generated_date })
 }

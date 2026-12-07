@@ -143,7 +143,10 @@ async function useModel(repo, file, then = 'prepare') {
   const c = await live(repo);
   const f = c.files.find((x) => x.name === file) || (quant && c.files.find((x) => x.quant === quant)) || c.files[c.recommended];
   if (f.verdict.level === 'unsupported') return false;
-  await setCurrent({ repo, file: f.name, engine: f.verdict.engine || c.engines[0] || 'llama_cpp' });
+  // An engine already chosen for this exact file is remembered and wins; otherwise the card's recommended default (the shared order:
+  // on an RTX 50 Basalt first, llama.cpp last). `verdict.engine` only names the engine the numbers came from.
+  const remembered = S.current && S.current.repo === repo && S.current.file === f.name ? S.current.engine : null;
+  await setCurrent({ repo, file: f.name, engine: remembered || c.engine_default || f.verdict.engine || c.engines[0] || 'llama_cpp' });
   toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant) }), 'success');
   if (then) go(then);
   return true;
@@ -177,7 +180,7 @@ export const actions = {
     const l = S.library.find((x) => x.path === M.imp.path);
     let c = null;
     for (const repo of [M.imp.local_repo, l?.repo, M.imp.guess_repo]) { if (repo && (c = await live(repo).catch(() => null))) break; }
-    if (c) { const f = c.files[c.recommended]; await setCurrent({ repo: c.repo, file: f.name, engine: f.verdict.engine || 'llama_cpp' }); go('prepare'); }
+    if (c) { const f = c.files[c.recommended]; await setCurrent({ repo: c.repo, file: f.name, engine: c.engine_default || f.verdict.engine || 'llama_cpp' }); go('prepare'); }
     else { toast(t('models.this_model_wasnt_found_search'), 'info'); }
   },
 };

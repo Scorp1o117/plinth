@@ -62,8 +62,7 @@ pub struct PlanReq {
 }
 
 pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, String> {
-    let q4 = req.engine.as_deref().and_then(qeng::engine_id).filter(|i| qeng::Q4.contains(i));
-    if let Some(e) = req.engine.as_deref().filter(|e| !e.is_empty() && *e != "llama_cpp" && q4.is_none()) {
+    if let Some(e) = req.engine.as_deref().filter(|e| !e.is_empty() && *e != "llama_cpp" && qeng::engine_id(e).filter(|i| qeng::Q4.contains(i)).is_none()) {
         return Err(err(Code::PlanUnknownEngine, &[("engine", json!(e))]));
     }
     let hw = app.refresh_hardware().await;
@@ -77,15 +76,15 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, 
         let (a, r, f) = (app.clone(), root.clone(), facts.clone());
         tokio::task::spawn_blocking(move || engine::build_info(&a, &r, &f)).await.map_err(|e| e.to_string())?
     };
-    let (name, quant, files, verdict, revision) = if req.repo.starts_with("local/") {
+    let (name, quant, files, verdict, revision, card) = if req.repo.starts_with("local/") {
         let card = super::library::local_card(app, &req.repo).await?;
         let f = card["files"][0].clone();
         let size = (f["size_gb"].as_f64().unwrap_or(0.0) * 1e9) as u64;
-        (card["name"].as_str().unwrap_or("").to_string(), f["quant"].as_str().unwrap_or("").to_string(), vec![(f["name"].as_str().unwrap_or("").to_string(), size, None::<String>)], f["verdict"].clone(), "imported".to_string())
+        (card["name"].as_str().unwrap_or("").to_string(), f["quant"].as_str().unwrap_or("").to_string(), vec![(f["name"].as_str().unwrap_or("").to_string(), size, None::<String>)], f["verdict"].clone(), "imported".to_string(), card)
     } else {
         let (rep, _) = hubmap::probe_cached(app, &req.repo).await?;
         let v = pick_variant(&rep.variants, req.file.as_deref().unwrap_or(""), rep.recommended_variant.as_deref()).ok_or_else(|| err(Code::PlanNoComplete, &[]))?;
-        let card = hubmap::card_from_probe(&rep, &super::hw::hub_hardware(&hw))?;
+        let card = hubmap::card_from_probe(app, &root, &rep, &super::hw::hub_hardware(&hw), &facts)?;
         let verdict = card["files"].as_array().and_then(|a| a.iter().find(|f| f["variant_id"] == v.id.as_str())).map(|f| f["verdict"].clone()).unwrap_or(Value::Null);
         let files = v.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect::<Vec<_>>();
         // A folder the user imported is always preferred over a Hub download of the same files.
@@ -95,13 +94,21 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, 
             j["hub_repo"] = json!(req.repo);
             return Ok(j);
         }
-        (card["name"].as_str().unwrap_or("").to_string(), v.quant.clone().unwrap_or_else(|| v.id.clone()), files, verdict, "main".to_string())
+        (card["name"].as_str().unwrap_or("").to_string(), v.quant.clone().unwrap_or_else(|| v.id.clone()), files, verdict, "main".to_string(), card)
     };
     if verdict["level"] == "unsupported" {
         return Err(err(Code::PlanUnsupported, &[]));
     }
-    if let Some(id) = q4 {
-        return plan_q4(app, h, &req, id, &hw, &root, name, quant, verdict).await;
+    // The engine: the one asked for, else the card's recommended default ([`plinth_engines::recommend`]: on an RTX 50 Basalt first, llama.cpp
+    // last). A choice already made for this model is passed in by the screen and wins here.
+    let asked = req.engine.as_deref().filter(|e| !e.is_empty()).map(str::to_string);
+    let engine = asked.or_else(|| card["engine_default"].as_str().map(str::to_string)).unwrap_or_else(|| "llama_cpp".to_string());
+    if let Some(id) = qeng::engine_id(&engine).filter(|i| qeng::Q4.contains(i)) {
+        let mut pj = plan_q4(app, h, &req, id, &hw, &root, name, quant, verdict).await?;
+        // the same order the card and the Studio list, so the engine choice shows why it is first and which one is the fallback
+        pj["engine_order"] = card["engine_order"].clone();
+        pj["engine_default"] = card["engine_default"].clone();
+        return Ok(pj);
     }
     let (owner, rname) = req.repo.split_once('/').unwrap_or(("_", &req.repo));
     let model_dir = root.join("models").join(owner).join(rname).join(&revision);
@@ -142,6 +149,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, 
         "disk_needed_gb": gb(needed), "free_gb": free.map(gb).unwrap_or(0.0), "ok": problems.is_empty(), "problems": problems,
         "needs_convert": false, "verdict": verdict, "confirm": big.json(),
         "engine_install": { "needed": !bi.installed, "label": bi.label, "size_mb": bi.size_mb },
+        "engine_order": card["engine_order"].clone(), "engine_default": card["engine_default"].clone(),
         "steps": [
             { "key": "check", "label_key": "prepare.step.check", "detail": m(Code::PlanStepCheck) },
             { "key": "download", "label_key": "prepare.step.download", "detail": if dl_bytes == 0 { m(Code::PlanStepDlReuse) } else { mp(Code::PlanStepDownload, &[("size", json!(dl_bytes))]) } },

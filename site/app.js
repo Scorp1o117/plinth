@@ -73,15 +73,15 @@ const I18N = {
     "gallery.liveBadge": "真实后端截图",
 
     "engines.title": "四套推理引擎，按需下载与一键更新",
-    "engines.desc": "点击下方任意引擎卡片查看适用范围、文件格式与真实校验状态",
-    "engines.llama.badge": "主力引擎",
-    "engines.llama.short": "通用 GGUF 引擎，直接读取文件，覆盖绝大多数热门开源模型",
+    "engines.desc": "Plinth 按显卡推荐引擎：RTX 50 依次是 Basalt、PolyStrata、Strata、llama.cpp；其他 NVIDIA 显卡是 PolyStrata、Strata、llama.cpp；没有 NVIDIA 显卡或模型不是这三者验证过的架构时只用 llama.cpp。点击任意卡片查看适用范围、文件格式与真实校验状态",
+    "engines.llama.badge": "兜底引擎",
+    "engines.llama.short": "通用 GGUF 引擎，直接读取文件，覆盖绝大多数热门开源模型；推荐顺序里的最后一项",
     "engines.strata.badge": "原生包",
     "engines.strata.short": "原生打包推理引擎，已验证 Qwen4-35B-A3B，转换需用户确认",
     "engines.polystrata.badge": "双分片",
     "engines.polystrata.short": "双分片直读引擎，已验证 Qwen4-35B-A3B，映射 11.5 GB 的表，内存不够时从磁盘分页",
-    "engines.basalt.badge": "MTP 加速",
-    "engines.basalt.short": "固定官方 v0.7.1，已验证 Qwen4-35B-A3B 并支持 MTP 草稿模型",
+    "engines.basalt.badge": "RTX 50 首选",
+    "engines.basalt.short": "固定官方 v0.7.1，已验证 Qwen4-35B-A3B 并支持 MTP 草稿模型；RTX 50 上推荐顺序第一",
     "engines.spec.format": "文件格式",
     "engines.spec.scope": "模型范围",
     "engines.spec.update": "更新保护",
@@ -217,15 +217,15 @@ const I18N = {
     "gallery.liveBadge": "Real backend capture",
 
     "engines.title": "four engines, on demand.",
-    "engines.desc": "Select any engine below to inspect its file format, verified scope, and update guarantees.",
-    "engines.llama.badge": "STABLE",
-    "engines.llama.short": "General GGUF engine reading files directly for most popular open models.",
+    "engines.desc": "Plinth recommends engines by graphics card: on an RTX 50 Basalt, PolyStrata, Strata, then llama.cpp; on any other NVIDIA card PolyStrata, Strata, then llama.cpp; llama.cpp alone without an NVIDIA card or for a model the three specialists were not built for. Select any card for its file format, verified scope and update guarantees.",
+    "engines.llama.badge": "FALLBACK",
+    "engines.llama.short": "General GGUF engine reading files directly for most popular open models; the last entry of the recommended order.",
     "engines.strata.badge": "NATIVE",
     "engines.strata.short": "Native pack engine verified on Qwen4-35B-A3B with explicit conversion consent.",
     "engines.polystrata.badge": "DUAL-SHARD",
     "engines.polystrata.short": "Dual-shard direct engine verified on Qwen4-35B-A3B; it maps an 11.5 GB table and pages it from disk when RAM is short.",
-    "engines.basalt.badge": "MTP DRAFT",
-    "engines.basalt.short": "Pins official v0.7.1, verified on Qwen4-35B-A3B with MTP draft support.",
+    "engines.basalt.badge": "RTX 50 FIRST",
+    "engines.basalt.short": "Pins official v0.7.1, verified on Qwen4-35B-A3B with MTP draft support; first in the order on an RTX 50.",
     "engines.spec.format": "Format",
     "engines.spec.scope": "Model scope",
     "engines.spec.update": "Update safety",
@@ -380,20 +380,20 @@ const ENGINE_DATA = {
     name: "llama.cpp",
     badgeClass: "pill-badge--sage",
     zh: {
-      badge: "主力引擎",
-      desc: "Plinth 的默认主力推理引擎，直接加载标准 GGUF 模型文件，无需格式转换，适合从 0.5B 到 30B+ 的主流开源对话、代码与视觉模型，支持一键检查更新、启动前冒烟验证与随时回退上一版本",
+      badge: "兜底引擎",
+      desc: "Plinth 的兜底推理引擎：直接加载标准 GGUF 模型文件，无需格式转换，适合从 0.5B 到 30B+ 的主流开源对话、代码与视觉模型，支持一键检查更新、启动前冒烟验证与随时回退上一版本。RTX 50 上排在 Basalt、PolyStrata、Strata 之后，没有 NVIDIA 显卡或模型不是这三者验证过的架构时默认用它",
       format: "GGUF 直接读取",
       scope: "绝大多数 Hugging Face GGUF",
       update: "冒烟测试通过才切换，可回滚",
-      status: "默认启用 · 推荐日常使用"
+      status: "兜底引擎 · 推荐顺序最后"
     },
     en: {
-      badge: "STABLE",
-      desc: "Plinth's default general-purpose inference engine. Loads standard GGUF models directly with zero conversion, covering mainstream chat, code, and vision models with smoke-tested one-click updates and rollback.",
+      badge: "FALLBACK",
+      desc: "Plinth's fallback inference engine: loads standard GGUF models directly with zero conversion, covering mainstream chat, code, and vision models with smoke-tested one-click updates and rollback. On an RTX 50 it comes after Basalt, PolyStrata and Strata, and it is the default on a PC without an NVIDIA card or for a model the three specialists were not built for.",
       format: "GGUF direct read",
       scope: "Most Hugging Face GGUF repos",
       update: "Smoke-tested before switch",
-      status: "Enabled by default · Recommended"
+      status: "Fallback · last in the order"
     }
   },
   strata: {
@@ -440,7 +440,7 @@ const ENGINE_DATA = {
     name: "Basalt",
     badgeClass: "pill-badge--sand",
     zh: {
-      badge: "MTP 加速",
+      badge: "RTX 50 首选",
       desc: "默认开放可选，固定官方 v0.7.1 构建并内置校验值，目前在 RTX 5070 Ti 16 GB 上保证兼容 Qwen4-35B-A3B 并支持 MTP 草稿模型（约 0.3 GB 显存）；其他模型也可尝试，启动前提示仅验证过 Qwen4-35B-A3B 并展示引擎报错，保留磁盘检查，首次约 37 GB 转换需用户明确同意后开始",
       format: ".basalt 包 + MTP 草稿",
       scope: "已验证 Qwen4-35B-A3B · 可试其他模型",
@@ -448,8 +448,8 @@ const ENGINE_DATA = {
       status: "默认开放 · 首次转换需确认"
     },
     en: {
-      badge: "MTP DRAFT",
-      desc: "Open by default. Pins official v0.7.1 with verified checksums and MTP draft support (~0.3 GB VRAM), guaranteed on Qwen4-35B-A3B. Other models can be tried after a pre-launch notice, surfacing the engine's own error on failure; disk checks remain and the ~37 GB first conversion waits for explicit consent.",
+      badge: "RTX 50 FIRST",
+      desc: "Open by default. Pins official v0.7.1 with verified checksums and MTP draft support (~0.3 GB VRAM), guaranteed on Qwen4-35B-A3B. First in Plinth's order on an RTX 50 (compute capability 12.x); other models can be tried after a pre-launch notice, surfacing the engine's own error on failure; disk checks remain and the ~37 GB first conversion waits for explicit consent.",
       format: ".basalt pack + MTP drafter",
       scope: "Verified: Qwen4-35B-A3B · Others open",
       update: "Pinned v0.7.1 checksum",

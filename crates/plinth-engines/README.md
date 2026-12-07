@@ -6,6 +6,30 @@ PolyStrata and Basalt are ported from the Node prototype and are verified with o
 Qwen4-35B-A3B from SC117 (see "Qwen4 engines" below). Their checks for other models are warnings, not
 refusals.
 
+## Which engine Plinth recommends
+
+One function, `src/recommend.rs`, decides the order every place that chooses an engine uses (`plinth run`
+without `--engine`, `plinth models fit`, the gateway's auto-load, the desktop's model cards, prepare
+screen and Studio):
+
+| this PC | order |
+| --- | --- |
+| an RTX 50 (NVIDIA compute capability 12.x) | Basalt, PolyStrata, Strata, llama.cpp |
+| any other NVIDIA card | PolyStrata, Strata, llama.cpp |
+| no NVIDIA card | llama.cpp |
+
+llama.cpp is always the last fallback, and the only choice when nothing above can run the model here.
+A compute capability that could not be read is not an RTX 50. An entry stays only while the engine can
+run the model: its own `probe_model` (an NVIDIA card, video memory, a driver, a compute capability, the
+file format) and the architecture its kernels were built for (`qwen4exp`, or a `.strata` pack for
+Strata). A file set outside an engine's *verified* set stays listed with a warning — the limits audit's
+warnings are not turned back into removals. The first entry is the default; a choice the person made
+(the desktop's per-model selection, a CLI `--engine`, a saved profile) always wins and is remembered.
+A start that fails before the model is ready offers the next entry (`recommend::next_after`) and never
+switches by itself. The gateway's auto-load, which may not convert, takes the first entry that can
+start right now (`recommend::startable_now`), so llama.cpp serves a request until a better engine's
+files are prepared.
+
 ```
 src/adapter.rs      EngineAdapter trait (with `probe_model`), Progress
 src/types.rs        EngineId, Support, FoundBuild, BuildRef, InstalledBuild, ModelFiles, LaunchOptions,
@@ -14,6 +38,8 @@ src/hardware.rs     HardwareFacts: the few hardware fields the adapters read (se
 src/gguf.rs         GGUF header reader (architecture, layers, experts, tensor sizes); header only
 src/llama_cpp/      adapter, pinned release assets and hardware choice (catalog.rs), find/import/install (builds.rs)
 src/qwen4.rs        the pinned Qwen4-35B-A3B files (names, sizes, SHA-256), hardware gates, plain-language refusals
+src/recommend.rs    the order engines are recommended in on this PC (RTX 50 -> Basalt ... llama.cpp last)
+src/fit.rs          before a start: does the plan fit the free video memory and RAM now
 src/engine_build.rs multi-part engine builds (hardlinked tree + `engine.json` with components)
 src/derived.rs      derived-artifact folders with a `plinth-core` stamp; adoption of an earlier build's files
 src/control.rs      what Strata and PolyStrata share: the Python control server, run config JSON, presets
@@ -38,7 +64,7 @@ plinth engine list    [--library DIR] [--scan DIR]... [--json]
 plinth engine import  [--engine llama_cpp|strata|polystrata|basalt] [DIR] [--python P] [--control DIR] [--converter DIR]
 plinth engine adopt   strata-gguf|polystrata|basalt <ready.json> [--skip-output-hash]
 plinth engine install [--backend cpu|vulkan|cuda12|cuda13]      # llama.cpp only
-plinth run <gguf|.strata> --engine llama_cpp|strata|polystrata|basalt
+plinth run <gguf|.strata> [--engine llama_cpp|strata|polystrata|basalt]   # default: the recommended engine
           [--preset balanced|long_context|low_vram] [--print-only | --smoke]
 plinth engine check-updates [--engine E] [--refresh] [--json] [--settings FILE]
 plinth engine update   llama_cpp [--to <b12971|12971|v1.1.1>] [--backend B] [--smoke-model GGUF] [--json]
