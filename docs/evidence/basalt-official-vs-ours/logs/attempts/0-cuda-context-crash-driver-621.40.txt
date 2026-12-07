@@ -1,0 +1,8 @@
+cuInit 0
+Traceback (most recent call last):
+0
+  File "<bench-raw>\cuda-test.py", line 1, in <module>
+    import ctypes;d=ctypes.WinDLL('nvcuda.dll');print('cuInit',d.cuInit(0));dev=ctypes.c_int();print(d.cuDeviceGet(ctypes.byref(dev),0));ctx=ctypes.c_void_p();print('ctxcreate',d.cuCtxCreate_v2(ctypes.byref(ctx),0,dev))
+                                                                                                                                                                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+OSError: exception: access violation reading 0x0000000000000008
+done

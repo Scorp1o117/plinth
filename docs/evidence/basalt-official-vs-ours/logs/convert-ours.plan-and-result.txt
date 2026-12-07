@@ -1,0 +1,22 @@
+Model Qwen4-35B-A3B-abliterated-UD-Q4_K_XL: 2 part(s), 36.2 GB
+  - Basalt reads the converted pack; the GGUF files are not needed while it runs.
+  - The converted .basalt pack (about 38 GB, converted in about 10 minutes) is needed. Plinth makes it once, into the library; your model files are only read.
+  - Basalt v0.7.1 needs whole groups of layers, so Plinth's trunk adapter presents the 40 trunk layers of this file to the converter and leaves out the next-token (MTP) layer. The next-token layer is not lost: Plinth writes it as the MTP drafter (next step). The converter itself is not changed.
+  - Basalt v0.7.1 has no way to read an MTP drafter from this kind of file, and the official one needs the 70 GB checkpoint. Plinth takes the drafter from the file's own next-token layer (blk.40, 30 tensors, the same layer as the checkpoint's): it dequantizes the tensors as ggml does into a temporary folder of about 1.7 GB (BF16, deleted when the pack has passed its checks), and the converter builds the drafter sections from them with its own Q8_0 and 2-bit rounding, so the drafter is a little less exact than one made from the checkpoint. The pack gets about 0.3 GB bigger.
+  - Basalt v0.7.1 has no fast kernel for Q6_K down experts next to Q4_K or Q5_K gate/up experts, and 24 layers of this file have them. Plinth re-encodes only those 24 down tensors (layers 16 to 39) as Q8_0, the way ggml does it, into a temporary file of 6.8 GB that it deletes when the pack has passed its checks. The pack gets about 1.6 GB bigger; nothing else in the model changes.
+  - Conversion step 1 of 7: Re-encode the Q6_K down experts of 24 layers as Q8_0 into a temporary file (Plinth)
+  - Conversion step 2 of 7: Write the BF16 tensors of the MTP drafter layer (blk.40) and its draft vocabulary into a temporary folder (Plinth)
+  - Conversion step 3 of 7: Convert the GGUF files to a Basalt pack (convert.py)
+  - Conversion step 4 of 7: Check every tensor of the pack against the GGUF (convert.py --verify)
+  - Conversion step 5 of 7: Check the four split tensors byte by byte (verify_split.py)
+  - Conversion step 6 of 7: Delete the temporary BF16 folder of the drafter (the pack passed its checks)
+  - Conversion step 7 of 7: Delete the temporary Q8_0 file (the pack passed its checks)
+  - Start Basalt v0.7.1 with a generated basalt_config.json.
+Derived files: <library>\derived\basalt\pack-6972ae648a41bdee
+  fingerprint:   6972ae648a41bdee9278a8d493059cd3c3ad3e0195d06cc7f2e6a7355695ce2f
+  state:         missing
+  space needed:  47.3 GB  (plus 1.5 GB left free); free on the library drive: 1546.2 GB
+  write cap:     47.5 GB (the run stops cleanly past it; --max-write-bytes changes it)
+  ! The engine's result is recorded as it is, including a failed load.
+Prepared in 205.8s. fingerprint 6972ae648a41bdee9278a8d493059cd3c3ad3e0195d06cc7f2e6a7355695ce2f
+    pack: <library>\derived\basalt\pack-6972ae648a41bdee\qwen4-35b-a3b-ud-q4-k-xl.basalt

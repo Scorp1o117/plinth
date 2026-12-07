@@ -1,0 +1,16 @@
+{
+  "tag": "prepare-ours",
+  "exe": "<repo>\\target\\release\\plinth.exe",
+  "args": "engine prepare \"<models>\\SC117\\Qwen4-35B-A3B-abliterated-UD-GGUF\\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf\" --engine basalt --build v0.7.1 --max-write-bytes 47500000000",
+  "exit_code": 0,
+  "stopped": null,
+  "elapsed_s": 206.2,
+  "waits": [],
+  "avail_ram_gb_at_start": 15.08,
+  "lowest_avail_ram_gb": 6.33,
+  "gpu_used_mib_before": 2731,
+  "gpu_used_mib_peak": 2756,
+  "gpu_used_mib_peak_delta": 25,
+  "engine_ws_gb_peak": 7.91,
+  "engine_private_gb_peak": 2.65
+}
