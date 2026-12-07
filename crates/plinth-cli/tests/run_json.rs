@@ -100,6 +100,8 @@ fn plinth() -> Command {
     for k in ["PLINTH_JSON", "PLINTH_MAX_NEW_BYTES", "PLINTH_LIBRARY", "PLINTH_MANAGEMENT_KEY", "PLINTH_ENGINE_SCAN"] {
         c.env_remove(k);
     }
+    // the local management token goes to a throw-away Credential Manager entry, never the real one
+    c.env("PLINTH_CRED_TARGET", "Plinth-test-cli");
     c
 }
 

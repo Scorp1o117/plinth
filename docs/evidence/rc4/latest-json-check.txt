@@ -12,4 +12,4 @@ PASS  signature taken from latest.json verifies against the public key in tauri.
       trusted comment signature verifies: true
       one flipped byte is rejected:     true
 PASS  trusted comment names this file and this version  -- Plinth_0.1.0_x64-setup.exe 0.1.0
-setup size 15324569 bytes; wrote C:\Users\<user>\AppData\Local\Temp\latest-check.json
+setup size 15324569 bytes; wrote <temp>\latest-check.json

@@ -1,0 +1,2 @@
+TEST BUILD {{VERSION}}, only for checking the app's self-update. This is NOT the 0.1.0 release. Do not install it for normal use.
+测试版本 {{VERSION}}，仅用于检查应用的自动更新。这不是 0.1.0 正式版，请不要作为日常使用版本安装。

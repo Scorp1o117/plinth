@@ -2,10 +2,21 @@
 //!
 //! The setup puts `plinth.exe` next to `plinth-desktop.exe` in the per-user install folder. The switch edits only the
 //! user's PATH (`HKCU\Environment`, `Path`, keeping its registry type) and tells running programs with `WM_SETTINGCHANGE`.
-//! It is off by default and never touches the machine PATH. What the app added is recorded in
-//! `HKCU\Software\SC117\Plinth\CliPathEntry`; the uninstaller runs `plinth-desktop.exe --remove-cli-path`, which removes that entry
-//! and the record (an update keeps both). The app and the command line share one data folder and one `settings.json`
-//! (`plinth_runtime::settings::data_dir`), so nothing about them is stored here.
+//! It is off by default and never touches the machine PATH.
+//!
+//! **Ownership.** The app takes back only what it added. `HKCU\Software\SC117\Plinth\CliPathEntry` holds the exact text of the
+//! entry the app appended to the PATH; no record means the app owns nothing. The order is fixed:
+//!
+//! * Turning on: if the folder is on the PATH already (in any spelling, so it is the user's own), nothing is written and nothing
+//!   is recorded. Otherwise the record is written first. If that fails the PATH is not touched. Then the PATH is written; if that
+//!   fails the record goes back to what it was.
+//! * Turning off: the PATH is written first, without the one last segment that is exactly the recorded text; every other segment,
+//!   empty ones included, stays where it was. Then the record is removed. A matching entry of the user's own (no record) stays.
+//! * The uninstaller runs `plinth-desktop.exe --remove-cli-path`, which does the same as turning off (an update keeps both PATH
+//!   entry and record).
+//!
+//! The app and the command line share one data folder and one `settings.json` (`plinth_runtime::settings::data_dir`), so nothing
+//! about them is stored here.
 
 use super::errors::err;
 use plinth_core::msg::Code;
@@ -13,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// Where the installer records the folder the app put on the user's PATH (the uninstaller reads it through `--remove-cli-path`).
+/// Where the app records the entry it put on the user's PATH (the uninstaller reads it through `--remove-cli-path`).
 const RECORD_KEY: &str = r"Software\SC117\Plinth";
 const RECORD_VALUE: &str = "CliPathEntry";
 const CLI_FILE: &str = "plinth.exe";
@@ -34,40 +45,119 @@ fn norm(s: &str) -> String {
     s.trim().trim_matches('"').replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
-/// Whether `dir` is one of the `;`-separated entries of `path` (case, quotes and a trailing backslash do not matter).
+/// Whether `dir` is one of the `;`-separated entries of `path` (case, quotes and a trailing backslash do not matter). Used to
+/// tell that a folder is on the PATH already, whoever put it there.
 pub(crate) fn path_contains(path: &str, dir: &str) -> bool {
     let d = norm(dir);
     !d.is_empty() && path.split(';').any(|e| norm(e) == d)
 }
 
-/// `path` with `dir` appended, or `None` when it is there already. Empty entries are not kept or added.
-pub(crate) fn path_add(path: &str, dir: &str) -> Option<String> {
-    if path_contains(path, dir) {
+/// `path` with `entry` appended as a new last segment, or `None` when the folder is on the PATH already in any spelling (then it
+/// is not ours to add and not ours to remove later). Everything that was there stays byte for byte, empty segments included, so
+/// [`path_remove_owned`] gives the original text back.
+pub(crate) fn path_add(path: &str, entry: &str) -> Option<String> {
+    if path_contains(path, entry) {
         return None;
     }
-    let mut parts: Vec<&str> = path.split(';').filter(|e| !e.trim().is_empty()).collect();
-    parts.push(dir.trim_end_matches('\\'));
+    Some(if path.is_empty() { entry.to_string() } else { format!("{path};{entry}") })
+}
+
+/// `path` without the last segment that is exactly `entry` (the text the app wrote; a different spelling is somebody else's
+/// entry). `None` when no segment is exactly that. Every other segment stays as it was, in order, empty ones included.
+pub(crate) fn path_remove_owned(path: &str, entry: &str) -> Option<String> {
+    let mut parts: Vec<&str> = path.split(';').collect();
+    let i = parts.iter().rposition(|e| *e == entry)?;
+    parts.remove(i);
     Some(parts.join(";"))
 }
 
-/// `path` without any entry equal to `dir`, or `None` when none was there. Every other entry is kept as it was written.
-pub(crate) fn path_remove(path: &str, dir: &str) -> Option<String> {
-    if !path_contains(path, dir) {
-        return None;
+// ---- what the switch does, over a store so that every failure order can be tested --------------------------------------
+
+/// The user PATH and the ownership record.
+pub(crate) trait PathStore {
+    /// The registry type of the PATH value, kept when it is written back.
+    type Ty: Clone;
+    fn read_path(&self) -> std::io::Result<(String, Self::Ty)>;
+    fn write_path(&self, value: &str, ty: Self::Ty) -> std::io::Result<()>;
+    /// The recorded entry; `None` when the app owns nothing.
+    fn record(&self) -> Option<String>;
+    fn set_record(&self, entry: &str) -> std::io::Result<()>;
+    fn clear_record(&self) -> std::io::Result<()>;
+}
+
+/// Turn on for `entry`. `Ok(true)`: the app appended it. `Ok(false)`: the folder was on the PATH already, nothing was written.
+pub(crate) fn enable<S: PathStore>(s: &S, entry: &str) -> std::io::Result<bool> {
+    let (cur, ty) = s.read_path()?;
+    let Some(next) = path_add(&cur, entry) else { return Ok(false) };
+    let before = s.record();
+    // 1. the claim first: when it cannot be written the PATH stays as it is
+    s.set_record(entry)?;
+    // 2. the PATH: when it cannot be written the claim goes back to what it was
+    if let Err(e) = s.write_path(&next, ty.clone()) {
+        let _ = match &before {
+            Some(b) => s.set_record(b),
+            None => s.clear_record(),
+        };
+        return Err(e);
     }
-    let d = norm(dir);
-    Some(path.split(';').filter(|e| !e.trim().is_empty() && norm(e) != d).collect::<Vec<_>>().join(";"))
+    Ok(true)
+}
+
+/// Turn off. `Ok(true)`: the app owned an entry and it is gone (or was gone already). `Ok(false)`: the app owns nothing, so
+/// nothing was touched.
+pub(crate) fn disable<S: PathStore>(s: &S) -> std::io::Result<bool> {
+    let Some(entry) = s.record() else { return Ok(false) };
+    let (cur, ty) = s.read_path()?;
+    if let Some(next) = path_remove_owned(&cur, &entry) {
+        // when this fails the record stays: the entry is still ours
+        s.write_path(&next, ty.clone())?;
+    }
+    s.clear_record()?;
+    Ok(true)
+}
+
+/// The install folder moved (a reinstall elsewhere): move the entry the app owns to `new_entry`. Returns the old entry when it
+/// was moved. Nothing happens when the app owns nothing, when the old entry is no longer on the PATH (the user took it out: that
+/// is respected, and the record is dropped), or when `new_entry` is on the PATH already (the user's own: the old entry is taken
+/// out and the app owns nothing then).
+pub(crate) fn follow<S: PathStore>(s: &S, new_entry: &str) -> std::io::Result<Option<String>> {
+    let Some(old) = s.record() else { return Ok(None) };
+    if old == new_entry {
+        return Ok(None);
+    }
+    let (cur, ty) = s.read_path()?;
+    let Some(without_old) = path_remove_owned(&cur, &old) else {
+        s.clear_record()?;
+        return Ok(None);
+    };
+    match path_add(&without_old, new_entry) {
+        Some(next) => {
+            s.set_record(new_entry)?;
+            if let Err(e) = s.write_path(&next, ty.clone()) {
+                let _ = s.set_record(&old);
+                return Err(e);
+            }
+            Ok(Some(old))
+        }
+        None => {
+            s.write_path(&without_old, ty.clone())?;
+            s.clear_record()?;
+            Ok(Some(old))
+        }
+    }
 }
 
 // ---- the registry ---------------------------------------------------------------------------------------------------
 
 #[cfg(windows)]
 mod reg {
-    use super::{RECORD_KEY, RECORD_VALUE};
+    use super::{PathStore, RECORD_KEY, RECORD_VALUE};
     use winreg::{
         enums::{RegType, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ},
         RegKey, RegValue,
     };
+
+    pub struct Registry;
 
     fn env_key(write: bool) -> std::io::Result<RegKey> {
         let root = RegKey::predef(HKEY_CURRENT_USER);
@@ -78,25 +168,52 @@ mod reg {
         }
     }
 
-    /// The user's PATH as written (not expanded), and its registry type (absent: expandable, which is what Windows makes).
-    pub fn read_path() -> std::io::Result<(String, RegType)> {
-        match env_key(false).and_then(|k| k.get_raw_value("Path")) {
-            Ok(v) => {
-                let units: Vec<u16> = v.bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                let s = String::from_utf16_lossy(&units);
-                Ok((s.trim_end_matches('\0').to_string(), if v.vtype == REG_SZ { REG_SZ } else { REG_EXPAND_SZ }))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), REG_EXPAND_SZ)),
-            Err(e) => Err(e),
-        }
-    }
+    impl PathStore for Registry {
+        type Ty = RegType;
 
-    pub fn write_path(value: &str, vtype: RegType) -> std::io::Result<()> {
-        let mut bytes: Vec<u8> = value.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
-        bytes.shrink_to_fit();
-        env_key(true)?.set_raw_value("Path", &RegValue { bytes: bytes.into(), vtype })?;
-        broadcast_environment_change();
-        Ok(())
+        /// The user's PATH as written (not expanded), and its registry type (absent: expandable, which is what Windows makes).
+        fn read_path(&self) -> std::io::Result<(String, RegType)> {
+            match env_key(false).and_then(|k| k.get_raw_value("Path")) {
+                Ok(v) => {
+                    let units: Vec<u16> = v.bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    let s = String::from_utf16_lossy(&units);
+                    Ok((s.trim_end_matches('\0').to_string(), if v.vtype == REG_SZ { REG_SZ } else { REG_EXPAND_SZ }))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((String::new(), REG_EXPAND_SZ)),
+                Err(e) => Err(e),
+            }
+        }
+
+        fn write_path(&self, value: &str, vtype: RegType) -> std::io::Result<()> {
+            let mut bytes: Vec<u8> = value.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
+            bytes.shrink_to_fit();
+            env_key(true)?.set_raw_value("Path", &RegValue { bytes: bytes.into(), vtype })?;
+            broadcast_environment_change();
+            Ok(())
+        }
+
+        fn record(&self) -> Option<String> {
+            RegKey::predef(HKEY_CURRENT_USER).open_subkey(RECORD_KEY).and_then(|k| k.get_value::<String, _>(RECORD_VALUE)).ok().filter(|s| !s.is_empty())
+        }
+
+        fn set_record(&self, entry: &str) -> std::io::Result<()> {
+            let (k, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RECORD_KEY)?;
+            k.set_value(RECORD_VALUE, &entry)
+        }
+
+        /// Removes the record. When the value cannot be deleted it is emptied, which reads as "no record" too.
+        fn clear_record(&self) -> std::io::Result<()> {
+            let k = match RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RECORD_KEY, KEY_SET_VALUE) {
+                Ok(k) => k,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            match k.delete_value(RECORD_VALUE) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => k.set_value(RECORD_VALUE, &""),
+            }
+        }
     }
 
     /// Tells open windows (Explorer, new terminals) that the environment changed, so a new console sees the new PATH.
@@ -109,39 +226,35 @@ mod reg {
             SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, env.as_ptr() as isize, SMTO_ABORTIFHUNG, 5000, &mut result);
         }
     }
-
-    pub fn record() -> Option<String> {
-        RegKey::predef(HKEY_CURRENT_USER).open_subkey(RECORD_KEY).and_then(|k| k.get_value::<String, _>(RECORD_VALUE)).ok().filter(|s| !s.is_empty())
-    }
-
-    pub fn set_record(dir: &str) -> std::io::Result<()> {
-        let (k, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RECORD_KEY)?;
-        k.set_value(RECORD_VALUE, &dir)
-    }
-
-    pub fn clear_record() {
-        if let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RECORD_KEY, KEY_SET_VALUE) {
-            let _ = k.delete_value(RECORD_VALUE);
-        }
-    }
 }
 
 #[cfg(not(windows))]
 mod reg {
-    pub fn read_path() -> std::io::Result<(String, u32)> {
-        Ok((String::new(), 0))
+    use super::PathStore;
+
+    pub struct Registry;
+
+    impl PathStore for Registry {
+        type Ty = u32;
+        fn read_path(&self) -> std::io::Result<(String, u32)> {
+            Ok((String::new(), 0))
+        }
+        fn write_path(&self, _: &str, _: u32) -> std::io::Result<()> {
+            Err(std::io::Error::other("the user PATH switch is Windows only"))
+        }
+        fn record(&self) -> Option<String> {
+            None
+        }
+        fn set_record(&self, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn clear_record(&self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
-    pub fn write_path(_: &str, _: u32) -> std::io::Result<()> {
-        Err(std::io::Error::other("the user PATH switch is Windows only"))
-    }
-    pub fn record() -> Option<String> {
-        None
-    }
-    pub fn set_record(_: &str) -> std::io::Result<()> {
-        Ok(())
-    }
-    pub fn clear_record() {}
 }
+
+use reg::Registry;
 
 fn dir_text(d: &Path) -> String {
     d.display().to_string().trim_end_matches('\\').to_string()
@@ -151,66 +264,41 @@ fn failed(e: impl std::fmt::Display) -> String {
     err(Code::CliPathFailed, &[("detail", json!(e.to_string()))])
 }
 
-/// Adds `dir` to the user's PATH (when it is not there) and records that the app did it. Returns whether the PATH changed.
-fn add_to_path(dir: &str) -> std::io::Result<bool> {
-    let (cur, ty) = reg::read_path()?;
-    match path_add(&cur, dir) {
-        Some(next) => {
-            reg::write_path(&next, ty)?;
-            reg::set_record(dir)?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
-}
-
-fn remove_from_path(dir: &str) -> std::io::Result<bool> {
-    let (cur, ty) = reg::read_path()?;
-    match path_remove(&cur, dir) {
-        Some(next) => {
-            reg::write_path(&next, ty)?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
-}
-
-/// Run by the uninstaller (`plinth-desktop.exe --remove-cli-path`, not for an update): removes the PATH entry the app added, if
-/// it added one, and the record. Prints nothing and opens no window. Exit code 0 also when there was nothing to do.
+/// Run by the uninstaller (`plinth-desktop.exe --remove-cli-path`, not for an update): takes back the PATH entry the app added, if
+/// it added one, and the record. Prints nothing on success and opens no window. Exit code 0 also when there was nothing to do;
+/// 1 when the PATH or the record could not be written (the record is kept then, so the entry stays traceable).
 pub fn remove_on_uninstall() -> i32 {
-    let Some(dir) = reg::record() else { return 0 };
-    let code = match remove_from_path(&dir) {
+    match disable(&Registry) {
         Ok(_) => 0,
         Err(e) => {
-            eprintln!("could not remove {dir} from the user PATH: {e}");
+            eprintln!("could not take the plinth entry back from the user PATH: {e}");
             1
         }
-    };
-    if code == 0 {
-        reg::clear_record();
     }
-    code
 }
 
 /// At start: when the app added its folder to the PATH and the install folder has moved since (a reinstall elsewhere), move the entry.
 pub fn follow_install_folder() {
-    let (Some(rec), Some(dir)) = (reg::record(), app_dir().map(|d| dir_text(&d))) else { return };
-    if norm(&rec) == norm(&dir) || cli_exe().is_none() {
+    let Some(dir) = app_dir().map(|d| dir_text(&d)) else { return };
+    if cli_exe().is_none() {
         return;
     }
-    if remove_from_path(&rec).is_ok() && add_to_path(&dir).is_ok() {
-        eprintln!("the plinth PATH entry moved from {rec} to {dir}");
+    match follow(&Registry, &dir) {
+        Ok(Some(old)) => eprintln!("the plinth PATH entry moved from {old} to {dir}"),
+        Ok(None) => {}
+        Err(e) => eprintln!("the plinth PATH entry could not be moved to {dir}: {e}"),
     }
 }
 
 fn info() -> Value {
     let exe = cli_exe();
     let dir = exe.as_ref().and_then(|e| e.parent()).map(dir_text);
-    let on_path = match (&dir, reg::read_path()) {
+    let on_path = match (&dir, Registry.read_path()) {
         (Some(d), Ok((p, _))) => path_contains(&p, d),
         _ => false,
     };
-    let added = dir.as_deref().zip(reg::record()).is_some_and(|(d, r)| norm(d) == norm(&r));
+    // the record names the exact entry the app wrote: it counts only while that entry is the folder of this install
+    let added = dir.as_deref().zip(Registry.record()).is_some_and(|(d, r)| norm(d) == norm(&r));
     json!({
         "installed": exe.is_some(),
         "path": exe.as_ref().map(|p| p.display().to_string()),
@@ -233,16 +321,16 @@ pub struct PathReq {
     on: bool,
 }
 
-/// The "Add plinth to my PATH" switch. Off removes the entry (and the record); on adds it. Only the user PATH is edited.
+/// The "Add plinth to my PATH" switch. Off takes back only the entry the app added; on adds it (unless the folder is on the PATH
+/// already). Only the user PATH is edited.
 #[tauri::command]
 pub fn cli_set_path(req: PathReq) -> Result<Value, String> {
     let exe = cli_exe().ok_or_else(|| err(Code::CliNotInstalled, &[]))?;
     let dir = dir_text(exe.parent().ok_or_else(|| err(Code::CliNotInstalled, &[]))?);
     if req.on {
-        add_to_path(&dir).map_err(failed)?;
+        enable(&Registry, &dir).map_err(failed)?;
     } else {
-        remove_from_path(&dir).map_err(failed)?;
-        reg::clear_record();
+        disable(&Registry).map_err(failed)?;
     }
     Ok(info())
 }
@@ -250,6 +338,8 @@ pub fn cli_set_path(req: PathReq) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::io::{Error, ErrorKind};
 
     const DIR: &str = r"C:\Users\someone\AppData\Local\Plinth";
 
@@ -265,23 +355,236 @@ mod tests {
     }
 
     #[test]
-    fn add_appends_once_and_keeps_the_rest_as_written() {
+    fn add_appends_once_and_keeps_everything_else_byte_for_byte() {
         let p = r"C:\Windows;%USERPROFILE%\bin;";
         let a = path_add(p, DIR).unwrap();
-        assert_eq!(a, format!(r"C:\Windows;%USERPROFILE%\bin;{DIR}"), "no empty entry is left behind, %VAR% stays unexpanded");
+        assert_eq!(a, format!(r"C:\Windows;%USERPROFILE%\bin;;{DIR}"), "the empty last segment stays, %VAR% stays unexpanded");
         assert_eq!(path_add(&a, DIR), None, "the second add changes nothing");
         assert_eq!(path_add("", DIR).unwrap(), DIR);
-        assert_eq!(path_add(p, &format!("{DIR}\\")).unwrap(), format!(r"C:\Windows;%USERPROFILE%\bin;{DIR}"), "a trailing backslash is not added");
+        assert_eq!(path_add(r"C:\a", &format!("{}", DIR.to_uppercase())), Some(format!(r"C:\a;{}", DIR.to_uppercase())));
+        assert_eq!(path_add(&format!("{}\\", DIR.to_lowercase()), DIR), None, "a user entry in another spelling counts as there");
     }
 
     #[test]
-    fn remove_takes_only_that_folder() {
-        let p = format!(r"C:\Windows;{DIR};%USERPROFILE%\bin;{}\", DIR.to_uppercase());
-        assert_eq!(path_remove(&p, DIR).unwrap(), r"C:\Windows;%USERPROFILE%\bin", "both spellings go, the others stay in order");
-        assert_eq!(path_remove(r"C:\Windows", DIR), None);
-        assert_eq!(path_remove(&format!("{DIR}"), DIR).unwrap(), "");
-        // adding and removing returns the original text
-        let base = r"C:\Windows;%USERPROFILE%\bin";
-        assert_eq!(path_remove(&path_add(base, DIR).unwrap(), DIR).unwrap(), base);
+    fn remove_takes_exactly_the_written_entry_once_and_keeps_empty_segments_and_order() {
+        let p = format!(r"C:\Windows;;{DIR};%USERPROFILE%\bin;{};{DIR}", DIR.to_uppercase());
+        // only the last exact match goes; the other spellings and the earlier identical one are the user's
+        assert_eq!(path_remove_owned(&p, DIR).unwrap(), format!(r"C:\Windows;;{DIR};%USERPROFILE%\bin;{}", DIR.to_uppercase()));
+        assert_eq!(path_remove_owned(r"C:\Windows", DIR), None);
+        assert_eq!(path_remove_owned(&format!("{DIR}\\"), DIR), None, "a trailing backslash is a different text");
+        assert_eq!(path_remove_owned(DIR, DIR).unwrap(), "");
+        // add then remove returns the original text, whatever the empty segments were
+        for base in ["", r"C:\Windows;%USERPROFILE%\bin", r"C:\a;", r"C:\a;;", ";", r";C:\a;;C:\b;"] {
+            assert_eq!(path_remove_owned(&path_add(base, DIR).unwrap(), DIR).unwrap(), base, "base {base:?}");
+        }
+    }
+
+    /// An in-memory PATH and record with switchable failures. `ty` stands for REG_SZ (0) and REG_EXPAND_SZ (1).
+    struct Fake {
+        path: RefCell<(String, u8)>,
+        record: RefCell<Option<String>>,
+        fail_set_record: RefCell<bool>,
+        fail_write_path: RefCell<bool>,
+        fail_clear_record: RefCell<bool>,
+        fail_read_path: RefCell<bool>,
+        log: RefCell<Vec<String>>,
+    }
+
+    impl Fake {
+        fn new(path: &str, ty: u8, record: Option<&str>) -> Fake {
+            Fake {
+                path: RefCell::new((path.to_string(), ty)),
+                record: RefCell::new(record.map(String::from)),
+                fail_set_record: RefCell::new(false),
+                fail_write_path: RefCell::new(false),
+                fail_clear_record: RefCell::new(false),
+                fail_read_path: RefCell::new(false),
+                log: RefCell::new(Vec::new()),
+            }
+        }
+        fn path(&self) -> String {
+            self.path.borrow().0.clone()
+        }
+        fn ty(&self) -> u8 {
+            self.path.borrow().1
+        }
+        fn record(&self) -> Option<String> {
+            self.record.borrow().clone()
+        }
+    }
+
+    impl PathStore for Fake {
+        type Ty = u8;
+        fn read_path(&self) -> std::io::Result<(String, u8)> {
+            if *self.fail_read_path.borrow() {
+                return Err(Error::new(ErrorKind::PermissionDenied, "read refused"));
+            }
+            Ok(self.path.borrow().clone())
+        }
+        fn write_path(&self, value: &str, ty: u8) -> std::io::Result<()> {
+            self.log.borrow_mut().push("write_path".into());
+            if *self.fail_write_path.borrow() {
+                return Err(Error::new(ErrorKind::PermissionDenied, "write refused"));
+            }
+            *self.path.borrow_mut() = (value.to_string(), ty);
+            Ok(())
+        }
+        fn record(&self) -> Option<String> {
+            self.record.borrow().clone()
+        }
+        fn set_record(&self, entry: &str) -> std::io::Result<()> {
+            self.log.borrow_mut().push("set_record".into());
+            if *self.fail_set_record.borrow() {
+                return Err(Error::new(ErrorKind::PermissionDenied, "record refused"));
+            }
+            *self.record.borrow_mut() = Some(entry.to_string());
+            Ok(())
+        }
+        fn clear_record(&self) -> std::io::Result<()> {
+            self.log.borrow_mut().push("clear_record".into());
+            if *self.fail_clear_record.borrow() {
+                return Err(Error::new(ErrorKind::PermissionDenied, "clear refused"));
+            }
+            *self.record.borrow_mut() = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn turning_on_records_first_then_writes_and_keeps_the_registry_type() {
+        for ty in [0u8, 1u8] {
+            let f = Fake::new(r"C:\Windows;%USERPROFILE%\bin", ty, None);
+            assert!(enable(&f, DIR).unwrap());
+            assert_eq!(f.path(), format!(r"C:\Windows;%USERPROFILE%\bin;{DIR}"));
+            assert_eq!(f.ty(), ty, "REG_SZ stays REG_SZ, REG_EXPAND_SZ stays REG_EXPAND_SZ");
+            assert_eq!(f.record().as_deref(), Some(DIR));
+            assert_eq!(*f.log.borrow(), ["set_record", "write_path"], "the record comes before the PATH");
+        }
+    }
+
+    #[test]
+    fn when_the_record_cannot_be_written_the_path_is_not_touched() {
+        let f = Fake::new(r"C:\Windows", 1, None);
+        *f.fail_set_record.borrow_mut() = true;
+        assert!(enable(&f, DIR).is_err());
+        assert_eq!(f.path(), r"C:\Windows");
+        assert_eq!(f.record(), None);
+        assert!(!f.log.borrow().contains(&"write_path".to_string()), "the PATH was never written");
+    }
+
+    #[test]
+    fn when_the_path_cannot_be_written_the_record_is_rolled_back() {
+        // no record before: it is removed again
+        let f = Fake::new(r"C:\Windows", 1, None);
+        *f.fail_write_path.borrow_mut() = true;
+        assert!(enable(&f, DIR).is_err());
+        assert_eq!(f.path(), r"C:\Windows");
+        assert_eq!(f.record(), None, "no claim without an entry");
+        // an older record (another folder) before: it comes back as it was
+        let f = Fake::new(r"C:\Windows", 1, Some(r"D:\Old\Plinth"));
+        *f.fail_write_path.borrow_mut() = true;
+        assert!(enable(&f, DIR).is_err());
+        assert_eq!(f.record().as_deref(), Some(r"D:\Old\Plinth"));
+    }
+
+    #[test]
+    fn a_user_entry_identical_to_plinths_folder_is_never_claimed_or_removed() {
+        // it existed before the app was asked: turning on writes nothing and records nothing
+        for existing in [DIR.to_string(), DIR.to_uppercase(), format!("\"{DIR}\\\"")] {
+            let before = format!(r"C:\Windows;{existing};D:\x");
+            let f = Fake::new(&before, 0, None);
+            assert!(!enable(&f, DIR).unwrap(), "{existing}");
+            assert_eq!(f.path(), before);
+            assert_eq!(f.record(), None);
+            assert!(f.log.borrow().is_empty(), "nothing was written: {:?}", f.log.borrow());
+            // turning off the switch afterwards leaves it alone too
+            assert!(!disable(&f).unwrap());
+            assert_eq!(f.path(), before);
+        }
+    }
+
+    #[test]
+    fn turning_off_removes_only_what_the_app_wrote_and_keeps_the_rest_as_it_was() {
+        // the user has the same folder in another spelling (earlier) and the app's exact entry was appended last
+        let user_copy = DIR.to_uppercase();
+        let base = format!(r"C:\Windows;;{user_copy};%USERPROFILE%\bin;");
+        let f = Fake::new(&base, 1, None);
+        // the user's spelling is "on the PATH already", so the app would not add; simulate a state where the app owns DIR anyway
+        *f.record.borrow_mut() = Some(DIR.to_string());
+        *f.path.borrow_mut() = (format!("{base};{DIR}"), 1);
+        assert!(disable(&f).unwrap());
+        assert_eq!(f.path(), base, "the user's entry, the empty segments and the order are exactly as before");
+        assert_eq!(f.ty(), 1);
+        assert_eq!(f.record(), None);
+        assert_eq!(*f.log.borrow(), ["write_path", "clear_record"], "the PATH first, then the record");
+    }
+
+    #[test]
+    fn turning_off_without_a_record_changes_nothing_even_if_the_folder_is_on_the_path() {
+        let f = Fake::new(&format!(r"C:\Windows;{DIR}"), 0, None);
+        assert!(!disable(&f).unwrap());
+        assert_eq!(f.path(), format!(r"C:\Windows;{DIR}"));
+        assert!(f.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn when_the_path_cannot_be_written_on_turning_off_the_record_stays() {
+        let f = Fake::new(&format!(r"C:\Windows;{DIR}"), 0, Some(DIR));
+        *f.fail_write_path.borrow_mut() = true;
+        assert!(disable(&f).is_err());
+        assert_eq!(f.record().as_deref(), Some(DIR), "the entry is still the app's, so it stays traceable");
+        assert_eq!(f.path(), format!(r"C:\Windows;{DIR}"));
+        // and when the PATH cannot even be read
+        let f = Fake::new(&format!(r"C:\Windows;{DIR}"), 0, Some(DIR));
+        *f.fail_read_path.borrow_mut() = true;
+        assert!(disable(&f).is_err());
+        assert_eq!(f.record().as_deref(), Some(DIR));
+    }
+
+    #[test]
+    fn a_record_whose_entry_the_user_already_removed_is_dropped_without_touching_the_path() {
+        let f = Fake::new(r"C:\Windows;%USERPROFILE%\bin;", 1, Some(DIR));
+        assert!(disable(&f).unwrap());
+        assert_eq!(f.path(), r"C:\Windows;%USERPROFILE%\bin;");
+        assert!(!f.log.borrow().contains(&"write_path".to_string()));
+        assert_eq!(f.record(), None);
+    }
+
+    #[test]
+    fn the_uninstaller_does_the_same_as_turning_off() {
+        let f = Fake::new(&format!(r"C:\Windows;{DIR}"), 1, Some(DIR));
+        assert!(disable(&f).unwrap());
+        assert_eq!(f.path(), r"C:\Windows");
+        assert_eq!(f.record(), None);
+        // an update does not run it at all (the installer skips the helper), so there is nothing here to test for that
+    }
+
+    #[test]
+    fn a_moved_install_folder_moves_only_the_entry_the_app_owns() {
+        let new = r"D:\Apps\Plinth";
+        let f = Fake::new(&format!(r"C:\Windows;;{DIR};C:\x;"), 1, Some(DIR));
+        assert_eq!(follow(&f, new).unwrap().as_deref(), Some(DIR));
+        assert_eq!(f.path(), format!(r"C:\Windows;;C:\x;;{new}"));
+        assert_eq!(f.record().as_deref(), Some(new));
+        // nothing owned: nothing moves
+        let f = Fake::new(&format!(r"C:\Windows;{DIR}"), 1, None);
+        assert_eq!(follow(&f, new).unwrap(), None);
+        assert_eq!(f.path(), format!(r"C:\Windows;{DIR}"));
+        // the user already has the new folder: the old entry goes, the app owns nothing
+        let f = Fake::new(&format!(r"C:\Windows;{DIR};{new}"), 1, Some(DIR));
+        assert_eq!(follow(&f, new).unwrap().as_deref(), Some(DIR));
+        assert_eq!(f.path(), format!(r"C:\Windows;{new}"));
+        assert_eq!(f.record(), None);
+        // the user removed the old entry by hand: that is respected, the record is dropped, nothing is added
+        let f = Fake::new(r"C:\Windows", 1, Some(DIR));
+        assert_eq!(follow(&f, new).unwrap(), None);
+        assert_eq!(f.path(), r"C:\Windows");
+        assert_eq!(f.record(), None);
+        // a failed PATH write leaves the old record
+        let f = Fake::new(&format!(r"C:\Windows;{DIR}"), 1, Some(DIR));
+        *f.fail_write_path.borrow_mut() = true;
+        assert!(follow(&f, new).is_err());
+        assert_eq!(f.record().as_deref(), Some(DIR));
+        assert_eq!(f.path(), format!(r"C:\Windows;{DIR}"));
     }
 }

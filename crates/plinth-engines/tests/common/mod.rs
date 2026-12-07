@@ -318,3 +318,17 @@ impl EngineAdapter for FakeAdapter {
         }
     }
 }
+
+/// The Windows user's token for the management API, as the tests give it to their gateways and clients.
+pub const LOCAL_TOKEN: &str = "test-local-token-0123456789-abcdefghijklmnopqrstuv";
+
+pub fn local_token() -> plinth_runtime::local_token::LocalToken {
+    plinth_runtime::local_token::LocalToken::parse(LOCAL_TOKEN).unwrap()
+}
+
+/// An HTTP client that sends [`LOCAL_TOKEN`] with every request, like the app and the command line do.
+pub fn client_with_token() -> reqwest::Client {
+    let mut h = reqwest::header::HeaderMap::new();
+    h.insert(plinth_runtime::local_token::HEADER, reqwest::header::HeaderValue::from_static(LOCAL_TOKEN));
+    plinth_engines::download::http_client_builder().no_proxy().default_headers(h).build().unwrap()
+}

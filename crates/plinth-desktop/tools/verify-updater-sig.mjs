@@ -1,17 +1,24 @@
 // Verifies a Tauri updater signature (minisign, as written by `tauri build`) against the public key committed in tauri.conf.json.
-// Usage: node tools/verify-updater-sig.mjs <installer.exe> [<installer.exe.sig>]
+// Usage: node tools/verify-updater-sig.mjs <installer.exe> [<installer.exe.sig>] [--conf <tauri.conf.json>]
+// --conf names another config to read the public key from (the tests use it with a key pair they generate); the default is ../tauri.conf.json.
 // Prints the key id, the file name and version from the trusted comment, and whether the signature and the trusted comment verify.
 // Also flips one byte in memory and checks that verification then fails.
+// everything this tool prints (and any .txt/.md/.log it writes) goes through scrub(): no user name, workspace path, temp folder or LAN address reaches an evidence file
+// (see scrub.mjs; set PLINTH_RAW_LOGS=1 to switch it off)
+import './clean-logs.mjs';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const file = process.argv[2];
-if (!file) { console.error('usage: node tools/verify-updater-sig.mjs <installer.exe> [<sig>]'); process.exit(2); }
-const sigFile = process.argv[3] || `${file}.sig`;
-const conf = JSON.parse(readFileSync(path.join(here, '../tauri.conf.json'), 'utf8'));
+const argv = process.argv.slice(2);
+const ci = argv.indexOf('--conf');
+const confPath = ci >= 0 ? path.resolve(argv.splice(ci, 2)[1] || '') : path.join(here, '../tauri.conf.json');
+const file = argv[0];
+if (!file) { console.error('usage: node tools/verify-updater-sig.mjs <installer.exe> [<sig>] [--conf <tauri.conf.json>]'); process.exit(2); }
+const sigFile = argv[1] || `${file}.sig`;
+const conf = JSON.parse(readFileSync(confPath, 'utf8'));
 const pubText = Buffer.from(conf.plugins.updater.pubkey, 'base64').toString('utf8').split(/\r?\n/);
 const pub = Buffer.from(pubText[1], 'base64'); // 'Ed' + key id (8) + key (32)
 const sigLines = Buffer.from(readFileSync(sigFile, 'utf8').trim(), 'base64').toString('utf8').split(/\r?\n/);

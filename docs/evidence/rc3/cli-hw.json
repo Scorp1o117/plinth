@@ -172,7 +172,7 @@
       "free_bytes": 1541078167552,
       "label": "SN740 2T",
       "media_type": "nvme",
-      "mount": "D:\\",
+      "mount": "<D>\\",
       "total_bytes": 2048180350976
     },
     {

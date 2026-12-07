@@ -50,9 +50,11 @@ pub(crate) fn settings_for_start(store: &plinth_runtime::SettingsStore, loaded: 
 /// otherwise this PC only.
 pub fn gateway_config(s: &plinth_runtime::Settings) -> Result<GatewayConfig, String> {
     if s.remote.enabled {
-        GatewayConfig::from_settings(s).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))
+        GatewayConfig::from_settings(s)
+            .map(|c| GatewayConfig { local_token: super::hub::local_token(), ..c })
+            .map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))
     } else {
-        Ok(GatewayConfig { listen: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), s.gateway_port), ..GatewayConfig::default() })
+        Ok(GatewayConfig { listen: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), s.gateway_port), local_token: super::hub::local_token(), ..GatewayConfig::default() })
     }
 }
 

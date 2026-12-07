@@ -317,6 +317,28 @@ fn status_and_stop_stay_on_this_pc() {
     assert_eq!(o.code, 64, "{}", o.stderr);
 }
 
+/// An address that carries a password, a path or a query is refused, and the refusal never repeats it.
+#[test]
+fn a_local_url_with_user_info_path_or_query_is_refused_without_echoing_it() {
+    for bad in [
+        "http://user:hunter2@127.0.0.1:17870",
+        "http://127.0.0.1:17870/secretpath-hunter2",
+        "http://127.0.0.1:17870/?token=hunter2",
+        "http://127.0.0.1:17870/#hunter2",
+        "https://127.0.0.1:17870",
+        "http://hunter2.test:17870",
+        "hunter2",
+    ] {
+        for cmd in [vec!["status", "--url", bad], vec!["stop", "--url", bad], vec!["bench", "run", "--url", bad]] {
+            let o = jplinth(&cmd);
+            assert_eq!(o.code, 64, "{cmd:?}: {}{}", o.stdout, o.stderr);
+            assert_eq!(o.error()["error"]["code"], "invalid_request");
+            let all = format!("{}{}", o.stdout, o.stderr);
+            assert!(!all.contains("hunter2") && !all.contains("secretpath"), "{cmd:?} repeats the input: {all}");
+        }
+    }
+}
+
 /// A gateway stand-in on `port`: answers GET /plinth/v1/status like the desktop app's gateway (a running model) and
 /// POST /plinth/v1/shutdown with 501, which is what a gateway without an "end the program" hook says.
 fn fake_desktop_gateway(port: u16) -> std::thread::JoinHandle<()> {
@@ -418,6 +440,18 @@ fn with_no_flags_the_cli_uses_the_apps_library_and_says_which() {
     assert_ne!(o.code, 64, "the library must not be reported missing: {}{}", o.stdout, o.stderr);
 }
 
+/// One plain HTTP POST to `127.0.0.1:<port>`, the way any other program on this PC could send it. The status code.
+fn raw_post(port: u16, path: &str, token: Option<&str>) -> u16 {
+    use std::io::Write;
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let tok = token.map(|t| format!("x-plinth-local-token: {t}\r\n")).unwrap_or_default();
+    write!(s, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{tok}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+    let mut buf = String::new();
+    let _ = s.read_to_string(&mut buf);
+    buf.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+}
+
 /// Reads stdout lines until the `ready` event.
 fn ready_event(child: &mut std::process::Child) -> serde_json::Value {
     use std::io::{BufRead, BufReader};
@@ -449,12 +483,21 @@ fn serve_with_no_flags_listens_on_the_apps_port_and_uses_its_library() {
     assert_eq!(ready["url"], format!("http://127.0.0.1:{port}"), "{ready}");
     assert_eq!(ready["library_used"]["source"], "settings", "{ready}");
     assert_eq!(ready["library_used"]["path"], app_lib.to_str().unwrap(), "{ready}");
+    // another program on this PC (no token) cannot change anything through the management API; the user's own CLI can
+    let token = plinth_runtime::local_token::read(&plinth_runtime::secrets::CredentialStore::new("Plinth-fixture")).unwrap().expect("serve created the local management token").expose().to_string();
+    assert!(!ready.to_string().contains(&token), "the ready event must not print the token");
+    assert_eq!(raw_post(port, "/plinth/v1/autoload", None), 401);
+    assert_eq!(raw_post(port, "/plinth/v1/shutdown", None), 401);
+    assert_eq!(raw_post(port, "/plinth/v1/stop", Some("not-the-token-0123456789-abcdefghijklmnop")), 401);
+    assert_eq!(raw_post(port, "/plinth/v1/autoload", Some(&token)), 200);
     // `plinth status` with no flags finds it on that port, then `plinth stop` ends it
     let o = finish(command(&["status", "--json"]).env("PLINTH_DATA_DIR", &data));
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(o.json()["running"], true);
+    assert!(!o.stdout.contains(&token) && !o.stderr.contains(&token), "status must not print the token");
     let o = finish(command(&["stop", "--json"]).env("PLINTH_DATA_DIR", &data));
     assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(!o.stdout.contains(&token) && !o.stderr.contains(&token), "stop must not print the token");
     let t = Instant::now();
     while child.try_wait().unwrap().is_none() {
         assert!(t.elapsed() < Duration::from_secs(30), "serve did not end after `plinth stop`");
