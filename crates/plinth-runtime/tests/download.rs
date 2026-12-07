@@ -707,9 +707,10 @@ mod budget {
         srv.set_mode(|m| m.throttle = Some(Duration::from_millis(8)));
         let d = tempfile::tempdir().unwrap();
         let lib = library(&d);
-        // the first part is written by a downloader without a budget: no ledger, no record for it
+        // the first part is written by a downloader without a budget: no ledger, no record for it. The budget is passed as
+        // `None` rather than read from the environment, so a PLINTH_MAX_NEW_BYTES a parent set cannot put a ledger here.
         let sink = Arc::new(CollectSink::default());
-        let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), sink.clone()).unwrap();
+        let dl = Downloader::with_budget(lib.clone(), cfg(&[&srv.url]), sink.clone(), None).unwrap();
         let h = dl.start(request("o/r", "resumed.bin", &bytes)).unwrap();
         wait_for(|| sink.events().iter().any(|e| e.bytes_done >= 2 * MIB as u64), "2 MiB downloaded").await;
         // let at least one resume state save happen before the app is gone
