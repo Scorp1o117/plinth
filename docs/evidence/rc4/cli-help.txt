@@ -1,0 +1,55 @@
+Plinth: run local GGUF models behind an OpenAI-compatible gateway on this PC, and judge, download, benchmark and monitor them. Built to be driven by people, scripts and AI agents alike.
+
+Every command takes --json (or set PLINTH_JSON=1): the result is then one JSON object on stdout with "schema": 1; commands that stay up (run, serve, gateway, quickstart, metrics live) print one JSON object per line, each with an "event" name. With --json a failure prints {"schema":1,"error":{"code","params","message"}} on stderr. No command reads standard input. Commands that write a lot (download, engine install, engine update, engine prepare) have --dry-run and keep the disk guards (PLINTH_MAX_NEW_BYTES, free space, no automatic conversion).
+
+Example:
+  plinth hw --json
+  plinth hub probe Qwen/Qwen3-0.6B-GGUF --json
+  plinth run <D>\Plinth\models\x\y.gguf --library <D>\Plinth --json
+
+Usage: plinth.exe [OPTIONS] <COMMAND>
+
+Commands:
+  hash        SHA-256 of files (streaming)
+  cas         Content-addressed store operations
+  manifest    Variant manifests
+  stamp       Build stamps for derived artifacts
+  engine      Inference engines: list, import, install, update and prepare builds
+  run         Run a model on an engine and serve it on the local gateway
+  gateway     Serve the local API gateway in front of an engine that is already running
+  serve       Serve the gateway and the management API with no model loaded; a request for a model set to auto-load starts it
+  status      The gateway that is running now: address, model, engine, pid, uptime (asks its management API on this PC)
+  stop        Stop the gateway that is running now (and its engine), or only its model with --model-only (asks its management API on this PC)
+  models      Per-model settings: auto-load, vision projector, launch profiles, and the resource check
+  autoload    Global auto-load settings (wait time, idle unload, other devices)
+  bench       Speed test of the running model, and its stored results
+  metrics     Live resource samples and the request history of the gateway
+  net         This PC's LAN addresses and the Windows Firewall rule for the gateway port (read-only)
+  hw          Probe this PC: CPU, RAM, GPUs, volumes
+  download    Download one file from Hugging Face into a library, resumable, verified
+  library     Library operations
+  quickstart  Probe a GGUF repository, download its recommended file, run it on llama.cpp, chat once and stop
+  hub         Judge Hugging Face models without downloading them
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+      --json
+          Print the result as one JSON object on stdout (`"schema": 1`), and errors as a JSON object on stderr. Also PLINTH_JSON=1
+          
+          [env: PLINTH_JSON=]
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+
+Exit codes (the same for every command):
+   0  done
+   1  error: the command failed; with --json the reason is on stderr
+   2  a check ran and said no: stale stamp, corrupt blob, model does not fit, a source or a size guard refuses
+   3  missing: no stamp, no such model/file/repository, nothing answers at that address
+   4  refused because an engine or model is running or loading
+   5  cancelled (Ctrl+C or --cancel-after) before the work finished
+   6  engine update failed; the old build is still active
+  64  usage error: unknown flag, missing argument, bad value

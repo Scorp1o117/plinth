@@ -1,0 +1,26 @@
+PASS  no token saved yet: settings_get says token_set false
+PASS  the field is a masked input (type=password)
+PASS  the eye shows what was typed
+PASS  ...and hides it again
+PASS  a token with a space is refused, nothing saved
+PASS  settings_get: token_set is true
+PASS  settings_get does not contain the token, in any field  -- token_set
+PASS  the page shows the saved state (dots, 鏇存崲, 娓呴櫎) and no input
+PASS  the page (markup and field values) does not contain the token
+PASS  desktop-ui.json exists and does not contain the token  -- <work>\tmp\proof-token-profile\desktop-ui.json
+PASS  the token is in Windows Credential Manager and settings.json does not contain it  -- credential: true, settings.json files with the token: 0
+PASS  the log (logs_tail) does not contain the token
+PASS  no file the app wrote contains the token
+PASS  diagnostics zip written  -- <work>/tmp/proof-token-profile\diagnostics\plinth-diagnostics-20261207-035145.zip
+PASS  the zip holds settings.json, desktop-ui.json and the log  -- app.log, desktop-ui.json, gateway-access.jsonl, hardware.json, launch.txt, README.txt, settings.json, summary.txt
+PASS  the zip does not contain the token
+PASS  ...and settings.json in the zip shows <redacted> in its place
+PASS  鏇存崲 opens an empty input (the old token is not shown)
+PASS  娓呴櫎 removes it: token_set false and the empty input is back
+PASS  ...and the Credential Manager entry is gone
+PASS  no console errors
+PASS  migration: the token from the old settings.json is in use (token_set)
+PASS  migration: it is in Credential Manager
+PASS  migration: settings.json no longer contains it
+PASS  migration: the log says it was moved, without the value
+all 25 passed

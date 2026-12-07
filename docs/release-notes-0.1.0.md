@@ -10,12 +10,13 @@
 
 - 仓库地址：`https://github.com/Scorp1o117/plinth`（仓库还没有创建，发布时才会有内容）
 - 安装包：`Plinth_0.1.0_x64-setup.exe`（Windows x64，每用户安装，不需要管理员权限）
-- SHA-256：`b447a0fb34bd5a392597f2fb9cf0d6c4f95f34c4903546f9fd053fb7d62fa4df`
+- SHA-256：`9e56c8e052f87e317dd22dfd1823564e6951d74a8ad11abc3360c817cf3d447d`
 - 校验方法：在 PowerShell 里运行 `Get-FileHash .\Plinth_0.1.0_x64-setup.exe -Algorithm SHA256`，结果应与上面一致
 
 ### 这个版本能做什么
 
 - 在 Windows 上用图形界面找模型、检查这台电脑能不能跑、下载、启动，并通过固定的本机地址 `http://127.0.0.1:17870/v1` 给其他应用使用
+- 安装包里带有命令行程序 `plinth.exe`，装在应用旁边（默认 `%LOCALAPPDATA%\Plinth`）。设置里的“命令行”卡片显示它的位置，可以复制路径，也可以打开“把 plinth 加入我的 PATH”开关（默认关闭，只改当前用户的 PATH，卸载时会自动移除）。命令行和应用共用同一份设置，`plinth status` 能看到应用正在运行的服务
 - 引擎：llama.cpp，以及 Qwen4-35B-A3B 用的 Strata 和 PolyStrata。Basalt 是实验功能，默认隐藏
 - 设置里可以检查引擎更新。四个引擎（llama.cpp、Strata、PolyStrata、Basalt）都可以一键更新，更新前会先做一次启动测试，没通过就继续用旧版本，也可以随时切回上一个版本。如果新版本不能直接用你已经转换好的文件，更新前会告诉你转换要多大空间、多长时间，Plinth 不会自己开始转换，这个模型继续用旧版本。Strata 目前就是这种情况：0.1.75.1 的转换工具有变化，已转换的 Qwen4 文件需要重新转换（约 25 GB、约 60 分钟）
 - 界面有简体中文和 English 两种语言
@@ -57,12 +58,13 @@
 
 - Repository: `https://github.com/Scorp1o117/plinth` (the repository is not created yet; it has content only once it is published)
 - Installer: `Plinth_0.1.0_x64-setup.exe` (Windows x64, per-user install, no administrator rights needed)
-- SHA-256: `b447a0fb34bd5a392597f2fb9cf0d6c4f95f34c4903546f9fd053fb7d62fa4df`
+- SHA-256: `9e56c8e052f87e317dd22dfd1823564e6951d74a8ad11abc3360c817cf3d447d`
 - To check it, run `Get-FileHash .\Plinth_0.1.0_x64-setup.exe -Algorithm SHA256` in PowerShell. The result must match the value above.
 
 ### What this version does
 
 - A Windows desktop app to find a model, check whether this PC can run it, download it and start it, and to serve it to other applications at the fixed local address `http://127.0.0.1:17870/v1`.
+- The installer includes the command line, `plinth.exe`, next to the app (by default `%LOCALAPPDATA%\Plinth`). The "Command line" card in Settings shows where it is and copies the path, and has an "Add plinth to my PATH" switch (off by default, edits only your user PATH, removed again on uninstall). The command line and the app share one set of settings, and `plinth status` sees the gateway the running app serves.
 - Engines: llama.cpp, plus Strata and PolyStrata for Qwen4-35B-A3B. Basalt is experimental and hidden by default.
 - Settings can check for engine updates. All four engines (llama.cpp, Strata, PolyStrata, Basalt) update with one click and run a start-up test first; if the test fails, the old build stays in use, and you can go back to the previous build at any time. If a new build cannot use the files you have already converted, the card says so before the update, with the conversion size and time. Plinth never starts a conversion by itself, and that model keeps using the old build. Strata is in this case today: the conversion tools changed in 0.1.75.1, so converted Qwen4 files need a new conversion (about 25 GB, about 60 minutes).
 - The interface is available in Simplified Chinese and English.

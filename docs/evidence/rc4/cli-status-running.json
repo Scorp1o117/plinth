@@ -1,0 +1,55 @@
+{
+  "backend": {
+    "alias": "Qwen3-0.6B-Q8_0",
+    "engine": "llama_cpp",
+    "native_messages": true,
+    "port": 61164
+  },
+  "gateway": "ok",
+  "listen": "127.0.0.1:17870",
+  "load": {
+    "origin": "manual",
+    "state": "idle"
+  },
+  "model": {
+    "alias": "Qwen3-0.6B-Q8_0",
+    "avg_speed": {
+      "decode_tps": 307.9852022707729,
+      "prefill_tps": 1424.8043988891309
+    },
+    "ctx_max": 4096,
+    "ctx_source": "last_request",
+    "ctx_used": 21,
+    "engine": "llama_cpp",
+    "engine_speed": null,
+    "error": null,
+    "last_speed": {
+      "decode_tps": 233.15458148752623,
+      "prefill_tps": 2175.3908905506455
+    },
+    "live": [],
+    "live_decode_tps": null,
+    "loading_elapsed_ms": null,
+    "loading_expected_ms": null,
+    "loading_progress": null,
+    "loading_progress_source": null,
+    "loading_stage": null,
+    "pid": 19468,
+    "requests_in_flight": 0,
+    "requests_total": 2,
+    "slots_busy": 0,
+    "slots_total": 1,
+    "state": "ready",
+    "state_since_ms": 1796615343595
+  },
+  "pid": 11804,
+  "remote": {
+    "enabled": false,
+    "loopback_exempt": false,
+    "management_remote": false
+  },
+  "running": true,
+  "schema": 1,
+  "uptime_secs": 63,
+  "url": "http://127.0.0.1:17870"
+}

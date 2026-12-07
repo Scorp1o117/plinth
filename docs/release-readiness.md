@@ -1,6 +1,6 @@
 # Plinth 0.1.0 release readiness (release candidate 3, final candidate)
 
-State of `main` at `fee3c8e` (branch `Scorp1o117/release-plinth-0-1`) for Item 112. The rc3 build and its proof are in "rc3 build and proof" below and in
+State of `main` at `fee3c8e` (branch `Scorp1o117/release-plinth-0-1`) for Item 112. The rc4 build (`plinth.exe` in the installer) is in "rc4 build and proof" below and in [build-record-0.1.0-rc4.md](build-record-0.1.0-rc4.md). The rc3 build and its proof are in "rc3 build and proof" below and in
 [build-record-0.1.0-rc3.md](build-record-0.1.0-rc3.md); the text under the older headings (rc2 and earlier) is kept as it was written.
 Nothing is published: no push, no GitHub repository, no release, no tag, no upload.
 
@@ -330,6 +330,20 @@ Token-weighted over the three short prompts the first time: on 70.8 and off 72.3
 - Build with `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` so the `.sig` is produced. Generate the manifest with `node crates/plinth-desktop/tools/make-latest-json.mjs <setup> <latest.json>` (it checks the signature against the public key). Publish the release as tag `v0.1.0` with the setup (exact file name `Plinth_0.1.0_x64-setup.exe`) and `latest.json` as assets, then test the app self-update from an older installed version (not done; see rc3).
 - Get an independent review of the final commit. The rc3 installer proof (`tools/proof-install-rc3.mjs`) was already run on the final build.
 
+## rc4 build and proof (plinth.exe in the installer)
+
+Setup `Plinth_0.1.0_x64-setup.exe` built from `c8cb1a8` (same sources as the local commit `a20dc46` it was built at; branch `Scorp1o117/bundle-cli`, from public `main` at `cfcf8f9`; clean tree, real updater key):
+**15,282,895 bytes, SHA-256 `9e56c8e052f87e317dd22dfd1823564e6951d74a8ad11abc3360c817cf3d447d`**, built in 120 s (warm build; a first build of 202 s was discarded after the proof found a bug in the PATH switch, fixed before this one). The updater signature (`.sig`, 436 bytes) verifies against
+the public key in `tauri.conf.json` (key id `C2D89A694B2AB48B`; a flipped byte is rejected). No Authenticode signature. This replaces the rc3 setup (`b447a0fb...`). Details: [build-record-0.1.0-rc4.md](build-record-0.1.0-rc4.md).
+The same SHA-256 is in [release-notes-0.1.0.md](release-notes-0.1.0.md) (zh-CN and English).
+
+- **`plinth.exe` is now in the setup**, next to `plinth-desktop.exe` (18,044,928 bytes, the same file as the release build of `plinth-cli`). It replaces the rc3 note "the setup does not contain `plinth.exe`".
+- **Installer proof on the installed build**, `tools/proof-install-rc4.mjs`, **61 of 61** (`screenshots/install-rc4/install-rc4-proof.txt`): the rc3 walk (without the Basalt card phase, whose code did not change) plus: `plinth.exe` in the folder; from the installed folder `--help`, `hw --json`, `status --json` with the app running (sees the app's gateway on 17870, model ready, pid of the app) and with the app closed (exit 3, `running: false`); `stop` refused for the app's gateway, `stop --model-only` unloads its model; `serve` cannot take the app's port; the Settings card and the "Add plinth to my PATH" switch (off by default; on adds only the user PATH entry and a record; off restores the PATH byte for byte; a silent `/UPDATE` keeps it; the uninstaller removes it; the reinstall leaves PATH alone).
+- **Token proof** on the installed build: 25 of 25 (`docs/evidence/rc4/proof-token.txt`). Monitor and hub-feature proofs were not rerun; nothing they cover changed.
+- **`latest.json`** regenerated and checked, 8 of 8 (`docs/evidence/rc4/latest-json-check.txt`, copy in `docs/evidence/rc4/latest.json`).
+- **Evidence scrubbed:** the proof scripts now remove LAN and tailnet addresses, user names and local paths from what they print and write (`tools/scrub.mjs`, `tools/clean-logs.mjs`). Pictures cannot be scrubbed; the installer's own GUI pictures (they show the install folder) are not committed.
+- **Still not done: the real app self-update end to end** (an installed older version finding and installing a newer one from GitHub). It needs the published repository `Scorp1o117/plinth` and a test release. Not done either: `--library` defaults to the app's library folder in the CLI (it still takes `--library` or `PLINTH_LIBRARY`), and `plinth run`/`serve` still default to 127.0.0.1:17870 instead of the app's saved port.
+
 ## rc3 build and proof
 
 Setup `Plinth_0.1.0_x64-setup.exe` built from `main` at `fee3c8ee5416efa49565ca4ac8b52be2aa6eb7d1` (clean tree, `PLINTH_REPO=Scorp1o117/plinth`, real updater key):
@@ -343,7 +357,7 @@ The same SHA-256 is in [release-notes-0.1.0.md](release-notes-0.1.0.md) (zh-CN a
 - **Engine update card:** with Basalt v0.6.2 and its prepared pack in the library, the card shows `Installed v0.6.2 · Latest v0.7.1` (checksum pinned in Plinth) and the state `needs conversion (requantize)`: 24 Q6_K down-expert tensors re-encoded as Q8_0, about 10 min, 45.2 GB at the peak, "Plinth never starts that by itself". English and Chinese pictures `rc3-15` and `rc3-16`. The check only looked: nothing was updated or converted, the Basalt folders were unchanged, no converter process appeared.
 - **Uninstall, then reinstall:** program files, shortcuts and the Windows entry go; settings, the model library and the Credential Manager entry stay, as the uninstall page says. After the reinstall the settings, the language and the token (`token_set`) are as before and the tutorial does not open again.
 - **Installer language:** the setup holds English and Chinese and NSIS picks by the Windows display language (English for everything but zh-CN). Not run on an English Windows. An English-only copy of the same setup script (`tools/make-en-installer-probe.ps1`, not shipped) was driven through all pages and the uninstaller: `screenshots/install-rc3-en/`.
-- **CLI:** the setup does not contain `plinth.exe` (only `plinth-desktop.exe`, the uninstaller and `licenses\`). `plinth --help`, `plinth hw --json` and `plinth status --json` (nothing running: exit 3, `running: false`) were run with a release `plinth.exe` built from the same commit, in the installed folder as working directory; outputs in `docs/evidence/rc3/cli-*`. If the owner wants the CLI to come with the installer, that is a packaging change not made here.
+- **CLI (rc3; superseded by rc4, whose setup contains `plinth.exe`):** the setup does not contain `plinth.exe` (only `plinth-desktop.exe`, the uninstaller and `licenses\`). `plinth --help`, `plinth hw --json` and `plinth status --json` (nothing running: exit 3, `running: false`) were run with a release `plinth.exe` built from the same commit, in the installed folder as working directory; outputs in `docs/evidence/rc3/cli-*`. If the owner wants the CLI to come with the installer, that is a packaging change not made here.
 - **Not done: the real app self-update end to end** (an installed older version finding and installing a newer one from GitHub). It needs the published repository `Scorp1o117/plinth` and a test release (a newer version tag with the setup and `latest.json` as assets). Until then the updater is proven only by the signature check against the public key, the local test-key proof and `latest.json` validation above; no installed copy has updated itself from GitHub.
 
 ## rc2 installer proof

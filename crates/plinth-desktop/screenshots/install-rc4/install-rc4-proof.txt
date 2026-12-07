@@ -1,0 +1,63 @@
+PASS  before: the test profile and the test library are empty
+PASS  before: no earlier Plinth install, shortcut or Windows entry on this PC
+PASS  setup GUI: driven through its pages with UI Automation, finished by itself  exit 0, 5 pages
+PASS  setup GUI: the "run Plinth" box on the finish page was cleared, the desktop-shortcut box left on  clicked check box [运行 Plinth(R)] -> 0
+PASS  installed: plinth.exe (the command line) is in the install folder next to the app, and is a real program  18044928 bytes
+PASS  installed: program, uninstaller and licenses are in the install folder  licenses, licenses\LICENSE.txt, licenses\NOTICE.txt, licenses\THIRD-PARTY-NOTICES.txt, plinth-desktop.exe, plinth.exe, uninstall.exe
+PASS  installed: Windows lists Plinth 0.1.0 by SC117 (per-user entry)  {"DisplayName":"Plinth","Publisher":"SC117","DisplayVersion":"0.1.0"}
+PASS  installed: Start menu shortcut and desktop shortcut exist
+PASS  installed: the setup is not Authenticode-signed (SmartScreen will warn), as the release notes say
+PASS  the profile folder has no settings.json before the first start
+PASS  first start: the first-run tutorial opens on its own (empty profile)  欢迎使用 Plinth
+PASS  first start: the library is empty (no model listed, library folder has no files)
+PASS  tutorial: the hardware check sees this PC  {"cpu":{"cores":8,"name":"AMD Ryzen 7 9800X3D 8-Core Processor","threads":16},"gpus":[{"cuda_cc":"12.0","driver":"621.40
+PASS  import: the Qwen3-0.6B file from disk is in the library (by link, not downloaded)  models\local\main\imported\Qwen3-0.6B-Q8_0.gguf
+PASS  import: it is a hard link of the file on disk (same file, no new bytes)  639446688 bytes
+PASS  location: the library stays in the test folder  <work>\tmp\install-rc4\lib
+PASS  prepare: llama.cpp is in the new library from the build already on disk (nothing downloaded)  b12971-cuda13
+PASS  start: the model runs on the installed app  running Qwen3-0.6B-Q8_0.gguf
+PASS  chat in the app: the model answered  你 用一句话介绍你自己 || main 我是人工智能助手，致力于提供帮助和支持。
+PASS  chat through 127.0.0.1:17870 works (OpenAI-style request from outside the app)  HTTP 200, reply "pong"
+PASS  the gateway lists the model at /v1/models  ["Qwen3-0.6B-Q8_0"]
+PASS  CLI (installed plinth.exe): --help exits 0 and lists the commands  exit 0, 56 lines
+PASS  CLI: hw --json exits 0 and prints JSON about this PC  cpu,cuda_driver_version,gpus,memory,notes,os
+PASS  CLI: status --json (no --url) sees the gateway of the desktop app: running true, port 17870, model ready  exit 0, {"running":true,"url":"http://127.0.0.1:17870","model":"ready","pid":11804}
+PASS  CLI: the pid in status is the desktop app (one gateway, run by the app)  11804
+PASS  CLI: "plinth stop" does not close the desktop app: it is refused, with the --model-only hint  exit 1, {"error":{"code":"stop_failed","message":"the gateway at http://127.0.0.1:17870 belongs to the Plinth desktop app, which the command line does not close. Use `p
+PASS  CLI: the app and its model are still running after the refused stop
+PASS  CLI: "plinth serve" cannot take the app's port 17870 while the app runs (the address is taken), and the app is not disturbed  exit 1, {"error":{"code":"gateway_failed","message":"gateway: cannot listen on 127.0.0.1:17870: 通常每个套接字地址(协议/网络地址/端口)只允许使用一次。 (os error 10048) (is another program using this port?)","params":{"detail":"cannot
+PASS  CLI: models list shows the model the app imported (same library)  exit 0
+PASS  Settings card data: cli_info gives the installed plinth.exe path and says the PATH switch is off  {"installed":true,"on_path":false,"added":false}
+PASS  PATH switch is off after a fresh install: the user PATH is exactly as before the proof, and nothing is recorded
+PASS  tutorial: finished, the workspace opens and the tutorial does not come back  {"choices":{"model":{"engine":"llama_cpp","file":"Qwen3-0.6B-Q8_0.gguf","repo":"local/main"}},"done":true,"skipped":false,"step":0}
+PASS  language: switching to English changes the whole window without a restart  ui_language en, effective en
+PASS  Settings (English): the command-line card shows where plinth.exe is, a copy button and the PATH switch, switch off  Command line plinth.exe is installed next to this app. Scripts and AI agents use it to run models with the same settings and the same model library as the app. Program <work>\tmp\install-rc4\app\plint
+PASS  PATH switch ON: the install folder is added to the user PATH only (HKCU), the old entries are kept, the registry type is kept  kind String, 13 -> 14 entries
+PASS  PATH switch ON: Plinth records that it added the entry (so the uninstaller can take it back)
+PASS  PATH switch ON: a new shell finds "plinth.exe" by name now
+PASS  PATH switch OFF: the user PATH is byte-for-byte what it was before (value and type), and the record is gone
+PASS  PATH switch ON again (kept on for the update and uninstall steps)
+PASS  language: the Chinese window had Chinese navigation before the switch  工作台 模型 准备 对话 监控 设置 帮助与反馈
+PASS  CLI: stop --model-only unloads the model in the desktop app and exits 0  exit 0
+PASS  CLI: after that, status still sees the app gateway (running), with no model loaded  {"running":true,"model":"idle"}
+PASS  the model stops cleanly  stopped
+PASS  CLI: with the app closed, status --json exits 3 and says running false  exit 3
+PASS  before uninstall: token saved (token_set true) in the credential entry, language en, library folder set  token_set true, credential entry true, en
+PASS  before uninstall: settings.json does not hold the token
+PASS  silent update (setup /S /UPDATE over the install): finished, program and plinth.exe are there, the PATH entry and its record stay  exit 0
+PASS  uninstaller GUI: driven through its pages with UI Automation  exit 0, 2 pages
+PASS  uninstall: plinth.exe is gone with the program, and the PATH entry the app added is taken out of the user PATH (original value and type back), record gone  path entries 13
+PASS  uninstall: the program files are gone
+PASS  uninstall: Start menu shortcut, desktop shortcut and the Windows entry are gone
+PASS  uninstall: settings stay (settings.json in the profile)
+PASS  uninstall: the Credential Manager entry stays (the uninstaller does not delete saved secrets, as the uninstall page says)
+PASS  uninstall: the model library stays, and the original model file on disk is untouched
+PASS  reinstall: setup GUI driven again, finished by itself  exit 0
+PASS  reinstall: plinth.exe is back, and the PATH is left alone (switch is off by default)
+PASS  reinstall: program, uninstaller, shortcuts and the Windows entry are back
+PASS  after reinstall: the same settings (language, library folder, tutorial done) and the token is still set  en, token_set true, tutorial done true
+PASS  after reinstall: the first-run tutorial does not open again
+PASS  after reinstall: the library still lists the model
+PASS  clean-up: the throw-away credential entry is deleted again
+
+61/61 checks passed

@@ -35,6 +35,11 @@ read it, build it and report problems.
 prompts. The full contract is in [docs/cli-for-agents.md](docs/cli-for-agents.md). A ready-made agent skill is in
 [skills/plinth-cli](skills/plinth-cli/SKILL.md).
 
+The desktop installer includes `plinth.exe` next to the app (per-user folder, `%LOCALAPPDATA%\Plinth` by default). Settings has a
+"Command line" card with its path and an "Add plinth to my PATH" switch (off by default, user PATH only). The command line and the
+app share `%APPDATA%\Plinth\settings.json`. To build the installer with the command line in it, run `pwsh scripts\release-build.ps1`
+(needs the updater key, see the file header); it builds `plinth.exe` first, then the app, from the same commit.
+
 ## Build
 
 You need Windows 10 or 11 x64, Rust 1.85 or newer (MSVC toolchain, `x86_64-pc-windows-msvc`), the Visual Studio Build Tools

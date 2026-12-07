@@ -1,0 +1,189 @@
+{
+  "cpu": {
+    "logical_cores": 16,
+    "max_mhz": 4700,
+    "name": "AMD Ryzen 7 9800X3D 8-Core Processor",
+    "physical_cores": 8
+  },
+  "cuda_driver_version": "13.5",
+  "gpus": [
+    {
+      "compute_capability": "12.0",
+      "driver_version": "621.40",
+      "integrated": false,
+      "name": "NVIDIA GeForce RTX 5070 Ti",
+      "source": "nvidia_smi",
+      "vendor": "nvidia",
+      "vram_free_mib": 13324,
+      "vram_total_mib": 16303
+    },
+    {
+      "compute_capability": null,
+      "driver_version": "32.0.21030.2001",
+      "integrated": true,
+      "name": "AMD Radeon(TM) Graphics",
+      "source": "registry",
+      "vendor": "amd",
+      "vram_free_mib": null,
+      "vram_total_mib": 512
+    }
+  ],
+  "memory": {
+    "free_bytes": 16880365568,
+    "total_bytes": 33929129984
+  },
+  "notes": [
+    {
+      "detail": "GlobalMemoryStatusEx",
+      "field": "memory",
+      "level": "ok"
+    },
+    {
+      "detail": "registry CentralProcessor + GetLogicalProcessorInformationEx",
+      "field": "cpu",
+      "level": "ok"
+    },
+    {
+      "detail": "registry CurrentVersion",
+      "field": "os",
+      "level": "ok"
+    },
+    {
+      "detail": "GetLogicalDrives + GetDiskFreeSpaceEx",
+      "field": "volumes",
+      "level": "ok"
+    },
+    {
+      "detail": "nvidia-smi --query-gpu",
+      "field": "gpus.nvidia",
+      "level": "ok"
+    },
+    {
+      "detail": "display class registry key added 1 adapter(s) (name, driver, 64-bit VRAM size; no free VRAM)",
+      "field": "gpus.registry",
+      "level": "degraded"
+    },
+    {
+      "detail": "nvidia-smi header",
+      "field": "cuda_driver_version",
+      "level": "ok"
+    },
+    {
+      "detail": "Get-PhysicalDisk for 3 volume(s), storage IOCTL fallback for 0",
+      "field": "volumes.media_type",
+      "level": "ok"
+    }
+  ],
+  "os": {
+    "arch": "x86_64",
+    "build": 26300,
+    "name": "Windows 11 Home China",
+    "version": "10.0.26300.9974"
+  },
+  "probe_ms": 883,
+  "schema": 1,
+  "summary": {
+    "cpu": {
+      "code": "hw_cpu",
+      "params": {
+        "cores": 8,
+        "name": "AMD Ryzen 7 9800X3D 8-Core Processor",
+        "threads": 16
+      }
+    },
+    "gpu": {
+      "code": "hw_gpu",
+      "params": {
+        "cc": "12.0",
+        "class": "high_end",
+        "free": 13971226624,
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "vram": 17094934528
+      }
+    },
+    "gpu_class": "high_end",
+    "headline": {
+      "code": "hw_headline_gpu",
+      "params": {
+        "class": "high_end",
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "ram": 33929129984
+      }
+    },
+    "memory": {
+      "code": "hw_memory",
+      "params": {
+        "free": 16880365568,
+        "total": 33929129984
+      }
+    },
+    "storage": [
+      {
+        "code": "hw_drive",
+        "params": {
+          "free": 263455309824,
+          "media": "nvme",
+          "mount": "C",
+          "total": 511059161088
+        }
+      },
+      {
+        "code": "hw_drive",
+        "params": {
+          "free": 1612014624768,
+          "media": "nvme",
+          "mount": "D",
+          "total": 2048180350976
+        }
+      },
+      {
+        "code": "hw_drive",
+        "params": {
+          "free": 1026927673344,
+          "media": "nvme",
+          "mount": "E",
+          "total": 2048390066176
+        }
+      }
+    ],
+    "suits": {
+      "code": "hw_suits",
+      "params": {
+        "class": "high_end"
+      }
+    },
+    "tips": []
+  },
+  "volumes": [
+    {
+      "disk_model": "SAMSUNG MZVLB512HBJQ-000L7",
+      "filesystem": "NTFS",
+      "fixed": true,
+      "free_bytes": 263455309824,
+      "label": null,
+      "media_type": "nvme",
+      "mount": "C:\\",
+      "total_bytes": 511059161088
+    },
+    {
+      "disk_model": "WD PC SN740 SDDPTQE-2T00",
+      "filesystem": "NTFS",
+      "fixed": true,
+      "free_bytes": 1612014624768,
+      "label": "SN740 2T",
+      "media_type": "nvme",
+      "mount": "<D>\\",
+      "total_bytes": 2048180350976
+    },
+    {
+      "disk_model": "HUANINFOX PCIe 4.0 SSD 2TB",
+      "filesystem": "NTFS",
+      "fixed": true,
+      "free_bytes": 1026927673344,
+      "label": "FOX 2T",
+      "media_type": "nvme",
+      "mount": "E:\\",
+      "total_bytes": 2048390066176
+    }
+  ]
+}
