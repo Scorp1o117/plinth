@@ -424,13 +424,19 @@ async fn idle_unload_stops_only_what_auto_load_started() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(r.h.running().is_some(), "idle unload is off by default");
     // on: one "minute" is 300 ms here
+    let observed = r.h.gate("idle.observed");
+    let done = r.h.gate("idle.done");
     let (s, v) = post(&c, format!("{}/plinth/v1/autoload", r.base), &json!({"idle_unload_minutes": 1})).await;
     assert_eq!(s, 200, "{v}");
-    let t0 = Instant::now();
-    while r.h.running().is_some() {
-        assert!(t0.elapsed() < Duration::from_secs(5), "the idle model was not stopped");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // Wait for the timer's own points instead of racing a fixed deadline: the timer reads its tick when it starts a sleep, so
+    // when it was scheduled before this test shortened the tick (a loaded PC makes that more likely) the first look comes a
+    // whole production tick (15 s) later; and the stop behind `idle.done` waits for the engine's cleanup, slower under load
+    // too. The two timeouts only bound a bug, they are not a guess at how fast this PC is.
+    tokio::time::timeout(Duration::from_secs(30), observed.reached()).await.expect("the idle model was not stopped");
+    observed.open();
+    tokio::time::timeout(Duration::from_secs(30), done.reached()).await.expect("the idle model was not stopped: the stop did not finish");
+    done.open();
+    assert!(r.h.running().is_none(), "the idle model was not stopped");
     assert!(r.h.gateway.backend().is_none());
     // a model somebody loaded by hand stays however long it is idle
     r.h.switch_to(Arc::new(FakeAdapter::new(&r.h.library, "by-hand")), &dummy_model(), &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress)
