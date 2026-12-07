@@ -1,0 +1,7 @@
+probe: a program started through the job with the working-set ceiling (the code of this commit), per-millisecond changes of the ceiling
+flags of every process of the job (flags 6 = hard ceiling in force, 10 = soft limit, no ceiling). Program: the venv python.exe launcher,
+which starts the real interpreter as a child. After the fix the child's ceiling is back within 8 ms of the reset.
+    0.0 ms pid LAUNCHER: min=204800 max=8589934592 flags=6
+    4.6 ms pid CHILD: min=204800 max=8589934592 flags=6
+    9.3 ms pid CHILD: min=204800 max=8589934592 flags=10
+   17.1 ms pid CHILD: min=204800 max=8589934592 flags=6

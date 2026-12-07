@@ -1,0 +1,42 @@
+//! Scratch probe: starts a program in a limited job and prints the job's processes and their working-set flags every 500 ms.
+#[cfg(windows)]
+fn main() {
+    use plinth_engines::job::{JobObject, MemoryLimits};
+    use std::ffi::c_void;
+    use std::process::Command;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    fn flags(pid: u32) -> String {
+        // SAFETY: handle opened and closed here.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return "noaccess".into();
+            }
+            let (mut mn, mut mx, mut fl) = (0usize, 0usize, 0u32);
+            let ok = windows_sys::Win32::System::Memory::GetProcessWorkingSetSizeEx(h, &mut mn, &mut mx, &mut fl);
+            windows_sys::Win32::Foundation::CloseHandle(h);
+            if ok == 0 { "err".into() } else { format!("min={mn} max={mx} flags={fl}") }
+        }
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let job = JobObject::with_memory_limits(MemoryLimits::for_conversion(32 << 30)).unwrap();
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..]);
+    let mut child = job.spawn(&mut cmd, 0).expect("spawn");
+    let _ = &mut child as *mut _ as *mut c_void;
+    let t0 = std::time::Instant::now();
+    let mut last: std::collections::HashMap<u32, String> = Default::default();
+    while t0.elapsed() < std::time::Duration::from_millis(3000) {
+        for p in job.pids() {
+            let f = flags(p);
+            if last.get(&p) != Some(&f) {
+                println!("{:>7.1} ms pid {p}: {f}", t0.elapsed().as_secs_f64() * 1000.0);
+                last.insert(p, f);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }    job.terminate();
+}
+
+#[cfg(not(windows))]
+fn main() {}

@@ -1,0 +1,15 @@
+# plinth engine prepare --engine basalt --experimental --plan-only <gguf>   (default build)
+Model Qwen4-35B-A3B-abliterated-UD-Q4_K_XL: 2 part(s), 36.2 GB
+  - Basalt reads the converted pack; the GGUF files are not needed while it runs.
+  - Use the converted pack in <work>\engines-test-library\derived\basalt\pack-8788c37729faeec3 (stamp checked).
+  - Start Basalt v0.7.1 with a generated basalt_config.json.
+Derived files: nothing to convert (already in the library, or the engine reads the model as it is).
+  ! Experimental engine: results are recorded as they are, including a failed load.
+
+# plinth engine prepare --engine basalt --experimental --build v0.6.2 --plan-only <gguf>
+Model Qwen4-35B-A3B-abliterated-UD-Q4_K_XL: 2 part(s), 36.2 GB
+  - Basalt reads the converted pack; the GGUF files are not needed while it runs.
+  - Use the converted pack in <work>\engines-test-library\derived\basalt\pack-cec7060d4cd7baea (stamp checked).
+  - Start Basalt v0.6.2 with a generated basalt_config.json.
+Derived files: nothing to convert (already in the library, or the engine reads the model as it is).
+  ! Experimental engine: results are recorded as they are, including a failed load.

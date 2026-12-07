@@ -1,0 +1,81 @@
+param([string]$Out = '<work>\tmp\mtp-reconvert-helper')
+# Samples the machine and every process below the main `plinth engine prepare` process (the helper, python and what they start).
+# mon.csv     every 2 s: available RAM, free-list RAM, commit, and one row per process of the conversion
+# procs.csv   one row per process the first time it is seen (parent, command line, first working set, ceiling, job membership)
+# Stops at once (and ends the conversion) when available RAM < 3 GB.
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class Q {
+  [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint a, bool i, uint pid);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll")] public static extern bool IsProcessInJob(IntPtr p, IntPtr job, out bool r);
+  [DllImport("kernel32.dll")] public static extern bool GetProcessWorkingSetSizeEx(IntPtr p, out UIntPtr min, out UIntPtr max, out uint flags);
+  public static string Info(uint pid) {
+    IntPtr h = OpenProcess(0x1000, false, pid);
+    if (h == IntPtr.Zero) return "noaccess,,,";
+    bool inJob; IsProcessInJob(h, IntPtr.Zero, out inJob);
+    UIntPtr mn, mx; uint fl; string ws = GetProcessWorkingSetSizeEx(h, out mn, out mx, out fl) ? (mn.ToUInt64() + "," + mx.ToUInt64() + "," + fl) : ",,";
+    CloseHandle(h);
+    return (inJob ? "1" : "0") + "," + ws;
+  }
+}
+'@
+$cAvail = New-Object System.Diagnostics.PerformanceCounter('Memory', 'Available MBytes')
+$cFree = New-Object System.Diagnostics.PerformanceCounter('Memory', 'Free & Zero Page List Bytes')
+$cCommit = New-Object System.Diagnostics.PerformanceCounter('Memory', 'Committed Bytes')
+$cMod = New-Object System.Diagnostics.PerformanceCounter('Memory', 'Modified Page List Bytes')
+$cSb1 = New-Object System.Diagnostics.PerformanceCounter('Memory', 'Standby Cache Normal Priority Bytes')
+$cSb2 = New-Object System.Diagnostics.PerformanceCounter('Memory', 'Standby Cache Reserve Bytes')
+$cSb3 = New-Object System.Diagnostics.PerformanceCounter('Memory', 'Standby Cache Core Bytes')
+$t0 = Get-Date
+"t,avail_gb,free_list_gb,commit_gb,modified_gb,standby_gb,pid,role,ws_gb,private_gb,peak_ws_gb,peak_pagefile_gb,in_job,ws_min,ws_max,ws_flags" | Set-Content "$Out\mon.csv"
+"t,pid,parent,role,first_ws_gb,first_private_gb,in_job,ws_min,ws_max,ws_flags,cmdline" | Set-Content "$Out\procs.csv"
+Remove-Item "$Out\abort.flag", "$Out\stop.flag" -ErrorAction SilentlyContinue
+$known = @{}      # pid -> role (the conversion's processes)
+$main = $null
+$lastRow = -10
+while (-not (Test-Path "$Out\stop.flag")) {
+  $now = [math]::Round(((Get-Date) - $t0).TotalSeconds, 2)
+  $all = Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CommandLine, WorkingSetSize, PrivatePageCount
+  if (-not $main) {
+    $m = $all | Where-Object { $_.Name -eq 'plinth.exe' -and $_.CommandLine -like '*engine prepare*' -and $_.CommandLine -notlike '*__plinth-native-step*' } | Select-Object -First 1
+    if ($m) { $main = [int]$m.ProcessId }
+  }
+  $tree = @{}
+  if ($main) {
+    $tree[$main] = $true
+    do { $n = 0; foreach ($p in $all) { if ($tree.ContainsKey([int]$p.ParentProcessId) -and -not $tree.ContainsKey([int]$p.ProcessId)) { $tree[[int]$p.ProcessId] = $true; $n++ } } } while ($n -gt 0)
+  }
+  $byId = @{}; foreach ($p in $all) { $byId[[int]$p.ProcessId] = $p }
+  foreach ($id in $tree.Keys) {
+    if ($known.ContainsKey($id)) { continue }
+    $p = $byId[$id]
+    $role = if ($id -eq $main) { 'main' } elseif ($p.CommandLine -like '*__plinth-native-step*') { 'helper' } elseif ($p.Name -like 'python*') { 'python' } else { 'other:' + $p.Name }
+    $known[$id] = $role
+    $info = [Q]::Info([uint32]$id)
+    $cl = ($p.CommandLine -replace '"', '') -replace ',', ';'
+    "{0},{1},{2},{3},{4:N3},{5:N3},{6},{7}" -f $now, $id, $p.ParentProcessId, $role, ($p.WorkingSetSize / 1GB), ($p.PrivatePageCount / 1GB), $info, $cl | Add-Content "$Out\procs.csv"
+  }
+  $avail = $cAvail.NextValue() / 1024
+  if ($now - $lastRow -ge 2) {
+    $lastRow = $now
+    $free = $cFree.NextValue() / 1GB; $commit = $cCommit.NextValue() / 1GB; $mod = $cMod.NextValue() / 1GB; $sb = ($cSb1.NextValue() + $cSb2.NextValue() + $cSb3.NextValue()) / 1GB
+    $any = $false
+    foreach ($id in @($known.Keys)) {
+      $p = $byId[$id]
+      if (-not $p) { continue }
+      $any = $true
+      $pk = Get-Process -Id $id -ErrorAction SilentlyContinue
+      $info = [Q]::Info([uint32]$id)
+      "{0},{1:N2},{2:N2},{3:N2},{11:N2},{12:N2},{4},{5},{6:N3},{7:N3},{8:N3},{9:N3},{10}" -f $now, $avail, $free, $commit, $id, $known[$id], ($p.WorkingSetSize / 1GB), ($p.PrivatePageCount / 1GB), ($pk.PeakWorkingSet64 / 1GB), ($pk.PeakPagedMemorySize64 / 1GB), $info, $mod, $sb | Add-Content "$Out\mon.csv"
+    }
+    if (-not $any) { "{0},{1:N2},{2:N2},{3:N2},{4:N2},{5:N2},,none,,,,,,,," -f $now, $avail, $free, $commit, $mod, $sb | Add-Content "$Out\mon.csv" }
+  }
+  if ($avail -lt 3) {
+    foreach ($id in @($known.Keys)) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+    "ABORT available RAM below 3 GB: $avail at t=$now" | Set-Content "$Out\abort.flag"
+    break
+  }
+  Start-Sleep -Milliseconds 100
+}
+
