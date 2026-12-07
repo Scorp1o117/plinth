@@ -323,6 +323,10 @@ mod imp {
         pub fn spawn(&self, cmd: &mut Command, creation_flags: u32) -> Result<Child, SpawnError> {
             use std::os::windows::io::AsRawHandle;
             use std::os::windows::process::CommandExt;
+            // A program that is not a program must come back as an error: with the parent's error mode a hard-error message box
+            // stops `CreateProcessW` for ever, and it holds the process-wide start lock of std while it is up (see
+            // `plinth_runtime::dialogs`). A start that cannot be made fails here, before anything is created.
+            plinth_runtime::dialogs::no_system_error_dialogs();
             cmd.creation_flags(creation_flags | CREATE_SUSPENDED);
             let mut child = cmd.spawn().map_err(SpawnError::Start)?;
             let started = self.assign(child.as_raw_handle()).and_then(|()| resume_process(child.id()));

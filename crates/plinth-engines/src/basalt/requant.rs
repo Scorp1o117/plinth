@@ -1279,6 +1279,7 @@ mod tests {
     /// A Python that can run the adapter: `PLINTH_TEST_PYTHON`, or `python` / `python3` when they work.
     fn test_python() -> Option<String> {
         let candidates = std::env::var("PLINTH_TEST_PYTHON").ok().into_iter().chain(["python".to_string(), "python3".to_string()]);
+        plinth_runtime::dialogs::no_system_error_dialogs();
         candidates.into_iter().find(|c| {
             std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).starts_with("Python 3"))
         })
@@ -1312,6 +1313,7 @@ mod tests {
         )
         .unwrap();
         let script = "import json\nfrom model_sections import SourceModel\nm = SourceModel('orig.gguf')\nprint(json.dumps({n: [g.data_start, t.type_id, t.type_name, t.offset, t.shape, str(p)] for n, (g, t, p) in m.where.items()}))\n";
+        plinth_runtime::dialogs::no_system_error_dialogs();
         let out = std::process::Command::new(&python)
             .args(["-c", script])
             .env("PYTHONPATH", format!("{}{}{}", work.join("steps").display(), if cfg!(windows) { ";" } else { ":" }, conv.display()))
@@ -1336,6 +1338,7 @@ mod tests {
         assert_eq!((idx.tensors["blk.1.ffn_down_exps.weight"].offset, idx.tensors["blk.1.ffn_down_exps.weight"].type_id), (768, 8));
         // a side file that is not the size the index says stops the interpreter's start-up with the adapter's own exit code
         std::fs::OpenOptions::new().append(true).open(work.join(&idx.file)).unwrap().write_all(b"x").unwrap();
+        plinth_runtime::dialogs::no_system_error_dialogs();
         let bad = std::process::Command::new(&python)
             .args(["-c", "print(1)"])
             .env("PYTHONPATH", format!("{}{}{}", work.join("steps").display(), if cfg!(windows) { ";" } else { ":" }, conv.display()))

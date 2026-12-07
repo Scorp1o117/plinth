@@ -5,6 +5,7 @@
 //! and library import are plain synchronous calls that a Tauri command can run on a blocking thread.
 
 pub mod budget;
+pub mod dialogs;
 pub mod digests;
 pub mod download;
 pub mod error;

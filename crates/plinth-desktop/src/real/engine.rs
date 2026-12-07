@@ -185,6 +185,7 @@ pub(super) fn proc_mem_mb(pid: u32) -> u32 {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        plinth_runtime::dialogs::no_system_error_dialogs();
         let out = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).creation_flags(0x0800_0000).output();
         if let Ok(o) = out {
             let s = String::from_utf8_lossy(&o.stdout);

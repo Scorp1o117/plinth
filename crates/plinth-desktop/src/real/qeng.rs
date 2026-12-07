@@ -789,7 +789,57 @@ pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path)
 }
 
 #[cfg(test)]
+mod budget_env {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// `PLINTH_MAX_NEW_BYTES` is process-wide, and the tests of this binary run in parallel: every test that reads or sets it
+    /// holds this lock, and its [`BudgetEnv`] puts back the value it found when the test ends (or panics).
+    static BUDGET_ENV: Mutex<()> = Mutex::new(());
+
+    /// The budget variable for one test. A test that plans or starts a download takes it, because a limit in the environment
+    /// changes what a plan is refused for and what its `confirm` block says — and a parent that starts the tests may have one
+    /// set (`fulltest.ps1` does). The lock is held for the whole test and the old value comes back on drop.
+    pub(super) struct BudgetEnv {
+        saved: Option<OsString>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl BudgetEnv {
+        /// The variable unset: what a person without `PLINTH_MAX_NEW_BYTES` gets.
+        pub(super) fn unset() -> BudgetEnv {
+            let lock = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
+            let saved = std::env::var_os("PLINTH_MAX_NEW_BYTES");
+            // SAFETY: the lock is held, so no other test of this binary touches the variable, and the value is put back on drop.
+            unsafe { std::env::remove_var("PLINTH_MAX_NEW_BYTES") };
+            BudgetEnv { saved, _lock: lock }
+        }
+
+        /// The variable set to `value` for this test.
+        pub(super) fn set(value: &str) -> BudgetEnv {
+            let guard = BudgetEnv::unset();
+            // SAFETY: as in `unset`: the lock is held and the value is put back on drop.
+            unsafe { std::env::set_var("PLINTH_MAX_NEW_BYTES", value) };
+            guard
+        }
+    }
+
+    impl Drop for BudgetEnv {
+        fn drop(&mut self) {
+            // SAFETY: the lock field is still held here (fields drop after this body), and the old value is put back.
+            unsafe {
+                match self.saved.take() {
+                    Some(v) => std::env::set_var("PLINTH_MAX_NEW_BYTES", v),
+                    None => std::env::remove_var("PLINTH_MAX_NEW_BYTES"),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::budget_env::BudgetEnv;
     use super::*;
 
     #[test]
@@ -892,6 +942,8 @@ mod tests {
 
     #[test]
     fn a_gguf_plan_offers_the_native_pack_as_another_model_and_keeps_its_own_conversion() {
+        // the native pack's confirm block is measured against PLINTH_MAX_NEW_BYTES, which a parent may have set: plan without one
+        let _e = BudgetEnv::unset();
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("lib");
         let dir = root.join("models").join("SC117").join("Qwen4-35B-A3B").join("main");
@@ -980,12 +1032,8 @@ mod write_cap_tests {
 /// real Python (`PLINTH_TEST_PYTHON`, else `python` or `py`; with none the tests say so and pass). No model is read.
 #[cfg(test)]
 mod native_tokenizer_tests {
+    use super::budget_env::BudgetEnv;
     use super::*;
-    use std::sync::Mutex;
-
-    /// `PLINTH_MAX_NEW_BYTES` is read from the process environment: these tests run one at a time so that the one that sets it does not
-    /// reach the others.
-    static BUDGET_ENV: Mutex<()> = Mutex::new(());
 
     const FAKE_TOKENIZER_PY: &str = "import os, pathlib\n\ndef extract_hf(s, o, pre=None):\n    n = int((pathlib.Path(s) / 'size.txt').read_text())\n    d = pathlib.Path(o) / 'tokenizer'\n    d.mkdir(parents=True, exist_ok=True)\n    with open(d / 'tokenizer.json', 'wb') as f:\n        f.truncate(n)\n";
 
@@ -995,6 +1043,7 @@ mod native_tokenizer_tests {
             candidates.push(p);
         }
         candidates.extend(["python".to_string(), "py".to_string()]);
+        plinth_runtime::dialogs::no_system_error_dialogs();
         candidates.into_iter().find(|c| std::process::Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)).map(PathBuf::from)
     }
 
@@ -1052,7 +1101,7 @@ mod native_tokenizer_tests {
     #[test]
     fn a_start_with_the_tokenizer_not_converted_is_refused_until_it_was_approved_and_converted() {
         let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
-        let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _e = BudgetEnv::unset();
         let fx = fixture(&py, 3_000_000);
         let app = App::for_test(&fx.root);
         resolve_for_approval(&fx);
@@ -1089,7 +1138,7 @@ mod native_tokenizer_tests {
     #[test]
     fn the_reuse_path_where_nothing_is_converted_is_held_to_the_approved_files_too() {
         let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
-        let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _e = BudgetEnv::unset();
         let fx = fixture(&py, 1_000_000);
         let app = App::for_test(&fx.root);
         resolve_for_approval(&fx);
@@ -1115,7 +1164,7 @@ mod native_tokenizer_tests {
     #[test]
     fn a_small_approved_cap_stops_the_native_tokenizer_and_nothing_is_stamped() {
         let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
-        let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _e = BudgetEnv::unset();
         let fx = fixture(&py, 5_000_000);
         let app = App::for_test(&fx.root);
         resolve_for_approval(&fx);
@@ -1134,7 +1183,7 @@ mod native_tokenizer_tests {
     #[test]
     fn the_global_disk_budget_applies_to_the_native_tokenizer_started_from_the_app() {
         let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
-        let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _e = BudgetEnv::set("1000000");
         let fx = fixture(&py, 50_000_000);
         let app = App::for_test(&fx.root);
         resolve_for_approval(&fx);
@@ -1142,13 +1191,7 @@ mod native_tokenizer_tests {
         let model = model_files(&fx.pack).unwrap_or_else(|e| panic!("{}", e.plain()));
         let mut plan = a.plan(&model, &LaunchOptions::default()).unwrap();
         plan.write_cap = Some(approved_write_cap(&json!({ "confirm": { "write_bytes": plan.derived.as_ref().unwrap().needs_bytes }, "q4": { "derived": { "written_bytes": 0 } } })));
-        let result = {
-            // SAFETY: the one test that sets it holds the lock; the variable is removed before the lock is released
-            unsafe { std::env::set_var("PLINTH_MAX_NEW_BYTES", "1000000") };
-            let r = a.prepare(&plan, &plinth_engines::NoProgress);
-            unsafe { std::env::remove_var("PLINTH_MAX_NEW_BYTES") };
-            r
-        };
+        let result = a.prepare(&plan, &plinth_engines::NoProgress);
         let e = result.unwrap_err();
         let u = errors::from_engines(&e);
         assert!(u.coded.code.as_str().starts_with("budget_"), "{} ({:?})", u.plain(), u.coded.code);

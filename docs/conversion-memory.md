@@ -3,7 +3,8 @@
 Every program Plinth starts to convert a model (the Python converter and its helper scripts, and Plinth's own requantize and
 drafter steps for Basalt) runs inside a Windows Job Object with memory limits. This page is the contract: what is limited, from
 which moment, and what happens when a limit cannot be applied. The code is `crates/plinth-engines/src/job.rs` (the job),
-`convert.rs` (the steps) and `native_step.rs` (Plinth's own heavy steps).
+`convert.rs` (the steps) and `native_step.rs` (Plinth's own heavy steps); a start can also not be left waiting on a Windows
+dialog, which is `crates/plinth-runtime/src/dialogs.rs`.
 
 ## The budget
 
@@ -60,6 +61,24 @@ already over it. So:
    could be seen later, and the watcher's next read, not a clock, is what ends the interval. What holds the whole time is the job's
    8 GiB private-memory (commit) limit: it is a property of the job, so a member has it from creation and keeps it across a reset of
    the working-set ceiling (that is a per-process setting, which is why the working-set ceiling, not this one, has to be re-applied).
+
+## A start fails, it never waits for a click
+
+Windows answers a program that is not a program (a text file named `.exe`, an old 16-bit image) with a **modal hard-error
+dialog** from inside `CreateProcessW`, instead of returning an error — unless the process that calls it has
+`SEM_FAILCRITICALERRORS` in its error mode. Nobody can click that box on a run without a visible window station (a service, a
+scheduled task, a test runner started with `Start-Process`), and `CreateProcessW` does not return while the box is up. Rust also
+serialises process starts behind one process-wide lock, so the stuck start then blocks every other start of the same process:
+the whole `plinth-engines` test suite froze this way once (0 CPU, ten threads inside `Command::spawn`, no child process), on a
+fixture whose "python" was a two-byte text file.
+
+So every place that starts a program calls `plinth_runtime::dialogs::no_system_error_dialogs` first, and `plinth.exe` and the
+desktop app call it at the top of `main` (their children inherit it). The bits are the two `cmd.exe` sets, and they are repaired
+rather than assumed: a parent may hand down 0 (PowerShell 7's `Start-Process` does), and another library may have changed them.
+A wrong interpreter or engine path in a build or in `settings.json` is then an ordinary failure — the conversion step fails,
+the engine supervisor returns `StartFailed` — and never a wait for a click. `crates/plinth-engines/tests/no_error_dialog.rs`
+starts such a file through a job and through the engine supervisor under a deadline: without the bits it fails in 20 s instead
+of hanging.
 
 ## When a limit cannot be applied
 

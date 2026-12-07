@@ -115,6 +115,7 @@ pub fn list_devices(server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
     if let Some(v) = cache().lock().unwrap().get(&key) {
         return Ok(v.clone());
     }
+    plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = std::process::Command::new(server_exe);
     cmd.arg("--list-devices").env(CUDA_ORDER.0, CUDA_ORDER.1).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     if let Some(dir) = server_exe.parent() {

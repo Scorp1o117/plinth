@@ -58,6 +58,7 @@ fn python() -> Option<String> {
     }
     candidates.push("python".to_string());
     candidates.push("py".to_string());
+    plinth_runtime::dialogs::no_system_error_dialogs();
     candidates.into_iter().find(|c| Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false))
 }
 
@@ -144,6 +145,7 @@ fn run(py: &str, fx: &Fixture, r: Run) -> (i32, serde_json::Value) {
     std::fs::write(converter.join("model_file.py"), MODEL_FILE).unwrap();
     let script = fx.dir.join("verify_split.py");
     std::fs::write(&script, SCRIPT).unwrap();
+    plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = Command::new(py);
     cmd.arg(&script).arg(&fx.pack);
     for p in r.parts.unwrap_or(&fx.parts) {

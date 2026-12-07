@@ -157,6 +157,7 @@ impl SmiSource {
     /// Starts `nvidia-smi` once. It keeps running until this source is dropped, and it is in a job
     /// object, so it also ends when Plinth is killed.
     pub fn spawn(interval: Duration) -> Option<Self> {
+        plinth_runtime::dialogs::no_system_error_dialogs();
         let ms = interval.as_millis().clamp(100, 60_000);
         let mut cmd = Command::new("nvidia-smi");
         cmd.args([&format!("--query-gpu={SMI_FIELDS}"), "--format=csv,noheader,nounits", "-lms", &ms.to_string()])

@@ -324,6 +324,7 @@ fn query_firewall(port: u16) -> Option<Vec<FirewallRule>> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     let script = FIREWALL_SCRIPT.replace("__PORT__", &port.to_string());
+    plinth_runtime::dialogs::no_system_error_dialogs();
     let mut child = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .stdin(Stdio::null())

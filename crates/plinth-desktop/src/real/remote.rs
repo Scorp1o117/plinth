@@ -490,6 +490,7 @@ pub async fn firewall_open(handle: AppHandle, app: A<'_>, req: ConfirmReq) -> R<
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
+            plinth_runtime::dialogs::no_system_error_dialogs();
             std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]).creation_flags(0x0800_0000).output()
         }
         #[cfg(not(windows))]

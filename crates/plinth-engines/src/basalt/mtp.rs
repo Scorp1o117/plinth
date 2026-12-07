@@ -789,6 +789,7 @@ mod tests {
 
     fn test_python() -> Option<String> {
         let candidates = std::env::var("PLINTH_TEST_PYTHON").ok().into_iter().chain(["python".to_string(), "python3".to_string()]);
+        plinth_runtime::dialogs::no_system_error_dialogs();
         candidates.into_iter().find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).starts_with("Python 3")))
     }
 
@@ -808,6 +809,7 @@ mod tests {
         std::fs::write(conv.join("model_sections.py"), "MTP_H, MTP_FF, MTP_NE = 2560, 640, 512\n\ndef expert_bytes():\n    return MTP_NE * 3 * (MTP_H * MTP_FF * 18 // 64)\n").unwrap();
         let script = "import json, model_sections as S\nprint(json.dumps([S.MTP_H, S.MTP_FF, S.MTP_NE, S.expert_bytes()]))\n";
         let run = |shape: Option<&str>| {
+            plinth_runtime::dialogs::no_system_error_dialogs();
             let mut c = std::process::Command::new(&python);
             c.args(["-c", script])
                 .env("PYTHONPATH", format!("{}{}{}", steps.display(), if cfg!(windows) { ";" } else { ":" }, conv.display()))

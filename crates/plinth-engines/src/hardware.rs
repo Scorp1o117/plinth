@@ -183,6 +183,7 @@ fn preview_probe(gpus: Option<Vec<GpuFacts>>, nvml_path: Option<PathBuf>) -> Pre
 }
 
 fn probe_nvidia_smi() -> Vec<GpuFacts> {
+    plinth_runtime::dialogs::no_system_error_dialogs();
     let out = std::process::Command::new("nvidia-smi")
         .args([
             "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap",

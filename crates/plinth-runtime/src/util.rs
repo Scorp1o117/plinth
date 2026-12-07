@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 /// Run `program` with `args`, capture stdout, kill it when `timeout` passes.
 /// Never opens a console window. Returns stdout as UTF-8 (lossy).
 pub(crate) fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    super::dialogs::no_system_error_dialogs();
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
