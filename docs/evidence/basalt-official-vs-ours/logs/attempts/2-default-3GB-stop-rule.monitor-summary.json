@@ -1,0 +1,16 @@
+{
+  "tag": "off-dflash2",
+  "exe": "<library>\\engines\\basalt\\v0.7.1-cuda13\\bin\\basalt-bench.exe",
+  "args": "--model \"<official-pack-dir>\\Qwen4-35B-A3B-NVFP4.basalt\" -t conv,struct,prose -p 1024,4096,16000 --kv int8 --max-context 16384 --ple-io direct --max-running 1 -o json --logs \"<bench-raw>\\logs-off-dflash2\"",
+  "exit_code": -1,
+  "stopped": "stopped: available RAM 2.97 GB < 3 GB",
+  "elapsed_s": 44.4,
+  "waits": [],
+  "avail_ram_gb_at_start": 15.31,
+  "lowest_avail_ram_gb": 2.97,
+  "gpu_used_mib_before": 599,
+  "gpu_used_mib_peak": 15404,
+  "gpu_used_mib_peak_delta": 14805,
+  "engine_ws_gb_peak": 12.52,
+  "engine_private_gb_peak": 17.92
+}

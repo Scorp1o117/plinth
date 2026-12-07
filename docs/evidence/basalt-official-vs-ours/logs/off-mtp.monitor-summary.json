@@ -1,0 +1,16 @@
+{
+  "tag": "off-mtp",
+  "exe": "<library>\\engines\\basalt\\v0.7.1-cuda13\\bin\\basalt-bench.exe",
+  "args": "--model \"<official-pack-dir>\\Qwen4-35B-A3B-NVFP4.basalt\" -t conv,struct,prose -p 1024,4096,16000 -r 3 --kv int8 --max-context 16384 --ple-io direct --max-running 1 -o json --drafter mtp --logs \"<bench-raw>\\logs-off-mtp\"",
+  "exit_code": 0,
+  "stopped": null,
+  "elapsed_s": 108.6,
+  "waits": [],
+  "avail_ram_gb_at_start": 17.6,
+  "lowest_avail_ram_gb": 4.21,
+  "gpu_used_mib_before": 710,
+  "gpu_used_mib_peak": 15327,
+  "gpu_used_mib_peak_delta": 14617,
+  "engine_ws_gb_peak": 13.0,
+  "engine_private_gb_peak": 17.69
+}
