@@ -7,7 +7,9 @@
 //!
 //! * Endpoints are tried in order. A failure that exhausts the retries of one endpoint moves the
 //!   download to the next one, keeping every byte already written (the state is endpoint-neutral).
-//! * At most `max_parallel_files` (2) downloads run at once; a paused download gives its slot back.
+//! * At most `max_parallel_files` (2 by default, a setting) downloads run at once; a paused download gives its slot back.
+//!   Each file is fetched by at most `chunk_concurrency` (4 by default, also a setting) `Range` requests at a time.
+//! * Free space that must remain after a download (`space_reserve_bytes`, 512 MiB).
 //! * A hash mismatch moves the file to `downloads/quarantine/`. Nothing unverified enters the store.
 
 pub mod remote;
@@ -44,6 +46,17 @@ pub use remote::{lookup_file, RemoteFile};
 const WRITE_BUF: usize = 1 << 20;
 const HASH_BLOCK: usize = 4 << 20;
 
+/// Files fetched at the same time (all downloads in one process share this many slots).
+pub const DEFAULT_PARALLEL_FILES: usize = 2;
+/// `Range` requests per file.
+pub const DEFAULT_CHUNK_CONCURRENCY: usize = 4;
+/// Free space that must remain on the drive after the download. A half GiB is far more than Windows needs to survive a failed
+/// write, and the whole GiB it was before refused a download a drive with room for it.
+pub const DEFAULT_SPACE_RESERVE_BYTES: u64 = 512 << 20;
+/// The widest values the settings accept (more only annoys a mirror or the uplink).
+pub const MAX_PARALLEL_FILES: u32 = 16;
+pub const MAX_CHUNK_CONCURRENCY: u32 = 32;
+
 #[derive(Debug, Clone)]
 pub struct DownloaderConfig {
     /// Endpoints in the order they are tried.
@@ -67,10 +80,10 @@ impl Default for DownloaderConfig {
         DownloaderConfig {
             endpoints: crate::settings::DEFAULT_ENDPOINTS.iter().map(|s| s.to_string()).collect(),
             http: HttpConfig::default(),
-            max_parallel_files: 2,
-            chunk_concurrency: 4,
+            max_parallel_files: DEFAULT_PARALLEL_FILES,
+            chunk_concurrency: DEFAULT_CHUNK_CONCURRENCY,
             chunk_size: 16 << 20,
-            space_reserve_bytes: 1 << 30,
+            space_reserve_bytes: DEFAULT_SPACE_RESERVE_BYTES,
             retries_per_endpoint: 3,
             retry_backoff: Duration::from_millis(500),
             save_interval: Duration::from_secs(1),
@@ -81,11 +94,19 @@ impl Default for DownloaderConfig {
 
 impl DownloaderConfig {
     pub fn from_settings(s: &Settings) -> DownloaderConfig {
-        DownloaderConfig {
+        let mut cfg = DownloaderConfig {
             endpoints: s.endpoints.clone(),
             http: HttpConfig { proxy: s.proxy.clone(), token: s.hf_token.clone(), ..HttpConfig::default() },
             ..DownloaderConfig::default()
+        };
+        // Both are settings of the app and flags of `plinth dl --concurrency`. No number keeps the defaults above.
+        if let Some(n) = s.downloads.parallel_files {
+            cfg.max_parallel_files = n as usize;
         }
+        if let Some(n) = s.downloads.range_requests {
+            cfg.chunk_concurrency = n as usize;
+        }
+        cfg
     }
 }
 
@@ -1343,5 +1364,54 @@ fn materialize_into_models(lib: &Library, cas: &plinth_core::cas::Cas, req: &Dow
             Ok(cas.materialize(hash, &dest, CopyPolicy::forbid())?.dest)
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Row 51 of the limits audit: one half-GiB reserve in all three places (here, the engine download in the CLI and the
+    /// content store's copy), not a whole one.
+    #[test]
+    fn the_space_reserve_and_its_neighbours_are_the_values_the_settings_page_shows() {
+        let c = DownloaderConfig::default();
+        assert_eq!(c.space_reserve_bytes, 512 << 20);
+        assert_eq!(c.chunk_size, 16 << 20, "the chunk size was not part of the change");
+        assert_eq!((c.max_parallel_files, c.chunk_concurrency), (2, 4), "defaults unchanged unless a setting says otherwise");
+        assert_eq!((DEFAULT_PARALLEL_FILES, DEFAULT_CHUNK_CONCURRENCY), (2, 4));
+    }
+
+    /// Rows 55 and 56: both numbers are settings of the app now; empty keeps the defaults above.
+    #[test]
+    fn the_two_concurrency_settings_are_read_from_settings_json() {
+        let empty = Settings::default();
+        let c = DownloaderConfig::from_settings(&empty);
+        assert_eq!((c.max_parallel_files, c.chunk_concurrency), (2, 4));
+
+        let mut s = Settings::default();
+        s.downloads.parallel_files = Some(6);
+        s.downloads.range_requests = Some(12);
+        let c = DownloaderConfig::from_settings(&s);
+        assert_eq!((c.max_parallel_files, c.chunk_concurrency), (6, 12));
+        assert_eq!(c.space_reserve_bytes, DEFAULT_SPACE_RESERVE_BYTES, "a concurrency setting must not touch the reserve");
+        // the endpoints and proxy still come from the same settings
+        s.endpoints = vec!["https://mirror.example".into()];
+        assert_eq!(DownloaderConfig::from_settings(&s).endpoints, vec!["https://mirror.example".to_string()]);
+    }
+
+    #[test]
+    fn a_setting_outside_the_allowed_range_is_refused_and_does_not_start_a_download() {
+        let mut s = Settings::default();
+        s.downloads.parallel_files = Some(0);
+        assert!(s.validate().is_err());
+        s.downloads.parallel_files = Some(MAX_PARALLEL_FILES + 1);
+        assert!(s.validate().is_err());
+        s.downloads.parallel_files = Some(MAX_PARALLEL_FILES);
+        assert!(s.validate().is_ok());
+        s.downloads.range_requests = Some(MAX_CHUNK_CONCURRENCY + 1);
+        assert!(s.validate().is_err());
+        s.downloads.range_requests = Some(MAX_CHUNK_CONCURRENCY);
+        assert!(s.validate().is_ok());
     }
 }

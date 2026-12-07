@@ -380,8 +380,9 @@ fn missing_error(code: plinth_core::msg::Coded, message: String) -> Box<dyn std:
     Box::new(out::CliError::new(code, message).with_exit(exit::MISSING))
 }
 
-/// A write of this many bytes is checked against the free space of the library's drive with this much kept free.
-const DOWNLOAD_RESERVE: u64 = 1 << 30;
+/// A write of this many bytes is checked against the free space of the library's drive with this much kept free. The same
+/// reserve as the runtime's downloads and the content store's copy: a half GiB, not a whole one.
+pub(crate) const DOWNLOAD_RESERVE: u64 = 512 << 20;
 
 pub fn engine(cmd: EngineCommand) -> Res<u8> {
     match cmd {

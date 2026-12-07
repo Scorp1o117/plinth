@@ -9,12 +9,15 @@ use crate::safetensors::{self, StHeader, StOutcome};
 
 /// First GGUF window and its doubling cap (ADR 0002).
 pub const GGUF_FIRST_WINDOW: u64 = 1 << 20;
-pub const GGUF_WINDOW_CAP: u64 = 32 << 20;
+/// The cap is the same 256 MiB the local reader accepts for one metadata string (`plinth_engines::gguf`): a GGUF whose
+/// vocabulary is one large string is unusual but legal, and a smaller cap here would hide a model the engine could load.
+pub const GGUF_WINDOW_CAP: u64 = 256 << 20;
 /// First window of a quick (metadata-only) read: the keys it needs sit in the first few KB of the file.
 pub const GGUF_META_WINDOW: u64 = 32 << 10;
 /// First safetensors window; the exact header length is known after it, so at most one more read follows.
 pub const ST_FIRST_WINDOW: u64 = 64 << 10;
-pub const ST_WINDOW_CAP: u64 = 32 << 20;
+/// One value with [`safetensors::MAX_HEADER_JSON`] (256 MiB): a header can never be larger than the cap it is read against.
+pub const ST_WINDOW_CAP: u64 = 256 << 20;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GgufRead {
@@ -29,7 +32,7 @@ pub struct GgufRead {
 }
 
 /// Read the GGUF header of `path`. Only the file's first bytes are fetched: 1 MiB, then, if the metadata
-/// (the tokenizer tables are the usual reason) does not fit, the window doubles up to 32 MiB. Bytes already
+/// (the tokenizer tables are the usual reason) does not fit, the window doubles up to 256 MiB. Bytes already
 /// received are kept, so each growth step only requests the new part.
 pub async fn read_gguf_header(client: &HfClient, repo: &str, rev: &str, path: &str, file_size: Option<u64>) -> Result<GgufRead> {
     read_gguf_header_from(client, repo, rev, path, file_size, GGUF_FIRST_WINDOW).await

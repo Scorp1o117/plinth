@@ -70,7 +70,7 @@ optional proxy are user settings). Every request has a timeout and a small concu
    size and, for LFS files, `lfs.oid` (the SHA-256). The store can tell **before downloading**
    which files it already holds (dedup across repos and quant tiers by hash).
 2. **config.json / tokenizer_config.json / generation_config.json**: small, fetched whole.
-3. **GGUF header by HTTP Range**: read `bytes=0-` in growing windows (1 MiB, doubling, cap 32 MiB)
+3. **GGUF header by HTTP Range**: read `bytes=0-` in growing windows (1 MiB, doubling, cap 256 MiB)
    until the metadata key/values and tensor infos are parsed. For split GGUF only the first shard
    is read. Output: `general.architecture`, block count, embedding size, head counts (incl. KV
    heads), context length, rope/YaRN keys, expert count/used, file type, per-tensor types and
@@ -106,10 +106,11 @@ Starter picks for beginners are chosen by the estimator per VRAM tier, not hand-
   media type (NVMe / SSD / HDD via `Get-PhysicalDisk`/WMI), OS build. Probe must finish < 2 s and
   degrade field by field, never fail as a whole.
 * Downloader: HTTP Range resume (`.part` + JSON state), mirror fallback in endpoint order with
-  resume across mirrors, max 2 parallel files and bounded chunk concurrency (the `hf_xet`
+  resume across mirrors, 2 parallel files and 4 range requests per file by default (both are
+  settings: `downloads.parallel_files`, `downloads.range_requests`; the `hf_xet`
   timeout problem), streaming SHA-256 checked against `lfs.oid`, then `Cas::import` (same volume,
   hardlink) — a bad hash goes to `downloads/quarantine/`, never into the store. Free-space check
-  before start. Progress as events (bytes, rate, ETA, current endpoint).
+  before start (512 MiB kept free). Progress as events (bytes, rate, ETA, current endpoint).
 * Settings: library roots, endpoints, proxy, token, gateway port, language, telemetry = off.
 
 ## plinth-engines: adapters, supervisor, gateway

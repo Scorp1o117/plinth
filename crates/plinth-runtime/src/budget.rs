@@ -1,8 +1,9 @@
-//! Hard disk-budget guard.
+//! Hard disk-budget guard: how many new bytes Plinth may add to one library over all its runs.
 //!
-//! `PLINTH_MAX_NEW_BYTES` (decimal bytes) caps how many new bytes Plinth may write into a
-//! library over all runs. Unset (or empty) means no limit and nothing is tracked: normal users
-//! never see this module. It exists for proofs and tests that must not fill a disk.
+//! `PLINTH_MAX_NEW_BYTES` (decimal bytes) is a hard ceiling for tests and unattended runs: unset (or empty) means no limit and
+//! nothing is tracked, so normal users never see this module. It has **one meaning everywhere** — the new bytes added to one
+//! library, summed over every run — and the desktop app's guard (in `plinth-desktop`) reads it the same way: a plan is
+//! refused when the library's remaining room cannot hold it. Nothing reads it as "per action on its own".
 //!
 //! * The running total lives in `<library>/.budget.json` and is shared by every process that
 //!   uses the library. Each read-modify-write holds an exclusive lock on that file.
@@ -12,8 +13,11 @@
 //!   the limit the meter returns [`BudgetError::Overrun`]; the step must stop and delete what it
 //!   wrote (then call [`Tally::refund`], so the ledger matches the disk again).
 //! * The ledger counts bytes *written*, not bytes still on disk. A download that is paused or
-//!   fails keeps its partial file and its bytes stay counted; a file deleted later is not
-//!   subtracted. Delete `.budget.json` to start a new budget.
+//!   fails keeps its partial file and its bytes stay counted. Bytes that leave the disk are given
+//!   back only when Plinth deletes them itself: a step that fails calls [`Tally::refund`], and a
+//!   cleanup through Plinth (the desktop's cache page) calls [`Budget::give_back`]. A folder the
+//!   user deletes in Explorer is not noticed, so every refusal says that deleting `.budget.json`
+//!   starts a new budget.
 //! * Planned bytes of steps that run at the same time inside one process are held back, so two
 //!   parallel steps cannot both claim the same remaining room. Other processes see only the bytes
 //!   already written.
@@ -114,6 +118,13 @@ struct LogEntry {
     what: String,
     bytes: u64,
     at_unix: u64,
+    /// Bytes taken out of the total again because Plinth deleted what they were (a cleanup, a failed step).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    freed: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 fn now_unix() -> u64 {
@@ -151,12 +162,7 @@ impl Budget {
 
     /// Like [`from_env`](Self::from_env) with the value given.
     pub fn from_value(library_root: impl AsRef<Path>, value: Option<&str>) -> Result<Option<Budget>, BudgetError> {
-        let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else { return Ok(None) };
-        if !v.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(BudgetError::BadValue { value: v.to_string() });
-        }
-        let limit = v.parse::<u64>().map_err(|_| BudgetError::BadValue { value: v.to_string() })?;
-        Ok(Some(Budget::new(library_root, limit)))
+        Ok(limit_from_value(value)?.map(|limit| Budget::new(library_root, limit)))
     }
 
     pub fn limit(&self) -> u64 {
@@ -174,6 +180,21 @@ impl Budget {
 
     pub fn remaining(&self) -> Result<u64, BudgetError> {
         Ok(self.limit.saturating_sub(self.used()?))
+    }
+
+    /// Bytes Plinth deleted from the library: take them out of the total, so a cleanup does not spend the budget for ever.
+    /// Returns the new total. Nothing is written when `bytes` is 0. Bytes the user deletes in Explorer are not passed here
+    /// (Plinth does not see them); deleting the ledger file starts a new budget and every refusal says so.
+    pub fn give_back(&self, bytes: u64, what: &str) -> Result<u64, BudgetError> {
+        if bytes == 0 || !self.path.exists() {
+            return self.used();
+        }
+        self.with_ledger(true, |l| {
+            let freed = bytes.min(l.used_bytes);
+            l.used_bytes -= freed;
+            l.log.push(LogEntry { what: what.to_string(), bytes: 0, at_unix: now_unix(), freed });
+            (l.used_bytes, freed > 0)
+        })
     }
 
     /// Refuses when `planned` new bytes do not fit, holds them back for steps of this process
@@ -250,6 +271,22 @@ impl Budget {
         let _ = file.unlock();
         result
     }
+}
+
+/// The limit `PLINTH_MAX_NEW_BYTES` names, read the one way every caller reads it: `Ok(None)` when the variable is unset or
+/// empty, an error when it is not a plain number of bytes. The desktop app's guard uses this too, so a typo can never switch
+/// the ceiling off in one place and not the other.
+pub fn limit_from_env() -> Result<Option<u64>, BudgetError> {
+    limit_from_value(std::env::var(ENV).ok().as_deref())
+}
+
+/// [`limit_from_env`] with the value given.
+pub fn limit_from_value(value: Option<&str>) -> Result<Option<u64>, BudgetError> {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else { return Ok(None) };
+    if !v.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BudgetError::BadValue { value: v.to_string() });
+    }
+    v.parse::<u64>().map(Some).map_err(|_| BudgetError::BadValue { value: v.to_string() })
 }
 
 struct TallyState {
@@ -380,7 +417,7 @@ impl Tally {
         let (what, bytes, add) = (self.what.clone(), st.written, st.unflushed);
         let used = self.budget.with_ledger(true, |l| {
             l.used_bytes = l.used_bytes.saturating_add(add);
-            l.log.push(LogEntry { what, bytes, at_unix: now_unix() });
+            l.log.push(LogEntry { what, bytes, at_unix: now_unix(), freed: 0 });
             (l.used_bytes, true)
         })?;
         st.unflushed = 0;
@@ -446,6 +483,47 @@ mod tests {
         assert_eq!(b2.used().unwrap(), 1000);
         let text = std::fs::read_to_string(d.path().join(FILE_NAME)).unwrap();
         assert!(text.contains("\"used_bytes\": 1000") && text.contains("first") && text.contains("second"), "{text}");
+    }
+
+    /// The variable has one meaning: the bytes a library gained over every run. The desktop's guard reads it with the same
+    /// parser, so a value that is not a number can never mean "no limit" in one place.
+    #[test]
+    fn the_limit_is_read_the_same_way_everywhere_and_a_typo_is_never_no_limit() {
+        assert_eq!(limit_from_value(None).unwrap(), None);
+        assert_eq!(limit_from_value(Some("")).unwrap(), None);
+        assert_eq!(limit_from_value(Some("   ")).unwrap(), None);
+        assert_eq!(limit_from_value(Some("5000000000")).unwrap(), Some(5_000_000_000));
+        for bad in ["5GB", "-1", "1e9", "5_000", "0x10"] {
+            assert!(matches!(limit_from_value(Some(bad)), Err(BudgetError::BadValue { .. })), "{bad}");
+        }
+        // the same answer through a budget, and a plan of a later run is held to the total of the earlier ones
+        let d = lib();
+        let first = Budget::from_value(d.path(), Some("1000")).unwrap().unwrap();
+        first.begin("first run", 700).unwrap().wrote(700).unwrap();
+        let second = Budget::from_value(d.path(), Some("1000")).unwrap().unwrap();
+        assert!(matches!(second.begin("second run", 301), Err(BudgetError::Exceeded { remaining: 300, .. })));
+    }
+
+    /// A cleanup through Plinth gives the bytes back: deleting what was written must not spend the budget for ever.
+    #[test]
+    fn bytes_deleted_by_plinth_leave_the_ledger() {
+        let d = lib();
+        let b = Budget::new(d.path(), 1000);
+        {
+            let m = b.begin("derived folder", 600).unwrap();
+            m.wrote(600).unwrap();
+        }
+        assert_eq!(b.give_back(600, "the failed conversion's folder was deleted").unwrap(), 0);
+        assert_eq!(b.used().unwrap(), 0);
+        assert_eq!(b.remaining().unwrap(), 1000);
+        // the room is really there again
+        b.begin("same work again", 600).unwrap().wrote(600).unwrap();
+        assert_eq!(b.used().unwrap(), 600);
+        // giving back more than is on the ledger never goes below zero, and zero asks for nothing
+        assert_eq!(b.give_back(5000, "cleanup").unwrap(), 0);
+        assert_eq!(b.give_back(0, "nothing").unwrap(), 0);
+        let text = std::fs::read_to_string(d.path().join(FILE_NAME)).unwrap();
+        assert!(text.contains("\"freed\""), "the ledger says what a deletion gave back: {text}");
     }
 
     #[test]

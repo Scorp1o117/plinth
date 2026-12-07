@@ -92,6 +92,11 @@ dialog.wide { width: min(720px, calc(100vw - var(--space-34))); max-height: calc
 .composer textarea { flex: 1; min-height: var(--layout-control-h); padding: var(--space-10) var(--space-16); resize: none; }
 .chat-stats { display: flex; gap: var(--space-8); flex-wrap: wrap; }
 .chat-stats b { font-variant-numeric: tabular-nums; color: var(--color-ink); }
+/* the chat's own settings (thinking, longest answer) sit above the stats; the thinking itself is quiet text before the answer */
+.chat-opts { align-items: flex-end; gap: var(--space-16); }
+.chat-opts .chat-max { flex: 0 0 auto; }
+.chat-opts .chat-max .input { width: 12ch; }
+.msg .think { font: var(--type-meta); color: var(--color-secondary); opacity: var(--motion-hover-opacity); }
 
 /* assets, logs, help */
 .lib-list .tail { display: grid; gap: var(--space-8); justify-items: end; flex: none; }

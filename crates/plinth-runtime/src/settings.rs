@@ -118,6 +118,10 @@ pub struct Settings {
     pub language: String,
     /// Always off in the first release; there is no telemetry code.
     pub telemetry: bool,
+    /// The app's built-in chat: reply length and thinking.
+    pub chat: ChatSettings,
+    /// How much of the line the downloader uses: files and range requests at a time.
+    pub downloads: DownloadSettings,
 }
 
 impl Default for Settings {
@@ -134,6 +138,8 @@ impl Default for Settings {
             remote: RemoteSettings::default(),
             language: "zh-CN".into(),
             telemetry: false,
+            chat: ChatSettings::default(),
+            downloads: DownloadSettings::default(),
         }
     }
 }
@@ -152,6 +158,8 @@ impl fmt::Debug for Settings {
             .field("remote", &self.remote)
             .field("language", &self.language)
             .field("telemetry", &self.telemetry)
+            .field("chat", &self.chat)
+            .field("downloads", &self.downloads)
             .finish()
     }
 }
@@ -201,6 +209,21 @@ impl Settings {
             }
         }
         self.remote.validate()?;
+        if let Some(n) = self.chat.max_tokens {
+            if !(1..=MAX_CHAT_TOKENS).contains(&n) {
+                return Err(Error::Settings(format!("chat.max_tokens must be between 1 and {MAX_CHAT_TOKENS}, or empty for no limit")));
+            }
+        }
+        if let Some(n) = self.downloads.parallel_files {
+            if !(1..=crate::download::MAX_PARALLEL_FILES).contains(&n) {
+                return Err(Error::Settings(format!("downloads.parallel_files must be between 1 and {}", crate::download::MAX_PARALLEL_FILES)));
+            }
+        }
+        if let Some(n) = self.downloads.range_requests {
+            if !(1..=crate::download::MAX_CHUNK_CONCURRENCY).contains(&n) {
+                return Err(Error::Settings(format!("downloads.range_requests must be between 1 and {}", crate::download::MAX_CHUNK_CONCURRENCY)));
+            }
+        }
         self.telemetry = false;
         Ok(())
     }
@@ -221,8 +244,37 @@ impl Settings {
 }
 
 pub const DEFAULT_REMOTE_LISTEN: &str = "127.0.0.1";
-pub const DEFAULT_REMOTE_MAX_BODY_MIB: u32 = 16;
+/// Request bodies up to 64 MiB when remote access is on: an inference body carries a base64 image (+33 %), and a remote client
+/// had no way to send one the local client can.
+pub const DEFAULT_REMOTE_MAX_BODY_MIB: u32 = 64;
 pub const DEFAULT_AUTH_FAILURES_PER_MINUTE: u32 = 10;
+/// The longest answer the chat setting accepts (a very long context, nothing the engines offer at their default length).
+pub const MAX_CHAT_TOKENS: u32 = 1_048_576;
+
+/// The built-in chat. A field left empty means "the engine decides", as described on each one.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChatSettings {
+    /// Longest answer in tokens. `None` sends no `max_tokens` at all, so the engine writes until the model's context is full.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// Ask the model to show its thinking before the answer. `None` asks for it (the default): a model whose chat template has
+    /// no such switch simply ignores the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
+}
+
+/// How much of the line the downloader uses. A field left empty keeps the downloader's default.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DownloadSettings {
+    /// Files fetched at the same time. `None` = 2 (`plinth_runtime::download::DEFAULT_PARALLEL_FILES`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_files: Option<u32>,
+    /// `Range` requests per file. `None` = 4 (`plinth_runtime::download::DEFAULT_CHUNK_CONCURRENCY`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range_requests: Option<u32>,
+}
 
 /// Remote gateway access (ADR 0002, "Gateway"). Everything defaults to the safe value: off,
 /// loopback only, a key needed for every request once it is on, management API not reachable
@@ -631,6 +683,54 @@ impl SettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rows 41 and 42: the chat's reply length and thinking are settings, and leaving them empty keeps the engine's own
+    /// behaviour (no `max_tokens`, thinking asked for).
+    #[test]
+    fn the_chat_settings_default_to_the_engine_deciding() {
+        let mut s = Settings::default();
+        assert_eq!(s.chat.max_tokens, None, "no limit from Plinth");
+        assert_eq!(s.chat.thinking, None, "unset means ask for thinking (the default the audit asks for)");
+        assert!(s.validate().is_ok());
+        // a settings file written before these fields still loads and gets the same defaults
+        let old: Settings = serde_json::from_str(r#"{"gateway_port": 17999}"#).unwrap();
+        assert_eq!((old.chat.max_tokens, old.chat.thinking), (None, None));
+        assert_eq!((old.downloads.parallel_files, old.downloads.range_requests), (None, None));
+        // a number is kept, an empty file is written without the keys at all
+        let mut s = Settings::default();
+        s.chat.max_tokens = Some(4096);
+        s.chat.thinking = Some(false);
+        s.validate().unwrap();
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["chat"]["max_tokens"], 4096);
+        assert_eq!(json["chat"]["thinking"], false);
+        let empty = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(empty["chat"], serde_json::json!({}), "empty means the default, so nothing is written");
+    }
+
+    #[test]
+    fn a_reply_length_outside_one_to_the_maximum_is_refused() {
+        for bad in [0, MAX_CHAT_TOKENS + 1] {
+            let mut s = Settings::default();
+            s.chat.max_tokens = Some(bad);
+            assert!(s.validate().is_err(), "{bad}");
+        }
+        let mut s = Settings::default();
+        s.chat.max_tokens = Some(MAX_CHAT_TOKENS);
+        assert!(s.validate().is_ok());
+    }
+
+    /// Row 73: a remote client may send the image a local client can (64 MiB), and the 1 to 1024 MiB range is unchanged.
+    #[test]
+    fn the_remote_body_default_is_sixty_four_mib_within_the_same_range() {
+        assert_eq!(DEFAULT_REMOTE_MAX_BODY_MIB, 64);
+        assert_eq!(RemoteSettings::default().max_body_mib, 64);
+        for (v, ok) in [(0, false), (1, true), (64, true), (1024, true), (1025, false)] {
+            let mut s = Settings::default();
+            s.remote.max_body_mib = v;
+            assert_eq!(s.validate().is_ok(), ok, "{v}");
+        }
+    }
 
     #[test]
     fn the_cli_defaults_follow_the_saved_library_and_bind() {

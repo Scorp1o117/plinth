@@ -261,10 +261,12 @@ The fields below are the ones to rely on; more may be added, none will be rename
 
 These hold for every command and cannot be switched off from the command line.
 
-- **`PLINTH_MAX_NEW_BYTES`** is a hard cap on new bytes the library may add (a plain number of bytes such as `5000000000`; `5GB` is rejected, never read as "no limit"). A download,
+- **`PLINTH_MAX_NEW_BYTES`** is a hard cap on new bytes one library may add, counted over all its runs (a plain number of bytes such as `5000000000`; `5GB` is rejected, never read as "no limit"). A download,
   an engine install or update, or a conversion that would pass it is refused before it starts (exit 2, `budget_exceeded`).
-  `--dry-run` shows `guards.budget` with what is left.
-- **Free space.** A write needs its size plus a reserve (1 GiB, from settings) free on the drive. `--dry-run` reports it
+  The desktop app reads the same number with the same meaning, from `<library>/.budget.json`. Bytes Plinth deletes itself (a
+  cleanup, a failed step) are given back; bytes deleted in Explorer are not, so a refusal says to delete that ledger file to
+  start a new budget. `--dry-run` shows `guards.budget` with what is left.
+- **Free space.** A write needs its size plus a reserve (512 MiB) free on the drive. `--dry-run` reports it
   as `guards.disk`.
 - **Never converts by itself.** Only `engine prepare` converts, and only when you run it. `run`, `serve` and
   `quickstart` never start a conversion. The one exception is PolyStrata's tokenizer (about 14 MB, a few seconds), which that engine makes again at its first start after an update. A restart after an engine update starts no other conversion. Every conversion runs under the memory limits in [conversion-memory.md](conversion-memory.md).

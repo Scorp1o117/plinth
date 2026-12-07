@@ -161,7 +161,7 @@ so `MetricsStatus` also reports the wall time spent inside the sampler (`overhea
 Off by default. Settings are `plinth_runtime::settings::RemoteSettings` (`Settings.remote`):
 `enabled`, `listen` (`127.0.0.1`, `0.0.0.0` or the address of one local adapter), `access_key`,
 `loopback_exempt` (default false), `management_remote` (default false), `management_key`,
-`max_body_mib` (16), `auth_failures_per_minute` (10). The port is the existing `gateway_port`.
+`max_body_mib` (64), `auth_failures_per_minute` (10). The port is the existing `gateway_port`.
 `Settings::enable_remote(listen)` generates the key the first time (32 random bytes from the
 operating system, base64url, 43 characters) and returns whether it did, so the settings page can
 show it once. Keys are hidden from `Debug`, never logged, and never in an error message.

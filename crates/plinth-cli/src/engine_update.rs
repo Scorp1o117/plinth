@@ -214,7 +214,7 @@ fn parse_backend(b: &str) -> Res<Backend> {
 fn update_dry_run(a: &UpdateArgs, id: EngineId, u: &Updater) -> Res<u8> {
     let info = u.check(id, a.refresh);
     let would_write = if info.update_available { info.download_bytes.unwrap_or(0) } else { 0 };
-    let guards = out::guards(a.lib.library()?.root(), would_write, 1 << 30)?;
+    let guards = out::guards(a.lib.library()?.root(), would_write, crate::engines::DOWNLOAD_RESERVE)?;
     let guards_ok = guards["ok"].as_bool().unwrap_or(true);
     let ok = guards_ok && info.problem.is_none();
     if out::json() {

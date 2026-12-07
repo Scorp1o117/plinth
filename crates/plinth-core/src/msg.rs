@@ -271,7 +271,7 @@ codes! {
     QengNeedsConvert = "qeng_needs_convert" ["engine", "size", "drive", "free"] WhatWhy;
     ProgressInstallCancelled = "progress_install_cancelled" [] Text;
 
-    GuardStopped = "guard_stopped" ["written"] WhatWhy;
+    GuardStopped = "guard_stopped" ["written", "ledger"] WhatWhy;
     PlanUnknownEngine = "plan_unknown_engine" ["engine"] Text;
     PlanNoComplete = "plan_no_complete" [] Text;
     PlanUnsupported = "plan_unsupported" [] Text;
@@ -446,7 +446,7 @@ codes! {
     AppUpdateReady = "app_update_ready" [] Text;
     AppUpdateEndpointHttps = "app_update_endpoint_https" [] Text;
 
-    GuardRefused = "guard_refused" ["size", "limit"] WhatWhy;
+    GuardRefused = "guard_refused" ["size", "limit", "used", "remaining", "ledger"] WhatWhy;
     GuardConfirmNeeded = "guard_confirm_needed" ["download", "write", "path"] WhatWhy;
     GuardReasonDownload = "guard_reason_download" ["size"] Text;
     GuardReasonWrite = "guard_reason_write" ["size"] Text;

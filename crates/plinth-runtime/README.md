@@ -56,15 +56,15 @@ let outcome = handle.wait().await?;
 
 1. **Dedup first.** With `expected_sha256` known and the blob in the store, nothing is downloaded;
    the file is only linked under `models/` (`AlreadyInStore`, event state `skipped`).
-2. **Space check before allocation**: `size - already allocated + space_reserve_bytes` against the
+2. **Space check before allocation**: `size - already allocated + space_reserve_bytes` (512 MiB) against the
    volume of `downloads/`. Refused with `InsufficientSpace`, no file is created.
 3. `downloads/<key>-<name>.part` is preallocated at full size. `<name>.part.json` holds the chunk
    table (bytes written per chunk), the expected hash and the endpoint. It is saved atomically at
    most once per second, after every round and on pause. A crash loses at most about a second
    of progress; bytes are only counted after they were written.
 4. Chunks (16 MiB, raised so a file has at most 4096) are fetched with `Range` by at most
-   `chunk_concurrency` (4) workers per file; at most `max_parallel_files` (2) files run at once. A
-   paused file releases its slot.
+   `chunk_concurrency` (4, setting `downloads.range_requests`) workers per file; at most `max_parallel_files` (2, setting
+   `downloads.parallel_files`) files run at once. A paused file releases its slot.
 5. SHA-256 runs **in order over the contiguous written prefix while the download continues**
    (reads the `.part` file back, mostly from the page cache). After a restart it re-reads the
    already downloaded prefix once.

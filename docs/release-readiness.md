@@ -79,7 +79,7 @@ The review found 89 distinct repositories in the two top-50 lists, of which 50 h
 the generator stopped after 50 entries. Fixed in `114e7b4`:
 
 - `--top N` means N from each list (trending and most downloaded). The union is read, and every repository gets an entry or a failure or skip record with the reason.
-- `plinth hub catalog` fails if a listed repository has no result. A read limit (`--max-mb`, default 50 MB) turns unread repositories into failure records and sets
+- `plinth hub catalog` fails if a listed repository has no result. A read limit (`--max-mb`, default 200 MB) turns unread repositories into failure records and sets
   `stats.stopped_by_budget`. Headers only, about 68 KB per repository.
 - Snapshot: `crates/plinth-hub/data/catalog.json`, generated 2026-12-06 (UTC, `generated_date`). The lists gave **91** distinct repositories that day (89 on the review's date).
   **68** have an entry, **23** have a failure record (non-chat or unknown architecture, incomplete split, safetensors only, no weights, Strata native packs, four repositories that

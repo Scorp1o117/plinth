@@ -367,7 +367,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode: Str
             }
         }
         if ctl.guard_hit.load(Ordering::SeqCst) {
-            let msg = Coded::new(Code::GuardStopped).with("written", ctl.written.load(Ordering::SeqCst));
+            let msg = Coded::new(Code::GuardStopped).with("written", ctl.written.load(Ordering::SeqCst)).with("ledger", guard::ledger_label(&plan.library_root));
             app.log(&h, "warn", "prepare", msg.english());
             ev_err(&h, &task, "download", &UiErr::new(msg, &[OPEN_LOGS]));
             return;

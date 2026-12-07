@@ -42,7 +42,9 @@ use crate::types::{EngineId, LaunchOptions, MmprojChoice, PresetId};
 pub const SCHEMA: u32 = 1;
 pub const FILE_NAME: &str = "plinth.model.json";
 pub const MAX_PROFILES: usize = 32;
-pub const MAX_NAME_CHARS: usize = 48;
+/// A name like "long context, 32k, q8 cache, 2 cards" is 38 characters and a model name prefix pushes past 48, so the cap is
+/// 96: long enough for a descriptive name, short enough for a picker.
+pub const MAX_NAME_CHARS: usize = 96;
 
 /// May the gateway start this model when a request asks for it?
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -453,6 +455,20 @@ mod tests {
     const M: &str = "o/r/main/m-Q4_K_M.gguf";
 
     #[test]
+    fn a_descriptive_profile_name_is_accepted_up_to_96_characters() {
+        let (d, lib) = lib_with(&[M]);
+        let s = ModelStore::new(&lib);
+        let name = "long context, 32k, q8 cache, 2 cards, draft model on, keep the whole chat";
+        assert!(name.chars().count() > 48 && name.chars().count() <= MAX_NAME_CHARS, "the example must be longer than the old 48");
+        s.save_profile(M, LaunchProfile::new(name)).unwrap();
+        assert_eq!(s.get(M).unwrap().profiles[0].name, name);
+        assert!(s.save_profile(M, LaunchProfile::new("x".repeat(MAX_NAME_CHARS + 1))).is_err());
+        let exact = "y".repeat(MAX_NAME_CHARS);
+        s.save_profile(M, LaunchProfile::new(&exact)).unwrap();
+        assert!(d.path().join("models/o/r/main").join(FILE_NAME).exists());
+    }
+
+    #[test]
     fn nothing_saved_means_deny_automatic_projector_and_no_profiles() {
         let (_d, lib) = lib_with(&[M]);
         let m = ModelStore::new(&lib).get(M).unwrap();
@@ -507,7 +523,7 @@ mod tests {
         let s = ModelStore::new(&lib);
         let file = d.path().join("models/o/r/main").join(FILE_NAME);
         let mut cases: Vec<LaunchProfile> = vec![];
-        for name in ["", " pad", "x".repeat(49).as_str(), "tab\there"] {
+        for name in ["", " pad", "x".repeat(97).as_str(), "tab\there"] {
             cases.push(LaunchProfile::new(name));
         }
         let mut p = LaunchProfile::new("ctx");

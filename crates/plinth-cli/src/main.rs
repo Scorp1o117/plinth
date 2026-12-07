@@ -149,7 +149,7 @@ enum CasCommand {
         #[arg(long)]
         allow_copy: bool,
         /// Free space that must remain after a fallback copy, in bytes.
-        #[arg(long, default_value_t = 1u64 << 30)]
+        #[arg(long, default_value_t = plinth_core::cas::DEFAULT_COPY_RESERVE)]
         copy_reserve: u64,
         /// Fail unless the (single) file has this SHA-256.
         #[arg(long)]

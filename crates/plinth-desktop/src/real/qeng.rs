@@ -371,9 +371,11 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, si
     a.install(&BuildRef { engine: id, version: build_version(id).into(), backend: Backend::Cuda13 }, sink)
 }
 
-/// Watches what the run writes. Past `PLINTH_MAX_NEW_BYTES` it cancels the task and says why. `engines/` is not watched:
-/// an engine build is usually hardlinked from an existing one (no new bytes, but the file sizes would be counted); the runtime
-/// budget (`.budget.json`) and `downloads/` cover the engine downloads.
+/// Watches what the run writes. Past the room the library has left under `PLINTH_MAX_NEW_BYTES` it cancels the task and says
+/// why. `engines/` is not watched: an engine build is usually hardlinked from an existing one (no new bytes, but the file sizes
+/// would be counted); the runtime budget (`.budget.json`) and `downloads/` cover the engine downloads.
+/// The limit is the library's total over all runs, so the room is what the ledger left when the run started: this run's growth
+/// is held to that, which is the same rule `plinth_runtime::budget` applies to every step.
 /// The watchdog stops with the guard that holds it.
 pub struct Watch(tokio::task::JoinHandle<()>);
 impl Drop for Watch {
@@ -385,6 +387,9 @@ impl Drop for Watch {
 pub fn spawn_watchdog(root: PathBuf, ctl: Arc<TaskCtl>) -> Watch {
     Watch(tokio::spawn(async move {
         let Some(cap) = guard::max_new_bytes() else { return };
+        let ledger = plinth_runtime::budget::Budget::new(&root, cap);
+        // No limit left at all (an earlier run used it): any new byte stops the run, which is what the limit says.
+        let room = ledger.remaining().unwrap_or(0);
         let dirs: Vec<PathBuf> = ["downloads", "components", "derived"].iter().map(|d| root.join(d)).collect();
         let base: u64 = {
             let ds = dirs.clone();
@@ -396,7 +401,7 @@ pub fn spawn_watchdog(root: PathBuf, ctl: Arc<TaskCtl>) -> Watch {
             let now: u64 = tokio::task::spawn_blocking(move || ds.iter().map(|d| guard::dir_bytes(d)).sum()).await.unwrap_or(0);
             let grown = now.saturating_sub(base);
             ctl.written.store(grown, Ordering::SeqCst);
-            if grown > cap {
+            if grown > room {
                 ctl.guard_hit.store(true, Ordering::SeqCst);
                 ctl.cancelled.store(true, Ordering::SeqCst);
                 return;
@@ -459,7 +464,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let stopped = |ctl: &TaskCtl| ctl.cancelled.load(Ordering::SeqCst);
     match ins {
         Ok(Ok(_)) => {}
-        Ok(Err(plinth_engines::Error::Cancelled)) => return end_cancelled(&app, &h, &task, "download", &ctl),
+        Ok(Err(plinth_engines::Error::Cancelled)) => return end_cancelled(&app, &h, &root, &task, "download", &ctl),
         Ok(Err(e)) => {
             let u = errors::from_engines(&e);
             app.log(&h, "error", "engines", format!("Installing {name} failed: {e}"));
@@ -472,7 +477,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         }
     }
     if stopped(&ctl) {
-        return end_cancelled(&app, &h, &task, "download", &ctl);
+        return end_cancelled(&app, &h, &root, &task, "download", &ctl);
     }
     ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": mp(Code::QengReady, &[("name", json!(name))]) }));
     // the same files as were approved, now that the engine is installed (the first install takes a while, and it is no reason
@@ -534,7 +539,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         .await;
         match res {
             Ok(Ok(())) => ev(&h, &task, "convert", "done", json!({ "pct": 1.0, "message": m(Code::QengConvertDone) })),
-            Ok(Err(plinth_engines::Error::Cancelled)) => return end_cancelled(&app, &h, &task, "convert", &ctl),
+            Ok(Err(plinth_engines::Error::Cancelled)) => return end_cancelled(&app, &h, &root, &task, "convert", &ctl),
             Ok(Err(e)) => {
                 app.log(&h, "error", "prepare", format!("Conversion failed: {e}"));
                 ev_err(&h, &task, "convert", &errors::from_engines(&e));
@@ -573,10 +578,10 @@ async fn held(root: &Path, model_path: &Path, approved: &plinth_engines::types::
     tokio::task::spawn_blocking(move || hold_to_approved(&r, &p, Some(&a))).await.map_err(|e| ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]))?
 }
 
-fn end_cancelled(app: &Arc<App>, h: &AppHandle, task: &str, step: &str, ctl: &TaskCtl) {
+fn end_cancelled(app: &Arc<App>, h: &AppHandle, root: &Path, task: &str, step: &str, ctl: &TaskCtl) {
     if ctl.guard_hit.load(Ordering::SeqCst) {
         let w = ctl.written.load(Ordering::SeqCst);
-        let c = Coded::new(Code::GuardStopped).with("written", w);
+        let c = Coded::new(Code::GuardStopped).with("written", w).with("ledger", guard::ledger_label(root));
         app.log(h, "warn", "prepare", c.english());
         ev_err(h, task, step, &UiErr::new(c, &[errors::OPEN_LOGS]));
     } else {
@@ -645,7 +650,7 @@ pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBu
         }
         Ok(Err(plinth_engines::Error::Cancelled)) => {
             if ctl.guard_hit.load(Ordering::SeqCst) {
-                let c = Coded::new(Code::GuardStopped).with("written", ctl.written.load(Ordering::SeqCst));
+                let c = Coded::new(Code::GuardStopped).with("written", ctl.written.load(Ordering::SeqCst)).with("ledger", guard::ledger_label(&root));
                 app.log(&h, "warn", "engines", c.english());
                 eev_err(&h, &task, &UiErr::new(c, &[errors::OPEN_LOGS]));
             } else {

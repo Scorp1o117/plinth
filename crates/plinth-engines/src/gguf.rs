@@ -68,7 +68,9 @@ impl GgufFacts {
     }
 }
 
-const MAX_STRING: u64 = 64 << 20;
+/// One metadata string may be this long. One value with the hub readers (`plinth_hub::remote::GGUF_WINDOW_CAP` and
+/// `plinth_hub::gguf`'s own cap): a smaller value here refused files the hub had already offered.
+const MAX_STRING: u64 = 256 << 20;
 const MAX_TENSORS: u64 = 1_000_000;
 
 struct R<'a> {
