@@ -1275,6 +1275,7 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
         "dry_run": true, "writes_nothing": true, "model": model, "engine": engine.as_str(), "preset": p.preset.as_str(), "warnings": p.warnings, "notices": p.notices,
         "hardware": p.hw_preview.as_ref().map(|h| json!({
             "preview": true, "started_a_program": false, "gpu_read": h.gpu_read,
+            "nvml_path": h.nvml_path.as_ref().map(|p| p.display().to_string()),
             "gpus": h.facts.gpus, "ram_total_bytes": h.facts.ram_total_bytes, "ram_free_bytes": h.facts.ram_free_bytes,
             "unknown": h.unknown, "probed_by_a_real_start": [plinth_engines::NVIDIA_SMI_QUERY],
         })),
@@ -1356,9 +1357,15 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
     // Say plainly that no program was started for the hardware either, and which facts that left out (and what a real start runs for them).
     if let Some(h) = &p.hw_preview {
         let read = match (h.gpu_read, h.facts.gpus.is_empty()) {
-            (true, true) => "the memory, and the graphics card (NVIDIA's driver library reports none on this PC)",
-            (true, false) => "the memory and the graphics card, through NVIDIA's driver library in this process",
-            (false, _) => "the memory",
+            (true, true) => format!(
+                "the memory, and the graphics card (NVIDIA's driver library {} reports none on this PC)",
+                h.nvml_path.as_ref().map_or("?".into(), |p| p.display().to_string())
+            ),
+            (true, false) => format!(
+                "the memory and the graphics card, through NVIDIA's driver library in this process ({})",
+                h.nvml_path.as_ref().map_or("?".into(), |p| p.display().to_string())
+            ),
+            (false, _) => "the memory".to_string(),
         };
         println!("  hardware in a preview: read {read}; no program was started");
         for u in &unknown {

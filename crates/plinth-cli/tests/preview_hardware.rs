@@ -7,6 +7,13 @@
 //! next to itself whenever it is started. A real command (`plinth engine list`) starts it — the control: the marker appears and the card
 //! it prints is read — and neither preview spelling, with or without `--json`, may. `harness = false`, so the file has its own `main`; no
 //! NVIDIA card and no model are needed, and no build is run.
+//!
+//! The second half is the review after that finding: the card comes from NVML, a library in the preview's own process, and a library loaded
+//! by its bare name is searched for in the application's folder before the system folders (and in the working directory too, on a process
+//! whose DLL search is not restricted) — so a file named `nvml.dll` there would run code inside a preview. This test puts a valid DLL that
+//! is not NVML in both places (next to `plinth.exe`, and in the working directory the previews run in) and checks that a preview's answer
+//! is exactly what it was without them: the same card from a full path outside both folders, or the same "unknown" branch on a PC without
+//! the driver.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -95,6 +102,112 @@ fn run() {
     assert_eq!(tree(&r), before, "the previews changed the files on disk");
     assert!(!lib.exists(), "the library folder was not created");
     println!("test a_preview_reads_the_hardware_without_starting_a_program ... ok");
+
+    nvml_from_the_drivers_own_folders(&r, &plinth, &model, &ext, &app_data);
+}
+
+/// A file named `nvml.dll` in the application's folder and in the working directory must change nothing: the library is loaded by full path
+/// from the driver's folders, never by a name the loader searches for. The file is a valid DLL that has no NVML in it (a copy of the
+/// system's `version.dll`), which is what makes the fixture dangerous: the loader takes a valid DLL next to the program before anything
+/// else, and a loader that took this one would read no card from it — which the preview's answer would show. `--dry-run` and
+/// `--print-only`, with and without `--json`, must read the same hardware they read before the files were there, and write nothing.
+fn nvml_from_the_drivers_own_folders(r: &Path, plinth: &Path, model: &Path, ext: &Path, app_data: &Path) {
+    let cwd = r.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let lib = r.join("lib-nvml");
+    let app = plinth.parent().unwrap().to_path_buf();
+    // the answer without either file, from the same working directory
+    let base = preview_json(plinth, model, ext, &lib, "--dry-run", &cwd, app_data);
+    let base = &base["hardware"];
+    let version = Path::new(&std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32").join("version.dll");
+    let not_nvml = || match std::fs::read(&version) {
+        Ok(b) => b,
+        // no `version.dll` (no Windows install without one, but a test may not depend on it): a file that is not a DLL at all
+        Err(_) => b"not a DLL: a preview must not load this\n".to_vec(),
+    };
+    // the working directory of every preview here
+    let fake_cwd = cwd.join("nvml.dll");
+    std::fs::write(&fake_cwd, not_nvml()).unwrap();
+    let fake_cwd_bytes = std::fs::read(&fake_cwd).unwrap();
+    check_previews(r, plinth, model, ext, &lib, &cwd, app_data, base, &app, "in the working directory");
+    // and next to the program: the folder the loader searches before all others
+    let fake_app = app.join("nvml.dll");
+    std::fs::write(&fake_app, not_nvml()).unwrap();
+    let fake_app_bytes = std::fs::read(&fake_app).unwrap();
+    check_previews(r, plinth, model, ext, &lib, &cwd, app_data, base, &app, "next to the program and in the working directory");
+    assert_eq!(std::fs::read(&fake_app).unwrap(), fake_app_bytes, "the file next to plinth was not touched");
+    assert_eq!(std::fs::read(&fake_cwd).unwrap(), fake_cwd_bytes, "the file in the working directory was not touched");
+    println!("test a_file_named_nvml_dll_beside_the_program_is_never_loaded ... ok");
+}
+
+/// Both spellings of the preview, with and without `--json`, read exactly the hardware they read before the files named `nvml.dll` were
+/// placed (in the place the caller names): the card and the full path it was read from, or the unknown branch — and nothing is started or
+/// written.
+fn check_previews(
+    r: &Path,
+    plinth: &Path,
+    model: &Path,
+    ext: &Path,
+    lib: &Path,
+    cwd: &Path,
+    app_data: &Path,
+    base: &Value,
+    app: &Path,
+    where_: &str,
+) {
+    let before = tree(r);
+    for flag in ["--dry-run", "--print-only"] {
+        let v = preview_json(plinth, model, ext, lib, flag, cwd, app_data);
+        let hw = &v["hardware"];
+        assert_eq!(hw["gpu_read"], base["gpu_read"], "{flag} ({where_}): whether a card was read changed: {v}");
+        assert_eq!(stable(hw), stable(base), "{flag} ({where_}): the hardware a preview reports changed: {v}");
+        let unknown = hw["unknown"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        match hw["nvml_path"].as_str() {
+            Some(p) => {
+                let p = Path::new(p);
+                assert!(p.is_absolute(), "{flag} ({where_}): the library is named by its full path: {}", p.display());
+                assert_eq!(p.file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "nvml.dll", "{flag} ({where_}): {}", p.display());
+                assert!(!p.starts_with(app), "{flag} ({where_}): the library was taken from the application's folder: {}", p.display());
+                assert!(!p.starts_with(cwd) && !p.starts_with(r), "{flag} ({where_}): the library was taken from a fixture folder: {}", p.display());
+                assert_eq!(hw["gpu_read"], true, "{flag} ({where_}): a library is named exactly when it answered: {v}");
+            }
+            None => {
+                assert_eq!(hw["gpu_read"], false, "{flag} ({where_}): no library answered, so none is named: {v}");
+                assert!(unknown.contains("nvidia-smi") && unknown.contains("starts no program"), "{flag} ({where_}): the unknown branch names the probe that reads the card: {hw}");
+            }
+        }
+        let text = preview_text(plinth, model, ext, lib, flag, cwd, app_data);
+        assert!(text.contains("hardware in a preview") && text.contains("no program was started"), "{flag} ({where_}): {text}");
+        if let Some(p) = hw["nvml_path"].as_str() {
+            assert!(text.contains(p), "{flag} ({where_}): the text names the library it read the card from ({p}): {text}");
+        }
+        assert_no_program_was_run(app, ext, flag);
+    }
+    assert_eq!(tree(r), before, "{where_}: the previews changed the files on disk");
+    assert!(!lib.exists(), "{where_}: the library folder was not created");
+}
+
+/// The parts of the hardware block that do not change from run to run: which library answered, the card, and whether one was read.
+fn stable(hw: &Value) -> Value {
+    serde_json::json!({
+        "gpu_read": hw["gpu_read"],
+        "nvml_path": hw["nvml_path"],
+        "gpus": hw["gpus"].as_array().map(|a| a.iter().map(|g| g["name"].clone()).collect::<Vec<_>>()),
+        "unknown": hw["unknown"],
+        "probed_by_a_real_start": hw["probed_by_a_real_start"],
+    })
+}
+
+fn preview_json(plinth: &Path, model: &Path, ext: &Path, lib: &Path, flag: &str, cwd: &Path, app_data: &Path) -> Value {
+    let out = output_in(plinth, &["run", model.to_str().unwrap(), "--engine", "llama_cpp", "--scan", ext.to_str().unwrap(), flag, "--json", "--library", lib.to_str().unwrap()], app_data, Some(cwd));
+    assert_eq!(out.status.code(), Some(0), "{flag} --json: {}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{flag} --json is not one JSON object ({e}): {:?}", String::from_utf8_lossy(&out.stdout)))
+}
+
+fn preview_text(plinth: &Path, model: &Path, ext: &Path, lib: &Path, flag: &str, cwd: &Path, app_data: &Path) -> String {
+    let out = output_in(plinth, &["run", model.to_str().unwrap(), "--engine", "llama_cpp", "--scan", ext.to_str().unwrap(), flag, "--library", lib.to_str().unwrap()], app_data, Some(cwd));
+    assert_eq!(out.status.code(), Some(0), "{flag}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn assert_no_program_was_run(app: &Path, ext: &Path, flag: &str) {
@@ -110,8 +223,15 @@ fn clear_markers(app: &Path, ext: &Path) {
 }
 
 fn output(plinth: &Path, args: &[&str], app_data: &Path) -> std::process::Output {
+    output_in(plinth, args, app_data, None)
+}
+
+fn output_in(plinth: &Path, args: &[&str], app_data: &Path, cwd: Option<&Path>) -> std::process::Output {
     let mut c = Command::new(plinth);
     c.args(args);
+    if let Some(d) = cwd {
+        c.current_dir(d);
+    }
     for k in ["PLINTH_JSON", "PLINTH_LIBRARY", "PLINTH_MANAGEMENT_KEY", "PLINTH_ENGINE_SCAN", "PLINTH_MAX_NEW_BYTES", "PLINTH_TEST_WIDE_BIND"] {
         c.env_remove(k);
     }

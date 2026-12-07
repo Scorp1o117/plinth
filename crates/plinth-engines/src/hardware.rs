@@ -4,6 +4,8 @@
 //! handful of fields it actually reads, through this small struct. Integration maps
 //! `HardwareProfile` onto it (or replaces it) in one place.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,11 +95,15 @@ impl HardwareFacts {
 
     /// The facts a preview (`plinth run --dry-run`) may use: it starts no program, neither `nvidia-smi` nor anything else. The memory
     /// comes from the operating system's own API, and the graphics card from NVML — the NVIDIA driver's library, which `nvidia-smi`
-    /// itself uses, loaded into this process (the metrics read the same way, see [`crate::metrics`]). What NVML cannot answer is left
-    /// out and named in [`PreviewProbe::unknown`], together with the probe a real start would run; the facts it does hold are the real
-    /// ones, so a preview on a PC whose driver answers NVML shows the command line a real start would use.
+    /// itself uses, loaded into this process by its full path from the driver's own folders and nowhere else (see [`crate::nvml`]; the
+    /// metrics read the same way, see [`crate::metrics`]). What NVML cannot answer is left out and named in [`PreviewProbe::unknown`],
+    /// together with the probe a real start would run; the facts it does hold are the real ones, so a preview on a PC whose driver
+    /// answers NVML shows the command line a real start would use.
     pub fn probe_without_processes() -> PreviewProbe {
-        preview_probe(nvml_gpus())
+        match nvml_gpus() {
+            Some((gpus, path)) => preview_probe(Some(gpus), Some(path)),
+            None => preview_probe(None, None),
+        }
     }
 }
 
@@ -114,14 +120,18 @@ pub struct PreviewProbe {
     pub gpu_read: bool,
     /// The facts a preview left out, in words, and what a real start reads them with: empty when nothing is missing.
     pub unknown: Vec<String>,
+    /// The full path of the library the cards were read from ([`crate::nvml`]): `None` exactly when [`Self::gpu_read`] is `false`.
+    pub nvml_path: Option<PathBuf>,
 }
 
-/// The cards NVIDIA's own library lists, or `None` when it cannot be loaded (no NVIDIA driver on this PC, or not Windows): no program is
-/// started either way. `Some(vec![])` means the driver answered and there is no NVIDIA card.
+/// The cards NVIDIA's own library lists and the path it was loaded from, or `None` when it cannot be loaded (no NVIDIA driver on this PC,
+/// or not Windows): no program is started either way. `Some((vec![], _))` means the driver answered and there is no NVIDIA card.
 #[cfg(windows)]
-fn nvml_gpus() -> Option<Vec<GpuFacts>> {
+fn nvml_gpus() -> Option<(Vec<GpuFacts>, PathBuf)> {
     const MIB: u64 = 1024 * 1024;
-    let nvml = nvml_wrapper::Nvml::init().ok()?;
+    // by full path from the driver's own folders: never the bare name, which the loader resolves through this application's folder before
+    // the system folders
+    let (nvml, path) = crate::nvml::open()?;
     let n = nvml.device_count().ok()?;
     let driver = nvml.sys_driver_version().ok();
     let mut out = Vec::new();
@@ -141,17 +151,17 @@ fn nvml_gpus() -> Option<Vec<GpuFacts>> {
             driver_version: driver.clone(),
         });
     }
-    Some(out)
+    Some((out, path))
 }
 
 #[cfg(not(windows))]
-fn nvml_gpus() -> Option<Vec<GpuFacts>> {
+fn nvml_gpus() -> Option<(Vec<GpuFacts>, PathBuf)> {
     None
 }
 
 /// [`HardwareFacts::probe_without_processes`] with the answer of NVIDIA's library given, so that both outcomes are tested on any PC and
 /// without a card; nothing here starts a program.
-fn preview_probe(gpus: Option<Vec<GpuFacts>>) -> PreviewProbe {
+fn preview_probe(gpus: Option<Vec<GpuFacts>>, nvml_path: Option<PathBuf>) -> PreviewProbe {
     let (total, free) = ram::total_and_free();
     let (gpus, gpu_read, unknown) = match gpus {
         Some(cards) => (cards, true, Vec::new()),
@@ -163,7 +173,13 @@ fn preview_probe(gpus: Option<Vec<GpuFacts>>) -> PreviewProbe {
             )],
         ),
     };
-    PreviewProbe { facts: HardwareFacts { gpus, ram_total_bytes: total, ram_free_bytes: Some(free).filter(|v| *v > 0) }, gpu_read, unknown }
+    debug_assert_eq!(gpu_read, nvml_path.is_some(), "the path is reported exactly when the card was read");
+    PreviewProbe {
+        facts: HardwareFacts { gpus, ram_total_bytes: total, ram_free_bytes: Some(free).filter(|v| *v > 0) },
+        gpu_read,
+        unknown,
+        nvml_path,
+    }
 }
 
 fn probe_nvidia_smi() -> Vec<GpuFacts> {
@@ -237,25 +253,32 @@ mod tests {
         GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: free, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) }
     }
 
+    /// The library a test's card comes from: a path the driver would use, so that the reported path is a real one.
+    fn nvml_path() -> PathBuf {
+        PathBuf::from(r"C:\Windows\System32\nvml.dll")
+    }
+
     #[test]
     fn a_preview_that_could_read_the_card_has_nothing_left_to_probe() {
-        let p = preview_probe(Some(vec![card("NVIDIA GeForce RTX 5070 Ti", Some(15_000))]));
+        let p = preview_probe(Some(vec![card("NVIDIA GeForce RTX 5070 Ti", Some(15_000))]), Some(nvml_path()));
         assert!(p.gpu_read && p.unknown.is_empty(), "nothing is missing, so nothing is named: {p:?}");
         assert_eq!(p.facts.gpus[0].name, "NVIDIA GeForce RTX 5070 Ti");
         assert_eq!(p.facts.primary_gpu().and_then(|g| g.vram_free_mib), Some(15_000));
+        assert_eq!(p.nvml_path, Some(nvml_path()), "the report says which library answered");
     }
 
     #[test]
     fn a_driver_that_lists_no_card_leaves_nothing_unknown() {
         // the driver answered: no NVIDIA card is a fact, not a gap, so a real start is not told apart from this preview
-        let p = preview_probe(Some(vec![]));
+        let p = preview_probe(Some(vec![]), Some(nvml_path()));
         assert!(p.gpu_read && p.unknown.is_empty() && p.facts.gpus.is_empty(), "{p:?}");
     }
 
     #[test]
     fn a_driver_that_did_not_answer_names_the_card_facts_and_the_probe_a_real_start_runs() {
-        let p = preview_probe(None);
+        let p = preview_probe(None, None);
         assert!(!p.gpu_read && p.facts.gpus.is_empty(), "nothing is guessed: {p:?}");
+        assert_eq!(p.nvml_path, None, "no library answered, so none is named");
         let text = p.unknown.join(" ");
         assert!(text.contains("graphics card") && text.contains(NVIDIA_SMI_QUERY), "the gap is named with what fills it: {text}");
         assert!(text.contains("starts no program") && text.contains("finds no card"), "{text}");
