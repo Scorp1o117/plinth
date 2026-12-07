@@ -249,6 +249,10 @@ async fn fit(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Value), Manag
         Ok(a) => a,
         Err(e) => return Ok((200, json!(crate::fit::FitReport::refuse(launch.engine, Code::EngineUnavailable, e.to_string())))),
     };
+    // The saved draft model is looked up only for an engine that reads one (`SideInputs`): a fit for a native engine of a profile whose
+    // draft was meant for llama.cpp is answered normally, while a fit for llama.cpp of a draft that is gone is the 404 it always was.
+    let side = adapter.side_inputs();
+    launch.options.draft_model = crate::modelmeta::resolve_draft(&me.library, launch.draft.as_deref(), side)?;
     let path = launch.model_path.clone();
     let (opts, preset) = (launch.options.clone(), launch.preset);
     let hw = me.hardware().await;

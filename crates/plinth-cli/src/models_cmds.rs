@@ -587,10 +587,15 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
     }
     launch.engine = chosen;
     let report = match lib_args.adapter_for(launch.engine) {
-        Ok(a) => match ModelFiles::from_gguf(&launch.model_path) {
-            Ok(m) => fit::check(&*a.dynamic(), &m, &launch.options, launch.preset, &hw),
-            Err(e) => refused(launch.engine, Code::EstimateUnavailable, e.to_string()),
-        },
+        Ok(a) => {
+            // a saved draft model is looked up only when this engine reads one: the same profile fits on a native engine without it
+            let side = a.dynamic().side_inputs();
+            launch.options.draft_model = modelmeta::resolve_draft(&lib, launch.draft.as_deref(), side).map_err(err)?;
+            match ModelFiles::from_gguf(&launch.model_path) {
+                Ok(m) => fit::check(&*a.dynamic(), &m, &launch.options, launch.preset, &hw),
+                Err(e) => refused(launch.engine, Code::EstimateUnavailable, e.to_string()),
+            }
+        }
         Err(e) => refused(launch.engine, Code::EngineUnavailable, e.to_string()),
     };
     let needs_fn = |id: EngineId| needs.contains(&id);

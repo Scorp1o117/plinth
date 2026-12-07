@@ -526,6 +526,9 @@ impl Management for HostManager {
             let adapter = (me.factory)(launch.engine).map_err(|e| ManageError::new(400, Code::EngineUnavailable, plain(&e)))?;
             // what this engine reads besides the model's weights: the record is resolved for it, so nothing it ignores is locked
             let side = adapter.side_inputs();
+            // The saved draft model is looked up only for an engine that reads one: a profile that names a draft for llama.cpp can be
+            // started with Strata, and a draft that was removed since the profile was saved must not refuse that start.
+            launch.options.draft_model = crate::modelmeta::resolve_draft(&me.library, launch.draft.as_deref(), side)?;
             if me.flight.lock().unwrap().is_some() {
                 return Err(ManageError::new(409, Code::AlreadyLoading, "a model is being loaded for a request; wait for it or stop it first").with("model", ""));
             }
