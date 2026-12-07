@@ -84,7 +84,12 @@ def main() -> int:
 
     layers = int(kv.get("qwen4exp.block_count", 0))
     counts = {"families": 0, "halves": 0, "matched": 0, "missing_in_pack": 0, "byte_mismatch": 0, "row_mismatch": 0}
+    # problems: the pack does not hold what the GGUF holds (a split half is missing or its bytes differ). A pack like that is
+    # refused. warnings: facts about the model that the engine may refuse at start (a layer group, a Q6_K expert type it has no
+    # kernel for). Plinth offers every model with a warning and the engine decides, so these never refuse the pack here; they
+    # are printed so the log shows them.
     problems = []
+    warnings = []
     covered = os.environ.get("PLINTH_COVERED_Q6K_PAIRS")
     if covered is not None:
         # Basalt's expert check: a layer with a Q6_K tensor must be one of these (gate/up/down) pairs; Plinth's requantize step
@@ -97,10 +102,10 @@ def main() -> int:
             layer, gu, down = col[0], col[1], col[2]
             up = col[5] if len(col) > 5 else gu
             if 14 in (gu, up, down) and not (gu == up and (gu, down) in pairs):
-                problems.append(f"layer {layer}: experts are types {gu}/{up}/{down}, which the engine refuses (Q6_K outside its covered pairs)")
+                warnings.append(f"layer {layer}: experts are types {gu}/{up}/{down}, which the engine may refuse (Q6_K outside its covered pairs)")
     interval = int(kv.get("qwen4exp.full_attention_interval", 4))
     if os.environ.get("PLINTH_REQUIRE_WHOLE_GROUPS") == "1" and interval > 0 and layers % interval != 0:
-        problems.append(f"the pack has {layers} layers, not whole groups of {interval}: Basalt v0.7.0 refuses it")
+        warnings.append(f"the pack has {layers} layers, not whole groups of {interval}: Basalt v0.7.0 may refuse it")
     for merged, halves in FAMILIES.items():
         for layer in range(layers):
             name = f"blk.{layer}.{merged}.weight"
@@ -135,7 +140,7 @@ def main() -> int:
             if at != t.shape[1]:
                 counts["row_mismatch"] += 1
                 problems.append(f"{name}: halves cover {at} of {t.shape[1]} rows")
-    print(json.dumps({"pack": PACK, "source": str(SOURCE), "layers": layers, **counts, "problems": problems[:20], "problem_count": len(problems)}, indent=1))
+    print(json.dumps({"pack": PACK, "source": str(SOURCE), "layers": layers, **counts, "problems": problems[:20], "problem_count": len(problems), "warnings": warnings[:20], "warning_count": len(warnings)}, indent=1))
     return 0 if not problems else 1
 
 

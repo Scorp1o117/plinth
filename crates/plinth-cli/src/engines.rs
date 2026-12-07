@@ -229,6 +229,11 @@ pub enum EngineCommand {
         /// Prepare for this installed build (for example v0.7.0) instead of the one Plinth would pick.
         #[arg(long)]
         build: Option<String>,
+        /// The most the conversion may have written in its work folder, in bytes (finished steps of an earlier run count). The
+        /// default is what the plan prints (its estimate plus a small allowance); a run past it stops cleanly, keeps its
+        /// finished steps, and says how much was written. Raise it to continue after such a stop.
+        #[arg(long, value_name = "BYTES")]
+        max_write_bytes: Option<u64>,
     },
 }
 
@@ -535,7 +540,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
         EngineCommand::CheckUpdates(a) => crate::engine_update::check_updates(a),
         EngineCommand::Update(a) => crate::engine_update::update(a),
         EngineCommand::Rollback(a) => crate::engine_update::rollback(a),
-        EngineCommand::Prepare { lib, gguf, engine, plan_only, cancel_after, build } => prepare_cmd(lib, gguf, engine, plan_only, cancel_after, build),
+        EngineCommand::Prepare { lib, gguf, engine, plan_only, cancel_after, build, max_write_bytes } => prepare_cmd(lib, gguf, engine, plan_only, cancel_after, build, max_write_bytes),
     }
 }
 
@@ -713,7 +718,7 @@ fn named_build(installed: &[plinth_engines::InstalledBuild], id: EngineId, versi
 }
 
 /// `plinth engine prepare <gguf> --engine ...`
-fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool, cancel_after: Option<u64>, build: Option<String>) -> Res<u8> {
+fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool, cancel_after: Option<u64>, build: Option<String>, max_write_bytes: Option<u64>) -> Res<u8> {
     let id: EngineId = parse_word(&engine)?;
     if id == EngineId::LlamaCpp {
         return Err(out::usage("llama.cpp reads the GGUF file as it is; there is nothing to prepare"));
@@ -733,7 +738,11 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
         ));
     }
     let opts = LaunchOptions { build: named_build(&a.installed(), id, build.as_deref())?, ..Default::default() };
-    let plan = a.plan(&model, &opts)?;
+    let mut plan = a.plan(&model, &opts)?;
+    // the write cap of the run: what the plan prints (an estimate unless the files are the verified set, and what an earlier,
+    // interrupted run left counts) plus the small allowance for the folder's own files, or the amount given
+    let write_cap = plan.derived.as_ref().filter(|d| d.state == "missing").map(|d| max_write_bytes.unwrap_or(d.needs_bytes.saturating_add(d.written_bytes).saturating_add(plinth_engines::convert::CAP_SLACK)));
+    plan.write_cap = write_cap;
     let as_json = out::json();
     // the guards of the conversion: the free space (plus the margin it keeps) and the disk budget
     let guards = match &plan.derived {
@@ -746,6 +755,7 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
         "steps": plan.steps,
         "derived": plan.derived.as_ref().map(|d| json!({
             "dir": d.dir, "fingerprint": d.fingerprint, "state": d.state.to_string(), "needs_bytes": d.needs_bytes,
+            "needs_exact": d.write_exact, "already_written_bytes": d.written_bytes, "write_cap_bytes": write_cap,
             "margin_bytes": plinth_engines::convert::SPACE_MARGIN, "free_bytes": d.free_bytes,
         })),
         "warnings": plan.warnings,
@@ -761,7 +771,10 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
                 println!("Derived files: {}", d.dir.display());
                 println!("  fingerprint:   {}", d.fingerprint);
                 println!("  state:         {}", d.state);
-                println!("  space needed:  {}  (plus {} left free); free on the library drive: {}", gb(d.needs_bytes), gb(plinth_engines::convert::SPACE_MARGIN), d.free_bytes.map_or("?".into(), gb));
+                println!("  space needed:  {}{}  (plus {} left free); free on the library drive: {}", gb(d.needs_bytes), if d.write_exact { "" } else { " (estimate, an upper bound from the model's own tensors)" }, gb(plinth_engines::convert::SPACE_MARGIN), d.free_bytes.map_or("?".into(), gb));
+                if let Some(cap) = write_cap {
+                    println!("  write cap:     {} (the run stops cleanly past it; --max-write-bytes changes it)", gb(cap));
+                }
             }
             None => println!("Derived files: nothing to convert (already in the library, or the engine reads the model as it is)."),
         }

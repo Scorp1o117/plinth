@@ -54,9 +54,21 @@ pub const PACK_BYTES: u64 = 36_880_329_671;
 /// and the hc8 copies of the drafter's matrices), and the draft vocabulary file of the drafter step.
 const MTP_SECTIONS_BYTES: u64 = 330_000_000;
 const MTP_VOCAB_BYTES: u64 = 424_224;
-/// `convert.py --verify` reports "located N" for the tensors it matched; 754 is what the verified
-/// pack gives (the four split families are covered by the split check).
+/// `convert.py --verify` reports "located N" for the tensors it matched; 754 is what the verified pack gives (the split families
+/// are covered by the split check). It is a floor for the verified file set only: any other file is accepted by what its own
+/// GGUF holds, see [`convert::pack_report_accepted`].
 const MIN_LOCATED_TENSORS: u32 = 754;
+
+/// Whether a tensor name is one of the fused families that the pack stores as two halves (`verify_split.py` checks them).
+fn is_split_family(name: &str) -> bool {
+    name.strip_prefix("blk.").and_then(|r| r.split_once('.')).map(|(_, r)| r.trim_end_matches(".weight")).is_some_and(|f| convert::SPLIT_FAMILIES.contains(&f))
+}
+
+/// How many tensors of the model file are fused split families: the most the pack verifier may report as nowhere in the pack.
+/// A file whose tensor directory cannot be read counts none, so the verifier's report has to account for every tensor.
+fn split_family_tensors(shards: &[PathBuf]) -> u32 {
+    shard_tables(shards).map(|ts| ts.iter().flat_map(|t| &t.tensors).filter(|e| is_split_family(&e.name)).count() as u32).unwrap_or(0)
+}
 /// Equivalence check of the four split tensors (the prototype's `basalt-verify-split.py`).
 const VERIFY_SPLIT_PY: &str = include_str!("verify_split.py");
 /// Plinth's trunk adapter (`sitecustomize.py` of the convert and verify steps): it runs the pinned `convert.py` unchanged and
@@ -448,7 +460,9 @@ impl BasaltAdapter {
         }
         // the Q8_0 down experts are bigger than the Q6_K ones they replace; the drafter adds its three sections
         let src_total: u64 = rq.tensors.iter().map(|t| t.src_bytes).sum();
-        let pack_bytes = PACK_BYTES + rq.side_bytes.saturating_sub(src_total) + if mtp_on { MTP_SECTIONS_BYTES } else { 0 };
+        // the verified file set has the measured pack size; any other file gets the upper bound of its own tensors
+        let base = crate::write_estimate::basalt_pack_bytes(model);
+        let pack_bytes = base.bytes + rq.side_bytes.saturating_sub(src_total) + if mtp_on { MTP_SECTIONS_BYTES } else { 0 };
         let mut steps = vec![
                 step(
                     "convert",
@@ -466,7 +480,9 @@ impl BasaltAdapter {
                     vec![convert_py, "--verify".into(), pack.clone(), "--gguf".into(), shard1.clone()],
                     0,
                     vec![],
-                    Accept::LocatedAtLeast(MIN_LOCATED_TENSORS),
+                    // accepted by the verifier's own report of this file's tensors and its integrity results; the 754 of the
+                    // reference model is a floor only for the verified file set
+                    Accept::PackReport { min_located: if base.exact { MIN_LOCATED_TENSORS } else { 0 }, split_tensors: split_family_tensors(&model.shards) },
                     None,
                     true,
                 ),
@@ -579,6 +595,7 @@ impl BasaltAdapter {
             steps,
             required: vec![PACK_NAME],
             sources: qwen4::conversion_files(&self.library, model),
+            write_exact: base.exact,
         })
     }
 
@@ -1097,7 +1114,7 @@ impl EngineAdapter for BasaltAdapter {
             derived_plan = Some(d);
         }
         steps.push(format!("Start Basalt {} with a generated basalt_config.json.", build.build.version));
-        Ok(PrepPlan { engine: EngineId::Basalt, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan })
+        Ok(PrepPlan { engine: EngineId::Basalt, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None })
     }
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
@@ -1105,7 +1122,7 @@ impl EngineAdapter for BasaltAdapter {
         qwen4::resolve_content(&self.library, &plan.model, sink)?;
         let (mut dir, mut st) = self.pack_status_for(&plan.build, &plan.model)?;
         if matches!(st, Status::Missing) {
-            dir = convert::run(&self.library, &self.pack_job(&plan.build, &plan.model)?, sink)?;
+            dir = convert::run_capped(&self.library, &self.pack_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
             st = self.pack_status_for(&plan.build, &plan.model)?.1;
         }
         let fingerprint = match st {

@@ -191,6 +191,7 @@ impl EngineAdapter for LlamaCppAdapter {
             extra_disk_bytes: 0,
             warnings,
             derived: None,
+            write_cap: None,
         })
     }
 

@@ -40,7 +40,8 @@ const LOGS: &[Next] = &[TRY_AGAIN, OPEN_LOGS];
 pub fn default_next(code: Code) -> Vec<Next> {
     use Code as C;
     let v: &[Next] = match code {
-        C::DiskSpaceLow | C::DiskFull | C::PermissionDenied | C::CopyNoSpace => SPACE,
+        C::DiskSpaceLow | C::DiskFull | C::PermissionDenied | C::CopyNoSpace | C::ConvertSpaceReserveReached => SPACE,
+        C::ConvertWriteCapReached => &[REPREPARE_RETRY, OPEN_LOGS],
         C::AllEndpointsFailed | C::HttpError | C::DownloadHashMismatch | C::DownloadSizeMismatch | C::RemoteChanged | C::EngineDownloadFailed | C::EngineHashMismatch | C::ArchiveUnreadable => RETRY_NET,
         C::IoError => &[CHOOSE_LOCATION, OPEN_LOGS],
         C::SettingsInvalid => &[OPEN_SETTINGS],

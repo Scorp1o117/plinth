@@ -158,6 +158,7 @@ impl PolyStrataAdapter {
     pub fn tokenizer_job(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Job> {
         let env = PyEnv::from_build(build)?;
         let tool = env.tools_dir().join("strata_tokenizer.py").to_string_lossy().into_owned();
+        let tok_est = crate::write_estimate::polystrata_tokenizer_bytes(model);
         Ok(Job {
             engine: EngineId::Polystrata,
             kind: KIND,
@@ -168,7 +169,7 @@ impl PolyStrataAdapter {
                 program: env.python.clone(),
                 args: vec!["-u".into(), tool, "--gguf".into(), model.shards[0].to_string_lossy().into_owned(), "--out".into(), "{work}/tokenizer".into()],
                 env: vec![],
-                est_bytes: 14_000_000,
+                est_bytes: tok_est.bytes,
                 outputs: vec!["tokenizer"],
                 accept: Accept::ExitZero,
                 script: None,
@@ -176,6 +177,7 @@ impl PolyStrataAdapter {
             }],
             required: vec!["tokenizer/tokenizer/tokenizer.json"],
             sources: qwen4::conversion_files(&self.library, model),
+            write_exact: tok_est.exact,
         })
     }
 
@@ -367,7 +369,7 @@ impl EngineAdapter for PolyStrataAdapter {
             derived_plan = Some(d);
         }
         steps.push(format!("Start PolyStrata {} through the PolyStrata control server.", build.build.version));
-        Ok(PrepPlan { engine: EngineId::Polystrata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan })
+        Ok(PrepPlan { engine: EngineId::Polystrata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None })
     }
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
@@ -375,7 +377,7 @@ impl EngineAdapter for PolyStrataAdapter {
         qwen4::resolve_content(&self.library, &plan.model, sink)?;
         let (mut dir, mut st) = self.tokenizer_status_for(&plan.build, &plan.model)?;
         if matches!(st, Status::Missing) {
-            dir = convert::run(&self.library, &self.tokenizer_job(&plan.build, &plan.model)?, sink)?;
+            dir = convert::run_capped(&self.library, &self.tokenizer_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
             st = self.tokenizer_status_for(&plan.build, &plan.model)?.1;
         }
         let fingerprint = match st {

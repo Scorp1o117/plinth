@@ -56,6 +56,7 @@ pub mod supervisor;
 pub mod types;
 pub mod update;
 pub mod vision;
+pub mod write_estimate;
 
 pub use adapter::{EngineAdapter, NoProgress, Progress, ProgressEvent};
 pub use devices::GpuBinding;

@@ -177,7 +177,8 @@ impl StrataAdapter {
     }
 
     /// The conversion that makes the GGUF-derived files from the two shards: the three Strata
-    /// tools in the order the prototype ran them. Sizes are those of the SC117 model.
+    /// tools in the order the prototype ran them. The sizes are measured for the verified file set and upper bounds for any
+    /// other file (see [`crate::write_estimate`]).
     pub fn gguf_job(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Job> {
         let env = PyEnv::from_build(build)?;
         let tool = |n: &str| env.tools_dir().join(n).to_string_lossy().into_owned();
@@ -194,24 +195,27 @@ impl StrataAdapter {
             native: None,
         };
         let shard1 = model.shards[0].to_string_lossy().into_owned();
+        // the verified file set has measured sizes; any other file gets the upper bounds of its own tensors
+        let (est, write_exact) = crate::write_estimate::strata_gguf_steps(model);
         Ok(Job {
             engine: EngineId::Strata,
             kind: GGUF_KIND,
             inputs: self.gguf_inputs_for(build, Some(model))?,
             steps: vec![
-                step("trunk", "Cut the 40-layer trunk out of the GGUF (qwen4_split_gguf.py)", "qwen4_split_gguf.py", &["--gguf", &shard1, "--out", "{work}/trunk40.gguf"], 24_125_226_112, &["trunk40.gguf"]),
-                step("pack", "Pack the dense weights and tokenizer (iq_pack.py)", "iq_pack.py", &["--gguf", "{work}/trunk40.gguf", "--out", "{work}/pack", "--compat-bf16"], 809_652_736, &["pack"]),
+                step("trunk", "Cut the 40-layer trunk out of the GGUF (qwen4_split_gguf.py)", "qwen4_split_gguf.py", &["--gguf", &shard1, "--out", "{work}/trunk40.gguf"], est[0], &["trunk40.gguf"]),
+                step("pack", "Pack the dense weights and tokenizer (iq_pack.py)", "iq_pack.py", &["--gguf", "{work}/trunk40.gguf", "--out", "{work}/pack", "--compat-bf16"], est[1], &["pack"]),
                 step(
                     "profile",
                     "Write the expert profile (make_profile.py)",
                     "make_profile.py",
                     &["--no-base", "--n-layer", "40", "--n-expert", "256", "--out", "{work}/expert-profile.bin"],
-                    81_944,
+                    est[2],
                     &["expert-profile.bin"],
                 ),
             ],
             required: vec!["trunk40.gguf", "expert-profile.bin", "pack/dense.bin", "pack/tokenizer/tokenizer.json"],
             sources: qwen4::conversion_files(&self.library, model),
+            write_exact,
         })
     }
 
@@ -615,7 +619,7 @@ impl EngineAdapter for StrataAdapter {
             }
         }
         steps.push(format!("Start Strata engine {} through its control server.", build.build.version));
-        Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan })
+        Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None })
     }
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
@@ -639,7 +643,7 @@ impl EngineAdapter for StrataAdapter {
                 qwen4::resolve_content(&self.library, &plan.model, sink)?;
                 let (mut dir, mut st) = self.gguf_status_for(&plan.build, &plan.model)?;
                 if matches!(st, Status::Missing) {
-                    dir = convert::run(&self.library, &self.gguf_job(&plan.build, &plan.model)?, sink)?;
+                    dir = convert::run_capped(&self.library, &self.gguf_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
                     st = self.gguf_status_for(&plan.build, &plan.model)?.1;
                 }
                 match st {

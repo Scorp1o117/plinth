@@ -355,6 +355,11 @@ pub struct PrepPlan {
     /// tokenizer, Basalt pack): where they go and what is still to do.
     #[serde(default)]
     pub derived: Option<DerivedPlan>,
+    /// The most the conversion may have written in its work folder, in bytes, earlier runs included: what the user approved,
+    /// set by the caller after `plan` (see [`crate::convert::WriteLimits`]). `None`: no approved amount to hold it to (the free
+    /// space reserve and `PLINTH_MAX_NEW_BYTES` still apply).
+    #[serde(default)]
+    pub write_cap: Option<u64>,
 }
 
 /// The derived files one preparation makes, before it makes them.
@@ -368,6 +373,14 @@ pub struct DerivedPlan {
     pub state: String,
     /// Disk the conversion needs (output size, without the safety margin).
     pub needs_bytes: u64,
+    /// Whether `needs_bytes` is the exact size of what the conversion writes. Only the verified file set has exact sizes; for
+    /// any other file it is a conservative estimate (an upper bound worked out from the file's own tensors).
+    #[serde(default)]
+    pub write_exact: bool,
+    /// What an earlier, interrupted run already left in the work folder (finished steps and their files). It counts toward the
+    /// write cap of the next run.
+    #[serde(default)]
+    pub written_bytes: u64,
     /// Free bytes on the library drive when the plan was made.
     pub free_bytes: Option<u64>,
     /// What will run, in order, in words.

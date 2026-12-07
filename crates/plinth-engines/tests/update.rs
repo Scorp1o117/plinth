@@ -1270,7 +1270,7 @@ impl EngineAdapter for NeedsConversion {
     }
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
         let mut p = self.inner.plan(model, opts)?;
-        p.derived = Some(DerivedPlan { dir: PathBuf::from("derived"), fingerprint: "f".into(), state: "missing".into(), needs_bytes: 1, free_bytes: None, conversion_steps: vec!["convert".into()] });
+        p.derived = Some(DerivedPlan { dir: PathBuf::from("derived"), fingerprint: "f".into(), state: "missing".into(), needs_bytes: 1, write_exact: true, written_bytes: 0, free_bytes: None, conversion_steps: vec!["convert".into()] });
         Ok(p)
     }
     fn prepare(&self, plan: &PrepPlan, sink: &dyn plinth_engines::adapter::Progress) -> Result<Prepared> {

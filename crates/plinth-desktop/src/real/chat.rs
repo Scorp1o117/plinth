@@ -15,13 +15,26 @@ fn done_err(h: &AppHandle, id: &str, e: UiErr) {
     let _ = h.emit("chat://delta", json!({ "id": id, "delta": "", "done": true, "error": e.json() }));
 }
 
+/// Why the chat request was not sent or not answered.
+enum SendError {
+    /// This Windows user has no local token, so the program at the address cannot be told from Plinth. Nothing was sent.
+    NoToken,
+    Peer(plinth_runtime::local_peer::PeerError),
+}
+
+/// The chat request, signed with the local token. Without a token no connection is made at all: the conversation is the user's
+/// content and goes only to a program that proved it is Plinth.
+async fn send(http: &reqwest::Client, origin: &str, token: Option<&plinth_runtime::local_token::LocalToken>, body: &Value) -> Result<reqwest::Response, SendError> {
+    let Some(token) = token else { return Err(SendError::NoToken) };
+    plinth_runtime::local_peer::send_signed(http, origin, token, reqwest::Method::POST, "/v1/chat/completions", Some(body), |rq| rq).await.map_err(SendError::Peer)
+}
+
 pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Value>) {
     let inst = app.instance.lock().unwrap().clone();
     if inst.state != "running" {
         return done_err(&h, &id, ui(Code::ChatNoModel, &[], &[GO_LAUNCH]));
     }
     let addr = app.gateway_addr.lock().unwrap().clone();
-    let url = format!("http://{addr}/v1/chat/completions");
     let body = json!({
         "model": inst.alias,
         "messages": messages,
@@ -33,20 +46,21 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
     let started = Instant::now();
     // The request proves that it comes from this Windows user (the gateway proves the same first) and carries no access key: the
     // gateway admits a valid proof from this PC without one, so a program in the middle finds no key to read. The reply is
-    // streamed as before. Without a token (Credential Manager gave none) it goes out plain, which a gateway that is not in remote
-    // mode answers as well; the key is never sent.
+    // streamed as before. Without a token (Credential Manager gave none) nothing is sent: the conversation is the user's content
+    // and Plinth cannot tell whether the program on that port is Plinth, so it says what is wrong instead (`send` below).
     let origin = format!("http://{addr}");
-    let sent = match super::hub::local_token() {
-        Some(token) => plinth_runtime::local_peer::send_signed(&app.http, &origin, &token, reqwest::Method::POST, "/v1/chat/completions", Some(&body), |rq| rq).await,
-        None => app.http.post(&url).json(&body).send().await.map_err(plinth_runtime::local_peer::PeerError::Transport),
-    };
+    let sent = send(&app.http, &origin, super::hub::local_token().as_ref(), &body).await;
     let resp = match sent {
         Ok(r) => r,
-        Err(plinth_runtime::local_peer::PeerError::Unverified(why)) => {
+        Err(SendError::NoToken) => {
+            app.log(&h, "error", "gateway", "The chat request was not sent: this Windows user has no local Plinth token, so the program at the gateway address cannot be told from Plinth".to_string());
+            return done_err(&h, &id, ui(Code::ChatNoLocalToken, &[], &[OPEN_LOGS, RETRY]));
+        }
+        Err(SendError::Peer(plinth_runtime::local_peer::PeerError::Unverified(why))) => {
             app.log(&h, "error", "gateway", format!("The chat request was not sent: the program at the gateway address did not prove that it is Plinth ({why})"));
             return done_err(&h, &id, ui(Code::LocalPeerUnverified, &[], &[OPEN_LOGS, RETRY]));
         }
-        Err(e) => {
+        Err(SendError::Peer(e)) => {
             app.log(&h, "error", "gateway", format!("The chat request failed: {e}"));
             return done_err(&h, &id, ui(Code::ChatGatewayDown, &[], &[OPEN_LOGS, RETRY]));
         }
@@ -115,4 +129,46 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
     let el = started.elapsed().as_millis() as u64;
     let gen = first.map(|f| f.elapsed().as_secs_f64()).unwrap_or(0.0).max(0.001);
     let _ = h.emit("chat://delta", json!({ "id": id, "delta": "", "done": true, "tokens": total, "tok_s": total as f64 / gen, "vram_mb": vram, "elapsed_ms": el }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A loopback listener that notes whether anything connected to it.
+    fn watched() -> (std::net::TcpListener, String) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", l.local_addr().unwrap());
+        (l, origin)
+    }
+
+    #[tokio::test]
+    async fn without_a_local_token_the_conversation_is_not_sent_anywhere() {
+        let (listener, origin) = watched();
+        let body = json!({ "messages": [{ "role": "user", "content": "my private question" }] });
+        let r = send(&reqwest::Client::new(), &origin, None, &body).await;
+        assert!(matches!(r, Err(SendError::NoToken)), "no token must stop the request before any connection");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let accepted = listener.accept();
+        assert!(matches!(&accepted, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "something connected to the port: {accepted:?}");
+    }
+
+    #[tokio::test]
+    async fn with_a_token_the_request_does_reach_the_port_so_the_check_above_can_fail() {
+        let (listener, origin) = watched();
+        let token = plinth_runtime::local_token::LocalToken::generate().unwrap();
+        let body = json!({ "messages": [] });
+        // nothing answers properly, so the exchange ends in an error; what matters is that the connection was made
+        let _ = send(&reqwest::Client::new(), &origin, Some(&token), &body).await;
+        assert!(listener.accept().is_ok(), "a token must make the request go out");
+    }
+
+    #[test]
+    fn the_refusal_is_a_coded_message_with_nothing_missing_and_the_buttons_to_retry() {
+        let u = ui(Code::ChatNoLocalToken, &[], &[OPEN_LOGS, RETRY]);
+        assert_eq!(u.coded.code, Code::ChatNoLocalToken);
+        assert!(u.coded.missing().is_empty());
+        assert!(u.json()["next"].as_array().unwrap().iter().any(|n| n["action"] == "retry"));
+    }
 }

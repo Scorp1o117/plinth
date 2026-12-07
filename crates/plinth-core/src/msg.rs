@@ -104,6 +104,8 @@ codes! {
     StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file"] WhatWhy;
     ConvertMemoryLimitUnavailable = "convert_memory_limit_unavailable" ["detail"] WhatWhy;
     ConvertMemoryExceeded = "convert_memory_exceeded" ["limit"] WhatWhy;
+    ConvertWriteCapReached = "convert_write_cap_reached" ["written", "cap"] WhatWhy;
+    ConvertSpaceReserveReached = "convert_space_reserve_reached" ["written", "free", "reserve"] WhatWhy;
     StartFailed = "start_failed" ["reason", "detail"] WhatWhy;
     NotEnoughVram = "not_enough_vram" ["needed", "available"] WhatWhy;
     NotEnoughRam = "not_enough_ram" ["needed", "available"] WhatWhy;
@@ -370,6 +372,7 @@ codes! {
     ChatNotReady = "chat_not_ready" [] WhatWhy;
     ChatFailed = "chat_failed" ["status"] WhatWhy;
     ChatInterrupted = "chat_interrupted" [] WhatWhy;
+    ChatNoLocalToken = "chat_no_local_token" [] WhatWhy;
 
     MonitorBadRange = "monitor_bad_range" [] Text;
     MonitorNoRecords = "monitor_no_records" [] Text;

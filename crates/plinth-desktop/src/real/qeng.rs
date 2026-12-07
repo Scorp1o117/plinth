@@ -156,13 +156,23 @@ pub fn model_files(path: &Path) -> Result<ModelFiles, UiErr> {
     r.map_err(|e| errors::from_engines(&e))
 }
 
-/// What the three engines' conversions write, when no build is installed yet and the adapter cannot plan.
-fn estimated_write(id: EngineId, native: bool) -> u64 {
+/// What the conversion of this model is expected to write, when no build is installed yet and the adapter cannot plan: the
+/// verified file set has its measured sizes, any other file the upper bound of its own tensors (never the reference model's
+/// size). The plan made after the install is the one the approval is held to.
+fn estimated_write(id: EngineId, native: bool, model: &ModelFiles) -> u64 {
     match (id, native) {
-        (EngineId::Strata, false) => 24_900_000_000,
-        (EngineId::Basalt, _) => basalt::PACK_BYTES,
-        _ => 15 << 20,
+        (EngineId::Strata, true) => 15 << 20,
+        _ => plinth_engines::write_estimate::preview(id, model).map_or(15 << 20, |e| e.bytes),
     }
+}
+
+/// The most the run may have written in its conversion folder: what the user approved in the plan (the conversion's size, an
+/// estimate unless the files are the verified set), plus what an earlier, interrupted run already left there (it counts too),
+/// plus the allowance for the folder's own small files. The executor stops a run past it.
+pub fn approved_write_cap(plan: &Value) -> u64 {
+    let approved = plan["confirm"]["write_bytes"].as_u64().unwrap_or(0);
+    let held = plan["q4"]["derived"]["written_bytes"].as_u64().unwrap_or(0);
+    approved.saturating_add(held).saturating_add(plinth_engines::convert::CAP_SLACK)
 }
 
 fn existing_builds(a: &dyn EngineAdapter, root: &Path) -> Vec<FoundBuild> {
@@ -235,17 +245,17 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         let plan: PrepPlan = a.plan(&model, &LaunchOptions::default()).map_err(|e| errors::from_engines(&e))?;
         steps = plan.steps.iter().map(|s| json!(s)).collect();
         warnings.extend(plan.warnings.iter().filter(|w| !sup.warnings.contains(w)).map(|w| json!(w)));
-        exact = true;
+        exact = plan.derived.as_ref().is_none_or(|d| d.state == "ready" || d.write_exact);
         if let Some(d) = &plan.derived {
             let need = if d.state == "ready" { 0 } else { d.needs_bytes };
             write_bytes = need;
-                        derived_json = json!({ "dir": d.dir.to_string_lossy(), "fingerprint": d.fingerprint, "state": d.state, "needs_bytes": d.needs_bytes, "free_bytes": d.free_bytes, "steps": d.conversion_steps });
+                        derived_json = json!({ "dir": d.dir.to_string_lossy(), "fingerprint": d.fingerprint, "state": d.state, "needs_bytes": d.needs_bytes, "write_exact": d.write_exact, "written_bytes": d.written_bytes, "free_bytes": d.free_bytes, "steps": d.conversion_steps });
         } else {
             write_bytes = plan.extra_disk_bytes;
         }
     } else {
         warnings.extend(sup.warnings.iter().skip(1).map(|w| json!(w)));
-        write_bytes = estimated_write(id, native);
+        write_bytes = estimated_write(id, native, &model);
         steps.push(if linkable { mp(Code::QengStepInstallLink, &[("engine", json!(label(id)))]) } else { mp(Code::QengStepInstallDl, &[("engine", json!(label(id))), ("size", json!(install_bytes))]) });
         steps.push(m(Code::QengStepSizesApprox));
     }
@@ -367,6 +377,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let hw = app.refresh_hardware().await;
     let facts = engine_facts(&hw);
     let confirmed_write = plan.json["confirm"]["write_bytes"].as_u64().unwrap_or(0);
+    let write_cap = approved_write_cap(&plan.json);
     let _watch = spawn_watchdog(root.clone(), ctl.clone());
     let model_path = match super::library::find_model_path(&root, &plan.repo, &plan.file_label) {
         Some(p) => p,
@@ -446,7 +457,9 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         let res = tokio::task::spawn_blocking(move || -> Result<(), plinth_engines::Error> {
             let a = make(&a2, &r2, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
             let model = model_files(&m2).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-            let plan = a.plan(&model, &LaunchOptions::default())?;
+            let mut plan = a.plan(&model, &LaunchOptions::default())?;
+            // the conversion may not write more than the user approved, whatever its steps estimated
+            plan.write_cap = Some(write_cap);
             let sink = Sink {
                 ctl: c2,
                 f: move |e: &ProgressEvent| {
@@ -658,5 +671,38 @@ mod tests {
         assert!(ram_json(EngineId::Strata, Some(1)).is_null());
         let j = ram_json(EngineId::Polystrata, Some(5_000_000_000));
         assert_eq!((j["need_gb"].as_f64(), j["free_gb"].as_f64(), j["ok"].as_bool()), (Some(12.0), Some(5.0), Some(false)));
+    }
+}
+
+#[cfg(test)]
+mod write_cap_tests {
+    use super::*;
+
+    #[test]
+    fn the_write_cap_is_what_the_user_approved_plus_what_an_interrupted_run_left_plus_the_folders_small_files() {
+        let slack = plinth_engines::convert::CAP_SLACK;
+        // a fresh run: the confirmed amount
+        let fresh = json!({ "confirm": { "write_bytes": 25_000_000_000u64 }, "q4": { "derived": { "written_bytes": 0 } } });
+        assert_eq!(approved_write_cap(&fresh), 25_000_000_000 + slack);
+        // a resumed run: the approval is for what is still to write, and the finished steps already in the folder count too
+        let resumed = json!({ "confirm": { "write_bytes": 800_000_000u64 }, "q4": { "derived": { "written_bytes": 24_125_226_112u64 } } });
+        assert_eq!(approved_write_cap(&resumed), 800_000_000 + 24_125_226_112 + slack);
+        // no conversion in the plan: the cap is the allowance alone
+        assert_eq!(approved_write_cap(&json!({ "confirm": {} })), slack);
+    }
+
+    #[test]
+    fn the_size_before_an_engine_is_installed_comes_from_the_model_not_from_the_reference_model() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("other.gguf");
+        std::fs::write(&f, b"GGUF").unwrap();
+        let m = ModelFiles { name: "other".into(), shards: vec![f], total_bytes: 4, facts: Default::default(), companions: vec![] };
+        let basalt_size = estimated_write(EngineId::Basalt, false, &m);
+        assert_ne!(basalt_size, basalt::PACK_BYTES);
+        assert!(basalt_size < basalt::PACK_BYTES, "a 4-byte file does not need the reference model's 36.9 GB: {basalt_size}");
+        let strata_size = estimated_write(EngineId::Strata, false, &m);
+        assert!(strata_size < 24_900_000_000, "{strata_size}");
+        // a Strata native pack needs only its small tokenizer conversion
+        assert_eq!(estimated_write(EngineId::Strata, true, &m), 15 << 20);
     }
 }

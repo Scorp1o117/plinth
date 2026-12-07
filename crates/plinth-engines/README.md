@@ -469,8 +469,15 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
   folder; the next run cleans it up.
 * Before any step the shards are checked against their pinned SHA-256 (about 6 minutes for 36 GB the
   first time, cached by size and modification time in `derived/.source-verified.json`). A step is
-  accepted by its own rule: exit code 0, `located N` with N at least 754 for `convert.py --verify`,
-  `"problem_count": 0` for `verify_split.py`. The upstream pinned-hash `.bad` checks are not used.
+  accepted by its own rule: exit code 0, the verifier's report for `convert.py --verify` (every tensor of the model's own GGUF is
+  located in the pack or is one of its split families, none differs, no `FAIL` or `sha256 MISMATCH` line; the reference model's
+  754 is the lower bound only for the verified set), `"problem_count": 0` for `verify_split.py` (a layer group or Q6_K input is a
+  `warnings` entry there, not a problem). The upstream pinned-hash `.bad` checks are not used.
+* Write limits: the user approves a write cap (`plinth engine prepare --max-write-bytes`, the desktop's confirmed size plus what an
+  interrupted run left). `run_capped` holds the whole work folder (temp files, finished and resumed steps) to the cap and to a
+  free-space reserve while a step runs, and stops with `ConvertWriteCapReached` / `ConvertSpaceReserveReached`, naming what was
+  written. Finished steps stay; a re-approval resumes. Only the verified set has exact sizes; every other model gets an upper bound
+  from its own tensor table, marked as an estimate (`write_estimate.rs`). `PLINTH_MAX_NEW_BYTES` stays as a global budget on top.
 * Events: `ProgressEvent` with the step label, the percentage and the tool's own last line.
 
 The stamp's inputs include the converter files and the control version. A Plinth-installed Strata

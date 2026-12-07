@@ -20,6 +20,12 @@
 //!   steps still to run is asked for before anything starts, each step asks for its own estimate,
 //!   and while a step runs the size of the work folder is counted every half second: when the real
 //!   total passes the budget the step is ended and its output deleted.
+//! * [`WriteLimits`] hold the run to what the user approved, whatever the sizes the steps estimated: while a step runs (a
+//!   program, or a step of our own that reports its writes) and before each step, the whole work folder is measured, temporary
+//!   files and the finished steps of earlier runs included, against the approved cap and the free space of the drive against a
+//!   reserve. A run past either is stopped cleanly: the program is ended, the step's files are deleted, finished steps stay, and
+//!   a coded error says how much was written and what the cap was. The next plan asks for more than a step had written when it
+//!   was stopped at its cap. The budget above stays as an extra, global ceiling.
 
 use std::fs::File;
 use std::io::Read;
@@ -42,17 +48,133 @@ use crate::types::{DerivedPlan, EngineId};
 
 /// Free space that must remain after the conversion.
 pub const SPACE_MARGIN: u64 = 1_500_000_000;
+/// What a conversion's folder holds beyond the sizes of its steps' outputs: the step scripts, the done markers, the lock file.
+/// A caller that approved `n` bytes of output hands `n + CAP_SLACK` to [`WriteLimits::capped`].
+pub const CAP_SLACK: u64 = 128 << 20;
 const WORK_TOKEN: &str = "{work}";
+
+type FreeProbe = std::sync::Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
+
+/// What a conversion may write, enforced by the executor while the steps run (not only checked once before they start).
+///
+/// * `cap`: the most the work folder may hold, in bytes. It counts everything in the folder, the temporary files a tool leaves
+///   next to its output and the files of steps that finished in an earlier run, so an interrupted run that is started again
+///   does not get a fresh allowance. `None` holds the run to no approved amount.
+/// * `reserve`: the free space that must remain on the drive. A run that would take the drive below it is stopped.
+///
+/// A stop is clean: the program is ended, the files of the step that was running are deleted, the steps that finished stay for
+/// the next run, and the error says how much was written (`convert_write_cap_reached`, `convert_space_reserve_reached`).
+/// `PLINTH_MAX_NEW_BYTES` ([`Budget`]) is a separate, global budget on top of these.
+#[derive(Clone)]
+pub struct WriteLimits {
+    pub cap: Option<u64>,
+    pub reserve: u64,
+    free: Option<FreeProbe>,
+}
+
+impl Default for WriteLimits {
+    fn default() -> Self {
+        WriteLimits { cap: None, reserve: SPACE_MARGIN, free: None }
+    }
+}
+
+impl std::fmt::Debug for WriteLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteLimits").field("cap", &self.cap).field("reserve", &self.reserve).finish()
+    }
+}
+
+impl WriteLimits {
+    /// A cap on the work folder, with the default reserve.
+    pub fn capped(cap: u64) -> Self {
+        WriteLimits { cap: Some(cap), ..Default::default() }
+    }
+
+    pub fn with_cap(mut self, cap: Option<u64>) -> Self {
+        self.cap = cap;
+        self
+    }
+
+    pub fn with_reserve(mut self, reserve: u64) -> Self {
+        self.reserve = reserve;
+        self
+    }
+
+    /// Reads the free space of a drive through `probe` instead of the file system (a test that must not depend on the disk).
+    pub fn with_free_space(mut self, probe: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static) -> Self {
+        self.free = Some(std::sync::Arc::new(probe));
+        self
+    }
+
+    fn free_space(&self, dir: &Path) -> Option<u64> {
+        match &self.free {
+            Some(f) => f(dir),
+            None => fs4::available_space(dir).ok(),
+        }
+    }
+
+    /// `Err` when the folder already holds more than the cap or the drive is below the reserve. `held` is what the folder holds.
+    fn check(&self, work: &Path, held: u64) -> Result<()> {
+        self.check_cap(held)?;
+        if let Some(free) = self.free_space(work) {
+            if free < self.reserve {
+                return Err(space_reserve_reached(held, free, self.reserve));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_cap(&self, held: u64) -> Result<()> {
+        match self.cap {
+            Some(cap) if held > cap => Err(write_cap_reached(held, cap)),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn write_cap_reached(written: u64, cap: u64) -> Error {
+    let mut params = serde_json::Map::new();
+    params.insert("written".into(), written.into());
+    params.insert("cap".into(), cap.into());
+    Error::refused(
+        plinth_core::msg::Code::ConvertWriteCapReached,
+        format!(
+            "The conversion had written {:.2} GB, over the {:.2} GB that was approved. The step that was running was stopped and its files were removed; the steps that had finished are kept, so approving a new amount continues where it stopped.",
+            written as f64 / 1e9,
+            cap as f64 / 1e9
+        ),
+        params,
+    )
+}
+
+fn space_reserve_reached(written: u64, free: u64, reserve: u64) -> Error {
+    let mut params = serde_json::Map::new();
+    params.insert("written".into(), written.into());
+    params.insert("free".into(), free.into());
+    params.insert("reserve".into(), reserve.into());
+    Error::refused(
+        plinth_core::msg::Code::ConvertSpaceReserveReached,
+        format!(
+            "The conversion had written {:.2} GB and the drive was down to {:.2} GB free, less than the {:.2} GB Plinth keeps free. The step that was running was stopped and its files were removed; the steps that had finished are kept.",
+            written as f64 / 1e9,
+            free as f64 / 1e9,
+            reserve as f64 / 1e9
+        ),
+        params,
+    )
+}
 
 /// When a step counts as successful.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accept {
     /// The process exits with code 0.
     ExitZero,
-    /// The output says `located N` with N at least this, whatever the exit code. The Basalt
-    /// verifier reports the tensors it cannot match one by one and exits non-zero for the four
-    /// families that are stored as halves of one source tensor; the split check covers those.
-    LocatedAtLeast(u32),
+    /// The report of the pack verifier (`convert.py --verify`) says the pack matches the model's own GGUF: see
+    /// [`pack_report_accepted`]. The expected tensors come from the verifier's own count of the tensors of that file, not from a
+    /// fixed number. `min_located` is an extra floor that only the verified file set has (754 for it, 0 for any other file);
+    /// `split_tensors` is how many of the file's tensors are stored fused (the four split families, checked byte by byte by the
+    /// split check), the most the verifier may report as nowhere in the pack.
+    PackReport { min_located: u32, split_tensors: u32 },
     /// The output holds `"problem_count": 0`.
     NoProblems,
     /// The process exits with code 0 and says it did its work (`native_step::OK_LINE`): a step of Plinth's own that runs in a
@@ -93,6 +215,15 @@ pub struct NativeCtx<'a> {
     tally: Option<&'a plinth_runtime::budget::Tally>,
     label: &'a str,
     started: Instant,
+    limits: &'a WriteLimits,
+    /// What the work folder held at the last look, and what was reported written since.
+    held: std::sync::Mutex<Held>,
+}
+
+struct Held {
+    base: u64,
+    added: u64,
+    looked: Instant,
 }
 
 impl NativeCtx<'_> {
@@ -109,12 +240,23 @@ impl NativeCtx<'_> {
             message: Some(format!("{} [{}s] {}", self.label, self.started.elapsed().as_secs(), what)),
         });
     }
-    /// Counts bytes just written against the disk budget; an error means the budget is spent and the step has to stop.
+    /// Counts bytes just written against the disk budget and the write limits; an error means the budget is spent or a limit
+    /// is reached and the step has to stop. The folder is measured again every quarter of a second, so the temporary files of
+    /// the step count, and in between the bytes reported here are added to the last measure.
     pub fn wrote(&self, n: u64) -> Result<()> {
-        match self.tally {
-            Some(t) => t.wrote(n).map_err(Error::from),
-            None => Ok(()),
+        if let Some(t) = self.tally {
+            t.wrote(n).map_err(Error::from)?;
         }
+        let mut h = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        if h.looked.elapsed() >= Duration::from_millis(250) {
+            h.base = dir_bytes(self.work);
+            h.added = 0;
+            h.looked = Instant::now();
+            return self.limits.check(self.work, h.base);
+        }
+        h.added = h.added.saturating_add(n);
+        let held = h.base.saturating_add(h.added);
+        self.limits.check_cap(held)
     }
 }
 
@@ -147,6 +289,9 @@ pub struct Job {
     /// Source files that must be the published ones before the first step. A file outside the verified set has no
     /// published hash (`None`): it is checked to exist, and the converter decides whether it can read it.
     pub sources: Vec<(String, PathBuf, Option<Pinned>)>,
+    /// Whether the steps' `est_bytes` are exact sizes. Only the verified file set has them; for any other file they are
+    /// conservative estimates worked out from its own tensors (see [`crate::write_estimate`]) and the plan says so.
+    pub write_exact: bool,
 }
 
 impl Job {
@@ -161,10 +306,27 @@ impl Job {
     pub fn total_bytes(&self) -> u64 {
         self.steps.iter().map(|s| s.est_bytes).sum()
     }
+
+    /// The bytes the steps that are not finished in `partial` still have to write: their estimates, raised for a step that an
+    /// earlier run stopped at its cap after it had already written more than its estimate.
+    fn todo_bytes(&self, partial: &Path) -> u64 {
+        self.steps.iter().filter(|s| !marker(partial, s.name).is_file()).map(|s| est_now(partial, s)).sum()
+    }
 }
 
 fn marker(partial: &Path, step: &str) -> PathBuf {
     partial.join("steps").join(format!("{step}.done"))
+}
+
+/// Where a step that was stopped at the write cap leaves how much it had written by then.
+fn reached(partial: &Path, step: &str) -> PathBuf {
+    partial.join("steps").join(format!("{step}.reached"))
+}
+
+/// A step's estimate for the next run: when an earlier run stopped it at the cap after `r` bytes, it needs more than `r`.
+fn est_now(partial: &Path, s: &Step) -> u64 {
+    let r = std::fs::read_to_string(reached(partial, s.name)).ok().and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
+    s.est_bytes.max(r.saturating_add(r / 4))
 }
 
 /// Steps already finished in the partial folder.
@@ -181,7 +343,7 @@ pub fn plan(lib: &Library, job: &Job) -> Result<DerivedPlan> {
     let (state, needs) = match &st {
         Status::Fresh { .. } => ("ready", 0),
         Status::Stale { .. } => ("stale", 0),
-        Status::Missing => ("missing", job.steps.iter().filter(|s| !done.contains(&s.name)).map(|s| s.est_bytes).sum()),
+        Status::Missing => ("missing", job.todo_bytes(&partial)),
     };
     let mut steps: Vec<String> = job
         .steps
@@ -202,7 +364,8 @@ pub fn plan(lib: &Library, job: &Job) -> Result<DerivedPlan> {
     }
     let probe = dir.parent().unwrap_or(lib.root());
     let free = std::fs::create_dir_all(probe).ok().and_then(|()| fs4::available_space(probe).ok());
-    Ok(DerivedPlan { dir, fingerprint: fp, state: state.into(), needs_bytes: needs, free_bytes: free, conversion_steps: steps })
+    let written = if state == "missing" && partial.is_dir() { dir_bytes(&partial) } else { 0 };
+    Ok(DerivedPlan { dir, fingerprint: fp, state: state.into(), needs_bytes: needs, write_exact: job.write_exact, written_bytes: written, free_bytes: free, conversion_steps: steps })
 }
 
 /// Every source must be what the job was planned for, by the SHA-256 of its content: the published hash when it has one, else
@@ -288,16 +451,86 @@ fn pump(mut r: impl Read + Send + 'static, tx: mpsc::Sender<String>) {
     });
 }
 
+/// The fused tensor families that `verify_split.py` checks byte by byte against the halves the pack stores.
+pub const SPLIT_FAMILIES: [&str; 4] = ["attn_qkv_gate", "ssm_beta_alpha", "hc_attn_down_inject", "hc_ffn_down_inject"];
+
+/// The first whole number after `key` in `line`.
+fn number_after(line: &str, key: &str) -> Option<u64> {
+    let rest = line.split(key).nth(1)?;
+    rest.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The whole number right before the word that starts with `word` in `line` (`"0 differ,"` gives 0 for `differ`).
+fn number_before(line: &str, word: &str) -> Option<u64> {
+    let tokens: Vec<&str> = line.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).collect();
+    let at = tokens.iter().position(|t| t.starts_with(word))?;
+    tokens.get(at.checked_sub(1)?)?.parse().ok()
+}
+
+/// Whether the report of `convert.py --verify` (its printed lines) shows a pack that matches the model's own GGUF.
+///
+/// The verifier reads the GGUF itself and prints how many source tensors it found (`source: S tensors ...`) and how many it
+/// located in the pack (`located L`), so the tensors this model is expected to have are the verifier's own `S`, not a fixed number
+/// from the reference model. The pack is accepted when
+///
+/// * every one of the `S` tensors is located, apart from `N` that the verifier reports as nowhere in the pack and that are all
+///   split families (stored as halves of one source tensor; `verify_split.py` checks those), at most `split_tensors` of them:
+///   `L + N == S`;
+/// * it checked every located tensor's bytes and none differ (`tensors: X checked, 0 differ`);
+/// * every other failure line is absent: a section whose checksum differs, a tensor stored twice, a type, shape or size that
+///   disagrees, a missing tokenizer or metadata section. The closing line `verify: ...` counts the same failures;
+/// * `L` reaches `min_located`, a floor that only the verified file set has.
+///
+/// The exit code does not decide: the verifier exits non-zero for the split families alone. A damaged pack fails one of the
+/// points above.
+pub fn pack_report_accepted(text: &str, min_located: u32, split_tensors: u32) -> bool {
+    let (mut source, mut located, mut checked, mut differ, mut closing): (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<String>) = (None, None, None, None, None);
+    let mut fails: Vec<&str> = Vec::new();
+    for raw in text.lines() {
+        let l = raw.trim();
+        if let Some(f) = l.strip_prefix("FAIL ") {
+            fails.push(f.trim());
+        } else if l.contains("sha256 MISMATCH") {
+            return false;
+        } else if l.starts_with("source:") && l.contains("located") {
+            source = number_after(l, "source:");
+            located = number_after(l, "located");
+        } else if l.starts_with("tensors:") && l.contains("differ") {
+            checked = number_before(l, "checked");
+            differ = number_before(l, "differ");
+        } else if let Some(c) = l.strip_prefix("verify:") {
+            closing = Some(c.trim().to_string());
+        }
+    }
+    let (Some(s), Some(loc), Some(checked), Some(differ), Some(closing)) = (source, located, checked, differ, closing) else { return false };
+    let mut nowhere = 0u64;
+    for f in &fails {
+        let Some(rest) = f.split_once(" source tensors are nowhere in the pack:") else { return false };
+        let (Ok(n), true) = (rest.0.trim().parse::<u64>(), nowhere == 0) else { return false };
+        // the names the verifier lists (it lists the first few) must be split families
+        for name in rest.1.split('\'').skip(1).step_by(2) {
+            let family = name.strip_prefix("blk.").and_then(|r| r.split_once('.')).map(|(_, r)| r.trim_end_matches(".weight"));
+            if !family.is_some_and(|fam| SPLIT_FAMILIES.contains(&fam)) {
+                return false;
+            }
+        }
+        nowhere = n;
+    }
+    // the closing line counts every failure line: "OK", or "<n> problems in <t> s"
+    let counted = if closing.starts_with("OK") { Some(0) } else { closing.split_whitespace().next().and_then(|w| w.parse::<u64>().ok()) };
+    counted == Some(fails.len() as u64)
+        && nowhere <= u64::from(split_tensors)
+        && loc.checked_add(nowhere) == Some(s)
+        && differ == 0
+        && checked == loc
+        && loc >= u64::from(min_located)
+        && s > 0
+}
+
 fn accepted(rule: Accept, success: bool, text: &str) -> bool {
     match rule {
         Accept::ExitZero => success,
-        Accept::LocatedAtLeast(min) => text
-            .lines()
-            .filter_map(|l| {
-                let rest = l.split("located").nth(1)?;
-                rest.trim().split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok()
-            })
-            .any(|n| n >= min),
+        Accept::PackReport { min_located, split_tensors } => pack_report_accepted(text, min_located, split_tensors),
         Accept::NoProblems => text.contains("\"problem_count\": 0"),
         Accept::NativeStepOk => success && text.lines().any(|l| l.trim() == crate::native_step::OK_LINE),
     }
@@ -363,26 +596,47 @@ fn dir_bytes(dir: &Path) -> u64 {
     n
 }
 
-fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, sink: &dyn Progress, budget: Option<&Budget>) -> Result<()> {
+fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, sink: &dyn Progress, budget: Option<&Budget>, write_limits: &WriteLimits) -> Result<()> {
     let task = format!("convert {} ({}/{})", job.engine.as_str(), index + 1, job.steps.len());
     // The step asks for its estimate before its program starts.
     let tally = match budget {
         Some(b) => Some(b.begin(&format!("convert {}: {}", job.engine.as_str(), step.label), step.est_bytes)?),
         None => None,
     };
-    let counted_from = if tally.is_some() { dir_bytes(work) } else { 0 };
+    // what the folder holds when the step starts: the finished steps of this and of earlier runs
+    let held_at_start = dir_bytes(work);
+    let counted_from = held_at_start;
     let mut counted = counted_from;
     let mut last_look = Instant::now();
+    // A limit stops the step like a cancel does: its files go, the finished steps stay. A cap stop leaves how much the step had
+    // written, so that the next plan asks for more than that.
+    let stop_for_limit = |e: &Error, held: u64| {
+        remove_outputs(work, step);
+        if matches!(e, Error::Refused { code: plinth_core::msg::Code::ConvertWriteCapReached, .. }) {
+            let _ = std::fs::write(reached(work, step.name), held.saturating_sub(held_at_start).to_string());
+        }
+    };
     if let Some((name, text)) = step.script {
         let p = work.join("steps").join(name);
         std::fs::write(&p, text).at(&p)?;
     }
     if let Some(native) = &step.native {
-        let ctx = NativeCtx { work, sink, task: task.clone(), total: job.total_bytes(), tally: tally.as_ref(), label: &step.label, started: Instant::now() };
+        let ctx = NativeCtx {
+            work,
+            sink,
+            task: task.clone(),
+            total: job.total_bytes(),
+            tally: tally.as_ref(),
+            label: &step.label,
+            started: Instant::now(),
+            limits: write_limits,
+            held: std::sync::Mutex::new(Held { base: held_at_start, added: 0, looked: Instant::now() }),
+        };
         return match (native.0)(&ctx) {
             Ok(_) => Ok(()),
             Err(e) => {
-                remove_outputs(work, step);
+                let held = dir_bytes(work);
+                stop_for_limit(&e, held);
                 if let Some(t) = &tally {
                     t.refund();
                 }
@@ -460,22 +714,37 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
         match child.try_wait().at(&step.program)? {
             Some(s) => break s,
             None => {
-                if let Some(t) = tally.as_ref().filter(|_| last_look.elapsed() >= Duration::from_millis(250)) {
+                if last_look.elapsed() >= Duration::from_millis(250) {
                     last_look = Instant::now();
                     let now = dir_bytes(work);
-                    if now > counted {
-                        let grew = now - counted;
-                        counted = now;
-                        if let Err(e) = t.wrote(grew) {
-                            // over budget: end the program, delete what it wrote, give the bytes back
-                            jobobj.terminate();
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            std::thread::sleep(Duration::from_millis(150));
-                            remove_outputs(work, step);
-                            t.refund();
-                            return Err(e.into());
+                    // the disk budget counts what the program wrote since the last look; the write limits look at what the whole
+                    // folder holds, the temporary files of the program and the finished steps of earlier runs included
+                    let mut stop: Option<Error> = None;
+                    if let Some(t) = &tally {
+                        if now > counted {
+                            let grew = now - counted;
+                            counted = now;
+                            if let Err(e) = t.wrote(grew) {
+                                stop = Some(e.into());
+                            }
                         }
+                    }
+                    if stop.is_none() {
+                        if let Err(e) = write_limits.check(work, now) {
+                            stop = Some(e);
+                        }
+                    }
+                    if let Some(e) = stop {
+                        // over a limit: end the program, delete what it wrote, give the bytes back
+                        jobobj.terminate();
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        std::thread::sleep(Duration::from_millis(150));
+                        stop_for_limit(&e, now);
+                        if let Some(t) = &tally {
+                            t.refund();
+                        }
+                        return Err(e);
                     }
                 }
                 if last_tick.elapsed() >= Duration::from_millis(500) {
@@ -499,15 +768,29 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
         lines.push(l);
     }
     let text = lines.join("\n");
-    if let Some(t) = &tally {
-        // what the program wrote after the last look
+    // what the program wrote after the last look
+    {
         let now = dir_bytes(work);
-        if now > counted {
-            if let Err(e) = t.wrote(now - counted) {
-                remove_outputs(work, step);
-                t.refund();
-                return Err(e.into());
+        let mut stop: Option<Error> = None;
+        if let Some(t) = &tally {
+            if now > counted {
+                if let Err(e) = t.wrote(now - counted) {
+                    stop = Some(e.into());
+                }
             }
+        }
+        if stop.is_none() {
+            // only the cap here: the step is finished, and the reserve is looked at before the next one starts
+            if let Err(e) = write_limits.check_cap(now) {
+                stop = Some(e);
+            }
+        }
+        if let Some(e) = stop {
+            stop_for_limit(&e, now);
+            if let Some(t) = &tally {
+                t.refund();
+            }
+            return Err(e);
         }
     }
     if accepted(step.accept, status.success(), &text) {
@@ -603,8 +886,21 @@ pub fn run(lib: &Library, job: &Job, sink: &dyn Progress) -> Result<PathBuf> {
     run_with_budget(lib, job, sink, lib.budget()?.as_ref())
 }
 
+/// [`run`] holding the work folder to `cap` bytes (what the user approved, [`CAP_SLACK`] included; `None` for no approved
+/// amount) and to the default free-space reserve.
+pub fn run_capped(lib: &Library, job: &Job, sink: &dyn Progress, cap: Option<u64>) -> Result<PathBuf> {
+    run_with_limits(lib, job, sink, lib.budget()?.as_ref(), &WriteLimits::default().with_cap(cap))
+}
+
 /// [`run`] with the disk budget given instead of read from `PLINTH_MAX_NEW_BYTES`.
 pub fn run_with_budget(lib: &Library, job: &Job, sink: &dyn Progress, budget: Option<&Budget>) -> Result<PathBuf> {
+    run_with_limits(lib, job, sink, budget, &WriteLimits::default())
+}
+
+/// [`run_with_budget`] with the write limits given: the executor holds the work folder to `limits.cap` and the drive to
+/// `limits.reserve` free while the steps run, before each step and in the middle of one. The global budget stays as an extra
+/// ceiling on top.
+pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Option<&Budget>, limits: &WriteLimits) -> Result<PathBuf> {
     let (final_dir, st) = derived::lookup(lib, job.engine, job.kind, &job.inputs)?;
     match st {
         Status::Fresh { .. } => return Ok(final_dir),
@@ -617,25 +913,31 @@ pub fn run_with_budget(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
         }
         Status::Missing => {}
     }
+    // what an interrupted earlier run left counts toward the cap, so starting again does not give a fresh allowance
+    let partial = job.partial_dir(lib)?;
+    let existing = if partial.is_dir() { dir_bytes(&partial) } else { 0 };
+    let todo = job.todo_bytes(&partial);
+    if let Some(cap) = limits.cap {
+        if existing > cap || (job.write_exact && existing.saturating_add(todo) > cap) {
+            // the sizes are exact, or the folder is full already: refused before a program starts or a file is hashed
+            return Err(write_cap_reached(existing.saturating_add(if job.write_exact { todo } else { 0 }), cap));
+        }
+    }
     if let Some(b) = budget {
         // refused before even the source files are hashed
-        let partial = job.partial_dir(lib)?;
-        let todo: u64 = job.steps.iter().filter(|s| !marker(&partial, s.name).is_file()).map(|s| s.est_bytes).sum();
         b.check(&format!("convert {}", job.engine.as_str()), todo)?;
     }
     verify_sources(lib, job, sink)?;
 
-    let partial = job.partial_dir(lib)?;
     let parent = partial.parent().unwrap_or(lib.root()).to_path_buf();
     std::fs::create_dir_all(&parent).at(&parent)?;
-    let todo: u64 = job.steps.iter().filter(|s| !marker(&partial, s.name).is_file()).map(|s| s.est_bytes).sum();
-    let free = fs4::available_space(&parent).map_err(|e| Error::Unsupported(format!("could not read the free space of {}: {e}", parent.display())))?;
-    if free < todo + SPACE_MARGIN {
+    let free = limits.free_space(&parent).ok_or_else(|| Error::Unsupported(format!("could not read the free space of {}", parent.display())))?;
+    if free < todo + limits.reserve {
         return Err(Error::Unsupported(format!(
             "Not enough free space to convert: {:.1} GB needed ({:.1} GB for the converted files and {:.1} GB left free), {:.1} GB free on the drive of {}. Nothing was written.",
-            (todo + SPACE_MARGIN) as f64 / 1e9,
+            (todo + limits.reserve) as f64 / 1e9,
             todo as f64 / 1e9,
-            SPACE_MARGIN as f64 / 1e9,
+            limits.reserve as f64 / 1e9,
             free as f64 / 1e9,
             parent.display()
         )));
@@ -658,11 +960,15 @@ pub fn run_with_budget(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
             // The inputs are checked again right before the step that reads them: a file replaced since the plan, or since the
             // step before, is never read.
             verify_sources(lib, job, sink)?;
+            // the limits are looked at before every step, so a run that was stopped and is started again does not begin a step
+            // it cannot finish within them
+            limits.check(&partial, dir_bytes(&partial))?;
             // whatever an interrupted earlier run left of this step
             remove_outputs(&partial, step);
             sink.event(ProgressEvent { task: format!("convert {}", job.engine.as_str()), done_bytes: base, total_bytes: Some(job.total_bytes()), message: Some(format!("starting: {}", step.label)) });
-            run_step(job, step, &partial, i, base, sink, budget)?;
+            run_step(job, step, &partial, i, base, sink, budget, limits)?;
             std::fs::write(marker(&partial, step.name), b"done").at(marker(&partial, step.name))?;
+            let _ = std::fs::remove_file(reached(&partial, step.name));
             base += step.est_bytes;
         }
         for r in &job.required {
@@ -692,8 +998,9 @@ pub fn run_with_budget(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
         Err(e) => {
             drop(lock);
             let _ = std::fs::remove_file(&lock_path);
-            // nothing worth resuming: leave no empty folder behind
-            if steps_done(&partial, job).is_empty() {
+            // nothing worth resuming: leave no empty folder behind (a step stopped at its cap keeps its note, so the next plan
+            // asks for more than the step had written)
+            if steps_done(&partial, job).is_empty() && !job.steps.iter().any(|s| reached(&partial, s.name).is_file()) {
                 let _ = std::fs::remove_dir_all(&partial);
             }
             Err(e)
@@ -798,7 +1105,7 @@ mod tests {
     }
 
     fn job(steps: Vec<Step>, required: Vec<&'static str>) -> Job {
-        Job { engine: EngineId::Strata, kind: "gguf", inputs: inputs(), steps, required, sources: vec![] }
+        Job { engine: EngineId::Strata, kind: "gguf", inputs: inputs(), steps, required, sources: vec![], write_exact: false }
     }
 
     #[test]
@@ -816,8 +1123,6 @@ mod tests {
 
     #[test]
     fn located_and_problem_rules() {
-        assert!(accepted(Accept::LocatedAtLeast(754), false, "x\nlocated 754 of 758\ny"));
-        assert!(!accepted(Accept::LocatedAtLeast(754), true, "located 700 of 758"));
         assert!(accepted(Accept::NoProblems, false, "{\n  \"problem_count\": 0\n}"));
         assert!(!accepted(Accept::NoProblems, true, "\"problem_count\": 3"));
         assert!(accepted(Accept::ExitZero, true, "") && !accepted(Accept::ExitZero, false, ""));
@@ -1006,5 +1311,224 @@ mod tests {
         assert!(!j.partial_dir(&lib).unwrap().exists(), "nothing worth resuming is left");
         assert!(!j.final_dir(&lib).unwrap().exists());
         assert_eq!(b.used().unwrap(), 0, "the deleted bytes are given back");
+    }
+
+    // ---- the verifier's report of a pack
+
+    /// What `convert.py --verify` prints for a model of `s` source tensors of which `n` are split families it does not find.
+    fn verify_output(s: u32, located: u32, nowhere: u32, differ: u32, extra_fail: Option<&str>, closing: &str) -> String {
+        let mut o = String::from("pack.basalt: 33 sections, 36880329671 bytes; source 2 GGUFs, 758 tensors\nsections:\n  dense   2097152   809652736  sha256 ok\n");
+        if nowhere > 0 {
+            o += &format!("  FAIL {nowhere} source tensors are nowhere in the pack: ['blk.0.attn_qkv_gate.weight', 'blk.1.ssm_beta_alpha.weight']\n");
+        }
+        if let Some(f) = extra_fail {
+            o += &format!("  FAIL {f}\n");
+        }
+        o += &format!("tensors: {located} checked, {differ} differ, 0 copied from --sections-from\n");
+        o += &format!("  source: {s} tensors, 21.4 GiB; located {located} (float tensors are in the dense pool and in gguf)\n");
+        o += closing;
+        o
+    }
+
+    #[test]
+    fn a_pack_is_accepted_by_the_tensors_its_own_gguf_has_not_by_the_reference_models_754() {
+        // the verified model on the v0.7.0 verifier: everything located, "verify: OK"
+        let ok = verify_output(758, 758, 0, 0, None, "verify: OK in 76 s\n");
+        assert!(pack_report_accepted(&ok, 754, 142));
+        // on the v0.6.2 verifier four tensors are reported as nowhere (split families), the exit code is not zero
+        let old = verify_output(758, 754, 4, 0, None, "verify: 1 problems in 80 s\n");
+        assert!(pack_report_accepted(&old, 754, 142) && accepted(Accept::PackReport { min_located: 754, split_tensors: 142 }, false, &old));
+        // a model with a handful of tensors converts fine: 120 tensors, no floor of 754
+        let small = verify_output(120, 118, 2, 0, None, "verify: 1 problems in 3 s\n");
+        assert!(pack_report_accepted(&small, 0, 2));
+        // the floor still holds for the verified set
+        assert!(!pack_report_accepted(&small, 754, 2));
+        // more nowhere tensors than the file has split families is not the split families
+        assert!(!pack_report_accepted(&small, 0, 1));
+    }
+
+    #[test]
+    fn a_damaged_pack_is_still_refused_whatever_the_tensor_count() {
+        let closing_ok = "verify: OK in 3 s\n";
+        // bytes that differ from the source
+        assert!(!pack_report_accepted(&verify_output(120, 120, 0, 3, Some("blk.3.attn_q.weight: bytes differ from the source"), "verify: 1 problems in 3 s\n"), 0, 0));
+        assert!(!pack_report_accepted(&verify_output(120, 120, 0, 1, None, closing_ok), 0, 0), "a differ count alone refuses");
+        // a section whose checksum differs
+        let mismatch = format!("{}  dense 0 10 sha256 MISMATCH\n", verify_output(120, 120, 0, 0, None, closing_ok));
+        assert!(!pack_report_accepted(&mismatch, 0, 0));
+        // any other failure line, with or without the split families next to it
+        assert!(!pack_report_accepted(&verify_output(120, 120, 0, 0, Some("section dense: checksum differs"), "verify: 1 problems in 3 s\n"), 0, 0));
+        assert!(!pack_report_accepted(&verify_output(120, 118, 2, 0, Some("tokenizer/vocab.json has 5 entries, the GGUF 6"), "verify: 2 problems in 3 s\n"), 0, 2));
+        // tensors that are missing from the pack and are not split families
+        let names = "pack: 3 sections\n  FAIL 2 source tensors are nowhere in the pack: ['blk.0.attn_q.weight', 'blk.1.attn_k.weight']\ntensors: 118 checked, 0 differ, 0 copied from --sections-from\n  source: 120 tensors, 1.0 GiB; located 118 (x)\nverify: 1 problems in 3 s\n";
+        assert!(!pack_report_accepted(names, 0, 10));
+        // the located and source counts do not add up
+        assert!(!pack_report_accepted(&verify_output(120, 117, 2, 0, None, "verify: 1 problems in 3 s\n"), 0, 2));
+        // the checked count is not the located count
+        assert!(!pack_report_accepted(&verify_output(120, 120, 0, 0, None, closing_ok).replace("120 checked", "100 checked"), 0, 0));
+        // the verifier did not finish: no closing line, or no counts at all
+        assert!(!pack_report_accepted(&verify_output(120, 120, 0, 0, None, ""), 0, 0));
+        assert!(!pack_report_accepted("Traceback (most recent call last):\n  ValueError: boom\n", 0, 0));
+        // the closing line counts more failures than the lines show
+        assert!(!pack_report_accepted(&verify_output(120, 120, 0, 0, None, "verify: 2 problems in 3 s\n"), 0, 0));
+    }
+
+    // ---- the write limits
+
+    use plinth_core::msg::{Code as MsgCode, HasCode};
+
+    fn code_of(e: &Error) -> MsgCode {
+        e.coded().code
+    }
+
+    /// A step that writes `bytes` to `out` and lingers (so only a limit can end it quickly).
+    #[cfg(windows)]
+    fn writer(name: &'static str, out: &'static str, bytes: u64, est: u64) -> Step {
+        ps_step(name, &format!("[IO.File]::WriteAllBytes('{{out}}', (New-Object byte[] {bytes})); Start-Sleep 60"), out, est)
+    }
+
+    /// A step that writes `bytes` to `out` and ends.
+    #[cfg(windows)]
+    fn quick_writer(name: &'static str, out: &'static str, bytes: u64, est: u64) -> Step {
+        ps_step(name, &format!("[IO.File]::WriteAllBytes('{{out}}', (New-Object byte[] {bytes}))"), out, est)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_step_that_goes_over_the_approved_cap_is_stopped_and_the_error_says_what_was_written_and_the_cap() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        // estimates 10 bytes, writes 3 MB, then lingers; the user approved 1 MB
+        let j = job(vec![writer("liar", "pack.bin", 3_000_000, 10)], vec!["pack.bin"]);
+        let limits = WriteLimits::capped(1_000_000).with_reserve(0);
+        let started = Instant::now();
+        let e = run_with_limits(&lib, &j, &NoProgress, None, &limits).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(30), "the program must be ended, not waited for");
+        assert_eq!(code_of(&e), MsgCode::ConvertWriteCapReached, "{e}");
+        let c = e.coded();
+        assert!(c.missing().is_empty());
+        assert_eq!(c.params["cap"], 1_000_000u64);
+        assert!(c.params["written"].as_u64().unwrap() > 1_000_000, "{:?}", c.params);
+        // its output is gone and no stamped folder exists
+        let partial = j.partial_dir(&lib).unwrap();
+        assert!(!partial.join("pack.bin").exists() && !j.final_dir(&lib).unwrap().exists());
+        // the next plan asks for more than the step had written, so a new approval is for a larger amount
+        let p = plan(&lib, &j).unwrap();
+        assert!(p.needs_bytes >= 1_250_000, "{}", p.needs_bytes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_step_that_would_take_the_drive_below_the_free_space_reserve_is_stopped() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let j = job(vec![writer("big", "pack.bin", 8_000_000, 10)], vec!["pack.bin"]);
+        // a drive of 10 MB: what the folder holds is gone from it; 5 MB must stay free
+        let limits = WriteLimits::default().with_reserve(5_000_000).with_free_space(|d| Some(10_000_000u64.saturating_sub(dir_bytes(d))));
+        let started = Instant::now();
+        let e = run_with_limits(&lib, &j, &NoProgress, None, &limits).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(30), "the program must be ended, not waited for");
+        assert_eq!(code_of(&e), MsgCode::ConvertSpaceReserveReached, "{e}");
+        let c = e.coded();
+        assert!(c.missing().is_empty());
+        assert_eq!(c.params["reserve"], 5_000_000u64);
+        assert!(c.params["free"].as_u64().unwrap() < 5_000_000 && c.params["written"].as_u64().unwrap() >= 5_000_000, "{:?}", c.params);
+        assert!(!j.partial_dir(&lib).unwrap().join("pack.bin").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_resumed_run_counts_what_the_finished_steps_already_wrote() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let none = WriteLimits::default().with_reserve(0);
+        // run 1: step one writes 600 kB and finishes, step two fails: the folder is kept with step one in it
+        let failing = ps_step("two", "exit 1", "b.bin", 10);
+        let j1 = job(vec![quick_writer("one", "a.bin", 600_000, 10), failing], vec!["a.bin", "b.bin"]);
+        assert!(run_with_limits(&lib, &j1, &NoProgress, None, &none).is_err());
+        let partial = j1.partial_dir(&lib).unwrap();
+        assert!(partial.join("a.bin").is_file() && marker(&partial, "one").is_file());
+        // run 2: step two would write 600 kB, less than the 1 MB approved on its own, but the folder holds 600 kB already
+        let j2 = job(vec![quick_writer("one", "a.bin", 600_000, 10), writer("two", "b.bin", 600_000, 10)], vec!["a.bin", "b.bin"]);
+        let capped = WriteLimits::capped(1_000_000).with_reserve(0);
+        let e = run_with_limits(&lib, &j2, &NoProgress, None, &capped).unwrap_err();
+        assert_eq!(code_of(&e), MsgCode::ConvertWriteCapReached, "{e}");
+        assert!(e.coded().params["written"].as_u64().unwrap() > 1_000_000, "{:?}", e.coded().params);
+        assert!(partial.join("a.bin").is_file() && marker(&partial, "one").is_file(), "the finished step is kept");
+        assert!(!partial.join("b.bin").exists(), "the step that was stopped is removed");
+        // a folder that is over the cap before anything starts is refused without starting a program
+        let tiny = WriteLimits::capped(100_000).with_reserve(0);
+        let e = run_with_limits(&lib, &j2, &NoProgress, None, &tiny).unwrap_err();
+        assert_eq!(code_of(&e), MsgCode::ConvertWriteCapReached, "{e}");
+        assert!(e.coded().params["written"].as_u64().unwrap() >= 600_000);
+        assert!(!partial.join("b.bin").exists());
+        // run 3: a new, larger approval continues from step two and finishes
+        let more = WriteLimits::capped(2_000_000).with_reserve(0);
+        let j3 = job(vec![quick_writer("one", "a.bin", 600_000, 10), quick_writer("two", "b.bin", 600_000, 10)], vec!["a.bin", "b.bin"]);
+        let dir = run_with_limits(&lib, &j3, &NoProgress, None, &more).unwrap();
+        assert!(dir.join("a.bin").is_file() && dir.join("b.bin").is_file());
+        assert!(!partial.exists());
+    }
+
+    #[test]
+    fn a_step_of_our_own_that_reports_its_writes_is_held_to_the_cap_too() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let native = Step {
+            name: "native",
+            label: "native writer".into(),
+            program: PathBuf::new(),
+            args: vec![],
+            env: vec![],
+            est_bytes: 10,
+            outputs: vec!["out.bin"],
+            accept: Accept::ExitZero,
+            script: None,
+            native: Some(NativeStep::new(|ctx| {
+                // 100 chunks of 100 kB, each reported as it is written
+                let mut f = File::create(ctx.work.join("out.bin")).map_err(|e| Error::Unsupported(e.to_string()))?;
+                for _ in 0..100 {
+                    std::io::Write::write_all(&mut f, &[0u8; 100_000]).map_err(|e| Error::Unsupported(e.to_string()))?;
+                    ctx.wrote(100_000)?;
+                }
+                Ok("done".into())
+            })),
+        };
+        let j = job(vec![native], vec!["out.bin"]);
+        let e = run_with_limits(&lib, &j, &NoProgress, None, &WriteLimits::capped(1_000_000).with_reserve(0)).unwrap_err();
+        assert_eq!(code_of(&e), MsgCode::ConvertWriteCapReached, "{e}");
+        let written = e.coded().params["written"].as_u64().unwrap();
+        assert!((1_000_000..2_000_000).contains(&written), "it stopped soon after the cap, not at the end: {written}");
+        assert!(!j.partial_dir(&lib).unwrap().join("out.bin").exists());
+        // without the cap the same step runs to the end
+        let dir = run_with_limits(&lib, &j, &NoProgress, None, &WriteLimits::default().with_reserve(0)).unwrap();
+        assert_eq!(std::fs::metadata(dir.join("out.bin")).unwrap().len(), 10_000_000);
+    }
+
+    #[test]
+    fn exact_sizes_over_the_cap_are_refused_before_anything_runs_and_estimates_are_not() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let mut j = job(vec![step("one", "echo a> {out}", "a.txt"), step("two", "echo b> {out}", "b.txt")], vec!["a.txt", "b.txt"]);
+        j.write_exact = true;
+        // the steps say 20 bytes; the approved cap is 15
+        let e = run_with_limits(&lib, &j, &NoProgress, None, &WriteLimits::capped(15).with_reserve(0)).unwrap_err();
+        assert_eq!(code_of(&e), MsgCode::ConvertWriteCapReached, "{e}");
+        assert_eq!(e.coded().params["written"], 20u64);
+        assert!(!j.partial_dir(&lib).unwrap().exists(), "no folder, no program started");
+        // the plan says whether its sizes are exact
+        assert!(plan(&lib, &j).unwrap().write_exact);
+        j.write_exact = false;
+        assert!(!plan(&lib, &j).unwrap().write_exact);
+    }
+
+    #[test]
+    fn the_global_budget_still_applies_on_top_of_the_write_limits() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let j = job(vec![step("one", "echo a> {out}", "a.txt"), step("two", "echo b> {out}", "b.txt")], vec!["a.txt", "b.txt"]);
+        let b = Budget::new(t.path(), 15);
+        let e = run_with_limits(&lib, &j, &NoProgress, Some(&b), &WriteLimits::capped(1 << 30).with_reserve(0)).unwrap_err();
+        assert!(e.to_string().contains("Disk budget"), "{e}");
     }
 }
