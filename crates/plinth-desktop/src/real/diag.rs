@@ -274,6 +274,10 @@ pub async fn export(app: &Arc<App>, include_engine_log: bool) -> Result<Value, S
         track_secret(&t);
     }
     track_secrets(&app.settings());
+    // the local management token never leaves this PC's Credential Manager, and no diagnostics file shows it
+    if let Some(t) = super::hub::local_token() {
+        track_secret(t.expose());
+    }
     let summary = hardware_summary(app).await;
     let hw_json = redact_json(&hw::profile_json(&*app.hardware().await));
     let dir = app.store.path().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
@@ -397,6 +401,20 @@ mod tests {
         assert!(v["remote"].get("management_key").is_none());
         assert_eq!(v["remote"]["enabled"], true);
         assert!(!v.to_string().contains("SETbutHIDDEN"));
+    }
+
+    #[test]
+    fn the_local_management_token_is_removed_by_value_and_as_a_header() {
+        let tok = plinth_runtime::local_token::LocalToken::generate().unwrap();
+        // known by value (this is what `hub::local_token` does the moment it has the token), in any text
+        track_secret(tok.expose());
+        let r = redact(&format!("calling with {} in a message", tok.expose()));
+        assert!(!r.contains(tok.expose()), "{r}");
+        // and as a header line, even when the value is not known to this process
+        let r = redact("x-plinth-local-token: Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MGFiY2RlZmdoaWo");
+        assert!(!r.contains("Zm9vYmFy"), "{r}");
+        let r = redact(r#"{"x-plinth-local-token": "Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MGFiY2RlZmdoaWo"}"#);
+        assert!(!r.contains("Zm9vYmFy"), "{r}");
     }
 
     #[test]

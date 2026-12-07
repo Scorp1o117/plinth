@@ -127,17 +127,17 @@ fn client_builder(cfg: &HttpConfig) -> Result<reqwest::ClientBuilder> {
             attempt.follow()
         }));
     if let Some(p) = &cfg.proxy {
-        b = b.proxy(reqwest::Proxy::all(p).map_err(|e| Error::Http(format!("bad proxy {p:?}: {e}")))?);
+        b = b.proxy(reqwest::Proxy::all(p).map_err(|e| Error::Http(format!("bad proxy {}: {}", plinth_core::redact::url_for_message(p), e.without_url())))?);
     }
     Ok(b)
 }
 
 fn url_with(endpoint: &str, segments: &[&str], tail: &str) -> Result<Url> {
-    let mut url = Url::parse(endpoint).map_err(|e| Error::InvalidRequest(format!("endpoint {endpoint:?}: {e}")))?;
+    let mut url = Url::parse(endpoint).map_err(|e| Error::InvalidRequest(format!("endpoint {}: {e}", plinth_core::redact::url_for_message(endpoint))))?;
     {
         let mut seg = url
             .path_segments_mut()
-            .map_err(|_| Error::InvalidRequest(format!("endpoint {endpoint:?} cannot have a path")))?;
+            .map_err(|_| Error::InvalidRequest(format!("endpoint {} cannot have a path", plinth_core::redact::url_for_message(endpoint))))?;
         seg.pop_if_empty();
         for s in segments {
             seg.extend(s.split('/').filter(|p| !p.is_empty()));
@@ -272,7 +272,7 @@ pub struct HeadInfo {
 pub async fn head_url(cfg: &HttpConfig, url: &str) -> Result<HeadInfo> {
     let client = build_client(cfg)?;
     let auth = Authorizer::new(cfg)?;
-    let parsed = Url::parse(url).map_err(|e| Error::InvalidRequest(format!("url {url:?}: {e}")))?;
+    let parsed = Url::parse(url).map_err(|e| Error::InvalidRequest(format!("url {}: {e}", plinth_core::redact::url_for_message(url))))?;
     let mut last_status = 0u16;
     let mut last_err = None;
     match auth.apply(client.head(parsed.clone()), &parsed).timeout(Duration::from_secs(20)).send().await {

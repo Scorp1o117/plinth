@@ -1074,7 +1074,7 @@ async fn run_async(args: RunArgs, p: Prepared, security: gateway::SecurityConfig
     let remote = security.remote;
     let as_json = out::json();
     let listen = crate::defaults::listen(args.listen);
-    let gw = Gateway::start(GatewayConfig { listen, security, ..Default::default() }).await?;
+    let gw = Gateway::start(GatewayConfig { listen, security, local_token: crate::instance::hosted_local_token(), ..Default::default() }).await?;
     // `plinth stop` (POST /plinth/v1/shutdown, this PC only) ends this process like Ctrl+C does
     let shutdown = crate::instance::install_shutdown(&gw);
     let host = Arc::new(EngineHost::new(lib.clone(), gw));
@@ -1313,6 +1313,7 @@ pub fn run_gateway(args: GatewayArgs) -> Res<u8> {
             access_log: args.access_log.clone(),
             messages_mode: if args.translate_messages { MessagesMode::Translate } else { MessagesMode::Auto },
             security,
+            local_token: crate::instance::hosted_local_token(),
         };
         let remote = cfg.security.remote;
         let gw = Gateway::start(cfg).await?;

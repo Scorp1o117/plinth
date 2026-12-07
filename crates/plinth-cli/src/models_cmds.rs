@@ -74,7 +74,7 @@ pub fn serve(args: ServeArgs) -> Res<u8> {
     let as_json = out::json();
     let rt = runtime()?;
     rt.block_on(async move {
-        let gw = Gateway::start(GatewayConfig { listen, security, ..Default::default() }).await?;
+        let gw = Gateway::start(GatewayConfig { listen, security, local_token: crate::instance::hosted_local_token(), ..Default::default() }).await?;
         // `plinth stop` (POST /plinth/v1/shutdown, this PC only) ends this process like Ctrl+C does
         let shutdown = crate::instance::install_shutdown(&gw);
         let host = Arc::new(EngineHost::new(lib.clone(), gw));
@@ -560,15 +560,18 @@ pub fn bench_cmd(cmd: BenchCommand) -> Res<u8> {
 }
 
 async fn bench_run(url: Option<String>, key: Option<String>) -> Res<u8> {
-    let url = url.unwrap_or_else(plinth_runtime::settings::default_gateway_url);
+    // the management key and the local token go only to a gateway on this PC, at a clean address
+    let url = crate::instance::local_base(&url.unwrap_or_else(plinth_runtime::settings::default_gateway_url))?;
     let as_json = out::json();
     let c = plinth_engines::download::http_client_builder().no_proxy().timeout(Duration::from_secs(30)).build()?;
-    let base = format!("{}/plinth/v1", url.trim_end_matches('/'));
+    let base = format!("{url}/plinth/v1");
+    // reads need no token; the start and the cancel change something and send it
     let auth = |b: reqwest::RequestBuilder| match &key {
         Some(k) => b.bearer_auth(k),
         None => b,
     };
-    let r = auth(c.post(format!("{base}/bench"))).json(&json!({})).send().await?;
+    let auth_write = |b: reqwest::RequestBuilder| auth(crate::instance::with_local_token(b));
+    let r = auth_write(c.post(format!("{base}/bench"))).json(&json!({})).send().await?;
     let status = r.status();
     let body: Value = r.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
@@ -586,7 +589,7 @@ async fn bench_run(url: Option<String>, key: Option<String>) -> Res<u8> {
         tokio::select! {
             _ = &mut cancel, if !cancelled => {
                 cancelled = true;
-                let _ = auth(c.post(format!("{base}/bench/cancel"))).json(&json!({})).send().await;
+                let _ = auth_write(c.post(format!("{base}/bench/cancel"))).json(&json!({})).send().await;
                 if !as_json { println!("Cancelling ..."); }
             }
             _ = tokio::time::sleep(Duration::from_millis(700)) => {}

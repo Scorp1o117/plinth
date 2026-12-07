@@ -124,6 +124,11 @@ Var ExistingVersion
 ; 0 if equal, 1 if we are upgrading and -1 if we are downgrading
 Var VersionCompareResult
 
+; PLINTH: the exit code of `--remove-cli-path` and the PATH entry the app recorded (see Section Uninstall; the message
+; `cliPathKept` in strings.nsh shows the entry)
+Var CliPathExit
+Var CliPathEntry
+
 ; Macros and variables only, with no instructions and no dependency on installer
 ; state, so that they stay safe to include from anywhere in a template
 !include "console.nsh"
@@ -571,9 +576,23 @@ Section Uninstall
 
   ; PLINTH: take back the user PATH entry the app added for plinth.exe (the "Add plinth to my PATH" switch), unless this is an
   ; update. The app does it itself and prints nothing; it only touches HKCU\Environment and its own record under HKCU\Software.
+  ; It removes only the exact entry it recorded when it added it, never an entry of the user's own, and it keeps the record when
+  ; it cannot write the PATH. A failure (or a missing helper while a record exists) is reported with the recorded entry, so the
+  ; entry is never left behind without a trace.
   ${If} $UpdateMode <> 1
+    StrCpy $CliPathExit 0
     ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-      ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --remove-cli-path'
+      ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --remove-cli-path' $CliPathExit
+    ${Else}
+      StrCpy $CliPathExit 1
+    ${EndIf}
+    ${If} $CliPathExit <> 0
+      ReadRegStr $CliPathEntry HKCU "Software\SC117\Plinth" "CliPathEntry"
+      ${If} $CliPathEntry != ""
+        DetailPrint "$(cliPathKept)"
+        IfSilent +2
+          MessageBox MB_OK|MB_ICONEXCLAMATION "$(cliPathKept)"
+      ${EndIf}
     ${EndIf}
   ${EndIf}
 

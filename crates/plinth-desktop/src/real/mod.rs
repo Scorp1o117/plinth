@@ -57,6 +57,9 @@ fn build_app() -> Arc<App> {
     // A remote-access change whose save failed must not come back as "on" from the old file (see remote::settings_for_start).
     let (loaded, remote_note) = remote::settings_for_start(&store, loaded);
     diag::track_secrets(&loaded);
+    // the Windows user's own token for state-changing management calls: created now if this is the first start, and known to the
+    // diagnostics redaction before anything can be logged
+    let _ = hub::local_token();
     let ui_path = dir.join("desktop-ui.json");
     let mut ui = settings::load_ui(&ui_path);
     if let Some(rec) = &migration {

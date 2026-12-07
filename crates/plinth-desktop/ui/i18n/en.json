@@ -920,6 +920,7 @@
   "msg.local_engine_verified": "A verified combination",
   "msg.local_only": "Requests must use a local address (127.0.0.1 or localhost).",
   "msg.local_summary": "A model file you imported. It is in the library.",
+  "msg.local_token_required": "This request changes something and needs the local management token of the Windows user who runs Plinth (header x-plinth-local-token).",
   "msg.local_verdict_insufficient": "The file is larger than this computer's video memory plus memory, so it most likely will not fit.",
   "msg.local_verdict_slow": "The file does not fit in video memory and needs system memory, so it will be slower (rough estimate).",
   "msg.local_verdict_smooth": "The file is smaller than your video memory, so it should fit on the graphics card (rough estimate).",

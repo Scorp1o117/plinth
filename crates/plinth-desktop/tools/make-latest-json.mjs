@@ -5,6 +5,9 @@
 // https://github.com/<repo>/releases/latest/download/latest.json (upload latest.json as an asset of the release).
 // Checks: the manifest fields, the same signature through verify-updater-sig.mjs (minisign, Ed25519 over BLAKE2b-512 of the file, key id of the
 // public key in tauri.conf.json), and that the manifest signature is the .sig byte for byte. Exit 1 when any check fails.
+// everything this tool prints (and any .txt/.md/.log it writes) goes through scrub(): no user name, workspace path, temp folder or LAN address reaches an evidence file
+// (see scrub.mjs; set PLINTH_RAW_LOGS=1 to switch it off)
+import './clean-logs.mjs';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

@@ -33,7 +33,7 @@ fn fast() -> StartOptions {
 }
 
 fn client() -> reqwest::Client {
-    plinth_engines::download::http_client_builder().no_proxy().build().unwrap()
+    client_with_token()
 }
 
 /// A small llama-shaped GGUF header: enough for the estimator.
@@ -91,7 +91,7 @@ async fn rig_full(dir: &std::path::Path, listen: &str, security: SecurityConfig,
     put_model(dir, ALPHA);
     put_model(dir, BETA);
     let lib = Library::new(dir.join("lib"));
-    let gw = Gateway::start(GatewayConfig { listen: listen.parse().unwrap(), security, ..Default::default() }).await.unwrap();
+    let gw = Gateway::start(GatewayConfig { listen: listen.parse().unwrap(), security, local_token: Some(local_token()), ..Default::default() }).await.unwrap();
     let base = format!("http://127.0.0.1:{}", gw.addr().port());
     let h = Arc::new(EngineHost::new(lib.clone(), gw));
     let loads = Arc::new(AtomicUsize::new(0));

@@ -54,6 +54,41 @@ fn local_key(s: &plinth_runtime::Settings) -> Option<String> {
     s.remote.management_key.clone().or_else(|| s.remote.access_key.clone())
 }
 
+/// The Windows user's own token for state-changing management calls, shared by this app and the command line through Windows
+/// Credential Manager (created on the first start). Loaded once per run. `None` when Credential Manager cannot give one: the
+/// gateway then keeps every state-changing management route closed (503). The value is added to the diagnostics redaction
+/// list the moment it is known, and is never logged or shown.
+pub fn local_token() -> Option<plinth_runtime::local_token::LocalToken> {
+    static TOKEN: std::sync::OnceLock<Option<plinth_runtime::local_token::LocalToken>> = std::sync::OnceLock::new();
+    TOKEN
+        .get_or_init(|| {
+            // unit tests never touch the real Credential Manager
+            #[cfg(test)]
+            let t = plinth_runtime::local_token::LocalToken::generate().map_err(|e| e.to_string());
+            #[cfg(not(test))]
+            let t = plinth_runtime::local_token::load_or_create_for_user().map_err(|e| e.to_string());
+            match t {
+                Ok(t) => {
+                    super::diag::track_secret(t.expose());
+                    Some(t)
+                }
+                Err(e) => {
+                    eprintln!("local management token: {e}");
+                    None
+                }
+            }
+        })
+        .clone()
+}
+
+/// The local management token as a request header.
+fn with_token(rq: reqwest::RequestBuilder, token: Option<&plinth_runtime::local_token::LocalToken>) -> reqwest::RequestBuilder {
+    match token {
+        Some(t) => rq.header(plinth_runtime::local_token::HEADER, t.expose()),
+        None => rq,
+    }
+}
+
 /// `{ status, body }` of the management route. A refusal (4xx, 5xx) is an answer, not an error: the UI turns its
 /// `error.code` into a sentence. `Err` is only for "the gateway did not answer at all".
 #[tauri::command]
@@ -77,7 +112,9 @@ pub async fn hub_call(app: A<'_>, req: HubReq) -> R<Value> {
     if let Some(k) = local_key(&app.settings()) {
         rq = rq.bearer_auth(k);
     }
+    // POST changes something: it carries the local token (a read does not need it)
     if method == "POST" {
+        rq = with_token(rq, local_token().as_ref());
         rq = rq.json(&req.body.unwrap_or_else(|| json!({})));
     }
     let resp = rq.send().await.map_err(|e| super::errors::err(Code::GatewayUnreachable, &[("detail", json!(e.to_string()))]))?;
@@ -132,5 +169,20 @@ mod tests {
         assert!(local_key(&s).is_some());
         s.remote.loopback_exempt = true;
         assert_eq!(local_key(&s), None);
+    }
+
+    #[test]
+    fn the_app_has_one_token_per_run_the_gateway_gets_it_and_a_post_sends_it() {
+        let t = local_token().expect("a token in tests");
+        assert_eq!(local_token().as_ref(), Some(&t), "one token for the whole run");
+        let cfg = super::super::remote::gateway_config(&plinth_runtime::Settings::default()).unwrap();
+        assert_eq!(cfg.local_token.as_ref(), Some(&t), "the gateway the app starts knows it");
+        let c = reqwest::Client::new();
+        let sent = with_token(c.post("http://127.0.0.1:1/plinth/v1/autoload"), Some(&t)).build().unwrap();
+        assert_eq!(sent.headers().get(plinth_runtime::local_token::HEADER).and_then(|v| v.to_str().ok()), Some(t.expose()));
+        let none = with_token(c.post("http://127.0.0.1:1/plinth/v1/autoload"), None).build().unwrap();
+        assert!(none.headers().get(plinth_runtime::local_token::HEADER).is_none());
+        // the token is not in the Debug text of the config
+        assert!(!format!("{cfg:?}").contains(t.expose()));
     }
 }

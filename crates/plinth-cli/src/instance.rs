@@ -1,6 +1,8 @@
 //! `plinth status` and `plinth stop`: ask the gateway that `plinth run`, `plinth serve` or `plinth gateway` started in
 //! another process how it is doing, and stop it. They use the gateway's management API (`/plinth/v1/status`,
-//! `/plinth/v1/stop`, `/plinth/v1/shutdown`) on this PC only, with the same keys as every other management call.
+//! `/plinth/v1/stop`, `/plinth/v1/shutdown`) on this PC only, with the same keys as every other management call. `stop` also
+//! sends the local management token of the Windows user (read from Credential Manager, never printed); `status` is a read and
+//! needs none.
 //! Nothing new listens for them: the gateway already serves these routes.
 //!
 //! Also here: what `run`, `serve` and `gateway` use to say they are ready and to stop on request.
@@ -55,15 +57,58 @@ fn client(timeout: Duration) -> Res<reqwest::Client> {
     Ok(plinth_engines::download::http_client_builder().no_proxy().timeout(timeout).build()?)
 }
 
-/// `http://127.0.0.1:17870` without a trailing slash; anything that is not a plain http address of this PC is refused.
-fn local_base(url: &str) -> Res<String> {
-    let u = reqwest::Url::parse(url).map_err(|e| out::usage(format!("--url {url:?} is not an address: {e}")))?;
+/// `http://127.0.0.1:17870`: the clean origin of a gateway on this PC, built from what the user passed. Only `http`, a
+/// loopback host (`localhost`, `127.x.x.x`, `[::1]`), an optional port, and at most a bare `/` are accepted. A user name or
+/// password, a path, a query or a fragment is refused, because this address receives the management key and the local
+/// management token, and because error messages repeat it. A refusal says which part is wrong and never repeats the input.
+pub fn local_base(raw: &str) -> Res<String> {
+    let bad = |what: &str| out::usage(format!("--url: {what}. Use a plain address of this PC, like http://127.0.0.1:17870 (the input is not repeated here)."));
+    let u = reqwest::Url::parse(raw.trim()).map_err(|_| bad("this is not an address (expected http://127.0.0.1:<port>)"))?;
+    if u.scheme() != "http" {
+        return Err(bad("the scheme must be http"));
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(bad("it must not contain a user name or password"));
+    }
     let host = u.host_str().unwrap_or("").trim_matches(['[', ']']);
     let local = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if u.scheme() != "http" || !local {
-        return Err(out::usage(format!("--url {url:?}: plinth status and plinth stop only talk to a gateway on this PC (http://127.0.0.1:<port>)")));
+    if !local {
+        return Err(bad("the host must be this PC (127.0.0.1, ::1 or localhost); plinth status, stop and bench only talk to a gateway on this PC"));
     }
-    Ok(url.trim_end_matches('/').to_string())
+    if !matches!(u.path(), "" | "/") {
+        return Err(bad("it must not have a path"));
+    }
+    if u.query().is_some() {
+        return Err(bad("it must not have a query (?...)"));
+    }
+    if u.fragment().is_some() {
+        return Err(bad("it must not have a fragment (#...)"));
+    }
+    let port = u.port_or_known_default().unwrap_or(80);
+    let host = if host.contains(':') { format!("[{host}]") } else { host.to_ascii_lowercase() };
+    Ok(format!("http://{host}:{port}"))
+}
+
+/// Adds the local management token of this Windows user, when there is one, to a request that changes something. The token goes
+/// only to an address that [`local_base`] cleaned. It is read from Windows Credential Manager and never printed.
+pub fn with_local_token(rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match plinth_runtime::local_token::read_for_user() {
+        Ok(Some(t)) => rb.header(plinth_runtime::local_token::HEADER, t.expose()),
+        _ => rb,
+    }
+}
+
+/// The token for a gateway this process hosts: read, or created on the first start. When it cannot be had, the gateway still
+/// serves models and answers reads, but everything that changes something through the management API (`plinth stop`
+/// included) is off for this run. The cause is a note on stderr, not the token.
+pub fn hosted_local_token() -> Option<plinth_runtime::local_token::LocalToken> {
+    match plinth_runtime::local_token::load_or_create_for_user() {
+        Ok(t) => Some(t),
+        Err(e) => {
+            out::note(format!("No local management token ({e}): `plinth stop` and other changes through the management API are off for this run."));
+            None
+        }
+    }
 }
 
 fn is_down(e: &reqwest::Error) -> bool {
@@ -127,7 +172,7 @@ pub fn stop(a: StopArgs) -> Res<u8> {
     runtime()?.block_on(async move {
         let c = client(Duration::from_secs(30))?;
         let route = if a.model_only { "stop" } else { "shutdown" };
-        let mut rb = c.post(format!("{base}/plinth/v1/{route}")).json(&json!({}));
+        let mut rb = with_local_token(c.post(format!("{base}/plinth/v1/{route}")).json(&json!({})));
         if let Some(k) = &a.key {
             rb = rb.bearer_auth(k);
         }
@@ -151,11 +196,6 @@ pub fn stop(a: StopArgs) -> Res<u8> {
             let why = format!("the gateway at {base} belongs to the Plinth desktop app, which the command line does not close. Use `plinth stop --model-only` to unload its model, or close the app.");
             let e: Box<dyn std::error::Error> = Box::new(out::CliError::new(plinth_core::msg::Coded::new(plinth_core::msg::Code::StopFailed).with("detail", why.clone()), why));
             return Err(e);
-        }
-        if code.as_u16() == 501 && !a.model_only {
-            // the desktop app hosts this gateway: it has no "end the program" hook, and the command line does not close the app
-            let why = format!("the gateway at {base} belongs to the Plinth desktop app, which the command line does not close. Use `plinth stop --model-only` to unload its model, or close the app.");
-            return Err(Box::new(out::CliError::new(plinth_core::msg::Coded::new(plinth_core::msg::Code::StopFailed).with("detail", why.clone()), why)));
         }
         if !code.is_success() {
             return Err(out::api_error(code.as_u16(), &body, "the gateway refused the stop request"));
@@ -228,4 +268,56 @@ pub async fn wait_listening(addr: SocketAddr) -> bool {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_base;
+
+    fn msg(e: Box<dyn std::error::Error>) -> String {
+        e.to_string()
+    }
+
+    #[test]
+    fn a_clean_origin_of_this_pc_is_accepted_and_normalised() {
+        for (given, want) in [
+            ("http://127.0.0.1:17870", "http://127.0.0.1:17870"),
+            ("http://127.0.0.1:17870/", "http://127.0.0.1:17870"),
+            ("HTTP://LocalHost:8080", "http://localhost:8080"),
+            ("http://[::1]:9", "http://[::1]:9"),
+            ("http://127.0.0.2:1", "http://127.0.0.2:1"),
+            ("http://localhost", "http://localhost:80"),
+            ("  http://127.0.0.1:5  ", "http://127.0.0.1:5"),
+        ] {
+            assert_eq!(local_base(given).unwrap(), want, "{given}");
+        }
+    }
+
+    /// Each refusal names the wrong part and never repeats what was typed (it may hold a password or a token).
+    #[test]
+    fn everything_else_is_refused_without_echoing_the_input() {
+        for (given, part) in [
+            ("http://user:hunter2@127.0.0.1:17870", "user name or password"),
+            ("http://hunter2@127.0.0.1:17870", "user name or password"),
+            ("http://:hunter2@127.0.0.1:17870", "user name or password"),
+            ("http://127.0.0.1:17870/secretpath", "path"),
+            ("http://127.0.0.1:17870/v1/hunter2", "path"),
+            ("http://127.0.0.1:17870?token=hunter2", "query"),
+            ("http://127.0.0.1:17870/?", "query"),
+            ("http://127.0.0.1:17870#hunter2", "fragment"),
+            ("http://127.0.0.1:17870/#", "fragment"),
+            ("https://127.0.0.1:17870", "scheme"),
+            ("ftp://127.0.0.1:1", "scheme"),
+            ("http://hunter2.example:17870", "host"),
+            ("http://192.0.2.1:17870", "host"),
+            ("http://localhost.hunter2.test:1", "host"),
+            ("hunter2", "not an address"),
+            ("", "not an address"),
+            ("http://127.0.0.1:notaport-hunter2", "not an address"),
+        ] {
+            let m = msg(local_base(given).unwrap_err());
+            assert!(m.contains(part), "{given:?}: {m}");
+            assert!(!m.contains("hunter2") && !m.contains("secretpath") && !m.contains("192.0.2.1") && !m.contains("example"), "the input is repeated: {m}");
+        }
+    }
 }

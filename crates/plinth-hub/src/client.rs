@@ -182,7 +182,7 @@ impl HfClient {
             .user_agent(cfg.user_agent.clone())
             .redirect(reqwest::redirect::Policy::none());
         if let Some(p) = &cfg.proxy {
-            let proxy = reqwest::Proxy::all(p).map_err(|e| HubError::Input(format!("proxy {p:?}: {e}")))?;
+            let proxy = reqwest::Proxy::all(p).map_err(|e| HubError::Input(format!("proxy {}: {}", plinth_core::redact::url_for_message(p), e.without_url())))?;
             b = b.proxy(proxy);
         }
         let http = b.build().map_err(|e| HubError::Input(format!("http client: {e}")))?;

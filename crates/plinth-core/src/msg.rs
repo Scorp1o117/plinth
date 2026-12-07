@@ -175,6 +175,7 @@ codes! {
     LocalOnly = "local_only" [] Text;
     OriginNotAllowed = "origin_not_allowed" [] Text;
     KeyRequired = "key_required" [] Text;
+    LocalTokenRequired = "local_token_required" [] Text;
     TooManyAttempts = "too_many_attempts" [] Text;
     RequestTooLarge = "request_too_large" [] Text;
     RouteNotFound = "route_not_found" ["method", "path"] Text;

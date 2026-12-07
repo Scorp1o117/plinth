@@ -176,7 +176,7 @@ impl AssetRequest {
             return bad("asset size must be known");
         }
         for u in &self.urls {
-            let parsed = Url::parse(u).map_err(|e| Error::InvalidRequest(format!("asset URL {u:?}: {e}")))?;
+            let parsed = Url::parse(u).map_err(|e| Error::InvalidRequest(format!("asset URL {}: {e}", plinth_core::redact::url_for_message(u))))?;
             if parsed.scheme() != "https" && !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")) {
                 return bad("asset URLs must be https");
             }
@@ -1291,7 +1291,7 @@ fn spawn_hasher(file: Arc<File>, size: u64, frontier: Arc<AtomicU64>, wake: Arc<
 fn source_url(target: &Target, endpoint: &str, req: &DownloadRequest) -> Result<Url> {
     match target {
         Target::Store => resolve_url(endpoint, &req.repo, &req.revision, &req.file),
-        Target::Asset { .. } => Url::parse(endpoint).map_err(|e| Error::InvalidRequest(format!("asset URL {endpoint:?}: {e}"))),
+        Target::Asset { .. } => Url::parse(endpoint).map_err(|e| Error::InvalidRequest(format!("asset URL {}: {e}", plinth_core::redact::url_for_message(endpoint)))),
     }
 }
 

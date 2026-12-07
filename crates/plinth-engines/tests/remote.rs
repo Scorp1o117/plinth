@@ -31,13 +31,19 @@ fn fast() -> StartOptions {
     StartOptions { ready_timeout: Duration::from_secs(30), poll_interval: Duration::from_millis(50) }
 }
 
+/// Sends the local management token (state-changing management calls need it from this PC).
 fn client() -> reqwest::Client {
+    client_with_token()
+}
+
+/// A client without the token: any other program on this PC.
+fn client_without_token() -> reqwest::Client {
     plinth_engines::download::http_client_builder().no_proxy().build().unwrap()
 }
 
 async fn host(dir: &std::path::Path, listen: &str, security: SecurityConfig) -> (Arc<EngineHost>, String) {
     let lib = Library::new(dir.join("lib"));
-    let gw = Gateway::start(GatewayConfig { listen: listen.parse().unwrap(), security, ..Default::default() }).await.unwrap();
+    let gw = Gateway::start(GatewayConfig { listen: listen.parse().unwrap(), security, local_token: Some(local_token()), ..Default::default() }).await.unwrap();
     let port = gw.addr().port();
     let h = Arc::new(EngineHost::new(lib, gw));
     (h, format!("http://127.0.0.1:{port}"))
@@ -157,7 +163,7 @@ async fn management_is_split_from_inference() {
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_asks_the_host_to_stop_and_answers_501_when_nobody_listens() {
     let t = tempfile::tempdir().unwrap();
-    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), local_token: Some(local_token()), ..Default::default() }).await.unwrap();
     let base = format!("http://127.0.0.1:{}", gw.addr().port());
     let h = Arc::new(EngineHost::new(Library::new(t.path().join("lib")), gw));
     let _m = HostManager::attach_llama_cpp(&h);

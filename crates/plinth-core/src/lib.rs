@@ -13,6 +13,7 @@ pub mod hash;
 pub mod manifest;
 pub mod msg;
 pub mod origin;
+pub mod redact;
 pub mod tmpl;
 
 pub use error::{Error, Result};
