@@ -1,0 +1,540 @@
+//! Hardware profile of this PC. Every field degrades on its own; the probe never fails as a whole.
+//!
+//! Sources, in order of trust:
+//!
+//! * GPUs: `nvidia-smi --query-gpu` (name, VRAM total/free, driver, compute capability). Other
+//!   adapters (and NVIDIA ones when `nvidia-smi` is missing) come from the display class registry
+//!   key (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}`): name, driver and the
+//!   64-bit `HardwareInformation.qwMemorySize`. WMI `AdapterRAM` caps at 4 GiB and WMI costs about a
+//!   second on a cold start, DXGI needs COM; see the crate README for this deviation.
+//! * CUDA driver version: the header of plain `nvidia-smi` ("CUDA Version: 13.1", or "CUDA UMD
+//!   Version: 13.5" on newer drivers).
+//! * RAM and per-volume space: native Win32 calls (`GlobalMemoryStatusEx`, `GetDiskFreeSpaceEx`).
+//! * CPU: registry `CentralProcessor\0` and `GetLogicalProcessorInformationEx`. OS build: registry.
+//! * Volume media type: `Get-PhysicalDisk` joined to volumes through the disk number of each
+//!   volume (`IOCTL_STORAGE_GET_DEVICE_NUMBER`); without PowerShell the storage stack answers
+//!   directly (bus type NVMe, seek-penalty flag).
+//!
+//! The slow sources (PowerShell and two `nvidia-smi` calls) run in parallel threads and each is
+//! killed after a deadline, so the whole probe stays under about two seconds.
+
+pub mod parse;
+pub mod summary;
+#[cfg(windows)]
+mod win;
+
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+pub use summary::{GpuClass, HardwareSummary};
+
+/// Kill a slow external source after this long. The probe as a whole targets < 2 s.
+pub const SOURCE_DEADLINE: Duration = Duration::from_millis(1700);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaType {
+    Nvme,
+    Ssd,
+    Hdd,
+    Unknown,
+}
+
+impl MediaType {
+    pub fn label(self) -> &'static str {
+        match self {
+            MediaType::Nvme => "NVMe",
+            MediaType::Ssd => "SSD",
+            MediaType::Hdd => "HDD",
+            MediaType::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuSource {
+    NvidiaSmi,
+    /// Display class registry key: name, driver and 64-bit VRAM size, no live data.
+    Registry,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CpuInfo {
+    pub name: String,
+    pub physical_cores: Option<u32>,
+    pub logical_cores: u32,
+    pub max_mhz: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryInfo {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuInfo {
+    pub name: String,
+    pub vendor: GpuVendor,
+    /// `true` for integrated adapters we can recognise by name (Intel UHD/Iris, AMD Radeon Graphics).
+    pub integrated: bool,
+    pub vram_total_mib: Option<u64>,
+    pub vram_free_mib: Option<u64>,
+    pub driver_version: Option<String>,
+    /// CUDA compute capability, e.g. `12.0`. NVIDIA only, needs `nvidia-smi`.
+    pub compute_capability: Option<String>,
+    pub source: GpuSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VolumeInfo {
+    /// Mount point, e.g. `D:\`.
+    pub mount: String,
+    pub label: Option<String>,
+    pub filesystem: Option<String>,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub media_type: MediaType,
+    /// Model of the physical disk behind the volume, when known.
+    pub disk_model: Option<String>,
+    /// `true` for fixed (internal) disks; removable and network drives are `false`.
+    pub fixed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OsInfo {
+    pub name: String,
+    pub version: Option<String>,
+    pub build: Option<u32>,
+    pub arch: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteLevel {
+    Ok,
+    /// The field is filled from a weaker source.
+    Degraded,
+    /// The field is empty.
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeNote {
+    pub field: String,
+    pub level: NoteLevel,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwareProfile {
+    pub cpu: Option<CpuInfo>,
+    pub memory: Option<MemoryInfo>,
+    pub gpus: Vec<GpuInfo>,
+    /// Highest CUDA version the installed NVIDIA driver supports, e.g. `13.1`.
+    pub cuda_driver_version: Option<String>,
+    pub volumes: Vec<VolumeInfo>,
+    pub os: Option<OsInfo>,
+    /// Plain-language (Chinese) summary for beginners.
+    pub summary: HardwareSummary,
+    /// Where each field came from and what was missing.
+    pub notes: Vec<ProbeNote>,
+    pub probe_ms: u64,
+}
+
+impl HardwareProfile {
+    /// Probe this machine. Total time is bounded by [`SOURCE_DEADLINE`] plus native calls.
+    pub fn probe() -> HardwareProfile {
+        let started = Instant::now();
+        let mut notes = Vec::new();
+
+        // Slow external sources start first and run while the native calls below execute.
+        let raw = std::thread::scope(|s| {
+            let smi = s.spawn(query_nvidia_smi);
+            let header = s.spawn(|| run_nvidia_smi(&[]));
+            let storage = s.spawn(|| run_powershell(parse::STORAGE_SCRIPT));
+            fn join<T>(h: std::thread::ScopedJoinHandle<'_, Result<T, String>>) -> Result<T, String> {
+                h.join().unwrap_or_else(|_| Err("probe thread panicked".into()))
+            }
+            let native = native_system(&mut notes);
+            (native, Raw { smi: join(smi), smi_header: join(header), storage: join(storage) })
+        });
+        let (native, raw) = raw;
+        let NativeSystem { cpu, memory, os, adapters, mut volumes } = native;
+
+        // GPUs: nvidia-smi first, registry adapters for the rest.
+        let mut gpus: Vec<GpuInfo> = Vec::new();
+        match &raw.smi {
+            Ok((csv, with_cc)) => match parse::parse_nvidia_smi_csv(csv, *with_cc) {
+                Ok(list) if !list.is_empty() => {
+                    notes.push(note("gpus.nvidia", NoteLevel::Ok, "nvidia-smi --query-gpu"));
+                    gpus.extend(list);
+                }
+                Ok(_) => notes.push(note("gpus.nvidia", NoteLevel::Missing, "nvidia-smi listed no GPU")),
+                Err(e) => notes.push(note("gpus.nvidia", NoteLevel::Degraded, &format!("nvidia-smi output not understood: {e}"))),
+            },
+            Err(e) => notes.push(note("gpus.nvidia", NoteLevel::Degraded, &format!("nvidia-smi unavailable: {e}"))),
+        }
+        let have_smi = !gpus.is_empty();
+        let mut added = 0;
+        for g in adapters {
+            // NVIDIA adapters are described better by nvidia-smi (free VRAM, compute capability).
+            if have_smi && g.vendor == GpuVendor::Nvidia {
+                continue;
+            }
+            gpus.push(g);
+            added += 1;
+        }
+        notes.push(note(
+            "gpus.registry",
+            if added > 0 { NoteLevel::Degraded } else { NoteLevel::Ok },
+            &format!("display class registry key added {added} adapter(s) (name, driver, 64-bit VRAM size; no free VRAM)"),
+        ));
+
+        let cuda_driver_version = match &raw.smi_header {
+            Ok(text) => match parse::parse_cuda_version(text) {
+                Some(v) => {
+                    notes.push(note("cuda_driver_version", NoteLevel::Ok, "nvidia-smi header"));
+                    Some(v)
+                }
+                None => {
+                    notes.push(note("cuda_driver_version", NoteLevel::Missing, "no CUDA version in nvidia-smi output"));
+                    None
+                }
+            },
+            Err(e) => {
+                notes.push(note("cuda_driver_version", NoteLevel::Missing, &format!("nvidia-smi unavailable: {e}")));
+                None
+            }
+        };
+
+        // Volume media type: Get-PhysicalDisk joined through the disk number of each volume.
+        let disks = match &raw.storage {
+            Ok(json) => match parse::parse_storage(json) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    notes.push(note("volumes.media_type", NoteLevel::Degraded, &format!("Get-PhysicalDisk output not understood: {e}")));
+                    None
+                }
+            },
+            Err(e) => {
+                notes.push(note("volumes.media_type", NoteLevel::Degraded, &format!("Get-PhysicalDisk unavailable: {e}")));
+                None
+            }
+        };
+        let (mut via_ps, mut via_ioctl) = (0, 0);
+        for v in &mut volumes {
+            let Some(letter) = v.mount.chars().next() else { continue };
+            if !v.fixed {
+                continue;
+            }
+            let from_ps = disks
+                .as_ref()
+                .and_then(|m| native_disk_number(letter).and_then(|n| m.get(&n)));
+            if let Some(d) = from_ps {
+                v.media_type = d.media_type;
+                v.disk_model = d.model.clone();
+                via_ps += 1;
+            } else if let Some((media, model)) = native_media(letter) {
+                v.media_type = media;
+                v.disk_model = model;
+                via_ioctl += 1;
+            }
+        }
+        if !volumes.is_empty() {
+            let level = if via_ioctl > 0 { NoteLevel::Degraded } else if via_ps > 0 { NoteLevel::Ok } else { NoteLevel::Missing };
+            notes.push(note(
+                "volumes.media_type",
+                level,
+                &format!("Get-PhysicalDisk for {via_ps} volume(s), storage IOCTL fallback for {via_ioctl}"),
+            ));
+        }
+
+        let mut profile = HardwareProfile {
+            cpu,
+            memory,
+            gpus,
+            cuda_driver_version,
+            volumes,
+            os,
+            summary: HardwareSummary::default(),
+            notes,
+            probe_ms: 0,
+        };
+        profile.summary = HardwareSummary::describe(&profile);
+        profile.probe_ms = started.elapsed().as_millis() as u64;
+        profile
+    }
+    /// The discrete GPU with the most VRAM, if any. Integrated adapters are ignored.
+    pub fn best_gpu(&self) -> Option<&GpuInfo> {
+        self.gpus
+            .iter()
+            .filter(|g| !g.integrated)
+            .max_by_key(|g| g.vram_total_mib.unwrap_or(0))
+    }
+}
+
+fn note(field: &str, level: NoteLevel, detail: &str) -> ProbeNote {
+    ProbeNote { field: field.into(), level, detail: detail.into() }
+}
+
+struct Raw {
+    smi: Result<(String, bool), String>,
+    smi_header: Result<String, String>,
+    storage: Result<String, String>,
+}
+
+struct NativeSystem {
+    cpu: Option<CpuInfo>,
+    memory: Option<MemoryInfo>,
+    os: Option<OsInfo>,
+    adapters: Vec<GpuInfo>,
+    volumes: Vec<VolumeInfo>,
+}
+
+fn native_system(notes: &mut Vec<ProbeNote>) -> NativeSystem {
+    let memory = native_memory();
+    notes.push(match &memory {
+        Some(_) => note("memory", NoteLevel::Ok, "GlobalMemoryStatusEx"),
+        None => note("memory", NoteLevel::Missing, "GlobalMemoryStatusEx failed or not Windows"),
+    });
+
+    let cpu = match native_cpu() {
+        Some(c) => {
+            notes.push(note("cpu", NoteLevel::Ok, "registry CentralProcessor + GetLogicalProcessorInformationEx"));
+            Some(c)
+        }
+        None => {
+            notes.push(note("cpu", NoteLevel::Degraded, "registry unavailable; name from PROCESSOR_IDENTIFIER, no core split"));
+            env_cpu()
+        }
+    };
+
+    let os = match native_os() {
+        Some(o) => {
+            notes.push(note("os", NoteLevel::Ok, "registry CurrentVersion"));
+            Some(o)
+        }
+        None => match ver_fallback() {
+            Some(o) => {
+                notes.push(note("os", NoteLevel::Degraded, "from `ver`"));
+                Some(o)
+            }
+            None => {
+                notes.push(note("os", NoteLevel::Missing, "registry and `ver` both failed"));
+                None
+            }
+        },
+    };
+
+    let adapters = native_adapters();
+    let volumes = native_volumes();
+    notes.push(if volumes.is_empty() {
+        note("volumes", NoteLevel::Missing, "could not list drives")
+    } else {
+        note("volumes", NoteLevel::Ok, "GetLogicalDrives + GetDiskFreeSpaceEx")
+    });
+    NativeSystem { cpu, memory, os, adapters, volumes }
+}
+
+#[cfg(windows)]
+fn native_cpu() -> Option<CpuInfo> {
+    win::cpu()
+}
+#[cfg(not(windows))]
+fn native_cpu() -> Option<CpuInfo> {
+    None
+}
+#[cfg(windows)]
+fn native_os() -> Option<OsInfo> {
+    win::os()
+}
+#[cfg(not(windows))]
+fn native_os() -> Option<OsInfo> {
+    None
+}
+#[cfg(windows)]
+fn native_adapters() -> Vec<GpuInfo> {
+    win::display_adapters()
+}
+#[cfg(not(windows))]
+fn native_adapters() -> Vec<GpuInfo> {
+    Vec::new()
+}
+#[cfg(windows)]
+fn native_disk_number(letter: char) -> Option<u32> {
+    win::disk_number(letter)
+}
+#[cfg(not(windows))]
+fn native_disk_number(_letter: char) -> Option<u32> {
+    None
+}
+#[cfg(windows)]
+fn native_media(letter: char) -> Option<(MediaType, Option<String>)> {
+    win::media_of_volume(letter)
+}
+#[cfg(not(windows))]
+fn native_media(_letter: char) -> Option<(MediaType, Option<String>)> {
+    None
+}
+fn nvidia_smi_candidates() -> Vec<String> {
+    // Explicit override, also used by tests to simulate a machine without nvidia-smi.
+    if let Some(p) = std::env::var_os("PLINTH_NVIDIA_SMI") {
+        return vec![p.to_string_lossy().into_owned()];
+    }
+    let mut v = vec!["nvidia-smi".to_string()];
+    if let Ok(root) = std::env::var("SystemRoot") {
+        v.push(format!(r"{root}\System32\nvidia-smi.exe"));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        v.push(format!(r"{pf}\NVIDIA Corporation\NVSMI\nvidia-smi.exe"));
+    }
+    v
+}
+
+fn run_nvidia_smi(args: &[&str]) -> Result<String, String> {
+    let mut last = String::new();
+    for exe in nvidia_smi_candidates() {
+        match crate::util::run_with_timeout(&exe, args, SOURCE_DEADLINE) {
+            Ok(out) => return Ok(out),
+            Err(e) => {
+                last = e;
+                // A timeout or a non-zero exit means the tool exists; do not try other paths.
+                if !last.starts_with("cannot start") {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+/// `compute_cap` needs a recent driver; an older one rejects the field, so retry without it.
+fn query_nvidia_smi() -> Result<(String, bool), String> {
+    const FULL: &str = "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap";
+    const BASIC: &str = "--query-gpu=name,memory.total,memory.free,driver_version";
+    match run_nvidia_smi(&[FULL, "--format=csv,noheader,nounits"]) {
+        Ok(s) => Ok((s, true)),
+        Err(e) if e.contains("exited with") => run_nvidia_smi(&[BASIC, "--format=csv,noheader,nounits"]).map(|s| (s, false)),
+        Err(e) => Err(e),
+    }
+}
+
+fn run_powershell(script: &str) -> Result<String, String> {
+    if !cfg!(windows) {
+        return Err("not Windows".into());
+    }
+    let exe = std::env::var("PLINTH_POWERSHELL").unwrap_or_else(|_| "powershell.exe".into());
+    crate::util::run_with_timeout(
+        &exe,
+        &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+        SOURCE_DEADLINE,
+    )
+}
+
+fn env_cpu() -> Option<CpuInfo> {
+    let logical = std::thread::available_parallelism().map(|n| n.get() as u32).ok()?;
+    let name = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "unknown CPU".into());
+    Some(CpuInfo { name, physical_cores: None, logical_cores: logical, max_mhz: None })
+}
+
+fn ver_fallback() -> Option<OsInfo> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let out = crate::util::run_with_timeout("cmd.exe", &["/C", "ver"], Duration::from_millis(1000)).ok()?;
+    parse::parse_ver(&out)
+}
+
+#[cfg(windows)]
+fn native_memory() -> Option<MemoryInfo> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut st: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    st.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `st` is a correctly sized, initialised out struct.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+    (ok != 0).then_some(MemoryInfo { total_bytes: st.ullTotalPhys, free_bytes: st.ullAvailPhys })
+}
+
+#[cfg(not(windows))]
+fn native_memory() -> Option<MemoryInfo> {
+    None
+}
+
+#[cfg(windows)]
+fn native_volumes() -> Vec<VolumeInfo> {
+    use std::path::Path;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_REMOTE: u32 = 4;
+
+    let mut out = Vec::new();
+    // SAFETY: plain Win32 calls with valid, NUL-terminated buffers.
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let mount = format!("{letter}:\\");
+        let wide: Vec<u16> = mount.encode_utf16().chain(std::iter::once(0)).collect();
+        let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        if !matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_REMOTE) {
+            continue;
+        }
+        let (Ok(total), Ok(free)) = (fs4::total_space(Path::new(&mount)), fs4::available_space(Path::new(&mount))) else {
+            continue; // empty card reader, disconnected share
+        };
+        if total == 0 {
+            continue;
+        }
+        let mut label = [0u16; 261];
+        let mut fsname = [0u16; 261];
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wide.as_ptr(),
+                label.as_mut_ptr(),
+                label.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fsname.as_mut_ptr(),
+                fsname.len() as u32,
+            )
+        };
+        let from_wide = |b: &[u16]| {
+            let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            let s = String::from_utf16_lossy(&b[..n]);
+            (!s.is_empty()).then_some(s)
+        };
+        out.push(VolumeInfo {
+            mount,
+            label: if ok != 0 { from_wide(&label) } else { None },
+            filesystem: if ok != 0 { from_wide(&fsname) } else { None },
+            total_bytes: total,
+            free_bytes: free,
+            media_type: MediaType::Unknown,
+            disk_model: None,
+            fixed: kind == DRIVE_FIXED,
+        });
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn native_volumes() -> Vec<VolumeInfo> {
+    Vec::new()
+}

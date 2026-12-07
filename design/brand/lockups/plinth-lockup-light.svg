@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 536 168" width="536" height="168" role="img" aria-label="Plinth by SC117">
+
+  <svg x="0" y="8" width="128" height="128" viewBox="0 0 512 512">
+  <defs><linearGradient id="slab" x1="1" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#030303"/><stop offset=".45" stop-color="#161718"/><stop offset="1" stop-color="#3A3B3C"/>
+  </linearGradient></defs>
+  <rect width="512" height="512" rx="116" fill="url(#slab)"/>
+
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/>
+  <rect x="112" y="360" width="288" height="56" rx="16" fill="#58595A"/></svg>
+  <g transform="translate(164 6)">
+  <g fill="none" stroke="#161718" stroke-width="16">
+    <path d="M8 36V120"/><circle cx="38" cy="66" r="22"/>
+    <path d="M88 12V96"/>
+    <path d="M116 36V96"/>
+    <path d="M144 36V96M144 66A22 22 0 0 1 188 66V96"/>
+    <path d="M222 18V96M204 44H242"/>
+    <path d="M260 12V96M260 66A22 22 0 0 1 304 66V96"/>
+  </g>
+  <g fill="#161718"><circle cx="116" cy="17" r="9"/><circle cx="332" cy="87" r="10"/></g></g>
+  <text x="166" y="160" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="15" font-weight="600" letter-spacing="3.6" fill="#66696B">LOCAL INFERENCE BASE · BY SC117</text>
+</svg>

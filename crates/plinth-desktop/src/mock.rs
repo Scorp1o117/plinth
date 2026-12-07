@@ -1,0 +1,250 @@
+//! Shared state and helpers of the mock backend.
+
+use crate::catalog::Hw;
+use plinth_core::msg::{Code, Coded};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
+    sync::{atomic::AtomicBool, Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tauri::{AppHandle, Emitter};
+
+/// A coded message from a code and `(name, value)` parameters.
+pub fn coded(code: Code, params: &[(&str, Value)]) -> Coded {
+    let mut c = Coded::new(code);
+    for (k, v) in params {
+        c = c.with(k, v.clone());
+    }
+    c
+}
+
+/// The JSON of a coded message (the shape the real backend sends).
+pub fn mp(code: Code, params: &[(&str, Value)]) -> Value {
+    coded(code, params).to_json()
+}
+
+pub fn m(code: Code) -> Value {
+    Coded::new(code).to_json()
+}
+
+/// The error string of a command: the code and its parameters as JSON text.
+pub fn err(code: Code, params: &[(&str, Value)]) -> String {
+    mp(code, params).to_string()
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+#[derive(Clone, Serialize)]
+pub struct LogLine {
+    pub ts_ms: u64,
+    pub level: &'static str,
+    pub source: &'static str,
+    pub text: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct LibFile {
+    pub name: String,
+    pub size_gb: f64,
+    pub hash_state: &'static str, // ok | unchecked
+}
+
+#[derive(Clone, Serialize)]
+pub struct LibEntry {
+    pub id: String,
+    pub repo: String,
+    pub name: String,
+    pub source: &'static str, // download | import
+    pub path: String,
+    pub files: Vec<LibFile>,
+    pub size_gb: f64,
+    pub added_ms: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Instance {
+    pub state: &'static str, // stopped | starting | running | stopping | error
+    pub repo: String,
+    pub name: String,
+    pub file: String,
+    pub engine: String,
+    pub port: u16,
+    pub pid: u32,
+    pub vram_mb: u32,
+    pub ram_mb: u32,
+    pub ctx: u32,
+    pub started_ms: u64,
+    pub tok_s_hint: f64,
+    pub message: Value,
+}
+
+impl Instance {
+    pub fn stopped() -> Self {
+        Instance { state: "stopped", repo: String::new(), name: String::new(), file: String::new(), engine: String::new(), port: 0, pid: 0, vram_mb: 0, ram_mb: 0, ctx: 0, started_ms: 0, tok_s_hint: 0.0, message: Value::Null }
+    }
+}
+
+#[derive(Clone)]
+pub struct Plan {
+    pub id: String,
+    pub repo: String,
+    pub file: String,
+    pub engine: String,
+    pub library_root: String,
+    pub json: Value,
+}
+
+#[derive(Default)]
+pub struct TaskCtl {
+    pub paused: AtomicBool,
+    pub cancelled: AtomicBool,
+}
+
+pub struct Inner {
+    pub settings: Value,
+    pub settings_path: PathBuf,
+    pub library: Vec<LibEntry>,
+    pub engines_installed: HashSet<String>,
+    pub instance: Instance,
+    pub plans: HashMap<String, Plan>,
+    pub tasks: HashMap<String, Arc<TaskCtl>>,
+    pub logs: VecDeque<LogLine>,
+    pub chat_cancel: HashSet<String>,
+    pub seq: u64,
+    pub requests: u64,
+    pub gateway_error: Option<Value>,
+    pub fail_used: HashSet<String>,
+}
+
+pub struct Mock {
+    pub inner: Mutex<Inner>,
+}
+
+pub fn volumes() -> Vec<Value> {
+    let mut v = vec![];
+    for c in b'C'..=b'Z' {
+        let root = format!("{}:\\", c as char);
+        let p = std::path::Path::new(&root);
+        if !p.exists() {
+            continue;
+        }
+        let (Ok(free), Ok(total)) = (fs4::available_space(p), fs4::total_space(p)) else { continue };
+        if total == 0 {
+            continue;
+        }
+        let media = if c == b'C' || c == b'D' { "nvme" } else { "unknown" };
+        v.push(json!({ "mount": root, "label": Value::Null, "drive": format!("{}:", c as char), "total_gb": total as f64 / 1e9, "free_gb": free as f64 / 1e9, "media": media, "system": c == b'C' }));
+    }
+    v
+}
+
+impl Mock {
+    pub fn new() -> Self {
+        let dir = std::env::var("PLINTH_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into())).join("Plinth"));
+        let settings_path = dir.join("settings.json");
+        // Default library root: the fixed disk with the most free space.
+        let best = volumes()
+            .into_iter()
+            .max_by(|a, b| a["free_gb"].as_f64().partial_cmp(&b["free_gb"].as_f64()).unwrap())
+            .and_then(|v| v["mount"].as_str().map(|s| format!("{}Plinth", s)))
+            .unwrap_or_else(|| "D:\\Plinth".into());
+        let mut settings = json!({
+            "library_root": best,
+            "endpoints": ["https://hf-mirror.com", "https://huggingface.co"],
+            "proxy": "",
+            "token_set": false,
+            "gateway_port": 17870,
+            "version": env!("CARGO_PKG_VERSION"),
+            "update_mode": "auto",
+            "update_endpoint": crate::release::update_endpoint().unwrap_or_default(),
+            "language": "zh-CN",
+            "ui_language": "system",
+            "theme": "system",
+            "telemetry": false,
+            "onboarding": { "done": false, "step": 0, "choices": {} },
+            "mock_fail": ""
+        });
+        if let Ok(s) = std::fs::read_to_string(&settings_path) {
+            if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(&s) {
+                for (k, v) in saved {
+                    settings[k] = v;
+                }
+            }
+        }
+        Mock {
+            inner: Mutex::new(Inner {
+                settings,
+                settings_path,
+                library: vec![],
+                engines_installed: HashSet::new(),
+                instance: Instance::stopped(),
+                plans: HashMap::new(),
+                tasks: HashMap::new(),
+                logs: VecDeque::new(),
+                chat_cancel: HashSet::new(),
+                seq: 0,
+                requests: 0,
+                gateway_error: None,
+                fail_used: HashSet::new(),
+            }),
+        }
+    }
+
+    pub fn hw(&self) -> Hw {
+        Hw { vram_gb: 16.0, ram_free_gb: 21.4 }
+    }
+
+    pub fn next_id(&self, prefix: &str) -> String {
+        let mut g = self.inner.lock().unwrap();
+        g.seq += 1;
+        format!("{prefix}-{}", g.seq)
+    }
+
+    pub fn log(&self, app: &AppHandle, level: &'static str, source: &'static str, text: impl Into<String>) {
+        let line = LogLine { ts_ms: now_ms(), level, source, text: text.into() };
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.logs.push_back(line.clone());
+            while g.logs.len() > 500 {
+                g.logs.pop_front();
+            }
+        }
+        let _ = app.emit("log://line", &line);
+    }
+
+    pub fn fail_mode(&self) -> String {
+        self.inner.lock().unwrap().settings["mock_fail"].as_str().unwrap_or("").to_string()
+    }
+
+    /// True the first time a given failure is asked for, so a retry succeeds.
+    pub fn fail_once(&self, key: &str) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        g.fail_used.insert(key.to_string())
+    }
+
+    pub fn save_settings(&self) {
+        let g = self.inner.lock().unwrap();
+        if let Some(dir) = g.settings_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&g.settings_path, serde_json::to_string_pretty(&g.settings).unwrap_or_default());
+    }
+
+    pub fn emit_instance(&self, app: &AppHandle) {
+        let inst = self.inner.lock().unwrap().instance.clone();
+        let _ = app.emit("instance://state", &inst);
+        let tip = match inst.state {
+            "running" => crate::i18n::tr("tray.running", &[("name", json!(inst.name))]),
+            "starting" => crate::i18n::tr("tray.starting", &[]),
+            _ => crate::i18n::tr("tray.idle", &[]),
+        };
+        crate::set_tray(app, inst.state == "running", &tip);
+    }
+}

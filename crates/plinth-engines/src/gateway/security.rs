@@ -1,0 +1,433 @@
+//! Who may use the gateway (release plan item 9).
+//!
+//! * Default: nothing changes. The gateway listens on loopback and needs no key.
+//! * **Remote mode** (`SecurityConfig::remote`): every request needs the access key, as
+//!   `Authorization: Bearer <key>` or `x-api-key: <key>` (Anthropic clients). The key is compared in
+//!   constant time. Requests from this PC are exempt only when `loopback_exempt` is set.
+//! * Two classes of routes: **inference** (`/v1/...`, `/health`, `/plinth/status`) and
+//!   **management** (`/plinth/v1/...`: list, load, switch and stop models, metrics). Management is not
+//!   reachable from other devices unless `management_remote` is on, and then it needs its own key.
+//! * Wrong keys are counted per client IP; past the limit the IP gets 429 for the rest of the minute.
+//!
+//! Keys are never logged, never put in an error message and hidden from `Debug`.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use axum::http::{header, HeaderMap};
+use plinth_runtime::settings::RemoteSettings;
+use sha2::{Digest, Sha256};
+
+use crate::error::{Error, Result};
+
+pub const LOCAL_MAX_BODY: usize = 64 << 20;
+const WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_IPS: usize = 4096;
+
+#[derive(Clone)]
+pub struct SecurityConfig {
+    /// Remote mode: keys are required.
+    pub remote: bool,
+    pub access_key: Option<String>,
+    /// Requests from this PC need no key even in remote mode.
+    pub loopback_exempt: bool,
+    /// Other devices may call the management API (with `management_key`).
+    pub management_remote: bool,
+    pub management_key: Option<String>,
+    pub max_body_bytes: usize,
+    pub auth_failures_per_minute: u32,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self { remote: false, access_key: None, loopback_exempt: false, management_remote: false, management_key: None, max_body_bytes: LOCAL_MAX_BODY, auth_failures_per_minute: 10 }
+    }
+}
+
+impl std::fmt::Debug for SecurityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecurityConfig")
+            .field("remote", &self.remote)
+            .field("access_key", &self.access_key.as_ref().map(|_| "<hidden>"))
+            .field("loopback_exempt", &self.loopback_exempt)
+            .field("management_remote", &self.management_remote)
+            .field("management_key", &self.management_key.as_ref().map(|_| "<hidden>"))
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("auth_failures_per_minute", &self.auth_failures_per_minute)
+            .finish()
+    }
+}
+
+impl SecurityConfig {
+    /// Remote mode with these keys and otherwise the safe defaults.
+    pub fn remote_with_key(access_key: impl Into<String>) -> Self {
+        Self { remote: true, access_key: Some(access_key.into()), max_body_bytes: 16 << 20, ..Self::default() }
+    }
+
+    /// Takes the gateway's security settings from the user's settings. Fails when remote mode is on
+    /// without a key (the settings page must generate one first: `Settings::enable_remote`).
+    pub fn from_settings(r: &RemoteSettings) -> Result<Self> {
+        let c = Self {
+            remote: r.enabled,
+            access_key: r.access_key.clone(),
+            loopback_exempt: r.loopback_exempt,
+            management_remote: r.management_remote,
+            management_key: r.management_key.clone(),
+            max_body_bytes: if r.enabled { r.max_body_mib as usize * (1 << 20) } else { LOCAL_MAX_BODY },
+            auth_failures_per_minute: r.auth_failures_per_minute,
+        };
+        c.validate()?;
+        Ok(c)
+    }
+
+    /// Remote mode refuses to start without a key (and management over the network without its own).
+    pub fn validate(&self) -> Result<()> {
+        if self.remote && self.access_key.as_deref().is_none_or(str::is_empty) {
+            return Err(Error::Gateway("remote access is on but there is no access key; generate one first (it is created when remote access is first enabled)".into()));
+        }
+        if self.remote && self.management_remote {
+            match (&self.management_key, &self.access_key) {
+                (None, _) => return Err(Error::Gateway("remote management is on but there is no management key".into())),
+                (Some(m), Some(a)) if m == a => return Err(Error::Gateway("the management key must differ from the access key".into())),
+                _ => {}
+            }
+        }
+        if self.max_body_bytes == 0 || self.auth_failures_per_minute == 0 {
+            return Err(Error::Gateway("body limit and failure limit must be above 0".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Which keys a route needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteClass {
+    Inference,
+    Management,
+}
+
+pub fn classify(path: &str) -> RouteClass {
+    if path == "/plinth/v1" || path.starts_with("/plinth/v1/") {
+        RouteClass::Management
+    } else {
+        RouteClass::Inference
+    }
+}
+
+/// How the request was admitted, for the access log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Auth {
+    /// Not in remote mode: no key needed (loopback only).
+    NotRequired,
+    /// Remote mode, request from this PC, `loopback_exempt` is on.
+    Exempt,
+    /// A correct access key.
+    Key,
+    /// A correct management key, on a management route. Only this admission carries management rights
+    /// (see [`Auth::is_management`]).
+    ManagementKey,
+}
+
+impl Auth {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Auth::NotRequired => "not_required",
+            Auth::Exempt => "loopback_exempt",
+            Auth::Key => "key",
+            Auth::ManagementKey => "management_key",
+        }
+    }
+
+    /// The request itself passed management authentication. What the global `management_remote` switch says
+    /// does not matter here: a request that presented the ordinary access key never has management rights.
+    pub fn is_management(self) -> bool {
+        self == Auth::ManagementKey
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Allow(Auth),
+    /// 401: no key, or a wrong one.
+    Unauthorized,
+    /// 403: the route is not open to this client at all.
+    Forbidden(&'static str),
+    /// 429: too many wrong keys; try again in this many seconds.
+    RateLimited(u64),
+}
+
+/// Constant-time comparison: both sides are hashed to 32 bytes and the digests are compared without
+/// an early exit, so neither the length nor the matching prefix of the key leaks through timing.
+pub fn keys_equal(a: &str, b: &str) -> bool {
+    let (x, y) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
+    x.iter().zip(y.iter()).fold(0u8, |acc, (p, q)| acc | (p ^ q)) == 0
+}
+
+/// `Authorization: Bearer <key>` or `x-api-key: <key>`.
+pub fn presented_key(h: &HeaderMap) -> Option<&str> {
+    if let Some(v) = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let v = v.trim();
+        if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") {
+            return Some(v[7..].trim());
+        }
+    }
+    h.get("x-api-key").and_then(|v| v.to_str().ok()).map(str::trim)
+}
+
+/// Wrong keys per client address in the last minute.
+#[derive(Default)]
+pub struct FailureLimiter {
+    map: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+}
+
+impl FailureLimiter {
+    /// `Some(seconds to wait)` when `ip` has used up its failures.
+    pub fn blocked(&self, ip: IpAddr, max: u32, now: Instant) -> Option<u64> {
+        let mut m = self.map.lock().unwrap();
+        let q = m.get_mut(&ip)?;
+        while q.front().is_some_and(|t| now.duration_since(*t) >= WINDOW) {
+            q.pop_front();
+        }
+        if q.is_empty() {
+            m.remove(&ip);
+            return None;
+        }
+        if q.len() as u32 >= max {
+            let oldest = *q.front().unwrap();
+            return Some((WINDOW.saturating_sub(now.duration_since(oldest))).as_secs().max(1));
+        }
+        None
+    }
+
+    pub fn record_failure(&self, ip: IpAddr, now: Instant) {
+        let mut m = self.map.lock().unwrap();
+        if m.len() >= MAX_TRACKED_IPS && !m.contains_key(&ip) {
+            m.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < WINDOW));
+            if m.len() >= MAX_TRACKED_IPS {
+                return; // under a flood from thousands of addresses, new ones are not tracked (memory stays bounded)
+            }
+        }
+        let q = m.entry(ip).or_default();
+        q.push_back(now);
+        while q.len() > 1000 {
+            q.pop_front();
+        }
+    }
+}
+
+/// The access decision for one request. `peer` is the client address of the TCP connection.
+pub fn decide(cfg: &SecurityConfig, limiter: &FailureLimiter, peer: IpAddr, class: RouteClass, headers: &HeaderMap, now: Instant) -> Decision {
+    let peer = peer.to_canonical();
+    let from_other_device = !peer.is_loopback();
+    if !cfg.remote {
+        // Not in remote mode the socket is loopback only, so this is a request from this PC.
+        return if from_other_device { Decision::Forbidden("remote_disabled") } else { Decision::Allow(Auth::NotRequired) };
+    }
+    if class == RouteClass::Management && from_other_device && !cfg.management_remote {
+        return Decision::Forbidden("management_remote_disabled");
+    }
+    if !from_other_device && cfg.loopback_exempt {
+        return Decision::Allow(Auth::Exempt);
+    }
+    if let Some(wait) = limiter.blocked(peer, cfg.auth_failures_per_minute, now) {
+        return Decision::RateLimited(wait);
+    }
+    let ok = match presented_key(headers) {
+        None => None,
+        Some(k) => {
+            // compare against every acceptable key, without stopping at the first match
+            let mut hit = None;
+            let access = cfg.access_key.as_deref();
+            let mgmt = cfg.management_key.as_deref();
+            match class {
+                RouteClass::Inference => {
+                    if access.is_some_and(|a| keys_equal(k, a)) {
+                        hit = Some(Auth::Key);
+                    }
+                }
+                RouteClass::Management => {
+                    let by_mgmt = mgmt.is_some_and(|m| keys_equal(k, m));
+                    // on this PC without a separate management key, the access key is enough
+                    let by_access = mgmt.is_none() && !from_other_device && access.is_some_and(|a| keys_equal(k, a));
+                    if by_mgmt {
+                        hit = Some(Auth::ManagementKey);
+                    } else if by_access {
+                        hit = Some(Auth::Key);
+                    }
+                }
+            }
+            hit
+        }
+    };
+    if let Some(auth) = ok {
+        Decision::Allow(auth)
+    } else {
+        limiter.record_failure(peer, now);
+        Decision::Unauthorized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    const KEY: &str = "k3y-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const MKEY: &str = "m4n-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const LAN: &str = "192.168.1.50";
+
+    fn h(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        for (k, v) in pairs {
+            m.insert(axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
+        }
+        m
+    }
+
+    fn d(cfg: &SecurityConfig, lim: &FailureLimiter, ip: &str, class: RouteClass, hdr: &HeaderMap) -> Decision {
+        decide(cfg, lim, ip.parse().unwrap(), class, hdr, Instant::now())
+    }
+
+    #[test]
+    fn default_mode_needs_no_key_and_refuses_foreign_clients() {
+        let (cfg, lim) = (SecurityConfig::default(), FailureLimiter::default());
+        assert_eq!(d(&cfg, &lim, "127.0.0.1", RouteClass::Inference, &h(&[])), Decision::Allow(Auth::NotRequired));
+        assert_eq!(d(&cfg, &lim, "127.0.0.1", RouteClass::Management, &h(&[])), Decision::Allow(Auth::NotRequired));
+        assert_eq!(d(&cfg, &lim, "::ffff:127.0.0.1", RouteClass::Inference, &h(&[])), Decision::Allow(Auth::NotRequired), "IPv4-mapped loopback");
+        assert!(matches!(d(&cfg, &lim, LAN, RouteClass::Inference, &h(&[])), Decision::Forbidden(_)));
+    }
+
+    #[test]
+    fn remote_mode_needs_the_key_for_everyone_including_this_pc() {
+        let cfg = SecurityConfig::remote_with_key(KEY);
+        let lim = FailureLimiter::default();
+        for ip in [LAN, "127.0.0.1"] {
+            assert_eq!(d(&cfg, &lim, ip, RouteClass::Inference, &h(&[])), Decision::Unauthorized, "{ip} without key");
+            assert_eq!(d(&cfg, &lim, ip, RouteClass::Inference, &h(&[("authorization", "Bearer nope")])), Decision::Unauthorized);
+            assert_eq!(d(&cfg, &lim, ip, RouteClass::Inference, &h(&[("authorization", &format!("Bearer {KEY}"))])), Decision::Allow(Auth::Key));
+            assert_eq!(d(&cfg, &lim, ip, RouteClass::Inference, &h(&[("authorization", &format!("bearer  {KEY}"))])), Decision::Allow(Auth::Key), "scheme is case-insensitive");
+            assert_eq!(d(&cfg, &lim, ip, RouteClass::Inference, &h(&[("x-api-key", KEY)])), Decision::Allow(Auth::Key), "Anthropic clients");
+            assert_eq!(d(&cfg, &lim, ip, RouteClass::Inference, &h(&[("authorization", KEY)])), Decision::Unauthorized, "a bare key without Bearer is not accepted");
+        }
+    }
+
+    #[test]
+    fn loopback_exemption_is_a_separate_opt_in() {
+        let mut cfg = SecurityConfig::remote_with_key(KEY);
+        cfg.loopback_exempt = true;
+        let lim = FailureLimiter::default();
+        assert_eq!(d(&cfg, &lim, "127.0.0.1", RouteClass::Inference, &h(&[])), Decision::Allow(Auth::Exempt));
+        assert_eq!(d(&cfg, &lim, LAN, RouteClass::Inference, &h(&[])), Decision::Unauthorized, "other devices still need it");
+    }
+
+    #[test]
+    fn management_is_closed_to_other_devices_until_enabled_and_has_its_own_key() {
+        let mut cfg = SecurityConfig::remote_with_key(KEY);
+        let lim = FailureLimiter::default();
+        let with = |k: &str| h(&[("authorization", &format!("Bearer {k}"))]);
+        // not enabled: 403 even with the right inference key, and without counting as an auth failure
+        assert_eq!(d(&cfg, &lim, LAN, RouteClass::Management, &with(KEY)), Decision::Forbidden("management_remote_disabled"));
+        assert_eq!(d(&cfg, &lim, LAN, RouteClass::Management, &h(&[])), Decision::Forbidden("management_remote_disabled"));
+        // this PC, no management key configured: the access key opens it
+        assert_eq!(d(&cfg, &lim, "127.0.0.1", RouteClass::Management, &with(KEY)), Decision::Allow(Auth::Key));
+        cfg.management_remote = true;
+        cfg.management_key = Some(MKEY.into());
+        assert_eq!(d(&cfg, &lim, LAN, RouteClass::Management, &with(KEY)), Decision::Unauthorized, "the inference key does not open management");
+        assert_eq!(d(&cfg, &lim, LAN, RouteClass::Management, &with(MKEY)), Decision::Allow(Auth::ManagementKey));
+        assert_eq!(d(&cfg, &lim, LAN, RouteClass::Inference, &with(MKEY)), Decision::Unauthorized, "and the management key does not open inference");
+        assert_eq!(d(&cfg, &lim, "127.0.0.1", RouteClass::Management, &with(KEY)), Decision::Unauthorized, "with a management key set, only it works");
+    }
+
+    /// Which request carries management rights, whatever the global `management_remote` switch says.
+    #[test]
+    fn only_a_request_that_passed_management_auth_has_management_rights() {
+        let lim = FailureLimiter::default();
+        let with = |k: &str| h(&[("authorization", &format!("Bearer {k}"))]);
+        for management_remote in [false, true] {
+            let mut cfg = SecurityConfig::remote_with_key(KEY);
+            cfg.management_remote = management_remote;
+            cfg.management_key = Some(MKEY.into());
+            // the access key, on the inference routes where auto-load and the model list live
+            let by_access = d(&cfg, &lim, LAN, RouteClass::Inference, &with(KEY));
+            assert_eq!(by_access, Decision::Allow(Auth::Key), "management_remote={management_remote}");
+            assert!(!Auth::Key.is_management());
+            // the management key does not even open them
+            assert_eq!(d(&cfg, &lim, LAN, RouteClass::Inference, &with(MKEY)), Decision::Unauthorized);
+            // on a management route the management key does carry the rights (when remote management is on)
+            let by_mgmt = d(&cfg, &lim, LAN, RouteClass::Management, &with(MKEY));
+            if management_remote {
+                assert_eq!(by_mgmt, Decision::Allow(Auth::ManagementKey));
+                assert!(Auth::ManagementKey.is_management());
+            } else {
+                assert_eq!(by_mgmt, Decision::Forbidden("management_remote_disabled"));
+            }
+        }
+        for a in [Auth::NotRequired, Auth::Exempt, Auth::Key] {
+            assert!(!a.is_management(), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn wrong_keys_are_rate_limited_per_ip() {
+        let cfg = SecurityConfig::remote_with_key(KEY);
+        let lim = FailureLimiter::default();
+        let t0 = Instant::now();
+        let bad = h(&[("authorization", "Bearer wrong")]);
+        let good = h(&[("authorization", &format!("Bearer {KEY}"))]);
+        for i in 0..10 {
+            assert_eq!(decide(&cfg, &lim, LAN.parse().unwrap(), RouteClass::Inference, &bad, t0 + Duration::from_secs(i)), Decision::Unauthorized);
+        }
+        // the 11th attempt is limited, even with the right key
+        match decide(&cfg, &lim, LAN.parse().unwrap(), RouteClass::Inference, &good, t0 + Duration::from_secs(11)) {
+            Decision::RateLimited(w) => assert!((1..=60).contains(&w)),
+            o => panic!("{o:?}"),
+        }
+        // another address is not affected
+        assert_eq!(decide(&cfg, &lim, "192.168.1.51".parse().unwrap(), RouteClass::Inference, &good, t0), Decision::Allow(Auth::Key));
+        // a minute after the first failure the window has moved on
+        assert_eq!(decide(&cfg, &lim, LAN.parse().unwrap(), RouteClass::Inference, &good, t0 + Duration::from_secs(61)), Decision::Allow(Auth::Key));
+    }
+
+    #[test]
+    fn config_validation_and_secrets_stay_out_of_debug() {
+        assert!(SecurityConfig { remote: true, ..Default::default() }.validate().is_err(), "remote without a key");
+        assert!(SecurityConfig { remote: true, access_key: Some(String::new()), ..Default::default() }.validate().is_err());
+        let mut c = SecurityConfig::remote_with_key(KEY);
+        assert!(c.validate().is_ok());
+        c.management_remote = true;
+        assert!(c.validate().is_err(), "remote management needs its own key");
+        c.management_key = Some(KEY.into());
+        assert!(c.validate().is_err(), "and a different one");
+        c.management_key = Some(MKEY.into());
+        assert!(c.validate().is_ok());
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains(KEY) && !dbg.contains(MKEY));
+        let mut s = plinth_runtime::Settings::default();
+        assert!(SecurityConfig::from_settings(&s.remote).is_ok());
+        s.remote.enabled = true;
+        assert!(SecurityConfig::from_settings(&s.remote).is_err(), "enabled without a key refuses");
+        s.enable_remote(None).unwrap();
+        let c = SecurityConfig::from_settings(&s.remote).unwrap();
+        assert!(c.remote && c.access_key.is_some() && c.max_body_bytes == 16 << 20);
+    }
+
+    #[test]
+    fn key_comparison_does_not_care_about_length_or_prefix() {
+        assert!(keys_equal(KEY, KEY));
+        assert!(!keys_equal(KEY, &KEY[..KEY.len() - 1]));
+        assert!(!keys_equal(KEY, &format!("{KEY}x")));
+        assert!(!keys_equal("", KEY));
+        assert!(keys_equal("", ""));
+    }
+
+    #[test]
+    fn classification() {
+        assert_eq!(classify("/plinth/v1/models"), RouteClass::Management);
+        assert_eq!(classify("/plinth/v1"), RouteClass::Management);
+        assert_eq!(classify("/plinth/status"), RouteClass::Inference);
+        assert_eq!(classify("/plinth/v10/x"), RouteClass::Inference);
+        assert_eq!(classify("/v1/models"), RouteClass::Inference);
+    }
+}

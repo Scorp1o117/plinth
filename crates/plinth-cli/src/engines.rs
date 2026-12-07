@@ -1,0 +1,1369 @@
+//! `plinth engine`, `plinth run` and `plinth gateway`: front end for the plinth-engines crate.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use clap::{Args, Subcommand};
+use plinth_engines::adapter::{EngineAdapter, Progress, ProgressEvent};
+use plinth_engines::download::RuntimeDownloader;
+use plinth_engines::gateway::{self, ActiveBackend, Gateway, GatewayConfig, MessagesMode};
+use plinth_engines::host::EngineHost;
+use plinth_engines::basalt::BasaltAdapter;
+use plinth_engines::llama_cpp::LlamaCppAdapter;
+use plinth_engines::polystrata::PolyStrataAdapter;
+use plinth_engines::strata::StrataAdapter;
+use plinth_engines::supervisor::StartOptions;
+use plinth_engines::{
+    Backend, EngineId, HardwareFacts, LaunchOptions, Library, ModelFiles, PresetId, SupportLevel,
+};
+use serde_json::{json, Value};
+
+use crate::out::{self, exit};
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Args, Clone)]
+pub struct LibraryArgs {
+    /// Library root (engines, runs, downloads live under it). Also read from PLINTH_LIBRARY.
+    #[arg(long, env = "PLINTH_LIBRARY")]
+    library: Option<PathBuf>,
+    /// Extra folder to search for an existing engine build (repeatable). Also PLINTH_ENGINE_SCAN.
+    #[arg(long = "scan")]
+    scan: Vec<PathBuf>,
+    /// Python interpreter for Strata, PolyStrata and Basalt (default: a venv found in the scanned folder).
+    #[arg(long)]
+    python: Option<PathBuf>,
+    /// Strata or PolyStrata control folder (the `terminal` folder with serve/server.py).
+    #[arg(long)]
+    control: Option<PathBuf>,
+    /// Basalt converter folder (default: data/basalt-v*/src in the scanned folder).
+    #[arg(long)]
+    converter: Option<PathBuf>,
+    /// Switch on the experimental Basalt engine. Also PLINTH_EXPERIMENTAL=1.
+    #[arg(long)]
+    experimental: bool,
+}
+
+/// One adapter of any engine, kept with its concrete type where the CLI needs it.
+#[derive(Clone)]
+pub(crate) enum Adapter {
+    Llama(Arc<LlamaCppAdapter>),
+    Strata(Arc<StrataAdapter>),
+    Poly(Arc<PolyStrataAdapter>),
+    Basalt(Arc<BasaltAdapter>),
+}
+
+impl Adapter {
+    pub(crate) fn dynamic(&self) -> Arc<dyn EngineAdapter> {
+        match self {
+            Adapter::Llama(a) => a.clone(),
+            Adapter::Strata(a) => a.clone(),
+            Adapter::Poly(a) => a.clone(),
+            Adapter::Basalt(a) => a.clone(),
+        }
+    }
+
+    fn library(&self) -> Library {
+        match self {
+            Adapter::Llama(a) => a.library().clone(),
+            Adapter::Strata(a) => a.library().clone(),
+            Adapter::Poly(a) => a.library().clone(),
+            Adapter::Basalt(a) => a.library().clone(),
+        }
+    }
+}
+
+impl LibraryArgs {
+    pub(crate) fn library(&self) -> Res<Library> {
+        match &self.library {
+            Some(p) => Ok(Library::new(p)),
+            None => Err(out::usage("no library folder: pass --library <dir> or set PLINTH_LIBRARY")),
+        }
+    }
+
+    fn scan_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = self.scan.clone();
+        if let Some(v) = std::env::var_os("PLINTH_ENGINE_SCAN") {
+            dirs.extend(std::env::split_paths(&v));
+        }
+        dirs
+    }
+
+    fn adapter(&self) -> Res<LlamaCppAdapter> {
+        let lib = self.library()?;
+        let dl = RuntimeDownloader::new(lib.root())?;
+        let mut a = LlamaCppAdapter::new(lib, Arc::new(dl));
+        for d in self.scan_dirs() {
+            a = a.with_scan_dir(d, "a folder you added");
+        }
+        Ok(a)
+    }
+
+    fn experimental(&self) -> bool {
+        self.experimental || std::env::var("PLINTH_EXPERIMENTAL").is_ok_and(|v| v == "1")
+    }
+
+    pub(crate) fn adapter_for(&self, id: EngineId) -> Res<Adapter> {
+        let lib = self.library()?;
+        let origin = "a folder you added";
+        Ok(match id {
+            EngineId::LlamaCpp => Adapter::Llama(Arc::new(self.adapter()?)),
+            EngineId::Strata => {
+                let mut a = StrataAdapter::new(lib);
+                for d in self.scan_dirs() {
+                    a = a.with_scan_dir(d, origin);
+                }
+                if let Some(p) = &self.python {
+                    a = a.with_python(p);
+                }
+                if let Some(p) = &self.control {
+                    a = a.with_control_dir(p);
+                }
+                Adapter::Strata(Arc::new(a))
+            }
+            EngineId::Polystrata => {
+                let mut a = PolyStrataAdapter::new(lib);
+                for d in self.scan_dirs() {
+                    a = a.with_scan_dir(d, origin);
+                }
+                if let Some(p) = &self.python {
+                    a = a.with_python(p);
+                }
+                if let Some(p) = &self.control {
+                    a = a.with_control_dir(p);
+                }
+                Adapter::Poly(Arc::new(a))
+            }
+            EngineId::Basalt => {
+                let mut a = BasaltAdapter::new(lib).with_experimental(self.experimental());
+                for d in self.scan_dirs() {
+                    a = a.with_scan_dir(d, origin);
+                }
+                if let Some(p) = &self.python {
+                    a = a.with_python(p);
+                }
+                if let Some(p) = &self.converter {
+                    a = a.with_converter_dir(p);
+                }
+                Adapter::Basalt(Arc::new(a))
+            }
+        })
+    }
+}
+
+#[derive(Subcommand)]
+pub enum EngineCommand {
+    /// Show engines, how well each fits this PC, and the builds that exist.
+    List {
+        #[command(flatten)]
+        lib: LibraryArgs,
+    },
+    /// Bring an existing build into the library (hardlink, never a copy or a move).
+    Import {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        /// llama_cpp (default), strata, polystrata or basalt.
+        #[arg(long, default_value = "llama_cpp")]
+        engine: String,
+        /// Import only the build in this folder (llama_cpp only; the others are found with --scan).
+        dir: Option<PathBuf>,
+    },
+    /// Bring files an earlier build derived (Strata trunk, PolyStrata tokenizer, Basalt pack) into the
+    /// library by hardlink and stamp them with the identity of their inputs. Nothing is rebuilt;
+    /// an identity that cannot be confirmed is reported and nothing is stamped.
+    Adopt {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        /// strata-gguf, polystrata or basalt.
+        kind: String,
+        /// The ready.json the earlier build wrote next to its output.
+        ready_json: PathBuf,
+        /// Do not hash the output files (sizes are still compared). Default: hash them.
+        #[arg(long)]
+        skip_output_hash: bool,
+    },
+    /// Download and install an engine: llama.cpp (the build for this PC, or --backend), or Strata,
+    /// PolyStrata and the Basalt parts (Python, converter, CUDA libraries) from their pinned downloads.
+    Install {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        /// llama_cpp (default), strata, polystrata or basalt.
+        #[arg(long, default_value = "llama_cpp")]
+        engine: String,
+        /// llama.cpp only: cpu, vulkan, cuda12 or cuda13. Default: chosen from this PC's hardware.
+        #[arg(long)]
+        backend: Option<String>,
+        /// Print what would be downloaded and how big it is, and check the guards (free space, PLINTH_MAX_NEW_BYTES),
+        /// without downloading anything. For strata, polystrata and basalt it also checks the size of every file at its
+        /// mirror and at the official source. Exit 2 when a guard or a source refuses.
+        #[arg(long)]
+        dry_run: bool,
+        /// Install only one part: strata-control, polystrata-control, polystrata-cuda,
+        /// basalt-source or basalt-cuda, or `engine` for the engine files.
+        #[arg(long)]
+        only: Option<String>,
+    },
+    /// Ask GitHub whether newer engine builds exist (cached for 24 hours; tiny requests).
+    CheckUpdates(crate::engine_update::CheckArgs),
+    /// Update an engine to its latest build (or --to <tag>): download beside the old build, verify,
+    /// run a start-up test, switch only if it passes. The old build is kept.
+    Update(crate::engine_update::UpdateArgs),
+    /// Switch an engine back to the build it had before the last update.
+    Rollback(crate::engine_update::RollbackArgs),
+    /// Make the derived files a model needs for an engine (Strata trunk and pack, PolyStrata tokenizer, Basalt pack)
+    /// into the library. This is the only command that converts, and it only converts when you run it. Shows the plan
+    /// first; Ctrl+C stops and cleans up. `--dry-run` prints the plan, the space it needs and the guards, and converts nothing.
+    Prepare {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        /// The first part of the model's GGUF files.
+        gguf: PathBuf,
+        /// strata, polystrata or basalt.
+        #[arg(long)]
+        engine: String,
+        /// Print the plan (steps, space, folder, fingerprint) and the guards, then stop. Nothing is converted.
+        /// Exit 2 when a guard (free space, PLINTH_MAX_NEW_BYTES) would refuse the conversion.
+        #[arg(long, visible_alias = "dry-run")]
+        plan_only: bool,
+        /// Stop by itself after this many seconds, as if Ctrl+C were pressed (for testing).
+        #[arg(long)]
+        cancel_after: Option<u64>,
+        /// Prepare for this installed build (for example v0.7.0) instead of the one Plinth would pick.
+        #[arg(long)]
+        build: Option<String>,
+    },
+}
+
+#[derive(Args)]
+pub struct RunArgs {
+    /// A .gguf file (the first part of a split model is enough), or a Strata .strata pack.
+    gguf: PathBuf,
+    /// llama_cpp, strata, polystrata or basalt (the last three only run Qwen4-35B-A3B from SC117).
+    #[arg(long, default_value = "llama_cpp")]
+    engine: String,
+    /// balanced, long_context or low_vram.
+    #[arg(long, default_value = "balanced")]
+    preset: String,
+    #[command(flatten)]
+    lib: LibraryArgs,
+    /// Gateway address. Loopback by default; 0.0.0.0 or a LAN address needs an access key (see --access-key).
+    #[arg(long, default_value = gateway::DEFAULT_ADDR)]
+    listen: SocketAddr,
+    #[command(flatten)]
+    remote: crate::remote::RemoteArgs,
+    /// Name clients use in the `model` field.
+    #[arg(long)]
+    alias: Option<String>,
+    #[arg(long)]
+    context: Option<u32>,
+    /// Layers on the graphics card (default: worked out from free video memory).
+    #[arg(long)]
+    gpu_layers: Option<u32>,
+    /// Keep the experts of the first N layers in RAM (mixture-of-experts models).
+    #[arg(long)]
+    n_cpu_moe: Option<u32>,
+    /// Seconds to wait for the model to load.
+    #[arg(long, default_value_t = 600)]
+    ready_timeout: u64,
+    /// Use this installed build (for example v0.7.0) instead of the one Plinth would pick.
+    #[arg(long)]
+    build: Option<String>,
+    /// Show what would run (command line, .bat, plain-language notes) without starting the engine or the gateway.
+    #[arg(long, visible_alias = "dry-run")]
+    print_only: bool,
+    /// Start, send a few short requests through the gateway, stop, and report. Exit code 0 if all passed, 1 if one failed.
+    #[arg(long)]
+    smoke: bool,
+}
+
+#[derive(Args)]
+pub struct GatewayArgs {
+    /// Address to serve on. Loopback by default; 0.0.0.0:17870 (all adapters) or one LAN address works
+    /// only with an access key (--access-key, PLINTH_ACCESS_KEY, or --generate-key).
+    #[arg(long, default_value = gateway::DEFAULT_ADDR)]
+    listen: SocketAddr,
+    #[command(flatten)]
+    remote: crate::remote::RemoteArgs,
+    /// Library root: the request history goes to <library>/metrics. Also read from PLINTH_LIBRARY.
+    #[arg(long, env = "PLINTH_LIBRARY")]
+    library: Option<PathBuf>,
+    /// Port of an engine that is already running (an OpenAI-compatible server on 127.0.0.1).
+    #[arg(long)]
+    backend_port: Option<u16>,
+    #[arg(long, default_value = "model")]
+    alias: String,
+    /// Always translate /v1/messages to chat completions, even if the engine has its own.
+    #[arg(long)]
+    translate_messages: bool,
+    /// Append one JSON line per request to this file.
+    #[arg(long)]
+    access_log: Option<PathBuf>,
+}
+
+pub(crate) struct PrintProgress {
+    last: Mutex<(String, u64, String)>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Progress for PrintProgress {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn event(&self, ev: ProgressEvent) {
+        let mut last = self.last.lock().unwrap();
+        let pct = ev.total_bytes.filter(|t| *t > 0).map_or(0, |t| ev.done_bytes * 100 / t);
+        // a repeated message (the same mirror line, again and again) is not printed twice
+        let msg = ev.message.clone().unwrap_or_default();
+        if last.0 != ev.task || pct >= last.1 + 10 || (ev.message.is_some() && msg != last.2) {
+            if out::json() {
+                out::event_err(
+                    "progress",
+                    json!({
+                        "task": ev.task, "done_bytes": ev.done_bytes, "total_bytes": ev.total_bytes,
+                        "percent": ev.total_bytes.filter(|t| *t > 0).map(|_| pct), "message": ev.message,
+                    }),
+                );
+            } else {
+                eprintln!(
+                    "  {}: {}{}",
+                    ev.task,
+                    ev.total_bytes.map_or(format!("{} bytes", ev.done_bytes), |_| format!("{pct}%")),
+                    ev.message.map(|m| format!(" ({m})")).unwrap_or_default()
+                );
+            }
+            *last = (ev.task, pct, msg);
+        }
+    }
+}
+
+pub(crate) fn progress() -> PrintProgress {
+    PrintProgress { last: Mutex::new((String::new(), 0, String::new())), cancel: Arc::new(AtomicBool::new(false)) }
+}
+
+/// A progress printer whose `cancelled()` turns true on Ctrl+C / Ctrl+Break, or after `after` seconds.
+fn cancellable_progress(after: Option<u64>) -> PrintProgress {
+    let p = progress();
+    let flag = p.cancel.clone();
+    let f2 = flag.clone();
+    std::thread::spawn(move || {
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            rt.block_on(stop_signal());
+            f2.store(true, Ordering::SeqCst);
+        }
+    });
+    if let Some(s) = after {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(s));
+            flag.store(true, Ordering::SeqCst);
+        });
+    }
+    p
+}
+
+pub(crate) fn gb(n: u64) -> String {
+    format!("{:.1} GB", n as f64 / 1e9)
+}
+
+/// A word from a fixed list (engine, preset ...) that the command line got wrong is a usage error.
+pub(crate) fn parse_word<T: std::str::FromStr>(s: &str) -> Res<T>
+where
+    T::Err: std::fmt::Display,
+{
+    s.parse::<T>().map_err(|e| out::usage(e.to_string()))
+}
+
+fn missing_error(code: plinth_core::msg::Coded, message: String) -> Box<dyn std::error::Error> {
+    Box::new(out::CliError::new(code, message).with_exit(exit::MISSING))
+}
+
+/// A write of this many bytes is checked against the free space of the library's drive with this much kept free.
+const DOWNLOAD_RESERVE: u64 = 1 << 30;
+
+pub fn engine(cmd: EngineCommand) -> Res<u8> {
+    match cmd {
+        EngineCommand::List { lib } => list(lib),
+        EngineCommand::Import { lib, engine, dir } => {
+            let id: EngineId = parse_word(&engine)?;
+            let ad = lib.adapter_for(id)?;
+            let a = ad.dynamic();
+            let found = match (&dir, id) {
+                (Some(d), EngineId::LlamaCpp) => plinth_engines::llama_cpp::builds::detect(d, "a folder you chose").into_iter().collect::<Vec<_>>(),
+                _ => a.discover_existing(),
+            };
+            if found.is_empty() {
+                let msg = format!("No {} build found. Pass --scan <folder> (for llama.cpp you can also use `plinth engine install`).", id.label());
+                if out::json() {
+                    return Err(missing_error(plinth_core::msg::Coded::new(plinth_core::msg::Code::NoBuild).with("engine", id.as_str()), msg));
+                }
+                println!("{msg}");
+                return Ok(exit::MISSING);
+            }
+            let mut rows = Vec::new();
+            for f in found {
+                if f.root.starts_with(ad.library().root()) {
+                    continue; // already in the library
+                }
+                let b = a.import(&f, &progress())?;
+                if out::json() {
+                    rows.push(json!({
+                        "engine": id.as_str(), "version": f.version, "backend": f.backend, "root": b.root, "mode": b.mode, "components": b.components,
+                    }));
+                } else {
+                    println!("imported {} {} {} -> {} ({:?})", id.as_str(), f.version, f.backend.label(), b.root.display(), b.mode);
+                    for (k, v) in &b.components {
+                        println!("    {k}: {}", v.display());
+                    }
+                }
+            }
+            if out::json() {
+                out::print_json(json!({ "imported": rows }))?;
+            }
+            Ok(exit::OK)
+        }
+        EngineCommand::Adopt { lib, kind, ready_json, skip_output_hash } => {
+            let verify = !skip_output_hash;
+            let (id, label) = match kind.as_str() {
+                "strata-gguf" => (EngineId::Strata, "Strata GGUF-derived files"),
+                "polystrata" => (EngineId::Polystrata, "PolyStrata tokenizer"),
+                "basalt" => (EngineId::Basalt, "Basalt pack"),
+                o => return Err(out::usage(format!("unknown kind {o:?}; expected strata-gguf, polystrata or basalt"))),
+            };
+            let t = Instant::now();
+            let r = match lib.adapter_for(id)? {
+                Adapter::Strata(a) => a.adopt_gguf(&ready_json, verify, &progress()),
+                Adapter::Poly(a) => a.adopt_tokenizer(&ready_json, verify, &progress()),
+                Adapter::Basalt(a) => a.adopt_pack(&ready_json, verify, &progress()),
+                Adapter::Llama(_) => unreachable!(),
+            };
+            match r {
+                Ok(rep) => {
+                    if out::json() {
+                        out::print_json(json!({
+                            "kind": kind, "adopted": true, "already_present": rep.already_present, "files": rep.files, "bytes": rep.bytes,
+                            "hashed_bytes": rep.hashed_bytes, "dir": rep.dir, "fingerprint": rep.fingerprint, "notes": rep.notes,
+                            "seconds": t.elapsed().as_secs_f64(),
+                        }))?;
+                        return Ok(exit::OK);
+                    }
+                    println!(
+                        "{label}: {} ({} file(s), {}, {} hashed) in {:.1}s\n  folder:      {}\n  fingerprint: {}",
+                        if rep.already_present { "already adopted, stamp is fresh" } else { "adopted and stamped" },
+                        rep.files,
+                        gb(rep.bytes),
+                        gb(rep.hashed_bytes),
+                        t.elapsed().as_secs_f64(),
+                        rep.dir.display(),
+                        rep.fingerprint
+                    );
+                    for n in &rep.notes {
+                        println!("  - {n}");
+                    }
+                    Ok(exit::OK)
+                }
+                Err(e) => {
+                    if out::json() {
+                        let (coded, _, message) = out::classify(&e);
+                        out::print_json(json!({
+                            "kind": kind, "adopted": false, "reason": message,
+                            "error": { "code": coded.code.as_str(), "params": coded.params, "message": message },
+                        }))?;
+                    } else {
+                        println!("{label}: NOT adopted, nothing stamped.\n  {e}");
+                    }
+                    Ok(exit::CHECK_FAILED)
+                }
+            }
+        }
+        EngineCommand::Install { lib, engine, backend, dry_run, only } => {
+            let id: EngineId = parse_word(&engine)?;
+            if id != EngineId::LlamaCpp {
+                return install_qwen4(lib, id, dry_run, only);
+            }
+            if only.is_some() {
+                return Err(out::usage("--only is for strata, polystrata and basalt"));
+            }
+            let a = lib.adapter()?;
+            let hw = HardwareFacts::probe_basic();
+            let mut want = a.recommend_build(&hw).ok_or("no build to install")?;
+            if let Some(b) = backend {
+                want.backend = match b.as_str() {
+                    "cpu" => Backend::Cpu,
+                    "vulkan" => Backend::Vulkan,
+                    "cuda12" => Backend::Cuda12,
+                    "cuda13" => Backend::Cuda13,
+                    o => return Err(out::usage(format!("unknown backend {o:?}; expected cpu, vulkan, cuda12 or cuda13"))),
+                };
+            }
+            let assets = plinth_engines::llama_cpp::catalog::assets(want.backend);
+            let total: u64 = assets.iter().map(|x| x.size).sum();
+            if dry_run {
+                let library = lib.library()?;
+                let guards = out::guards(library.root(), total, DOWNLOAD_RESERVE)?;
+                let ok = guards["ok"].as_bool().unwrap_or(true);
+                if out::json() {
+                    out::print_json(json!({
+                        "dry_run": true, "engine": "llama_cpp", "version": want.version, "backend": want.backend, "folder": want.dir_name(),
+                        "library": library.root().display().to_string(),
+                        "assets": assets.iter().map(|x| json!({ "file": x.file, "bytes": x.size, "sha256": x.sha256, "url": x.url() })).collect::<Vec<_>>(),
+                        "download_bytes": total, "would_write_bytes": total, "guards": guards, "ok": ok,
+                    }))?;
+                } else {
+                    println!("dry run: llama.cpp {} ({}) would be installed into {} (nothing is downloaded):", want.version, want.backend.label(), library.root().display());
+                    for x in assets {
+                        println!("  {}  {} ({} bytes)", x.file, mb(x.size), x.size);
+                    }
+                    println!("  download total: {} (the unpacked files count against the disk budget too)", gb(total));
+                    println!("{}", out::guards_text(&guards));
+                    if !ok {
+                        println!("  the install would be refused");
+                    }
+                }
+                return Ok(if ok { exit::OK } else { exit::CHECK_FAILED });
+            }
+            out::note(format!("Installing llama.cpp {} ({}), download size {}", want.version, want.backend.label(), gb(total)));
+            let t = Instant::now();
+            let b = a.install(&want, &progress())?;
+            if out::json() {
+                out::print_json(json!({
+                    "engine": "llama_cpp", "installed": true, "folder": want.dir_name(), "version": want.version, "backend": want.backend,
+                    "server_exe": b.server_exe, "download_bytes": total, "seconds": t.elapsed().as_secs_f64(),
+                }))?;
+            } else {
+                println!("installed {} in {:.1}s: {}", want.dir_name(), t.elapsed().as_secs_f64(), b.server_exe.display());
+            }
+            Ok(exit::OK)
+        }
+        EngineCommand::CheckUpdates(a) => crate::engine_update::check_updates(a),
+        EngineCommand::Update(a) => crate::engine_update::update(a),
+        EngineCommand::Rollback(a) => crate::engine_update::rollback(a),
+        EngineCommand::Prepare { lib, gguf, engine, plan_only, cancel_after, build } => prepare_cmd(lib, gguf, engine, plan_only, cancel_after, build),
+    }
+}
+
+fn mb(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        gb(n)
+    } else {
+        format!("{:.1} MB", n as f64 / 1e6)
+    }
+}
+
+/// `plinth engine install --engine strata|polystrata|basalt`
+fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<String>) -> Res<u8> {
+    use plinth_engines::install::{self, Component};
+    let library = lib.library()?;
+    let plan = install::plan_install(&library, id)?;
+    let items: Vec<_> = match only.as_deref() {
+        None => plan.items.iter().collect(),
+        Some(n) => {
+            let hit: Vec<_> = plan.items.iter().filter(|i| i.name == n).collect();
+            if hit.is_empty() {
+                let names: Vec<&str> = plan.items.iter().map(|i| i.name.as_str()).collect();
+                return Err(out::usage(format!("{} has no part named {n:?}; the parts are: {}", id.label(), names.join(", "))));
+            }
+            hit
+        }
+    };
+    if dry_run {
+        let as_json = out::json();
+        if !as_json {
+            println!("{} install plan for the library {} (nothing is downloaded):", id.label(), library.root().display());
+        }
+        let mut bad = 0;
+        let mut total = 0u64;
+        let mut rows = Vec::new();
+        for item in &items {
+            if !as_json {
+                println!("  {}: {}  [{}]", item.name, item.label, if item.present { "already installed" } else { "to download" });
+            }
+            let mut asset_rows = Vec::new();
+            for a in &item.assets {
+                if !item.present {
+                    total += a.size;
+                }
+                if !as_json {
+                    println!("    {}  pinned {} ({} bytes)", a.name, mb(a.size), a.size);
+                }
+                let c = plinth_engines::assets::check_assets(std::slice::from_ref(a), std::env::var_os("PLINTH_NO_MIRROR").is_none())?;
+                let mut sources = Vec::new();
+                for u in &c[0].urls {
+                    let mirror = u.url.starts_with("https://gh-proxy.com/");
+                    let verdict = if u.size_ok {
+                        "OK, equals the pin".to_string()
+                    } else if u.size_unknown {
+                        "reachable; the server states no size (generated archive), the pin is checked after the download".to_string()
+                    } else {
+                        format!("NOT OK ({})", u.head.error.clone().unwrap_or_else(|| "size differs from the pin".into()))
+                    };
+                    if as_json {
+                        sources.push(json!({
+                            "kind": if mirror { "mirror" } else { "official" }, "url": u.url, "http_status": u.head.status, "size": u.head.size,
+                            "ranges": u.head.ranges, "size_ok": u.size_ok, "size_unknown": u.size_unknown, "error": u.head.error, "verdict": verdict,
+                        }));
+                    } else {
+                        println!(
+                            "      {} HTTP {}  size {}  ranges {}  {}",
+                            if mirror { "mirror  " } else { "official" },
+                            u.head.status,
+                            u.head.size.map_or("?".into(), |s| s.to_string()),
+                            if u.head.ranges { "yes" } else { "no" },
+                            verdict
+                        );
+                    }
+                }
+                let reachable = c[0].reachable();
+                if !reachable {
+                    bad += 1;
+                    if !as_json {
+                        println!("      -> no source serves this file with the pinned size");
+                    }
+                }
+                asset_rows.push(json!({ "name": a.name, "bytes": a.size, "reachable": reachable, "sources": sources }));
+            }
+            rows.push(json!({ "name": item.name, "label": item.label, "present": item.present, "assets": asset_rows }));
+        }
+        let guards = out::guards(library.root(), total, DOWNLOAD_RESERVE)?;
+        let guards_ok = guards["ok"].as_bool().unwrap_or(true);
+        let ok = bad == 0 && guards_ok;
+        if as_json {
+            out::print_json(json!({
+                "dry_run": true, "engine": id.as_str(), "library": library.root().display().to_string(), "items": rows,
+                "download_bytes": total, "would_write_bytes": total, "note": plan.note, "guards": guards, "ok": ok,
+            }))?;
+        } else {
+            println!("  download total: {}", gb(total));
+            println!("{}", out::guards_text(&guards));
+            if let Some(n) = &plan.note {
+                println!("  note: {n}");
+            }
+            if !guards_ok {
+                println!("  the install would be refused");
+            }
+        }
+        return Ok(if ok { exit::OK } else { exit::CHECK_FAILED });
+    }
+
+    let p = progress();
+    let t = Instant::now();
+    let needs_engine = only.as_deref().is_none_or(|n| n == "engine");
+    match (only.as_deref(), id) {
+        (Some(n), _) if n != "engine" => {
+            let c = Component::parse(n).ok_or_else(|| out::usage(format!("unknown part {n:?}")))?;
+            let dir = install::with_ctx(&library, &None, &p, |ctx| install::install_component(ctx, c))?;
+            if out::json() {
+                out::print_json(json!({ "engine": id.as_str(), "installed": [c.id()], "dir": dir, "seconds": t.elapsed().as_secs_f64() }))?;
+            } else {
+                println!("installed {} in {:.1}s: {}", c.id(), t.elapsed().as_secs_f64(), dir.display());
+            }
+        }
+        (_, EngineId::Basalt) => {
+            let parts = install::with_ctx(&library, &None, &p, install::install_basalt_parts)?;
+            if out::json() {
+                out::print_json(json!({
+                    "engine": id.as_str(), "installed": ["python", "converter", "runtime", "source"], "seconds": t.elapsed().as_secs_f64(),
+                    "python": parts.python, "converter": parts.converter_dir, "runtime": parts.runtime_dir, "source": parts.source_dir,
+                    "note": install::BASALT_EXE_NOTE,
+                }))?;
+            } else {
+                println!("installed the Basalt parts in {:.1}s:", t.elapsed().as_secs_f64());
+                println!("  python:    {}", parts.python.display());
+                println!("  converter: {}", parts.converter_dir.display());
+                println!("  runtime:   {}", parts.runtime_dir.display());
+                println!("  source:    {}", parts.source_dir.display());
+                println!("\n{}", install::BASALT_EXE_NOTE);
+            }
+        }
+        _ if needs_engine => {
+            let a = lib.adapter_for(id)?.dynamic();
+            let want = plinth_engines::BuildRef {
+                engine: id,
+                version: if id == EngineId::Strata { plinth_engines::strata::ENGINE_VERSION } else { plinth_engines::polystrata::ENGINE_VERSION }.into(),
+                backend: Backend::Cuda13,
+            };
+            let b = a.install(&want, &p)?;
+            if out::json() {
+                out::print_json(json!({
+                    "engine": id.as_str(), "installed": ["engine"], "folder": b.build.dir_name(), "server_exe": b.server_exe,
+                    "components": b.components, "seconds": t.elapsed().as_secs_f64(),
+                }))?;
+            } else {
+                println!("installed {} {} in {:.1}s: {}", id.label(), b.build.dir_name(), t.elapsed().as_secs_f64(), b.server_exe.display());
+                for (k, v) in &b.components {
+                    println!("    {k}: {}", v.display());
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(exit::OK)
+}
+
+/// The installed build called `version` (with or without a leading v), or an error naming what is installed.
+fn named_build(installed: &[plinth_engines::InstalledBuild], id: EngineId, version: Option<&str>) -> Res<Option<plinth_engines::BuildRef>> {
+    let Some(v) = version else { return Ok(None) };
+    let want = v.trim().trim_start_matches(['v', 'V']);
+    match installed.iter().find(|b| b.build.version.trim_start_matches('v') == want) {
+        Some(b) => Ok(Some(b.build.clone())),
+        None => Err(format!(
+            "no {} build {v} in the library (installed: {})",
+            id.label(),
+            installed.iter().map(|b| b.build.version.clone()).collect::<Vec<_>>().join(", ")
+        )
+        .into()),
+    }
+}
+
+/// `plinth engine prepare <gguf> --engine ...`
+fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool, cancel_after: Option<u64>, build: Option<String>) -> Res<u8> {
+    let id: EngineId = parse_word(&engine)?;
+    if id == EngineId::LlamaCpp {
+        return Err(out::usage("llama.cpp reads the GGUF file as it is; there is nothing to prepare"));
+    }
+    let ad = lib.adapter_for(id)?;
+    let a = ad.dynamic();
+    let model = ModelFiles::from_gguf(&gguf)?;
+    if a.installed().is_empty() {
+        return Err(missing_error(
+            plinth_core::msg::Coded::new(plinth_core::msg::Code::NoBuild).with("engine", id.as_str()),
+            format!(
+                "no {} build in the library. Run `plinth engine install --engine {}` (or `plinth engine import --engine {} --scan <folder>`) first.",
+                id.label(),
+                id.as_str(),
+                id.as_str()
+            ),
+        ));
+    }
+    let opts = LaunchOptions { build: named_build(&a.installed(), id, build.as_deref())?, ..Default::default() };
+    let plan = a.plan(&model, &opts)?;
+    let as_json = out::json();
+    // the guards of the conversion: the free space (plus the margin it keeps) and the disk budget
+    let guards = match &plan.derived {
+        Some(d) if d.needs_bytes > 0 => Some(out::guards(lib.library()?.root(), d.needs_bytes, plinth_engines::convert::SPACE_MARGIN)?),
+        _ => None,
+    };
+    let guards_ok = guards.as_ref().is_none_or(|g| g["ok"].as_bool().unwrap_or(true));
+    let plan_json = json!({
+        "model": { "name": model.name, "parts": model.shards.len(), "bytes": model.total_bytes },
+        "steps": plan.steps,
+        "derived": plan.derived.as_ref().map(|d| json!({
+            "dir": d.dir, "fingerprint": d.fingerprint, "state": d.state.to_string(), "needs_bytes": d.needs_bytes,
+            "margin_bytes": plinth_engines::convert::SPACE_MARGIN, "free_bytes": d.free_bytes,
+        })),
+        "warnings": plan.warnings,
+        "guards": guards,
+    });
+    if !as_json {
+        println!("Model {}: {} part(s), {}", model.name, model.shards.len(), gb(model.total_bytes));
+        for s in &plan.steps {
+            println!("  - {s}");
+        }
+        match &plan.derived {
+            Some(d) => {
+                println!("Derived files: {}", d.dir.display());
+                println!("  fingerprint:   {}", d.fingerprint);
+                println!("  state:         {}", d.state);
+                println!("  space needed:  {}  (plus {} left free); free on the library drive: {}", gb(d.needs_bytes), gb(plinth_engines::convert::SPACE_MARGIN), d.free_bytes.map_or("?".into(), gb));
+            }
+            None => println!("Derived files: nothing to convert (already in the library, or the engine reads the model as it is)."),
+        }
+        for w in &plan.warnings {
+            println!("  ! {w}");
+        }
+    }
+    if plan_only {
+        if as_json {
+            let mut v = plan_json;
+            v["dry_run"] = json!(true);
+            v["ok"] = json!(guards_ok);
+            out::print_json(v)?;
+        } else if let Some(g) = &guards {
+            println!("{}", out::guards_text(g));
+            if !guards_ok {
+                println!("  the conversion would be refused");
+            }
+        }
+        return Ok(if guards_ok { exit::OK } else { exit::CHECK_FAILED });
+    }
+    let p = cancellable_progress(cancel_after);
+    let t = Instant::now();
+    match a.prepare(&plan, &p) {
+        Ok(prep) => {
+            if as_json {
+                out::print_json(json!({
+                    "dry_run": false, "prepared": true, "fingerprint": prep.fingerprint, "artifacts": prep.artifacts,
+                    "seconds": t.elapsed().as_secs_f64(), "plan": plan_json,
+                }))?;
+            } else {
+                println!("Prepared in {:.1}s. fingerprint {}", t.elapsed().as_secs_f64(), prep.fingerprint);
+                for (k, v) in &prep.artifacts {
+                    println!("    {k}: {}", v.display());
+                }
+            }
+            Ok(exit::OK)
+        }
+        Err(plinth_engines::Error::Cancelled) => {
+            let partial = plan.derived.as_ref().map(|d| PathBuf::from(format!("{}.partial", d.dir.display()))).filter(|p| p.exists());
+            let kept: Vec<String> = partial
+                .as_ref()
+                .and_then(|p| std::fs::read_dir(p).ok())
+                .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+                .unwrap_or_default();
+            if as_json {
+                out::print_json(json!({
+                    "dry_run": false, "prepared": false, "cancelled": true, "seconds": t.elapsed().as_secs_f64(),
+                    "kept_folder": partial, "kept_files": kept,
+                }))?;
+            } else {
+                println!("Cancelled after {:.1}s.", t.elapsed().as_secs_f64());
+                if plan.derived.is_some() {
+                    match &partial {
+                        Some(p) => {
+                            println!("  kept for a later run (finished steps only): {}", p.display());
+                            for f in &kept {
+                                println!("    {f}");
+                            }
+                        }
+                        None => println!("  nothing was left behind in the library."),
+                    }
+                }
+            }
+            Ok(exit::CANCELLED)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn level_word(l: SupportLevel) -> &'static str {
+    match l {
+        SupportLevel::Recommended => "recommended",
+        SupportLevel::Works => "works",
+        SupportLevel::Limited => "limited",
+        SupportLevel::Unsupported => "unsupported",
+    }
+}
+
+/// What the stamp of the derived files of a Qwen4 engine says, one line, for `engine list`.
+fn derived_line(ad: &Adapter) -> Option<String> {
+    use plinth_engines::derived::status_text as txt;
+    match ad {
+        Adapter::Strata(a) => a.installed().first().map(|b| match a.gguf_status(b) {
+            Ok((dir, st)) => format!("GGUF-derived files: {} ({})", txt(&st), dir.display()),
+            Err(e) => format!("GGUF-derived files: cannot be checked ({e})"),
+        }),
+        Adapter::Poly(a) => a.installed().first().map(|b| match a.tokenizer_status(b) {
+            Ok((dir, st)) => format!("tokenizer folder: {} ({})", txt(&st), dir.display()),
+            Err(e) => format!("tokenizer folder: cannot be checked ({e})"),
+        }),
+        Adapter::Basalt(a) => a.installed().first().map(|b| match a.pack_status(b) {
+            Ok((dir, st)) => format!(".basalt pack: {} ({})", txt(&st), dir.display()),
+            Err(e) => format!(".basalt pack: cannot be checked ({e})"),
+        }),
+        Adapter::Llama(_) => None,
+    }
+}
+
+fn list(lib: LibraryArgs) -> Res<u8> {
+    let hw = HardwareFacts::probe_basic();
+    let mut engines = Vec::new();
+    for id in EngineId::ALL {
+        let ad = lib.adapter_for(id)?;
+        let a = ad.dynamic();
+        engines.push((id, a.probe_support(&hw), a.recommend_build(&hw), a.installed(), a.discover_existing(), a.presets(), derived_line(&ad)));
+    }
+    if out::json() {
+        let v = json!({
+            "hardware": hw,
+            "engines": engines.iter().map(|(id, s, r, i, f, p, d)| json!({
+                "id": id, "support": s, "recommended_build": r, "installed": i, "found": f, "presets": p, "derived": d,
+            })).collect::<Vec<_>>(),
+        });
+        out::print_json(v)?;
+        return Ok(exit::OK);
+    }
+    println!("This PC");
+    for g in &hw.gpus {
+        println!(
+            "  GPU  {} - {} MiB video memory ({} free), compute capability {}, driver {}",
+            g.name,
+            g.vram_total_mib,
+            g.vram_free_mib.map_or("?".into(), |v| v.to_string()),
+            g.compute_capability.map_or("?".into(), |c| format!("{}.{}", c.0, c.1)),
+            g.driver_version.as_deref().unwrap_or("?")
+        );
+    }
+    if hw.gpus.is_empty() {
+        println!("  GPU  none found");
+    }
+    println!("  RAM  {} total, {} free\n", gb(hw.ram_total_bytes), hw.ram_free_bytes.map_or("?".into(), gb));
+    println!("Engines");
+    for (id, support, rec, installed, found, presets, derived) in &engines {
+        println!("  {}  {}", id.as_str(), level_word(support.level));
+        for r in &support.reasons {
+            println!("    - {r}");
+        }
+        if let Some(r) = rec {
+            println!("    would install: {} {} ({})", id.label(), r.version, r.backend.label());
+        }
+        println!("    installed in the library:");
+        if installed.is_empty() {
+            println!("      none");
+        }
+        for b in installed {
+            println!("      {}  {:?}  {}", b.build.dir_name(), b.mode, b.server_exe.display());
+        }
+        if let Some(d) = derived {
+            println!("    {d}");
+        }
+        println!("    existing builds found (read-only scan):");
+        if found.is_empty() {
+            println!("      none");
+        }
+        for f in found {
+            println!("      {} {}  {}  [{}]  {}", f.version, f.backend.label(), gb(f.size_bytes), f.origin, f.root.display());
+        }
+        println!("    presets:");
+        for p in presets {
+            println!("      {:<12} {}", p.id.as_str(), p.summary);
+        }
+    }
+    Ok(0)
+}
+
+/// The sync half of `plinth run`: everything that blocks (probing, discovery, header reads).
+struct Prepared {
+    adapter: Adapter,
+    model: ModelFiles,
+    opts: LaunchOptions,
+    preset: PresetId,
+    hw: HardwareFacts,
+}
+
+fn prepare_run(args: &RunArgs) -> Res<Prepared> {
+    let engine: EngineId = parse_word(&args.engine)?;
+    let preset: PresetId = parse_word(&args.preset)?;
+    let ad = args.lib.adapter_for(engine)?;
+    let adapter = ad.dynamic();
+    let hw = HardwareFacts::probe_basic();
+    let is_pack = args.gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata"));
+    let model = if is_pack { plinth_engines::strata::native_model(&args.gguf)? } else { ModelFiles::from_gguf(&args.gguf)? };
+    // Say plainly, before anything is imported or started, whether this engine can run this model.
+    if engine != EngineId::LlamaCpp {
+        let s = adapter.probe_model(&model, &hw);
+        if s.level == SupportLevel::Unsupported {
+            return Err(format!("{} cannot run this model here:\n  - {}", engine.label(), s.reasons.join("\n  - ")).into());
+        }
+    }
+    if adapter.installed().is_empty() {
+        let found = adapter.discover_existing();
+        let best = found.into_iter().max_by_key(|f| f.backend.rank());
+        match best {
+            Some(f) => {
+                out::note(format!("No build in the library yet; importing {} {} from {} (hardlink, nothing is copied).", f.version, f.backend.label(), f.root.display()));
+                adapter.import(&f, &progress())?;
+            }
+            None => return Err(format!("no {0} build available: run `plinth engine install --engine {1}` or `plinth engine import --engine {1} --scan <folder>` first", engine.label(), engine.as_str()).into()),
+        }
+    }
+    let opts = LaunchOptions {
+        alias: args.alias.clone(),
+        context: args.context,
+        gpu_layers: args.gpu_layers,
+        n_cpu_moe: args.n_cpu_moe,
+        build: named_build(&adapter.installed(), engine, args.build.as_deref())?,
+        ..Default::default()
+    };
+    Ok(Prepared { adapter: ad, model, opts, preset, hw })
+}
+
+/// The id `plinth models list` prints for a model file in the library (`owner/repo/revision/file.gguf`), when it is one.
+fn library_model_id(lib: &Library, gguf: &std::path::Path) -> Option<String> {
+    let models = std::fs::canonicalize(lib.root().join("models")).ok()?;
+    let file = std::fs::canonicalize(gguf).ok()?;
+    let rel = file.strip_prefix(&models).ok()?;
+    Some(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+}
+
+fn model_json(m: &ModelFiles, path: &std::path::Path, id: &Option<String>) -> Value {
+    json!({
+        "name": m.name, "parts": m.shards.len(), "bytes": m.total_bytes, "architecture": m.facts.architecture,
+        "moe": m.facts.is_moe(), "path": path.display().to_string(), "id": id,
+    })
+}
+
+pub fn run_model(args: RunArgs) -> Res<u8> {
+    let p = prepare_run(&args)?;
+    if !out::json() {
+        println!(
+            "Model {}: {} part(s), {}, architecture {}{}",
+            p.model.name,
+            p.model.shards.len(),
+            gb(p.model.total_bytes),
+            p.model.facts.architecture.as_deref().unwrap_or("unknown"),
+            if p.model.facts.is_moe() { " (mixture of experts)" } else { "" }
+        );
+    }
+    if args.print_only {
+        let a = p.adapter.dynamic();
+        let plan = a.plan(&p.model, &p.opts)?;
+        let prepared = a.prepare(&plan, &progress())?;
+        let preset = a.presets().into_iter().find(|x| x.id == p.preset).ok_or("this engine has no such preset")?;
+        let spec = a.launch_spec(&prepared, &preset, &p.hw);
+        let explain: Vec<String> = match &p.adapter {
+            Adapter::Llama(l) => l.explain_launch(&prepared, &preset, &p.hw),
+            _ => Vec::new(),
+        };
+        let notes = a.launch_notes(&prepared, &p.hw);
+        if out::json() {
+            let model_id = library_model_id(&p.adapter.library(), &args.gguf);
+            out::print_json(json!({
+                "dry_run": true, "model": model_json(&p.model, &args.gguf, &model_id), "engine": a.id().as_str(), "preset": p.preset.as_str(),
+                "steps": plan.steps, "explain": explain, "notes": notes, "command_line": spec.command_line(), "bat": spec.to_bat(),
+                "files": spec.files.iter().map(|f| json!({ "name": f.name, "contents": f.contents })).collect::<Vec<_>>(),
+            }))?;
+            return Ok(exit::OK);
+        }
+        for s in &plan.steps {
+            println!("  - {s}");
+        }
+        for s in &explain {
+            println!("  - {s}");
+        }
+        for n in &notes {
+            println!("  ! {n}");
+        }
+        println!("\n{}\n\n{}", spec.command_line(), spec.to_bat());
+        for f in &spec.files {
+            println!("--- {} (written to the run folder) ---\n{}", f.name, f.contents);
+        }
+        return Ok(exit::OK);
+    }
+    let security = crate::remote::resolve(&args.remote, args.listen)?;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    rt.block_on(run_async(args, p, security))
+}
+
+/// Resolves when the user asks to stop: Ctrl+C, Ctrl+Break, or the console window being closed.
+pub(crate) async fn stop_signal() {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let (mut brk, mut close) = match (windows::ctrl_break(), windows::ctrl_close()) {
+            (Ok(b), Ok(c)) => (b, c),
+            _ => {
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = brk.recv() => {}
+            _ = close.recv() => {}
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn run_async(args: RunArgs, p: Prepared, security: gateway::SecurityConfig) -> Res<u8> {
+    let lib = p.adapter.library();
+    let remote = security.remote;
+    let as_json = out::json();
+    let gw = Gateway::start(GatewayConfig { listen: args.listen, security, ..Default::default() }).await?;
+    // `plinth stop` (POST /plinth/v1/shutdown, this PC only) ends this process like Ctrl+C does
+    let shutdown = crate::instance::install_shutdown(&gw);
+    let host = Arc::new(EngineHost::new(lib.clone(), gw));
+    // the management API (`/plinth/v1/...`) loads and switches llama.cpp models from the library
+    let _manager = plinth_engines::manage::HostManager::attach_llama_cpp(&host);
+    let model_id = library_model_id(&lib, &args.gguf);
+    if as_json {
+        out::event(
+            "starting",
+            json!({
+                "model": model_json(&p.model, &args.gguf, &model_id), "engine": p.adapter.dynamic().id().as_str(), "preset": p.preset.as_str(),
+                "ready_timeout_secs": args.ready_timeout, "url": crate::instance::base_url(host.gateway.addr()),
+            }),
+        );
+    } else {
+        println!("Starting {} with the \"{}\" preset ... (large models can take a minute)", p.model.name, p.preset.as_str());
+    }
+    let t = Instant::now();
+    let start = StartOptions { ready_timeout: Duration::from_secs(args.ready_timeout), ..Default::default() };
+    let rep = match host.switch_to(p.adapter.dynamic(), &p.model, &p.opts, p.preset, &p.hw, &start, &progress()).await {
+        Ok(r) => r,
+        Err(e) => {
+            shutdown_host(host).await;
+            return Err(e.into());
+        }
+    };
+    let base = format!("http://{}", host.gateway.addr());
+    if as_json {
+        crate::instance::wait_listening(host.gateway.addr()).await;
+        let url = crate::instance::base_url(host.gateway.addr());
+        out::event(
+            "ready",
+            json!({
+                "url": url, "api_base": format!("{url}/v1"), "messages_url": format!("{url}/v1/messages"), "management_url": format!("{url}/plinth/v1"),
+                "model": rep.spec.endpoint.alias, "model_id": model_id, "model_path": args.gguf.display().to_string(),
+                "engine": p.adapter.dynamic().id().as_str(), "pid": std::process::id(), "engine_pid": rep.status.pid,
+                "port": host.gateway.addr().port(), "engine_port": rep.status.port, "run_dir": rep.status.run_dir.display().to_string(),
+                "native_messages": rep.native_messages, "command": rep.spec.command_line(), "notes": rep.notes,
+                "ready_secs": t.elapsed().as_secs_f64(),
+                "remote": if remote { crate::remote::remote_info(host.gateway.addr()) } else { Value::Null },
+            }),
+        );
+    } else {
+        println!("Ready in {:.1}s. Run folder: {}", t.elapsed().as_secs_f64(), rep.status.run_dir.display());
+        for n in &rep.notes {
+            println!("Note: {n}");
+        }
+        println!("Command: {}", rep.spec.command_line());
+        println!("Native /v1/messages: {}", if rep.native_messages { "yes (passed through)" } else { "no (translated by the gateway)" });
+        println!("\nOpenAI-compatible API: {base}/v1   Anthropic Messages API: {base}/v1/messages   model name: {}", rep.spec.endpoint.alias);
+        if remote {
+            println!("Remote access is ON: every request needs the access key (Authorization: Bearer <key> or x-api-key).");
+            crate::remote::print_remote_info(host.gateway.addr());
+        }
+    }
+
+    let (code, reason) = if args.smoke {
+        (smoke(&host, &base, &rep.spec.endpoint.alias, &rep.status.run_dir).await, "smoke")
+    } else {
+        if !as_json {
+            println!("Press Ctrl+C to stop.");
+        }
+        (0, crate::instance::wait_for_stop(&shutdown).await)
+    };
+    if as_json {
+        out::event("stopping", json!({ "reason": reason }));
+    }
+    let t = Instant::now();
+    match host.stop().await {
+        Ok(s) if as_json => out::event("stopped", json!({ "id": s.id, "engine_pid": s.pid, "engine_port": s.port, "seconds": t.elapsed().as_secs_f64() })),
+        Ok(s) => println!("Stopped {} (pid {}) in {:.1}s; port {} is free.", s.id, s.pid.map_or("?".into(), |p| p.to_string()), t.elapsed().as_secs_f64(), s.port),
+        Err(e) if as_json => out::event("stop_error", json!({ "message": e.to_string() })),
+        Err(e) => println!("stop: {e}"),
+    }
+    shutdown_host(host).await;
+    Ok(code)
+}
+
+/// EngineHost::shutdown consumes the host; the management API only holds a weak reference, so the
+/// unwrap works unless a management request is still running (then the Drop of the last Arc ends it).
+pub(crate) async fn shutdown_host(host: Arc<EngineHost>) {
+    match Arc::try_unwrap(host) {
+        Ok(h) => h.shutdown().await,
+        Err(h) => {
+            let _ = h.stop().await;
+        }
+    }
+}
+
+/// Sends short requests through the gateway on the OpenAI and Anthropic paths.
+async fn smoke(host: &EngineHost, base: &str, alias: &str, run_dir: &std::path::Path) -> u8 {
+    let c = plinth_engines::download::http_client_builder().no_proxy().timeout(Duration::from_secs(300)).build().unwrap();
+    let prompt = "Reply with a short friendly greeting.";
+    let mut results: Vec<Value> = Vec::new();
+    let mut failed = false;
+
+    struct Case {
+        name: &'static str,
+        path: &'static str,
+        stream: bool,
+        mode: MessagesMode,
+    }
+    let cases = [
+        Case { name: "openai non-streaming", path: "/v1/chat/completions", stream: false, mode: MessagesMode::Auto },
+        Case { name: "openai streaming", path: "/v1/chat/completions", stream: true, mode: MessagesMode::Auto },
+        Case { name: "anthropic non-streaming (engine's own endpoint if present)", path: "/v1/messages", stream: false, mode: MessagesMode::Auto },
+        Case { name: "anthropic streaming (engine's own endpoint if present)", path: "/v1/messages", stream: true, mode: MessagesMode::Auto },
+        Case { name: "anthropic non-streaming (translated by the gateway)", path: "/v1/messages", stream: false, mode: MessagesMode::Translate },
+        Case { name: "anthropic streaming (translated by the gateway)", path: "/v1/messages", stream: true, mode: MessagesMode::Translate },
+    ];
+    for case in cases {
+        host.gateway.set_messages_mode(case.mode);
+        let mut body = json!({"model": alias, "max_tokens": 128, "temperature": 0, "messages": [{"role": "user", "content": prompt}]});
+        if case.stream {
+            body["stream"] = json!(true);
+        }
+        let t = Instant::now();
+        let r = c.post(format!("{base}{}", case.path)).json(&body).send().await;
+        let mut entry = json!({"case": case.name, "path": case.path, "stream": case.stream});
+        match r {
+            Err(e) => {
+                entry["error"] = json!(e.to_string());
+                failed = true;
+            }
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
+                entry["status"] = json!(status);
+                let mut raw = Vec::new();
+                let mut first = None;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(ch)) => {
+                            first.get_or_insert(t.elapsed());
+                            raw.extend_from_slice(&ch);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            entry["error"] = json!(e.to_string());
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let (answer, events) = extract_text(&text, case.path, case.stream);
+                entry["answer"] = json!(answer);
+                entry["events"] = json!(events);
+                entry["first_byte_ms"] = json!(first.map(|d| d.as_millis() as u64));
+                entry["total_ms"] = json!(t.elapsed().as_millis() as u64);
+                if status != 200 || answer.trim().is_empty() {
+                    entry["raw_head"] = json!(text.chars().take(600).collect::<String>());
+                    failed = true;
+                }
+            }
+        }
+        let case_ok = entry.get("error").is_none() && entry["status"] == 200 && !entry["answer"].as_str().unwrap_or("").trim().is_empty();
+        if out::json() {
+            let mut e = entry.clone();
+            e["ok"] = json!(case_ok);
+            out::event("smoke_case", e);
+        } else {
+            println!(
+                "[{}] {:<60} status {} first byte {} ms, total {} ms, {} event(s): {:?}",
+                if case_ok { "ok" } else { "FAIL" },
+                case.name,
+                entry["status"],
+                entry["first_byte_ms"],
+                entry["total_ms"],
+                entry["events"],
+                entry["answer"].as_str().unwrap_or("").chars().take(120).collect::<String>(),
+            );
+        }
+        results.push(entry);
+    }
+    host.gateway.set_messages_mode(MessagesMode::Auto);
+    let report: BTreeMap<&str, Value> = [("alias", json!(alias)), ("prompt", json!(prompt)), ("results", json!(results)), ("passed", json!(!failed))].into();
+    let _ = std::fs::write(run_dir.join("smoke.json"), serde_json::to_vec_pretty(&report).unwrap());
+    if out::json() {
+        out::event("smoke_done", json!({ "passed": !failed, "cases": results.len(), "report": run_dir.join("smoke.json").display().to_string() }));
+    }
+    u8::from(failed)
+}
+
+/// Pulls the generated text out of a response body: JSON, OpenAI SSE or Anthropic SSE.
+fn extract_text(body: &str, path: &str, stream: bool) -> (String, usize) {
+    if !stream {
+        let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let t = if path == "/v1/messages" {
+            v["content"].as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect::<String>())
+        } else {
+            v["choices"][0]["message"]["content"].as_str().map(String::from)
+        };
+        // A thinking model (Qwen3 and others) may spend the whole token budget on its reasoning: that is still a reply.
+        let t = t.filter(|s| !s.trim().is_empty()).or_else(|| {
+            if path == "/v1/messages" {
+                v["content"].as_array().map(|a| a.iter().filter_map(|b| b["thinking"].as_str()).collect::<String>())
+            } else {
+                v["choices"][0]["message"]["reasoning_content"].as_str().map(String::from)
+            }
+        });
+        return (t.unwrap_or_default(), 1);
+    }
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut n = 0;
+    for line in body.lines() {
+        let Some(d) = line.strip_prefix("data:") else { continue };
+        let d = d.trim();
+        if d == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(d) else { continue };
+        n += 1;
+        if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+            text.push_str(t);
+        }
+        if let Some(t) = v["delta"]["text"].as_str() {
+            text.push_str(t);
+        }
+        if let Some(t) = v["choices"][0]["delta"]["reasoning_content"].as_str().or_else(|| v["delta"]["thinking"].as_str()) {
+            thinking.push_str(t);
+        }
+    }
+    if text.trim().is_empty() {
+        text = thinking;
+    }
+    (text, n)
+}
+
+pub fn run_gateway(args: GatewayArgs) -> Res<u8> {
+    let security = crate::remote::resolve(&args.remote, args.listen)?;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    rt.block_on(async move {
+        let cfg = GatewayConfig {
+            listen: args.listen,
+            access_log: args.access_log.clone(),
+            messages_mode: if args.translate_messages { MessagesMode::Translate } else { MessagesMode::Auto },
+            security,
+        };
+        let remote = cfg.security.remote;
+        let gw = Gateway::start(cfg).await?;
+        // `plinth stop` (POST /plinth/v1/shutdown, this PC only) ends this process like Ctrl+C does
+        let shutdown = crate::instance::install_shutdown(&gw);
+        // live samples and the request history (<library>/metrics); without a library, in memory only
+        let mcfg = match &args.library {
+            Some(l) => plinth_engines::metrics::MetricsConfig::for_library(&Library::new(l)),
+            None => plinth_engines::metrics::MetricsConfig::default(),
+        };
+        let metrics = plinth_engines::metrics::MetricsService::start(mcfg)?;
+        gw.set_metrics(Some(metrics.clone()));
+        let mut native_messages = None;
+        if let Some(port) = args.backend_port {
+            let native = gateway::probe_native_messages(port).await;
+            gw.set_backend(Some(ActiveBackend { port, alias: args.alias.clone(), native_messages: native, engine: None }));
+            native_messages = Some(native);
+            if !out::json() {
+                println!("Forwarding to the engine on 127.0.0.1:{port} (native /v1/messages: {native}).");
+            }
+        } else if !out::json() {
+            println!("No engine attached: requests get a plain \"no model is running\" answer. Use `plinth run` to start one.");
+        }
+        if out::json() {
+            crate::instance::wait_listening(gw.addr()).await;
+            let url = crate::instance::base_url(gw.addr());
+            out::event(
+                "ready",
+                json!({
+                    "url": url, "api_base": format!("{url}/v1"), "messages_url": format!("{url}/v1/messages"), "management_url": format!("{url}/plinth/v1"),
+                    "model": args.backend_port.map(|_| args.alias.clone()), "engine": Value::Null, "pid": std::process::id(), "engine_pid": Value::Null,
+                    "port": gw.addr().port(), "engine_port": args.backend_port, "native_messages": native_messages,
+                    "remote": if remote { crate::remote::remote_info(gw.addr()) } else { Value::Null },
+                }),
+            );
+        } else {
+            println!("Gateway listening on http://{}  (Ctrl+C to stop)", gw.addr());
+            if remote {
+                println!("Remote access is ON: every request needs the access key (Authorization: Bearer <key> or x-api-key). The management API is reachable from this PC only unless --management-remote is given.");
+                crate::remote::print_remote_info(gw.addr());
+            }
+        }
+        let reason = crate::instance::wait_for_stop(&shutdown).await;
+        if out::json() {
+            out::event("stopping", json!({ "reason": reason }));
+        }
+        gw.shutdown().await;
+        metrics.shutdown();
+        if out::json() {
+            out::event("stopped", json!({}));
+        }
+        Ok(exit::OK)
+    })
+}

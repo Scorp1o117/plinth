@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Plinth app icon, slab edition with edge for dark backgrounds">
+
+  <defs><linearGradient id="slab" x1="1" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#030303"/><stop offset=".45" stop-color="#161718"/><stop offset="1" stop-color="#3A3B3C"/>
+  </linearGradient></defs>
+  <rect width="512" height="512" rx="116" fill="url(#slab)"/>
+  <rect x="2" y="2" width="508" height="508" rx="114" fill="none" stroke="#2A2C2E" stroke-width="4"/>
+
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/>
+  <rect x="112" y="360" width="288" height="56" rx="16" fill="#58595A"/>
+</svg>

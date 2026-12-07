@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plinth 桌面版 · 本地多引擎推理</title>
+  <link rel="icon" type="image/svg+xml" href="../brand/icons/favicon.svg">
+<link rel="stylesheet" href="../tokens/tokens.css">
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<!--sprite:start--><!--sprite:end-->
+<a class="skip" href="#main">跳到主要内容</a>
+<div class="app">
+  <nav class="rail" aria-label="主导航">
+    <div class="brand" aria-hidden="true">
+      <svg viewBox="0 0 32 32" class="emblem-sm"><defs><linearGradient id="brand-slab" x1="1" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:var(--color-slab-top)"/><stop offset=".45" style="stop-color:var(--color-slab-mid)"/><stop offset="1" style="stop-color:var(--color-slab-low)"/></linearGradient></defs><rect width="32" height="32" rx="7.25" fill="url(#brand-slab)"/><rect class="edge" x=".5" y=".5" width="31" height="31" rx="6.8"/><path class="p" fill-rule="evenodd" transform="translate(-.5 0)" d="M10 5H17A6.5 6.5 0 0 1 17 18H14V21H10Z M14 9H17A2.5 2.5 0 0 1 17 14H14Z"/><rect class="base" x="6" y="22" width="20" height="4" rx="1"/></svg>
+    </div>
+    <a class="rail-item" href="#/studio" data-nav="studio">{{i:studio}}<span>工作台</span></a>
+    <a class="rail-item" href="#/prepare" data-nav="prepare">{{i:prepare}}<span>准备</span></a>
+    <a class="rail-item" href="#/tuning" data-nav="tuning">{{i:tuning}}<span>参数</span></a>
+    <a class="rail-item" href="#/assets" data-nav="assets">{{i:assets}}<span>资产</span></a>
+    <a class="rail-item" href="#/logs" data-nav="logs">{{i:logs}}<span>日志</span></a>
+    <div class="rail-foot"><span>桌面版</span><span id="ver-rail">v0.3.0</span></div>
+  </nav>
+
+  <div class="main-col">
+    <header class="topbar">
+      <div class="status-pill" id="status-pill" role="status" aria-live="polite"><span class="dot" id="status-dot" data-s="stopped"></span><span id="status-text">服务已连接 · 无运行实例 · 0 个下载</span></div>
+      <div class="top-actions">
+        <button class="icon-btn" id="btn-theme" data-action="theme" aria-label="切换主题：跟随系统">{{i:monitor}}</button>
+        <button class="icon-btn" data-action="refresh-all" aria-label="刷新状态">{{i:refresh}}</button>
+        <button class="btn btn-outline sm" data-action="open-folder" data-folder="data">{{i:folder sm}}打开数据目录</button>
+      </div>
+    </header>
+
+    <main id="main" data-scroll tabindex="-1">
+
+      <!-- ============ 工作台 ============ -->
+      <section class="view" data-view="studio" hidden aria-labelledby="h-studio">
+        <div class="page-head">
+          <div><p class="t-eyebrow">Qwen4-35B-A3B · SC117</p><h1 class="t-display" id="h-studio" tabindex="-1">工作台</h1></div>
+          <div class="chips"><span class="chip">{{i:lock sm}}本机</span><span class="chip">{{i:cache sm}}单实例驻留</span><span class="chip">仅文本</span><span class="chip line">abliterated</span></div>
+        </div>
+
+        <div class="grid g-7-5 studio-top">
+          <div class="stack">
+            <section class="slab" id="slab" data-state="stopped" aria-label="当前引擎">
+              <svg class="emblem" viewBox="88 88 336 336" aria-hidden="true"><path class="e1" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/><rect class="e2" x="112" y="360" width="288" height="56" rx="16"/></svg>
+              <p class="t-eyebrow" id="slab-eyebrow">STRATA · STOPPED</p>
+              <h2 id="slab-title">引擎已停止，随时启动</h2>
+              <div class="meta" id="slab-meta"></div>
+              <div class="acts">
+                <button class="btn btn-slab" id="slab-main" data-action="toggle-run">{{i:start sm}}<span>启动</span></button>
+                <button class="btn btn-slab-ghost btn" data-action="test-api" id="slab-test">{{i:send sm}}测试 API</button>
+              </div>
+              <p class="proof" id="slab-proof">{{i:dedup sm}}复用 Shard 2，节省 11.52 GB</p>
+            </section>
+            <div class="api-pill">
+              {{i:api}}
+              <div class="grow" style="display:grid"><span class="t-meta">统一 API · 仅回环地址 127.0.0.1</span><code id="api-url">http://127.0.0.1:17870/v1</code></div>
+              <button class="btn btn-pebble sm" data-action="copy" data-copy="http://127.0.0.1:17870/v1" data-label="复制回环地址">{{i:copy sm}}<span>复制回环地址</span></button>
+            </div>
+            <div class="test-result" id="test-result" hidden></div>
+          </div>
+          <section class="stack-sm" aria-labelledby="h-eng">
+            <div class="rule"><h2 class="t-section" id="h-eng">引擎</h2><span class="t-meta">选一个，同一时间只驻留一个实例</span></div>
+            <div class="engine-list" id="engine-list" role="radiogroup" aria-label="引擎"></div>
+          </section>
+        </div>
+
+        <div class="grid g-3">
+          <section class="card" aria-labelledby="h-vram">
+            <header><h2 class="t-card" id="h-vram">显存</h2><span class="chip">{{i:gpu sm}}RTX 5070 Ti</span></header>
+            <div class="ring-wrap"><div class="ring" id="ring-vram"></div><ul class="legend" id="leg-vram"></ul></div>
+          </section>
+          <section class="card" aria-labelledby="h-ram">
+            <header><h2 class="t-card" id="h-ram">内存</h2><span class="chip">{{i:ram sm}}32 GB</span></header>
+            <div class="ring-wrap"><div class="ring" id="ring-ram"></div><ul class="legend" id="leg-ram"></ul></div>
+          </section>
+          <section class="card" aria-labelledby="h-dedup">
+            <header><h2 class="t-card" id="h-dedup">去重节省</h2><span class="badge mist">CAS</span></header>
+            <div class="stack-sm"><p class="t-num" id="dedup-big">11.52 GB</p><p class="t-meta">Shard 2 与已有资产的 SHA-256 一致，硬链接复用，不再下载或复制</p></div>
+            <div class="stack-sm"><div class="bar" style="--p:.477"><i></i></div><div class="split t-meta"><span>占用 10.51 GB</span><span>逻辑 22.03 GB</span></div></div>
+          </section>
+        </div>
+
+        <div class="grid g-8-4">
+          <section class="card" aria-labelledby="h-model">
+            <header><h2 class="t-card" id="h-model">模型</h2><button class="btn btn-ghost sm" data-action="open-folder" data-folder="models">{{i:folder sm}}打开所在目录</button></header>
+            <dl class="stat-grid">
+              <div class="stat"><span class="t-meta">模型位置</span><b class="mono" style="font:var(--type-code)">D:\AI 模型\SC117\Qwen4-35B-A3B-abliterated</b></div>
+              <div class="stat"><span class="t-meta">存储</span><b>10.51 GB · 3 个文件 / 计划 22.03 GB</b></div>
+              <div class="stat"><span class="t-meta">当前运行</span><b id="model-run">无</b></div>
+              <div class="stat"><span class="t-meta">本机硬件</span><b>RTX 5070 Ti · 16384 MiB · 32 GB 内存</b></div>
+            </dl>
+          </section>
+          <section class="card" aria-labelledby="h-attn">
+            <header><h2 class="t-card" id="h-attn">需要注意</h2><span class="badge mist" id="attn-count">3</span></header>
+            <div id="alerts"></div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ============ 准备 ============ -->
+      <section class="view" data-view="prepare" hidden aria-labelledby="h-prepare">
+        <div class="page-head">
+          <div><p class="t-eyebrow">Install · Prepare</p><h1 class="t-display" id="h-prepare" tabindex="-1">准备</h1></div>
+          <p class="t-meta">四步走：检查、下载或复用、转换、启动。任何一步都可以取消，缓存与断点会保留</p>
+        </div>
+        <div class="stages" id="stages" role="list" aria-label="准备阶段"></div>
+        <div class="grid g-7-5">
+          <section class="card" aria-labelledby="h-install">
+            <header><h2 class="t-card" id="h-install">安装与运行方案</h2><span class="t-meta">{{i:gpu sm}} RTX 5070 Ti 16 GB · sm_120 · 32 GB 内存 · D: 剩余 612 GB</span></header>
+            <div class="param-grid">
+              <div class="field"><label for="route">引擎路线</label><select class="input" id="route">
+                <option value="strata-native">Strata · 原生 pack / q4-lite</option>
+                <option value="strata-gguf">Strata · GGUF 派生 pack</option>
+                <option value="polystrata">PolyStrata · 双分片直读</option>
+                <option value="basalt" selected>Basalt 引擎 · .basalt 转换包（实验）</option>
+                <option value="llama">llama.cpp · GGUF</option></select></div>
+              <div class="field"><label for="build">构建版本</label><select class="input" id="build"></select><span class="hint" id="build-hint"></span></div>
+              <div class="field"><label for="itier">档位</label><select class="input" id="itier"><option>q4-lite（16 GB 显存）</option><option>q8_0（24 GB 以上）</option></select></div>
+              <div class="field"><label for="exist">已有模型</label><select class="input" id="exist"><option>D:\AI 模型\SC117\Qwen4-35B-A3B-abliterated</option><option>D:\Plinth\models\qwen4-35b-a3b-ud-q4</option></select></div>
+            </div>
+            <div class="field"><span class="lbl" id="l-src">下载来源</span>
+              <div class="seg" role="radiogroup" aria-labelledby="l-src">
+                <label><input type="radio" name="src" value="auto" checked><span>{{i:globe sm}}自动 · 国内镜像优先</span></label>
+                <label><input type="radio" name="src" value="mirror"><span>镜像 hf-mirror.com</span></label>
+                <label><input type="radio" name="src" value="official"><span>官方 huggingface.co</span></label>
+              </div></div>
+            <div class="field"><span class="lbl" id="l-acq">模型获取</span>
+              <div class="seg" role="radiogroup" aria-labelledby="l-acq">
+                <label><input type="radio" name="acq" value="existing" checked><span>使用已有模型</span></label>
+                <label><input type="radio" name="acq" value="download"><span>下载模型</span></label>
+              </div></div>
+
+            <div class="panel" id="basalt-panel">
+              <div class="head-row"><div class="hl-row"><span class="badge lavender">实验</span><h3 class="t-item">Basalt 引擎 · 固定实验构建</h3></div><span class="t-meta">v0.6.2 · PR #1258 head 5772b8e8</span></div>
+              <div class="field"><label for="bdir">实验构建目录</label><div class="input-row"><input class="input mono" id="bdir" value="D:\Plinth\components\basalt\v0.6.2"><button class="btn btn-outline sm" data-action="pick" data-pick="bdir" aria-label="选择实验构建目录">{{i:folder sm}}选择</button><button class="btn btn-pebble sm" data-action="detect-basalt" id="detect-btn">{{i:verify sm}}检测</button></div></div>
+              <p class="t-meta" id="bstate">尚未检测</p>
+              <ul class="items" id="bdetect" aria-live="polite"></ul>
+            </div>
+
+            <div class="acc">
+              <button class="acc-head" aria-expanded="false" aria-controls="adv-install" data-action="acc"><span>高级安装选项</span>{{i:chevron-down}}</button>
+              <div class="acc-body" id="adv-install"><div><div class="in">
+                <div class="field"><label for="appdir">应用安装目录</label><div class="input-row"><input class="input mono" id="appdir" value="D:\Plinth"><button class="btn btn-outline sm" data-action="pick" data-pick="appdir" aria-label="选择应用安装目录">{{i:folder sm}}选择</button></div></div>
+                <div class="field"><label for="mdir">已有模型目录</label><div class="input-row"><input class="input mono" id="mdir" value="D:\AI 模型\SC117\Qwen4-35B-A3B-abliterated"><button class="btn btn-outline sm" data-action="pick" data-pick="mdir" aria-label="选择已有模型目录">{{i:folder sm}}选择</button></div></div>
+                <label class="switch"><input type="checkbox" checked id="reuse"><span class="track"></span><span>复用已有组件与资产（SHA-256 一致时硬链接）</span></label>
+                <label class="switch"><input type="checkbox" checked id="runafter"><span class="track"></span><span>安装完成后立即运行</span></label>
+                <p class="t-meta">{{i:info sm}} 网络只用于下载缺失文件；不会改动 PATH，也不会写入系统目录</p>
+              </div></div></div>
+            </div>
+
+            <div class="split">
+              <button class="btn btn-outline" data-action="preview-plan">{{i:search sm}}预览准备方案</button>
+              <button class="btn btn-primary" id="btn-install" data-action="install">{{i:download sm}}<span>一键安装并运行</span></button>
+            </div>
+            <p class="t-meta" id="install-status" role="status" aria-live="polite">准备就绪，尚未开始</p>
+          </section>
+
+          <section class="card" aria-labelledby="h-plan">
+            <header><h2 class="t-card" id="h-plan">方案预览</h2><span class="badge sage" id="plan-badge">推荐</span></header>
+            <p class="t-meta" id="plan-build"></p>
+            <div class="stat-grid" id="plan-metrics"></div>
+            <div class="notice" id="plan-notice">{{i:info sm}}<span></span></div>
+            <ul class="items" id="plan-assets" aria-label="资产清单"></ul>
+          </section>
+        </div>
+
+        <div class="rule"><h2 class="t-section">任务</h2><span class="t-meta">取消会保留缓存与断点</span><span style="flex:0"></span><button class="btn btn-ghost sm" data-action="refresh-jobs">{{i:refresh sm}}刷新任务</button></div>
+        <div class="grid g-2" id="jobs"></div>
+      </section>
+
+      <!-- ============ 参数 ============ -->
+      <section class="view" data-view="tuning" hidden aria-labelledby="h-tuning">
+        <div class="page-head">
+          <div><p class="t-eyebrow">Config · Parameters</p><h1 class="t-display" id="h-tuning" tabindex="-1">参数</h1></div>
+          <div class="chips"><span class="chip" id="param-state">{{i:save sm}}已保存</span><span class="chip line" id="run-line">运行中先停止再编辑</span></div>
+        </div>
+
+        <div class="lock-banner" id="lock-banner" hidden>
+          <div class="hl-row">{{i:lock}}<div><h2 class="t-item">实例运行中，参数已锁定</h2><p class="t-meta">先停止实例才能编辑；你仍然可以查看、复制命令和估算显存</p></div></div>
+          <button class="btn btn-primary sm" data-action="stop">{{i:stop sm}}停止实例</button>
+        </div>
+
+        <section class="panel" id="stale-panel" aria-labelledby="h-stale"></section>
+
+        <div class="tabs" role="tablist" aria-label="引擎配置" id="engine-tabs"></div>
+
+        <div class="grid g-7-5">
+          <div class="stack">
+            <section class="card" aria-labelledby="h-cfg">
+              <header><h2 class="t-card" id="h-cfg">运行配置</h2><span class="t-meta" id="cfg-runtime">未运行</span></header>
+              <div class="notice" id="cfg-notice" hidden>{{i:error sm}}<span></span></div>
+              <div class="param-grid" id="cfg-form">
+                <div class="field" style="grid-column:1/-1"><label for="f-mdir">模型目录</label><div class="input-row"><input class="input mono" id="f-mdir" value="D:\AI 模型\SC117\Qwen4-35B-A3B-abliterated" data-cfg><button class="btn btn-outline sm" data-action="pick" data-pick="f-mdir" data-cfg aria-label="选择模型目录">{{i:folder sm}}选择</button></div></div>
+                <div class="field" style="grid-column:1/-1"><label for="f-exe">引擎可执行文件</label><div class="input-row"><input class="input mono" id="f-exe" data-cfg><button class="btn btn-outline sm" data-action="pick" data-pick="f-exe" data-cfg aria-label="选择引擎可执行文件">{{i:folder sm}}选择</button></div></div>
+                <div class="field"><label for="f-tier">档位</label><select class="input" id="f-tier" data-cfg><option>q4-lite</option><option>q8_0</option></select></div>
+                <div class="field" data-for="strata-native strata-gguf polystrata"><label for="f-ple">PLE 精度</label><select class="input" id="f-ple" data-cfg><option>Q4（16–32 GB 内存）</option><option>Q8_0（64 GB 以上内存）</option></select></div>
+                <div class="field"><label for="f-port">端口</label><input class="input mono" id="f-port" type="number" value="18082" data-cfg></div>
+                <div class="field"><label for="f-ctx">上下文长度 <span class="hint">512–32768</span></label><input class="input mono" id="f-ctx" type="number" min="512" max="32768" step="512" value="32768" data-cfg></div>
+                <div class="field" data-for="llama"><label for="f-ngl">GPU 层数 <span class="hint">0–99</span></label><input class="input mono" id="f-ngl" type="number" min="0" max="99" value="99" data-cfg></div>
+                <div class="field" data-for="strata-native strata-gguf polystrata" style="grid-column:1/-1"><label for="f-py">Python 运行时</label><input class="input mono" id="f-py" value="D:\Plinth\components\python\python.exe" data-cfg></div>
+                <div class="field" data-for="strata-native strata-gguf" style="grid-column:1/-1"><label for="f-srv">Strata 控制服务 server.py</label><div class="input-row"><input class="input mono" id="f-srv" value="D:\Plinth\components\strata\server.py" data-cfg><button class="btn btn-outline sm" data-action="pick" data-pick="f-srv" data-cfg aria-label="选择 server.py">{{i:folder sm}}选择</button></div></div>
+                <div class="field" style="grid-column:1/-1"><label for="f-ovr">覆盖映射 JSON <span class="hint">文件映射</span></label><textarea class="input" id="f-ovr" data-cfg spellcheck="false">{ "tokenizer": "tokenizer.json", "shard-2": "shards/ple-q4.gguf" }</textarea><span class="hint" id="ovr-hint">键为逻辑文件名，值为相对模型目录的路径</span></div>
+              </div>
+            </section>
+
+            <section class="card" aria-labelledby="h-common">
+              <header><h2 class="t-card" id="h-common">常用参数</h2>
+                <div class="chips"><button class="btn btn-pebble sm" data-action="apply-rec" data-cfg>{{i:check sm}}应用本机推荐</button><button class="btn btn-ghost sm" data-action="reset-defaults" data-cfg>{{i:reset sm}}恢复引擎默认</button><button class="btn btn-ghost sm" data-action="reload-disk" data-cfg>{{i:refresh sm}}重新加载磁盘配置</button></div></header>
+              <p class="t-meta" id="hw-line">{{i:gpu sm}} RTX 5070 Ti · 16384 MiB（空闲 15210）　{{i:ram sm}} 32 GB（空闲 21.4 GB）　{{i:cpu sm}} 24 线程</p>
+              <p class="t-meta" id="rec-reason">推荐依据：16 GB 显存放不下全部权重，PLE 走内存映射；上下文 32768 时 int8 KV 约占 1.38 GB</p>
+              <div class="param-grid" id="params-common"></div>
+              <div class="acc">
+                <button class="acc-head" aria-expanded="false" aria-controls="p-src" data-action="acc"><span>参数来源 / CLI help</span>{{i:chevron-down}}</button>
+                <div class="acc-body" id="p-src"><div><div class="in"><p class="t-meta">参数表由 <code>strata.exe --help</code> 探测，并与 PRD 验收清单对照；未验收的取值会标注“未验收”，被阻止的取值会写明原因</p><div class="code">strata.exe --help | 已探测 38 项 · 已验收 21 项 · 阻止 3 项</div></div></div></div>
+              </div>
+            </section>
+
+            <section class="card" aria-labelledby="h-adv">
+              <header><h2 class="t-card" id="h-adv">高级参数</h2><span class="t-meta">只列出探测到、且不在常用里的参数</span></header>
+              <div class="input-row"><div class="input-row" style="flex:1"><input class="input" id="adv-search" type="search" placeholder="搜索参数，例如 rope" aria-label="搜索高级参数" data-cfg><select class="input" id="adv-pick" aria-label="选择高级参数" data-cfg></select></div><button class="btn btn-primary sm" data-action="adv-add" data-cfg>{{i:plus sm}}添加</button></div>
+              <p class="t-meta" id="adv-desc"></p>
+              <ul class="items" id="adv-list" aria-label="已添加的高级参数"></ul>
+            </section>
+          </div>
+
+          <div class="stack" style="position:sticky;top:0;align-self:start">
+            <section class="card" aria-labelledby="h-prev">
+              <header><h2 class="t-card" id="h-prev">启动预览</h2><button class="btn btn-pebble sm" data-action="copy" data-copy-from="argv" data-label="复制命令">{{i:copy sm}}<span>复制命令</span></button></header>
+              <div class="code" id="argv" tabindex="0" aria-label="启动命令预览"></div>
+              <p class="t-meta" id="argv-note">命令只做预览，不会改 PATH。与已保存配置有 0 处差异</p>
+              <details><summary class="t-meta" style="cursor:pointer">argv JSON</summary><div class="code" id="argv-json" style="margin-top:var(--space-8)"></div></details>
+            </section>
+            <section class="card" aria-labelledby="h-est">
+              <header><h2 class="t-card" id="h-est">显存估算</h2><span class="chip" id="est-chip">安全</span></header>
+              <div class="stack-sm"><div class="meter" id="est-meter" role="img" aria-label="显存估算"></div><div class="split t-meta"><span id="est-text"></span><span>上限 16 GB</span></div></div>
+            </section>
+            <section class="card" aria-labelledby="h-runc">
+              <header><h2 class="t-card" id="h-runc">运行控制</h2><span class="t-meta" id="run-note"></span></header>
+              <div class="chips">
+                <button class="btn btn-pebble sm" data-action="validate">{{i:verify sm}}校验文件与兼容</button>
+                <button class="btn btn-pebble sm" id="btn-prepare-cache" data-action="prepare-cache">{{i:cache sm}}<span>准备</span></button>
+                <button class="btn btn-outline sm" data-action="save-cfg" id="btn-save">{{i:save sm}}保存配置</button>
+              </div>
+              <div class="chips">
+                <button class="btn btn-primary" data-action="start" id="btn-start">{{i:start sm}}启动</button>
+                <button class="btn btn-outline" data-action="stop" id="btn-stop">{{i:stop sm}}停止</button>
+                <button class="btn btn-outline" data-action="restart" id="btn-restart">{{i:restart sm}}重启</button>
+              </div>
+              <p class="t-meta" id="validate-result" role="status" aria-live="polite"></p>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 资产 ============ -->
+      <section class="view" data-view="assets" hidden aria-labelledby="h-assets">
+        <div class="page-head">
+          <div><p class="t-eyebrow">Files · Cache</p><h1 class="t-display" id="h-assets" tabindex="-1">资产</h1></div>
+          <div class="chips"><button class="btn btn-outline sm" data-action="open-folder" data-folder="models">{{i:folder sm}}打开模型目录</button><button class="btn btn-primary sm" data-action="missing">{{i:download sm}}下载缺失文件</button></div>
+        </div>
+        <div class="grid g-8-4">
+          <div class="stack">
+            <section class="card" aria-labelledby="h-files">
+              <header><h2 class="t-card" id="h-files">模型文件</h2><span class="chip" id="diag-chip">{{i:success sm}}校验通过</span></header>
+              <ul class="items" id="files"></ul>
+            </section>
+            <section class="card" aria-labelledby="h-diag">
+              <header><h2 class="t-card" id="h-diag">诊断</h2><button class="btn btn-ghost sm" data-action="validate">{{i:refresh sm}}重新校验</button></header>
+              <div id="diag-body"></div>
+            </section>
+          </div>
+          <div class="stack">
+            <section class="card" aria-labelledby="h-cache">
+              <header><h2 class="t-card" id="h-cache">已准备缓存</h2><span class="badge" id="cache-badge"></span></header>
+              <dl class="kv"><dt>目录</dt><dd class="sha">D:\Plinth\cache\derived\qwen4-35b-a3b</dd><dt>缓存标识</dt><dd class="sha" id="cache-key">hash(3f9c…a1d2, strata, 0.9.4, q4-lite) = 51ab…77e0</dd></dl>
+              <button class="btn btn-pebble sm" data-action="copy" data-copy="51ab9d2c88e1f0a3b6c47e5d0a1977e0" data-label="复制缓存标识">{{i:copy sm}}<span>复制缓存标识</span></button>
+            </section>
+            <section class="card" aria-labelledby="h-cap">
+              <header><h2 class="t-card" id="h-cap">能力</h2></header>
+              <ul class="items"><li><span class="t-item grow">MTP 投机解码</span><span class="chip line">{{i:lock sm}}未启用</span></li><li><span class="t-item grow">Vision 图像输入</span><span class="chip line">{{i:lock sm}}未启用</span></li><li><span class="t-item grow">文本生成</span><span class="chip ink">{{i:check sm}}可用</span></li></ul>
+            </section>
+            <section class="card" aria-labelledby="h-dd2">
+              <header><h2 class="t-card" id="h-dd2">去重节省</h2><span class="badge mist">CAS</span></header>
+              <p class="t-num">11.52 GB</p>
+              <p class="t-meta">Shard 2 与 llama.cpp 资产库中的同一份文件 SHA-256 完全一致，Plinth 通过硬链接复用，不再占用第二份空间</p>
+              <div class="meter" role="img" aria-label="逻辑 22.03 GB，实际占用 10.51 GB"><i class="c1" style="--w:10.51"></i><i class="c3" style="--w:11.52"></i></div>
+              <ul class="legend"><li><i class="c1"></i>实际占用<b>10.51 GB</b></li><li><i class="c3"></i>复用节省<b>11.52 GB</b></li></ul>
+            </section>
+            <section class="card" aria-labelledby="h-disk">
+              <header><h2 class="t-card" id="h-disk">磁盘</h2><span class="chip">{{i:disk sm}}D: NVMe</span></header>
+              <div class="stack-sm"><div class="meter" role="img" aria-label="D 盘可用 612 GB"><i class="c1" style="--w:10.51"></i><i class="c2" style="--w:38.4"></i><i class="c3" style="--w:200"></i><i class="c0" style="--w:612"></i></div></div>
+              <ul class="legend"><li><i class="c1"></i>模型池<b>10.51 GB</b></li><li><i class="c2"></i>派生缓存<b>38.4 GB</b></li><li><i class="c3"></i>其他<b>200 GB</b></li></ul>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 日志 ============ -->
+      <section class="view" data-view="logs" hidden aria-labelledby="h-logs">
+        <div class="page-head">
+          <div><p class="t-eyebrow">Logs · Settings</p><h1 class="t-display" id="h-logs" tabindex="-1">日志</h1></div>
+          <div class="chips"><button class="btn btn-outline sm" data-action="open-folder" data-folder="logs">{{i:folder sm}}打开日志目录</button></div>
+        </div>
+        <div class="grid g-7-5">
+          <div class="stack">
+            <section class="card" aria-labelledby="h-rl">
+              <header><h2 class="t-card" id="h-rl">运行日志</h2><div class="chips"><span class="t-meta mono" id="rundir">runs\20260306-1612-strata</span><button class="btn btn-ghost sm" data-action="refresh-log">{{i:refresh sm}}刷新</button></div></header>
+              <div class="log" id="runlog" role="log" aria-label="运行日志"></div>
+              <details><summary class="t-meta" style="cursor:pointer">spec JSON</summary><div class="code" id="spec" style="margin-top:var(--space-8)"></div></details>
+            </section>
+            <section class="card" aria-labelledby="h-al">
+              <header><h2 class="t-card" id="h-al">访问记录</h2><span class="t-meta">access.jsonl · 最近 8 条</span></header>
+              <table class="t"><thead><tr><th>时间</th><th>方法</th><th>路径</th><th>状态</th><th>耗时</th></tr></thead><tbody id="accesslog"></tbody></table>
+            </section>
+            <section class="card" aria-labelledby="h-dh">
+              <header><h2 class="t-card" id="h-dh">下载任务</h2></header>
+              <ul class="items" id="dl-hist"></ul>
+            </section>
+          </div>
+          <div class="stack">
+            <section class="card" aria-labelledby="h-err">
+              <header><h2 class="t-card" id="h-err">出错了怎么办</h2><span class="chip">{{i:warning sm}}最近一次</span></header>
+              <div class="notice">{{i:error sm}}<span id="err-text">下载 tokenizer.model 失败：连接被重置（hf-mirror.com）。已下载的 312.4 MB 已保留</span></div>
+              <ol class="items" style="counter-reset:s">
+                <li><span class="t-meta grow"><b class="t-ink">1　切换下载来源</b>在“准备”里把来源改成官方，或在任务上点“切换镜像”</span></li>
+                <li><span class="t-meta grow"><b class="t-ink">2　按当前来源继续</b>断点续传，不会重新下载已完成的部分</span></li>
+                <li><span class="t-meta grow"><b class="t-ink">3　仍然失败时</b>打开日志目录，把最近的 run 目录发给支持</span></li>
+              </ol>
+              <div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="prepare">{{i:resume sm}}去继续任务</button><button class="btn btn-ghost sm" data-action="demo-down">演示：服务中断提示</button></div>
+            </section>
+            <section class="card" aria-labelledby="h-roots">
+              <header><h2 class="t-card" id="h-roots">运行根目录</h2></header>
+              <ul class="items" id="roots"></ul>
+            </section>
+            <section class="card" aria-labelledby="h-set">
+              <header><h2 class="t-card" id="h-set">设置</h2><span class="chip line" id="ver">v0.3.0 · 桌面版</span></header>
+              <div class="field"><span class="lbl" id="l-theme">外观</span>
+                <div class="seg" role="radiogroup" aria-labelledby="l-theme">
+                  <label><input type="radio" name="theme" value="system" checked><span>{{i:monitor sm}}跟随系统</span></label>
+                  <label><input type="radio" name="theme" value="light"><span>{{i:sun sm}}浅色</span></label>
+                  <label><input type="radio" name="theme" value="dark"><span>{{i:moon sm}}深色</span></label>
+                </div></div>
+              <p class="t-meta">文本模式 · MTP / Vision 未启用 · Basalt 固定实验构建 v0.6.2 · 不改 PATH · 仅监听 127.0.0.1</p>
+            </section>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<dialog id="dlg-missing" aria-labelledby="dm-t">
+  <div class="in">
+    <h2 class="t-section" id="dm-t">下载缺失文件</h2>
+    <dl class="kv"><dt>文件</dt><dd>1 个 · mmproj-BF16.gguf</dd><dt>大小</dt><dd>902.8 MB</dd><dt>目标盘可用</dt><dd>612 GB（D:）</dd><dt>保存到</dt><dd class="sha">D:\AI 模型\SC117\Qwen4-35B-A3B-abliterated</dd></dl>
+    <p class="t-meta">不会覆盖原有文件。取消时会保留已下载部分，之后可以断点继续</p>
+    <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-missing">取消</button><button class="btn btn-primary" data-action="dlg-missing-ok">{{i:download sm}}开始下载</button></div>
+  </div>
+</dialog>
+<dialog id="dlg-discard" aria-labelledby="dd-t">
+  <div class="in">
+    <h2 class="t-section" id="dd-t">放弃未保存的修改</h2>
+    <p class="t-meta">重新加载磁盘配置会丢掉你在这里改过、但还没保存的参数</p>
+    <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-discard">继续编辑</button><button class="btn btn-danger" data-action="discard-ok">{{i:reset sm}}放弃并重新加载</button></div>
+  </div>
+</dialog>
+<dialog id="dlg-down" aria-labelledby="dn-t">
+  <div class="in">
+    <h2 class="t-section" id="dn-t">本地服务已断开</h2>
+    <p class="t-meta">桌面版与本地服务的连接中断了，实例可能仍在运行。你可以重试连接，或查看日志</p>
+    <div class="foot"><button class="btn btn-ghost" data-action="goto" data-to="logs" data-dlg="dlg-down">查看日志</button><button class="btn btn-primary" data-action="dlg-close" data-dlg="dlg-down">{{i:refresh sm}}重试连接</button></div>
+  </div>
+</dialog>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>
+
+
+
+

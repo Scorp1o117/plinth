@@ -1,0 +1,80 @@
+{
+  "engine_id": "basalt",
+  "engine_version": "v0.6.2+5772b8e84038064f86d54643faea5e9a91197cc3",
+  "format_version": 1,
+  "prep_flags": [
+    "--no-vision",
+    "--no-draft",
+    "--compat-bf16"
+  ],
+  "sources": [
+    {
+      "role": "weights:UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf",
+      "sha256": "aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511"
+    },
+    {
+      "role": "weights:UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf",
+      "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    },
+    {
+      "role": "tool:convert.py",
+      "sha256": "80dfadd92ada6087d2ae4303c5a8456e01344533a575cfbee9e32b07a9bc894c"
+    },
+    {
+      "role": "tool:model_sections.py",
+      "sha256": "2e9c0198a907cf2016f9758d83a5b03641c59072c74bd0e4f8c1aaae155a2120"
+    },
+    {
+      "role": "tool:qwen4moe_spec.py",
+      "sha256": "8cd39a48ae38e8ff648bf9c764325282602e6615bd2e09affaa36cb641cb0a45"
+    },
+    {
+      "role": "tool:model_file.py",
+      "sha256": "0044747b14079718921445d52ab8fc63926114cc0ad682ed7bce872b2270710c"
+    },
+    {
+      "role": "tool:gguf_reader.py",
+      "sha256": "640f009d061dc5faf80ddd86fa90eb94b2c8058593ba69d551ce8834ddda0bd4"
+    },
+    {
+      "role": "tool:ggufq.py",
+      "sha256": "18f6de079774a0ad4ec16cc1158e85a700449a3311d90d2364199023cd942e33"
+    },
+    {
+      "role": "tool:hc8.py",
+      "sha256": "638f66a9eaee9e0ac93e99d16a7eab812cb8a91d6745e64b9fe63ecb94fb1ef6"
+    },
+    {
+      "role": "tool:tokenizer.py",
+      "sha256": "22dffb965c44b76e83983d999c6aba0c6a9d778da058011f942dbd1de07982f6"
+    },
+    {
+      "role": "tool:verify_pack.py",
+      "sha256": "b165bca9b10feb095cf30e353d16e53a1ff21b4f0a0c0d6dc43426ee74e29054"
+    },
+    {
+      "role": "tool:qwen-community-license-1.0.txt",
+      "sha256": "a0dc422560841fd68e06d974907f8b4c709bca44a67daad2b528437bdf676c08"
+    },
+    {
+      "role": "tool:arch/__init__.py",
+      "sha256": "0f1de38fc42b3caea3a2336c01d0b0a424cfd800bd41a0dfba619224ee99cc3a"
+    },
+    {
+      "role": "tool:arch/qwen4exp.py",
+      "sha256": "cd1601c2202467e9a8d556c287ffbe3b33b4138e329c8b4c223656c3eb6549bd"
+    },
+    {
+      "role": "tool:arch/deepseek41.py",
+      "sha256": "90e0a3af0b817cd339847c28c1307e21d5083c996c7bb6b15f9d412f41ee6da3"
+    },
+    {
+      "role": "tool:arch/hy4flash.py",
+      "sha256": "934bf700a9fa78eddbd5875932cf4c55a1ec9a766e604e2ae243f213639fb2f2"
+    },
+    {
+      "role": "tool:arch/glm5next.py",
+      "sha256": "b3b5618526a4f5ac2279fc26081d22bd2f189aa56dc259d8f2250a17f0ebb054"
+    }
+  ]
+}

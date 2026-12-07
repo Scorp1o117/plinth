@@ -1,0 +1,248 @@
+// Parameters: launch options for the current model and engine, in plain words, with the command line shown.
+import { $, esc, ico, toast, bad, go, tabBar, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
+import { S, cardOf, fileOf, setCurrent, notify } from '../store.js';
+import { H, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, idOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
+import { api } from '../api.js';
+import { t, th, ta, raw } from '../i18n.js';
+
+const el = () => $('[data-view=tuning]');
+const T = { repo: '', vals: null, saved: '', probe: null };
+const KV_BYTES = { f16: 2, q8_0: 1.0625, q4_0: 0.5625 };
+
+const defaults = (c, f) => ({ ctx: f.verdict.ctx, ngl: f.verdict.gpu_layers ?? 99, cpu_moe: !!f.verdict.cpu_moe, kv: 'f16', fa: true, batch: 512, threads: 8 });
+
+async function ensure() {
+  const cur = S.current, c = cur && cardOf(cur.repo);
+  if (!c) return false;
+  if (T.repo !== `${cur.repo}|${cur.file}`) {
+    T.repo = `${cur.repo}|${cur.file}`;
+    const f = fileOf(c, cur.file);
+    T.vals = { ...defaults(c, f), ...(S.settings?.presets?.[cur.repo]?.[cur.file] || {}) };
+    T.saved = JSON.stringify(T.vals);
+    T.probe = await api.probe(cur.repo).catch(() => null);
+  }
+  return true;
+}
+
+function estimate(c, f) {
+  const v = T.vals, p = T.probe, total = S.hw?.gpus?.[0]?.vram_gb ?? 16;
+  const frac = c.moe && v.cpu_moe ? 0.18 : Math.min(1, v.ngl / (p?.layers || 48));
+  const kv = p ? 2 * p.layers * v.ctx * p.kv_heads * p.head_dim * KV_BYTES[v.kv] / 1e9 : 1;
+  const w = f.size_gb * (f.verdict.verified && f.quant === 'q4-lite' ? 0.8 : frac);
+  return { w, kv, other: 0.9, total, used: w + kv + 0.9 };
+}
+
+export function argv() {
+  const cur = S.current, c = cardOf(cur.repo), f = fileOf(c, cur.file), v = T.vals;
+  const exe = cur.engine === 'llama_cpp' ? 'llama-server.exe' : `${cur.engine}.exe`;
+  const a = [exe, '-m', `"${f.name}"`, '-c', v.ctx];
+  if (c.moe && v.cpu_moe) a.push('--cpu-moe'); else a.push('-ngl', v.ngl);
+  if (v.kv !== 'f16') a.push('--cache-type-k', v.kv, '--cache-type-v', v.kv);
+  if (v.fa) a.push('--flash-attn');
+  a.push('--batch-size', v.batch, '--threads', v.threads, '--host', '127.0.0.1', '--port', cur.engine === 'llama_cpp' ? 18081 : 18082);
+  return a.join(' ');
+}
+
+const dirty = () => JSON.stringify(T.vals) !== T.saved;
+const locked = () => S.instance.state !== 'stopped';
+
+/* ---------- saved launch profiles ---------- */
+// A profile is a named set of launch options kept in the model's own folder (plinth.model.json): engine, preset, context
+// length, layers on the GPU, experts in RAM. The sliders below still edit the options of the file; "Save the current options as a new profile" turns the
+// current ones into a profile, and a profile can start the model by itself. One profile can be the default: the Start button on
+// the workspace, a model loaded from another device and auto-load all use it.
+const P = { editing: '', err: '', errAt: '', name: '', preset: 'balanced', busy: false };
+
+const curId = () => (S.current ? idOf(S.current.repo, S.current.file) : null);
+const profilesOf = () => H.meta.get(curId())?.profiles || [];
+const defaultOf = () => H.meta.get(curId())?.default_profile || '';
+const fail = (where, msg) => { P.err = msg; P.errAt = where; };
+
+function profileRow(p, def, lock) {
+  if (P.editing === p.name) {
+    return `<li class="prof-row"><span class="grow"><label class="sr" for="prof-rename">${t('tuning.new_name')}</label><input class="input" id="prof-rename" value="${esc(p.name)}" maxlength="48" data-prof-old="${esc(p.name)}" autocomplete="off"></span>
+      <span class="chips"><button class="btn btn-primary sm" data-action="prof-rename-ok" data-name="${esc(p.name)}">${ico('check', true)}${t('tuning.save')}</button><button class="btn btn-ghost sm" data-action="prof-rename-cancel">${t('common.cancel')}</button></span></li>${P.errAt === p.name ? errLine(P.err) : ''}`;
+  }
+  const isDef = def === p.name;
+  return `<li class="prof-row">${ico('save', true)}<span class="grow"><span class="t-item">${esc(p.name)}${isDef ? t('tuning.default') : ''}${p.engine !== S.current.engine ? ` <span class="badge mist plain">${esc(ENGINE_LABEL[p.engine] || p.engine)}</span>` : ''}</span><span class="t-meta">${esc(profileText(p))}</span></span>
+    <span class="chips"><button class="btn btn-primary sm" data-action="prof-launch" data-name="${esc(p.name)}" ${lock ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('tuning.start_with_it')}</button>
+    <button class="btn btn-outline sm" data-action="prof-default" data-name="${esc(p.name)}" data-on="${isDef ? '' : '1'}" aria-pressed="${isDef}">${isDef ? t('tuning.remove_default') : t('tuning.set_as_default')}</button>
+    <button class="btn btn-ghost sm" data-action="prof-rename" data-name="${esc(p.name)}">${t('tuning.rename')}</button>
+    <button class="btn btn-ghost sm" data-action="prof-delete" data-name="${esc(p.name)}" aria-label="${ta('tuning.delete_profile', { name: p.name })}">${t('tuning.delete')}</button></span></li>${P.errAt === p.name ? errLine(P.err) : ''}`;
+}
+const errLine = (msg) => `<li class="prof-err"><div class="notice caution" role="alert">${ico('error')}<div class="grow"><p class="t-meta">${esc(msg)}</p></div></div></li>`;
+
+function profileBar() {
+  const id = curId();
+  if (!id) return `<div class="profile-bar" id="profile-bar"><span class="t-meta">${ico('save', true)}${t('tuning.this_models_files_arent_in')}</span></div>`;
+  if (H.error && !H.meta.has(id)) return `<div class="profile-bar" id="profile-bar"><span class="t-meta">${ico('warning', true)}${th('tuning.launch_profiles_arent_available_right', { error: H.error })}</span></div>`;
+  const ps = profilesOf(), def = defaultOf(), lock = locked();
+  return `<div class="profiles" id="profile-bar" role="group" aria-labelledby="h-prof">
+    <div class="prof-head"><h3 class="t-item" id="h-prof">${t('tuning.launch_profiles')}</h3><span class="badge mist plain">${ps.length} / 32</span></div>
+    <p class="t-meta">${t('tuning.a_profile_is_a_combination')}</p>
+    ${ps.length ? `<ul class="items prof-list">${ps.map((p) => profileRow(p, def, lock)).join('')}</ul>` : `<p class="t-meta">${t('tuning.no_profile_saved_yet_set')}</p>`}
+    <div class="prof-new">
+      <div class="field"><label for="prof-name">${t('tuning.name_of_the_new_profile')}</label><input class="input" id="prof-name" value="${esc(P.name)}" maxlength="48" placeholder="${ta('tuning.for_example_long_chats')}" autocomplete="off"></div>
+      <div class="field"><label for="prof-preset">${t('tuning.preset')}</label><select class="input" id="prof-preset">${Object.entries(PRESET_NAME).map(([k, l]) => `<option value="${k}"${P.preset === k ? ' selected' : ''}>${l}</option>`).join('')}</select></div>
+      <button class="btn btn-outline" data-action="prof-create">${ico('plus', true)}${t('tuning.save_the_current_options_as')}</button>
+    </div>
+    ${P.errAt === 'new' ? `<div class="notice caution" role="alert">${ico('error')}<div class="grow"><p class="t-meta">${esc(P.err)}</p></div></div>` : ''}
+    ${lock ? t('tuning.the_model_is_running_stop') : ''}
+  </div>`;
+}
+
+/** The profile that "Save as a new profile" would make from the sliders: only what a profile can hold. */
+function profileFromOptions(name) {
+  const v = T.vals, c = cardOf(S.current.repo), L = T.probe?.layers || 0;
+  const p = { name, engine: S.current.engine, preset: P.preset, context: v.ctx };
+  if (c?.moe && v.cpu_moe) { if (L) p.n_cpu_moe = L; }
+  else if (v.ngl < 99) p.gpu_layers = Math.min(v.ngl, L || v.ngl);
+  return p;
+}
+
+function loadMeta() { ensureModels(); ensureMeta(curId()); }
+
+function param(id, label, why, control, term) {
+  return `<div class="param" data-k="${id}"><div class="lbl"><label for="p-${id}">${label}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why">${why}</p></div>`;
+}
+
+export async function render() {
+  const ok = await ensure();
+  if (!ok) {
+    el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">Config · Parameters</p><h1 class="t-display" id="h-tuning" tabindex="-1">${t('common.studio')}</h1></div></div>${tabBar('workspace')}<section class="card"><p class="t-item">${t('common.no_model_chosen_yet')}</p><p class="t-meta">${t('tuning.parameters_follow_the_model_pick')}</p><div><button class="btn btn-primary" data-action="goto" data-to="models">${ico('discover', true)}${t('common.choose_a_model')}</button></div></section>`;
+    return;
+  }
+  loadMeta();
+  const cur = S.current, c = cardOf(cur.repo), f = fileOf(c, cur.file), v = T.vals, p = T.probe, L = p?.layers || 48;
+  const e = estimate(c, f), lock = locked(), d = lock ? 'disabled' : '';
+  // What a projector (vision), a draft model and MTP blocks add, from the engine's own resource check.
+  const rep = fitNow(curId(), { engine: cur.engine, context: v.ctx }), exr = extraRows(rep), fv = fitText(rep), exGb = exr.reduce((a, r) => a + Number(r[2]), 0);
+  e.used += exGb;
+  const maxCtx = Math.min(p?.ctx_train || 32768, 65536);
+  const over = e.used > e.total;
+  el().innerHTML = `
+  <div class="page-head">
+    <div><p class="t-eyebrow">${esc(c.name)} · ${esc(f.quant)} · ${esc(ENGINE_NAME[cur.engine] || cur.engine)}</p><h1 class="t-display" id="h-tuning" tabindex="-1">${t('common.studio')}</h1></div>
+    <div class="chips"><span class="badge ${dirty() ? 'sand' : 'sage'}" id="dirty">${dirty() ? t('tuning.unsaved_changes') : t('common.saved')}</span></div>
+  </div>
+  ${tabBar('workspace')}
+  ${lock ? `<div class="lock-banner"><div class="hl-row">${ico('lock')}<div><p class="t-item">${t('tuning.the_model_is_running_so')}</p><p class="t-meta">${t('tuning.stop_it_first_change_them')}</p></div></div><button class="btn btn-outline sm" data-action="tune-stop">${ico('stop', true)}${t('tuning.stop_instance')}</button></div>` : ''}
+  <div class="grid g-7-5">
+    <section class="card" aria-labelledby="h-par">
+      <header><h2 class="t-card" id="h-par">${t('common.run_options')}</h2><button class="btn btn-ghost sm" data-action="tune-reset" ${d}>${ico('reset', true)}${t('tuning.restore_recommended')}</button></header>
+      ${profileBar()}
+      <div class="param-grid">
+        ${param('ctx', th('tuning.context_length', { ctx: raw(v.ctx) }), t('tuning.how_long_a_conversation_it'), `<input id="p-ctx" type="range" min="2048" max="${maxCtx}" step="1024" value="${v.ctx}" data-p="ctx" ${d}>`, 'context')}
+        ${c.moe ? param('cpu_moe', t('tuning.expert_weights_in_memory'), t('tuning.puts_the_large_weights_of'), `<label class="switch"><input id="p-cpu_moe" type="checkbox" data-p="cpu_moe" ${v.cpu_moe ? 'checked' : ''} ${d}><span class="track"></span><span>${v.cpu_moe ? t('tuning.on') : t('tuning.off')}</span></label>`, 'moe')
+          : param('ngl', th('tuning.layers_on_the_gpu', { L: raw(Math.min(v.ngl, L)), L2: raw(L) }), t('tuning.more_is_faster_if_vram'), `<input id="p-ngl" type="range" min="0" max="${L}" step="1" value="${Math.min(v.ngl, L)}" data-p="ngl" ${d}>`, 'offload')}
+        ${param('kv', t('tuning.chat_cache_precision'), t('tuning.f16_is_the_most_accurate'), `<select class="input" id="p-kv" data-p="kv" ${d}>${['f16', 'q8_0', 'q4_0'].map((k) => `<option${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv')}
+        ${param('fa', 'Flash Attention', t('tuning.a_faster_computation_method_that'), `<label class="switch"><input id="p-fa" type="checkbox" data-p="fa" ${v.fa ? 'checked' : ''} ${d}><span class="track"></span><span>${v.fa ? t('tuning.on') : t('tuning.off')}</span></label>`)}
+        ${param('batch', t('tuning.batch_size'), t('tuning.how_many_tokens_are_processed'), `<select class="input" id="p-batch" data-p="batch" ${d}>${[128, 256, 512, 1024, 2048].map((k) => `<option${v.batch === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`)}
+        ${param('threads', t('tuning.cpu_threads'), t('tuning.the_part_kept_in_memory'), `<input class="input" id="p-threads" type="number" min="1" max="64" value="${v.threads}" data-p="threads" ${d}>`)}
+      </div>
+    </section>
+    <div class="stack">
+      <section class="card" aria-labelledby="h-est">
+        <header><h2 class="t-card" id="h-est">${t('tuning.vram_estimate')}</h2><span class="badge ${over ? 'sand' : 'sage'}">${over ? t('tuning.exceeds_vram') : t('tuning.fits')}</span></header>
+        <div class="meter" role="img" aria-label="${ta('tuning.vram_estimate')}">${[['c1', e.w], ['c2', e.kv], ['c3', e.other], ...exr.map((r) => ['c4', Number(r[2])])].map(([k, x]) => `<i class="${k}" data-w="${x}"></i>`).join('')}<i class="c0" data-w="${Math.max(0, e.total - e.used)}"></i></div>
+        <ul class="legend">${[['c1', t('common.model_weights'), e.w], ['c2', t('common.chat_cache'), e.kv], ['c3', t('tuning.other'), e.other], ...exr.map((r) => ['c4', r[1], Number(r[2])])].map(([k, l, x]) => `<li><i class="${k}"></i>${esc(l)}<b>${gb(x, 2)} GB</b></li>`).join('')}</ul>
+        <p class="t-meta">${t('tuning.about_gb_in_total_estimate', { used: gb(e.used, 2), total: e.total })}${over ? t('tuning.the_part_that_doesnt_fit') : ''}</p>
+        ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.fits ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
+      </section>
+      <section class="card" aria-labelledby="h-cmd">
+        <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2><button class="btn btn-pebble sm" data-action="tune-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button></header>
+        <pre class="code" tabindex="0" aria-label="${ta('tuning.launch_command')}">${esc(argv())}</pre>
+        <p class="t-meta pin-end">${t('tuning.this_is_the_exact_command')}</p>
+      </section>
+    </div>
+  </div>
+  <div class="save-bar"><span class="t-meta">${dirty() ? t('tuning.changes_not_saved_yet') : t('tuning.current_settings_saved')}</span><span class="chips"><button class="btn btn-outline" data-action="tune-save" ${dirty() && !lock ? '' : 'aria-disabled="true"'}>${ico('save', true)}${t('tuning.save')}</button><button class="btn btn-primary" data-action="tune-start" ${lock ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('tuning.save_and_start')}</button></span></div>`;
+  $$meter();
+}
+function $$meter() { el().querySelectorAll('.meter i').forEach((i) => i.style.setProperty('--w', Math.max(0.001, +i.dataset.w))); }
+
+export function update(what) {
+  if (what === 'hub') {
+    // do not rebuild the page under a name being typed
+    const a = document.activeElement;
+    if (a && /^prof-/.test(a.id) && el().contains(a)) return;
+    render();
+  } else if (what === 'instance' || what === 'current' || what === 'refresh') render();
+}
+
+async function save() {
+  const cur = S.current;
+  const presets = { ...(S.settings.presets || {}) };
+  presets[cur.repo] = { ...(presets[cur.repo] || {}), [cur.file]: T.vals };
+  S.settings = await api.setSettings({ presets });
+  T.saved = JSON.stringify(T.vals);
+}
+
+export const actions = {
+  'tune-stop'() { api.stop(); },
+  async 'prof-create'(b) {
+    const id = curId(), name = ($('#prof-name')?.value ?? P.name);
+    P.name = name;
+    const why = profileNameProblem(name, profilesOf().map((p) => p.name));
+    if (why) { fail('new', why); bad(b); return render(); }
+    try { await saveProfile(id, profileFromOptions(name)); P.name = ''; P.err = ''; P.errAt = ''; toast(t('tuning.saved_as_profile', { name }), 'save'); }
+    catch (e) { fail('new', e.message); bad(b); }
+    render();
+  },
+  async 'prof-launch'(b) {
+    const name = b.dataset.name, p = profilesOf().find((x) => x.name === name);
+    if (!p) return;
+    try { await api.start(S.current.repo, S.current.file, p.engine, null, name); go('workspace'); } catch (e) { fail(name, e.message); bad(b); render(); }
+  },
+  async 'prof-default'(b) {
+    try { await setDefaultProfile(curId(), b.dataset.on ? b.dataset.name : null); P.err = ''; P.errAt = ''; toast(b.dataset.on ? t('tuning.is_now_the_default_profile', { name: b.dataset.name }) : t('tuning.there_is_no_default_profile'), 'success'); }
+    catch (e) { fail(b.dataset.name, e.message); bad(b); }
+    render();
+  },
+  'prof-rename'(b) { P.editing = b.dataset.name; P.err = ''; P.errAt = ''; render().then(() => { const i = $('#prof-rename'); i?.focus(); i?.select(); }); },
+  'prof-rename-cancel'() { P.editing = ''; P.err = ''; P.errAt = ''; render(); },
+  async 'prof-rename-ok'(b) {
+    const old = b.dataset.name, name = $('#prof-rename')?.value ?? old, id = curId();
+    if (name === old) { P.editing = ''; return render(); }
+    const names = profilesOf().map((p) => p.name);
+    const why = profileNameProblem(name, names, old);
+    if (why) { fail(old, why); bad(b); return render().then(() => $('#prof-rename')?.focus()); }
+    try {
+      // there is no rename in the backend: save under the new name, move the default over, delete the old one
+      const was = profilesOf().find((p) => p.name === old), wasDefault = defaultOf() === old;
+      await saveProfile(id, { ...was, name });
+      if (wasDefault) await setDefaultProfile(id, name);
+      await deleteProfile(id, old);
+      P.editing = ''; P.err = ''; P.errAt = ''; toast(t('tuning.renamed_to', { name }), 'success');
+    } catch (e) { fail(old, e.message); bad(b); }
+    render();
+  },
+  async 'prof-delete'(b) {
+    const name = b.dataset.name;
+    const ok = await confirmDialog({ title: t('tuning.delete_profile_2', { name }), body: `<p>${t('tuning.only_this_launch_profile_is')}${defaultOf() === name ? t('tuning.its_the_default_profile_after') : ''}</p>`, ok: t('tuning.delete'), danger: true });
+    if (!ok) return;
+    try { await deleteProfile(curId(), name); P.err = ''; P.errAt = ''; toast(t('tuning.deleted', { name }), 'success'); } catch (e) { fail(name, e.message); bad(b); }
+    render();
+  },
+  async 'tune-reset'() { const c = cardOf(S.current.repo); T.vals = defaults(c, fileOf(c, S.current.file)); render(); toast(t('tuning.restored_recommended_values'), 'reset'); },
+  async 'tune-copy'(b) { copyButton(b, argv()); },
+  async 'tune-save'(b) { await save(); toast(t('tuning.parameters_saved')); render(); },
+  async 'tune-start'(b) {
+    await save();
+    try { await api.start(S.current.repo, S.current.file, S.current.engine, T.vals); go('workspace'); } catch (e) { bad(b, e.message); }
+  },
+};
+
+export function onInput(e) {
+  if (e.target.id === 'prof-name' && el().contains(e.target)) { P.name = e.target.value; return; }
+  if (e.target.id === 'prof-preset' && el().contains(e.target)) { P.preset = e.target.value; return; }
+  const k = e.target.dataset?.p; if (!k || !T.vals || !e.target.closest('[data-view=tuning]')) return;
+  const box = e.target;
+  T.vals[k] = box.type === 'checkbox' ? box.checked : box.type === 'range' || box.type === 'number' ? +box.value : isNaN(+box.value) ? box.value : +box.value;
+  if (k === 'ctx') $('#v-ctx').textContent = box.value;
+  if (k === 'ngl') $('#v-ngl').textContent = box.value;
+  if (box.type === 'checkbox') box.parentElement.lastElementChild.textContent = box.checked ? t('tuning.on') : t('tuning.off');
+  // cheap partial refresh: estimate, command, dirty flag
+  clearTimeout(onInput.t); onInput.t = setTimeout(() => { const y = $('#main').scrollTop, id = document.activeElement?.id; render().then(() => { $('#main').scrollTop = y; if (id) $('#' + id)?.focus(); }); }, 120);
+}
+

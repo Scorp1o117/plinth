@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "note": "Known problems of engine versions. An issue is cleared when a newer build is at least `fixed_in`, or when the newest release notes mention one of `fixed_when_notes_mention`. Keep the sentences plain: they are shown to users as they are.",
+  "issues": [
+    {
+      "id": "basalt-layer-count-not-groups-of-4",
+      "engine": "basalt",
+      "title": "Official Basalt builds before v0.7.0 cannot load Qwen4-35B-A3B",
+      "title_zh": "v0.7.0 之前的 Basalt 官方版本无法加载 Qwen4-35B-A3B",
+      "plain": "Official Basalt releases before v0.7.0 stop while loading this model with \"the layer count is not whole groups of 4\". Plinth used a hand-built v0.6.2 made from the fix in pull request #1258. The notes of v0.7.0 list Qwen4-35B-A3B as supported.",
+      "plain_zh": "v0.7.0 之前的 Basalt 官方发布版加载这个模型时会停下，提示“层数不是 4 的整数组”。Plinth 之前使用按该修复（PR #1258）自行编译的 v0.6.2。v0.7.0 的发布说明已把 Qwen4-35B-A3B 列为支持",
+      "affects": { "up_to": "v0.6.2", "unaffected_commits": ["5772b8e8"] },
+      "fixed_in": null,
+      "fixed_when_notes_mention": ["#1258", "pull/1258"],
+      "link": "https://github.com/jesdga95/basalt/pull/1258"
+    }
+  ]
+}

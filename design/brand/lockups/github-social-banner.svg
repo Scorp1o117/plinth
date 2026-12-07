@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Plinth: one-click local LLM inference for Windows">
+
+  <defs><linearGradient id="slab" x1="1" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#030303"/><stop offset=".45" stop-color="#161718"/><stop offset="1" stop-color="#3A3B3C"/>
+  </linearGradient></defs>
+  <rect width="1280" height="640" fill="#EEEFEF"/>
+  <rect x="56" y="56" width="512" height="528" rx="34" fill="url(#slab)"/>
+  <g transform="translate(312 196) scale(.5) translate(-256 -256)">
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/>
+  <rect x="112" y="360" width="288" height="56" rx="16" fill="#58595A"/></g>
+  <text x="312" y="324" text-anchor="middle" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="13" font-weight="600" letter-spacing="3.6" fill="rgba(255, 255, 255, 0.62)">LOCAL INFERENCE · BY SC117</text>
+  <text x="312" y="378" text-anchor="middle" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="34" font-weight="700" letter-spacing="-.6" fill="#FFFFFF">one base for every</text>
+  <text x="312" y="418" text-anchor="middle" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="34" font-weight="700" letter-spacing="-.6" fill="#FFFFFF">local engine.</text>
+  <rect x="192" y="468" width="240" height="56" rx="28" fill="#F6F6F6"/>
+  <text x="312" y="502" text-anchor="middle" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="17" font-weight="600" fill="#161718">Apache-2.0 · open source</text>
+
+  <text x="624" y="100" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="13" font-weight="600" letter-spacing="3.6" fill="#66696B">PLINTH BY SC117</text>
+  <g transform="translate(622 118) scale(.82)">
+  <g fill="none" stroke="#161718" stroke-width="16">
+    <path d="M8 36V120"/><circle cx="38" cy="66" r="22"/>
+    <path d="M88 12V96"/>
+    <path d="M116 36V96"/>
+    <path d="M144 36V96M144 66A22 22 0 0 1 188 66V96"/>
+    <path d="M222 18V96M204 44H242"/>
+    <path d="M260 12V96M260 66A22 22 0 0 1 304 66V96"/>
+  </g>
+  <g fill="#161718"><circle cx="116" cy="17" r="9"/><circle cx="332" cy="87" r="10"/></g></g>
+  <text x="624" y="262" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="21" fill="#66696B">One-click local LLM inference for Windows.</text>
+
+  <rect x="624" y="300" width="292" height="100" rx="26" fill="#FFFFFF"/>
+  <text x="648" y="346" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="21" font-weight="700" letter-spacing="-.3" fill="#161718">llama.cpp</text>
+  <text x="648" y="374" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="15" fill="#66696B">GGUF, read directly</text>
+  <g transform="translate(814 318)">
+    <rect width="78" height="24" rx="12" fill="#BDD0C2"/>
+    <text x="40" y="16" text-anchor="middle" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="10.5" font-weight="700" letter-spacing="2" fill="#161718">STABLE</text>
+  </g>
+
+  <rect x="932" y="300" width="292" height="100" rx="26" fill="#FFFFFF"/>
+  <text x="956" y="346" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="21" font-weight="700" letter-spacing="-.3" fill="#161718">Strata</text>
+  <text x="956" y="374" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="15" fill="#66696B">Native pack</text>
+  <g transform="translate(1122 318)">
+    <rect width="78" height="24" rx="12" fill="#CAD6E2"/>
+    <text x="40" y="16" text-anchor="middle" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="10.5" font-weight="700" letter-spacing="2" fill="#161718">NATIVE</text>
+  </g>
+
+  <rect x="624" y="416" width="292" height="100" rx="26" fill="#FFFFFF"/>
+  <text x="648" y="462" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="21" font-weight="700" letter-spacing="-.3" fill="#161718">PolyStrata</text>
+  <text x="648" y="490" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="15" fill="#66696B">Dual-shard, read directly</text>
+  <g transform="translate(832 434)">
+    <rect width="60" height="24" rx="12" fill="#B49BE6"/>
+    <text x="31" y="16" text-anchor="middle" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="10.5" font-weight="700" letter-spacing="2" fill="#161718">BETA</text>
+  </g>
+
+  <rect x="932" y="416" width="292" height="100" rx="26" fill="#FFFFFF"/>
+  <text x="956" y="462" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="21" font-weight="700" letter-spacing="-.3" fill="#161718">Basalt</text>
+  <text x="956" y="490" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="15" fill="#66696B">.basalt converted pack</text>
+  <g transform="translate(1146 434)">
+    <rect width="54" height="24" rx="12" fill="#B49BE6"/>
+    <text x="28" y="16" text-anchor="middle" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="10.5" font-weight="700" letter-spacing="2" fill="#161718">LAB</text>
+  </g>
+
+  <rect x="624" y="540" width="196" height="40" rx="20" fill="none" stroke="#D6D8D8" stroke-width="1.5"/>
+  <text x="722" y="565.5" text-anchor="middle" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="15" fill="#3A3C3E">Content-addressed dedup</text>
+
+  <rect x="830" y="540" width="176" height="40" rx="20" fill="none" stroke="#D6D8D8" stroke-width="1.5"/>
+  <text x="918" y="565.5" text-anchor="middle" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="15" fill="#3A3C3E">Fingerprinted cache</text>
+
+  <rect x="1016" y="540" width="208" height="40" rx="20" fill="none" stroke="#D6D8D8" stroke-width="1.5"/>
+  <text x="1120" y="565.5" text-anchor="middle" font-family="'Resource Han Rounded','Segoe UI Variable Display','Segoe UI','Microsoft YaHei UI',system-ui,sans-serif" font-size="15" fill="#3A3C3E">OpenAI + Anthropic API</text>
+</svg>

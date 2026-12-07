@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = ["crates/plinth-core", "crates/plinth-hub", "crates/plinth-runtime", "crates/plinth-engines", "crates/plinth-cli", "crates/plinth-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["SC117"]
+publish = false
+
+[workspace.dependencies]
+plinth-core = { path = "crates/plinth-core" }
+plinth-runtime = { path = "crates/plinth-runtime" }
+plinth-engines = { path = "crates/plinth-engines" }
+plinth-hub = { path = "crates/plinth-hub" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "2"
+same-file = "1"
+fs4 = { version = "1", features = ["sync"] }
+tempfile = "3"
+clap = { version = "4", features = ["derive", "env"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "time", "io-util", "fs", "signal", "sync"] }
+# HTTP stack shared by plinth-runtime, plinth-engines and plinth-cli.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-no-provider", "http2", "json", "stream", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+futures-util = "0.3"
+bytes = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_IO", "Win32_Security", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Performance", "Win32_System_Time", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+winreg = "0.56"
+# NVIDIA management library, loaded at run time (nvml.dll ships with the driver); absent -> nvidia-smi fallback.
+nvml-wrapper = "0.13"
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# Tauri pulls in ~500 crates; full debug info made the debug target 5 GB. Line tables are enough for backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.build-override]
+debug = false
+

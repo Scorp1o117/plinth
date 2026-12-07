@@ -1,0 +1,578 @@
+//! Types shared by every engine adapter. All of them derive `Serialize` because they reach the UI.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, IoContext, Result};
+use crate::gguf::{self, GgufFacts};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineId {
+    LlamaCpp,
+    Strata,
+    Polystrata,
+    Basalt,
+}
+
+impl EngineId {
+    pub const ALL: [EngineId; 4] = [EngineId::LlamaCpp, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EngineId::LlamaCpp => "llama_cpp",
+            EngineId::Strata => "strata",
+            EngineId::Polystrata => "polystrata",
+            EngineId::Basalt => "basalt",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EngineId::LlamaCpp => "llama.cpp",
+            EngineId::Strata => "Strata",
+            EngineId::Polystrata => "PolyStrata",
+            EngineId::Basalt => "Basalt (experimental)",
+        }
+    }
+}
+
+impl fmt::Display for EngineId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for EngineId {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s.to_ascii_lowercase().replace(['-', '.'], "_").as_str() {
+            "llama_cpp" | "llama" | "llamacpp" => Ok(EngineId::LlamaCpp),
+            "strata" => Ok(EngineId::Strata),
+            "polystrata" => Ok(EngineId::Polystrata),
+            "basalt" => Ok(EngineId::Basalt),
+            other => Err(format!("unknown engine {other:?}; expected llama_cpp, strata, polystrata or basalt")),
+        }
+    }
+}
+
+/// Which compute backend a build was compiled for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    Cpu,
+    Vulkan,
+    Cuda12,
+    Cuda13,
+}
+
+impl Backend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Backend::Cpu => "cpu",
+            Backend::Vulkan => "vulkan",
+            Backend::Cuda12 => "cuda12",
+            Backend::Cuda13 => "cuda13",
+        }
+    }
+    /// Plain-language name for the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Backend::Cpu => "CPU only (slowest)",
+            Backend::Vulkan => "Vulkan graphics card",
+            Backend::Cuda12 => "NVIDIA CUDA 12",
+            Backend::Cuda13 => "NVIDIA CUDA 13",
+        }
+    }
+    /// Higher is preferred when several installed builds could serve the same model.
+    pub fn rank(self) -> u8 {
+        match self {
+            Backend::Cpu => 0,
+            Backend::Vulkan => 1,
+            Backend::Cuda12 => 2,
+            Backend::Cuda13 => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportLevel {
+    /// Plinth would pick this engine on this PC.
+    Recommended,
+    /// Runs, but not the best match.
+    Works,
+    /// Runs with a clear penalty (for example CPU only).
+    Limited,
+    Unsupported,
+}
+
+/// How well an engine fits this PC, with reasons a beginner can read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Support {
+    pub level: SupportLevel,
+    pub reasons: Vec<String>,
+}
+
+/// A build of an engine that already exists on disk and was found without changing anything.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FoundBuild {
+    pub engine: EngineId,
+    /// Engine's own version tag, for example `b12971`.
+    pub version: String,
+    pub backend: Backend,
+    pub root: PathBuf,
+    pub server_exe: PathBuf,
+    pub commit: Option<String>,
+    /// Where it was found, in words ("already installed in the library", "folder you added").
+    pub origin: String,
+    pub size_bytes: u64,
+    /// Parts of the build found next to or near the executable (Python, control server, CUDA
+    /// runtime, converter). See [`InstalledBuild::components`].
+    #[serde(default)]
+    pub components: BTreeMap<String, PathBuf>,
+}
+
+/// A build Plinth can install: engine version plus the variant picked for the hardware.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BuildRef {
+    pub engine: EngineId,
+    pub version: String,
+    pub backend: Backend,
+}
+
+impl BuildRef {
+    /// Folder name inside `<library>/engines/<engine>/`.
+    pub fn dir_name(&self) -> String {
+        format!("{}-{}", self.version, self.backend.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallMode {
+    /// Files downloaded, checked against a pinned SHA-256 and unpacked.
+    Downloaded,
+    /// Existing files hardlinked into the library: same bytes, no extra disk.
+    Hardlinked,
+    /// Existing files used in place (different volume); nothing is copied or moved.
+    Referenced,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstalledBuild {
+    pub build: BuildRef,
+    /// The library folder holding `engine.json`.
+    pub root: PathBuf,
+    /// Folder the executable and its DLLs live in (equals `root` unless `Referenced`).
+    pub bin_dir: PathBuf,
+    pub server_exe: PathBuf,
+    pub mode: InstallMode,
+    pub commit: Option<String>,
+    /// Other parts of the build that are not the main executable: the Python interpreter and
+    /// control server of Strata/PolyStrata, the CUDA runtime folder, the converter folder.
+    /// Keys are stable names (`python`, `control_dir`, `runtime_dir`, ...).
+    #[serde(default)]
+    pub components: BTreeMap<String, PathBuf>,
+}
+
+/// A local model: one GGUF file or all parts of a split GGUF.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelFiles {
+    /// Display name and default API alias, without the `-0000N-of-0000M` suffix.
+    pub name: String,
+    /// All parts in order. `shards[0]` is the one passed to the engine.
+    pub shards: Vec<PathBuf>,
+    pub total_bytes: u64,
+    pub facts: GgufFacts,
+    /// Files that belong to the model but are not weights, for example the tokenizer files of a
+    /// Strata native pack. Empty for GGUF models.
+    #[serde(default)]
+    pub companions: Vec<PathBuf>,
+}
+
+impl ModelFiles {
+    /// Opens a GGUF (or the first/any part of a split GGUF), finds the other parts next to it and
+    /// reads the headers. Files are only read.
+    pub fn from_gguf(path: &Path) -> Result<Self> {
+        let meta = std::fs::metadata(path).at(path)?;
+        if !meta.is_file() {
+            return Err(Error::NotGguf { path: path.to_path_buf(), reason: "it is not a file".into() });
+        }
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let (stem, shards) = match split_name(&file_name) {
+            Some((stem, _no, count)) => {
+                let mut v = Vec::new();
+                for i in 1..=count {
+                    let p = dir.join(format!("{stem}-{i:05}-of-{count:05}.gguf"));
+                    if !p.is_file() {
+                        return Err(Error::ShardMissing {
+                            expected: count,
+                            missing: p.file_name().unwrap().to_string_lossy().into_owned(),
+                        });
+                    }
+                    v.push(p);
+                }
+                (stem, v)
+            }
+            None => (file_name.trim_end_matches(".gguf").to_string(), vec![path.to_path_buf()]),
+        };
+        let mut facts = gguf::read_facts(&shards[0])?;
+        let mut total = 0u64;
+        for (i, s) in shards.iter().enumerate() {
+            total += std::fs::metadata(s).at(s)?.len();
+            if i > 0 {
+                // later parts hold more tensors; only their names matter
+                let f = gguf::read_facts(s)?;
+                facts.has_per_layer_token_embd |= f.has_per_layer_token_embd;
+                facts.tensor_count += f.tensor_count;
+                facts.data_bytes += f.data_bytes;
+                facts.ple_bytes += f.ple_bytes;
+                facts.expert_bytes += f.expert_bytes;
+            }
+        }
+        Ok(Self { name: stem, shards, total_bytes: total, facts, companions: Vec::new() })
+    }
+
+    pub fn first(&self) -> &Path {
+        &self.shards[0]
+    }
+}
+
+/// `name-00001-of-00002.gguf` -> (`name`, 1, 2)
+fn split_name(file: &str) -> Option<(String, u32, u32)> {
+    let base = file.strip_suffix(".gguf")?;
+    let (rest, count) = base.rsplit_once("-of-")?;
+    let (stem, no) = rest.rsplit_once('-')?;
+    if no.len() != 5 || count.len() != 5 {
+        return None;
+    }
+    Some((stem.to_string(), no.parse().ok()?, count.parse().ok()?))
+}
+
+/// What the user can change per run. Everything is optional; presets fill the gaps.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaunchOptions {
+    /// Name clients use in the `model` field. Defaults to the model name.
+    pub alias: Option<String>,
+    pub context: Option<u32>,
+    /// Explicit number of layers on the GPU. Unset lets llama.cpp fit the model to free VRAM.
+    pub gpu_layers: Option<u32>,
+    /// Keep the experts of the first N layers on the CPU (mixture-of-experts models).
+    pub n_cpu_moe: Option<u32>,
+    /// Serve embeddings instead of chat.
+    pub embedding: bool,
+    /// Pin a specific installed build. Default: the best installed one.
+    pub build: Option<BuildRef>,
+    /// The vision projector (llama.cpp `--mmproj`). Unset: automatic, an `mmproj*.gguf` in the model's own
+    /// folder is used when there is one. See [`MmprojChoice`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<MmprojChoice>,
+    /// A separate draft model for speculative decoding (llama.cpp `-md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_model: Option<PathBuf>,
+    /// Use the multi-token-prediction blocks stored in the model file for speculative decoding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mtp: bool,
+    /// Keep every part of this launch off the graphics card even on a GPU build: `-ngl 0`, the draft model with `-ngld 0`,
+    /// the vision projector with `--no-mmproj-offload`. Set by auto-load when the approved estimate is the processor plan,
+    /// so the plan that was approved is the plan that runs. Never saved with a model's launch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_cpu: bool,
+}
+
+/// What to do about a vision projector, when not left to the automatic choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MmprojChoice {
+    /// No projector: the model runs as a text model.
+    Off,
+    /// This projector file (it may live anywhere, for example one shared by several fine-tunes).
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresetId {
+    Balanced,
+    LongContext,
+    LowVram,
+}
+
+impl PresetId {
+    pub const ALL: [PresetId; 3] = [PresetId::Balanced, PresetId::LongContext, PresetId::LowVram];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PresetId::Balanced => "balanced",
+            PresetId::LongContext => "long_context",
+            PresetId::LowVram => "low_vram",
+        }
+    }
+}
+
+impl FromStr for PresetId {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s.to_ascii_lowercase().replace('-', "_").as_str() {
+            "balanced" => Ok(PresetId::Balanced),
+            "long_context" | "long" => Ok(PresetId::LongContext),
+            "low_vram" | "low" => Ok(PresetId::LowVram),
+            o => Err(format!("unknown preset {o:?}; expected balanced, long_context or low_vram")),
+        }
+    }
+}
+
+/// A named bundle of settings with a plain-language description.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Preset {
+    pub id: PresetId,
+    pub label: String,
+    pub summary: String,
+}
+
+/// What preparing a model for an engine will do, before it does it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrepPlan {
+    pub engine: EngineId,
+    pub model: ModelFiles,
+    pub options: LaunchOptions,
+    pub build: InstalledBuild,
+    /// Human-readable steps ("use both model files in place", ...).
+    pub steps: Vec<String>,
+    /// Extra disk the preparation needs. Zero when the engine reads the GGUF in place.
+    pub extra_disk_bytes: u64,
+    pub warnings: Vec<String>,
+    /// Set when preparation converts the model into derived files (Strata GGUF route, PolyStrata
+    /// tokenizer, Basalt pack): where they go and what is still to do.
+    #[serde(default)]
+    pub derived: Option<DerivedPlan>,
+}
+
+/// The derived files one preparation makes, before it makes them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DerivedPlan {
+    /// `<library>/derived/<engine>/<kind>-<fingerprint[..16]>`
+    pub dir: PathBuf,
+    /// The `plinth-core` fingerprint of the inputs (full hex).
+    pub fingerprint: String,
+    /// `ready`, `missing` (will be converted) or `stale` (the folder no longer matches its inputs).
+    pub state: String,
+    /// Disk the conversion needs (output size, without the safety margin).
+    pub needs_bytes: u64,
+    /// Free bytes on the library drive when the plan was made.
+    pub free_bytes: Option<u64>,
+    /// What will run, in order, in words.
+    pub conversion_steps: Vec<String>,
+}
+
+/// A model ready to launch. `fingerprint` changes when any input that affects the launch changes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Prepared {
+    pub engine: EngineId,
+    pub model: ModelFiles,
+    pub options: LaunchOptions,
+    pub build: InstalledBuild,
+    /// Free loopback port chosen for the backend process.
+    pub port: u16,
+    /// For engines with derived files this is the `plinth-core` build-stamp fingerprint of those
+    /// files; for engines that read the model in place it is a hash over the launch inputs.
+    pub fingerprint: String,
+    /// Prepared files the launch uses (for example `trunk`, `pack`, `tokenizer`), by name.
+    #[serde(default)]
+    pub artifacts: BTreeMap<String, PathBuf>,
+}
+
+/// Where a started engine can be reached and how to tell it is ready.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub port: u16,
+    pub health_path: String,
+    /// The name clients can use in the `model` field.
+    pub alias: String,
+}
+
+/// A full command line the user can view, copy and export as `.bat`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LaunchSpec {
+    pub engine: EngineId,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: PathBuf,
+    pub endpoint: Endpoint,
+    /// Small files the engine needs next to its command line (for example the JSON run config of
+    /// the Strata control server). The supervisor writes them into the run folder before the
+    /// start. `args`, `env`, `cwd` and the file contents may contain [`RUN_DIR`], which becomes the
+    /// run folder's path.
+    #[serde(default)]
+    pub files: Vec<SpecFile>,
+}
+
+/// Placeholder for the run folder inside a [`LaunchSpec`]; replaced by [`LaunchSpec::resolve`].
+pub const RUN_DIR: &str = "{run_dir}";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpecFile {
+    /// File name inside the run folder.
+    pub name: String,
+    pub contents: String,
+}
+
+impl LaunchSpec {
+    /// A copy with [`RUN_DIR`] replaced by `run_dir` everywhere it can appear.
+    pub fn resolve(&self, run_dir: &Path) -> LaunchSpec {
+        let dir = run_dir.to_string_lossy().into_owned();
+        let sub = |s: &str| s.replace(RUN_DIR, &dir);
+        LaunchSpec {
+            engine: self.engine,
+            command: PathBuf::from(sub(&self.command.to_string_lossy())),
+            args: self.args.iter().map(|a| sub(a)).collect(),
+            env: self.env.iter().map(|(k, v)| (k.clone(), sub(v))).collect(),
+            cwd: PathBuf::from(sub(&self.cwd.to_string_lossy())),
+            endpoint: self.endpoint.clone(),
+            // Inside a .json file a path needs its backslashes doubled.
+            files: self
+                .files
+                .iter()
+                .map(|f| SpecFile {
+                    name: f.name.clone(),
+                    contents: if f.name.ends_with(".json") {
+                        f.contents.replace(RUN_DIR, &dir.replace('\\', "\\\\"))
+                    } else {
+                        f.contents.replace(RUN_DIR, &dir)
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    /// The command line as a single string, quoted for `cmd.exe`.
+    pub fn command_line(&self) -> String {
+        let mut s = quote_cmd(&self.command.to_string_lossy());
+        for a in &self.args {
+            s.push(' ');
+            s.push_str(&quote_cmd(a));
+        }
+        s
+    }
+
+    /// A `.bat` that reproduces the launch.
+    pub fn to_bat(&self) -> String {
+        let mut out = String::from("@echo off\r\n");
+        out.push_str(&format!("rem Plinth launch: {} on port {}\r\n", self.engine.label(), self.endpoint.port));
+        out.push_str(&format!("cd /d {}\r\n", quote_cmd(&self.cwd.to_string_lossy())));
+        for (k, v) in &self.env {
+            out.push_str(&format!("set \"{}={}\"\r\n", k, v.replace('%', "%%")));
+        }
+        out.push_str(&self.command_line());
+        out.push_str("\r\n");
+        out
+    }
+}
+
+/// Quotes one argument for `cmd.exe` / the MSVC argv parser. Plain words pass through unchanged.
+fn quote_cmd(a: &str) -> String {
+    let plain = !a.is_empty()
+        && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:/\\=,+@".contains(c));
+    if plain {
+        return a.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for c in a.chars() {
+        match c {
+            '\\' => {
+                backslashes += 1;
+                out.push('\\');
+            }
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push_str("\\\"");
+                backslashes = 0;
+            }
+            '%' => {
+                out.push_str("%%");
+                backslashes = 0;
+            }
+            c => {
+                backslashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes));
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::testutil::Builder;
+
+    #[test]
+    fn engine_ids_parse() {
+        assert_eq!("llama.cpp".parse::<EngineId>().unwrap(), EngineId::LlamaCpp);
+        assert_eq!("llama_cpp".parse::<EngineId>().unwrap(), EngineId::LlamaCpp);
+        assert!("nope".parse::<EngineId>().is_err());
+    }
+
+    #[test]
+    fn split_names() {
+        let (stem, no, n) = split_name("Qwen-UD-Q4_K_XL-00002-of-00003.gguf").unwrap();
+        assert_eq!((stem.as_str(), no, n), ("Qwen-UD-Q4_K_XL", 2, 3));
+        assert!(split_name("plain.gguf").is_none());
+    }
+
+    #[test]
+    fn quoting_for_cmd() {
+        assert_eq!(quote_cmd("--port"), "--port");
+        assert_eq!(quote_cmd(r"D:\a b\c.gguf"), r#""D:\a b\c.gguf""#);
+        assert_eq!(quote_cmd(r"D:\dir with space\"), r#""D:\dir with space\\""#);
+        assert_eq!(quote_cmd("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_cmd("100%"), "\"100%%\"");
+    }
+
+    #[test]
+    fn bat_has_cwd_env_and_command() {
+        let spec = LaunchSpec {
+            engine: EngineId::LlamaCpp,
+            command: PathBuf::from(r"D:\lib\llama-server.exe"),
+            args: vec!["-m".into(), r"D:\my models\a.gguf".into()],
+            env: [("FOO".to_string(), "50%".to_string())].into(),
+            cwd: PathBuf::from(r"D:\lib"),
+            endpoint: Endpoint { port: 1234, health_path: "/health".into(), alias: "a".into() },
+            files: vec![],
+        };
+        let bat = spec.to_bat();
+        assert!(bat.contains("cd /d D:\\lib\r\n"));
+        assert!(bat.contains("set \"FOO=50%%\""));
+        assert!(bat.contains(r#"D:\lib\llama-server.exe -m "D:\my models\a.gguf""#));
+    }
+
+    #[test]
+    fn model_files_finds_all_shards_and_reads_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Builder::new().str("general.architecture", "llama").u32("llama.block_count", 4).tensor("blk.0.w").build();
+        let b = Builder::new().str("general.architecture", "llama").tensor("per_layer_token_embd.weight").build();
+        std::fs::write(dir.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+        // pass the second part: the first one is still used as entry point
+        assert!(matches!(
+            ModelFiles::from_gguf(&dir.path().join("m-00001-of-00002.gguf")),
+            Err(Error::ShardMissing { .. })
+        ));
+        std::fs::write(dir.path().join("m-00002-of-00002.gguf"), &b).unwrap();
+        let m = ModelFiles::from_gguf(&dir.path().join("m-00002-of-00002.gguf")).unwrap();
+        assert_eq!(m.name, "m");
+        assert_eq!(m.shards.len(), 2);
+        assert!(m.first().ends_with("m-00001-of-00002.gguf"));
+        assert_eq!(m.total_bytes, (a.len() + b.len()) as u64);
+        assert!(m.facts.has_per_layer_token_embd);
+        assert_eq!(m.facts.block_count, Some(4));
+    }
+}

@@ -1,0 +1,448 @@
+//! Supervisor + gateway tests against a fake engine process.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::*;
+use plinth_engines::adapter::NoProgress;
+use plinth_engines::gateway::{Gateway, GatewayConfig, MessagesMode};
+use plinth_engines::host::EngineHost;
+use plinth_engines::supervisor::{InstanceState, StartOptions};
+use plinth_engines::*;
+use serde_json::{json, Value};
+
+/// Re-run by the supervisor as the "engine" process; never part of a normal test run.
+#[test]
+#[ignore]
+fn fake_engine_process() {
+    run_fake_engine();
+}
+
+fn fast() -> StartOptions {
+    StartOptions { ready_timeout: Duration::from_secs(30), poll_interval: Duration::from_millis(50) }
+}
+
+async fn host(dir: &std::path::Path, cfg: GatewayConfig) -> (EngineHost, String) {
+    let lib = Library::new(dir.join("lib"));
+    let gw = Gateway::start(cfg).await.unwrap();
+    let base = format!("http://{}", gw.addr());
+    (EngineHost::new(lib, gw), base)
+}
+
+fn local_cfg() -> GatewayConfig {
+    GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }
+}
+
+async fn run(h: &EngineHost, a: FakeAdapter) -> host::RunReport {
+    h.switch_to(
+        Arc::new(a),
+        &dummy_model(),
+        &LaunchOptions::default(),
+        PresetId::Balanced,
+        &HardwareFacts::default(),
+        &fast(),
+        &NoProgress,
+    )
+    .await
+    .unwrap()
+}
+
+fn client() -> reqwest::Client {
+    plinth_engines::download::http_client_builder().no_proxy().build().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn openai_paths_are_proxied_including_sse_streaming() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, base) = host(t.path(), local_cfg()).await;
+    let rep = run(&h, FakeAdapter::new(&h.library, "alpha")).await;
+    assert!(matches!(rep.status.state, InstanceState::Ready));
+    let c = client();
+
+    let v: Value = c.get(format!("{base}/v1/models")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["data"][0]["id"], "alpha");
+
+    let v: Value = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"model": "anything", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "Hello from alpha");
+
+    for p in ["/v1/completions", "/v1/embeddings"] {
+        let r = c.post(format!("{base}{p}")).json(&json!({"input": "x", "prompt": "x"})).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{p}");
+    }
+
+    // streaming: the first chunk must arrive long before the stream ends (no buffering)
+    let t0 = Instant::now();
+    let mut r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"stream": true, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    let first = r.chunk().await.unwrap().unwrap();
+    let t_first = t0.elapsed();
+    let mut all = first.to_vec();
+    while let Some(ch) = r.chunk().await.unwrap() {
+        all.extend_from_slice(&ch);
+    }
+    let t_all = t0.elapsed();
+    let text = String::from_utf8(all).unwrap();
+    assert!(text.contains("\"Hello\"") && text.trim_end().ends_with("data: [DONE]"), "{text}");
+    assert!(t_first < Duration::from_millis(250), "first chunk took {t_first:?}");
+    assert!(t_all > Duration::from_millis(400), "stream finished suspiciously fast: {t_all:?}");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_pass_through_on_native_engines() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, base) = host(t.path(), local_cfg()).await;
+    let rep = run(&h, FakeAdapter::new(&h.library, "alpha")).await;
+    assert!(rep.native_messages);
+    let c = client();
+    let v: Value = c
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["fake_native"], true);
+    let s = c
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({"model": "m", "max_tokens": 8, "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(s.contains("\"native\":true") && s.contains("message_stop"));
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_are_translated_when_engine_has_no_endpoint_or_mode_forces_it() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, base) = host(t.path(), local_cfg()).await;
+    let mut a = FakeAdapter::new(&h.library, "beta");
+    a.messages = false;
+    let rep = run(&h, a).await;
+    assert!(!rep.native_messages);
+    let c = client();
+    let req = json!({"model": "claude-test", "max_tokens": 8, "system": "s", "messages": [{"role": "user", "content": "hi"}]});
+
+    let v: Value = c.post(format!("{base}/v1/messages")).json(&req).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["type"], "message");
+    assert_eq!(v["model"], "claude-test");
+    assert_eq!(v["content"][0]["text"], "Hello from beta");
+    assert_eq!(v["stop_reason"], "end_turn");
+    assert_eq!(v["usage"]["output_tokens"], 3);
+
+    let mut sreq = req.clone();
+    sreq["stream"] = json!(true);
+    let s = c.post(format!("{base}/v1/messages")).json(&sreq).send().await.unwrap().text().await.unwrap();
+    let names: Vec<&str> = s.lines().filter_map(|l| l.strip_prefix("event: ")).collect();
+    assert_eq!(
+        names,
+        ["message_start", "ping", "content_block_start", "content_block_delta", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+    );
+    assert!(s.contains("Hello") && s.contains("from beta"));
+
+    // a bad Anthropic request gets an Anthropic-shaped error
+    let r = c.post(format!("{base}/v1/messages")).json(&json!({"model": "m"})).send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["type"], "error");
+    h.shutdown().await;
+
+    // forcing translation on a native engine
+    let (h, base) = host(t.path(), GatewayConfig { messages_mode: MessagesMode::Translate, ..local_cfg() }).await;
+    let rep = run(&h, FakeAdapter::new(&h.library, "gamma")).await;
+    assert!(rep.native_messages);
+    let v: Value = c.post(format!("{base}/v1/messages")).json(&req).send().await.unwrap().json().await.unwrap();
+    assert!(v.get("fake_native").is_none());
+    assert_eq!(v["content"][0]["text"], "Hello from gamma");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_engines_keeps_the_client_address() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, base) = host(t.path(), local_cfg()).await;
+    let c = client();
+    // nothing running yet
+    let v: Value = c.get(format!("{base}/v1/models")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["data"].as_array().unwrap().len(), 0);
+    let r = c.post(format!("{base}/v1/chat/completions")).json(&json!({})).send().await.unwrap();
+    assert_eq!(r.status(), 503);
+
+    let first = run(&h, FakeAdapter::new(&h.library, "one")).await;
+    let pid1 = first.status.pid;
+    let ask = || async {
+        let v: Value = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({"messages": []}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["choices"][0]["message"]["content"].as_str().unwrap().to_string()
+    };
+    assert_eq!(ask().await, "Hello from one");
+    let second = run(&h, FakeAdapter::new(&h.library, "two")).await;
+    assert_ne!(second.status.pid, pid1);
+    assert_eq!(ask().await, "Hello from two");
+    // the old engine is gone, the new one is the only resident
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", first.status.port)).await.is_err());
+    let health: Value = c.get(format!("{base}/health")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(health["backend"]["alias"], "two");
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_one_instance_can_be_resident_and_stop_frees_the_port() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let sup = supervisor::Supervisor::new(lib.clone());
+    let a = FakeAdapter::new(&lib, "solo");
+    let plan = a.plan(&dummy_model(), &LaunchOptions::default()).unwrap();
+    let spec = |p: &Prepared| a.launch_spec(p, &a.presets()[0], &HardwareFacts::default());
+    let p1 = a.prepare(&plan, &NoProgress).unwrap();
+    let st = sup.start(&spec(&p1), &fast()).await.unwrap();
+    assert!(st.run_dir.join("launch.bat").is_file() && st.run_dir.join("launch.json").is_file());
+    let p2 = a.prepare(&plan, &NoProgress).unwrap();
+    assert!(matches!(sup.start(&spec(&p2), &fast()).await, Err(Error::AlreadyRunning { .. })));
+    let stopped = sup.stop().await.unwrap();
+    assert_eq!(stopped.port, st.port);
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", st.port)).await.is_err());
+    assert!(sup.status().await.is_none());
+    assert!(matches!(sup.stop().await, Err(Error::NotRunning)));
+    // logs were captured in the run folder
+    let err = std::fs::read_to_string(st.run_dir.join("stderr.log")).unwrap();
+    assert!(err.contains("fake engine solo"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_is_reported_with_the_last_log_lines() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let sup = supervisor::Supervisor::new(lib.clone());
+    let mut a = FakeAdapter::new(&lib, "crashy");
+    a.exit_after_ms = Some(1200);
+    let plan = a.plan(&dummy_model(), &LaunchOptions::default()).unwrap();
+    let p = a.prepare(&plan, &NoProgress).unwrap();
+    sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast()).await.unwrap();
+    let t0 = Instant::now();
+    loop {
+        let s = sup.status().await.unwrap();
+        if let InstanceState::Crashed { exit_code, log_tail } = s.state {
+            assert_eq!(exit_code, Some(3));
+            assert!(log_tail.contains("CUDA out of memory"), "{log_tail}");
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "crash not noticed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // a crashed instance does not block the next start
+    let p2 = a.prepare(&plan, &NoProgress).unwrap();
+    let mut b = FakeAdapter::new(&lib, "ok");
+    b.exit_after_ms = None;
+    sup.start(&b.launch_spec(&p2, &b.presets()[0], &HardwareFacts::default()), &fast()).await.unwrap();
+    sup.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_up_failures_carry_the_log_tail() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let sup = supervisor::Supervisor::new(lib.clone());
+    let mut a = FakeAdapter::new(&lib, "dies");
+    a.exit_after_ms = Some(100);
+    a.load_ms = 60_000; // never healthy before it exits
+    let plan = a.plan(&dummy_model(), &LaunchOptions::default()).unwrap();
+    let p = a.prepare(&plan, &NoProgress).unwrap();
+    match sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast()).await {
+        Err(Error::StartFailed { reason, log_tail }) => {
+            assert!(reason.contains("exit code 3"), "{reason}");
+            assert!(log_tail.contains("CUDA out of memory"), "{log_tail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(sup.status().await.is_none());
+
+    // never becomes ready: times out, kills the process, still returns the log
+    let mut b = FakeAdapter::new(&lib, "slow");
+    b.load_ms = 60_000;
+    let p = b.prepare(&plan, &NoProgress).unwrap();
+    let opts = StartOptions { ready_timeout: Duration::from_millis(800), poll_interval: Duration::from_millis(50) };
+    match sup.start(&b.launch_spec(&p, &b.presets()[0], &HardwareFacts::default()), &opts).await {
+        Err(Error::StartFailed { reason, log_tail }) => {
+            assert!(reason.contains("did not become ready"), "{reason}");
+            assert!(log_tail.contains("fake engine slow"), "{log_tail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(sup.status().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_security_checks_and_access_log() {
+    let t = tempfile::tempdir().unwrap();
+    // only loopback may be bound
+    let bad = Gateway::start(GatewayConfig { listen: "0.0.0.0:0".parse().unwrap(), ..Default::default() }).await;
+    assert!(matches!(bad, Err(Error::Gateway(_))));
+
+    let (h, base) = host(t.path(), local_cfg()).await;
+    let rep = run(&h, FakeAdapter::new(&h.library, "logged")).await;
+    let c = client();
+    // a foreign Host header (DNS rebinding) is refused
+    let r = c.get(format!("{base}/v1/models")).header("host", "evil.example").send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    // a foreign web page is refused, a local one gets CORS headers
+    let r = c.get(format!("{base}/v1/models")).header("origin", "https://evil.example").send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let r = c.get(format!("{base}/v1/models")).header("origin", "http://localhost:3000").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["access-control-allow-origin"], "http://localhost:3000");
+    let r = c
+        .request(reqwest::Method::OPTIONS, format!("{base}/v1/chat/completions"))
+        .header("origin", "http://127.0.0.1:5173")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    // unknown paths
+    assert_eq!(c.get(format!("{base}/etc/passwd")).send().await.unwrap().status(), 404);
+    // a streamed request, finished, and one non-streamed
+    let secret = "SECRET-PROMPT-TEXT";
+    c.post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"stream": true, "messages": [{"role": "user", "content": secret}]}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    c.post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"model": "x", "messages": [{"role": "user", "content": secret}]}))
+        .send()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let log = std::fs::read_to_string(rep.status.run_dir.join("access.jsonl")).unwrap();
+    assert!(!log.contains(secret), "prompt text must not be logged");
+    let lines: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let chat: Vec<&Value> = lines.iter().filter(|l| l["path"] == "/v1/chat/completions" && l["method"] == "POST").collect();
+    assert_eq!(chat.len(), 2, "{log}");
+    assert_eq!(chat[0]["stream"], true);
+    assert_eq!(chat[0]["status"], 200);
+    assert_eq!(chat[0]["client_aborted"], false);
+    assert!(chat[0]["bytes_out"].as_u64().unwrap() > 100);
+    assert_eq!(chat[1]["model"], "x");
+    assert_eq!(chat[0]["backend_port"], rep.status.port);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_stream_is_logged_as_aborted() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, base) = host(t.path(), local_cfg()).await;
+    let rep = run(&h, FakeAdapter::new(&h.library, "abort")).await;
+    let c = client();
+    let mut r = c.post(format!("{base}/v1/chat/completions")).json(&json!({"stream": true, "messages": []})).send().await.unwrap();
+    let _ = r.chunk().await.unwrap();
+    drop(r);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let log = std::fs::read_to_string(rep.status.run_dir.join("access.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(last["client_aborted"], true, "{log}");
+    h.shutdown().await;
+}
+
+async fn next_event(rx: &mut tokio::sync::broadcast::Receiver<supervisor::EngineEvent>) -> supervisor::EngineEvent {
+    tokio::time::timeout(Duration::from_secs(15), rx.recv()).await.expect("no event within 15 s").unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_and_stop_events_are_pushed_without_polling() {
+    use supervisor::EngineEvent::*;
+    let t = tempfile::tempdir().unwrap();
+    let (h, base) = host(t.path(), local_cfg()).await;
+    let mut rx = h.events();
+
+    // an engine that dies 1.5 s after it became ready
+    let mut a = FakeAdapter::new(&h.library, "crashy");
+    a.exit_after_ms = Some(1500);
+    let rep = run(&h, a).await;
+    assert!(matches!(next_event(&mut rx).await, Started { .. }));
+    assert!(matches!(next_event(&mut rx).await, Ready { .. }));
+    // Nothing below calls status(): the crash has to arrive on its own.
+    match next_event(&mut rx).await {
+        Crashed { status } => {
+            assert_eq!(status.port, rep.status.port);
+            match status.state {
+                InstanceState::Crashed { exit_code, log_tail } => {
+                    assert_eq!(exit_code, Some(3));
+                    assert!(log_tail.contains("CUDA out of memory"), "{log_tail}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("expected a crash event, got {other:?}"),
+    }
+    // the gateway no longer points at the dead engine: a plain 503 instead of a refused connection
+    let t0 = Instant::now();
+    while h.gateway.backend().is_some() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "gateway still attached to the crashed engine");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 503);
+
+    // a requested stop is a `stopped` event, not a crash
+    run(&h, FakeAdapter::new(&h.library, "fine")).await;
+    assert!(matches!(next_event(&mut rx).await, Started { .. }));
+    assert!(matches!(next_event(&mut rx).await, Ready { .. }));
+    h.stop().await.unwrap();
+    assert!(matches!(next_event(&mut rx).await, Stopped { .. }));
+    // and nothing else follows (the killed process must not be reported as a crash)
+    assert!(tokio::time::timeout(Duration::from_millis(600), rx.recv()).await.is_err());
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_up_crash_is_also_pushed() {
+    use supervisor::EngineEvent::*;
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let sup = supervisor::Supervisor::new(lib.clone());
+    let mut rx = sup.subscribe();
+    let mut a = FakeAdapter::new(&lib, "dies");
+    a.exit_after_ms = Some(100);
+    a.load_ms = 60_000;
+    let plan = a.plan(&dummy_model(), &LaunchOptions::default()).unwrap();
+    let p = a.prepare(&plan, &NoProgress).unwrap();
+    assert!(sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast()).await.is_err());
+    assert!(matches!(next_event(&mut rx).await, Started { .. }));
+    assert!(matches!(next_event(&mut rx).await, Crashed { .. }));
+}

@@ -1,0 +1,235 @@
+//! Scripts for the external sources and pure parsers for their output (unit-tested on fixtures).
+//!
+//! The scripts use single quotes only, so they can be passed through `powershell.exe -Command`
+//! as one argument without quoting problems.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use super::{GpuInfo, GpuSource, GpuVendor, MediaType, OsInfo};
+
+/// Physical disks. Joined to volumes in Rust through the disk number of each volume
+/// (`DeviceId` of `Get-PhysicalDisk` equals the disk number on a plain, non-Storage-Spaces setup).
+pub const STORAGE_SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; \
+[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+$pd=@(Get-PhysicalDisk | ForEach-Object { [pscustomobject]@{id=[string]$_.DeviceId; model=$_.FriendlyName; \
+media=[string]$_.MediaType; bus=[string]$_.BusType; spindle=[int64]$_.SpindleSpeed} }); \
+ConvertTo-Json -Compress -Depth 4 ([pscustomobject]@{pd=$pd})";
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiskInfo {
+    pub media_type: MediaType,
+    pub model: Option<String>,
+}
+
+fn s(v: &Value, key: &str) -> Option<String> {
+    let t = v.get(key)?.as_str()?.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// PowerShell collapses one-element arrays in some versions; accept an object or an array.
+fn items(v: Option<&Value>) -> Vec<&Value> {
+    match v {
+        Some(Value::Array(a)) => a.iter().collect(),
+        Some(o @ Value::Object(_)) => vec![o],
+        _ => vec![],
+    }
+}
+pub fn vendor_of(name: &str, compat: Option<&str>) -> GpuVendor {
+    let hay = format!("{} {}", name, compat.unwrap_or("")).to_lowercase();
+    if hay.contains("nvidia") || hay.contains("geforce") || hay.contains("quadro") {
+        GpuVendor::Nvidia
+    } else if hay.contains("amd") || hay.contains("radeon") || hay.contains("advanced micro") {
+        GpuVendor::Amd
+    } else if hay.contains("intel") {
+        GpuVendor::Intel
+    } else {
+        GpuVendor::Other
+    }
+}
+
+pub fn is_integrated(name: &str, vendor: GpuVendor) -> bool {
+    let l = name.to_lowercase();
+    match vendor {
+        GpuVendor::Intel => !l.contains("arc"),
+        GpuVendor::Amd => {
+            l.contains("radeon graphics")
+                || l.contains("radeon(tm) graphics")
+                || l.contains("vega") && l.contains("graphics")
+                || ends_with_digits_m(&l)
+        }
+        _ => false,
+    }
+}
+
+/// `Radeon 780M`, `Radeon 890M`: integrated parts carry an `M` suffix.
+fn ends_with_digits_m(l: &str) -> bool {
+    let t = l.trim();
+    t.ends_with('m') && t.chars().rev().nth(1).is_some_and(|c| c.is_ascii_digit()) && t.contains("radeon")
+}
+
+/// `name, memory.total, memory.free, driver_version[, compute_cap]` with `noheader,nounits`.
+/// `with_compute_cap` says whether the query asked for the last field.
+pub fn parse_nvidia_smi_csv(text: &str, with_compute_cap: bool) -> Result<Vec<GpuInfo>, String> {
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        // The name may contain a comma; the fixed fields are counted from the right.
+        let tail = if with_compute_cap { 4 } else { 3 };
+        let has_cc = with_compute_cap;
+        if fields.len() < tail + 1 {
+            return Err(format!("unexpected line {line:?}"));
+        }
+        let name_end = fields.len() - tail;
+        let name = fields[..name_end].join(", ");
+        let tailf = &fields[name_end..];
+        let num = |t: &str| t.parse::<u64>().ok();
+        let opt = |t: &str| (!t.is_empty() && !t.starts_with('[') && !t.eq_ignore_ascii_case("n/a")).then(|| t.to_string());
+        out.push(GpuInfo {
+            vendor: GpuVendor::Nvidia,
+            integrated: false,
+            name,
+            vram_total_mib: num(tailf[0]),
+            vram_free_mib: num(tailf[1]),
+            driver_version: opt(tailf[2]),
+            compute_capability: if has_cc { opt(tailf[3]) } else { None },
+            source: GpuSource::NvidiaSmi,
+        });
+    }
+    Ok(out)
+}
+
+/// "CUDA Version: 13.1" (older drivers) or "CUDA UMD Version: 13.5" (newer) in the header of
+/// plain `nvidia-smi`.
+pub fn parse_cuda_version(text: &str) -> Option<String> {
+    let rest = text.split("CUDA Version:").nth(1).or_else(|| text.split("CUDA UMD Version:").nth(1))?;
+    let v: String = rest.trim_start().chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    (!v.is_empty()).then_some(v)
+}
+
+/// disk number -> physical disk
+pub fn parse_storage(json: &str) -> Result<HashMap<u32, DiskInfo>, String> {
+    let root: Value = serde_json::from_str(json.trim().trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+    let mut disks = HashMap::new();
+    for d in items(root.get("pd")) {
+        let Some(id) = s(d, "id").and_then(|i| i.parse::<u32>().ok()) else { continue };
+        disks.insert(
+            id,
+            DiskInfo {
+                media_type: classify_media(
+                    s(d, "bus").as_deref().unwrap_or(""),
+                    s(d, "media").as_deref().unwrap_or(""),
+                    d.get("spindle").and_then(Value::as_i64),
+                ),
+                model: s(d, "model"),
+            },
+        );
+    }
+    Ok(disks)
+}
+pub fn classify_media(bus: &str, media: &str, spindle: Option<i64>) -> MediaType {
+    if bus.eq_ignore_ascii_case("nvme") {
+        return MediaType::Nvme;
+    }
+    match media.to_ascii_uppercase().as_str() {
+        "SSD" => MediaType::Ssd,
+        "HDD" => MediaType::Hdd,
+        _ => match spindle {
+            Some(0) => MediaType::Ssd,
+            Some(rpm) if rpm > 0 && rpm != 0xFFFF_FFFF => MediaType::Hdd,
+            _ => MediaType::Unknown,
+        },
+    }
+}
+
+/// `Microsoft Windows [Version 10.0.26100.4061]`, also localised ("[版本 10.0.26200.1]").
+pub fn parse_ver(text: &str) -> Option<OsInfo> {
+    let inner = text.split('[').nth(1)?.split(']').next()?;
+    let version: String = inner
+        .split_whitespace()
+        .find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()) && t.contains('.'))?
+        .to_string();
+    let build = version.split('.').nth(2).and_then(|b| b.parse().ok());
+    let name = if build.is_some_and(|b: u32| b >= 22000) { "Windows 11" } else { "Windows" };
+    Some(OsInfo {
+        name: name.into(),
+        version: Some(version),
+        build,
+        arch: std::env::consts::ARCH.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvidia_smi_five_fields() {
+        let g = parse_nvidia_smi_csv("NVIDIA GeForce RTX 5070 Ti, 16303, 13714, 621.40, 12.0\r\n", true).unwrap();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].name, "NVIDIA GeForce RTX 5070 Ti");
+        assert_eq!(g[0].vram_total_mib, Some(16303));
+        assert_eq!(g[0].vram_free_mib, Some(13714));
+        assert_eq!(g[0].driver_version.as_deref(), Some("621.40"));
+        assert_eq!(g[0].compute_capability.as_deref(), Some("12.0"));
+    }
+
+    #[test]
+    fn nvidia_smi_without_compute_cap_and_na_values() {
+        let g = parse_nvidia_smi_csv("Tesla T4, 15360, [N/A], 535.54\nQuadro, K, 4096, 100, 391.01\n", false).unwrap();
+        assert_eq!(g[0].compute_capability, None);
+        assert_eq!(g[0].vram_free_mib, None);
+        assert_eq!(g[0].driver_version.as_deref(), Some("535.54"));
+        assert_eq!(g[1].name, "Quadro, K");
+        assert_eq!(g[1].vram_total_mib, Some(4096));
+        assert_eq!(g[1].driver_version.as_deref(), Some("391.01"));
+        assert!(parse_nvidia_smi_csv("garbage", false).is_err());
+        assert!(parse_nvidia_smi_csv("a, 1, 2, 3", true).is_err());
+    }
+
+    #[test]
+    fn cuda_version_from_header() {
+        let h = "| NVIDIA-SMI 581.15   Driver Version: 581.15   CUDA Version: 13.0     |";
+        assert_eq!(parse_cuda_version(h).as_deref(), Some("13.0"));
+        let new = "| NVIDIA-SMI 621.40   KMD Version: 621.40   CUDA UMD Version: 13.5   |";
+        assert_eq!(parse_cuda_version(new).as_deref(), Some("13.5"));
+        assert_eq!(parse_cuda_version("nothing"), None);
+    }
+
+    #[test]
+    fn storage_mapping_and_media_classification() {
+        let json = r#"{"pd":[{"id":"0","model":"WD PC SN740","media":"SSD","bus":"NVMe","spindle":0},
+                             {"id":"1","model":"Old Disk","media":"Unspecified","bus":"SATA","spindle":7200},
+                             {"id":"2","model":"Sata SSD","media":"SSD","bus":"SATA","spindle":0}]}"#;
+        let m = parse_storage(json).unwrap();
+        assert_eq!(m[&0].media_type, MediaType::Nvme);
+        assert_eq!(m[&1].media_type, MediaType::Hdd);
+        assert_eq!(m[&2].media_type, MediaType::Ssd);
+        assert_eq!(m[&0].model.as_deref(), Some("WD PC SN740"));
+        assert!(!m.contains_key(&9));
+        assert_eq!(classify_media("USB", "Unspecified", None), MediaType::Unknown);
+        // PowerShell turns a one-element array into a plain object
+        let one = parse_storage(r#"{"pd":{"id":"3","model":"X","media":"HDD","bus":"SATA","spindle":5400}}"#).unwrap();
+        assert_eq!(one[&3].media_type, MediaType::Hdd);
+        assert!(parse_storage("nope").is_err());
+    }
+
+    #[test]
+    fn vendor_and_integrated_detection() {
+        assert_eq!(vendor_of("AMD Radeon(TM) Graphics", Some("Advanced Micro Devices, Inc.")), GpuVendor::Amd);
+        assert!(is_integrated("AMD Radeon(TM) Graphics", GpuVendor::Amd));
+        assert!(is_integrated("AMD Radeon 780M", GpuVendor::Amd));
+        assert!(!is_integrated("AMD Radeon RX 7900 XTX", GpuVendor::Amd));
+        assert!(is_integrated("Intel(R) UHD Graphics 770", GpuVendor::Intel));
+        assert!(!is_integrated("Intel(R) Arc(TM) A770", GpuVendor::Intel));
+        assert_eq!(vendor_of("NVIDIA GeForce RTX 5070 Ti", None), GpuVendor::Nvidia);
+    }
+    #[test]
+    fn ver_output_english_and_localised() {
+        let a = parse_ver("\r\nMicrosoft Windows [Version 10.0.26100.4061]\r\n").unwrap();
+        assert_eq!((a.build, a.name.as_str()), (Some(26100), "Windows 11"));
+        let b = parse_ver("Microsoft Windows [版本 10.0.19045.5555]").unwrap();
+        assert_eq!((b.build, b.name.as_str()), (Some(19045), "Windows"));
+        assert!(parse_ver("nothing").is_none());
+    }
+}

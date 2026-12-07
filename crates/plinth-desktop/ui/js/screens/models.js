@@ -1,0 +1,190 @@
+// Models: find any Hugging Face model, see in plain words whether this PC can run it, pick a file, import your own.
+import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, errorBlock, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, authorLabel, quantLabel } from '../util.js';
+import { S, setCurrent, live } from '../store.js';
+import { ensureModels, idOf, rowOf, visionBadge, modelSettingsBlock } from '../hub.js';
+import { api } from '../api.js';
+import { t, th, ta, lz, raw, msgText } from '../i18n.js';
+
+const el = () => $('[data-view=models]');
+const M = { tab: 'rec', tier: null, query: '', list: [], picks: null, loading: false, error: null, imp: null, detail: null, sel: null, probe: null };
+const TIERS = [[4, '4 GB'], [8, '8 GB'], [12, '12 GB'], [16, '16 GB'], [24, lz('models.24_gb_and_up')]];
+let started = false;
+
+async function load() {
+  M.loading = true; M.error = null; draw();
+  try {
+    if (M.query.trim()) { M.list = await api.search(M.query.trim(), 'trending'); M.picks = null; }
+    else if (M.tab === 'rec') { M.picks = await api.starters(M.tier); M.list = M.picks.picks.map((p) => ({ ...p.card, _role: p.role })); }
+    else { M.list = await api.search('', M.tab === 'dl' ? 'downloads' : 'trending'); M.picks = null; }
+    M.list.forEach((c) => S.cards.set(c.repo, c));
+  } catch (e) { M.error = { what: t('models.no_results'), why: e.message, next: [{ label: t('models.see_recommendations'), action: 'models-reset' }] }; M.list = []; }
+  M.loading = false; draw();
+}
+
+/** The vision tag for a repository that has a model with a projector in the library. */
+function ownVision(repo) {
+  const l = S.library.find((x) => x.repo === repo);
+  const row = l?.files.map((f) => rowOf(f.id)).find((r) => r?.vision);
+  return visionBadge(row);
+}
+
+function cardHtml(c) {
+  const v = c.verdict, f = c.files[c.recommended];
+  const cur = S.current?.repo === c.repo;
+  const eng = v.engine || c.engines[0];
+  return `<article class="mcard${cur ? ' sel' : ''}" data-repo="${esc(c.repo)}">
+    ${c._role ? `<p class="t-eyebrow">${esc(t('starter.role.' + c._role))}</p>` : ''}
+    <header><div class="grow"><h3 class="t-card">${esc(c.name)}</h3><p class="t-meta">${esc(authorLabel(c))} · ${c.params_b}B ${hint('params', '?')} · ${esc(t('task.' + c.task))}${c.moe ? t('models.mixture_of_experts') : ''}</p></div>${verdictBadge(v)}</header>
+    <p class="t-meta">${esc(msgText(c.summary))}</p>
+    <div class="chips">
+      ${eng ? `<span class="badge ${ENGINE_KIND[eng] || 'mist'}">${esc(ENGINE_NAME[eng] || eng)}</span>` : ''}
+      <span class="chip line">${c.verified ? `${ico('verify', true)}${t('common.verified')}` : `${ico('flask', true)}${t('common.not_verified')}`}</span>
+      ${v.level !== 'unsupported' ? `<span class="chip">${ico('gpu', true)}${t('models.vram_gb', { vram_gb: gb(v.vram_gb) })}${v.estimate ? t('common.estimate') : ''}</span><span class="chip">${ico('disk', true)}${t('models.disk', { size_gb: fmtGb(f.size_gb) })}</span>` : ''}
+      <span class="chip">${ico('download', true)}${fmtNum(c.downloads)}</span>
+      ${ownVision(c.repo)}
+    </div>
+    <div class="acts-row">
+      <span class="t-meta">${th('models.recommended_file', { quant: quantLabel(f.quant) })}${c.files.length > 1 ? t('models.other', { files: c.files.length }) : ''}</span>
+      <span class="chips"><button class="btn btn-outline sm" data-action="model-detail" data-repo="${esc(c.repo)}">${ico('info', true)}${t('models.details_and_files')}</button>
+      <button class="btn btn-primary sm" data-action="model-use" data-repo="${esc(c.repo)}" ${v.level === 'unsupported' ? 'aria-disabled="true"' : ''}>${ico(cur ? 'check' : 'start', true)}${cur ? t('models.selected') : t('models.use_this')}</button></span>
+    </div>
+  </article>`;
+}
+
+function importHtml() {
+  const i = M.imp;
+  return `<section class="card" aria-labelledby="h-imp">
+    <header><h2 class="t-card" id="h-imp">${t('common.i_already_have_model_files')}</h2>${ico('folder')}</header>
+    <p class="t-meta">${t('models.choose_the_folder_that_holds')}${hint('hardlink', t('common.what_is_a_hard_link'))}</p>
+    <div class="input-row"><input class="input mono" id="imp-path" placeholder="${ta('common.d_models_some_model')}" value="${esc(i?.path || '')}" aria-label="${ta('models.model_folder_path')}" autocomplete="off"><button class="btn btn-outline" data-action="imp-pick">${ico('folder', true)}${t('models.choose_folder')}</button><button class="btn btn-primary" data-action="imp-scan">${ico('search', true)}${t('common.check')}</button></div>
+    ${i?.error ? errorBlock({ what: t('common.this_folder_cant_be_used'), why: i.error, next: [{ label: t('models.choose_again'), action: 'imp-pick' }] }) : ''}
+    ${i?.files ? `<div class="imp-res"><p class="t-item">${t('models.found_other_in_total', { files: i.files.length, total_gb: fmtGb(i.total_gb) })}${i.guess_repo ? th('models.looks_like', { guess_repo: i.guess_repo }) : ''}</p><ul class="items">${i.files.slice(0, 4).map((f) => `<li>${ico('link', true)}<span class="grow"><span class="t-item mono">${esc(f.name)}</span></span><span class="t-meta">${fmtGb(f.size_gb)}</span></li>`).join('')}</ul><p class="t-meta">${esc(msgText(i.note))}</p>
+      ${importBar(S.importing)}<div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-primary sm" data-action="imp-add" ${S.importing ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
+  </section>`;
+}
+
+function draw() {
+  if (!started) return;
+  const tabs = [['rec', t('models.recommended_for_this_pc')], ['trend', t('models.trending')], ['dl', t('models.most_downloaded')]];
+  const gpu = S.hw?.gpus?.[0];
+  const tierNow = M.tier ?? S.hw?.gpus?.[0]?.vram_gb ?? 16;
+  el().innerHTML = `
+  <div class="page-head">
+    <div><p class="t-eyebrow">${t('models.hugging_face_will_it_run')}</p><h1 class="t-display" id="h-models" tabindex="-1">${t('common.models')}</h1></div>
+    <p class="t-meta">${t('models.search_any_hugging_face_model')}</p>
+  </div>
+  ${tabBar('models')}
+  <div class="search-row">
+    <div class="input-row grow-row"><span class="si">${ico('search')}</span><input class="input" id="q" type="search" placeholder="${ta('models.search_a_model_name_or')}" value="${esc(M.query)}" aria-label="${ta('common.search_models')}" autocomplete="off"><button class="btn btn-primary" data-action="models-search">${t('common.search')}</button></div>
+  </div>
+  <div class="split">
+    <div class="tabs" role="tablist" aria-label="${ta('models.model_list')}">${tabs.map(([k, l]) => `<button class="tab" role="tab" aria-selected="${!M.query && M.tab === k}" data-action="models-tab" data-tab="${k}">${l}</button>`).join('')}</div>${S.gateway?.mock ? '' : `<button class="btn btn-ghost sm" data-action="catalog-refresh">${t('models.update_model_catalog')}</button>`}
+    <p class="t-meta">${gpu ? `${th('models.this_pc_gb_vram', { GeForce: gpu.name.replace('NVIDIA GeForce ', ''), vram_gb: raw(gpu.vram_gb) })} ${hint('vram', '?')}` : ''}</p>
+  </div>
+  ${!M.query && M.tab === 'rec' ? `<div class="tier-row" role="group" aria-label="${ta('models.see_recommendations_by_vram_tier')}"><span class="t-meta">${t('models.try_another_vram_tier')}</span>${TIERS.map(([v, l]) => `<button class="chip tier${Math.min(24, tierNow) === v || (tierNow > 20 && v === 24) ? ' on' : ''}" data-action="models-tier" data-v="${v}" aria-pressed="${Math.abs(tierNow - v) < 3 && (v === 24 ? tierNow > 20 : true)}">${l}</button>`).join('')}${M.picks ? `<span class="t-meta">· ${esc(t('tier.' + M.picks.tier))}</span>` : ''}</div>` : ''}
+  <div class="grid g-8-4 models-grid">
+    <div class="stack" aria-live="polite" aria-busy="${M.loading}">
+      ${M.loading ? `<div class="loading-row">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="t-item">${t('models.reading_model_info')}</span></div>` : ''}
+      ${M.error ? `${errorBlock(M.error, { 'models-reset': 'models-reset' })}` : ''}
+      ${!M.loading ? M.list.map(cardHtml).join('') : ''}
+      ${!M.loading && !M.error && !M.list.length ? t('models.nothing_here') : ''}
+    </div>
+    <div class="stack">${importHtml()}
+      <section class="card"><header><h2 class="t-card">${t('models.how_is_the_verdict_made')}</h2></header><p class="t-meta">${t('models.runs_smoothly_will_be_slower')}${hint('verified', t('models.description'))}</p></section>
+    </div></div>`;
+  applyVars(el());
+}
+
+export function render() { started = true; ensureModels(); if (!M.list.length && !M.loading) load(); else draw(); }
+export function update(what) {
+  if (what === 'hub') {
+    if (started) draw();
+    const dlg = $('#dlg-model');
+    if (dlg.open) { const open = $('#dlg-model details.how')?.open; drawDetail(); if (open) $('#dlg-model details.how').open = true; }
+  } else if (what === 'current' || what === 'refresh') draw();
+  else if (what === 'import' && started) draw();
+}
+
+/* ---------- detail dialog ---------- */
+/** The per-model settings (auto-load, vision) of a file that is in the library. */
+function ownSettings(repo, file) {
+  const id = idOf(repo, file);
+  if (!id || !rowOf(id)) return '';
+  return `<div class="own-set"><h3 class="t-card">${t('models.this_file_on_this_pc')}</h3>${modelSettingsBlock(id)}</div>`;
+}
+
+function detailHtml() {
+  const c = S.cards.get(M.detail); if (!c) return '';
+  const f = c.files.find((x) => x.name === M.sel) || c.files[c.recommended], v = f.verdict, p = M.probe;
+  const unsupported = v.level === 'unsupported';
+  return `<div class="in">
+    <header class="dm-head"><div class="grow"><p class="t-eyebrow">${esc(c.repo)}</p><h2 class="t-section" id="dm-t">${esc(c.name)}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-model" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    <div class="verdict-box" data-level="${v.level}">${verdictBadge(v)}<p class="t-item">${esc(msgText(v.reason))}</p></div>
+    <h3 class="t-card">${t('models.pick_a_file')} ${hint('quant', t('models.what_is_quantization'))}</h3>
+    <div class="file-list" role="radiogroup" aria-label="${ta('models.file_version')}">${c.files.map((x) => `<button class="row${x.name === f.name ? ' sel' : ''}" role="radio" aria-checked="${x.name === f.name}" data-action="model-file" data-file="${esc(x.name)}">
+      <span class="grow"><span class="t-item">${esc(quantLabel(x.quant))}${x.recommended ? t('models.recommended') : ''}</span><span class="t-meta mono">${esc(x.name)}${x.split > 1 ? t('models.other_2', { split: x.split }) : ''}</span></span>
+      <span class="tail"><span class="t-item">${fmtGb(x.size_gb)}</span>${verdictBadge(x.verdict)}</span></button>`).join('')}</div>
+    <dl class="stat-grid">
+      <div class="stat"><span class="t-meta">${t('models.estimated_vram')}${v.estimate ? t('common.estimate') : ''}</span><b>${gb(v.vram_gb)} GB</b></div>
+      <div class="stat"><span class="t-meta">${t('models.estimated_memory')}</span><b>${gb(v.ram_gb)} GB</b></div>
+      <div class="stat"><span class="t-meta">${t('models.disk_usage')}</span><b>${fmtGb(f.size_gb)}</b></div>
+      <div class="stat"><span class="t-meta">${t('models.engine_context')} ${hint('context', '?')}</span><b>${esc(ENGINE_NAME[v.engine] || t('common.none'))} · ${v.ctx}</b></div>
+    </dl>
+    ${v.engine_note ? `<p class="t-meta">${v.verified ? ico('verify', true) : ico('flask', true)} ${esc(msgText(v.engine_note))} · ${v.verified ? t('common.verified') : t('models.not_verified_estimated_from_the')}</p>` : ''}
+    ${ownSettings(c.repo, f.name)}
+    <details class="how"><summary class="t-meta">${t('models.how_was_this_decided')}</summary>${p ? `<ul class="items"><li>${ico('globe', true)}<span class="grow">${th('models.source_took_ms', { endpoint: p.endpoint === 'local' ? t('lib.local_endpoint') : p.endpoint, took_ms: raw(p.took_ms) })}</span></li><li>${ico('verify', true)}<span class="grow">${th('models.read_mb_of_file_header', { header_bytes_read: raw((p.header_bytes_read / 1048576).toFixed(0)), weights_downloaded_bytes: raw(p.weights_downloaded_bytes) })}</span></li><li>${ico('cpu', true)}<span class="grow">${th('models.architecture_layers_kv_heads_trained', { arch: p.arch, layers: raw(p.layers), kv_heads: raw(p.kv_heads), ctx_train: raw(p.ctx_train) })}${p.experts ? t('models.of_experts', { experts: p.experts[0], experts2: p.experts[1] }) : ''}</span></li><li>${ico('info', true)}<span class="grow">${th('models.engine_support_list', { support_source: p.support_source })}${p.supported ? '' : t('models.without_this_structure')}</span></li></ul>` : t('models.reading_file_header')}</details>
+    <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-model">${t('models.not_now')}</button><button class="btn btn-primary" data-action="model-pick" ${unsupported ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('models.choose_this_and_prepare')}</button></div>
+  </div>`;
+}
+function drawDetail() { $('#dlg-model').innerHTML = detailHtml(); }
+
+async function useModel(repo, file, then = 'prepare') {
+  const quant = file ? S.cards.get(repo)?.files.find((x) => x.name === file)?.quant : null;
+  const c = await live(repo);
+  const f = c.files.find((x) => x.name === file) || (quant && c.files.find((x) => x.quant === quant)) || c.files[c.recommended];
+  if (f.verdict.level === 'unsupported') return false;
+  await setCurrent({ repo, file: f.name, engine: f.verdict.engine || c.engines[0] || 'llama_cpp' });
+  toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant) }), 'success');
+  if (then) go(then);
+  return true;
+}
+export const pick = useModel;
+
+export const actions = {
+  'models-search'() { M.query = $('#q').value; M.tab = 'rec'; load(); },
+  'models-reset'() { M.query = ''; M.tab = 'rec'; load(); },
+  async 'catalog-refresh'(b) { b.setAttribute('aria-disabled', 'true'); try { const r = await api.catalogRefresh(); toast(t('models.model_catalog_updated_other', { count: r.count })); M.tab = 'rec'; load(); } catch (e) { toast(e.message, 'error'); bad(b); } finally { b.removeAttribute('aria-disabled'); } },
+  'models-tab'(b) { M.tab = b.dataset.tab; M.query = ''; load(); },
+  'models-tier'(b) { M.tier = +b.dataset.v; load(); },
+  'model-detail'(b) {
+    M.detail = b.dataset.repo; const c = S.cards.get(M.detail); M.sel = (S.current?.repo === M.detail ? S.current.file : null) || c.files[c.recommended].name; M.probe = null;
+    drawDetail(); openDlg($('#dlg-model'));
+    api.probe(M.detail).then((p) => { if (M.detail === b.dataset.repo) { M.probe = p; const d = $('#dlg-model details'); const open = d?.open; drawDetail(); if (open) $('#dlg-model details').open = true; } }).catch(() => {});
+  },
+  'model-file'(b) { M.sel = b.dataset.file; const open = $('#dlg-model details')?.open; drawDetail(); if (open) $('#dlg-model details').open = true; $(`#dlg-model [data-file="${CSS.escape(M.sel)}"]`)?.focus(); },
+  async 'model-pick'(b) { if (!(await useModel(M.detail, M.sel))) return bad(b, t('models.this_model_cant_be_used')); $('#dlg-model').close(); },
+  async 'model-use'(b) { if (!(await useModel(b.dataset.repo, null))) bad(b, t('models.this_model_cant_be_used')); },
+  async 'imp-pick'() { const p = await api.pickFolder(); if (p) { $('#imp-path') && ($('#imp-path').value = p); M.imp = { path: p }; await scan(); } },
+  async 'imp-scan'() { M.imp = { path: $('#imp-path').value.trim() }; await scan(); },
+  async 'imp-add'() {
+    if (S.importing) return;
+    S.importing = { pct: 0, message: null }; draw();
+    try { M.imp = { ...(await api.importFolder(M.imp.path, true)), path: M.imp.path }; await import('../store.js').then((m) => m.refresh(['library'])); toast(t('models.added_to_the_model_library')); }
+    catch (e) { M.imp = { path: M.imp.path, error: e.message }; }
+    finally { S.importing = null; draw(); }
+  },
+  async 'imp-use'() {
+    const l = S.library.find((x) => x.path === M.imp.path);
+    let c = null;
+    for (const repo of [M.imp.local_repo, l?.repo, M.imp.guess_repo]) { if (repo && (c = await live(repo).catch(() => null))) break; }
+    if (c) { const f = c.files[c.recommended]; await setCurrent({ repo: c.repo, file: f.name, engine: f.verdict.engine || 'llama_cpp' }); go('prepare'); }
+    else { toast(t('models.this_model_wasnt_found_search'), 'info'); }
+  },
+};
+async function scan() {
+  const p = M.imp.path;
+  if (!p) { M.imp = { path: '', error: t('models.enter_a_folder_path_first') }; return draw(); }
+  try { M.imp = { ...(await api.importFolder(p, false)), path: p }; } catch (e) { M.imp = { path: p, error: e.message }; bad($('#h-imp')?.closest('section')); }
+  draw();
+}
+export function onKey(e) { if (e.key === 'Enter' && e.target.id === 'q') actions['models-search'](); if (e.key === 'Enter' && e.target.id === 'imp-path') actions['imp-scan'](); }

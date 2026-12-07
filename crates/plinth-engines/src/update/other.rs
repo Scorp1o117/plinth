@@ -1,0 +1,1591 @@
+//! Updates of Strata, PolyStrata and Basalt.
+//!
+//! The same rules as the llama.cpp update ([`super::apply`]): the new build is downloaded and unpacked next to the old one, tested from
+//! its own folder, and only then does `active.json` point at it. A failure at any step leaves the old build active. The old build
+//! is kept (these engines are never pruned): it is also what a model keeps using when the new build cannot read the files that
+//! were prepared for it.
+//!
+//! * **Sources.** Strata: the release's signed `strata-feed.json` says which engine package and control bundle the release really
+//!   ships (many releases reuse the older engine, and an app-only release is no engine update); the feed is checked against the digest
+//!   api.github.com publishes for it, and every package against the feed and the API. PolyStrata and Basalt: the asset of the latest
+//!   release, with the digest of the API (Basalt 0.7.0 also against Plinth's pin). A mirror delivers bytes only.
+//! * **Prepared files.** A converted model (Strata's GGUF files, Basalt's pack, PolyStrata's tokenizer) can become unusable when the
+//!   engine changes. [`DerivedCompat`] says, before and after the update, whether the prepared files still work, from a probe of the
+//!   files that produce them (the tool scripts' checksums, the format version in the pack header), never from the version number
+//!   alone. When they do not, the update still installs the new build, a model keeps its old build until the person converts, and
+//!   nothing is converted by the update.
+//! * **Rollback.** [`Updater::rollback`] points `active.json` back, as for llama.cpp.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::Value;
+
+use super::*;
+use crate::active;
+use crate::adapter::{Progress, ProgressEvent};
+use crate::control::{self, PyEnv};
+use crate::download::{sha256_file, DownloadRequest};
+use crate::engine_build::{self, BuildMeta};
+use crate::error::IoContext;
+use crate::extract;
+
+/// The record an update writes into the build folder it made.
+pub const UPDATE_RECORD: &str = "plinth-update.json";
+/// Written next to `engine.json` when the new Strata control bundle has the same conversion tools as the build before it, so
+/// that files converted for that build keep their identity (see `StrataAdapter::control_version`).
+pub const IDENTITY_FILE: &str = "derived-identity.json";
+
+/// Roughly what converting costs, for the sentences that warn about it.
+const STRATA_GGUF_BYTES: u64 = 25_000_000_000;
+const BASALT_PACK_BYTES: u64 = 36_880_329_671;
+const CONVERSION_MINUTES: u32 = 60;
+/// The Basalt pack with the Q8_0 down experts (about 38 GB) and the side file of the requantize step (about 7 GB) that exists at the same time.
+const BASALT_REQUANT_BYTES: u64 = 45_200_000_000;
+const REQUANT_CONVERSION_MINUTES: u32 = 10;
+const TOKENIZER_BYTES: u64 = 14_000_000;
+
+// ---- what a release offers -------------------------------------------------------------------
+
+/// One file of a release, with where its checksum came from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TargetFile {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+    pub trust: ChecksumTrust,
+}
+
+/// The build a release offers for this PC.
+#[derive(Debug, Clone)]
+pub struct EngineTarget {
+    pub engine: EngineId,
+    /// What the build is called (`0.1.75.1`, `v0.2.20-poly.11`, `v0.7.0`).
+    pub version: String,
+    pub release_tag: String,
+    pub notes_url: String,
+    pub published_at: Option<String>,
+    pub notes: Option<String>,
+    /// The engine archive first, then what has to go with it.
+    pub files: Vec<TargetFile>,
+    pub backend: Backend,
+    /// What other graphics cards get (shown, not installed).
+    pub other_gpus: Option<String>,
+    pub metadata_via: String,
+    pub origin: FetchOrigin,
+    pub note: Option<String>,
+    repo: &'static str,
+}
+
+impl EngineTarget {
+    pub fn download_bytes(&self) -> u64 {
+        self.files.iter().filter(|f| f.trust != ChecksumTrust::Pinned || !f.name.ends_with(".py")).map(|f| f.size).sum()
+    }
+    pub fn sha256_published(&self) -> bool {
+        !self.files.is_empty() && self.files.iter().all(|f| f.sha256.is_some())
+    }
+    pub fn checksum_trust(&self) -> ChecksumTrust {
+        let rank = |t: ChecksumTrust| match t {
+            ChecksumTrust::Pinned => 3,
+            ChecksumTrust::GithubOfficial => 2,
+            ChecksumTrust::MirrorOnly => 1,
+            ChecksumTrust::Missing => 0,
+        };
+        self.files.iter().map(|f| f.trust).min_by_key(|t| rank(*t)).unwrap_or(ChecksumTrust::Missing)
+    }
+    fn engine_file(&self) -> &TargetFile {
+        &self.files[0]
+    }
+}
+
+/// Whether the files prepared for a model still work with the new build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompatStatus {
+    /// Nothing was prepared for the installed build, so nothing can become unusable.
+    NothingPrepared,
+    /// The prepared files are what the new build would make itself: they keep working.
+    Compatible,
+    /// They have to be made again, but it is small and automatic at the next start (PolyStrata's tokenizer).
+    SmallRebuild,
+    /// They do not work with the new build. Converting takes `conversion_bytes` and about `conversion_minutes`; nothing is
+    /// converted by the update, and a model keeps using the old build until the person converts.
+    NeedsConversion,
+    /// Like `NeedsConversion`, and the conversion has a step of Plinth's own first: the new build has no kernel for the model's
+    /// Q6_K down experts, so they are re-encoded as Q8_0 into a side file (`conversion_bytes` counts the pack and that file).
+    NeedsConversionRequant,
+    /// The new build cannot run the model at all (Basalt 0.7.0 takes only whole groups of 4 layers and the file has 41), so no
+    /// conversion will help. The update changes nothing for the model, which keeps using the old build.
+    CannotRun,
+    /// The probe could not be done (offline, an unexpected archive). The update checks again after the download.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DerivedCompat {
+    pub status: CompatStatus,
+    /// What would be converted: `gguf` (Strata), `pack` (Basalt), `tokenizer` (PolyStrata).
+    pub what: String,
+    /// One or two plain sentences, for logs and the command line. The window words it from the fields.
+    pub detail: String,
+    pub conversion_bytes: Option<u64>,
+    pub conversion_minutes: Option<u32>,
+}
+
+impl DerivedCompat {
+    fn new(status: CompatStatus, what: &str, detail: impl Into<String>) -> Self {
+        let (bytes, minutes) = match (status, what) {
+            (CompatStatus::NeedsConversion, "gguf") => (Some(STRATA_GGUF_BYTES), Some(CONVERSION_MINUTES)),
+            (CompatStatus::NeedsConversion, "pack") => (Some(BASALT_PACK_BYTES), Some(CONVERSION_MINUTES)),
+            (CompatStatus::NeedsConversionRequant, "pack") => (Some(BASALT_REQUANT_BYTES), Some(REQUANT_CONVERSION_MINUTES)),
+            (CompatStatus::SmallRebuild, _) => (Some(TOKENIZER_BYTES), Some(1)),
+            _ => (None, None),
+        };
+        Self { status, what: what.into(), detail: detail.into(), conversion_bytes: bytes, conversion_minutes: minutes }
+    }
+}
+
+/// What an update leaves in the build folder it made.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateRecord {
+    pub engine: EngineId,
+    pub version: String,
+    pub release_tag: String,
+    pub files: Vec<TargetFile>,
+    pub metadata_via: String,
+    pub installed_at: String,
+    #[serde(default)]
+    pub derived: Option<DerivedCompat>,
+}
+
+pub fn read_record(build_root: &Path) -> Option<UpdateRecord> {
+    serde_json::from_slice(&std::fs::read(build_root.join(UPDATE_RECORD)).ok()?).ok()
+}
+
+/// The release a build came from: the update record, or for a build Plinth installed or was given from its pinned files the
+/// release of the pin.
+fn release_of(b: &InstalledBuild) -> Option<String> {
+    if let Some(r) = read_record(&b.root) {
+        return Some(r.release_tag);
+    }
+    match b.build.engine {
+        EngineId::Strata => release_of_url(assets::STRATA_ENGINE_CUDA13.url),
+        EngineId::Polystrata => release_of_url(assets::POLY_ENGINE.url),
+        EngineId::Basalt if b.build.version == assets::BASALT_RELEASE_VERSION => Some(assets::BASALT_RELEASE_VERSION.into()),
+        _ => None,
+    }
+}
+
+fn name_of(url: &str) -> String {
+    url.rsplit('/').next().unwrap_or(url).to_string()
+}
+
+fn other_gpus_note(engine: EngineId) -> Option<String> {
+    match engine {
+        EngineId::Strata => Some("This PC gets the CUDA 13 engine. Older NVIDIA drivers (below 580.65) get the CUDA 12 package, AMD Radeon cards the HIP packages (RX 6000, 7000 and 9000 families) and Intel cards the SYCL package; Plinth shows those but installs the CUDA 13 one only, the one it has verified.".into()),
+        EngineId::Polystrata => Some("This PC gets the CUDA 13 engine. AMD Radeon cards have HIP packages (RDNA 1 to 4) in the same release; Plinth installs the CUDA 13 one only.".into()),
+        EngineId::Basalt => Some("Basalt needs an NVIDIA card with CUDA 13 (RTX 50 series for Qwen4-35B-A3B); the release has no build for other cards on Windows.".into()),
+        EngineId::LlamaCpp => None,
+    }
+}
+
+impl Updater {
+    // ---- sources -----------------------------------------------------------------------------
+
+    /// The build the latest release offers for this PC.
+    pub fn resolve_target(&self, engine: EngineId, force: bool) -> Result<EngineTarget> {
+        match engine {
+            EngineId::Strata => self.strata_target(force),
+            EngineId::Polystrata => self.poly_target(force),
+            EngineId::Basalt => self.basalt_target(force),
+            EngineId::LlamaCpp => Err(Error::Unsupported("llama.cpp is resolved by its own lookup.".into())),
+        }
+    }
+
+    fn file_from_asset(&self, rel: &github::GhRelease, a: &github::GhAsset, repo: &str, official: bool) -> TargetFile {
+        let url = if a.browser_download_url.is_empty() { format!("{}/{repo}/releases/download/{}/{}", self.gh.web, rel.tag_name, a.name) } else { a.browser_download_url.clone() };
+        let sha256 = a.sha256();
+        let trust = match (&sha256, official) {
+            (Some(_), true) => ChecksumTrust::GithubOfficial,
+            (Some(_), false) => ChecksumTrust::MirrorOnly,
+            (None, _) => ChecksumTrust::Missing,
+        };
+        TargetFile { name: a.name.clone(), url, size: a.size, sha256, trust }
+    }
+
+    /// The feed text of a release, read once per digest. It is only used when it matches the digest GitHub publishes for it.
+    fn strata_feed(&self, a: &github::GhAsset) -> Result<String> {
+        let digest = a.sha256().ok_or_else(|| Error::Unsupported("GitHub gives no checksum for the Strata feed of this release, so Plinth cannot rely on what it says.".into()))?;
+        let cache = self.lib.root().join("cache").join("updates").join(format!("strata-feed-{}.json", &digest[..20]));
+        if let Ok(t) = std::fs::read_to_string(&cache) {
+            if sha256_hex(t.as_bytes()) == digest {
+                return Ok(t);
+            }
+        }
+        let url = if a.browser_download_url.is_empty() { format!("{}/{STRATA_REPO}/releases/latest/download/{}", self.gh.web, a.name) } else { a.browser_download_url.clone() };
+        let text = self.gh.get_text(&url)?;
+        if sha256_hex(text.as_bytes()) != digest {
+            return Err(Error::Unsupported("The Strata feed did not match the checksum GitHub publishes for it, so it was not used.".into()));
+        }
+        if let Some(dir) = cache.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&cache, &text);
+        Ok(text)
+    }
+
+    fn strata_target(&self, force: bool) -> Result<EngineTarget> {
+        let (rel, f) = self.gh.release_latest(STRATA_REPO, force)?;
+        let feed_asset = rel
+            .assets
+            .iter()
+            .find(|a| a.name == "strata-feed.json")
+            .ok_or_else(|| Error::Unsupported(format!("The Strata release {} has no update feed, so Plinth cannot tell which engine it carries.", rel.tag_name)))?;
+        let feed_text = self.strata_feed(feed_asset)?;
+        self.strata_from(&rel, &f, &feed_text)
+    }
+
+    /// The Strata engine package a release carries, read from its feed. The feed text has already been matched to the digest
+    /// GitHub publishes for it.
+    fn strata_from(&self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str) -> Result<EngineTarget> {
+        let official = f.via == self.gh.api;
+        let feed: Value = serde_json::from_str(feed_text).map_err(|e| Error::Unsupported(format!("The Strata feed could not be read: {e}")))?;
+        let find = |what: &str, pkgs: Option<&Vec<Value>>, want: &dyn Fn(&Value) -> bool| -> Result<Value> {
+            pkgs.and_then(|v| v.iter().find(|p| want(p)).cloned())
+                .ok_or_else(|| Error::Unsupported(format!("The Strata feed lists no {what} for Windows with an NVIDIA card, so there is no update for this PC.")))
+        };
+        let s = |p: &Value, k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let engine_pkg = find(
+            "Qwen4 engine package",
+            feed.pointer("/shape_engines/packages").and_then(Value::as_array),
+            &|p| p["shape"] == "q4_lite" && p["platform"] == "windows-x86_64" && p["variant"] == "cuda13",
+        )?;
+        let control_pkg = find("control package", feed.pointer("/control/packages").and_then(Value::as_array), &|p| p["platform"] == "windows-x86_64")?;
+        // The feed is covered by the digest the API gives it, so its checksums are as good as the API's.
+        let mut files = Vec::new();
+        for pkg in [&engine_pkg, &control_pkg] {
+            let name = name_of(&s(pkg, "url"));
+            let size = pkg.get("size").and_then(Value::as_u64).unwrap_or(0);
+            let sha = s(pkg, "sha256").to_ascii_lowercase();
+            if !plinth_core::hash::is_valid_sha256(&sha) || size == 0 || name.is_empty() {
+                return Err(Error::Unsupported(format!("The Strata feed has an incomplete entry for {name:?}.")));
+            }
+            let asset = rel
+                .assets
+                .iter()
+                .find(|a| a.name == name)
+                .ok_or_else(|| Error::Unsupported(format!("The Strata feed names {name}, but release {} does not carry that file.", rel.tag_name)))?;
+            if asset.sha256().is_some_and(|d| d != sha) || (asset.size != 0 && asset.size != size) {
+                return Err(Error::Unsupported(format!("The Strata feed and GitHub disagree about {name} (checksum or size), so nothing was offered.")));
+            }
+            let mut tf = self.file_from_asset(rel, asset, STRATA_REPO, official);
+            tf.sha256 = Some(sha);
+            tf.size = size;
+            tf.trust = if official { ChecksumTrust::GithubOfficial } else { ChecksumTrust::MirrorOnly };
+            files.push(tf);
+        }
+        let mp = assets::STRATA_MAKE_PROFILE;
+        files.push(TargetFile { name: mp.name.into(), url: mp.url.into(), size: mp.size, sha256: Some(mp.sha256.into()), trust: ChecksumTrust::Pinned });
+        let version = s(&engine_pkg, "version");
+        if version.is_empty() {
+            return Err(Error::Unsupported("The Strata feed gives the engine package no version.".into()));
+        }
+        let ctl_ver = s(&control_pkg, "version").to_string();
+        Ok(EngineTarget {
+            engine: EngineId::Strata,
+            version,
+            release_tag: rel.tag_name.clone(),
+            notes_url: rel.html_url.clone(),
+            published_at: rel.published_at.clone(),
+            notes: rel.body.clone(),
+            files,
+            backend: Backend::Cuda13,
+            other_gpus: other_gpus_note(EngineId::Strata),
+            metadata_via: f.via.clone(),
+            origin: f.origin,
+            note: f.note.clone().or_else(|| (!ctl_ver.is_empty()).then(|| format!("With control bundle {ctl_ver}."))),
+            repo: STRATA_REPO,
+        })
+    }
+
+    fn poly_target(&self, force: bool) -> Result<EngineTarget> {
+        let (rel, f) = self.gh.release_latest(POLYSTRATA_REPO, force)?;
+        let official = f.via == self.gh.api;
+        let a = rel
+            .assets
+            .iter()
+            .find(|a| engine_asset_matches(EngineId::Polystrata, &a.name))
+            .ok_or_else(|| Error::Unsupported(format!("The PolyStrata release {} has no Windows CUDA 13 engine package.", rel.tag_name)))?;
+        Ok(EngineTarget {
+            engine: EngineId::Polystrata,
+            version: rel.tag_name.clone(),
+            release_tag: rel.tag_name.clone(),
+            notes_url: rel.html_url.clone(),
+            published_at: rel.published_at.clone(),
+            notes: rel.body.clone(),
+            files: vec![self.file_from_asset(&rel, a, POLYSTRATA_REPO, official)],
+            backend: Backend::Cuda13,
+            other_gpus: other_gpus_note(EngineId::Polystrata),
+            metadata_via: f.via.clone(),
+            origin: f.origin,
+            note: f.note.clone(),
+            repo: POLYSTRATA_REPO,
+        })
+    }
+
+    fn basalt_target(&self, force: bool) -> Result<EngineTarget> {
+        let (rel, f) = self.gh.release_latest(BASALT_REPO, force)?;
+        let official = f.via == self.gh.api;
+        let a = rel
+            .assets
+            .iter()
+            .find(|a| engine_asset_matches(EngineId::Basalt, &a.name))
+            .ok_or_else(|| Error::Unsupported(format!("The Basalt release {} has no Windows x64 package.", rel.tag_name)))?;
+        let mut file = self.file_from_asset(&rel, a, BASALT_REPO, official);
+        // Plinth's own pin for the version it has verified: the API has to agree with it.
+        let pin = assets::BASALT_RELEASE;
+        if a.name == pin.name {
+            if a.sha256().is_some_and(|d| d != pin.sha256) || (a.size != 0 && a.size != pin.size) {
+                return Err(Error::Unsupported(format!("GitHub's checksum or size for {} differs from the one pinned in Plinth, so nothing was offered.", a.name)));
+            }
+            file.sha256 = Some(pin.sha256.into());
+            file.size = pin.size;
+            file.trust = ChecksumTrust::Pinned;
+        }
+        Ok(EngineTarget {
+            engine: EngineId::Basalt,
+            version: rel.tag_name.clone(),
+            release_tag: rel.tag_name.clone(),
+            notes_url: rel.html_url.clone(),
+            published_at: rel.published_at.clone(),
+            notes: rel.body.clone(),
+            files: vec![file],
+            backend: Backend::Cuda13,
+            other_gpus: other_gpus_note(EngineId::Basalt),
+            metadata_via: f.via.clone(),
+            origin: f.origin,
+            note: f.note.clone(),
+            repo: BASALT_REPO,
+        })
+    }
+
+    /// Settles where the checksums come from: a pin or api.github.com itself. A mirror's word does not count.
+    fn establish_other_trust(&self, t: &mut EngineTarget) -> std::result::Result<(), OFail> {
+        if t.files.iter().all(|f| f.trust.is_trusted()) {
+            return Ok(());
+        }
+        if t.files.iter().any(|f| f.sha256.is_none()) {
+            return Err(OFail::new("lookup", Coded::new(Code::UpdateNoChecksum), "Neither Plinth's own data nor GitHub gave a checksum for the new files, and Plinth does not install files it cannot check."));
+        }
+        let path = format!("/repos/{}/releases/tags/{}", t.repo, t.release_tag);
+        if let Some(body) = self.gh.official_get(&path) {
+            if let Ok(rel) = github::parse_release(&body, "release") {
+                for f in t.files.iter_mut().filter(|f| !f.trust.is_trusted()) {
+                    let Some(off) = rel.assets.iter().find(|x| x.name == f.name) else { continue };
+                    let Some(digest) = off.sha256() else { continue };
+                    if f.sha256.as_deref().is_some_and(|m| m != digest) || (f.size != 0 && off.size != 0 && f.size != off.size) {
+                        return Err(OFail::new(
+                            "verify",
+                            Coded::new(Code::UpdateMirrorMismatch).with("name", f.name.clone()),
+                            format!("The mirror gave a different checksum or size for {} than github.com does, so nothing was downloaded.", f.name),
+                        ));
+                    }
+                    f.sha256 = Some(digest);
+                    f.trust = ChecksumTrust::GithubOfficial;
+                }
+            }
+        }
+        if t.files.iter().all(|f| f.trust.is_trusted()) {
+            return Ok(());
+        }
+        let hint = if self.gh.has_token() { "GitHub did not answer with the checksum even with your token." } else { "GitHub's own API did not answer (it limits requests without a token; setting GITHUB_TOKEN to your own GitHub token raises the limit)." };
+        Err(OFail::new(
+            "verify",
+            Coded::new(Code::UpdateUnverified).with("build", t.version.clone()).with("via", t.metadata_via.clone()).with("has_token", self.gh.has_token()),
+            format!("Can't verify {} {}: its checksum came only from a download mirror ({}). {hint} Nothing was downloaded.", t.engine.label(), t.version, t.metadata_via),
+        ))
+    }
+
+    // ---- checking ----------------------------------------------------------------------------
+
+    /// Is the offered build newer than `current`?
+    fn offered_is_newer(&self, current: &InstalledBuild, t: &EngineTarget) -> bool {
+        match t.engine {
+            EngineId::Strata => issues::compare_versions(&t.version, &current.build.version) == Some(Ordering::Greater),
+            EngineId::Polystrata => match release_of(current) {
+                Some(r) => issues::compare_versions(&t.release_tag, &r) == Some(Ordering::Greater),
+                None => true,
+            },
+            _ => issues::compare_versions(&t.release_tag, &current.build.version) == Some(Ordering::Greater),
+        }
+    }
+
+    pub(crate) fn check_other(&self, engine: EngineId, force: bool) -> EngineUpdateInfo {
+        let mut info = self.blank(engine);
+        let builds = engine_build::installed_builds(&self.lib, engine);
+        let current = builds.first();
+        info.installed_version = current.map(|b| b.build.version.clone());
+        info.installed_backend = current.map(|b| b.build.backend);
+        info.installed_release = current.and_then(release_of);
+        info.previous_build = active::read(&self.lib, engine).and_then(|p| p.previous);
+        match self.resolve_target(engine, force) {
+            Ok(t) => {
+                info.latest_version = Some(t.version.clone());
+                info.latest_release = (t.release_tag != t.version).then(|| t.release_tag.clone());
+                info.release_notes_url = Some(t.notes_url.clone());
+                info.published_at = t.published_at.clone();
+                info.download_bytes = Some(t.download_bytes());
+                info.sha256_published = t.sha256_published();
+                info.checksum_trust = Some(t.checksum_trust());
+                info.source = Some(t.origin);
+                info.note = t.note.clone();
+                info.other_gpus = t.other_gpus.clone();
+                info.update_available = current.is_some_and(|c| self.offered_is_newer(c, &t));
+                info.known_issues = issues::evaluate(&issues::all(), engine, current.map(|b| (b.build.version.as_str(), b.commit.as_deref())), Some(&t.version), t.notes.as_deref());
+                if info.update_available {
+                    info.derived = current.and_then(|c| self.derived_preview(c, &t));
+                }
+            }
+            Err(e) => info.problem = Some(plain_error(&e)),
+        }
+        info
+    }
+
+    // ---- prepared files ----------------------------------------------------------------------
+
+    /// Whether files prepared for `current` still work with the build `t` offers, from a probe of what produces them (a few
+    /// hundred KB read from the release archives, nothing downloaded). `None` for an engine that has nothing to check.
+    pub fn derived_preview(&self, current: &InstalledBuild, t: &EngineTarget) -> Option<DerivedCompat> {
+        match t.engine {
+            EngineId::Strata => Some(self.strata_preview(current, t)),
+            EngineId::Polystrata => {
+                let ad = crate::polystrata::PolyStrataAdapter::new(self.lib.clone());
+                let prepared = ad.tokenizer_status(current).is_ok_and(|(_, s)| s.usable());
+                Some(if prepared {
+                    DerivedCompat::new(CompatStatus::SmallRebuild, "tokenizer", "PolyStrata's converted tokenizer (14 MB) is made again at the next start (a few seconds). Nothing else was prepared.")
+                } else {
+                    DerivedCompat::new(CompatStatus::NothingPrepared, "tokenizer", "Nothing was converted for the installed PolyStrata build, so nothing can become unusable.")
+                })
+            }
+            EngineId::Basalt => Some(self.basalt_preview(current, t)),
+            EngineId::LlamaCpp => None,
+        }
+    }
+
+    fn strata_preview(&self, current: &InstalledBuild, t: &EngineTarget) -> DerivedCompat {
+        let ad = crate::strata::StrataAdapter::new(self.lib.clone());
+        if !ad.gguf_status(current).is_ok_and(|(_, s)| s.usable()) {
+            return DerivedCompat::new(CompatStatus::NothingPrepared, "gguf", "No converted Strata files exist for the installed build, so nothing can become unusable.");
+        }
+        let unknown = |why: String| DerivedCompat::new(CompatStatus::Unknown, "gguf", format!("Could not tell whether your converted Strata files keep working ({why}). Plinth checks again after the download and never converts by itself."));
+        let Some(ctl) = t.files.iter().find(|f| f.name.starts_with("strata-control-")) else { return unknown("the release lists no control bundle".into()) };
+        let env = match PyEnv::from_build(current) {
+            Ok(e) => e,
+            Err(e) => return unknown(e.to_string()),
+        };
+        let entries = match self.gh.remote_zip_entries(&ctl.url, ctl.size) {
+            Ok(e) => e,
+            Err(e) => return unknown(plain_error(&e)),
+        };
+        let mut changed = Vec::new();
+        for name in CONVERSION_TOOLS {
+            let local = std::fs::read(env.tools_dir().join(name)).ok();
+            let remote = entries.iter().find(|e| e.name == format!("tools/{name}") || e.name.ends_with(&format!("/tools/{name}")));
+            match (local, remote) {
+                (Some(l), Some(r)) if remote_zip::crc32(&l) == r.crc32 && l.len() as u64 == r.size => {}
+                _ => changed.push(*name),
+            }
+        }
+        if changed.is_empty() {
+            DerivedCompat::new(CompatStatus::Compatible, "gguf", "The conversion tools in the new control bundle are the same files that made your converted Strata files, so they keep working.")
+        } else {
+            DerivedCompat::new(
+                CompatStatus::NeedsConversion,
+                "gguf",
+                format!(
+                    "The new control bundle changes the conversion tools ({}), so your converted Strata files (about 25 GB) would have to be made again, which takes about an hour. Plinth never does that by itself: a model keeps using the old build until you convert.",
+                    changed.join(", ")
+                ),
+            )
+        }
+    }
+
+    fn basalt_preview(&self, current: &InstalledBuild, t: &EngineTarget) -> DerivedCompat {
+        if let Some(g) = crate::basalt::pinned_layer_groups_problem(&t.version) {
+            return cannot_run_compat(&t.version, g);
+        }
+        let ad = crate::basalt::BasaltAdapter::new(self.lib.clone());
+        let Ok((dir, st)) = ad.pack_status(current) else {
+            return DerivedCompat::new(CompatStatus::NothingPrepared, "pack", "No converted Basalt pack exists for the installed build, so nothing can become unusable.");
+        };
+        let Some(pack) = st.usable().then(|| crate::basalt::find_pack(&dir)).flatten() else {
+            return DerivedCompat::new(CompatStatus::NothingPrepared, "pack", "No converted Basalt pack exists for the installed build, so nothing can become unusable.");
+        };
+        // A pack belongs to the Basalt version that made it, whatever its header says (v0.7.0 refuses the pack v0.6.2 made, both are format 2).
+        if current.build.version != t.version {
+            return pack_made_by_compat(&current.build.version, &t.version);
+        }
+        let unknown = |why: String| DerivedCompat::new(CompatStatus::Unknown, "pack", format!("Could not tell whether your converted Basalt pack keeps working ({why}). Plinth checks again after the download and never converts by itself."));
+        let Some(pack_version) = crate::basalt::pack_format_version(&pack) else { return unknown("its header cannot be read".into()) };
+        let file = t.engine_file();
+        let entries = match self.gh.remote_zip_entries(&file.url, file.size) {
+            Ok(e) => e,
+            Err(e) => return unknown(plain_error(&e)),
+        };
+        let Some(entry) = entries.iter().find(|e| e.name.ends_with("/tools/model_file.py") || e.name == "tools/model_file.py") else { return unknown("the release has no tools/model_file.py".into()) };
+        let release_version = match self.gh.remote_zip_read(&file.url, entry).ok().and_then(|b| crate::basalt::format_version_in(&String::from_utf8_lossy(&b))) {
+            Some(v) => v,
+            None => return unknown("the format version in the release's model_file.py cannot be read".into()),
+        };
+        pack_compat(pack_version, release_version)
+    }
+
+    // ---- the update --------------------------------------------------------------------------
+
+    pub(crate) fn update_other(&self, engine: EngineId, opts: &UpdateOptions, sink: &dyn Progress) -> Result<UpdateReport> {
+        let t0 = Instant::now();
+        let installed = engine_build::installed_builds(&self.lib, engine);
+        let current = installed.first().cloned().ok_or(Error::NoBuild { engine: engine.label().into() })?;
+        let from = current.build.version.clone();
+        step(sink, "lookup", "asking GitHub for the release");
+        let mut target = match self.resolve_target(engine, opts.force_refresh) {
+            Ok(t) => t,
+            Err(e) => return Ok(self.failed_other(&current, None, OFail::new("lookup", Coded::new(Code::UpdateLookupFailed).with("detail", plain_error(&e)), format!("Could not find the new build: {}", plain_error(&e))), t0, None)),
+        };
+        if let Some(to) = opts.to.as_deref() {
+            if to != target.version && to != target.release_tag {
+                return Err(Error::Unsupported(format!("{} is updated to the latest release only ({}).", engine.label(), target.version)));
+            }
+        }
+        if !self.offered_is_newer(&current, &target) {
+            return Ok(UpdateReport {
+                engine,
+                outcome: UpdateOutcome::AlreadyLatest,
+                from: Some(from.clone()),
+                to: Some(target.version.clone()),
+                backend: Some(current.build.backend),
+                active_version: Some(from.clone()),
+                previous_build: active::read(&self.lib, engine).and_then(|p| p.previous),
+                message: format!("{} {from} is already the newest build ({}).", engine.label(), target.release_tag),
+                result: Coded::new(Code::UpdateAlreadyLatest).with("engine", engine.label()).with("from", from.clone()).with("tag", target.release_tag.clone()),
+                failed_step: None,
+                smoke: None,
+                downloaded_bytes: 0,
+                metadata_via: Some(target.metadata_via.clone()),
+                checksum_trust: None,
+                pruned: vec![],
+                reclaimed_bytes: 0,
+                derived: None,
+                log_dir: None,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+            });
+        }
+        if opts.engine_running || crate::update::apply::exe_in_use(&current.server_exe) {
+            return Err(Error::AlreadyRunning { id: format!("{} {}", engine.label(), current.build.version) });
+        }
+        // The wanted build is already in the library (an update that was gone back from): test it again and switch, no download.
+        if let Some(existing) = installed.iter().find(|b| b.root != current.root && is_target_build(b, &target)) {
+            return Ok(self.switch_to_existing(&current, existing, &target, opts, t0));
+        }
+        let total = target.download_bytes();
+        if total > opts.max_download_bytes {
+            return Err(Error::Unsupported(format!("This update is a {} download, above the {} limit, so Plinth did not start it.", gb(total), gb(opts.max_download_bytes))));
+        }
+        step(sink, "verify", "getting the checksums from GitHub itself");
+        if let Err(f) = self.establish_other_trust(&mut target) {
+            return Ok(self.failed_other(&current, Some(&target), f, t0, None));
+        }
+        let log_dir = self.lib.root().join("updates").join(format!("{}-{}-{}", crate::library::utc_compact(SystemTime::now()), engine.as_str(), target.version));
+        std::fs::create_dir_all(&log_dir).at(&log_dir)?;
+        let result = self.run_update_other(&current, &target, opts, sink, &log_dir);
+        let mut report = match result {
+            Ok(mut r) => {
+                r.elapsed_ms = t0.elapsed().as_millis() as u64;
+                r.log_dir = Some(log_dir.clone());
+                r
+            }
+            Err(UpdateOtherError::Cancelled) => return Err(Error::Cancelled),
+            Err(UpdateOtherError::Fail(f)) => self.failed_other(&current, Some(&target), f, t0, Some(log_dir.clone())),
+        };
+        report.log_dir = Some(log_dir.clone());
+        let _ = std::fs::write(log_dir.join("report.json"), serde_json::to_vec_pretty(&report).unwrap_or_default());
+        Ok(report)
+    }
+
+    /// The build `target` offers is already in the library: it is tested again and made active, nothing is downloaded.
+    fn switch_to_existing(&self, current: &InstalledBuild, existing: &InstalledBuild, target: &EngineTarget, opts: &UpdateOptions, t0: Instant) -> UpdateReport {
+        let engine = current.build.engine;
+        let from = current.build.version.clone();
+        let to = existing.build.version.clone();
+        let log_dir = self.lib.root().join("updates").join(format!("{}-{}-{}", crate::library::utc_compact(SystemTime::now()), engine.as_str(), to));
+        let _ = std::fs::create_dir_all(&log_dir);
+        let mut smoke = self.smoke_other(existing, target, &log_dir.join("smoke"));
+        force_smoke_failure(opts, &mut smoke);
+        if !smoke.passed {
+            let why = smoke.failure.clone().unwrap_or_else(|| "it did not pass".into());
+            let f = OFail { step: "smoke_test", message: format!("The build {to} did not pass the start-up test. {why}"), coded: Coded::new(Code::UpdateSmokeFailed).with("build", to.clone()).with("detail", why), smoke: Some(smoke) };
+            return self.failed_other(current, Some(target), f, t0, Some(log_dir));
+        }
+        let (new_dir, old_dir) = (active::dir_name(existing), active::dir_name(current));
+        if let Err(e) = active::write(&self.lib, engine, &new_dir, Some(&old_dir), &format!("update {from} -> {to} (already in the library)")) {
+            let f = OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The active build could not be changed: {e}."));
+            return self.failed_other(current, Some(target), f, t0, Some(log_dir));
+        }
+        let derived = self.derived_after(current, existing, target);
+        UpdateReport {
+            engine,
+            outcome: UpdateOutcome::SwitchedToExisting,
+            from: Some(from.clone()),
+            to: Some(to.clone()),
+            backend: Some(existing.build.backend),
+            active_version: Some(to.clone()),
+            previous_build: Some(old_dir),
+            message: format!("{} {to} was already in the library; it passed the start-up test and is now active. {from} is kept.", engine.label()),
+            result: Coded::new(Code::UpdateSwitched).with("engine", engine.label()).with("to", to).with("from", from).with("removed", 0).with("reclaimed", 0u64),
+            failed_step: None,
+            smoke: Some(smoke),
+            downloaded_bytes: 0,
+            metadata_via: Some(target.metadata_via.clone()),
+            checksum_trust: None,
+            pruned: vec![],
+            reclaimed_bytes: 0,
+            derived,
+            log_dir: Some(log_dir),
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        }
+    }
+
+    fn failed_other(&self, current: &InstalledBuild, target: Option<&EngineTarget>, f: OFail, t0: Instant, log_dir: Option<PathBuf>) -> UpdateReport {
+        let engine = current.build.engine;
+        let old = current.build.version.clone();
+        UpdateReport {
+            engine,
+            outcome: UpdateOutcome::Failed,
+            from: Some(old.clone()),
+            to: target.map(|t| t.version.clone()),
+            backend: Some(current.build.backend),
+            active_version: Some(old.clone()),
+            previous_build: active::read(&self.lib, engine).and_then(|p| p.previous),
+            message: format!("{} Your current {} {old} is still active and unchanged.", f.message, engine.label()),
+            result: f.coded,
+            failed_step: Some(f.step.into()),
+            smoke: f.smoke,
+            downloaded_bytes: 0,
+            metadata_via: target.map(|t| t.metadata_via.clone()),
+            checksum_trust: target.map(|t| t.checksum_trust()),
+            pruned: vec![],
+            reclaimed_bytes: 0,
+            derived: None,
+            log_dir,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+        }
+    }
+
+    fn run_update_other(&self, current: &InstalledBuild, target: &EngineTarget, opts: &UpdateOptions, sink: &dyn Progress, log_dir: &Path) -> std::result::Result<UpdateReport, UpdateOtherError> {
+        let engine = target.engine;
+        let cancelled = || sink.cancelled();
+        let from = current.build.version.clone();
+        let old_dir = active::dir_name(current);
+        let total = target.download_bytes();
+        std::fs::create_dir_all(self.lib.root()).map_err(|e| OFail::new("download", Coded::new(Code::UpdateLibraryUnusable).with("detail", e.to_string()), format!("The library folder cannot be used: {e}.")))?;
+        let free = fs4::available_space(self.lib.root()).unwrap_or(u64::MAX);
+        let need = total.saturating_mul(2) + (400 << 20);
+        if free < need {
+            return Err(OFail::new("download", Coded::new(Code::UpdateNoSpace).with("needed", need).with("free", free), format!("There is not enough free disk space for the update: {} needed, {} free on the library drive.", gb(need), gb(free))).into());
+        }
+        let budget = self.budget().map_err(|e| OFail::new("download", e.coded(), e.to_string()))?;
+        if let Some(b) = &budget {
+            if let Err(e) = b.check(&format!("update {} to {}", engine.label(), target.version), total.saturating_mul(2)) {
+                return Err(OFail::new("download", e.coded(), e.to_string()).into());
+            }
+        }
+        let parent = self.lib.engines_dir(engine);
+        std::fs::create_dir_all(&parent).at(&parent).map_err(|e| OFail::new("unpack", Coded::new(Code::UpdateLibraryUnusable).with("detail", e.to_string()), e.to_string()))?;
+        let to_ref = BuildRef { engine, version: String::new(), backend: target.backend };
+        // downloads, each checked here again whatever the downloader did
+        let mut downloaded = 0u64;
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for f in &target.files {
+            if cancelled() {
+                return Err(UpdateOtherError::Cancelled);
+            }
+            let path = self.lib.downloads_dir().join(&f.name);
+            let sha = f.sha256.clone().unwrap_or_default();
+            step(sink, "download", format!("{} ({})", f.name, gb(f.size)));
+            match self.dl.download(&DownloadRequest { urls: self.gh.download_urls(&f.url), dest: path.clone(), expected_sha256: sha.clone(), expected_size: f.size }, sink) {
+                Ok(()) => {}
+                Err(Error::Cancelled) => return Err(UpdateOtherError::Cancelled),
+                Err(Error::HashMismatch { .. }) => {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(OFail::new("download", Coded::new(Code::UpdateDownloadDamaged).with("name", f.name.clone()), format!("The downloaded file {} did not match the checksum (it was damaged or changed on the way), so it was thrown away.", f.name)).into());
+                }
+                Err(e) => return Err(OFail::new("download", Coded::new(Code::UpdateDownloadFailed).with("name", f.name.clone()).with("detail", plain_error(&e)), format!("Downloading {} failed: {}", f.name, plain_error(&e))).into()),
+            }
+            step(sink, "verify", format!("checking {}", f.name));
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if size != f.size || sha256_file(&path).unwrap_or_default() != sha {
+                let _ = std::fs::remove_file(&path);
+                return Err(OFail::new("verify", Coded::new(Code::UpdateVerifyFailed).with("name", f.name.clone()), format!("The downloaded file {} failed the check against the checksum, so it was thrown away.", f.name)).into());
+            }
+            downloaded += size;
+            paths.push(path);
+        }
+        if cancelled() {
+            return Err(UpdateOtherError::Cancelled);
+        }
+        // unpack beside the old build
+        let staging = parent.join(format!(".installing-{}", crate::library::utc_compact(SystemTime::now())));
+        if staging.exists() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+        std::fs::create_dir_all(&staging).map_err(|e| OFail::new("unpack", Coded::new(Code::UpdateStagingFailed).path("path", &staging).with("detail", e.to_string()), format!("Could not create {}: {e}.", staging.display())))?;
+        let cleanup = |staging: &Path| {
+            let _ = std::fs::remove_dir_all(staging);
+        };
+        let built = match engine {
+            EngineId::Strata => self.assemble_strata(current, target, &paths, &staging, budget.as_ref(), sink),
+            EngineId::Polystrata => self.assemble_poly(current, target, &paths, &staging, budget.as_ref(), sink),
+            _ => self.assemble_basalt(current, target, &paths, &staging, budget.as_ref(), sink),
+        };
+        let (meta, mut derived) = match built {
+            Ok(x) => x,
+            Err(f) => {
+                cleanup(&staging);
+                return Err(f.into());
+            }
+        };
+        let to_ref = BuildRef { version: meta.build.version.clone(), ..to_ref };
+        let dest = self.lib.build_dir(engine, &to_ref.dir_name());
+        if dest.exists() {
+            cleanup(&staging);
+            return Err(OFail::new(
+                "switch",
+                Coded::new(Code::UpdateSwitchFailed).with("detail", format!("{} is already in the library", to_ref.dir_name())),
+                format!("{} is already in the library, but it is not the active build and Plinth will not reuse it without checking it again. Remove that folder, or switch back to it by hand.", to_ref.dir_name()),
+            )
+            .into());
+        }
+        if let Err(e) = engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded) {
+            cleanup(&staging);
+            return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The new build could not be recorded: {e}.")).into());
+        }
+        let staged = match engine_build::installed_from(&staging) {
+            Some(b) => b,
+            None => {
+                cleanup(&staging);
+                return Err(OFail::new("unpack", Coded::new(Code::UpdateNoServer).with("file", meta.server_exe_rel.to_string_lossy().to_string()), format!("The download does not contain {}.", meta.server_exe_rel.display())).into());
+            }
+        };
+        // the prepared files again, now with the new build in hand (it is the answer that counts)
+        if let Some(d) = self.derived_after(current, &staged, target) {
+            derived = Some(d);
+        }
+        let record = UpdateRecord {
+            engine,
+            version: meta.build.version.clone(),
+            release_tag: target.release_tag.clone(),
+            files: target.files.clone(),
+            metadata_via: target.metadata_via.clone(),
+            installed_at: crate::library::utc_iso(SystemTime::now()),
+            derived: derived.clone(),
+        };
+        let _ = std::fs::write(staging.join(UPDATE_RECORD), serde_json::to_vec_pretty(&record).unwrap_or_default());
+        if cancelled() {
+            cleanup(&staging);
+            return Err(UpdateOtherError::Cancelled);
+        }
+        // start-up test, from the new folder
+        step(sink, "smoke_test", format!("starting {} {} to check it", engine.label(), target.version));
+        let mut smoke_report = self.smoke_other(&staged, target, &log_dir.join("smoke"));
+        force_smoke_failure(opts, &mut smoke_report);
+        if !smoke_report.passed {
+            let why = smoke_report.failure.clone().unwrap_or_else(|| "it did not pass".into());
+            cleanup(&staging);
+            return Err(OFail { step: "smoke_test", message: format!("The new build {} did not pass the start-up test. {why}", target.version), coded: Coded::new(Code::UpdateSmokeFailed).with("build", target.version.clone()).with("detail", why), smoke: Some(smoke_report) }.into());
+        }
+        // switch
+        step(sink, "switch", format!("making {} the active build", to_ref.dir_name()));
+        if let Err(e) = rename_with_retry(&staging, &dest) {
+            cleanup(&staging);
+            return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The new build could not be put in place: {e}.")).into());
+        }
+        let new_dir = to_ref.dir_name();
+        let note = format!("update {from} -> {}", target.version);
+        if let Err(e) = active::write(&self.lib, engine, &new_dir, Some(&old_dir), &note) {
+            return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The active build could not be changed: {e}.")).into());
+        }
+        for p in &paths {
+            let _ = std::fs::remove_file(p);
+        }
+        let kept = match derived.as_ref().map(|d| d.status) {
+            Some(CompatStatus::NeedsConversion | CompatStatus::NeedsConversionRequant) => format!(" Your converted files do not work with it, so a model keeps using {from} until you convert."),
+            _ => String::new(),
+        };
+        Ok(UpdateReport {
+            engine,
+            outcome: UpdateOutcome::Updated,
+            from: Some(from.clone()),
+            to: Some(meta.build.version.clone()),
+            backend: Some(target.backend),
+            active_version: Some(meta.build.version.clone()),
+            previous_build: Some(old_dir),
+            message: format!("{} is now {} (release {}; was {from}). It passed the start-up test (version and files; no model was loaded). {from} is kept; `rollback` switches back.{kept}", engine.label(), meta.build.version, target.release_tag),
+            result: Coded::new(Code::UpdateUpdated)
+                .with("engine", engine.label())
+                .with("from", from)
+                .with("to", meta.build.version.clone())
+                .with("with_model", false)
+                .with("removed", 0)
+                .with("reclaimed", 0u64)
+                .with("unverified", false),
+            failed_step: None,
+            smoke: Some(smoke_report),
+            downloaded_bytes: downloaded,
+            metadata_via: Some(target.metadata_via.clone()),
+            checksum_trust: Some(target.checksum_trust()),
+            pruned: vec![],
+            reclaimed_bytes: 0,
+            derived,
+            log_dir: None,
+            elapsed_ms: 0,
+        })
+    }
+
+    // ---- assembling the new build -----------------------------------------------------------------
+
+    fn unpack_error(name: &str, e: impl std::fmt::Display) -> OFail {
+        OFail::new("unpack", Coded::new(Code::UpdateUnpackFailed).with("name", name.to_string()).with("detail", e.to_string()), format!("The file {name} could not be unpacked: {e}."))
+    }
+
+    /// Strata: the control bundle becomes a library component (its own Python), the engine package the build folder.
+    fn assemble_strata(&self, current: &InstalledBuild, t: &EngineTarget, paths: &[PathBuf], staging: &Path, budget: Option<&plinth_runtime::budget::Budget>, sink: &dyn Progress) -> std::result::Result<(BuildMeta, Option<DerivedCompat>), OFail> {
+        let pos = |prefix: &str| t.files.iter().position(|f| f.name.starts_with(prefix));
+        let (Some(ei), Some(ci), Some(mi)) = (pos("strata-q4-lite-"), pos("strata-control-"), pos("make_profile")) else {
+            return Err(OFail::new("lookup", Coded::new(Code::UpdateLookupFailed).with("detail", "the release lacks a file".to_string()), "The Strata release lacks the engine or the control bundle."));
+        };
+        let ctl_name = &t.files[ci].name;
+        let ctl_id = ctl_name.trim_end_matches(".zip").split("-windows").next().unwrap_or(ctl_name).to_string();
+        let ctl_dir = self.lib.root().join("components").join(&ctl_id);
+        if !ctl_dir.join("component.json").is_file() {
+            let partial = PathBuf::from(format!("{}.partial", ctl_dir.display()));
+            let _ = std::fs::remove_dir_all(&partial);
+            std::fs::create_dir_all(&partial).map_err(|e| Self::unpack_error(ctl_name, e))?;
+            let r = (|| -> std::result::Result<(), OFail> {
+                step(sink, "unpack", ctl_name.clone());
+                extract::extract_zip(&paths[ci], &partial, &|n| Some(PathBuf::from(n)), "unpack strata-control", sink, budget).map_err(|e| Self::unpack_error(ctl_name, e))?;
+                for need in ["python/python.exe", "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py", "BUNDLE.json"] {
+                    if !partial.join(need).is_file() {
+                        return Err(Self::unpack_error(ctl_name, format!("the bundle has no {need}")));
+                    }
+                }
+                std::fs::copy(&paths[mi], partial.join("tools").join("make_profile.py")).map_err(|e| Self::unpack_error(&t.files[mi].name, e))?;
+                let receipt = serde_json::json!({ "component": ctl_id, "assets": [{"name": ctl_name, "size": t.files[ci].size, "sha256": t.files[ci].sha256}], "installed_at": crate::library::utc_iso(SystemTime::now()) });
+                std::fs::write(partial.join("component.json"), serde_json::to_vec_pretty(&receipt).unwrap_or_default()).map_err(|e| Self::unpack_error(ctl_name, e))?;
+                if ctl_dir.exists() {
+                    std::fs::remove_dir_all(&ctl_dir).map_err(|e| Self::unpack_error(ctl_name, e))?;
+                }
+                std::fs::rename(&partial, &ctl_dir).map_err(|e| Self::unpack_error(ctl_name, e))
+            })();
+            if let Err(f) = r {
+                let _ = std::fs::remove_dir_all(&partial);
+                return Err(f);
+            }
+        }
+        let ename = &t.files[ei].name;
+        step(sink, "unpack", ename.clone());
+        extract::extract_tar_gz(&paths[ei], staging, "unpack strata engine", sink, budget).map_err(|e| Self::unpack_error(ename, e))?;
+        let info = crate::strata::detect_engine(staging).ok_or_else(|| {
+            OFail::new(
+                "unpack",
+                Coded::new(Code::UpdateUnpackFailed).with("name", ename.clone()).with("detail", "its executables do not match its own engine-component.json".to_string()),
+                "The downloaded Strata engine folder does not match its own engine-component.json (size or SHA-256 of an executable); it was not installed.",
+            )
+        })?;
+        if info.version != t.version {
+            return Err(OFail::new(
+                "unpack",
+                Coded::new(Code::UpdateUnpackFailed).with("name", ename.clone()).with("detail", format!("it is version {}, not {}", info.version, t.version)),
+                format!("The Strata engine package says it is version {}, not the {} the release lists; it was not installed.", info.version, t.version),
+            ));
+        }
+        let rel = |p: &Path| p.strip_prefix(self.lib.root()).map(Path::to_path_buf).unwrap_or_else(|_| p.to_path_buf());
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Strata, version: info.version, backend: Backend::Cuda13 },
+            commit: info.commit,
+            server_exe_rel: PathBuf::from("strata-q4-lite.exe"),
+            linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
+            external_components: vec![],
+            library_components: vec![("python".into(), rel(&ctl_dir.join("python").join("python.exe"))), ("control_dir".into(), rel(&ctl_dir)), ("release_json".into(), rel(&ctl_dir.join("BUNDLE.json")))],
+            imported_from: PathBuf::new(),
+        };
+        // Files converted for the old build keep their identity when the new bundle has the very same conversion tools.
+        let derived = self.strata_identity(current, &ctl_dir, staging);
+        Ok((meta, derived))
+    }
+
+    /// Compares the conversion tools of the new control bundle with the old build's; when they are the same files, the new
+    /// build takes over the old build's `strata-control <version>` identity (written beside `engine.json`).
+    fn strata_identity(&self, current: &InstalledBuild, new_ctl: &Path, staging: &Path) -> Option<DerivedCompat> {
+        let old = PyEnv::from_build(current).ok()?;
+        let names: Vec<&str> = CONVERSION_TOOLS.to_vec();
+        let (a, b) = (control::tool_shas(&old.control_dir, &names).ok()?, control::tool_shas(new_ctl, &names).ok()?);
+        if a != b {
+            return None;
+        }
+        let old_version = crate::strata::StrataAdapter::control_version_of(current).ok()?;
+        let _ = std::fs::write(staging.join(IDENTITY_FILE), serde_json::to_vec_pretty(&serde_json::json!({ "control_version": old_version })).unwrap_or_default());
+        None
+    }
+
+    /// PolyStrata: the zip holds the executables and `BUILD.json`; the CUDA libraries and the control source stay the old build's.
+    fn assemble_poly(&self, current: &InstalledBuild, t: &EngineTarget, paths: &[PathBuf], staging: &Path, budget: Option<&plinth_runtime::budget::Budget>, sink: &dyn Progress) -> std::result::Result<(BuildMeta, Option<DerivedCompat>), OFail> {
+        let name = &t.files[0].name;
+        step(sink, "unpack", name.clone());
+        extract::extract_zip(&paths[0], staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", sink, budget).map_err(|e| Self::unpack_error(name, e))?;
+        let build: Value = std::fs::read(staging.join("BUILD.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| Self::unpack_error(name, "no BUILD.json"))?;
+        if !staging.join("strata-poly.exe").is_file() {
+            return Err(OFail::new("unpack", Coded::new(Code::UpdateNoServer).with("file", "strata-poly.exe"), "The download does not contain strata-poly.exe."));
+        }
+        if !build.get("cuda").and_then(Value::as_str).is_some_and(|c| c.starts_with("13")) {
+            return Err(Self::unpack_error(name, "it is not a CUDA 13 build"));
+        }
+        let version = build.get("version").and_then(Value::as_str).unwrap_or("").to_string();
+        let src = build.get("src").and_then(Value::as_str).map(str::to_string);
+        if version.is_empty() {
+            return Err(Self::unpack_error(name, "BUILD.json has no version"));
+        }
+        // the CUDA libraries the old build runs with (checked when it was installed or imported), by hard link
+        let cuda_from: PathBuf = if poly_dlls_in(&current.root) { current.root.clone() } else if let Some(c) = ready_poly_cuda(&self.lib) { c } else {
+            return Err(OFail::new(
+                "unpack",
+                Coded::new(Code::UpdateUnpackFailed).with("name", name.clone()).with("detail", "the CUDA libraries are missing".to_string()),
+                "The installed PolyStrata build has no CUDA 13 libraries to reuse, and the new package does not carry them. Install PolyStrata again with `plinth engine install` first.",
+            ));
+        };
+        for d in POLY_CUDA_DLLS {
+            link_or_copy(&cuda_from.join(d), &staging.join(d)).map_err(|e| Self::unpack_error(d, e))?;
+        }
+        let label = match &src {
+            Some(s) if !s.is_empty() => format!("{version}+{}", &s[..s.len().min(8)]),
+            _ => version,
+        };
+        let (library_components, external_components) = self.carry_components(current, &["python", "control_dir"]);
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Polystrata, version: label, backend: Backend::Cuda13 },
+            commit: src,
+            server_exe_rel: PathBuf::from("strata-poly.exe"),
+            linked_components: vec![],
+            external_components,
+            library_components,
+            imported_from: PathBuf::new(),
+        };
+        Ok((meta, None))
+    }
+
+    /// Basalt: the release unpacks as it is (`bin`, `serve`, `tools`, `data`); the CUDA libraries, the converter and Python are the old build's.
+    fn assemble_basalt(&self, current: &InstalledBuild, t: &EngineTarget, paths: &[PathBuf], staging: &Path, budget: Option<&plinth_runtime::budget::Budget>, sink: &dyn Progress) -> std::result::Result<(BuildMeta, Option<DerivedCompat>), OFail> {
+        let name = &t.files[0].name;
+        step(sink, "unpack", name.clone());
+        let strip = |n: &str| -> Option<PathBuf> { n.split_once('/').map(|(_, rest)| rest).filter(|r| !r.is_empty()).map(PathBuf::from) };
+        extract::extract_zip(&paths[0], staging, &strip, "unpack basalt", sink, budget).map_err(|e| Self::unpack_error(name, e))?;
+        if !staging.join("bin").join("basalt.exe").is_file() {
+            return Err(OFail::new("unpack", Coded::new(Code::UpdateNoServer).with("file", "bin/basalt.exe"), "The download does not contain bin/basalt.exe."));
+        }
+        let missing = |what: &str| OFail::new("unpack", Coded::new(Code::UpdateUnpackFailed).with("name", name.clone()).with("detail", format!("the installed Basalt build has no {what} to reuse")), format!("The installed Basalt build has no {what} to reuse. Install Basalt again with `plinth engine install` first."));
+        let runtime = current.components.get("runtime_dir").filter(|p| p.is_dir()).cloned().ok_or_else(|| missing("CUDA runtime folder"))?;
+        // a release Plinth has the converter for brings its own (v0.7.0); any other release keeps the old build's converter
+        let converter = crate::install::basalt_converter_for(&self.lib, &t.version)
+            .filter(|p| p.is_dir())
+            .or_else(|| current.components.get("converter_dir").filter(|p| p.is_dir()).cloned())
+            .ok_or_else(|| missing("converter folder"))?;
+        link_tree(&runtime, &staging.join("runtime")).map_err(|e| Self::unpack_error("runtime", e))?;
+        link_tree(&converter, &staging.join("converter")).map_err(|e| Self::unpack_error("converter", e))?;
+        let (library_components, external_components) = self.carry_components(current, &["python"]);
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Basalt, version: t.version.clone(), backend: Backend::Cuda13 },
+            commit: None,
+            server_exe_rel: PathBuf::from("bin/basalt.exe"),
+            linked_components: vec![("runtime_dir".into(), "runtime".into()), ("converter_dir".into(), "converter".into())],
+            external_components,
+            library_components,
+            imported_from: PathBuf::new(),
+        };
+        Ok((meta, None))
+    }
+
+    /// The listed components of `current`, as library-relative or absolute entries for `engine.json`.
+    fn carry_components(&self, current: &InstalledBuild, keys: &[&str]) -> (Vec<(String, PathBuf)>, Vec<(String, PathBuf)>) {
+        let (mut lib, mut ext) = (Vec::new(), Vec::new());
+        for k in keys {
+            if let Some(p) = current.components.get(*k) {
+                match p.strip_prefix(self.lib.root()) {
+                    Ok(r) => lib.push((k.to_string(), r.to_path_buf())),
+                    Err(_) => ext.push((k.to_string(), p.clone())),
+                }
+            }
+        }
+        (lib, ext)
+    }
+
+    /// What the new build does to the files prepared for the old one, now that it is unpacked.
+    fn derived_after(&self, current: &InstalledBuild, staged: &InstalledBuild, t: &EngineTarget) -> Option<DerivedCompat> {
+        match t.engine {
+            EngineId::Strata => {
+                let ad = crate::strata::StrataAdapter::new(self.lib.clone());
+                if !ad.gguf_status(current).is_ok_and(|(_, s)| s.usable()) {
+                    return Some(DerivedCompat::new(CompatStatus::NothingPrepared, "gguf", "No converted Strata files existed for the old build, so nothing became unusable."));
+                }
+                Some(if ad.gguf_status(staged).is_ok_and(|(_, s)| s.usable()) {
+                    DerivedCompat::new(CompatStatus::Compatible, "gguf", "Your converted Strata files are made by the same tools in the new control bundle, so they keep working.")
+                } else {
+                    DerivedCompat::new(
+                        CompatStatus::NeedsConversion,
+                        "gguf",
+                        "The new control bundle has different conversion tools, so your converted Strata files (about 25 GB) do not work with the new build. A model keeps using the old build until you convert, which takes about an hour; Plinth did not start it.",
+                    )
+                })
+            }
+            EngineId::Polystrata => {
+                let ad = crate::polystrata::PolyStrataAdapter::new(self.lib.clone());
+                Some(if ad.tokenizer_status(current).is_ok_and(|(_, s)| s.usable()) {
+                    DerivedCompat::new(CompatStatus::SmallRebuild, "tokenizer", "PolyStrata's converted tokenizer (14 MB) is made again at the next start (a few seconds).")
+                } else {
+                    DerivedCompat::new(CompatStatus::NothingPrepared, "tokenizer", "Nothing was converted for the old PolyStrata build.")
+                })
+            }
+            EngineId::Basalt => {
+                if let Some(g) = crate::basalt::pinned_layer_groups_problem(&staged.build.version) {
+                    return Some(cannot_run_compat(&staged.build.version, g));
+                }
+                let ad = crate::basalt::BasaltAdapter::new(self.lib.clone());
+                let Ok((dir, st)) = ad.pack_status(current) else { return Some(DerivedCompat::new(CompatStatus::NothingPrepared, "pack", "No converted Basalt pack existed for the old build.")) };
+                let Some(pack) = st.usable().then(|| crate::basalt::find_pack(&dir)).flatten() else { return Some(DerivedCompat::new(CompatStatus::NothingPrepared, "pack", "No converted Basalt pack existed for the old build.")) };
+                if current.build.version != staged.build.version {
+                    return Some(pack_made_by_compat(&current.build.version, &staged.build.version));
+                }
+                let fresh = ad.pack_status(staged).is_ok_and(|(_, s)| s.usable());
+                let pack_v = crate::basalt::pack_format_version(&pack);
+                let build_v = crate::basalt::build_format_version(staged);
+                Some(match (fresh, pack_v, build_v) {
+                    (true, Some(p), Some(b)) => pack_compat(p, b),
+                    _ => DerivedCompat::new(CompatStatus::Unknown, "pack", "Could not tell from the pack's header and the new build's tools whether your converted Basalt pack keeps working; a model keeps using the old build."),
+                })
+            }
+            EngineId::LlamaCpp => None,
+        }
+    }
+
+    // ---- the start-up test ------------------------------------------------------------------------
+
+    fn smoke_other(&self, b: &InstalledBuild, t: &EngineTarget, log_dir: &Path) -> SmokeReport {
+        let t0 = Instant::now();
+        let _ = std::fs::create_dir_all(log_dir);
+        let mut steps: Vec<SmokeStep> = Vec::new();
+        let mut version_line = None;
+        let mut failure: Option<String> = None;
+        let mut path_extra: Vec<PathBuf> = vec![b.bin_dir.clone()];
+        if let Some(py) = b.components.get("python").and_then(|p| p.parent()) {
+            path_extra.push(py.to_path_buf());
+        }
+        if let Some(rt) = b.components.get("runtime_dir") {
+            path_extra.push(rt.clone());
+        }
+        let mut run = |name: &str, exe: &Path, args: &[&str], expect: &dyn Fn(i32, &str) -> std::result::Result<(), String>| {
+            let r = run_probe(exe, args, &path_extra, log_dir, name);
+            let (ok, detail) = match r {
+                Ok((code, out)) => match expect(code, &out) {
+                    Ok(()) => (true, one_line(&out)),
+                    Err(why) => (false, why),
+                },
+                Err(e) => (false, e),
+            };
+            if !ok && failure.is_none() {
+                failure = Some(format!("{name}: {detail}"));
+            }
+            if ok && version_line.is_none() {
+                version_line = Some(detail.clone());
+            }
+            steps.push(SmokeStep { name: name.to_string(), ok, detail });
+        };
+        match t.engine {
+            EngineId::Strata => {
+                run("version", &b.server_exe, &["--version"], &|code, out| if code == 0 && out.contains(&t.version) { Ok(()) } else { Err(format!("it said {:?} (exit {code}), not version {}", one_line(out), t.version)) });
+                if let Some(py) = b.components.get("python") {
+                    run("python", py, &["-c", "import sys; print(sys.version_info[0])"], &|code, out| if code == 0 && out.trim() == "3" { Ok(()) } else { Err(format!("the control server's Python did not start (exit {code})")) });
+                }
+                let server = b.components.get("control_dir").map(|d| d.join("serve").join("server.py"));
+                let ok = server.as_ref().is_some_and(|p| p.is_file());
+                steps.push(SmokeStep { name: "control".into(), ok, detail: server.map(|p| p.display().to_string()).unwrap_or_default() });
+                if !ok && failure.is_none() {
+                    failure = Some("control server: serve/server.py is missing".into());
+                }
+            }
+            EngineId::Polystrata => {
+                let vision = b.root.join("strata-vision.exe");
+                run("vision", &vision, &["--version"], &|code, _| if code == 0 { Ok(()) } else { Err(format!("strata-vision did not start (exit {code})")) });
+                run("engine", &b.server_exe, &["--help"], &|_, out| if out.contains("usage: strata-poly") { Ok(()) } else { Err(format!("strata-poly did not print its usage: {:?}", one_line(out))) });
+            }
+            _ => {
+                run("flags", &b.server_exe, &["--list-flags"], &|code, out| if code == 0 && !out.trim().is_empty() { Ok(()) } else { Err(format!("basalt did not list its flags (exit {code})")) });
+            }
+        }
+        SmokeReport {
+            passed: failure.is_none(),
+            kind: SmokeKind::VersionAndHealth,
+            version_line,
+            model: None,
+            steps,
+            failure_code: failure.as_ref().map(|f| Coded::new(Code::UpdateSmokeFailed).with("build", t.version.clone()).with("detail", f.clone())),
+            failure,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            log_dir: log_dir.to_path_buf(),
+        }
+    }
+
+    // ---- rollback ---------------------------------------------------------------------------------
+
+    pub(crate) fn rollback_other(&self, engine: EngineId, engine_running: bool) -> Result<RollbackReport> {
+        let list = engine_build::installed_builds(&self.lib, engine);
+        let current = list.first().ok_or(Error::NoBuild { engine: engine.label().into() })?;
+        let prev_name = active::read(&self.lib, engine)
+            .and_then(|p| p.previous)
+            .ok_or_else(|| Error::Unsupported(format!("There is no earlier {} build to go back to: it has not been updated by Plinth.", engine.label())))?;
+        let prev = list.iter().find(|b| active::dir_name(b) == prev_name).ok_or_else(|| Error::Unsupported(format!("The earlier build {prev_name} is no longer in the library, so there is nothing to go back to.")))?;
+        if engine_running || crate::update::apply::exe_in_use(&current.server_exe) {
+            return Err(Error::AlreadyRunning { id: format!("{} {}", engine.label(), current.build.version) });
+        }
+        let probe = EngineTarget {
+            engine,
+            version: prev.build.version.clone(),
+            release_tag: String::new(),
+            notes_url: String::new(),
+            published_at: None,
+            notes: None,
+            files: vec![],
+            backend: prev.build.backend,
+            other_gpus: None,
+            metadata_via: String::new(),
+            origin: FetchOrigin::Cache,
+            note: None,
+            repo: "",
+        };
+        // one folder per call: two rollbacks in one process (tests, or two engines) must not clean up under each other
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!("plinth-rollback-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let report = self.smoke_other(prev, &probe, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        if !report.passed {
+            return Err(Error::Unsupported(format!(
+                "The earlier build {} does not start any more ({}), so Plinth stayed on {}.",
+                prev.build.version,
+                report.failure.unwrap_or_default(),
+                current.build.version
+            )));
+        }
+        let cur_dir = active::dir_name(current);
+        let note = format!("rollback {} -> {}", current.build.version, prev.build.version);
+        active::write(&self.lib, engine, &prev_name, Some(&cur_dir), &note)?;
+        Ok(RollbackReport {
+            engine,
+            from: current.build.version.clone(),
+            to: prev.build.version.clone(),
+            message: format!("{} is back on {} (was {}). {} stays in the library.", engine.label(), prev.build.version, current.build.version, current.build.version),
+            result: Coded::new(Code::UpdateRolledBack).with("engine", engine.label()).with("from", current.build.version.clone()).with("to", prev.build.version.clone()),
+        })
+    }
+}
+
+// ---- helpers --------------------------------------------------------------------------------
+
+/// Renames a folder that was just filled and run from. Windows refuses (access denied) while a virus scanner or the indexer still
+/// has a handle on one of its files, which passes within a few seconds.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for i in 0..20 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5) || e.raw_os_error() == Some(32) => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(250 + 250 * i.min(6)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.expect("at least one attempt"))
+}
+
+/// Is `b` the build an update to `t` would make? (The update record names the release; a build put in by hand or by an install
+/// is told by its version.)
+fn is_target_build(b: &InstalledBuild, t: &EngineTarget) -> bool {
+    match read_record(&b.root) {
+        Some(r) => r.release_tag == t.release_tag,
+        None => t.engine != EngineId::Polystrata && b.build.version == t.version,
+    }
+}
+
+/// For the proof: makes the start-up test of an update fail, to show that the old build stays active.
+fn force_smoke_failure(opts: &UpdateOptions, report: &mut SmokeReport) {
+    if opts.test_fail_smoke {
+        report.passed = false;
+        report.failure = Some("start-up test: failed on purpose (--test-fail-smoke)".into());
+    }
+}
+
+/// The tool scripts whose content makes the converted Strata files (the conversion of `strata_tokenizer.py` is part of both routes).
+const CONVERSION_TOOLS: &[&str] = &["qwen4_split_gguf.py", "iq_pack.py", "strata_tokenizer.py"];
+const POLY_CUDA_DLLS: [&str; 3] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
+
+pub(crate) fn pack_compat(pack: u32, release: u32) -> DerivedCompat {
+    if pack == release {
+        DerivedCompat::new(CompatStatus::Compatible, "pack", format!("Your converted Basalt pack is format version {pack}, the version the new Basalt writes and reads, so it keeps working."))
+    } else {
+        DerivedCompat::new(
+            CompatStatus::NeedsConversion,
+            "pack",
+            format!("Your converted Basalt pack is format version {pack}, and the new Basalt uses version {release}. The pack (about 37 GB) would have to be converted again, which takes about an hour. Plinth never does that by itself: a model keeps using the old build until you convert."),
+        )
+    }
+}
+
+/// The converted pack was made by `made_by`, and `release` is another Basalt version. The pack's stamp names the version that made it
+/// (with the converter files and the settings), and a build uses only its own version's pack: the file format version is the same
+/// in v0.6.2 and v0.7.0, and v0.7.0 still refuses the pack v0.6.2 made. So the pack has to be converted again for the new build.
+/// The card for a build that cannot take the model file at all: said before the download, and no conversion is offered.
+pub(crate) fn cannot_run_compat(release: &str, g: crate::basalt::LayerGroups) -> DerivedCompat {
+    DerivedCompat::new(CompatStatus::CannotRun, "pack", format!("{} Your model keeps using the old build.", crate::basalt::layer_groups_sentence(release, g)))
+}
+
+pub(crate) fn pack_made_by_compat(made_by: &str, release: &str) -> DerivedCompat {
+    if crate::basalt::requant_for_pinned(release) {
+        return DerivedCompat::new(
+            CompatStatus::NeedsConversionRequant,
+            "pack",
+            format!("Your converted Basalt pack was made by Basalt {made_by}, and Basalt {release} cannot be shown to read it. It also has no fast kernel for the Q6_K down experts of layers 16 to 39 of your model file, so converting for {release} first re-encodes those 24 tensors as Q8_0 into a side file of about 7 GB (the pack grows by about 1.5 GB to about 38 GB; the side file is deleted when the pack has passed its checks). That takes about 10 minutes (4 minutes on the test PC) and about 45 GB of disk space at the peak. Plinth never does that by itself: a model keeps using the old build until you convert."),
+        );
+    }
+    DerivedCompat::new(
+        CompatStatus::NeedsConversion,
+        "pack",
+        format!("Your converted Basalt pack was made by Basalt {made_by} (its stamp records that version, the converter files and the settings). Basalt {release} cannot be shown to read it: the file format version can be the same and a newer Basalt can still refuse a pack an older one made. The pack (about 37 GB) would have to be converted again for {release}, which takes about an hour. Plinth never does that by itself: a model keeps using the old build until you convert."),
+    )
+}
+
+fn poly_dlls_in(dir: &Path) -> bool {
+    POLY_CUDA_DLLS.iter().all(|d| dir.join(d).is_file())
+}
+
+fn ready_poly_cuda(lib: &Library) -> Option<PathBuf> {
+    let d = crate::install::component_dir(lib, crate::install::Component::PolyCuda);
+    (crate::install::component_ready(lib, crate::install::Component::PolyCuda) && poly_dlls_in(&d)).then_some(d)
+}
+
+/// Hard-links `from` to `to`; copies when the files are on different drives.
+fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        std::fs::remove_file(to)?;
+    }
+    if std::fs::hard_link(from, to).is_err() {
+        std::fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn link_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)?.flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type()?.is_dir() {
+            link_tree(&src, &dst)?;
+        } else {
+            link_or_copy(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(b))
+}
+
+fn one_line(s: &str) -> String {
+    let l = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    l.chars().take(200).collect()
+}
+
+fn step(sink: &dyn Progress, stage: &str, message: impl Into<String>) {
+    sink.event(ProgressEvent { task: format!("update: {stage}"), done_bytes: 0, total_bytes: None, message: Some(message.into()) });
+}
+
+fn gb(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.1} GB", n as f64 / 1e9)
+    } else {
+        format!("{:.1} MB", n as f64 / 1e6)
+    }
+}
+
+/// Runs `exe args` with `extra` in front of PATH, a time limit and the output kept in `log_dir`. `(exit code, stdout then stderr)`.
+fn run_probe(exe: &Path, args: &[&str], extra: &[PathBuf], log_dir: &Path, name: &str) -> std::result::Result<(i32, String), String> {
+    if !exe.is_file() {
+        return Err(format!("{} is missing", exe.display()));
+    }
+    let mut path: Vec<PathBuf> = extra.to_vec();
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    let path = std::env::join_paths(path).map_err(|e| e.to_string())?;
+    let (so, se) = (log_dir.join(format!("{name}.stdout.log")), log_dir.join(format!("{name}.stderr.log")));
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .env("PATH", path)
+        .current_dir(exe.parent().unwrap_or(Path::new(".")))
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&so).map_err(|e| e.to_string())?)
+        .stderr(std::fs::File::create(&se).map_err(|e| e.to_string())?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("{} could not be started: {e}", exe.display()))?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} did not finish within a minute", exe.display()));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let mut out = std::fs::read_to_string(&so).unwrap_or_default();
+    out.push_str(&std::fs::read_to_string(&se).unwrap_or_default());
+    Ok((status.code().unwrap_or(-1), out))
+}
+
+/// A step of the update that went wrong: where, what to tell the window, what to tell a log.
+pub(crate) struct OFail {
+    step: &'static str,
+    message: String,
+    coded: Coded,
+    smoke: Option<SmokeReport>,
+}
+
+impl OFail {
+    fn new(step: &'static str, coded: Coded, message: impl Into<String>) -> Self {
+        Self { step, message: message.into(), coded, smoke: None }
+    }
+}
+
+enum UpdateOtherError {
+    Fail(OFail),
+    Cancelled,
+}
+
+impl From<OFail> for UpdateOtherError {
+    fn from(f: OFail) -> Self {
+        UpdateOtherError::Fail(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pack_of_the_same_format_version_keeps_working_and_another_does_not() {
+        assert_eq!(pack_compat(2, 2).status, CompatStatus::Compatible);
+        let c = pack_compat(2, 3);
+        assert_eq!(c.status, CompatStatus::NeedsConversion);
+        assert_eq!(c.conversion_bytes, Some(36_880_329_671));
+        assert_eq!(c.conversion_minutes, Some(60));
+        assert!(c.detail.contains("never does that by itself"));
+    }
+
+    #[test]
+    fn a_pack_made_by_another_basalt_version_needs_conversion_whatever_its_format_version_is() {
+        // for v0.7.x the conversion has Plinth's requantize step first, and the card says so with the bigger disk figure
+        for release in ["v0.7.0", "v0.7.1"] {
+            let c = pack_made_by_compat("v0.6.2", release);
+            assert_eq!(c.status, CompatStatus::NeedsConversionRequant, "{release}");
+            assert_eq!((c.conversion_bytes, c.conversion_minutes), (Some(BASALT_REQUANT_BYTES), Some(REQUANT_CONVERSION_MINUTES)));
+            assert!(c.detail.contains("made by Basalt v0.6.2") && c.detail.contains("Q6_K") && c.detail.contains("Q8_0") && c.detail.contains("side file") && c.detail.contains("45 GB") && c.detail.contains("10 minutes") && c.detail.contains("never does that by itself"), "{}", c.detail);
+        }
+        assert_eq!(serde_json::to_value(CompatStatus::NeedsConversionRequant).unwrap(), "needs_conversion_requant");
+        // a build that has no such check gets the plain card
+        let c = pack_made_by_compat("v0.6.2", "v0.6.3");
+        assert_eq!(c.status, CompatStatus::NeedsConversion);
+        assert_eq!((c.conversion_bytes, c.conversion_minutes), (Some(36_880_329_671), Some(60)));
+        assert!(c.detail.contains("made by Basalt v0.6.2") && c.detail.contains("37 GB") && c.detail.contains("never does that by itself"), "{}", c.detail);
+    }
+
+    #[test]
+    fn the_card_for_a_file_no_conversion_can_fix_has_its_own_status_and_no_conversion_size() {
+        let c = cannot_run_compat("v0.7.0", crate::basalt::LayerGroups { layers: 42, group: 4 });
+        assert_eq!(c.status, CompatStatus::CannotRun);
+        assert_eq!((c.conversion_bytes, c.conversion_minutes), (None, None));
+        assert!(c.detail.contains("42 layers") && c.detail.contains("multiple of 4") && c.detail.contains("keeps using the old build"), "{}", c.detail);
+        // the pinned file is not such a file: the trunk adapter makes it 40 layers, so its card is the conversion card
+        assert!(crate::basalt::pinned_layer_groups_problem("v0.7.0").is_none());
+    }
+
+    #[test]
+    fn small_rebuilds_and_unknowns_carry_their_numbers() {
+        let s = DerivedCompat::new(CompatStatus::SmallRebuild, "tokenizer", "x");
+        assert_eq!((s.conversion_bytes, s.conversion_minutes), (Some(14_000_000), Some(1)));
+        let u = DerivedCompat::new(CompatStatus::Unknown, "gguf", "x");
+        assert_eq!((u.conversion_bytes, u.conversion_minutes), (None, None));
+    }
+
+    fn strata_updater() -> (tempfile::TempDir, Updater) {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let gh = GithubClient::new(&lib, &[], None).unwrap();
+        let u = Updater::new(lib, &[], None).unwrap().with_github(gh);
+        (t, u)
+    }
+
+    const ENGINE_SHA: &str = "09c07620d847c1baa2b82956fbd83fad15fd3d1831e06f42c0945c7934c5ab10";
+    const CONTROL_SHA: &str = "dbdf09a219a4bd9268a260120a38e49bd502fc1d3633a83bb60361e9c67c46f1";
+
+    fn strata_release(tag: &str, engine_sha: &str) -> github::GhRelease {
+        let a = |name: &str, size: u64, sha: &str| github::GhAsset { name: name.into(), size, digest: Some(format!("sha256:{sha}")), browser_download_url: format!("https://github.com/Niko1221/Strata/releases/download/{tag}/{name}") };
+        github::GhRelease {
+            tag_name: tag.into(),
+            name: None,
+            html_url: format!("https://github.com/Niko1221/Strata/releases/tag/{tag}"),
+            published_at: None,
+            body: Some("The notes still say engine 0.1.74.".into()),
+            prerelease: false,
+            assets: vec![
+                a("strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", 613_451_733, engine_sha),
+                a("strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda12.tar.gz", 1_029_183_555, &"ee".repeat(32)),
+                a("strata-control-0.1.75.2-windows-x86_64.zip", 63_516_583, CONTROL_SHA),
+            ],
+        }
+    }
+
+    fn strata_feed_text() -> String {
+        let pkg = |shape: &str, variant: &str, name: &str, size: u64, sha: &str| serde_json::json!({ "shape": shape, "platform": "windows-x86_64", "variant": variant, "version": "0.1.75.1", "url": format!("releases/download/x/{name}"), "size": size, "sha256": sha });
+        serde_json::json!({
+            "shape_engines": { "packages": [
+                pkg("q8_full", "cuda13", "strata-q8-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", 5, &"aa".repeat(32)),
+                pkg("q4_lite", "cuda12", "strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda12.tar.gz", 1_029_183_555, &"ee".repeat(32)),
+                pkg("q4_lite", "cuda13", "strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", 613_451_733, ENGINE_SHA),
+            ] },
+            "control": { "packages": [ { "platform": "windows-x86_64", "version": "0.1.75.2", "url": "releases/download/x/strata-control-0.1.75.2-windows-x86_64.zip", "size": 63_516_583, "sha256": CONTROL_SHA } ] },
+        })
+        .to_string()
+    }
+
+    fn fetched(via: &str) -> github::Fetched {
+        github::Fetched { body: String::new(), origin: FetchOrigin::Network, via: via.into(), age_secs: 0, note: None }
+    }
+
+    fn installed(engine: EngineId, version: &str) -> InstalledBuild {
+        let root = PathBuf::from("X:/lib/engines").join(version);
+        InstalledBuild {
+            build: BuildRef { engine, version: version.into(), backend: Backend::Cuda13 },
+            root: root.clone(),
+            bin_dir: root.clone(),
+            server_exe: root.join("e.exe"),
+            commit: None,
+            components: Default::default(),
+            mode: InstallMode::Downloaded,
+        }
+    }
+
+    #[test]
+    fn the_strata_engine_is_the_q4_lite_cuda13_package_of_the_feed_with_the_checksums_of_the_api() {
+        let (_t, u) = strata_updater();
+        let t = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text()).unwrap();
+        assert_eq!((t.version.as_str(), t.release_tag.as_str()), ("0.1.75.1", "v0.2.28"));
+        let names: Vec<&str> = t.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", "strata-control-0.1.75.2-windows-x86_64.zip", assets::STRATA_MAKE_PROFILE.name]);
+        assert_eq!(t.files[0].sha256.as_deref(), Some(ENGINE_SHA));
+        assert_eq!((t.files[0].trust, t.files[1].trust, t.files[2].trust), (ChecksumTrust::GithubOfficial, ChecksumTrust::GithubOfficial, ChecksumTrust::Pinned));
+        assert_eq!(t.checksum_trust(), ChecksumTrust::GithubOfficial);
+        assert_eq!(t.download_bytes(), 613_451_733 + 63_516_583, "the pinned tool script is too small to count");
+        // a feed read through a mirror is only as good as the mirror
+        let m = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched("https://mirror.example/https://api.github.com"), &strata_feed_text()).unwrap();
+        assert_eq!(m.checksum_trust(), ChecksumTrust::MirrorOnly);
+    }
+
+    #[test]
+    fn a_release_that_only_changes_the_app_is_no_engine_update_and_a_newer_package_is() {
+        let (_t, u) = strata_updater();
+        let t = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text()).unwrap();
+        // the engine package inside the release is 0.1.75.1: the installed 0.1.75.1 has nothing to update, whatever the tag
+        assert!(!u.offered_is_newer(&installed(EngineId::Strata, "0.1.75.1"), &t));
+        assert!(!u.offered_is_newer(&installed(EngineId::Strata, "0.1.76"), &t));
+        assert!(u.offered_is_newer(&installed(EngineId::Strata, "0.1.74"), &t));
+    }
+
+    #[test]
+    fn a_feed_that_disagrees_with_github_about_a_file_offers_nothing() {
+        let (_t, u) = strata_updater();
+        let e = u.strata_from(&strata_release("v0.2.28", &"bb".repeat(32)), &fetched(github::DEFAULT_API), &strata_feed_text()).unwrap_err();
+        assert!(e.to_string().contains("disagree"), "{e}");
+        // a feed without the Qwen4 package for this PC
+        let no_q4 = strata_feed_text().replace("q4_lite", "q4_other");
+        let e = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &no_q4).unwrap_err();
+        assert!(e.to_string().contains("no Qwen4 engine package"), "{e}");
+    }
+
+    #[test]
+    fn polystrata_updates_by_release_and_basalt_by_version() {
+        let (_t, u) = strata_updater();
+        let poly = |tag: &str| EngineTarget {
+            engine: EngineId::Polystrata,
+            version: tag.into(),
+            release_tag: tag.into(),
+            notes_url: String::new(),
+            published_at: None,
+            notes: None,
+            files: vec![],
+            backend: Backend::Cuda13,
+            other_gpus: None,
+            metadata_via: String::new(),
+            origin: FetchOrigin::Network,
+            note: None,
+            repo: POLYSTRATA_REPO,
+        };
+        // the build installed from the pinned asset has no update record: its release is that of the pin
+        assert!(u.offered_is_newer(&installed(EngineId::Polystrata, "0.1.66"), &poly("v0.2.20-poly.11")));
+        assert!(!u.offered_is_newer(&installed(EngineId::Polystrata, "0.1.66"), &poly("v0.2.20-poly.10-hotfix")));
+        let basalt = |tag: &str| EngineTarget { engine: EngineId::Basalt, ..poly(tag) };
+        assert!(u.offered_is_newer(&installed(EngineId::Basalt, "v0.6.2"), &basalt("v0.7.0")));
+        assert!(!u.offered_is_newer(&installed(EngineId::Basalt, "v0.7.0"), &basalt("v0.7.0")));
+        assert!(!u.offered_is_newer(&installed(EngineId::Basalt, "v0.7.1"), &basalt("v0.7.0")));
+    }
+
+    #[test]
+    fn a_crashed_staging_folder_is_not_a_build_and_the_active_build_comes_first() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        for (name, v) in [("0.1.74-cuda13", "0.1.74"), ("0.1.75.1-cuda13", "0.1.75.1"), (".installing-1", "9.9.9")] {
+            let d = lib.build_dir(EngineId::Strata, name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("strata-q4-lite.exe"), b"x").unwrap();
+            std::fs::write(
+                d.join("engine.json"),
+                serde_json::json!({"engine": "strata", "version": v, "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-q4-lite.exe", "bin_dir": "", "components": {}, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"}).to_string(),
+            )
+            .unwrap();
+        }
+        let names = |lib: &Library| engine_build::installed_builds(lib, EngineId::Strata).iter().map(|b| b.build.version.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&lib), ["0.1.75.1", "0.1.74"]);
+        active::write(&lib, EngineId::Strata, "0.1.74-cuda13", Some("0.1.75.1-cuda13"), "rollback").unwrap();
+        assert_eq!(names(&lib), ["0.1.74", "0.1.75.1"]);
+    }
+
+    #[test]
+    fn names_come_from_the_end_of_a_url() {
+        assert_eq!(name_of("https://github.com/o/r/releases/download/v1/a-b.zip"), "a-b.zip");
+        assert_eq!(name_of("plain.zip"), "plain.zip");
+    }
+}

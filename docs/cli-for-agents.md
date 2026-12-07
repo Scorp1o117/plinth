@@ -1,0 +1,235 @@
+# plinth.exe for agents and scripts
+
+`plinth.exe` is meant to be driven by Claude Code, Codex, Kiro, shell scripts and people alike. This page is the
+contract: what every command prints, how it fails, what it may write, and which guards it keeps.
+
+- **No MCP server.** The CLI is the interface; the gateway it starts speaks the OpenAI and Anthropic HTTP APIs.
+- **No command reads stdin.** Nothing asks a question. A command that would need confirmation is a flag instead
+  (none needs one today; the guarded commands have `--dry-run`, and the big writes refuse by themselves).
+- **Output is English.** Text mode is for people and has not changed. Use `--json` (or `PLINTH_JSON=1`) for machines.
+
+Short version for an agent: [`skills/plinth-cli/SKILL.md`](../skills/plinth-cli/SKILL.md).
+
+## The five rules
+
+1. `--json` is a global flag, accepted by every command. `PLINTH_JSON=1` turns it on for the whole session.
+2. With `--json`, stdout is **one JSON object** with `"schema": 1`, or for commands that stay up (`run`, `serve`,
+   `gateway`, `quickstart`, `metrics live`) **one JSON object per line**, each with an `"event"` name.
+3. With `--json`, a failure prints **one JSON object on stderr** and nothing on stdout:
+   `{"schema":1,"error":{"code":"model_not_found","params":{"id":"x"},"message":"no model \"x\" in the library"}}`.
+   `code` and `params` are the stable message codes of `plinth-core`; `message` is English text for people.
+   A plain failure with no code of its own has `code` `invalid_request` and the text in `params.detail`.
+4. The exit code follows one table (below), the same for every command.
+5. In `--json` mode stderr holds only JSON lines too: `{"event":"progress"|"note",...}` while working, and the error
+   object last. Read stdout for the result, the exit code for the verdict, stderr's last line for the reason.
+
+## Exit codes
+
+| Code | Meaning |
+|---:|---|
+| 0 | done |
+| 1 | error: the command failed; with `--json` the reason is on stderr |
+| 2 | a check ran and said no: stale stamp, corrupt blob or hash mismatch, model does not fit, `--dry-run` guard refuses, a size/budget guard refuses, `engine adopt` could not confirm the files |
+| 3 | missing: no stamp, no such model, file, blob or repository, no build, nothing answers at that address |
+| 4 | refused because an engine or model is running or loading |
+| 5 | cancelled (Ctrl+C or `--cancel-after`) before the work finished |
+| 6 | engine update failed; the old build is still active |
+| 64 | usage error: unknown flag, missing argument, bad value |
+
+The table is also in `plinth --help`. Numbers are never reused for two meanings.
+
+**Changes from the earlier CLI** (scripts that checked the old numbers must follow):
+
+| Case | Before | Now |
+|---|---:|---:|
+| `engine update` failed (old build kept) | 3 | 6 |
+| `engine prepare` cancelled | 3 | 5 |
+| `engine import` found no build | 1 | 3 |
+| clap usage error (bad flag, missing argument) | 2 | 64 |
+| `engine prepare --plan-only` when a guard refuses | 0 | 2 |
+| corrupt blob, hash/size mismatch, budget or disk guard refusing a write | 1 | 2 |
+| `metrics history` with no history yet, a file or folder that does not exist | 1 | 3 |
+
+Unchanged: `stamp check` 0 fresh / 2 stale / 3 missing, `models fit` 0 fits / 2 does not, `cas` problems, engine
+update/rollback refused because something runs: 4.
+
+## Breaking change in `--json` shapes
+
+A top-level JSON array cannot carry `"schema"`, so these five commands now wrap what they printed:
+
+| Command | Before | Now |
+|---|---|---|
+| `models list` | `[...]` | `{"schema":1,"models":[...]}` |
+| `bench results` | `[...]` | `{"schema":1,"results":[...]}` |
+| `engine check-updates` | `[...]` | `{"schema":1,"engines":[...]}` |
+| `metrics history` | `[...]` | `{"schema":1,"kind":"requests"\|"resources","rows":[...]}` |
+| `hub starters` (with `--json`) | `[...]` | `{"schema":1,"picks":[...],"notes":[...]}` |
+
+Every other command that had `--json` keeps its fields and only gains `"schema": 1`. Without `--json`, `hub starters`
+still prints the bare array. The one exception to `"schema": 1` is **`hub probe`**: its report is a versioned file
+format of its own and carries `"schema": 2` (it is printed as it is, on stdout, with or without `--json`).
+
+## Command list
+
+"Writes" is what the command may put on disk. "Long" means it can take more than about ten seconds. Nothing is interactive.
+`--json` is accepted by all of them; "before" marks the ones that had it before this change.
+
+| Command | Prints with `--json` | Writes to disk | Long | Notes |
+|---|---|---|---|---|
+| `hash FILE...` | `{files:[{path,bytes,sha256,seconds}]}` | nothing | big files | streaming |
+| `cas --root R import FILE...` | `{files:[{path,sha256,bytes,status,warnings}],failed}` | hardlinks into `R` (no data copied; a copy only with `--allow-copy`), index KBs | big files | exit 1 if a file failed |
+| `cas --root R list` | `{count,apparent_bytes,blobs:[...]}` | nothing | no | |
+| `cas --root R verify [HASH]` | `{ok,checked,bytes,problems}` | nothing | re-reads blobs | exit 2 if a blob is bad |
+| `cas --root R gc [--delete]` | `{dry_run,deleted,count,bytes,items}` | deletes unreferenced blobs only with `--delete` | no | dry run by default |
+| `cas --root R materialize HASH DEST` | `{...}` | one hardlink | no | exit 3 missing blob, 2 corrupt |
+| `manifest check M` | `{ok,id,family,files}` | nothing | no | |
+| `manifest plan M --root R` | `{id,bytes_total,bytes_to_fetch,bytes_saved,present,to_fetch}` | nothing | no | |
+| `manifest register M --root R` | `{...}` | store index (KBs) | no | exit 3 if a blob is not in the store |
+| `stamp write --inputs F --dir D` | `{...}` | `build_stamp.json` (KBs) | no | |
+| `stamp check --inputs F --dir D` | `{status,usable,fingerprint,changes,dir}` | nothing | no | exit 0 / 2 / 3 |
+| `hw` (before) | `{os,cpu,memory,gpus,volumes,notes,summary,...}` | nothing | seconds | |
+| `net` (before) | `{addresses,urls,firewall}` | nothing | no | read-only |
+| `status` | the gateway's status plus `running`, `url` | nothing | no | exit 3 when nothing answers |
+| `stop [--model-only]` | `{stopped,mode,url,waited_ms}` | nothing | waits up to `--wait-secs` (60) | exit 3 when nothing answers |
+| `engine list` (before) | `{engines:[...],hardware}` | nothing | no | |
+| `engine import` | `{imported:[...]}` | hardlinks of a build into the library | no | exit 3 when no build is found |
+| `engine adopt KIND` | `{adopted,files,bytes,dir,fingerprint,...}` | hardlinks + a stamp | hashes big files | exit 2 when it cannot confirm |
+| `engine install` | `{engine,installed,...}` | **downloads** a build: llama.cpp 0.2 to 0.7 GB; Strata/PolyStrata/Basalt parts, GBs | yes | `--dry-run`, guards |
+| `engine check-updates` (before) | `{engines:[...]}` | a small cache file | no | asks GitHub, cached 24 h |
+| `engine update E` (before) | the update report | **downloads** a new build beside the old (0.2 to 0.7 GB), smoke test, switch | yes | `--dry-run`; exit 6 failed, 4 busy |
+| `engine rollback E` (before) | the rollback report | switches the active-build pointer | no | exit 4 when it runs |
+| `engine prepare --engine E GGUF` | `{prepared,fingerprint,artifacts,plan,...}` | **converts**: derived files, up to tens of GB (the 35B Strata pack is about 23 GB) | yes | the only command that converts, never automatically; `--dry-run` (= `--plan-only`); exit 5 cancelled |
+| `run MODEL` | events (below) | a run folder with logs (KBs) | until stopped | `--dry-run` (= `--print-only`) prints the command and writes nothing |
+| `serve` | events (below) | run folders for models it auto-loads | until stopped | |
+| `gateway --backend-port P` | events (below) | nothing | until stopped | in front of an engine you started yourself |
+| `models list` (before) | `{models:[...]}` | nothing | no | |
+| `models auto-load / vision / profile save,delete,default` | `{model,...}` | the model's settings file (KBs) | no | |
+| `models projectors`, `models profile list` | `{projectors:[...]}`, `{model,profiles,...}` | nothing | no | |
+| `models fit M` (before) | `{report,profile,fits}` | nothing | no | exit 0 fits, 2 does not |
+| `autoload show / set` | `{timeout_secs,idle_unload_minutes,allow_remote}` | `autoload.json` (KBs) | no | |
+| `bench run` (before: results only) | the result object | one result file (KBs) | about a minute | needs a running gateway; the model must be loaded |
+| `bench results` (before) | `{results:[...]}` | nothing | no | |
+| `metrics live` (before) | one sample per line | nothing | until Ctrl+C or `--count N` | |
+| `metrics history` (before) | `{kind,rows:[...]}` | nothing | no | exit 3 if there is no history |
+| `download REPO FILE` | `{...}` events on stderr, result on stdout | **downloads** the file (size of the model) into the library store | yes | `--dry-run` asks the size and checks the guards, writes nothing |
+| `library import FOLDER` | the import report | hardlinks into the library | big folders | never copies, never modifies the folder |
+| `quickstart REPO` | events (below) | downloads at most `--max-gb` (default 2) and a run folder | minutes | `--dry-run` probes and checks the guards |
+| `hub probe REPO` | the probe report (`schema` 2) | nothing (or the `--out` file, KBs) | seconds | reads headers only |
+| `hub catalog` | `{out,entries,listed,failed,coverage,failures,...}` | `catalog.json` (about 300 KB) | minutes | reads headers only |
+| `hub starters CATALOG` | `{picks,notes}` | nothing | no | |
+
+## Recipes
+
+Each recipe uses `--json`; read the exit code first.
+
+**Probe this PC.**
+
+    plinth hw --json                       # exit 0; cpu, memory, gpus[], volumes[] (free bytes per drive)
+    plinth net --json                      # LAN addresses and the firewall state
+
+**Judge a Hugging Face repository without downloading it.**
+
+    plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json
+    # report.recommended_variant, report.variants[].plan.fits, .plan.vram_bytes, .plan.ram_bytes, .plan.context
+    plinth hub starters catalog.json --json   # picks for this PC from a catalog made by `hub catalog`
+
+**Download.** Check first. The dry run asks the server for the size and hash and checks free space and the disk budget.
+
+    plinth download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --library D:\Plinth --dry-run --json
+    # exit 0: would_write_bytes, guards.ok true.  exit 2: a guard refuses (guards.disk / guards.budget say which)
+    plinth download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --library D:\Plinth --json
+
+**Run a model and call the gateway.** `run --json` prints a `ready` line when the gateway answers. Read `api_base`
+and `model` from it; keep the process running (start it in the background).
+
+    plinth run D:\Plinth\models\Qwen\Qwen3-0.6B-GGUF\main\Qwen3-0.6B-Q8_0.gguf --library D:\Plinth --json
+    # stdout line 2: {"schema":1,"event":"ready","url":"http://127.0.0.1:17870","api_base":".../v1","model":"...","pid":123,"port":17870,...}
+    curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/json" \
+         -d '{"model":"<ready.model>","messages":[{"role":"user","content":"Say hi"}]}'
+
+`plinth run MODEL --dry-run --json` prints the engine command line and the plan and starts nothing. `plinth serve --json`
+starts the gateway with no model; a request that names a model with auto-load `allow` starts it.
+`plinth quickstart REPO --json` does probe, download, run, one chat, stop in one go (`--dry-run` first).
+
+**Benchmark.** With the gateway running:
+
+    plinth bench run --json                # about a minute; exit 0 when it completed, 1 when it did not
+    plinth bench results --library D:\Plinth --json
+
+**Metrics.**
+
+    plinth metrics live --count 3 --json            # three samples, one JSON object per line
+    plinth metrics history --library D:\Plinth --json --since 1h
+
+**Status and stop.** Both talk to the management API of the gateway on this PC (default `http://127.0.0.1:17870`).
+
+    plinth status --json                   # exit 0 and running:true, or exit 3 and running:false
+    plinth stop --json                     # asks the process to shut down, waits until the port is free; exit 0
+    plinth stop --model-only --json        # unload the model, keep the gateway (`serve`) running
+
+## Streaming commands
+
+`run`, `serve`, `gateway`, `quickstart` and `metrics live` print one JSON object per line on stdout, each with
+`schema` and `event`. Text mode is unchanged.
+
+| Event | When | Fields |
+|---|---|---|
+| `starting` | `run`, before the engine starts | `model`, `engine`, `preset`, `ready_timeout_secs`, `url` |
+| `ready` | the gateway answers on its port (a TCP connect succeeded) | `url`, `api_base`, `messages_url`, `management_url`, `model` (the name to put in requests; `null` for `serve`), `model_id` (library id or `null`), `model_path`, `engine`, `pid` (the plinth process), `engine_pid`, `port` (gateway), `engine_port`, `run_dir`, `native_messages`, `command`, `notes`, `ready_secs`, `remote` (`null`, or the access info when remote mode is on). `serve` adds `auto_load`, `auto_load_models` |
+| `smoke_case`, `smoke_done` | `run --smoke` | one per chat check; `smoke_done` has `passed`, `cases`, `report` |
+| `stopping` | Ctrl+C, `plinth stop`, or the end of a smoke run | `reason` (`signal` for Ctrl+C, `api` for `plinth stop`, `smoke` after `--smoke`) |
+| `stopped` | the engine is down | `id`, `engine_pid`, `engine_port`, `seconds` |
+| `stop_error` | the engine did not stop cleanly | `message` |
+| `step`, `probe`, `downloaded`, `done` | `quickstart` | `step`/`of`/`message`; the probe result; the file, size, sha256, `verified`; `ok` and `exit_code` |
+| `keys` | `run`/`serve` with `--show-key` | `access_key`, `management_key` |
+
+`run --json` ends with exit 0 after `stopped`; `plinth stop` (or Ctrl+C) is the normal way to end it. Progress while
+working (`progress`, `note`) goes to stderr as JSON lines.
+
+## JSON shapes of the other commands
+
+The fields below are the ones to rely on; more may be added, none will be renamed without a new `schema`.
+
+- `hash`: `files[]` with `path`, `bytes`, `sha256`, `seconds`.
+- `hw`: `os`, `cpu`, `memory`, `gpus[]`, `volumes[]`, `notes[]`, `summary`, `probe_ms`, `cuda_driver_version`.
+- `net`: `addresses[]`, `urls[]`, `firewall`.
+- `engine list`: `engines[]` (`id`, `installed[]`, `found[]`, `presets[]`, `derived`), `hardware`.
+- `engine install --dry-run`: `dry_run`, `engine`, `version`, `backend`, `assets[]` (`file`, `bytes`, `sha256`, `url`),
+  `download_bytes`, `would_write_bytes`, `guards`, `ok`.
+- `download --dry-run`: `repo`, `revision`, `file`, `bytes`, `sha256`, `endpoint`, `already_in_store`,
+  `would_write_bytes`, `guards`.
+- `guards` (every dry run): `needed_bytes`, `reserve_bytes`, `disk{dir,free_bytes,needs_free_bytes,enough}`,
+  `budget` (`null` when `PLINTH_MAX_NEW_BYTES` is not set, else `{env,limit_bytes,used_bytes,remaining_bytes,enough}`), `ok`.
+- `models list`: `models[]` with `id`, `api_name`, `auto_load`, `vision`, `profiles`, ...
+- `models fit`: `report` (what was checked), `profile`, `fits`.
+- `stamp check`: `status` (`fresh`, `stale`, `missing`), `usable`, `fingerprint`, `changes[]`, `dir`.
+- `status`: `running`, `url`, `pid`, `uptime_secs`, `listen`, `model{state,alias,engine,pid,requests_in_flight,requests_total,...}`, `remote{enabled}`.
+- `stop`: `stopped`, `mode` (`shutdown` or `model_only`), `url`, `waited_ms`.
+- Errors: `error{code,params,message}`. Codes you will meet: `model_not_found`, `blob_missing`, `corrupt_blob`,
+  `no_build`, `already_running`, `step_cancelled`, `budget_exceeded`, `disk_full`, `all_endpoints_failed`, `io_error`,
+  `invalid_request`. Their parameters are listed in `plinth-core`'s message catalog.
+
+## Safety guards
+
+These hold for every command and cannot be switched off from the command line.
+
+- **`PLINTH_MAX_NEW_BYTES`** is a hard cap on new bytes the library may add (a plain number of bytes such as `5000000000`; `5GB` is rejected, never read as "no limit"). A download,
+  an engine install or update, or a conversion that would pass it is refused before it starts (exit 2, `budget_exceeded`).
+  `--dry-run` shows `guards.budget` with what is left.
+- **Free space.** A write needs its size plus a reserve (1 GiB, from settings) free on the drive. `--dry-run` reports it
+  as `guards.disk`.
+- **Never converts by itself.** Only `engine prepare` converts, and only when you run it. `run`, `serve` and
+  `quickstart` never start a conversion.
+- **Downloads are verified** by SHA-256 and resumable; a bad file is quarantined, not used.
+- **Local only.** `status` and `stop` accept only `127.0.0.1`, `::1` or `localhost`, and use the same management key
+  rules as the management API (`--key` or `PLINTH_MANAGEMENT_KEY`). A device on the network cannot call
+  `POST /plinth/v1/shutdown`: management routes answer 403 to non-loopback peers, and the shutdown route refuses
+  remote entries on its own.
+- **No hidden writes.** `--dry-run` creates nothing, not even the library folder.
+- **Keys** are never printed except by `--show-key`.
+
+## Using the doc in tests
+
+`crates/plinth-cli/tests/agent_cli.rs` checks the shapes and exit codes above on every run, including closed stdin and
+the command tree (`every_command_takes_json`). `crates/plinth-cli/tests/run_json.rs` starts `run --json` and `serve --json`
+on a fake engine, reads the `ready` line, calls `status` and `stop`, and checks the ports are free again.

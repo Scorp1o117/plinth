@@ -1,0 +1,473 @@
+//! plinth-hub on the screen: probe reports, verdicts, model cards, search and the starter picks.
+//! The JSON shapes are the ones `ui/js` reads (`ModelCard`, `Verdict`, `QuantFile`, `ProbeReport`). Wherever a sentence used
+//! to be, there is now a code with parameters (`{ code, params }`) that the UI words in its language.
+
+use super::{
+    errors,
+    hw::hub_hardware,
+    state::{gb, gib, App},
+};
+use plinth_core::msg::{Code, Coded};
+use plinth_hub::{
+    catalog::{Catalog, CatalogEntry},
+    compat::{LlamaCppBuild, ModelKind},
+    discovery,
+    estimate::{Estimator, Hardware, Offload},
+    probe::{PlanSummary, RepoKind, Variant},
+    util::pct_encode,
+    HubError, ProbeOptions, ProbeReport,
+};
+use serde_json::{json, Value};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// The catalog that ships inside the app (committed snapshot of plinth-hub), usable offline.
+pub const BUNDLED_CATALOG: &[u8] = include_bytes!("../../../plinth-hub/data/catalog.json");
+
+pub fn load_catalog(data_dir: &std::path::Path) -> Catalog {
+    // A catalog refreshed online (newer) wins over the bundled one.
+    let bundled = Catalog::from_json(BUNDLED_CATALOG).expect("bundled catalog.json is valid");
+    if let Ok(bytes) = std::fs::read(data_dir.join("catalog.json")) {
+        if let Ok(c) = Catalog::from_json(&bytes) {
+            if c.generated_unix >= bundled.generated_unix && !c.entries.is_empty() {
+                return c;
+            }
+        }
+    }
+    bundled
+}
+
+/// Accepts `owner/name`, a full huggingface.co / hf-mirror.com URL, or free text (then `None`).
+pub fn parse_repo(q: &str) -> Option<String> {
+    let q = q.trim().trim_end_matches('/');
+    let stripped = ["https://huggingface.co/", "https://hf-mirror.com/", "http://huggingface.co/", "huggingface.co/", "hf-mirror.com/"]
+        .iter()
+        .find_map(|p| q.strip_prefix(p))
+        .unwrap_or(q);
+    let parts: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 && !stripped.contains(' ') && !stripped.contains('\\') {
+        Some(format!("{}/{}", parts[0], parts[1].split(['?', '#']).next().unwrap_or(parts[1])))
+    } else {
+        None
+    }
+}
+
+/// The tier name (`tier.<name>` in the catalogs) and its VRAM in GB.
+pub fn tier_label(vram_gb: f64) -> (&'static str, f64) {
+    match vram_gb {
+        v if v < 5.0 => ("entry", 4.0),
+        v if v < 10.0 => ("mid", 8.0),
+        v if v < 14.0 => ("good", 12.0),
+        v if v < 20.0 => ("high", 16.0),
+        _ => ("top", 24.0),
+    }
+}
+
+/// The level names; the UI words them as `verdict.level.<name>`.
+const LEVELS: [&str; 4] = ["smooth", "slow", "insufficient", "unsupported"];
+
+/// Everything a verdict needs, whether it came from a live probe or from the catalog snapshot.
+struct Judge<'a> {
+    arch: &'a str,
+    kind: ModelKind,
+    plan: Option<PlanSummary>,
+    verified: bool,
+    total_layers: u32,
+    hw: &'a Hardware,
+    file_bytes: u64,
+}
+
+fn verdict(j: &Judge) -> Value {
+    let build = LlamaCppBuild::pinned();
+    let mk = |level: usize, reason: Coded| {
+        let p = j.plan.as_ref();
+        let mut v = json!({
+            "level": LEVELS[level], "reason": reason,
+            "vram_gb": p.map(|p| gib(p.vram_bytes)).unwrap_or(0.0), "ram_gb": p.map(|p| gib(p.ram_bytes)).unwrap_or(0.0),
+            "disk_gb": gb(j.file_bytes), "ctx": p.map(|p| p.context).unwrap_or(0),
+            "engine": if level == 3 { "" } else { "llama_cpp" },
+            "engine_note": if level == 3 { Value::Null } else if j.verified { Coded::new(Code::VerdictEngineVerified).with("tag", build.tag.clone()).to_json() } else { Coded::new(Code::VerdictEngineEstimated).with("tag", build.tag.clone()).to_json() },
+            "verified": j.verified, "estimate": !j.verified,
+            "gpu_layers": Value::Null, "total_layers": j.total_layers, "cpu_moe": false,
+        });
+        if let Some(p) = p {
+            match p.offload {
+                Offload::GpuLayers { gpu_layers, total_layers } => {
+                    v["gpu_layers"] = json!(gpu_layers);
+                    v["total_layers"] = json!(total_layers);
+                }
+                Offload::CpuMoe { total_layers, .. } => {
+                    v["cpu_moe"] = json!(true);
+                    v["total_layers"] = json!(total_layers);
+                }
+                _ => {}
+            }
+        }
+        v
+    };
+    if !build.supports(j.arch) {
+        return mk(3, Coded::new(Code::VerdictArchUnsupported).with("arch", j.arch).with("tag", build.tag.clone()));
+    }
+    match j.kind {
+        ModelKind::Chat => {}
+        ModelKind::Embedding => return mk(3, Coded::new(Code::VerdictEmbedding)),
+        ModelKind::Audio => return mk(3, Coded::new(Code::VerdictAudio)),
+        ModelKind::Diffusion => return mk(3, Coded::new(Code::VerdictDiffusion)),
+        ModelKind::DraftHead => return mk(3, Coded::new(Code::VerdictDraftHead)),
+        ModelKind::Other => return mk(3, Coded::new(Code::VerdictOtherKind)),
+    }
+    let Some(p) = j.plan.as_ref() else { return mk(3, Coded::new(Code::VerdictNoEstimate)) };
+    if !p.fits {
+        return mk(
+            2,
+            Coded::new(Code::VerdictNotFit).with("vram", p.vram_bytes).with("ram", p.ram_bytes).with("have_vram", j.hw.vram_bytes).with("have_ram", j.hw.ram_bytes),
+        );
+    }
+    match p.offload {
+        Offload::FullGpu => mk(0, Coded::new(Code::VerdictFullGpu)),
+        Offload::CpuMoe { cpu_moe_layers, total_layers } => mk(1, Coded::new(Code::VerdictMoe).with("cpu_moe_layers", cpu_moe_layers).with("total_layers", total_layers)),
+        Offload::GpuLayers { gpu_layers, total_layers } => mk(1, Coded::new(Code::VerdictPartial).with("gpu_layers", gpu_layers).with("total_layers", total_layers)),
+        Offload::CpuOnly => mk(1, Coded::new(Code::VerdictCpuOnly)),
+    }
+}
+
+fn rank(level: &str) -> u8 {
+    match level {
+        "smooth" => 0,
+        "slow" => 1,
+        "insufficient" => 2,
+        _ => 3,
+    }
+}
+
+fn card_name(repo: &str) -> String {
+    let tail = repo.rsplit('/').next().unwrap_or(repo);
+    tail.strip_suffix("-GGUF").or_else(|| tail.strip_suffix("-gguf")).unwrap_or(tail).to_string()
+}
+
+/// `task.<name>` in the catalogs.
+fn task_label(pipeline: Option<&str>, multimodal: bool) -> &'static str {
+    match (pipeline, multimodal) {
+        (Some("image-text-to-text"), _) | (_, true) => "text_vision",
+        _ => "text",
+    }
+}
+
+fn summary_line(params_b: f64, moe: bool, quant: &str, size_bytes: u64, level: &str) -> Value {
+    Coded::new(Code::ModelSummary)
+        .with("params", if params_b > 0.0 { format!("{:.1}B", params_b) } else { String::new() })
+        .with("moe", moe)
+        .with("quant", quant)
+        .with("size", size_bytes)
+        .with("level", level)
+        .to_json()
+}
+
+fn card_err(c: Coded) -> String {
+    errors::coded_string(&c)
+}
+
+/// A card from a live probe. The errors are codes for repositories that cannot be used.
+pub fn card_from_probe(rep: &ProbeReport, hw: &Hardware) -> Result<Value, String> {
+    let name = card_name(&rep.repo);
+    match rep.kind {
+        RepoKind::Gguf => {}
+        RepoKind::Safetensors => {
+            let alts: Vec<String> = rep.safetensors.as_ref().and_then(|s| s.quantized.as_ref()).map(|q| q.gguf.iter().take(4).map(|h| h.id.clone()).collect()).unwrap_or_default();
+            return Err(card_err(if alts.is_empty() {
+                Coded::new(Code::CardSafetensors).with("repo", rep.repo.clone())
+            } else {
+                Coded::new(Code::CardSafetensorsAlts).with("repo", rep.repo.clone()).with("alts", alts)
+            }));
+        }
+        RepoKind::NativePacks => return Err(card_err(Coded::new(Code::CardNativePacks).with("repo", rep.repo.clone()))),
+        _ => return Err(card_err(Coded::new(Code::CardNoGguf).with("repo", rep.repo.clone()))),
+    }
+    let m = rep.model.as_ref().ok_or_else(|| card_err(Coded::new(Code::CardNoInfo).with("repo", rep.repo.clone())))?;
+    let variants: Vec<&Variant> = rep.variants.iter().filter(|v| v.complete && !v.files.is_empty()).collect();
+    if variants.is_empty() {
+        return Err(card_err(Coded::new(Code::CardIncomplete).with("repo", rep.repo.clone())));
+    }
+    let params_b = (m.parameters as f64 / 1e7).round() / 100.0;
+    let mut files: Vec<Value> = Vec::new();
+    for v in &variants {
+        let j = Judge { arch: &m.architecture, kind: m.kind, plan: v.plan.clone(), verified: !v.verified_engines.is_empty(), total_layers: m.layers as u32, hw, file_bytes: v.total_bytes };
+        files.push(json!({
+            "name": v.files[0].path,
+            "quant": v.quant.clone().unwrap_or_else(|| v.id.clone()),
+            "size_gb": gb(v.total_bytes),
+            "split": v.shards.max(1),
+            "recommended": false,
+            "verdict": verdict(&j),
+            "variant_id": v.id,
+        }));
+    }
+    let mut rec = rep.recommended_variant.as_ref().and_then(|id| variants.iter().position(|v| &v.id == id));
+    if rec.is_none() {
+        rec = (0..files.len()).min_by_key(|i| (rank(files[*i]["verdict"]["level"].as_str().unwrap_or("")), variants[*i].total_bytes));
+    }
+    let rec = rec.unwrap_or(0);
+    files[rec]["recommended"] = json!(true);
+    let verdict_v = files[rec]["verdict"].clone();
+    let quant = files[rec]["quant"].as_str().unwrap_or("").to_string();
+    let moe = m.experts.unwrap_or(0) > 1;
+    let verified = variants.iter().any(|v| !v.verified_engines.is_empty());
+    Ok(json!({
+        "repo": rep.repo, "name": name, "author": rep.repo.split('/').next().unwrap_or(""),
+        "params_b": params_b, "arch": m.architecture,
+        "task": task_label(rep.info.pipeline_tag.as_deref(), m.multimodal_projector),
+        "summary": summary_line(params_b, moe, &quant, variants[rec].total_bytes, verdict_v["level"].as_str().unwrap_or("")),
+        "downloads": rep.info.downloads.unwrap_or(0), "likes": rep.info.likes.unwrap_or(0),
+        "verified": verified, "engines": if verdict_v["level"] == "unsupported" { json!([]) } else if m.architecture == "qwen4exp" { json!(["llama_cpp", "strata", "polystrata", "basalt"]) } else { json!(["llama_cpp"]) },
+        "files": files, "recommended": rec, "verdict": verdict_v, "moe": moe, "offline": false,
+        "revision": rep.revision,
+    }))
+}
+
+/// A card from the catalog snapshot (no network). File names are variant ids; the exact file names come from a probe
+/// when the model is picked.
+pub fn card_from_entry(e: &CatalogEntry, hw: &Hardware, prefer_variant: Option<&str>) -> Value {
+    let shape = e.shape.to_shape();
+    let mut files: Vec<Value> = Vec::new();
+    for v in &e.variants {
+        let w = e.profile.to_profile(e.shape.n_layer, v.bytes);
+        let rec = Estimator::new(&shape, &w, hw).recommend();
+        let j = Judge { arch: &e.architecture, kind: e.kind, plan: Some(PlanSummary::from(&rec.plan)), verified: false, total_layers: e.shape.n_layer, hw, file_bytes: v.bytes };
+        files.push(json!({
+            "name": v.id, "quant": v.quant.clone().unwrap_or_else(|| v.id.clone()), "size_gb": gb(v.bytes), "split": v.shards.max(1),
+            "recommended": false, "verdict": verdict(&j), "variant_id": v.id,
+        }));
+    }
+    if files.is_empty() {
+        files.push(json!({ "name": "", "quant": "?", "size_gb": 0.0, "split": 1, "recommended": false, "verdict": verdict(&Judge { arch: &e.architecture, kind: e.kind, plan: None, verified: false, total_layers: 0, hw, file_bytes: 0 }), "variant_id": "" }));
+    }
+    let mut best = prefer_variant.and_then(|id| e.variants.iter().position(|v| v.id == id));
+    if best.is_none() {
+        // Lowest rank first; among equals the quality sweet spot (4.5 to 6.6 bits per weight), highest first; else the smallest.
+        let key = |i: usize| {
+            let bpw = e.variants.get(i).and_then(|v| v.bpw).unwrap_or(0.0);
+            let sweet = if (4.5..=6.6).contains(&bpw) { 0 } else { 1 };
+            (rank(files[i]["verdict"]["level"].as_str().unwrap_or("")), sweet, -((bpw * 100.0) as i64) * (1 - sweet as i64), e.variants.get(i).map(|v| v.bytes).unwrap_or(0))
+        };
+        best = (0..files.len()).min_by_key(|i| key(*i));
+    }
+    let best = best.unwrap_or(0);
+    files[best]["recommended"] = json!(true);
+    let verdict_v = files[best]["verdict"].clone();
+    let params_b = (e.parameters as f64 / 1e7).round() / 100.0;
+    let moe = e.experts.unwrap_or(0) > 1;
+    json!({
+        "repo": e.repo, "name": card_name(&e.repo), "author": e.repo.split('/').next().unwrap_or(""),
+        "params_b": params_b, "arch": e.architecture, "task": task_label(e.pipeline_tag.as_deref(), e.multimodal),
+        "summary": summary_line(params_b, moe, files[best]["quant"].as_str().unwrap_or(""), e.variants.get(best).map(|v| v.bytes).unwrap_or(0), verdict_v["level"].as_str().unwrap_or("")),
+        "downloads": e.downloads, "likes": e.likes, "verified": false,
+        "engines": if verdict_v["level"] == "unsupported" { json!([]) } else { json!(["llama_cpp"]) },
+        "files": files, "recommended": best, "verdict": verdict_v, "moe": moe, "offline": true,
+    })
+}
+
+/// Probe a repository (cached for 15 minutes). The error is a code as JSON text for the UI.
+pub async fn probe_cached(app: &Arc<App>, repo: &str) -> Result<(Arc<ProbeReport>, u64), String> {
+    let key = repo.to_ascii_lowercase();
+    if let Some((at, rep, ms)) = app.probes.lock().unwrap().get(&key).cloned() {
+        if at.elapsed() < Duration::from_secs(900) {
+            return Ok((rep, ms));
+        }
+    }
+    let client = app.hub_client()?;
+    let hw = hub_hardware(&*app.hardware().await);
+    let started = Instant::now();
+    let rep = plinth_hub::probe(&client, repo, "main", &ProbeOptions::new(hw)).await.map_err(|e| errors::from_hub(&e))?;
+    let ms = started.elapsed().as_millis() as u64;
+    let rep = Arc::new(rep);
+    app.probes.lock().unwrap().insert(key, (Instant::now(), rep.clone(), ms));
+    Ok((rep, ms))
+}
+
+/// The error string of a command is `{"code":..}`; true for "could not reach Hugging Face".
+pub fn offline_error(e: &str) -> bool {
+    e.contains("\"hub_unreachable\"")
+}
+
+pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value>, String> {
+    let hw = hub_hardware(&*app.hardware().await);
+    let cat = app.catalog.lock().unwrap().clone();
+    let q = query.trim();
+    if q.is_empty() {
+        let ids = if sort == "downloads" { &cat.top_downloads } else { &cat.trending };
+        let mut out: Vec<Value> = ids.iter().filter_map(|id| cat.entries.iter().find(|e| &e.repo == id)).map(|e| card_from_entry(e, &hw, None)).collect();
+        if out.is_empty() {
+            out = cat.entries.iter().map(|e| card_from_entry(e, &hw, None)).collect();
+        }
+        out.truncate(24);
+        return Ok(out);
+    }
+    if let Some(repo) = parse_repo(q) {
+        if repo.starts_with("local/") {
+            return super::library::local_card(app, &repo).await.map(|c| vec![c]);
+        }
+        let (rep, _) = probe_cached(app, &repo).await?;
+        return card_from_probe(&rep, &hw).map(|c| vec![c]);
+    }
+    // Free text: ask the Hub for GGUF repositories, then probe the best few in parallel.
+    let client = app.hub_client()?;
+    let query_s = format!("filter=gguf&search={}&sort=downloads&limit=10", pct_encode(q, false));
+    let listed = match client.list_models(&query_s).await {
+        Ok(v) => v.iter().filter_map(discovery::parse_hit).collect::<Vec<_>>(),
+        Err(e) => {
+            let msg = errors::from_hub(&e);
+            if offline_error(&msg) {
+                let low = q.to_lowercase();
+                let hits: Vec<Value> = cat.entries.iter().filter(|e| e.repo.to_lowercase().contains(&low)).map(|e| card_from_entry(e, &hw, None)).collect();
+                if !hits.is_empty() {
+                    return Ok(hits);
+                }
+            }
+            return Err(msg);
+        }
+    };
+    if listed.is_empty() {
+        return Err(errors::from_hub(&HubError::NotFound { what: q.into() }));
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (i, h) in listed.iter().take(6).enumerate() {
+        let (app, repo) = (app.clone(), h.id.clone());
+        set.spawn(async move { (i, probe_cached(&app, &repo).await) });
+    }
+    let mut got: Vec<(usize, Value)> = vec![];
+    let mut last_err = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        match tokio::time::timeout_at(deadline, set.join_next()).await {
+            Ok(Some(Ok((i, Ok((rep, _)))))) => match card_from_probe(&rep, &hw) {
+                Ok(c) => got.push((i, c)),
+                Err(e) => last_err = e,
+            },
+            Ok(Some(Ok((_, Err(e))))) => last_err = e,
+            Ok(Some(Err(_))) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    got.sort_by_key(|g| g.0);
+    if got.is_empty() {
+        return Err(if last_err.is_empty() { errors::from_hub(&HubError::NotFound { what: q.into() }) } else { last_err });
+    }
+    Ok(got.into_iter().map(|g| g.1).collect())
+}
+
+pub async fn probe_json(app: &Arc<App>, repo: &str) -> Result<Value, String> {
+    if repo.starts_with("local/") {
+        return super::library::local_probe(app, repo).await;
+    }
+    let (rep, ms) = probe_cached(app, repo).await?;
+    let m = rep.model.as_ref();
+    let arch = m.map(|m| m.architecture.clone()).unwrap_or_default();
+    let build = LlamaCppBuild::pinned();
+    let files: Vec<Value> = rep
+        .variants
+        .iter()
+        .flat_map(|v| v.files.iter())
+        .map(|f| json!({ "name": f.path, "size_bytes": f.size, "lfs_sha256_prefix": f.sha256.as_deref().map(|h| h.chars().take(16).collect::<String>()).unwrap_or_default() }))
+        .collect();
+    Ok(json!({
+        "repo": rep.repo, "revision": rep.revision, "endpoint": rep.endpoint, "took_ms": ms,
+        "files": files, "arch": arch,
+        "layers": m.map(|m| m.layers).unwrap_or(0), "kv_heads": m.and_then(|m| m.kv_heads).unwrap_or(0), "head_dim": m.and_then(|m| m.head_dim).unwrap_or(0),
+        "ctx_train": m.and_then(|m| m.context_length).unwrap_or(0),
+        "experts": m.and_then(|m| match (m.experts, m.experts_used) { (Some(a), Some(b)) if a > 1 => Some(json!([a, b])), _ => None }),
+        "chat_template": m.and_then(|m| m.has_chat_template).unwrap_or(false),
+        "header_bytes_read": rep.usage.bytes_read, "weights_downloaded_bytes": 0,
+        "supported": build.supports(&arch), "support_source": Coded::new(Code::ProbeSupportSource).with("tag", build.tag.clone()).with("count", build.architecture_count()),
+    }))
+}
+
+/// Starter picks for a VRAM tier, from the catalog snapshot.
+pub async fn starters(app: &Arc<App>, vram_override: Option<f64>) -> Value {
+    let prof = app.hardware().await;
+    let mut hw = hub_hardware(&prof);
+    let detected = hw.vram_bytes as f64 / 1073741824.0;
+    let vram = vram_override.unwrap_or(detected);
+    if vram_override.is_some() {
+        hw.vram_bytes = (vram * 1073741824.0) as u64;
+        if hw.ram_bytes < 16 * 1073741824 {
+            hw.ram_bytes = 16 * 1073741824;
+        }
+    }
+    let (label, tier) = tier_label(vram);
+    let cat = app.catalog.lock().unwrap().clone();
+    let mut picks = cat.starters(&hw, 6);
+    picks.sort_by_key(|p| p.parameters);
+    // `starter.role.<name>` in the catalogs.
+    let roles = |i: usize, n: usize| -> &'static str {
+        if i == 0 {
+            "try"
+        } else if i + 1 == n {
+            "strongest"
+        } else {
+            "daily"
+        }
+    };
+    // Keep at most three: the quickest, one in the middle, the strongest.
+    let chosen: Vec<_> = match picks.len() {
+        0..=3 => picks.clone(),
+        n => vec![picks[0].clone(), picks[n / 2].clone(), picks[n - 1].clone()],
+    };
+    let n = chosen.len();
+    let out: Vec<Value> = chosen
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| cat.entries.iter().find(|e| e.repo == p.repo).map(|e| json!({ "role": roles(i, n), "card": card_from_entry(e, &hw, Some(&p.variant)) })))
+        .collect();
+    json!({ "tier": label, "tier_vram_gb": tier, "detected_vram_gb": (detected * 10.0).round() / 10.0, "picks": out, "catalog_date": cat.generated_date })
+}
+
+/// Verdict of one file of a repository.
+pub async fn compat(app: &Arc<App>, repo: &str, file: Option<&str>) -> Result<Value, String> {
+    let hw = hub_hardware(&*app.hardware().await);
+    let cards = search(app, repo, "").await?;
+    let c = cards.into_iter().next().ok_or_else(|| errors::from_hub(&HubError::NotFound { what: repo.into() }))?;
+    let files = c["files"].as_array().cloned().unwrap_or_default();
+    let f = file.and_then(|n| files.iter().find(|f| f["name"] == n || f["variant_id"] == n)).or_else(|| files.get(c["recommended"].as_u64().unwrap_or(0) as usize));
+    let _ = hw;
+    f.map(|f| f["verdict"].clone()).ok_or_else(|| errors::coded_string(&Coded::new(Code::FileNotFound).with("file", file.unwrap_or(""))))
+}
+
+/// Refresh the catalog snapshot from the Hub (top 30 by trending and downloads; takes a few minutes on a slow link).
+pub async fn refresh_catalog(app: &Arc<App>) -> Result<(String, usize), String> {
+    let client = app.hub_client()?;
+    let opts = plinth_hub::catalog::CatalogOptions { top: 30, max_bytes: plinth_hub::catalog::DEFAULT_MAX_BYTES, concurrency: 8, kv: plinth_hub::KvType::F16, depth: plinth_hub::probe::ReadDepth::Quick };
+    let cat = tokio::time::timeout(Duration::from_secs(420), plinth_hub::catalog::generate(&client, &opts))
+        .await
+        .map_err(|_| errors::coded_string(&Coded::new(Code::CatalogTimeout)))?
+        .map_err(|e| errors::from_hub(&e))?;
+    if cat.entries.is_empty() {
+        return Err(errors::coded_string(&Coded::new(Code::CatalogEmpty)));
+    }
+    let dir = app.store.path().parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let _ = std::fs::create_dir_all(&dir);
+    let json = serde_json::to_vec(&cat).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("catalog.json"), json).map_err(|e| errors::coded_string(&Coded::new(Code::CatalogSaveFailed).with("detail", e.to_string())))?;
+    let (date, n) = (cat.generated_date.clone(), cat.entries.len());
+    *app.catalog.lock().unwrap() = Arc::new(cat);
+    Ok((date, n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_ids_and_links_are_recognised() {
+        assert_eq!(parse_repo("Qwen/Qwen2.5-0.5B-Instruct-GGUF").as_deref(), Some("Qwen/Qwen2.5-0.5B-Instruct-GGUF"));
+        assert_eq!(parse_repo("https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/main").as_deref(), Some("Qwen/Qwen2.5-0.5B-Instruct-GGUF"));
+        assert_eq!(parse_repo("qwen small model"), None);
+    }
+
+    #[test]
+    fn the_bundled_catalog_parses_and_has_entries() {
+        let cat = plinth_hub::catalog::Catalog::from_json(BUNDLED_CATALOG).expect("bundled catalog.json");
+        assert!(!cat.entries.is_empty());
+    }
+}

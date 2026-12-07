@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 342 128" width="342" height="128" role="img" aria-label="plinth.">
+<g transform="translate(0 4)">
+  <g fill="none" stroke="#161718" stroke-width="16">
+    <path d="M8 36V120"/><circle cx="38" cy="66" r="22"/>
+    <path d="M88 12V96"/>
+    <path d="M116 36V96"/>
+    <path d="M144 36V96M144 66A22 22 0 0 1 188 66V96"/>
+    <path d="M222 18V96M204 44H242"/>
+    <path d="M260 12V96M260 66A22 22 0 0 1 304 66V96"/>
+  </g>
+  <g fill="#161718"><circle cx="116" cy="17" r="9"/><circle cx="332" cy="87" r="10"/></g></g>
+</svg>

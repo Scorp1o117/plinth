@@ -1,0 +1,646 @@
+//! Installing Strata, PolyStrata and the Basalt parts from the pinned assets in [`crate::assets`].
+//!
+//! Layout inside the library:
+//!
+//! * `components/<id>/` holds a part that several builds share: the Strata control bundle (the
+//!   embedded Python 3.12 with numpy, the control server and the conversion tools), the PolyStrata
+//!   control source, the CUDA runtime DLLs, the Basalt source and converter. A component is
+//!   extracted next to its final name and renamed into place; its `component.json` receipt is
+//!   written last, so a folder without one is an interrupted install and is redone.
+//! * `engines/<engine>/<version>-<backend>/` holds the engine files and an `engine.json` that points
+//!   at the components it needs (`lib:` paths, relative to the library root).
+//!
+//! Downloads go through [`Downloader`] (pinned size and SHA-256, mirror first, resumable); archives
+//! are deleted once extracted. Nothing is written outside the library.
+
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::adapter::Progress;
+use crate::assets::{self, Asset};
+use crate::download::{DownloadRequest, Downloader};
+use crate::engine_build::{self, BuildMeta};
+use crate::error::{Error, IoContext, Result};
+use crate::extract;
+use crate::library::{utc_iso, Library};
+use crate::types::*;
+
+const RECEIPT: &str = "component.json";
+
+/// A shared part of an install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Component {
+    /// Embedded Python + Strata control server + conversion tools.
+    StrataControl,
+    /// The PolyStrata fork of the control server (source).
+    PolyControl,
+    /// CUDA 13.0 runtime DLLs for PolyStrata.
+    PolyCuda,
+    /// Basalt serve tree and converter (source at commit 5772b8e8).
+    BasaltSource,
+    /// CUDA 13.2 runtime DLLs for Basalt.
+    BasaltCuda,
+    /// The official Basalt v0.7.1 converter (tools/convert and the tools it imports), flattened into one folder.
+    BasaltConverter071,
+}
+
+impl Component {
+    pub fn id(self) -> &'static str {
+        match self {
+            Component::StrataControl => "strata-control-0.1.74.1",
+            Component::PolyControl => "polystrata-control-df2c3ff3",
+            Component::PolyCuda => "cuda-13.0.96-cublas-13.1.0.3",
+            Component::BasaltSource => "basalt-source-5772b8e8",
+            Component::BasaltCuda => "cuda-13.2.51-cublas-13.3.0.5",
+            Component::BasaltConverter071 => "basalt-converter-v0.7.1",
+        }
+    }
+
+    /// Short name used by `--only`.
+    pub fn short(self) -> &'static str {
+        match self {
+            Component::StrataControl => "strata-control",
+            Component::PolyControl => "polystrata-control",
+            Component::PolyCuda => "polystrata-cuda",
+            Component::BasaltSource => "basalt-source",
+            Component::BasaltCuda => "basalt-cuda",
+            Component::BasaltConverter071 => "basalt-converter-071",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Component::StrataControl => "Python 3.12 with the Strata control server and conversion tools",
+            Component::PolyControl => "PolyStrata control server (source)",
+            Component::PolyCuda => "NVIDIA CUDA 13.0 runtime libraries for PolyStrata",
+            Component::BasaltSource => "Basalt serve tree and converter (source)",
+            Component::BasaltCuda => "NVIDIA CUDA 13.2 runtime libraries for Basalt",
+            Component::BasaltConverter071 => "Basalt v0.7.1 converter (source)",
+        }
+    }
+
+    pub fn assets(self) -> Vec<Asset> {
+        match self {
+            Component::StrataControl => vec![assets::STRATA_CONTROL, assets::STRATA_MAKE_PROFILE],
+            Component::PolyControl => vec![assets::POLY_CONTROL],
+            Component::PolyCuda => vec![assets::CUDART_13_0, assets::CUBLAS_13_1],
+            Component::BasaltSource => vec![assets::BASALT_SOURCE],
+            Component::BasaltCuda => vec![assets::CUDART_13_2, assets::CUBLAS_13_3],
+            Component::BasaltConverter071 => vec![assets::BASALT_SOURCE_071],
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Component> {
+        [Component::StrataControl, Component::PolyControl, Component::PolyCuda, Component::BasaltSource, Component::BasaltCuda, Component::BasaltConverter071]
+            .into_iter()
+            .find(|c| c.short() == s.to_ascii_lowercase())
+    }
+}
+
+pub fn components_dir(lib: &Library) -> PathBuf {
+    lib.root().join("components")
+}
+
+pub fn component_dir(lib: &Library, c: Component) -> PathBuf {
+    components_dir(lib).join(c.id())
+}
+
+pub fn component_ready(lib: &Library, c: Component) -> bool {
+    component_dir(lib, c).join(RECEIPT).is_file()
+}
+
+/// The pieces of the Strata control component, if it is installed.
+pub struct StrataControlPaths {
+    pub dir: PathBuf,
+    pub python: PathBuf,
+    pub release_json: PathBuf,
+}
+
+pub fn strata_control(lib: &Library) -> Option<StrataControlPaths> {
+    component_ready(lib, Component::StrataControl).then(|| {
+        let dir = component_dir(lib, Component::StrataControl);
+        StrataControlPaths { python: dir.join("python").join("python.exe"), release_json: dir.join("BUNDLE.json"), dir }
+    })
+}
+
+/// `<component>/<archive root>/terminal` of the PolyStrata control source.
+pub fn poly_control_dir(lib: &Library) -> Option<PathBuf> {
+    if !component_ready(lib, Component::PolyControl) {
+        return None;
+    }
+    let root = component_dir(lib, Component::PolyControl);
+    std::fs::read_dir(&root).ok()?.flatten().map(|e| e.path().join("terminal")).find(|p| crate::polystrata::is_poly_control(p))
+}
+
+/// Basalt's flat converter folder and the Basalt serve tree, if the source component is installed.
+pub fn basalt_source(lib: &Library) -> Option<(PathBuf, PathBuf)> {
+    component_ready(lib, Component::BasaltSource).then(|| {
+        let d = component_dir(lib, Component::BasaltSource);
+        (d.join("converter"), d)
+    })
+}
+
+/// The converter folder made for this Basalt release, when Plinth has it installed (only the pinned release).
+pub fn basalt_converter_for(lib: &Library, version: &str) -> Option<PathBuf> {
+    (version == assets::BASALT_RELEASE_VERSION && component_ready(lib, Component::BasaltConverter071)).then(|| component_dir(lib, Component::BasaltConverter071).join("converter"))
+}
+
+pub fn basalt_runtime_dir(lib: &Library) -> Option<PathBuf> {
+    component_ready(lib, Component::BasaltCuda).then(|| component_dir(lib, Component::BasaltCuda))
+}
+
+/// What an install does, as data.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanItem {
+    /// Name usable with `--only` (`engine` for the engine files themselves).
+    pub name: String,
+    pub label: String,
+    pub assets: Vec<Asset>,
+    pub present: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InstallPlan {
+    pub engine: EngineId,
+    pub items: Vec<PlanItem>,
+    /// Plain-language note about what cannot be installed.
+    pub note: Option<String>,
+}
+
+impl InstallPlan {
+    pub fn download_bytes(&self) -> u64 {
+        self.items.iter().filter(|i| !i.present).flat_map(|i| i.assets.iter()).map(|a| a.size).sum()
+    }
+
+    pub fn all_assets(&self) -> Vec<Asset> {
+        self.items.iter().flat_map(|i| i.assets.iter().copied()).collect()
+    }
+}
+
+/// Said with the Basalt install: where the engine comes from and what it was and was not verified with.
+pub const BASALT_EXE_NOTE: &str = "Basalt itself comes from the official release v0.7.1 (jesdga95/basalt, MIT, 114 MB, checked against the checksum Plinth has pinned). \
+    The converter is the one from the official v0.7.1 source (a separate 9.8 MB download, checked against its pinned checksum): the converter of v0.6.2 makes packs that v0.7.x refuses (\"the layer count is not whole groups of 4\"), so a pack belongs to the Basalt version that made it, and v0.7.1 needs a pack of its own, converted again (about 38 GB, never started by Plinth). \
+    Plinth adds two steps of its own to that conversion for the pinned model file: it hides the file's next-token block, and it re-encodes the 24 Q6_K down-expert tensors of layers 16 to 39 as Q8_0 into a side file of about 7 GB (the engine has no fast kernel for Q6_K down experts), which is deleted when the pack has passed its checks. \
+    Basalt stays experimental until a v0.7.1 pack has been shown to load Qwen4-35B-A3B on this PC.";
+
+pub fn plan_install(lib: &Library, engine: EngineId) -> Result<InstallPlan> {
+    let comp = |c: Component| PlanItem { name: c.short().into(), label: c.label().into(), assets: c.assets(), present: component_ready(lib, c) };
+    let built = !engine_build::installed_builds(lib, engine).is_empty();
+    let (items, note) = match engine {
+        EngineId::Strata => (
+            vec![
+                comp(Component::StrataControl),
+                PlanItem { name: "engine".into(), label: "Strata engine for NVIDIA CUDA 13 (strata-q4-lite.exe, strata.exe)".into(), assets: vec![assets::STRATA_ENGINE_CUDA13], present: built },
+            ],
+            Some("The CUDA 12 build of Strata is pinned but not offered: the adapter is verified with CUDA 13 only.".to_string()),
+        ),
+        EngineId::Polystrata => (
+            vec![
+                comp(Component::StrataControl),
+                comp(Component::PolyControl),
+                comp(Component::PolyCuda),
+                PlanItem { name: "engine".into(), label: "PolyStrata engine (strata-poly.exe)".into(), assets: vec![assets::POLY_ENGINE], present: built },
+            ],
+            None,
+        ),
+        EngineId::Basalt => (
+            vec![
+                comp(Component::StrataControl),
+                comp(Component::BasaltConverter071),
+                comp(Component::BasaltCuda),
+                PlanItem { name: "engine".into(), label: "Basalt engine v0.7.1 (basalt.exe, serve, tools)".into(), assets: vec![assets::BASALT_RELEASE], present: built },
+            ],
+            Some(BASALT_EXE_NOTE.to_string()),
+        ),
+        EngineId::LlamaCpp => return Err(Error::Unsupported("llama.cpp is installed by its own adapter (`plinth engine install --engine llama_cpp`).".into())),
+    };
+    Ok(InstallPlan { engine, items, note })
+}
+
+/// Everything an installer needs.
+pub struct Ctx<'a> {
+    pub lib: &'a Library,
+    pub dl: &'a dyn Downloader,
+    pub sink: &'a dyn Progress,
+    /// Disk budget from `PLINTH_MAX_NEW_BYTES`; `None` = no limit.
+    pub budget: Option<plinth_runtime::budget::Budget>,
+}
+
+impl Ctx<'_> {
+    fn fetch(&self, a: &Asset) -> Result<PathBuf> {
+        let dest = self.lib.downloads_dir().join(a.name);
+        self.dl.download(&DownloadRequest { urls: a.urls(), dest: dest.clone(), expected_sha256: a.sha256.into(), expected_size: a.size }, self.sink)?;
+        Ok(dest)
+    }
+
+}
+
+fn need_space(lib: &Library, bytes: u64, what: &str) -> Result<()> {
+    std::fs::create_dir_all(lib.root()).at(lib.root())?;
+    let free = fs4::available_space(lib.root()).map_err(|e| Error::Unsupported(format!("could not read the free space of {}: {e}", lib.root().display())))?;
+    if free < bytes {
+        return Err(Error::Unsupported(format!(
+            "Not enough free space for {what} on the drive of {}: {:.1} GB needed, {:.1} GB free.",
+            lib.root().display(),
+            bytes as f64 / 1e9,
+            free as f64 / 1e9
+        )));
+    }
+    Ok(())
+}
+
+fn fresh_dir(p: &Path) -> Result<()> {
+    if p.exists() {
+        std::fs::remove_dir_all(p).at(p)?;
+    }
+    std::fs::create_dir_all(p).at(p)
+}
+
+/// Runs `body` into `<final>.partial`; on success writes the receipt and renames to `final`. On any
+/// error (including cancel) the partial folder is removed.
+fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<()>) -> Result<PathBuf> {
+    let dest = component_dir(ctx.lib, c);
+    if component_ready(ctx.lib, c) {
+        return Ok(dest);
+    }
+    if let Some(b) = &ctx.budget {
+        // the downloads and what they unpack to (about twice as much again; the unpacking asks again, exactly)
+        b.check(&format!("install {}", c.label()), c.assets().iter().map(|a| a.size).sum::<u64>().saturating_mul(3))?;
+    }
+    need_space(ctx.lib, c.assets().iter().map(|a| a.size).sum::<u64>() * 2 + (512 << 20), c.label())?;
+    let partial = PathBuf::from(format!("{}.partial", dest.display()));
+    fresh_dir(&partial)?;
+    let result = body(&partial).and_then(|()| {
+        let receipt = serde_json::json!({
+            "component": c.id(),
+            "assets": c.assets().iter().map(|a| serde_json::json!({"name": a.name, "size": a.size, "sha256": a.sha256})).collect::<Vec<_>>(),
+            "installed_at": utc_iso(std::time::SystemTime::now()),
+        });
+        let rp = partial.join(RECEIPT);
+        std::fs::write(&rp, serde_json::to_vec_pretty(&receipt).expect("json")).at(&rp)?;
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest).at(&dest)?;
+        }
+        std::fs::rename(&partial, &dest).at(&dest)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&partial);
+    }
+    result?;
+    Ok(dest)
+}
+
+/// First path component removed (`PolyStrata-<sha>/terminal/x` -> `terminal/x`).
+fn strip_first(name: &str) -> Option<&str> {
+    name.split_once('/').map(|(_, rest)| rest).filter(|r| !r.is_empty())
+}
+
+/// Installs one shared component (a no-op when its receipt is there).
+pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
+    build_component(ctx, c, &|partial| match c {
+        Component::StrataControl => {
+            let zip = ctx.fetch(&assets::STRATA_CONTROL)?;
+            let prof = ctx.fetch(&assets::STRATA_MAKE_PROFILE)?;
+            extract::extract_zip(&zip, partial, &|n| Some(PathBuf::from(n)), "unpack strata-control", ctx.sink, ctx.budget.as_ref())?;
+            for need in ["python/python.exe", "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py", "BUNDLE.json"] {
+                if !partial.join(need).is_file() {
+                    return Err(Error::Archive { archive: zip.clone(), reason: format!("the bundle has no {need}") });
+                }
+            }
+            let tools = partial.join("tools");
+            std::fs::copy(&prof, tools.join("make_profile.py")).at(tools.join("make_profile.py"))?;
+            let _ = std::fs::remove_file(&zip);
+            let _ = std::fs::remove_file(&prof);
+            Ok(())
+        }
+        Component::PolyControl => {
+            let zip = ctx.fetch(&assets::POLY_CONTROL)?;
+            extract::extract_zip(&zip, partial, &|n| Some(PathBuf::from(n)), "unpack polystrata-control", ctx.sink, ctx.budget.as_ref())?;
+            let ok = std::fs::read_dir(partial).at(partial)?.flatten().any(|e| crate::polystrata::is_poly_control(&e.path().join("terminal")));
+            if !ok {
+                return Err(Error::Archive { archive: zip, reason: "no PolyStrata terminal folder (serve/server.py and tools/strata_tokenizer.py) in the source".into() });
+            }
+            let _ = std::fs::remove_file(&zip);
+            Ok(())
+        }
+        Component::PolyCuda | Component::BasaltCuda => {
+            let (cudart, cublas, dlls): (Asset, Asset, &[&str]) = if c == Component::PolyCuda {
+                (assets::CUDART_13_0, assets::CUBLAS_13_1, &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"])
+            } else {
+                (assets::CUDART_13_2, assets::CUBLAS_13_3, &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"])
+            };
+            for a in [cudart, cublas] {
+                let zip = ctx.fetch(&a)?;
+                let map = |n: &str| -> Option<PathBuf> {
+                    let file = n.rsplit('/').next()?;
+                    (n.contains("/bin/") && dlls.contains(&file)).then(|| PathBuf::from(file))
+                };
+                extract::extract_zip(&zip, partial, &map, &format!("unpack {}", a.name), ctx.sink, ctx.budget.as_ref())?;
+                let _ = std::fs::remove_file(&zip);
+            }
+            for d in dlls {
+                if !partial.join(d).is_file() {
+                    return Err(Error::Unsupported(format!("The CUDA archives did not contain {d}.")));
+                }
+            }
+            Ok(())
+        }
+        Component::BasaltConverter071 => {
+            let zip = ctx.fetch(&assets::BASALT_SOURCE_071)?;
+            // the flat converter folder (tools/convert and the tools it imports), the shape the conversion identity is computed over
+            let conv = |n: &str| -> Option<PathBuf> {
+                let rest = strip_first(n)?;
+                let file = rest.rsplit('/').next()?;
+                if file.starts_with("test_") || rest.contains("/testdata/") || rest.contains("/__pycache__/") {
+                    return None;
+                }
+                if let Some(r) = rest.strip_prefix("tools/convert/") {
+                    return Some(Path::new("converter").join(r));
+                }
+                matches!(rest, "tools/tokenizer.py" | "tools/model_file.py" | "tools/gguf_reader.py" | "tools/ggufq.py" | "LICENSE").then(|| Path::new("converter").join(file))
+            };
+            extract::extract_zip(&zip, partial, &conv, "unpack basalt-converter", ctx.sink, ctx.budget.as_ref())?;
+            for f in crate::basalt::CONVERTER_FILES {
+                if !partial.join("converter").join(f).is_file() {
+                    return Err(Error::Archive { archive: zip.clone(), reason: format!("the converter has no {f}") });
+                }
+            }
+            let _ = std::fs::remove_file(&zip);
+            Ok(())
+        }        Component::BasaltSource => {
+            let zip = ctx.fetch(&assets::BASALT_SOURCE)?;
+            // pass 1: the serve tree, the tools and the model profile, as in the compiled build's `src`
+            let keep = |n: &str| -> Option<PathBuf> {
+                let rest = strip_first(n)?;
+                let file = rest.rsplit('/').next()?;
+                if file.starts_with("test_") || rest.contains("/testdata/") {
+                    return None;
+                }
+                let wanted = rest.starts_with("serve/")
+                    || rest.starts_with("tools/")
+                    || rest.starts_with("data/profiles/")
+                    || matches!(rest, "LICENSE" | "THIRD_PARTY_LICENSES" | "requirements.txt");
+                wanted.then(|| PathBuf::from(rest))
+            };
+            extract::extract_zip(&zip, partial, &keep, "unpack basalt-source", ctx.sink, ctx.budget.as_ref())?;
+            // pass 2: the flat converter folder the conversion identity is computed over
+            let conv = |n: &str| -> Option<PathBuf> {
+                let rest = strip_first(n)?;
+                let file = rest.rsplit('/').next()?;
+                if file.starts_with("test_") || rest.contains("/testdata/") {
+                    return None;
+                }
+                if let Some(r) = rest.strip_prefix("tools/convert/") {
+                    return Some(Path::new("converter").join(r));
+                }
+                matches!(rest, "tools/tokenizer.py" | "tools/model_file.py" | "tools/gguf_reader.py" | "tools/ggufq.py").then(|| Path::new("converter").join(file))
+            };
+            extract::extract_zip(&zip, partial, &conv, "unpack basalt-converter", ctx.sink, ctx.budget.as_ref())?;
+            for f in crate::basalt::CONVERTER_FILES {
+                if !partial.join("converter").join(f).is_file() {
+                    return Err(Error::Archive { archive: zip.clone(), reason: format!("the converter has no {f}") });
+                }
+            }
+            if !partial.join("data").join("profiles").join("qwen4exp-41x256.prof").is_file() {
+                return Err(Error::Archive { archive: zip, reason: "no qwen4exp-41x256.prof model profile".into() });
+            }
+            let _ = std::fs::remove_file(&zip);
+            Ok(())
+        }
+    })
+}
+
+fn rel_to_lib(lib: &Library, p: &Path) -> PathBuf {
+    p.strip_prefix(lib.root()).map(Path::to_path_buf).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Hardlinks `from` to `to`; copies when the files are on different drives.
+fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    if to.exists() {
+        std::fs::remove_file(to).at(to)?;
+    }
+    if std::fs::hard_link(from, to).is_err() {
+        std::fs::copy(from, to).at(to)?;
+    }
+    Ok(())
+}
+
+/// Unpacks the engine archive into a staging folder, lets `finish` check it and name it, then
+/// renames it to `<engine>/<version>-<backend>`.
+fn install_engine_files(
+    ctx: &Ctx<'_>,
+    engine: EngineId,
+    asset: &Asset,
+    unpack: &dyn Fn(&Path, &Path) -> Result<()>,
+    finish: &dyn Fn(&Path) -> Result<(BuildMeta, String)>,
+) -> Result<InstalledBuild> {
+    if let Some(done) = engine_build::installed_builds(ctx.lib, engine).into_iter().next() {
+        return Ok(done);
+    }
+    if let Some(b) = &ctx.budget {
+        b.check(&format!("install {}", engine.label()), asset.size.saturating_mul(3))?;
+    }
+    need_space(ctx.lib, asset.size * 3, engine.label())?;
+    let parent = ctx.lib.engines_dir(engine);
+    std::fs::create_dir_all(&parent).at(&parent)?;
+    let staging = parent.join(".installing");
+    fresh_dir(&staging)?;
+    let run = || -> Result<InstalledBuild> {
+        let archive = ctx.fetch(asset)?;
+        unpack(&archive, &staging)?;
+        let (meta, dir_name) = finish(&staging)?;
+        engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded)?;
+        let dest = parent.join(&dir_name);
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest).at(&dest)?;
+        }
+        std::fs::rename(&staging, &dest).at(&dest)?;
+        let _ = std::fs::remove_file(&archive);
+        engine_build::installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: engine.label().into() })
+    };
+    let r = run();
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    r
+}
+
+/// Installs Strata: control bundle (Python, server, tools) plus the CUDA 13 engine folder.
+pub fn install_strata(ctx: &Ctx<'_>) -> Result<InstalledBuild> {
+    let ctl = install_component(ctx, Component::StrataControl)?;
+    install_engine_files(
+        ctx,
+        EngineId::Strata,
+        &assets::STRATA_ENGINE_CUDA13,
+        &|archive, staging| extract::extract_tar_gz(archive, staging, "unpack strata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ()),
+        &|staging| {
+            let info = crate::strata::detect_engine(staging).ok_or_else(|| {
+                Error::Unsupported("The downloaded Strata engine folder does not match its own engine-component.json (size or SHA-256 of an executable); it was not installed.".into())
+            })?;
+            let rel = |p: &Path| rel_to_lib(ctx.lib, p);
+            let meta = BuildMeta {
+                build: BuildRef { engine: EngineId::Strata, version: info.version, backend: Backend::Cuda13 },
+                commit: info.commit,
+                server_exe_rel: PathBuf::from("strata-q4-lite.exe"),
+                linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
+                external_components: vec![],
+                library_components: vec![
+                    ("python".into(), rel(&ctl.join("python").join("python.exe"))),
+                    ("control_dir".into(), rel(&ctl)),
+                    ("release_json".into(), rel(&ctl.join("BUNDLE.json"))),
+                ],
+                imported_from: PathBuf::new(),
+            };
+            let name = meta.build.dir_name();
+            Ok((meta, name))
+        },
+    )
+}
+
+/// Installs PolyStrata: Python and tools from the Strata bundle, the PolyStrata control source,
+/// CUDA 13.0 DLLs (hardlinked next to the executable) and the engine zip.
+pub fn install_polystrata(ctx: &Ctx<'_>) -> Result<InstalledBuild> {
+    let ctl = install_component(ctx, Component::StrataControl)?;
+    install_component(ctx, Component::PolyControl)?;
+    let cuda = install_component(ctx, Component::PolyCuda)?;
+    let control = poly_control_dir(ctx.lib).ok_or_else(|| Error::Unsupported("The PolyStrata control source is not usable.".into()))?;
+    install_engine_files(
+        ctx,
+        EngineId::Polystrata,
+        &assets::POLY_ENGINE,
+        &|archive, staging| extract::extract_zip(archive, staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ()),
+        &|staging| {
+            for d in ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"] {
+                link_or_copy(&cuda.join(d), &staging.join(d))?;
+            }
+            let info = crate::polystrata::detect_engine(staging).ok_or_else(|| {
+                Error::Unsupported("The downloaded PolyStrata engine is not the verified build (size, SHA-256 of strata-poly.exe or BUILD.json differ); it was not installed.".into())
+            })?;
+            let rel = |p: &Path| rel_to_lib(ctx.lib, p);
+            let meta = BuildMeta {
+                build: BuildRef { engine: EngineId::Polystrata, version: info.version, backend: Backend::Cuda13 },
+                commit: info.src,
+                server_exe_rel: PathBuf::from("strata-poly.exe"),
+                linked_components: vec![],
+                external_components: vec![],
+                library_components: vec![("python".into(), rel(&ctl.join("python").join("python.exe"))), ("control_dir".into(), rel(&control))],
+                imported_from: PathBuf::new(),
+            };
+            let name = meta.build.dir_name();
+            Ok((meta, name))
+        },
+    )
+}
+
+/// Installs Basalt from the official release (`assets::BASALT_RELEASE`): its executable, serve tree, tools and data, with the
+/// Strata bundle's Python, the converter the pack identity is made from and the CUDA 13.2 libraries hardlinked in.
+pub fn install_basalt(ctx: &Ctx<'_>) -> Result<InstalledBuild> {
+    let parts = install_basalt_parts(ctx)?;
+    install_engine_files(
+        ctx,
+        EngineId::Basalt,
+        &assets::BASALT_RELEASE,
+        &|archive, staging| {
+            let strip = |n: &str| -> Option<PathBuf> { n.split_once('/').map(|(_, rest)| rest).filter(|r| !r.is_empty()).map(PathBuf::from) };
+            extract::extract_zip(archive, staging, &strip, "unpack basalt", ctx.sink, ctx.budget.as_ref()).map(|_| ())
+        },
+        &|staging| {
+            if !staging.join("bin").join("basalt.exe").is_file() {
+                return Err(Error::Unsupported("The downloaded Basalt release does not contain bin/basalt.exe; it was not installed.".into()));
+            }
+            crate::update::other::link_tree(&parts.runtime_dir, &staging.join("runtime")).at(staging)?;
+            crate::update::other::link_tree(&parts.converter_dir, &staging.join("converter")).at(staging)?;
+            let meta = BuildMeta {
+                build: BuildRef { engine: EngineId::Basalt, version: assets::BASALT_RELEASE_VERSION.into(), backend: Backend::Cuda13 },
+                commit: None,
+                server_exe_rel: PathBuf::from("bin/basalt.exe"),
+                linked_components: vec![("runtime_dir".into(), "runtime".into()), ("converter_dir".into(), "converter".into())],
+                external_components: vec![],
+                library_components: vec![("python".into(), rel_to_lib(ctx.lib, &parts.python))],
+                imported_from: PathBuf::new(),
+            };
+            let name = meta.build.dir_name();
+            Ok((meta, name))
+        },
+    )
+}
+
+/// Installs what Basalt needs apart from `basalt.exe`: Python, the source/converter and the CUDA
+/// libraries. Returns the folders.
+pub fn install_basalt_parts(ctx: &Ctx<'_>) -> Result<BasaltParts> {
+    let ctl = install_component(ctx, Component::StrataControl)?;
+    let src = install_component(ctx, Component::BasaltConverter071)?;
+    let cuda = install_component(ctx, Component::BasaltCuda)?;
+    Ok(BasaltParts { python: ctl.join("python").join("python.exe"), converter_dir: src.join("converter"), source_dir: src, runtime_dir: cuda })
+}
+
+/// Runs `f` with an installer context. Uses `downloader` when given, else a [`RuntimeDownloader`]
+/// for this library.
+pub fn with_ctx<T>(lib: &Library, downloader: &Option<std::sync::Arc<dyn Downloader>>, sink: &dyn Progress, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
+    let budget = lib.budget()?;
+    match downloader {
+        Some(d) => f(&Ctx { lib, dl: d.as_ref(), sink, budget }),
+        None => {
+            let d = crate::download::RuntimeDownloader::new(lib.root())?;
+            f(&Ctx { lib, dl: &d, sink, budget })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BasaltParts {
+    pub python: PathBuf,
+    pub converter_dir: PathBuf,
+    pub source_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_lists_the_right_assets_per_engine() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let s = plan_install(&lib, EngineId::Strata).unwrap();
+        assert_eq!(s.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["strata-control", "engine"]);
+        assert!(s.items.iter().all(|i| !i.present));
+        assert_eq!(s.download_bytes(), 63_424_306 + 6_610 + 590_268_886);
+        let p = plan_install(&lib, EngineId::Polystrata).unwrap();
+        assert_eq!(p.items.len(), 4);
+        assert!(p.note.is_none());
+        let b = plan_install(&lib, EngineId::Basalt).unwrap();
+        assert!(b.note.unwrap().contains("official release v0.7.1"));
+        assert!(b.items.iter().any(|i| i.name == "engine" && i.assets == vec![assets::BASALT_RELEASE]));
+        assert_eq!(b.items.iter().map(|i| i.name.as_str()).last(), Some("engine"));
+        assert!(plan_install(&lib, EngineId::LlamaCpp).is_err());
+    }
+
+    #[test]
+    fn a_component_folder_without_a_receipt_is_not_ready() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        std::fs::create_dir_all(component_dir(&lib, Component::StrataControl)).unwrap();
+        assert!(!component_ready(&lib, Component::StrataControl));
+        assert!(strata_control(&lib).is_none());
+        std::fs::write(component_dir(&lib, Component::StrataControl).join(RECEIPT), b"{}").unwrap();
+        assert!(component_ready(&lib, Component::StrataControl));
+    }
+
+    #[test]
+    fn short_names_round_trip() {
+        for c in [Component::StrataControl, Component::PolyControl, Component::PolyCuda, Component::BasaltSource, Component::BasaltCuda, Component::BasaltConverter071] {
+            assert_eq!(Component::parse(c.short()), Some(c));
+        }
+        assert_eq!(Component::parse("nope"), None);
+    }
+
+    #[test]
+    fn archive_roots_are_stripped() {
+        assert_eq!(strip_first("basalt-5772/serve/a.py"), Some("serve/a.py"));
+        assert_eq!(strip_first("basalt-5772/"), None);
+        assert_eq!(strip_first("README"), None);
+    }
+}

@@ -1,0 +1,13 @@
+PASS  the earlier Plinth is found and its model folder listed  {"dir":"<workspace>\\tmp\\proof-misc-legacy","folders":[{"bytes":5000016,"files":2,"imported":false,"name":"old-model","path":"<workspace>\\tmp\\proof-misc-legacy\\data\\models\\old-model"}],"note":"这些文件夹不会被复制或移动：同一个磁盘上会建立硬链接，不占额外空间；不在同一个磁盘
+PASS  the earlier Plinth files are byte-identical and untouched (hash and modification time)  4 files
+PASS  the models are in the new library by reference (no copy)  4 files under models/
+PASS  they share the same disk blocks as the originals (hard links)  3 names for the same file
+PASS  the notice does not come back after importing  {"reason":"dismissed","show":false}
+PASS  while the originals still link the files, nothing is "reclaimable"  reclaim 0
+PASS  unreferenced blobs and the unfinished conversion are listed with their reclaimable size  blobs 6000000 B, derived 1500000 B, total 7500000 B
+PASS  nothing is deleted without the confirm  Error: page.evaluate: 清理要先确认。请在确认窗口里看过大小后再点“清理”
+PASS  after the confirm the space is given back  freed 7500000 B, left 0 B
+PASS  start with Windows writes a Run entry that starts hidden in the tray  Plinth : "<workspace>\plinth-ui-mockups\target\debug\plinth-desktop.exe" --autostart PSPath : Microsoft.PowerShell.Core\Registry::HKEY_CURRENT_USER\Software\PlinthProofRun PSParentPath : Micro
+PASS  turning it off removes the entry  
+PASS  close-to-tray, notifications, proxy and auto-load are saved  
+PASS  speed limit: the runtime has none, so the setting is reported as unsupported  speed_limit_supported=false

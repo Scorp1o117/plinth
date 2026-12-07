@@ -1,0 +1,470 @@
+//! plinth-engines in the app: engine builds, the engine host (gateway + supervisor), start and stop of the one resident
+//! instance, and the watcher that tells the UI when it died.
+
+use super::{
+    errors::{self, ui, UiErr, GO_PARAMS, GO_PREPARE, GO_WORKSPACE, OPEN_SETTINGS},
+    hw::engine_facts,
+    library::find_model_path,
+    qeng,
+    state::{now_ms, App, Instance, Slot},
+};
+use plinth_engines::{
+    adapter::{EngineAdapter, Progress, ProgressEvent},
+    modelmeta::{resolve_launch, resolve_model_file, MmprojSetting, ModelStore},
+    download::RuntimeDownloader,
+    host::EngineHost,
+    llama_cpp::{catalog as lcat, LlamaCppAdapter},
+    supervisor::{EngineEvent, InstanceState, StartOptions},
+    BuildRef, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, MmprojChoice, ModelFiles, PresetId,
+};
+use plinth_core::msg::{Code, Coded};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tauri::AppHandle;
+
+/// Folders where an existing llama.cpp build may already live (read-only scan; a build found there is hardlinked, never moved).
+pub fn scan_dirs(app: &App) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = vec![];
+    if let Some(s) = std::env::var_os("PLINTH_ENGINE_SCAN") {
+        v.extend(std::env::split_paths(&s));
+    }
+    if let Some(a) = app.ui.lock().unwrap().get("engine_scan").and_then(|a| a.as_array()) {
+        v.extend(a.iter().filter_map(|x| x.as_str()).map(PathBuf::from));
+    }
+    v
+}
+
+pub fn adapter(app: &App, root: &Path) -> LlamaCppAdapter {
+    // RuntimeDownloader::new only stores its arguments; it cannot fail today.
+    let dl = RuntimeDownloader::new(root).expect("RuntimeDownloader::new is infallible");
+    let mut a = LlamaCppAdapter::new(EngLibrary::new(root), Arc::new(dl));
+    for d in scan_dirs(app) {
+        a = a.with_scan_dir(d, "a folder you specified");
+    }
+    a
+}
+
+struct Fwd<F: Fn(ProgressEvent) + Send + Sync>(F);
+impl<F: Fn(ProgressEvent) + Send + Sync> Progress for Fwd<F> {
+    fn event(&self, ev: ProgressEvent) {
+        (self.0)(ev)
+    }
+}
+
+pub struct BuildInfo {
+    pub installed: bool,
+    pub found_existing: Option<String>,
+    pub label: String,
+    pub size_mb: u64,
+}
+
+/// What `ensure_build` would do, without doing it.
+pub fn build_info(app: &App, root: &Path, facts: &HardwareFacts) -> BuildInfo {
+    let a = adapter(app, root);
+    if let Some(b) = a.installed().into_iter().next() {
+        return BuildInfo { installed: true, found_existing: None, label: format!("llama.cpp {} · {}", b.build.version, b.build.backend.label()), size_mb: 0 };
+    }
+    let want = a.recommend_build(facts);
+    if let Some(f) = a.discover_existing().into_iter().max_by_key(|f| (f.version == lcat::RELEASE, f.backend.rank())) {
+        return BuildInfo { installed: false, found_existing: Some(f.root.to_string_lossy().into_owned()), label: format!("llama.cpp {} · {}", f.version, f.backend.label()), size_mb: 0 };
+    }
+    match want {
+        Some(b) => {
+            let mb = lcat::assets(b.backend).iter().map(|x| x.size).sum::<u64>() / 1_000_000;
+            BuildInfo { installed: false, found_existing: None, label: format!("llama.cpp {} · {}", b.version, b.backend.label()), size_mb: mb }
+        }
+        None => BuildInfo { installed: false, found_existing: None, label: "llama.cpp".into(), size_mb: 0 },
+    }
+}
+
+fn internal(detail: String) -> UiErr {
+    UiErr::of(Coded::new(Code::InternalError).with("detail", detail))
+}
+
+fn internal_plain(detail: String) -> UiErr {
+    UiErr::new(Coded::new(Code::InternalError).with("detail", detail), &[])
+}
+
+/// Make sure a llama.cpp build is in the library: already there, hardlinked from an existing one, or downloaded (pinned, hash-checked).
+pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_progress: impl Fn(ProgressEvent) + Send + Sync + 'static) -> Result<InstalledBuild, UiErr> {
+    let facts = engine_facts(&*app.hardware().await);
+    let (app2, h2) = (app.clone(), handle.clone());
+    let root2 = root.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || -> Result<(InstalledBuild, &'static str), plinth_engines::Error> {
+        let a = adapter(&app2, &root2);
+        let sink = Fwd(on_progress);
+        if let Some(b) = a.installed().into_iter().next() {
+            return Ok((b, "installed"));
+        }
+        let found = a.discover_existing();
+        if let Some(f) = found.into_iter().max_by_key(|f| (f.version == lcat::RELEASE, f.backend.rank())) {
+            app2.log(&h2, "info", "engines", format!("Found llama.cpp {} on this computer ({}). Hard-linking it instead of downloading", f.version, f.root.display()));
+            return a.import(&f, &sink).map(|b| (b, "linked"));
+        }
+        let want: BuildRef = a.recommend_build(&facts).ok_or_else(|| plinth_engines::Error::Unsupported("no llama.cpp build is available for this computer".into()))?;
+        app2.log(&h2, "info", "engines", format!("Downloading llama.cpp {} ({}) to {}", want.version, want.backend.label(), root2.display()));
+        a.install(&want, &sink).map(|b| (b, "downloaded"))
+    })
+    .await
+    .map_err(|e| internal(e.to_string()))?;
+    match res {
+        Ok((b, how)) => {
+            app.log(handle, "info", "engines", format!("Engine ready ({how}): llama.cpp {} · {} · {}", b.build.version, b.build.backend.label(), b.server_exe.display()));
+            Ok(b)
+        }
+        Err(e) => {
+            let u = errors::from_engines(&e);
+            app.log(handle, "error", "engines", format!("The engine could not be prepared: {e}"));
+            Err(u)
+        }
+    }
+}
+
+/// The engine host for `root`, created on first use around the gateway that started with the app.
+/// A new host gets its own pump for the supervisor's push events.
+pub async fn ensure_host(app: &Arc<App>, handle: &AppHandle, root: &Path) -> Result<Arc<EngineHost>, UiErr> {
+    let mut g = app.slot.lock().await;
+    match std::mem::replace(&mut *g, Slot::Empty) {
+        Slot::Pending(gw) => {
+            let h = Arc::new(EngineHost::new(EngLibrary::new(root), gw));
+            on_new_host(app, handle, &h);
+            *g = Slot::Host(h.clone());
+            Ok(h)
+        }
+        Slot::Host(h) => {
+            if h.library.root() == root {
+                *g = Slot::Host(h.clone());
+                return Ok(h);
+            }
+            if h.supervisor.status().await.is_some() {
+                *g = Slot::Host(h);
+                return Err(UiErr::new(Coded::new(Code::LibMoveBlockedRunning), &[GO_WORKSPACE]));
+            }
+            match Arc::try_unwrap(h) {
+                Ok(old) => {
+                    old.metrics.shutdown();
+                    let EngineHost { gateway, .. } = old;
+                    let h = Arc::new(EngineHost::new(EngLibrary::new(root), gateway));
+                    on_new_host(app, handle, &h);
+                    *g = Slot::Host(h.clone());
+                    Ok(h)
+                }
+                Err(h) => {
+                    *g = Slot::Host(h);
+                    Err(UiErr::new(Coded::new(Code::LibMoveBlockedBusy), &[]))
+                }
+            }
+        }
+        Slot::Failed => {
+            *g = Slot::Failed;
+            let why = app.gateway_error.lock().unwrap().clone().unwrap_or_else(|| Coded::new(Code::GatewayOpenFailed).with("detail", ""));
+            Err(UiErr::new(why, &[OPEN_SETTINGS]))
+        }
+        Slot::Empty => Err(UiErr::new(Coded::new(Code::InternalState), &[])),
+    }
+}
+/// What every new engine host gets: the pump for supervisor events, the pump that forwards metrics to the webview, and the
+/// management API (load, switch, stop; the gateway lets other devices use it only when remote management is on).
+fn on_new_host(app: &Arc<App>, handle: &AppHandle, h: &Arc<EngineHost>) {
+    spawn_event_pump(app.clone(), handle.clone(), h.events());
+    super::monitor::spawn_pump(app.clone(), handle.clone(), h.metrics.subscribe());
+    let weak = Arc::downgrade(app);
+    let root = h.library.root().to_path_buf();
+    let factory: plinth_engines::manage::AdapterFactory = Arc::new(move |id| match (id, weak.upgrade()) {
+        (plinth_engines::EngineId::LlamaCpp, Some(app)) => Ok(Arc::new(adapter(&app, &root)) as Arc<dyn EngineAdapter>),
+        (other, _) => Err(plinth_engines::Error::Unsupported(format!("{} cannot be loaded through the management API in this version; use llama_cpp", other.label()))),
+    });
+    plinth_engines::manage::HostManager::attach(h, factory);
+}
+
+pub(super) fn proc_mem_mb(pid: u32) -> u32 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).creation_flags(0x0800_0000).output();
+        if let Ok(o) = out {
+            let s = String::from_utf8_lossy(&o.stdout);
+            if let Some(last) = s.lines().next().and_then(|l| l.rsplit("\",\"").next()) {
+                let digits: String = last.chars().filter(|c| c.is_ascii_digit()).collect();
+                if let Ok(kb) = digits.parse::<u64>() {
+                    return (kb / 1024) as u32;
+                }
+            }
+        }
+    }
+    let _ = pid;
+    0
+}
+
+fn set_instance(app: &Arc<App>, handle: &AppHandle, f: impl FnOnce(&mut Instance)) {
+    {
+        let mut g = app.instance.lock().unwrap();
+        f(&mut g);
+    }
+    app.emit_instance(handle);
+}
+
+fn preset_from(preset: &Value) -> (PresetId, LaunchOptions) {
+    let id = preset.get("preset").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(PresetId::Balanced);
+    let mut o = LaunchOptions::default();
+    if let Some(c) = preset.get("ctx").and_then(|v| v.as_u64()) {
+        o.context = Some(c as u32);
+    }
+    // Only an explicit partial offload overrides the adapter's own split; 99 (the UI default) means "let the preset decide".
+    if let Some(n) = preset.get("ngl").and_then(|v| v.as_u64()).filter(|n| *n < 99) {
+        o.gpu_layers = Some(n as u32);
+    }
+    (id, o)
+}
+
+/// The vision setting a model has saved, as the launch options want it (`None` = use a projector from the folder if there is one).
+fn mmproj_choice(lib: &EngLibrary, id: &str) -> Option<MmprojChoice> {
+    match ModelStore::new(lib).get(id).ok()?.mmproj {
+        MmprojSetting::Auto => None,
+        MmprojSetting::Off => Some(MmprojChoice::Off),
+        MmprojSetting::File { file } => Some(MmprojChoice::File(resolve_model_file(lib, &file).unwrap_or_else(|_| lib.root().join("models").join(&file)))),
+    }
+}
+
+fn arg_after(args: &[String], flag: &str) -> Option<String> {
+    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
+}
+
+/// Start (or switch to) a model. The instance state is pushed to the UI as it changes.
+/// A start never begins a download or a conversion that needs confirmation: those go through the prepare plan.
+pub async fn start_instance(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>) -> Result<(), UiErr> {
+    let fail = |u: UiErr| -> UiErr {
+        app.log(handle, "error", "engines", format!("Start failed: {}", u.english()));
+        super::notify::send_coded(app, handle, "error", "model_failed", &u.coded);
+        let c = u.coded.clone();
+        set_instance(app, handle, |i| {
+            i.state = "error";
+            i.message = Some(c);
+        });
+        u
+    };
+    let q4 = qeng::engine_id(engine).filter(|i| qeng::Q4.contains(i));
+    if !engine.is_empty() && engine != "llama_cpp" && q4.is_none() {
+        return Err(fail(ui(Code::EngineUnknown, &[("engine", json!(engine))], &[GO_WORKSPACE])));
+    }
+    // Before anything is installed or loaded: an engine with a RAM need is refused at once when the machine cannot meet it.
+    if let Some(id) = q4.filter(|i| qeng::ram_need(*i).is_some()) {
+        let free = tokio::task::spawn_blocking(move || qeng::ram_now(id)).await.unwrap_or(None);
+        if let Some(u) = qeng::ram_shortfall(id, free) {
+            return Err(fail(u));
+        }
+    }
+    let root = app.library_root().await;
+    // Files the user imported are used before anything else; a Hub repository name resolves to them when the file is there.
+    let (repo, path) = match find_model_path(&root, repo, file) {
+        Some(p) => (repo.to_string(), Some(p)),
+        None => match super::library::import_with_file(&root, file) {
+            Some(local) => {
+                let p = find_model_path(&root, &local, file);
+                (local, p)
+            }
+            None => (repo.to_string(), None),
+        },
+    };
+    let repo = repo.as_str();
+    let name = repo.rsplit('/').next().unwrap_or(repo).trim_end_matches("-GGUF").to_string();
+    let Some(path) = path else {
+        return Err(fail(ui(Code::ModelFilesMissing, &[("path", json!(root.display().to_string())), ("repo", json!(repo))], &[GO_PREPARE])));
+    };
+    let eng_label = q4.map(qeng::label).unwrap_or("llama.cpp");
+    let eng_id = q4.map(|i| i.as_str()).unwrap_or("llama_cpp");
+    set_instance(app, handle, |i| {
+        *i = Instance { state: "starting", repo: repo.into(), name: name.clone(), file: file.into(), engine: eng_id.into(), message: Some(Coded::new(Code::InstPreparing)), ..Instance::stopped() };
+    });
+    let host = ensure_host(app, handle, &root).await.map_err(fail)?;
+    let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
+        let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
+        tokio::task::spawn_blocking(move || qeng::ready_or_explain(&a2, &r2, id, &p2).and_then(|_| qeng::make(&a2, &r2, id)))
+            .await
+            .map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))
+            .map_err(fail)?
+            .map_err(fail)?
+    } else {
+        // llama.cpp: an engine build over 1 GB would need a confirmation, so it is never fetched from here.
+        let facts = engine_facts(&*app.hardware().await);
+        let (a2, r2) = (app.clone(), root.clone());
+        let bi = tokio::task::spawn_blocking(move || build_info(&a2, &r2, &facts)).await.map_err(|e| internal_plain(e.to_string())).map_err(fail)?;
+        if !bi.installed && bi.found_existing.is_none() && bi.size_mb * 1_000_000 > super::guard::CONFIRM_DOWNLOAD_BYTES {
+            return Err(fail(ui(Code::EngineDownloadNeeded, &[("size", json!(bi.size_mb * 1_000_000))], &[GO_PREPARE])));
+        }
+        ensure_build(app, handle, &root, |_| {}).await.map_err(fail)?;
+        let (a2, r2) = (app.clone(), root.clone());
+        let ad = tokio::task::spawn_blocking(move || adapter(&a2, &r2)).await.map_err(|e| internal_plain(e.to_string())).map_err(fail)?;
+        Arc::new(ad)
+    };
+    let p2 = path.clone();
+    let model = tokio::task::spawn_blocking(move || if q4.is_some() { qeng::model_files(&p2).map_err(|u| plinth_engines::Error::Unsupported(u.english())) } else { ModelFiles::from_gguf(&p2) })
+        .await
+        .map_err(|e| internal_plain(e.to_string()))
+        .map_err(fail)?
+        .map_err(|e| errors::from_engines(&e))
+        .map_err(fail)?;
+    let lib = EngLibrary::new(&root);
+    let model_id = super::hub::split_model_path(&root, &path).map(|t| t.2);
+    let wanted = profile.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let (preset_id, opts, profile_used) = match (model_id.as_deref(), wanted) {
+        // A saved launch profile (the model's own folder keeps it): engine, preset and options come from it.
+        (Some(id), Some(name)) => {
+            let l = resolve_launch(&lib, id, Some(name), false).map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+            if l.engine.as_str() != eng_id {
+                return Err(fail(ui(Code::ProfileEngineMismatch, &[("profile", json!(name)), ("profile_engine", json!(l.engine.label())), ("current_engine", json!(eng_label))], &[GO_WORKSPACE])));
+            }
+            (l.preset, l.options, l.profile)
+        }
+        (None, Some(name)) => return Err(fail(ui(Code::ProfileNotInLibrary, &[("profile", json!(name))], &[]))),
+        // No profile: the options saved for this file in the parameters tab, plus the model's vision setting.
+        (id, None) => {
+            let (p, mut o) = preset_from(&preset);
+            if let Some(id) = id {
+                o.mmproj = mmproj_choice(&lib, id);
+            }
+            (p, o, None)
+        }
+    };
+    let facts = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
+    if let Some(u) = q4.and_then(|id| qeng::ram_shortfall(id, facts.ram_free_bytes)) {
+        return Err(fail(u));
+    }
+    let vram_before = facts.primary_gpu().and_then(|g| g.vram_free_mib);
+    app.log(handle, "info", "engines", format!("Starting {} ({}, {}), preset {}", model.name, eng_label, path.display(), preset_id.as_str()));
+    set_instance(app, handle, |i| i.message = Some(Coded::new(Code::InstLoading)));
+    let rep = host
+        .switch_to(adapter_dyn, &model, &opts, preset_id, &facts, &StartOptions::default(), &Fwd(|_| {}))
+        .await
+        .map_err(|e| errors::from_engines(&e))
+        .map_err(fail)?;
+    let cmd = rep.spec.command_line();
+    app.log(handle, "info", "engines", format!("Command line: {cmd}"));
+    for s in &rep.explanation_steps {
+        app.log(handle, "info", "engines", s.clone());
+    }
+    for n in &rep.notes {
+        app.log(handle, "info", "engines", n.clone());
+    }
+    *app.launch_spec.lock().unwrap() = Some(cmd);
+    *app.run_dir.lock().unwrap() = Some(rep.status.run_dir.clone());
+    let after = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
+    let vram_used = match (vram_before, after.primary_gpu().and_then(|g| g.vram_free_mib)) {
+        (Some(b), Some(a)) if b > a => (b - a) as u32,
+        _ => 0,
+    };
+    let pid = rep.status.pid.unwrap_or(0);
+    let ram = tokio::task::spawn_blocking(move || proc_mem_mb(pid)).await.unwrap_or(0);
+    let ctx = ["-c", "--max-ctx", "--max-context", "--max_context"].iter().find_map(|f| arg_after(&rep.spec.args, f)).and_then(|c| c.parse().ok()).unwrap_or(0);
+    set_instance(app, handle, |i| {
+        i.state = "running";
+        i.port = app.settings.lock().unwrap().gateway_port;
+        i.pid = pid;
+        i.vram_mb = vram_used;
+        i.ram_mb = ram;
+        i.ctx = ctx;
+        i.started_ms = now_ms();
+        i.alias = rep.spec.endpoint.alias.clone();
+        i.profile = profile_used.clone().unwrap_or_default();
+        i.message = Some(Coded::new(Code::InstRunning));
+    });
+    let addr = app.gateway_addr.lock().unwrap().clone();
+    app.log(handle, "info", "engines", format!("{name} is ready · {eng_label} · unified API http://{addr}/v1 · about {vram_used} MB of video memory"));
+    super::notify::send(app, handle, "ready", "model_ready", &[("name", json!(name)), ("engine", json!(eng_label)), ("addr", json!(addr))]);
+    Ok(())
+}
+
+/// Pushes `instance://state` when the engine dies on its own. The supervisor sends the events; nothing is polled.
+/// A crash while the model is still starting is reported by the start itself, so it is ignored here.
+pub fn spawn_event_pump(app: Arc<App>, handle: AppHandle, mut rx: tokio::sync::broadcast::Receiver<EngineEvent>) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(EngineEvent::Crashed { status }) => {
+                    let (current_dir, state) = (app.run_dir.lock().unwrap().clone(), app.instance.lock().unwrap().state);
+                    if state != "running" || current_dir.as_deref() != Some(status.run_dir.as_path()) {
+                        continue;
+                    }
+                    let InstanceState::Crashed { exit_code, log_tail } = &status.state else { continue };
+                    let u = errors::from_engines(&plinth_engines::Error::StartFailed { reason: format!("the engine process exited (exit code {})", exit_code.map_or("unknown".to_string(), |c| c.to_string())), log_tail: log_tail.clone() });
+                    app.log(&handle, "error", "engines", format!("The engine exited unexpectedly (exit code {exit_code:?}). Last log lines:\n{log_tail}"));
+                    let msg = if u.coded.code == Code::StartFailed { Coded::new(Code::EngineCrashed).with("exit_code", exit_code.map_or("?".to_string(), |c| c.to_string())) } else { u.coded.clone() };
+                    super::notify::send_coded(&app, &handle, "error", "model_stopped", &msg);
+                    set_instance(&app, &handle, |i| {
+                        i.state = "error";
+                        i.message = Some(msg);
+                        i.pid = 0;
+                    });
+                }
+                Ok(EngineEvent::Ready { status }) => app.log(&handle, "info", "engines", format!("Engine event: {} is ready (port {})", status.id, status.port)),
+                Ok(EngineEvent::Stopped { status }) => app.log(&handle, "info", "engines", format!("Engine event: {} stopped", status.id)),
+                Ok(EngineEvent::Started { .. }) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+}
+pub async fn stop_instance(app: &Arc<App>, handle: &AppHandle) {
+    {
+        let st = app.instance.lock().unwrap().state;
+        if st == "stopped" || st == "stopping" {
+            return;
+        }
+    }
+    let was_error = app.instance.lock().unwrap().state == "error";
+    set_instance(app, handle, |i| {
+        i.state = "stopping";
+        i.message = Some(Coded::new(Code::InstStopping));
+    });
+    let host = {
+        let g = app.slot.lock().await;
+        match &*g {
+            Slot::Host(h) => Some(h.clone()),
+            _ => None,
+        }
+    };
+    if let Some(h) = host {
+        match h.stop().await {
+            Ok(st) => app.log(handle, "info", "engines", format!("The instance stopped ({}) and its port is free", st.id)),
+            Err(plinth_engines::Error::NotRunning) => {}
+            Err(e) => app.log(handle, "warn", "engines", format!("A problem while stopping: {e}")),
+        }
+    }
+    *app.run_dir.lock().unwrap() = None;
+    *app.launch_spec.lock().unwrap() = None;
+    let _ = was_error;
+    set_instance(app, handle, |i| *i = Instance::stopped());
+}
+
+/// Quit: stop the engine and close the gateway before the process goes.
+pub async fn shutdown(app: &Arc<App>, handle: &AppHandle) {
+    let slot = tokio::time::timeout(Duration::from_secs(3), app.slot.lock()).await;
+    if let Ok(mut g) = slot {
+        if let Slot::Host(h) = std::mem::replace(&mut *g, Slot::Empty) {
+            let _ = tokio::time::timeout(Duration::from_secs(15), h.stop()).await;
+            h.metrics.shutdown(); // writes the minute in progress
+            match Arc::try_unwrap(h) {
+                Ok(host) => host.gateway.shutdown().await,
+                Err(_) => {}
+            }
+        } else if let Slot::Pending(gw) = std::mem::replace(&mut *g, Slot::Empty) {
+            gw.shutdown().await;
+        }
+    }
+    app.log(handle, "info", "app", "Plinth has quit and the engine is stopped");
+}
+
+pub fn engine_list_json(app: &App, root: &Path, facts: &HardwareFacts) -> Value {
+    let info = build_info(app, root, facts);
+    let installed = info.installed;
+    let mut v = vec![json!({ "id": "llama_cpp", "name": "llama.cpp", "role": "general", "note": Coded::new(Code::EngineNoteLlama), "build": info.label, "linked": info.found_existing.is_some(), "size_mb": info.size_mb, "needs_convert": false, "installed": installed, "gated": false, "support": { "level": "recommended", "reasons": [] } })];
+    for id in qeng::Q4 {
+        v.push(qeng::info(app, root, facts, id));
+    }
+    Value::Array(v)
+}

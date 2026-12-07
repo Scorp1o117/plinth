@@ -1,0 +1,91 @@
+Hub features proof, 2026-12-06T17:40:26.554Z
+PASS  library has the three models  -- Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf | unsloth/granite-4.0-h-350m-GGUF/main/granite-4.0-h-350m-Q4_K_M.gguf | demo/vision-demo-GGUF/main/vision-demo-Q4_K_M.gguf
+PASS  the 。 scan catches a planted sentence-final 。  -- 这是一句测试。 12
+PASS  hub_call reaches the management API (GET /models)  -- status 200
+PASS  load is not on the allow-list (hub_call refuses it)  -- {"status":-1,"body":"Error: page.evaluate: 这个接口不在允许的范围里"}
+PASS  create from the current options: two profiles saved with their context  -- [["短对话",2048],["长对话",4096]]
+PASS  profiles are listed in the UI
+PASS  empty name: inline error  -- 给配置起个名字
+PASS  duplicate name: inline error  -- 已经有一个这个名字的配置了，换一个
+PASS  save bar cuts nothing in hub-profile-error (light)  -- []
+PASS  save bar cuts nothing in hub-profile-error (dark)  -- []
+PASS  set default profile  -- 短对话
+PASS  rename a profile  -- ["短对话","长对话 8k"]
+PASS  save bar cuts nothing in hub-profiles (light)  -- []
+PASS  save bar cuts nothing in hub-profiles (dark)  -- []
+PASS  row audit: tuning with profiles
+PASS  no sentence-final 。 in the rendered text: tuning with profiles
+PASS  launch with a profile: runs with its context  -- ctx 2048, origin manual, profile 短对话
+PASS  manual start is shown as manual (no auto-load badge)
+PASS  row audit: workspace running with speed-test row
+PASS  no sentence-final 。 in the rendered text: workspace running with speed-test row
+PASS  speed test shows a progress bar with a step text
+PASS  speed test finished and is stored with engine, build and options  -- {"n":1,"s":{"decode_tps":547.560123826195,"prefill_tps":22108.769956301647,"ttft_ms":24.3307},"build":{"backend":"cuda12","commit":"b9fcf77a4","version":"b12971"},"ctx":2048}
+PASS  result shows prefill, decode and first-token time  -- 测速 读提示（预填） 22109 tok/s 生成（解码） 548 tok/s 第一个字出来 24 毫秒 Qwen3-0.6B-Q8_0 · llama.cpp · b12971 · cuda12 · 平衡 · 上下文 2048
+PASS  speed test can be cancelled  -- running false, last status cancelled
+PASS  row audit: monitor live with speed-test button
+PASS  no sentence-final 。 in the rendered text: monitor live with speed-test button
+PASS  workspace strip shows the live decode speed while a request runs  -- 正在生成 · 实时速度 | 530 tok/s | live_decode_tps 529.504741833509
+PASS  monitor speed card shows the live decode speed  -- 488 tok/s  · 实时
+PASS  history has a cancelled and an error request  -- cancelled 1, error 1, summary cancelled 1, errors 1
+PASS  history rows: sand cancelled pill and rose error pill  -- 400 请求有问题 | 已取消 · 客户端中断
+PASS  summary strip counts cancelled and errors  -- 请求 2 1 个出错，1 个已取消 来自其他设备 0 输入 token 11 输出 token 9.8K 平均生成速度 — 平均首字延迟 67 毫秒
+PASS  row audit: monitor history
+PASS  no sentence-final 。 in the rendered text: monitor history
+PASS  two finished speed tests with different options on the same model  -- 4096, 2048
+PASS  speed-test records list with a side-by-side comparison  -- compare blocks 1
+PASS  row audit: monitor history with speed-test records
+PASS  no sentence-final 。 in the rendered text: monitor history with speed-test records
+PASS  remote-on confirm says the running model is not stopped  -- 让局域网里的其他设备使用这台电脑？ 打开以后，连在同一个路由器（同一个 Wi-Fi 或网线）上的其他设备，只要知道这台电脑的地址和访问密钥，就能使用这台电脑上的模型。聊天时用的是你的显卡和内存，你自己的使用可能会变慢 没有密钥的请求会被拒绝，Plinth 现在就会生成一把 数据在局域网里不加密，同一个网络里的人有办法看
+PASS  remote-on confirm: no sentence-final 。 in the dialog
+PASS  remote on: the model process is the same and still running  -- pid 15224 -> 15224, running
+PASS  remote on: the same gateway answers a request with the key (no restart)  -- status 200
+PASS  remote on: reachable on the LAN address  -- 192.168.x.x: 200
+PASS  remote on: the "other devices may trigger auto-load" switch appears
+PASS  row audit: settings with remote on
+PASS  no sentence-final 。 in the rendered text: settings with remote on
+PASS  remote-off confirm says the running model is not stopped  -- 关闭局域网访问？ 关闭后其他设备马上连不上，只有这台电脑能用统一接口。正在运行的模型不会被停止 密钥会留着，下次打开还是同一把 不关 关闭
+PASS  remote-off confirm: no sentence-final 。 in the dialog
+PASS  remote off: still the same process, still running  -- pid 15224
+PASS  remote off: the LAN address no longer answers  -- status 000
+PASS  remote off: this PC still works without a key  -- status 200
+PASS  idle unload is off by default  -- {"allow_remote":false,"idle_unload_minutes":0,"schema":1,"timeout_secs":120}
+PASS  每个已下载的模型文件有“模型设置”  -- 7 blocks
+PASS  per-model switch: 允许自动加载 saved  -- allow
+PASS  a model without the switch is not auto-loaded  -- status 503
+PASS  request to a stopped model with the switch loads it and is answered  -- status 200, 3.6 s
+PASS  the UI knows it was an auto-load (origin auto)  -- auto
+PASS  workspace shows the 自动加载 badge  -- 自动加载
+PASS  monitor shows the 自动加载 badge  -- 自动加载
+PASS  an auto-load never unloads the running model (409 another_model_running, granite still runs)  -- status 409 {"error":{"code":409,"message":"granite-4.0-h-350m-Q4_K_M is running. Plinth does not unlo
+PASS  row audit: settings with the auto-load card
+PASS  no sentence-final 。 in the rendered text: settings with the auto-load card
+PASS  settings: timeout and idle-unload minutes saved  -- {"allow_remote":false,"idle_unload_minutes":15,"schema":1,"timeout_secs":90}
+PASS  a model with an mmproj in its folder shows the 视觉 badge  -- 1 badge(s)
+PASS  vision setting offers 自动 / 选择文件 / 关闭  -- 自动：用同一个文件夹里的 | mmproj-F16.gguf（26 MB） | 关闭：只当文字模型用
+PASS  vision off saved  -- off
+PASS  vision auto picks the file in the same folder  -- folder
+PASS  memory estimate lists the projector (mmproj)  -- 显存预估 放得下 模型权重 0.22 GB 对话缓存 1.00 GB 其他 0.90 GB 视觉投影（mmproj） 0.16 GB 合计约 2.28 GB（估算），显卡共 15.9 GB 引擎自己的判断：放得下：约需 0.67 GB 显存和 0.46 GB 内存，全部放在显卡上（估算） 详情
+PASS  save bar cuts nothing in hub-estimate-extras (light)  -- []
+PASS  save bar cuts nothing in hub-estimate-extras (dark)  -- []
+PASS  row audit: tuning for the vision demo model
+PASS  no sentence-final 。 in the rendered text: tuning for the vision demo model
+PASS  fit verdict is in Chinese (放得下 / 放不下 with the numbers), no English sentence  -- 引擎自己的判断：放得下：约需 0.67 GB 显存和 0.46 GB 内存，全部放在显卡上（估算）
+PASS  the engine's English text is behind a closed 详情 toggle  -- 详情 | open false | Fits: about 0.7 GB of video memory and 0.5 GB of RAM.The estimate is calibrated 
+PASS  save bar cuts nothing in hub-estimate-details (light)  -- []
+PASS  save bar cuts nothing in hub-estimate-details (dark)  -- []
+PASS  save bar at 1280x800 (light): opaque, nothing under or cut at the end of the page  -- {"partial":[],"under":[],"bar":[697,766],"style":"rgb(238, 239, 239)"}
+PASS  save bar at 1280x800 (dark): opaque, nothing under or cut at the end of the page  -- {"partial":[],"under":[],"bar":[697,766],"style":"rgb(17, 18, 19)"}
+PASS  save bar at 1280x720 (light): opaque, nothing under or cut at the end of the page  -- {"partial":[],"under":[],"bar":[617,686],"style":"rgb(238, 239, 239)"}
+PASS  save bar at 1280x720 (dark): opaque, nothing under or cut at the end of the page  -- {"partial":[],"under":[],"bar":[617,686],"style":"rgb(17, 18, 19)"}
+PASS  fit report carries the mmproj extra  -- [["mmproj",159383552]]
+PASS  loading bar visible in hub-loading-workspace (light)
+PASS  loading bar visible in hub-loading-workspace (dark)
+PASS  loading bar visible in hub-loading-monitor (light)
+PASS  loading bar visible in hub-loading-monitor (dark)
+PASS  loading reports a progress number with its source  -- samples 93, with progress 78, sources estimate, stages ,starting, first {"s":"starting","st":"loading","p":0,"src":"estimate","stage":"starting"}
+PASS  an estimate is labelled as an estimate in the UI text
+PASS  feedback eyebrow follows the tab  -- HELP · FEEDBACK
+PASS  no stray trailing dot on the 其他入口 subtitles  -- 想要 Plinth 多做一件事 · <repository address, not configured now>/issues/new?template=feature.yml | 用法问题、想法、经验交流 · <repository address, not configured now>/discussions | 关于模型本身的问题和反馈 · https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/discussions | 看看别人遇到过的 · <repository address, not configured now>/issues
+PASS  help tab eyebrow says Help · Glossary
+PASS  no console errors

@@ -1,0 +1,187 @@
+//! Memory and process numbers from plain Win32 calls: no child process, no WMI, a few microseconds
+//! per call.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use super::types::{ProcSample, RamSample};
+
+/// Used and total physical memory.
+pub fn ram() -> Option<RamSample> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: the struct is zeroed and dwLength is set as the API requires.
+        unsafe {
+            let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+            m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut m) == 0 {
+                return None;
+            }
+            Some(RamSample { total_bytes: m.ullTotalPhys, used_bytes: m.ullTotalPhys.saturating_sub(m.ullAvailPhys) })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+/// This PC's current offset from UTC in minutes (480 in China), daylight saving included. 0 when it
+/// cannot be read. Queries use it so that day buckets start at local midnight.
+pub fn local_utc_offset_minutes() -> i32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+        // SAFETY: the structure is plain data that the call fills in.
+        unsafe {
+            let mut tz: TIME_ZONE_INFORMATION = std::mem::zeroed();
+            let id = GetTimeZoneInformation(&mut tz);
+            let bias = match id {
+                1 => tz.Bias + tz.StandardBias,
+                2 => tz.Bias + tz.DaylightBias,
+                0 => tz.Bias,
+                _ => return 0,
+            };
+            -bias
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+pub fn logical_cpus() -> u32 {
+    std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1)
+}
+
+/// CPU time the calling thread has used so far, in 100 ns units (0 where it cannot be read).
+pub fn thread_cpu_100ns() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        // SAFETY: the pseudo handle of the current thread needs no closing.
+        unsafe {
+            let (mut c, mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+            if GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) == 0 {
+                return 0;
+            }
+            let ft = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+            ft(k) + ft(u)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    fn ft(f: FILETIME) -> u64 {
+        (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
+    }
+
+    /// (working set bytes, kernel + user time in 100 ns units)
+    pub fn read(pid: u32) -> Option<(u64, u64)> {
+        // SAFETY: plain FFI; the handle is closed before returning, the pseudo handle is not.
+        unsafe {
+            let own = pid == std::process::id();
+            let h: HANDLE = if own { GetCurrentProcess() } else { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if h.is_null() {
+                return None;
+            }
+            let mut mem: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            mem.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let (mut c, mut e, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+            let ok = K32GetProcessMemoryInfo(h, &mut mem, mem.cb) != 0 && GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0;
+            if !own {
+                CloseHandle(h);
+            }
+            ok.then(|| (mem.WorkingSetSize as u64, ft(k) + ft(u)))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win {
+    pub fn read(_pid: u32) -> Option<(u64, u64)> {
+        None
+    }
+}
+
+/// Resident memory and CPU share of a group of processes. Keeps the previous CPU times, so the
+/// first call after a pid appears reports 0 % and the following ones the real share.
+pub struct ProcMeter {
+    prev: HashMap<u32, u64>,
+    last: Option<Instant>,
+    cpus: f64,
+}
+
+impl Default for ProcMeter {
+    fn default() -> Self {
+        Self { prev: HashMap::new(), last: None, cpus: logical_cpus() as f64 }
+    }
+}
+
+impl ProcMeter {
+    /// `pids` is the whole group; the first one is reported as `pid`.
+    pub fn sample(&mut self, pids: &[u32]) -> Option<ProcSample> {
+        let now = Instant::now();
+        let wall = self.last.map(|t| now.duration_since(t).as_secs_f64());
+        self.last = Some(now);
+        let mut rss = 0u64;
+        let mut cpu_100ns = 0u64;
+        let mut seen = HashMap::new();
+        let mut count = 0u32;
+        for &pid in pids {
+            let Some((ws, t)) = win::read(pid) else { continue };
+            count += 1;
+            rss += ws;
+            if let Some(&p) = self.prev.get(&pid) {
+                cpu_100ns += t.saturating_sub(p);
+            }
+            seen.insert(pid, t);
+        }
+        self.prev = seen;
+        if count == 0 {
+            return None;
+        }
+        let pct = match wall {
+            Some(w) if w > 0.0 => (cpu_100ns as f64 / 1e7) / (w * self.cpus) * 100.0,
+            _ => 0.0,
+        };
+        Some(ProcSample { pid: pids[0], process_count: count, rss_bytes: rss, cpu_percent: pct as f32 })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_process_and_ram_are_readable() {
+        let r = ram().unwrap();
+        assert!(r.total_bytes > 1 << 30 && r.used_bytes > 0 && r.used_bytes <= r.total_bytes);
+        let mut m = ProcMeter::default();
+        let pid = std::process::id();
+        let a = m.sample(&[pid]).unwrap();
+        assert_eq!(a.pid, pid);
+        assert!(a.rss_bytes > 1 << 20);
+        // burn a little CPU, the second sample must show some
+        let t = Instant::now();
+        let mut x = 0u64;
+        while t.elapsed().as_millis() < 150 {
+            x = x.wrapping_add(1);
+        }
+        std::hint::black_box(x);
+        let b = m.sample(&[pid]).unwrap();
+        assert!(b.cpu_percent > 0.0, "{b:?}");
+        assert!(m.sample(&[u32::MAX - 3]).is_none());
+    }
+}

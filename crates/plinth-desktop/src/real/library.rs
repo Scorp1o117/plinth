@@ -1,0 +1,314 @@
+//! The model library on disk: what is stored, "I already have model files" import, and local-only model cards.
+
+use super::{
+    errors,
+    hw::hub_hardware,
+    state::{gb, gib, App},
+};
+use plinth_core::msg::{Code, Coded};
+use plinth_runtime::{progress::FnSink, ImportPlacement, Library, TaskProgress, TaskState};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tauri::{AppHandle, Emitter};
+
+pub(super) fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64)>, depth: u32) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if depth < 6 {
+                walk(&p, base, out, depth + 1);
+            }
+        } else if let Ok(md) = e.metadata() {
+            if let Ok(rel) = p.strip_prefix(base) {
+                out.push((rel.to_string_lossy().replace('\\', "/"), md.len()));
+            }
+        }
+    }
+}
+
+/// `mmproj` for a vision projector (it is not a model of its own), `model` for everything else.
+pub(super) fn file_kind(name: &str) -> &'static str {
+    let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    if base.starts_with("mmproj") { "mmproj" } else { "model" }
+}
+
+pub(super) fn is_weights(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.ends_with(".gguf") || n.ends_with(".safetensors") || n.ends_with(".strata")
+}
+
+/// A folder of imported files whose names and sizes equal the Hub files of a repository: the same model, already here.
+/// An imported folder is always preferred over a download of the same files.
+pub fn matching_import(root: &Path, hub_files: &[(String, u64, Option<String>)]) -> Option<String> {
+    if hub_files.is_empty() {
+        return None;
+    }
+    for e in list(root).into_iter().filter(|e| e["source"] == "import") {
+        let Some(dir) = e["path"].as_str() else { continue };
+        let mut have = vec![];
+        walk(Path::new(dir), Path::new(dir), &mut have, 0);
+        let ok = hub_files.iter().all(|(p, size, _)| {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            have.iter().any(|(n, s)| s == size && n.rsplit('/').next().unwrap_or(n).eq_ignore_ascii_case(base))
+        });
+        if ok {
+            return e["repo"].as_str().map(String::from);
+        }
+    }
+    None
+}
+
+/// `<root>\models\<owner>\<repo>\<revision>\...` (downloads) and `models\local\<folder>\imported\...` (imports).
+pub fn list(root: &Path) -> Vec<Value> {
+    let models = root.join("models");
+    let mut out = vec![];
+    let Ok(owners) = std::fs::read_dir(&models) else { return out };
+    for o in owners.flatten().filter(|e| e.path().is_dir()) {
+        let owner = o.file_name().to_string_lossy().into_owned();
+        let Ok(repos) = std::fs::read_dir(o.path()) else { continue };
+        for r in repos.flatten().filter(|e| e.path().is_dir()) {
+            let repo_name = r.file_name().to_string_lossy().into_owned();
+            let Ok(revs) = std::fs::read_dir(r.path()) else { continue };
+            for rev in revs.flatten().filter(|e| e.path().is_dir()) {
+                let revision = rev.file_name().to_string_lossy().into_owned();
+                let mut files = vec![];
+                walk(&rev.path(), &rev.path(), &mut files, 0);
+                files.sort();
+                let weights: Vec<&(String, u64)> = files.iter().filter(|f| is_weights(&f.0)).collect();
+                if weights.is_empty() {
+                    continue;
+                }
+                let size: u64 = weights.iter().map(|f| f.1).sum();
+                let import = owner == "local";
+                let added = std::fs::metadata(rev.path()).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+                out.push(json!({
+                    "id": format!("{owner}/{repo_name}@{revision}"),
+                    "repo": format!("{owner}/{repo_name}"),
+                    "name": repo_name,
+                    "source": if import { "import" } else { "download" },
+                    "path": rev.path().to_string_lossy(),
+                    "files": weights.iter().map(|f| json!({ "name": f.0, "size_gb": gb(f.1), "size_bytes": f.1, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.0), "kind": file_kind(&f.0) })).collect::<Vec<_>>(),
+                    "size_gb": gb(size),
+                    "added_ms": added,
+                }));
+            }
+        }
+    }
+    out.sort_by_key(|v| std::cmp::Reverse(v["added_ms"].as_u64().unwrap_or(0)));
+    out
+}
+
+/// The imported folder that holds a file with this name (an imported folder is always used before a Hub download).
+pub fn import_with_file(root: &Path, file: &str) -> Option<String> {
+    if file.is_empty() {
+        return None;
+    }
+    let base = file.rsplit('/').next().unwrap_or(file);
+    for e in list(root).into_iter().filter(|e| e["source"] == "import") {
+        let Some(dir) = e["path"].as_str() else { continue };
+        let mut have = vec![];
+        walk(Path::new(dir), Path::new(dir), &mut have, 0);
+        if have.iter().any(|(n, _)| n.rsplit('/').next().unwrap_or(n).eq_ignore_ascii_case(base)) {
+            return e["repo"].as_str().map(String::from);
+        }
+    }
+    None
+}
+
+/// The first shard (or only file) of a model in the library: by file name, then by variant id or quantisation.
+pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
+    let (owner, name) = repo.split_once('/')?;
+    let dir = root.join("models").join(owner).join(name);
+    let mut best: Option<PathBuf> = None;
+    for rev in std::fs::read_dir(&dir).ok()?.flatten().filter(|e| e.path().is_dir()) {
+        let mut files = vec![];
+        walk(&rev.path(), &rev.path(), &mut files, 0);
+        files.sort();
+        let ggufs: Vec<&(String, u64)> = files.iter().filter(|f| { let l = f.0.to_ascii_lowercase(); l.ends_with(".gguf") || l.ends_with(".strata") }).collect();
+        let fl = file.to_ascii_lowercase();
+        let pick = ggufs
+            .iter()
+            .find(|f| f.0.eq_ignore_ascii_case(file) || f.0.rsplit('/').next().map(|n| n.eq_ignore_ascii_case(file)).unwrap_or(false))
+            .or_else(|| if fl.is_empty() { None } else { ggufs.iter().find(|f| f.0.to_ascii_lowercase().contains(&fl) && !f.0.to_ascii_lowercase().contains("mmproj")) })
+            .or_else(|| ggufs.iter().find(|f| f.0.to_ascii_lowercase().ends_with(".strata")))
+            .or_else(|| ggufs.iter().find(|f| !f.0.to_ascii_lowercase().contains("mmproj") && (f.0.contains("00001-of-") || !f.0.contains("-of-"))));
+        if let Some(p) = pick {
+            best = Some(rev.path().join(p.0.replace('/', "\\")));
+            break;
+        }
+    }
+    best
+}
+
+fn same_volume(a: &Path, b: &Path) -> bool {
+    let l = |p: &Path| p.to_string_lossy().chars().next().map(|c| c.to_ascii_uppercase());
+    l(a).is_some() && l(a) == l(b)
+}
+
+/// `owner/name` from the last two folder names, when the folder is laid out like a Hugging Face repo.
+fn guess_from_path(p: &Path) -> Option<String> {
+    let name = p.file_name()?.to_str()?.to_string();
+    let owner = p.parent()?.file_name()?.to_str()?.to_string();
+    if owner.is_empty() || owner.contains(' ') || name.contains(' ') {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
+
+pub async fn import_folder(app: &Arc<App>, handle: &AppHandle, path: String, confirm: bool) -> Result<Value, String> {
+    let src = PathBuf::from(&path);
+    if !src.is_dir() {
+        return Err(errors::err(Code::LibFolderMissing, &[("path", json!(path))]));
+    }
+    let src2 = src.clone();
+    let mut files = tokio::task::spawn_blocking(move || {
+        let mut v = vec![];
+        walk(&src2, &src2, &mut v, 0);
+        v.retain(|f| is_weights(&f.0));
+        v.sort();
+        v
+    })
+    .await
+    .unwrap_or_default();
+    if files.is_empty() {
+        return Err(errors::err(Code::LibNoWeights, &[]));
+    }
+    let root = app.library_root().await;
+    let total = files.iter().map(|f| f.1).sum::<u64>();
+    let same = same_volume(&src, &root);
+    // A guess is only worth showing when the Hub knows it (quick lookup, a few seconds at most).
+    let mut guess: Option<String> = None;
+    if let Some(g) = guess_from_path(&src) {
+        if let Ok(c) = app.hub_client() {
+            if let Ok(Ok(_)) = tokio::time::timeout(std::time::Duration::from_secs(6), c.model_info(&g, "main")).await {
+                guess = Some(g);
+            }
+        }
+    }
+    let mut result = json!({
+        "path": path, "local_repo": format!("local/{}", src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), "added": false, "total_gb": gb(total), "same_volume": same, "guess_repo": guess,
+        "files": files.iter().map(|f| json!({ "name": f.0, "size_gb": gb(f.1) })).collect::<Vec<_>>(),
+        "note": Coded::new(if same { Code::LibNoteSameDisk } else { Code::LibNoteOtherDisk }).to_json(),
+    });
+    if !confirm {
+        return Ok(result);
+    }
+    files.clear();
+    let lib = Library::open(&root).map_err(|e| errors::from_runtime(&e).plain())?;
+    // Adopt the library as the active one so the imported model is found afterwards.
+    {
+        if app.settings().active_library.as_deref() != Some(root.as_path()) {
+            let r = root.clone();
+            let _ = app.change_settings(move |s| s.active_library = Some(r)).await;
+        }
+    }
+    let h = handle.clone();
+    let folder = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    app.log(handle, "info", "library", format!("Importing {path} ({:.1} GB, hard links on the same disk: {same})", gb(total)));
+    let started = std::time::Instant::now();
+    let src3 = src.clone();
+    let rep = tokio::task::spawn_blocking(move || {
+        let sink = FnSink(move |p: &TaskProgress| {
+            let pct = if p.bytes_total > 0 { p.bytes_done as f64 / p.bytes_total as f64 } else { 0.0 };
+            let state = match p.state {
+                TaskState::Done => "done",
+                TaskState::Failed => "error",
+                _ => "running",
+            };
+            let _ = h.emit(
+                "task://progress",
+                json!({ "task_id": p.task_id, "kind": "import", "step": "import", "state": state, "pct": pct, "bytes_done": p.bytes_done, "bytes_total": p.bytes_total, "message": p.message.as_ref().map(|m| m.to_json()), "file": p.label }),
+            );
+        });
+        lib.import_folder(&src3, &sink)
+    })
+    .await
+    .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
+    .map_err(|e| {
+        let u = errors::from_runtime(&e);
+        app.log(handle, "error", "library", format!("Import failed: {}", u.english()));
+        u.plain()
+    })?;
+    let linked = rep.bytes_linked;
+    let referenced = rep.bytes_referenced;
+    app.log(
+        handle,
+        "info",
+        "library",
+        format!("Import done: {} files, {:.1} GB hard-linked, {:.1} GB referenced in place, {:.1} s", rep.files.len(), gb(linked), gb(referenced), started.elapsed().as_secs_f64()),
+    );
+    let hard = rep.files.iter().filter(|f| f.placement == ImportPlacement::Hardlinked).count();
+    result["added"] = json!(true);
+    result["repo"] = json!(format!("local/{folder}"));
+    result["linked_gb"] = json!(gb(linked));
+    result["referenced_gb"] = json!(gb(referenced));
+    result["note"] = Coded::new(Code::LibNoteImported).with("hard", hard).to_json();
+    Ok(result)
+}
+
+/// A card for something that only exists on this PC (`local/<folder>`): a rough verdict from file size and hardware.
+pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
+    let root = app.library_root().await;
+    let entry = list(&root).into_iter().find(|e| e["repo"] == repo).ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
+    let hw = hub_hardware(&*app.hardware().await);
+    let files = entry["files"].as_array().cloned().unwrap_or_default();
+    let ggufs: Vec<&Value> = files.iter().filter(|f| f["name"].as_str().map(|n| n.to_ascii_lowercase().ends_with(".gguf") && !n.to_ascii_lowercase().contains("mmproj")).unwrap_or(false)).collect();
+    let native = files.iter().any(|f| f["name"].as_str().map(|n| n.to_ascii_lowercase().ends_with(".strata")).unwrap_or(false));
+    if ggufs.is_empty() && !native {
+        return Err(errors::err(Code::LibNoGguf, &[]));
+    }
+    let size_gb: f64 = if native { files.iter().map(|f| f["size_gb"].as_f64().unwrap_or(0.0)).sum() } else { ggufs.iter().map(|f| f["size_gb"].as_f64().unwrap_or(0.0)).sum() };
+    let (vram, ram) = (gib(hw.vram_bytes), gib(hw.ram_bytes));
+    let (level, reason) = if size_gb + 1.5 <= vram * 0.92 {
+        ("smooth", Coded::new(Code::LocalVerdictSmooth))
+    } else if size_gb + 1.5 <= vram + ram * 0.8 {
+        ("slow", Coded::new(Code::LocalVerdictSlow))
+    } else {
+        ("insufficient", Coded::new(Code::LocalVerdictInsufficient))
+    };
+    let first = if native { files.iter().find_map(|f| f["name"].as_str().filter(|n| n.to_ascii_lowercase().ends_with(".strata"))).unwrap_or("").to_string() } else { ggufs[0]["name"].as_str().unwrap_or("").to_string() };
+    let mut verdict = json!({ "level": level, "reason": reason, "vram_gb": size_gb.min(vram), "ram_gb": (size_gb - vram).max(0.0), "disk_gb": size_gb, "ctx": 4096, "engine": "llama_cpp", "engine_note": Coded::new(Code::LocalEngineNote), "verified": false, "estimate": true, "gpu_layers": Value::Null, "total_layers": 0, "cpu_moe": false });
+    // Which engines can run it: llama.cpp for any GGUF, and the Qwen4 engines when the adapters accept the files.
+    let mut engines: Vec<String> = if native { vec![] } else { vec!["llama_cpp".into()] };
+    if let Some(path) = find_model_path(&root, repo, "") {
+        let (a, r, facts) = (app.clone(), root.clone(), super::hw::engine_facts(&*app.hardware().await));
+        let found = tokio::task::spawn_blocking(move || super::qeng::model_files(&path).ok().map(|m| super::qeng::engines_for(&a, &r, &m, &facts))).await.ok().flatten().unwrap_or_default();
+        for (id, _) in &found {
+            engines.push(id.as_str().to_string());
+        }
+        if native && !found.is_empty() {
+            verdict = json!({ "level": "smooth", "level_label": "verified", "reason": Coded::new(Code::LocalVerdictStrata), "vram_gb": 14.0, "ram_gb": (size_gb - 14.0).max(0.0), "disk_gb": size_gb, "ctx": 1536, "engine": "strata", "engine_note": Coded::new(Code::LocalEngineVerified), "verified": true, "estimate": false, "gpu_layers": Value::Null, "total_layers": 0, "cpu_moe": false });
+        }
+    }
+    if engines.is_empty() {
+        return Err(errors::err(Code::LibStrataRefused, &[]));
+    }
+    let name = repo.rsplit('/').next().unwrap_or(repo).to_string();
+    Ok(json!({
+        "repo": repo, "name": name, "author": "", "params_b": 0.0, "arch": "", "task": "text",
+        "summary": Coded::new(Code::LocalSummary), "downloads": 0, "likes": 0, "verified": native, "engines": engines,
+        "files": [{ "name": first, "quant": plinth_runtime::library::guess_quant(&name, &[PathBuf::from(&first)]).unwrap_or_default(), "size_gb": size_gb, "split": ggufs.len(), "recommended": true, "verdict": verdict.clone(), "variant_id": "" }],
+        "recommended": 0, "verdict": verdict, "moe": false, "offline": false, "local": true,
+    }))
+}
+
+pub async fn local_probe(app: &Arc<App>, repo: &str) -> Result<Value, String> {
+    let root = app.library_root().await;
+    let path = find_model_path(&root, repo, "").ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
+    let p2 = path.clone();
+    let facts = tokio::task::spawn_blocking(move || plinth_engines::gguf::read_facts(&p2)).await.map_err(|e| e.to_string())?.map_err(|e| errors::from_engines(&e).plain())?;
+    Ok(json!({
+        "repo": repo, "revision": "imported", "endpoint": "local", "took_ms": 0,
+        "files": [{ "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), "size_bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0), "lfs_sha256_prefix": "" }],
+        "arch": facts.architecture.clone().unwrap_or_default(), "layers": facts.block_count.unwrap_or(0), "kv_heads": facts.head_count_kv.unwrap_or(0), "head_dim": facts.key_length.unwrap_or(0),
+        "ctx_train": facts.context_length.unwrap_or(0),
+        "experts": match (facts.expert_count, facts.expert_used_count) { (Some(a), Some(b)) if a > 1 => json!([a, b]), _ => Value::Null },
+        "chat_template": facts.has_chat_template, "header_bytes_read": 0, "weights_downloaded_bytes": 0,
+        "supported": facts.architecture.as_deref().map(|a| plinth_hub::compat::LlamaCppBuild::pinned().supports(a)).unwrap_or(false),
+        "support_source": Coded::new(Code::ProbeSupportLocal).with("tag", plinth_hub::compat::LlamaCppBuild::pinned().tag.clone()),
+    }))
+}

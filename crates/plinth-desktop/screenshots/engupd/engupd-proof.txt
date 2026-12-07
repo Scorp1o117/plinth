@@ -1,0 +1,48 @@
+PASS  before the first check the card says nothing was checked and offers no update  
+PASS  check: llama.cpp shows the installed build b100 and the new build b200 with the download size  installed b100, latest b200, 372976 bytes
+PASS  check: the checksum comes from GitHub (official digest) so the update button is offered  trust github_official
+PASS  check (zh): both versions and the size are on screen  引擎更新 上次检查 2026/12/7 08:03:57 检查 llama.cpp、Strata、PolyStrata 和 Basalt 有没有新版本，每个引擎都可以一键更新。只有校验值内置在 Plinth 里或由 GitHub 官方发布的版本才会被安装，切换前会先做启动测试，旧版本会保留 llama.cpp 已安装 b100 (cpu) · 最新 b200 校验值：GitHub 官方发布 更新到 b200（364 KB） 发布说明 有新版本 Strata 未安装 没能检查：The Strata release v0.2.27 has no update feed, so Plinth can
+PASS  check: Strata has no update button (its fake release has no engine feed or checksum)  {"id":"strata","update":false,"can":false,"derived":null,"button":false}
+PASS  check: PolyStrata and Basalt offer one-click update (checksum from the release digest) and say what happens to prepared files  [{"id":"polystrata","update":true,"can":true,"derived":"nothing_prepared","button":true},{"id":"basalt","update":true,"can":true,"derived":"nothing_prepared","button":true}]
+PASS  zh text has no 。 at the end of a line or text in the card  
+PASS  a model (tiny.gguf) runs on build b100 before the update  
+PASS  update asks first and says the running model stops and starts again  把 llama.cpp 更新到 b200 Plinth 会下载 364 KB，核对 SHA-256 并解压，先用新版本做一次启动测试，通过后才切换 测试没通过时，继续使用旧版本。无论结果如何，旧版本都会保留，可以随时切回 正在运行的模型 tiny 会先停止，更新后在新版本上重新启动。如果在新版本上启动失败，Plinth 会换回旧版本并重新启动它
+PASS  update: outcome "updated" b100 -> b200  llama.cpp 已从 b100 更新到 b200 启动测试: 通过 用你的模型 tiny.gguf 做了测试 · b200 (commit fake200) 版本号 就绪 对话 模型已在新版本上重新启动 下载了 364 KB，用时 1 秒
+PASS  update: start-up test passed, using the user's model, with its steps  {"passed":"true","kind":"model"}
+PASS  update: the running model was stopped and started again on the new build  {"restarted":"true","rolledBack":"false","oldBuildRestarted":"false","rollbackFailed":"false"}
+PASS  update: progress went through the stages (lookup ... switch)  lookup > verify > download > verify > unpack > smoke_test > switch
+PASS  update: only a few hundred KB were downloaded from the local fake  372976 bytes, 1 download request(s)
+PASS  update: llama.cpp is on b200 now and b100 is kept as the previous build  installed b200, previous b100
+PASS  go back asks first and names the model that stops  切回 llama.cpp b100 把 llama.cpp 指回上一个版本 b100，当前版本 b200 会继续保留在磁盘上 正在运行的模型 tiny 会停止，切换后不会自动重新启动，请到工作台再启动
+PASS  go back: llama.cpp is on b100 again and the model is stopped  installed b100, outcome rolled_back
+PASS  PolyStrata: update asks first, names the engine and says where the checksum comes from  把 PolyStrata 更新到 v0.2.20-poly.11 Plinth 会下载 563 KB，核对 SHA-256 并解压，先用新版本做一次启动测试，通过后才切换 测试没通过时，继续使用旧版本。无论结果如何，旧版本都会保留，可以随时切回
+PASS  PolyStrata: updated 0.1.66 -> 0.1.66+e46c569f, the old build is kept as the previous build  updated, installed 0.1.66+e46c569f, previous 0.1.66
+PASS  PolyStrata: the start-up test passed with its own steps  vision:true,engine:true
+PASS  PolyStrata: the result says what happens to prepared files  nothing_prepared
+PASS  PolyStrata: only the release zip was downloaded (small)  577023 bytes
+PASS  PolyStrata: go back asks first and names the engine  切回 PolyStrata 0.1.66 把 PolyStrata 指回上一个版本 0.1.66，当前版本 0.1.66+e46c569f 会继续保留在磁盘上
+PASS  PolyStrata: after go back 0.1.66 is active again  0.1.66
+PASS  PolyStrata: updating again switches to the build that is still there, no download  switched, installed 0.1.66+e46c569f, 0 new bytes
+PASS  Basalt: update asks first, names the engine and says where the checksum comes from  把 Basalt 引擎 更新到 v0.7.1 Plinth 会下载 282 KB，核对 SHA-256 并解压，先用新版本做一次启动测试，通过后才切换 测试没通过时，继续使用旧版本。无论结果如何，旧版本都会保留，可以随时切回
+PASS  Basalt: updated v0.6.2 -> v0.7.1, the old build is kept as the previous build  updated, installed v0.7.1, previous v0.6.2
+PASS  Basalt: the start-up test passed with its own steps  flags:true
+PASS  Basalt: the result says what happens to prepared files  nothing_prepared
+PASS  Basalt: only the release zip was downloaded (small)  288958 bytes
+PASS  Basalt: go back asks first and names the engine  切回 Basalt 引擎 v0.6.2 把 Basalt 引擎 指回上一个版本 v0.6.2，当前版本 v0.7.1 会继续保留在磁盘上
+PASS  Basalt: after go back v0.6.2 is active again  v0.6.2
+PASS  Basalt: updating again switches to the build that is still there, no download  switched, installed v0.7.1, 0 new bytes
+PASS  model_crash build b300 is offered  latest b300
+PASS  rollback: the start-up test only checked version and health (no model to test with)  {"passed":"true","kind":"version_and_health"}
+PASS  rollback: rolled_back = true and old_build_restarted = true  {"restarted":"false","rolledBack":"true","oldBuildRestarted":"true","rollbackFailed":"false"}
+PASS  rollback: llama.cpp is back on b100 and the model runs again  installed b100, instance running
+PASS  rollback text says so in plain words  更新没有完成，llama.cpp 仍是 b100 没能换上新版本：your model did not start on b300: the engine did not start: the engine exited during start-up (exit code 4) --- last log lines --- [stderr.log] boom: could not load the model (simulated) 启动测试: 通过 只检查了版本号和健康状态（没有可用来测试的本地模型） · b300 (commit fake300) 版本号 就绪 已自动回滚到旧版本 模型已在旧版本上重新启动 下载了 364 KB，用时 1 秒
+PASS  crashing build: the start-up test fails, nothing is switched, b100 stays  failed, smoke {"passed":"false","kind":"version_and_health"}, installed b100
+PASS  crashing build: the model still runs  running
+PASS  damaged download: refused by the checksum, nothing installed  failed: 更新没有完成，llama.cpp 仍是 b100 下载的文件 llama-b500-bin-win-cpu-x64.zip 和 GitHub 给出的校验值对不上（可能在传输中损坏或被改动），已丢弃 模型已重新启动，仍在原来的版本上
+PASS  no verifiable checksum: no update button, the card says why  trust missing, blocked no_checksum, why no_checksum
+PASS  digest back: the update is offered again  
+PASS  English: the card has no Chinese and shows both versions  Engine updates Last checked 12/7/2026, 08:04:35 Check whether llama.cpp, Strata, PolyStrata and Basalt have a newer build and update each one with one click. Plinth only installs a build whose SHA-256 is pinned in Plinth or published by GitHub itself, tests it before switching to it, and keeps the o
+PASS  workspace shows a note about the newer build, with a way to Settings  A newer llama.cpp build b700 is available Update in Settings
+PASS  no script errors in the window  
+
+fake GitHub counters: {"api_hits":35,"builds":{"b200":"ok, 372976 bytes","b300":"model_crash, 372985 bytes","b400":"crash, 372979 bytes","b500":"ok, 372976 bytes","b600":"ok, 372976 bytes","b700":"ok, 372976 bytes"},"corrupt":false,"dl_bytes":2357897,"dl_hits":6,"latest":700,"no_digest":false}

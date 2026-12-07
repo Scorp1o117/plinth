@@ -1,0 +1,23 @@
+[package]
+name = "plinth-core"
+description = "Plinth core: content-addressed asset store, model manifests, cache fingerprints"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+same-file.workspace = true
+fs4.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+

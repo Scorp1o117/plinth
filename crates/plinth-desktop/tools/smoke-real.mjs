@@ -1,0 +1,14 @@
+import { launch } from './drive.mjs';
+import { WORK, WORK_WIN } from './workdir.mjs';
+const app = await launch({ data: `${WORK}/tmp/desk-profile-smoke`, env: { PLINTH_ENGINE_SCAN: `${WORK_WIN}\\local-inference-manager\\data\\engines` } });
+const { page } = app;
+await page.waitForTimeout(4000);
+const inv = (cmd, req) => page.evaluate(([c, r]) => window.__TAURI_INTERNALS__.invoke(c, r), [cmd, req]);
+console.log('hw', JSON.stringify(await inv('hardware_profile')).slice(0, 700));
+console.log('gateway', JSON.stringify(await inv('gateway_status')));
+console.log('settings', JSON.stringify(await inv('settings_get')).slice(0, 600));
+console.log('engines', JSON.stringify(await inv('engine_list')).slice(0, 600));
+console.log('starters', JSON.stringify(await inv('catalog_starters', { req: { vram_gb: null } })).slice(0, 900));
+await page.screenshot({ path: `${WORK}/tmp/smoke-real.png` });
+console.log(app.logs.join('\n'));
+await app.close(true);

@@ -1,0 +1,533 @@
+//! What an agent or a script relies on: every command prints one JSON object with `"schema": 1` under
+//! `--json`, a failure is one JSON object on stderr, the exit codes follow one table, and nothing reads stdin.
+//!
+//! Every test uses a private library folder under `target/tmp` (on the same drive as the repository) and
+//! never starts a model, downloads or converts anything.
+
+use std::io::Read;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Out {
+    /// stdout as the one JSON object the command prints.
+    fn json(&self) -> Value {
+        serde_json::from_str(self.stdout.trim()).unwrap_or_else(|e| panic!("stdout is not one JSON object ({e}): {:?}\nstderr: {}", self.stdout, self.stderr))
+    }
+
+    /// stderr as the one JSON error object.
+    fn error(&self) -> Value {
+        let last = self.stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_default();
+        let v: Value = serde_json::from_str(last).unwrap_or_else(|e| panic!("stderr does not end in a JSON object ({e}): {:?}", self.stderr));
+        assert_eq!(v["schema"], 1, "{v}");
+        assert!(v["error"]["code"].is_string(), "{v}");
+        assert!(v["error"]["params"].is_object(), "{v}");
+        assert!(v["error"]["message"].is_string(), "{v}");
+        v
+    }
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("agent-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn command(args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_plinth"));
+    c.args(args);
+    for k in ["PLINTH_JSON", "PLINTH_MAX_NEW_BYTES", "PLINTH_LIBRARY", "PLINTH_MANAGEMENT_KEY", "PLINTH_ENGINE_SCAN"] {
+        c.env_remove(k);
+    }
+    c
+}
+
+fn finish(c: &mut Command) -> Out {
+    let o = c.stdin(Stdio::null()).output().expect("start plinth");
+    Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
+}
+
+fn plinth(args: &[&str]) -> Out {
+    finish(&mut command(args))
+}
+
+/// `plinth <args> --json` with a library folder.
+fn with_lib(lib: &Path, args: &[&str]) -> Out {
+    let mut a: Vec<&str> = args.to_vec();
+    a.push("--json");
+    finish(command(&a).env("PLINTH_LIBRARY", lib))
+}
+
+fn jplinth(args: &[&str]) -> Out {
+    let mut a: Vec<&str> = args.to_vec();
+    a.push("--json");
+    plinth(&a)
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn artifacts() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/validation/artifacts")
+}
+
+fn has_keys(v: &Value, keys: &[&str]) {
+    for k in keys {
+        assert!(v.get(*k).is_some(), "missing field {k:?} in {v}");
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ shapes
+
+#[test]
+fn hash_prints_files_with_size_and_sha256() {
+    let d = scratch("hash");
+    std::fs::write(d.join("a.txt"), "hello").unwrap();
+    let o = jplinth(&["hash", s(&d.join("a.txt"))]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    assert_eq!(v["schema"], 1);
+    let f = &v["files"][0];
+    has_keys(f, &["path", "bytes", "sha256", "seconds"]);
+    assert_eq!(f["bytes"], 5);
+    assert_eq!(f["sha256"], "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+}
+
+#[test]
+fn cas_import_list_verify_gc_materialize() {
+    let d = scratch("cas");
+    let root = d.join("cas");
+    std::fs::write(d.join("a.txt"), "hello").unwrap();
+    let r = s(&root);
+    let o = jplinth(&["cas", "--root", r, "import", s(&d.join("a.txt"))]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    assert_eq!(v["schema"], 1);
+    assert_eq!(v["failed"], 0);
+    has_keys(&v["files"][0], &["path", "sha256", "bytes", "status"]);
+    let hash = v["files"][0]["sha256"].as_str().unwrap().to_string();
+
+    let v = jplinth(&["cas", "--root", r, "list"]).json();
+    has_keys(&v, &["schema", "count", "apparent_bytes", "blobs"]);
+    assert_eq!(v["count"], 1);
+    has_keys(&v["blobs"][0], &["hash", "size", "storage", "manifests"]);
+
+    let v = jplinth(&["cas", "--root", r, "verify"]).json();
+    has_keys(&v, &["schema", "ok", "checked", "problems", "bytes"]);
+    assert_eq!(v["ok"], true);
+
+    let v = jplinth(&["cas", "--root", r, "gc"]).json();
+    has_keys(&v, &["schema", "dry_run", "deleted", "count", "bytes", "items"]);
+    assert_eq!(v["dry_run"], true);
+    assert_eq!(v["deleted"], false);
+
+    let dest = d.join("out.txt");
+    let o = jplinth(&["cas", "--root", r, "materialize", &hash, s(&dest)]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["schema"], 1);
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "hello");
+
+    // a blob that is not there: exit 3, error object with the core code
+    let o = jplinth(&["cas", "--root", r, "materialize", &"0".repeat(64), s(&d.join("nope.txt"))]);
+    assert_eq!(o.code, 3, "{}", o.stderr);
+    assert_eq!(o.error()["error"]["code"], "blob_missing");
+}
+
+#[test]
+fn a_corrupt_blob_is_exit_2() {
+    let d = scratch("corrupt");
+    let root = d.join("cas");
+    std::fs::write(d.join("a.txt"), "hello").unwrap();
+    let o = jplinth(&["cas", "--root", s(&root), "import", s(&d.join("a.txt"))]);
+    let hash = o.json()["files"][0]["sha256"].as_str().unwrap().to_string();
+    let blob = root.join("sha256").join(&hash[..2]).join(&hash);
+    // the blob is a hardlink of the source: change the source and the blob changes with it
+    std::fs::write(d.join("a.txt"), "hi").unwrap();
+    assert!(blob.exists());
+    let o = jplinth(&["cas", "--root", s(&root), "materialize", &hash, s(&d.join("b.txt"))]);
+    assert_eq!(o.code, 2, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.error()["error"]["code"], "corrupt_blob");
+}
+
+#[test]
+fn manifest_check_plan_register() {
+    let d = scratch("manifest");
+    let m = artifacts().join("qwen4-35b-a3b__abliterated__strata-compact.manifest.json");
+    let v = jplinth(&["manifest", "check", s(&m)]).json();
+    has_keys(&v, &["schema", "ok", "id", "family", "files"]);
+    assert_eq!(v["ok"], true);
+    let v = jplinth(&["manifest", "plan", s(&m), "--root", s(&d.join("cas"))]).json();
+    has_keys(&v, &["schema", "id", "name", "bytes_total", "bytes_to_fetch", "bytes_saved", "present", "to_fetch"]);
+    assert!(v["to_fetch"].as_array().unwrap().len() > 1);
+    // registering needs the blobs in the store: nothing is downloaded, so this is "missing"
+    let o = jplinth(&["manifest", "register", s(&m), "--root", s(&d.join("cas"))]);
+    assert_eq!(o.code, 3, "{}", o.stderr);
+    assert_eq!(o.error()["error"]["code"], "blob_missing");
+}
+
+#[test]
+fn stamp_write_and_check_use_exit_0_2_3() {
+    let d = scratch("stamp");
+    let inputs = artifacts().join("basalt.inputs.json");
+    let changed = artifacts().join("basalt.shard1-changed.inputs.json");
+    let dir = d.join("pack");
+    let o = jplinth(&["stamp", "check", "--inputs", s(&inputs), "--dir", s(&dir)]);
+    assert_eq!(o.code, 3, "{}", o.stderr);
+    let v = o.json();
+    has_keys(&v, &["schema", "status", "usable", "fingerprint", "changes", "dir"]);
+    assert_eq!(v["status"], "missing");
+
+    let o = jplinth(&["stamp", "write", "--inputs", s(&inputs), "--dir", s(&dir)]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["schema"], 1);
+
+    let o = jplinth(&["stamp", "check", "--inputs", s(&inputs), "--dir", s(&dir)]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    assert_eq!(v["status"], "fresh");
+    assert_eq!(v["usable"], true);
+
+    let o = jplinth(&["stamp", "check", "--inputs", s(&changed), "--dir", s(&dir)]);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    let v = o.json();
+    assert_eq!(v["status"], "stale");
+    assert!(!v["changes"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn hw_and_net_print_one_object_with_a_schema() {
+    let v = jplinth(&["hw"]).json();
+    has_keys(&v, &["schema", "os", "cpu", "memory", "gpus", "volumes", "notes", "summary", "probe_ms", "cuda_driver_version"]);
+    assert_eq!(v["schema"], 1);
+    let v = jplinth(&["net"]).json();
+    has_keys(&v, &["schema", "addresses", "urls", "firewall"]);
+}
+
+#[test]
+fn engine_list_models_list_bench_results_autoload() {
+    let d = scratch("lib");
+    let v = with_lib(&d, &["engine", "list"]).json();
+    has_keys(&v, &["schema", "engines", "hardware"]);
+    assert!(v["engines"].as_array().unwrap().iter().any(|e| e["id"] == "llama_cpp"));
+    has_keys(&v["engines"][0], &["id", "installed", "found", "presets"]);
+
+    let v = with_lib(&d, &["models", "list"]).json();
+    assert_eq!(v["schema"], 1);
+    assert!(v["models"].is_array());
+
+    let v = with_lib(&d, &["bench", "results"]).json();
+    assert_eq!(v["schema"], 1);
+    assert!(v["results"].is_array());
+
+    let v = with_lib(&d, &["autoload", "show"]).json();
+    has_keys(&v, &["schema", "timeout_secs", "idle_unload_minutes", "allow_remote"]);
+    let o = with_lib(&d, &["autoload", "set", "--timeout-secs", "90"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["timeout_secs"], 90);
+    assert_eq!(with_lib(&d, &["autoload", "show"]).json()["timeout_secs"], 90);
+}
+
+#[test]
+fn models_commands_on_an_unknown_model_are_exit_3() {
+    let d = scratch("nomodel");
+    for args in [
+        vec!["models", "fit", "no/such/rev/x.gguf"],
+        vec!["models", "profile", "list", "no/such/rev/x.gguf"],
+        vec!["models", "auto-load", "no/such/rev/x.gguf", "allow"],
+    ] {
+        let o = with_lib(&d, &args);
+        assert_eq!(o.code, 3, "{args:?}: {}", o.stderr);
+        assert_eq!(o.error()["error"]["code"], "model_not_found");
+    }
+}
+
+#[test]
+fn metrics_history_without_history_is_exit_3_and_live_prints_samples() {
+    let d = scratch("metrics");
+    let o = with_lib(&d, &["metrics", "history"]);
+    assert_eq!(o.code, 3, "{}", o.stderr);
+    o.error();
+    let o = with_lib(&d, &["metrics", "live", "--count", "1", "--gpu", "off"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let line = o.stdout.lines().next().expect("one sample");
+    let v: Value = serde_json::from_str(line).unwrap();
+    has_keys(&v, &["schema", "ram", "model", "plinth_process"]);
+    assert_eq!(v["schema"], 1);
+    let o = with_lib(&d, &["metrics", "live", "--count", "1", "--gpu", "bogus"]);
+    assert_eq!(o.code, 64, "{}", o.stderr);
+}
+
+#[test]
+fn library_import_of_a_missing_folder_is_exit_3() {
+    let d = scratch("import");
+    let o = with_lib(&d.join("lib"), &["library", "import", s(&d.join("nothing-here"))]);
+    assert_eq!(o.code, 3, "{}", o.stderr);
+    assert_eq!(o.error()["error"]["code"], "io_error");
+}
+
+#[test]
+fn download_to_an_endpoint_that_does_not_answer_is_an_error_object() {
+    let d = scratch("download");
+    let o = jplinth(&["download", "owner/repo", "a.gguf", "--library", s(&d.join("lib")), "--endpoint", "http://127.0.0.1:1", "--dry-run"]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    o.error();
+    assert!(o.stdout.trim().is_empty(), "nothing on stdout on failure: {:?}", o.stdout);
+    // a dry run creates nothing
+    assert!(!d.join("lib").exists());
+}
+
+#[test]
+fn status_and_stop_with_nothing_running_are_exit_3() {
+    let url = format!("http://127.0.0.1:{}", free_port());
+    let o = jplinth(&["status", "--url", &url]);
+    assert_eq!(o.code, 3, "{}", o.stderr);
+    let v = o.json();
+    has_keys(&v, &["schema", "running", "url"]);
+    assert_eq!(v["running"], false);
+    let o = jplinth(&["stop", "--url", &url]);
+    assert_eq!(o.code, 3, "{}", o.stderr);
+    let v = o.json();
+    assert_eq!(v["stopped"], false);
+    assert_eq!(v["running"], false);
+}
+
+#[test]
+fn status_and_stop_stay_on_this_pc() {
+    let o = jplinth(&["status", "--url", "http://192.0.2.1:17870"]);
+    assert_eq!(o.code, 64, "{}", o.stderr);
+    assert_eq!(o.error()["error"]["code"], "invalid_request");
+    let o = jplinth(&["stop", "--url", "http://example.com"]);
+    assert_eq!(o.code, 64, "{}", o.stderr);
+}
+
+#[test]
+fn hub_starters_wraps_the_picks_in_an_object() {
+    let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plinth-hub/data/catalog.json");
+    let o = jplinth(&["hub", "starters", s(&catalog), "--vram-gib", "16", "--ram-gib", "32", "--cc", "8.9"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    has_keys(&v, &["schema", "picks", "notes"]);
+    assert!(v["picks"].is_array());
+    // a catalog that is not there: exit 3
+    let o = jplinth(&["hub", "starters", s(&Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-catalog.json"))]);
+    assert_eq!(o.code, 3, "{}", o.stderr);
+}
+
+/// Needs the network (reads a few KB of headers from Hugging Face; downloads no weights).
+#[test]
+#[ignore = "asks Hugging Face"]
+fn hub_probe_keeps_its_schema_2_and_quickstart_dry_run_is_one_object() {
+    let o = jplinth(&["hub", "probe", "Qwen/Qwen3-0.6B-GGUF", "--quick"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    assert_eq!(v["schema"], 2);
+    has_keys(&v, &["recommended_variant", "variants"]);
+    // with --json the summary text stays off stderr
+    for l in o.stderr.lines().filter(|l| !l.trim().is_empty()) {
+        let e: Value = serde_json::from_str(l).unwrap_or_else(|_| panic!("stderr line is not JSON: {l:?}"));
+        assert_eq!(e["event"], "note");
+    }
+    let d = scratch("quickstart");
+    let o = jplinth(&["quickstart", "Qwen/Qwen3-0.6B-GGUF", "--dry-run", "--library", s(&d.join("lib"))]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    has_keys(&v, &["schema", "dry_run", "variant", "files", "would_write_bytes", "guards", "ok"]);
+    assert!(!d.join("lib").exists());
+}
+// ------------------------------------------------------------------------------------------------ dry runs
+
+/// Needs the network (asks GitHub for the release): run with `cargo test -p plinth-cli -- --ignored`.
+#[test]
+#[ignore = "asks GitHub for the llama.cpp release"]
+fn engine_install_dry_run_reports_size_and_guards_and_writes_nothing() {
+    let d = scratch("install");
+    let lib = d.join("lib");
+    let o = finish(command(&["engine", "install", "--dry-run", "--backend", "cpu", "--json"]).env("PLINTH_LIBRARY", &lib));
+    assert!(o.code == 0 || o.code == 2, "{}", o.stderr);
+    let v = o.json();
+    has_keys(&v, &["schema", "dry_run", "would_write_bytes", "assets", "guards", "ok"]);
+    has_keys(&v["guards"], &["needed_bytes", "reserve_bytes", "disk", "budget", "ok"]);
+    assert!(!lib.join("engines").exists());
+    // a 1-byte budget refuses
+    let o = finish(command(&["engine", "install", "--dry-run", "--backend", "cpu", "--json"]).env("PLINTH_LIBRARY", &lib).env("PLINTH_MAX_NEW_BYTES", "1"));
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert_eq!(o.json()["guards"]["budget"]["enough"], false);
+    assert!(!lib.join("engines").exists());
+}
+
+// ------------------------------------------------------------------------------------------------ errors and help
+
+#[test]
+fn usage_errors_are_exit_64_with_a_json_error_under_json() {
+    let o = jplinth(&["stamp", "check"]);
+    assert_eq!(o.code, 64);
+    assert_eq!(o.error()["error"]["code"], "invalid_request");
+    assert!(o.error()["error"]["message"].as_str().unwrap().contains("--inputs"));
+    let o = jplinth(&["no-such-command"]);
+    assert_eq!(o.code, 64);
+    o.error();
+    // the same without --json: clap's text, same code
+    let o = plinth(&["stamp", "check"]);
+    assert_eq!(o.code, 64);
+    assert!(o.stderr.starts_with("error:"), "{}", o.stderr);
+    assert!(serde_json::from_str::<Value>(o.stderr.lines().next().unwrap()).is_err());
+}
+
+#[test]
+fn text_mode_errors_stay_text() {
+    let o = plinth(&["hash", "D:/definitely/not/here.bin"]);
+    assert_eq!(o.code, 3);
+    assert!(o.stderr.starts_with("error: "), "{}", o.stderr);
+    assert!(o.stdout.is_empty());
+}
+
+#[test]
+fn plinth_json_env_turns_json_on() {
+    let d = scratch("env");
+    std::fs::write(d.join("a.txt"), "x").unwrap();
+    let o = finish(command(&["hash", s(&d.join("a.txt"))]).env("PLINTH_JSON", "1"));
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["schema"], 1);
+}
+
+#[test]
+fn help_has_the_exit_table_and_a_real_description() {
+    let o = plinth(&["--help"]);
+    assert_eq!(o.code, 0);
+    for needle in ["Exit codes", "  0  done", "  1  error", "  2  ", "  3  missing", "  4  ", "  5  cancelled", "  6  ", " 64  usage", "--json", "PLINTH_MAX_NEW_BYTES"] {
+        assert!(o.stdout.contains(needle), "{needle:?} missing from --help:\n{}", o.stdout);
+    }
+    assert!(!o.stdout.contains("core validation CLI"));
+    // the main commands carry an example
+    for c in ["run", "serve", "hw", "download", "quickstart", "hash"] {
+        let h = plinth(&[c, "--help"]).stdout;
+        assert!(h.contains("Example"), "`plinth {c} --help` has no example:\n{h}");
+    }
+}
+
+/// Every command, at any depth, takes `--json` and has a description.
+#[test]
+fn every_command_takes_json() {
+    fn walk(path: &mut Vec<String>, seen: &mut usize) {
+        let mut args: Vec<&str> = path.iter().map(String::as_str).collect();
+        args.push("--help");
+        let o = plinth(&args);
+        assert_eq!(o.code, 0, "{path:?}: {}", o.stderr);
+        assert!(o.stdout.contains("--json"), "`plinth {}` has no --json:\n{}", path.join(" "), o.stdout);
+        *seen += 1;
+        let mut in_commands = false;
+        let mut subs = Vec::new();
+        for l in o.stdout.lines() {
+            if l.starts_with("Commands:") {
+                in_commands = true;
+            } else if in_commands {
+                if l.trim().is_empty() {
+                    break;
+                }
+                let name = l.split_whitespace().next().unwrap();
+                if name != "help" {
+                    subs.push(name.to_string());
+                }
+            }
+        }
+        for n in subs {
+            path.push(n);
+            walk(path, seen);
+            path.pop();
+        }
+    }
+    let mut seen = 0;
+    walk(&mut Vec::new(), &mut seen);
+    assert!(seen > 40, "only {seen} commands found");
+}
+
+// ------------------------------------------------------------------------------------------------ stdin
+
+/// Runs `plinth <args>` with a stdin pipe that stays open and is never written: a command that waits for
+/// input would hang, and is killed after `limit`.
+fn finishes_with_stdin_open(args: &[&str], lib: &Path, limit: Duration) -> Out {
+    let mut c = command(args);
+    c.env("PLINTH_LIBRARY", lib).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().expect("start plinth");
+    let _stdin = child.stdin.take(); // held open until the command is done
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let t1 = std::thread::spawn(move || {
+        let mut b = String::new();
+        let _ = out.read_to_string(&mut b);
+        b
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut b = String::new();
+        let _ = err.read_to_string(&mut b);
+        b
+    });
+    let t = Instant::now();
+    let code = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st.code().unwrap_or(-1);
+        }
+        if t.elapsed() > limit {
+            let _ = child.kill();
+            panic!("`plinth {}` is still running after {limit:?} with stdin open: it waits for input", args.join(" "));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    Out { code, stdout: t1.join().unwrap(), stderr: t2.join().unwrap() }
+}
+
+#[test]
+fn no_command_waits_for_stdin() {
+    let d = scratch("stdin");
+    std::fs::write(d.join("a.txt"), "x").unwrap();
+    let url = format!("http://127.0.0.1:{}", free_port());
+    let a = s(&d.join("a.txt")).to_string();
+    let cas = s(&d.join("cas")).to_string();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["hash", &a, "--json"],
+        vec!["cas", "--root", &cas, "list", "--json"],
+        vec!["hw", "--json"],
+        vec!["net", "--json"],
+        vec!["engine", "list", "--json"],
+        vec!["models", "list", "--json"],
+        vec!["models", "auto-load", "no/such/rev/x.gguf", "allow"],
+        vec!["autoload", "show"],
+        vec!["bench", "results", "--json"],
+        vec!["metrics", "history"],
+        vec!["status", "--url", &url],
+        vec!["stop", "--url", &url],
+        vec!["run", "D:/nowhere/x.gguf"],
+        vec!["stamp", "check"],
+    ];
+    for args in cases {
+        let o = finishes_with_stdin_open(&args, &d.join("lib"), Duration::from_secs(60));
+        assert_ne!(o.code, -1, "{args:?}");
+    }
+}
+
+#[test]
+fn the_sources_never_read_stdin() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for e in std::fs::read_dir(&src).unwrap().flatten() {
+        let text = std::fs::read_to_string(e.path()).unwrap();
+        for (n, l) in text.lines().enumerate() {
+            let code = l.split("//").next().unwrap();
+            assert!(!code.contains("stdin()") && !code.contains("read_line"), "{}:{} reads stdin: {l}", e.path().display(), n + 1);
+        }
+    }
+}

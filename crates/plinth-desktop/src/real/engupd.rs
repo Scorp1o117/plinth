@@ -1,0 +1,559 @@
+//! Engine updates in the desktop (Settings, "Engine updates").
+//!
+//! * `engine_updates_check`: asks GitHub (through `plinth_engines::update::Updater`, with the user's mirrors and proxy) about the
+//!   four engines and returns one entry each: installed and latest version, size, where the SHA-256 would come from, whether
+//!   Plinth may install it (`can_update`) and, when it may not, why (`why`, `blocked`).
+//! * `engine_update_run`: any of the four engines. Download, verify, unpack, start-up test, switch, through
+//!   `EngineHost::update_engine` so a running model is stopped, started again on the new build and, when it does not start there,
+//!   put back on the old build. Progress and the result go to the window as `engupd://state`.
+//! * `engine_rollback`: points an engine back at the previous build.
+//!
+//! Only builds whose SHA-256 is pinned in Plinth or published by GitHub's own API are installed. A checksum that only a download
+//! mirror vouches for is shown as "can't verify" and no button is offered; `Updater::update` refuses it anyway.
+//! Strata, PolyStrata and Basalt carry what the update found out about the files prepared for a model (`derived`: do they still
+//! work with the new build, and if not, how big and how long a conversion would be). The window words it; nothing converts by itself.
+
+use super::{
+    engine,
+    errors::{self, UiErr},
+    state::{now_ms, App, Instance, Slot},
+};
+use plinth_core::msg::{Code, Coded};
+use plinth_engines::{
+    adapter::{Progress, ProgressEvent},
+    host::{IfRunning, RunInfo, UpdateAndRestart},
+    update::{ChecksumTrust, EngineUpdateInfo, IssueState, UpdateOptions, UpdateOutcome, UpdateSupport, Updater},
+    EngineId, Library as EngLibrary,
+};
+use plinth_hub::compat::LlamaCppBuild;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, State};
+
+type A<'a> = State<'a, Arc<App>>;
+type R<T> = Result<T, String>;
+
+/// What the window may ask for between events: is an update running, how far, and what the last one did.
+#[derive(Default)]
+pub struct Status {
+    pub busy: bool,
+    pub progress: Option<Value>,
+    pub last: Option<Value>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(debug_assertions)]
+fn is_loopback_http(base: &str) -> bool {
+    match reqwest::Url::parse(base) {
+        Ok(u) => u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost")),
+        Err(_) => false,
+    }
+}
+
+/// Test builds (debug) can point the GitHub address at a local fake release server: `PLINTH_TEST_GITHUB=http://127.0.0.1:<port>`.
+/// The release build has no such switch, and a base address that is not plain loopback http is ignored.
+#[cfg(debug_assertions)]
+fn with_test_github(u: Updater, lib: &EngLibrary) -> Updater {
+    use plinth_engines::update::GithubClient;
+    match std::env::var("PLINTH_TEST_GITHUB") {
+        Ok(base) if is_loopback_http(&base) => match GithubClient::new(lib, &[], None) {
+            Ok(gh) => u.with_github(gh.with_bases(&base, &base).with_token(None)),
+            Err(_) => u,
+        },
+        _ => u,
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn with_test_github(u: Updater, _lib: &EngLibrary) -> Updater {
+    u
+}
+
+fn make_updater(app: &App, root: &Path) -> Result<Updater, UiErr> {
+    let s = app.settings();
+    let lib = EngLibrary::new(root);
+    let mirrors = if std::env::var_os("PLINTH_NO_MIRROR").is_some() { vec![] } else { s.github_mirrors.clone() };
+    let u = Updater::new(lib.clone(), &mirrors, s.proxy.as_deref()).map_err(|e| errors::from_engines(&e))?.with_compat_tag(LlamaCppBuild::pinned().tag.clone());
+    Ok(with_test_github(u, &lib))
+}
+
+fn trust_str(t: ChecksumTrust) -> &'static str {
+    match t {
+        ChecksumTrust::Pinned => "pinned",
+        ChecksumTrust::GithubOfficial => "github_official",
+        ChecksumTrust::MirrorOnly => "mirror_only",
+        ChecksumTrust::Missing => "missing",
+    }
+}
+
+/// One engine's entry for the window. No sentence is built here: `why` and `blocked` are codes the window words.
+fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
+    let installed = i.installed_version.is_some();
+    let automatic = i.support == UpdateSupport::Automatic;
+    let trusted = i.checksum_trust.is_some_and(|t| t.is_trusted());
+    // why the button is missing for an engine that is updated automatically
+    let blocked = if !automatic || i.problem.is_some() || !i.update_available {
+        None
+    } else if !installed {
+        Some("not_installed")
+    } else if !trusted {
+        Some(if i.checksum_trust == Some(ChecksumTrust::MirrorOnly) { "mirror_only" } else { "no_checksum" })
+    } else {
+        None
+    };
+    let can_update = automatic && installed && i.update_available && trusted && i.problem.is_none();
+    let previous = u.builds(i.engine).into_iter().find(|b| b.previous).map(|b| json!({ "folder": b.folder, "version": b.version, "backend": b.backend.as_str() }));
+    json!({
+        "id": i.engine.as_str(),
+        "label": i.engine.label(),
+        "support": match i.support { UpdateSupport::Automatic => "automatic", UpdateSupport::CheckOnly => "check_only", UpdateSupport::ManualImportOnly => "manual_import" },
+        "installed": installed,
+        "installed_version": i.installed_version,
+        "installed_backend": i.installed_backend.map(|b| b.as_str()),
+        "installed_release": i.installed_release,
+        "latest_version": i.latest_version,
+        "latest_release": i.latest_release,
+        "published_at": i.published_at,
+        "notes_url": i.release_notes_url,
+        "download_bytes": i.download_bytes,
+        "update_available": i.update_available,
+        "sha256_published": i.sha256_published,
+        "trust": i.checksum_trust.map(trust_str),
+        "can_update": can_update,
+        "blocked": blocked,
+        "previous": previous,
+        "model_list_older": i.compat_data.as_ref().is_some_and(|c| c.older_than_latest),
+        // the files prepared for a model, against the new build (Strata, PolyStrata, Basalt): codes and numbers, the window words them
+        "derived": i.derived.as_ref().map(|d| json!({
+            "status": d.status,
+            "what": d.what,
+            "conversion_bytes": d.conversion_bytes,
+            "conversion_minutes": d.conversion_minutes,
+        })),
+        "other_gpus": i.other_gpus.is_some(),
+        "fixed_upstream": i.known_issues.iter().filter(|k| k.state == IssueState::FixedUpstream).count(),
+        "problem": i.problem,
+        "from_cache": i.source.as_ref().map(|s| format!("{s:?}").to_lowercase()),
+        "checked_at": i.checked_at,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct CheckReq {
+    #[serde(default)]
+    refresh: bool,
+}
+
+/// One entry per engine. Never fails because GitHub could not be reached: that is written into the entry (`problem`).
+#[tauri::command]
+pub async fn engine_updates_check(app: A<'_>, req: CheckReq) -> R<Value> {
+    let app = app.inner().clone();
+    let root = app.library_root().await;
+    let (a2, r2) = (app.clone(), root.clone());
+    let out = tokio::task::spawn_blocking(move || -> Result<Value, UiErr> {
+        let u = make_updater(&a2, &r2)?;
+        let list = u.check_all(req.refresh);
+        let engines: Vec<Value> = list.iter().map(|i| engine_json(&u, i)).collect();
+        Ok(json!({ "checked_ms": now_ms(), "engines": engines }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|u| u.plain())?;
+    Ok(out)
+}
+
+/// What the window needs when it opens: whether an update is running, its last progress and the last result.
+#[tauri::command]
+pub fn engine_update_status(app: A<'_>) -> Value {
+    let g = app.eng_update.lock().unwrap();
+    json!({ "busy": g.busy, "progress": g.progress, "last": g.last })
+}
+
+#[tauri::command]
+pub fn engine_update_cancel(app: A<'_>) {
+    if let Some(c) = &app.eng_update.lock().unwrap().cancel {
+        c.store(true, Ordering::SeqCst);
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RunReq {
+    engine: String,
+    /// The generation of the running instance the person saw in the confirm dialog (from `engine_update_prepare`) and agreed to
+    /// stop. Absent: nothing was confirmed, and a running model is never stopped.
+    #[serde(default)]
+    confirmed_generation: Option<u64>,
+}
+
+fn emit(app: &App, h: &AppHandle, payload: Value, last: bool) {
+    {
+        let mut g = app.eng_update.lock().unwrap();
+        if last {
+            g.last = Some(payload.clone());
+            g.progress = None;
+            g.busy = false;
+            g.cancel = None;
+        } else {
+            g.progress = Some(payload.clone());
+        }
+    }
+    let _ = h.emit("engupd://state", payload);
+}
+
+/// Taken for the length of an update or rollback; `None` when another one is running.
+fn begin(app: &App) -> Option<Arc<AtomicBool>> {
+    let mut g = app.eng_update.lock().unwrap();
+    if g.busy {
+        return None;
+    }
+    let c = Arc::new(AtomicBool::new(false));
+    g.busy = true;
+    g.cancel = Some(c.clone());
+    g.progress = None;
+    Some(c)
+}
+
+/// The engine an update or rollback request names.
+fn parse_engine(name: &str) -> Result<EngineId, UiErr> {
+    name.parse::<EngineId>().map_err(|_| errors::from_engines(&plinth_engines::Error::Unsupported(format!("{name} is not an engine Plinth updates"))))
+}
+
+/// The model of `engine` the engine host runs right now. The update asks this, not the window's copy of the state: a model that an
+/// auto-load or a person started after the window drew its confirm text is seen here.
+async fn live_engine(app: &App, engine: EngineId) -> Option<RunInfo> {
+    let g = app.slot.lock().await;
+    match &*g {
+        Slot::Host(h) => h.running().filter(|r| r.engine == engine),
+        _ => None,
+    }
+}
+
+/// What an update or a rollback may do with a running model. A person who confirmed nothing gets `Refuse`. One who confirmed the
+/// instance with generation `g` (the one the dialog showed) gets a stop of that instance only, and the host checks under its
+/// lock that it is still that instance (see `IfRunning::StopIfGeneration`): a model that replaced it while the dialog was open
+/// or the request was on its way is refused, never stopped.
+fn if_running_for(confirmed_generation: Option<u64>) -> IfRunning {
+    match confirmed_generation {
+        Some(g) => IfRunning::StopIfGeneration(g),
+        None => IfRunning::Refuse,
+    }
+}
+
+/// The instance the confirm dialog shows, from the live host.
+fn live_json(live: Option<&RunInfo>) -> Value {
+    match live {
+        Some(r) => json!({ "running": true, "model": r.model_name, "generation": r.generation }),
+        None => json!({ "running": false, "model": Value::Null, "generation": Value::Null }),
+    }
+}
+
+/// Does what the person confirmed match the instance that runs now? Nothing running needs no confirmation. A running instance needs
+/// the confirmation of exactly that generation; otherwise the error names the model that runs now (`engine_update_needs_stop`),
+/// and the window asks again about that one.
+fn check_confirmation(live: Option<&RunInfo>, confirmed_generation: Option<u64>) -> Result<(), UiErr> {
+    match live {
+        Some(r) if confirmed_generation != Some(r.generation) => Err(UiErr::new(Coded::new(Code::EngineUpdateNeedsStop).with("model", r.model_name.clone()), &[])),
+        _ => Ok(()),
+    }
+}
+
+/// Called when the confirm dialog opens: the instance that runs right now (its model and generation), read from the engine host.
+/// The window shows this model and sends its generation back with the confirmation, so the consent belongs to this instance and
+/// to no other.
+#[tauri::command]
+pub async fn engine_update_prepare(app: A<'_>, req: PrepareReq) -> R<Value> {
+    let engine = parse_engine(&req.engine).map_err(|u| u.plain())?;
+    Ok(live_json(live_engine(app.inner(), engine).await.as_ref()))
+}
+
+#[derive(Deserialize)]
+pub struct PrepareReq {
+    engine: String,
+}
+
+struct Sink {
+    app: Arc<App>,
+    handle: AppHandle,
+    task: String,
+    engine: EngineId,
+    cancel: Arc<AtomicBool>,
+    stage: Mutex<String>,
+    last_emit: Mutex<Instant>,
+}
+
+impl Progress for Sink {
+    fn event(&self, ev: ProgressEvent) {
+        let stage_event = if let Some(s) = ev.task.strip_prefix("update: ") {
+            *self.stage.lock().unwrap() = s.to_string();
+            true
+        } else {
+            false
+        };
+        let finished = ev.total_bytes.is_some_and(|t| t > 0 && ev.done_bytes >= t);
+        {
+            let mut l = self.last_emit.lock().unwrap();
+            if !stage_event && !finished && l.elapsed() < Duration::from_millis(150) {
+                return;
+            }
+            *l = Instant::now();
+        }
+        let pct = ev.total_bytes.filter(|t| *t > 0).map(|t| (ev.done_bytes as f64 / t as f64).min(1.0));
+        let stage = self.stage.lock().unwrap().clone();
+        emit(
+            &self.app,
+            &self.handle,
+            json!({ "task_id": self.task, "kind": "update", "engine": self.engine.as_str(), "state": "running", "stage": stage, "pct": if stage_event { Value::Null } else { json!(pct) }, "done_bytes": ev.done_bytes, "total_bytes": ev.total_bytes, "ts_ms": now_ms() }),
+            false,
+        );
+    }
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+/// The result of an update as the window shows it: what happened, the start-up test, and what became of the user's model.
+fn update_result(r: &UpdateAndRestart) -> Value {
+    let Some(u) = &r.update else {
+        let detail = r.update_error.clone().unwrap_or_default();
+        return json!({ "outcome": "error", "result": Coded::new(Code::EngineError).with("detail", detail).to_json() });
+    };
+    let smoke = u.smoke.as_ref().map(|s| {
+        json!({
+            "passed": s.passed,
+            "kind": match s.kind { plinth_engines::update::SmokeKind::Model => "model", plinth_engines::update::SmokeKind::VersionAndHealth => "version_and_health" },
+            "model": s.model,
+            "version_line": s.version_line,
+            "steps": s.steps.iter().map(|st| json!({ "name": st.name, "ok": st.ok })).collect::<Vec<_>>(),
+            "failure": s.failure_code.as_ref().map(|c| c.to_json()),
+        })
+    });
+    json!({
+        "engine": u.engine.as_str(),
+        "derived": u.derived.as_ref().map(|d| json!({ "status": d.status, "what": d.what, "conversion_bytes": d.conversion_bytes, "conversion_minutes": d.conversion_minutes })),
+        "outcome": match u.outcome { UpdateOutcome::Updated => "updated", UpdateOutcome::SwitchedToExisting => "switched", UpdateOutcome::AlreadyLatest => "already_latest", UpdateOutcome::Failed => "failed" },
+        "from": u.from,
+        "to": u.to,
+        "active_version": u.active_version,
+        "previous_build": u.previous_build,
+        "failed_step": u.failed_step,
+        "result": u.result.to_json(),
+        "smoke": smoke,
+        "checksum_trust": u.checksum_trust.map(trust_str),
+        "downloaded_bytes": u.downloaded_bytes,
+        "elapsed_ms": u.elapsed_ms,
+        "pruned": u.pruned.len(),
+        "reclaimed_bytes": u.reclaimed_bytes,
+        // what became of the user's model (null = none was running)
+        "model": r.restarted.map(|_| json!({
+            "restarted": r.restarted,
+            "restart_error": r.restart_error.is_some(),
+            "rolled_back": r.rolled_back,
+            "rollback_failed": r.rollback_error.is_some(),
+            "old_build_restarted": r.old_build_restarted,
+        })),
+    })
+}
+
+/// After an update that stopped the model: the instance the window sees follows what the host really runs now.
+async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines::host::EngineHost, model_was_up: bool) {
+    if !model_was_up {
+        return;
+    }
+    match host.supervisor.status().await {
+        Some(st) if st.pid.is_some() && !matches!(st.state, plinth_engines::supervisor::InstanceState::Crashed { .. }) => {
+            *app.run_dir.lock().unwrap() = Some(st.run_dir.clone());
+            *app.launch_spec.lock().unwrap() = None;
+            {
+                let mut g = app.instance.lock().unwrap();
+                g.state = "running";
+                g.pid = st.pid.unwrap_or(0);
+                g.started_ms = now_ms();
+                g.message = Some(Coded::new(Code::InstRunning));
+            }
+        }
+        _ => {
+            *app.run_dir.lock().unwrap() = None;
+            *app.launch_spec.lock().unwrap() = None;
+            *app.instance.lock().unwrap() = Instance::stopped();
+        }
+    }
+    app.emit_instance(handle);
+}
+
+#[tauri::command]
+pub async fn engine_update_run(handle: AppHandle, app: A<'_>, req: RunReq) -> R<String> {
+    let app = app.inner().clone();
+    let engine = parse_engine(&req.engine).map_err(|u| u.plain())?;
+    if matches!(app.instance.lock().unwrap().state, "starting" | "stopping") {
+        return Err(UiErr::new(Coded::new(Code::EngineUpdateBusy), &[]).plain());
+    }
+    // Is confirmation needed, and does it belong to the instance that runs? From the live instance and the generation the dialog
+    // showed, not from what the window cached.
+    let live = live_engine(&app, engine).await;
+    check_confirmation(live.as_ref(), req.confirmed_generation).map_err(|u| u.plain())?;
+    let if_running = if_running_for(req.confirmed_generation);
+    let Some(cancel) = begin(&app) else { return Err(UiErr::new(Coded::new(Code::EngineUpdateBusy), &[]).plain()) };
+    let task = app.next_id("engupd");
+    let t2 = task.clone();
+    tauri::async_runtime::spawn(async move {
+        let outcome = run_update(&app, &handle, &t2, engine, cancel.clone(), live.is_some(), if_running).await;
+        let payload = match outcome {
+            Ok(result) => {
+                let state = match result["outcome"].as_str() {
+                    Some("updated" | "switched") => "updated",
+                    Some("already_latest") => "already_latest",
+                    _ if cancel.load(Ordering::SeqCst) => "cancelled",
+                    _ => "failed",
+                };
+                json!({ "task_id": t2, "kind": "update", "engine": engine.as_str(), "state": state, "result": result, "ts_ms": now_ms() })
+            }
+            Err(u) => json!({ "task_id": t2, "kind": "update", "engine": engine.as_str(), "state": "failed", "result": { "outcome": "error", "result": u.coded.to_json() }, "ts_ms": now_ms() }),
+        };
+        app.log(&handle, if payload["state"] == "updated" || payload["state"] == "already_latest" { "info" } else { "warn" }, "engines", format!("Engine update finished: {}", payload["state"].as_str().unwrap_or("")));
+        emit(&app, &handle, payload, true);
+    });
+    Ok(task)
+}
+
+async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: EngineId, cancel: Arc<AtomicBool>, model_up: bool, if_running: IfRunning) -> Result<Value, UiErr> {
+    let root = app.library_root().await;
+    let (a2, r2) = (app.clone(), root.clone());
+    let updater = Arc::new(tokio::task::spawn_blocking(move || make_updater(&a2, &r2)).await.map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))??);
+    // Only a build with a trusted checksum is ever installed. This asks the saved answer first (no new request within 24 hours).
+    let u2 = updater.clone();
+    let info = tokio::task::spawn_blocking(move || u2.check(engine, false)).await.map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))?;
+    if info.update_available && !info.checksum_trust.is_some_and(|t| t.is_trusted()) {
+        let via = if info.checksum_trust == Some(ChecksumTrust::MirrorOnly) { "a download mirror" } else { "nowhere" };
+        return Err(UiErr::new(Coded::new(Code::UpdateUnverified).with("build", info.latest_version.clone().unwrap_or_default()).with("via", via).with("has_token", false), &[]));
+    }
+    let host = engine::ensure_host(app, handle, &root).await?;
+    if model_up {
+        let mut g = app.instance.lock().unwrap();
+        g.state = "starting";
+        g.message = Some(Coded::new(Code::InstPreparing));
+        drop(g);
+        app.emit_instance(handle);
+    }
+    app.log(handle, "info", "engines", format!("Updating {}{}", engine.label(), if model_up { " (the running model is stopped and started again afterwards)" } else { "" }));
+    let sink = Sink { app: app.clone(), handle: handle.clone(), task: task.to_string(), engine, cancel, stage: Mutex::new("lookup".into()), last_emit: Mutex::new(Instant::now() - Duration::from_secs(1)) };
+    emit(app, handle, json!({ "task_id": task, "kind": "update", "engine": engine.as_str(), "state": "running", "stage": "lookup", "pct": Value::Null, "ts_ms": now_ms() }), false);
+    let res = host.update_engine(&updater, engine, &UpdateOptions::default(), if_running, &sink).await;
+    sync_instance(app, handle, &host, model_up).await;
+    let r = res.map_err(|e| match &e {
+        // a model the person did not agree to stop is running now: nothing was stopped
+        plinth_engines::Error::AlreadyRunning { id } => UiErr::new(Coded::new(Code::EngineUpdateNeedsStop).with("model", id.clone()), &[]),
+        _ => errors::from_engines(&e),
+    })?;
+    if let Some(u) = &r.update {
+        app.log(handle, if u.outcome == UpdateOutcome::Failed { "warn" } else { "info" }, "engines", u.message.clone());
+    }
+    Ok(update_result(&r))
+}
+
+#[derive(Deserialize)]
+pub struct RollbackReq {
+    engine: String,
+    /// As for [`RunReq::confirmed_generation`].
+    #[serde(default)]
+    confirmed_generation: Option<u64>,
+}
+
+/// Points an engine back at its previous build. A running model is stopped first (the old build is only switched to while
+/// nothing runs from the current one) and is not started again by this: the result says so, and Studio starts it.
+#[tauri::command]
+pub async fn engine_rollback(handle: AppHandle, app: A<'_>, req: RollbackReq) -> R<Value> {
+    let app = app.inner().clone();
+    let engine = parse_engine(&req.engine).map_err(|u| u.plain())?;
+    if matches!(app.instance.lock().unwrap().state, "starting" | "stopping") {
+        return Err(UiErr::new(Coded::new(Code::EngineUpdateBusy), &[]).plain());
+    }
+    // The same rule as the update: the confirmation must belong to the instance that runs now, and the host checks it again under
+    // its lock when it stops it.
+    let live = live_engine(&app, engine).await;
+    check_confirmation(live.as_ref(), req.confirmed_generation).map_err(|u| u.plain())?;
+    if begin(&app).is_none() {
+        return Err(UiErr::new(Coded::new(Code::EngineUpdateBusy), &[]).plain());
+    }
+    let out = rollback_run(&app, &handle, engine, live.is_some(), if_running_for(req.confirmed_generation)).await;
+    let payload = match &out {
+        Ok(v) => json!({ "kind": "rollback", "engine": engine.as_str(), "state": "rolled_back", "result": v, "ts_ms": now_ms() }),
+        Err(u) => json!({ "kind": "rollback", "engine": engine.as_str(), "state": "failed", "result": { "outcome": "error", "result": u.coded.to_json() }, "ts_ms": now_ms() }),
+    };
+    emit(&app, &handle, payload, true);
+    out.map_err(|u| u.plain())
+}
+
+async fn rollback_run(app: &Arc<App>, handle: &AppHandle, engine: EngineId, model_up: bool, if_running: IfRunning) -> Result<Value, UiErr> {
+    let root = app.library_root().await;
+    let host = engine::ensure_host(app, handle, &root).await?;
+    let (a2, r2) = (app.clone(), root.clone());
+    let updater = tokio::task::spawn_blocking(move || make_updater(&a2, &r2)).await.map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))??;
+    // The host stops the model (only the instance that was confirmed, checked under its lock) and points the engine back, in one operation.
+    let res = host.rollback_engine(&updater, engine, if_running).await;
+    sync_instance(app, handle, &host, model_up).await;
+    let rep = res.map_err(|e| match &e {
+        plinth_engines::Error::AlreadyRunning { id } => UiErr::new(Coded::new(Code::EngineUpdateNeedsStop).with("model", id.clone()), &[]),
+        _ => errors::from_engines(&e),
+    })?;
+    app.log(handle, "info", "engines", rep.message.clone());
+    Ok(json!({ "outcome": "rolled_back", "engine": engine.as_str(), "from": rep.from, "to": rep.to, "result": rep.result.to_json(), "model_stopped": model_up }))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_a_live_model_the_update_never_stops_one() {
+        // None is also what a person who did not confirm anything gets: whatever starts meanwhile is refused, not stopped.
+        assert_eq!(if_running_for(None), IfRunning::Refuse);
+        assert_eq!(if_running_for(Some(7)), IfRunning::StopIfGeneration(7));
+    }
+
+    fn run_info(model: &str, generation: u64) -> RunInfo {
+        use plinth_engines::{types::PresetId, BuildRef};
+        RunInfo {
+            engine: EngineId::LlamaCpp,
+            build: BuildRef { engine: EngineId::LlamaCpp, version: "b1".into(), backend: plinth_engines::Backend::Cpu },
+            commit: None,
+            model_name: model.into(),
+            model_path: "m.gguf".into(),
+            options: Default::default(),
+            preset: PresetId::Balanced,
+            hardware: Default::default(),
+            origin: plinth_engines::host::LoadOrigin::Manual,
+            port: 1,
+            alias: model.into(),
+            ready_ms: 0,
+            generation,
+        }
+    }
+
+    #[test]
+    fn the_confirmation_belongs_to_the_instance_the_dialog_showed() {
+        // nothing runs: nothing to confirm
+        assert!(check_confirmation(None, None).is_ok());
+        assert!(check_confirmation(None, Some(3)).is_ok(), "the model the dialog showed has stopped meanwhile");
+        // a model runs and nothing was confirmed
+        let e = check_confirmation(Some(&run_info("alpha", 5)), None).unwrap_err().plain();
+        assert!(e.contains("engine_update_needs_stop") && e.contains("alpha"), "{e}");
+        // the dialog showed generation 4, a different model (generation 5) runs now: the old consent is not used for it, and the error
+        // names the model that runs now, and the window reads the instance again and asks about that one
+        let e = check_confirmation(Some(&run_info("beta", 5)), Some(4)).unwrap_err().plain();
+        assert!(e.contains("beta") && !e.contains("alpha"), "{e}");
+        // the one that was confirmed is the one that runs
+        assert!(check_confirmation(Some(&run_info("alpha", 5)), Some(5)).is_ok());
+        // what the host is told to stop is that generation and no other
+        assert_eq!(if_running_for(Some(5)), IfRunning::StopIfGeneration(5));
+        let shown = live_json(Some(&run_info("alpha", 5)));
+        assert_eq!((shown["model"].as_str(), shown["generation"].as_u64(), shown["running"].as_bool()), (Some("alpha"), Some(5), Some(true)));
+        assert_eq!(live_json(None)["running"], false);
+    }
+}

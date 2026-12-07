@@ -1,0 +1,347 @@
+//! The short start-up test a new build passes before it becomes the active one.
+//!
+//! * Always: `llama-server --version` must run and name the expected build.
+//! * With a tiny model (a small GGUF in the library): start the server on a free loopback port with
+//!   a 512-token context, wait for `/health` to say 200, send one chat request of eight tokens, stop.
+//! * Without a model: start the server alone and wait until it answers HTTP. This proves the
+//!   program and every DLL it needs load, not that a model runs.
+//!
+//! Output goes to `stdout.log` / `stderr.log` in the folder the caller gives. The server is always
+//! stopped before this returns.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use plinth_core::msg::{Code, Coded};
+use serde::{Deserialize, Serialize};
+
+use crate::llama_cpp::builds::{parse_version, read_version};
+use crate::supervisor::free_port;
+use crate::types::Backend;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmokeKind {
+    /// A tiny model was loaded and answered one request.
+    Model,
+    /// No model was available: version check and a server start-up only.
+    VersionAndHealth,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SmokeStep {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SmokeReport {
+    pub passed: bool,
+    pub kind: SmokeKind,
+    /// The first line `--version` printed that carries the build.
+    pub version_line: Option<String>,
+    pub model: Option<String>,
+    pub steps: Vec<SmokeStep>,
+    /// One plain sentence saying why it failed. `None` when it passed.
+    pub failure: Option<String>,
+    /// The same failure as a message code with parameters, for the UI.
+    #[serde(default)]
+    pub failure_code: Option<Coded>,
+    pub elapsed_ms: u64,
+    pub log_dir: PathBuf,
+}
+
+pub struct SmokeOptions<'a> {
+    pub exe: &'a Path,
+    /// The build number the program must report, for example `b12977`.
+    pub expect_version: Option<&'a str>,
+    pub backend: Backend,
+    pub model: Option<&'a Path>,
+    pub log_dir: &'a Path,
+    /// Upper limit for the server to become ready.
+    pub ready_timeout: Duration,
+}
+
+struct Kill(Option<Child>);
+
+impl Kill {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child")
+    }
+}
+
+impl Drop for Kill {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn tail(path: &Path, lines: usize) -> String {
+    let text = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+fn dechunk(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        let Some(nl) = body[i..].windows(2).position(|w| w == b"\r\n") else { break };
+        let size = usize::from_str_radix(String::from_utf8_lossy(&body[i..i + nl]).split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        i += nl + 2;
+        if size == 0 || i + size > body.len() {
+            if size > 0 {
+                out.extend_from_slice(&body[i..]);
+            }
+            break;
+        }
+        out.extend_from_slice(&body[i..i + size]);
+        i += size + 2;
+    }
+    out
+}
+
+/// One HTTP/1.1 request to 127.0.0.1; returns the status and body.
+fn http(port: u16, method: &str, path: &str, body: Option<&str>, timeout: Duration) -> std::io::Result<(u16, String)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let b = body.unwrap_or("");
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len())?;
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no HTTP answer"))?;
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let status: u16 = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no HTTP status"))?;
+    let rest = &raw[split + 4..];
+    let bytes = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { dechunk(rest) } else { rest.to_vec() };
+    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+pub fn run(o: &SmokeOptions<'_>) -> SmokeReport {
+    let t0 = Instant::now();
+    let _ = std::fs::create_dir_all(o.log_dir);
+    let kind = if o.model.is_some() { SmokeKind::Model } else { SmokeKind::VersionAndHealth };
+    let mut rep = SmokeReport {
+        passed: false,
+        kind,
+        version_line: None,
+        model: o.model.and_then(|m| m.file_name()).map(|n| n.to_string_lossy().into_owned()),
+        steps: vec![],
+        failure: None,
+        failure_code: None,
+        elapsed_ms: 0,
+        log_dir: o.log_dir.to_path_buf(),
+    };
+    let fail = |mut rep: SmokeReport, step: &str, detail: String, plain: String, coded: Coded| {
+        rep.steps.push(SmokeStep { name: step.into(), ok: false, detail });
+        rep.failure = Some(plain);
+        rep.failure_code = Some(coded);
+        rep.elapsed_ms = t0.elapsed().as_millis() as u64;
+        rep
+    };
+
+    // 1. --version
+    if !o.exe.is_file() {
+        return fail(rep, "version", format!("{} is missing", o.exe.display()), "The new build has no llama-server.exe.".into(), Coded::new(Code::SmokeNoServer));
+    }
+    match read_version(o.exe) {
+        None => {
+            return fail(
+                rep,
+                "version",
+                "`llama-server --version` did not print a build number".into(),
+                "The new llama-server would not run (it printed no version). A file it needs may be missing or blocked by security software.".into(),
+                Coded::new(Code::SmokeNoVersion),
+            )
+        }
+        Some((ver, commit)) => {
+            rep.version_line = Some(format!("{ver}{}", commit.map(|c| format!(" (commit {c})")).unwrap_or_default()));
+            if let Some(want) = o.expect_version {
+                if ver != want {
+                    return fail(rep, "version", format!("reports {ver}, expected {want}"), format!("The downloaded program says it is {ver}, not the {want} that was announced, so it was not used."), Coded::new(Code::SmokeWrongVersion).with("found", ver.clone()).with("expected", want.to_string()));
+                }
+            }
+            rep.steps.push(SmokeStep { name: "version".into(), ok: true, detail: format!("reports {ver}") });
+        }
+    }
+
+    // 2. start the server
+    let port = match free_port() {
+        Ok(p) => p,
+        Err(e) => return fail(rep, "start", e.to_string(), "No free network port was available on this PC for the test.".into(), Coded::new(Code::SmokeNoPort)),
+    };
+    let (out_log, err_log) = (o.log_dir.join("stdout.log"), o.log_dir.join("stderr.log"));
+    let open = |p: &Path| std::fs::File::create(p);
+    let (Ok(out_f), Ok(err_f)) = (open(&out_log), open(&err_log)) else {
+        return fail(rep, "start", "cannot create the log files".into(), "The test could not write its log files.".into(), Coded::new(Code::SmokeLogFiles));
+    };
+    let mut args: Vec<String> = vec!["--host".into(), "127.0.0.1".into(), "--port".into(), port.to_string(), "--no-webui".into()];
+    if let Some(m) = o.model {
+        args.extend(["-m".into(), m.to_string_lossy().into_owned(), "-c".into(), "512".into(), "-np".into(), "1".into(), "--alias".into(), "plinth-smoke".into()]);
+        args.extend(["-ngl".into(), if o.backend == Backend::Cpu { "0".into() } else { "99".into() }]);
+    }
+    let mut cmd = Command::new(o.exe);
+    cmd.args(&args).current_dir(std::env::temp_dir()).stdin(Stdio::null()).stdout(out_f).stderr(err_f);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return fail(rep, "start", e.to_string(), format!("The new llama-server could not be started: {e}."), Coded::new(Code::SmokeSpawnFailed).with("detail", e.to_string())),
+    };
+    let mut guard = Kill(Some(child));
+
+    // 3. wait until it answers
+    let deadline = Instant::now() + o.ready_timeout;
+    let ready = loop {
+        if let Ok(Some(status)) = guard.child().try_wait() {
+            let log = tail(&err_log, 8);
+            let code = status.code().map_or("unknown".to_string(), |c| c.to_string());
+            drop(guard);
+            return fail(
+                rep,
+                "ready",
+                format!("exited with code {code}\n{log}"),
+                format!("The new llama-server stopped by itself while starting (exit code {code}). Last log lines: {}", one_line(&log)),
+                Coded::new(Code::SmokeExited).with("code", code.clone()).with("log", one_line(&log)),
+            );
+        }
+        match http(port, "GET", "/health", None, Duration::from_secs(3)) {
+            // with a model: 200 means loaded. 503 means still loading.
+            Ok((200, _)) => break Ok(()),
+            // without a model the server runs in router mode and answers every path; any answer proves it is up
+            Ok((code, _)) if o.model.is_none() && code < 500 => break Ok(()),
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            break Err(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    if ready.is_err() {
+        let log = tail(&err_log, 8);
+        drop(guard);
+        return fail(
+            rep,
+            "ready",
+            format!("no answer within {} s\n{log}", o.ready_timeout.as_secs()),
+            format!("The new llama-server did not become ready within {} seconds. Last log lines: {}", o.ready_timeout.as_secs(), one_line(&log)),
+            Coded::new(Code::SmokeNotReady).with("seconds", o.ready_timeout.as_secs()).with("log", one_line(&log)),
+        );
+    }
+    rep.steps.push(SmokeStep {
+        name: "ready".into(),
+        ok: true,
+        detail: if o.model.is_some() { "model loaded, /health answered 200".into() } else { "the server started and answered HTTP".into() },
+    });
+
+    // 4. one short chat request with a model
+    if o.model.is_some() {
+        let body = r#"{"model":"plinth-smoke","messages":[{"role":"user","content":"Say hello."}],"max_tokens":8,"temperature":0,"stream":false}"#;
+        match http(port, "POST", "/v1/chat/completions", Some(body), o.ready_timeout.max(Duration::from_secs(60))) {
+            Ok((200, b)) if b.contains("\"choices\"") => rep.steps.push(SmokeStep { name: "chat".into(), ok: true, detail: "answered a chat request".into() }),
+            Ok((code, b)) => {
+                let log = tail(&err_log, 6);
+                drop(guard);
+                return fail(
+                    rep,
+                    "chat",
+                    format!("HTTP {code}: {}\n{log}", b.chars().take(300).collect::<String>()),
+                    format!("The new llama-server loaded the model but answered a chat request with an error (HTTP {code})."),
+                    Coded::new(Code::SmokeChatHttp).with("status", code),
+                );
+            }
+            Err(e) => {
+                let log = tail(&err_log, 6);
+                drop(guard);
+                return fail(rep, "chat", format!("{e}\n{log}"), "The new llama-server loaded the model but did not answer a chat request.".into(), Coded::new(Code::SmokeChatSilent));
+            }
+        }
+    }
+    drop(guard);
+    rep.passed = true;
+    rep.elapsed_ms = t0.elapsed().as_millis() as u64;
+    rep
+}
+
+fn one_line(s: &str) -> String {
+    let t: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if t.is_empty() { "(none)".into() } else { t.join(" | ") }
+}
+
+/// The smallest plain `.gguf` under `<library>/models` (depth up to 6), at most `max_bytes`.
+/// Split files and other kinds of files are skipped. Reads folder entries only.
+pub fn find_tiny_model(models_dir: &Path, max_bytes: u64) -> Option<PathBuf> {
+    fn walk(dir: &Path, depth: u32, max: u64, best: &mut Option<(u64, PathBuf)>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_dir() {
+                if depth > 0 {
+                    walk(&p, depth - 1, max, best);
+                }
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) {
+                let name = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                if name.contains("-of-0") || name.contains("mmproj") {
+                    continue;
+                }
+                let Ok(m) = e.metadata() else { continue };
+                if m.len() > 1024 && m.len() <= max && best.as_ref().is_none_or(|(l, _)| m.len() < *l) {
+                    *best = Some((m.len(), p));
+                }
+            }
+        }
+    }
+    let mut best = None;
+    walk(models_dir, 6, max_bytes, &mut best);
+    best.map(|(_, p)| p)
+}
+
+/// `true` when `text` looks like `llama-server --version` output of the build `tag`.
+pub fn banner_is(text: &str, tag: &str) -> bool {
+    parse_version(text).is_some_and(|(v, _)| v == tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dechunk_decodes() {
+        assert_eq!(dechunk(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"), b"Wikipedia");
+        assert_eq!(dechunk(b"0\r\n\r\n"), b"");
+    }
+
+    #[test]
+    fn finds_the_smallest_plain_gguf() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("a").join("b");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("big.gguf"), vec![0u8; 5000]).unwrap();
+        std::fs::write(d.join("small.gguf"), vec![0u8; 3000]).unwrap();
+        std::fs::write(d.join("tiny-00001-of-00002.gguf"), vec![0u8; 2000]).unwrap();
+        std::fs::write(d.join("mmproj-x.gguf"), vec![0u8; 2000]).unwrap();
+        std::fs::write(d.join("notes.txt"), vec![0u8; 2000]).unwrap();
+        assert_eq!(find_tiny_model(t.path(), 10_000).unwrap().file_name().unwrap(), "small.gguf");
+        assert!(find_tiny_model(t.path(), 2500).is_none());
+        assert!(find_tiny_model(&t.path().join("nope"), 10_000).is_none());
+    }
+
+    #[test]
+    fn banner_matching() {
+        assert!(banner_is("version: 1.1.0 (build 12971, commit abc)", "b12971"));
+        assert!(!banner_is("version: 1.1.0 (build 12971, commit abc)", "b12977"));
+    }
+}

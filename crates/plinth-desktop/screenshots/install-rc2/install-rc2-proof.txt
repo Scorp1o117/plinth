@@ -1,0 +1,31 @@
+PASS  before: the test profile and the test library are empty
+PASS  before: no earlier Plinth install, shortcut or Windows entry on this PC
+PASS  setup GUI: driven through its pages with UI Automation, finished by itself  exit 0, 5 pages
+PASS  setup GUI: the "run Plinth" box on the finish page was cleared, the desktop-shortcut box left on  clicked check box [运行 Plinth(R)] -> 0
+PASS  installed: program, uninstaller and licenses are in the install folder  licenses, licenses\LICENSE.txt, licenses\NOTICE.txt, licenses\THIRD-PARTY-NOTICES.txt, plinth-desktop.exe, uninstall.exe
+PASS  installed: Windows lists Plinth 0.1.0 by SC117 (per-user entry)  {"DisplayName":"Plinth","Publisher":"SC117","DisplayVersion":"0.1.0"}
+PASS  installed: Start menu shortcut and desktop shortcut exist
+PASS  installed: the setup is not Authenticode-signed (SmartScreen will warn), as the release notes say
+PASS  the profile folder has no settings.json before the first start
+PASS  first start: the first-run tutorial opens on its own (empty profile)  欢迎使用 Plinth
+PASS  first start: the library is empty (no model listed, library folder has no files)
+PASS  tutorial: the hardware check sees this PC  {"cpu":{"cores":8,"name":"AMD Ryzen 7 9800X3D 8-Core Processor","threads":16},"gpus":[{"cuda_cc":"12.0","driver":"621.40
+PASS  import: the Qwen3-0.6B file from disk is in the library (by link, not downloaded)  models\local\main\imported\Qwen3-0.6B-Q8_0.gguf
+PASS  import: it is a hard link of the file on disk (same file, no new bytes)  639446688 bytes
+PASS  location: the library stays in the test folder  <workspace>\tmp\install-rc2\lib
+PASS  prepare: llama.cpp is in the new library from the build already on disk (nothing downloaded)  b12971-cuda13
+PASS  start: the model runs on the installed app  running Qwen3-0.6B-Q8_0.gguf
+PASS  chat in the app: the model answered  你 用一句话介绍你自己 || main 我是一个AI助手，致力于帮助你解决问题和获得信息。
+PASS  chat through 127.0.0.1:17870 works (OpenAI-style request from outside the app)  HTTP 200, reply "pong"
+PASS  the gateway lists the model at /v1/models  ["Qwen3-0.6B-Q8_0"]
+PASS  tutorial: finished, the workspace opens and the tutorial does not come back  {"choices":{"model":{"engine":"llama_cpp","file":"Qwen3-0.6B-Q8_0.gguf","repo":"local/main"}},"done":true,"skipped":false,"step":0}
+PASS  language: switching to English changes the whole window without a restart  ui_language en, effective en
+PASS  language: the Chinese window had Chinese navigation before the switch  工作台 模型 准备 对话 监控 设置 帮助与反馈
+PASS  the model stops cleanly  stopped
+PASS  uninstaller GUI: driven through its pages with UI Automation  exit 0, 2 pages
+PASS  uninstall: the program files are gone
+PASS  uninstall: Start menu shortcut, desktop shortcut and the Windows entry are gone
+PASS  uninstall: user data stays (settings in the profile)
+PASS  uninstall: the model library stays, and the original model file on disk is untouched
+
+29/29 checks passed

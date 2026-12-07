@@ -1,0 +1,636 @@
+//! Tauri commands of the real backend. Names, `req` objects and JSON shapes are the ones the UI already uses
+//! (see ADR 0002 and the README). Errors are plain Chinese sentences; structured errors travel in task events.
+
+use super::{
+    appdata, cache, chat, diag, engine, feedback, hfupd, hubmap, hw, updater,
+    library::{self, local_card, local_probe},
+    prepare::{self, PlanReq},
+    settings,
+    state::{now_ms, App, LogLine},
+};
+use serde::Deserialize;
+use plinth_core::msg::{Code, Coded};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, State};
+
+type A<'a> = State<'a, Arc<App>>;
+type R<T> = Result<T, String>;
+
+#[tauri::command]
+pub async fn hardware_profile(app: A<'_>) -> R<Value> {
+    let p = app.hardware().await;
+    Ok(hw::profile_json(&p))
+}
+
+#[derive(Deserialize)]
+pub struct SearchReq {
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    sort: String,
+}
+
+#[tauri::command]
+pub async fn hub_search(app: A<'_>, req: SearchReq) -> R<Vec<Value>> {
+    let app = app.inner().clone();
+    let q = req.query.trim().to_string();
+    if let Some(local) = q.strip_prefix("local/") {
+        return Ok(vec![local_card(&app, &format!("local/{local}")).await?]);
+    }
+    match hubmap::search(&app, &q, &req.sort).await {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            // Offline or Hub down: a repo that is already in the library can still be shown from its files.
+            if let Some(repo) = hubmap::parse_repo(&q) {
+                if let Ok(c) = local_card(&app, &repo).await {
+                    return Ok(vec![c]);
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RepoReq {
+    repo: String,
+}
+
+#[tauri::command]
+pub async fn hub_probe(app: A<'_>, req: RepoReq) -> R<Value> {
+    if req.repo.starts_with("local/") {
+        return local_probe(app.inner(), &req.repo).await;
+    }
+    hubmap::probe_json(app.inner(), &req.repo).await
+}
+
+#[derive(Deserialize)]
+pub struct CompatReq {
+    repo: String,
+    file: Option<String>,
+}
+
+#[tauri::command]
+pub async fn hub_compat(app: A<'_>, req: CompatReq) -> R<Value> {
+    hubmap::compat(app.inner(), &req.repo, req.file.as_deref()).await
+}
+
+#[derive(Deserialize)]
+pub struct TierReq {
+    vram_gb: Option<f64>,
+}
+
+#[tauri::command]
+pub async fn catalog_starters(app: A<'_>, req: TierReq) -> R<Value> {
+    Ok(hubmap::starters(app.inner(), req.vram_gb).await)
+}
+
+/// Fetch a fresh model list from the Hub (or the configured mirror) and keep it next to the settings.
+#[tauri::command]
+pub async fn catalog_refresh(app: A<'_>) -> R<Value> {
+    let (when, n) = hubmap::refresh_catalog(app.inner()).await?;
+    Ok(json!({ "generated": when, "count": n }))
+}
+
+#[tauri::command]
+pub async fn library_list(app: A<'_>) -> R<Vec<Value>> {
+    let root = app.library_root().await;
+    tokio::task::spawn_blocking(move || library::list(&root)).await.map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+pub struct ImportReq {
+    path: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[tauri::command]
+pub async fn library_import_folder(handle: AppHandle, app: A<'_>, req: ImportReq) -> R<Value> {
+    library::import_folder(app.inner(), &handle, req.path, req.confirm).await
+}
+
+#[tauri::command]
+pub async fn pick_folder(handle: AppHandle) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    handle.dialog().file().set_title(crate::i18n::tr("dialog.pick_folder", &[])).blocking_pick_folder().map(|p| p.to_string())
+}
+
+#[derive(Deserialize)]
+pub struct PlanArgs {
+    #[serde(default)]
+    confirm: bool,
+    repo: String,
+    file: Option<String>,
+    engine: Option<String>,
+    library_root: Option<String>,
+}
+
+impl From<PlanArgs> for PlanReq {
+    fn from(a: PlanArgs) -> PlanReq {
+        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root }
+    }
+}
+
+#[tauri::command]
+pub async fn prepare_plan(app: A<'_>, req: PlanArgs) -> R<Value> {
+    prepare::plan(app.inner(), req.into()).await
+}
+
+#[derive(Deserialize)]
+pub struct RunReq {
+    plan_id: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[tauri::command]
+pub fn prepare_run(handle: AppHandle, app: A<'_>, req: RunReq) -> R<String> {
+    let mode = if req.mode.is_empty() { "prepare_and_start" } else { &req.mode };
+    prepare::spawn_run(app.inner(), handle, &req.plan_id, mode, req.confirm)
+}
+
+#[tauri::command]
+pub async fn download_start(handle: AppHandle, app: A<'_>, req: PlanArgs) -> R<Value> {
+    let confirm = req.confirm;
+    let plan = prepare::plan(app.inner(), req.into()).await?;
+    let id = plan["id"].as_str().unwrap_or_default().to_string();
+    let task = prepare::spawn_run(app.inner(), handle, &id, "download_only", confirm)?;
+    Ok(json!({ "task_id": task, "plan": plan }))
+}
+
+#[derive(Deserialize)]
+pub struct TaskReq {
+    task_id: String,
+    #[serde(default)]
+    paused: bool,
+}
+
+#[tauri::command]
+pub fn download_pause(app: A<'_>, req: TaskReq) -> R<()> {
+    let t = app.tasks.lock().unwrap().get(&req.task_id).cloned().ok_or_else(|| super::errors::err(Code::NoSuchTask, &[]))?;
+    t.paused.store(req.paused, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn download_cancel(app: A<'_>, req: TaskReq) -> R<()> {
+    let t = app.tasks.lock().unwrap().get(&req.task_id).cloned().ok_or_else(|| super::errors::err(Code::NoSuchTask, &[]))?;
+    t.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+    t.paused.store(false, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn engine_list(app: A<'_>) -> R<Value> {
+    let root = app.library_root().await;
+    let facts = hw::engine_facts(&*app.hardware().await);
+    let a = app.inner().clone();
+    tokio::task::spawn_blocking(move || engine::engine_list_json(&a, &root, &facts)).await.map_err(|e| e.to_string())
+}
+
+/// Marks a task finished when its future ends, whichever way it ends.
+struct DoneOnDrop(Arc<super::state::TaskCtl>);
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        self.0.done.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[derive(Deserialize)]
+pub struct EngineReq {
+    engine: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// What installing an engine would download, with the confirm block the big-action dialog shows.
+#[tauri::command]
+pub async fn engine_install_plan(app: A<'_>, req: EngineReq) -> R<Value> {
+    let Some(id) = super::qeng::engine_id(&req.engine).filter(|i| *i != plinth_engines::EngineId::LlamaCpp) else {
+        return Ok(json!({ "engine": req.engine, "confirm": { "required": false }, "download_bytes": 0 }));
+    };
+    let root = app.library_root().await;
+    let hw = app.hardware().await;
+    let free = hw::free_bytes_for(&hw, &root);
+    let a = app.inner().clone();
+    tokio::task::spawn_blocking(move || super::qeng::install_plan_blocking(&a, &root, id, free))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|u| u.plain())
+}
+
+#[tauri::command]
+pub async fn engine_install(handle: AppHandle, app: A<'_>, req: EngineReq) -> R<String> {
+    let app = app.inner().clone();
+    let q4 = super::qeng::engine_id(&req.engine).filter(|i| *i != plinth_engines::EngineId::LlamaCpp);
+    if let Some(id) = q4 {
+        // Same rule as every big action: the exact size is shown and confirmed first.
+        let root = app.library_root().await;
+        let hw = app.hardware().await;
+        let free = hw::free_bytes_for(&hw, &root);
+        let (a, r2) = (app.clone(), root.clone());
+        let plan = tokio::task::spawn_blocking(move || super::qeng::install_plan_blocking(&a, &r2, id, free))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|u| u.plain())?;
+        super::guard::check_run(&plan, req.confirm).map_err(|u| u.plain())?;
+        let task = app.next_id("engine");
+        let ctl = Arc::new(super::state::TaskCtl::default());
+        app.tasks.lock().unwrap().insert(task.clone(), ctl.clone());
+        let t = task.clone();
+        tauri::async_runtime::spawn(async move {
+            let _done = DoneOnDrop(ctl.clone());
+            super::qeng::install_run(app, handle, t, root, id, ctl).await;
+        });
+        return Ok(task);
+    }
+    let task = app.next_id("engine");
+    let t = task.clone();
+    let ctl = Arc::new(super::state::TaskCtl::default());
+    app.tasks.lock().unwrap().insert(task.clone(), ctl.clone());
+    tauri::async_runtime::spawn(async move {
+        let _done = DoneOnDrop(ctl);
+        let emit = |h: &AppHandle, state: &str, pct: f64, message: Value, error: Option<Value>| {
+            let mut p = json!({ "task_id": t, "kind": "engine", "step": "download", "state": state, "pct": pct, "message": message, "ts_ms": now_ms() });
+            if let Some(e) = error {
+                p["error"] = e;
+            }
+            let _ = h.emit("task://progress", p);
+        };
+        if req.engine != "llama_cpp" {
+            let u = super::errors::ui(Code::NoSuchEngine, &[("engine", json!(req.engine))], &[]);
+            return emit(&handle, "error", 0.0, u.coded.to_json(), Some(u.json()));
+        }
+        emit(&handle, "running", 0.0, Coded::new(Code::ProgressCheckingEngine).to_json(), None);
+        let root = app.library_root().await;
+        let (h2, t2) = (handle.clone(), t.clone());
+        let r = engine::ensure_build(&app, &handle, &root, move |p| {
+            let pct = p.total_bytes.filter(|b| *b > 0).map(|b| p.done_bytes as f64 / b as f64).unwrap_or(0.0);
+            let _ = h2.emit(
+                "task://progress",
+                json!({ "task_id": t2, "kind": "engine", "step": "download", "state": "running", "pct": pct, "message": Coded::new(Code::ProgressInstallingEngine).with("detail", p.message.clone().unwrap_or_else(|| p.task.clone())).to_json(), "ts_ms": now_ms() }),
+            );
+        })
+        .await;
+        match r {
+            Ok(_) => emit(&handle, "done", 1.0, Coded::new(Code::ProgressInstallDone).to_json(), None),
+            Err(u) => emit(&handle, "error", 0.0, u.coded.to_json(), Some(u.json())),
+        }
+    });
+    Ok(task)
+}
+#[derive(Deserialize)]
+pub struct StartReq {
+    repo: String,
+    file: String,
+    #[serde(default)]
+    engine: String,
+    #[serde(default)]
+    preset: Value,
+    /// A saved launch profile of the model (see `hub.rs`). Empty: the options saved for the file.
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+#[tauri::command]
+pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
+    if req.repo.is_empty() {
+        return Err(super::errors::err(Code::NoModelChosen, &[]));
+    }
+    let app = app.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        // On failure `start_instance` has already put the instance into the error state and written the log.
+        let _ = engine::start_instance(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile).await;
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn instance_stop(handle: AppHandle, app: A<'_>) {
+    let app = app.inner().clone();
+    tauri::async_runtime::spawn(async move { engine::stop_instance(&app, &handle).await });
+}
+
+#[tauri::command]
+pub fn instance_status(app: A<'_>) -> Value {
+    json!({ "instance": app.instance.lock().unwrap().clone(), "launch_spec": app.launch_spec.lock().unwrap().clone() })
+}
+
+#[tauri::command]
+pub fn gateway_status(app: A<'_>) -> Value {
+    app.gateway_status_json()
+}
+
+#[tauri::command]
+pub async fn settings_get(app: A<'_>) -> R<Value> {
+    Ok(settings::get(app.inner()).await)
+}
+
+#[derive(Deserialize)]
+pub struct SettingsReq {
+    patch: Value,
+}
+
+#[tauri::command]
+pub async fn settings_set(handle: AppHandle, app: A<'_>, req: SettingsReq) -> R<Value> {
+    let lib_changed = req.patch.get("library_root").is_some();
+    let lang_changed = req.patch.get("ui_language").is_some();
+    let mut out = settings::set(app.inner(), req.patch).await?;
+    if lang_changed {
+        settings::apply_language(app.inner(), &handle);
+        // the answer was made before the language was applied: say which language is in force now
+        out["ui_language_effective"] = json!(crate::i18n::lang());
+    }
+    if lib_changed {
+        // The metrics history lives in the library: build the engine host around the new one now (refused while a model runs).
+        let (a, h) = (app.inner().clone(), handle);
+        tauri::async_runtime::spawn(async move {
+            let root = a.library_root().await;
+            let _ = engine::ensure_host(&a, &h, &root).await;
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct TailReq {
+    #[serde(default)]
+    n: usize,
+}
+
+/// App log plus the tail of the running engine's own stderr (`source: "engine"`).
+#[tauri::command]
+pub fn logs_tail(app: A<'_>, req: TailReq) -> Vec<LogLine> {
+    let n = if req.n == 0 { 200 } else { req.n };
+    let mut out: Vec<LogLine> = {
+        let g = app.logs.lock().unwrap();
+        g.iter().cloned().collect()
+    };
+    if let Some(dir) = app.run_dir.lock().unwrap().clone() {
+        let f = dir.join("stderr.log");
+        if let Ok(text) = std::fs::read_to_string(&f) {
+            let ts = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or_else(now_ms);
+            let lines: Vec<&str> = text.lines().collect();
+            for l in lines.iter().skip(lines.len().saturating_sub(40)) {
+                if !l.trim().is_empty() {
+                    out.push(LogLine { ts_ms: ts, level: "info", source: "engine", text: l.trim_end().to_string() });
+                }
+            }
+        }
+    }
+    let skip = out.len().saturating_sub(n);
+    out.into_iter().skip(skip).collect()
+}
+
+#[derive(Deserialize)]
+pub struct ChatReq {
+    messages: Vec<Value>,
+}
+
+#[tauri::command]
+pub fn chat_send(handle: AppHandle, app: A<'_>, req: ChatReq) -> String {
+    let app = app.inner().clone();
+    let id = app.next_id("chat");
+    let i = id.clone();
+    tauri::async_runtime::spawn(async move { chat::run_chat(app, handle, i, req.messages).await });
+    id
+}
+
+#[derive(Deserialize)]
+pub struct IdReq {
+    id: String,
+}
+
+#[tauri::command]
+pub fn chat_cancel(app: A<'_>, req: IdReq) {
+    app.chat_cancel.lock().unwrap().insert(req.id);
+}
+
+/// Same as the tray's "Quit": stops the running model, closes the gateway, exits. (The window's close button only hides the window.)
+#[tauri::command]
+pub fn quit_app(handle: AppHandle, app: A<'_>) {
+    super::quit(app.inner(), &handle);
+}
+
+// ---- Updates, housekeeping, feedback -------------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn update_status(handle: AppHandle, app: A<'_>) -> Value {
+    updater::status(app.inner(), &handle)
+}
+
+#[derive(Deserialize)]
+pub struct UpdateCheckReq {
+    #[serde(default)]
+    manual: bool,
+}
+
+#[tauri::command]
+pub async fn update_check(handle: AppHandle, app: A<'_>, req: UpdateCheckReq) -> R<Value> {
+    updater::check(app.inner(), &handle, req.manual).await
+}
+
+#[derive(Deserialize)]
+pub struct UpdateDownloadReq {
+    /// true: stop the model and run the installer now (the app restarts); false: keep it for the next start.
+    #[serde(default)]
+    install: bool,
+}
+
+#[tauri::command]
+pub async fn update_download(handle: AppHandle, app: A<'_>, req: UpdateDownloadReq) -> R<Value> {
+    updater::download(app.inner(), &handle, req.install).await
+}
+
+#[derive(Deserialize, Default)]
+pub struct DiagReq {
+    /// Include the engine's raw log. Off unless the user asks for it.
+    #[serde(default)]
+    engine_log: bool,
+}
+
+#[tauri::command]
+pub async fn diagnostics_export(handle: AppHandle, app: A<'_>, req: Option<DiagReq>) -> R<Value> {
+    let v = diag::export(app.inner(), req.unwrap_or_default().engine_log).await?;
+    app.log(&handle, "info", "diag", format!("The diagnostics package was saved: {}", v["path"].as_str().unwrap_or("")));
+    Ok(v)
+}
+
+#[derive(Deserialize)]
+pub struct PathReq {
+    path: String,
+}
+
+/// Show a file in Explorer. Only paths under the data folder or the library are allowed.
+#[tauri::command]
+pub async fn reveal_path(handle: AppHandle, app: A<'_>, req: PathReq) -> R<()> {
+    let p = std::path::PathBuf::from(&req.path);
+    let data = settings::data_dir();
+    let root = app.library_root().await;
+    let canon = |x: &std::path::Path| std::fs::canonicalize(x).unwrap_or_else(|_| x.to_path_buf());
+    let cp = canon(&p);
+    if !(cp.starts_with(canon(&data)) || cp.starts_with(canon(&root))) {
+        return Err(super::errors::err(Code::RevealNotAllowed, &[]));
+    }
+    feedback::reveal(&handle, &req.path)
+}
+
+#[tauri::command]
+pub async fn cache_scan(app: A<'_>) -> R<Value> {
+    cache::scan(app.inner()).await
+}
+
+#[derive(Deserialize)]
+pub struct ConfirmReq {
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[tauri::command]
+pub async fn cache_clean(handle: AppHandle, app: A<'_>, req: ConfirmReq) -> R<Value> {
+    let v = cache::clean(app.inner(), req.confirm).await?;
+    app.log(&handle, "info", "cache", format!("Cleaning done: about {} bytes freed", v["freed_bytes"]));
+    Ok(v)
+}
+
+#[tauri::command]
+pub async fn hf_updates_check(handle: AppHandle, app: A<'_>) -> R<Value> {
+    hfupd::check(app.inner(), Some(&handle)).await
+}
+
+#[derive(Deserialize)]
+pub struct RepoOnly {
+    repo: String,
+}
+
+#[tauri::command]
+pub async fn hf_updates_dismiss(app: A<'_>, req: RepoOnly) -> R<Value> {
+    Ok(hfupd::dismiss(app.inner(), &req.repo).await)
+}
+
+#[tauri::command]
+pub fn feedback_info(app: A<'_>) -> Value {
+    feedback::info(app.inner())
+}
+
+#[derive(Deserialize)]
+pub struct UrlReq {
+    url: String,
+}
+
+#[tauri::command]
+pub fn open_url(handle: AppHandle, app: A<'_>, req: UrlReq) -> R<()> {
+    feedback::open_external(app.inner(), &handle, &req.url)
+}
+
+#[tauri::command]
+pub async fn issue_prefill(app: A<'_>, req: feedback::IssueReq) -> R<Value> {
+    feedback::issue_prefill(app.inner(), req).await
+}
+
+/// Open the page of the preview the user was shown (`preview_id`). Without a matching preview nothing opens and a new preview comes back.
+#[tauri::command]
+pub async fn issue_open(handle: AppHandle, app: A<'_>, req: feedback::IssueReq) -> R<Value> {
+    let v = feedback::issue_open(app.inner(), &handle, req).await?;
+    if v["opened"] == json!(true) {
+        app.log(&handle, "info", "feedback", format!("Opened the prefilled issue page ({} characters, {}/{} log lines{})", v["length"], v["log_lines_included"], v["log_lines_total"], if v["attach_diagnostics"] == json!(true) { ", the diagnostics package must be attached" } else { "" }));
+    }
+    Ok(v)
+}
+
+#[derive(Deserialize)]
+pub struct StarReq {
+    /// "page": only open the repository page.
+    #[serde(default)]
+    mode: String,
+}
+
+/// One-click Star: with a stored sign-in, star now; with a client id configured, start the device flow (star when it
+/// completes); otherwise open the repository page.
+#[tauri::command]
+pub async fn github_star(handle: AppHandle, app: A<'_>, req: StarReq) -> R<Value> {
+    let a = app.inner();
+    // No repository yet: nothing to star and nothing to open.
+    let repo_url = feedback::links(a)["repo"].as_str().unwrap_or_default().to_string();
+    if repo_url.is_empty() {
+        return Err(super::errors::err(Code::FbRepoNotPublished, &[]));
+    }
+    if req.mode != "page" {
+        if feedback::token().is_some() {
+            let v = feedback::star(a, &handle).await?;
+            return Ok(json!({ "action": "starred", "result": v }));
+        }
+        if feedback::info(a)["can_sign_in"] == json!(true) {
+            let v = feedback::signin_start(a, &handle, true).await?;
+            return Ok(json!({ "action": "signin", "device": v }));
+        }
+    }
+    feedback::open_external(a, &handle, &repo_url)?;
+    Ok(json!({ "action": "opened_repo", "url": repo_url }))
+}
+
+#[derive(Deserialize)]
+pub struct SigninReq {
+    #[serde(default)]
+    star: bool,
+}
+
+#[tauri::command]
+pub async fn github_signin_start(handle: AppHandle, app: A<'_>, req: SigninReq) -> R<Value> {
+    feedback::signin_start(app.inner(), &handle, req.star).await
+}
+
+#[tauri::command]
+pub fn github_signin_cancel() {
+    feedback::signin_cancel()
+}
+
+#[tauri::command]
+pub fn github_signout(handle: AppHandle, app: A<'_>) -> Value {
+    feedback::signout(app.inner(), &handle)
+}
+
+#[tauri::command]
+pub async fn legacy_notice(app: A<'_>) -> R<Value> {
+    Ok(appdata::notice(app.inner()).await)
+}
+
+#[derive(Deserialize)]
+pub struct LegacyImportReq {
+    paths: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn legacy_import(handle: AppHandle, app: A<'_>, req: LegacyImportReq) -> R<Value> {
+    appdata::import(app.inner(), &handle, req.paths).await
+}
+
+#[tauri::command]
+pub fn legacy_dismiss(app: A<'_>) -> Value {
+    appdata::dismiss(app.inner())
+}
+/// Version, publisher, license and the third-party notices text for the About card in Help. The notices file ships
+/// next to the program (`licenses/` in the install folder); a development build reads it from the source tree.
+#[tauri::command]
+pub fn about_info(handle: AppHandle) -> Value {
+    use tauri::Manager;
+    const REL: &str = "licenses/THIRD-PARTY-NOTICES.txt";
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(d) = handle.path().resource_dir() {
+        candidates.push(d.join(REL));
+    }
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        candidates.push(d.join(REL));
+    }
+    candidates.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(REL));
+    let found = candidates.into_iter().find_map(|p| std::fs::read_to_string(&p).ok().map(|t| (p, t)));
+    json!({
+        "version": diag::VERSION, "publisher": "SC117", "license": "Apache-2.0",
+        "notices": found.as_ref().map(|(_, t)| t.as_str()).unwrap_or(""),
+        "notices_path": found.as_ref().map(|(p, _)| p.display().to_string()),
+    })
+}

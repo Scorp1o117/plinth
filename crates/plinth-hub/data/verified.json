@@ -1,0 +1,56 @@
+{
+  "note": "Engine and file combinations that were actually run end to end. Matching is by SHA-256 of the file, so a mirror or a re-upload of the same bytes counts. Strata, PolyStrata and Basalt are supported only for these files. Source: local-inference-manager (prototype) docs/real-acceptance.md, docs/plinth96-evidence.md, docs/plinth95-evidence.md and src/manifest.json.",
+  "hardware_note": "All runs were on one machine: Windows, NVIDIA GeForce RTX 5070 Ti 16 GB (compute capability 12.0). Other GPUs are untested.",
+  "entries": [
+    {
+      "engine": "llama_cpp",
+      "build": "llama.cpp b12971 (b9fcf77a4), CUDA 12.4 and 13.5 Windows builds",
+      "repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+      "revision": "e37cb4dda0a125f1c3e62d882235c7513ee670f6",
+      "file": "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf",
+      "sha256": "aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511",
+      "experimental": false,
+      "evidence": "real-acceptance.md (2026-12-05): JSON and SSE chat, restart, stop; -ngl 16 -ot per_layer_token_embd=CPU, 1024 context"
+    },
+    {
+      "engine": "strata",
+      "build": "Strata q4_lite 0.1.74 (GGUF input, converted trunk)",
+      "repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+      "revision": "e37cb4dda0a125f1c3e62d882235c7513ee670f6",
+      "file": "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf",
+      "sha256": "aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511",
+      "experimental": false,
+      "evidence": "plinth96-evidence.md and plinth96-acceptance-clean.md: Strata GGUF cold conversion of the 24 GB trunk, JSON and SSE chat"
+    },
+    {
+      "engine": "strata",
+      "build": "Strata q4_lite 0.1.74 (native pack)",
+      "repo": "SC117/Qwen4-35B-A3B-abliterated-Strata",
+      "revision": "351f55eaa07218d7d43b9d68cfcc56e3bd1b7af8",
+      "file": "Qwen4-35B-A3B-Compact-abliterated.strata",
+      "sha256": "38360e9a979b538e88f13b9225b635a2db817d5f8a2db7a6fbdb3d6922cb4e3b",
+      "experimental": false,
+      "evidence": "real-acceptance.md (2026-12-05): native pack + PLE-Q4 + tokenizer, JSON and SSE chat, restart, stop"
+    },
+    {
+      "engine": "polystrata",
+      "build": "PolyStrata v0.2.20-poly.10-hotfix (strata-poly 0.1.66, CUDA 13)",
+      "repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+      "revision": "e37cb4dda0a125f1c3e62d882235c7513ee670f6",
+      "file": "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf",
+      "sha256": "aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511",
+      "experimental": false,
+      "evidence": "plinth95-evidence.md and plinth96-evidence.md: two shards read in place, JSON and SSE chat, restart, stop"
+    },
+    {
+      "engine": "basalt",
+      "build": "Basalt v0.6.2 (experimental component)",
+      "repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+      "revision": "e37cb4dda0a125f1c3e62d882235c7513ee670f6",
+      "file": "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf",
+      "sha256": "aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511",
+      "experimental": true,
+      "evidence": "plinth96-acceptance-clean.md: cold conversion to a 36.9 GB pack, verify, JSON and SSE chat; gated as experimental"
+    }
+  ]
+}

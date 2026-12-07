@@ -1,0 +1,6 @@
+/* Resource Han Rounded CN 0.990 (SIL OFL 1.1), subset to the characters the UI uses. See fonts/FONTS.md.
+   Medium serves 500 and 600 (buttons, item titles), Bold serves 700 and up (titles).
+   U+00B7 (middle dot) is left out on purpose: the CJK glyph is full-width, so the system font draws the separator in "Qwen · 0.49B". */
+@font-face { font-family: "Resource Han Rounded"; font-style: normal; font-weight: 300 400; font-display: swap; unicode-range: U+0-B6, U+B8-10FFFF; src: url("../fonts/ResourceHanRounded-Regular.woff2") format("woff2"); }
+@font-face { font-family: "Resource Han Rounded"; font-style: normal; font-weight: 500 600; font-display: swap; unicode-range: U+0-B6, U+B8-10FFFF; src: url("../fonts/ResourceHanRounded-Medium.woff2") format("woff2"); }
+@font-face { font-family: "Resource Han Rounded"; font-style: normal; font-weight: 700 900; font-display: swap; unicode-range: U+0-B6, U+B8-10FFFF; src: url("../fonts/ResourceHanRounded-Bold.woff2") format("woff2"); }

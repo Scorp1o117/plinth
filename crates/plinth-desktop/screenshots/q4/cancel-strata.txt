@@ -1,0 +1,7 @@
+PASS  plan for strata on local/Qwen4-35B-A3B-abliterated-UD-GGUF  
+PASS  plan asks for a confirm with the exact size, disk and free space  write 24.93 GB, free 1722.33 GB, hard limit 5.00 GB
+PASS  without the confirm nothing starts  Error: page.evaluate: 这是一个大操作，需要你先确认。要下载 0.00 GB，写入 24.93 GB，位置 <workspace>\tmp\desk-lib-q4-strata。请在确认窗口里确认后再开始
+PASS  the confirm dialog shows size, target disk, free space and the safety limit  先确认 这次准备的内容比较大 要在存放位置写入 24.93 GB 转换后的文件，超过 5 GB。 要写入（转换后的文件） 24.93 GB（24,934,960,792 字节） 存放位置 D: 盘 · <workspace>\tmp\desk-lib-q4-strata D: 盘现在剩余 1722.33 GB（1,722,329,665,536 字节） 做完以后大约剩余 1697.39 GB（1,697,394,704,744 字节） 安全上限 5.00 GB（5,000,000,000 字节）（超过会被自动停止） 要在存放位置写入 24.93 GB 转换后的文件，超过 5 G
+PASS  the 5 GB budget stopped the big conversion before it wrote anything  derived +0.00 GB; state convert:error
+PASS  the refusal is the plain "not enough room in the test budget" state with the full sentence  没有开始，也没有写入任何东西。Disk budget (PLINTH_MAX_NEW_BYTES=5000000000 bytes) would be exceeded: convert strata needs about 24934960792 more bytes, but only 5000000000 are
+PASS  the screen shows that state with a "report this problem" button  

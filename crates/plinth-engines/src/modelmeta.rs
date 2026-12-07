@@ -1,0 +1,606 @@
+//! Per-model settings kept in the library, next to the model files.
+//!
+//! One small versioned JSON file per model folder, `<library>/models/<owner>/<repo>/<revision>/plinth.model.json`,
+//! holds an entry for every model file in that folder:
+//!
+//! ```json
+//! { "schema": 1,
+//!   "models": {
+//!     "Qwen3-0.6B-Q8_0.gguf": {
+//!       "auto_load": "allow",
+//!       "mmproj": { "mode": "auto" },
+//!       "profiles": [ { "name": "Long chat", "preset": "long_context", "context": 32768 } ],
+//!       "default_profile": "Long chat"
+//!     } } }
+//! ```
+//!
+//! * **`auto_load`** (`allow` or `deny`, default `deny`): whether the gateway may start this model when a
+//!   request names it, see [`crate::autoload`].
+//! * **`mmproj`**: `{"mode": "auto"}` (a `mmproj*.gguf` in the folder is used), `{"mode": "none"}` (vision off) or
+//!   `{"mode": "file", "file": "<model id>"}`, a projector anywhere below `<library>/models` (see [`crate::vision`]).
+//! * **`profiles`**: named sets of launch options on top of the engine's presets (Balanced, Long context, Low
+//!   video memory). `default_profile` is the one a plain load or an auto-load uses.
+//!
+//! The file is checked whenever it is read and before it is written: a newer `schema` than this version knows,
+//! bad profile names, out-of-range numbers and ids that leave the library are refused with a plain message. An
+//! entry that does not pass is reported for that model only (`settings_error`); the other models of the folder,
+//! and fields this version does not know, are kept as they are when something is saved. Writes go through a
+//! temporary file and a rename, one writer at a time.
+
+use plinth_core::msg::Code;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::library::Library;
+use crate::manage::{resolve_model, ManageError};
+use crate::types::{EngineId, LaunchOptions, MmprojChoice, PresetId};
+
+pub const SCHEMA: u32 = 1;
+pub const FILE_NAME: &str = "plinth.model.json";
+pub const MAX_PROFILES: usize = 32;
+pub const MAX_NAME_CHARS: usize = 48;
+
+/// May the gateway start this model when a request asks for it?
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoLoadPolicy {
+    #[default]
+    Deny,
+    Allow,
+}
+
+/// The vision projector of a model.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum MmprojSetting {
+    /// Use a projector in the model's folder if there is one.
+    #[default]
+    Auto,
+    /// Vision off.
+    #[serde(rename = "none")]
+    Off,
+    /// A projector file anywhere below `<library>/models`; `file` is its model id (`owner/repo/rev/file.gguf`).
+    File { file: String },
+}
+
+/// A named set of launch options for one model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LaunchProfile {
+    pub name: String,
+    #[serde(default = "default_engine")]
+    pub engine: EngineId,
+    #[serde(default = "default_preset")]
+    pub preset: PresetId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_layers: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_cpu_moe: Option<u32>,
+    /// The name clients use in the `model` field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub embedding: bool,
+    /// A draft model for speculative decoding: a model id below `<library>/models`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mtp: bool,
+}
+
+fn default_engine() -> EngineId {
+    EngineId::LlamaCpp
+}
+fn default_preset() -> PresetId {
+    PresetId::Balanced
+}
+
+impl LaunchProfile {
+    /// A profile with only a name: llama.cpp, Balanced, nothing changed.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            engine: EngineId::LlamaCpp,
+            preset: PresetId::Balanced,
+            context: None,
+            gpu_layers: None,
+            n_cpu_moe: None,
+            alias: None,
+            embedding: false,
+            draft_model: None,
+            mtp: false,
+        }
+    }
+}
+
+/// Everything saved about one model file.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ModelMeta {
+    #[serde(default)]
+    pub auto_load: AutoLoadPolicy,
+    #[serde(default)]
+    pub mmproj: MmprojSetting,
+    #[serde(default)]
+    pub profiles: Vec<LaunchProfile>,
+    /// The profile a load without an explicit choice uses. Must be one of `profiles`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
+}
+
+fn has_control(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
+/// A model id (`owner/repo/rev/file.gguf`) that stays inside the models folder.
+fn check_id(what: &str, id: &str) -> Result<(), String> {
+    let bad = id.is_empty()
+        || id.contains("..")
+        || id.contains(':')
+        || id.contains('\\')
+        || id.starts_with('/')
+        || has_control(id)
+        || !id.to_ascii_lowercase().ends_with(".gguf");
+    if bad {
+        Err(format!("{what} {id:?} must be a .gguf file inside the library's models folder, given as owner/repo/revision/file.gguf"))
+    } else {
+        Ok(())
+    }
+}
+
+impl ModelMeta {
+    /// The rules every saved entry must meet. The message says which one failed.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.profiles.len() > MAX_PROFILES {
+            return Err(format!("a model can have at most {MAX_PROFILES} saved launch profiles"));
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for p in &self.profiles {
+            let n = p.name.trim();
+            if n.is_empty() || n != p.name || p.name.chars().count() > MAX_NAME_CHARS || has_control(&p.name) {
+                return Err(format!("profile name {:?} must be 1 to {MAX_NAME_CHARS} characters, without spaces at the ends or control characters", p.name));
+            }
+            let lower = n.to_lowercase();
+            if seen.contains(&lower) {
+                return Err(format!("there are two profiles called {:?}; names must be different", p.name));
+            }
+            seen.push(lower);
+            if let Some(c) = p.context {
+                if !(256..=4_194_304).contains(&c) {
+                    return Err(format!("profile {:?}: the context must be between 256 and 4194304 tokens", p.name));
+                }
+            }
+            if p.gpu_layers.is_some_and(|n| n > 1000) || p.n_cpu_moe.is_some_and(|n| n > 1000) {
+                return Err(format!("profile {:?}: the number of layers is not plausible", p.name));
+            }
+            if let Some(a) = &p.alias {
+                if a.trim().is_empty() || a.chars().count() > 128 || has_control(a) {
+                    return Err(format!("profile {:?}: the alias must be 1 to 128 characters without control characters", p.name));
+                }
+            }
+            if let Some(d) = &p.draft_model {
+                check_id("the draft model", d)?;
+            }
+        }
+        if let Some(d) = &self.default_profile {
+            if !self.profiles.iter().any(|p| &p.name == d) {
+                return Err(format!("the default profile {d:?} does not exist"));
+            }
+        }
+        if let MmprojSetting::File { file } = &self.mmproj {
+            check_id("the vision projector", file)?;
+        }
+        Ok(())
+    }
+
+    pub fn profile(&self, name: &str) -> Option<&LaunchProfile> {
+        self.profiles.iter().find(|p| p.name == name).or_else(|| self.profiles.iter().find(|p| p.name.eq_ignore_ascii_case(name)))
+    }
+
+    /// The profile a load uses when none is named.
+    pub fn selected_default(&self) -> Option<&LaunchProfile> {
+        self.default_profile.as_deref().and_then(|n| self.profile(n))
+    }
+}
+
+/// The file as stored. Entries stay raw JSON so that one bad entry, or a field a newer version added, does not
+/// get lost when another entry is saved.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct FolderFile {
+    schema: u32,
+    #[serde(default)]
+    models: BTreeMap<String, Value>,
+}
+
+/// Reads and validates the entry of one model file. `Err` carries the sentence for that model.
+fn read_folder(dir: &Path) -> Result<FolderFile, String> {
+    let p = dir.join(FILE_NAME);
+    let bytes = match std::fs::read(&p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FolderFile { schema: SCHEMA, models: BTreeMap::new() }),
+        Err(e) => return Err(format!("{} cannot be read: {e}", p.display())),
+    };
+    let f: FolderFile = serde_json::from_slice(&bytes).map_err(|e| format!("{} is not valid: {e}", p.display()))?;
+    if f.schema == 0 || f.schema > SCHEMA {
+        return Err(format!(
+            "{} has format version {}, this version of Plinth reads up to {SCHEMA}; update Plinth or move the file away",
+            p.display(),
+            f.schema
+        ));
+    }
+    Ok(f)
+}
+
+fn entry_of(f: &FolderFile, file: &str, dir: &Path) -> Result<ModelMeta, String> {
+    match f.models.get(file) {
+        None => Ok(ModelMeta::default()),
+        Some(v) => {
+            let m: ModelMeta = serde_json::from_value(v.clone()).map_err(|e| format!("the saved settings of {file} in {} are not valid: {e}", dir.join(FILE_NAME).display()))?;
+            m.validate().map_err(|e| format!("the saved settings of {file} are not valid: {e}"))?;
+            Ok(m)
+        }
+    }
+}
+
+/// Settings of every model file in `dir`, read once. For the library listing.
+pub(crate) fn read_dir_entries(dir: &Path) -> BTreeMap<String, Result<ModelMeta, String>> {
+    if !dir.join(FILE_NAME).is_file() {
+        return BTreeMap::new();
+    }
+    match read_folder(dir) {
+        Ok(f) => f.models.keys().map(|k| (k.clone(), entry_of(&f, k, dir))).collect(),
+        Err(e) => BTreeMap::from([("*".to_string(), Err(e))]),
+    }
+}
+
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_atomic(dir: &Path, f: &FolderFile) -> Result<(), String> {
+    let target = dir.join(FILE_NAME);
+    let tmp = dir.join(format!("{FILE_NAME}.tmp"));
+    let bytes = serde_json::to_vec_pretty(f).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot replace {}: {e}", target.display())
+    })
+}
+
+fn invalid(msg: String) -> ManageError {
+    ManageError::new(422, Code::InvalidModelSettings, msg)
+}
+
+/// Reads and changes the saved settings of the models in a library.
+#[derive(Clone)]
+pub struct ModelStore {
+    lib: Library,
+}
+
+impl ModelStore {
+    pub fn new(lib: &Library) -> Self {
+        Self { lib: lib.clone() }
+    }
+
+    fn locate(&self, id: &str) -> Result<(PathBuf, String), ManageError> {
+        let path = resolve_model(&self.lib, id)?;
+        let dir = path.parent().map(Path::to_path_buf).ok_or_else(|| ManageError::new(400, Code::InvalidModel, "the model has no folder"))?;
+        let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok((dir, file))
+    }
+
+    /// The settings of a model; the defaults (`deny`, automatic projector, no profiles) when nothing was saved.
+    pub fn get(&self, id: &str) -> Result<ModelMeta, ManageError> {
+        let (dir, file) = self.locate(id)?;
+        read_folder(&dir).and_then(|f| entry_of(&f, &file, &dir)).map_err(invalid)
+    }
+
+    /// Changes one model's settings: `f` edits a copy, the result is validated, then saved. Nothing is written
+    /// when `f` or the validation fails.
+    pub fn update<R>(&self, id: &str, f: impl FnOnce(&mut ModelMeta) -> Result<R, ManageError>) -> Result<R, ManageError> {
+        let (dir, file) = self.locate(id)?;
+        let _g = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut folder = read_folder(&dir).map_err(invalid)?;
+        let mut meta = entry_of(&folder, &file, &dir).map_err(invalid)?;
+        let out = f(&mut meta)?;
+        meta.validate().map_err(invalid)?;
+        let v = serde_json::to_value(&meta).map_err(|e| invalid(e.to_string()))?;
+        if meta == ModelMeta::default() {
+            folder.models.remove(&file);
+        } else {
+            folder.models.insert(file, v);
+        }
+        folder.schema = SCHEMA;
+        if folder.models.is_empty() && !dir.join(FILE_NAME).is_file() {
+            return Ok(out);
+        }
+        write_atomic(&dir, &folder).map_err(|e| ManageError::new(500, Code::SettingsNotSaved, e))?;
+        Ok(out)
+    }
+
+    pub fn set_auto_load(&self, id: &str, policy: AutoLoadPolicy) -> Result<ModelMeta, ManageError> {
+        self.update(id, |m| {
+            m.auto_load = policy;
+            Ok(m.clone())
+        })
+    }
+
+    pub fn set_mmproj(&self, id: &str, setting: MmprojSetting) -> Result<ModelMeta, ManageError> {
+        if let MmprojSetting::File { file } = &setting {
+            // the file must exist now (a later deletion only makes the launch run without vision, with a warning)
+            resolve_model_file(&self.lib, file).map_err(|m| ManageError::new(404, Code::MmprojNotFound, m))?;
+        }
+        self.update(id, |m| {
+            m.mmproj = setting;
+            Ok(m.clone())
+        })
+    }
+
+    /// Adds a profile, or replaces the one with the same name.
+    pub fn save_profile(&self, id: &str, profile: LaunchProfile) -> Result<ModelMeta, ManageError> {
+        self.update(id, |m| {
+            match m.profiles.iter_mut().find(|p| p.name == profile.name) {
+                Some(slot) => *slot = profile,
+                None => m.profiles.push(profile),
+            }
+            Ok(m.clone())
+        })
+    }
+
+    pub fn delete_profile(&self, id: &str, name: &str) -> Result<ModelMeta, ManageError> {
+        self.update(id, |m| {
+            let before = m.profiles.len();
+            m.profiles.retain(|p| p.name != name);
+            if m.profiles.len() == before {
+                return Err(ManageError::new(404, Code::ProfileNotFound, format!("this model has no profile {name:?}")).with("name", name.to_string()));
+            }
+            if m.default_profile.as_deref() == Some(name) {
+                m.default_profile = None;
+            }
+            Ok(m.clone())
+        })
+    }
+
+    /// `None` goes back to the plain defaults.
+    pub fn set_default_profile(&self, id: &str, name: Option<&str>) -> Result<ModelMeta, ManageError> {
+        self.update(id, |m| {
+            if let Some(n) = name {
+                if m.profile(n).is_none() {
+                    return Err(ManageError::new(404, Code::ProfileNotFound, format!("this model has no profile {n:?}")).with("name", n.to_string()));
+                }
+                m.default_profile = m.profile(n).map(|p| p.name.clone());
+            } else {
+                m.default_profile = None;
+            }
+            Ok(m.clone())
+        })
+    }
+}
+
+/// A `.gguf` file below `<library>/models` by id (any file, not only models: projectors and draft models too).
+pub fn resolve_model_file(lib: &Library, id: &str) -> Result<PathBuf, String> {
+    check_id("the file", id)?;
+    resolve_model(lib, id).map_err(|e| e.message)
+}
+
+/// What a load will run: engine, preset and options, from a profile or the defaults.
+#[derive(Debug, Clone)]
+pub struct ResolvedLaunch {
+    pub model_path: PathBuf,
+    pub engine: EngineId,
+    pub preset: PresetId,
+    pub options: LaunchOptions,
+    /// The profile used, when one was.
+    pub profile: Option<String>,
+}
+
+/// Works out the launch for `id`: the named profile, else the model's default profile, else llama.cpp with the
+/// Balanced preset. The vision setting of the model is applied either way. `embedding` forces an embeddings launch.
+pub fn resolve_launch(lib: &Library, id: &str, profile: Option<&str>, embedding: bool) -> Result<ResolvedLaunch, ManageError> {
+    let store = ModelStore::new(lib);
+    let model_path = resolve_model(lib, id)?;
+    let meta = store.get(id)?;
+    let chosen = match profile {
+        Some(n) => Some(meta.profile(n).ok_or_else(|| ManageError::new(404, Code::ProfileNotFound, format!("this model has no profile {n:?}")).with("name", n.to_string()))?),
+        None => meta.selected_default(),
+    };
+    let mut o = LaunchOptions::default();
+    let (engine, preset) = match chosen {
+        Some(p) => {
+            o.alias = p.alias.clone();
+            o.context = p.context;
+            o.gpu_layers = p.gpu_layers;
+            o.n_cpu_moe = p.n_cpu_moe;
+            o.embedding = p.embedding;
+            o.mtp = p.mtp;
+            if let Some(d) = &p.draft_model {
+                o.draft_model = Some(resolve_model_file(lib, d).map_err(|m| ManageError::new(404, Code::DraftNotFound, m))?);
+            }
+            (p.engine, p.preset)
+        }
+        None => (EngineId::LlamaCpp, PresetId::Balanced),
+    };
+    if embedding {
+        o.embedding = true;
+    }
+    o.mmproj = match &meta.mmproj {
+        MmprojSetting::Auto => None,
+        MmprojSetting::Off => Some(MmprojChoice::Off),
+        // a file that is gone is passed on as it is: the plan then warns and the model runs without vision
+        MmprojSetting::File { file } => Some(MmprojChoice::File(resolve_model_file(lib, file).unwrap_or_else(|_| lib.root().join("models").join(file)))),
+    };
+    Ok(ResolvedLaunch { model_path, engine, preset, options: o, profile: chosen.map(|p| p.name.clone()) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lib_with(files: &[&str]) -> (tempfile::TempDir, Library) {
+        let d = tempfile::tempdir().unwrap();
+        for p in files {
+            let f = d.path().join("models").join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        let lib = Library::new(d.path());
+        (d, lib)
+    }
+
+    const M: &str = "o/r/main/m-Q4_K_M.gguf";
+
+    #[test]
+    fn nothing_saved_means_deny_automatic_projector_and_no_profiles() {
+        let (_d, lib) = lib_with(&[M]);
+        let m = ModelStore::new(&lib).get(M).unwrap();
+        assert_eq!((m.auto_load, m.mmproj.clone(), m.profiles.len(), m.default_profile.clone()), (AutoLoadPolicy::Deny, MmprojSetting::Auto, 0, None));
+        // reading wrote nothing
+        assert!(!lib.root().join("models/o/r/main").join(FILE_NAME).exists());
+    }
+
+    #[test]
+    fn settings_are_saved_next_to_the_model_as_versioned_json_and_read_back() {
+        let (d, lib) = lib_with(&[M, "o/r/main/other.gguf"]);
+        let s = ModelStore::new(&lib);
+        s.set_auto_load(M, AutoLoadPolicy::Allow).unwrap();
+        let mut p = LaunchProfile::new("Long chat");
+        p.preset = PresetId::LongContext;
+        p.context = Some(32768);
+        s.save_profile(M, p.clone()).unwrap();
+        s.set_default_profile(M, Some("long chat")).unwrap(); // case does not matter
+        let raw: Value = serde_json::from_slice(&std::fs::read(d.path().join("models/o/r/main").join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(raw["schema"], 1);
+        assert_eq!(raw["models"]["m-Q4_K_M.gguf"]["auto_load"], "allow");
+        assert_eq!(raw["models"]["m-Q4_K_M.gguf"]["default_profile"], "Long chat");
+        assert_eq!(raw["models"]["m-Q4_K_M.gguf"]["profiles"][0]["preset"], "long_context");
+        assert!(raw["models"].get("other.gguf").is_none(), "other files of the folder have no entry");
+        let m = s.get(M).unwrap();
+        assert_eq!((m.auto_load, m.profiles, m.default_profile.as_deref()), (AutoLoadPolicy::Allow, vec![p], Some("Long chat")));
+        // the temporary file is gone
+        assert!(!d.path().join("models/o/r/main").join(format!("{FILE_NAME}.tmp")).exists());
+    }
+
+    #[test]
+    fn saving_a_profile_replaces_one_with_the_same_name_and_deleting_clears_the_default() {
+        let (_d, lib) = lib_with(&[M]);
+        let s = ModelStore::new(&lib);
+        s.save_profile(M, LaunchProfile::new("a")).unwrap();
+        let mut a2 = LaunchProfile::new("a");
+        a2.gpu_layers = Some(10);
+        s.save_profile(M, a2).unwrap();
+        s.save_profile(M, LaunchProfile::new("b")).unwrap();
+        s.set_default_profile(M, Some("a")).unwrap();
+        let m = s.get(M).unwrap();
+        assert_eq!((m.profiles.len(), m.profiles[0].gpu_layers), (2, Some(10)));
+        let m = s.delete_profile(M, "a").unwrap();
+        assert_eq!((m.profiles.len(), m.default_profile), (1, None));
+        assert_eq!(s.delete_profile(M, "a").unwrap_err().status, 404);
+        assert_eq!(s.set_default_profile(M, Some("nope")).unwrap_err().code, "profile_not_found");
+    }
+
+    #[test]
+    fn bad_values_are_refused_and_nothing_is_written() {
+        let (d, lib) = lib_with(&[M]);
+        let s = ModelStore::new(&lib);
+        let file = d.path().join("models/o/r/main").join(FILE_NAME);
+        let mut cases: Vec<LaunchProfile> = vec![];
+        for name in ["", " pad", "x".repeat(49).as_str(), "tab\there"] {
+            cases.push(LaunchProfile::new(name));
+        }
+        let mut p = LaunchProfile::new("ctx");
+        p.context = Some(10);
+        cases.push(p);
+        let mut p = LaunchProfile::new("alias");
+        p.alias = Some("a\nb".into());
+        cases.push(p);
+        let mut p = LaunchProfile::new("draft");
+        p.draft_model = Some("../../etc/x.gguf".into());
+        cases.push(p);
+        for c in cases {
+            let e = s.save_profile(M, c.clone()).unwrap_err();
+            assert_eq!((e.status, e.code.as_str()), (422, "invalid_model_settings"), "{c:?}");
+        }
+        assert!(!file.exists(), "a refused change must not create the file");
+        s.save_profile(M, LaunchProfile::new("Dup")).unwrap();
+        assert!(s.save_profile(M, LaunchProfile::new("dup")).is_err(), "names differ by more than case");
+        for i in 0..MAX_PROFILES {
+            let _ = s.save_profile(M, LaunchProfile::new(format!("p{i}")));
+        }
+        assert!(s.get(M).unwrap().profiles.len() <= MAX_PROFILES);
+        assert!(s.set_mmproj(M, MmprojSetting::File { file: "o/r/main/missing-mmproj.gguf".into() }).is_err());
+        assert!(s.set_mmproj("o/r/main/nope.gguf", MmprojSetting::Off).is_err(), "the model must exist");
+    }
+
+    #[test]
+    fn a_broken_or_newer_file_is_reported_for_the_model_and_is_not_overwritten() {
+        let (d, lib) = lib_with(&[M, "o/r/main/b.gguf", "o/q/main/c.gguf"]);
+        let s = ModelStore::new(&lib);
+        let file = d.path().join("models/o/r/main").join(FILE_NAME);
+        std::fs::write(&file, b"{ not json").unwrap();
+        let e = s.get(M).unwrap_err();
+        assert_eq!(e.code, "invalid_model_settings");
+        assert!(s.set_auto_load(M, AutoLoadPolicy::Allow).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{ not json", "the damaged file is left for the user");
+        std::fs::write(&file, br#"{"schema": 2, "models": {}}"#).unwrap();
+        assert!(s.get(M).unwrap_err().message.contains("update Plinth"));
+        std::fs::write(&file, br#"{"schema": 0}"#).unwrap();
+        assert!(s.get(M).is_err());
+        // another folder is not affected
+        assert!(s.get("o/q/main/c.gguf").is_ok());
+        // one bad entry does not hide the good ones, and is kept when a good one is saved
+        std::fs::write(
+            &file,
+            br#"{"schema":1,"models":{"m-Q4_K_M.gguf":{"auto_load":"maybe"},"b.gguf":{"auto_load":"allow","future_field":{"x":1}}}}"#,
+        )
+        .unwrap();
+        assert!(s.get(M).is_err());
+        assert_eq!(s.get("o/r/main/b.gguf").unwrap().auto_load, AutoLoadPolicy::Allow);
+        s.save_profile("o/r/main/b.gguf", LaunchProfile::new("p")).unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["models"]["m-Q4_K_M.gguf"]["auto_load"], "maybe", "the bad entry is kept for the user to fix");
+        let all = read_dir_entries(file.parent().unwrap());
+        assert!(all["m-Q4_K_M.gguf"].is_err() && all["b.gguf"].is_ok());
+    }
+
+    #[test]
+    fn the_launch_comes_from_the_named_profile_the_default_or_the_plain_defaults() {
+        let (_d, lib) = lib_with(&[M, "o/shared/main/mmproj-F16.gguf", "o/shared/main/draft.gguf"]);
+        let s = ModelStore::new(&lib);
+        let plain = resolve_launch(&lib, M, None, false).unwrap();
+        assert_eq!((plain.engine, plain.preset, plain.profile.clone()), (EngineId::LlamaCpp, PresetId::Balanced, None));
+        assert_eq!(plain.options, LaunchOptions::default());
+        let mut p = LaunchProfile::new("Small");
+        p.preset = PresetId::LowVram;
+        p.context = Some(2048);
+        p.gpu_layers = Some(12);
+        p.alias = Some("small".into());
+        p.draft_model = Some("o/shared/main/draft.gguf".into());
+        p.mtp = true;
+        s.save_profile(M, p).unwrap();
+        s.save_profile(M, LaunchProfile::new("Plain")).unwrap();
+        // no default yet
+        assert_eq!(resolve_launch(&lib, M, None, false).unwrap().profile, None);
+        s.set_default_profile(M, Some("Small")).unwrap();
+        let r = resolve_launch(&lib, M, None, false).unwrap();
+        assert_eq!((r.preset, r.options.context, r.options.gpu_layers, r.options.alias.as_deref(), r.options.mtp), (PresetId::LowVram, Some(2048), Some(12), Some("small"), true));
+        assert!(r.options.draft_model.unwrap().ends_with("draft.gguf"));
+        assert_eq!(r.profile.as_deref(), Some("Small"));
+        // an explicit name beats the default
+        assert_eq!(resolve_launch(&lib, M, Some("plain"), false).unwrap().options.context, None);
+        assert_eq!(resolve_launch(&lib, M, Some("nope"), false).unwrap_err().status, 404);
+        // embeddings requests force an embeddings launch
+        assert!(resolve_launch(&lib, M, None, true).unwrap().options.embedding);
+        // the vision setting is applied whatever profile is used
+        assert_eq!(resolve_launch(&lib, M, None, false).unwrap().options.mmproj, None);
+        s.set_mmproj(M, MmprojSetting::Off).unwrap();
+        assert_eq!(resolve_launch(&lib, M, None, false).unwrap().options.mmproj, Some(MmprojChoice::Off));
+        s.set_mmproj(M, MmprojSetting::File { file: "o/shared/main/mmproj-F16.gguf".into() }).unwrap();
+        match resolve_launch(&lib, M, None, false).unwrap().options.mmproj {
+            Some(MmprojChoice::File(p)) => assert!(p.ends_with("mmproj-F16.gguf") && p.is_absolute(), "{p:?}"),
+            o => panic!("{o:?}"),
+        }
+    }
+}

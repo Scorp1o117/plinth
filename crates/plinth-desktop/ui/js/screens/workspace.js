@@ -1,0 +1,297 @@
+// Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
+import { $, esc, ico, toast, bad, go, tabBar, fmtGb, gb, ringHtml, legendHtml, verdictBadge, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, confirmBig, fmtTps, setVar } from '../util.js';
+import { S, cardOf, fileOf, setCurrent, running, notify } from '../store.js';
+import { legacyBanner } from './settings.js';
+import { engUpdNote } from '../engupd.js';
+import { api } from '../api.js';
+import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, loadInfo, liveTps, isLiveTps, fitNow, defaultProfileFor, extraRows, optionsText, engineName, buildText } from '../hub.js';
+import { t, th, ta, raw, msgText } from '../i18n.js';
+
+const el = () => $('[data-view=workspace]');
+let lastHead = '', lastState = '';
+
+const haveFiles = (cur) => !!cur && S.library.some((l) => l.repo === cur.repo && l.files.some((f) => f.name === cur.file));
+
+function head() {
+  const i = S.instance, cur = S.current, c = cur && cardOf(cur.repo);
+  const eng = ENGINE_NAME[i.state !== 'stopped' ? i.engine : cur?.engine] || '';
+  if (i.state === 'running') return { state: 'running', eyebrow: t('studio.running', { eng }), title: t('studio.running_api_ready'), main: ['stop', t('common.stop')], second: true };
+  if (i.state === 'starting') return { state: 'starting', eyebrow: t('studio.starting', { eng }), title: t('studio.starting_2'), main: ['loader', t('studio.starting_3')], busy: true };
+  if (i.state === 'stopping') return { state: 'stopping', eyebrow: t('studio.stopping', { eng }), title: t('common.stopping'), main: ['loader', t('studio.stopping_2')], busy: true };
+  if (i.state === 'error') return { state: 'error', eyebrow: t('studio.error', { eng }), title: t('studio.didnt_start'), main: ['restart', t('studio.try_again')], err: true };
+  if (!cur || !c) return { state: 'stopped', eyebrow: t('studio.no_model_yet'), title: t('common.pick_a_model_first'), main: ['discover', t('common.choose_a_model')], goto: 'models' };
+  if (!haveFiles(cur)) return { state: 'stopped', eyebrow: t('studio.not_downloaded', { eng }), title: t('studio.not_downloaded_yet'), main: ['prepare', t('common.prepare_and_start')], goto: 'prepare' };
+  return { state: 'stopped', eyebrow: t('studio.ready', { eng }), title: t('studio.ready_2'), main: ['start', t('common.start')] };
+}
+
+function meta(h) {
+  const i = S.instance, cur = S.current, c = cur && cardOf(cur.repo), f = c && fileOf(c, cur.file);
+  const vram = S.hw?.gpus?.[0]?.vram_gb ?? 16;
+  if (i.state === 'running') return `<span>${ico('gpu', true)}${th('studio.vram_gb', { vram_mb: raw(gb(i.vram_mb / 1024, 2)), vram: raw(vram) })}</span><span>${ico('link', true)}${th('studio.port', { port: raw(i.port) })}</span><span>${ico('terminal', true)}PID <b>${i.pid}</b></span>`;
+  if (f && h.state === 'stopped' && cur) return `<span>${ico('gpu', true)}${th('studio.estimated_vram_gb', { vram_gb: raw(gb(f.verdict.vram_gb)), estimate: raw(f.verdict.estimate ? t('studio.estimate') : t('studio.measured')) })}</span><span>${ico('disk', true)}${th('studio.file', { size_gb: raw(fmtGb(f.size_gb)) })}</span><span>${esc(f.quant)}</span>`;
+  return '';
+}
+
+function engineRows() {
+  const cur = S.current, c = cur && cardOf(cur.repo);
+  if (!c) return `<p class="t-meta">${t('studio.once_you_pick_a_model')}</p>`;
+  const lock = S.instance.state !== 'stopped';
+  return c.engines.map((id) => {
+    const e = S.engines.find((x) => x.id === id);
+    if (!e) return '';
+    const sel = cur.engine === id;
+    const gated = e.gated;
+    const ramLow = e.ram?.ok === false;
+    const unsup = e.support?.level === 'unsupported' || ramLow;
+    const ramNote = e.ram ? th('studio.needs_about_gb_of_free', { need_gb: raw(e.ram.need_gb.toFixed(0)), GB: raw(e.ram.free_gb == null ? t('common.unknown') : `${e.ram.free_gb.toFixed(1)} GB`) }) : '';
+    const why = ramLow ? t('studio.not_enough_free_memory_close') : unsup ? (e.support.reasons?.[0] || t('studio.this_pc_cant_run_it')) : '';
+    return `<button class="row${sel ? ' sel' : ''}" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${lock || gated || unsup ? 'aria-disabled="true"' : ''}>
+      <span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span>
+      <span class="grow"><span class="t-item">${esc(e.name)}${gated ? t('studio.experimental') : ''}</span><span class="t-meta">${esc(msgText(e.note))}${ramNote}${why ? th('studio.cant_be_used_now', { why }) : ''}</span></span>
+      <span class="tail"><span class="badge ${e.installed ? 'sage' : 'mist'}">${ico(e.installed ? 'check' : 'download', true)}${e.installed ? t('studio.installed') : t('studio.not_installed_mb', { size_mb: e.size_mb })}</span></span>
+    </button>`;
+  }).join('') + engineInstallPanel(c);
+}
+
+/** Install buttons for the specialist engines (Strata, PolyStrata, Basalt) with progress and cancel. */
+function engineInstallPanel(c) {
+  const et = S.engineTask;
+  const todo = c.engines.map((id) => S.engines.find((x) => x.id === id)).filter((e) => e && e.id !== 'llama_cpp' && !e.gated && !e.installed && e.support?.level !== 'unsupported');
+  if (!todo.length && !et) return '';
+  const parts = (e) => (e.install_parts || []).map((p) => `${p.label || p.name} ${p.present ? t('studio.already_here') : fmtGb(p.bytes / 1e9)}`).join(t('common.text_2')) || t('studio.needs_install');
+  const row = (e) => {
+    const busy = et && et.engine === e.id && et.state === 'running';
+    const pct = et?.pct || 0;
+    return `<li>${ico('download', true)}<span class="grow"><span class="t-item">${th('studio.install_2', { name: e.name })}</span><span class="t-meta">${busy ? esc(msgText(et.message) || t('studio.installing')) : esc(parts(e))}</span>${busy ? `<div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('studio.install_progress')}"><i></i></div>` : ''}</span>${busy ? `<button class="btn btn-ghost sm" data-action="eng-cancel">${t('studio.cancel')}</button>` : `<button class="btn btn-outline sm" data-action="eng-install" data-eng="${e.id}" ${et && et.state === 'running' ? 'aria-disabled="true"' : ''}>${t('studio.install')}</button>`}</li>`;
+  };
+  const err = et?.error ? `<div class="alert-row">${errorBlock({ ...et.error, step: 'engine-install' })}</div>` : '';
+  return `<ul class="items eng-install" id="eng-install">${todo.map(row).join('')}</ul>${err}`;
+}
+
+/** "This model has a newer version on Hugging Face" for models Plinth downloaded. */
+export function hfNotices() {
+  const u = S.settings?.hf_updates || [];
+  if (!u.length) return '';
+  return `<section class="card" id="hf-updates" aria-labelledby="h-hfu"><header><h2 class="t-card" id="h-hfu">${t('studio.new_model_version')}</h2><span class="badge sand">${u.length}</span></header>
+    <ul class="items">${u.map((x) => `<li>${ico('download', true)}<span class="grow"><span class="t-item">${esc(x.name)}</span><span class="t-meta">${th('studio.was_updated_on_hugging_face', { repo: x.repo, changed: raw(x.changed.length) })}</span></span><button class="btn btn-ghost sm" data-action="hf-dismiss" data-repo="${esc(x.repo)}">${t('studio.got_it')}</button></li>`).join('')}</ul></section>`;
+}
+
+/** The live strip on the slab: VRAM and decode speed, a link to the monitor page. Updated in place by updateStrip(). */
+function stripNumbers() {
+  const m = S.mon.model, g = S.mon.sample?.gpus?.[0];
+  const generating = m?.state === 'generating';
+  const sp = liveTps(m);
+  return {
+    generating,
+    vram: g?.vram_used_mib != null ? `${(g.vram_used_mib / 1024).toFixed(1)} GB` : '—',
+    tps: sp != null ? `${fmtTps(sp)} tok/s` : '—',
+    label: generating ? (isLiveTps(m) ? t('studio.generating_live_speed') : t('common.generating')) : sp != null ? t('common.latest') : t('studio.idle'),
+  };
+}
+
+/** Tags under the model name: how it was loaded, that it can see pictures, which saved profile it uses. */
+function slabTags() {
+  const i = S.instance, cur = S.current, up = i.state !== 'stopped';
+  const repo = up ? i.repo : cur?.repo, file = up ? i.file : cur?.file;
+  if (!repo) return '';
+  const row = rowOf(idOf(repo, file)), tags = [];
+  if (up && i.origin === 'auto') tags.push(autoBadge());
+  if (row?.vision) tags.push(visionBadge(row));
+  if (i.state === 'running' && i.profile) tags.push(`<span class="badge mist plain">${ico('save', true)}${th('studio.profile', { profile: i.profile })}</span>`);
+  return tags.length ? `<div class="slab-tags" id="slab-tags">${tags.join('')}</div>` : '';
+}
+
+/** The loading bar on the slab: real progress from the engine monitor, labelled as an estimate when it is one. */
+function slabLoad() {
+  if (S.instance.state !== 'starting') return '';
+  const li = loadInfo(S.mon.model?.state === 'loading' ? S.mon.model : null);
+  return `<div class="slab-load" id="slab-load"><div class="bar${li.pct == null ? ' indet' : ''}" id="sl-load-bar" data-p="${(li.pct ?? 0.4).toFixed(3)}" role="progressbar" aria-label="${ta('common.load_progress')}" ${li.pct == null ? '' : `aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(li.pct * 100)}"`}><i></i></div><span class="t-meta" id="sl-load-text">${esc(li.text)}</span></div>`;
+}
+function stripHtml() {
+  const n = stripNumbers();
+  return `<a class="slab-live" id="slab-live" href="#/monitor" data-g="${n.generating}" aria-label="${ta('studio.see_the_monitor_page_vram')}">
+    <span class="sl-dot" aria-hidden="true"></span>
+    <span class="sl-k" id="sl-label">${n.label}</span>
+    <span class="sl-i">${ico('gpu', true)}${th('studio.gpu_in_use', { vram: raw(n.vram) })}</span>
+    <span class="sl-i">${ico('gauge', true)}${th('studio.generation', { tps: raw(n.tps) })}</span>
+    <span class="sl-go">${t('common.monitor')}${ico('chevron-right', true)}</span>
+  </a>`;
+}
+const setText = (id, t) => { const e = document.getElementById(id); if (e && e.textContent !== t) e.textContent = t; };
+/** Called on every sample while this page is open: change text only, no re-render. */
+export function updateStrip() {
+  const a = document.getElementById('slab-live');
+  if (!a || document.hidden) return;
+  const n = stripNumbers();
+  if (a.dataset.g !== String(n.generating)) a.dataset.g = String(n.generating);
+  setText('sl-label', n.label); setText('sl-vram', n.vram); setText('sl-tps', n.tps);
+  const bar = document.getElementById('sl-load-bar');
+  if (bar) {
+    const li = loadInfo(S.mon.model?.state === 'loading' ? S.mon.model : null);
+    bar.classList.toggle('indet', li.pct == null);
+    setVar(bar, '--p', (li.pct ?? 0.4).toFixed(3));
+    if (li.pct == null) { bar.removeAttribute('aria-valuenow'); } else { bar.setAttribute('aria-valuenow', String(Math.round(li.pct * 100))); }
+    setText('sl-load-text', li.text);
+  }
+}
+
+/** Anything else that changed: the speed-test panel patches itself, other notices redraw the page. */
+export function update(what) {
+  if (what === 'bench') {
+    const p = document.getElementById('ws-bench');
+    if (p) { p.outerHTML = benchPanel('ws-bench'); applyVars(el()); }
+    return;
+  }
+  render();
+}
+
+/** What is running, as the engine reports it (GET /running): engine, build, options, who loaded it. */
+function runCard() {
+  const r = H.running, i = S.instance;
+  const origin = (r?.origin || i.origin) === 'auto' ? autoBadge() : t('studio.started_manually');
+  const st = (k, v) => `<div class="stat"><span class="t-meta">${k}</span><b>${v}</b></div>`;
+  const body = r
+    ? `<dl class="stat-grid">${st(t('common.engine'), esc(engineName(r.engine)))}${st(t('common.build'), esc(buildText(r.build && typeof r.build === 'object' ? r.build : { version: r.build })))}${st(t('common.start_options'), esc(optionsText(r.options, r.preset)))}${st(t('studio.saved_profiles'), esc(i.profile || t('studio.none_used')))}</dl>`
+    : `<p class="t-meta">${H.error ? esc(H.error) : t('common.reading')}</p>`;
+  return `<section class="card" aria-labelledby="h-run"><header><h2 class="t-card" id="h-run">${t('studio.current_run_profile')}</h2>${origin}</header>${body}<p class="t-meta pin-end">${t('studio.run_it_again_with_a')}</p></section>`;
+}
+function benchRow() {
+  if (S.instance.state !== 'running') return '';
+  return `<div class="grid g-8-4" id="ws-bench-row">
+    <section class="card" aria-labelledby="h-bench"><header><h2 class="t-card" id="h-bench">${t('common.benchmark')}</h2><span class="badge mist">${esc(S.instance.name || '')}</span></header>${benchPanel('ws-bench')}</section>
+    ${runCard()}
+  </div>`;
+}
+
+export function render() {
+  const h = head(), i = S.instance, cur = S.current, c = cur && cardOf(cur.repo), f = c && fileOf(c, cur.file);
+  const name = i.state !== 'stopped' ? i.name : c?.name;
+  const vram = S.hw?.gpus?.[0]?.vram_gb ?? 16, ram = S.hw?.ram?.total_gb ?? 32;
+  const on = i.state === 'running';
+  const url = S.gateway?.base_url || 'http://127.0.0.1:17870/v1';
+  const verdict = f?.verdict;
+  const saved = S.savedGb || 0;
+  // Video memory split: weights and chat cache as before, plus what the projector, draft model and MTP blocks add (from the engine's own resource check).
+  ensureModels(); ensureRunning(); ensureBench();
+  const rep = on ? fitNow(idOf(i.repo, i.file), { engine: i.engine, preset: H.running?.preset || undefined, context: H.running?.options?.context || undefined }) : null;
+  const exRows = on ? extraRows(rep) : [];
+  const exGb = exRows.reduce((a, r) => a + Number(r[2]), 0);
+  const usedGb = i.vram_mb / 1024, wGb = Math.max(0, usedGb * 0.85 - exGb);
+  const vramSegs = on ? [['r1', wGb], ['r2', usedGb * 0.15], ...(exGb ? [['r4', exGb]] : [])] : [['r3', 0.9]];
+  const vramRows = on ? [['c1', t('common.model_weights'), gb(wGb, 2)], ['c2', t('common.chat_cache'), gb(usedGb * 0.15, 2)], ...exRows, ['c3', t('studio.reserved_by_the_system'), '0.90']] : [['c1', t('common.model_weights'), '0.00'], ['c2', t('common.chat_cache'), '0.00'], ['c3', t('studio.reserved_by_the_system'), '0.90']];
+  const attention = [];
+  if (i.state === 'error') attention.push({ what: t('studio.the_engine_didnt_start'), why: msgText(i.message), next: [{ label: t('studio.try_again'), action: 'ws-main' }, { label: t('studio.view_logs'), action: 'open-logs' }] });
+  if (S.gateway && !S.gateway.listening) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
+  if (verdict?.level === 'slow' && cur && !on) attention.push({ what: t('studio.this_combination_will_be_slower'), why: msgText(verdict.reason), next: [{ label: t('studio.see_smaller_versions'), action: 'choose-file' }] });
+  if (cur && !haveFiles(cur) && !on) attention.push({ what: t('studio.the_model_file_isnt_downloaded'), why: t('studio.click_prepare_and_start_and'), next: [{ label: t('common.go_to_prepare'), action: 'choose-location' }] });
+  el().innerHTML = `
+  ${legacyBanner()}${hfNotices()}
+  <div class="page-head">
+    <div><p class="t-eyebrow">${esc(cur?.repo || t('studio.no_model_chosen'))}</p><h1 class="t-display" id="h-workspace" tabindex="-1">${t('common.studio')}</h1></div>
+    <div class="chips"><span class="chip">${ico('lock', true)}${t('common.this_pc')}</span><span class="chip">${ico('cache', true)}${t('studio.one_instance_at_a_time')}</span>${c ? `<span class="chip">${esc(t(`task.${c.task}`))}</span>` : ''}${c?.verified ? `<span class="chip line">${ico('verify', true)}${t('common.verified')}</span>` : c ? `<span class="chip line">${ico('flask', true)}${t('common.not_verified')}</span>` : ''}</div>
+  </div>
+  ${tabBar('workspace')}
+  <div class="grid g-7-5 studio-top">
+    <section class="slab" id="slab" data-state="${h.state}" aria-label="${ta('studio.current_model_and_engine')}">
+      <svg class="emblem" viewBox="88 88 336 336" aria-hidden="true"><path class="e1" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/><rect class="e2" x="112" y="360" width="288" height="56" rx="16"/></svg>
+      <p class="t-eyebrow">${esc(h.eyebrow)}</p>
+      <h2 id="slab-title">${esc(h.title)}</h2>
+      ${name ? `<p class="t-meta slab-model">${esc(name)}${cur && !on && f ? ` · ${esc(f.quant)}` : ''}</p>` : ''}
+      <div class="meta">${meta(h)}</div>
+      ${slabTags()}
+      ${on ? stripHtml() : ''}
+      ${slabLoad()}
+      ${h.err ? `<p class="slab-err">${esc(msgText(i.message))}</p>` : ''}
+      <div class="acts">
+        <button class="btn btn-slab" id="slab-main" data-action="ws-main" ${h.busy ? 'aria-disabled="true"' : ''}>${ico(h.main[0], true).replace('class="icon', h.busy ? 'class="icon spin' : 'class="icon')}<span>${esc(h.main[1])}</span></button>
+        ${on ? `<button class="btn btn-slab-ghost btn" data-action="goto" data-to="chat">${ico('chat', true)}${t('common.go_to_chat')}</button>` : `<button class="btn btn-slab-ghost btn" data-action="goto" data-to="models">${ico('discover', true)}${t('studio.choose_another_model')}</button>`}
+      </div>
+      ${saved > 0 ? `<p class="proof">${ico('dedup', true)}${t('studio.reusing_existing_files_saves', { saved: fmtGb(saved) })}</p>` : ''}
+    </section>
+    <section class="card" aria-labelledby="h-eng">
+      <header><h2 class="t-card" id="h-eng">${t('common.engine')}</h2><span class="t-meta">${t('studio.only_one_instance_stays_loaded')}</span></header>
+      <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>${engUpdNote()}
+      <p class="t-meta pin-end">${hint('engine')}</p>
+    </section>
+  </div>
+  <div class="api-pill">
+    ${ico('api')}
+    <div class="grow"><span class="t-meta">${t('studio.unified_api_this_pc_only')} ${hint('api')}</span><code id="api-url">${esc(url)}</code></div>
+    <button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(url)}">${ico('copy', true)}<span>${t('common.copy_address')}</span></button>
+  </div>
+  <div class="grid g-3">
+    <section class="card" aria-labelledby="h-vram">
+      <header><h2 class="t-card" id="h-vram">${t('studio.vram')}</h2><span class="chip">${ico('gpu', true)}${esc((S.hw?.gpus?.[0]?.name || 'GPU').replace('NVIDIA GeForce ', ''))}</span></header>
+      <div class="ring-wrap"><div class="ring">${ringHtml(vramSegs, vram, 'GB')}</div><ul class="legend">${legendHtml(vramRows)}</ul></div>
+      <p class="t-meta pin-end">${hint('vram')}</p>
+    </section>
+    <section class="card" aria-labelledby="h-ram">
+      <header><h2 class="t-card" id="h-ram">${t('common.memory')}</h2><span class="chip">${ico('ram', true)}${ram} GB</span></header>
+      <div class="ring-wrap"><div class="ring">${ringHtml(on ? [['r1', i.ram_mb / 1024], ['r3', 5]] : [['r3', 5]], ram, 'GB')}</div><ul class="legend">${legendHtml(on ? [['c1', t('studio.part_kept_in_memory'), gb(i.ram_mb / 1024, 2)], ['c3', t('studio.system_and_other_programs'), '5.00']] : [['c1', t('studio.part_kept_in_memory'), '0.00'], ['c3', t('studio.system_and_other_programs'), '5.00']])}</ul></div>
+      <p class="t-meta pin-end">${hint('ram')}</p>
+    </section>
+    <section class="card" aria-labelledby="h-dedup">
+      <header><h2 class="t-card" id="h-dedup">${t('studio.saved_by_deduplication')}</h2><span class="badge sage">${t('common.reuse')}</span></header>
+      <div class="stack-sm"><p class="t-num">${fmtGb(saved)}</p><p class="t-meta">${t('studio.identical_files_are_stored_once')}${hint('hash', t('common.what_is_a_fingerprint'))}</p></div>
+      <div class="stack-sm pin-end"><div class="bar" data-p="${S.library.length ? 1 : 0}"><i></i></div><div class="split t-meta"><span>${t('studio.other_in_the_library', { library: S.library.length })}</span><span>${t('studio.total')} ${fmtGb(S.library.reduce((a, l) => a + l.size_gb, 0))}</span></div></div>
+    </section>
+  </div>
+  ${benchRow()}
+  <div class="grid g-8-4">
+    <section class="card" aria-labelledby="h-model">
+      <header><h2 class="t-card" id="h-model">${t('common.models')}</h2><button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${ico('folder', true)}${t('studio.see_downloaded')}</button></header>
+      ${c ? `<dl class="stat-grid">
+        <div class="stat"><span class="t-meta">${t('common.models')}</span><b>${esc(c.name)}</b></div>
+        <div class="stat"><span class="t-meta">${th('studio.file_quantization', { quant: raw(hint('quant', '?')) })}</span><b>${esc(f?.quant || '')} · ${fmtGb(f?.size_gb || 0)}</b></div>
+        <div class="stat"><span class="t-meta">${t('studio.verdict')}</span><b>${verdict ? verdictBadge(verdict) : ''}</b></div>
+        <div class="stat"><span class="t-meta">${t('studio.this_pcs_hardware')}</span><b>${esc((S.hw?.gpus?.[0]?.name || '').replace('NVIDIA GeForce ', ''))} ${th('studio.gb_vram_gb_memory', { vram: raw(vram), ram: raw(ram) })}</div>
+      </dl>` : `<p class="t-meta">${t('studio.no_model_chosen_yet_search')}</p><div><button class="btn btn-primary sm" data-action="goto" data-to="models">${ico('discover', true)}${t('common.choose_a_model')}</button></div>`}
+    </section>
+    <section class="card" aria-labelledby="h-attn">
+      <header><h2 class="t-card" id="h-attn">${t('studio.needs_attention')}</h2><span class="badge mist">${attention.length}</span></header>
+      <div id="alerts">${attention.length ? attention.map((a) => `<div class="alert-row">${errorBlock(a)}</div>`).join('') : `<p class="t-meta">${ico('success', true)} ${t('studio.all_good')}</p>`}</div>
+    </section>
+  </div>`;
+  applyVars(el());
+  if (lastHead !== h.title) { const box = $('#slab-title'); box.classList.add('swap'); lastHead = h.title; }
+  if (lastState && lastState !== h.state) { const em = $('#slab .emblem'); em.classList.add('bump'); }
+  lastState = h.state;
+}
+
+export const actions = {
+  'engupd-go-settings'() { go('settings'); },
+  async 'hf-dismiss'(b) { try { await api.hfDismiss(b.dataset.repo); S.settings = await api.settings(); notify('refresh'); } catch (e) { toast(e.message, 'error'); } },
+  async 'eng-install'(b) {
+    const id = b.dataset.eng, e = S.engines.find((x) => x.id === id);
+    try {
+      const plan = await api.engineInstallPlan(id);
+      let confirm = false;
+      if (plan.confirm?.required) {
+        if (!(await confirmBig(plan.confirm, { title: `${t('studio.install')} ${e?.name || id}`, intro: t('studio.this_step_has_a_lot') }))) return;
+        confirm = true;
+      }
+      S.engineTask = { engine: id, state: 'running', pct: 0, message: t('studio.starting_the_install') };
+      notify('engine');
+      await api.engineInstall(id, confirm);
+    } catch (err) { S.engineTask = null; notify('engine'); bad(b, err.message); }
+  },
+  async 'eng-cancel'() { if (S.engineTask?.task_id) await api.downloadCancel(S.engineTask.task_id).catch(() => {}); },
+  async 'ws-main'(btn) {
+    const i = S.instance, cur = S.current;
+    if (i.state === 'running') { api.stop(); return; }
+    if (i.state === 'starting' || i.state === 'stopping') return;
+    if (!cur) return go('models');
+    if (!haveFiles(cur)) return go('prepare');
+    try { await api.start(cur.repo, cur.file, cur.engine, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, cur.engine)); } catch (e) { bad(btn, e.message); }
+  },
+  async 'select-engine'(btn) {
+    if (S.instance.state !== 'stopped') return bad(btn, t('studio.stop_the_current_instance_first'));
+    const id = btn.dataset.eng, e = S.engines.find((x) => x.id === id);
+    if (e?.gated) return bad(btn, t('studio.the_experimental_engine_is_off'));
+    if (e?.support?.level === 'unsupported') return bad(btn, e.support.reasons?.[0] || t('studio.this_pc_cant_run_this'));
+    await setCurrent({ ...S.current, engine: id });
+    toast(t('studio.selected', { id: ENGINE_NAME[id] }), 'engine-llama');
+    render();
+  },
+};
+

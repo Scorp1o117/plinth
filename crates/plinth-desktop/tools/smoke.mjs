@@ -1,0 +1,11 @@
+import { launch } from './drive.mjs';
+import { WORK } from './workdir.mjs';
+const app = await launch();
+const { page } = app;
+await page.waitForTimeout(2500);
+console.log('url', page.url());
+console.log('title', await page.title());
+console.log('onb open', await page.evaluate(() => document.getElementById('onb')?.open));
+console.log(app.logs.join('\n'));
+await page.screenshot({ path: `${WORK}/tmp/smoke.png` });
+await app.close();

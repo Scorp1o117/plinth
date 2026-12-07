@@ -1,0 +1,110 @@
+// The only bridge to Rust. Command and event names follow docs/adr/0002-release-architecture.md.
+// Every command takes one `req` object (or nothing), so wrappers pass { req }.
+import { parseCoded, t } from './i18n.js';
+import { errParts } from './util.js';
+const T = window.__TAURI__;
+export const inTauri = !!T?.core;
+
+/**
+ * A failed command. The backend sends a JSON string { code, params, cause? } (or, for an error the UI shows as a block,
+ * { code, params, next:[{key, action}] }); `message` is worded in the current language each time it is read.
+ */
+export class ApiError extends Error {
+  constructor(raw) {
+    super();
+    this.raw = raw;
+    const c = parseCoded(raw);
+    if (c) { this.code = c.code; this.params = c.params || {}; this.cause = c.cause || null; this.next = c.next || []; }
+  }
+  get message() {
+    if (!this.code) return String(this.raw);
+    const p = errParts(this);
+    return p.why ? p.what.replace(/[。.]$/, '') + t('sep.sentence') + p.why : p.what;
+  }
+  /** The { code, params, cause, next } of the failure, for errorBlock and the issue prefill. */
+  get coded() { return this.code ? { code: this.code, params: this.params, cause: this.cause, next: this.next } : null; }
+}
+
+async function call(cmd, req) {
+  try {
+    return await T.core.invoke(cmd, req === undefined ? {} : { req });
+  } catch (e) {
+    throw new ApiError(typeof e === 'string' ? e : e?.message || String(e));
+  }
+}
+
+export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload));
+
+export const api = {
+  hardware: () => call('hardware_profile'),
+  search: (query, sort = 'trending') => call('hub_search', { query, sort }),
+  probe: (repo) => call('hub_probe', { repo }),
+  compat: (repo, file) => call('hub_compat', { repo, file }),
+  starters: (vram_gb) => call('catalog_starters', { vram_gb: vram_gb ?? null }),
+  library: () => call('library_list'),
+  importFolder: (path, confirm = false) => call('library_import_folder', { path, confirm }),
+  pickFolder: () => call('pick_folder'),
+  downloadStart: (repo, file, engine, library_root, confirm = false) => call('download_start', { repo, file, engine, library_root, confirm }),
+  downloadPause: (task_id, paused) => call('download_pause', { task_id, paused }),
+  downloadCancel: (task_id) => call('download_cancel', { task_id }),
+  engines: () => call('engine_list'),
+  engineInstall: (engine, confirm = false) => call('engine_install', { engine, confirm }),
+  engineInstallPlan: (engine) => call('engine_install_plan', { engine }),
+  engineUpdatesCheck: (refresh = false) => call('engine_updates_check', { refresh }),
+  engineUpdateStatus: () => call('engine_update_status'),
+  engineUpdatePrepare: (engine) => call('engine_update_prepare', { engine }),
+  engineUpdateRun: (engine, confirmed_generation = null) => call('engine_update_run', { engine, confirmed_generation }),
+  engineUpdateCancel: () => call('engine_update_cancel'),
+  engineRollback: (engine, confirmed_generation = null) => call('engine_rollback', { engine, confirmed_generation }),
+  plan: (repo, file, engine, library_root) => call('prepare_plan', { repo, file, engine, library_root }),
+  run: (plan_id, mode = 'prepare_and_start', confirm = false) => call('prepare_run', { plan_id, mode, confirm }),
+  start: (repo, file, engine, preset, profile) => call('instance_start', { repo, file, engine, preset: preset ?? null, profile: profile ?? null }),
+  stop: () => call('instance_stop'),
+  status: () => call('instance_status'),
+  gateway: () => call('gateway_status'),
+  catalogRefresh: () => call('catalog_refresh'),
+  settings: () => call('settings_get'),
+  setSettings: (patch) => call('settings_set', { patch }),
+  logs: (n = 200) => call('logs_tail', { n }),
+  chat: (messages) => call('chat_send', { messages }),
+  chatCancel: (id) => call('chat_cancel', { id }),
+  // updates, housekeeping, feedback
+  updateStatus: () => call('update_status'),
+  updateCheck: (manual = true) => call('update_check', { manual }),
+  updateDownload: (install) => call('update_download', { install }),
+  diagnostics: (engineLog = false) => call('diagnostics_export', { engine_log: !!engineLog }),
+  reveal: (path) => call('reveal_path', { path }),
+  cacheScan: () => call('cache_scan'),
+  cacheClean: (confirm) => call('cache_clean', { confirm }),
+  hfCheck: () => call('hf_updates_check'),
+  hfDismiss: (repo) => call('hf_updates_dismiss', { repo }),
+  feedbackInfo: () => call('feedback_info'),
+  aboutInfo: () => call('about_info'),
+  openUrl: (url) => call('open_url', { url }),
+  issuePrefill: (what, why, step, coded, opts = {}) => call('issue_prefill', { what, why, step, ...opts, ...(coded?.code ? { code: coded.code, params: coded.params || {} } : {}) }),
+  /** `opts.preview_id` names the preview the user saw; without it nothing opens. `opts.include_logs` false leaves the log lines out. */
+  issueOpen: (what, why, step, coded, opts = {}) => call('issue_open', { what, why, step, ...opts, ...(coded?.code ? { code: coded.code, params: coded.params || {} } : {}) }),
+  star: (mode = 'auto') => call('github_star', { mode }),
+  signinStart: (star = false) => call('github_signin_start', { star }),
+  signinCancel: () => call('github_signin_cancel'),
+  signout: () => call('github_signout'),
+  legacyNotice: () => call('legacy_notice'),
+  legacyImport: (paths) => call('legacy_import', { paths }),
+  legacyDismiss: () => call('legacy_dismiss'),
+  // performance monitor and remote access
+  metricsSnapshot: () => call('metrics_snapshot'),
+  metricsHistory: (range, model) => call('metrics_history', { range, model: model || null }),
+  metricsExport: (range, model) => call('metrics_export_csv', { range, model: model || null }),
+  remoteStatus: () => call('remote_status'),
+  remoteKeys: () => call('remote_keys'),
+  remoteEnable: (confirm) => call('remote_enable', { confirm }),
+  remoteDisable: () => call('remote_disable'),
+  remoteManagement: (enabled, confirm) => call('remote_management', { enabled, confirm }),
+  remoteRegenerate: (which, confirm) => call('remote_regenerate', { which, confirm }),
+  firewallCheck: () => call('firewall_check'),
+  firewallOpen: (confirm) => call('firewall_open', { confirm }),
+  // llama.cpp hub features (saved profiles, auto-load, speed test, vision, resource check): the gateway's management API,
+  // through an allow-list in Rust. Answers { status, body }; hub.js turns a refusal into an Error with a plain sentence.
+  hub: (method, path, body, query) => call('hub_call', { method, path, query: query || '', body: body ?? null }),
+};
+

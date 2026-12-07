@@ -1,0 +1,39 @@
+---
+name: plinth-cli
+description: Drive plinth.exe from an agent or script: probe this PC, judge and download Hugging Face GGUF models, run one behind a local OpenAI-compatible gateway, benchmark it, read metrics, and stop it. Use when asked to run, serve, test or manage local models with Plinth.
+---
+
+# plinth CLI for agents
+
+Full contract (every command, JSON shapes, exit codes, guards): [`docs/cli-for-agents.md`](../../docs/cli-for-agents.md).
+
+## Rules
+
+- Add `--json` to every command. stdout is one JSON object with `"schema": 1` (one object per line for `run`, `serve`,
+  `gateway`, `quickstart`, `metrics live`, each with an `"event"`).
+- On failure stdout is empty and the last stderr line is `{"schema":1,"error":{"code","params","message"}}`.
+- Exit codes: 0 ok, 1 error, 2 a check said no (does not fit, stale, a guard refuses), 3 missing, 4 busy,
+  5 cancelled, 6 engine update failed, 64 usage error.
+- Nothing reads stdin or asks a question. Start `run` and `serve` in the background; end them with `plinth stop`.
+- Before any big write, run the same command with `--dry-run` and read `guards.ok` and `would_write_bytes`.
+  Never set or raise `PLINTH_MAX_NEW_BYTES` to get past a refusal. Only `plinth engine prepare` converts; do not run it unasked.
+
+## Recipes
+
+    plinth hw --json                                              # cpu, memory, gpus, volumes (free bytes)
+    plinth hub probe OWNER/REPO-GGUF --quick --json               # recommended_variant, variants[].plan.fits
+    plinth download OWNER/REPO FILE.gguf --library LIB --dry-run --json   # then again without --dry-run
+    plinth run LIB\models\...\FILE.gguf --library LIB --json      # background; wait for the "ready" line
+    curl <ready.api_base>/chat/completions -H "Content-Type: application/json" \
+         -d '{"model":"<ready.model>","messages":[{"role":"user","content":"hi"}]}'
+    plinth bench run --json                                       # about a minute, needs the running gateway
+    plinth metrics live --count 3 --json
+    plinth status --json                                          # exit 3 when nothing runs
+    plinth stop --json                                            # shuts the gateway and its engine down
+
+`plinth quickstart OWNER/REPO --dry-run --json` shows what a one-shot probe, download, run and chat would write.
+
+## Changed shapes
+
+`models list`, `bench results`, `engine check-updates`, `metrics history` and `hub starters` print an object
+(`models`, `results`, `engines`, `rows`, `picks`), not a bare array. `hub probe` keeps its own `"schema": 2`.

@@ -1,0 +1,55 @@
+PASS  default build: the repository is Scorp1o117/plinth, and there is no GitHub sign-in  {"repo":"Scorp1o117/plinth","repo_published":true,"can_sign_in":false}
+PASS  default build: the links point at that repository, the model-discussion link still works  {"bug":"https://github.com/Scorp1o117/plinth/issues/new?template=bug.yml","discussions":"https://github.com/Scorp1o117/plinth/discussions","feature":"https://github.com/Scorp1o117/plinth/issues/new?template=feature.yml","hf_discussions":"https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/discussions","issues":"https://github.com/Scorp1o117/plinth/issues","repo":"https://github.com/Scorp1o117/plinth"}
+PASS  the Help page does not say the repository is unpublished  
+PASS  without a sign-in the Star card shows one Star button, no sign-in badge and no second "repository page only" button  
+PASS  Star in the default build only opens the repository page  {"action":"opened_repo","url":"https://github.com/Scorp1o117/plinth"}
+PASS  a repository in Settings takes the place of the built-in one  test-owner/test-repo
+PASS  links: bug and feature templates, discussions, HF discussion page  {"bug":"https://github.com/test-owner/test-repo/issues/new?template=bug.yml","discussions":"https://github.com/test-owner/test-repo/discussions","feature":"https://github.com/test-owner/test-repo/issues/new?template=feature.yml","hf_discussions":"https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/discussions","issues":"https://github.com/test-owner/test-repo/issues","repo":"https://github.com/test-owner/test-repo"}
+PASS  Star without sign-in opens the repository page  {"action":"opened_repo","url":"https://github.com/test-owner/test-repo"}
+PASS  a plain-http non-local GitHub address is refused (the token goes there)  Error: page.evaluate: {"code":"settings_bad_github_url","params":{}}
+PASS  Star with a client id starts the device flow and shows the code  {"expires_in":900,"interval":1,"user_code":"WDJB-MJHT","verification_uri":"http://127.0.0.1:8124/login/device"}
+PASS  the browser was sent to the verification page (not a real star yet)  http://127.0.0.1:8124/login/device
+PASS  device flow: pending → signed_in → starred  pending → signed_in → starred
+PASS  the token is in Windows Credential Manager  
+PASS  the star went to the (fake) GitHub API with the token  
+PASS  issue URL: bug template, title, version, hardware, step and logs are filled  645 chars, 0 log lines
+PASS  issue URL carries no secret  
+PASS  short issue: no need for the diagnostics zip  
+PASS  long logs: the URL is cut to the limit and the diagnostics zip is asked for  4072/6000 chars, 5/20 lines
+PASS  the issue carries only warnings and errors, at most 20 lines, as the preview shows them  5 lines; 1796602077066 [warn] update: The update check did not succeed: Could not reach the update server, or
+PASS  with the log option off the issue has no log lines  0 lines
+PASS  issue_open without a shown preview opens nothing and returns a new preview  false/false
+PASS  prefill only builds the address: nothing is opened  
+PASS  issue_open with the shown preview opens exactly that address  https://github.com/test-owner/test-repo/issues/new?template=bug.yml&title=%5BBug%5D%20Everything%20fails&versi
+PASS  the same preview does not open a second time  
+PASS  issue URL: token and user-name path are redacted  
+PASS  diagnostics zip written  <workspace>/tmp/proof-feedback-profile\diagnostics\plinth-diagnostics-20261207-000757.zip (README.txt, summary.txt, settings.json, desktop-ui.json, hardware.json, app.log, gateway-access.jsonl, launch.txt)
+PASS  zip holds logs, settings and a hardware summary  app.log, desktop-ui.json, gateway-access.jsonl, hardware.json, launch.txt, README.txt, settings.json, summary.txt
+PASS  zip does not contain the Hugging Face token  
+PASS  zip does not contain the proxy password  
+PASS  zip does not contain the GitHub token (test)  
+PASS  zip does not contain the GitHub token (pasted)  
+PASS  zip does not contain the Windows user name "<user name>" in paths  
+PASS  zip shows that redaction happened  
+PASS  the sign-in token is not in desktop-ui.json or settings.json  
+PASS  the sign-in token and the device code are not in the app log  
+PASS  an error state shows the "report this problem" button  1 button(s)
+PASS  Report this problem shows the title, version, hardware, step and logs first, and opens nothing   打开浏览器前先确认 Plinth 自己不会发送任何内容。下面的文字会放进 GitHub 页面的地址里，要在那边点提交才算数。请先看一遍标题[Bug] 引擎没有启动版本0.1.0硬件Plinth 0.1.0 · Windows 11 Home China 10.0.26300.9
+PASS  Cancel in the preview opens nothing  
+PASS  OK in the preview opens the issue page once  https://github.com/test-owner/test-repo/issues/new?template=bug.yml&title=%5BBug%5D%20%E5%
+PASS  sign-out removes the token from Credential Manager  
+
+fake GitHub log:
+2026-12-07T00:07:03.288Z POST /login/device/code body=client_id=test-client-id&scope=public_repo
+2026-12-07T00:07:04.308Z POST /login/oauth/access_token body=client_id=test-client-id&device_code=<cut>&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code
+2026-12-07T00:07:05.324Z POST /login/oauth/access_token body=client_id=test-client-id&device_code=<cut>&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code
+2026-12-07T00:07:06.327Z POST /login/oauth/access_token body=client_id=test-client-id&device_code=<cut>&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code
+2026-12-07T00:07:06.330Z GET /user  token=gho_…
+2026-12-07T00:07:06.335Z PUT /user/starred/test-owner/test-repo  token=gho_…
+
+addresses the browser would have opened:
+https://github.com/Scorp1o117/plinth
+https://github.com/test-owner/test-repo
+http://127.0.0.1:8124/login/device
+https://github.com/test-owner/test-repo/issues/new?template=bug.yml&title=%5BBug%5D%20Everything%20fails&version=0.1.0&hardware=Plinth%200.1.0%20%C2%B7%20Window
+https://github.com/test-owner/test-repo/issues/new?template=bug.yml&title=%5BBug%5D%20%E5%BC%95%E6%93%8E%E6%B2%A1%E6%9C%89%E5%90%AF%E5%8A%A8&version=0.1.0&hardw

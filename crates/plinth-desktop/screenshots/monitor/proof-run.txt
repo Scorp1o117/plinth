@@ -1,0 +1,61 @@
+
+[0.5s] free RAM 15.63 GB, no cargo build running, model Qwen3-0.6B-Q8_0.gguf
+[7.8s] PASS  metrics available with no model (host built at start because a library is set)  -- state=idle gpu=NVIDIA GeForce RTX 5070 Ti
+[7.8s] PASS  15-minute series has samples  -- 7 samples
+[9.9s] PASS  empty history says so in plain words  -- 杩欎釜鏃堕棿鑼冨洿閲屾病鏈夎姹?鎹㈡垚鏇撮暱鐨勬椂闂磋寖鍥达紝鎴栬€呴€夆€滃叏閮ㄦā鍨嬧€濈湅鐪嬨€備篃鍙互鍘烩€滃璇濃€濋〉闂畠涓€鍙?鍘诲璇?[11.2s] starting Qwen3-0.6B-Q8_0.gguf
+[15.3s] running as Qwen3-0.6B free RAM 14.88
+[18.1s] PASS  model state pill reads ready  -- state=ready
+[20.3s] PASS  slab strip is a link to the monitor page  -- href=#/monitor
+[21.2s] PASS  state pill reaches "generating" during a long request
+[23.3s] PASS  slab strip shows VRAM and speed while generating  -- 姝ｅ湪鐢熸垚 鏄惧崱宸茬敤 3.7 GB 鐢熸垚 483 tok/s 鐩戞帶
+[23.3s] PASS  top status pill carries VRAM and speed while generating  -- 鏈嶅姟宸茶繛鎺?路 杩愯涓?路 Qwen3-0.6B 路 :17870 路 鏄惧崱鏄惧瓨 3.7 GB 路 483 tok/s
+[37.7s] PASS  speed numbers present after chats  -- last decode 194.3 avg 283.7 tok/s
+[37.7s] PASS  context shown  -- ctx 37/4096 (last_request)
+[40.0s] PASS  history has the requests  -- 6 rows, summary {"avg_decode_tps":283.6910117931022,"avg_prefill_tps":1451.7621581206906,"avg_ttft_ms":35.5,"completion_tokens":1740,"errors":0,"prompt_tokens":130,"remote":0,"requests":6}
+[40.0s] PASS  the aborted request is recorded as a client abort  -- 1 aborted
+[40.0s] PASS  table rows match history  -- 6 rows
+[41.8s] PASS  1 h filter keeps the rows
+[41.8s] PASS  model filter with no match returns no rows
+[42.7s] PASS  model filter shows only that model  -- Qwen3-0.6B-Q8_0
+[44.3s] PASS  CSV exported  -- 6 rows; header: time_utc,client,remote,model,requested_model,engine,method,path,stream,translated,prompt_tokens,completion_tokens,cached_tokens,tokens_estimated,ttft_ms,ttft_source,prefill_tps,decode_tps,speed_source,total_ms,status,error,client_aborted
+[80.6s] PASS  monitor page idle CPU (app + its webview processes, % of one core)  -- 2.91 % over 20 s on the monitor page, 3.62 % over 10 s on the static help page (7 processes)
+[80.6s] PASS  DOM updates at most once per sample  -- 21 mutation batches (351 records) in 20 s, one sample per second
+[80.6s] sampler status {"gpu_source":"nvml","history_bytes":3137,"history_dir":"<workspace>\\monitor-test-library\\metrics","interval_ms":1000,"overhead_busy_ms":12.2428,"overhead_busy_percent_of_one_core":0.015428859483301827,"overhead_cpu_ms":46.875,"overhead_cpu_percent_of_one_core":0.05907372400756144,"requests_recorded":6,"retention_days":30,"samples_taken":80,"uptime_ms":79350}
+[88.2s] PASS  no samples reach the page while the window is minimised, and it resyncs on return  -- minimised=True; sample ts before 1796571613868, while minimised 1796571613868, after restore 1796571620867
+[90.8s] PASS  remote is off by default
+[92.1s] PASS  confirm dialog explains the risk and the model stop
+[92.1s] PASS  remote still off while the dialog is open
+[92.7s] PASS  cancel leaves remote off and the switch off
+[97.3s] remote_status {"addresses":3,"bound":"0.0.0.0:17870","enabled":true,"has_access_key":true,"has_management_key":false,"host_up":true,"listen":"0.0.0.0","loopback_url":"http://127.0.0.1:17870/v1","management_remote":false,"port":17870,"urls":["http://192.168.x.x:17870/v1","http://100.83.252.4:17870/v1"]}
+[97.3s] PASS  remote on, gateway rebound to all adapters  -- bound 0.0.0.0:17870
+[97.3s] PASS  an access key was generated  -- 43 characters
+[98.6s] PASS  key is hidden by default  -- not in the visible text of the page, the guides included
+[99.1s] PASS  eye button reveals the key
+[99.1s] PASS  revealing the key also shows it in the chat-app guides
+[99.9s] PASS  a running model was stopped by the rebind (as the dialog said)
+[102.6s] LAN url http://192.168.x.x:17870/v1
+[102.8s] PASS  LAN address with the key returns 200  -- HTTP 200
+[102.8s] PASS  LAN address without the key returns 401  -- HTTP 401
+[102.8s] PASS  LAN address with a wrong key returns 401  -- HTTP 401
+[102.8s] PASS  GET /models on the LAN address with the key returns 200  -- HTTP 200
+[102.8s] PASS  management API from the LAN address is refused while remote management is off  -- HTTP 403
+[103.9s] PASS  in-app chat still works with remote on  -- Qwen3-0.6B ok
+[103.9s] PASS  requests from the LAN address are marked as other-device  -- remote=1 of 8
+[107.9s] PASS  chat-app guides show the LAN address; the key is masked on screen and the copy buttons carry the real one  -- LAN address shown, key masked, copy has both
+[108.2s] firewall_check {"checked":true,"rule_exists":false,"port":17870,"command":"netsh advfirewall firewall add rule name=\"Plinth gateway TCP 17870\" dir=in action=allow protocol=TCP localport=17870 profile=private remoteip=localsubnet program=<workspace>\\plinth-ui-mockups\\target\\debug\\plinth-desktop.exe"}
+[110.9s] PASS  firewall confirm shows the exact command and the UAC note
+[111.7s] PASS  cancelled: the firewall is unchanged  -- rule_exists false -> false
+[115.7s] PASS  management key differs from the access key
+[115.7s] PASS  management API with the access key is refused  -- HTTP 401
+[115.7s] PASS  management API with the management key returns 200  -- HTTP 200
+[118.6s] PASS  regenerate changes the access key and the old one stops working  -- old key HTTP 401, new key HTTP 200
+[118.6s] PASS  settings_get does not contain keys
+[118.6s] diagnostics <workspace>/tmp/mon-profile\diagnostics\plinth-diagnostics-20261206-154052.zip
+[118.6s] PASS  diagnostics zip contains no keys  -- files: app.log, desktop-ui.json, engine-stderr.log, gateway-access.jsonl, hardware.json, launch.txt, README.txt, settings.json, summary.txt
+[118.6s] PASS  desktop-ui.json contains no keys
+[124.1s] PASS  turning remote off rebinds to loopback and clears management  -- bound 127.0.0.1:17870
+[126.2s] PASS  LAN address refuses connections after turning off  -- result: curl failed: Command failed: curl.exe -s -m 60 -o NUL -w %{h
+--- console errors ---
+none
+[126.2s] 49/49 checks passed
+

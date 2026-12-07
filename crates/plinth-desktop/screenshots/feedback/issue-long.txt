@@ -1,0 +1,10 @@
+{
+  "length": 4072,
+  "limit": 6000,
+  "included": 5,
+  "total": 20,
+  "attach_diagnostics": true,
+  "title": "[Bug] Everything fails",
+  "step": "更新 — long log test",
+  "hardware": "Plinth 0.1.0 · Windows 11 Home China 10.0.26300.9974 · CPU AMD Ryzen 7 9800X3D 8-Core Processor (16 threads) · memory 31.6 GB · graphics NVIDIA GeForce RTX 5070 Ti 15.9 GB video memory (driver 621.40); AMD Radeon(TM) Graphics 0.5 GB video memory (driver 32.0.21030.2001) · interface language zh-CN"
+}

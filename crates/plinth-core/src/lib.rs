@@ -1,0 +1,18 @@
+//! Plinth core.
+//!
+//! Three independent pieces, see `docs/adr/0001-core-layout.md`:
+//!
+//! * [`cas`]: content-addressed store with hardlink import and materialization.
+//! * [`manifest`]: declarative model variants and the fetch plan against a store.
+//! * [`fingerprint`]: build stamps that bind a derived artifact to its inputs.
+
+pub mod cas;
+pub mod error;
+pub mod fingerprint;
+pub mod hash;
+pub mod manifest;
+pub mod msg;
+pub mod origin;
+pub mod tmpl;
+
+pub use error::{Error, Result};

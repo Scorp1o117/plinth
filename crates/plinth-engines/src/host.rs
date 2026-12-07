@@ -1,0 +1,644 @@
+//! Ties adapter, supervisor and gateway together: "run this model and serve it on the gateway".
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use crate::adapter::{EngineAdapter, Progress};
+use crate::error::Result;
+use crate::gateway::{self, ActiveBackend, Gateway};
+use crate::hardware::HardwareFacts;
+use crate::library::Library;
+use crate::metrics::{MetricsConfig, MetricsService};
+use crate::supervisor::{EngineEvent, InstanceStatus, StartOptions, Supervisor};
+use crate::types::*;
+use plinth_core::msg::Code;
+
+/// Runs a blocking call without stalling the async runtime when there is a multi-threaded one.
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
+pub struct EngineHost {
+    pub library: Library,
+    pub supervisor: Supervisor,
+    pub gateway: Gateway,
+    /// Live samples, model state and request history (see [`crate::metrics`]). Started with the host.
+    pub metrics: MetricsService,
+    /// What the last successful switch_to ran, so a stop-update-restart can bring it back.
+    last_switch: std::sync::Mutex<Option<Restart>>,
+    /// The model that is loaded now, cleared when it stops or crashes.
+    running: Arc<std::sync::Mutex<Option<RunInfo>>>,
+    /// Serializes everything that starts, switches or stops the instance (and an engine update that stops it).
+    /// One operation at a time: a stop cannot land in the middle of a start, and two starts cannot stop each other's
+    /// half-started instance. Held across the whole operation, including the wait for the model to become ready.
+    op: tokio::sync::Mutex<()>,
+    /// Pause points for tests (see [`Gate`]).
+    gates: std::sync::Mutex<HashMap<&'static str, Arc<Gate>>>,
+    /// Test override of the free-RAM read the start floor uses: `Some(None)` is "the system will not say".
+    free_ram_override: std::sync::Mutex<Option<Option<u64>>>,
+}
+
+/// A pause point inside the host's start and stop sequences, for tests that must hit one interleaving exactly.
+/// Register one with [`EngineHost::gate`]; the next time the host reaches that point it announces itself
+/// ([`Gate::reached`]) and waits until the test calls [`Gate::open`]. Points: `switch.locked` (a start or switch
+/// holds the lock and has not touched anything), `start.locked` (the same for an auto-load start), `switch.started`
+/// (the new instance is live and the lock is still held), `stop.locked`, `idle.observed` and `idle.done`
+/// (the idle timer decided to stop what it saw / has finished its attempt). `switch.requested`, `start.requested`
+/// and `stop.requested` are the moments just before the lock is asked for.
+#[doc(hidden)]
+pub struct Gate {
+    reached: tokio::sync::Semaphore,
+    go: tokio::sync::Semaphore,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { reached: tokio::sync::Semaphore::new(0), go: tokio::sync::Semaphore::new(0) })
+    }
+
+    /// Resolves when the host is waiting at this point.
+    pub async fn reached(&self) {
+        self.reached.acquire().await.expect("gate closed").forget();
+    }
+
+    /// Lets the host go on.
+    pub fn open(&self) {
+        self.go.add_permits(1);
+    }
+
+    async fn pass(&self) {
+        self.reached.add_permits(1);
+        self.go.acquire().await.expect("gate closed").forget();
+    }
+}
+
+struct Restart {
+    adapter: Arc<dyn EngineAdapter>,
+    model: ModelFiles,
+    opts: LaunchOptions,
+    preset: PresetId,
+    hw: HardwareFacts,
+    ready_timeout: std::time::Duration,
+    origin: LoadOrigin,
+}
+
+/// Who started the model that is running. Only a model the gateway started for a request ([`LoadOrigin::Auto`])
+/// is ever stopped by the idle timer; a model somebody loaded by hand stays until they stop it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadOrigin {
+    Manual,
+    Auto,
+}
+
+/// What the loaded model is: enough to say which model, engine build, options and PC a measurement belongs to.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RunInfo {
+    pub engine: EngineId,
+    pub build: BuildRef,
+    /// Source commit of the engine build when it is known.
+    pub commit: Option<String>,
+    pub model_name: String,
+    /// The first (or only) GGUF file.
+    pub model_path: std::path::PathBuf,
+    pub options: LaunchOptions,
+    pub preset: PresetId,
+    pub hardware: HardwareFacts,
+    pub origin: LoadOrigin,
+    pub port: u16,
+    pub alias: String,
+    /// When the model became ready, milliseconds since 1970 UTC.
+    pub ready_ms: i64,
+    /// Which instance this is: every start that becomes ready gets the next number. A caller that decides
+    /// something about "the model I looked at" (the idle timer) passes it back to [`EngineHost::stop_if_generation`],
+    /// so a model that replaced it in between is left alone.
+    pub generation: u64,
+}
+
+/// Counts the instances that became ready in this process, whichever host made them: [`RunInfo::generation`] says which one a
+/// caller looked at. It is shared by every host so that a host built again (the gateway moved) never hands out a number an
+/// earlier host gave to another instance.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// What to do when the engine being updated is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IfRunning {
+    /// Fail with Error::AlreadyRunning and change nothing.
+    Refuse,
+    /// Stop the instance, update, and start the same model again on whatever build is active then.
+    StopUpdateRestart,
+    /// Like [`StopUpdateRestart`](Self::StopUpdateRestart), but only for the instance with this
+    /// [`RunInfo::generation`], the one the caller saw and the person agreed to stop. The check is made under the host's
+    /// operation lock, so a model that started or replaced it since (an auto-load, a person) is never stopped: the update is
+    /// refused with `Error::AlreadyRunning` and nothing changes.
+    StopIfGeneration(u64),
+}
+
+/// The result of EngineHost::update_engine.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UpdateAndRestart {
+    pub update: Option<crate::update::UpdateReport>,
+    /// The update itself could not start or was cancelled (plain words).
+    pub update_error: Option<String>,
+    /// Whether the model was started again on the build the update made active (only when it was stopped for
+    /// the update).
+    pub restarted: Option<bool>,
+    pub restart_error: Option<String>,
+    /// The restart on the new build failed after the update had switched to it, so the switch was undone: the old
+    /// active pointer is back (`Some(true)`), or could not be put back (`Some(false)`, see `rollback_error`).
+    /// `None` when nothing needed undoing. The update report then says the update failed at step `restart`.
+    pub rolled_back: Option<bool>,
+    pub rollback_error: Option<String>,
+    /// After a rollback, whether the original model runs again on the old build.
+    pub old_build_restarted: Option<bool>,
+    pub old_build_restart_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunReport {
+    pub status: InstanceStatus,
+    pub spec: LaunchSpec,
+    pub explanation_steps: Vec<String>,
+    pub native_messages: bool,
+    /// Remarks for the user in plain words: RAM too low, a start that was retried with other settings.
+    pub notes: Vec<String>,
+}
+
+impl EngineHost {
+    /// Must be called inside a Tokio runtime: it starts a small task that detaches the gateway
+    /// from an engine that crashed, so clients get "no model is running" instead of a refused
+    /// connection.
+    pub fn new(library: Library, gateway: Gateway) -> Self {
+        let metrics = MetricsService::start(MetricsConfig::for_library(&library))
+            // a library folder that cannot be written must not stop the app: keep the numbers in memory
+            .or_else(|_| MetricsService::start(MetricsConfig::default()))
+            .expect("the metrics sampler thread could not be started");
+        Self::with_metrics(library, gateway, metrics)
+    }
+
+    /// Like [`EngineHost::new`] with a metrics service you configured (interval, retention, GPU source).
+    pub fn with_metrics(library: Library, gateway: Gateway, metrics: MetricsService) -> Self {
+        let supervisor = Supervisor::new(library.clone());
+        let mut events = supervisor.subscribe();
+        let backend = gateway.backend_handle();
+        metrics.set_pid_source(supervisor.pid_source());
+        gateway.set_metrics(Some(metrics.clone()));
+        let m = metrics.clone();
+        let running: Arc<std::sync::Mutex<Option<RunInfo>>> = Arc::new(std::sync::Mutex::new(None));
+        let running_ev = running.clone();
+        let clear_running = move |port: u16| {
+            let mut r = running_ev.lock().unwrap();
+            if r.as_ref().is_some_and(|i| i.port == port) {
+                *r = None;
+            }
+        };
+        tokio::spawn(async move {
+            while let Ok(ev) = events.recv().await {
+                match ev {
+                    EngineEvent::Started { status } => m.engine_started(&status),
+                    EngineEvent::Ready { .. } => m.engine_ready(),
+                    EngineEvent::Crashed { status } => {
+                        backend.clear_if_port(status.port);
+                        clear_running(status.port);
+                        let code = match &status.state {
+                            crate::supervisor::InstanceState::Crashed { exit_code, .. } => *exit_code,
+                            _ => None,
+                        };
+                        m.engine_error(format!("the engine exited (exit code {})", code.map_or("unknown".to_string(), |c| c.to_string())));
+                    }
+                    EngineEvent::Stopped { status } => {
+                        clear_running(status.port);
+                        m.engine_stopped()
+                    }
+                }
+            }
+        });
+        Self { supervisor, library, gateway, metrics, last_switch: std::sync::Mutex::new(None), running, op: tokio::sync::Mutex::new(()), gates: Default::default(), free_ram_override: Default::default() }
+    }
+
+    /// Replaces the free-RAM read the start floor makes (`Some(None)`: the system will not say; `None`: read it
+    /// for real). For tests.
+    #[doc(hidden)]
+    pub fn set_free_ram_override(&self, v: Option<Option<u64>>) {
+        *self.free_ram_override.lock().unwrap() = v;
+    }
+
+    /// The engine's fixed free-RAM floor, checked before anything of the running instance is touched. Every way
+    /// of starting a model goes through [`switch_locked`](Self::switch_locked), so the desktop, the management API,
+    /// auto-load and the CLI all get it. It reads free RAM now and also looks at what the caller measured
+    /// (`hw`), and goes by the lower number. When neither can be read it refuses with
+    /// [`Code::MemoryUnreadable`](plinth_core::msg::Code) instead of guessing.
+    fn enforce_ram_floor(&self, engine: EngineId, hw: &HardwareFacts) -> Result<()> {
+        let Some(needed) = crate::fit::ram_floor(engine) else { return Ok(()) };
+        let now = match *self.free_ram_override.lock().unwrap() {
+            Some(v) => v,
+            None => HardwareFacts::probe_free_ram(),
+        };
+        let free = match (now, hw.ram_free_bytes) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(free) = free else {
+            return Err(crate::error::Error::refused(
+                Code::MemoryUnreadable,
+                format!("{engine} needs {:.1} GB of free RAM to start and Plinth could not read how much is free.", needed as f64 / 1e9),
+                serde_json::Map::new(),
+            ));
+        };
+        if free < needed {
+            let mut params = serde_json::Map::new();
+            params.insert("needed".into(), needed.into());
+            params.insert("available".into(), free.into());
+            return Err(crate::error::Error::refused(
+                Code::RamFloor,
+                format!("{engine} needs {:.1} GB of free RAM to start and only {:.1} GB is free.", needed as f64 / 1e9, free as f64 / 1e9),
+                params,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Registers a pause point for the next time the host reaches `point`. For tests; see [`Gate`].
+    #[doc(hidden)]
+    pub fn gate(&self, point: &'static str) -> Arc<Gate> {
+        let g = Gate::new();
+        self.gates.lock().unwrap().insert(point, g.clone());
+        g
+    }
+
+    /// Where a test can stop the host (a no-op when no gate is registered for `point`).
+    pub(crate) async fn sync_point(&self, point: &'static str) {
+        let g = self.gates.lock().unwrap().remove(point);
+        if let Some(g) = g {
+            g.pass().await;
+        }
+    }
+
+    /// The model that is loaded now (`None` while nothing runs, while one is loading, and after a crash).
+    pub fn running(&self) -> Option<RunInfo> {
+        self.running.lock().unwrap().clone()
+    }
+
+    /// Engine events (started, ready, crashed, stopped) as they happen.
+    pub fn events(&self) -> tokio::sync::broadcast::Receiver<EngineEvent> {
+        self.supervisor.subscribe()
+    }
+
+    /// Stops the resident instance (if any), prepares and starts the model, waits until it is
+    /// healthy, then points the gateway at it. The gateway address never changes.
+    pub async fn switch_to(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        preset: PresetId,
+        hw: &HardwareFacts,
+        start: &StartOptions,
+        sink: &dyn Progress,
+    ) -> Result<RunReport> {
+        self.switch_to_with(adapter, model, opts, preset, hw, start, sink, LoadOrigin::Manual).await
+    }
+
+    /// [`switch_to`](Self::switch_to) that also records who started the model. The gateway's auto-load uses
+    /// [`LoadOrigin::Auto`]; the idle timer only ever stops such a model.
+    ///
+    /// This is a person's explicit "run this one": it replaces whatever runs now. It takes the host's operation lock,
+    /// so it never overlaps another start, switch or stop.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn switch_to_with(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        preset: PresetId,
+        hw: &HardwareFacts,
+        start: &StartOptions,
+        sink: &dyn Progress,
+        origin: LoadOrigin,
+    ) -> Result<RunReport> {
+        self.sync_point("switch.requested").await;
+        let _op = self.op.lock().await;
+        self.sync_point("switch.locked").await;
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin).await
+    }
+
+    /// The start for a request that named a model (auto-load): checks under the operation lock that nothing is
+    /// running or loading, and refuses with 409 [`Code::AnotherModelRunning`](plinth_core::msg::Code) instead of
+    /// stopping it. The caller's own look at "is anything running" happened earlier and may be out of date by
+    /// now; this one cannot be. A crashed instance does not count as running.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn switch_to_if_idle(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        preset: PresetId,
+        hw: &HardwareFacts,
+        start: &StartOptions,
+        sink: &dyn Progress,
+        origin: LoadOrigin,
+    ) -> Result<RunReport> {
+        self.sync_point("start.requested").await;
+        let _op = self.op.lock().await;
+        self.sync_point("start.locked").await;
+        if let Some(s) = self.supervisor.status().await {
+            if !matches!(s.state, crate::supervisor::InstanceState::Crashed { .. }) {
+                return Err(crate::error::Error::another_model_running(&s.alias));
+            }
+        }
+        self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin).await
+    }
+
+    /// The body of a start. The operation lock is held by the caller.
+    #[allow(clippy::too_many_arguments)]
+    async fn switch_locked(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        preset: PresetId,
+        hw: &HardwareFacts,
+        start: &StartOptions,
+        sink: &dyn Progress,
+        origin: LoadOrigin,
+    ) -> Result<RunReport> {
+        let preset = adapter
+            .presets()
+            .into_iter()
+            .find(|p| p.id == preset)
+            .ok_or_else(|| crate::error::Error::Unsupported(format!("{} has no preset {}", adapter.id(), preset.as_str())))?;
+        // The engine's memory floor, before anything else: a start that cannot have enough RAM must not stop the
+        // model that is running now, and must not spend time preparing.
+        self.enforce_ram_floor(adapter.id(), hw)?;
+        // Plan and prepare first: a bad request must not stop the model that is running now.
+        let plan = adapter.plan(model, opts)?;
+        // Preparation can run a converter for an hour; it must not hold up the async runtime.
+        let prepared = blocking(|| adapter.prepare(&plan, sink))?;
+        let mut spec = adapter.launch_spec(&prepared, &preset, hw);
+        let mut notes = adapter.launch_notes(&prepared, hw);
+
+        self.gateway.set_backend(None);
+        *self.running.lock().unwrap() = None;
+        let _ = self.supervisor.stop().await;
+        let mut started = None;
+        let model_file = model.shards.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| model.name.clone());
+        for attempt in 0..2 {
+            // the progress estimate of the loading bar is worked out from how long loads of this file took before
+            self.metrics.set_load_hint(&model_file, model.total_bytes);
+            let tried = match self.supervisor.start(&spec, start).await {
+                Ok(s) => match blocking(|| adapter.warm_up(&spec, start.ready_timeout)) {
+                    Ok(()) => Ok(s),
+                    Err(e) => {
+                        let _ = self.supervisor.stop().await;
+                        Err(e)
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            match tried {
+                Ok(s) => {
+                    started = Some(s);
+                    break;
+                }
+                Err(e @ crate::error::Error::StartFailed { .. }) if attempt == 0 => {
+                    let Some((again, why)) = adapter.retry_launch(&prepared, &preset, hw, &e.to_string()) else {
+                        self.metrics.engine_error(first_line(&e));
+                        return Err(e);
+                    };
+                    notes.push(why);
+                    spec = again;
+                    let _ = self.supervisor.stop().await;
+                }
+                Err(e) => {
+                    self.metrics.engine_error(first_line(&e));
+                    return Err(e);
+                }
+            }
+        }
+        let status = started.ok_or_else(|| crate::error::Error::StartFailed { reason: "the engine was not started".into(), log_tail: String::new() })?;
+        self.gateway.set_access_log(Some(&status.run_dir.join("access.jsonl")))?;
+        let native = gateway::probe_native_messages(spec.endpoint.port).await;
+        self.gateway.set_backend(Some(ActiveBackend {
+            port: spec.endpoint.port,
+            alias: spec.endpoint.alias.clone(),
+            native_messages: native,
+            engine: Some(adapter.id()),
+        }));
+        *self.last_switch.lock().unwrap() = Some(Restart { adapter, model: model.clone(), opts: opts.clone(), preset: preset.id, hw: hw.clone(), ready_timeout: start.ready_timeout, origin });
+        *self.running.lock().unwrap() = Some(RunInfo {
+            engine: plan.engine,
+            build: plan.build.build.clone(),
+            commit: plan.build.commit.clone(),
+            model_name: model.name.clone(),
+            model_path: model.shards.first().cloned().unwrap_or_default(),
+            options: opts.clone(),
+            preset: preset.id,
+            hardware: hw.clone(),
+            origin,
+            port: spec.endpoint.port,
+            alias: spec.endpoint.alias.clone(),
+            ready_ms: crate::metrics::now_ms(),
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1,
+        });
+        // a model that just became ready has not been idle yet
+        self.gateway.touch_activity();
+        self.sync_point("switch.started").await;
+        Ok(RunReport { status, spec, explanation_steps: plan.steps, native_messages: native, notes })
+    }
+
+    /// Updates an engine while this host may be running it.
+    ///
+    /// * Nothing of that engine runs: the update runs as it is.
+    /// * It runs and if_running is Refuse: returns Error::AlreadyRunning, nothing changes.
+    /// * It runs and if_running is StopUpdateRestart: stops it, updates, and starts the same model
+    ///   again with the same settings on the build that is active afterwards (the old one if the update
+    ///   failed). Engine events (Stopped, Started, Ready) are pushed as usual.
+    ///
+    /// The update is only kept once the user's model runs on the new build. If the new build passes its own
+    /// test but the model does not start on it, the old active pointer is restored, the model is started again
+    /// on the old build with its original launch settings, and the report says the update failed at step
+    /// `restart`. [`UpdateAndRestart`] keeps both results: the failed restart and the restart on the old build.
+    pub async fn update_engine(&self, updater: &crate::update::Updater, engine: EngineId, opts: &crate::update::UpdateOptions, if_running: IfRunning, sink: &dyn Progress) -> Result<UpdateAndRestart> {
+        // The whole stop, update, restart is one operation: nothing else may start a model in between.
+        let _op = self.op.lock().await;
+        let running = self.supervisor.status().await.filter(|s| s.engine == engine && !matches!(s.state, crate::supervisor::InstanceState::Crashed { .. }));
+        let mut opts = opts.clone();
+        let mut restart = None;
+        // Old builds are deleted only once the model that was running has started again on the new build (and not at all when
+        // that fails: the rollback needs the build it returns to). So with a running model the update itself does not prune.
+        let mut prune_after_restart = false;
+        if let Some(r) = running {
+            let refused = match if_running {
+                IfRunning::Refuse => true,
+                IfRunning::StopUpdateRestart => false,
+                IfRunning::StopIfGeneration(g) => self.running().map(|i| i.generation) != Some(g),
+            };
+            if refused {
+                return Err(crate::error::Error::AlreadyRunning { id: format!("{} {}", engine.label(), r.alias) });
+            }
+            restart = self.last_switch.lock().unwrap().take_if(|l| l.adapter.id() == engine);
+            self.stop_locked().await?;
+            prune_after_restart = opts.prune_old && restart.is_some();
+            if prune_after_restart {
+                opts.prune_old = false;
+            }
+        }
+        opts.engine_running = false;
+        // what an undo has to put back: the pointer as it is now (the update rewrites it)
+        // (A library that never had one is using the adapter's own rule, "the newest build"; the update's pointer
+        // would then outlive an undo as the only thing naming the old build, so the old build is written down.)
+        let old_pointer = crate::active::read(&self.library, engine).or_else(|| {
+            let first = if engine == EngineId::LlamaCpp { crate::llama_cpp::builds::installed(&self.library) } else { crate::engine_build::installed_builds(&self.library, engine) }.into_iter().next()?;
+            Some(crate::active::ActivePointer { active: crate::active::dir_name(&first), previous: None, switched_at: String::new(), note: String::new() })
+        });
+        let update = blocking(|| updater.update(engine, &opts, sink));
+        let (update, update_error) = match update {
+            Ok(r) => (Some(r), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let mut update = update;
+        let (mut restarted, mut restart_error) = (None, None);
+        let (mut rolled_back, mut rollback_error, mut old_build_restarted, mut old_build_restart_error) = (None, None, None, None);
+        if let Some(r) = restart {
+            let mut launch = r.opts.clone();
+            launch.build = None; // the build that is active now
+            let start = StartOptions { ready_timeout: r.ready_timeout, ..StartOptions::default() };
+            match self.switch_locked(r.adapter.clone(), &r.model, &launch, r.preset, &r.hw, &start, sink, r.origin).await {
+                Ok(_) => restarted = Some(true),
+                Err(e) => {
+                    restarted = Some(false);
+                    restart_error = Some(e.to_string());
+                    let _ = self.stop_locked().await; // whatever is left of the failed start
+                    // The update is only final once the model runs on the new build. It switched the pointer, so a
+                    // failed restart takes the pointer back and starts the model as it was launched before.
+                    if let Some(rep) = update.as_mut().filter(|u| matches!(u.outcome, crate::update::UpdateOutcome::Updated | crate::update::UpdateOutcome::SwitchedToExisting)) {
+                        let to = rep.to.clone().unwrap_or_default();
+                        let note = format!("restored after the model did not start on {to}");
+                        match old_pointer.as_ref().ok_or_else(|| crate::error::Error::Unsupported("there was no active build to put back".into())).and_then(|p| crate::active::restore(&self.library, engine, p, &note)) {
+                            Ok(()) => {
+                                rolled_back = Some(true);
+                                mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
+                                match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin).await {
+                                    Ok(_) => old_build_restarted = Some(true),
+                                    Err(e2) => {
+                                        old_build_restarted = Some(false);
+                                        old_build_restart_error = Some(e2.to_string());
+                                    }
+                                }
+                            }
+                            Err(e2) => {
+                                rolled_back = Some(false);
+                                rollback_error = Some(e2.to_string());
+                                mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let (true, Some(rep), Some(true)) = (prune_after_restart, update.as_mut(), restarted) {
+            // The model runs on the new build: the old ones may go now (never the active one and the one a rollback returns to).
+            if matches!(rep.outcome, crate::update::UpdateOutcome::Updated | crate::update::UpdateOutcome::SwitchedToExisting) {
+                if let Ok(p) = blocking(|| updater.prune_old_builds(engine)) {
+                    if !p.removed.is_empty() {
+                        let freed = if p.reclaimed_bytes >= 1_000_000_000 { format!("{:.1} GB", p.reclaimed_bytes as f64 / 1e9) } else { format!("{:.1} MB", p.reclaimed_bytes as f64 / 1e6) };
+                        rep.message = format!("{} Removed {} older build{} and freed {freed}.", rep.message, p.removed.len(), if p.removed.len() == 1 { "" } else { "s" });
+                        rep.result = rep.result.clone().with("removed", p.removed.len()).with("reclaimed", p.reclaimed_bytes);
+                        rep.reclaimed_bytes = p.reclaimed_bytes;
+                        rep.pruned = p.removed;
+                    }
+                }
+            }
+        }
+        Ok(UpdateAndRestart { update, update_error, restarted, restart_error, rolled_back, rollback_error, old_build_restarted, old_build_restart_error })
+    }
+
+    /// Points `engine` back at its previous build. The engine must not run from the build that is left: a running model is
+    /// stopped first, under the same operation lock and with the same rule as [`update_engine`](Self::update_engine) (`Refuse`
+    /// fails with `Error::AlreadyRunning` and changes nothing, `StopIfGeneration` stops only the instance the person agreed to
+    /// stop). The model is not started again by this. Windows may hold the stopped build's files for a moment, so a build that is
+    /// still reported in use is tried again for a few seconds.
+    pub async fn rollback_engine(&self, updater: &crate::update::Updater, engine: EngineId, if_running: IfRunning) -> Result<crate::update::RollbackReport> {
+        let _op = self.op.lock().await;
+        let running = self.supervisor.status().await.filter(|s| s.engine == engine && !matches!(s.state, crate::supervisor::InstanceState::Crashed { .. }));
+        if let Some(r) = running {
+            let refused = match if_running {
+                IfRunning::Refuse => true,
+                IfRunning::StopUpdateRestart => false,
+                IfRunning::StopIfGeneration(g) => self.running().map(|i| i.generation) != Some(g),
+            };
+            if refused {
+                return Err(crate::error::Error::AlreadyRunning { id: format!("{} {}", engine.label(), r.alias) });
+            }
+            self.stop_locked().await?;
+        }
+        let mut tries = 0;
+        loop {
+            match blocking(|| updater.rollback(engine, false)) {
+                Err(crate::error::Error::AlreadyRunning { .. }) if tries < 8 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Stops the instance. Takes the operation lock: a stop requested while a start is in progress waits for
+    /// that start to finish and then stops the instance it made.
+    pub async fn stop(&self) -> Result<InstanceStatus> {
+        self.sync_point("stop.requested").await;
+        let _op = self.op.lock().await;
+        self.sync_point("stop.locked").await;
+        self.stop_locked().await
+    }
+
+    /// Stops the instance only if it is still generation `generation` ([`RunInfo::generation`]). `Ok(false)` when
+    /// another instance (or none) is running by the time the lock is taken, which is left alone.
+    pub async fn stop_if_generation(&self, generation: u64) -> Result<bool> {
+        let _op = self.op.lock().await;
+        if self.running().is_none_or(|r| r.generation != generation) {
+            return Ok(false);
+        }
+        self.stop_locked().await.map(|_| true)
+    }
+
+    async fn stop_locked(&self) -> Result<InstanceStatus> {
+        self.gateway.set_backend(None);
+        *self.running.lock().unwrap() = None;
+        self.supervisor.stop().await
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.stop().await;
+        self.gateway.shutdown().await;
+        self.metrics.shutdown(); // writes the minute in progress
+    }
+}
+
+/// Rewrites an update report whose new build did not start the user's model: the update failed at step `restart`.
+/// With `restored` the old build is active again; without it the pointer could not be put back and still names the
+/// new build, which the message says.
+fn mark_update_undone(rep: &mut crate::update::UpdateReport, old: Option<&crate::active::ActivePointer>, why: &str, restored: bool) {
+    let to = rep.to.clone().unwrap_or_default();
+    let from = rep.from.clone().unwrap_or_default();
+    rep.failed_step = Some("restart".into());
+    if restored {
+        rep.outcome = crate::update::UpdateOutcome::Failed;
+        rep.active_version = rep.from.clone();
+        rep.previous_build = old.and_then(|p| p.previous.clone());
+        rep.message = format!("{} {to} passed the start-up test, but your model did not start on it ({why}), so {from} is active again and the update was not kept.", rep.engine.label());
+        rep.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", format!("your model did not start on {to}: {why}"));
+    } else {
+        rep.message = format!("{} Your model did not start on it ({why}), and the previous build could not be put back; run `rollback` to return to {from}.", rep.message);
+    }
+}
+
+fn first_line(e: &crate::error::Error) -> String {
+    e.to_string().lines().next().unwrap_or("").to_string()
+}
+

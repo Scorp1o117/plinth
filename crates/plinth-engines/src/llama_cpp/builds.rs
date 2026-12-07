@@ -1,0 +1,623 @@
+//! Finding, importing and installing llama.cpp builds.
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use super::catalog;
+use crate::adapter::{Progress, ProgressEvent};
+use crate::download::{DownloadRequest, Downloader};
+use crate::error::{Error, IoContext, Result};
+use crate::library::{utc_iso, Library};
+use crate::types::*;
+
+pub const SERVER_EXE: &str = "llama-server.exe";
+const ENGINE_JSON: &str = "engine.json";
+
+/// What `<build dir>/engine.json` records.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EngineJson {
+    engine: EngineId,
+    version: String,
+    backend: Backend,
+    commit: Option<String>,
+    mode: InstallMode,
+    /// Present for `Referenced` builds: where the files really are.
+    external_dir: Option<PathBuf>,
+    /// Present for imports: the folder they came from.
+    imported_from: Option<PathBuf>,
+    created_at: String,
+    /// Present for builds Plinth downloaded from a release it looked up itself (an update).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<Provenance>,
+}
+
+/// Where a downloaded build came from, kept in its ngine.json for the record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Provenance {
+    /// The GitHub release the files belong to (1.1.1, or the build tag itself).
+    pub release: String,
+    pub assets: Vec<ProvenanceAsset>,
+    /// Which address answered the release lookup (an official or a mirror address).
+    pub metadata_via: String,
+    /// Every file of the unpacked build when it was installed (after its start-up test). A build is reused
+    /// by a later update only while its files are still exactly these.
+    #[serde(default)]
+    pub files: Vec<FileRecord>,
+}
+
+/// One file of a downloaded build: path below the build folder (`/` separators), size, SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRecord {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvenanceAsset {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+    /// Where the checksum came from (`pinned`, `github_official`, `mirror_only`).
+    #[serde(default)]
+    pub trust: Option<crate::update::ChecksumTrust>,
+}
+
+fn backend_of(dir: &Path) -> Backend {
+    let has = |n: &str| dir.join(n).is_file();
+    let any_with = |needle: &str| {
+        std::fs::read_dir(dir)
+            .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().contains(needle)))
+            .unwrap_or(false)
+    };
+    if has("ggml-cuda.dll") {
+        if any_with("64_13.dll") {
+            Backend::Cuda13
+        } else {
+            Backend::Cuda12
+        }
+    } else if has("ggml-vulkan.dll") {
+        Backend::Vulkan
+    } else {
+        Backend::Cpu
+    }
+}
+
+/// Runs `llama-server --version` with a timeout and returns (build number, commit).
+pub(crate) fn read_version(exe: &Path) -> Option<(String, Option<String>)> {
+    let mut child = Command::new(exe)
+        .arg("--version")
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < Duration::from_secs(15) => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut text = String::new();
+    if let Some(mut o) = child.stdout.take() {
+        let _ = o.read_to_string(&mut text);
+    }
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut text);
+    }
+    parse_version(&text)
+}
+
+pub(crate) fn parse_version(text: &str) -> Option<(String, Option<String>)> {
+    // "version: 1.1.0-dev (build 12971, commit b9fcf77a4)"
+    let i = text.find("build ")?;
+    let digits: String = text[i + 6..].chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let commit = text
+        .find("commit ")
+        .map(|j| text[j + 7..].chars().take_while(char::is_ascii_alphanumeric).collect::<String>())
+        .filter(|c| !c.is_empty());
+    Some((format!("b{digits}"), commit))
+}
+
+pub(crate) fn dir_size(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())
+        .unwrap_or(0)
+}
+
+/// Looks at one folder. Read-only apart from running `llama-server --version`.
+pub fn detect(dir: &Path, origin: &str) -> Option<FoundBuild> {
+    let exe = dir.join(SERVER_EXE);
+    if !exe.is_file() {
+        return None;
+    }
+    let (version, commit) = read_version(&exe)?;
+    Some(FoundBuild {
+        engine: EngineId::LlamaCpp,
+        version,
+        backend: backend_of(dir),
+        root: dir.to_path_buf(),
+        server_exe: exe,
+        commit,
+        origin: origin.to_string(),
+        size_bytes: dir_size(dir),
+        components: Default::default(),
+    })
+}
+
+/// Scans each folder and its direct sub-folders.
+pub fn scan(dirs: &[(PathBuf, String)]) -> Vec<FoundBuild> {
+    let mut out: Vec<FoundBuild> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut check = |d: &Path, origin: &str, out: &mut Vec<FoundBuild>| {
+        let key = std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+        if seen.contains(&key) {
+            return;
+        }
+        seen.push(key);
+        if let Some(b) = detect(d, origin) {
+            out.push(b);
+        }
+    };
+    for (d, origin) in dirs {
+        check(d, origin, &mut out);
+        if let Ok(rd) = std::fs::read_dir(d) {
+            for e in rd.flatten() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    check(&e.path(), origin, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Folders on `PATH` that hold a `llama-server.exe`.
+pub fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).filter(|d| d.join(SERVER_EXE).is_file()).collect())
+        .unwrap_or_default()
+}
+
+fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(v).map_err(|source| Error::Json { path: path.to_path_buf(), source })?;
+    std::fs::write(path, bytes).at(path)
+}
+
+pub(crate) fn installed_from(dir: &Path) -> Option<InstalledBuild> {
+    let j: EngineJson = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).ok()?).ok()?;
+    let bin_dir = match (&j.mode, &j.external_dir) {
+        (InstallMode::Referenced, Some(ext)) => ext.clone(),
+        _ => dir.to_path_buf(),
+    };
+    let server_exe = bin_dir.join(SERVER_EXE);
+    server_exe.is_file().then(|| InstalledBuild {
+        build: BuildRef { engine: j.engine, version: j.version, backend: j.backend },
+        root: dir.to_path_buf(),
+        bin_dir,
+        server_exe,
+        mode: j.mode,
+        commit: j.commit,
+        components: Default::default(),
+    })
+}
+
+/// Builds already in the library. The active build (see [`crate::active`]) comes first; the rest
+/// follow best first (backend rank, then newest). Folders with a `.` in their name (`*.installing`)
+/// are unfinished installs and are skipped.
+pub fn installed(lib: &Library) -> Vec<InstalledBuild> {
+    let mut v: Vec<InstalledBuild> = std::fs::read_dir(lib.engines_dir(EngineId::LlamaCpp))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| !e.file_name().to_string_lossy().contains('.'))
+                .filter_map(|e| installed_from(&e.path()))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by(|a, b| {
+        b.build
+            .backend
+            .rank()
+            .cmp(&a.build.backend.rank())
+            .then_with(|| version_num(&b.build.version).cmp(&version_num(&a.build.version)))
+    });
+    crate::active::put_active_first(lib, EngineId::LlamaCpp, &mut v);
+    v
+}
+
+fn version_num(v: &str) -> u64 {
+    v.trim_start_matches('b').parse().unwrap_or(0)
+}
+
+/// Hardlinks every file of an existing build into `<library>/engines/llama_cpp/<version>-<backend>/`.
+/// Falls back to a reference when links are impossible (other volume). Never writes into the
+/// source folder and never copies the files.
+pub fn import(lib: &Library, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {
+    let build = BuildRef { engine: EngineId::LlamaCpp, version: found.version.clone(), backend: found.backend };
+    let dest = lib.build_dir(EngineId::LlamaCpp, &build.dir_name());
+    if let Some(done) = installed_from(&dest) {
+        return Ok(done);
+    }
+    std::fs::create_dir_all(&dest).at(&dest)?;
+    let task = format!("import {}", build.dir_name());
+    let mut linked = 0u64;
+    let mut failure: Option<std::io::Error> = None;
+    let entries: Vec<_> = std::fs::read_dir(&found.root).at(&found.root)?.flatten().collect();
+    let total = entries.len() as u64;
+    for e in &entries {
+        if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue; // top-level files only: llama.cpp release zips are flat
+        }
+        if let Err(err) = std::fs::hard_link(e.path(), dest.join(e.file_name())) {
+            failure = Some(err);
+            break;
+        }
+        linked += 1;
+        sink.event(ProgressEvent { task: task.clone(), done_bytes: linked, total_bytes: Some(total), message: None });
+    }
+    let (mode, external) = match failure {
+        None => (InstallMode::Hardlinked, None),
+        Some(_) => {
+            // Remove only the links we made; the originals are untouched.
+            for e in std::fs::read_dir(&dest).at(&dest)?.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+            (InstallMode::Referenced, Some(found.root.clone()))
+        }
+    };
+    write_json(
+        &dest.join(ENGINE_JSON),
+        &EngineJson {
+            engine: EngineId::LlamaCpp,
+            version: found.version.clone(),
+            backend: found.backend,
+            commit: found.commit.clone(),
+            mode,
+            external_dir: external,
+            imported_from: Some(found.root.clone()),
+            created_at: utc_iso(std::time::SystemTime::now()),
+            source: None,
+        },
+    )?;
+    installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: "llama.cpp".into() })
+}
+
+/// Downloads the pinned assets for `build`, checks each SHA-256, unpacks them into one folder.
+pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {
+    if build.engine != EngineId::LlamaCpp {
+        return Err(Error::Unsupported(format!("{} is not a llama.cpp build", build.engine)));
+    }
+    if build.version != catalog::RELEASE {
+        return Err(Error::Unsupported(format!(
+            "only the pinned llama.cpp release {} can be installed (asked for {})",
+            catalog::RELEASE, build.version
+        )));
+    }
+    let dest = lib.build_dir(EngineId::LlamaCpp, &build.dir_name());
+    if let Some(done) = installed_from(&dest) {
+        return Ok(done);
+    }
+    let budget = lib.budget()?;
+    if let Some(b) = &budget {
+        // the zips and what they unpack to (binaries compress about 2:1; the unpacking asks again, exactly)
+        let zips: u64 = catalog::assets(build.backend).iter().map(|a| a.size).sum();
+        b.check(&format!("install llama.cpp {}", build.dir_name()), zips.saturating_mul(3))?;
+    }
+    let staging = dest.with_extension("installing");
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging).at(&staging)?;
+    }
+    std::fs::create_dir_all(&staging).at(&staging)?;
+    for a in catalog::assets(build.backend) {
+        let zip_path = lib.downloads_dir().join(a.file);
+        dl.download(
+            &DownloadRequest { urls: vec![a.url()], dest: zip_path.clone(), expected_sha256: a.sha256.into(), expected_size: a.size },
+            sink,
+        )?;
+        sink.event(ProgressEvent { task: format!("unpack {}", a.file), done_bytes: 0, total_bytes: None, message: None });
+        if let Err(e) = unzip(&zip_path, &staging, budget.as_ref()) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    }
+    if !staging.join(SERVER_EXE).is_file() {
+        return Err(Error::Archive { archive: staging, reason: format!("no {SERVER_EXE} in the downloaded files") });
+    }
+    let commit = read_version(&staging.join(SERVER_EXE)).and_then(|(_, c)| c);
+    write_json(
+        &staging.join(ENGINE_JSON),
+        &EngineJson {
+            engine: EngineId::LlamaCpp,
+            version: build.version.clone(),
+            backend: build.backend,
+            commit,
+            mode: InstallMode::Downloaded,
+            external_dir: None,
+            imported_from: None,
+            created_at: utc_iso(std::time::SystemTime::now()),
+            source: None,
+        },
+    )?;
+    crate::fsretry::rename(&staging, &dest).at(&dest)?;
+    installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: "llama.cpp".into() })
+}
+
+/// Writes `engine.json` into an unpacked, already checked build folder and renames it to its final
+/// name. Used by updates, after the new build passed its start-up test.
+pub(crate) fn finalize_download(
+    staging: &Path,
+    dest: &Path,
+    build: &BuildRef,
+    commit: Option<String>,
+    mut source: Provenance,
+) -> Result<InstalledBuild> {
+    source.files = hash_tree(staging)?;
+    write_json(
+        &staging.join(ENGINE_JSON),
+        &EngineJson {
+            engine: EngineId::LlamaCpp,
+            version: build.version.clone(),
+            backend: build.backend,
+            commit,
+            mode: InstallMode::Downloaded,
+            external_dir: None,
+            imported_from: None,
+            created_at: utc_iso(std::time::SystemTime::now()),
+            source: Some(source),
+        },
+    )?;
+    crate::fsretry::rename(staging, dest).at(dest)?;
+    installed_from(dest).ok_or_else(|| Error::NoBuild { engine: "llama.cpp".into() })
+}
+
+/// Every file below `dir` (except the install record itself), sorted by path.
+pub(crate) fn hash_tree(dir: &Path) -> Result<Vec<FileRecord>> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<FileRecord>) -> Result<()> {
+        for e in std::fs::read_dir(dir).at(dir)?.flatten() {
+            let p = e.path();
+            let ft = e.file_type().at(&p)?;
+            if ft.is_dir() {
+                walk(root, &p, out)?;
+            } else if ft.is_file() {
+                let rel = p.strip_prefix(root).unwrap_or(&p).components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+                if rel == ENGINE_JSON {
+                    continue;
+                }
+                let size = e.metadata().at(&p)?.len();
+                out.push(FileRecord { path: rel, size, sha256: crate::download::sha256_file(&p)? });
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out)?;
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// May an update switch to the build already in `dir` instead of downloading it again?
+///
+/// Only a build that an update of this program installed from a checksum Plinth could trust, for the same
+/// release, whose files are still exactly the ones recorded. `assets` are the new release's files:
+/// (name, size, the SHA-256 when it is a trusted one). `Err` is a sentence ending in a full stop.
+pub(crate) fn check_reusable(dir: &Path, release: &str, assets: &[(String, u64, Option<String>)]) -> std::result::Result<(), String> {
+    let j: EngineJson = std::fs::read(dir.join(ENGINE_JSON))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| "its install record cannot be read.".to_string())?;
+    if j.mode != InstallMode::Downloaded {
+        return Err("it was not installed by an update (it was imported or linked by hand).".into());
+    }
+    let src = j.source.ok_or_else(|| "it has no record of the verified release it came from.".to_string())?;
+    if src.release != release {
+        return Err(format!("its record says it came from release {}, not {release}.", src.release));
+    }
+    if let Some(a) = src.assets.iter().find(|a| !a.trust.is_some_and(|t| t.is_trusted())) {
+        return Err(format!("the checksum of {} was vouched for only by a download mirror.", a.name));
+    }
+    let mut names: Vec<&str> = src.assets.iter().map(|a| a.name.as_str()).collect();
+    let mut want: Vec<&str> = assets.iter().map(|a| a.0.as_str()).collect();
+    names.sort_unstable();
+    want.sort_unstable();
+    if names != want {
+        return Err("its record lists other files than this release has.".into());
+    }
+    for (name, size, sha) in assets {
+        let rec = src.assets.iter().find(|a| &a.name == name).expect("same names");
+        if rec.size != *size || sha.as_deref().is_some_and(|s| !s.eq_ignore_ascii_case(&rec.sha256)) {
+            return Err(format!("the recorded size or checksum of {name} is not the one this release has."));
+        }
+    }
+    if src.files.is_empty() {
+        return Err("its record has no list of files to check them against.".into());
+    }
+    let now = hash_tree(dir).map_err(|e| format!("its files could not be read ({e})."))?;
+    if now != src.files {
+        let changed = src.files.iter().find(|r| !now.contains(r)).map(|r| r.path.clone()).or_else(|| now.iter().find(|r| !src.files.contains(r)).map(|r| r.path.clone())).unwrap_or_default();
+        return Err(format!("its files are not the ones that were installed ({changed} differs, is missing or was added)."));
+    }
+    Ok(())
+}
+
+/// Unpacks a zip. With a `budget` (`PLINTH_MAX_NEW_BYTES`) the unpacked size is asked for first,
+/// every write is counted and the unpacking stops when the budget is gone; on any error the
+/// counted bytes are given back (the caller removes the staging folder).
+pub(crate) fn unzip(archive: &Path, dest: &Path, budget: Option<&plinth_runtime::budget::Budget>) -> Result<()> {
+    let bad = |reason: String| Error::Archive { archive: archive.to_path_buf(), reason };
+    let mut z = zip::ZipArchive::new(File::open(archive).at(archive)?).map_err(|e| bad(e.to_string()))?;
+    let tally = match budget {
+        Some(b) => {
+            let planned: u64 = (0..z.len()).filter_map(|i| z.by_index_raw(i).ok().filter(|f| !f.is_dir()).map(|f| f.size())).sum();
+            Some(b.begin(&format!("unpack {}", archive.file_name().unwrap_or_default().to_string_lossy()), planned)?)
+        }
+        None => None,
+    };
+    let result = (|| -> Result<()> {
+    let mut buf = vec![0u8; 1 << 20];
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).map_err(|e| bad(e.to_string()))?;
+        // enclosed_name rejects absolute paths and `..` (zip-slip)
+        let Some(rel) = f.enclosed_name() else {
+            return Err(bad(format!("entry {:?} points outside the target folder", f.name())));
+        };
+        let out = dest.join(rel);
+        if f.is_dir() {
+            std::fs::create_dir_all(&out).at(&out)?;
+            continue;
+        }
+        if let Some(p) = out.parent() {
+            std::fs::create_dir_all(p).at(p)?;
+        }
+        let mut o = File::create(&out).at(&out)?;
+        loop {
+            let n = f.read(&mut buf).at(&out)?;
+            if n == 0 {
+                break;
+            }
+            o.write_all(&buf[..n]).at(&out)?;
+            if let Some(t) = &tally {
+                t.wrote(n as u64)?;
+            }
+        }
+        o.flush().at(&out)?;
+    }
+    Ok(())
+    })();
+    if result.is_err() {
+        if let Some(t) = &tally {
+            t.refund();
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_version_banner() {
+        let t = "version: 1.1.0-dev (build 12971, commit b9fcf77a4)\nbuilt with Clang";
+        assert_eq!(parse_version(t), Some(("b12971".into(), Some("b9fcf77a4".into()))));
+        assert_eq!(parse_version("nothing here"), None);
+    }
+
+    #[test]
+    fn backend_from_files() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(backend_of(d.path()), Backend::Cpu);
+        std::fs::write(d.path().join("ggml-cuda.dll"), b"x").unwrap();
+        std::fs::write(d.path().join("cudart64_12.dll"), b"x").unwrap();
+        assert_eq!(backend_of(d.path()), Backend::Cuda12);
+        std::fs::write(d.path().join("cublas64_13.dll"), b"x").unwrap();
+        assert_eq!(backend_of(d.path()), Backend::Cuda13);
+    }
+
+    fn fake_found(dir: &Path) -> FoundBuild {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(SERVER_EXE), b"exe").unwrap();
+        std::fs::write(dir.join("ggml.dll"), b"dll").unwrap();
+        FoundBuild {
+            engine: EngineId::LlamaCpp,
+            version: "b1".into(),
+            backend: Backend::Cpu,
+            root: dir.to_path_buf(),
+            server_exe: dir.join(SERVER_EXE),
+            commit: Some("abc".into()),
+            origin: "test".into(),
+            size_bytes: 6,
+            components: Default::default(),
+        }
+    }
+
+    #[test]
+    fn import_hardlinks_and_leaves_source_untouched() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        let found = fake_found(&src);
+        let lib = Library::new(t.path().join("lib"));
+        let b = import(&lib, &found, &crate::adapter::NoProgress).unwrap();
+        assert_eq!(b.mode, InstallMode::Hardlinked);
+        assert!(b.server_exe.is_file());
+        assert_eq!(std::fs::read(b.root.join("ggml.dll")).unwrap(), b"dll");
+        // the source folder still holds exactly its two files
+        assert_eq!(std::fs::read_dir(&src).unwrap().count(), 2);
+        // second import is a no-op that returns the same build
+        let again = import(&lib, &found, &crate::adapter::NoProgress).unwrap();
+        assert_eq!(again.root, b.root);
+        assert_eq!(installed(&lib).len(), 1);
+    }
+
+    #[test]
+    fn unzip_rejects_path_traversal() {
+        let t = tempfile::tempdir().unwrap();
+        let zp = t.path().join("a.zip");
+        {
+            let mut w = zip::ZipWriter::new(File::create(&zp).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            w.start_file("../evil.txt", o).unwrap();
+            w.write_all(b"x").unwrap();
+            w.finish().unwrap();
+        }
+        let dest = t.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        assert!(matches!(unzip(&zp, &dest, None), Err(Error::Archive { .. })));
+        assert!(!t.path().join("evil.txt").exists());
+    }
+
+    #[test]
+    fn unzip_extracts_flat_files() {
+        let t = tempfile::tempdir().unwrap();
+        let zp = t.path().join("a.zip");
+        {
+            let mut w = zip::ZipWriter::new(File::create(&zp).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            w.start_file("llama-server.exe", o).unwrap();
+            w.write_all(b"x").unwrap();
+            w.finish().unwrap();
+        }
+        let dest = t.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        unzip(&zp, &dest, None).unwrap();
+        assert!(dest.join("llama-server.exe").is_file());
+    }
+
+    #[test]
+    fn unzip_asks_the_disk_budget_first_and_counts_what_it_writes() {
+        let t = tempfile::tempdir().unwrap();
+        let zp = t.path().join("a.zip");
+        {
+            let mut w = zip::ZipWriter::new(File::create(&zp).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            w.start_file("llama-server.exe", o).unwrap();
+            w.write_all(&[9u8; 2000]).unwrap();
+            w.finish().unwrap();
+        }
+        let dest = t.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let small = plinth_runtime::budget::Budget::new(t.path(), 1000);
+        let e = unzip(&zp, &dest, Some(&small)).unwrap_err();
+        assert!(e.to_string().contains("Disk budget"), "{e}");
+        assert!(!dest.join("llama-server.exe").exists());
+        assert_eq!(small.used().unwrap(), 0);
+
+        let big = plinth_runtime::budget::Budget::new(t.path(), 5000);
+        unzip(&zp, &dest, Some(&big)).unwrap();
+        assert_eq!(big.used().unwrap(), 2000);
+    }
+}

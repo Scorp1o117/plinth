@@ -1,0 +1,3 @@
+PASS  plan for polystrata on local/Qwen4-35B-A3B-abliterated-UD-GGUF  
+PASS  no conversion needed: the adopted artifacts are ready  write 0, derived undefined
+FAIL  run completed without an exception  Error: free RAM below 6 GB

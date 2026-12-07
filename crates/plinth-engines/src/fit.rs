@@ -1,0 +1,946 @@
+//! Does this model fit in the memory that is free right now?
+//!
+//! The resource check behind auto-load (a request names a model that is not running) and behind the
+//! "can I load this?" question of a UI. It uses the same estimator as the model hub
+//! ([`plinth_hub::estimate`]), fed with the real files on disk and the launch the adapter would make:
+//! the engine's context and offload choice, the vision projector, a draft model, MTP blocks.
+//!
+//! Nothing here starts a process, changes a file or unloads a model. The answer is a [`FitReport`];
+//! when `fits` is false, `code` is a stable machine name and `message` says it in words.
+//!
+//! Error codes: `not_enough_vram`, `not_enough_ram`, `ram_floor` (PolyStrata needs a fixed amount of free
+//! RAM), `needs_preparation` (the engine would have to convert files first), `estimate_unavailable` (the
+//! model file cannot be read), `engine_unavailable` (the adapter cannot plan the launch, for example no
+//! build is installed).
+//!
+//! What the numbers are: free video memory (NVML) and free RAM (the OS) now, against the estimate with
+//! headroom ([`VRAM_HEADROOM_BYTES`], [`RAM_HEADROOM_BYTES`]). Free RAM that cannot be read passes with a
+//! note. The estimate for plain llama.cpp models is calibrated; the figures for the projector, draft and
+//! MTP blocks and for the Strata family are not measured, and the notes say so.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use plinth_core::msg::Code;
+use plinth_hub::compat::LlamaCppBuild;
+use plinth_hub::estimate::{
+    overhead_for, Estimator, ExtraCost, ExtraModel, Hardware, KvType, ModelShape, Offload, WeightProfile,
+};
+use plinth_hub::gguf::{parse_header, GgufHeader, ParseOutcome};
+use plinth_hub::probe::offload_label;
+use serde::Serialize;
+
+use crate::adapter::EngineAdapter;
+use crate::devices::GpuBinding;
+use crate::hardware::HardwareFacts;
+use crate::llama_cpp::{resolve_parts, CpuMoe, Offload as LlamaOffload};
+use crate::types::{Backend, EngineId, LaunchOptions, ModelFiles, PresetId};
+use crate::vision;
+
+/// PolyStrata maps its 11.5 GB per-layer embedding table into memory, so about this much RAM must be free before
+/// it starts (the owner's figure). The desktop has the same constant for its own check
+/// (`plinth-desktop/src/real/qeng.rs`); Strata and Basalt have no such figure.
+pub const POLYSTRATA_FREE_RAM_BYTES: u64 = 12_000_000_000;
+/// Video memory kept free on top of the estimate (display, other programs).
+pub const VRAM_HEADROOM_BYTES: u64 = 256 << 20;
+/// RAM kept free on top of the estimate.
+pub const RAM_HEADROOM_BYTES: u64 = 1 << 30;
+
+const MIB: u64 = 1 << 20;
+const HEADER_START: u64 = 8 * MIB;
+const HEADER_CAP: u64 = 512 * MIB;
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct FitReport {
+    pub fits: bool,
+    /// Stable machine name of the refusal; `None` when it fits.
+    pub code: Option<String>,
+    /// One English sentence for logs, the CLI and API clients, whether it fits or not.
+    pub message: String,
+    /// The parameters of `code` (`plinth_core::msg`): what the UI needs to word the refusal in its own language.
+    pub params: serde_json::Map<String, serde_json::Value>,
+    pub engine: EngineId,
+    /// False when no estimate could be made (the figures are then 0 and `notes` says why).
+    pub estimated: bool,
+    pub context: Option<u32>,
+    /// Where the weights go, in words ("fully on the GPU", "CPU only", ...).
+    pub offload: Option<String>,
+    pub need_vram_bytes: u64,
+    pub need_ram_bytes: u64,
+    pub free_vram_bytes: Option<u64>,
+    pub free_ram_bytes: Option<u64>,
+    /// What the projector, draft model and MTP blocks add.
+    pub extras: Vec<ExtraCost>,
+    pub notes: Vec<String>,
+    /// Auto-load only: the estimate settled on the processor plan for a start that would otherwise use the card. The
+    /// launch must then keep everything off the card (`LaunchOptions::force_cpu`), so the plan that was approved is the
+    /// plan that runs.
+    pub cpu_fallback: bool,
+}
+
+impl FitReport {
+    /// Adds a parameter of the code.
+    pub fn with(mut self, name: &str, value: impl Into<serde_json::Value>) -> Self {
+        self.params.insert(name.into(), value.into());
+        self
+    }
+
+    /// A report that says no, with a code and a sentence.
+    pub fn refuse(engine: EngineId, code: Code, message: impl Into<String>) -> Self {
+        FitReport {
+            fits: false,
+            code: Some(code.as_str().into()),
+            message: message.into(),
+            params: serde_json::Map::new(),
+            engine,
+            estimated: false,
+            context: None,
+            offload: None,
+            need_vram_bytes: 0,
+            need_ram_bytes: 0,
+            free_vram_bytes: None,
+            free_ram_bytes: None,
+            extras: vec![],
+            notes: vec![],
+            cpu_fallback: false,
+        }
+    }
+}
+
+/// The adapter's own plan first (so a missing build, a missing draft file or a conversion that has not run yet is
+/// reported as such), then [`estimate`] for the build the plan chose.
+pub fn check(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOptions, preset: PresetId, hw: &HardwareFacts) -> FitReport {
+    check_mode(adapter, model, opts, preset, hw, false)
+}
+
+/// [`check`] for a start nobody is watching (auto-load): a GPU start must be tied to the card whose free memory was
+/// read ([`GpuBinding`]), and when the estimate settles on the processor plan the report says so (`cpu_fallback`) and
+/// the start has to run with no part on the card.
+pub fn check_auto(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOptions, preset: PresetId, hw: &HardwareFacts) -> FitReport {
+    check_mode(adapter, model, opts, preset, hw, true)
+}
+
+fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOptions, preset: PresetId, hw: &HardwareFacts, auto: bool) -> FitReport {
+    let engine = adapter.id();
+    let plan = match adapter.plan(model, opts) {
+        Ok(p) => p,
+        Err(e) => return FitReport::refuse(engine, Code::EngineUnavailable, e.to_string()).with("detail", e.to_string()),
+    };
+    let derived_not_ready = plan.derived.as_ref().is_some_and(|d| d.state != "ready");
+    if plan.extra_disk_bytes > 0 || derived_not_ready {
+        let mut r = FitReport::refuse(
+            engine,
+            Code::NeedsPreparation,
+            "This model has to be prepared for this engine first (a conversion that takes time and disk space), so it cannot be loaded by a request. Load it once from the models page.",
+        );
+        r.notes = plan.warnings;
+        return r;
+    }
+    let binding = if hw.launch_gpu_index().is_some() { adapter.gpu_binding(&plan.build, hw) } else { GpuBinding::Unneeded };
+    let mut r = estimate_with(engine, model, opts, preset, plan.build.build.backend, hw, &Mode { auto, binding });
+    for w in plan.warnings {
+        if !r.notes.contains(&w) {
+            r.notes.push(w);
+        }
+    }
+    r
+}
+
+/// The estimate for a launch, without asking an adapter. `engine` picks the overhead table and decides whether
+/// a vision projector is looked for (only llama.cpp takes one).
+pub fn estimate(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions, preset: PresetId, backend: Backend, hw: &HardwareFacts) -> FitReport {
+    estimate_with(engine, model, opts, preset, backend, hw, &Mode::default())
+}
+
+/// How strict an estimate is: `auto` for a start nobody watches, and what the start is tied to.
+#[derive(Debug, Clone)]
+pub struct Mode {
+    pub auto: bool,
+    pub binding: GpuBinding,
+}
+
+impl Default for Mode {
+    fn default() -> Self {
+        Mode { auto: false, binding: GpuBinding::Unneeded }
+    }
+}
+
+/// [`estimate`] with its [`Mode`].
+pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions, preset: PresetId, backend: Backend, hw: &HardwareFacts, mode: &Mode) -> FitReport {
+    let mut notes: Vec<String> = Vec::new();
+    let llama = engine == EngineId::LlamaCpp;
+
+    // The launch the engine will make: context and offload.
+    let resolved = resolve_parts(model, opts, backend, preset, hw);
+    notes.extend(resolved.notes.iter().cloned());
+
+    let parsed = match read_model(model) {
+        Ok(p) => p,
+        Err(why) => {
+            if llama {
+                return FitReport::refuse(engine, Code::EstimateUnavailable, format!("The model file cannot be read for an estimate: {why}")).with("detail", why);
+            }
+            // Other engines can take model packs that are not GGUF; the estimate does not apply to them. The graphics
+            // card is still needed to run them, so its free memory has to be readable.
+            notes.push(format!("No memory estimate could be made ({why})."));
+            let mut r = unestimated(engine, hw, &resolved.context, notes);
+            if let Some(message) = gpu_refusal(hw, launch_uses_gpu(engine, backend, opts, false)) {
+                refuse_vram_unreadable(&mut r, message);
+            }
+            return r;
+        }
+    };
+    let ModelBasis { shape, weights, first } = parsed;
+
+    let gpu = hw.primary_gpu();
+    let cpu_only = gpu.is_none() || backend == Backend::Cpu;
+    let est_hw = Hardware {
+        gpu_name: gpu.map(|g| g.name.clone()),
+        vram_bytes: if cpu_only { 0 } else { gpu.map_or(0, |g| g.vram_total_mib * MIB) },
+        ram_bytes: hw.ram_total_bytes,
+        compute_capability: gpu.and_then(|g| g.compute_capability),
+        free_disk_bytes: None,
+    };
+
+    let mut est = Estimator::new(&shape, &weights, &est_hw);
+    if llama {
+        notes.push("The estimate is calibrated for plain llama.cpp models.".into());
+    } else {
+        est.overhead = overhead_for("strata");
+        notes.push(format!("The memory figures for {} are not measured; they use the Strata defaults.", engine.as_str()));
+    }
+    est.kv = KvType::F16;
+
+    // Second models loaded next to the main one.
+    let mut mmproj_used = false;
+    if llama {
+        let v = vision::resolve(&model.shards[0], opts.mmproj.as_ref());
+        notes.extend(v.warnings.iter().cloned());
+        if let Some(file) = &v.file {
+            mmproj_used = true;
+            match std::fs::metadata(file) {
+                Ok(m) => est.extras.push(ExtraModel::mmproj(label_of(file), m.len())),
+                Err(e) => notes.push(format!("The vision projector {} could not be measured: {e}", file.display())),
+            }
+        }
+        if let Some(path) = &opts.draft_model {
+            match read_single(path) {
+                Ok((h, size)) => {
+                    let traits = LlamaCppBuild::pinned().traits(h.architecture().unwrap_or(""));
+                    match ModelShape::from_gguf(&h, &traits) {
+                        Ok(s) => est.extras.push(ExtraModel::draft(label_of(path), &s, size)),
+                        Err(e) => {
+                            return FitReport::refuse(engine, Code::EstimateUnavailable, format!("The draft model {} cannot be sized: {e}", path.display()))
+                                .with("detail", format!("{}: {e}", path.display()));
+                        }
+                    }
+                }
+                Err(why) => {
+                    return FitReport::refuse(engine, Code::EstimateUnavailable, format!("The draft model {} cannot be read: {why}", path.display()))
+                        .with("detail", format!("{}: {why}", path.display()));
+                }
+            }
+        }
+        if opts.mtp {
+            match mtp_extra(&first, &shape, &weights, model) {
+                Some(x) => est.extras.push(x),
+                None => notes.push("MTP was asked for but the model file has no multi-token-prediction blocks.".into()),
+            }
+        }
+    }
+
+    let ctx = u64::from(resolved.context);
+    let offload = hub_offload(&resolved.offload, &shape, &est, ctx, cpu_only);
+    let plan = est.plan_for(ctx, offload);
+
+    // Only a real reading counts as free video memory. A card that does not report it is not assumed to have 90% of
+    // its total free: that guess let a start go ahead on a card another program had filled.
+    let free_vram = if cpu_only { None } else { gpu.and_then(|g| g.vram_free_mib).map(|f| f * MIB) };
+    // A GPU build (or a GPU offload) needs the free video memory of the device it will use. Whether the launch
+    // needs the card is decided from the arguments it will be given (`launch_uses_gpu`), not from the plan the
+    // estimator picked: with no reading of the free memory, llama.cpp is left to decide how much goes on the card, and
+    // the estimator's own best plan may then be a CPU one although the launch is not. When there is no reading for the
+    // card, or the hardware data names no card at all although the build is a GPU build, or there are several cards and
+    // nothing tells which one the engine takes, nothing can be compared: the start is refused instead of skipping the
+    // comparison.
+    let mut needs_gpu = launch_uses_gpu(engine, backend, opts, mmproj_used);
+    // The estimate settled on the processor plan, but this start does not force that. A person starting it from the
+    // desktop keeps the free memory check. A start nobody watches is made to match the estimate instead: it runs with
+    // no part on the card, so there is no card to read and nothing else to compare.
+    let mut cpu_fallback = false;
+    if needs_gpu && matches!(offload, Offload::CpuOnly) {
+        if mode.auto && gpu.is_some() {
+            cpu_fallback = true;
+            needs_gpu = false;
+            notes.push("The memory estimate settled on running on the processor, so this start runs with nothing on the graphics card.".into());
+        } else {
+            notes.push("The memory estimate settled on running on the processor, but this start does not force that, so the engine may still use the graphics card and its free memory is checked.".into());
+        }
+    }
+    let free_ram = hw.ram_free_bytes;
+    let mut report = FitReport {
+        fits: true,
+        code: None,
+        message: String::new(),
+        params: serde_json::Map::new(),
+        engine,
+        estimated: true,
+        context: Some(resolved.context),
+        offload: Some(offload_label(&plan.offload)),
+        need_vram_bytes: plan.vram_bytes,
+        need_ram_bytes: plan.ram_bytes,
+        free_vram_bytes: free_vram,
+        free_ram_bytes: free_ram,
+        extras: plan.extras.clone(),
+        notes,
+        cpu_fallback,
+    };
+    if needs_gpu {
+        if let Some(message) = gpu_refusal(hw, true) {
+            refuse_vram_unreadable(&mut report, message);
+            return report;
+        }
+        // The card whose memory was read has to be the device the engine will run on.
+        if let GpuBinding::Unmappable(why) = &mode.binding {
+            if mode.auto {
+                refuse_vram_unreadable(&mut report, why.clone());
+                return report;
+            }
+            report.notes.push(why.clone());
+        }
+    }
+    if free_ram.is_none() {
+        report.notes.push("Free RAM could not be read, so RAM is not checked.".into());
+    }
+    judge(&mut report, engine, needs_gpu);
+    report
+}
+
+/// Whether the launch will use the graphics card, from the arguments it will be given and not from the plan the
+/// estimator picked. Only a start that is certain to stay on the processor is exempt: a CPU build, or llama.cpp with
+/// `-ngl 0` and nothing else that touches the card (no `--cpu-moe`/`--n-cpu-moe`, which presuppose offload, no draft
+/// model, which gets `-ngld 99`, and no vision projector, which the engine loads on the card). Every other launch
+/// either offloads or leaves the choice to the engine. Of the other engines every build but the CPU one runs on the card.
+fn launch_uses_gpu(engine: EngineId, backend: Backend, opts: &LaunchOptions, mmproj_used: bool) -> bool {
+    if backend == Backend::Cpu {
+        return false;
+    }
+    if engine == EngineId::LlamaCpp {
+        let certainly_cpu = opts.gpu_layers == Some(0) && opts.n_cpu_moe.is_none() && opts.draft_model.is_none() && !mmproj_used;
+        return !certainly_cpu;
+    }
+    true
+}
+
+/// Why a start that needs the graphics card cannot be compared with its free memory, or `None` when it can: one card
+/// is there and reports what is free.
+fn gpu_refusal(hw: &HardwareFacts, needs_gpu: bool) -> Option<String> {
+    if !needs_gpu {
+        return None;
+    }
+    let Some(gpu) = hw.primary_gpu() else {
+        return Some("Plinth found no graphics card to read free video memory from, so it will not start a model that needs one.".into());
+    };
+    if hw.several_gpus() {
+        return Some(format!(
+            "This PC has {} graphics cards and Plinth cannot tell for sure which one the engine will use, so it will not compare the model with the free memory of one of them and will not start it by itself.",
+            hw.gpus.len()
+        ));
+    }
+    if gpu.vram_free_mib.is_none() {
+        return Some(format!("Plinth could not read how much video memory is free on {}, so it will not start a model that needs the graphics card.", gpu.name));
+    }
+    None
+}
+
+fn refuse_vram_unreadable(r: &mut FitReport, message: String) {
+    r.fits = false;
+    r.code = Some(Code::VramUnreadable.as_str().into());
+    r.message = message;
+}
+
+/// `needed` and `available`, in bytes.
+fn fit_params(needed: u64, available: u64) -> serde_json::Map<String, serde_json::Value> {
+    let mut m = serde_json::Map::new();
+    m.insert("needed".into(), needed.into());
+    m.insert("available".into(), available.into());
+    m
+}
+
+/// The free RAM an engine needs before it may start at all, whatever the model: PolyStrata maps a table of
+/// about 11.5 GB; the other engines have no fixed floor.
+pub fn ram_floor(engine: EngineId) -> Option<u64> {
+    (engine == EngineId::Polystrata).then_some(POLYSTRATA_FREE_RAM_BYTES)
+}
+
+/// Applies the free-memory comparison and the engine's own floor to a filled report.
+/// `needs_gpu`: the start uses the card, so the comparison with its free memory always runs. A report with no video memory
+/// need for such a start has no GPU estimate and is refused, not passed because zero is below any free memory.
+fn judge(r: &mut FitReport, engine: EngineId, needs_gpu: bool) {
+    let gib = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+    if needs_gpu && r.free_vram_bytes.is_some() && r.need_vram_bytes == 0 {
+        r.fits = false;
+        r.code = Some(Code::EstimateUnavailable.as_str().into());
+        r.message = "Plinth has no estimate of the video memory this start needs on the graphics card, so it cannot compare it with what is free.".into();
+        return;
+    }
+    if let (Some(free), true) = (r.free_vram_bytes, r.need_vram_bytes > 0) {
+        if r.need_vram_bytes + VRAM_HEADROOM_BYTES > free {
+            r.fits = false;
+            r.code = Some(Code::NotEnoughVram.as_str().into());
+            r.params = fit_params(r.need_vram_bytes, free);
+            r.message = format!(
+                "The model needs about {} of video memory and only {} is free.",
+                gib(r.need_vram_bytes),
+                gib(free)
+            );
+            return;
+        }
+    }
+    if let Some(free) = r.free_ram_bytes {
+        if engine == EngineId::Polystrata && free < POLYSTRATA_FREE_RAM_BYTES {
+            r.fits = false;
+            r.code = Some(Code::RamFloor.as_str().into());
+            r.params = fit_params(POLYSTRATA_FREE_RAM_BYTES, free);
+            r.message = format!(
+                "PolyStrata needs {} of free RAM to start and only {} is free.",
+                gib(POLYSTRATA_FREE_RAM_BYTES),
+                gib(free)
+            );
+            return;
+        }
+        if r.need_ram_bytes + RAM_HEADROOM_BYTES > free {
+            r.fits = false;
+            r.code = Some(Code::NotEnoughRam.as_str().into());
+            r.params = fit_params(r.need_ram_bytes, free);
+            r.message = format!("The model needs about {} of RAM and only {} is free.", gib(r.need_ram_bytes), gib(free));
+            return;
+        }
+    }
+    r.message = format!(
+        "Fits: about {} of video memory and {} of RAM.",
+        gib(r.need_vram_bytes),
+        gib(r.need_ram_bytes)
+    );
+}
+
+/// A report for a model that could not be estimated: only the engine floor applies.
+fn unestimated(engine: EngineId, hw: &HardwareFacts, context: &u32, notes: Vec<String>) -> FitReport {
+    let mut r = FitReport {
+        fits: true,
+        code: None,
+        message: String::new(),
+        params: serde_json::Map::new(),
+        engine,
+        estimated: false,
+        context: Some(*context),
+        offload: None,
+        need_vram_bytes: 0,
+        need_ram_bytes: 0,
+        free_vram_bytes: hw.primary_gpu().and_then(|g| g.vram_free_mib).map(|f| f * MIB),
+        free_ram_bytes: hw.ram_free_bytes,
+        extras: vec![],
+        notes,
+        cpu_fallback: false,
+    };
+    judge(&mut r, engine, false);
+    if r.fits {
+        r.message = "No estimate for this model; only the engine's own limits were checked.".into();
+    }
+    r
+}
+
+fn label_of(p: &Path) -> String {
+    p.file_name().and_then(|n| n.to_str()).unwrap_or("model").to_string()
+}
+
+struct ModelBasis {
+    shape: ModelShape,
+    weights: WeightProfile,
+    /// Header of the first shard.
+    first: GgufHeader,
+}
+
+fn read_model(model: &ModelFiles) -> Result<ModelBasis, String> {
+    let mut headers = Vec::new();
+    for s in &model.shards {
+        headers.push(read_header(s)?.0);
+    }
+    let first = headers.first().ok_or("the model has no files")?.clone();
+    let arch = first.architecture().ok_or("the file does not name an architecture")?.to_string();
+    let traits = LlamaCppBuild::pinned().traits(&arch);
+    let shape = ModelShape::from_gguf(&first, &traits).map_err(|e| e.to_string())?;
+    let tensors: Vec<_> = headers.iter().flat_map(|h| h.tensors.iter().cloned()).collect();
+    let complete = headers.iter().all(|h| !h.partial);
+    let weights = WeightProfile::from_tensors(&tensors, shape.n_layer, model.total_bytes, complete);
+    Ok(ModelBasis { shape, weights, first })
+}
+
+/// One GGUF file: its header and its size.
+fn read_single(path: &Path) -> Result<(GgufHeader, u64), String> {
+    read_header(path)
+}
+
+/// Reads the header of a GGUF file from a growing prefix of it. Returns the header and the file size.
+fn read_header(path: &Path) -> Result<(GgufHeader, u64), String> {
+    let size = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+    let mut want = HEADER_START;
+    loop {
+        let n = want.min(size);
+        let mut buf = vec![0u8; n as usize];
+        File::open(path)
+            .and_then(|mut f| f.read_exact(&mut buf))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        match parse_header(&buf, Some(size)).map_err(|e| format!("{}: {e}", path.display()))? {
+            ParseOutcome::Done(h) => return Ok((h, size)),
+            ParseOutcome::NeedMore(m) => {
+                if n >= size || want >= HEADER_CAP {
+                    return Err(format!("{}: the header is longer than the file or than {} MiB", path.display(), HEADER_CAP / MIB));
+                }
+                want = m.max(want * 2).min(HEADER_CAP);
+            }
+        }
+    }
+}
+
+/// The MTP blocks of the main model (tensors `blk.N.*` with N at or past the run layers).
+fn mtp_extra(first: &GgufHeader, shape: &ModelShape, _weights: &WeightProfile, model: &ModelFiles) -> Option<ExtraModel> {
+    // The blocks may sit in a later shard, so the tensor tables of every shard count.
+    let mut merged = first.clone();
+    for s in model.shards.iter().skip(1) {
+        if let Ok((h, _)) = read_header(s) {
+            merged.tensors.extend(h.tensors);
+        }
+    }
+    ExtraModel::mtp_from_header(&merged, shape)
+}
+
+/// Maps what llama.cpp will do onto the estimator's offload modes.
+fn hub_offload(o: &LlamaOffload, shape: &ModelShape, est: &Estimator<'_>, ctx: u64, cpu_only: bool) -> Offload {
+    let n = shape.n_layer;
+    if cpu_only {
+        return Offload::CpuOnly;
+    }
+    match o {
+        LlamaOffload::CpuOnly => Offload::CpuOnly,
+        LlamaOffload::Explicit { cpu_moe: CpuMoe::FirstLayers(m), .. } => Offload::CpuMoe { cpu_moe_layers: (*m).min(n), total_layers: n },
+        LlamaOffload::Explicit { cpu_moe: CpuMoe::All, .. } => Offload::CpuMoe { cpu_moe_layers: n, total_layers: n },
+        LlamaOffload::Explicit { gpu_layers: Some(g), cpu_moe: CpuMoe::None } => {
+            if *g >= n {
+                Offload::FullGpu
+            } else {
+                Offload::GpuLayers { gpu_layers: *g, total_layers: n }
+            }
+        }
+        // llama.cpp fits what it can; the best plan the estimator finds is the closest reading.
+        LlamaOffload::Explicit { gpu_layers: None, cpu_moe: CpuMoe::None } => est.best_at(ctx).offload,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::{GpuFacts, GpuVendor};
+    use plinth_hub::gguf::builder::{GgufBuilder, V};
+    use std::path::PathBuf;
+
+    /// A small llama-shaped header: `layers` blocks, 512-wide, each with attention and feed-forward tensors of
+    /// F16, so the weights are about 3 MiB per layer.
+    fn llama(layers: u32) -> GgufBuilder {
+        let mut b = GgufBuilder::new()
+            .kv("general.architecture", V::Str("llama".into()))
+            .kv("llama.block_count", V::U32(layers))
+            .kv("llama.embedding_length", V::U32(512))
+            .kv("llama.attention.head_count", V::U32(8))
+            .kv("llama.attention.head_count_kv", V::U32(8))
+            .kv("llama.feed_forward_length", V::U32(1024))
+            .kv("llama.context_length", V::U32(8192))
+            .tensor("token_embd.weight", &[512, 1000], 1)
+            .tensor("output_norm.weight", &[512], 0);
+        for i in 0..layers {
+            b = b
+                .tensor(&format!("blk.{i}.attn_q.weight"), &[512, 512], 1)
+                .tensor(&format!("blk.{i}.attn_k.weight"), &[512, 512], 1)
+                .tensor(&format!("blk.{i}.attn_v.weight"), &[512, 512], 1)
+                .tensor(&format!("blk.{i}.ffn_up.weight"), &[512, 1024], 1);
+        }
+        b
+    }
+
+    fn write(dir: &Path, name: &str, b: &GgufBuilder) -> PathBuf {
+        let p = dir.join(name);
+        // A real header, with zero bytes standing in for the tensor data.
+        std::fs::write(&p, b.build(1024)).unwrap();
+        p
+    }
+
+    fn model(path: &Path) -> ModelFiles {
+        let size = std::fs::metadata(path).unwrap().len();
+        ModelFiles {
+            name: "m".into(),
+            shards: vec![path.to_path_buf()],
+            total_bytes: size,
+            facts: crate::gguf::GgufFacts {
+                architecture: Some("llama".into()),
+                block_count: Some(8),
+                embedding_length: Some(512),
+                head_count: Some(8),
+                head_count_kv: Some(8),
+                data_bytes: size,
+                ..Default::default()
+            },
+            companions: vec![],
+        }
+    }
+
+    fn hw(vram_free_mib: Option<u64>, ram_free: Option<u64>) -> HardwareFacts {
+        HardwareFacts {
+            gpus: vec![GpuFacts {
+                name: "Test GPU".into(),
+                vendor: GpuVendor::Nvidia,
+                vram_total_mib: 16384,
+                vram_free_mib,
+                compute_capability: Some((8, 9)),
+                driver_version: None,
+            }],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: ram_free,
+        }
+    }
+
+    fn run(m: &ModelFiles, o: &LaunchOptions, h: &HardwareFacts, backend: Backend, engine: EngineId) -> FitReport {
+        estimate(engine, m, o, PresetId::Balanced, backend, h)
+    }
+
+    #[test]
+    fn a_small_model_fits_a_roomy_pc() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let r = run(&m, &LaunchOptions::default(), &hw(Some(12000), Some(20 << 30)), Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(r.fits, "{r:?}");
+        assert!(r.estimated);
+        assert!(r.code.is_none());
+        assert!(r.need_vram_bytes > 0);
+        assert_eq!(r.context, Some(4096));
+        assert!(r.extras.is_empty());
+    }
+
+    #[test]
+    fn no_free_video_memory_refuses_with_a_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let o = LaunchOptions { gpu_layers: Some(99), ..Default::default() };
+        let r = run(&m, &o, &hw(Some(100), Some(20 << 30)), Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(!r.fits);
+        assert_eq!(r.code.as_deref(), Some("not_enough_vram"));
+        assert!(r.message.contains("video memory"));
+    }
+
+    #[test]
+    fn a_gpu_start_without_a_free_video_memory_reading_is_refused_with_its_own_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        // the card reports its total but not what is free: no "90% of the total" guess
+        let r = run(&m, &LaunchOptions::default(), &hw(None, Some(20 << 30)), Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(!r.fits, "{r:?}");
+        assert_eq!(r.code.as_deref(), Some("vram_unreadable"));
+        assert_eq!(r.free_vram_bytes, None);
+        // the hardware data names no card although a GPU build was chosen: the comparison is not skipped
+        let none = HardwareFacts { gpus: vec![], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) };
+        let r = run(&m, &LaunchOptions::default(), &none, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(r.code.as_deref(), Some("vram_unreadable"), "{r:?}");
+        // an explicit GPU offload needs the card as well
+        let o = LaunchOptions { gpu_layers: Some(99), ..Default::default() };
+        let r = run(&m, &o, &hw(None, Some(20 << 30)), Backend::Vulkan, EngineId::LlamaCpp);
+        assert_eq!(r.code.as_deref(), Some("vram_unreadable"), "{r:?}");
+        // a real reading that is low is the old refusal, a real one that is high fits
+        let low = run(&m, &o, &hw(Some(100), Some(20 << 30)), Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(low.code.as_deref(), Some("not_enough_vram"));
+        assert!(run(&m, &o, &hw(Some(12000), Some(20 << 30)), Backend::Cuda12, EngineId::LlamaCpp).fits);
+    }
+
+    #[test]
+    fn a_cpu_only_start_needs_no_video_memory_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let r = run(&m, &LaunchOptions::default(), &hw(None, Some(20 << 30)), Backend::Cpu, EngineId::LlamaCpp);
+        assert!(r.fits, "{r:?}");
+        assert_eq!(r.free_vram_bytes, None);
+        let none = HardwareFacts { gpus: vec![], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) };
+        assert!(run(&m, &LaunchOptions::default(), &none, Backend::Cpu, EngineId::LlamaCpp).fits);
+    }
+
+    #[test]
+    fn an_estimate_that_falls_back_to_the_processor_does_not_exempt_a_start_that_may_still_use_the_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        // a card too small for any plan: the estimator's best plan is the processor, but this start passes no -ngl, so
+        // the CUDA engine decides by itself and may still put layers on the card
+        let mut small = hw(None, Some(20 << 30));
+        small.gpus[0].vram_total_mib = 1;
+        let r = run(&m, &LaunchOptions::default(), &small, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(r.offload.as_deref(), Some("CPU only"), "the estimate did fall back: {r:?}");
+        assert!(!r.fits, "{r:?}");
+        assert_eq!(r.code.as_deref(), Some("vram_unreadable"));
+        assert!(r.notes.iter().any(|n| n.contains("does not force")), "{:?}", r.notes);
+        // with a real reading the comparison is made, and the plan that needs nothing from the card passes it
+        let mut read = hw(Some(100), Some(20 << 30));
+        read.gpus[0].vram_total_mib = 1;
+        assert_ne!(run(&m, &LaunchOptions::default(), &read, Backend::Cuda12, EngineId::LlamaCpp).code.as_deref(), Some("vram_unreadable"));
+    }
+
+    fn run_auto(m: &ModelFiles, o: &LaunchOptions, h: &HardwareFacts, backend: Backend, binding: GpuBinding) -> FitReport {
+        estimate_with(EngineId::LlamaCpp, m, o, PresetId::Balanced, backend, h, &Mode { auto: true, binding })
+    }
+
+    #[test]
+    fn auto_load_turns_a_processor_estimate_into_a_processor_launch_and_a_person_s_start_keeps_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let mut small = hw(None, Some(20 << 30));
+        small.gpus[0].vram_total_mib = 1;
+        let o = LaunchOptions::default();
+        // nobody watching: the approved plan is the processor, the report says the launch has to keep off the card
+        let r = run_auto(&m, &o, &small, Backend::Cuda12, GpuBinding::Unneeded);
+        assert!(r.fits, "{r:?}");
+        assert!(r.cpu_fallback);
+        assert_eq!(r.offload.as_deref(), Some("CPU only"));
+        // with a reading there is no fallback to speak of: the launch sizes its own offload from the reading and the
+        // comparison with that reading is made
+        let mut read = hw(Some(100), Some(20 << 30));
+        read.gpus[0].vram_total_mib = 1;
+        let r = run_auto(&m, &o, &read, Backend::Cuda12, GpuBinding::Unneeded);
+        assert!(!r.cpu_fallback);
+        assert!(r.code.as_deref() == Some("not_enough_vram") || r.fits, "{r:?}");
+        // a person's start keeps the comparison and is not told it will run on the processor
+        let r = run(&m, &o, &small, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(!r.cpu_fallback && !r.fits);
+        // a GPU plan is not a fallback: it needs the reading and the comparison
+        let r = run_auto(&m, &o, &hw(None, Some(20 << 30)), Backend::Cuda12, GpuBinding::Unneeded);
+        assert_eq!(r.code.as_deref(), Some("vram_unreadable"));
+        assert!(!r.cpu_fallback);
+        // and a GPU build with no card at all is still refused, not run on the processor by itself
+        let none = HardwareFacts { gpus: vec![], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) };
+        let r = run_auto(&m, &o, &none, Backend::Cuda12, GpuBinding::Unneeded);
+        assert_eq!(r.code.as_deref(), Some("vram_unreadable"), "{r:?}");
+    }
+
+    #[test]
+    fn a_gpu_plan_always_gets_the_video_memory_comparison_even_when_the_report_says_it_needs_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        // a reading is there and the report claims no video memory need: not a pass, a refusal (no GPU estimate)
+        let mut r = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(20 << 30)), &4096, vec![]);
+        assert!(r.fits && r.need_vram_bytes == 0);
+        judge(&mut r, EngineId::LlamaCpp, true);
+        assert!(!r.fits);
+        assert_eq!(r.code.as_deref(), Some("estimate_unavailable"));
+        // a start that stays off the card is not held to it
+        let mut cpu = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(20 << 30)), &4096, vec![]);
+        judge(&mut cpu, EngineId::LlamaCpp, false);
+        assert!(cpu.fits);
+        // and a real need is compared with the reading, in both a low and a high case
+        let o = LaunchOptions { gpu_layers: Some(99), ..Default::default() };
+        assert_eq!(run_auto(&m, &o, &hw(Some(100), Some(20 << 30)), Backend::Cuda12, GpuBinding::Unneeded).code.as_deref(), Some("not_enough_vram"));
+        assert!(run_auto(&m, &o, &hw(Some(12000), Some(20 << 30)), Backend::Cuda12, GpuBinding::Unneeded).fits);
+    }
+
+    #[test]
+    fn auto_load_refuses_a_card_it_cannot_match_to_the_backend_s_device_and_a_person_s_start_only_gets_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let reading = hw(Some(12000), Some(20 << 30));
+        let o = LaunchOptions::default();
+        let why = "This llama.cpp build sees 2 graphics devices and Plinth read 1 card.".to_string();
+        let r = run_auto(&m, &o, &reading, Backend::Cuda12, GpuBinding::Unmappable(why.clone()));
+        assert!(!r.fits, "{r:?}");
+        assert_eq!(r.code.as_deref(), Some("vram_unreadable"));
+        assert!(r.message.contains("sees 2"), "{}", r.message);
+        // matched: it fits
+        assert!(run_auto(&m, &o, &reading, Backend::Cuda12, GpuBinding::Device("CUDA0".into())).fits);
+        // a person's start from the desktop may go ahead; the sentence is a note
+        let manual = estimate_with(EngineId::LlamaCpp, &m, &o, PresetId::Balanced, Backend::Cuda12, &reading, &Mode { auto: false, binding: GpuBinding::Unmappable(why.clone()) });
+        assert!(manual.fits && manual.notes.contains(&why), "{manual:?}");
+        // a start that stays on the processor needs no match at all
+        let cpu = LaunchOptions { gpu_layers: Some(0), ..Default::default() };
+        assert!(run_auto(&m, &cpu, &reading, Backend::Cuda12, GpuBinding::Unmappable(why)).fits);
+    }
+
+    #[test]
+    fn only_a_launch_that_is_certainly_on_the_processor_is_exempt_from_the_video_memory_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let unread = hw(None, Some(20 << 30));
+        let go = |o: &LaunchOptions, backend| run(&m, o, &unread, backend, EngineId::LlamaCpp);
+        // -ngl 0 and nothing else that touches the card
+        assert!(go(&LaunchOptions { gpu_layers: Some(0), ..Default::default() }, Backend::Cuda12).fits);
+        assert!(go(&LaunchOptions::default(), Backend::Cpu).fits);
+        // --n-cpu-moe presupposes offload, and any other layer count offloads
+        assert_eq!(go(&LaunchOptions { gpu_layers: Some(0), n_cpu_moe: Some(4), ..Default::default() }, Backend::Cuda12).code.as_deref(), Some("vram_unreadable"));
+        assert_eq!(go(&LaunchOptions { gpu_layers: Some(1), ..Default::default() }, Backend::Cuda12).code.as_deref(), Some("vram_unreadable"));
+        assert_eq!(go(&LaunchOptions::default(), Backend::Cuda12).code.as_deref(), Some("vram_unreadable"));
+    }
+
+    #[test]
+    fn with_two_cards_the_estimate_and_the_launch_use_one_device_and_an_unclear_choice_is_not_started_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
+        // the smaller card is listed first; the estimate reads the larger one, so the launch has to name that one
+        let two = HardwareFacts { gpus: vec![card("small", 8192, 7000), card("big", 24576, 20000)], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) };
+        let device = two.launch_gpu_index().unwrap();
+        assert_eq!(two.gpus[device].name, "big");
+        let r = run(&m, &LaunchOptions::default(), &two, Backend::Cuda12, EngineId::LlamaCpp);
+        // the memory the report compares is the launch device's, and it is not guessed between the two
+        assert_eq!(r.free_vram_bytes, Some(20000 * MIB));
+        assert!(!r.fits, "{r:?}");
+        assert_eq!(r.code.as_deref(), Some("vram_unreadable"));
+        assert!(r.message.contains("2 graphics cards"), "{}", r.message);
+        // the same two cards in the other order give the same device choice
+        let swapped = HardwareFacts { gpus: vec![two.gpus[1].clone(), two.gpus[0].clone()], ..two.clone() };
+        assert_eq!(swapped.gpus[swapped.launch_gpu_index().unwrap()].name, "big");
+        // one card: nothing to choose, the reading decides
+        let one = HardwareFacts { gpus: vec![card("only", 24576, 20000)], ..two.clone() };
+        assert!(run(&m, &LaunchOptions::default(), &one, Backend::Cuda12, EngineId::LlamaCpp).fits);
+        // a start on the processor needs no choice
+        assert!(run(&m, &LaunchOptions::default(), &two, Backend::Cpu, EngineId::LlamaCpp).fits);
+    }
+
+    #[test]
+    fn no_free_ram_refuses_with_a_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let r = run(&m, &LaunchOptions::default(), &hw(Some(12000), Some(300 << 20)), Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(!r.fits);
+        assert_eq!(r.code.as_deref(), Some("not_enough_ram"));
+    }
+
+    #[test]
+    fn unknown_free_ram_passes_with_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let r = run(&m, &LaunchOptions::default(), &hw(Some(12000), None), Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(r.fits);
+        assert!(r.notes.iter().any(|n| n.contains("Free RAM could not be read")));
+    }
+
+    #[test]
+    fn cpu_only_counts_everything_as_ram() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let r = run(&m, &LaunchOptions::default(), &hw(Some(0), Some(20 << 30)), Backend::Cpu, EngineId::LlamaCpp);
+        assert!(r.fits, "no video memory is needed on a CPU build: {r:?}");
+        assert_eq!(r.need_vram_bytes, 0);
+        assert!(r.need_ram_bytes > 0);
+        assert_eq!(r.offload.as_deref(), Some("CPU only"));
+    }
+
+    #[test]
+    fn the_polystrata_ram_floor_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let r = run(&m, &LaunchOptions::default(), &hw(Some(12000), Some(8_000_000_000)), Backend::Cuda12, EngineId::Polystrata);
+        assert!(!r.fits);
+        assert_eq!(r.code.as_deref(), Some("ram_floor"));
+        let ok = run(&m, &LaunchOptions::default(), &hw(Some(12000), Some(20_000_000_000)), Backend::Cuda12, EngineId::Polystrata);
+        assert!(ok.fits, "{ok:?}");
+        assert!(ok.notes.iter().any(|n| n.contains("not measured")));
+    }
+
+    #[test]
+    fn a_projector_beside_the_model_adds_to_the_need() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "m.gguf", &llama(8));
+        let m = model(&path);
+        let h = hw(Some(12000), Some(20 << 30));
+        let plain = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::LlamaCpp);
+        let proj = dir.path().join("mmproj-f16.gguf");
+        let proj_bytes = GgufBuilder::new().kv("general.architecture", V::Str("clip".into())).build(50 << 20);
+        std::fs::write(&proj, &proj_bytes).unwrap();
+        let size = proj_bytes.len() as u64;
+        let with = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(with.extras.len(), 1, "{with:?}");
+        assert_eq!(with.extras[0].weights_bytes, size);
+        assert!(with.need_vram_bytes >= plain.need_vram_bytes + size + (128 << 20), "{with:?} vs {plain:?}");
+        // "none" turns the projector off again.
+        let off = LaunchOptions { mmproj: Some(crate::MmprojChoice::Off), ..Default::default() };
+        let r = run(&m, &off, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(r.extras.is_empty());
+        assert_eq!(r.need_vram_bytes, plain.need_vram_bytes);
+        // Other engines do not take one.
+        let strata = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::Strata);
+        assert!(strata.extras.is_empty());
+    }
+
+    #[test]
+    fn a_draft_model_adds_weights_and_its_own_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let draft = write(dir.path(), "draft.gguf", &llama(2));
+        let h = hw(Some(12000), Some(20 << 30));
+        let plain = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::LlamaCpp);
+        let o = LaunchOptions { draft_model: Some(draft.clone()), ..Default::default() };
+        let r = run(&m, &o, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(r.extras.len(), 1);
+        let x = &r.extras[0];
+        assert_eq!(x.weights_bytes, std::fs::metadata(&draft).unwrap().len());
+        assert!(x.kv_bytes > 0, "the draft keeps a cache at the main context");
+        assert!(r.need_vram_bytes > plain.need_vram_bytes);
+        // a draft file that is not a model is refused, not ignored
+        let junk = dir.path().join("junk.gguf");
+        std::fs::write(&junk, b"not a model").unwrap();
+        let bad = run(&m, &LaunchOptions { draft_model: Some(junk), ..Default::default() }, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(bad.code.as_deref(), Some("estimate_unavailable"));
+    }
+
+    #[test]
+    fn mtp_blocks_are_counted_when_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        // 8 run layers plus 1 MTP block (block_count 9, nextn_predict_layers 1)
+        let b = llama(9).kv("llama.nextn_predict_layers", V::U32(1)).kv("llama.block_count", V::U32(9));
+        let m = model(&write(dir.path(), "m.gguf", &b));
+        let h = hw(Some(12000), Some(20 << 30));
+        let off = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(off.extras.is_empty());
+        let on = run(&m, &LaunchOptions { mtp: true, ..Default::default() }, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(on.extras.len(), 1, "{on:?}");
+        assert!(on.extras[0].weights_bytes > 0);
+        assert!(on.need_vram_bytes > off.need_vram_bytes);
+        // a model without the blocks says so
+        let plain = model(&write(dir.path(), "p.gguf", &llama(8)));
+        let r = run(&plain, &LaunchOptions { mtp: true, ..Default::default() }, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(r.extras.is_empty());
+        assert!(r.notes.iter().any(|n| n.contains("no multi-token-prediction")));
+    }
+
+    #[test]
+    fn an_unreadable_llama_file_is_refused_and_a_pack_for_another_engine_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.gguf");
+        std::fs::write(&p, b"GGUF but broken").unwrap();
+        let m = model(&p);
+        let h = hw(Some(12000), Some(20 << 30));
+        let r = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(r.code.as_deref(), Some("estimate_unavailable"));
+        let other = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::Basalt);
+        assert!(other.fits && !other.estimated, "{other:?}");
+        // the PolyStrata floor still applies without an estimate
+        let low = run(&m, &LaunchOptions::default(), &hw(Some(12000), Some(5_000_000_000)), Backend::Cuda12, EngineId::Polystrata);
+        assert_eq!(low.code.as_deref(), Some("ram_floor"));
+    }
+
+    #[test]
+    fn explicit_layers_map_to_the_estimators_offload_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let h = hw(Some(12000), Some(20 << 30));
+        let part = LaunchOptions { gpu_layers: Some(3), ..Default::default() };
+        let r = run(&m, &part, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(r.offload.as_deref(), Some("3/8 layers on the GPU"));
+        let full = LaunchOptions { gpu_layers: Some(99), ..Default::default() };
+        assert_eq!(run(&m, &full, &h, Backend::Cuda12, EngineId::LlamaCpp).offload.as_deref(), Some("fully on the GPU"));
+        let moe = LaunchOptions { n_cpu_moe: Some(2), ..Default::default() };
+        assert_eq!(run(&m, &moe, &h, Backend::Cuda12, EngineId::LlamaCpp).offload.as_deref(), Some("experts of 2/8 layers in RAM"));
+    }
+}

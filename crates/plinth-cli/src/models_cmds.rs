@@ -1,0 +1,624 @@
+//! `plinth serve`, `plinth models`, `plinth autoload` and `plinth bench`: the per-model settings, the
+//! resource check, auto-load on request and the speed test of plinth-engines.
+//!
+//! `models`, `autoload show|set` and `bench results` work on the library's files and need no running
+//! server. `bench run` talks to a running gateway's `/plinth/v1` API.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::{Args, Subcommand};
+use plinth_engines::autoload::AutoLoadConfig;
+use plinth_engines::bench::{self, BenchResult};
+use plinth_core::msg::Code;
+use plinth_engines::fit;
+use plinth_engines::gateway::{self, Gateway, GatewayConfig};
+use plinth_engines::host::EngineHost;
+use plinth_engines::manage::{self, HostManager};
+use plinth_engines::modelmeta::{self, AutoLoadPolicy, LaunchProfile, MmprojSetting, ModelStore};
+use plinth_engines::{EngineId, HardwareFacts, ModelFiles, PresetId};
+use serde_json::{json, Value};
+
+use crate::engines::{gb, parse_word, shutdown_host, stop_signal, LibraryArgs};
+use crate::out::{self, exit};
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// A refusal of the management code, with its own message code (so `--json` and the exit code can tell "no such model" from the rest).
+fn err(e: manage::ManageError) -> Box<dyn std::error::Error> {
+    Box::new(out::CliError::new(e.coded(), format!("{} ({})", e.message, e.code)))
+}
+
+fn runtime() -> Res<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
+}
+
+fn yes(b: bool) -> &'static str {
+    if b {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+// ---------------------------------------------------------------- serve
+
+#[derive(Args)]
+pub struct ServeArgs {
+    #[command(flatten)]
+    lib: LibraryArgs,
+    /// Gateway address. Loopback by default; 0.0.0.0 or a LAN address needs an access key.
+    #[arg(long, default_value = gateway::DEFAULT_ADDR)]
+    listen: SocketAddr,
+    #[command(flatten)]
+    remote: crate::remote::RemoteArgs,
+    /// Seconds a request waits for an auto-loaded model (saved in <library>/autoload.json).
+    #[arg(long)]
+    auto_load_timeout: Option<u64>,
+    /// Stop a model that auto-load started after this many idle minutes; 0 = never (saved).
+    #[arg(long)]
+    idle_unload_minutes: Option<u32>,
+    /// Let requests from other devices auto-load a model even when remote management is off (saved).
+    #[arg(long)]
+    allow_remote_auto_load: Option<bool>,
+}
+
+/// The gateway and the management API with no model loaded. A request for a model whose auto-load is
+/// `allow` starts it.
+pub fn serve(args: ServeArgs) -> Res<u8> {
+    let lib = args.lib.library()?;
+    let security = crate::remote::resolve(&args.remote, args.listen)?;
+    let remote = security.remote;
+    let as_json = out::json();
+    let rt = runtime()?;
+    rt.block_on(async move {
+        let gw = Gateway::start(GatewayConfig { listen: args.listen, security, ..Default::default() }).await?;
+        // `plinth stop` (POST /plinth/v1/shutdown, this PC only) ends this process like Ctrl+C does
+        let shutdown = crate::instance::install_shutdown(&gw);
+        let host = Arc::new(EngineHost::new(lib.clone(), gw));
+        let manager = HostManager::attach_llama_cpp(&host);
+        if args.auto_load_timeout.is_some() || args.idle_unload_minutes.is_some() || args.allow_remote_auto_load.is_some() {
+            let mut cfg = manager.auto_load_config();
+            if let Some(v) = args.auto_load_timeout {
+                cfg.timeout_secs = v;
+            }
+            if let Some(v) = args.idle_unload_minutes {
+                cfg.idle_unload_minutes = v;
+            }
+            if let Some(v) = args.allow_remote_auto_load {
+                cfg.allow_remote = v;
+            }
+            manager.set_auto_load_config(cfg).map_err(err)?;
+        }
+        let cfg = manager.auto_load_config();
+        let base = format!("http://{}", host.gateway.addr());
+        let allowed: Vec<_> = manage::list_library_models(&lib).into_iter().filter(|m| m.auto_load == AutoLoadPolicy::Allow).collect();
+        if as_json {
+            crate::instance::wait_listening(host.gateway.addr()).await;
+            let url = crate::instance::base_url(host.gateway.addr());
+            out::event(
+                "ready",
+                json!({
+                    "url": url, "api_base": format!("{url}/v1"), "messages_url": format!("{url}/v1/messages"), "management_url": format!("{url}/plinth/v1"),
+                    "model": Value::Null, "engine": Value::Null, "pid": std::process::id(), "engine_pid": Value::Null, "port": host.gateway.addr().port(),
+                    "auto_load": cfg,
+                    "auto_load_models": allowed.iter().map(|m| json!({ "id": m.id, "api_name": m.api_name })).collect::<Vec<_>>(),
+                    "remote": if remote { crate::remote::remote_info(host.gateway.addr()) } else { Value::Null },
+                }),
+            );
+        } else {
+            println!("Serving {base}  (OpenAI API {base}/v1, management API {base}/plinth/v1). No model is loaded.");
+            println!(
+                "Auto-load: wait up to {} s, idle unload {}, other devices {}.",
+                cfg.timeout_secs,
+                if cfg.idle_unload_minutes == 0 { "off".to_string() } else { format!("after {} min", cfg.idle_unload_minutes) },
+                if cfg.allow_remote { "allowed" } else { "need management access" },
+            );
+            if allowed.is_empty() {
+                println!("No model has auto-load set to allow yet: plinth models auto-load <model> allow --library ...");
+            }
+            for m in &allowed {
+                println!("  auto-loads on request: {}  (name in requests: {})", m.id, m.api_name);
+            }
+            if remote {
+                println!("Remote access is ON: every request needs the access key.");
+                crate::remote::print_remote_info(host.gateway.addr());
+            }
+            println!("Press Ctrl+C to stop.");
+        }
+        let reason = crate::instance::wait_for_stop(&shutdown).await;
+        if as_json {
+            out::event("stopping", json!({ "reason": reason }));
+        }
+        match host.stop().await {
+            Ok(s) if as_json => out::event("stopped", json!({ "id": s.id, "engine_pid": s.pid, "engine_port": s.port })),
+            Ok(s) => println!("Stopped {} (port {} is free).", s.id, s.port),
+            Err(_) if as_json => out::event("stopped", json!({ "id": Value::Null })),
+            Err(_) => {}
+        }
+        shutdown_host(host).await;
+        Ok::<u8, Box<dyn std::error::Error>>(exit::OK)
+    })
+}
+// ---------------------------------------------------------------- models
+
+#[derive(Subcommand)]
+pub enum ModelsCommand {
+    /// Models in the library with their saved settings (auto-load, projector, profiles).
+    List {
+        #[command(flatten)]
+        lib: LibraryArgs,
+    },
+    /// Allow or deny starting this model when a request names it.
+    AutoLoad {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        /// Model id, as `plinth models list` prints it (owner/repo/revision/file.gguf).
+        model: String,
+        /// allow or deny
+        policy: String,
+    },
+    /// Vision projector: auto (use the one beside the model), none (vision off) or a projector id.
+    Vision {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        model: String,
+        /// auto, none, or the id of a projector file (see `plinth models projectors`)
+        choice: String,
+    },
+    /// Projector files in the library.
+    Projectors {
+        #[command(flatten)]
+        lib: LibraryArgs,
+    },
+    /// Saved launch profiles of a model.
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
+    /// Will the model fit now? Uses the same check as auto-load; nothing is started. Exit 0 fits, 2 does not.
+    #[command(after_long_help = "Example:\n  plinth models fit Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf --library D:\\Plinth --json")]
+    Fit {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        model: String,
+        /// A saved profile (default: the model's default profile).
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        context: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ProfileCommand {
+    /// List the profiles of a model.
+    List {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        model: String,
+    },
+    /// Create or replace a profile.
+    Save {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        model: String,
+        name: String,
+        #[arg(long, default_value = "llama_cpp")]
+        engine: String,
+        /// balanced, long_context or low_vram
+        #[arg(long, default_value = "balanced")]
+        preset: String,
+        #[arg(long)]
+        context: Option<u32>,
+        #[arg(long)]
+        gpu_layers: Option<u32>,
+        #[arg(long)]
+        n_cpu_moe: Option<u32>,
+        /// The name clients use in the `model` field.
+        #[arg(long)]
+        alias: Option<String>,
+        /// Start the model as an embeddings server.
+        #[arg(long)]
+        embedding: bool,
+        /// Draft model id for speculative decoding.
+        #[arg(long)]
+        draft_model: Option<String>,
+        /// Use the model's own MTP head for speculative decoding.
+        #[arg(long)]
+        mtp: bool,
+        /// Make this the default profile of the model.
+        #[arg(long)]
+        default: bool,
+    },
+    /// Delete a profile.
+    Delete {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        model: String,
+        name: String,
+    },
+    /// Choose the default profile (`none` clears it).
+    Default {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        model: String,
+        name: String,
+    },
+}
+
+pub fn models(cmd: ModelsCommand) -> Res<u8> {
+    match cmd {
+        ModelsCommand::List { lib } => {
+            let lib = lib.library()?;
+            let rows = manage::list_library_models(&lib);
+            if out::json() {
+                out::print_json(json!({ "models": rows.iter().map(|m| serde_json::to_value(m).unwrap_or(Value::Null)).collect::<Vec<_>>() }))?;
+                return Ok(exit::OK);
+            }
+            if rows.is_empty() {
+                println!("No models in {}", lib.root().join("models").display());
+            }
+            for m in rows {
+                println!("{}  ({}, {} part(s))", m.id, gb(m.size_bytes), m.shards);
+                println!(
+                    "    name in requests: {}   auto-load: {}   vision: {}{}",
+                    m.api_name,
+                    if m.auto_load == AutoLoadPolicy::Allow { "allow" } else { "deny" },
+                    yes(m.vision),
+                    m.mmproj.as_deref().map(|p| format!(" ({p}, {:?})", m.mmproj_source)).unwrap_or_default(),
+                );
+                if !m.profiles.is_empty() {
+                    println!("    profiles: {}   default: {}", m.profiles.join(", "), m.default_profile.as_deref().unwrap_or("-"));
+                }
+                if let Some(e) = &m.settings_error {
+                    println!("    ! saved settings not usable: {e}");
+                }
+            }
+            Ok(exit::OK)
+        }
+        ModelsCommand::AutoLoad { lib, model, policy } => {
+            let lib = lib.library()?;
+            let p = match policy.as_str() {
+                "allow" => AutoLoadPolicy::Allow,
+                "deny" => AutoLoadPolicy::Deny,
+                o => return Err(out::usage(format!("policy must be allow or deny, not {o:?}"))),
+            };
+            ModelStore::new(&lib).set_auto_load(&model, p).map_err(err)?;
+            if out::json() {
+                out::print_json(json!({ "model": model, "auto_load": policy }))?;
+            } else {
+                println!("{model}: auto-load {policy}");
+            }
+            Ok(exit::OK)
+        }
+        ModelsCommand::Vision { lib, model, choice } => {
+            let lib = lib.library()?;
+            let s = match choice.as_str() {
+                "auto" => MmprojSetting::Auto,
+                "none" => MmprojSetting::Off,
+                file => MmprojSetting::File { file: file.to_string() },
+            };
+            ModelStore::new(&lib).set_mmproj(&model, s).map_err(err)?;
+            let row = manage::list_library_models(&lib).into_iter().find(|m| m.id == model);
+            if out::json() {
+                out::print_json(json!({
+                    "model": model, "choice": choice, "vision": row.as_ref().map(|m| m.vision), "mmproj": row.as_ref().and_then(|m| m.mmproj.clone()),
+                }))?;
+                return Ok(exit::OK);
+            }
+            match row {
+                Some(m) => println!("{model}: vision {} {}", yes(m.vision), m.mmproj.as_deref().unwrap_or("")),
+                None => println!("{model}: saved"),
+            }
+            Ok(exit::OK)
+        }
+        ModelsCommand::Projectors { lib } => {
+            let list = manage::list_projectors(&lib.library()?);
+            if out::json() {
+                out::print_json(json!({ "projectors": list }))?;
+                return Ok(exit::OK);
+            }
+            for p in list {
+                println!("{p}");
+            }
+            Ok(exit::OK)
+        }
+        ModelsCommand::Profile { command } => profile(command),
+        ModelsCommand::Fit { lib, model, profile, context } => fit_cmd(lib, &model, profile.as_deref(), context),
+    }
+}
+
+fn profile(cmd: ProfileCommand) -> Res<u8> {
+    match cmd {
+        ProfileCommand::List { lib, model } => {
+            let meta = ModelStore::new(&lib.library()?).get(&model).map_err(err)?;
+            if out::json() {
+                out::print_json(json!({ "model": model, "default_profile": meta.default_profile, "profiles": meta.profiles }))?;
+                return Ok(exit::OK);
+            }
+            if meta.profiles.is_empty() {
+                println!("{model} has no saved profiles.");
+            }
+            for p in &meta.profiles {
+                let mark = if meta.default_profile.as_deref() == Some(p.name.as_str()) { " (default)" } else { "" };
+                println!("{}{mark}: {}", p.name, serde_json::to_string(p)?);
+            }
+            Ok(exit::OK)
+        }
+        ProfileCommand::Save { lib, model, name, engine, preset, context, gpu_layers, n_cpu_moe, alias, embedding, draft_model, mtp, default } => {
+            let lib = lib.library()?;
+            let mut p = LaunchProfile::new(name.clone());
+            p.engine = parse_word::<EngineId>(&engine)?;
+            p.preset = parse_word::<PresetId>(&preset)?;
+            p.context = context;
+            p.gpu_layers = gpu_layers;
+            p.n_cpu_moe = n_cpu_moe;
+            p.alias = alias;
+            p.embedding = embedding;
+            p.draft_model = draft_model;
+            p.mtp = mtp;
+            let store = ModelStore::new(&lib);
+            store.save_profile(&model, p.clone()).map_err(err)?;
+            if default {
+                store.set_default_profile(&model, Some(&name)).map_err(err)?;
+            }
+            if out::json() {
+                out::print_json(json!({ "model": model, "profile": p, "default": default }))?;
+            } else {
+                println!("{model}: profile {name} saved{}", if default { " and set as default" } else { "" });
+            }
+            Ok(exit::OK)
+        }
+        ProfileCommand::Delete { lib, model, name } => {
+            ModelStore::new(&lib.library()?).delete_profile(&model, &name).map_err(err)?;
+            if out::json() {
+                out::print_json(json!({ "model": model, "deleted": name }))?;
+            } else {
+                println!("{model}: profile {name} deleted");
+            }
+            Ok(exit::OK)
+        }
+        ProfileCommand::Default { lib, model, name } => {
+            let n = if name == "none" { None } else { Some(name.as_str()) };
+            ModelStore::new(&lib.library()?).set_default_profile(&model, n).map_err(err)?;
+            if out::json() {
+                out::print_json(json!({ "model": model, "default_profile": n }))?;
+            } else {
+                println!("{model}: default profile {}", n.unwrap_or("cleared"));
+            }
+            Ok(exit::OK)
+        }
+    }
+}
+
+fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: Option<u32>) -> Res<u8> {
+    let lib = lib_args.library()?;
+    let mut launch = modelmeta::resolve_launch(&lib, model, profile, false).map_err(err)?;
+    if context.is_some() {
+        launch.options.context = context;
+    }
+    let hw = HardwareFacts::probe_basic();
+    let report = match lib_args.adapter_for(launch.engine) {
+        Ok(a) => match ModelFiles::from_gguf(&launch.model_path) {
+            Ok(m) => fit::check(&*a.dynamic(), &m, &launch.options, launch.preset, &hw),
+            Err(e) => refused(launch.engine, Code::EstimateUnavailable, e.to_string()),
+        },
+        Err(e) => refused(launch.engine, Code::EngineUnavailable, e.to_string()),
+    };
+    if out::json() {
+        out::print_json(json!({"report": report, "profile": launch.profile, "fits": report.fits}))?;
+    } else {
+        println!("{}", report.message);
+        if let Some(c) = &report.code {
+            println!("  code: {c}");
+        }
+        if report.estimated {
+            let free = |v: Option<u64>| v.map_or("unknown".to_string(), gb);
+            println!("  needs {} video memory (free {}) and {} RAM (free {})", gb(report.need_vram_bytes), free(report.free_vram_bytes), gb(report.need_ram_bytes), free(report.free_ram_bytes));
+            if let Some(o) = &report.offload {
+                println!("  {o}");
+            }
+        }
+        for x in &report.extras {
+            println!("  + {}: weights {}, cache {}", x.label, gb(x.weights_bytes), gb(x.kv_bytes));
+        }
+        for n in &report.notes {
+            println!("  note: {n}");
+        }
+    }
+    Ok(if report.fits { exit::OK } else { exit::CHECK_FAILED })
+}
+
+// ---------------------------------------------------------------- autoload settings
+
+#[derive(Subcommand)]
+pub enum AutoloadCommand {
+    /// The saved auto-load settings.
+    Show {
+        #[command(flatten)]
+        lib: LibraryArgs,
+    },
+    /// Change them (takes effect the next time `plinth serve` starts; a running one uses POST /plinth/v1/autoload).
+    Set {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        #[arg(long)]
+        idle_unload_minutes: Option<u32>,
+        #[arg(long)]
+        allow_remote: Option<bool>,
+    },
+}
+
+pub fn autoload(cmd: AutoloadCommand) -> Res<u8> {
+    // the text mode has always printed the settings file as JSON; with --json it also carries the CLI's "schema"
+    let show = |c: &AutoLoadConfig| -> Res<()> {
+        if out::json() {
+            out::print_json(serde_json::to_value(c)?)
+        } else {
+            println!("{}", serde_json::to_string_pretty(c)?);
+            Ok(())
+        }
+    };
+    match cmd {
+        AutoloadCommand::Show { lib } => {
+            show(&AutoLoadConfig::load(&lib.library()?))?;
+            Ok(exit::OK)
+        }
+        AutoloadCommand::Set { lib, timeout_secs, idle_unload_minutes, allow_remote } => {
+            let lib = lib.library()?;
+            let mut c = AutoLoadConfig::load(&lib);
+            if let Some(v) = timeout_secs {
+                c.timeout_secs = v;
+            }
+            if let Some(v) = idle_unload_minutes {
+                c.idle_unload_minutes = v;
+            }
+            if let Some(v) = allow_remote {
+                c.allow_remote = v;
+            }
+            c.validate()?;
+            c.save(&lib)?;
+            show(&c)?;
+            Ok(exit::OK)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- bench
+
+#[derive(Subcommand)]
+pub enum BenchCommand {
+    /// Run the speed test on the model a running gateway serves: 512 and 2048 prompt tokens, 128 generated, temperature 0.
+    /// Takes about a minute; exit 0 when it completed, 1 when it did not.
+    #[command(after_long_help = "Example:\n  plinth bench run --url http://127.0.0.1:17870 --json")]
+    Run {
+        /// Gateway base address.
+        #[arg(long, default_value = "http://127.0.0.1:17870")]
+        url: String,
+        /// Management key, when the gateway needs one for /plinth/v1.
+        #[arg(long, env = "PLINTH_MANAGEMENT_KEY", hide_env_values = true)]
+        key: Option<String>,
+    },
+    /// Stored results of earlier runs, newest first.
+    Results {
+        #[command(flatten)]
+        lib: LibraryArgs,
+        /// Only this model file name.
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        engine: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+}
+
+fn fmt1(v: Option<f64>) -> String {
+    v.map_or("-".into(), |v| format!("{v:.1}"))
+}
+
+fn print_result(r: &BenchResult) {
+    println!("Speed test #{} {} on {} ({} {})", r.id, r.status, r.alias, r.engine, r.preset);
+    if let Some(e) = &r.error {
+        println!("  error: {e}");
+    }
+    println!("  {:>14} {:>10} {:>10} {:>12} {:>12} {:>9}", "prompt tokens", "generated", "TTFT ms", "prefill t/s", "decode t/s", "source");
+    for c in &r.cases {
+        match &c.error {
+            Some(e) => println!("  {:>14} skipped: {e}", c.target_prompt_tokens),
+            None => println!("  {:>14} {:>10} {:>10} {:>12} {:>12} {:>9}", c.prompt_tokens, c.generated_tokens, fmt1(c.ttft_ms), fmt1(c.prefill_tps), fmt1(c.decode_tps), c.speed_source),
+        }
+    }
+    println!("  summary: prefill {} t/s, decode {} t/s, time to first token {} ms", fmt1(r.summary.prefill_tps), fmt1(r.summary.decode_tps), fmt1(r.summary.ttft_ms));
+    for n in &r.notes {
+        println!("  note: {n}");
+    }
+}
+
+pub fn bench_cmd(cmd: BenchCommand) -> Res<u8> {
+    match cmd {
+        BenchCommand::Results { lib, model, engine, limit } => {
+            let rows = bench::read_results(&lib.library()?, model.as_deref(), engine.as_deref(), limit);
+            if out::json() {
+                out::print_json(json!({ "results": rows }))?;
+            } else if rows.is_empty() {
+                println!("No stored speed test results.");
+            } else {
+                for r in &rows {
+                    print_result(r);
+                }
+            }
+            Ok(exit::OK)
+        }
+        BenchCommand::Run { url, key } => runtime()?.block_on(bench_run(url, key)),
+    }
+}
+
+async fn bench_run(url: String, key: Option<String>) -> Res<u8> {
+    let as_json = out::json();
+    let c = plinth_engines::download::http_client_builder().no_proxy().timeout(Duration::from_secs(30)).build()?;
+    let base = format!("{}/plinth/v1", url.trim_end_matches('/'));
+    let auth = |b: reqwest::RequestBuilder| match &key {
+        Some(k) => b.bearer_auth(k),
+        None => b,
+    };
+    let r = auth(c.post(format!("{base}/bench"))).json(&json!({})).send().await?;
+    let status = r.status();
+    let body: Value = r.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(out::api_error(status.as_u16(), &body, "the gateway refused the speed test"));
+    }
+    let id = body.get("id").and_then(Value::as_u64);
+    if !as_json {
+        println!("Speed test started{}. Ctrl+C cancels it.", id.map(|i| format!(" (#{i})")).unwrap_or_default());
+    }
+    let mut last_step = String::new();
+    let cancel = stop_signal();
+    tokio::pin!(cancel);
+    let mut cancelled = false;
+    loop {
+        tokio::select! {
+            _ = &mut cancel, if !cancelled => {
+                cancelled = true;
+                let _ = auth(c.post(format!("{base}/bench/cancel"))).json(&json!({})).send().await;
+                if !as_json { println!("Cancelling ..."); }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(700)) => {}
+        }
+        let st: Value = auth(c.get(format!("{base}/bench"))).send().await?.json().await?;
+        if st.get("running").and_then(Value::as_bool).unwrap_or(false) {
+            let step = st.pointer("/progress/step").and_then(Value::as_str).unwrap_or("").to_string();
+            if step != last_step {
+                let done = st.pointer("/progress/steps_done").and_then(Value::as_u64).unwrap_or(0);
+                let total = st.pointer("/progress/steps_total").and_then(Value::as_u64).unwrap_or(0);
+                if as_json {
+                    out::event_err("progress", json!({ "step": step, "steps_done": done, "steps_total": total }));
+                } else {
+                    println!("  {step} ({done}/{total})");
+                }
+            }
+            last_step = step;
+            continue;
+        }
+        let Some(last) = st.get("last").filter(|v| !v.is_null()) else {
+            return Err("the speed test ended without a result".into());
+        };
+        let res: BenchResult = serde_json::from_value(last.clone())?;
+        if as_json {
+            out::print_json(serde_json::to_value(&res)?)?;
+        } else {
+            print_result(&res);
+        }
+        return Ok(if res.status == "completed" { exit::OK } else { exit::ERROR });
+    }
+}
+
+fn refused(engine: plinth_engines::EngineId, code: Code, detail: String) -> fit::FitReport {
+    let mut r = fit::FitReport::refuse(engine, code, detail.clone());
+    r.params.insert("detail".into(), detail.into());
+    r
+}

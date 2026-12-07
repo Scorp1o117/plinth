@@ -1,0 +1,438 @@
+//! Derived artifacts of the Qwen4 engines (Strata trunk and pack, PolyStrata tokenizer, Basalt
+//! pack) in the library, each in a folder carrying a `plinth-core` build stamp.
+//!
+//! Layout: `<library>/derived/<engine>/<kind>-<fingerprint[..16]>/` with `build_stamp.json`. The
+//! folder name is derived from the stamp's inputs, so a changed input finds no folder and the
+//! adapter reports "needs conversion" instead of using an old file.
+//!
+//! The prototype already built these files. [`adopt`] brings them in without reconverting: it
+//! hardlinks the outputs, checks them against the sizes and SHA-256 the prototype recorded in its
+//! `ready.json`, compares the identity the prototype recorded with the identity computed from
+//! today's files, and writes the stamp only when both agree. Any difference is returned as an
+//! error that names it, and nothing is stamped.
+
+use std::path::{Path, PathBuf};
+
+use plinth_core::fingerprint::{self, Inputs, Status};
+use plinth_core::hash::sha256_file;
+use serde_json::Value;
+
+use crate::adapter::{Progress, ProgressEvent};
+use crate::error::{Error, IoContext, Result};
+use crate::library::{utc_iso, Library};
+use crate::qwen4::Pinned;
+use crate::types::EngineId;
+
+/// The prototype's `ready.json` of one derived artifact.
+#[derive(Debug, Clone)]
+pub struct Ready {
+    pub path: PathBuf,
+    pub json: Value,
+    /// When the prototype finished the artifact, in ms since the Unix epoch.
+    pub prepared_ms: Option<i64>,
+}
+
+impl Ready {
+    pub fn load(path: &Path) -> Result<Ready> {
+        let bytes = std::fs::read(path).at(path)?;
+        let json: Value = serde_json::from_slice(&bytes).map_err(|source| Error::Json { path: path.to_path_buf(), source })?;
+        let prepared_ms = json.get("preparedAt").and_then(Value::as_str).and_then(parse_iso_ms);
+        Ok(Ready { path: path.to_path_buf(), json, prepared_ms })
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+
+    pub fn get(&self, pointer: &str) -> Option<&Value> {
+        self.json.pointer(pointer)
+    }
+
+    pub fn str_at(&self, pointer: &str) -> Option<&str> {
+        self.get(pointer).and_then(Value::as_str)
+    }
+}
+
+/// `2026-12-06T03:53:14.991Z` -> milliseconds since the Unix epoch.
+pub fn parse_iso_ms(s: &str) -> Option<i64> {
+    let s = s.strip_suffix('Z')?;
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.split('-');
+    let (y, m, day): (i64, i64, i64) = (d.next()?.parse().ok()?, d.next()?.parse().ok()?, d.next()?.parse().ok()?);
+    let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
+    let mut t = hms.split(':');
+    let (h, mi, sec): (i64, i64, i64) = (t.next()?.parse().ok()?, t.next()?.parse().ok()?, t.next()?.parse().ok()?);
+    let ms: i64 = format!("{:0<3}", &frac[..frac.len().min(3)]).parse().ok()?;
+    // days from civil (Howard Hinnant)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 24 + h) * 60 + mi) * 60_000 + sec * 1000 + ms)
+}
+
+pub fn mtime_ms(p: &Path) -> Option<i64> {
+    let t = std::fs::metadata(p).ok()?.modified().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64)
+}
+
+/// `<library>/derived/<engine>/<kind>-<first 16 hex of the fingerprint>`
+pub fn derived_dir(lib: &Library, engine: EngineId, kind: &str, inputs: &Inputs) -> Result<PathBuf> {
+    let fp = inputs.fingerprint().map_err(|e| Error::Unsupported(format!("invalid stamp inputs: {e}")))?;
+    Ok(lib.root().join("derived").join(engine.as_str()).join(format!("{kind}-{}", &fp[..16])))
+}
+
+/// The folder for these inputs and what its stamp says about it.
+pub fn lookup(lib: &Library, engine: EngineId, kind: &str, expected: &Inputs) -> Result<(PathBuf, Status)> {
+    let dir = derived_dir(lib, engine, kind, expected)?;
+    let st = fingerprint::check(&dir, expected).map_err(|e| Error::Unsupported(format!("stamp check failed: {e}")))?;
+    Ok((dir, st))
+}
+
+/// Human-readable lines for every difference between two identities (empty when equal).
+pub fn diff(recorded: &Inputs, expected: &Inputs) -> Vec<String> {
+    let (Ok(a), Ok(b)) = (recorded.normalized(), expected.normalized()) else {
+        return vec!["an identity is invalid".into()];
+    };
+    let mut out = Vec::new();
+    if a.engine_id != b.engine_id {
+        out.push(format!("engine: recorded {:?}, now {:?}", a.engine_id, b.engine_id));
+    }
+    if a.engine_version != b.engine_version {
+        out.push(format!("engine/control version: recorded {:?}, now {:?}", a.engine_version, b.engine_version));
+    }
+    if a.format_version != b.format_version {
+        out.push(format!("format version: recorded {}, now {}", a.format_version, b.format_version));
+    }
+    if a.prep_flags != b.prep_flags {
+        out.push(format!("preparation settings: recorded {:?}, now {:?}", a.prep_flags, b.prep_flags));
+    }
+    for s in &a.sources {
+        match b.sources.iter().find(|x| x.role == s.role) {
+            None => out.push(format!("{} was recorded but is not an input now", s.role)),
+            Some(n) if n.sha256 != s.sha256 => out.push(format!("{}: recorded {}, now {}", s.role, s.sha256, n.sha256)),
+            Some(_) => {}
+        }
+    }
+    for n in &b.sources {
+        if !a.sources.iter().any(|x| x.role == n.role) {
+            out.push(format!("{} is an input now but was not recorded", n.role));
+        }
+    }
+    out
+}
+
+/// How a source file was confirmed.
+#[derive(Debug, Clone)]
+pub struct Confirmation {
+    pub role: String,
+    pub sha256: String,
+    /// Plain-language basis: "size and recorded hash match the published file, record is newer than the file" or "re-hashed".
+    pub how: String,
+}
+
+/// Confirms that `path` is the pinned published file.
+///
+/// The recorded hash (from the prototype's `ready.json`) is accepted when: the size equals the
+/// pin, the recorded hash equals the pinned hash, and the record was written after the file was
+/// last modified (so the record describes this file's current bytes). In every other case the
+/// file is hashed again. A hash that differs from the pin is an error: the file is not the one the
+/// artifact was built from, and nothing is stamped.
+pub fn confirm_source(role: &str, path: &Path, pin: &Pinned, recorded_sha: Option<&str>, ready: &Ready, sink: &dyn Progress) -> Result<Confirmation> {
+    let size = std::fs::metadata(path).at(path)?.len();
+    if size != pin.size {
+        return Err(Error::Unsupported(format!(
+            "{role}: {} is {size} bytes, the published file is {} bytes; identity not confirmed, nothing stamped.",
+            path.display(),
+            pin.size
+        )));
+    }
+    let covered = match (recorded_sha, ready.prepared_ms, mtime_ms(path)) {
+        (Some(r), Some(prepared), Some(modified)) => r == pin.sha256 && prepared >= modified,
+        _ => false,
+    };
+    if covered {
+        return Ok(Confirmation {
+            role: role.into(),
+            sha256: pin.sha256.into(),
+            how: "size matches the published file; the recorded hash equals the published hash and the record is newer than the file".into(),
+        });
+    }
+    let why = match recorded_sha {
+        None => "no hash recorded".to_string(),
+        Some(r) if r != pin.sha256 => format!("recorded hash {r} differs from the published one"),
+        Some(_) => "the file was modified after the record was written".into(),
+    };
+    sink.event(ProgressEvent { task: format!("hash {role}"), done_bytes: 0, total_bytes: Some(size), message: Some(why.clone()) });
+    let (sha, _) = sha256_file(path).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", path.display())))?;
+    if sha != pin.sha256 {
+        return Err(Error::Unsupported(format!(
+            "{role}: {} hashes to {sha}, the published file has {}; identity not confirmed, nothing stamped.",
+            path.display(),
+            pin.sha256
+        )));
+    }
+    Ok(Confirmation { role: role.into(), sha256: sha, how: format!("re-hashed ({why}); equals the published hash") })
+}
+
+/// One output file of an artifact.
+#[derive(Debug, Clone)]
+pub struct OutFile {
+    pub from: PathBuf,
+    /// Relative to the derived folder.
+    pub rel: PathBuf,
+    pub size: u64,
+    /// Recorded SHA-256, if the record has one.
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct AdoptReport {
+    pub dir: PathBuf,
+    pub fingerprint: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub hashed_bytes: u64,
+    /// True when the stamped folder was already there and fresh.
+    pub already_present: bool,
+    pub notes: Vec<String>,
+}
+
+/// Errors, naming every difference, unless the recorded identity equals the current one. Cheap:
+/// call it before hashing anything.
+pub fn require_same_identity(engine: EngineId, kind: &str, ready: &Ready, recorded: &Inputs, expected: &Inputs) -> Result<()> {
+    let differences = diff(recorded, expected);
+    if differences.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "The {} {kind} in {} was built from a different identity than the files in use now, so it is not stamped: {}",
+        engine.label(),
+        ready.dir().display(),
+        differences.join("; ")
+    )))
+}
+
+/// Brings one prototype artifact into the library, stamped. See the module description.
+#[allow(clippy::too_many_arguments)]
+pub fn adopt(
+    lib: &Library,
+    engine: EngineId,
+    kind: &str,
+    recorded: &Inputs,
+    expected: &Inputs,
+    ready: &Ready,
+    outs: &[OutFile],
+    verify_hash: bool,
+    notes: Vec<String>,
+    sink: &dyn Progress,
+) -> Result<AdoptReport> {
+    require_same_identity(engine, kind, ready, recorded, expected)?;
+    let fp = expected.fingerprint().map_err(|e| Error::Unsupported(format!("invalid stamp inputs: {e}")))?;
+    let (dir, st) = lookup(lib, engine, kind, expected)?;
+    let mut report = AdoptReport { dir: dir.clone(), fingerprint: fp, notes, ..Default::default() };
+    if st.usable() {
+        report.already_present = true;
+        report.files = outs.len();
+        report.bytes = outs.iter().map(|o| o.size).sum();
+        return Ok(report);
+    }
+
+    // 1. the prototype's files must be what its record says
+    let total: u64 = outs.iter().map(|o| o.size).sum();
+    let task = format!("verify {} {kind}", engine.as_str());
+    let mut done = 0u64;
+    for o in outs {
+        let len = std::fs::metadata(&o.from).at(&o.from)?.len();
+        if len != o.size {
+            return Err(Error::Unsupported(format!("{} is {len} bytes, the record says {}; not stamped.", o.from.display(), o.size)));
+        }
+        if verify_hash {
+            let Some(want) = &o.sha256 else {
+                return Err(Error::Unsupported(format!("the record has no hash for {}; not stamped.", o.from.display())));
+            };
+            let (got, _) = sha256_file(&o.from).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", o.from.display())))?;
+            if &got != want {
+                return Err(Error::Unsupported(format!("{} hashes to {got}, the record says {want}; not stamped.", o.from.display())));
+            }
+            report.hashed_bytes += len;
+        }
+        done += len;
+        sink.event(ProgressEvent { task: task.clone(), done_bytes: done, total_bytes: Some(total), message: Some(o.rel.to_string_lossy().into_owned()) });
+    }
+
+    // 2. link
+    let mut made: Vec<PathBuf> = Vec::new();
+    for o in outs {
+        let target = dir.join(&o.rel);
+        if let Some(p) = target.parent() {
+            std::fs::create_dir_all(p).at(p)?;
+        }
+        if target.exists() {
+            if std::fs::metadata(&target).is_ok_and(|m| m.len() == o.size) {
+                continue;
+            }
+            return Err(Error::Unsupported(format!("{} already exists with a different size; remove the folder {} and retry.", target.display(), dir.display())));
+        }
+        if let Err(e) = std::fs::hard_link(&o.from, &target) {
+            for m in &made {
+                let _ = std::fs::remove_file(m);
+            }
+            return Err(Error::Unsupported(format!(
+                "could not hardlink {} into the library ({e}); the library must be on the same drive. Nothing was copied.",
+                o.from.display()
+            )));
+        }
+        made.push(target);
+    }
+    let copy = dir.join("prototype-ready.json");
+    std::fs::copy(&ready.path, &copy).at(&copy)?;
+
+    // 3. stamp last: a folder without a stamp is never used
+    let artifacts: Vec<PathBuf> = outs.iter().map(|o| o.rel.clone()).collect();
+    fingerprint::write_stamp(&dir, expected, &artifacts).map_err(|e| Error::Unsupported(format!("could not write the stamp: {e}")))?;
+    let note = dir.join("adopted.json");
+    let body = serde_json::json!({
+        "adopted_at": utc_iso(std::time::SystemTime::now()),
+        "from": ready.dir(),
+        "engine": engine.as_str(),
+        "kind": kind,
+        "outputs_hash_verified": verify_hash,
+        "notes": report.notes,
+    });
+    std::fs::write(&note, serde_json::to_vec_pretty(&body).expect("json")).at(&note)?;
+    match fingerprint::check(&dir, expected) {
+        Ok(Status::Fresh { .. }) => {}
+        other => return Err(Error::Unsupported(format!("the stamp written to {} does not check as fresh: {other:?}", dir.display()))),
+    }
+    report.files = outs.len();
+    report.bytes = total;
+    Ok(report)
+}
+
+/// One short phrase for a stamp status.
+pub fn status_text(st: &Status) -> String {
+    match st {
+        Status::Fresh { fingerprint } => format!("fresh, stamp {}", &fingerprint[..16]),
+        Status::Missing => "missing (needs adopting or converting)".to_string(),
+        Status::Stale { changes } => format!("stale: {}", changes.iter().map(|c| c.to_string()).collect::<Vec<_>>().join("; ")),
+    }
+}
+
+/// SHA-256 of each named file below `dir`, in the order given.
+pub fn hash_files(dir: &Path, names: &[&str]) -> Result<Vec<(String, String)>> {
+    names
+        .iter()
+        .map(|n| {
+            let p = dir.join(n);
+            let (sha, _) = sha256_file(&p).map_err(|_| Error::Io { path: p.clone(), source: std::io::Error::from(std::io::ErrorKind::NotFound) })?;
+            Ok((n.to_string(), sha))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::NoProgress;
+    use plinth_core::fingerprint::SourceInput;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn inputs(sha: &str) -> Inputs {
+        Inputs {
+            engine_id: "strata".into(),
+            engine_version: "1".into(),
+            format_version: 1,
+            prep_flags: vec!["x".into()],
+            sources: vec![SourceInput::new("weights:s1", sha)],
+        }
+    }
+
+    #[test]
+    fn iso_times_parse() {
+        assert_eq!(parse_iso_ms("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(parse_iso_ms("2026-12-06T17:30:45.123Z"), Some(1_796_578_245_123));
+        assert_eq!(parse_iso_ms("2024-02-29T00:00:00Z"), Some(1_709_164_800_000));
+        assert_eq!(parse_iso_ms("nonsense"), None);
+    }
+
+    fn fixture(t: &Path, body: &[u8]) -> (Ready, Vec<OutFile>) {
+        let src = t.join("proto/key");
+        std::fs::create_dir_all(src.join("pack")).unwrap();
+        std::fs::write(src.join("trunk.gguf"), body).unwrap();
+        let sha = plinth_core::hash::sha256_bytes(body);
+        let ready = src.join("ready.json");
+        std::fs::write(&ready, br#"{"preparedAt":"2026-12-06T00:00:00.000Z"}"#).unwrap();
+        let outs = vec![OutFile { from: src.join("trunk.gguf"), rel: PathBuf::from("trunk.gguf"), size: body.len() as u64, sha256: Some(sha) }];
+        (Ready::load(&ready).unwrap(), outs)
+    }
+
+    #[test]
+    fn adopt_links_stamps_and_is_idempotent() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let (ready, outs) = fixture(t.path(), b"trunk bytes");
+        let inp = inputs(A);
+        let r = adopt(&lib, EngineId::Strata, "gguf", &inp, &inp, &ready, &outs, true, vec![], &NoProgress).unwrap();
+        assert!(!r.already_present && r.files == 1 && r.hashed_bytes == 11);
+        assert!(r.dir.starts_with(lib.root().join("derived/strata")));
+        let (dir, st) = lookup(&lib, EngineId::Strata, "gguf", &inp).unwrap();
+        assert_eq!(dir, r.dir);
+        assert!(st.usable());
+        // a hardlink: edits show through, and no extra copy exists
+        std::fs::write(dir.join("trunk.gguf"), b"trunk bytes").unwrap();
+        assert!(dir.join("prototype-ready.json").is_file());
+        let again = adopt(&lib, EngineId::Strata, "gguf", &inp, &inp, &ready, &outs, true, vec![], &NoProgress).unwrap();
+        assert!(again.already_present);
+        // a different source hash finds no folder: it needs conversion
+        let (_, st) = lookup(&lib, EngineId::Strata, "gguf", &inputs(B)).unwrap();
+        assert_eq!(st, Status::Missing);
+    }
+
+    #[test]
+    fn adopt_refuses_a_different_identity_and_stamps_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let (ready, outs) = fixture(t.path(), b"abc");
+        let e = adopt(&lib, EngineId::Strata, "gguf", &inputs(A), &inputs(B), &ready, &outs, true, vec![], &NoProgress).unwrap_err().to_string();
+        assert!(e.contains("weights:s1") && e.contains("not stamped"), "{e}");
+        assert!(!lib.root().join("derived").exists());
+    }
+
+    #[test]
+    fn adopt_refuses_a_file_that_does_not_match_the_record() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let (ready, mut outs) = fixture(t.path(), b"abc");
+        outs[0].sha256 = Some(A.into());
+        let inp = inputs(A);
+        let e = adopt(&lib, EngineId::Strata, "gguf", &inp, &inp, &ready, &outs, true, vec![], &NoProgress).unwrap_err().to_string();
+        assert!(e.contains("the record says"), "{e}");
+        assert!(!lib.root().join("derived").exists(), "no folder is made before the files check out");
+        outs[0].size += 1;
+        assert!(adopt(&lib, EngineId::Strata, "gguf", &inp, &inp, &ready, &outs, false, vec![], &NoProgress).is_err());
+    }
+
+    #[test]
+    fn source_record_is_trusted_only_when_newer_than_the_file() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("shard.gguf");
+        std::fs::write(&f, b"hello").unwrap();
+        let sha = plinth_core::hash::sha256_bytes(b"hello");
+        let pin = Pinned { name: "shard.gguf", size: 5, sha256: Box::leak(sha.clone().into_boxed_str()) };
+        let mut ready = Ready { path: t.path().join("ready.json"), json: Value::Null, prepared_ms: Some(mtime_ms(&f).unwrap() + 1000) };
+        let c = confirm_source("weights:s", &f, &pin, Some(&sha), &ready, &NoProgress).unwrap();
+        assert!(c.how.contains("record is newer"), "{}", c.how);
+        // record older than the file: hashed again, same answer
+        ready.prepared_ms = Some(mtime_ms(&f).unwrap() - 1000);
+        let c = confirm_source("weights:s", &f, &pin, Some(&sha), &ready, &NoProgress).unwrap();
+        assert!(c.how.contains("re-hashed") && c.how.contains("modified after"), "{}", c.how);
+        // a file with the pinned size but other bytes fails
+        std::fs::write(&f, b"HELLO").unwrap();
+        assert!(confirm_source("weights:s", &f, &pin, None, &ready, &NoProgress).unwrap_err().to_string().contains("not confirmed"));
+    }
+}

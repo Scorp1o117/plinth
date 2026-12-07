@@ -1,0 +1,150 @@
+# plinth-runtime
+
+Hardware profile, resumable downloader into the plinth-core store, library layout and settings.
+Contract: `docs/adr/0002-release-architecture.md`, section "plinth-runtime". Depends on
+`plinth-core` only. Windows is the target; everything compiles elsewhere with the Windows-only
+sources reporting "missing".
+
+## What is in it
+
+| Module | What it does |
+|---|---|
+| `hardware` | `HardwareProfile::probe()`: CPU, RAM, GPUs, CUDA driver version, per-volume space and media type, OS build, plus a Chinese `HardwareSummary` for beginners. Each field degrades on its own and `notes` says where every field came from. |
+| `download` | `Downloader`: Range resume, endpoint fallback, 2 files in parallel, bounded chunk workers, streaming SHA-256, `Cas::import`, quarantine, pause/resume/cancel, progress events. |
+| `library` | `Library`: the ADR "Data root" layout, `import_folder` for model folders the user already has. |
+| `settings` | `SettingsStore` for `%APPDATA%\Plinth\settings.json`. |
+| `progress` | `TaskProgress` events and the `ProgressSink` trait the desktop forwards as `task://progress`. |
+
+## Hardware probe
+
+Measured on the dev machine (RTX 5070 Ti, 3 NVMe volumes): 0.97 to 1.05 s, debug build.
+
+* GPUs: `nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version,compute_cap`
+  (retries without `compute_cap` on old drivers). CUDA driver version comes from the header of
+  plain `nvidia-smi` ("CUDA Version" on older drivers, "CUDA UMD Version" on newer ones).
+  `PLINTH_NVIDIA_SMI` overrides the path.
+* Other adapters: the display class registry key (name, driver, 64-bit `qwMemorySize`), skipping
+  adapters without VRAM size (virtual displays). No free-VRAM figure for them.
+* RAM, volume space and labels: `GlobalMemoryStatusEx`, `GetDiskFreeSpaceEx`, `GetVolumeInformationW`.
+* Media type: `Get-PhysicalDisk` (one PowerShell process, killed after 1.7 s), joined to volumes by
+  the disk number from `IOCTL_STORAGE_GET_DEVICE_NUMBER`. Without PowerShell, the storage stack
+  answers directly (bus type NVMe, seek-penalty flag). `PLINTH_POWERSHELL` overrides the path.
+* CPU: registry plus `GetLogicalProcessorInformationEx` (physical core count). OS: registry
+  (`ProductName` is corrected to "Windows 11" from the build number).
+
+### Deviations from ADR 0002 (hardware)
+
+* **No DXGI and no WMI.** The ADR says "fallback DXGI adapter list" and "WMI". DXGI needs COM
+  vtables that `windows-sys` does not give. WMI `AdapterRAM` is a 32-bit field (caps at 4 GiB) and
+  the first `Get-CimInstance` costs about a second on this machine (`Win32_Processor` measured at
+  1.06 s cold), which blew the 2 s budget once PowerShell ran in parallel. The registry holds the same
+  adapter list with a 64-bit VRAM size and answers in milliseconds. Risk: a removed adapter can
+  leave a stale registry entry; entries without a VRAM size are skipped, which removes the virtual
+  displays seen here, but not a stale real card.
+* `Get-Partition` is not used (0.66 s here); the disk number comes from an IOCTL instead.
+
+## Downloader
+
+```rust
+let lib = Library::open(r"D:\Plinth")?;
+let dl = Downloader::new(lib, DownloaderConfig::from_settings(&settings), sink)?;
+let handle = dl.start(DownloadRequest { repo: "o/r".into(), revision: "main".into(), file: "m.gguf".into(),
+                                        expected_sha256: Some(lfs_oid), expected_size: Some(size) })?;
+handle.pause(); handle.resume(); handle.cancel();
+let outcome = handle.wait().await?;
+```
+
+1. **Dedup first.** With `expected_sha256` known and the blob in the store, nothing is downloaded;
+   the file is only linked under `models/` (`AlreadyInStore`, event state `skipped`).
+2. **Space check before allocation**: `size - already allocated + space_reserve_bytes` against the
+   volume of `downloads/`. Refused with `InsufficientSpace`, no file is created.
+3. `downloads/<key>-<name>.part` is preallocated at full size. `<name>.part.json` holds the chunk
+   table (bytes written per chunk), the expected hash and the endpoint. It is saved atomically at
+   most once per second, after every round and on pause. A crash loses at most about a second
+   of progress; bytes are only counted after they were written.
+4. Chunks (16 MiB, raised so a file has at most 4096) are fetched with `Range` by at most
+   `chunk_concurrency` (4) workers per file; at most `max_parallel_files` (2) files run at once. A
+   paused file releases its slot.
+5. SHA-256 runs **in order over the contiguous written prefix while the download continues**
+   (reads the `.part` file back, mostly from the page cache). After a restart it re-reads the
+   already downloaded prefix once.
+6. **Endpoints in order** (`hf-mirror.com`, then `huggingface.co`, or what settings say). A chunk is
+   retried `retries_per_endpoint` times with backoff (a refused connection only once). When the
+   retries run out, the whole file moves to the next endpoint and continues **from the bytes
+   already on disk**. The file stops with `AllEndpointsFailed` only after every endpoint failed
+   once without progress. Each response is checked against the expected total size
+   (`Content-Range`), so a mirror serving another version of the file is rejected.
+7. Success: `Cas::import(.part)` (hardlink, same volume, `expect_sha256` = our own digest), then the
+   `.part` name is removed and a link is made at `models/<owner>/<repo>/<revision>/<file>`. The blob
+   is referenced by `"<repo>@<revision>"` in the store index so `gc` keeps it.
+8. **Mismatch:** the file moves to `downloads/quarantine/<name>.<unix>.bad` with a `.bad.json` note and
+   `Error::HashMismatch` is returned. Nothing reaches the store.
+9. Without an expected hash (non-LFS files, such as a plain `tokenizer.json`) the digest is computed and
+   returned with `verified: false`; only the size is checked.
+
+`lookup_file()` asks the endpoints for size and `lfs.oid` (`POST /api/models/{repo}/paths-info/{rev}`,
+then the `x-linked-etag` header of the resolve redirect). plinth-hub gets the same numbers from the
+tree listing and can pass them straight in.
+
+Events: `TaskProgress { task_id, kind, state, label, bytes_done, bytes_total, rate_bps, eta_secs,
+endpoint, message }`, at most every 250 ms while downloading plus every state change. States:
+`queued, starting, downloading, paused, verifying, importing, done, skipped, failed, cancelled`.
+
+### Pinned assets
+
+`AssetRequest { name, urls, sha256, size, dest }` with `Downloader::start_asset` / `download_asset`
+downloads a file that is not in a model repository (engine archives, Python, CUDA libraries): the
+URLs are tried in order, the size and SHA-256 must be pinned, URLs must be https (or 127.0.0.1 for
+tests), and the verified file is moved to `dest` (same volume as `<library>/downloads`). Resume,
+chunking, hash check and quarantine are the model downloader's. A server that ignores `Range` gets
+the file as one request. `remote::head_url` returns size, final URL and range support (HEAD, then a
+one-byte range request) and `remote::init_tls` installs the ring TLS provider that reqwest 0.13
+needs before the first client is built.
+
+### Known limits
+
+* `Cas::import` always hashes the file again (ADR 0001 decision), so every download is read twice
+  after the transfer: once by the in-order hasher while it arrives, once by the import. A
+  `trusted_sha256` option on `Cas::import` would remove the second pass for multi-GB files; not
+  changed here because plinth-core belongs to another worker.
+* The store is single-writer. `Library::lock_store()` serialises downloads and folder imports
+  inside one process; two processes must not write the same library at once.
+* A single request cannot span endpoints: a chunk that fails halfway keeps what arrived and the
+  next attempt asks for the rest.
+
+## Library and import
+
+Layout is exactly ADR 0002 (`store/ models/ engines/ derived/ runs/ downloads/`, plus
+`downloads/quarantine/`). `Library::default_root(&profile)` returns `X:\Plinth` for the fixed disk
+with the most free space.
+
+`Library::import_folder(src)`: each file is hashed once and hardlinked into the store (`Cas::import`,
+copying forbidden). A file that cannot be linked (other volume) is hashed in place and referenced.
+The source is never moved, renamed or written; its only change is a higher link count. Output:
+
+* `models/local/<folder>/imported/plinth.manifest.json`: a plinth-core `Variant` (`id`
+  `local/<folder>`, `variant: custom`, quant name guessed from the file names, roles guessed from names,
+  `engines: []` until plinth-hub or plinth-engines fill it in).
+* hardlinks of the store blobs under their relative paths next to the manifest;
+* `plinth.import.json`: the files that are only referenced in place (absolute path, size, hash).
+
+Not in the ADR, chosen here: the `local/<folder>/imported` path for folders without an owner,
+repo or revision.
+
+## Settings
+
+`%APPDATA%\Plinth\settings.json`: `library_roots`, `active_library`, `endpoints`, `proxy`,
+`hf_token`, `gateway_port` (17870), `language` (`zh-CN`), `telemetry` (always `false`). Atomic
+save, unknown fields ignored, `Debug` hides the token. `SettingsStore::at(path)` for tests; only
+`default_location()` looks at `%APPDATA%`.
+
+## Tests
+
+`cargo test -p plinth-runtime` (43 tests). Downloader tests run against a local HTTP server with
+fault injection (`tests/common`): Range resume after a simulated crash, fallback across endpoints
+without restarting from byte 0, unreachable first endpoint, both endpoints down, hash mismatch
+quarantine, no space, pause/resume/cancel, slot release on pause, 2-file and chunk concurrency
+bounds, Range-less servers. Set `TEMP`/`TMP` to a folder on the drive you want the scratch files on.
+
+CLI: `plinth hw [--json]`, `plinth download <repo> <file> --library <dir> [--endpoint URL]...`,
+`plinth library import <folder> --library <dir>`.

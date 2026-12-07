@@ -1,0 +1,30 @@
+PASS  real: backup-0.3 was made in the new data folder
+PASS  real: the backup has a manifest and every file matches its size and SHA-256 (no temp folder left)  7 files
+PASS  real: migration-progress.json says the backup and the settings are done  {"backup":{"state":"done","attempts":1,"error":null},"settings":{"state":"done","attempts":1,"error":null}}
+PASS  real: the backup copy of config.json is byte-identical to the old one
+PASS  real: model folders and the Electron caches were not copied
+PASS  real: the migration record is in the settings  {"imported":{"library":false,"models":0,"port":false,"proxy":false,"sources":false},"skipped":["5 model setups (engine, engine port, context, GPU layers, overrides)","engine components (the new app installs its own)"]}
+PASS  real: nothing in 0.3.1 data maps to this version, and the record says so  {"library":false,"models":0,"port":false,"proxy":false,"sources":false}
+PASS  real: the five model setups are listed as skipped, not imported  ["5 model setups (engine, engine port, context, GPU layers, overrides)","engine components (the new app installs its own)"]
+PASS  real: the gateway port stayed at 17870 (engine ports are not the gateway)
+PASS  real: one line on the first tutorial page says what was brought over   发现了早期 Plinth（0.3.x）的数据，它的小文件已备份到 <workspace>/tmp/migrate-real-new\backup-0.3。里面没有适用于这个版本的内容，所以没有带过来任何东西
+PASS  real: the same line in English   Found data from the earlier Plinth (0.3.x). A copy of its small files is in <workspace>/tmp/migrate-real-new\backup-0.3. Nothing in it applies to this version, so nothing was brought over.
+PASS  real: the old files are untouched (hash of the whole tree before and after)  116 files
+PASS  real: a second start does not migrate again
+PASS  the REAL %APPDATA%\Plinth was not touched by this proof
+PASS  fixture: backup-0.3 was made in the new data folder
+PASS  fixture: the backup has a manifest and every file matches its size and SHA-256 (no temp folder left)  7 files
+PASS  fixture: migration-progress.json says the backup and the settings are done  {"backup":{"state":"done","attempts":1,"error":null},"settings":{"state":"done","attempts":1,"error":null}}
+PASS  fixture: the backup copy of config.json is byte-identical to the old one
+PASS  fixture: model folders and the Electron caches were not copied
+PASS  fixture: the migration record is in the settings  {"imported":{"library":false,"models":1,"port":true,"proxy":true,"sources":true},"skipped":["2 install jobs","engine components (the new app installs its own)"]}
+PASS  fixture: proxy, gateway port and the official-only source were imported  {"proxy":"http://127.0.0.1:7890","port":18123,"endpoints":["https://huggingface.co"]}
+PASS  fixture: the model folder was found  {"library":false,"models":1,"port":true,"proxy":true,"sources":true}
+PASS  fixture: each model folder has its own result in the progress file  {"<workspace>/tmp/migrate-fixture-legacy\\data\\models\\granite":{"state":"done","attempts":1,"error":null}}
+PASS  fixture: the model folder was added to the library by reference (no copy), and the record says how many  models_added 1, [{"added_ms":1796587269747,"files":[{"hash_state":"ok","id":"local/granite/imported/granite-4.0-h-350m-Q4_K_M.gguf","kind":"model","name":"granite-4.0-h-350m-Q4
+PASS  fixture: one line on the first tutorial page says what was brought over   发现了早期 Plinth（0.3.x）的数据，它的小文件已备份到 <workspace>/tmp/migrate-fixture-new\backup-0.3。已带过来：1 个模型文件夹（按引用加入，没有复制）、下载来源、代理、端口。没有带的：引擎设置、单个引擎的端口和缓存
+PASS  fixture: the same line in English   Found data from the earlier Plinth (0.3.x). A copy of its small files is in <workspace>/tmp/migrate-fixture-new\backup-0.3. Brought over: 1 model folder (added by reference, nothing copied), 
+PASS  fixture: the old files are untouched (hash of the whole tree before and after)  117 files
+PASS  fixture: a second start does not migrate again
+
+28/28 checks passed

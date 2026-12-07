@@ -1,0 +1,219 @@
+//! `plinth status` and `plinth stop`: ask the gateway that `plinth run`, `plinth serve` or `plinth gateway` started in
+//! another process how it is doing, and stop it. They use the gateway's management API (`/plinth/v1/status`,
+//! `/plinth/v1/stop`, `/plinth/v1/shutdown`) on this PC only, with the same keys as every other management call.
+//! Nothing new listens for them: the gateway already serves these routes.
+//!
+//! Also here: what `run`, `serve` and `gateway` use to say they are ready and to stop on request.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clap::Args;
+use plinth_engines::gateway::Gateway;
+use serde_json::{json, Value};
+use tokio::sync::Notify;
+
+use crate::out::{self, exit};
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+const DEFAULT_URL: &str = "http://127.0.0.1:17870";
+
+#[derive(Args)]
+pub struct StatusArgs {
+    /// Gateway base address. Must be this PC (127.0.0.1, ::1 or localhost).
+    #[arg(long, default_value = DEFAULT_URL)]
+    url: String,
+    /// Management key, when the gateway needs one for /plinth/v1 (remote mode).
+    #[arg(long, env = "PLINTH_MANAGEMENT_KEY", hide_env_values = true)]
+    key: Option<String>,
+}
+
+#[derive(Args)]
+pub struct StopArgs {
+    /// Gateway base address. Must be this PC (127.0.0.1, ::1 or localhost).
+    #[arg(long, default_value = DEFAULT_URL)]
+    url: String,
+    /// Management key, when the gateway needs one for /plinth/v1 (remote mode).
+    #[arg(long, env = "PLINTH_MANAGEMENT_KEY", hide_env_values = true)]
+    key: Option<String>,
+    /// Unload the model only: the gateway (and `plinth serve`) keeps running with no model.
+    #[arg(long)]
+    model_only: bool,
+    /// Seconds to wait until the gateway no longer answers.
+    #[arg(long, default_value_t = 60)]
+    wait_secs: u64,
+}
+
+fn runtime() -> Res<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
+}
+
+fn client(timeout: Duration) -> Res<reqwest::Client> {
+    Ok(plinth_engines::download::http_client_builder().no_proxy().timeout(timeout).build()?)
+}
+
+/// `http://127.0.0.1:17870` without a trailing slash; anything that is not a plain http address of this PC is refused.
+fn local_base(url: &str) -> Res<String> {
+    let u = reqwest::Url::parse(url).map_err(|e| out::usage(format!("--url {url:?} is not an address: {e}")))?;
+    let host = u.host_str().unwrap_or("").trim_matches(['[', ']']);
+    let local = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if u.scheme() != "http" || !local {
+        return Err(out::usage(format!("--url {url:?}: plinth status and plinth stop only talk to a gateway on this PC (http://127.0.0.1:<port>)")));
+    }
+    Ok(url.trim_end_matches('/').to_string())
+}
+
+fn is_down(e: &reqwest::Error) -> bool {
+    e.is_connect() || e.is_timeout()
+}
+
+pub fn status(a: StatusArgs) -> Res<u8> {
+    let base = local_base(&a.url)?;
+    runtime()?.block_on(async move {
+        let c = client(Duration::from_secs(10))?;
+        let mut rb = c.get(format!("{base}/plinth/v1/status"));
+        if let Some(k) = &a.key {
+            rb = rb.bearer_auth(k);
+        }
+        let r = match rb.send().await {
+            Ok(r) => r,
+            Err(e) if is_down(&e) => {
+                if out::json() {
+                    out::print_json(json!({ "running": false, "url": base, "reason": e.to_string() }))?;
+                } else {
+                    println!("Nothing answers at {base} ({e}).");
+                }
+                return Ok(exit::MISSING);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let code = r.status();
+        let body: Value = r.json().await.unwrap_or(Value::Null);
+        if !code.is_success() {
+            return Err(out::api_error(code.as_u16(), &body, "the gateway refused the status request"));
+        }
+        if out::json() {
+            let mut v = body;
+            v["running"] = json!(true);
+            v["url"] = json!(base);
+            out::print_json(v)?;
+            return Ok(exit::OK);
+        }
+        let m = &body["model"];
+        println!("Gateway at {base}: up {} s, pid {}, listening on {}", body["uptime_secs"], body["pid"], body["listen"].as_str().unwrap_or("?"));
+        match m["state"].as_str() {
+            Some(state) if state != "stopped" && state != "idle" => println!(
+                "  model: {} on {} (engine pid {}), state {state}, {} request(s) in flight, {} served",
+                m["alias"].as_str().unwrap_or("?"),
+                m["engine"].as_str().unwrap_or("?"),
+                m["pid"],
+                m["requests_in_flight"],
+                m["requests_total"],
+            ),
+            _ => println!("  no model is loaded"),
+        }
+        if body["remote"]["enabled"].as_bool().unwrap_or(false) {
+            println!("  remote access is ON");
+        }
+        Ok(exit::OK)
+    })
+}
+
+pub fn stop(a: StopArgs) -> Res<u8> {
+    let base = local_base(&a.url)?;
+    runtime()?.block_on(async move {
+        let c = client(Duration::from_secs(30))?;
+        let route = if a.model_only { "stop" } else { "shutdown" };
+        let mut rb = c.post(format!("{base}/plinth/v1/{route}")).json(&json!({}));
+        if let Some(k) = &a.key {
+            rb = rb.bearer_auth(k);
+        }
+        let t = Instant::now();
+        let r = match rb.send().await {
+            Ok(r) => r,
+            Err(e) if is_down(&e) => {
+                if out::json() {
+                    out::print_json(json!({ "stopped": false, "running": false, "url": base, "reason": e.to_string() }))?;
+                } else {
+                    println!("Nothing answers at {base} ({e}); nothing to stop.");
+                }
+                return Ok(exit::MISSING);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let code = r.status();
+        let body: Value = r.json().await.unwrap_or(Value::Null);
+        if !code.is_success() {
+            return Err(out::api_error(code.as_u16(), &body, "the gateway refused the stop request"));
+        }
+        let mut waited_ms = None;
+        if !a.model_only {
+            // the gateway answers until the process is gone: wait for that, so the port is free when this returns
+            let deadline = Instant::now() + Duration::from_secs(a.wait_secs);
+            let probe = client(Duration::from_secs(2))?;
+            loop {
+                if probe.get(format!("{base}/plinth/v1/status")).send().await.is_err() {
+                    waited_ms = Some(t.elapsed().as_millis() as u64);
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(Box::new(out::CliError::new(
+                        plinth_core::msg::Coded::new(plinth_core::msg::Code::StopFailed).with("detail", format!("the gateway at {base} still answers {} s after the stop request", a.wait_secs)),
+                        format!("the gateway at {base} still answers {} s after the stop request", a.wait_secs),
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        if out::json() {
+            out::print_json(json!({ "stopped": true, "mode": if a.model_only { "model_only" } else { "shutdown" }, "url": base, "waited_ms": waited_ms }))?;
+        } else if a.model_only {
+            println!("The model at {base} is stopped; the gateway keeps running.");
+        } else {
+            println!("The gateway at {base} is stopped ({:.1}s).", t.elapsed().as_secs_f64());
+        }
+        Ok(exit::OK)
+    })
+}
+
+// ------------------------------------------------------------------------------------------------ for run / serve / gateway
+
+/// Lets `plinth stop` end this process: the gateway's `POST /plinth/v1/shutdown` fires the returned notifier.
+pub fn install_shutdown(gw: &Gateway) -> Arc<Notify> {
+    let n = Arc::new(Notify::new());
+    let hook = n.clone();
+    gw.set_shutdown_hook(Some(Arc::new(move || hook.notify_one())));
+    n
+}
+
+/// Waits until somebody asks to stop: Ctrl+C / Ctrl+Break / closing the console (`"signal"`) or `plinth stop` (`"api"`).
+pub async fn wait_for_stop(n: &Notify) -> &'static str {
+    tokio::select! {
+        _ = crate::engines::stop_signal() => "signal",
+        _ = n.notified() => "api",
+    }
+}
+
+/// `http://127.0.0.1:<port>` for a listening address (an unspecified address is reached through loopback).
+pub fn base_url(addr: SocketAddr) -> String {
+    if addr.ip().is_unspecified() {
+        format!("http://127.0.0.1:{}", addr.port())
+    } else {
+        format!("http://{addr}")
+    }
+}
+
+/// True once something accepts connections on the gateway's address (it does as soon as `Gateway::start` returns;
+/// this makes "ready" mean "answers" and not "was asked to listen").
+pub async fn wait_listening(addr: SocketAddr) -> bool {
+    let target = if addr.ip().is_unspecified() { SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), addr.port()) } else { addr };
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(target).await.is_ok() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}

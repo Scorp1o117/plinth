@@ -1,0 +1,198 @@
+free before: C 227913187328  D 1794136367104
+
+=== 1a. GGUF shards into the C: store (hardlink, SHA-256 checked against the prototype manifest) ===
+hardlinked  aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511  24719106144  %USERPROFILE%\Downloads\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf  (11.7s)
+hardlinked  419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4  11520258240  %USERPROFILE%\Downloads\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf  (5.1s)
+
+=== 1b. Cross-volume: the same shard into the D: store must be refused, instantly, without reading it ===
+> plinth cas --root <workspace>\cas-validate import %USERPROFILE%\Downloads\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf
+FAILED  %USERPROFILE%\Downloads\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf  cannot hardlink %USERPROFILE%\Downloads\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf into <workspace>\cas-validate\tmp\import-61992-0: different volume: 系统无法将文件移到不同的磁盘驱动器。 (os error 17); copying is disabled (a copy would use 11520258240 extra bytes)
+  (exit 1)
+  refused in 0.02s
+
+=== 1c. Strata assets and the identical IQ2_XS-tier copy of GGUF shard 2 into the D: store ===
+hardlinked  2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60  11520226288  <workspace>\local-inference-manager\data\validation-assets\strata\Qwen4-35B-A3B-PLE-Q4.gguf  (5.1s)
+hardlinked  38360e9a979b538e88f13b9225b635a2db817d5f8a2db7a6fbdb3d6922cb4e3b  11489329152  <workspace>\local-inference-manager\data\validation-assets\strata\Qwen4-35B-A3B-Compact-abliterated.strata  (5.2s)
+hardlinked  33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0  11897  <workspace>\local-inference-manager\data\models\strata\tokenizer\chat_template.jinja  (0.0s)
+hardlinked  fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc  201  <workspace>\local-inference-manager\data\models\strata\tokenizer\generation_config.json  (0.0s)
+hardlinked  acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e  13305274  <workspace>\local-inference-manager\data\models\strata\tokenizer\tokenizer.json  (0.0s)
+hardlinked  316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9  8645  <workspace>\local-inference-manager\data\models\strata\tokenizer\tokenizer_config.json  (0.0s)
+hardlinked  419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4  11520258240  <workspace>\local-inference-manager\data\onboarding-clean\iq2-full-mirror\downloads\419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4-Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00002-of-00002.gguf  (5.2s)
+
+=== 1d. Byte-identical groups among everything imported ===
+GGUF shard 1 (C:)                          aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511     24719106144
+GGUF shard 2 (C:)                          419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4     11520258240
+GGUF shard 2 (D:, IQ2_XS mirror copy)      419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4     11520258240
+Strata PLE-Q4.gguf                         2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60     11520226288
+Strata Compact .strata                     38360e9a979b538e88f13b9225b635a2db817d5f8a2db7a6fbdb3d6922cb4e3b     11489329152
+tokenizer/chat_template.jinja              33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0           11897
+tokenizer/generation_config.json           fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc             201
+tokenizer/tokenizer.json                   acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e        13305274
+tokenizer/tokenizer_config.json            316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9            8645
+IDENTICAL: GGUF shard 2 (C:)  ==  GGUF shard 2 (D:, IQ2_XS mirror copy)  (11520258240 bytes each)
+GGUF shard 2 == Strata PLE-Q4 ? NO (sizes 11520258240 vs 11520226288, sha 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 vs 2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60)
+Pinned manifest: shard 2 sha256 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 is used by 6 UD tiers (UD-IQ2_XS, UD-IQ4_XS, UD-Q2_K_XL, UD-Q3_K_XL, UD-Q4_K_M, UD-Q4_K_XL).
+A store keeps it once: saves 57601291200 bytes (57.6 GB) versus one copy per tier.
+
+=== 1e. Register manifests, materialize, verify a few blobs ===
+> plinth manifest check <workspace>\cas-validate\validation\qwen4-35b-a3b__abliterated__ud-q4-k-xl.manifest.json
+ok  qwen4-35b-a3b/abliterated/ud-q4-k-xl  2 files
+  (exit 0)
+> plinth manifest register <workspace>\cas-validate\validation\qwen4-35b-a3b__abliterated__ud-q4-k-xl.manifest.json --root %USERPROFILE%\AppData\Local\Plinth\cas-validate-c
+registered qwen4-35b-a3b/abliterated/ud-q4-k-xl (2 files)
+  (exit 0)
+> plinth manifest register <workspace>\cas-validate\validation\qwen4-35b-a3b__abliterated__strata-compact.manifest.json --root <workspace>\cas-validate
+registered qwen4-35b-a3b/abliterated/strata-compact (6 files)
+  (exit 0)
+> plinth cas --root <workspace>\cas-validate materialize acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e <workspace>\cas-validate\materialized\strata-engine\tokenizer\tokenizer.json
+Hardlinked  <workspace>\cas-validate\materialized\strata-engine\tokenizer\tokenizer.json
+  (exit 0)
+> plinth cas --root <workspace>\cas-validate materialize 2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60 <workspace>\cas-validate\materialized\strata-engine\Qwen4-35B-A3B-PLE-Q4.gguf
+Hardlinked  <workspace>\cas-validate\materialized\strata-engine\Qwen4-35B-A3B-PLE-Q4.gguf
+  (exit 0)
+> plinth cas --root <workspace>\cas-validate verify acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e
+ok  acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e
+  (exit 0)
+> plinth cas --root <workspace>\cas-validate verify 316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9
+ok  316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9
+  (exit 0)
+
+=== 1f. Fallback copy and gc, on a tiny file (a few hundred bytes of real extra disk) ===
+> plinth cas --root <workspace>\cas-validate import %USERPROFILE%\AppData\Local\Plinth\cas-validate-c\index.json --allow-copy
+COPIED  f824d5f66cf02c4cb9d349646e79fa5d6d4733debe4e41054142fc3e718b5f76  525  %USERPROFILE%\AppData\Local\Plinth\cas-validate-c\index.json  (0.0s)
+  warning: hardlink failed (different volume: 系统无法将文件移到不同的磁盘驱动器。 (os error 17)); copied 525 bytes into the store, this uses extra disk space
+  (exit 0)
+> plinth cas --root <workspace>\cas-validate gc
+unreferenced  525  <workspace>\cas-validate\sha256\f8\f824d5f66cf02c4cb9d349646e79fa5d6d4733debe4e41054142fc3e718b5f76
+1 items, 525 bytes, nothing deleted (dry run; pass --delete)
+  (exit 0)
+> plinth cas --root <workspace>\cas-validate gc --delete
+unreferenced  525  <workspace>\cas-validate\sha256\f8\f824d5f66cf02c4cb9d349646e79fa5d6d4733debe4e41054142fc3e718b5f76
+1 items, 525 bytes, deleted
+  (exit 0)
+> plinth cas --root <workspace>\cas-validate gc
+0 items, 0 bytes, nothing deleted (dry run; pass --delete)
+  (exit 0)
+  source still there: True
+> plinth cas --root <workspace>\cas-validate list
+2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60     11520226288  Hardlink  refs={"qwen4-35b-a3b/abliterated/strata-compact"}
+316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9            8645  Hardlink  refs={"qwen4-35b-a3b/abliterated/strata-compact"}
+33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0           11897  Hardlink  refs={"qwen4-35b-a3b/abliterated/strata-compact"}
+38360e9a979b538e88f13b9225b635a2db817d5f8a2db7a6fbdb3d6922cb4e3b     11489329152  Hardlink  refs={"qwen4-35b-a3b/abliterated/strata-compact"}
+419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4     11520258240  Hardlink  refs={"qwen4-35b-a3b/abliterated/ud-q4-k-xl"}
+acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e        13305274  Hardlink  refs={"qwen4-35b-a3b/abliterated/strata-compact"}
+fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc             201  Hardlink  refs={"qwen4-35b-a3b/abliterated/strata-compact"}
+7 blobs, 34543139697 bytes (apparent)
+  (exit 0)
+> plinth cas --root %USERPROFILE%\AppData\Local\Plinth\cas-validate-c list
+419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4     11520258240  Hardlink  refs={"qwen4-35b-a3b/abliterated/ud-q4-k-xl"}
+aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511     24719106144  Hardlink  refs={"qwen4-35b-a3b/abliterated/ud-q4-k-xl"}
+2 blobs, 36239364384 bytes (apparent)
+  (exit 0)
+
+=== 2. plan(): the UD-Q4_K_XL manifest against the C: store, then a variant that changes only shard 1 ===
+> plinth manifest plan <workspace>\cas-validate\validation\qwen4-35b-a3b__abliterated__ud-q4-k-xl.manifest.json --root %USERPROFILE%\AppData\Local\Plinth\cas-validate-c
+variant qwen4-35b-a3b/abliterated/ud-q4-k-xl  (Abliterated, UD-Q4_K_XL)
+  have      24719106144  UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf
+  have      11520258240  UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf
+total      36239364384 bytes (36.24 GB)
+to fetch   0 bytes (0.00 GB)
+saved      36239364384 bytes (36.24 GB)
+  (exit 0)
+> plinth manifest plan <workspace>\cas-validate\validation\qwen4-35b-a3b__custom__ud-q4-k-xl-variant-b.manifest.json --root %USERPROFILE%\AppData\Local\Plinth\cas-validate-c
+variant qwen4-35b-a3b/custom/ud-q4-k-xl-variant-b  (Custom, UD-Q4_K_XL (hypothetical shard 1))
+  have      11520258240  UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf
+  FETCH     24719106144  UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf
+total      36239364384 bytes (36.24 GB)
+to fetch   24719106144 bytes (24.72 GB)
+saved      11520258240 bytes (11.52 GB)
+  (exit 0)
+> plinth manifest plan <workspace>\cas-validate\validation\qwen4-35b-a3b__abliterated__strata-compact.manifest.json --root <workspace>\cas-validate
+variant qwen4-35b-a3b/abliterated/strata-compact  (Abliterated, Compact)
+  have      11489329152  Qwen4-35B-A3B-Compact-abliterated.strata
+  have      11520226288  Qwen4-35B-A3B-PLE-Q4.gguf
+  have            11897  tokenizer/chat_template.jinja
+  have              201  tokenizer/generation_config.json
+  have         13305274  tokenizer/tokenizer.json
+  have             8645  tokenizer/tokenizer_config.json
+total      23022881457 bytes (23.02 GB)
+to fetch   0 bytes (0.00 GB)
+saved      23022881457 bytes (23.02 GB)
+  (exit 0)
+
+(for contrast) the hypothetical variant against an empty store:
+> plinth manifest plan <workspace>\cas-validate\validation\qwen4-35b-a3b__custom__ud-q4-k-xl-variant-b.manifest.json --root <workspace>\cas-validate\validation\empty-store
+variant qwen4-35b-a3b/custom/ud-q4-k-xl-variant-b  (Custom, UD-Q4_K_XL (hypothetical shard 1))
+  FETCH     24719106144  UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf
+  FETCH     11520258240  UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf
+total      36239364384 bytes (36.24 GB)
+to fetch   36239364384 bytes (36.24 GB)
+saved      0 bytes (0.00 GB)
+  (exit 0)
+
+=== 3. build stamp for the existing Basalt pack directory ===
+converter files hashed now: 15; differing from ready.json: 0 
+shard hashes equal ready.json: True
+
+3a. The prototype pack directory has no build_stamp.json, so it is Missing (read-only check):
+> plinth stamp check --inputs <workspace>\cas-validate\validation\basalt.inputs.json --dir <workspace>\local-inference-manager\data\derived\basalt\b325d7da64190c591bddd9106fc9b7f0122783ad4e6afa049f8af06944afb79f
+MISSING  not usable  (no build_stamp.json in <workspace>\local-inference-manager\data\derived\basalt\b325d7da64190c591bddd9106fc9b7f0122783ad4e6afa049f8af06944afb79f)
+  (exit 3)
+
+3b. Write the stamp into the validation folder (never into the prototype), recording the real pack's size:
+> plinth stamp write --inputs <workspace>\cas-validate\validation\basalt.inputs.json --dir <workspace>\cas-validate\validation\basalt-stamp --artifact <workspace>\local-inference-manager\data\derived\basalt\b325d7da64190c591bddd9106fc9b7f0122783ad4e6afa049f8af06944afb79f\qwen4-35b-a3b-ud-q4-k-xl.basalt
+wrote <workspace>\cas-validate\validation\basalt-stamp\build_stamp.json  fingerprint d6d827b153db4b0b4c0393a6f8be0074ba55e10505aea76b264bb16e741ca4f3
+  (exit 0)
+{
+  "stamp_version": 1,
+  "fingerprint": "d6d827b153db4b0b4c0393a6f8be0074ba55e10505aea76b264bb16e741ca4f3",
+  "inputs": {
+    "engine_id": "basalt",
+    "engine_version": "v0.6.2+5772b8e84038064f86d54643faea5e9a91197cc3",
+    "format_version": 1,
+    "prep_flags": [
+      "--compat-bf16",
+      "--no-draft",
+      "--no-vision"
+    ],
+
+3c. Check against the real inputs -> Fresh:
+> plinth stamp check --inputs <workspace>\cas-validate\validation\basalt.inputs.json --dir <workspace>\cas-validate\validation\basalt-stamp
+FRESH  usable  d6d827b153db4b0b4c0393a6f8be0074ba55e10505aea76b264bb16e741ca4f3
+  (exit 0)
+
+3d. Shard 1's hash changed (hypothetical abliterated shard 1) -> Stale, naming shard 1:
+> plinth stamp check --inputs <workspace>\cas-validate\validation\basalt.shard1-changed.inputs.json --dir <workspace>\cas-validate\validation\basalt-stamp
+STALE  not usable
+  - source weights:UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf: aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511 -> aa7e36430d63155a72df4f3ea39b83fed4498d4cc3a0029f195f622b3fae7703
+  (exit 2)
+
+3e. Other input kinds against the same stamp:
+  [engine_version]
+> plinth stamp check --inputs <workspace>\cas-validate\validation\basalt.engine_version-changed.inputs.json --dir <workspace>\cas-validate\validation\basalt-stamp
+STALE  not usable
+  - engine_version v0.6.2+5772b8e84038064f86d54643faea5e9a91197cc3 -> v0.7.0+deadbeef
+  (exit 2)
+  [prep_flags]
+> plinth stamp check --inputs <workspace>\cas-validate\validation\basalt.prep_flags-changed.inputs.json --dir <workspace>\cas-validate\validation\basalt-stamp
+STALE  not usable
+  - prep_flags ["--compat-bf16", "--no-draft", "--no-vision"] -> ["--compat-bf16", "--no-vision"]
+  (exit 2)
+  [format_version]
+> plinth stamp check --inputs <workspace>\cas-validate\validation\basalt.format_version-changed.inputs.json --dir <workspace>\cas-validate\validation\basalt-stamp
+STALE  not usable
+  - format_version 1 -> 2
+  (exit 2)
+  [converter]
+> plinth stamp check --inputs <workspace>\cas-validate\validation\basalt.converter-changed.inputs.json --dir <workspace>\cas-validate\validation\basalt-stamp
+STALE  not usable
+  - source tool:convert.py: 80dfadd92ada6087d2ae4303c5a8456e01344533a575cfbee9e32b07a9bc894c -> aa7e36430d63155a72df4f3ea39b83fed4498d4cc3a0029f195f622b3fae7703
+  (exit 2)
+
+originals unchanged (size, mtime, attributes) after all steps: True
+link counts (names per file) of the two 11.5 GB shard-2 originals: C: copy 2, D: mirror copy 3
+blobs in both stores: 9; bytes held only by a store (no other hardlink): 0
+
+=== Summary ===
+wall time: 33 s
+free space change (negative = used): C -2,600,960 bytes, D -73,728 bytes (includes unrelated activity)

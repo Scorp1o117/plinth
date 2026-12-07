@@ -1,0 +1,450 @@
+//! PolyStrata adapter: `strata-poly.exe` reads the two UD-Q4_K_XL GGUF shards of Qwen4-35B-A3B
+//! (SC117) directly. The only derived file is the tokenizer folder, which the Strata tokenizer
+//! converter makes from the GGUF; it is adopted from an earlier build and stamped (see
+//! [`PolyStrataAdapter::adopt_tokenizer`]). Verified only with that model.
+//!
+//! The engine build is accepted only when `strata-poly.exe` is the pinned file (size and
+//! SHA-256), `BUILD.json` says CUDA 13, the three CUDA DLLs are next to it, and the control
+//! server tree is the PolyStrata fork (its `server.py` mentions `strata-poly`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use plinth_core::fingerprint::{Inputs, SourceInput, Status};
+use plinth_core::hash::sha256_file;
+use serde_json::Value;
+
+use crate::adapter::{EngineAdapter, Progress};
+use crate::control::{self, ControlConfig, PyEnv};
+use crate::convert::{self, Accept, Job, Step};
+use crate::derived::{self, AdoptReport, OutFile, Ready};
+use crate::download::Downloader;
+use crate::install;
+use crate::engine_build::{self, BuildMeta, LinkItem};
+use crate::error::{Error, Result};
+use crate::hardware::HardwareFacts;
+use crate::library::Library;
+use crate::qwen4::{self, Gate, GGUF_SHARDS};
+use crate::supervisor::free_port;
+use crate::types::*;
+
+const WHAT: &str = "the UD-Q4_K_XL GGUF files, read directly";
+const GATE: Gate = Gate { engine: "PolyStrata", min_vram_mib: 12_000, min_driver: 580, cc_major: None, min_ram_bytes: 30_000_000_000 };
+
+/// The `strata-poly.exe` that was verified (build 0.1.66, CUDA 13.0).
+pub const EXE_SIZE: u64 = 152_366_592;
+pub const EXE_SHA256: &str = "a34fe569261104953f0cee7d0a4089158156cd1bbbbe056f49539fd8bcdb64df";
+const CUDA_DLLS: [&str; 3] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
+const KIND: &str = "tokenizer";
+/// `version` in the `BUILD.json` of the pinned engine zip.
+pub const ENGINE_VERSION: &str = "0.1.66";
+
+pub struct PolyStrataAdapter {
+    library: Library,
+    scan_dirs: Vec<(PathBuf, String)>,
+    python: Option<PathBuf>,
+    control: Option<PathBuf>,
+    downloader: Option<std::sync::Arc<dyn Downloader>>,
+}
+
+pub(crate) struct EngineFolder {
+    pub(crate) version: String,
+    pub(crate) src: Option<String>,
+}
+
+pub(crate) fn detect_engine(dir: &Path) -> Option<EngineFolder> {
+    let exe = dir.join("strata-poly.exe");
+    if std::fs::metadata(&exe).ok()?.len() != EXE_SIZE {
+        return None;
+    }
+    let build: Value = serde_json::from_slice(&std::fs::read(dir.join("BUILD.json")).ok()?).ok()?;
+    if !build.get("cuda")?.as_str()?.starts_with("13") {
+        return None;
+    }
+    if !CUDA_DLLS.iter().all(|d| dir.join(d).is_file()) {
+        return None;
+    }
+    let (sha, _) = sha256_file(&exe).ok()?;
+    if sha != EXE_SHA256 {
+        return None;
+    }
+    Some(EngineFolder { version: build.get("version")?.as_str()?.to_string(), src: build.get("src").and_then(Value::as_str).map(str::to_string) })
+}
+
+/// A PolyStrata control folder: `serve/server.py` that names `strata-poly`, plus the tools.
+pub(crate) fn is_poly_control(p: &Path) -> bool {
+    p.join("tools").join("strata_tokenizer.py").is_file() && std::fs::read_to_string(p.join("serve").join("server.py")).is_ok_and(|s| s.contains("strata-poly"))
+}
+
+fn find_control(engine_dir: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return is_poly_control(p).then(|| p.to_path_buf());
+    }
+    let src = engine_dir.parent()?.join("source");
+    std::fs::read_dir(src).ok()?.flatten().map(|e| e.path().join("terminal")).find(|p| is_poly_control(p))
+}
+
+impl PolyStrataAdapter {
+    pub fn new(library: Library) -> Self {
+        Self { library, scan_dirs: vec![], python: None, control: None, downloader: None }
+    }
+
+    /// Downloader used by [`install`](EngineAdapter::install); default is the `plinth-runtime` one.
+    pub fn with_downloader(mut self, d: std::sync::Arc<dyn Downloader>) -> Self {
+        self.downloader = Some(d);
+        self
+    }
+
+    pub fn with_scan_dir(mut self, dir: impl Into<PathBuf>, origin: impl Into<String>) -> Self {
+        self.scan_dirs.push((dir.into(), origin.into()));
+        self
+    }
+
+    pub fn with_python(mut self, p: impl Into<PathBuf>) -> Self {
+        self.python = Some(p.into());
+        self
+    }
+
+    pub fn with_control_dir(mut self, p: impl Into<PathBuf>) -> Self {
+        self.control = Some(p.into());
+        self
+    }
+
+    pub fn library(&self) -> &Library {
+        &self.library
+    }
+
+    fn pick_build(&self, opts: &LaunchOptions) -> Result<InstalledBuild> {
+        let installed = self.installed();
+        match &opts.build {
+            Some(want) => installed.into_iter().find(|b| &b.build == want),
+            None => installed.into_iter().next(),
+        }
+        .ok_or_else(|| Error::NoBuild { engine: "PolyStrata".into() })
+    }
+
+    /// The identity the tokenizer folder must have to be used with this build.
+    pub fn tokenizer_inputs(&self, build: &InstalledBuild) -> Result<Inputs> {
+        let env = PyEnv::from_build(build)?;
+        let mut sources = qwen4::gguf_sources();
+        for (name, sha) in control::tool_shas(&env.control_dir, &["strata_tokenizer.py"])? {
+            sources.push(SourceInput::new(format!("tool:{name}"), sha));
+        }
+        let (exe_sha, _) = sha256_file(&build.server_exe).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", build.server_exe.display())))?;
+        sources.push(SourceInput::new("engine:strata-poly.exe", exe_sha));
+        let (srv, _) = sha256_file(&env.server_py()).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", env.server_py().display())))?;
+        sources.push(SourceInput::new("control:server.py", srv));
+        Ok(Inputs {
+            engine_id: "polystrata".into(),
+            engine_version: format!("strata-poly {}", build.build.version),
+            format_version: 1,
+            prep_flags: vec!["route=polystrata".into(), "artifact=tokenizer".into()],
+            sources,
+        })
+    }
+
+    /// The conversion that extracts the tokenizer from shard 1 with the PolyStrata fork's own
+    /// `strata_tokenizer.py`. About 14 MB; takes seconds.
+    pub fn tokenizer_job(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Job> {
+        let env = PyEnv::from_build(build)?;
+        let tool = env.tools_dir().join("strata_tokenizer.py").to_string_lossy().into_owned();
+        Ok(Job {
+            engine: EngineId::Polystrata,
+            kind: KIND,
+            inputs: self.tokenizer_inputs(build)?,
+            steps: vec![Step {
+                name: "tokenizer",
+                label: "Extract the tokenizer from the first GGUF file (strata_tokenizer.py)".into(),
+                program: env.python.clone(),
+                args: vec!["-u".into(), tool, "--gguf".into(), model.shards[0].to_string_lossy().into_owned(), "--out".into(), "{work}/tokenizer".into()],
+                env: vec![],
+                est_bytes: 14_000_000,
+                outputs: vec!["tokenizer"],
+                accept: Accept::ExitZero,
+                script: None,
+                native: None,
+            }],
+            required: vec!["tokenizer/tokenizer/tokenizer.json"],
+            sources: GGUF_SHARDS.iter().enumerate().map(|(i, p)| (format!("weights:shard-{}", i + 1), model.shards[i].clone(), *p)).collect(),
+        })
+    }
+
+    pub fn tokenizer_status(&self, build: &InstalledBuild) -> Result<(PathBuf, Status)> {
+        derived::lookup(&self.library, EngineId::Polystrata, KIND, &self.tokenizer_inputs(build)?)
+    }
+
+    /// Adopts the tokenizer folder from an earlier build's `ready.json`. Same rules as
+    /// [`crate::strata::StrataAdapter::adopt_gguf`]: confirm, link, stamp; nothing is rebuilt.
+    pub fn adopt_tokenizer(&self, ready_json: &Path, verify_output_hash: bool, sink: &dyn Progress) -> Result<AdoptReport> {
+        let build = self.pick_build(&LaunchOptions::default())?;
+        let ready = Ready::load(ready_json)?;
+        let expected = self.tokenizer_inputs(&build)?;
+        if ready.str_at("/identity/route") != Some("polystrata") {
+            return Err(Error::Unsupported(format!("{} is not a PolyStrata record.", ready_json.display())));
+        }
+        let recorded_sources = ready.get("/identity/sources").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut sources = Vec::new();
+        for (i, rec) in recorded_sources.iter().enumerate() {
+            sources.push(SourceInput::new(format!("weights:shard-{}", i + 1), rec.get("sha256").and_then(Value::as_str).unwrap_or("")));
+        }
+        if let Some(t) = ready.get("/identity/tools").and_then(Value::as_object) {
+            for (k, v) in t {
+                sources.push(SourceInput::new(format!("tool:{k}"), v.as_str().unwrap_or("")));
+            }
+        }
+        sources.push(SourceInput::new("engine:strata-poly.exe", ready.str_at("/identity/engine/sha256").unwrap_or("")));
+        sources.push(SourceInput::new("control:server.py", ready.str_at("/identity/control/sha256").unwrap_or("")));
+        let version = ready.str_at("/identity/engine/build/version").unwrap_or("");
+        let recorded = Inputs {
+            engine_id: "polystrata".into(),
+            engine_version: format!("strata-poly {version}"),
+            format_version: 1,
+            prep_flags: vec!["route=polystrata".into(), "artifact=tokenizer".into()],
+            sources,
+        };
+        derived::require_same_identity(EngineId::Polystrata, KIND, &ready, &recorded, &expected)?;
+        let mut notes = Vec::new();
+        for (i, pin) in GGUF_SHARDS.iter().enumerate() {
+            let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
+            let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
+            let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin, rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
+            notes.push(format!("{}: {}", c.role, c.how));
+        }
+        let mut outs = Vec::new();
+        for o in ready.get("/outputs").and_then(Value::as_array).cloned().unwrap_or_default() {
+            let name = o.get("name").and_then(Value::as_str).unwrap_or("").replace('\\', "/");
+            outs.push(OutFile {
+                from: ready.dir().join(name.replace('/', "\\")),
+                rel: PathBuf::from(&name),
+                size: o.get("size").and_then(Value::as_u64).unwrap_or(0),
+                sha256: o.get("sha256").and_then(Value::as_str).map(str::to_string),
+            });
+        }
+        if !outs.iter().any(|o| o.rel.ends_with("tokenizer.json")) {
+            return Err(Error::Unsupported("The record lists no tokenizer.json; the folder is incomplete and is not stamped.".into()));
+        }
+        derived::adopt(&self.library, EngineId::Polystrata, KIND, &recorded, &expected, &ready, &outs, verify_output_hash, notes, sink)
+    }
+}
+
+/// The folder (one level in or two) that holds `tokenizer.json`.
+fn resolve_tokenizer(dir: &Path) -> Option<PathBuf> {
+    [dir.join("tokenizer").join("tokenizer"), dir.join("tokenizer")].into_iter().find(|p| p.join("tokenizer.json").is_file())
+}
+
+pub(crate) fn engine_args(shard1: &Path, ctx: u32) -> Vec<String> {
+    let mut a = vec!["--model".to_string(), shard1.to_string_lossy().into_owned(), "--max-context".into(), ctx.to_string()];
+    a.extend(["--threads", "8", "--vram-reserve-mib", "1536", "--kv", "fp16", "--conversation-cache-mib", "0"].map(String::from));
+    a
+}
+
+impl EngineAdapter for PolyStrataAdapter {
+    fn id(&self) -> EngineId {
+        EngineId::Polystrata
+    }
+
+    fn probe_support(&self, hw: &HardwareFacts) -> Support {
+        let (level, why) = GATE.check(hw);
+        let mut reasons = vec!["The verified run used about 12 GB of video memory and 30 GB of RAM (it keeps the expert weights in RAM).".to_string()];
+        reasons.extend(why);
+        qwen4::support(level, qwen4::scope_sentence("PolyStrata", WHAT), reasons)
+    }
+
+    fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
+        qwen4::model_support("PolyStrata", self.probe_support(hw), qwen4::check_gguf("PolyStrata", model))
+    }
+
+    fn discover_existing(&self) -> Vec<FoundBuild> {
+        let mut out: Vec<FoundBuild> = Vec::new();
+        for (root, origin) in &self.scan_dirs {
+            for exe in engine_build::find_files(root, "strata-poly.exe", 5) {
+                let Some(dir) = exe.parent() else { continue };
+                if out.iter().any(|f| f.root == dir) {
+                    continue;
+                }
+                let Some(info) = detect_engine(dir) else { continue };
+                let mut components = BTreeMap::new();
+                if let Some(py) = control::discover_python(root, self.python.as_deref()) {
+                    components.insert("python".into(), py);
+                }
+                if let Some(ctl) = find_control(dir, self.control.as_deref()) {
+                    components.insert("control_dir".into(), ctl);
+                }
+                out.push(FoundBuild {
+                    engine: EngineId::Polystrata,
+                    version: info.version,
+                    backend: Backend::Cuda13,
+                    root: dir.to_path_buf(),
+                    server_exe: exe.clone(),
+                    commit: info.src,
+                    origin: origin.clone(),
+                    size_bytes: engine_build::tree_size(dir),
+                    components,
+                });
+            }
+        }
+        out
+    }
+
+    fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
+        (GATE.check(hw).0 != SupportLevel::Unsupported).then(|| BuildRef { engine: EngineId::Polystrata, version: ENGINE_VERSION.into(), backend: Backend::Cuda13 })
+    }
+
+    fn install(&self, version: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {
+        if version.backend != Backend::Cuda13 {
+            return Err(Error::Unsupported("PolyStrata is installed for CUDA 13 only.".into()));
+        }
+        install::with_ctx(&self.library, &self.downloader, sink, install::install_polystrata)
+    }
+
+    fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {
+        for (k, what) in [("python", "Python interpreter"), ("control_dir", "PolyStrata control server folder")] {
+            if !found.components.contains_key(k) {
+                return Err(Error::Unsupported(format!(
+                    "The PolyStrata engine folder {} was found, but not its {what}. Give it with --python / --control.",
+                    found.root.display()
+                )));
+            }
+        }
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Polystrata, version: found.version.clone(), backend: Backend::Cuda13 },
+            commit: found.commit.clone(),
+            server_exe_rel: PathBuf::from("strata-poly.exe"),
+            linked_components: vec![],
+            external_components: ["python", "control_dir"].iter().map(|k| (k.to_string(), found.components[*k].clone())).collect(),
+            library_components: vec![],
+            imported_from: found.root.clone(),
+        };
+        engine_build::import_build(&self.library, &meta, &[LinkItem { from: found.root.clone(), to: PathBuf::from(".") }], sink)
+    }
+
+    fn installed(&self) -> Vec<InstalledBuild> {
+        engine_build::installed_builds(&self.library, EngineId::Polystrata)
+    }
+
+    fn presets(&self) -> Vec<Preset> {
+        control::presets()
+    }
+
+    fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
+        qwen4::check_gguf("PolyStrata", model).map_err(|why| Error::Unsupported(format!("{} {why}", qwen4::scope_sentence("PolyStrata", WHAT))))?;
+        let build = self.pick_build(opts)?;
+        PyEnv::from_build(&build)?;
+        let mut steps = vec!["Read the two GGUF files where they are stored; nothing is copied or moved.".to_string()];
+        let warnings: Vec<String> = crate::vision::ignored_warning("PolyStrata", model.first(), opts.mmproj.as_ref()).into_iter().collect();
+        let mut extra = 0;
+        let mut derived_plan = None;
+        let (dir, st) = self.tokenizer_status(&build)?;
+        if st.usable() {
+            steps.push(format!("Use the converted tokenizer in {} (stamp checked).", dir.display()));
+        } else {
+            let d = convert::plan(&self.library, &self.tokenizer_job(&build, model)?)?;
+            steps.push("Extract the tokenizer (about 14 MB, a few seconds) with the PolyStrata tokenizer converter into the library; your model files are only read.".to_string());
+            extra = d.needs_bytes;
+            derived_plan = Some(d);
+        }
+        steps.push(format!("Start PolyStrata {} through the PolyStrata control server.", build.build.version));
+        Ok(PrepPlan { engine: EngineId::Polystrata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan })
+    }
+
+    fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
+        let (mut dir, mut st) = self.tokenizer_status(&plan.build)?;
+        if matches!(st, Status::Missing) {
+            dir = convert::run(&self.library, &self.tokenizer_job(&plan.build, &plan.model)?, sink)?;
+            st = self.tokenizer_status(&plan.build)?.1;
+        }
+        let fingerprint = match st {
+            Status::Fresh { fingerprint } => fingerprint,
+            Status::Missing => return Err(Error::Unsupported("The conversion finished but its stamp is not readable, so the tokenizer is not used.".into())),
+            Status::Stale { changes } => {
+                return Err(Error::Unsupported(format!(
+                    "The PolyStrata tokenizer folder in {} no longer matches its inputs ({}); it will not be used.",
+                    dir.display(),
+                    changes.iter().map(|c| c.to_string()).collect::<Vec<_>>().join("; ")
+                )))
+            }
+        };
+        let tok = resolve_tokenizer(&dir).ok_or_else(|| Error::Unsupported(format!("No tokenizer.json inside {}.", dir.display())))?;
+        let port = free_port().map_err(|e| Error::Io { path: PathBuf::from("127.0.0.1"), source: e })?;
+        Ok(Prepared {
+            engine: EngineId::Polystrata,
+            model: plan.model.clone(),
+            options: plan.options.clone(),
+            build: plan.build.clone(),
+            port,
+            fingerprint,
+            artifacts: BTreeMap::from([("tokenizer".to_string(), tok)]),
+        })
+    }
+
+    fn launch_spec(&self, prepared: &Prepared, preset: &Preset, _hw: &HardwareFacts) -> LaunchSpec {
+        let env = PyEnv::from_build(&prepared.build).expect("checked in plan");
+        let ctx = control::context_for(preset.id, &prepared.options, 1536);
+        let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
+        let cfg = ControlConfig {
+            exe: prepared.build.server_exe.clone(),
+            args: engine_args(prepared.model.first(), ctx),
+            tokenizer: prepared.artifacts["tokenizer"].clone(),
+            model_name: alias.clone(),
+            arch: "qwen4exp",
+            lib_dirs: vec![prepared.build.bin_dir.clone()],
+            log_name: "strata-poly.log",
+            mtp_flag: false,
+        };
+        control::control_spec(EngineId::Polystrata, &env, &cfg, prepared.port, alias)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_arguments_are_the_verified_ones() {
+        let j = engine_args(Path::new("s1.gguf"), 1536).join(" ");
+        assert_eq!(j, "--model s1.gguf --max-context 1536 --threads 8 --vram-reserve-mib 1536 --kv fp16 --conversation-cache-mib 0");
+    }
+
+    #[test]
+    fn tokenizer_is_found_at_either_nesting_level() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("tokenizer/tokenizer")).unwrap();
+        std::fs::write(t.path().join("tokenizer/tokenizer/tokenizer.json"), b"{}").unwrap();
+        assert!(resolve_tokenizer(t.path()).unwrap().ends_with("tokenizer/tokenizer") || resolve_tokenizer(t.path()).unwrap().ends_with(r"tokenizer\tokenizer"));
+        let u = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(u.path().join("tokenizer")).unwrap();
+        std::fs::write(u.path().join("tokenizer/tokenizer.json"), b"{}").unwrap();
+        assert!(resolve_tokenizer(u.path()).is_some());
+        assert!(resolve_tokenizer(&t.path().join("nothing")).is_none());
+    }
+
+    #[test]
+    fn a_control_folder_must_be_the_polystrata_fork() {
+        let t = tempfile::tempdir().unwrap();
+        let c = t.path().join("terminal");
+        std::fs::create_dir_all(c.join("serve")).unwrap();
+        std::fs::create_dir_all(c.join("tools")).unwrap();
+        std::fs::write(c.join("tools/strata_tokenizer.py"), b"x").unwrap();
+        std::fs::write(c.join("serve/server.py"), b"plain strata").unwrap();
+        assert!(!is_poly_control(&c));
+        std::fs::write(c.join("serve/server.py"), b"engine strata-poly here").unwrap();
+        assert!(is_poly_control(&c));
+    }
+
+    #[test]
+    fn probe_refuses_other_models_in_plain_words() {
+        let t = tempfile::tempdir().unwrap();
+        let a = PolyStrataAdapter::new(Library::new(t.path()));
+        let m = ModelFiles {
+            name: "x".into(),
+            shards: vec![PathBuf::from("x.gguf")],
+            total_bytes: 1,
+            facts: crate::gguf::GgufFacts { architecture: Some("gemma4".into()), ..Default::default() },
+            companions: vec![],
+        };
+        let s = a.probe_model(&m, &HardwareFacts::default());
+        assert_eq!(s.level, SupportLevel::Unsupported);
+        assert!(s.reasons[0].contains("\"gemma4\"") && s.reasons[0].contains("Qwen4-35B-A3B"), "{:?}", s.reasons);
+        assert!(a.probe_support(&HardwareFacts::default()).reasons[0].contains("only been verified with one model"));
+    }
+}

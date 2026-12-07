@@ -1,0 +1,4 @@
+# The project-local MSVC on the dev machine ships only the static CRT (libcmt), no msvcrt.lib.
+# A static CRT also removes the VC++ redistributable dependency for end users.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

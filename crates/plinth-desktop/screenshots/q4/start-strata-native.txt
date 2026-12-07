@@ -1,0 +1,7 @@
+PASS  plan for strata on local/Qwen4-Strata-native  
+PASS  no conversion needed: the adopted artifacts are ready  write 0, derived undefined
+PASS  strata-native started from the UI  {"finished":true,"kind":"prepare","message":"已就绪，可以开始对话。","state":"done","step":"launch","task_id":"task-4","ts_ms":1796564085710}
+PASS  the instance reports running with this engine  running strata vram 10994 MB ram 4 MB
+PASS  one chat answered through the gateway  你 用一句话说说你是谁？ Qwen4-Strata-native 我是通义千问，由阿里巴巴集团开发的大语言模型。 | 速度 115.6 tok/s ? 显存 10.74 GB 已写 15 个词块
+PASS  stop: the model stopped and no engine process is left  processes: 0
+PASS  nothing was converted or written under derived/  61.85 GB → 61.85 GB

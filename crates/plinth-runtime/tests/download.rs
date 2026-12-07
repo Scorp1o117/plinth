@@ -1,0 +1,684 @@
+//! Downloader behaviour against a local fault-injecting server. No internet needed.
+
+mod common;
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{data, sha256_hex, TestServer};
+use plinth_runtime::download::{lookup_file, DownloadRequest, Downloader, DownloaderConfig};
+use plinth_runtime::progress::{CollectSink, NullSink, TaskState};
+use plinth_runtime::{DownloadPlacement, Error, Library};
+
+const MIB: usize = 1 << 20;
+
+fn cfg(endpoints: &[&str]) -> DownloaderConfig {
+    let mut c = DownloaderConfig::default();
+    c.endpoints = endpoints.iter().map(|s| s.to_string()).collect();
+    c.chunk_size = MIB as u64;
+    c.chunk_concurrency = 3;
+    c.space_reserve_bytes = 0;
+    c.retries_per_endpoint = 1;
+    c.retry_backoff = Duration::from_millis(20);
+    c.save_interval = Duration::from_millis(30);
+    c.progress_interval = Duration::from_millis(15);
+    c.http.read_timeout = Duration::from_secs(5);
+    c
+}
+
+fn request(repo: &str, file: &str, bytes: &[u8]) -> DownloadRequest {
+    let mut r = DownloadRequest::new(repo, file);
+    r.expected_sha256 = Some(sha256_hex(bytes));
+    r.expected_size = Some(bytes.len() as u64);
+    r
+}
+
+fn library(dir: &tempfile::TempDir) -> Library {
+    Library::open(dir.path().join("lib")).unwrap()
+}
+
+fn part_files(lib: &Library) -> Vec<String> {
+    std::fs::read_dir(lib.downloads_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+async fn wait_for(mut cond: impl FnMut() -> bool, what: &str) {
+    for _ in 0..600 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_verifies_stores_and_links() {
+    let srv = TestServer::start().await;
+    let bytes = data(5 * MIB + 123, 1);
+    srv.put("o/r", "sub/model.bin", bytes.clone());
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let sink = Arc::new(CollectSink::default());
+    let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), sink.clone()).unwrap();
+
+    let out = dl.download(request("o/r", "sub/model.bin", &bytes)).await.unwrap();
+
+    assert_eq!(out.placement, DownloadPlacement::Stored);
+    assert!(out.verified);
+    assert_eq!(out.sha256, sha256_hex(&bytes));
+    assert_eq!(out.size, bytes.len() as u64);
+    assert_eq!(out.endpoint.as_deref(), Some(srv.url.as_str()));
+    assert_eq!(std::fs::read(&out.blob).unwrap(), bytes);
+    assert_eq!(out.materialized, lib.models_dir().join("o").join("r").join("main").join("sub").join("model.bin"));
+    assert!(same_file::is_same_file(&out.blob, &out.materialized).unwrap());
+    // blob + models link; the .part name is gone
+    assert_eq!(plinth_runtime::link_count(&out.blob), Some(2));
+    assert!(part_files(&lib).is_empty(), "{:?}", part_files(&lib));
+    let cas = lib.open_cas().unwrap();
+    assert!(cas.entry(&out.sha256).unwrap().manifests.contains("o/r@main"));
+    assert!(cas.verify_blob(&out.sha256).is_ok());
+
+    let ev = sink.events();
+    assert_eq!(ev.first().unwrap().state, TaskState::Queued);
+    assert!(ev.iter().any(|e| e.state == TaskState::Downloading && e.endpoint.as_deref() == Some(srv.url.as_str())));
+    let verifying = ev.iter().find(|e| e.state == TaskState::Verifying).unwrap();
+    assert_eq!((verifying.bytes_done, verifying.bytes_total), (bytes.len() as u64, bytes.len() as u64));
+    assert_eq!(ev.last().unwrap().state, TaskState::Done);
+    assert_eq!(ev.last().unwrap().bytes_done, bytes.len() as u64);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chunk_concurrency_is_bounded_but_used() {
+    let srv = TestServer::start().await;
+    let bytes = data(8 * MIB, 2);
+    srv.put("o/r", "f.bin", bytes.clone());
+    srv.set_mode(|m| m.throttle = Some(Duration::from_millis(5)));
+    let d = tempfile::tempdir().unwrap();
+    let dl = Downloader::new(library(&d), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    dl.download(request("o/r", "f.bin", &bytes)).await.unwrap();
+    let max = srv.state.max_conns.load(Ordering::SeqCst);
+    assert!(max >= 2 && max <= 3, "max concurrent connections {max}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_most_two_files_download_at_once() {
+    let srv = TestServer::start().await;
+    let mut reqs = Vec::new();
+    for i in 0..4 {
+        let b = data(2 * MIB, 10 + i);
+        srv.put("o/r", &format!("f{i}.bin"), b.clone());
+        reqs.push(request("o/r", &format!("f{i}.bin"), &b));
+    }
+    srv.set_mode(|m| m.throttle = Some(Duration::from_millis(8)));
+    let d = tempfile::tempdir().unwrap();
+    let mut c = cfg(&[&srv.url]);
+    c.chunk_concurrency = 1;
+    let dl = Downloader::new(library(&d), c, Arc::new(NullSink)).unwrap();
+    let handles: Vec<_> = reqs.into_iter().map(|r| dl.start(r).unwrap()).collect();
+    for h in handles {
+        h.wait().await.unwrap();
+    }
+    assert_eq!(srv.state.max_distinct_paths.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn store_hit_skips_the_network_even_for_another_repo() {
+    let srv = TestServer::start().await;
+    let bytes = data(3 * MIB, 3);
+    srv.put("o/r", "a.bin", bytes.clone());
+    srv.put("o/other", "b.bin", bytes.clone());
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let sink = Arc::new(CollectSink::default());
+    let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), sink.clone()).unwrap();
+    let first = dl.download(request("o/r", "a.bin", &bytes)).await.unwrap();
+    let requests_after_first = srv.requests();
+
+    let second = dl.download(request("o/other", "b.bin", &bytes)).await.unwrap();
+    assert_eq!(second.placement, DownloadPlacement::AlreadyInStore);
+    assert_eq!(srv.requests(), requests_after_first, "no request for a hash the store already has");
+    assert_eq!(second.blob, first.blob);
+    assert!(same_file::is_same_file(&second.materialized, &first.blob).unwrap());
+    assert_eq!(plinth_runtime::link_count(&first.blob), Some(3));
+    assert_eq!(sink.events().last().unwrap().state, TaskState::Skipped);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn killed_download_resumes_from_the_part_file() {
+    let srv = TestServer::start().await;
+    let bytes = data(10 * MIB, 4);
+    srv.put("o/r", "big.bin", bytes.clone());
+    srv.set_mode(|m| m.throttle = Some(Duration::from_millis(10)));
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let sink = Arc::new(CollectSink::default());
+    let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), sink.clone()).unwrap();
+    let h = dl.start(request("o/r", "big.bin", &bytes)).unwrap();
+    wait_for(|| sink.events().iter().any(|e| e.bytes_done >= 4 * MIB as u64), "4 MiB downloaded").await;
+    // Let at least one state save happen, then "crash".
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    h.abort();
+    let _ = h.wait().await;
+    drop(dl);
+
+    let names = part_files(&lib);
+    assert!(names.iter().any(|n| n.ends_with(".part")) && names.iter().any(|n| n.ends_with(".part.json")), "{names:?}");
+    let served_first_run = srv.served();
+    assert!(served_first_run < bytes.len());
+
+    // A brand-new downloader (new process, in effect) finishes the job.
+    srv.set_mode(|m| m.throttle = None);
+    let sink2 = Arc::new(CollectSink::default());
+    let dl2 = Downloader::new(lib.clone(), cfg(&[&srv.url]), sink2.clone()).unwrap();
+    let out = dl2.download(request("o/r", "big.bin", &bytes)).await.unwrap();
+    assert!(out.resumed_bytes >= MIB as u64, "resumed {}", out.resumed_bytes);
+    assert!(out.verified);
+    assert_eq!(std::fs::read(&out.blob).unwrap(), bytes);
+    // The second run fetched clearly less than the whole file.
+    let second_run = srv.served() - served_first_run;
+    assert!(second_run + out.resumed_bytes as usize <= bytes.len() + 3 * MIB, "second run fetched {second_run}");
+    assert!(second_run < bytes.len() - MIB / 2, "second run fetched {second_run} of {}", bytes.len());
+    assert!(part_files(&lib).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn endpoint_failure_falls_back_and_resumes_across_endpoints() {
+    let a = TestServer::start().await;
+    let b = TestServer::start().await;
+    let bytes = data(8 * MIB, 5);
+    a.put("o/r", "m.bin", bytes.clone());
+    b.put("o/r", "m.bin", bytes.clone());
+    // The first endpoint dies after about 3 MiB.
+    a.set_mode(|m| m.budget = Some(3 * MIB));
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let mut c = cfg(&[&a.url, &b.url]);
+    c.chunk_concurrency = 1;
+    let sink = Arc::new(CollectSink::default());
+    let dl = Downloader::new(lib, c, sink.clone()).unwrap();
+    let out = dl.download(request("o/r", "m.bin", &bytes)).await.unwrap();
+
+    assert_eq!(out.endpoint.as_deref(), Some(b.url.as_str()));
+    assert!(out.failed_endpoints.iter().any(|f| f.starts_with(&a.url)), "{:?}", out.failed_endpoints);
+    assert_eq!(std::fs::read(&out.blob).unwrap(), bytes);
+    // The second endpoint only served what the first had not delivered.
+    assert!(b.served() < bytes.len() - 2 * MIB, "b served {} of {}", b.served(), bytes.len());
+    assert!(b.range_starts().iter().all(|&s| s > 0), "b must not restart from 0: {:?}", b.range_starts());
+    let ev = sink.events();
+    assert!(ev.iter().any(|e| e.endpoint.as_deref() == Some(a.url.as_str())));
+    assert!(ev.iter().any(|e| e.state == TaskState::Downloading && e.endpoint.as_deref() == Some(b.url.as_str())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_endpoint_unreachable_uses_the_second() {
+    let b = TestServer::start().await;
+    let bytes = data(2 * MIB, 6);
+    b.put("o/r", "m.bin", bytes.clone());
+    let d = tempfile::tempdir().unwrap();
+    // Port 9 (discard) is closed on loopback, so the connection is refused at once.
+    let dl = Downloader::new(library(&d), cfg(&["http://127.0.0.1:9", &b.url]), Arc::new(NullSink)).unwrap();
+    let out = dl.download(request("o/r", "m.bin", &bytes)).await.unwrap();
+    assert_eq!(out.endpoint.as_deref(), Some(b.url.as_str()));
+    assert_eq!(out.failed_endpoints.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn all_endpoints_down_fails_and_keeps_nothing_in_the_store() {
+    let a = TestServer::start().await;
+    let b = TestServer::start().await;
+    a.set_mode(|m| m.status = Some(503));
+    b.set_mode(|m| m.status = Some(503));
+    let bytes = data(2 * MIB, 7);
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let dl = Downloader::new(lib.clone(), cfg(&[&a.url, &b.url]), Arc::new(NullSink)).unwrap();
+    let err = dl.download(request("o/r", "m.bin", &bytes)).await.unwrap_err();
+    match err {
+        Error::AllEndpointsFailed { attempts } => assert_eq!(attempts.len(), 2, "{attempts:?}"),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(lib.open_cas().unwrap().index().blobs.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_hash_is_quarantined_never_stored() {
+    let srv = TestServer::start().await;
+    let bytes = data(2 * MIB + 5, 8);
+    srv.put("o/r", "m.bin", bytes.clone());
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    let mut req = request("o/r", "m.bin", &bytes);
+    req.expected_sha256 = Some("ab".repeat(32));
+    let err = dl.download(req).await.unwrap_err();
+    let Error::HashMismatch { expected, actual, quarantined } = err else { panic!("{err:?}") };
+    assert_eq!(expected, "ab".repeat(32));
+    assert_eq!(actual, sha256_hex(&bytes));
+    assert!(quarantined.starts_with(lib.quarantine_dir()));
+    assert_eq!(std::fs::read(&quarantined).unwrap(), bytes);
+    assert!(quarantined.with_extension("bad.json").exists());
+    assert!(lib.open_cas().unwrap().index().blobs.is_empty());
+    assert!(std::fs::read_dir(lib.store_dir().join("sha256")).unwrap().next().is_none());
+    assert!(part_files(&lib).is_empty());
+    assert!(!lib.models_dir().join("o").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn not_enough_free_space_is_refused_before_any_request() {
+    let srv = TestServer::start().await;
+    let bytes = data(MIB, 9);
+    srv.put("o/r", "m.bin", bytes.clone());
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let mut c = cfg(&[&srv.url]);
+    c.space_reserve_bytes = u64::MAX / 2; // more than any disk has
+    let dl = Downloader::new(lib.clone(), c, Arc::new(NullSink)).unwrap();
+    let err = dl.download(request("o/r", "m.bin", &bytes)).await.unwrap_err();
+    assert!(matches!(err, Error::InsufficientSpace { .. }), "{err:?}");
+    assert_eq!(srv.requests(), 0);
+    assert!(part_files(&lib).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_stops_transfer_resume_finishes() {
+    let srv = TestServer::start().await;
+    let bytes = data(8 * MIB, 11);
+    srv.put("o/r", "m.bin", bytes.clone());
+    srv.set_mode(|m| m.throttle = Some(Duration::from_millis(10)));
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let sink = Arc::new(CollectSink::default());
+    let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), sink.clone()).unwrap();
+    let h = dl.start(request("o/r", "m.bin", &bytes)).unwrap();
+    wait_for(|| sink.events().iter().any(|e| e.bytes_done >= 2 * MIB as u64), "2 MiB").await;
+
+    h.pause();
+    wait_for(|| sink.events().iter().any(|e| e.state == TaskState::Paused), "paused event").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let at_pause = srv.served();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // At most the writes that were already in flight.
+    assert!(srv.served() - at_pause <= 2 * MIB, "still transferring while paused");
+    assert!(!h.is_finished());
+    assert!(part_files(&lib).iter().any(|n| n.ends_with(".part.json")));
+
+    h.resume();
+    let out = h.wait().await.unwrap();
+    assert_eq!(std::fs::read(&out.blob).unwrap(), bytes);
+    assert!(out.verified);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paused_download_gives_its_slot_to_a_queued_one() {
+    let srv = TestServer::start().await;
+    let big = data(8 * MIB, 21);
+    srv.put("o/r", "big.bin", big.clone());
+    let mut small = Vec::new();
+    for i in 0..2 {
+        let b = data(MIB, 30 + i);
+        srv.put("o/r", &format!("s{i}.bin"), b.clone());
+        small.push((format!("s{i}.bin"), b));
+    }
+    srv.set_mode(|m| m.throttle = Some(Duration::from_millis(10)));
+    let d = tempfile::tempdir().unwrap();
+    let sink = Arc::new(CollectSink::default());
+    let mut c = cfg(&[&srv.url]);
+    c.max_parallel_files = 1;
+    let dl = Downloader::new(library(&d), c, sink.clone()).unwrap();
+    let h_big = dl.start(request("o/r", "big.bin", &big)).unwrap();
+    wait_for(|| sink.events().iter().any(|e| e.bytes_done > 0), "first bytes").await;
+    let h_small = dl.start(request("o/r", &small[0].0, &small[0].1)).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!h_small.is_finished(), "the single slot is taken");
+
+    h_big.pause();
+    srv.set_mode(|m| m.throttle = None);
+    let r = tokio::time::timeout(Duration::from_secs(10), h_small.wait()).await.expect("small file gets the freed slot");
+    r.unwrap();
+    h_big.resume();
+    h_big.wait().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_deletes_the_partial_files() {
+    let srv = TestServer::start().await;
+    let bytes = data(8 * MIB, 12);
+    srv.put("o/r", "m.bin", bytes.clone());
+    srv.set_mode(|m| m.throttle = Some(Duration::from_millis(10)));
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let sink = Arc::new(CollectSink::default());
+    let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), sink.clone()).unwrap();
+    let h = dl.start(request("o/r", "m.bin", &bytes)).unwrap();
+    wait_for(|| sink.events().iter().any(|e| e.bytes_done >= MIB as u64), "1 MiB").await;
+    h.cancel();
+    let err = h.wait().await.unwrap_err();
+    assert!(matches!(err, Error::Cancelled));
+    assert!(part_files(&lib).is_empty(), "{:?}", part_files(&lib));
+    assert!(lib.open_cas().unwrap().index().blobs.is_empty());
+    assert_eq!(sink.events().last().unwrap().state, TaskState::Cancelled);
+    // The same file can be downloaded again afterwards.
+    srv.set_mode(|m| m.throttle = None);
+    dl.download(request("o/r", "m.bin", &bytes)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_ignores_range_is_rejected_for_multi_chunk_files_but_fine_for_one_chunk() {
+    let srv = TestServer::start().await;
+    let big = data(3 * MIB, 13);
+    let small = data(MIB / 2, 14);
+    srv.put("o/r", "big.bin", big.clone());
+    srv.put("o/r", "small.bin", small.clone());
+    srv.set_mode(|m| m.ignore_range = true);
+    let d = tempfile::tempdir().unwrap();
+    let dl = Downloader::new(library(&d), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    // chunk 0 starts at byte 0 and is served with a 200 whose body is cut at the chunk end; chunk 1 cannot work
+    let err = dl.download(request("o/r", "big.bin", &big)).await.unwrap_err();
+    assert!(matches!(err, Error::AllEndpointsFailed { .. }), "{err:?}");
+    let ok = dl.download(request("o/r", "small.bin", &small)).await.unwrap();
+    assert_eq!(std::fs::read(&ok.blob).unwrap(), small);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_asset_on_a_server_without_ranges_arrives_as_one_request() {
+    let srv = TestServer::start().await;
+    let bytes = data(3 * MIB + 5, 31);
+    srv.put("o/r", "tool.bin", bytes.clone());
+    srv.set_mode(|m| m.ignore_range = true);
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let dest = lib.root().join("components").join("tool.bin");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    let urls = vec![format!("{}/o/r/resolve/main/tool.bin", srv.url)];
+    // the same file as a model download would be refused (several chunks), the asset path copes
+    dl.download_asset(&asset(&urls, &bytes, dest.clone())).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    assert!(part_files(&lib).is_empty(), "{:?}", part_files(&lib));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn size_and_hash_unknown_are_probed_and_computed() {
+    let srv = TestServer::start().await;
+    let bytes = data(3 * MIB + 7, 15);
+    srv.put("o/r", "m.bin", bytes.clone());
+    let d = tempfile::tempdir().unwrap();
+    let dl = Downloader::new(library(&d), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    let out = dl.download(DownloadRequest::new("o/r", "m.bin")).await.unwrap();
+    assert!(!out.verified);
+    assert_eq!(out.sha256, sha256_hex(&bytes));
+    assert_eq!(out.size, bytes.len() as u64);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lookup_reads_size_and_lfs_oid() {
+    let srv = TestServer::start().await;
+    let bytes = data(100_000, 16);
+    srv.put("o/r", "sub/m.gguf", bytes.clone());
+    let http = plinth_runtime::download::remote::HttpConfig::default();
+    let r = lookup_file(&http, &["http://127.0.0.1:9".to_string(), srv.url.clone()], "o/r", "main", "sub/m.gguf").await.unwrap();
+    assert_eq!(r.size, 100_000);
+    assert_eq!(r.sha256.as_deref(), Some(sha256_hex(&bytes).as_str()));
+    assert_eq!(r.endpoint, srv.url);
+    assert!(lookup_file(&http, &[srv.url.clone()], "o/r", "main", "nope.bin").await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_file_cannot_be_started_twice() {
+    let srv = TestServer::start().await;
+    let bytes = data(4 * MIB, 17);
+    srv.put("o/r", "m.bin", bytes.clone());
+    srv.set_mode(|m| m.throttle = Some(Duration::from_millis(10)));
+    let d = tempfile::tempdir().unwrap();
+    let dl = Downloader::new(library(&d), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    let h = dl.start(request("o/r", "m.bin", &bytes)).unwrap();
+    assert!(matches!(dl.start(request("o/r", "m.bin", &bytes)), Err(Error::InvalidRequest(_))));
+    h.cancel();
+    let _ = h.wait().await;
+    // free again once the first one is gone
+    srv.set_mode(|m| m.throttle = None);
+    dl.download(request("o/r", "m.bin", &bytes)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsafe_requests_are_rejected() {
+    let d = tempfile::tempdir().unwrap();
+    let dl = Downloader::new(library(&d), cfg(&["http://127.0.0.1:9"]), Arc::new(NullSink)).unwrap();
+    for file in ["../x", "/abs", "a//b", "C:evil", "a\\b", ""] {
+        assert!(dl.start(DownloadRequest::new("o/r", file)).is_err(), "{file:?}");
+    }
+    let mut r = DownloadRequest::new("o/r", "f");
+    r.expected_sha256 = Some("xyz".into());
+    assert!(dl.start(r).is_err());
+}
+
+fn asset(srv_urls: &[String], bytes: &[u8], dest: std::path::PathBuf) -> plinth_runtime::AssetRequest {
+    plinth_runtime::AssetRequest {
+        name: "tool.bin".into(),
+        urls: srv_urls.to_vec(),
+        sha256: sha256_hex(bytes),
+        size: bytes.len() as u64,
+        dest,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asset_goes_to_dest_and_falls_back_to_the_next_url() {
+    let srv = TestServer::start().await;
+    let bytes = data(3 * MIB + 7, 21);
+    srv.put("o/r", "tool.bin", bytes.clone());
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let dest = lib.root().join("components").join("tool.bin");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let dl = Downloader::new(lib.clone(), cfg(&["http://127.0.0.1:9"]), Arc::new(NullSink)).unwrap();
+    // the first URL is dead (a mirror), the second one serves the file
+    let urls = vec!["http://127.0.0.1:9/o/r/resolve/main/tool.bin".to_string(), format!("{}/o/r/resolve/main/tool.bin", srv.url)];
+    let out = dl.download_asset(&asset(&urls, &bytes, dest.clone())).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    assert!(out.verified);
+    assert_eq!(out.size, bytes.len() as u64);
+    assert!(!out.failed_endpoints.is_empty(), "the dead mirror must be reported");
+    assert!(part_files(&lib).is_empty(), "{:?}", part_files(&lib));
+    // the model store is untouched
+    assert!(std::fs::read_dir(lib.models_dir()).map(|mut r| r.next().is_none()).unwrap_or(true));
+
+    // a second call finds the verified file at dest and makes no request
+    let before = srv.requests();
+    let again = dl.download_asset(&asset(&urls, &bytes, dest.clone())).await.unwrap();
+    assert_eq!(again.placement, DownloadPlacement::AlreadyInStore);
+    assert_eq!(srv.requests(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asset_with_the_wrong_hash_is_quarantined_and_dest_stays_empty() {
+    let srv = TestServer::start().await;
+    let bytes = data(MIB, 22);
+    srv.put("o/r", "tool.bin", bytes.clone());
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let dest = lib.root().join("tool.bin");
+    let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+    let mut a = asset(&[format!("{}/o/r/resolve/main/tool.bin", srv.url)], &bytes, dest.clone());
+    a.sha256 = sha256_hex(b"something else");
+    let err = dl.download_asset(&a).await.unwrap_err();
+    assert!(matches!(err, Error::HashMismatch { .. }), "{err:?}");
+    assert!(!dest.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asset_without_a_pin_or_https_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = library(&d);
+    let dl = Downloader::new(lib.clone(), cfg(&["http://127.0.0.1:9"]), Arc::new(NullSink)).unwrap();
+    let bytes = b"x".to_vec();
+    let ok = asset(&["https://example.invalid/a".to_string()], &bytes, lib.root().join("a"));
+    let mut no_size = ok.clone();
+    no_size.size = 0;
+    let mut bad_hash = ok.clone();
+    bad_hash.sha256 = "abc".into();
+    let mut plain_http = ok.clone();
+    plain_http.urls = vec!["http://example.invalid/a".into()];
+    let mut no_url = ok.clone();
+    no_url.urls.clear();
+    for a in [no_size, bad_hash, plain_http, no_url] {
+        assert!(dl.start_asset(&a).is_err(), "{a:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn head_url_reports_size_and_falls_back_to_a_range_probe() {
+    let srv = TestServer::start().await;
+    srv.put("o/r", "h.bin", data(12_345, 23));
+    let http = plinth_runtime::download::remote::HttpConfig::default();
+    let ok = plinth_runtime::download::remote::head_url(&http, &format!("{}/o/r/resolve/main/h.bin", srv.url)).await.unwrap();
+    assert_eq!(ok.size, Some(12_345));
+    let missing = plinth_runtime::download::remote::head_url(&http, &format!("{}/o/r/resolve/main/none.bin", srv.url)).await.unwrap();
+    assert_eq!(missing.size, None);
+    assert!(missing.error.is_some());
+    let dead = plinth_runtime::download::remote::head_url(&http, "http://127.0.0.1:9/x").await.unwrap();
+    assert_eq!(dead.size, None);
+    assert!(dead.error.is_some());
+}
+
+// ---- disk budget (PLINTH_MAX_NEW_BYTES) -------------------------------------------------------
+
+mod budget {
+    use super::*;
+    use plinth_runtime::budget::{Budget, FILE_NAME};
+
+    fn used(lib: &Library) -> u64 {
+        Budget::new(lib.root(), u64::MAX).used().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_download_that_does_not_fit_is_refused_before_any_request() {
+        let srv = TestServer::start().await;
+        let bytes = data(5 * MIB, 41);
+        srv.put("o/r", "big.bin", bytes.clone());
+        let d = tempfile::tempdir().unwrap();
+        let lib = library(&d);
+        let budget = Budget::new(lib.root(), 4 * MIB as u64);
+        let dl = Downloader::with_budget(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink), Some(budget)).unwrap();
+
+        let e = dl.download(request("o/r", "big.bin", &bytes)).await.unwrap_err();
+
+        let msg = e.to_string();
+        assert!(msg.contains("Disk budget") && msg.contains("Nothing was written"), "{msg}");
+        assert_eq!(srv.served(), 0, "no bytes may be fetched");
+        assert!(part_files(&lib).is_empty(), "{:?}", part_files(&lib));
+        assert_eq!(used(&lib), 0);
+        assert!(lib.open_cas().unwrap().stored_size(&sha256_hex(&bytes)).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_total_is_kept_in_the_library_and_shared_by_the_next_download() {
+        let srv = TestServer::start().await;
+        let a = data(3 * MIB, 42);
+        let b = data(3 * MIB, 43);
+        srv.put("o/r", "a.bin", a.clone());
+        srv.put("o/r", "b.bin", b.clone());
+        let d = tempfile::tempdir().unwrap();
+        let lib = library(&d);
+        let limit = 5 * MIB as u64;
+        let dl = Downloader::with_budget(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink), Some(Budget::new(lib.root(), limit))).unwrap();
+
+        dl.download(request("o/r", "a.bin", &a)).await.unwrap();
+        assert_eq!(used(&lib), a.len() as u64);
+        assert!(lib.root().join(FILE_NAME).is_file());
+
+        // a new downloader (a new run) reads the same ledger
+        let dl2 = Downloader::with_budget(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink), Some(Budget::new(lib.root(), limit))).unwrap();
+        let before = srv.served();
+        let e = dl2.download(request("o/r", "b.bin", &b)).await.unwrap_err();
+        assert!(e.to_string().contains("Disk budget"), "{e}");
+        assert_eq!(srv.served(), before);
+        assert_eq!(used(&lib), a.len() as u64);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_already_in_the_store_costs_nothing() {
+        let srv = TestServer::start().await;
+        let a = data(3 * MIB, 44);
+        srv.put("o/r", "a.bin", a.clone());
+        let d = tempfile::tempdir().unwrap();
+        let lib = library(&d);
+        let dl = Downloader::with_budget(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink), Some(Budget::new(lib.root(), 4 * MIB as u64))).unwrap();
+        dl.download(request("o/r", "a.bin", &a)).await.unwrap();
+        srv.put("o/r2", "same.bin", a.clone());
+        let out = dl.download(request("o/r2", "same.bin", &a)).await.unwrap();
+        assert_eq!(out.placement, DownloadPlacement::AlreadyInStore);
+        assert_eq!(used(&lib), a.len() as u64);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn writing_past_the_budget_aborts_and_deletes_the_partial_file() {
+        let srv = TestServer::start().await;
+        let bytes = data(8 * MIB, 45);
+        srv.put("o/r", "grow.bin", bytes.clone());
+        srv.set_mode(|m| m.throttle = Some(Duration::from_millis(15)));
+        let d = tempfile::tempdir().unwrap();
+        let lib = library(&d);
+        let limit = 10 * MIB as u64;
+        let sink = Arc::new(CollectSink::default());
+        let dl = Downloader::with_budget(lib.clone(), cfg(&[&srv.url]), sink.clone(), Some(Budget::new(lib.root(), limit))).unwrap();
+        let h = dl.start(request("o/r", "grow.bin", &bytes)).unwrap();
+
+        // The estimate was fine when the download started; then another process uses 5 MiB of
+        // the same library budget (it writes the shared ledger under its lock).
+        wait_for(|| sink.events().iter().any(|e| e.bytes_done > 0), "the first bytes").await;
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            // The ledger is written lazily, so the first bytes event can come before the file exists.
+            // Create it when missing (an empty file reads as an empty ledger) and share the lock.
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lib.root().join(FILE_NAME)).unwrap();
+            f.lock().unwrap();
+            let mut s = String::new();
+            f.read_to_string(&mut s).unwrap();
+            let mut v: serde_json::Value = serde_json::from_str(&s).unwrap_or(serde_json::json!({ "version": 1, "log": [] }));
+            let now = v["used_bytes"].as_u64().unwrap_or(0);
+            v["used_bytes"] = serde_json::json!(now + 5 * MIB as u64);
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.set_len(0).unwrap();
+            f.write_all(v.to_string().as_bytes()).unwrap();
+            f.flush().unwrap();
+            f.unlock().unwrap();
+        }
+
+        let e = h.wait().await.unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("exceeded while writing") && msg.contains("removed"), "{msg}");
+        assert!(part_files(&lib).is_empty(), "partial file left: {:?}", part_files(&lib));
+        assert!(lib.open_cas().unwrap().stored_size(&sha256_hex(&bytes)).is_none());
+        assert_eq!(used(&lib), 5 * MIB as u64, "only the other process's bytes remain counted");
+        assert_eq!(sink.events().last().unwrap().state, TaskState::Failed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wrong_value_in_the_environment_is_an_error_and_unset_means_no_limit() {
+        // Only the pure parser is exercised, so the process environment is left alone.
+        let d = tempfile::tempdir().unwrap();
+        assert!(Budget::from_value(d.path(), Some("5GB")).is_err());
+        assert!(Budget::from_value(d.path(), None).unwrap().is_none());
+        let e: Error = Budget::from_value(d.path(), Some("x")).unwrap_err().into();
+        assert!(e.to_string().contains("PLINTH_MAX_NEW_BYTES"), "{e}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_budget_nothing_is_tracked() {
+        let srv = TestServer::start().await;
+        let a = data(2 * MIB, 46);
+        srv.put("o/r", "a.bin", a.clone());
+        let d = tempfile::tempdir().unwrap();
+        let lib = library(&d);
+        let dl = Downloader::with_budget(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink), None).unwrap();
+        dl.download(request("o/r", "a.bin", &a)).await.unwrap();
+        assert!(!lib.root().join(FILE_NAME).exists());
+    }
+}

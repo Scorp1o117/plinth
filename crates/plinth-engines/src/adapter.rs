@@ -1,0 +1,108 @@
+//! The engine adapter contract (ADR 0002, "plinth-engines").
+
+use crate::error::Result;
+use crate::hardware::HardwareFacts;
+use crate::types::*;
+
+/// Progress events for long steps (download, unpack, link, hash).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ProgressEvent {
+    /// Short stable name of the step, for example `download llama-b12971-bin-win-cpu-x64.zip`.
+    pub task: String,
+    pub done_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub message: Option<String>,
+}
+
+pub trait Progress: Send + Sync {
+    fn event(&self, ev: ProgressEvent);
+
+    /// True once the user asked to stop. Long steps (downloads, conversions) check it and return
+    /// [`Error::Cancelled`](crate::Error::Cancelled), leaving no half-written file that looks finished.
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// Discards events.
+pub struct NoProgress;
+
+impl Progress for NoProgress {
+    fn event(&self, _: ProgressEvent) {}
+}
+
+/// One implementation per engine. The signatures follow ADR 0002; additions are marked.
+pub trait EngineAdapter: Send + Sync {
+    fn id(&self) -> EngineId;
+
+    /// How well this engine fits the PC, in words a beginner can read.
+    fn probe_support(&self, hw: &HardwareFacts) -> Support;
+
+    /// How well this engine fits this model on this PC. Engines that only work with a specific
+    /// model say so here, in words, for every other model. Default: same answer as
+    /// [`probe_support`](Self::probe_support).
+    fn probe_model(&self, _model: &ModelFiles, hw: &HardwareFacts) -> Support {
+        self.probe_support(hw)
+    }
+
+    /// Read-only scan of the known places an existing build may live.
+    fn discover_existing(&self) -> Vec<FoundBuild>;
+
+    /// Added to the ADR: the build Plinth would install for this PC (pinned asset choice).
+    fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef>;
+
+    /// Downloads, checks and unpacks a pinned build into the library.
+    fn install(&self, version: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild>;
+
+    /// Added to the ADR: bring an existing build into the library without copying it
+    /// (hardlink on the same volume, else a reference).
+    fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild>;
+
+    /// Builds already in the library.
+    fn installed(&self) -> Vec<InstalledBuild>;
+
+    /// Added to the ADR: the presets this engine offers.
+    fn presets(&self) -> Vec<Preset>;
+
+    /// Whether this engine can take images (a vision projector). Default: no. Engines that cannot get a warning
+    /// in their plan when the model has a projector, see [`crate::vision`].
+    fn supports_vision(&self) -> bool {
+        false
+    }
+
+    /// How a launch on `build` is tied to the card whose free video memory the resource check read (see
+    /// [`crate::devices`]). The launch must use the device this names. Default: nothing to bind.
+    fn gpu_binding(&self, _build: &InstalledBuild, _hw: &HardwareFacts) -> crate::devices::GpuBinding {
+        crate::devices::GpuBinding::Unneeded
+    }
+
+    /// Checks that the model can run and says what preparation will do. Changes nothing.
+    fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan>;
+
+    /// Carries the plan out (links, conversions) and returns a fingerprinted result.
+    fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared>;
+
+    /// The exact command line for a prepared model.
+    fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec;
+
+    /// Plain-language remarks about this launch on this PC (for example "only 2 GB of RAM is free,
+    /// so part of the model is read from disk"). Default: none.
+    fn launch_notes(&self, _prepared: &Prepared, _hw: &HardwareFacts) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// A second launch to try when the engine refused to start with `failure` (its message and
+    /// log tail), and a sentence saying what was changed. `None` when nothing can be changed.
+    /// Called at most once per start.
+    fn retry_launch(&self, _prepared: &Prepared, _preset: &Preset, _hw: &HardwareFacts, _failure: &str) -> Option<(LaunchSpec, String)> {
+        None
+    }
+
+    /// Called once the engine's health endpoint answers. Some engines answer it before the model
+    /// is loaded and only refuse the first request (Basalt names a too-high RAM budget that way).
+    /// An engine like that sends one tiny request here and returns `StartFailed` carrying the
+    /// engine's own message, so `retry_launch` can act on it. Default: nothing to check.
+    fn warm_up(&self, _spec: &LaunchSpec, _timeout: std::time::Duration) -> Result<()> {
+        Ok(())
+    }
+}

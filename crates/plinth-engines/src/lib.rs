@@ -1,0 +1,61 @@
+//! Plinth engines: adapters for local inference engines, a process supervisor and the unified
+//! local API gateway. See `docs/adr/0002-release-architecture.md` and this crate's `README.md`.
+//!
+//! # Disk budget (`PLINTH_MAX_NEW_BYTES`)
+//!
+//! A hard cap on the new bytes written into a library, used by engine installs and updates (the download and the
+//! unpacking both ask before they write and report what they wrote).
+//!
+//! **Guaranteed:** the cap is per library; it is cumulative over all runs (the ledger `.budget.json` keeps counting
+//! until it is deleted); a step asks for its planned bytes before writing and a refusal writes nothing; the planned
+//! bytes of steps running at the same time in this process are held back, so they cannot claim the same room.
+//!
+//! **Not guaranteed:** there is no reservation across processes. A second process on the same library sees only
+//! the bytes already written, so two processes can both be told "it fits" and together pass the limit (the one that
+//! crosses it stops and removes its output). Bytes already written are not given back when a file is deleted later,
+//! and hardlinks are not counted. See `plinth_runtime::budget` and the README for the full list.
+
+pub mod active;
+pub mod autoload;
+pub mod bench;
+pub mod adapter;
+pub mod basalt;
+pub mod control;
+pub mod convert;
+pub mod derived;
+pub mod devices;
+pub mod download;
+pub mod engine_build;
+pub mod assets;
+pub mod error;
+pub mod extract;
+pub mod fit;
+pub(crate) mod fsretry;
+pub mod install;
+pub mod gateway;
+pub mod gguf;
+pub mod hardware;
+pub mod host;
+pub mod job;
+pub mod library;
+pub mod llama_cpp;
+pub mod manage;
+pub mod metrics;
+pub mod modelmeta;
+pub mod net;
+pub mod polystrata;
+pub mod qwen4;
+pub mod routes;
+pub mod strata;
+pub mod supervisor;
+pub mod types;
+pub mod update;
+pub mod vision;
+
+pub use adapter::{EngineAdapter, NoProgress, Progress, ProgressEvent};
+pub use devices::GpuBinding;
+pub use error::{Error, Result};
+pub use fit::POLYSTRATA_FREE_RAM_BYTES;
+pub use hardware::{GpuFacts, GpuVendor, HardwareFacts};
+pub use library::Library;
+pub use types::*;

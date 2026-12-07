@@ -1,0 +1,1473 @@
+//! Basalt adapter (experimental). `basalt.exe serve --config <run folder>/basalt_config.json`
+//! loads a `.basalt` pack that the Basalt converter made from the two UD-Q4_K_XL GGUF shards of
+//! Qwen4-35B-A3B (SC117). Verified only with that model, and only with the experimental build
+//! v0.6.2 (commit 5772b8e8). The official v0.7.0 release lists Qwen4-35B-A3B as supported and is the build Plinth installs
+//! and updates to, but it refuses the pack that v0.6.2 made with the SC117 Qwen4 converter (`the layer count is not whole groups
+//! of 4) although the file format version in the header is 2 for both. A pack therefore belongs to the Basalt version that made it:
+//! the stamp records that version, the converter files and the preparation flags, and a build uses only a pack whose stamp names the
+//! build's own version ([BasaltAdapter::pack_inputs]).
+//!
+//! The adapter refuses to plan a run unless the caller turns the experimental gate on
+//! ([`BasaltAdapter::with_experimental`]). The pack takes hours to convert, so it is adopted from
+//! an earlier build and stamped ([`BasaltAdapter::adopt_pack`]); this adapter does not convert and
+//! does not build Basalt from source.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use plinth_core::fingerprint::{Inputs, SourceInput, Status};
+use plinth_core::hash::sha256_file;
+use serde_json::{json, Value};
+
+use crate::adapter::{EngineAdapter, Progress};
+use crate::control;
+use crate::convert::{self, Accept, Job, NativeStep, Step};
+use crate::download::Downloader;
+use crate::install;
+use crate::derived::{self, AdoptReport, OutFile, Ready};
+use crate::engine_build::{self, BuildMeta, LinkItem};
+use crate::error::{Error, Result};
+use crate::hardware::HardwareFacts;
+use crate::library::Library;
+use crate::qwen4::{self, Gate, GGUF_SHARDS};
+
+pub mod requant;
+use crate::supervisor::free_port;
+use crate::types::*;
+
+const WHAT: &str = "the UD-Q4_K_XL GGUF files converted to a .basalt pack";
+const GATE: Gate = Gate { engine: "Basalt", min_vram_mib: 15_000, min_driver: 580, cc_major: Some(12), min_ram_bytes: 0 };
+
+pub const VERSION: &str = "v0.6.2";
+pub const COMMIT: &str = "5772b8e84038064f86d54643faea5e9a91197cc3";
+pub const EXE_SHA256: &str = "0604d8dcfee097aaad5fb2ec50314d21fec29ab12cf2c6997c9f4ef54af6e2c7";
+pub const EXE_SIZE: u64 = 207_360_512;
+const KIND: &str = "pack";
+/// Name of the pack file made by the conversion, and the model name stored inside it.
+pub const PACK_NAME: &str = "qwen4-35b-a3b-ud-q4-k-xl.basalt";
+const PACK_ALIAS: &str = "qwen4-35b-a3b-ud-q4-k-xl";
+/// Size of the pack the verified conversion makes.
+pub const PACK_BYTES: u64 = 36_880_329_671;
+/// `convert.py --verify` reports "located N" for the tensors it matched; 754 is what the verified
+/// pack gives (the four split families are covered by the split check).
+const MIN_LOCATED_TENSORS: u32 = 754;
+/// Equivalence check of the four split tensors (the prototype's `basalt-verify-split.py`).
+const VERIFY_SPLIT_PY: &str = include_str!("verify_split.py");
+/// Plinth's trunk adapter (`sitecustomize.py` of the convert and verify steps): it runs the pinned `convert.py` unchanged and
+/// presents the GGUF with the trunk layers only (the file's next-token block is hidden), because Basalt v0.7.0 refuses a layer count
+/// that is not whole groups. Its hash is part of the pack's identity.
+pub const TRUNK_ADAPTER_PY: &str = include_str!("trunk_adapter.py");
+/// The `convert.py` of the SC117 / PR #1258 converter (v0.6.2). It makes packs that v0.7.0 refuses, so a v0.7.0 build is never given
+/// a conversion with it (see [`BasaltAdapter::pack_inputs`]).
+const V062_CONVERT_PY_SHA256: &str = "80dfadd92ada6087d2ae4303c5a8456e01344533a575cfbee9e32b07a9bc894c";
+
+/// The conversion settings of a build's pack. The converter of v0.7.0 has no `--no-draft`: it adds a drafter only when given a
+/// `--mtp-source`, so the plain GGUF conversion needs no flag for it.
+fn prep_flags_for(version: &str) -> Vec<String> {
+    let flags: &[&str] = if has_parallel_key(version) { &["--no-vision", "--no-draft", "--compat-bf16"] } else { &["--no-vision", "--compat-bf16"] };
+    flags.iter().map(|s| s.to_string()).collect()
+}
+/// Builds from v0.7.0 on refuse a qwen4exp model whose layer count is not a whole number of groups of its full-attention interval
+/// (`the layer count is not whole groups of 4`, `src/models/qwen4exp/meta.hpp`). Older builds do not look at it.
+pub fn needs_whole_groups(version: &str) -> bool {
+    !has_parallel_key(version)
+}
+
+/// The layer count of a model file that the build cannot take, and the group size it has to be a multiple of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerGroups {
+    pub layers: u64,
+    pub group: u64,
+}
+
+/// Whether the trunk adapter ([`TRUNK_ADAPTER_PY`]) makes the model file with these header facts takeable by Basalt `version`: the
+/// build needs whole groups, the file is a qwen4exp with next-token layers, its layer count is not whole groups and the trunk
+/// (layers minus next-token layers) is. The adapter does the same test on the file itself.
+pub fn trunk_adapter_for(version: &str, facts: &crate::gguf::GgufFacts) -> bool {
+    if !needs_whole_groups(version) || facts.architecture.as_deref() != Some("qwen4exp") {
+        return false;
+    }
+    let (Some(layers), Some(nextn), Some(group)) = (facts.block_count, facts.nextn_predict_layers, facts.full_attention_interval) else { return false };
+    nextn > 0 && group > 0 && nextn < layers && layers % group != 0 && (layers - nextn) % group == 0
+}
+
+/// Whether the pinned files need Plinth's requantize step for Basalt `version`: the engine's expert check refuses the Q6_K down
+/// tensors of some layers (see [`requant`]).
+pub fn requant_for_pinned(version: &str) -> bool {
+    requant::table_for(version).is_some_and(|t| qwen4::pinned_expert_types().iter().any(|&(_, g, u, d)| t.decide(g, u, d) == requant::LayerFix::DownToQ8_0))
+}
+
+/// The tensor directories of the model's shards, for the requantize plan.
+fn shard_tables(shards: &[PathBuf]) -> Result<Vec<crate::gguf::TensorTable>> {
+    shards.iter().map(|p| crate::gguf::read_tensor_table(p)).collect()
+}
+
+/// The requantize plan of this model for Basalt `version`: the tensors to re-encode (none for a build without the check). A file
+/// whose expert types the step cannot fix is refused in plain words.
+pub fn requant_plan(version: &str, shards: &[PathBuf]) -> Result<requant::Plan> {
+    if requant::table_for(version).is_none() {
+        return Ok(requant::Plan::default());
+    }
+    requant::plan(version, &shard_tables(shards)?).map_err(|why| Error::Unsupported(format!("Basalt {} cannot run this model file and Plinth cannot make it runnable: {why}.", version.trim_start_matches('v'))))
+}
+
+/// Whether Basalt `version` refuses the model file with these header facts for its layer count, even with the trunk adapter. Only
+/// the header is read (it is in `facts` already); nothing is hashed or converted.
+pub fn layer_groups_problem(version: &str, facts: &crate::gguf::GgufFacts) -> Option<LayerGroups> {
+    if !needs_whole_groups(version) || facts.architecture.as_deref() != Some("qwen4exp") || trunk_adapter_for(version, facts) {
+        return None;
+    }
+    let layers = facts.block_count?;
+    let group = facts.full_attention_interval.unwrap_or(qwen4::PINNED_ATTENTION_INTERVAL).max(1);
+    (layers % group != 0).then_some(LayerGroups { layers, group })
+}
+
+/// The header facts of the pinned GGUF files, which every stamp and every update card is about.
+fn pinned_facts() -> crate::gguf::GgufFacts {
+    crate::gguf::GgufFacts {
+        architecture: Some("qwen4exp".into()),
+        block_count: Some(qwen4::PINNED_BLOCK_COUNT),
+        full_attention_interval: Some(qwen4::PINNED_ATTENTION_INTERVAL),
+        nextn_predict_layers: Some(qwen4::PINNED_NEXTN_LAYERS),
+        ..Default::default()
+    }
+}
+
+/// [`layer_groups_problem`] for the pinned GGUF files (none: the trunk adapter makes them 40 layers for v0.7.0 and later).
+pub fn pinned_layer_groups_problem(version: &str) -> Option<LayerGroups> {
+    layer_groups_problem(version, &pinned_facts())
+}
+
+/// The plain sentence for a file the build cannot take (also the English text of the coded message).
+pub fn layer_groups_sentence(version: &str, g: LayerGroups) -> String {
+    format!(
+        "This model file has {} layers. Basalt {} needs a number of layers that is a multiple of {}, so it cannot run this file, and converting the file again would not change that. Use Basalt 0.6.2 or the official Basalt pack of this model.",
+        g.layers,
+        version.trim_start_matches('v'),
+        g.group
+    )
+}
+
+/// The refusal before any conversion: coded, with the same sentence for the command line.
+pub fn layer_groups_refusal(version: &str, g: LayerGroups) -> Error {
+    let mut params = serde_json::Map::new();
+    params.insert("version".into(), version.trim_start_matches('v').into());
+    params.insert("layers".into(), g.layers.into());
+    params.insert("group".into(), g.group.into());
+    Error::refused(plinth_core::msg::Code::BasaltLayersNotGroups, layer_groups_sentence(version, g), params)
+}
+
+/// The converter files whose hashes are part of the pack's identity.
+pub const CONVERTER_FILES: [&str; 15] = [
+    "convert.py",
+    "model_sections.py",
+    "qwen4moe_spec.py",
+    "model_file.py",
+    "gguf_reader.py",
+    "ggufq.py",
+    "hc8.py",
+    "tokenizer.py",
+    "verify_pack.py",
+    "qwen-community-license-1.0.txt",
+    "arch/__init__.py",
+    "arch/qwen4exp.py",
+    "arch/deepseek41.py",
+    "arch/hy4flash.py",
+    "arch/glm5next.py",
+];
+const CUDA_DLLS: [&str; 4] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"];
+
+pub struct BasaltAdapter {
+    library: Library,
+    scan_dirs: Vec<(PathBuf, String)>,
+    python: Option<PathBuf>,
+    converter: Option<PathBuf>,
+    experimental: bool,
+    downloader: Option<std::sync::Arc<dyn Downloader>>,
+}
+
+/// Is `root` (the folder holding `BUILD-RECEIPT.json` and `src/bin/basalt.exe`) the pinned build?
+fn detect_build(root: &Path) -> Option<()> {
+    let r: Value = serde_json::from_slice(&std::fs::read(root.join("BUILD-RECEIPT.json")).ok()?).ok()?;
+    if r.get("version")?.as_str()? != VERSION || r.get("commit")?.as_str()? != COMMIT {
+        return None;
+    }
+    let exe = root.join("src").join("bin").join("basalt.exe");
+    if std::fs::metadata(&exe).ok()?.len() != EXE_SIZE || r.pointer("/binary/sha256")?.as_str()? != EXE_SHA256 {
+        return None;
+    }
+    let (sha, _) = sha256_file(&exe).ok()?;
+    (sha == EXE_SHA256).then_some(())
+}
+
+fn serve_ok(root: &Path) -> bool {
+    let s = root.join("src");
+    s.join("serve").join("__init__.py").is_file()
+        && s.join("tools").join("model_file.py").is_file()
+        && s.join("tools").join("gguf_reader.py").is_file()
+        && s.join("data").join("profiles").join("qwen4exp-41x256.prof").is_file()
+}
+
+fn converter_ok(dir: &Path) -> bool {
+    CONVERTER_FILES.iter().all(|f| dir.join(f).is_file())
+}
+
+fn find_converter(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return converter_ok(p).then(|| p.to_path_buf());
+    }
+    let d = control::data_dir(root);
+    let Ok(rd) = std::fs::read_dir(&d) else { return None };
+    rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("basalt-v")).map(|e| e.path().join("src")).find(|p| converter_ok(p))
+}
+
+impl BasaltAdapter {
+    pub fn new(library: Library) -> Self {
+        Self { library, scan_dirs: vec![], python: None, converter: None, experimental: false, downloader: None }
+    }
+
+    /// Downloader used by [`install`](EngineAdapter::install); default is the `plinth-runtime` one.
+    pub fn with_downloader(mut self, d: std::sync::Arc<dyn Downloader>) -> Self {
+        self.downloader = Some(d);
+        self
+    }
+
+    pub fn with_scan_dir(mut self, dir: impl Into<PathBuf>, origin: impl Into<String>) -> Self {
+        self.scan_dirs.push((dir.into(), origin.into()));
+        self
+    }
+
+    pub fn with_python(mut self, p: impl Into<PathBuf>) -> Self {
+        self.python = Some(p.into());
+        self
+    }
+
+    pub fn with_converter_dir(mut self, p: impl Into<PathBuf>) -> Self {
+        self.converter = Some(p.into());
+        self
+    }
+
+    /// Basalt only plans and runs when this is on.
+    pub fn with_experimental(mut self, on: bool) -> Self {
+        self.experimental = on;
+        self
+    }
+
+    pub fn library(&self) -> &Library {
+        &self.library
+    }
+
+    fn pick_build(&self, opts: &LaunchOptions) -> Result<InstalledBuild> {
+        let installed = self.installed();
+        match &opts.build {
+            Some(want) => installed.into_iter().find(|b| &b.build == want),
+            None => installed.into_iter().next(),
+        }
+        .ok_or_else(|| Error::NoBuild { engine: "Basalt".into() })
+    }
+
+    /// The build whose pack this model uses. An explicit `opts.build` wins. Otherwise the first installed build (the active one
+    /// first) that can read the prepared pack: the pack's stamp names the build's own Basalt version (and the converter files and settings), and the pack format version in its header is the one the
+    /// build's `tools/model_file.py` writes. The format version alone is not enough. With none, the active build (the pack would be converted for it).
+    pub fn pick_build_for(&self, opts: &LaunchOptions) -> Result<(InstalledBuild, Option<String>)> {
+        if opts.build.is_some() {
+            return Ok((self.pick_build(opts)?, None));
+        }
+        let installed = self.installed();
+        let first = installed.first().cloned().ok_or_else(|| Error::NoBuild { engine: "Basalt".into() })?;
+        let usable = |b: &InstalledBuild| match self.pack_status(b) {
+            Ok((dir, st)) if st.usable() => match (find_pack(&dir).and_then(|p| pack_format_version(&p)), build_format_version(b)) {
+                (Some(p), Some(r)) => p == r,
+                _ => false,
+            },
+            _ => false,
+        };
+        // a build that cannot take this model's layer count is skipped for the first build that can (it may still need its pack)
+        if let Some(g) = pinned_layer_groups_problem(&first.build.version) {
+            if let Some(b) = installed.iter().find(|b| pinned_layer_groups_problem(&b.build.version).is_none()) {
+                let why = format!("Basalt {} is the newest build but cannot run this model: {} This model runs on {}.", first.build.version, layer_groups_sentence(&first.build.version, g), b.build.version);
+                return Ok((b.clone(), Some(why)));
+            }
+            return Ok((first, None));
+        }
+        if usable(&first) {
+            return Ok((first, None));
+        }
+        match installed.iter().skip(1).find(|b| usable(b)) {
+            Some(b) => {
+                let why = format!(
+                    "Basalt {} is the newest build, but it has no converted pack of this model: the pack that exists was made by Basalt {} (its stamp records that version, the converter files and the settings) and {} cannot be shown to read it, so this model runs on {}. Converting the pack again would take about an hour and 37 GB; Plinth never does that by itself.",
+                    first.build.version, b.build.version, first.build.version, b.build.version
+                );
+                Ok((b.clone(), Some(why)))
+            }
+            None => Ok((first, None)),
+        }
+    }
+
+    fn engine_version() -> String {
+        format!("{VERSION}+{COMMIT}")
+    }
+
+    /// The Basalt version a pack made for this build is stamped with. The verified v0.6.2 keeps its pinned commit (so the packs
+    /// adopted from the prototype stay valid for it); every other build is stamped with its own version and commit.
+    fn pack_engine_version(build: &InstalledBuild) -> String {
+        if build.build.version == VERSION {
+            Self::engine_version()
+        } else {
+            format!("{}+{}", build.build.version, build.commit.clone().unwrap_or_default())
+        }
+    }
+
+    /// The conversion that makes the `.basalt` pack from the two GGUF shards (about 37 GB):
+    /// convert, verify the tensors against the GGUF, then check the four split tensors by hash.
+    pub fn pack_job(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Job> {
+        if let Some(g) = layer_groups_problem(&build.build.version, &model.facts) {
+            return Err(layer_groups_refusal(&build.build.version, g));
+        }
+        // the identity of the pack names the adapter by the pinned files; the file given must need it in the same way
+        let adapter = trunk_adapter_for(&build.build.version, &model.facts);
+        if adapter != trunk_adapter_for(&build.build.version, &pinned_facts()) {
+            return Err(Error::Unsupported("This model file is not the pinned file (its layers differ), so the pack identity of this build does not describe a conversion of it.".into()));
+        }
+        // the same for the requantize step: the stamp names it by the pinned files, so the files given must need it the same way
+        let rq = requant_plan(&build.build.version, &model.shards)?;
+        if !rq.is_empty() != requant_for_pinned(&build.build.version) {
+            return Err(Error::Unsupported("This model file is not the pinned file (its expert tensors differ), so the pack identity of this build does not describe a conversion of it.".into()));
+        }
+        let requant_on = !rq.is_empty();
+        let conv = build.components.get("converter_dir").ok_or_else(|| Error::Unsupported("The Basalt build records no converter folder.".into()))?;
+        let python = build.components.get("python").ok_or_else(|| Error::Unsupported("The Basalt build records no Python interpreter.".into()))?;
+        let conv_s = conv.to_string_lossy().into_owned();
+        let convert_py = conv.join("convert.py").to_string_lossy().into_owned();
+        let shard1 = model.shards[0].to_string_lossy().into_owned();
+        let pack = format!("{{work}}/{PACK_NAME}");
+        let step = |name: &'static str, label: &str, args: Vec<String>, est: u64, outputs: Vec<&'static str>, accept: Accept, script: Option<(&'static str, &'static str)>, with_adapter: bool| Step {
+            name,
+            label: label.to_string(),
+            program: python.clone(),
+            args: std::iter::once("-u".to_string()).chain(args).collect(),
+            env: {
+                let mut e = vec![("PLINTH_BASALT_CONVERTER".to_string(), conv_s.clone())];
+                if (adapter || requant_on) && with_adapter {
+                    e.push(("PYTHONPATH".into(), "{work}/steps".into()));
+                    if adapter {
+                        e.push(("PLINTH_TRUNK_ADAPTER".into(), "1".into()));
+                    }
+                    if requant_on {
+                        e.push(("PLINTH_REQUANT_MAP".into(), format!("{{work}}/{}", requant::INDEX_NAME)));
+                    }
+                } else {
+                    // the split check of a build that needs whole groups also refuses a pack with another layer count, and a pack
+                    // whose Q6_K experts the engine would refuse
+                    if needs_whole_groups(&build.build.version) {
+                        e.push(("PLINTH_REQUIRE_WHOLE_GROUPS".into(), "1".into()));
+                    }
+                    if let Some(t) = requant::table_for(&build.build.version) {
+                        let pairs: Vec<String> = t.pairs.iter().filter(|(g, d)| *g == requant::GGML_Q6_K || *d == requant::GGML_Q6_K).map(|(g, d)| format!("{g}/{d}")).collect();
+                        e.push(("PLINTH_COVERED_Q6K_PAIRS".into(), pairs.join(",")));
+                    }
+                }
+                e
+            },
+            est_bytes: est,
+            outputs,
+            accept,
+            script: if (adapter || requant_on) && with_adapter { Some(("sitecustomize.py", TRUNK_ADAPTER_PY)) } else { script },
+            native: None,
+        };
+        let mut convert_args: Vec<String> = vec![convert_py.clone(), "--gguf".into(), shard1.clone(), "--out".into(), pack.clone()];
+        convert_args.extend(prep_flags_for(&build.build.version));
+        convert_args.extend(["--name".to_string(), PACK_ALIAS.into(), "--workers".into(), "4".into()]);
+        // the Q8_0 down experts are bigger than the Q6_K ones they replace
+        let src_total: u64 = rq.tensors.iter().map(|t| t.src_bytes).sum();
+        let pack_bytes = PACK_BYTES + rq.side_bytes.saturating_sub(src_total);
+        let mut steps = vec![
+                step(
+                    "convert",
+                    "Convert the GGUF files to a Basalt pack (convert.py)",
+                    convert_args,
+                    pack_bytes,
+                    vec![PACK_NAME],
+                    Accept::ExitZero,
+                    None,
+                    true,
+                ),
+                step(
+                    "verify",
+                    "Check every tensor of the pack against the GGUF (convert.py --verify)",
+                    vec![convert_py, "--verify".into(), pack.clone(), "--gguf".into(), shard1.clone()],
+                    0,
+                    vec![],
+                    Accept::LocatedAtLeast(MIN_LOCATED_TENSORS),
+                    None,
+                    true,
+                ),
+                step(
+                    "split-check",
+                    "Check the four split tensors byte by byte (verify_split.py)",
+                    vec!["{work}/steps/verify_split.py".into(), pack, shard1],
+                    0,
+                    vec![],
+                    Accept::NoProblems,
+                    Some(("verify_split.py", VERIFY_SPLIT_PY)),
+                    false,
+                ),
+        ];
+        if requant_on {
+            let table = requant::table_for(&build.build.version).expect("a plan exists only for a build with a table");
+            let hashes: Vec<&str> = GGUF_SHARDS.iter().map(|p| p.sha256).collect();
+            let key = requant::side_key(&hashes, table);
+            let (shards, plan) = (model.shards.clone(), rq.clone());
+            let layers = plan.tensors.len();
+            steps.insert(
+                0,
+                Step {
+                    name: "requant",
+                    label: format!("Re-encode the Q6_K down experts of {layers} layers as Q8_0 into a temporary file (Plinth)"),
+                    program: PathBuf::new(),
+                    args: vec![],
+                    env: vec![],
+                    est_bytes: plan.side_bytes,
+                    outputs: vec![requant::INDEX_NAME],
+                    accept: Accept::ExitZero,
+                    script: None,
+                    native: Some(NativeStep::new(move |ctx| {
+                        let hooks = requant::Hooks { cancelled: &|| ctx.cancelled(), progress: &|d, t, w| ctx.progress(d, t, w), wrote: &|n| ctx.wrote(n) };
+                        let idx = requant::run(&plan, &shards, ctx.work, &key, &hooks)?;
+                        Ok(format!("requant: {} tensors, {} bytes, worst error {:.3} steps, relative rms {:.5}", idx.tensors.len(), idx.file_bytes, idx.quality.max_error_steps, idx.quality.relative_rms()))
+                    })),
+                },
+            );
+            steps.push(Step {
+                name: "requant-clean",
+                label: "Delete the temporary Q8_0 file (the pack passed its checks)".into(),
+                program: PathBuf::new(),
+                args: vec![],
+                env: vec![],
+                est_bytes: 0,
+                outputs: vec![],
+                accept: Accept::ExitZero,
+                script: None,
+                native: Some(NativeStep::new(|ctx| {
+                    // keep what the step did and how well, next to the pack, and delete the side file
+                    let index = ctx.work.join(requant::INDEX_NAME);
+                    if let Ok(bytes) = std::fs::read(&index) {
+                        if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
+                            v["side_file_deleted"] = json!(true);
+                            let _ = std::fs::write(ctx.work.join("requant-report.json"), serde_json::to_vec_pretty(&v).unwrap_or_default());
+                        }
+                    }
+                    let freed = requant::remove_side_files(ctx.work)?;
+                    Ok(format!("deleted {freed} bytes"))
+                })),
+            });
+        }
+        Ok(Job {
+            engine: EngineId::Basalt,
+            kind: KIND,
+            inputs: self.pack_inputs(build)?,
+            steps,
+            required: vec![PACK_NAME],
+            sources: GGUF_SHARDS.iter().enumerate().map(|(i, p)| (format!("weights:shard-{}", i + 1), model.shards[i].clone(), *p)).collect(),
+        })
+    }
+
+    /// The identity the pack must have to be used with this build: the Basalt version, the converter files and the preparation
+    /// flags. The file format version in the pack's header is not enough (v0.6.2 and v0.7.0 both write version 2, and v0.7.0
+    /// refuses the pack v0.6.2 made), so the identity names the build's own version and a pack made by another version is not
+    /// this build's pack.
+    pub fn pack_inputs(&self, build: &InstalledBuild) -> Result<Inputs> {
+        let conv = build.components.get("converter_dir").ok_or_else(|| Error::Unsupported("The Basalt build records no converter folder.".into()))?;
+        let mut sources = qwen4::gguf_sources();
+        // the converter of v0.6.2 makes the pack that v0.7.0 refuses; a v0.7.0 build with it gets no conversion
+        if !has_parallel_key(&build.build.version) && sha256_file(&conv.join("convert.py")).is_ok_and(|(s, _)| s == V062_CONVERT_PY_SHA256) {
+            return Err(Error::Unsupported(format!(
+                "Basalt {} still has the converter of v0.6.2, and the packs it makes are refused by {} (\"the layer count is not whole groups of 4\"), so Plinth does not convert with it. Install the {} converter first: plinth engine install --engine basalt --only basalt-converter-071, then put it in the build's converter folder.",
+                build.build.version, build.build.version, build.build.version
+            )));
+        }
+        for f in CONVERTER_FILES {
+            let (sha, _) = sha256_file(&conv.join(f)).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", conv.join(f).display())))?;
+            sources.push(SourceInput::new(format!("converter:{f}"), sha));
+        }
+        // a build that needs the trunk adapter for the pinned files makes its pack with it: the adapter is part of the converter
+        if trunk_adapter_for(&build.build.version, &pinned_facts()) {
+            sources.push(SourceInput::new("converter:plinth-trunk-adapter.py", plinth_core::hash::sha256_bytes(TRUNK_ADAPTER_PY.replace("\r\n", "\n").as_bytes())));
+        }
+        // and the requantize step, by its code version and the pair table it decided with
+        if requant_for_pinned(&build.build.version) {
+            if let Some(t) = requant::table_for(&build.build.version) {
+                sources.push(SourceInput::new("converter:plinth-requant", plinth_core::hash::sha256_bytes(t.identity_text().as_bytes())));
+            }
+        }
+        Ok(Inputs { engine_id: "basalt".into(), engine_version: Self::pack_engine_version(build), format_version: 1, prep_flags: prep_flags_for(&build.build.version), sources })
+    }
+
+    pub fn pack_status(&self, build: &InstalledBuild) -> Result<(PathBuf, Status)> {
+        let (dir, st) = derived::lookup(&self.library, EngineId::Basalt, KIND, &self.pack_inputs(build)?)?;
+        // a pack of the pinned files for a build that refuses their layer count is never fresh, whatever its stamp says
+        if pinned_layer_groups_problem(&build.build.version).is_some() {
+            return Ok((dir, Status::Missing));
+        }
+        Ok((dir, st))
+    }
+
+    /// Every stamped pack in the library and what its stamp says made it (version, settings, converter files). Packs whose
+    /// stamp cannot be read are left out.
+    pub fn packs_made(&self) -> Vec<PackMaker> {
+        let dir = self.library.root().join("derived").join(EngineId::Basalt.as_str());
+        let mut out: Vec<PackMaker> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{KIND}-")))
+            .filter_map(|e| {
+                let bytes = std::fs::read(e.path().join(plinth_core::fingerprint::STAMP_FILE)).ok()?;
+                let st: plinth_core::fingerprint::Stamp = serde_json::from_slice(&bytes).ok()?;
+                let converter_files = st.inputs.sources.iter().filter(|s| s.role.starts_with("converter:")).count();
+                let made_by = st.inputs.engine_version.split('+').next().unwrap_or("").to_string();
+                Some(PackMaker { dir: e.path(), made_by, prep_flags: st.inputs.prep_flags.clone(), converter_files })
+            })
+            .collect();
+        out.sort_by(|a, b| a.dir.cmp(&b.dir));
+        out
+    }
+
+    /// The Basalt version that made the converted pack this model has, when it is not the version of `build` (`None` when the build
+    /// has its own pack, or there is none).
+    pub fn pack_made_by_other(&self, build: &InstalledBuild) -> Option<PackMaker> {
+        if self.pack_status(build).is_ok_and(|(_, s)| s.usable()) {
+            return None;
+        }
+        self.packs_made().into_iter().find(|p| p.made_by != build.build.version && find_pack(&p.dir).is_some())
+    }
+
+    /// Adopts a `.basalt` pack from an earlier build's `ready.json` (confirm, link, stamp).
+    pub fn adopt_pack(&self, ready_json: &Path, verify_output_hash: bool, sink: &dyn Progress) -> Result<AdoptReport> {
+        let ready = Ready::load(ready_json)?;
+        // The record names the Basalt version that made the pack; it is stamped for that build and for no other.
+        let made_by = ready.str_at("/identity/engine/version").unwrap_or("").to_string();
+        let build = match self.installed().into_iter().find(|b| b.build.version == made_by) {
+            Some(b) => b,
+            None => self.pick_build(&LaunchOptions::default())?,
+        };
+        let expected = self.pack_inputs(&build)?;
+        if ready.str_at("/identity/route") != Some("basalt") {
+            return Err(Error::Unsupported(format!("{} is not a Basalt record.", ready_json.display())));
+        }
+        let recorded_sources = ready.get("/identity/sources").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut sources = Vec::new();
+        for (i, rec) in recorded_sources.iter().enumerate() {
+            sources.push(SourceInput::new(format!("weights:shard-{}", i + 1), rec.get("sha256").and_then(Value::as_str).unwrap_or("")));
+        }
+        if let Some(c) = ready.get("/identity/converter").and_then(Value::as_object) {
+            for (k, v) in c {
+                sources.push(SourceInput::new(format!("converter:{k}"), v.as_str().unwrap_or("")));
+            }
+        }
+        let commit = ready.str_at("/identity/engine/source").and_then(|s| s.rsplit(' ').next()).unwrap_or("");
+        let flags = ready.get("/identity/flags").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        let recorded = Inputs {
+            engine_id: "basalt".into(),
+            engine_version: format!("{}+{commit}", ready.str_at("/identity/engine/version").unwrap_or("")),
+            format_version: 1,
+            prep_flags: flags,
+            sources,
+        };
+        derived::require_same_identity(EngineId::Basalt, KIND, &ready, &recorded, &expected)?;
+        let mut notes = Vec::new();
+        for (i, pin) in GGUF_SHARDS.iter().enumerate() {
+            let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
+            let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
+            let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin, rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
+            notes.push(format!("{}: {}", c.role, c.how));
+        }
+        let pack = ready.str_at("/pack").ok_or_else(|| Error::Unsupported("The record names no pack file.".into()))?;
+        if Path::new(pack).file_name().map(|n| n.to_string_lossy() != pack).unwrap_or(true) {
+            return Err(Error::Unsupported(format!("Unexpected pack name {pack:?} in the record.")));
+        }
+        let outs = vec![OutFile {
+            from: ready.dir().join(pack),
+            rel: PathBuf::from(pack),
+            size: ready.get("/size").and_then(Value::as_u64).unwrap_or(0),
+            sha256: ready.str_at("/sha256").map(str::to_string),
+        }];
+        derived::adopt(&self.library, EngineId::Basalt, KIND, &recorded, &expected, &ready, &outs, verify_output_hash, notes, sink)
+    }
+}
+
+/// RAM the verified setting keeps for the model's experts (`--resident-budget-gib`).
+pub const VERIFIED_BUDGET_GIB: f64 = 4.0;
+/// What Basalt keeps free for Windows, the file cache and the graphics driver's page tracking
+/// before it will hold any experts in RAM. The engine says "6.7 GiB reserve" and "6.4 GiB reserve"
+/// on the 32 GB test PC (resident_load.cpp: reserve + file-cache floor + pinned-page tracking).
+const ENGINE_RESERVE_GIB: f64 = 6.8;
+/// Extra room left so a few hundred MB of other programs starting do not tip the start into a refusal.
+const SAFETY_GIB: f64 = 1.0;
+/// Smallest value worth asking for; below it the engine reads every expert from disk anyway.
+const MIN_BUDGET_GIB: f64 = 0.25;
+/// Used when the free RAM cannot be read.
+const UNKNOWN_RAM_BUDGET_GIB: f64 = 2.0;
+
+/// The `--resident-budget-gib` Plinth asks for, and a sentence when it is below the verified 4.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResidentBudget {
+    pub gib: f64,
+    pub note: Option<String>,
+}
+
+/// The RAM copy of the experts, from the RAM that is free now: free RAM minus the engine's reserve
+/// and a safety margin, at most the verified 4 GiB, rounded down to 0.1 GiB. The engine refuses a
+/// value that leaves less than its floor; this keeps Plinth below that line instead of failing.
+pub fn resident_budget(free_ram_bytes: Option<u64>) -> ResidentBudget {
+    let Some(free) = free_ram_bytes else {
+        return ResidentBudget {
+            gib: UNKNOWN_RAM_BUDGET_GIB,
+            note: Some(format!("Plinth could not read how much RAM is free, so Basalt keeps only {UNKNOWN_RAM_BUDGET_GIB:.1} GB of the model in RAM and reads the rest from disk.")),
+        };
+    };
+    let free_gib = free as f64 / 1_073_741_824.0;
+    let raw = free_gib - ENGINE_RESERVE_GIB - SAFETY_GIB;
+    let gib = floor_tenth(raw.min(VERIFIED_BUDGET_GIB));
+    if raw >= VERIFIED_BUDGET_GIB {
+        return ResidentBudget { gib: VERIFIED_BUDGET_GIB, note: None };
+    }
+    if raw < MIN_BUDGET_GIB {
+        return ResidentBudget {
+            gib: MIN_BUDGET_GIB,
+            note: Some(format!(
+                "Only {free_gib:.1} GB of RAM is free, which is too little for Basalt: it keeps about {ENGINE_RESERVE_GIB:.1} GB free for Windows and its file cache, so almost none of the model can stay in RAM and answers will be slow, or Basalt may refuse to start. Close other programs (browsers use a lot) and try again."
+            )),
+        };
+    }
+    ResidentBudget {
+        gib,
+        note: Some(format!(
+            "Only {free_gib:.1} GB of RAM is free, so Basalt keeps {gib:.1} GB of the model in RAM instead of the usual {VERIFIED_BUDGET_GIB:.0} GB and reads the rest from disk. Answers can be slower; close other programs for more speed."
+        )),
+    }
+}
+
+/// Rounds down to 0.1 (with a little slack so 3.2 does not become 3.1 through float error).
+fn floor_tenth(x: f64) -> f64 {
+    ((x * 10.0) + 1e-6).floor() / 10.0
+}
+
+/// Basalt's server answers `/health` before the engine behind it has loaded the model, and a refused
+/// RAM budget only shows up as a 503 on the first request ("... too high ...; max 0.4; the next
+/// request restarts it"). One one-token request makes that visible at start-up.
+fn warm_up_request(port: u16, alias: &str, timeout: std::time::Duration) -> Result<()> {
+    use std::io::{Read, Write};
+    let fail = |reason: String| Error::StartFailed { reason, log_tail: String::new() };
+    let body = json!({ "model": alias, "messages": [{ "role": "user", "content": "Hi" }], "max_tokens": 1, "stream": false }).to_string();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| fail(format!("could not reach the engine: {e}")))?;
+    let _ = s.set_read_timeout(Some(timeout));
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).map_err(|e| fail(format!("could not send the first request: {e}")))?;
+    let mut text = String::new();
+    let mut raw = Vec::new();
+    // `Connection: close` ends the answer with the connection. A read timeout is a failure too.
+    s.read_to_end(&mut raw).map_err(|e| fail(format!("the engine did not answer its first request: {e}")))?;
+    text.push_str(&String::from_utf8_lossy(&raw));
+    let status: u16 = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+    Err(fail(format!("the engine refused its first request (HTTP {status}): {}", body.chars().take(600).collect::<String>())))
+}
+
+/// The largest safe value the engine names when it refuses the one it was given
+/// (`--resident-budget-gib 4.0 too high: ... max 3.3`).
+pub fn engine_max_budget(failure: &str) -> Option<f64> {
+    let at = failure.rfind("too high")?;
+    let rest = &failure[at..];
+    let m = rest.find("; max ")? + "; max ".len();
+    let num: String = rest[m..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    num.trim_end_matches('.').parse().ok()
+}
+
+/// What the stamp of a converted pack says about how it was made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackMaker {
+    pub dir: PathBuf,
+    /// The Basalt version that made it, `v0.6.2`.
+    pub made_by: String,
+    pub prep_flags: Vec<String>,
+    /// How many converter files the stamp records.
+    pub converter_files: usize,
+}
+
+/// The first `.basalt` file in a folder.
+pub fn find_pack(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "basalt"))
+}
+
+/// The pack format version in the 64-byte header of a `.basalt` file (`<8sIIQ40s`: magic `BASALTMF`, then a u32).
+pub fn pack_format_version(pack: &Path) -> Option<u32> {
+    use std::io::Read;
+    let mut head = [0u8; 12];
+    std::fs::File::open(pack).ok()?.read_exact(&mut head).ok()?;
+    (&head[..8] == b"BASALTMF").then(|| u32::from_le_bytes([head[8], head[9], head[10], head[11]]))
+}
+
+/// The `VERSION = N` of a `model_file.py`: the pack format this build reads and writes.
+pub fn format_version_in(model_file_py: &str) -> Option<u32> {
+    model_file_py.lines().find_map(|l| l.trim().strip_prefix("VERSION").and_then(|r| r.trim_start().strip_prefix("=")).and_then(|r| r.split("#").next()).and_then(|r| r.trim().parse().ok()))
+}
+
+/// The pack format version a build reads (its `tools/model_file.py`; the imported v0.6.2 build keeps `tools` under `src`).
+pub fn build_format_version(build: &InstalledBuild) -> Option<u32> {
+    ["tools", "src/tools"].iter().find_map(|d| std::fs::read_to_string(build.root.join(d).join("model_file.py")).ok()).and_then(|s| format_version_in(&s))
+}
+
+/// Builds from v0.7.0 on refuse a config that still has `parallel` (the batch and slot options are gone).
+pub fn has_parallel_key(version: &str) -> bool {
+    crate::update::issues::compare_versions(version, "v0.7.0") == Some(std::cmp::Ordering::Less)
+}
+
+#[cfg(test)]
+pub(crate) fn config_json(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: f64) -> String {
+    config_json_for(pack, alias, ctx, port, budget_gib, true)
+}
+
+pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: f64, with_parallel: bool) -> String {
+    let mut model = json!({ "model": pack.to_string_lossy(), "alias": alias, "gpu": "0", "kv": "fp16" });
+    if with_parallel {
+        model["parallel"] = json!(1);
+    }
+    serde_json::to_string_pretty(&json!({
+        "version": 2,
+        "models": [model],
+        "engine": { "max-context": ctx, "resident-experts": false, "mmap-experts": true, "resident-budget-gib": budget_gib, "expert-cache": "auto" },
+        "server": { "host": "127.0.0.1", "port": port },
+    }))
+    .expect("json")
+}
+
+impl EngineAdapter for BasaltAdapter {
+    fn id(&self) -> EngineId {
+        EngineId::Basalt
+    }
+
+    fn probe_support(&self, hw: &HardwareFacts) -> Support {
+        let (level, why) = GATE.check(hw);
+        let mut reasons = vec![
+            format!(
+                "Experimental. The official release v0.7.1 loaded this model here from a pack of its own, which Plinth converts with two steps of its own (the trunk adapter and the Q8_0 re-encoding of 24 down-expert tensors); it refuses the pack v0.6.2 made. The build {VERSION} (commit {}) is the one the first checks used and stays installed.",
+                &COMMIT[..8]
+            ),
+            "The build was compiled only for RTX 50-series cards.".to_string(),
+        ];
+        if !self.experimental {
+            reasons.push("The experimental switch is off; Basalt will not start until it is turned on (--experimental).".to_string());
+        }
+        reasons.extend(why);
+        let level = if level == SupportLevel::Works { SupportLevel::Limited } else { level };
+        qwen4::support(level, qwen4::scope_sentence("Basalt", WHAT), reasons)
+    }
+
+    fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
+        qwen4::model_support("Basalt", self.probe_support(hw), qwen4::check_gguf("Basalt", model))
+    }
+
+    fn discover_existing(&self) -> Vec<FoundBuild> {
+        let mut out: Vec<FoundBuild> = Vec::new();
+        for (root, origin) in &self.scan_dirs {
+            for exe in engine_build::find_files(root, "basalt.exe", 5) {
+                // <build>/src/bin/basalt.exe
+                let Some(build_root) = exe.parent().and_then(Path::parent).and_then(Path::parent) else { continue };
+                if out.iter().any(|f| f.root == build_root) || detect_build(build_root).is_none() || !serve_ok(build_root) {
+                    continue;
+                }
+                let mut components = BTreeMap::new();
+                if let Some(py) = control::discover_python(root, self.python.as_deref()) {
+                    components.insert("python".into(), py);
+                }
+                if let Some(c) = find_converter(root, self.converter.as_deref()) {
+                    components.insert("converter_dir".into(), c);
+                }
+                let rt = build_root.join("cuda").join("root").join("bin").join("x64");
+                if CUDA_DLLS.iter().all(|d| rt.join(d).is_file()) {
+                    components.insert("runtime_dir".into(), rt);
+                }
+                let size = engine_build::tree_size(&build_root.join("src").join("bin"))
+                    + components.get("runtime_dir").map_or(0, |r| engine_build::tree_size(r))
+                    + engine_build::tree_size(&build_root.join("src").join("serve"))
+                    + engine_build::tree_size(&build_root.join("src").join("tools"))
+                    + engine_build::tree_size(&build_root.join("src").join("data"));
+                out.push(FoundBuild {
+                    engine: EngineId::Basalt,
+                    version: VERSION.into(),
+                    backend: Backend::Cuda13,
+                    root: build_root.to_path_buf(),
+                    server_exe: exe.clone(),
+                    commit: Some(COMMIT.into()),
+                    origin: origin.clone(),
+                    size_bytes: size,
+                    components,
+                });
+            }
+        }
+        out
+    }
+
+    fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
+        (GATE.check(hw).0 != SupportLevel::Unsupported).then(|| BuildRef { engine: EngineId::Basalt, version: crate::assets::BASALT_RELEASE_VERSION.into(), backend: Backend::Cuda13 })
+    }
+
+    fn install(&self, version: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {
+        if version.backend != Backend::Cuda13 {
+            return Err(Error::Unsupported("Basalt is installed for CUDA 13 only (an NVIDIA RTX 50-series card).".into()));
+        }
+        install::with_ctx(&self.library, &self.downloader, sink, install::install_basalt)
+    }
+
+    fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {
+        if detect_build(&found.root).is_none() {
+            return Err(Error::Unsupported(format!("{} is not the pinned Basalt {VERSION} build (receipt or executable hash differs).", found.root.display())));
+        }
+        for (k, what) in [("python", "Python interpreter"), ("converter_dir", "converter folder"), ("runtime_dir", "CUDA runtime folder")] {
+            if !found.components.contains_key(k) {
+                return Err(Error::Unsupported(format!("The Basalt build {} was found, but not its {what}. Give it with --python / --converter.", found.root.display())));
+            }
+        }
+        let r = &found.root;
+        let items = vec![
+            LinkItem { from: r.join("src").join("bin").join("basalt.exe"), to: "src/bin/basalt.exe".into() },
+            LinkItem { from: r.join("src").join("bin").join("basalt-probe.exe"), to: "src/bin/basalt-probe.exe".into() },
+            LinkItem { from: r.join("src").join("serve"), to: "src/serve".into() },
+            LinkItem { from: r.join("src").join("tools"), to: "src/tools".into() },
+            LinkItem { from: r.join("src").join("data"), to: "src/data".into() },
+            LinkItem { from: r.join("src").join("LICENSE"), to: "src/LICENSE".into() },
+            LinkItem { from: r.join("src").join("THIRD_PARTY_LICENSES"), to: "src/THIRD_PARTY_LICENSES".into() },
+            LinkItem { from: r.join("BUILD-RECEIPT.json"), to: "BUILD-RECEIPT.json".into() },
+            LinkItem { from: found.components["runtime_dir"].clone(), to: "runtime".into() },
+            LinkItem { from: found.components["converter_dir"].clone(), to: "converter".into() },
+        ];
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Basalt, version: VERSION.into(), backend: Backend::Cuda13 },
+            commit: found.commit.clone(),
+            server_exe_rel: PathBuf::from("src/bin/basalt.exe"),
+            linked_components: vec![("runtime_dir".into(), "runtime".into()), ("converter_dir".into(), "converter".into())],
+            external_components: vec![("python".into(), found.components["python"].clone())],
+            library_components: vec![],
+            imported_from: found.root.clone(),
+        };
+        engine_build::import_build(&self.library, &meta, &items, sink)
+    }
+
+    fn installed(&self) -> Vec<InstalledBuild> {
+        engine_build::installed_builds(&self.library, EngineId::Basalt)
+    }
+
+    fn presets(&self) -> Vec<Preset> {
+        vec![
+            Preset {
+                id: PresetId::Balanced,
+                label: "Verified settings".into(),
+                summary: "The settings Basalt was proven with: a conversation length of 2,048 tokens.".into(),
+            },
+            Preset { id: PresetId::LowVram, label: "Shorter conversation".into(), summary: "Same settings with a conversation length of 1,024 tokens.".into() },
+        ]
+    }
+
+    fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
+        if !self.experimental {
+            return Err(Error::Unsupported(
+                "Basalt is experimental and is switched off. Turn on the experimental switch (--experimental) to use it; it has only been verified with one model and one build.".into(),
+            ));
+        }
+        qwen4::check_gguf("Basalt", model).map_err(|why| Error::Unsupported(format!("{} {why}", qwen4::scope_sentence("Basalt", WHAT))))?;
+        let (build, other_build) = self.pick_build_for(opts)?;
+        if let Some(g) = layer_groups_problem(&build.build.version, &model.facts) {
+            return Err(layer_groups_refusal(&build.build.version, g));
+        }
+        let (dir, st) = self.pack_status(&build)?;
+        let mut steps = vec!["Basalt reads the converted pack; the GGUF files are not needed while it runs.".to_string()];
+        let mut warnings = vec!["Experimental engine: results are recorded as they are, including a failed load.".to_string()];
+        warnings.extend(other_build);
+        warnings.extend(crate::vision::ignored_warning("Basalt", model.first(), opts.mmproj.as_ref()));
+        let mut extra = 0;
+        let mut derived_plan = None;
+        if st.usable() {
+            steps.push(format!("Use the converted pack in {} (stamp checked).", dir.display()));
+        } else {
+            let d = convert::plan(&self.library, &self.pack_job(&build, model)?)?;
+            steps.push(if requant_for_pinned(&build.build.version) {
+                "The converted .basalt pack (about 38 GB, converted in about 10 minutes) is needed. Plinth makes it once, into the library; your model files are only read.".to_string()
+            } else {
+                "The converted .basalt pack (about 37 GB, converted in about an hour) is needed. Plinth makes it once, into the library; your model files are only read.".to_string()
+            });
+            if let Some(trunk) = model.facts.block_count.zip(model.facts.nextn_predict_layers).map(|(b, n)| b - n).filter(|_| trunk_adapter_for(&build.build.version, &model.facts)) {
+                steps.push(format!(
+                    "Basalt {} needs whole groups of layers, so Plinth's trunk adapter presents the {trunk} trunk layers of this file to the converter and leaves out the next-token (MTP) layer. The pack has no MTP drafter; the converter itself is not changed.",
+                    build.build.version
+                ));
+            }
+            if let Some(rq) = requant_plan(&build.build.version, &model.shards).ok().filter(|p| !p.is_empty()) {
+                let src_total: u64 = rq.tensors.iter().map(|t| t.src_bytes).sum();
+                steps.push(format!(
+                    "Basalt {} has no fast kernel for Q6_K down experts next to Q4_K or Q5_K gate/up experts, and {} layers of this file have them. Plinth re-encodes only those {} down tensors (layers {} to {}) as Q8_0, the way ggml does it, into a temporary file of {:.1} GB that it deletes when the pack has passed its checks. The pack gets about {:.1} GB bigger; nothing else in the model changes.",
+                    build.build.version,
+                    rq.tensors.len(),
+                    rq.tensors.len(),
+                    rq.tensors.first().map_or(0, |t| t.layer),
+                    rq.tensors.last().map_or(0, |t| t.layer),
+                    rq.side_bytes as f64 / 1e9,
+                    rq.side_bytes.saturating_sub(src_total) as f64 / 1e9
+                ));
+            }
+            steps.extend(d.conversion_steps.iter().enumerate().map(|(i, s)| format!("Conversion step {} of {}: {s}", i + 1, d.conversion_steps.len())));
+            extra = d.needs_bytes;
+            derived_plan = Some(d);
+        }
+        steps.push(format!("Start Basalt {} with a generated basalt_config.json.", build.build.version));
+        Ok(PrepPlan { engine: EngineId::Basalt, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan })
+    }
+
+    fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
+        let (mut dir, mut st) = self.pack_status(&plan.build)?;
+        if matches!(st, Status::Missing) {
+            dir = convert::run(&self.library, &self.pack_job(&plan.build, &plan.model)?, sink)?;
+            st = self.pack_status(&plan.build)?.1;
+        }
+        let fingerprint = match st {
+            Status::Fresh { fingerprint } => fingerprint,
+            Status::Missing => return Err(Error::Unsupported("The conversion finished but its stamp is not readable, so the pack is not used.".into())),
+            Status::Stale { changes } => {
+                return Err(Error::Unsupported(format!(
+                    "The Basalt pack in {} no longer matches its inputs ({}); it will not be used.",
+                    dir.display(),
+                    changes.iter().map(|c| c.to_string()).collect::<Vec<_>>().join("; ")
+                )))
+            }
+        };
+        let pack = std::fs::read_dir(&dir)
+            .map_err(|source| Error::Io { path: dir.clone(), source })?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "basalt"))
+            .ok_or_else(|| Error::Unsupported(format!("No .basalt file in {}.", dir.display())))?;
+        let port = free_port().map_err(|e| Error::Io { path: PathBuf::from("127.0.0.1"), source: e })?;
+        Ok(Prepared {
+            engine: EngineId::Basalt,
+            model: plan.model.clone(),
+            options: plan.options.clone(),
+            build: plan.build.clone(),
+            port,
+            fingerprint,
+            artifacts: BTreeMap::from([("pack".to_string(), pack)]),
+        })
+    }
+
+    fn launch_notes(&self, _prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
+        resident_budget(hw.ram_free_bytes).note.into_iter().collect()
+    }
+
+    fn warm_up(&self, spec: &LaunchSpec, timeout: std::time::Duration) -> Result<()> {
+        warm_up_request(spec.endpoint.port, &spec.endpoint.alias, timeout)
+    }
+
+    fn retry_launch(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, failure: &str) -> Option<(LaunchSpec, String)> {
+        // The engine names the largest value it accepts when it refuses ours; take 0.1 GB less.
+        let max = engine_max_budget(failure)?;
+        let again = floor_tenth((max - 0.1).max(MIN_BUDGET_GIB));
+        let spec = self.spec_with_budget(prepared, preset, hw, again);
+        Some((spec, format!("Basalt refused to start with the RAM setting Plinth chose and said it can hold at most {max:.1} GB of the model in RAM now, so Plinth started it again with {again:.1} GB. The rest is read from disk, so answers can be slower.")))
+    }
+
+    fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
+        self.spec_with_budget(prepared, preset, hw, resident_budget(hw.ram_free_bytes).gib)
+    }
+}
+
+impl BasaltAdapter {
+    fn spec_with_budget(&self, prepared: &Prepared, preset: &Preset, _hw: &HardwareFacts, budget_gib: f64) -> LaunchSpec {
+        let ctx = control::context_for(preset.id, &prepared.options, 2048);
+        let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
+        // Python's folder (the service imports from it) and the CUDA runtime go in front of PATH.
+        let mut path: Vec<PathBuf> = Vec::new();
+        if let Some(py) = prepared.build.components.get("python").and_then(|p| p.parent()) {
+            path.push(py.to_path_buf());
+        }
+        if let Some(rt) = prepared.build.components.get("runtime_dir") {
+            path.push(rt.clone());
+        }
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        let path = std::env::join_paths(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        LaunchSpec {
+            engine: EngineId::Basalt,
+            command: prepared.build.server_exe.clone(),
+            args: vec!["serve".into(), "--config".into(), format!("{RUN_DIR}\\basalt_config.json")],
+            env: BTreeMap::from([("PATH".to_string(), path)]),
+            cwd: PathBuf::from(RUN_DIR),
+            endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: alias.clone() },
+            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version)) }],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_is_the_verified_one() {
+        let v: Value = serde_json::from_str(&config_json(Path::new(r"D:\p\m.basalt"), "alias", 2048, 4000, 4.0)).unwrap();
+        assert_eq!(v["version"], 2);
+        assert_eq!(v["models"][0]["model"], r"D:\p\m.basalt");
+        assert_eq!(v["models"][0]["kv"], "fp16");
+        assert_eq!(v["models"][0]["parallel"], 1);
+        assert_eq!(v["engine"]["max-context"], 2048);
+        assert_eq!(v["engine"]["mmap-experts"], true);
+        assert_eq!(v["engine"]["resident-experts"], false);
+        assert_eq!(v["engine"]["resident-budget-gib"].as_f64(), Some(4.0));
+        assert_eq!(v["server"]["port"], 4000);
+    }
+
+    const GIB: u64 = 1_073_741_824;
+
+    #[test]
+    fn the_converter_flags_follow_the_build_version() {
+        assert_eq!(prep_flags_for("v0.6.2"), ["--no-vision", "--no-draft", "--compat-bf16"]);
+        // the converter of v0.7.0 has no --no-draft (a drafter needs --mtp-source), so asking for it would be refused
+        assert_eq!(prep_flags_for("v0.7.0"), ["--no-vision", "--compat-bf16"]);
+        assert_eq!(prep_flags_for("v0.7.1"), ["--no-vision", "--compat-bf16"]);
+    }
+
+    #[test]
+    fn plenty_of_ram_keeps_the_verified_budget_without_a_remark() {
+        let b = resident_budget(Some(14 * GIB));
+        assert_eq!(b, ResidentBudget { gib: 4.0, note: None });
+        assert_eq!(resident_budget(Some(11_900_000_000 + 4 * GIB)).note, None);
+    }
+
+    #[test]
+    fn less_free_ram_lowers_the_budget_in_steps_of_a_tenth_and_says_so() {
+        // 10.4 GiB free (the PC of the report): 10.4 - 6.8 - 1.0 = 2.6
+        let b = resident_budget(Some((10.4 * GIB as f64).round() as u64));
+        assert!((b.gib - 2.6).abs() < 1e-9, "{b:?}");
+        let n = b.note.unwrap();
+        assert!(n.contains("10.4 GB") && n.contains("2.6 GB") && n.contains("reads the rest from disk"), "{n}");
+        // never above what the engine would accept for the same RAM: it said max 3.9 at 10.4 free
+        assert!(b.gib <= 3.9);
+    }
+
+    #[test]
+    fn too_little_ram_gets_the_floor_and_a_plain_warning() {
+        let b = resident_budget(Some(6 * GIB));
+        assert_eq!(b.gib, 0.25);
+        let n = b.note.unwrap();
+        assert!(n.contains("too little") && n.contains("Close other programs"), "{n}");
+        let unknown = resident_budget(None);
+        assert_eq!(unknown.gib, 2.0);
+        assert!(unknown.note.unwrap().contains("could not read"));
+    }
+
+    fn answer_once(reply: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            s.write_all(reply.as_bytes()).unwrap();
+        });
+        port
+    }
+
+    #[test]
+    #[test]
+    fn the_first_request_shows_a_refused_budget_as_a_failed_start_the_retry_can_read() {
+        let port = answer_once("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\": {\"message\": \"--resident-budget-gib 4.0 too high: 8.4 GiB free, 8.0 GiB reserve; max 0.4; the next request restarts it\"}}");
+        let e = warm_up_request(port, "m", std::time::Duration::from_secs(5)).unwrap_err();
+        assert!(matches!(e, Error::StartFailed { .. }));
+        assert_eq!(engine_max_budget(&e.to_string()), Some(0.4));
+        let ok = answer_once("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}");
+        warm_up_request(ok, "m", std::time::Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn the_engines_own_maximum_is_read_from_its_refusal() {
+        let msg = "the engine did not start: --resident-budget-gib 4.0 too high: 10.1 GiB free, 6.7 GiB reserve, file cache and the driver's page tracking; max 3.3\n--- last log lines ---";
+        assert_eq!(engine_max_budget(msg), Some(3.3));
+        assert_eq!(engine_max_budget("--resident-budget-gib 4.0 too high: x; max 3.9"), Some(3.9));
+        assert_eq!(engine_max_budget("crashed: out of memory"), None);
+    }
+
+    #[test]
+    fn a_refused_start_is_retried_with_the_engines_maximum_less_a_tenth() {
+        let t = tempfile::tempdir().unwrap();
+        let a = BasaltAdapter::new(Library::new(t.path()));
+        let mut build = InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: VERSION.into(), backend: Backend::Cuda13 },
+            root: t.path().into(),
+            bin_dir: t.path().into(),
+            server_exe: t.path().join("basalt.exe"),
+            mode: InstallMode::Hardlinked,
+            commit: None,
+            components: Default::default(),
+        };
+        build.components.insert("python".into(), PathBuf::from(r"D:\py\python.exe"));
+        let model = ModelFiles { name: "m".into(), shards: vec![PathBuf::from("m.gguf")], total_bytes: 1, facts: Default::default(), companions: vec![] };
+        let prepared = Prepared {
+            engine: EngineId::Basalt,
+            model,
+            options: Default::default(),
+            build,
+            port: 4001,
+            fingerprint: "f".into(),
+            artifacts: BTreeMap::from([("pack".to_string(), PathBuf::from(r"D:\p\m.basalt"))]),
+        };
+        let preset = a.presets().remove(0);
+        let hw = HardwareFacts { ram_free_bytes: Some(14 * GIB), ..Default::default() };
+        let first = a.launch_spec(&prepared, &preset, &hw);
+        assert!(first.files[0].contents.contains("\"resident-budget-gib\": 4.0"), "{}", first.files[0].contents);
+        let (second, why) = a.retry_launch(&prepared, &preset, &hw, "x: --resident-budget-gib 4.0 too high: 10.1 GiB free; max 3.3").unwrap();
+        assert!(second.files[0].contents.contains("\"resident-budget-gib\": 3.2"), "{}", second.files[0].contents);
+        assert!(why.contains("3.3 GB") && why.contains("3.2 GB"), "{why}");
+        assert!(a.retry_launch(&prepared, &preset, &hw, "crashed").is_none());
+    }
+
+    #[test]
+    fn basalt_stays_off_until_the_experimental_gate_is_on() {
+        let t = tempfile::tempdir().unwrap();
+        let m = ModelFiles { name: "x".into(), shards: vec![PathBuf::from("x.gguf")], total_bytes: 1, facts: Default::default(), companions: vec![] };
+        let off = BasaltAdapter::new(Library::new(t.path()));
+        let e = off.plan(&m, &LaunchOptions::default()).unwrap_err().to_string();
+        assert!(e.contains("experimental") && e.contains("--experimental"), "{e}");
+        // with the gate on, the model check is what refuses a model that is not Qwen4
+        let on = BasaltAdapter::new(Library::new(t.path())).with_experimental(true);
+        let e = on.plan(&m, &LaunchOptions::default()).unwrap_err().to_string();
+        assert!(e.contains("only been verified with one model"), "{e}");
+    }
+
+    #[test]
+    fn support_says_experimental_and_names_the_official_release_that_is_not_yet_shown_to_load_it() {
+        let t = tempfile::tempdir().unwrap();
+        let s = BasaltAdapter::new(Library::new(t.path())).probe_support(&HardwareFacts::default());
+        let all = s.reasons.join(" ");
+        assert!(all.contains("only been verified with one model") && all.contains("v0.7.1") && all.contains("5772b8e8"), "{all}");
+        assert_eq!(s.level, SupportLevel::Unsupported);
+    }
+
+    #[test]
+    fn the_pack_format_is_read_from_the_header_and_from_a_builds_model_file_py() {
+        let t = tempfile::tempdir().unwrap();
+        let pack = t.path().join("p.basalt");
+        let mut head = b"BASALTMF".to_vec();
+        head.extend_from_slice(&2u32.to_le_bytes());
+        head.extend_from_slice(&[0u8; 52]);
+        std::fs::write(&pack, &head).unwrap();
+        assert_eq!(pack_format_version(&pack), Some(2));
+        std::fs::write(&pack, b"NOTAPACK0000").unwrap();
+        assert_eq!(pack_format_version(&pack), None);
+        assert_eq!(find_pack(t.path()), Some(pack.clone()));
+        assert_eq!(find_pack(&t.path().join("nothing")), None);
+        assert_eq!(format_version_in("MAGIC = b\"BASALTMF\"\nVERSION = 2\nHEADER_BYTES = 64 << 10\n"), Some(2));
+        assert_eq!(format_version_in("    VERSION = 3  # next\n"), Some(3));
+        assert_eq!(format_version_in("VERSION_NOTE = 1\n"), None);
+        // v0.7.0 keeps its tools at <build>/tools, the imported v0.6.2 at <build>/src/tools
+        for dir in ["tools", "src/tools"] {
+            let root = t.path().join(dir.replace('/', "_"));
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("model_file.py"), "VERSION = 2\n").unwrap();
+            let b = InstalledBuild {
+                build: BuildRef { engine: EngineId::Basalt, version: "v0.7.0".into(), backend: Backend::Cuda13 },
+                root: root.clone(),
+                bin_dir: root.clone(),
+                server_exe: root.join("basalt.exe"),
+                commit: None,
+                components: BTreeMap::new(),
+                mode: InstallMode::Downloaded,
+            };
+            assert_eq!(build_format_version(&b), Some(2), "{dir}");
+        }
+    }
+
+    #[test]
+    fn builds_from_v0_7_0_get_a_config_without_the_removed_parallel_key() {
+        assert!(has_parallel_key("v0.6.2") && !has_parallel_key("v0.7.0") && !has_parallel_key("v0.7.1"));
+        let pack = Path::new("D:/p.basalt");
+        let old: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, 20.0, true)).unwrap();
+        let new: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, 20.0, false)).unwrap();
+        assert_eq!(old["models"][0]["parallel"], 1);
+        assert!(new["models"][0].get("parallel").is_none());
+        assert_eq!(new["version"], 2);
+        assert_eq!(new["models"][0]["alias"], "m");
+    }
+
+    /// A library with Basalt v0.6.2 and v0.7.0 (both write pack format 2) and a stamped pack made by v0.6.2, the shape of the real one.
+    fn library_with_a_pack_made_by_v0_6_2(t: &Path) -> (Library, BasaltAdapter) {
+        let lib = Library::new(t.join("lib"));
+        for (version, commit, exe, tools) in [("v0.6.2", Some(COMMIT), "src/bin/basalt.exe", "src/tools"), ("v0.7.0", None, "bin/basalt.exe", "tools")] {
+            let d = lib.build_dir(EngineId::Basalt, &format!("{version}-cuda13"));
+            std::fs::create_dir_all(d.join(exe).parent().unwrap()).unwrap();
+            std::fs::write(d.join(exe), b"exe").unwrap();
+            std::fs::create_dir_all(d.join(tools)).unwrap();
+            std::fs::write(d.join(tools).join("model_file.py"), "VERSION = 2\n").unwrap();
+            // the converter folder is the same files for both builds, as in the real library
+            for f in CONVERTER_FILES {
+                let p = d.join("converter").join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, format!("# {f}")).unwrap();
+            }
+            let bin_dir = Path::new(exe).parent().unwrap().to_string_lossy().into_owned();
+            std::fs::write(
+                d.join("engine.json"),
+                json!({ "engine": "basalt", "version": version, "backend": "cuda13", "commit": commit, "mode": "downloaded", "server_exe": exe, "bin_dir": bin_dir,
+                    "components": { "converter_dir": "root:converter" }, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z" })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let ad = BasaltAdapter::new(lib.clone());
+        let old = ad.installed().into_iter().find(|b| b.build.version == "v0.6.2").unwrap();
+        let dir = derived::derived_dir(&lib, EngineId::Basalt, KIND, &ad.pack_inputs(&old).unwrap()).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack = dir.join(PACK_NAME);
+        let mut head = b"BASALTMF".to_vec();
+        head.extend_from_slice(&2u32.to_le_bytes());
+        head.extend_from_slice(&[0u8; 52]);
+        std::fs::write(&pack, &head).unwrap();
+        plinth_core::fingerprint::write_stamp(&dir, &ad.pack_inputs(&old).unwrap(), &[pack]).unwrap();
+        (lib, ad)
+    }
+
+    fn build_of(ad: &BasaltAdapter, version: &str) -> InstalledBuild {
+        ad.installed().into_iter().find(|b| b.build.version == version).unwrap()
+    }
+
+    #[test]
+    fn a_pack_made_by_v0_6_2_is_not_a_v0_7_0_pack_although_both_write_format_2() {
+        let t = tempfile::tempdir().unwrap();
+        let (_lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let (old, new) = (build_of(&ad, "v0.6.2"), build_of(&ad, "v0.7.0"));
+        // the header and both builds say format 2, the converter files are the same files
+        let pack = find_pack(&ad.pack_status(&old).unwrap().0).unwrap();
+        assert_eq!((pack_format_version(&pack), build_format_version(&old), build_format_version(&new)), (Some(2), Some(2), Some(2)));
+        // v0.7.0 adds only Plinth's trunk adapter to them (the pinned file needs it there, and v0.6.2 never gets it)
+        let (old_in, new_in) = (ad.pack_inputs(&old).unwrap(), ad.pack_inputs(&new).unwrap());
+        assert_eq!(new_in.sources[..old_in.sources.len()], old_in.sources[..]);
+        assert_eq!(new_in.sources.len(), old_in.sources.len() + 2);
+        let adapter = &new_in.sources[old_in.sources.len()];
+        assert_eq!((adapter.role.as_str(), adapter.sha256.as_str()), ("converter:plinth-trunk-adapter.py", plinth_core::hash::sha256_bytes(TRUNK_ADAPTER_PY.replace("\r\n", "\n").as_bytes()).as_str()));
+        let rq = new_in.sources.last().unwrap();
+        assert_eq!((rq.role.as_str(), rq.sha256.as_str()), ("converter:plinth-requant", plinth_core::hash::sha256_bytes(requant::table_for("v0.7.0").unwrap().identity_text().as_bytes()).as_str()));
+        assert_ne!(old_in.fingerprint().unwrap(), new_in.fingerprint().unwrap());
+        // but the stamp names the version that made the pack
+        assert!(ad.pack_status(&old).unwrap().1.usable());
+        assert!(!ad.pack_status(&new).unwrap().1.usable(), "v0.7.0 has no pack of its own");
+        let made = ad.pack_made_by_other(&new).expect("the pack of v0.6.2 is found and named");
+        assert_eq!((made.made_by.as_str(), made.converter_files, made.prep_flags.len()), ("v0.6.2", 15, 3));
+        assert!(ad.pack_made_by_other(&old).is_none(), "v0.6.2 has its own pack");
+        // the model is started on v0.6.2, with the reason in words; nothing is converted
+        let (b, why) = ad.pick_build_for(&LaunchOptions::default()).unwrap();
+        assert_eq!(b.build.version, "v0.6.2");
+        let why = why.unwrap();
+        assert!(why.contains("v0.7.0") && why.contains("made by Basalt v0.6.2") && why.contains("37 GB") && why.contains("never does that by itself"), "{why}");
+        // naming the build explicitly still reaches the check at start: v0.7.0 has no pack
+        let on_new = LaunchOptions { build: Some(new.build.clone()), ..LaunchOptions::default() };
+        assert_eq!(ad.pick_build_for(&on_new).unwrap().0.build.version, "v0.7.0");
+        assert!(!ad.pack_status(&ad.pick_build_for(&on_new).unwrap().0).unwrap().1.usable());
+    }
+
+    fn fake_qwen4exp_gguf(dir: &Path, blocks: u32, interval: Option<u32>, nextn: Option<u32>, arch: &str) -> ModelFiles {
+        let mut b = crate::gguf::testutil::Builder::new().str("general.architecture", arch).u32(&format!("{arch}.block_count"), blocks);
+        if let Some(i) = interval {
+            b = b.u32(&format!("{arch}.full_attention_interval"), i);
+        }
+        if let Some(n) = nextn {
+            b = b.u32(&format!("{arch}.nextn_predict_layers"), n);
+        }
+        let p = dir.join(format!("{arch}-{blocks}-{}-{}.gguf", interval.unwrap_or(0), nextn.unwrap_or(0)));
+        std::fs::write(&p, b.tensor("blk.0.w").build()).unwrap();
+        ModelFiles::from_gguf(&p).unwrap()
+    }
+
+    /// A small file that has the pinned file's layer count, next-token block and expert types (the data is not there; nothing reads it).
+    fn fake_pinned_gguf(dir: &Path) -> ModelFiles {
+        let mut b = crate::gguf::testutil::Builder::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", qwen4::PINNED_BLOCK_COUNT as u32)
+            .u32("qwen4exp.full_attention_interval", qwen4::PINNED_ATTENTION_INTERVAL as u32)
+            .u32("qwen4exp.nextn_predict_layers", qwen4::PINNED_NEXTN_LAYERS as u32);
+        for (l, g, u, d) in qwen4::pinned_expert_types() {
+            b = b.tensor_typed(&format!("blk.{l}.ffn_gate_exps.weight"), &[256, 2, 2], g, 0).tensor_typed(&format!("blk.{l}.ffn_up_exps.weight"), &[256, 2, 2], u, 0).tensor_typed(&format!("blk.{l}.ffn_down_exps.weight"), &[256, 2, 2], d, 0);
+        }
+        let p = dir.join("pinned-like.gguf");
+        std::fs::write(&p, b.build()).unwrap();
+        let mut m = ModelFiles::from_gguf(&p).unwrap();
+        m.shards.push(m.shards[0].clone()); // the job names both pinned shards
+        m
+    }
+
+    #[test]
+    fn the_layer_count_check_reads_the_header_and_only_v0_7_0_on_cares() {
+        let t = tempfile::tempdir().unwrap();
+        // the pinned file: 41 layers, the last one the next-token block
+        let m41 = fake_qwen4exp_gguf(t.path(), 41, Some(4), Some(1), "qwen4exp");
+        assert_eq!((m41.facts.block_count, m41.facts.full_attention_interval, m41.facts.nextn_predict_layers), (Some(41), Some(4), Some(1)));
+        // the trunk adapter makes it 40 layers for v0.7.0 and later, so there is nothing to refuse
+        assert!(trunk_adapter_for("v0.7.0", &m41.facts) && trunk_adapter_for("v0.7.1", &m41.facts));
+        assert!(!trunk_adapter_for("v0.6.2", &m41.facts), "older builds do not look at the layer count and get no adapter");
+        assert_eq!(layer_groups_problem("v0.7.0", &m41.facts), None);
+        assert_eq!(layer_groups_problem("v0.7.1", &m41.facts), None);
+        assert_eq!(layer_groups_problem("v0.6.2", &m41.facts), None);
+        // a file that is already whole groups needs nothing
+        let m40 = fake_qwen4exp_gguf(t.path(), 40, Some(4), Some(0), "qwen4exp");
+        assert!(!trunk_adapter_for("v0.7.0", &m40.facts));
+        assert_eq!(layer_groups_problem("v0.7.0", &m40.facts), None);
+        let m44 = fake_qwen4exp_gguf(t.path(), 44, Some(4), Some(1), "qwen4exp");
+        assert!(!trunk_adapter_for("v0.7.0", &m44.facts) && layer_groups_problem("v0.7.0", &m44.facts).is_none());
+        // the adapter cannot fix these: no next-token layer to hide, or the trunk is not whole groups either
+        let no_nextn = fake_qwen4exp_gguf(t.path(), 41, Some(4), None, "qwen4exp");
+        assert!(!trunk_adapter_for("v0.7.0", &no_nextn.facts));
+        assert_eq!(layer_groups_problem("v0.7.0", &no_nextn.facts), Some(LayerGroups { layers: 41, group: 4 }));
+        let zero_nextn = fake_qwen4exp_gguf(t.path(), 41, Some(4), Some(0), "qwen4exp");
+        assert_eq!(layer_groups_problem("v0.7.0", &zero_nextn.facts), Some(LayerGroups { layers: 41, group: 4 }));
+        let m42 = fake_qwen4exp_gguf(t.path(), 42, Some(4), Some(1), "qwen4exp");
+        assert!(!trunk_adapter_for("v0.7.0", &m42.facts));
+        assert_eq!(layer_groups_problem("v0.7.0", &m42.facts), Some(LayerGroups { layers: 42, group: 4 }));
+        assert_eq!(layer_groups_problem("v0.7.1", &m42.facts), Some(LayerGroups { layers: 42, group: 4 }));
+        assert_eq!(layer_groups_problem("v0.6.2", &m42.facts), None, "older builds do not look at it");
+        // no interval in the header: the adapter is not used (it needs the key), the check uses the architecture's 4
+        let no_key = fake_qwen4exp_gguf(t.path(), 41, None, Some(1), "qwen4exp");
+        assert!(!trunk_adapter_for("v0.7.0", &no_key.facts));
+        assert_eq!(layer_groups_problem("v0.7.0", &no_key.facts), Some(LayerGroups { layers: 41, group: 4 }));
+        // another architecture is not this engine's business here
+        let other = fake_qwen4exp_gguf(t.path(), 41, Some(4), Some(1), "llama");
+        assert!(!trunk_adapter_for("v0.7.0", &other.facts));
+        assert_eq!(layer_groups_problem("v0.7.0", &other.facts), None);
+        // the pinned files are 41 layers with one next-token layer: the check without a path says the same as the file's header
+        assert_eq!(pinned_layer_groups_problem("v0.7.0"), None);
+        assert_eq!(pinned_layer_groups_problem("v0.7.1"), None);
+        assert_eq!(pinned_layer_groups_problem("v0.6.2"), None);
+        assert!(trunk_adapter_for("v0.7.0", &pinned_facts()));
+        // the refusal, for the files the adapter cannot fix, is coded and says it in plain words
+        let e = layer_groups_refusal("v0.7.0", LayerGroups { layers: 42, group: 4 });
+        let c = plinth_core::msg::HasCode::coded(&e);
+        assert_eq!(c.code, plinth_core::msg::Code::BasaltLayersNotGroups);
+        assert!(c.missing().is_empty() && c.params["layers"] == 42 && c.params["group"] == 4 && c.params["version"] == "0.7.0");
+        let s = e.to_string();
+        assert!(s.contains("42 layers") && s.contains("multiple of 4") && s.contains("Basalt 0.6.2") && s.contains("official Basalt pack"), "{s}");
+    }
+
+    #[test]
+    fn the_conversion_for_v0_7_0_runs_both_python_steps_through_the_trunk_adapter_and_v0_6_2_does_not() {
+        let t = tempfile::tempdir().unwrap();
+        let (_lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let (mut old, mut new) = (build_of(&ad, "v0.6.2"), build_of(&ad, "v0.7.0"));
+        let python = t.path().join("python.exe");
+        old.components.insert("python".into(), python.clone());
+        new.components.insert("python".into(), python);
+        let m41 = fake_pinned_gguf(t.path());
+        let job = ad.pack_job(&new, &m41).unwrap();
+        let env = |name: &str| job.steps.iter().find(|s| s.name == name).unwrap().env.clone();
+        let script = |name: &str| job.steps.iter().find(|s| s.name == name).unwrap().script.map(|(n, _)| n);
+        for step in ["convert", "verify"] {
+            let e = env(step);
+            assert!(e.contains(&("PLINTH_TRUNK_ADAPTER".to_string(), "1".to_string())) && e.contains(&("PYTHONPATH".to_string(), "{work}/steps".to_string())), "{step}: {e:?}");
+            assert_eq!(script(step), Some("sitecustomize.py"), "{step}");
+        }
+        // the split check reads the raw GGUF, and refuses a pack that is not whole groups
+        assert!(!env("split-check").iter().any(|(k, _)| k == "PLINTH_TRUNK_ADAPTER"));
+        assert!(env("split-check").contains(&("PLINTH_REQUIRE_WHOLE_GROUPS".to_string(), "1".to_string())));
+        assert!(env("split-check").contains(&("PLINTH_COVERED_Q6K_PAIRS".to_string(), "14/8".to_string())));
+        // the requantize step runs first, the convert and verify steps are shown its side file, and it is cleaned up last
+        let names: Vec<&str> = job.steps.iter().map(|s| s.name).collect();
+        assert_eq!(names, ["requant", "convert", "verify", "split-check", "requant-clean"]);
+        assert!(job.steps[0].native.is_some() && job.steps[4].native.is_some() && job.steps[1].native.is_none());
+        for step in ["convert", "verify"] {
+            assert!(env(step).contains(&("PLINTH_REQUANT_MAP".to_string(), "{work}/requant.json".to_string())), "{step}");
+        }
+        assert!(job.inputs.sources.iter().any(|s| s.role == "converter:plinth-requant"));
+        assert_eq!(script("split-check"), Some("verify_split.py"));
+        // the convert command line is the pinned converter's own: the adapter changes nothing in it
+        let args = &job.steps[1].args;
+        assert!(args.iter().any(|a| a.ends_with("convert.py")) && args.contains(&"--gguf".to_string()) && args.contains(&"--compat-bf16".to_string()));
+        // the adapter is part of the identity
+        assert!(job.inputs.sources.iter().any(|s| s.role == "converter:plinth-trunk-adapter.py"));
+        // v0.6.2 makes its pack as before: no adapter, no extra source
+        let job62 = ad.pack_job(&old, &m41).unwrap();
+        assert!(job62.steps.iter().all(|s| !s.env.iter().any(|(k, _)| k == "PLINTH_TRUNK_ADAPTER" || k == "PYTHONPATH" || k == "PLINTH_REQUIRE_WHOLE_GROUPS" || k == "PLINTH_REQUANT_MAP" || k == "PLINTH_COVERED_Q6K_PAIRS")));
+        assert_eq!(job62.steps.iter().map(|s| s.name).collect::<Vec<_>>(), ["convert", "verify", "split-check"]);
+        assert!(!job62.inputs.sources.iter().any(|s| s.role == "converter:plinth-requant"));
+        assert_eq!(job62.steps[0].script, None);
+        // a file with the pinned layers but other expert types is not the pinned file either
+        let mut m41_other = fake_qwen4exp_gguf(t.path(), 41, Some(4), Some(1), "qwen4exp");
+        m41_other.shards.push(m41_other.shards[0].clone());
+        assert!(ad.pack_job(&new, &m41_other).unwrap_err().to_string().contains("expert tensors differ"));
+        assert!(!job62.inputs.sources.iter().any(|s| s.role == "converter:plinth-trunk-adapter.py"));
+        // a file that is not the pinned file in the way the identity says is not converted under the pinned identity
+        let mut m40 = fake_qwen4exp_gguf(t.path(), 40, Some(4), Some(0), "qwen4exp");
+        m40.shards.push(m40.shards[0].clone());
+        assert!(ad.pack_job(&new, &m40).unwrap_err().to_string().contains("not the pinned file"));
+    }
+
+    #[test]
+    fn no_conversion_is_offered_for_a_file_the_adapter_cannot_fix() {
+        let t = tempfile::tempdir().unwrap();
+        let (_lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let (old, new) = (build_of(&ad, "v0.6.2"), build_of(&ad, "v0.7.0"));
+        let m42 = fake_qwen4exp_gguf(t.path(), 42, Some(4), Some(1), "qwen4exp");
+        // the conversion job is refused before any step exists (nothing is hashed, nothing runs)
+        let e = ad.pack_job(&new, &m42).unwrap_err();
+        assert_eq!(plinth_core::msg::HasCode::coded(&e).code, plinth_core::msg::Code::BasaltLayersNotGroups, "{e}");
+        // v0.6.2 is not refused for the layer count (this fake library has no Python, so its job stops at that instead)
+        if let Err(e) = ad.pack_job(&old, &m42) {
+            assert_ne!(plinth_core::msg::HasCode::coded(&e).code, plinth_core::msg::Code::BasaltLayersNotGroups, "{e}");
+        }
+    }
+    #[test]
+    fn a_pack_whose_stamp_has_other_converter_files_or_settings_is_not_used_by_its_own_build_either() {
+        let t = tempfile::tempdir().unwrap();
+        let (_lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let old = build_of(&ad, "v0.6.2");
+        assert!(ad.pack_status(&old).unwrap().1.usable());
+        // a converter file changed since the pack was made
+        let conv = old.components["converter_dir"].join("convert.py");
+        std::fs::write(&conv, "# changed").unwrap();
+        let st = ad.pack_status(&old).unwrap().1;
+        // another converter file is another identity: the old pack is not found under it
+        assert!(!st.usable() && matches!(st, Status::Missing), "{st:?}");
+        std::fs::write(&conv, "# convert.py").unwrap();
+        assert!(ad.pack_status(&old).unwrap().1.usable());
+        // the same stamp is not the pack of a build with another commit of the same version
+        let mut other = old.clone();
+        other.commit = Some("0000000".into());
+        other.build.version = "v0.6.2-x".into();
+        assert!(!ad.pack_status(&other).unwrap().1.usable());
+        // with no usable pack at all the plan is for the newest build (it can take the file with the adapter)
+        std::fs::write(&conv, "# changed").unwrap();
+        let (b, why) = ad.pick_build_for(&LaunchOptions::default()).unwrap();
+        assert_eq!(b.build.version, "v0.7.0");
+        assert!(why.is_none());
+    }
+
+    #[test]
+    fn adopting_a_record_of_v0_6_2_stamps_it_for_v0_6_2_even_when_v0_7_0_is_the_newest_build() {
+        let t = tempfile::tempdir().unwrap();
+        let (_lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let ready = t.path().join("ready.json");
+        std::fs::write(&ready, json!({ "identity": { "route": "basalt", "engine": { "version": "v0.6.2", "source": "x 5772b8e84038064f86d54643faea5e9a91197cc3" } } }).to_string()).unwrap();
+        // the record is read against v0.6.2's identity; the refusal is about the missing pack inputs, not about the version
+        let e = ad.adopt_pack(&ready, false, &crate::adapter::NoProgress).unwrap_err().to_string();
+        assert!(!e.contains("engine/control version"), "{e}");
+    }
+
+    #[test]
+    fn a_build_without_the_pinned_receipt_is_not_recognised() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("src/bin")).unwrap();
+        std::fs::write(t.path().join("src/bin/basalt.exe"), b"x").unwrap();
+        std::fs::write(t.path().join("BUILD-RECEIPT.json"), br#"{"version":"v0.7.0","commit":"abc"}"#).unwrap();
+        assert!(detect_build(t.path()).is_none());
+    }
+}

@@ -1,0 +1,184 @@
+// App state, filled from Rust commands and kept fresh by Rust events.
+import { api, listen } from './api.js';
+
+export const S = {
+  hw: null, settings: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
+  library: [], engines: [], logs: [], cards: new Map(),
+  current: null,          // { repo, file, engine }
+  run: null,              // active prepare: { task_id, plan, steps, error, mode, finished }
+  chat: { messages: [], busy: false, id: null, stats: null },
+  update: { state: 'idle' },   // the app's own update (settings screen, top bar chip)
+  gh: null,                    // GitHub device sign-in: { state, user_code, verification_uri, ... }
+  engineTask: null,            // an engine install started from the engine list: { engine, task_id, state, pct, message, error }
+  legacy: null,                // the earlier-Plinth notice
+  mon: { available: null, sample: null, model: null, series: { ts: [], vram: [], ram: [], util: [], temp: [], power: [] }, recent: [], paused: false },
+  engUpd: null,                // engine update check: { checked_ms, engines: [...] }, null until asked
+  engUpdRun: { busy: false, progress: null, last: null },   // an engine update or rollback (engupd://state)
+  remote: null,                // remote access status (no keys)
+  remoteKeys: null,            // { access_key, management_key }, fetched only while remote access is on
+};
+
+const SERIES_MS = 15 * 60 * 1000;
+const MiB = 1024 * 1024;
+
+/** Replaces the live series with the service's last 15 minutes. */
+function takeSnapshot(r) {
+  const m = S.mon;
+  m.available = !!r.available;
+  if (!r.available) return;
+  const s = r.series;
+  m.series = { ts: s.ts, vram: s.vram_mib, ram: s.ram_mib, util: s.gpu_util, temp: s.temp_c, power: s.power_w };
+  m.sample = r.sample; m.model = r.model; m.recent = r.recent_requests || []; m.status = r.status;
+}
+
+export async function syncMonitor() {
+  try { takeSnapshot(await api.metricsSnapshot()); } catch { S.mon.available = null; }
+  notify('sample');
+}
+
+/** One sample appended to the series. Only called while the window is visible; Rust sends nothing while it is hidden. */
+function pushSample(p) {
+  const m = S.mon, s = m.series, g = p.gpus?.[0];
+  m.available = true; m.sample = p; m.model = p.model;
+  s.ts.push(p.ts_ms); s.vram.push(g?.vram_used_mib ?? null); s.ram.push(p.ram ? Math.round(p.ram.used_bytes / MiB) : null);
+  s.util.push(g?.gpu_util_percent ?? null); s.temp.push(g?.temperature_c ?? null); s.power.push(g?.power_w ?? null);
+  const keep = p.ts_ms - SERIES_MS;
+  let n = 0; while (n < s.ts.length && s.ts[n] < keep) n++;
+  if (n) for (const k of Object.keys(s)) s[k].splice(0, n);
+}
+
+export async function refreshRemote(withKeys = true) {
+  try { S.remote = await api.remoteStatus(); } catch { S.remote = null; }
+  S.remoteKeys = null;
+  if (S.remote?.enabled && withKeys) { try { S.remoteKeys = await api.remoteKeys(); } catch { /* keys stay hidden */ } }
+}
+
+
+const subs = new Set();
+export const subscribe = (fn) => { subs.add(fn); return () => subs.delete(fn); };
+export const notify = (what) => subs.forEach((f) => f(what));
+
+export async function refresh(parts = ['instance', 'gateway', 'library', 'engines', 'settings']) {
+  const jobs = {
+    instance: async () => { const r = await api.status(); S.instance = r.instance; S.launchSpec = r.launch_spec; },
+    gateway: async () => { S.gateway = await api.gateway(); },
+    library: async () => { S.library = await api.library(); },
+    engines: async () => { S.engines = await api.engines(); },
+    settings: async () => { S.settings = await api.settings(); S.current = S.settings.current_model || S.current; },
+    hw: async () => { S.hw = await api.hardware(); },
+  };
+  await Promise.all(parts.map((p) => jobs[p]()));
+  notify('refresh');
+}
+
+export async function card(repo) {
+  if (S.cards.has(repo)) return S.cards.get(repo);
+  const [c] = await api.search(repo);
+  S.cards.set(repo, c);
+  return c;
+}
+
+/** A card from the bundled catalog has variant ids instead of real file names. Before a model is chosen, ask the Hub for the live card; offline, the catalog card stays. */
+export async function live(repo) {
+  let c = await card(repo);
+  if (c?.offline) {
+    try { const [n] = await api.search(repo); if (n && !n.offline) { S.cards.set(repo, n); c = n; } } catch { /* offline: keep the catalog card */ }
+  }
+  return c;
+}
+
+export const cardOf = (repo) => S.cards.get(repo);
+export const fileOf = (c, name) => c?.files.find((f) => f.name === name) || c?.files[c?.recommended ?? 0];
+
+/** A prepare that is still going belongs to the old choice. Cancel it (partial files are kept) before a new one starts. */
+export async function abandonRun() {
+  const r = S.run;
+  S.run = null;
+  if (r && !r.finished && !r.error && !r.cancelled) await api.downloadCancel(r.task_id).catch(() => {});
+  notify('run');
+}
+
+export async function setCurrent(sel) {
+  const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine;
+  if (!same) await abandonRun();
+  S.current = sel;
+  if (sel?.repo) await card(sel.repo).catch(() => {});
+  await api.setSettings({ current_model: sel });
+  notify('current');
+}
+
+const STEP_ORDER = ['check', 'download', 'convert', 'launch'];
+export function newRun(task_id, plan, mode) {
+  S.run = { task_id, plan, mode, steps: Object.fromEntries(STEP_ORDER.map((k) => [k, { state: 'todo' }])), error: null, finished: false, started: Date.now() };
+  notify('run');
+}
+
+export async function wire() {
+  await listen('instance://state', (p) => { S.instance = p; api.gateway().then((g) => { S.gateway = g; notify('instance'); }); notify('instance'); });
+  await listen('log://line', (p) => { S.logs.push(p); if (S.logs.length > 500) S.logs.shift(); notify('log'); });
+  await listen('task://progress', (p) => {
+    if (p.kind === 'engine') {
+      const et = S.engineTask;
+      if (et && (!et.task_id || et.task_id === p.task_id)) {
+        S.engineTask = { ...et, task_id: p.task_id, state: p.state, pct: p.pct ?? et.pct, message: p.message || et.message, error: p.error || null };
+        if (p.state === 'done' || p.state === 'cancelled') setTimeout(() => { if (S.engineTask?.task_id === p.task_id) { S.engineTask = null; notify('engine'); } }, 2500);
+      }
+      if (p.state !== 'running') refresh(['engines']);
+      notify('engine');
+      return;
+    }
+    if (p.kind === 'import') { S.importing = p.state === 'running' ? { pct: p.pct, message: p.message || null } : null; notify('import'); return; }
+    const r = S.run;
+    if (!r || r.task_id !== p.task_id) return;
+    const st = r.steps[p.step];
+    Object.assign(st, p);
+    if (p.state === 'error') r.error = { ...p.error, step: p.step };
+    if (p.state === 'done' || p.state === 'skipped' || p.state === 'ready') r.error = r.error?.step === p.step ? null : r.error;
+    if (p.step === 'download' && p.state === 'running') r.error = null;
+    if (p.finished) { r.finished = true; S.savedGb = (S.savedGb || 0) + (r.plan.reuse_gb || 0); refresh(['library', 'engines', 'instance']); }
+    if (p.state === 'cancelled') r.cancelled = true;
+    notify('run');
+  });
+  await listen('update://state', (p) => { S.update = { ...S.update, ...p }; if (p.state !== 'downloading') delete S.update.pct; api.updateStatus().then((s) => { S.update = s; notify('update'); }).catch(() => {}); notify('update'); });
+  await listen('update://progress', (p) => { S.update = { ...S.update, state: 'downloading', pct: p.pct, bytes_done: p.bytes_done, bytes_total: p.bytes_total }; notify('update'); });
+  await listen('engupd://state', (p) => {
+    const r = S.engUpdRun;
+    if (p.state === 'running') { r.busy = true; r.progress = p; notify('engupd'); return; }
+    r.busy = false; r.progress = null; r.last = p;
+    // the engine list, the instance and the check answer all changed; the check is answered from the saved result, no request
+    refresh(['engines', 'instance']).catch(() => {});
+    api.engineUpdatesCheck(false).then((c) => { S.engUpd = c; notify('engupd'); }).catch(() => {});
+    notify('engupd');
+  });
+  await listen('github://state', (p) => { S.gh = p; if (p.state === 'signed_in' || p.state === 'starred') api.settings().then((s) => { S.settings = s; notify('github'); }).catch(() => {}); notify('github'); });
+  await listen('metrics://sample', (p) => { if (document.hidden) return; pushSample(p); notify('sample'); });
+  await listen('metrics://state', (p) => { S.mon.model = p; notify('mstate'); });
+  await listen('metrics://request', (p) => { S.mon.recent.push(p); if (S.mon.recent.length > 20) S.mon.recent.shift(); notify('mrequest'); });
+  // A hidden window gets no samples; when it comes back, take the last 15 minutes again.
+  document.addEventListener('visibilitychange', () => { S.mon.paused = document.hidden; if (!document.hidden) syncMonitor(); });
+  await listen('chat://delta', (p) => {
+    const c = S.chat;
+    if (c.id !== p.id) return;
+    const last = c.messages[c.messages.length - 1];
+    if (p.error) { c.error = p.error; c.busy = false; notify('chat'); return; }
+    if (p.delta) last.content += p.delta;
+    if (p.tok_s) c.stats = { tok_s: p.tok_s, vram_mb: p.vram_mb, tokens: p.tokens, elapsed_ms: p.elapsed_ms };
+    if (p.done) { c.busy = false; last.done = true; if (p.cancelled) last.cancelled = true; }
+    notify('chat');
+  });
+}
+
+export async function init() {
+  await refresh(['hw', 'instance', 'gateway', 'library', 'engines', 'settings']);
+  S.logs = await api.logs(300);
+  api.updateStatus().then((s) => { S.update = s; notify('update'); }).catch(() => {});
+  api.engineUpdateStatus().then((s) => { S.engUpdRun = { busy: !!s.busy, progress: s.progress, last: s.last }; notify('engupd'); }).catch(() => {});
+  api.legacyNotice().then((n) => { S.legacy = n; notify('legacy'); }).catch(() => {});
+  if (S.current?.repo) card(S.current.repo).then(() => notify('refresh')).catch(() => {}); // the live probe can take seconds; do not hold the first screen
+  await wire();
+  syncMonitor();
+  refreshRemote().then(() => notify('remote'));
+}
+
+export const running = () => S.instance?.state === 'running';
+

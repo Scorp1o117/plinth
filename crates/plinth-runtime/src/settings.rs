@@ -1,0 +1,906 @@
+//! User settings in `%APPDATA%\Plinth\settings.json` (ADR 0002, "Data root").
+//!
+//! Tests and tools pass an explicit path to [`SettingsStore::at`]; only [`SettingsStore::default_location`]
+//! looks at `%APPDATA%`.
+
+use std::fmt;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, IoContext, Result};
+use crate::secrets::{CredentialStore, SecretStore, HF_TOKEN, REMOTE_ACCESS_KEY, REMOTE_MANAGEMENT_KEY, REMOTE_REVOKE};
+
+pub const SETTINGS_SCHEMA: u32 = 1;
+/// What the record of a confirmed "remote access is on" says (see [`SettingsStore::remote_confirmed`]).
+const CONFIRMED: &[u8] = b"remote access was switched on and saved\n";
+pub const DEFAULT_GATEWAY_PORT: u16 = 17870;
+pub const DEFAULT_ENDPOINTS: [&str; 2] = ["https://hf-mirror.com", "https://huggingface.co"];
+/// GitHub mirrors tried before the official address, in order (`<mirror>/<official url>`).
+pub const DEFAULT_GITHUB_MIRRORS: [&str; 1] = ["https://gh-proxy.com"];
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub schema: u32,
+    /// Library roots the user picked. Each has its own store (hardlinks do not cross volumes).
+    pub library_roots: Vec<PathBuf>,
+    /// The library new downloads go to; one of `library_roots`.
+    pub active_library: Option<PathBuf>,
+    /// Hugging Face endpoints in the order they are tried.
+    pub endpoints: Vec<String>,
+    /// GitHub mirrors for engine downloads and update checks, in the order they are tried. The
+    /// official address is always tried last. An empty list means no mirror.
+    pub github_mirrors: Vec<String>,
+    /// Optional proxy URL, e.g. `http://127.0.0.1:7890`. Overrides the system proxy.
+    pub proxy: Option<String>,
+    /// Optional Hugging Face token. Never logged: `Debug` hides it. With a [`SecretStore`] on the [`SettingsStore`] it is kept
+    /// there and never written to `settings.json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_token: Option<String>,
+    pub gateway_port: u16,
+    /// Opt-in access from other devices (release plan item 9). Off by default.
+    pub remote: RemoteSettings,
+    /// UI language tag.
+    pub language: String,
+    /// Always off in the first release; there is no telemetry code.
+    pub telemetry: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            schema: SETTINGS_SCHEMA,
+            library_roots: vec![],
+            active_library: None,
+            endpoints: DEFAULT_ENDPOINTS.iter().map(|s| s.to_string()).collect(),
+            github_mirrors: DEFAULT_GITHUB_MIRRORS.iter().map(|s| s.to_string()).collect(),
+            proxy: None,
+            hf_token: None,
+            gateway_port: DEFAULT_GATEWAY_PORT,
+            remote: RemoteSettings::default(),
+            language: "zh-CN".into(),
+            telemetry: false,
+        }
+    }
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Settings")
+            .field("schema", &self.schema)
+            .field("library_roots", &self.library_roots)
+            .field("active_library", &self.active_library)
+            .field("endpoints", &self.endpoints)
+            .field("github_mirrors", &self.github_mirrors)
+            .field("proxy", &self.proxy)
+            .field("hf_token", &self.hf_token.as_ref().map(|_| "<hidden>"))
+            .field("gateway_port", &self.gateway_port)
+            .field("remote", &self.remote)
+            .field("language", &self.language)
+            .field("telemetry", &self.telemetry)
+            .finish()
+    }
+}
+
+impl Settings {
+    /// Normalise and check. Called on load and before every save.
+    pub fn validate(&mut self) -> Result<()> {
+        if self.gateway_port == 0 {
+            return Err(Error::Settings("gateway_port must not be 0".into()));
+        }
+        let mut eps = Vec::new();
+        for e in &self.endpoints {
+            let e = e.trim().trim_end_matches('/').to_string();
+            if !(e.starts_with("https://") || e.starts_with("http://")) || e.len() < 9 {
+                return Err(Error::Settings(format!("endpoint {e:?} must start with http:// or https://")));
+            }
+            if !eps.contains(&e) {
+                eps.push(e);
+            }
+        }
+        if eps.is_empty() {
+            eps = DEFAULT_ENDPOINTS.iter().map(|s| s.to_string()).collect();
+        }
+        self.endpoints = eps;
+        let mut mirrors: Vec<String> = Vec::new();
+        for m in &self.github_mirrors {
+            let m = m.trim().trim_end_matches('/').to_string();
+            if !(m.starts_with("https://") || m.starts_with("http://")) || m.len() < 9 {
+                return Err(Error::Settings(format!("GitHub mirror {m:?} must start with http:// or https://")));
+            }
+            if !mirrors.contains(&m) {
+                mirrors.push(m);
+            }
+        }
+        self.github_mirrors = mirrors;
+        if let Some(p) = &self.proxy {
+            let p = p.trim();
+            self.proxy = (!p.is_empty()).then(|| p.to_string());
+        }
+        if let Some(t) = &self.hf_token {
+            let t = t.trim();
+            self.hf_token = (!t.is_empty()).then(|| t.to_string());
+        }
+        if let Some(active) = &self.active_library {
+            if !self.library_roots.contains(active) {
+                self.library_roots.push(active.clone());
+            }
+        }
+        self.remote.validate()?;
+        self.telemetry = false;
+        Ok(())
+    }
+
+    /// Switches remote access on. Generates the inference key the first time (never replaces an
+    /// existing one) and, when `listen` is given, sets the listen address. Returns true when a key
+    /// was generated, so the caller can show it once.
+    pub fn enable_remote(&mut self, listen: Option<IpAddr>) -> Result<bool> {
+        if let Some(ip) = listen {
+            self.remote.listen = ip.to_string();
+        }
+        self.remote.enabled = true;
+        let generated = self.remote.access_key.is_none();
+        self.remote.ensure_keys()?;
+        self.validate()?;
+        Ok(generated)
+    }
+}
+
+pub const DEFAULT_REMOTE_LISTEN: &str = "127.0.0.1";
+pub const DEFAULT_REMOTE_MAX_BODY_MIB: u32 = 16;
+pub const DEFAULT_AUTH_FAILURES_PER_MINUTE: u32 = 10;
+
+/// Remote gateway access (ADR 0002, "Gateway"). Everything defaults to the safe value: off,
+/// loopback only, a key needed for every request once it is on, management API not reachable
+/// from other devices.
+///
+/// The keys are secrets: `Debug` hides them and nothing in Plinth logs them.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteSettings {
+    /// Remote mode: every request needs the access key.
+    pub enabled: bool,
+    /// Address the gateway binds: `127.0.0.1`, `0.0.0.0`, or the IP of one local network interface.
+    pub listen: String,
+    /// Key for the inference API (32 random bytes, base64url). Generated on first enable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_key: Option<String>,
+    /// Requests from this PC (loopback) need no key. Off by default: once remote mode is on, the
+    /// key is required for everyone.
+    pub loopback_exempt: bool,
+    /// Lets other devices use the management API (`/plinth/v1/...`: load, switch, stop models).
+    pub management_remote: bool,
+    /// Key for the management API. Separate from `access_key`; generated when it is first needed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub management_key: Option<String>,
+    /// Request body size limit in MiB.
+    pub max_body_mib: u32,
+    /// Wrong keys one address may try per minute before it gets 429.
+    pub auth_failures_per_minute: u32,
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        RemoteSettings {
+            enabled: false,
+            listen: DEFAULT_REMOTE_LISTEN.into(),
+            access_key: None,
+            loopback_exempt: false,
+            management_remote: false,
+            management_key: None,
+            max_body_mib: DEFAULT_REMOTE_MAX_BODY_MIB,
+            auth_failures_per_minute: DEFAULT_AUTH_FAILURES_PER_MINUTE,
+        }
+    }
+}
+
+impl fmt::Debug for RemoteSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteSettings")
+            .field("enabled", &self.enabled)
+            .field("listen", &self.listen)
+            .field("access_key", &self.access_key.as_ref().map(|_| "<hidden>"))
+            .field("loopback_exempt", &self.loopback_exempt)
+            .field("management_remote", &self.management_remote)
+            .field("management_key", &self.management_key.as_ref().map(|_| "<hidden>"))
+            .field("max_body_mib", &self.max_body_mib)
+            .field("auth_failures_per_minute", &self.auth_failures_per_minute)
+            .finish()
+    }
+}
+
+impl RemoteSettings {
+    pub fn listen_ip(&self) -> Result<IpAddr> {
+        self.listen.trim().parse().map_err(|_| {
+            Error::Settings(format!(
+                "remote.listen {:?} is not an IP address (use 127.0.0.1, 0.0.0.0 or the address of one network adapter)",
+                self.listen
+            ))
+        })
+    }
+
+    /// Generates the keys that are missing: the inference key when remote mode is on, the
+    /// management key when management is allowed remotely. Existing keys are kept.
+    pub fn ensure_keys(&mut self) -> Result<()> {
+        if self.enabled && self.access_key.is_none() {
+            self.access_key = Some(generate_access_key()?);
+        }
+        if self.enabled && self.management_remote && self.management_key.is_none() {
+            self.management_key = Some(generate_access_key()?);
+        }
+        Ok(())
+    }
+
+    /// Replaces the inference key with a new one and returns it.
+    pub fn rotate_access_key(&mut self) -> Result<String> {
+        let k = generate_access_key()?;
+        self.access_key = Some(k.clone());
+        Ok(k)
+    }
+
+    /// Replaces the management key with a new one and returns it.
+    pub fn rotate_management_key(&mut self) -> Result<String> {
+        let k = generate_access_key()?;
+        self.management_key = Some(k.clone());
+        Ok(k)
+    }
+
+    fn validate(&mut self) -> Result<()> {
+        self.listen = self.listen.trim().to_string();
+        self.listen_ip()?;
+        for k in [&mut self.access_key, &mut self.management_key] {
+            if let Some(v) = k.as_ref() {
+                let v = v.trim();
+                *k = (!v.is_empty()).then(|| v.to_string());
+            }
+        }
+        for (name, k) in [("access_key", &self.access_key), ("management_key", &self.management_key)] {
+            if let Some(k) = k {
+                if k.len() < 16 || k.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(Error::Settings(format!("remote.{name} must be at least 16 characters without spaces")));
+                }
+            }
+        }
+        if self.management_key.is_some() && self.management_key == self.access_key {
+            return Err(Error::Settings("remote.management_key must differ from remote.access_key".into()));
+        }
+        if !(1..=1024).contains(&self.max_body_mib) {
+            return Err(Error::Settings("remote.max_body_mib must be between 1 and 1024".into()));
+        }
+        if !(1..=1000).contains(&self.auth_failures_per_minute) {
+            return Err(Error::Settings("remote.auth_failures_per_minute must be between 1 and 1000".into()));
+        }
+        Ok(())
+    }
+}
+
+/// 32 random bytes from the operating system, base64url without padding (43 characters).
+pub fn generate_access_key() -> Result<String> {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).map_err(|e| Error::Internal(format!("the system random number generator failed: {e}")))?;
+    Ok(base64url(&b))
+}
+
+/// base64url (RFC 4648 section 5) without padding.
+pub fn base64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(A[(n >> 18) as usize & 63] as char);
+        out.push(A[(n >> 12) as usize & 63] as char);
+        if c.len() > 1 {
+            out.push(A[(n >> 6) as usize & 63] as char);
+        }
+        if c.len() > 2 {
+            out.push(A[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+/// What loading did with the secrets (see [`SettingsStore::load_report`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecretsReport {
+    /// Plain values found in `settings.json` that now live in the secret store and were removed from the file.
+    pub migrated: Vec<String>,
+    /// Secrets that could not be moved or read: the secret name and why. A plain value that could not be moved stays in the file.
+    pub failed: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsStore {
+    path: PathBuf,
+    secrets: Option<Arc<dyn SecretStore>>,
+    /// Set when a secret could not be read: a save then leaves the stored entries alone instead of deleting what it never saw.
+    unreadable: Arc<AtomicBool>,
+}
+
+/// The three secrets of a [`Settings`], by store name.
+fn secret_fields(s: &mut Settings) -> [(&'static str, &mut Option<String>); 3] {
+    [(HF_TOKEN, &mut s.hf_token), (REMOTE_ACCESS_KEY, &mut s.remote.access_key), (REMOTE_MANAGEMENT_KEY, &mut s.remote.management_key)]
+}
+
+impl SettingsStore {
+    /// Settings in a plain file with the secrets inside it (tests, fixtures, tools given an explicit file).
+    pub fn at(path: impl Into<PathBuf>) -> SettingsStore {
+        SettingsStore { path: path.into(), secrets: None, unreadable: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// Keep the token and the keys in `secrets` instead of in the file.
+    pub fn with_secrets(mut self, secrets: Arc<dyn SecretStore>) -> SettingsStore {
+        self.secrets = Some(secrets);
+        self
+    }
+
+    pub fn has_secret_store(&self) -> bool {
+        self.secrets.is_some()
+    }
+
+    /// `%APPDATA%\Plinth\settings.json`. Without `APPDATA` (not Windows) it falls back to
+    /// `$XDG_CONFIG_HOME` or `~/.config`.
+    pub fn default_location() -> Result<SettingsStore> {
+        let base = std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
+            .ok_or_else(|| Error::Settings("cannot find %APPDATA%".into()))?;
+        let store = SettingsStore::at(base.join("Plinth").join("settings.json"));
+        // The real user profile keeps its token and keys in Windows Credential Manager.
+        Ok(if cfg!(windows) { store.with_secrets(Arc::new(CredentialStore::for_user())) } else { store })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The record that remote access was switched on and saved.
+    fn confirmed_path(&self) -> PathBuf {
+        self.path.with_extension("json.remote-confirmed")
+    }
+
+    /// Withdraws the confirmation of "remote access is on". Done before every save, so that a save that fails, or an app that
+    /// ends in the middle of one, leaves no confirmation behind. Two independent withdrawals are tried:
+    ///
+    /// * the revoke counter in the secret store goes up by one (a record only counts when its own counter is newer, see
+    ///   [`remote_confirmed`](Self::remote_confirmed)), and
+    /// * the record file is removed, or when it cannot be removed overwritten with a text that is not a confirmation (a delete
+    ///   can work where a create cannot, a full disk for example).
+    ///
+    /// One of the two is enough: a record that stays behind then no longer counts. An error means neither worked, so the
+    /// withdrawal could not be written down anywhere and the caller must not rely on a restart to close what it is closing.
+    pub fn revoke_remote_confirmation(&self) -> Result<()> {
+        let counter = self.secrets.as_ref().map(|_| self.raise_revoke_counter());
+        let record = self.withdraw_record();
+        match (counter, record) {
+            (Some(Ok(())), _) | (_, Ok(())) => Ok(()),
+            (c, Err(r)) => Err(Error::RemoteRevokeUnwritten(match c {
+                Some(Err(c)) => format!("the record: {r}; the credential store: {c}"),
+                _ => r.to_string(),
+            })),
+        }
+    }
+
+    /// The record file removed, or overwritten with a text that confirms nothing.
+    fn withdraw_record(&self) -> Result<()> {
+        let p = self.confirmed_path();
+        match std::fs::remove_file(&p) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => {}
+        }
+        std::fs::write(&p, b"revoked\n").at(&p)
+    }
+
+    /// The revoke counter as the store has it: 0 when there is none, an error when the store cannot be read. A value that is not
+    /// a number counts as the largest one, so nothing is confirmed against it.
+    fn revoke_counter(&self) -> Result<u64> {
+        let Some(store) = &self.secrets else { return Ok(0) };
+        Ok(store.get(REMOTE_REVOKE)?.map_or(0, |v| v.trim().parse().unwrap_or(u64::MAX)))
+    }
+
+    fn raise_revoke_counter(&self) -> Result<()> {
+        let Some(store) = &self.secrets else { return Ok(()) };
+        let next = self.revoke_counter()?.saturating_add(1);
+        store.set(REMOTE_REVOKE, &next.to_string())
+    }
+
+    /// Records that "remote access is on" reached the file: written and flushed after the settings were saved. The record
+    /// carries a counter one above the store's revoke counter, so any later withdrawal (which raises that counter) outdates it.
+    /// With a secret store whose counter cannot be read no record is written: nothing could be compared with it.
+    pub fn confirm_remote(&self) -> Result<()> {
+        use std::io::Write;
+        let p = self.confirmed_path();
+        let counter = self.revoke_counter()?.saturating_add(1);
+        let mut f = std::fs::File::create(&p).at(&p)?;
+        f.write_all(CONFIRMED).at(&p)?;
+        f.write_all(format!("counter {counter}\n").as_bytes()).at(&p)?;
+        f.sync_all().at(&p)
+    }
+
+    /// True only when the confirmation record is there and says so, and, with a secret store, its counter is newer than the
+    /// store's revoke counter. A start accepts "remote access is on" from the settings file only with it: a missing, damaged,
+    /// unreadable, withdrawn or outdated record, a store that cannot be read, and a file that says "on" for a switch the user
+    /// turned off whose off state could not be written, all read as "not confirmed", which means closed. So a valid old record
+    /// that can be neither removed nor overwritten does not keep remote access open across a restart as long as the revoke
+    /// counter could be raised.
+    pub fn remote_confirmed(&self) -> bool {
+        let Ok(bytes) = std::fs::read(self.confirmed_path()) else { return false };
+        let Some(rest) = bytes.strip_prefix(CONFIRMED) else { return false };
+        let record: Option<u64> = if rest.is_empty() {
+            Some(0) // the record of a version that kept no counter
+        } else {
+            std::str::from_utf8(rest).ok().and_then(|t| t.trim().strip_prefix("counter ")).and_then(|n| n.trim().parse().ok())
+        };
+        let Some(record) = record else { return false };
+        if self.secrets.is_none() {
+            return true;
+        }
+        self.revoke_counter().is_ok_and(|revoked| record > revoked)
+    }
+    /// Defaults when the file does not exist yet.
+    pub fn load(&self) -> Result<Settings> {
+        self.load_report().map(|(s, _)| s)
+    }
+
+    /// [`load`](Self::load) and what it did with the secrets. With a secret store: a plain token or key found in the file is
+    /// written to the store, read back, and only then removed from the file (a value that could not be moved stays where it was,
+    /// nothing is lost); the other secrets are read from the store.
+    pub fn load_report(&self) -> Result<(Settings, SecretsReport)> {
+        let mut report = SecretsReport::default();
+        let bytes = match std::fs::read(&self.path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::io(&self.path, e)),
+        };
+        let mut s: Settings = match &bytes {
+            Some(b) => serde_json::from_slice(b).map_err(|source| Error::Json { path: self.path.clone(), source })?,
+            None => Settings::default(),
+        };
+        let Some(store) = &self.secrets else {
+            s.validate()?;
+            return Ok((s, report));
+        };
+        let mut keep_in_file: Vec<&'static str> = Vec::new();
+        for (name, field) in secret_fields(&mut s) {
+            match field.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string) {
+                Some(plain) => {
+                    let moved = store.set(name, &plain).and_then(|_| match store.get(name)? {
+                        Some(back) if back == plain => Ok(()),
+                        _ => Err(Error::Settings("the stored value could not be read back".into())),
+                    });
+                    match moved {
+                        Ok(()) => report.migrated.push(name.to_string()),
+                        Err(e) => {
+                            report.failed.push((name.to_string(), e.to_string()));
+                            keep_in_file.push(name);
+                        }
+                    }
+                }
+                None => {
+                    *field = None;
+                    match store.get(name) {
+                        Ok(Some(v)) => *field = Some(v),
+                        Ok(None) => {}
+                        Err(e) => {
+                            self.unreadable.store(true, Ordering::SeqCst);
+                            report.failed.push((name.to_string(), e.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        s.validate()?;
+        if !report.migrated.is_empty() {
+            // Rewrite the file without the values that now live in the store.
+            if let Err(e) = self.write_file(&s, &keep_in_file) {
+                report.failed.push(("settings.json".into(), e.to_string()));
+            }
+        }
+        Ok((s, report))
+    }
+
+    /// Write atomically (temp file in the same directory, then rename). With a secret store the token and the keys go to the store
+    /// first (a failure there is an error and the file is not touched) and are left out of the file.
+    pub fn save(&self, settings: &Settings) -> Result<()> {
+        let mut s = settings.clone();
+        s.validate()?;
+        // The confirmation of "remote access is on" is withdrawn first, whatever this save says about it, and given back
+        // only after the file is written (and only when the settings say on). If anything between fails or the process dies,
+        // the next start finds no confirmation and starts with remote access closed. When the withdrawal cannot be written
+        // down the save does not go ahead: the old file would then still be confirmed.
+        self.revoke_remote_confirmation()?;
+        if let Some(store) = &self.secrets {
+            for (name, field) in secret_fields(&mut s) {
+                match field.as_deref() {
+                    Some(v) => {
+                        if !matches!(store.get(name), Ok(Some(cur)) if cur == v) {
+                            store.set(name, v)?;
+                        }
+                    }
+                    None => {
+                        if !self.unreadable.load(Ordering::SeqCst) {
+                            store.delete(name)?;
+                        }
+                    }
+                }
+            }
+        }
+        self.write_file(&s, &[])?;
+        if settings.remote.enabled {
+            // A failure here leaves the settings saved and unconfirmed: this run keeps what the user switched on, the next
+            // start does not (see `remote_confirmed`, which callers show as "survives a restart").
+            let _ = self.confirm_remote();
+        }
+        Ok(())
+    }
+
+    /// The file, atomically. Secrets are left out when there is a store, except those named in `keep` (not moved yet).
+    fn write_file(&self, s: &Settings, keep: &[&str]) -> Result<()> {
+        let mut out = s.clone();
+        if self.secrets.is_some() {
+            for (name, field) in secret_fields(&mut out) {
+                if !keep.contains(&name) {
+                    *field = None;
+                }
+            }
+        }
+        let dir = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir).at(dir)?;
+        let tmp = self.path.with_extension("json.tmp");
+        let data = serde_json::to_vec_pretty(&out).map_err(|source| Error::Json { path: self.path.clone(), source })?;
+        std::fs::write(&tmp, data).at(&tmp)?;
+        std::fs::rename(&tmp, &self.path).at(&self.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_gives_defaults_and_roundtrip_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::at(dir.path().join("Plinth").join("settings.json"));
+        let mut s = store.load().unwrap();
+        assert_eq!(s.endpoints, vec!["https://hf-mirror.com", "https://huggingface.co"]);
+        assert_eq!(s.gateway_port, 17870);
+        assert!(!s.telemetry);
+        s.active_library = Some(dir.path().join("lib"));
+        s.hf_token = Some("hf_secret".into());
+        store.save(&s).unwrap();
+        let back = store.load().unwrap();
+        assert_eq!(back.active_library, s.active_library);
+        assert_eq!(back.library_roots, vec![dir.path().join("lib")]);
+        assert_eq!(back.hf_token.as_deref(), Some("hf_secret"));
+        assert!(!format!("{back:?}").contains("hf_secret"));
+    }
+
+    fn with_memory_store(dir: &tempfile::TempDir) -> (SettingsStore, Arc<crate::secrets::MemorySecrets>, PathBuf) {
+        let mem = Arc::new(crate::secrets::MemorySecrets::default());
+        let path = dir.path().join("settings.json");
+        (SettingsStore::at(&path).with_secrets(mem.clone()), mem, path)
+    }
+
+    const PLAIN_FILE: &str = r#"{"language":"en","hf_token":"hf_PLAINtokenVALUE0123456789","remote":{"enabled":true,"access_key":"access-key-plain-0123456789abcdef","management_key":"mgmt-key-plain-0123456789abcdefgh"}}"#;
+
+    #[test]
+    fn plain_secrets_move_to_the_store_on_first_load_and_leave_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mem, path) = with_memory_store(&dir);
+        std::fs::write(&path, PLAIN_FILE).unwrap();
+        let (s, report) = store.load_report().unwrap();
+        assert_eq!(s.hf_token.as_deref(), Some("hf_PLAINtokenVALUE0123456789"));
+        assert_eq!(s.remote.access_key.as_deref(), Some("access-key-plain-0123456789abcdef"));
+        assert_eq!(report.migrated.len(), 3, "{report:?}");
+        assert!(report.failed.is_empty());
+        assert_eq!(mem.get(HF_TOKEN).unwrap().as_deref(), Some("hf_PLAINtokenVALUE0123456789"));
+        assert_eq!(mem.get(REMOTE_MANAGEMENT_KEY).unwrap().as_deref(), Some("mgmt-key-plain-0123456789abcdefgh"));
+        let file = std::fs::read_to_string(&path).unwrap();
+        for leak in ["hf_PLAIN", "access-key-plain", "mgmt-key-plain"] {
+            assert!(!file.contains(leak), "{leak} is still in settings.json: {file}");
+        }
+        assert!(file.contains("\"language\": \"en\"") && file.contains("\"enabled\": true"));
+        // The second start reads them from the store and has nothing to move.
+        let (again, report2) = store.load_report().unwrap();
+        assert_eq!(again.hf_token, s.hf_token);
+        assert_eq!(again.remote.access_key, s.remote.access_key);
+        assert!(report2.migrated.is_empty() && report2.failed.is_empty());
+    }
+
+    #[test]
+    fn a_secret_that_cannot_be_moved_stays_in_the_file_and_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mem, path) = with_memory_store(&dir);
+        std::fs::write(&path, PLAIN_FILE).unwrap();
+        mem.fail_writes.store(true, Ordering::SeqCst);
+        let (s, report) = store.load_report().unwrap();
+        assert_eq!(s.hf_token.as_deref(), Some("hf_PLAINtokenVALUE0123456789"), "the value is still usable");
+        assert!(report.migrated.is_empty() && report.failed.len() == 3, "{report:?}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("hf_PLAINtokenVALUE0123456789"), "nothing was removed from the file");
+        // Once the store works, the next start moves them.
+        mem.fail_writes.store(false, Ordering::SeqCst);
+        let (_, report) = store.load_report().unwrap();
+        assert_eq!(report.migrated.len(), 3);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("hf_PLAIN"));
+    }
+
+    #[test]
+    fn saving_keeps_secrets_out_of_the_file_and_clearing_deletes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mem, path) = with_memory_store(&dir);
+        let mut s = Settings::default();
+        s.hf_token = Some("hf_SAVEDtoken0123456789".into());
+        s.enable_remote(Some("0.0.0.0".parse().unwrap())).unwrap();
+        let key = s.remote.access_key.clone().unwrap();
+        store.save(&s).unwrap();
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert!(!file.contains("hf_SAVEDtoken") && !file.contains(&key), "{file}");
+        assert!(file.contains("\"listen\": \"0.0.0.0\""));
+        assert_eq!(mem.get(REMOTE_ACCESS_KEY).unwrap().as_deref(), Some(key.as_str()));
+        let back = store.load().unwrap();
+        assert_eq!(back.hf_token.as_deref(), Some("hf_SAVEDtoken0123456789"));
+        assert_eq!(back.remote.access_key.as_deref(), Some(key.as_str()));
+        // clearing the token removes it from the store
+        let mut cleared = back.clone();
+        cleared.hf_token = None;
+        store.save(&cleared).unwrap();
+        assert_eq!(mem.get(HF_TOKEN).unwrap(), None);
+        assert_eq!(store.load().unwrap().hf_token, None);
+        assert_eq!(mem.get(REMOTE_ACCESS_KEY).unwrap().as_deref(), Some(key.as_str()), "the key stays");
+    }
+
+    #[test]
+    fn a_save_that_cannot_reach_the_store_fails_and_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mem, path) = with_memory_store(&dir);
+        let mut s = Settings::default();
+        s.language = "en".into();
+        store.save(&s).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        s.language = "zh-CN".into();
+        s.hf_token = Some("hf_NEWtoken0123456789abc".into());
+        mem.fail_writes.store(true, Ordering::SeqCst);
+        assert!(store.save(&s).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn an_unreadable_store_does_not_cost_the_stored_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, mem, _) = with_memory_store(&dir);
+        let mut s = Settings::default();
+        s.hf_token = Some("hf_KEEPme0123456789abcd".into());
+        store.save(&s).unwrap();
+        mem.fail_reads.store(true, Ordering::SeqCst);
+        let (loaded, report) = store.load_report().unwrap();
+        assert_eq!(loaded.hf_token, None);
+        assert!(report.failed.iter().any(|(n, _)| n == HF_TOKEN));
+        // The app saves something else; the secret it could not read must survive.
+        let mut other = loaded.clone();
+        other.language = "en".into();
+        store.save(&other).unwrap();
+        mem.fail_reads.store(false, Ordering::SeqCst);
+        assert_eq!(mem.get(HF_TOKEN).unwrap().as_deref(), Some("hf_KEEPme0123456789abcd"));
+    }
+
+    #[test]
+    fn validation_normalises_endpoints_and_rejects_nonsense() {
+        let mut s = Settings::default();
+        s.endpoints = vec!["https://hf-mirror.com/".into(), "https://hf-mirror.com".into(), " http://x:1 ".into()];
+        s.telemetry = true;
+        s.validate().unwrap();
+        assert_eq!(s.endpoints, vec!["https://hf-mirror.com", "http://x:1"]);
+        assert!(!s.telemetry);
+        s.github_mirrors = vec!["https://m1.example/".into(), "https://m1.example".into(), "http://m2.example".into()];
+        s.validate().unwrap();
+        assert_eq!(s.github_mirrors, vec!["https://m1.example", "http://m2.example"]);
+        s.github_mirrors = vec!["gh.example".into()];
+        assert!(s.validate().is_err());
+        s.github_mirrors = vec![];
+        s.validate().unwrap();
+        assert!(s.github_mirrors.is_empty());
+        s.endpoints = vec!["ftp://x".into()];
+        assert!(s.validate().is_err());
+        let mut z = Settings::default();
+        z.gateway_port = 0;
+        assert!(z.validate().is_err());
+    }
+
+    #[test]
+    fn remote_defaults_are_closed_and_keys_are_generated_once() {
+        let mut s = Settings::default();
+        assert!(!s.remote.enabled && s.remote.access_key.is_none() && !s.remote.loopback_exempt && !s.remote.management_remote);
+        assert_eq!(s.remote.listen, "127.0.0.1");
+        assert!(s.enable_remote(Some("0.0.0.0".parse().unwrap())).unwrap());
+        let key = s.remote.access_key.clone().unwrap();
+        assert_eq!(key.len(), 43, "32 bytes in base64url without padding");
+        assert!(key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(!s.enable_remote(None).unwrap(), "the second enable keeps the key");
+        assert_eq!(s.remote.access_key.as_deref(), Some(key.as_str()));
+        assert!(!format!("{s:?}").contains(&key), "Debug must not print the key");
+        s.remote.management_remote = true;
+        s.remote.ensure_keys().unwrap();
+        let mk = s.remote.management_key.clone().unwrap();
+        assert_ne!(mk, key);
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::at(dir.path().join("s.json"));
+        store.save(&s).unwrap();
+        assert_eq!(store.load().unwrap().remote, s.remote);
+        s.remote.listen = "not-an-ip".into();
+        assert!(s.validate().is_err());
+        s.remote.listen = "127.0.0.1".into();
+        s.remote.management_key = s.remote.access_key.clone();
+        assert!(s.validate().is_err(), "the two keys must differ");
+    }
+
+    #[test]
+    fn remote_on_is_confirmed_only_after_a_good_save_and_every_save_withdraws_it_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let store = SettingsStore::at(&path);
+        let mut s = Settings::default();
+        store.save(&s).unwrap();
+        assert!(!store.remote_confirmed(), "off needs no confirmation");
+        s.enable_remote(Some("0.0.0.0".parse().unwrap())).unwrap();
+        store.save(&s).unwrap();
+        assert!(store.remote_confirmed());
+        // a save that fails leaves nothing confirmed (the temporary file name is taken by a folder)
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        assert!(store.save(&s).is_err());
+        assert!(!store.remote_confirmed(), "the failed save withdrew it");
+        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        store.save(&s).unwrap();
+        assert!(store.remote_confirmed());
+        // turning it off withdraws it
+        s.remote.enabled = false;
+        store.save(&s).unwrap();
+        assert!(!store.remote_confirmed());
+        // a record that is not the confirmation text is no confirmation
+        s.enable_remote(None).unwrap();
+        store.save(&s).unwrap();
+        std::fs::write(path.with_extension("json.remote-confirmed"), b"something else").unwrap();
+        assert!(!store.remote_confirmed());
+    }
+
+    #[test]
+    fn a_withdrawal_that_cannot_be_written_stops_the_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let store = SettingsStore::at(&path);
+        let mut on = Settings::default();
+        on.enable_remote(Some("0.0.0.0".parse().unwrap())).unwrap();
+        store.save(&on).unwrap();
+        // a folder with content stands where the record is: it can be neither removed nor overwritten
+        let record = path.with_extension("json.remote-confirmed");
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        std::fs::write(record.join("x"), b"x").unwrap();
+        let mut off = on.clone();
+        off.remote.enabled = false;
+        assert!(store.save(&off).is_err());
+        assert!(store.load().unwrap().remote.enabled, "the file was not touched");
+        assert!(!store.remote_confirmed());
+    }
+
+    fn store_with_secrets(path: &Path) -> (SettingsStore, Arc<crate::secrets::MemorySecrets>) {
+        let secrets = Arc::new(crate::secrets::MemorySecrets::default());
+        (SettingsStore::at(path).with_secrets(secrets.clone()), secrets)
+    }
+
+    fn remote_on() -> Settings {
+        let mut s = Settings::default();
+        s.enable_remote(Some("0.0.0.0".parse().unwrap())).unwrap();
+        s
+    }
+
+    /// Holds the file open for reading only and allows others nothing but reading: on Windows it can then be neither
+    /// removed nor overwritten while it stays perfectly readable. Dropping the handle frees it.
+    #[cfg(windows)]
+    fn pin(p: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(p).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_revoke_counter_outdates_a_record_that_can_be_neither_removed_nor_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let record = path.with_extension("json.remote-confirmed");
+        let (store, secrets) = store_with_secrets(&path);
+        let on = remote_on();
+        store.save(&on).unwrap();
+        assert!(store.remote_confirmed(), "a good save of the on state is confirmed");
+        // a valid confirmation that cannot be removed or overwritten (held open by another program)
+        let held = pin(&record);
+        assert!(std::fs::remove_file(&record).is_err() && std::fs::write(&record, b"x").is_err(), "the record is stuck");
+        // the user turns remote off, and the save that writes it fails (the temporary file name is taken by a folder), so the file keeps saying "on"
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        let mut off = on.clone();
+        off.remote.enabled = false;
+        assert!(store.save(&off).is_err());
+        // the withdrawal went to the revoke counter, and a restart finds the old on state with an outdated record
+        assert!(secrets.get(REMOTE_REVOKE).unwrap().is_some(), "the revoke entry was written");
+        assert!(store.load().unwrap().remote.enabled, "the file still says on");
+        assert!(std::fs::read(&record).unwrap().starts_with(CONFIRMED), "the old record is still there and is valid text");
+        assert!(!store.remote_confirmed(), "but it is older than the revoke entry, so the start is closed");
+        // once the program lets go, a good save of the on state writes a newer record
+        drop(held);
+        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        store.save(&on).unwrap();
+        assert!(store.remote_confirmed(), "a confirmation newer than the last revoke counts");
+        store.save(&off).unwrap();
+        assert!(!store.remote_confirmed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn with_no_withdrawal_possible_anywhere_the_save_fails_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let record = path.with_extension("json.remote-confirmed");
+        let (store, secrets) = store_with_secrets(&path);
+        let on = remote_on();
+        store.save(&on).unwrap();
+        // neither the record nor the credential store can take the withdrawal
+        let held = pin(&record);
+        secrets.fail_writes.store(true, Ordering::SeqCst);
+        let mut off = on.clone();
+        off.remote.enabled = false;
+        let err = store.save(&off).unwrap_err();
+        assert!(matches!(err, Error::RemoteRevokeUnwritten(_)), "{err:?}");
+        assert!(store.load().unwrap().remote.enabled, "the settings file was not touched");
+        drop(held);
+    }
+
+    #[test]
+    fn a_record_counts_only_when_the_counter_store_can_be_read_and_the_counter_is_older() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.json");
+        let (store, secrets) = store_with_secrets(&path);
+        store.save(&remote_on()).unwrap();
+        assert!(store.remote_confirmed());
+        // the store cannot be read: nothing can be compared, so nothing is confirmed
+        secrets.fail_reads.store(true, Ordering::SeqCst);
+        assert!(!store.remote_confirmed());
+        secrets.fail_reads.store(false, Ordering::SeqCst);
+        assert!(store.remote_confirmed());
+        // a counter that is not a number outdates everything
+        secrets.set(REMOTE_REVOKE, "garbage").unwrap();
+        assert!(!store.remote_confirmed());
+        // the record of a version without a counter does not count against a store, and does without one
+        secrets.set(REMOTE_REVOKE, "0").unwrap();
+        std::fs::write(path.with_extension("json.remote-confirmed"), CONFIRMED).unwrap();
+        assert!(!store.remote_confirmed());
+        assert!(SettingsStore::at(&path).remote_confirmed());
+        // a record that cannot be confirmed (store unreadable at confirm time) is not written
+        std::fs::remove_file(path.with_extension("json.remote-confirmed")).unwrap();
+        secrets.fail_reads.store(true, Ordering::SeqCst);
+        assert!(store.confirm_remote().is_err());
+        assert!(!path.with_extension("json.remote-confirmed").exists());
+    }
+
+    #[test]
+    fn base64url_matches_known_vectors() {
+        assert_eq!(base64url(b""), "");
+        assert_eq!(base64url(b"f"), "Zg");
+        assert_eq!(base64url(b"fo"), "Zm8");
+        assert_eq!(base64url(b"foo"), "Zm9v");
+        assert_eq!(base64url(&[0xfb, 0xff, 0xfe]), "-__-");
+    }
+
+    #[test]
+    fn unknown_and_missing_fields_are_tolerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.json");
+        std::fs::write(&p, r#"{"language":"en","future_field":1}"#).unwrap();
+        let s = SettingsStore::at(&p).load().unwrap();
+        assert_eq!(s.language, "en");
+        assert_eq!(s.gateway_port, 17870);
+    }
+}

@@ -1,0 +1,461 @@
+//! Prepare = check, download or reuse, convert, launch. The plan comes from a live probe (exact file names, sizes and
+//! SHA-256), the download from plinth-runtime, the engine from plinth-engines. Progress goes out as `task://progress`.
+
+use super::{
+    engine,
+    errors::{self, err, m, mp, UiErr, OPEN_LOGS},
+    guard::{self, Big},
+    qeng,
+    hubmap,
+    hw::{engine_facts, free_bytes_for},
+    library::find_model_path,
+    state::{gb, now_ms, App, PlanRec, TaskCtl},
+};
+use plinth_core::msg::{Code, Coded};
+use plinth_hub::probe::Variant;
+use plinth_runtime::{
+    progress::FnSink, DownloadHandle, DownloadPlacement, DownloadRequest, Downloader, DownloaderConfig, Library, TaskProgress, TaskState,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, Arc, Mutex},
+    time::Duration,
+};
+use tauri::{AppHandle, Emitter};
+
+pub fn ev(h: &AppHandle, task: &str, step: &str, state: &str, extra: Value) {
+    let mut p = json!({ "task_id": task, "kind": "prepare", "step": step, "state": state, "ts_ms": now_ms() });
+    if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    let _ = h.emit("task://progress", p);
+}
+
+pub(super) fn ev_err(h: &AppHandle, task: &str, step: &str, u: &UiErr) {
+    ev(h, task, step, "error", json!({ "error": u.json(), "message": u.coded.to_json() }));
+}
+
+fn pick_variant<'a>(variants: &'a [Variant], file: &str, recommended: Option<&str>) -> Option<&'a Variant> {
+    let f = file.to_ascii_lowercase();
+    let ok = |v: &&Variant| v.complete && !v.files.is_empty();
+    if !f.is_empty() {
+        if let Some(v) = variants.iter().filter(ok).find(|v| {
+            v.id.eq_ignore_ascii_case(file)
+                || v.files.iter().any(|x| x.path.eq_ignore_ascii_case(file) || x.path.rsplit('/').next().map(|n| n.eq_ignore_ascii_case(file)).unwrap_or(false))
+                || v.quant.as_deref().map(|q| q.eq_ignore_ascii_case(file)).unwrap_or(false)
+        }) {
+            return Some(v);
+        }
+    }
+    recommended.and_then(|r| variants.iter().filter(ok).find(|v| v.id == r)).or_else(|| variants.iter().find(ok))
+}
+
+pub struct PlanReq {
+    pub repo: String,
+    pub file: Option<String>,
+    pub engine: Option<String>,
+    pub library_root: Option<String>,
+}
+
+pub async fn plan(app: &Arc<App>, req: PlanReq) -> Result<Value, String> {
+    let q4 = req.engine.as_deref().and_then(qeng::engine_id).filter(|i| qeng::Q4.contains(i));
+    if let Some(e) = req.engine.as_deref().filter(|e| !e.is_empty() && *e != "llama_cpp" && q4.is_none()) {
+        return Err(err(Code::PlanUnknownEngine, &[("engine", json!(e))]));
+    }
+    let hw = app.refresh_hardware().await;
+    let root: PathBuf = match req.library_root.as_deref().filter(|r| !r.is_empty()) {
+        Some(r) => PathBuf::from(r),
+        None => app.library_root().await,
+    };
+    let facts = engine_facts(&hw);
+    // The engines crate's adapter owns a blocking HTTP client; it must be built and used off the async threads.
+    let bi = {
+        let (a, r, f) = (app.clone(), root.clone(), facts.clone());
+        tokio::task::spawn_blocking(move || engine::build_info(&a, &r, &f)).await.map_err(|e| e.to_string())?
+    };
+    let (name, quant, files, verdict, revision) = if req.repo.starts_with("local/") {
+        let card = super::library::local_card(app, &req.repo).await?;
+        let f = card["files"][0].clone();
+        let size = (f["size_gb"].as_f64().unwrap_or(0.0) * 1e9) as u64;
+        (card["name"].as_str().unwrap_or("").to_string(), f["quant"].as_str().unwrap_or("").to_string(), vec![(f["name"].as_str().unwrap_or("").to_string(), size, None::<String>)], f["verdict"].clone(), "imported".to_string())
+    } else {
+        let (rep, _) = hubmap::probe_cached(app, &req.repo).await?;
+        let v = pick_variant(&rep.variants, req.file.as_deref().unwrap_or(""), rep.recommended_variant.as_deref()).ok_or_else(|| err(Code::PlanNoComplete, &[]))?;
+        let card = hubmap::card_from_probe(&rep, &super::hw::hub_hardware(&hw))?;
+        let verdict = card["files"].as_array().and_then(|a| a.iter().find(|f| f["variant_id"] == v.id.as_str())).map(|f| f["verdict"].clone()).unwrap_or(Value::Null);
+        let files = v.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect::<Vec<_>>();
+        // A folder the user imported is always preferred over a Hub download of the same files.
+        if let Some(local) = super::library::matching_import(&root, &files) {
+            let mut j = Box::pin(plan(app, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone() })).await?;
+            j["preferred_local"] = json!(local);
+            j["hub_repo"] = json!(req.repo);
+            return Ok(j);
+        }
+        (card["name"].as_str().unwrap_or("").to_string(), v.quant.clone().unwrap_or_else(|| v.id.clone()), files, verdict, "main".to_string())
+    };
+    if verdict["level"] == "unsupported" {
+        return Err(err(Code::PlanUnsupported, &[]));
+    }
+    if let Some(id) = q4 {
+        return plan_q4(app, &req, id, &hw, &root, name, quant, verdict).await;
+    }
+    let (owner, rname) = req.repo.split_once('/').unwrap_or(("_", &req.repo));
+    let model_dir = root.join("models").join(owner).join(rname).join(&revision);
+    // Reuse: the file is already linked in place, or the store already holds the same content.
+    let cas = if root.join("store").is_dir() { Library::open(&root).ok().and_then(|l| l.open_cas().ok()) } else { None };
+    let mut downloads = vec![];
+    let (mut dl_bytes, mut reuse_bytes) = (0u64, 0u64);
+    for (path, size, sha) in &files {
+        let here = std::fs::metadata(model_dir.join(path.replace('/', "\\"))).map(|m| m.len() == *size).unwrap_or(false);
+        let stored = sha.as_deref().map(|h| cas.as_ref().map(|c| c.has_blob(h, *size)).unwrap_or(false)).unwrap_or(false);
+        let reuse = req.repo.starts_with("local/") || here || stored;
+        if reuse {
+            reuse_bytes += size;
+        } else {
+            dl_bytes += size;
+        }
+        downloads.push(json!({ "name": path, "size_gb": gb(*size), "reuse": reuse }));
+    }
+    let engine_dl: u64 = if bi.installed || bi.found_existing.is_some() { 0 } else { bi.size_mb * 1_000_000 };
+    let needed = dl_bytes + engine_dl;
+    let free = free_bytes_for(&hw, &root);
+    let mut problems = vec![];
+    if let Some(free) = free {
+        if free < needed + (1 << 30) {
+            problems.push(Coded::new(Code::PlanDiskLow).with("drive", root.to_string_lossy().chars().next().unwrap_or('D').to_ascii_uppercase().to_string()).with("free", free).with("needed", needed));
+        }
+    }
+    let big = Big { download_bytes: dl_bytes + engine_dl, write_bytes: 0, target: root.clone(), free_bytes: free };
+    if let Some(r) = big.refused() {
+        problems.push(r);
+    }
+    let problems: Vec<Value> = problems.iter().map(|c| c.to_json()).collect();
+    let id = app.next_id("plan");
+    let first = files.first().map(|f| f.0.clone()).unwrap_or_default();
+    let pj = json!({
+        "id": id, "repo": req.repo, "name": name, "file": first, "quant": quant, "engine": "llama_cpp", "engine_name": "llama.cpp",
+        "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(dl_bytes), "reuse_gb": gb(reuse_bytes),
+        "disk_needed_gb": gb(needed), "free_gb": free.map(gb).unwrap_or(0.0), "ok": problems.is_empty(), "problems": problems,
+        "needs_convert": false, "verdict": verdict, "confirm": big.json(),
+        "engine_install": { "needed": !bi.installed, "label": bi.label, "size_mb": bi.size_mb },
+        "steps": [
+            { "key": "check", "label_key": "prepare.step.check", "detail": m(Code::PlanStepCheck) },
+            { "key": "download", "label_key": "prepare.step.download", "detail": if dl_bytes == 0 { m(Code::PlanStepDlReuse) } else { mp(Code::PlanStepDownload, &[("size", json!(dl_bytes))]) } },
+            { "key": "convert", "label_key": "prepare.step.convert", "detail": m(Code::PlanStepNoConvert) },
+            { "key": "launch", "label_key": "prepare.step.launch", "detail": m(Code::PlanStepLaunch) },
+        ],
+    });
+    app.plans.lock().unwrap().insert(id.clone(), PlanRec { id, repo: req.repo, revision, file_label: first, engine: "llama_cpp".into(), library_root: root, files, json: pj.clone() });
+    Ok(pj)
+}
+
+pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, confirmed: bool) -> Result<String, String> {
+    let plan = app.plans.lock().unwrap().get(plan_id).cloned().ok_or_else(|| err(Code::PlanExpired, &[]))?;
+    // Big actions need the user's yes, with the exact size shown; a refused plan never starts.
+    guard::check_run(&plan.json, confirmed).map_err(|u| u.plain())?;
+    if confirmed && plan.json["confirm"]["required"] == json!(true) {
+        let c = &plan.json["confirm"];
+        app.log(&handle, "info", "prepare", format!("Big action confirmed: download {} bytes, write {} bytes, location {} ({} bytes free)", c["download_bytes"], c["write_bytes"], c["target_path"].as_str().unwrap_or(""), c["free_bytes"]));
+    }
+    // Validate everything that can refuse BEFORE a task entry exists: a refused plan must never leave a busy task behind.
+    if qeng::is_q4(&plan.engine) && qeng::engine_id(&plan.engine).is_none() {
+        return Err(err(Code::PlanEngineChanged, &[("engine", json!(plan.engine))]));
+    }
+    if !plan.library_root.is_dir() {
+        return Err(err(Code::PlanRootGone, &[("path", json!(plan.library_root.display().to_string()))]));
+    }
+    let task = app.next_id("task");
+    let ctl = Arc::new(TaskCtl::default());
+    app.tasks.lock().unwrap().insert(task.clone(), ctl.clone());
+    let (app2, t, mode) = (app.clone(), task.clone(), mode.to_string());
+    tauri::async_runtime::spawn(async move {
+        // `done` is set however the future ends (return, early error, panic), so the task never stays "busy".
+        let _done = DoneOnDrop(ctl.clone());
+        if qeng::is_q4(&plan.engine) {
+            qeng::run(app2, handle, t, plan, mode, ctl).await
+        } else {
+            run(app2, handle, t, plan, mode, ctl).await
+        }
+    });
+    Ok(task)
+}
+
+/// Marks a task finished when its future ends, whichever way it ends.
+struct DoneOnDrop(Arc<TaskCtl>);
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        self.0.done.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct Agg {
+    per: HashMap<String, TaskProgress>,
+}
+
+async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode: String, ctl: Arc<TaskCtl>) {
+    let name = plan.repo.rsplit('/').next().unwrap_or(&plan.repo).to_string();
+    app.log(&h, "info", "prepare", format!("Preparing {} · llama.cpp · task {task}", plan.repo));
+    let local = plan.repo.starts_with("local/");
+    let _watch = qeng::spawn_watchdog(plan.library_root.clone(), ctl.clone());
+
+    // 1. check: space again (it changes), and remember the library choice.
+    ev(&h, &task, "check", "running", json!({ "message": m(Code::PrepChecking) }));
+    let hw = app.refresh_hardware().await;
+    let need: u64 = plan.files.iter().zip(plan.json["downloads"].as_array().cloned().unwrap_or_default()).filter(|(_, d)| d["reuse"] != json!(true)).map(|(f, _)| f.1).sum();
+    if let Some(free) = free_bytes_for(&hw, &plan.library_root) {
+        if free < need + (1 << 30) {
+            let u = errors::from_runtime(&plinth_runtime::Error::InsufficientSpace { dir: plan.library_root.clone(), needed: need, available: free });
+            app.log(&h, "error", "prepare", format!("The check failed: {}", u.english()));
+            ev_err(&h, &task, "check", &u);
+            return;
+        }
+    }
+    {
+        if app.settings().active_library.as_deref() != Some(plan.library_root.as_path()) {
+            let root = plan.library_root.clone();
+            if let Err(e) = app.change_settings(move |s| s.active_library = Some(root)).await {
+                ev_err(&h, &task, "check", &errors::from_runtime(&e));
+                return;
+            }
+        }
+    }
+    let lib = match Library::open(&plan.library_root) {
+        Ok(l) => l,
+        Err(e) => {
+            ev_err(&h, &task, "check", &errors::from_runtime(&e));
+            return;
+        }
+    };
+    ev(&h, &task, "check", "done", json!({ "message": m(Code::PrepCheckDone) }));
+
+    // 2a. the engine build comes first (it is small and decides whether the rest can run).
+    ev(&h, &task, "download", "running", json!({ "message": m(Code::PrepCheckingEngine), "pct": 0.0 }));
+    {
+        let (h2, t2) = (h.clone(), task.clone());
+        let r = engine::ensure_build(&app, &h, &plan.library_root, move |p| {
+            let pct = p.total_bytes.filter(|t| *t > 0).map(|t| p.done_bytes as f64 / t as f64).unwrap_or(0.0);
+            ev(&h2, &t2, "download", "running", json!({ "message": mp(Code::PrepInstallingEngine, &[("detail", json!(p.message.clone().unwrap_or_else(|| p.task.clone())))]), "file": p.task, "pct": pct * 0.05 }));
+        })
+        .await;
+        if let Err(u) = r {
+            ev_err(&h, &task, "download", &u);
+            return;
+        }
+    }
+    if ctl.cancelled.load(Ordering::SeqCst) {
+        ev(&h, &task, "download", "cancelled", json!({ "message": m(Code::PrepCancelled) }));
+        return;
+    }
+
+    // 2b. files
+    let to_fetch: Vec<(usize, &(String, u64, Option<String>))> = plan
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true) || !local)
+        .collect();
+    let total: u64 = plan.files.iter().enumerate().filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true)).map(|(_, f)| f.1).sum();
+    let counted: std::collections::HashSet<String> = plan.files.iter().enumerate().filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true)).map(|(_, f)| format!("download:{}", key_of(&plan, &f.0))).collect();
+    let mut model_path: Option<PathBuf> = None;
+    if !local && !to_fetch.is_empty() {
+        let settings = app.settings();
+        let agg = Arc::new(Mutex::new(Agg { per: HashMap::new() }));
+        let first_endpoint = Arc::new(Mutex::new(None::<String>));
+        let sink = {
+            let (agg, h2, t2, fe, counted) = (agg.clone(), h.clone(), task.clone(), first_endpoint.clone(), counted.clone());
+            FnSink(move |p: &TaskProgress| {
+                if !counted.contains(&p.task_id) && !matches!(p.state, TaskState::Failed) {
+                    return;
+                }
+                let mut g = agg.lock().unwrap();
+                g.per.insert(p.task_id.clone(), p.clone());
+                let (done, rate): (u64, u64) = g.per.values().fold((0, 0), |a, x| (a.0 + x.bytes_done.min(x.bytes_total.max(x.bytes_done)), a.1 + x.rate_bps));
+                if let Some(ep) = &p.endpoint {
+                    fe.lock().unwrap().get_or_insert_with(|| ep.clone());
+                }
+                let switched = match (&p.endpoint, &*fe.lock().unwrap()) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => false,
+                };
+                let pct = if total > 0 { (done as f64 / total as f64).min(1.0) } else { 1.0 };
+                let state = match p.state {
+                    TaskState::Paused => "paused",
+                    TaskState::Failed | TaskState::Cancelled => return, // reported once, after the files finish
+                    _ => "running",
+                };
+                let eta = if rate > 0 { total.saturating_sub(done) as f64 / rate as f64 } else { 0.0 };
+                let msg = match p.state {
+                    TaskState::Verifying => mp(Code::PrepVerifyingFile, &[("file", json!(p.label))]),
+                    TaskState::Importing => mp(Code::PrepImporting, &[("file", json!(p.label))]),
+                    TaskState::Paused => m(Code::PrepPaused),
+                    TaskState::Queued => mp(Code::PrepQueued, &[("file", json!(p.label))]),
+                    _ => mp(Code::PrepDownloading, &[("file", json!(p.label))]),
+                };
+                ev(&h2, &t2, "download", state, json!({ "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": p.endpoint.clone().or_else(|| fe.lock().unwrap().clone()), "switched": switched, "file": p.label, "message": msg }));
+            })
+        };
+        let dl = match Downloader::new(lib.clone(), DownloaderConfig::from_settings(&settings), Arc::new(sink)) {
+            Ok(d) => d,
+            Err(e) => {
+                ev_err(&h, &task, "download", &errors::from_runtime(&e));
+                return;
+            }
+        };
+        let mut handles: Vec<(String, DownloadHandle)> = vec![];
+        for (_, (path, size, sha)) in &to_fetch {
+            let req = DownloadRequest { repo: plan.repo.clone(), revision: plan.revision.clone(), file: path.clone(), expected_sha256: sha.clone(), expected_size: Some(*size) };
+            match dl.start(req) {
+                Ok(hd) => handles.push((path.clone(), hd)),
+                Err(e) => {
+                    for (_, hd) in &handles {
+                        hd.cancel();
+                    }
+                    ev_err(&h, &task, "download", &errors::from_runtime(&e));
+                    return;
+                }
+            }
+        }
+        // Pause, resume and cancel from the UI are applied here; the downloader does the rest.
+        let mut was_paused = false;
+        let mut cancelled = false;
+        loop {
+            if handles.iter().all(|(_, hd)| hd.is_finished()) {
+                break;
+            }
+            let (p, c) = (ctl.paused.load(Ordering::SeqCst), ctl.cancelled.load(Ordering::SeqCst));
+            if c && !cancelled {
+                cancelled = true;
+                handles.iter().for_each(|(_, hd)| hd.cancel());
+            } else if p != was_paused && !c {
+                was_paused = p;
+                handles.iter().for_each(|(_, hd)| if p { hd.pause() } else { hd.resume() });
+                if !p {
+                    ev(&h, &task, "download", "running", json!({ "message": m(Code::PrepResuming) }));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut first_err: Option<plinth_runtime::Error> = None;
+        let mut saved = 0u64;
+        for (path, hd) in handles {
+            match hd.wait().await {
+                Ok(o) => {
+                    if o.placement == DownloadPlacement::AlreadyInStore {
+                        saved += o.size;
+                        app.log(&h, "info", "prepare", format!("Reusing existing content {path} ({:.2} GB, same fingerprint, not downloaded again)", gb(o.size)));
+                    } else {
+                        app.log(&h, "info", "prepare", format!("Downloaded {path} · {:.2} GB · source {} · resumed {:.2} GB · {:.1} s{}", gb(o.size), o.endpoint.clone().unwrap_or_default(), gb(o.resumed_bytes), o.elapsed_ms as f64 / 1000.0, if o.failed_endpoints.is_empty() { String::new() } else { format!(" · failed sources: {}", o.failed_endpoints.join("; ")) }));
+                    }
+                    if model_path.is_none() {
+                        model_path = Some(o.materialized.clone());
+                    }
+                }
+                Err(plinth_runtime::Error::Cancelled) => {}
+                Err(e) => {
+                    app.log(&h, "error", "prepare", format!("Download failed {path}: {e}"));
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if ctl.guard_hit.load(Ordering::SeqCst) {
+            let msg = Coded::new(Code::GuardStopped).with("written", ctl.written.load(Ordering::SeqCst));
+            app.log(&h, "warn", "prepare", msg.english());
+            ev_err(&h, &task, "download", &UiErr::new(msg, &[OPEN_LOGS]));
+            return;
+        }
+        if cancelled || ctl.cancelled.load(Ordering::SeqCst) {
+            app.log(&h, "warn", "prepare", "The download was cancelled");
+            ev(&h, &task, "download", "cancelled", json!({ "message": m(Code::PrepCancelledCleaned) }));
+            return;
+        }
+        if let Some(e) = first_err {
+            ev_err(&h, &task, "download", &errors::from_runtime(&e));
+            return;
+        }
+        let _ = saved;
+    }
+    if !local {
+        super::hfupd::remember(&app, &plan.repo, &plan.files);
+    }
+    let reused: f64 = plan.json["reuse_gb"].as_f64().unwrap_or(0.0);
+    ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": if total > 0 { m(Code::PrepDone) } else if reused > 0.0 { m(Code::PrepAllReused) } else { m(Code::PrepFilesReady) } }));
+    ev(&h, &task, "convert", "skipped", json!({ "message": m(Code::PrepNoConvert) }));
+
+    // 4. launch
+    if mode == "prepare_and_start" {
+        ev(&h, &task, "launch", "running", json!({ "message": mp(Code::PrepStarting, &[("name", json!(name))]) }));
+        let file = model_path.as_deref().and_then(|p| path_rel(&lib, p, &plan)).unwrap_or_else(|| plan.file_label.clone());
+        match engine::start_instance(&app, &h, &plan.repo, &file, "llama_cpp", Value::Null, None).await {
+            Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
+            Err(u) => ev_err(&h, &task, "launch", &u),
+        }
+    } else {
+        ev(&h, &task, "launch", "ready", json!({ "message": m(Code::PrepReadyAnytime), "finished": true }));
+    }
+    let _ = find_model_path;
+}
+
+fn key_of(plan: &PlanRec, file: &str) -> String {
+    plinth_runtime::download::state::key(&plan.repo, &plan.revision, file)
+}
+
+fn path_rel(_lib: &Library, p: &Path, plan: &PlanRec) -> Option<String> {
+    let base = plan.library_root.join("models");
+    let rel = p.strip_prefix(base).ok()?;
+    // models/<owner>/<repo>/<revision>/<file...>
+    let parts: Vec<String> = rel.components().skip(3).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    if parts.is_empty() { None } else { Some(parts.join("/")) }
+}
+
+/// The plan for Strata, PolyStrata or Basalt. The model files must already be in the library (imported or downloaded):
+/// the conversion reads them in place and writes only into `derived/` of the library.
+async fn plan_q4(app: &Arc<App>, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
+    let file = req.file.clone().unwrap_or_default();
+    let Some(model_path) = find_model_path(root, &req.repo, &file) else {
+        return Err(err(Code::PlanNeedsFiles, &[("engine", json!(qeng::label(id)))]));
+    };
+    let facts = engine_facts(hw);
+    let free = free_bytes_for(hw, root);
+    let (a, r, mpath, f) = (app.clone(), root.to_path_buf(), model_path.clone(), facts);
+    let qp = tokio::task::spawn_blocking(move || qeng::plan_blocking(&a, &r, id, &mpath, &f, free)).await.map_err(|e| e.to_string())?.map_err(|u| u.plain())?;
+    let mut pj = qp.json.clone();
+    let big_json = qp.big.json();
+    let mut problems: Vec<Value> = pj["problems"].as_array().cloned().unwrap_or_default();
+    if let Some(r) = qp.big.refused() {
+        problems.push(r.to_json());
+    }
+    let model_gb = pj["model_gb"].as_f64().unwrap_or(0.0);
+    let file_name = model_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let install_bytes = qp.big.download_bytes;
+    let write_bytes = qp.big.write_bytes;
+    let derived_ready = pj["derived"]["state"] == "ready" || (pj["derived"].is_null() && write_bytes == 0);
+    let id_s = app.next_id("plan");
+    let convert_detail = if write_bytes == 0 {
+        m(Code::PlanStepConvertReuse)
+    } else {
+        mp(Code::PlanStepConvertWrite, &[("approx", json!(pj["write_exact"] != json!(true))), ("size", json!(write_bytes)), ("path", json!(root.display().to_string()))])
+    };
+    let q = pj.clone();
+    pj = json!({
+        "id": id_s, "repo": req.repo, "name": name, "file": file_name, "quant": quant, "engine": id.as_str(), "engine_name": qeng::label(id),
+        "library_root": root.to_string_lossy(), "downloads": [{ "name": file_name, "size_gb": model_gb, "reuse": true }],
+        "download_gb": gb(install_bytes), "reuse_gb": model_gb, "disk_needed_gb": gb(install_bytes + write_bytes), "free_gb": free.map(gb).unwrap_or(0.0),
+        "ok": problems.is_empty(), "problems": problems, "needs_convert": write_bytes > 0, "convert_ready": derived_ready, "verdict": verdict,
+        "engine_install": q["engine_install"], "confirm": big_json, "q4": q,
+        "steps": [
+            { "key": "check", "label_key": "prepare.step.check", "detail": m(Code::PlanStepCheckQ4) },
+            { "key": "download", "label_key": "prepare.step.install", "detail": if install_bytes == 0 { m(Code::PlanStepEngineReady) } else { mp(Code::PlanStepEngineDownload, &[("size", json!(install_bytes))]) } },
+            { "key": "convert", "label_key": "prepare.step.convert", "detail": convert_detail },
+            { "key": "launch", "label_key": "prepare.step.launch", "detail": m(Code::PlanStepLaunch) },
+        ],
+    });
+    app.plans.lock().unwrap().insert(
+        id_s.clone(),
+        PlanRec { id: id_s, repo: req.repo.clone(), revision: "imported".into(), file_label: file_name, engine: id.as_str().into(), library_root: root.to_path_buf(), files: vec![], json: pj.clone() },
+    );
+    Ok(pj)
+}

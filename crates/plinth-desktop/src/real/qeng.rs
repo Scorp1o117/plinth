@@ -1,0 +1,614 @@
+//! Strata (native pack and GGUF-derived), PolyStrata and Basalt (experimental) through plinth-engines.
+//! All three were verified with one model only (Qwen4-35B-A3B from SC117); the adapters refuse everything else with a
+//! plain sentence, and so does this module before anything is downloaded or converted.
+//!
+//! Install and prepare are blocking calls in plinth-engines. They run in `spawn_blocking`, report through `Progress`
+//! (events out, `cancelled()` in) and are watched by the size guard.
+
+use super::{
+    errors::{self, m, mp, ui, UiErr},
+    guard::{self, Big},
+    hw::engine_facts,
+    prepare::{ev, ev_err},
+    state::{gb, App, PlanRec, TaskCtl},
+};
+use plinth_engines::{
+    adapter::{EngineAdapter, Progress, ProgressEvent},
+    basalt::{self, BasaltAdapter},
+    download::{Downloader, RuntimeDownloader},
+    install,
+    polystrata::{self, PolyStrataAdapter},
+    strata::{self, StrataAdapter},
+    Backend, BuildRef, EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPlan, Support, SupportLevel,
+};
+use plinth_core::msg::{Code, Coded};
+use plinth_runtime::DownloaderConfig;
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
+use tauri::AppHandle;
+
+pub const Q4: [EngineId; 3] = [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt];
+
+pub fn is_q4(engine: &str) -> bool {
+    matches!(engine, "strata" | "polystrata" | "basalt")
+}
+
+pub fn engine_id(s: &str) -> Option<EngineId> {
+    s.parse().ok()
+}
+
+pub fn label(id: EngineId) -> &'static str {
+    match id {
+        EngineId::LlamaCpp => "llama.cpp",
+        EngineId::Strata => "Strata",
+        EngineId::Polystrata => "PolyStrata",
+        EngineId::Basalt => "Basalt",
+    }
+}
+
+/// The Basalt gate: a setting, or `PLINTH_EXPERIMENTAL=1`.
+pub fn experimental(app: &App) -> bool {
+    std::env::var("PLINTH_EXPERIMENTAL").is_ok_and(|v| v == "1") || app.ui.lock().unwrap().get("experimental_basalt").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn downloader(app: &App, root: &Path) -> Option<Arc<dyn Downloader>> {
+    RuntimeDownloader::with_config(root, DownloaderConfig::from_settings(&app.settings())).ok().map(|d| Arc::new(d) as Arc<dyn Downloader>)
+}
+
+/// An adapter for one of the three. Build it inside `spawn_blocking` (the downloader owns a blocking runtime).
+pub fn make(app: &App, root: &Path, id: EngineId) -> Result<Arc<dyn EngineAdapter>, UiErr> {
+    let lib = EngLibrary::new(root);
+    let dl = downloader(app, root);
+    let scans = super::engine::scan_dirs(app);
+    let origin = "a folder you chose";
+    Ok(match id {
+        EngineId::Strata => {
+            let mut a = StrataAdapter::new(lib);
+            if let Some(d) = dl {
+                a = a.with_downloader(d);
+            }
+            for s in scans {
+                a = a.with_scan_dir(s, origin);
+            }
+            Arc::new(a)
+        }
+        EngineId::Polystrata => {
+            let mut a = PolyStrataAdapter::new(lib);
+            if let Some(d) = dl {
+                a = a.with_downloader(d);
+            }
+            for s in scans {
+                a = a.with_scan_dir(s, origin);
+            }
+            Arc::new(a)
+        }
+        EngineId::Basalt => {
+            let mut a = BasaltAdapter::new(lib).with_experimental(experimental(app));
+            if let Some(d) = dl {
+                a = a.with_downloader(d);
+            }
+            for s in scans {
+                a = a.with_scan_dir(s, origin);
+            }
+            Arc::new(a)
+        }
+        EngineId::LlamaCpp => return Err(ui(Code::InternalError, &[("detail", json!("llama.cpp does not use this path"))], &[])),
+    })
+}
+
+fn level(l: SupportLevel) -> &'static str {
+    match l {
+        SupportLevel::Recommended => "recommended",
+        SupportLevel::Works => "works",
+        SupportLevel::Limited => "limited",
+        SupportLevel::Unsupported => "unsupported",
+    }
+}
+
+fn build_version(id: EngineId) -> &'static str {
+    match id {
+        EngineId::Strata => strata::ENGINE_VERSION,
+        EngineId::Polystrata => polystrata::ENGINE_VERSION,
+        _ => basalt::VERSION,
+    }
+}
+
+/// One engine row for `engine_list`. Reads the library and the hardware facts only; nothing is scanned or downloaded.
+pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Value {
+    let (role, name) = (if id == EngineId::Basalt { "experimental" } else { "specialist" }, label(id));
+    let Ok(a) = make(app, root, id) else { return json!({ "id": id.as_str(), "name": name, "role": role, "installed": false, "gated": true, "note": Value::Null, "size_mb": 0 }) };
+    let sup = a.probe_support(facts);
+    let installed = a.installed();
+    let lib = EngLibrary::new(root);
+    let plan = install::plan_install(&lib, id).ok();
+    let missing: u64 = plan.as_ref().map(|p| p.download_bytes()).unwrap_or(0);
+    let gated = id == EngineId::Basalt && !experimental(app);
+    let note = match id {
+        EngineId::Strata => m(Code::EngineNoteStrata),
+        EngineId::Polystrata => m(Code::EngineNotePolystrata),
+        _ => m(Code::EngineNoteBasalt),
+    };
+    json!({
+        "id": id.as_str(), "name": name, "role": role, "note": note,
+        "build": installed.first().map(|b| format!("{} {} · {}", name, b.build.version, b.build.backend.label())).unwrap_or_default(),
+        "size_mb": missing / 1_000_000, "needs_convert": id != EngineId::Polystrata, "installed": !installed.is_empty(),
+        "gated": gated, "experimental": id == EngineId::Basalt, "ram": ram_json(id, ram_now(id)),
+        "support": { "level": level(sup.level), "reasons": sup.reasons },
+        "install_parts": plan.as_ref().map(|p| p.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|a| a.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>()).unwrap_or_default(),
+        "install_note": plan.as_ref().and_then(|p| p.note.clone()),
+    })
+}
+
+/// Which engines can run this model. Header and file sizes decide (the adapters' own check), not the name.
+pub fn engines_for(app: &App, root: &Path, model: &ModelFiles, facts: &HardwareFacts) -> Vec<(EngineId, Support)> {
+    Q4.iter()
+        .filter_map(|id| {
+            if *id == EngineId::Basalt && !experimental(app) {
+                return None;
+            }
+            let a = make(app, root, *id).ok()?;
+            let s = a.probe_model(model, facts);
+            (s.level != SupportLevel::Unsupported).then_some((*id, s))
+        })
+        .collect()
+}
+
+pub fn model_files(path: &Path) -> Result<ModelFiles, UiErr> {
+    let r = if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata")) { strata::native_model(path) } else { ModelFiles::from_gguf(path) };
+    r.map_err(|e| errors::from_engines(&e))
+}
+
+/// What the three engines' conversions write, when no build is installed yet and the adapter cannot plan.
+fn estimated_write(id: EngineId, native: bool) -> u64 {
+    match (id, native) {
+        (EngineId::Strata, false) => 24_900_000_000,
+        (EngineId::Basalt, _) => basalt::PACK_BYTES,
+        _ => 15 << 20,
+    }
+}
+
+fn existing_builds(a: &dyn EngineAdapter, root: &Path) -> Vec<FoundBuild> {
+    a.discover_existing().into_iter().filter(|f| !f.root.starts_with(root)).collect()
+}
+
+/// Free RAM PolyStrata needs before it starts: it maps the 11.5 GB PLE table into memory, so about 12 GB must be free
+/// (the owner's figure; the machine's 6 GB floor for test runs is separate). Strata and Basalt have no such figure here.
+/// The engine host enforces the same floor on every start; this copy only drives the friendlier pre-check in the UI.
+pub use plinth_engines::POLYSTRATA_FREE_RAM_BYTES;
+
+pub fn ram_need(id: EngineId) -> Option<u64> {
+    (id == EngineId::Polystrata).then_some(POLYSTRATA_FREE_RAM_BYTES)
+}
+
+/// Free RAM now (a fresh probe, not the cached hardware profile), if the engine has a need at all.
+pub fn ram_now(id: EngineId) -> Option<u64> {
+    ram_need(id)?;
+    HardwareFacts::probe_basic().ram_free_bytes
+}
+
+/// The UI's view of the RAM need: `null` for engines without one.
+pub fn ram_json(id: EngineId, free: Option<u64>) -> Value {
+    let Some(need) = ram_need(id) else { return Value::Null };
+    json!({ "need_gb": (gb(need) * 10.0).round() / 10.0, "free_gb": free.map(|f| (gb(f) * 10.0).round() / 10.0), "ok": free.map_or(true, |f| f >= need) })
+}
+
+/// Refuses to start an engine when there is not enough free RAM. The words say what it needs and what is free.
+pub fn ram_shortfall(id: EngineId, free: Option<u64>) -> Option<UiErr> {
+    let need = ram_need(id)?;
+    let free = free?;
+    (free < need).then(|| UiErr::new(ram_coded(id, free), &[]))
+}
+
+pub fn ram_coded(id: EngineId, free: u64) -> Coded {
+    Coded::new(Code::QengRamShortfall).with("engine", label(id)).with("needed", ram_need(id).unwrap_or(0)).with("free", free)
+}
+
+pub struct QPlan {
+    pub json: Value,
+    pub big: Big,
+}
+
+/// The prepare plan for a Qwen4 engine. Blocking: call from `spawn_blocking`.
+pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts, free: Option<u64>) -> Result<QPlan, UiErr> {
+    let a = make(app, root, id)?;
+    let model = model_files(model_path)?;
+    let native = model_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata"));
+    let sup = a.probe_model(&model, facts);
+    if sup.level == SupportLevel::Unsupported {
+        return Err(ui(Code::QengUnsupported, &[("engine", json!(label(id))), ("reason", json!(sup.reasons.join(" ")))], &[errors::SWITCH_LLAMACPP]));
+    }
+    let lib = EngLibrary::new(root);
+    let ip = install::plan_install(&lib, id).map_err(|e| errors::from_engines(&e))?;
+    let installed = a.installed();
+    let found = if installed.is_empty() { existing_builds(a.as_ref(), root) } else { vec![] };
+    let linkable = !found.is_empty();
+    let install_bytes = if installed.is_empty() && !linkable { ip.download_bytes() } else { 0 };
+    let mut steps: Vec<Value> = vec![];
+    #[allow(unused_assignments)]
+    let (mut write_bytes, mut derived_json, mut warnings) = (0u64, Value::Null, Vec::<String>::new());
+    let mut exact = false;
+    if !installed.is_empty() {
+        let plan: PrepPlan = a.plan(&model, &LaunchOptions::default()).map_err(|e| errors::from_engines(&e))?;
+        steps = plan.steps.iter().map(|s| json!(s)).collect();
+        warnings = plan.warnings.clone();
+        exact = true;
+        if let Some(d) = &plan.derived {
+            let need = if d.state == "ready" { 0 } else { d.needs_bytes };
+            write_bytes = need;
+                        derived_json = json!({ "dir": d.dir.to_string_lossy(), "fingerprint": d.fingerprint, "state": d.state, "needs_bytes": d.needs_bytes, "free_bytes": d.free_bytes, "steps": d.conversion_steps });
+        } else {
+            write_bytes = plan.extra_disk_bytes;
+        }
+    } else {
+        write_bytes = estimated_write(id, native);
+        steps.push(if linkable { mp(Code::QengStepInstallLink, &[("engine", json!(label(id)))]) } else { mp(Code::QengStepInstallDl, &[("engine", json!(label(id))), ("size", json!(install_bytes))]) });
+        steps.push(m(Code::QengStepSizesApprox));
+    }
+    let big = Big { download_bytes: install_bytes, write_bytes, target: root.to_path_buf(), free_bytes: free };
+    let mut problems: Vec<Value> = vec![];
+    if let Some(f) = free {
+        let need = install_bytes + write_bytes + plinth_engines::convert::SPACE_MARGIN;
+        if f < need {
+            problems.push(mp(Code::PlanDiskLow, &[("drive", json!(root.to_string_lossy().chars().next().unwrap_or('D').to_ascii_uppercase().to_string())), ("free", json!(f)), ("needed", json!(need))]));
+        }
+    }
+    let free_ram = ram_now(id);
+    let ram = ram_json(id, free_ram);
+    if ram["ok"] == json!(false) {
+        problems.push(ram_coded(id, free_ram.unwrap_or(0)).to_json());
+    }
+    let json = json!({
+        "ram": ram,
+        "engine": id.as_str(), "engine_name": label(id), "needs_convert": write_bytes > 0 || !derived_json.is_null(),
+        "support": { "level": level(sup.level), "reasons": sup.reasons },
+        "engine_install": {
+            "needed": installed.is_empty(), "label": if let Some(b) = installed.first() { format!("{} {}", label(id), b.build.version) } else { format!("{} {}", label(id), build_version(id)) },
+            "size_mb": install_bytes / 1_000_000, "link_existing": found.first().map(|f| f.root.to_string_lossy().into_owned()),
+            "parts": ip.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|x| x.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>(),
+            "note": ip.note,
+        },
+        "derived": derived_json, "write_gb": gb(write_bytes), "write_exact": exact, "model_gb": gb(model.total_bytes), "native": native,
+        "steps_detail": steps, "warnings": warnings, "problems": problems,
+    });
+    Ok(QPlan { json, big })
+}
+
+/// Progress that forwards events and answers `cancelled()` from the task controls.
+struct Sink<F: Fn(&ProgressEvent) + Send + Sync> {
+    ctl: Arc<TaskCtl>,
+    f: F,
+}
+
+impl<F: Fn(&ProgressEvent) + Send + Sync> Progress for Sink<F> {
+    fn event(&self, ev: ProgressEvent) {
+        (self.f)(&ev)
+    }
+    fn cancelled(&self) -> bool {
+        self.ctl.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+fn pct_of(e: &ProgressEvent) -> f64 {
+    e.total_bytes.filter(|t| *t > 0).map(|t| (e.done_bytes as f64 / t as f64).clamp(0.0, 1.0)).unwrap_or(0.0)
+}
+
+/// Make sure a build is in the library: already there, hardlinked from an existing one, or downloaded (pinned and hash-checked).
+fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, sink: &dyn Progress) -> Result<InstalledBuild, plinth_engines::Error> {
+    let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    if let Some(b) = a.installed().into_iter().next() {
+        return Ok(b);
+    }
+    if let Some(f) = existing_builds(a.as_ref(), root).into_iter().next() {
+        app.log(h, "info", "engines", format!("Found {} {} on this PC ({}); linking it instead of downloading", label(id), f.version, f.root.display()));
+        match a.import(&f, sink) {
+            Ok(b) => return Ok(b),
+            Err(plinth_engines::Error::Cancelled) => return Err(plinth_engines::Error::Cancelled),
+            Err(e) => {
+                // The folder cannot be linked as it is (for example the engine part without its Python part). Fall back to the
+                // pinned download, but only when that is small enough not to need the user's confirmation.
+                let dl = install::plan_install(&EngLibrary::new(root), id).map(|p| p.download_bytes()).unwrap_or(u64::MAX);
+                if dl > guard::CONFIRM_DOWNLOAD_BYTES {
+                    return Err(e);
+                }
+                app.log(h, "warn", "engines", format!("The {} on this PC cannot be linked as it is ({e}). Downloading the pinned version instead ({:.0} MB, every file hash-checked)", label(id), dl as f64 / 1e6));
+            }
+        }
+    }
+    app.log(h, "info", "engines", format!("Downloading and installing {} (pinned version, every file hash-checked)", label(id)));
+    a.install(&BuildRef { engine: id, version: build_version(id).into(), backend: Backend::Cuda13 }, sink)
+}
+
+/// Watches what the run writes. Past `PLINTH_MAX_NEW_BYTES` it cancels the task and says why. `engines/` is not watched:
+/// an engine build is usually hardlinked from an existing one (no new bytes, but the file sizes would be counted); the runtime
+/// budget (`.budget.json`) and `downloads/` cover the engine downloads.
+/// The watchdog stops with the guard that holds it.
+pub struct Watch(tokio::task::JoinHandle<()>);
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub fn spawn_watchdog(root: PathBuf, ctl: Arc<TaskCtl>) -> Watch {
+    Watch(tokio::spawn(async move {
+        let Some(cap) = guard::max_new_bytes() else { return };
+        let dirs: Vec<PathBuf> = ["downloads", "components", "derived"].iter().map(|d| root.join(d)).collect();
+        let base: u64 = {
+            let ds = dirs.clone();
+            tokio::task::spawn_blocking(move || ds.iter().map(|d| guard::dir_bytes(d)).sum()).await.unwrap_or(0)
+        };
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let ds = dirs.clone();
+            let now: u64 = tokio::task::spawn_blocking(move || ds.iter().map(|d| guard::dir_bytes(d)).sum()).await.unwrap_or(0);
+            let grown = now.saturating_sub(base);
+            ctl.written.store(grown, Ordering::SeqCst);
+            if grown > cap {
+                ctl.guard_hit.store(true, Ordering::SeqCst);
+                ctl.cancelled.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+    }))
+}
+
+/// The whole run for a Qwen4 engine: check, install the engine if needed, convert, launch.
+pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode: String, ctl: Arc<TaskCtl>) {
+    let Some(id) = engine_id(&plan.engine) else { return };
+    let root = plan.library_root.clone();
+    let name = label(id);
+    app.log(&h, "info", "prepare", format!("Preparing {} with {name} (task {task})", plan.repo));
+    ev(&h, &task, "check", "running", json!({ "message": m(Code::PrepChecking) }));
+    let hw = app.refresh_hardware().await;
+    let facts = engine_facts(&hw);
+    let confirmed_write = plan.json["confirm"]["write_bytes"].as_u64().unwrap_or(0);
+    let _watch = spawn_watchdog(root.clone(), ctl.clone());
+    let model_path = match super::library::find_model_path(&root, &plan.repo, &plan.file_label) {
+        Some(p) => p,
+        None => {
+            ev_err(&h, &task, "check", &ui(Code::QengModelMissing, &[], &[errors::GO_MODELS]));
+            return;
+        }
+    };
+    ev(&h, &task, "check", "done", json!({ "message": m(Code::PrepCheckDone) }));
+
+    // 2. engine
+    ev(&h, &task, "download", "running", json!({ "message": mp(Code::QengChecking, &[("name", json!(name))]), "pct": 0.0 }));
+    let ins = {
+        let (a2, h2, r2, t2, c2) = (app.clone(), h.clone(), root.clone(), task.clone(), ctl.clone());
+        tokio::task::spawn_blocking(move || {
+            let (h3, t3) = (h2.clone(), t2.clone());
+            let sink = Sink {
+                ctl: c2,
+                f: move |e: &ProgressEvent| {
+                    ev(&h3, &t3, "download", "running", json!({ "message": mp(Code::QengInstalling, &[("name", json!(name)), ("detail", json!(e.message.clone().unwrap_or_else(|| e.task.clone())))]), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
+                },
+            };
+            ensure_installed(&a2, &h2, &r2, id, &sink)
+        })
+        .await
+    };
+    let stopped = |ctl: &TaskCtl| ctl.cancelled.load(Ordering::SeqCst);
+    match ins {
+        Ok(Ok(_)) => {}
+        Ok(Err(plinth_engines::Error::Cancelled)) => return end_cancelled(&app, &h, &task, "download", &ctl),
+        Ok(Err(e)) => {
+            let u = errors::from_engines(&e);
+            app.log(&h, "error", "engines", format!("Installing {name} failed: {e}"));
+            ev_err(&h, &task, "download", &u);
+            return;
+        }
+        Err(e) => {
+            ev_err(&h, &task, "download", &ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[errors::OPEN_LOGS]));
+            return;
+        }
+    }
+    if stopped(&ctl) {
+        return end_cancelled(&app, &h, &task, "download", &ctl);
+    }
+    ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": mp(Code::QengReady, &[("name", json!(name))]) }));
+
+    // 3. convert (plan again now that a build exists: the sizes are exact)
+    ev(&h, &task, "convert", "running", json!({ "message": m(Code::QengConvertPreparing), "pct": 0.0 }));
+    let planned = {
+        let (a2, r2, m2, f2, free) = (app.clone(), root.clone(), model_path.clone(), facts.clone(), super::hw::free_bytes_for(&hw, &root));
+        tokio::task::spawn_blocking(move || plan_blocking(&a2, &r2, id, &m2, &f2, free)).await
+    };
+    let qp = match planned {
+        Ok(Ok(q)) => q,
+        Ok(Err(u)) => {
+            ev_err(&h, &task, "convert", &u);
+            return;
+        }
+        Err(e) => {
+            ev_err(&h, &task, "convert", &ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]));
+            return;
+        }
+    };
+    if qp.big.write_bytes > confirmed_write.saturating_add(100_000_000) {
+        let u = ui(Code::QengWriteChanged, &[("confirmed", json!(confirmed_write)), ("now", json!(qp.big.write_bytes))], &[errors::REPREPARE_RETRY]);
+        ev_err(&h, &task, "convert", &u);
+        return;
+    }
+    if let Some(r) = qp.big.refused() {
+        ev_err(&h, &task, "convert", &UiErr::new(r, &[]));
+        return;
+    }
+    let need_convert = qp.big.write_bytes > 0;
+    if need_convert {
+        app.log(&h, "info", "prepare", format!("Converting for {}: about {:.1} GB into {}", name, gb(qp.big.write_bytes), qp.json["derived"]["dir"].as_str().unwrap_or("")));
+        let (a2, r2, m2, c2, h2, t2) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone());
+        let res = tokio::task::spawn_blocking(move || -> Result<(), plinth_engines::Error> {
+            let a = make(&a2, &r2, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+            let model = model_files(&m2).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+            let plan = a.plan(&model, &LaunchOptions::default())?;
+            let sink = Sink {
+                ctl: c2,
+                f: move |e: &ProgressEvent| {
+                    ev(&h2, &t2, "convert", "running", json!({ "message": e.message.clone().unwrap_or_else(|| e.task.clone()), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
+                },
+            };
+            a.prepare(&plan, &sink).map(|_| ())
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => ev(&h, &task, "convert", "done", json!({ "pct": 1.0, "message": m(Code::QengConvertDone) })),
+            Ok(Err(plinth_engines::Error::Cancelled)) => return end_cancelled(&app, &h, &task, "convert", &ctl),
+            Ok(Err(e)) => {
+                app.log(&h, "error", "prepare", format!("Conversion failed: {e}"));
+                ev_err(&h, &task, "convert", &errors::from_engines(&e));
+                    return;
+            }
+            Err(e) => {
+                ev_err(&h, &task, "convert", &ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[]));
+                return;
+            }
+        }
+    } else {
+        ev(&h, &task, "convert", "skipped", json!({ "message": m(Code::QengConvertReuse) }));
+    }
+
+    // 4. launch
+    if mode == "prepare_and_start" {
+        ev(&h, &task, "launch", "running", json!({ "message": mp(Code::PrepStarting, &[("name", json!(plan.repo.rsplit('/').next().unwrap_or("")))]) }));
+        match super::engine::start_instance(&app, &h, &plan.repo, &plan.file_label, id.as_str(), Value::Null, None).await {
+            Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
+            Err(u) => ev_err(&h, &task, "launch", &u),
+        }
+    } else {
+        ev(&h, &task, "launch", "ready", json!({ "message": m(Code::PrepReadyAnytime), "finished": true }));
+    }
+}
+
+fn end_cancelled(app: &Arc<App>, h: &AppHandle, task: &str, step: &str, ctl: &TaskCtl) {
+    if ctl.guard_hit.load(Ordering::SeqCst) {
+        let w = ctl.written.load(Ordering::SeqCst);
+        let c = Coded::new(Code::GuardStopped).with("written", w);
+        app.log(h, "warn", "prepare", c.english());
+        ev_err(h, task, step, &UiErr::new(c, &[errors::OPEN_LOGS]));
+    } else {
+        app.log(h, "warn", "prepare", "Cancelled; the unfinished step was cleaned up");
+        ev(h, task, step, "cancelled", json!({ "message": m(Code::PrepCancelledCleaned) }));
+    }
+}
+
+/// The plan for installing only the engine (the "install engine" button). Blocking.
+pub fn install_plan_blocking(app: &App, root: &Path, id: EngineId, free: Option<u64>) -> Result<Value, UiErr> {
+    let a = make(app, root, id)?;
+    let lib = EngLibrary::new(root);
+    let ip = install::plan_install(&lib, id).map_err(|e| errors::from_engines(&e))?;
+    let installed = a.installed();
+    let found = if installed.is_empty() { existing_builds(a.as_ref(), root) } else { vec![] };
+    let dl = if installed.is_empty() && found.is_empty() { ip.download_bytes() } else { 0 };
+    let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), free_bytes: free };
+    Ok(json!({
+        "engine": id.as_str(), "engine_name": label(id), "installed": !installed.is_empty(),
+        "link_existing": found.first().map(|f| f.root.to_string_lossy().into_owned()),
+        "download_bytes": dl, "confirm": big.json(), "note": ip.note,
+        "parts": ip.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|x| x.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>(),
+    }))
+}
+
+/// An event of an engine install: same shape as the llama.cpp install's, `kind: "engine"`.
+fn eev(h: &AppHandle, task: &str, state: &str, extra: Value) {
+    use tauri::Emitter;
+    let mut p = json!({ "task_id": task, "kind": "engine", "step": "download", "state": state, "ts_ms": super::state::now_ms() });
+    if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    let _ = h.emit("task://progress", p);
+}
+
+fn eev_err(h: &AppHandle, task: &str, u: &UiErr) {
+    eev(h, task, "error", json!({ "error": u.json(), "message": u.coded.to_json() }));
+}
+
+/// The engine install task behind the `engine_install` command for the three Qwen4 engines.
+pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBuf, id: EngineId, ctl: Arc<TaskCtl>) {
+    let name = label(id);
+    let _watch = spawn_watchdog(root.clone(), ctl.clone());
+    eev(&h, &task, "running", json!({ "message": mp(Code::QengChecking, &[("name", json!(name))]), "pct": 0.0 }));
+    let res = {
+        let (a2, h2, r2, t2, c2) = (app.clone(), h.clone(), root.clone(), task.clone(), ctl.clone());
+        tokio::task::spawn_blocking(move || {
+            let (h3, t3) = (h2.clone(), t2.clone());
+            let sink = Sink {
+                ctl: c2,
+                f: move |e: &ProgressEvent| {
+                    eev(&h3, &t3, "running", json!({ "message": mp(Code::QengInstalling, &[("name", json!(name)), ("detail", json!(e.message.clone().unwrap_or_else(|| e.task.clone())))]), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
+                },
+            };
+            ensure_installed(&a2, &h2, &r2, id, &sink)
+        })
+        .await
+    };
+    match res {
+        Ok(Ok(b)) => {
+            app.log(&h, "info", "engines", format!("{name} {} installed", b.build.version));
+            super::notify::send(&app, &h, "engine", "engine_installed", &[("name", json!(name))]);
+            eev(&h, &task, "done", json!({ "pct": 1.0, "message": m(Code::ProgressInstallDone), "finished": true }));
+        }
+        Ok(Err(plinth_engines::Error::Cancelled)) => {
+            if ctl.guard_hit.load(Ordering::SeqCst) {
+                let c = Coded::new(Code::GuardStopped).with("written", ctl.written.load(Ordering::SeqCst));
+                app.log(&h, "warn", "engines", c.english());
+                eev_err(&h, &task, &UiErr::new(c, &[errors::OPEN_LOGS]));
+            } else {
+                app.log(&h, "warn", "engines", format!("Installing {name} was cancelled"));
+                eev(&h, &task, "cancelled", json!({ "message": m(Code::ProgressInstallCancelled) }));
+            }
+        }
+        Ok(Err(e)) => {
+            app.log(&h, "error", "engines", format!("Installing {name} failed: {e}"));
+            eev_err(&h, &task, &errors::from_engines(&e));
+        }
+        Err(e) => eev_err(&h, &task, &ui(Code::InternalError, &[("detail", json!(e.to_string()))], &[])),
+    }
+}
+/// Before a start: the converted files must already be there. A start never begins a conversion by itself.
+pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path) -> Result<(), UiErr> {
+    let a = make(app, root, id)?;
+    let model = model_files(model_path)?;
+    if a.installed().is_empty() {
+        return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
+    }
+    let plan = a.plan(&model, &LaunchOptions::default()).map_err(|e| errors::from_engines(&e))?;
+    if let Some(d) = &plan.derived {
+        if d.state != "ready" {
+            return Err(ui(
+                Code::QengNeedsConvert,
+                &[("engine", json!(label(id))), ("size", json!(d.needs_bytes)), ("drive", json!(root.to_string_lossy().chars().next().unwrap_or('D').to_ascii_uppercase().to_string())), ("free", json!(d.free_bytes))],
+                &[errors::GO_PREPARE],
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polystrata_refuses_below_twelve_gb_free_and_says_how_much() {
+        let u = ram_shortfall(EngineId::Polystrata, Some(8_000_000_000)).expect("8 GB free is not enough");
+        assert_eq!(u.coded.code, Code::QengRamShortfall);
+        assert_eq!((u.coded.params["needed"].as_u64(), u.coded.params["free"].as_u64()), (Some(12_000_000_000), Some(8_000_000_000)));
+        assert!(ram_shortfall(EngineId::Polystrata, Some(12_000_000_000)).is_none());
+        assert!(ram_shortfall(EngineId::Polystrata, None).is_none(), "an unknown figure does not block");
+    }
+
+    #[test]
+    fn only_polystrata_has_a_ram_need_and_the_ui_json_says_so() {
+        assert!(ram_need(EngineId::Strata).is_none() && ram_need(EngineId::Basalt).is_none());
+        assert!(ram_json(EngineId::Strata, Some(1)).is_null());
+        let j = ram_json(EngineId::Polystrata, Some(5_000_000_000));
+        assert_eq!((j["need_gb"].as_f64(), j["free_gb"].as_f64(), j["ok"].as_bool()), (Some(12.0), Some(5.0), Some(false)));
+    }
+}

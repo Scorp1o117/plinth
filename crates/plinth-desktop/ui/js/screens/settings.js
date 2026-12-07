@@ -1,0 +1,483 @@
+// Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
+import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, importBar, applyVars, bytesExact, later, confirmDialog, driveLetter } from '../util.js';
+import { S, refresh, notify, refreshRemote } from '../store.js';
+import { api } from '../api.js';
+import { GUIDES, URL_, KEY_, remoteGuide, maskKeys } from '../onboarding.js';
+import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
+import { t, th, ta, lz, raw, msgText, getLang } from '../i18n.js';
+import { engUpdCard, engUpdActions, paintEngUpd } from '../engupd.js';
+
+const el = () => $('[data-view=settings]');
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '' };
+
+const sw = (key, label, on, note = '') => `<label class="switch"><input type="checkbox" data-s="${key}" ${on ? 'checked' : ''}><span class="track"></span><span>${label}${note ? `<span class="hint"> ${note}</span>` : ''}</span></label>`;
+
+const UPD = {
+  idle: lz('settings.not_checked_yet'),
+  checking: lz('settings.checking'),
+  none: lz('settings.youre_on_the_latest_version'),
+  no_source: lz('settings.no_update_source'),
+  available: lz('common.new_version_available'),
+  downloading: lz('settings.downloading_and_verifying'),
+  ready: lz('settings.downloaded_and_signature_verified_it'),
+  installing: lz('settings.installing_plinth_will_reopen'),
+  error: lz('settings.failed'),
+};
+
+/** "Found an earlier version of Plinth" banner; used here and on the workspace. */
+export function legacyBanner() {
+  const n = S.legacy;
+  if (!n?.show) return '';
+  const todo = n.folders.filter((f) => !f.imported);
+  return `<section class="card legacy" aria-labelledby="h-legacy">
+    <header><h2 class="t-card" id="h-legacy">${t('settings.found_an_earlier_version_of')}</h2><span class="badge sand">${t('settings.asked_only_this_once')}</span></header>
+    <p class="t-meta">${th('settings.found_model_folders_used_by', { dir: n.dir, note: msgText(n.note) })}</p>
+    <ul class="items">${n.folders.map((f) => `<li>${ico('folder', true)}<span class="grow"><span class="t-item">${esc(f.name)}</span><span class="t-meta mono">${esc(f.path)}</span></span><span class="badge mist">${f.imported ? t('settings.added') : t('settings.other', { files: f.files, e9: fmtGb(f.bytes / 1e9) })}</span></li>`).join('')}</ul>
+    ${S.importing ? importBar(S.importing) : ''}
+    <div class="chips"><button class="btn btn-primary sm" data-action="legacy-import" ${T.legacyBusy || !todo.length ? 'aria-disabled="true"' : ''}>${ico('link', true)}${t('settings.add_to_library_no_copy')}</button><button class="btn btn-ghost sm" data-action="legacy-dismiss">${t('settings.no_thanks')}</button></div>
+  </section>`;
+}
+
+function updateCard() {
+  const u = S.update || { state: 'idle' }, s = S.settings || {};
+  const st = u.state || 'idle';
+  const pct = Math.min(1, u.pct || 0);
+  return `<section class="card" id="sec-update" aria-labelledby="h-upd">
+    <header><h2 class="t-card" id="h-upd">${t('settings.updates')}</h2><span class="badge mist">${t('settings.current')} ${esc(u.current || s.version || '')}</span></header>
+    <div class="notice" id="upd-state" data-state="${esc(st)}">${ico(st === 'error' ? 'warning' : st === 'available' || st === 'ready' ? 'download' : 'info')}<div class="grow"><p class="t-item">${esc(UPD[st] || st)}${u.version && ['available', 'downloading', 'ready', 'installing'].includes(st) ? th('settings.new_version', { version: u.version }) : ''}</p>${u.message ? `<p class="t-meta">${esc(msgText(u.message))}</p>` : ''}${u.notes ? `<p class="t-meta">${esc(u.notes)}</p>` : ''}</div></div>
+    ${st === 'downloading' ? `<div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('settings.update_download_progress')}"><i></i></div>` : ''}
+    ${u.pending ? `<p class="t-meta">${ico('check', true)}${th('settings.the_downloaded_update_installs_on', { version: u.pending.version })}</p>` : ''}
+    ${u.key_configured === false ? `<div class="notice">${ico('warning')}<span>${t('settings.this_build_doesnt_contain_the')}</span></div>` : ''}
+    <div class="field"><span class="lbl">${t('settings.update_mode')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.update_mode')}">${[['auto', t('settings.download_automatically_install_on_next')], ['remind', t('settings.notify_only')]].map(([k, l]) => `<label><input type="radio" name="update_mode" value="${k}" ${(s.update_mode || 'auto') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
+    <div class="field"><label for="s-upd-ep">${t('settings.update_address')} <span class="hint">${t('settings.every_update_package_must_pass')}</span></label><input class="input mono" id="s-upd-ep" data-s="update_endpoint" value="${esc(s.update_endpoint || '')}" placeholder="${ta('settings.update_address_placeholder')}" spellcheck="false" autocomplete="off"></div>
+    <div class="chips">
+      <button class="btn btn-outline sm" data-action="upd-check" ${st === 'checking' || T.checking ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('settings.check_for_updates')}</button>
+      ${st === 'available' ? `<button class="btn btn-primary sm" data-action="upd-install">${ico('download', true)}${t('settings.update_now_and_restart')}</button><button class="btn btn-ghost sm" data-action="upd-later">${t('settings.download_install_on_next_start')}</button>` : ''}
+      ${st === 'ready' ? `<button class="btn btn-primary sm" data-action="upd-install-pending">${ico('restart', true)}${t('settings.install_now_and_restart')}</button>` : ''}
+    </div>
+  </section>`;
+}
+
+function startupCard() {
+  const s = S.settings || {};
+  return `<section class="card" aria-labelledby="h-start">
+    <header><h2 class="t-card" id="h-start">${t('settings.startup_and_tray')}</h2></header>
+    <div class="stack-sm">
+      ${sw('autostart', t('settings.start_plinth_when_windows_starts'), s.autostart, t('settings.tray_only_no_window'))}
+      ${sw('auto_load_last', t('settings.load_the_last_model_after'), s.auto_load_last, t('settings.only_loaded_when_its_files'))}
+      ${sw('close_to_tray', t('settings.keep_running_in_the_tray'), s.close_to_tray !== false, t('settings.if_off_closing_the_window'))}
+      ${sw('notifications', t('settings.system_notifications'), s.notifications !== false, t('settings.download_finished_model_ready_errors'))}
+      ${sw('hf_update_check', t('settings.tell_me_when_a_downloaded'), s.hf_update_check !== false)}
+    </div>
+  </section>`;
+}
+
+function networkCard() {
+  const s = S.settings || {};
+  return `<section class="card" aria-labelledby="h-net">
+    <header><h2 class="t-card" id="h-net">${t('settings.network')}</h2></header>
+    <div class="stack-sm">
+      <div class="field"><label for="s-ep">${t('settings.download_sources_tried_in_order')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-ep" rows="2" data-s="endpoints" spellcheck="false">${esc((s.endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.one_per_line_if_the')}</span></div>
+      <div class="field"><label for="s-proxy">${t('settings.network_proxy')} <span class="hint">${t('settings.optional_downloads_and_update_checks')}</span></label><input class="input mono" id="s-proxy" data-s="proxy" value="${esc(s.proxy || '')}" placeholder="http://127.0.0.1:7890" autocomplete="off"></div>
+      ${tokenField()}
+      <div class="field"><label for="s-limit">${t('settings.download_speed_limit')}</label><input class="input" id="s-limit" disabled value="${ta('settings.not_supported_yet')}"><span class="hint">${t('settings.the_download_engine_has_no')}</span></div>
+      <div class="field"><label for="s-port">${t('settings.unified_api_port')}</label><input class="input mono" id="s-port" type="number" min="1024" max="65535" data-s="gateway_port" value="${s.gateway_port || 17870}"><span class="hint">${t('settings.if_you_change_it_update')}</span></div>
+    </div>
+    ${remoteBlock()}
+  </section>`;
+}
+
+/* ---------- Hugging Face access token (for gated or private models) ----------
+   The backend never sends the token back: settings_get only says whether one is saved (`token_set`). So a saved token is shown
+   as dots with Replace and Clear; the eye shows and hides what is being typed before it is saved. */
+const TOKEN_URL = 'https://huggingface.co/settings/tokens';
+function tokenField() {
+  const set = !!S.settings?.token_set, editing = T.tokEdit || !set;
+  const hintTxt = t('settings.create_a_token_at_huggingface');
+  const link = `<button class="btn btn-ghost sm" data-action="tok-open">${ico('external', true)}${t('settings.open_the_token_page')}</button>`;
+  if (!editing) {
+    return `<div class="field key-field" id="f-hf-token"><span class="lbl">${t('settings.hugging_face_access_token')} <span class="hint">${t('settings.optional_only_needed_for_gated')}</span></span>
+      <div class="key-row"><code class="keybox mono" id="s-hf-token-box">${MASK}</code><span class="badge sage plain">${ico('success', true)}${t('common.saved')}</span>
+      <button class="btn btn-outline sm" data-action="tok-edit">${ico('refresh', true)}${t('settings.replace')}</button>
+      <button class="btn btn-outline sm" data-action="tok-clear">${ico('close', true)}${t('settings.clear')}</button></div>${hintTxt}</div>`;
+  }
+  return `<div class="field key-field" id="f-hf-token"><label for="s-hf-token">${t('settings.hugging_face_access_token')} <span class="hint">${t('settings.optional_only_needed_for_gated')}</span></label>
+    <div class="input-row"><input class="input mono" id="s-hf-token" type="${T.tokShow ? 'text' : 'password'}" value="${esc(T.tokDraft)}" placeholder="hf_…" autocomplete="off" spellcheck="false" autocapitalize="off">
+      <button class="icon-btn" data-action="tok-toggle" aria-pressed="${T.tokShow}" aria-label="${ta('settings.token', { tokShow: T.tokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.tokShow ? 'eye-off' : 'eye')}</button></div>
+    <div class="chips"><button class="btn btn-primary sm" data-action="tok-save">${ico('save', true)}${t('settings.save_token')}</button>
+      ${set ? `<button class="btn btn-ghost sm" data-action="tok-cancel">${t('settings.cancel')}</button>` : link}</div>${hintTxt}</div>`;
+}
+/* ---------- remote access (local network access) ---------- */
+const MASK = '••••••••••••••••••••••••';
+const rpill = (c, t, i) => `<span class="badge ${c} plain">${i ? ico(i, true) : ''}${esc(t)}</span>`;
+
+function fwHtml() {
+  const f = T.fw;
+  if (!f || f.loading) return `<span class="lbl">${t('settings.windows_firewall')} ${hint('firewall', '?')}</span><div class="fw-row"><span class="loading-row">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="t-meta">${t('settings.checking')}</span></span></div>`;
+  if (f.error || f.checked === false) return `<span class="lbl">${t('settings.windows_firewall')} ${hint('firewall', '?')}</span><div class="fw-row">${rpill('mist', t('settings.couldnt_check'), 'info')}<span class="t-meta grow">${esc(f.error || t('settings.cant_read_the_firewall_rules') + (S.remote?.port || ''))}</span><button class="btn btn-ghost sm" data-action="fw-recheck">${ico('refresh', true)}${t('settings.check_again')}</button></div>`;
+  return `<span class="lbl">${t('settings.windows_firewall')} ${hint('firewall', '?')}</span><div class="fw-row">
+    ${f.rule_exists ? rpill('sage', t('settings.port_is_allowed'), 'success') : rpill('sand', t('settings.port_isnt_allowed_yet'), 'warning')}
+    <span class="t-meta grow">${f.rule_exists ? t('settings.a_rule_that_allows_port', { port: f.port }) : t('settings.windows_currently_blocks_other_devices', { port: f.port })}</span>
+    ${f.rule_exists ? '' : `<button class="btn btn-outline sm" data-action="fw-open">${ico('lock', true)}${t('settings.allow_this_port')}</button>`}
+    <button class="btn btn-ghost sm" data-action="fw-recheck">${ico('refresh', true)}${t('settings.check_again')}</button>
+  </div>`;
+}
+
+function keyRow(which, label, term) {
+  const k = S.remoteKeys?.[which === 'access' ? 'access_key' : 'management_key'];
+  const shown = T.show[which];
+  return `<div class="field key-field"><span class="lbl">${label} ${hint(term, '?')}</span>
+    <div class="key-row">
+      <code class="keybox mono" id="rk-${which}" ${k ? '' : 'data-none="true"'}>${k ? (shown ? esc(k) : MASK) : t('settings.cant_read_the_key')}</code>
+      <button class="icon-btn" data-action="rk-toggle" data-k="${which}" aria-pressed="${shown}" aria-label="${shown ? t('settings.hide') : t('settings.show')}${label}" ${k ? '' : 'aria-disabled="true"'}>${ico(shown ? 'eye-off' : 'eye')}</button>
+      <button class="btn btn-pebble sm" data-action="rk-copy" data-k="${which}" ${k ? '' : 'aria-disabled="true"'}>${ico('copy', true)}<span>${t('common.copy')}</span></button>
+      <button class="btn btn-outline sm" data-action="rk-regen" data-k="${which}" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('settings.regenerate')}</button>
+    </div></div>`;
+}
+
+const SAFETY = () => `<p class="t-meta remote-safety">${ico('lock', true)}<span>${t('settings.this_switch_is_only_for')}</span></p>`;
+
+function remoteBlock() {
+  const r = S.remote, on = !!r?.enabled, mg = !!r?.management_remote;
+  const busy = T.busy;
+  // What is really reachable (`live_remote`, `listening`), not only what the switch says: a change that could not be saved or applied
+  // leaves the gateway refusing other devices or closed, and the page must say so.
+  const live = !!r?.live_remote, shut = !!r && r.listening === false;
+  const pill = !r ? '' : shut ? rpill('rose', t('settings.remote_pill_closed'), 'warning')
+    : live ? (on ? rpill('sand', t('settings.open_to_the_local_network'), 'globe') : rpill('rose', t('settings.remote_pill_still_open'), 'warning'))
+    : (on ? rpill('rose', t('settings.remote_pill_unreachable'), 'warning') : rpill('mist', t('settings.only_this_pc_can_use'), 'lock'));
+  const note = (kind) => `<div class="notice caution" id="remote-live-note">${ico('warning')}<div class="grow"><p class="t-item">${t(`settings.remote_note_${kind}_title`)}</p><p class="t-meta">${t(`settings.remote_note_${kind}_body`)}</p></div></div>`;
+  const liveNote = !r ? '' : shut ? note('closed') : (on && !live) ? note('on_not_live') : (!on && live) ? note('off_but_live') : '';
+  const head = `<div class="rule"><h3 class="t-section" id="h-remote">${t('settings.let_other_devices_use_it')}</h3>${pill}</div>${liveNote}`;
+  const sw1 = `<label class="switch"><input type="checkbox" data-r="remote" ${on ? 'checked' : ''} ${!r || busy ? 'disabled' : ''}><span class="track"></span><span>${t('settings.allow_other_devices_on_the')}${hint('lan', '?')}</span></label>`;
+  if (!on) {
+    return `<div class="remote stack-sm" id="remote">${head}${sw1}
+      <p class="t-meta">${!r ? t('settings.cant_read_the_state_of') : busy === 'remote' ? '' : t('settings.off_by_default_while_its')}</p>
+      ${SAFETY()}
+      ${busy === 'remote' ? `<p class="t-meta loading-row">${ico('loader').replace('class="icon', 'class="icon spin')}${t('settings.reopening_the_unified_api')}</p>` : ''}
+    </div>`;
+  }
+  const addrs = r.addresses || [], rec = addrs.filter((a) => a.recommended), other = addrs.filter((a) => !a.recommended);
+  const urlOf = (a, i) => (a.recommended ? r.urls?.[i] : null) || `http://${a.ip}:${r.port}/v1`;
+  const li = (a, u) => `<li>${ico('link', true)}<span class="grow"><span class="t-meta">${esc(a.adapter || t('settings.network_adapter'))}${a.default_route ? t('settings.default_route') : ''}${a.virtual ? t('settings.virtual_adapter') : ''}</span><code class="mono">${esc(u)}</code></span><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(u)}">${ico('copy', true)}<span>${t('common.copy')}</span></button></li>`;
+  const urls = rec.length
+    ? `<ul class="items remote-urls" aria-label="${ta('settings.local_network_address')}">${rec.map((a, i) => li(a, urlOf(a, i))).join('')}</ul>`
+    : `<div class="empty"><p class="t-item">${t('settings.no_local_network_address_found')}</p><p class="t-meta">${t('settings.this_pc_doesnt_seem_to')}</p></div>`;
+  const more = other.length ? `<details class="remote-more"><summary class="t-meta">${t('settings.addresses_on_other_adapters_usually', { other: other.length })}</summary><ul class="items">${other.map((a) => li(a, `http://${a.ip}:${r.port}/v1`)).join('')}</ul></details>` : '';
+  return `<div class="remote stack-sm" id="remote">${head}${sw1}
+    <div class="notice caution" id="remote-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.data_on_the_local_network')}</p><p class="t-meta">${t('settings.other_people_on_the_same')}</p></div></div>
+    ${SAFETY()}
+    ${busy === 'remote' ? `<p class="t-meta loading-row">${ico('loader').replace('class="icon', 'class="icon spin')}${t('settings.reopening_the_unified_api')}</p>` : ''}
+    <div class="field"><span class="lbl">${t('settings.address_for_other_devices')} ${hint('lan', '?')}<button class="btn btn-ghost sm" data-action="remote-refresh">${ico('refresh', true)}${t('common.refresh')}</button></span>${urls}${more}
+      <span class="hint">${r.bound ? `${t('settings.plinth_is_listening_on')} <span class="mono">${esc(r.bound)}</span>${t('common.text')}` : ''}${t('settings.if_you_use_it_on')} <span class="mono">${esc(r.loopback_url)}</span>${t('settings.and_include_the_key_too')}</span></div>
+    ${keyRow('access', t('settings.access_key'), 'accesskey')}
+    <div class="field fw" id="rk-fw">${fwHtml()}</div>
+    <div class="rule"><h3 class="t-section" id="h-mgmt">${t('settings.remote_management')}</h3>${mg ? rpill('rose', t('settings.other_devices_can_control_the'), 'warning') : rpill('mist', t('common.close'), 'lock')}</div>
+    <label class="switch"><input type="checkbox" data-r="management" ${mg ? 'checked' : ''} ${busy ? 'disabled' : ''}><span class="track"></span><span>${t('settings.allow_other_devices_to_load')}</span></label>
+    <p class="t-meta">${t('settings.off_by_default_when_on')}</p>
+    ${mg ? `<div class="notice caution" id="mgmt-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.the_admin_key_is_like')}</p><p class="t-meta">${t('settings.whoever_has_it_can_take')}</p></div></div>${keyRow('management', t('settings.admin_key'), 'accesskey')}` : ''}
+  </div>`;
+}
+
+async function loadFw(force = false) {
+  if (!S.remote?.enabled) return;
+  if (T.fw && !force) return;
+  T.fw = { loading: true }; paintFw();
+  try { T.fw = await api.firewallCheck(); } catch (e) { T.fw = { error: e.message }; }
+  paintFw();
+}
+const paintFw = () => { const e = document.getElementById('rk-fw'); if (e) e.innerHTML = fwHtml(); };
+
+/** Plain words for the three confirms. The first two say who can reach the PC; the third is about control. */
+const ENABLE_BODY = () => `<p>${t('settings.when_on_other_devices_on')}</p>
+<ul class="plain-list"><li>${t('settings.requests_without_a_key_are')}</li><li>${t('settings.data_on_the_local_network_2')}</li><li>${t('settings.windows_firewall_blocks_other_devices')}</li><li>${th('settings.the_unified_api_moves_to')}</li></ul>`;
+const MGMT_BODY = () => `<p><b>${th('settings.this_is_much_riskier_than')}</p>
+<ul class="plain-list"><li>${t('settings.it_hands_the_remote_control')}</li><li>${t('settings.data_on_the_local_network_3')}</li><li>${t('settings.plinth_generates_a_separate_admin')}</li></ul>
+<p>${t('settings.only_turn_it_on_if')}</p>`;
+
+async function remoteApply(fn, doneMsg) {
+  T.busy = 'remote'; render();
+  try { await fn(); await refreshRemote(); await refresh(['gateway', 'instance']).catch(() => {}); if (doneMsg) toast(doneMsg, 'success'); }
+  catch (e) { toast(e.message || String(e), 'error'); await refreshRemote().catch(() => {}); }
+  T.busy = null; T.fw = undefined; render();
+}
+
+async function remoteSwitch(box) {
+  const want = box.checked;
+  if (box.dataset.r === 'remote') {
+    if (want) {
+      if (!(await confirmDialog({ title: t('settings.let_other_devices_on_the'), body: ENABLE_BODY(), ok: t('settings.turn_on_and_generate_a'), cancel: t('settings.not_now') }))) { box.checked = false; return; }
+      return remoteApply(() => api.remoteEnable(true), t('settings.turned_on_the_access_key'));
+    }
+    if (S.instance.state !== 'stopped' && !(await confirmDialog({ title: t('settings.turn_off_local_network_access'), body: t('settings.other_devices_lose_access_right'), ok: t('common.close'), cancel: t('settings.keep_on') }))) { box.checked = true; return; }
+    return remoteApply(() => api.remoteDisable(), t('settings.turned_off_only_this_pc'));
+  }
+  if (want) {
+    if (!(await confirmDialog({ title: t('settings.let_other_devices_manage_models'), body: MGMT_BODY(), ok: t('settings.i_understand_turn_on_remote'), cancel: t('settings.not_now'), danger: true }))) { box.checked = false; return; }
+  }
+  T.busy = 'mgmt'; render();
+  try { await api.remoteManagement(want, true); await refreshRemote(); toast(want ? t('settings.remote_management_turned_on_the') : t('settings.remote_management_turned_off'), want ? 'warning' : 'success'); }
+  catch (e) { toast(e.message || String(e), 'error'); await refreshRemote().catch(() => {}); }
+  T.busy = null; T.show.management = false; render();
+}
+
+function cacheCard() {
+  const s = S.settings || {}, sc = T.scan;
+  const vols = S.hw?.volumes || [];
+  const root = s.library_root || '';
+  const here = vols.find((v) => root.toUpperCase().startsWith(v.mount.toUpperCase().slice(0, 2)));
+  return `<section class="card" id="sec-cache" aria-labelledby="h-cache">
+    <header><h2 class="t-card" id="h-cache">${t('settings.disk_and_cache')}</h2><span class="badge mist">${here ? th('settings.free', { slice: driveLetter(here.mount), free_gb: raw(fmtGb(here.free_gb)) }) : ''}</span></header>
+    <p class="t-meta">${th('settings.the_model_library_is_in', { root })}</p>
+    ${sc ? `<dl class="stat-grid" id="cache-stats">
+      <div class="stat"><span class="t-meta">${t('settings.cache_files_that_no_model')}</span><b>${th('settings.other_can_be_freed', { count: raw(sc.blobs.count), e9: raw(fmtGb(sc.blobs.reclaim_bytes / 1e9)) })}</div>
+      <div class="stat"><span class="t-meta">${t('settings.unfinished_or_unrecorded_conversion')}</span><b>${th('settings.other_can_be_freed', { count: raw(sc.derived.count), e9: raw(fmtGb(sc.derived.reclaim_bytes / 1e9)) })}</div>
+      <div class="stat"><span class="t-meta">${t('settings.total_that_can_be_freed')}</span><b id="cache-total">${bytesExact(sc.reclaim_bytes)}</b></div>
+    </dl>
+    ${sc.busy ? `<div class="notice">${ico('info')}<span>${t('settings.a_download_or_preparation_is')}</span></div>` : ''}
+    ${[...sc.blobs.items.slice(0, 5).map((i) => [i.path, i.reclaim_bytes, i.shared ? t('settings.other_links_exist_so_it') : '']), ...sc.derived.items.slice(0, 5).map((i) => [i.path, i.reclaim_bytes, i.reason === 'partial' ? t('settings.unfinished') : t('settings.unrecorded')])].length ? `<ul class="items cache-list">${[...sc.blobs.items.slice(0, 5).map((i) => [i.path, i.reclaim_bytes, i.shared ? t('settings.other_links_exist_so_it') : t('settings.cache_files')]), ...sc.derived.items.slice(0, 5).map((i) => [i.path, i.reclaim_bytes, i.reason === 'partial' ? t('settings.unfinished_conversions') : t('settings.unrecorded_conversions')])].map(([p, b, n]) => `<li>${ico('stale-cache', true)}<span class="grow"><span class="t-item mono">${esc(p)}</span><span class="t-meta">${esc(n)}</span></span><span class="badge mist">${fmtGb(b / 1e9)}</span></li>`).join('')}</ul>` : `<p class="t-meta">${ico('success', true)} ${t('settings.nothing_to_clean_up')}</p>`}` : ''}
+    ${T.cleaned ? `<div class="notice ok-note" id="cache-done">${ico('success')}<span>${t('settings.cleaned_up_removed_other_and', { blobs_removed: T.cleaned.blobs_removed, derived_removed: T.cleaned.derived_removed, freed_bytes: bytesExact(T.cleaned.freed_bytes) })}</span></div>` : ''}
+    <div class="chips"><button class="btn btn-outline sm" data-action="cache-scan" ${T.scanning ? 'aria-disabled="true"' : ''}>${ico('search', true)}${sc ? t('settings.recount') : t('settings.see_how_much_can_be')}</button>${sc && sc.reclaim_bytes > 0 && !sc.busy ? `<button class="btn btn-primary sm" data-action="cache-clean">${ico('stale-cache', true)}${t('settings.clean_up')}</button>` : ''}</div>
+  </section>`;
+}
+
+function diagCard() {
+  const d = T.diag;
+  return `<section class="card" aria-labelledby="h-diag">
+    <header><h2 class="t-card" id="h-diag">${t('settings.diagnostics_bundle')}</h2></header>
+    <p class="t-meta">${t('settings.packs_the_logs_settings_and')}</p>
+    <label class="switch"><input type="checkbox" id="diag-engine-log" ${T.diagEngine ? 'checked' : ''}><span class="track"></span><span>${t('settings.include_the_engines_raw_log')}<span class="hint"> ${t('settings.include_the_engines_raw_log_hint')}</span></span></label>
+    ${d ? `<div class="notice ok-note" id="diag-done">${ico('success')}<div class="grow"><p class="t-item">${t('common.saved')}</p><p class="t-meta mono">${esc(d.path)}</p><p class="t-meta">${t('settings.it_contains')}${d.files.map(esc).join(t('common.text_2'))}</p></div></div>` : ''}
+    <div class="chips"><button class="btn btn-outline sm" data-action="diag-export" ${T.busyDiag ? 'aria-disabled="true"' : ''}>${ico('save', true)}${t('common.export_diagnostics_bundle')}</button>${d ? `<button class="btn btn-ghost sm" data-action="diag-reveal">${ico('folder', true)}${t('common.show_in_folder')}</button>` : ''}</div>
+  </section>`;
+}
+
+function snippetCard() {
+  const [, steps, snip] = GUIDES[T.guide];
+  const url = URL_(), rem = remoteGuide();
+  maskKeys(remoteGuide() && !T.show.access);
+  const shownSteps = steps(), shownCode = snip ? snip() : '';
+  maskKeys(false);
+  const code = snip ? snip() : '';
+  return `<section class="card" id="sec-snippets" aria-labelledby="h-snip">
+    <header><h2 class="t-card" id="h-snip">${t('settings.chat_app_settings')}</h2></header>
+    <p class="t-meta">${t('settings.copies_everything_you_need_to')}${rem ? t('settings.local_network_access_is_on') : t('settings.only_this_pc_can_reach')}</p>
+    <div class="api-pill">${ico('api')}<div class="grow"><span class="t-meta">${t('settings.api_address')}</span><code>${esc(url)}</code></div><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(url)}">${ico('copy', true)}<span>${t('common.copy_address')}</span></button></div>
+    <div class="tabs" role="tablist" aria-label="${ta('common.chat_apps')}">${Object.entries(GUIDES).map(([k, g]) => `<button class="tab" role="tab" aria-selected="${T.guide === k}" data-action="snip-guide" data-g="${k}">${g[0]}</button>`).join('')}</div>
+    <div class="guide" role="tabpanel"><ol class="onb-list num">${shownSteps.map((x) => `<li><span>${x}</span></li>`).join('')}</ol>${code ? `<pre class="code" tabindex="0">${esc(shownCode)}</pre><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(code)}" data-snippet="${T.guide}">${ico('copy', true)}<span>${t('settings.copy_this_config')}</span></button>` : `<button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(`${t('settings.api_address_api_key_model', { url, KEY_: KEY_() })}${S.instance.name || ''}`)}" data-snippet="${T.guide}">${ico('copy', true)}<span>${t('settings.copy_address_key_and_model')}</span></button>`}</div>
+  </section>`;
+}
+
+/* ---------- auto-load (the hub's /autoload settings) ---------- */
+const AL = { err: null };
+function autoLoadCard() {
+  const a = H.auto, r = S.remote;
+  if (!a) return `<section class="card" id="sec-autoload" aria-labelledby="h-al"><header><h2 class="t-card" id="h-al">${t('common.auto_load')}</h2></header><p class="t-meta">${esc(H.autoError || t('common.reading'))}</p></section>`;
+  const idle = a.idle_unload_minutes || 0;
+  return `<section class="card" id="sec-autoload" aria-labelledby="h-al">
+    <header><h2 class="t-card" id="h-al">${t('common.auto_load')}</h2><span class="badge ${idle ? 'sand' : 'mist'}">${idle ? t('settings.unload_after_other_idle', { idle }) : t('settings.never_unloads_automatically')}</span></header>
+    <p class="t-meta" id="al-note">${t('settings.to_let_a_model_be', { AUTO_NOTE })}</p>
+    <div class="stack-sm">
+      <div class="field"><label for="al-timeout">${t('settings.longest_wait_for_a_load')}</label><input class="input mono" id="al-timeout" type="number" min="1" max="3600" data-al="timeout_secs" value="${a.timeout_secs ?? 120}"><span class="hint">${t('settings.when_a_request_asks_for')}</span></div>
+      <div class="field"><label for="al-idle">${t('settings.unload_a_model_after_this')}</label><input class="input mono" id="al-idle" type="number" min="0" max="10080" data-al="idle_unload_minutes" value="${idle}"><span class="hint">${t('settings.0_means_off_which_is')}</span></div>
+      ${r?.enabled ? `<label class="switch"><input type="checkbox" data-al="allow_remote" ${a.allow_remote ? 'checked' : ''}><span class="track"></span><span>${t('settings.allow_other_devices_to_trigger')}<span class="hint"> ${t('settings.off_by_default_only_devices')}</span></span></label>` : ''}
+      ${AL.err ? `<div class="notice caution" id="al-err" role="alert">${ico('error')}<div class="grow"><p class="t-meta">${esc(AL.err)}</p></div></div>` : ''}
+    </div>
+  </section>`;
+}
+
+async function autoChange(box) {
+  const k = box.dataset.al;
+  let v = box.type === 'checkbox' ? box.checked : Math.trunc(+box.value);
+  if (k === 'timeout_secs' && !(v >= 1 && v <= 3600)) return bad(box, t('settings.must_be_between_1_and'));
+  if (k === 'idle_unload_minutes' && !(v >= 0 && v <= 10080)) return bad(box, t('settings.must_be_between_0_and'));
+  try { await setAuto({ [k]: v }); AL.err = null; toast(k === 'allow_remote' ? (v ? t('settings.other_devices_can_now_trigger') : t('settings.other_devices_can_no_longer')) : t('settings.auto_load_settings_saved'), 'bolt'); }
+  catch (e) { AL.err = e.message; if (box.type === 'checkbox') box.checked = !v; await loadAuto(); }
+  render();
+}
+
+function advancedCard() {
+  const s = S.settings || {};
+  return `<section class="card" aria-labelledby="h-adv">
+    <header><h2 class="t-card" id="h-adv">${t('settings.experimental_and_advanced')}</h2></header>
+    <div class="stack-sm">
+      ${sw('experimental_basalt', t('settings.show_the_experimental_basalt_engine'), s.experimental_basalt, t('settings.conversion_writes_about_37_gb'))}
+      <div class="field"><span class="lbl">${t('settings.appearance')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.appearance')}">${[['system', t('common.follow_system')], ['light', t('common.light')], ['dark', t('common.dark')]].map(([k, l]) => `<label><input type="radio" name="theme" value="${k}" ${(s.theme || 'system') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
+      <div class="field"><span class="lbl">${t('settings.language')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.language')}">${[['system', t('common.follow_system')], ['zh-CN', t('lang.zh-CN')], ['en', t('lang.en')]].map(([k, l]) => `<label><input type="radio" name="ui_language" value="${k}" ${(s.ui_language || 'system') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div><span class="hint">${t('settings.language_note')}</span></div>
+      <label class="switch"><input type="checkbox" disabled><span class="track"></span><span>${t('settings.anonymous_statistics_always_off')}</span></label>
+      <details><summary class="t-meta">${t('settings.feedback_and_github_sign_in')}</summary>
+        <div class="stack-sm">
+          <div class="field"><label for="s-fb-repo">${t('settings.repository_for_feedback')}</label><input class="input mono" id="s-fb-repo" data-s="feedback_repo" value="${esc(s.feedback_repo || '')}" placeholder="owner/name" spellcheck="false"></div>
+          <div class="field"><label for="s-fb-hf">${t('settings.repository_for_model_discussions_hugging')}</label><input class="input mono" id="s-fb-hf" data-s="hf_discussion_repo" value="${esc(s.hf_discussion_repo || '')}" spellcheck="false"></div>
+          <div class="field"><label for="s-gh-id">GitHub OAuth client id <span class="hint">${t('settings.needed_for_one_click_star')}</span></label><input class="input mono" id="s-gh-id" data-s="github_client_id" value="${esc(s.github_client_id || '')}" spellcheck="false" autocomplete="off"></div>
+        </div>
+      </details>
+      <p class="t-meta">${th('settings.settings_and_logs_are_stored', { data_dir: s.data_dir || '' })}</p>
+    </div>
+  </section>`;
+}
+
+export function render() {
+  el().innerHTML = `
+  <div class="page-head">
+    <div><p class="t-eyebrow">${t('settings.eyebrow')}</p><h1 class="t-display" id="h-settings" tabindex="-1">${t('common.settings')}</h1></div>
+    <p class="t-meta">${t('settings.updates_startup_network_disk_cleanup')}</p>
+  </div>
+  ${legacyBanner()}
+  <div class="grid g-2">${updateCard()}${startupCard()}${engUpdCard()}${cacheCard()}${diagCard()}${networkCard()}<div class="stack">${autoLoadCard()}${snippetCard()}</div>${advancedCard().replace('<section class="card"', '<section class="card span-all"')}</div>`;
+  applyVars(el());
+  if (!H.auto && !H.autoAsked) { H.autoAsked = true; loadAuto(); }
+  if (S.remote?.enabled && T.fw === undefined) loadFw();
+}
+
+export function update(what) {
+  if (what === 'engupd') { paintEngUpd(); return; }
+  if (what === 'remote' || ['update', 'refresh', 'legacy', 'import', 'hub'].includes(what)) {
+    // Do not rebuild the page under a field the user is typing in.
+    const a = document.activeElement;
+    if (a && el().contains(a) && /^(INPUT|TEXTAREA)$/.test(a.tagName) && a.type !== 'checkbox' && a.type !== 'radio') return;
+    if (T.busy) return;
+    const sy = $('#main').scrollTop; render(); $('#main').scrollTop = sy;
+  }
+}
+
+async function patch(p, msg = lz('settings.settings_saved')) {
+  try { S.settings = await api.setSettings(p); toast(msg); } catch (e) { toast(e.message, 'error'); S.settings = await api.settings(); }
+  render();
+}
+
+export const actions = {
+  ...engUpdActions,
+  async 'upd-check'(b) {
+    T.checking = true; render();
+    try { S.update = await api.updateCheck(true); } catch (e) { S.update = { ...S.update, state: 'error', message: e.message }; }
+    T.checking = false; render();
+  },
+  async 'upd-install'(b) { try { await api.updateDownload(true); } catch (e) { bad(b, e.message); } },
+  async 'upd-later'(b) { try { await api.updateDownload(false); S.update = await api.updateStatus(); render(); } catch (e) { bad(b, e.message); } },
+  async 'upd-install-pending'(b) { try { await api.updateCheck(true); await api.updateDownload(true); } catch (e) { bad(b, e.message); } },
+  'tok-toggle'(b) {
+    T.tokShow = !T.tokShow;
+    const inp = document.getElementById('s-hf-token');
+    if (inp) inp.type = T.tokShow ? 'text' : 'password';
+    b.setAttribute('aria-pressed', String(T.tokShow));
+    b.setAttribute('aria-label', `${T.tokShow ? t('settings.hide') : t('settings.show')}${t('settings.token_2')}`);
+    b.innerHTML = ico(T.tokShow ? 'eye-off' : 'eye');
+  },
+  async 'tok-save'(b) {
+    const v = (document.getElementById('s-hf-token')?.value || '').trim();
+    if (!v) return bad(b, t('settings.paste_the_token_first'));
+    if (/\s/.test(v)) return bad(b, t('settings.a_token_shouldnt_contain_spaces'));
+    T.tokDraft = ''; T.tokShow = false; T.tokEdit = false;
+    await patch({ hf_token: v }, t('settings.token_saved'));
+  },
+  'tok-edit'() { T.tokEdit = true; T.tokDraft = ''; render(); document.getElementById('s-hf-token')?.focus(); },
+  'tok-cancel'() { T.tokEdit = false; T.tokDraft = ''; T.tokShow = false; render(); },
+  async 'tok-clear'(b) {
+    if (!(await confirmDialog({ title: t('settings.clear_the_hugging_face_access'), body: t('settings.without_it_models_that_need'), ok: t('settings.clear'), cancel: t('settings.keep_it'), danger: true }))) return;
+    T.tokDraft = ''; T.tokShow = false; T.tokEdit = false;
+    await patch({ hf_token: '' }, t('settings.token_cleared'));
+  },
+  async 'tok-open'(b) { try { await api.openUrl(TOKEN_URL); } catch (e) { bad(b, e.message || String(e)); } },  'snip-guide'(b) { T.guide = b.dataset.g; render(); },
+  async 'remote-refresh'(b) { await refreshRemote(); T.fw = undefined; render(); toast(t('settings.address_refreshed'), 'refresh'); },
+  'rk-toggle'(b) {
+    const k = b.dataset.k, key = S.remoteKeys?.[k === 'access' ? 'access_key' : 'management_key'];
+    if (!key) return bad(b, t('settings.cant_read_the_key'));
+    T.show[k] = !T.show[k];
+    const box = document.getElementById(`rk-${k}`);
+    box.textContent = T.show[k] ? key : MASK;
+    b.setAttribute('aria-pressed', String(T.show[k]));
+    b.setAttribute('aria-label', `${T.show[k] ? t('settings.hide') : t('settings.show')}${k === 'access' ? t('settings.access_key') : t('settings.admin_key')}`);
+    b.innerHTML = ico(T.show[k] ? 'eye-off' : 'eye');
+    if (k === 'access') { const sec = document.getElementById('sec-snippets'); if (sec) sec.outerHTML = snippetCard(); }
+  },
+  'rk-copy'(b) {
+    const k = b.dataset.k, key = S.remoteKeys?.[k === 'access' ? 'access_key' : 'management_key'];
+    if (!key) return bad(b, t('settings.cant_read_the_key'));
+    copyButton(b, key, t('common.copied'));
+  },
+  async 'rk-regen'(b) {
+    const k = b.dataset.k, name = k === 'access' ? t('settings.access_key') : t('settings.admin_key');
+    if (!(await confirmDialog({ title: t('settings.regenerate_2', { name }), body: `<p>${t('settings.the_old_key_stops_working', { name })}</p><p>${k === 'access' ? t('settings.plinth_on_this_pc_picks') : t('settings.the_new_admin_key_is')}</p>`, ok: t('settings.regenerate_3'), cancel: t('settings.keep_the_old_one'), danger: true }))) return;
+    try { await api.remoteRegenerate(k, true); await refreshRemote(); T.show[k] = false; render(); toast(t('settings.replaced_the_old_one_no', { name }), 'refresh'); }
+    catch (e) { bad(b, e.message || String(e)); }
+  },
+  'fw-recheck'() { T.fw = undefined; loadFw(true); },
+  async 'fw-open'(b) {
+    const f = T.fw;
+    if (!f?.command) return bad(b, t('settings.cant_read_the_firewall_state'));
+    const ok = await confirmDialog({
+      title: t('settings.allow_a_local_network_port'),
+      body: `<p>${th('settings.plinth_runs_the_command_below', { port: String(f.port) })}</p><pre class="code" tabindex="0">${esc(f.command)}</pre><p>${th('settings.after_you_click_continue_windows')}</p>`,
+      ok: t('common.resume'),
+      cancel: t('common.cancel'),
+    });
+    if (!ok) return;
+    T.fw = { loading: true }; paintFw();
+    try { T.fw = await api.firewallOpen(true); toast(T.fw.rule_exists ? t('settings.port_is_allowed') : t('settings.couldnt_add_the_rule'), T.fw.rule_exists ? 'success' : 'warning'); }
+    catch (e) { T.fw = { ...(f || {}), error: undefined, loading: false }; toast(e.message || String(e), 'error'); }
+    paintFw();
+  },
+  async 'cache-scan'() { T.scanning = true; T.cleaned = null; render(); try { T.scan = await api.cacheScan(); } catch (e) { toast(e.message, 'error'); } T.scanning = false; render(); },
+  'cache-clean'() {
+    const sc = T.scan; if (!sc) return;
+    infoDialog({
+      title: t('settings.clean_up_these_files'),
+      body: `<p>${th('settings.this_deletes_other_that_no', { count: raw(sc.blobs.count), count2: raw(sc.derived.count), reclaim_bytes: raw(bytesExact(sc.reclaim_bytes)), disk: driveLetter(sc.disk), free_bytes: raw(sc.free_bytes != null ? bytesExact(sc.free_bytes) : t('common.cant_read')) })}</p><p>${t('settings.only_the_items_counted_above')}</p>`,
+      buttons: [{ label: t('settings.confirm_cleanup'), action: 'cache-clean-ok', primary: true }],
+    });
+  },
+  async 'cache-clean-ok'(b) {
+    document.getElementById('dlg-info')?.close();
+    T.cleaning = true;
+    try { T.cleaned = await api.cacheClean(true); T.scan = await api.cacheScan(); await refresh(['library', 'settings']); toast(t('settings.cleaned_up')); } catch (e) { toast(e.message, 'error'); }
+    T.cleaning = false; render();
+  },
+  async 'diag-export'(b) {
+    T.busyDiag = true; render();
+    try { T.diag = await api.diagnostics(!!T.diagEngine); S.diag = T.diag; toast(t('settings.diagnostics_bundle_saved'), 'save'); } catch (e) { toast(e.message, 'error'); }
+    T.busyDiag = false; notify('diag'); render();
+  },
+  async 'diag-reveal'() { try { await api.reveal(T.diag.path); } catch (e) { toast(e.message, 'error'); } },
+  async 'legacy-import'(b) {
+    const paths = (S.legacy?.folders || []).filter((f) => !f.imported).map((f) => f.path);
+    if (!paths.length) return;
+    T.legacyBusy = true; render();
+    try {
+      const r = await api.legacyImport(paths);
+      const bad_ = r.results.filter((x) => !x.ok);
+      toast(bad_.length ? t('settings.other_couldnt_be_added', { bad_: bad_.length, message: bad_[0].message }) : t('settings.added_to_the_model_library'), bad_.length ? 'error' : 'success');
+    } catch (e) { toast(e.message, 'error'); }
+    T.legacyBusy = false;
+    S.legacy = await api.legacyNotice().catch(() => S.legacy);
+    await refresh(['library']);
+    notify('legacy');
+  },
+  async 'legacy-dismiss'() { await api.legacyDismiss(); S.legacy = { show: false }; notify('legacy'); },
+};
+
+export function onInput(e) { if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value; }
+export function onKey(e) { if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); } }
+export async function onChange(e) {
+  const box = e.target;
+  if (!el().contains(box) && !box.closest?.('[data-view=workspace]')) return;
+  if (box.id === 'diag-engine-log') { T.diagEngine = box.checked; return; }
+  if (box.dataset?.r) return remoteSwitch(box);
+  if (box.dataset?.al && el().contains(box)) return autoChange(box);
+  if (box.name === 'update_mode') return patch({ update_mode: box.value });
+  if (box.type === 'checkbox' && box.dataset?.s) {
+    const k = box.dataset.s;
+    return patch({ [k]: box.checked }, k === 'autostart' ? (box.checked ? t('settings.added_to_startup') : t('settings.removed_from_startup')) : t('settings.settings_saved'));
+  }
+  if (box.dataset?.s && el().contains(box)) {
+    const k = box.dataset.s;
+    const v = k === 'endpoints' ? box.value.split('\n').map((x) => x.trim()).filter(Boolean) : k === 'gateway_port' ? +box.value : box.value.trim();
+    if (k === 'endpoints' && !v.every((x) => /^https?:\/\//.test(x))) return bad(box, t('settings.the_address_must_start_with'));
+    if (k === 'gateway_port' && !(v >= 1024 && v <= 65535)) return bad(box, t('settings.the_port_must_be_between'));
+    if (k === 'update_endpoint' && v && !/^https:\/\/[^\s@\/]+|^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(v)) return bad(box, t('settings.the_update_address_must_start'));
+    if ((k === 'feedback_repo' || k === 'hf_discussion_repo') && v && !/^[\w.-]+\/[\w.-]+$/.test(v)) return bad(box, t('settings.the_repository_name_must_look'));
+    return patch({ [k]: v });
+  }
+  if (box.name === 'theme') { const m = await import('../main.js'); m.setTheme(box.value, false); }
+  if (box.name === 'ui_language') { const m = await import('../main.js'); try { await m.changeLanguage(box.value); toast(t('settings.language_changed', { lang: t(`lang.${getLang()}`) })); } catch (e) { toast(e.message, 'error'); } }
+}

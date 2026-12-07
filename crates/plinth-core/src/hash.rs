@@ -1,0 +1,88 @@
+//! SHA-256 helpers. Files are always hashed as a stream, never read whole.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+
+use crate::error::{Error, IoContext, Result};
+
+/// Read buffer for hashing and copying. Large enough to keep an NVMe drive busy.
+pub(crate) const BUF_SIZE: usize = 4 * 1024 * 1024;
+
+/// `true` when `s` is 64 lowercase hex characters.
+pub fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn check_sha256(s: &str) -> Result<()> {
+    if is_valid_sha256(s) {
+        Ok(())
+    } else {
+        Err(Error::InvalidHash(s.to_string()))
+    }
+}
+
+/// SHA-256 of a byte slice, lowercase hex.
+pub fn sha256_bytes(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+/// Streaming SHA-256 of a file. Returns `(hex digest, byte length)`.
+pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
+    let mut file = File::open(path).at(path)?;
+    sha256_reader(&mut file).at(path)
+}
+
+pub(crate) fn sha256_reader<R: Read>(reader: &mut R) -> std::io::Result<(String, u64)> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; BUF_SIZE];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_vectors() {
+        assert_eq!(
+            sha256_bytes(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn hash_validation() {
+        assert!(is_valid_sha256(&"a".repeat(64)));
+        assert!(!is_valid_sha256(&"A".repeat(64)));
+        assert!(!is_valid_sha256(&"a".repeat(63)));
+        assert!(!is_valid_sha256("../../etc/passwd"));
+    }
+
+    #[test]
+    fn file_hash_matches_bytes_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f");
+        // Larger than one buffer would be slow; one odd size is enough to cover the loop tail.
+        let data = vec![7u8; 10_000];
+        std::fs::write(&p, &data).unwrap();
+        let (h, n) = sha256_file(&p).unwrap();
+        assert_eq!(h, sha256_bytes(&data));
+        assert_eq!(n, 10_000);
+    }
+}

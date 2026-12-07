@@ -1,0 +1,25 @@
+name: Feature request / 功能建议
+description: Ask Plinth to do one more thing / 想要 Plinth 多做一件事
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do? / 你想做什么
+      description: Describe the situation you are in; no need to say how to build it. / 先说你遇到的情形，不用急着说怎么实现。
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How should it work? / 你希望它怎么工作
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What do you do today? / 现在是怎么凑合的
+      description: How you get around it now, or how other software does it. / 你现在用什么办法绕过，或者别的软件是怎么做的。
+  - type: input
+    id: version
+    attributes:
+      label: Plinth version / Plinth 版本

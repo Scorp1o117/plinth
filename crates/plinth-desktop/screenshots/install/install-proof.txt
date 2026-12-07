@@ -1,0 +1,23 @@
+PASS  the test library is hard links of the small models (no new bytes)
+PASS  silent install (/S /D=) finished with exit code 0  exit 0
+PASS  program, uninstaller and licenses are in the install folder  licenses, licenses\LICENSE.txt, licenses\NOTICE.txt, licenses\THIRD-PARTY-NOTICES.txt, plinth-desktop.exe, uninstall.exe
+PASS  Windows lists Plinth 0.1.0 by SC117 (per-user entry, no admin)  {"DisplayName":"Plinth","Publisher":"SC117","DisplayVersion":"0.1.0"}
+PASS  Start menu shortcut exists
+PASS  the installed app opens a window  工作台 · Plinth
+PASS  the first-run tutorial shows on a fresh profile  欢迎使用 Plinth
+PASS  the UI language follows Windows  Windows UI language id 0x0804, app zh-CN
+PASS  the first-run tutorial moves on and the hardware check sees this PC  {"cpu":{"cores":8,"name":"AMD Ryzen 7 9800X3D 8-Core Processor","threads":16},"gpus":[{"cuda_cc":"12.0","driver":"621.40","integrated":false
+PASS  it finds the existing small model library (Qwen3-0.6B and granite)  "name":"granite-4.0-h-350m-Q4_K_M.gguf" "name":"granite-4.0-h-350m-GGUF" "name":"Qwen3-0.6B-Q8_0.gguf" "name":"Qwen3-0.6B-GGUF"
+PASS  chat with Qwen3-0.6B works through the gateway at 127.0.0.1:17870  HTTP 200, reply: "pong"
+PASS  About (Help) knows the version, publisher and has the third-party notices  695587 chars from \\?\<workspace>\tmp\install-test\licenses\THIRD-PARTY-NOTICES.txt
+PASS  the installed app has the real update key and no update source (nothing configured)  {"key_configured":true,"source_configured":false}
+PASS  uninstall: the program files are gone (install folder removed)
+PASS  uninstall: Start menu shortcut, desktop shortcut and the Windows entry are gone
+PASS  uninstall: user data stays (settings and UI state in the profile)
+PASS  uninstall: the model library stays (the files are still there)
+
+sizes: {"setup_mb":"9.33","installed_mb":"33.18","exe_mb":"32.33"}
+17/17 checks passed
+
+
+Extra check (by hand, same release setup exe): /S without /D installs to %LOCALAPPDATA%\Programs\Plinth (plinth-desktop.exe, uninstall.exe, licenses), uninstall /S removes the folder, Start menu and desktop shortcuts. The installer GUI pages (language, folder, finish) were not driven interactively.

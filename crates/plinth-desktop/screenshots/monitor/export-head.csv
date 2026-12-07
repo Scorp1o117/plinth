@@ -1,0 +1,4 @@
+time_utc,client,remote,model,requested_model,engine,method,path,stream,translated,prompt_tokens,completion_tokens,cached_tokens,tokens_estimated,ttft_ms,ttft_source,prefill_tps,decode_tps,speed_source,total_ms,status,error,client_aborted
+2026-12-06T15:39:13.982Z,127.0.0.1,false,Qwen3-0.6B-Q8_0,x,llama_cpp,POST,/v1/chat/completions,false,false,18,12,1,false,100,engine,169.9,96.4,engine,217,200,,false
+2026-12-06T15:39:14.214Z,127.0.0.1,false,Qwen3-0.6B-Q8_0,x,llama_cpp,POST,/v1/chat/completions,false,false,16,14,3,false,22,engine,581.0,469.5,engine,53,200,,false
+2026-12-06T15:39:14.279Z,127.0.0.1,false,Qwen3-0.6B-Q8_0,x,llama_cpp,POST,/v1/chat/completions,false,false,28,14,3,false,9,engine,2846.1,482.9,engine,38,200,,false

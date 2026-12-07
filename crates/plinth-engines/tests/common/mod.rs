@@ -1,0 +1,320 @@
+//! Test support: a fake engine process (this very test binary re-run on a hidden test), and an
+//! adapter that launches it. Lets the supervisor and gateway be tested end to end without a model.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{header, StatusCode};
+use axum::response::Response;
+use axum::Router;
+use plinth_engines::adapter::{EngineAdapter, Progress};
+use plinth_engines::*;
+
+/// Name of the hidden test that turns the test binary into the fake engine.
+pub const FAKE_TEST: &str = "fake_engine_process";
+
+pub fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+/// Body of the hidden test: serves a tiny OpenAI-style (and optionally Anthropic-style) API.
+pub fn run_fake_engine() {
+    let port: u16 = env_or("PLINTH_FAKE_PORT", "0").parse().unwrap();
+    let name = env_or("PLINTH_FAKE_NAME", "fake");
+    let messages = env_or("PLINTH_FAKE_MESSAGES", "1") == "1";
+    let load_ms: u64 = env_or("PLINTH_FAKE_LOAD_MS", "0").parse().unwrap();
+    let exit_after: Option<u64> = std::env::var("PLINTH_FAKE_EXIT_AFTER_MS").ok().and_then(|v| v.parse().ok());
+    eprintln!("fake engine {name}: loading model ({load_ms} ms)");
+    let llama_log = env_or("PLINTH_FAKE_LLAMA_LOG", "0") == "1";
+    if llama_log {
+        eprintln!("0.00.133.827 I srv    load_model: loading model 'fake.gguf'");
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async move {
+        let started = std::time::Instant::now();
+        if llama_log {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(load_ms * 7 / 10)).await;
+                eprintln!("0.00.470.972 I cmn          init: llama threadpool init, n_threads = 8");
+                tokio::time::sleep(Duration::from_millis(load_ms * 2 / 10)).await;
+                eprintln!("0.00.606.998 I srv    load_model: initializing, n_slots = 1, n_ctx_slot = 4096");
+            });
+        }
+        if let Some(ms) = exit_after {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                eprintln!("boom: CUDA out of memory (simulated)");
+                std::process::exit(3);
+            });
+        }
+        let app = Router::new().fallback(move |req: Request| {
+            let name = name.clone();
+            async move { fake_handler(req, &name, messages, started, load_ms).await }
+        });
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        axum::serve(l, app).await.unwrap();
+    });
+}
+
+fn json(status: u16, v: serde_json::Value) -> Response {
+    let mut r = Response::new(Body::from(v.to_string()));
+    *r.status_mut() = StatusCode::from_u16(status).unwrap();
+    r.headers_mut().insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    r
+}
+
+fn sse(parts: Vec<(u64, String)>) -> Response {
+    let s = futures_util::stream::unfold(parts.into_iter(), |mut it| async move {
+        let (delay, text) = it.next()?;
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        Some((Ok::<_, std::io::Error>(bytes::Bytes::from(text)), it))
+    });
+    let mut r = Response::new(Body::from_stream(s));
+    r.headers_mut().insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
+    r
+}
+
+async fn fake_handler(req: Request, name: &str, messages: bool, started: std::time::Instant, load_ms: u64) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    if method.as_str() == "POST" {
+        // a slow engine: it does not even send headers for this long
+        if let Some(ms) = std::env::var("PLINTH_FAKE_SLOW_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        // an engine that dies after the first words of a stream
+        if stream && path == "/v1/chat/completions" && env_or("PLINTH_FAKE_BREAK_STREAM", "0") == "1" {
+            let c = |d: serde_json::Value| format!("data: {}\n\n", serde_json::json!({"id": "chatcmpl-f1", "choices": [d]}));
+            let s = futures_util::stream::unfold(0u8, move |i| {
+                let role = c(serde_json::json!({"delta": {"role": "assistant", "content": ""}}));
+                let hello = c(serde_json::json!({"delta": {"content": "Hello there my friend"}}));
+                async move {
+                    match i {
+                        0 => Some((Ok::<_, std::io::Error>(bytes::Bytes::from(role)), 1)),
+                        1 => {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            Some((Ok(bytes::Bytes::from(hello)), 2))
+                        }
+                        2 => {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            Some((Err(std::io::Error::other("engine died")), 3))
+                        }
+                        _ => None,
+                    }
+                }
+            });
+            let mut r = Response::new(Body::from_stream(s));
+            r.headers_mut().insert(header::CONTENT_TYPE, "text/event-stream".parse().unwrap());
+            return r;
+        }
+    }
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/health") => {
+            if started.elapsed() < Duration::from_millis(load_ms) {
+                json(503, serde_json::json!({"error": {"message": "Loading model", "code": 503}}))
+            } else {
+                json(200, serde_json::json!({"status": "ok"}))
+            }
+        }
+        ("GET", "/v1/models") => json(200, serde_json::json!({"object": "list", "data": [{"id": name, "object": "model"}]})),
+        ("POST", "/v1/chat/completions") if stream && env_or("PLINTH_FAKE_TOKEN_MS", "0") != "0" => {
+            // a paced stream: `max_tokens` chunks of one word, one every PLINTH_FAKE_TOKEN_MS, then usage and timings
+            let ms: u64 = env_or("PLINTH_FAKE_TOKEN_MS", "0").parse().unwrap_or(0);
+            let n = v.get("max_tokens").and_then(|m| m.as_u64()).unwrap_or(30);
+            let c = |d: serde_json::Value| format!("data: {}\n\n", serde_json::json!({"id": "chatcmpl-f1", "choices": [d]}));
+            let mut parts: Vec<(u64, String)> = vec![(0, c(serde_json::json!({"delta": {"role": "assistant", "content": ""}})))];
+            parts.extend((0..n).map(|i| (if i == 0 { 300 } else { ms }, c(serde_json::json!({"delta": {"content": "w "}})))));
+            parts.push((0, c(serde_json::json!({"delta": {}, "finish_reason": "stop"}))));
+            parts.push((0, format!("data: {}\n\n", serde_json::json!({"id": "chatcmpl-f1", "choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": n}, "timings": {"prompt_per_second": 1000.0, "predicted_per_second": 1000.0 / ms as f64}}))));
+            parts.push((0, "data: [DONE]\n\n".to_string()));
+            sse(parts)
+        }
+        ("POST", "/v1/chat/completions") if stream => {
+            let c = |d: serde_json::Value| format!("data: {}\n\n", serde_json::json!({"id": "chatcmpl-f1", "choices": [d]}));
+            sse(vec![
+                (0, c(serde_json::json!({"delta": {"role": "assistant", "content": ""}}))),
+                (150, c(serde_json::json!({"delta": {"content": "Hello"}}))),
+                (150, c(serde_json::json!({"delta": {"content": format!(" from {name}")}}))),
+                (150, c(serde_json::json!({"delta": {}, "finish_reason": "stop"}))),
+                (0, format!("data: {}\n\n", serde_json::json!({"id": "chatcmpl-f1", "choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 3}}))),
+                (0, "data: [DONE]\n\n".to_string()),
+            ])
+        }
+        ("POST", "/v1/chat/completions") => json(
+            200,
+            serde_json::json!({
+                "id": "chatcmpl-f1", "object": "chat.completion", "model": name,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": format!("Hello from {name}")}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 3},
+                "seen_model": v.get("model"),
+            }),
+        ),
+        ("POST", "/v1/completions") if stream => {
+            // a streamed text completion: `max_tokens` words, then usage and llama.cpp-style timings
+            let n = v.get("max_tokens").and_then(|m| m.as_u64()).unwrap_or(16);
+            let prompt_tokens = v.get("prompt").and_then(|p| p.as_str()).map_or(0, |p| p.split_whitespace().count()) as u64;
+            let mut parts: Vec<(u64, String)> = (0..n).map(|i| (if i == 0 { 40 } else { 3 }, format!("data: {}\n\n", serde_json::json!({"choices": [{"text": "w "}]})))).collect();
+            let fin = serde_json::json!({"choices": [], "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": n}, "timings": {"prompt_per_second": 1000.0, "predicted_per_second": 100.0}});
+            parts.push((0, format!("data: {fin}\n\n")));
+            parts.push((0, "data: [DONE]\n\n".to_string()));
+            sse(parts)
+        }
+        ("POST", "/v1/completions") => json(200, serde_json::json!({"object": "text_completion", "choices": [{"text": format!("done by {name}")}]})),
+        ("POST", "/v1/embeddings") => json(200, serde_json::json!({"object": "list", "data": [{"embedding": [0.1, 0.2]}]})),
+        ("POST", "/v1/messages") if messages => {
+            if v["messages"].as_array().map_or(true, |m| m.is_empty()) {
+                return json(400, serde_json::json!({"type": "error", "error": {"type": "invalid_request_error", "message": "messages required"}}));
+            }
+            if stream {
+                sse(vec![
+                    (0, "event: message_start\ndata: {\"type\":\"message_start\",\"native\":true}\n\n".into()),
+                    (100, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into()),
+                ])
+            } else {
+                json(200, serde_json::json!({"type": "message", "fake_native": true, "content": [{"type": "text", "text": format!("native {name}")}]}))
+            }
+        }
+        _ => json(404, serde_json::json!({"error": {"code": 404, "message": "File Not Found"}})),
+    }
+}
+
+pub struct FakeAdapter {
+    pub library: Library,
+    pub name: String,
+    pub messages: bool,
+    pub load_ms: u64,
+    pub exit_after_ms: Option<u64>,
+    /// The engine waits this long before answering any POST.
+    pub slow_ms: u64,
+    /// Stream chat completions one word every this many milliseconds.
+    pub token_ms: u64,
+    /// Present itself as llama.cpp and print its milestone log lines (for the loading progress).
+    pub llama: bool,
+    /// A chat stream dies with an error after the first words.
+    pub break_stream: bool,
+    /// Report this engine id instead of Strata (or llama.cpp when `llama` is set), to meet an engine's own rules.
+    pub engine: Option<EngineId>,
+    /// The build the plan reports (the resource check treats anything but `Cpu` as a start that needs the graphics card).
+    pub backend: Backend,
+    /// The devices the build's own backend lists (`--list-devices`); the binding to the probed card is decided from them.
+    /// `None`: the adapter binds nothing (as most engines do).
+    pub devices: Option<Vec<plinth_engines::devices::BackendDevice>>,
+}
+
+impl FakeAdapter {
+    pub fn new(library: &Library, name: &str) -> Self {
+        Self { library: library.clone(), name: name.into(), messages: true, load_ms: 0, exit_after_ms: None, slow_ms: 0, token_ms: 0, llama: false, break_stream: false, engine: None, backend: Backend::Cpu, devices: None }
+    }
+}
+
+pub fn dummy_model() -> ModelFiles {
+    ModelFiles { name: "dummy".into(), shards: vec![PathBuf::from("dummy.gguf")], total_bytes: 1, facts: Default::default(), companions: vec![] }
+}
+
+impl EngineAdapter for FakeAdapter {
+    fn gpu_binding(&self, _build: &InstalledBuild, hw: &HardwareFacts) -> GpuBinding {
+        self.devices.as_ref().map_or(GpuBinding::Unneeded, |d| plinth_engines::devices::bind_cuda(d, hw))
+    }
+    fn id(&self) -> EngineId {
+        if let Some(e) = self.engine {
+            return e;
+        }
+        if self.llama {
+            EngineId::LlamaCpp
+        } else {
+            EngineId::Strata
+        }
+    }
+    fn probe_support(&self, _: &HardwareFacts) -> Support {
+        Support { level: SupportLevel::Works, reasons: vec![] }
+    }
+    fn discover_existing(&self) -> Vec<FoundBuild> {
+        vec![]
+    }
+    fn recommend_build(&self, _: &HardwareFacts) -> Option<BuildRef> {
+        None
+    }
+    fn install(&self, _: &BuildRef, _: &dyn Progress) -> Result<InstalledBuild> {
+        Err(Error::Unsupported("fake".into()))
+    }
+    fn import(&self, _: &FoundBuild, _: &dyn Progress) -> Result<InstalledBuild> {
+        Err(Error::Unsupported("fake".into()))
+    }
+    fn installed(&self) -> Vec<InstalledBuild> {
+        vec![]
+    }
+    fn presets(&self) -> Vec<Preset> {
+        vec![Preset { id: PresetId::Balanced, label: "Balanced".into(), summary: String::new() }]
+    }
+    fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
+        let exe = std::env::current_exe().unwrap();
+        Ok(PrepPlan {
+            engine: self.id(),
+            model: model.clone(),
+            options: opts.clone(),
+            build: InstalledBuild {
+                build: BuildRef { engine: self.id(), version: "fake".into(), backend: self.backend },
+                root: exe.parent().unwrap().to_path_buf(),
+                bin_dir: exe.parent().unwrap().to_path_buf(),
+                server_exe: exe,
+                mode: InstallMode::Referenced,
+                commit: None,
+                components: Default::default(),
+            },
+            steps: vec!["use the fake engine".into()],
+            extra_disk_bytes: 0,
+            warnings: vec![],
+            derived: None,
+        })
+    }
+    fn prepare(&self, plan: &PrepPlan, _: &dyn Progress) -> Result<Prepared> {
+        Ok(Prepared {
+            engine: self.id(),
+            model: plan.model.clone(),
+            options: plan.options.clone(),
+            build: plan.build.clone(),
+            port: supervisor::free_port().unwrap(),
+            fingerprint: "fake".into(),
+            artifacts: Default::default(),
+        })
+    }
+    fn launch_spec(&self, p: &Prepared, _: &Preset, _: &HardwareFacts) -> LaunchSpec {
+        let mut env: BTreeMap<String, String> = BTreeMap::new();
+        env.insert("PLINTH_FAKE_PORT".into(), p.port.to_string());
+        env.insert("PLINTH_FAKE_NAME".into(), self.name.clone());
+        env.insert("PLINTH_FAKE_MESSAGES".into(), if self.messages { "1" } else { "0" }.into());
+        env.insert("PLINTH_FAKE_LOAD_MS".into(), self.load_ms.to_string());
+        if self.llama {
+            env.insert("PLINTH_FAKE_LLAMA_LOG".into(), "1".into());
+        }
+        if self.token_ms > 0 {
+            env.insert("PLINTH_FAKE_TOKEN_MS".into(), self.token_ms.to_string());
+        }
+        if self.slow_ms > 0 {
+            env.insert("PLINTH_FAKE_SLOW_MS".into(), self.slow_ms.to_string());
+        }
+        if self.break_stream {
+            env.insert("PLINTH_FAKE_BREAK_STREAM".into(), "1".into());
+        }
+        if let Some(ms) = self.exit_after_ms {
+            env.insert("PLINTH_FAKE_EXIT_AFTER_MS".into(), ms.to_string());
+        }
+        LaunchSpec {
+            engine: self.id(),
+            command: p.build.server_exe.clone(),
+            args: vec!["--exact".into(), FAKE_TEST.into(), "--ignored".into(), "--nocapture".into(), "--test-threads=1".into()],
+            env,
+            cwd: self.library.root().to_path_buf(),
+            endpoint: Endpoint { port: p.port, health_path: "/health".into(), alias: self.name.clone() },
+            files: vec![],
+        }
+    }
+}

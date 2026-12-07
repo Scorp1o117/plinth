@@ -1,0 +1,846 @@
+//! Remote access (release plan item 9): the switch, the keys, this PC's LAN addresses and the Windows Firewall.
+//!
+//! Off by default. Turning it on needs `confirm: true` (the UI shows who can reach the PC first), generates the access
+//! key, and moves the gateway to `0.0.0.0` with `Gateway::rebind`: the listener and the keys change, the engine process
+//! and the loaded model stay as they are. Only when `rebind` fails and no model is running or starting is the gateway built
+//! again the old way (`restart_gateway`); with a model running the error is returned and nothing is stopped. Keys leave this
+//! module only through `remote_keys`, never through logs, `settings_get` or the diagnostics zip.
+use super::{
+    engine,
+    errors::{err, with_cause},
+    state::{App, Slot},
+};
+use plinth_core::msg::Code;
+use plinth_engines::{
+    gateway::{security::SecurityConfig, Gateway, GatewayConfig},
+    host::EngineHost,
+    net::{self, FirewallCommand},
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{net::{IpAddr, SocketAddr}, sync::Arc};
+use tauri::{AppHandle, State};
+
+type A<'a> = State<'a, Arc<App>>;
+type R<T> = Result<T, String>;
+
+fn needs_confirm() -> String {
+    err(Code::RemoteNeedsConfirm, &[])
+}
+
+/// The settings to run with at start. "Remote access is on" is accepted from the file only when it is confirmed: the record that
+/// [`SettingsStore::save`] writes and flushes after a save of an enabled state worked, and withdraws before every save (see
+/// [`SettingsStore::remote_confirmed`]). A file that says "on" without it (the save that turned it off failed and its withdrawal could
+/// not be written either, the app ended in the middle of a change, the record is damaged, or this file comes from a version that
+/// kept no record) starts closed, and the user turns remote access on again in that session. The closed settings are saved right
+/// away when that works, so the file stops saying "on". Returns the settings and what was done, for the log.
+pub(crate) fn settings_for_start(store: &plinth_runtime::SettingsStore, loaded: plinth_runtime::Settings) -> (plinth_runtime::Settings, Option<String>) {
+    if !loaded.remote.enabled || store.remote_confirmed() {
+        return (loaded, None);
+    }
+    let c = closed(&loaded);
+    let note = match store.save(&c) {
+        Ok(()) => "The settings said remote access was on, but nothing confirms it was saved that way. Remote access was closed at start and the file now says so; turn it on again if you want it".to_string(),
+        Err(e) => format!("The settings said remote access was on, but nothing confirms it was saved that way, and the file cannot be written ({e}). Remote access stays closed for this run"),
+    };
+    (c, Some(note))
+}
+
+/// What the gateway should listen on, from the settings: the remote address when remote access is on and has a key,
+/// otherwise this PC only.
+pub fn gateway_config(s: &plinth_runtime::Settings) -> Result<GatewayConfig, String> {
+    if s.remote.enabled {
+        GatewayConfig::from_settings(s).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))
+    } else {
+        Ok(GatewayConfig { listen: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), s.gateway_port), ..GatewayConfig::default() })
+    }
+}
+
+fn addr_json(a: &net::LanAddress) -> Value {
+    json!({ "ip": a.ip.to_string(), "adapter": a.adapter, "description": a.description, "recommended": a.recommended(), "default_route": a.default_route, "virtual": a.likely_virtual, "link_local": a.link_local })
+}
+
+/// Everything the settings page shows, without a key.
+pub async fn status(app: &Arc<App>) -> Value {
+    let s = app.settings();
+    let r = &s.remote;
+    let port = s.gateway_port;
+    let addrs = tokio::task::spawn_blocking(net::lan_ipv4_addresses).await.unwrap_or_default();
+    // (address, the engine host is up, the accept loop runs, other devices are being refused)
+    let (bound, host_up, listening, refused) = {
+        let g = app.slot.lock().await;
+        match &*g {
+            Slot::Host(h) => (Some(h.gateway.addr().to_string()), true, h.gateway.is_listening(), h.gateway.remote_refused()),
+            Slot::Pending(gw) => (Some(gw.addr().to_string()), false, gw.is_listening(), gw.remote_refused()),
+            _ => (None, false, false, false),
+        }
+    };
+    let shown: Vec<&net::LanAddress> = addrs.iter().filter(|a| a.recommended()).collect();
+    let urls: Vec<String> = net::base_urls(&shown.iter().map(|a| (*a).clone()).collect::<Vec<_>>(), port);
+    json!({
+        "enabled": r.enabled,
+        "management_remote": r.management_remote && r.enabled,
+        "listen": r.listen,
+        "port": port,
+        "bound": bound,
+        // What is really reachable: true only when the gateway listens beyond this PC and does not refuse other devices. It can
+        // differ from `enabled` when a change could not be saved, or the gateway could not be moved, and it was closed.
+        "live_remote": listening && !refused && bound.as_deref().and_then(|b| b.parse::<SocketAddr>().ok()).is_some_and(|a| !a.ip().is_loopback()),
+        // The accept loop is running at all (false: the unified API is closed until the next successful switch or restart).
+        "listening": listening,
+        "remote_refused": refused,
+        // Remote access comes back after a restart only when "on" is confirmed in the settings folder. False while it is on means
+        // the confirmation could not be written: it works for this session and has to be turned on again after a restart.
+        "survives_restart": r.enabled && app.store.remote_confirmed(),
+        "host_up": host_up,
+        "has_access_key": r.access_key.is_some(),
+        "has_management_key": r.management_key.is_some(),
+        "addresses": addrs.iter().map(addr_json).collect::<Vec<_>>(),
+        "urls": urls,
+        "loopback_url": format!("http://127.0.0.1:{port}/v1"),
+    })
+}
+
+#[tauri::command]
+pub async fn remote_status(app: A<'_>) -> R<Value> {
+    Ok(status(app.inner()).await)
+}
+
+/// The keys, on request. Only while remote access is on.
+#[tauri::command]
+pub fn remote_keys(app: A<'_>) -> R<Value> {
+    let s = app.settings();
+    if !s.remote.enabled {
+        return Ok(json!({ "access_key": null, "management_key": null }));
+    }
+    Ok(json!({ "access_key": s.remote.access_key, "management_key": if s.remote.management_remote { s.remote.management_key.clone() } else { None } }))
+}
+
+fn with_gateway<T>(slot: &Slot, f: impl FnOnce(&Gateway) -> T) -> Option<T> {
+    match slot {
+        Slot::Host(h) => Some(f(&h.gateway)),
+        Slot::Pending(g) => Some(f(g)),
+        _ => None,
+    }
+}
+
+/// The settings of a gateway that is closed: this PC only, no remote management. Keys stay (they are not exposed).
+pub(crate) fn closed(s: &plinth_runtime::Settings) -> plinth_runtime::Settings {
+    let mut c = s.clone();
+    c.remote.enabled = false;
+    c.remote.management_remote = false;
+    c.remote.listen = plinth_runtime::settings::DEFAULT_REMOTE_LISTEN.into();
+    c
+}
+
+/// Runs `f` on the gateway if there is one (the engine host's or the one waiting for it).
+async fn with_slot_gateway(slot: &tokio::sync::Mutex<Slot>, f: impl FnOnce(&Gateway)) {
+    let g = slot.lock().await;
+    let _ = with_gateway(&g, f);
+}
+
+/// Saves `s` and publishes it as the current settings. If the save fails, in this order: every request from another device
+/// is refused at once, the gateway is moved back to this PC only, and when that move fails too the gateway is closed (it
+/// never returns to the remote address it had). The published settings say "closed" in every case, so the page shows what is
+/// really reachable. The save withdraws the record that confirms "remote access is on" before it writes and gives it back only
+/// after a good write of an enabled state, so a failed save also decides the next start: the file may still say "on", and the start
+/// then finds no confirmation and starts closed (see [`settings_for_start`]). The caller holds `App::settings_gate` from reading the settings until this returns. `Err`
+/// carries the save error and whether closing worked.
+pub(crate) async fn save_or_close(
+    store: &plinth_runtime::SettingsStore,
+    published: &std::sync::Mutex<plinth_runtime::Settings>,
+    slot: &tokio::sync::Mutex<Slot>,
+    s: plinth_runtime::Settings,
+) -> Result<(), (plinth_runtime::Error, Result<(), String>)> {
+    super::diag::track_secrets(&s);
+    // If the withdrawal of the confirmation cannot be written down, the save counts as failed (it does not go ahead).
+    match store.save(&s) {
+        Ok(()) => {
+            *published.lock().unwrap() = s;
+            Ok(())
+        }
+        Err(e) => {
+            with_slot_gateway(slot, |gw| gw.refuse_remote()).await;
+            let c = closed(&s);
+            let closing = rebind_slot(slot, &c).await;
+            if closing.is_err() {
+                with_slot_gateway(slot, |gw| gw.close_listener()).await;
+            }
+            *published.lock().unwrap() = c;
+            Err((e, closing))
+        }
+    }
+}
+
+/// The text of a failed [`save_or_close`].
+fn save_failed((e, closing): (plinth_runtime::Error, Result<(), String>)) -> String {
+    let base = super::errors::from_runtime(&e).plain();
+    match closing {
+        Ok(()) => base,
+        Err(why) => format!("{base} ({why})"),
+    }
+}
+
+/// Makes the new keys and flags live on the running gateway and writes them to `settings.json`. The caller holds the gate.
+async fn apply_security(app: &Arc<App>, s: plinth_runtime::Settings) -> R<()> {
+    let sec = SecurityConfig::from_settings(&s.remote).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))?;
+    {
+        let g = app.slot.lock().await;
+        match with_gateway(&g, |gw| gw.set_security(sec)) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))])),
+            None => return Err(err(Code::RemoteGatewayDown, &[])),
+        }
+    }
+    save_or_close(&app.store, &app.settings, &app.slot, s).await.map_err(save_failed)
+}
+
+/// Builds the engine host (and with it the metrics sampler) again around a gateway that was just started.
+async fn host_again(app: &Arc<App>, handle: &AppHandle) {
+    if app.settings().active_library.is_some() {
+        let root = app.library_root().await;
+        let _ = engine::ensure_host(app, handle, &root).await;
+    }
+}
+
+/// Stops the gateway, starts another one with `s`'s address and keys, and puts the engine host back around it. A
+/// running model is stopped first (the engine host that owns it goes away with the old gateway). If the new gateway
+/// cannot be bound, the old settings' gateway is started again and the reason is returned.
+async fn restart_gateway(app: &Arc<App>, handle: &AppHandle, s: &plinth_runtime::Settings) -> R<()> {
+    let st = app.instance.lock().unwrap().state;
+    if st == "starting" || st == "stopping" {
+        return Err(err(Code::RemoteModelBusy, &[]));
+    }
+    if st == "running" || st == "error" {
+        engine::stop_instance(app, handle).await;
+    }
+    let want = gateway_config(s)?;
+    {
+        let mut g = app.slot.lock().await;
+        match std::mem::replace(&mut *g, Slot::Empty) {
+            Slot::Host(h) => match Arc::try_unwrap(h) {
+                Ok(host) => {
+                    let _ = host.stop().await;
+                    host.metrics.shutdown();
+                    let EngineHost { gateway, .. } = host;
+                    gateway.shutdown().await;
+                }
+                Err(h) => {
+                    *g = Slot::Host(h);
+                    return Err(err(Code::RemoteEngineBusy, &[]));
+                }
+            },
+            Slot::Pending(gw) => gw.shutdown().await,
+            other => *g = other,
+        }
+        // Windows frees the port a moment after the listener is dropped.
+        let mut last = None;
+        for _ in 0..10 {
+            match Gateway::start(want.clone()).await {
+                Ok(gw) => {
+                    *g = Slot::Pending(gw);
+                    last = None;
+                    break;
+                }
+                Err(e) => {
+                    last = Some(e.to_string());
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+        }
+        if let Some(why) = last {
+            // Back to this PC only, never to a remote address the old settings had: the change that failed may be a
+            // switch off, and a gateway that cannot be moved must not come back open to the network.
+            let back = gateway_config(&closed(&app.settings())).unwrap_or_default();
+            *g = match Gateway::start(back).await {
+                Ok(gw) => Slot::Pending(gw),
+                Err(_) => Slot::Failed,
+            };
+            drop(g);
+            host_again(app, handle).await;
+            let port = s.gateway_port;
+            return Err(bind_error(&why, port));
+        }
+    }
+    host_again(app, handle).await;
+    Ok(())
+}
+
+/// A bind failure as a code: the port is taken, or something else.
+fn bind_error(why: &str, port: u16) -> String {
+    if why.contains("10048") || why.to_ascii_lowercase().contains("in use") || why.contains("another program") || why.contains("Only one usage") {
+        err(Code::RemotePortTaken, &[("port", json!(port))])
+    } else {
+        err(Code::RemoteOpenFailed, &[("detail", json!(why))])
+    }
+}
+
+/// Moves the running gateway to the address and keys of `s`. The engine process is not touched.
+async fn rebind_gateway(app: &Arc<App>, s: &plinth_runtime::Settings) -> R<()> {
+    rebind_slot(&app.slot, s).await
+}
+
+async fn rebind_slot(slot: &tokio::sync::Mutex<Slot>, s: &plinth_runtime::Settings) -> R<()> {
+    let want = gateway_config(s)?;
+    let g = slot.lock().await;
+    let res = match &*g {
+        Slot::Host(h) => h.gateway.rebind(want.listen, want.security.clone()).await,
+        Slot::Pending(gw) => gw.rebind(want.listen, want.security.clone()).await,
+        _ => return Err(err(Code::RemoteGatewayNotOpen, &[])),
+    };
+    res.map(|_| ()).map_err(|e| bind_error(&e.to_string(), s.gateway_port))
+}
+
+/// Switches remote access on or off for the running app. A loaded model keeps running. If the rebind fails and nothing is
+/// running, the gateway is built again the old way; if a model is running, the error is returned and nothing is stopped.
+async fn apply_remote(app: &Arc<App>, handle: &AppHandle, s: &plinth_runtime::Settings) -> R<()> {
+    let why = match rebind_gateway(app, s).await {
+        Ok(()) => return Ok(()),
+        Err(why) => why,
+    };
+    let st = app.instance.lock().unwrap().state;
+    if matches!(st, "running" | "starting" | "stopping") {
+        app.log(handle, "warn", "gateway", format!("Could not switch remote access: {why}. The model was not stopped"));
+        return Err(with_cause(Code::RemoteModelKept, &why));
+    }
+    app.log(handle, "warn", "gateway", format!("Switching in place did not work ({why}). Opening the unified API again"));
+    restart_gateway(app, handle, s).await
+}
+#[derive(Deserialize)]
+pub struct ConfirmReq {
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// Turn remote access on: generate the key the first time, open the gateway to the local network.
+#[tauri::command]
+pub async fn remote_enable(handle: AppHandle, app: A<'_>, req: ConfirmReq) -> R<Value> {
+    if !req.confirm {
+        return Err(needs_confirm());
+    }
+    let app = app.inner();
+    let gate = app.settings_gate.lock().await;
+    let mut s = app.settings();
+    if s.remote.enabled {
+        drop(gate);
+        return Ok(status(app).await);
+    }
+    let generated = s.enable_remote(Some(IpAddr::from([0, 0, 0, 0]))).map_err(|e| super::errors::from_runtime(&e).plain())?;
+    apply_remote(app, &handle, &s).await?;
+    if let Err(f) = save_or_close(&app.store, &app.settings, &app.slot, s).await {
+        app.log(&handle, "error", "gateway", "The remote-access setting could not be saved, so the unified API was closed to this computer only");
+        return Err(save_failed(f));
+    }
+    drop(gate);
+    app.log(&handle, "info", "gateway", "Remote access is on: devices on the local network can use the unified API with the access key");
+    if !app.store.remote_confirmed() {
+        app.log(&handle, "warn", "gateway", "Remote access is on for this session, but the confirmation could not be written to the settings folder, so it will be off after a restart");
+    }
+    let mut out = status(app).await;
+    out["key_generated"] = json!(generated);
+    Ok(out)
+}
+
+/// Turn remote access off: this PC only again. Remote management goes off with it.
+#[tauri::command]
+pub async fn remote_disable(handle: AppHandle, app: A<'_>) -> R<Value> {
+    let app = app.inner();
+    let gate = app.settings_gate.lock().await;
+    let mut s = app.settings();
+    if !s.remote.enabled {
+        drop(gate);
+        return Ok(status(app).await);
+    }
+    s.remote.enabled = false;
+    s.remote.management_remote = false;
+    s.remote.listen = plinth_runtime::settings::DEFAULT_REMOTE_LISTEN.into();
+    // The revoke comes first and does not depend on anything else working: other devices are refused from now on, then the off
+    // state is written down (on failure `save_or_close` also moves the gateway or closes it), and only then is the gateway moved.
+    // A failed move keeps the refusal, so no outcome leaves the gateway open for what the user turned off.
+    with_slot_gateway(&app.slot, |gw| gw.refuse_remote()).await;
+    if let Err(f) = save_or_close(&app.store, &app.settings, &app.slot, s.clone()).await {
+        app.log(&handle, "error", "gateway", "The remote-access setting could not be saved. Other devices are refused and the unified API is closed to this computer only; the next start also starts closed");
+        return Err(save_failed(f));
+    }
+    if let Err(why) = apply_remote(app, &handle, &s).await {
+        app.log(&handle, "warn", "gateway", "Remote access is off in the settings, but the gateway could not be moved to this computer only. Other devices stay refused");
+        return Err(why);
+    }
+    drop(gate);
+    app.log(&handle, "info", "gateway", "Remote access is off: the unified API is open to this computer only");
+    Ok(status(app).await)
+}
+
+#[derive(Deserialize)]
+pub struct MgmtReq {
+    enabled: bool,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// Remote management (load, switch and stop models from another device) has its own switch and its own key.
+#[tauri::command]
+pub async fn remote_management(handle: AppHandle, app: A<'_>, req: MgmtReq) -> R<Value> {
+    let app = app.inner();
+    let gate = app.settings_gate.lock().await;
+    let mut s = app.settings();
+    if !s.remote.enabled {
+        return Err(err(Code::RemoteTurnOnFirst, &[]));
+    }
+    if req.enabled && !req.confirm {
+        return Err(needs_confirm());
+    }
+    s.remote.management_remote = req.enabled;
+    s.remote.ensure_keys().map_err(|e| super::errors::from_runtime(&e).plain())?;
+    apply_security(app, s).await?;
+    drop(gate);
+    app.log(&handle, "info", "gateway", if req.enabled { "Other devices may now load, switch and stop models" } else { "Model management from other devices is off" });
+    Ok(status(app).await)
+}
+
+#[derive(Deserialize)]
+pub struct RotateReq {
+    /// `access` or `management`
+    which: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[tauri::command]
+pub async fn remote_regenerate(handle: AppHandle, app: A<'_>, req: RotateReq) -> R<Value> {
+    if !req.confirm {
+        return Err(needs_confirm());
+    }
+    let app = app.inner();
+    let gate = app.settings_gate.lock().await;
+    let mut s = app.settings();
+    if !s.remote.enabled {
+        return Err(err(Code::RemoteTurnOnFirst, &[]));
+    }
+    match req.which.as_str() {
+        "access" => {
+            s.remote.rotate_access_key().map_err(|e| super::errors::from_runtime(&e).plain())?;
+        }
+        "management" => {
+            if !s.remote.management_remote {
+                return Err(err(Code::RemoteMgmtTurnOnFirst, &[]));
+            }
+            s.remote.rotate_management_key().map_err(|e| super::errors::from_runtime(&e).plain())?;
+        }
+        _ => return Err(err(Code::RemoteUnknownKey, &[])),
+    }
+    apply_security(app, s).await?;
+    drop(gate);
+    app.log(&handle, "info", "gateway", if req.which == "access" { "The access key was regenerated and the old one stopped working" } else { "The management key was regenerated and the old one stopped working" });
+    Ok(status(app).await)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows Firewall
+
+fn exe() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok()
+}
+
+fn firewall_json(f: &net::FirewallStatus) -> Value {
+    json!({
+        "checked": f.checked,
+        "rule_exists": f.rule_exists,
+        "port": f.port,
+        "rules": f.matching_rules.iter().map(|r| json!({ "name": r.name, "profile": r.profile })).collect::<Vec<_>>(),
+        "command": f.add_rule.command_line,
+        "rule_name": f.add_rule.rule_name,
+    })
+}
+
+/// Reads the firewall (read only, a second or two).
+#[tauri::command]
+pub async fn firewall_check(app: A<'_>) -> R<Value> {
+    let port = app.settings().gateway_port;
+    let f = tokio::task::spawn_blocking(move || net::check_firewall(port, exe().as_deref())).await.map_err(|e| e.to_string())?;
+    Ok(firewall_json(&f))
+}
+
+/// The one-line argument string netsh gets: the command line without the program name.
+fn netsh_arguments(c: &FirewallCommand) -> String {
+    c.command_line.strip_prefix("netsh ").unwrap_or(&c.command_line).to_string()
+}
+
+/// PowerShell that runs `netsh` elevated (Windows asks for permission) and ends with netsh's exit code.
+fn elevated_script(c: &FirewallCommand) -> String {
+    let args = netsh_arguments(c).replace('\'', "''");
+    format!("$ErrorActionPreference='Stop'; try {{ $p = Start-Process -FilePath 'netsh' -ArgumentList '{args}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1223 }}")
+}
+
+/// Adds the firewall rule for the gateway port. Asks Windows for administrator permission (the UAC prompt); the UI shows
+/// the exact command and asks once more before this runs.
+#[tauri::command]
+pub async fn firewall_open(handle: AppHandle, app: A<'_>, req: ConfirmReq) -> R<Value> {
+    if !req.confirm {
+        return Err(needs_confirm());
+    }
+    let app = app.inner();
+    let port = app.settings().gateway_port;
+    let cmd = net::firewall_add_rule_command(port, net::FirewallProfile::Private, exe().as_deref());
+    let script = elevated_script(&cmd);
+    app.log(&handle, "info", "gateway", format!("Asking for administrator rights to add a firewall rule: {}", cmd.command_line));
+    let out = tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]).creation_flags(0x0800_0000).output()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = script;
+            Err::<std::process::Output, _>(std::io::Error::other("only on Windows"))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| err(Code::FirewallRunFailed, &[("detail", json!(e.to_string()))]))?;
+    if !out.status.success() {
+        let code = out.status.code().unwrap_or(-1);
+        app.log(&handle, "warn", "gateway", format!("The firewall rule was not added (exit code {code})"));
+        return Err(if code == 1223 { err(Code::FirewallNoAdmin, &[]) } else { err(Code::FirewallNetshFailed, &[("code", json!(code))]) });
+    }
+    app.log(&handle, "info", "gateway", "The firewall rule was added (open only to the local subnet on private networks)");
+    let p = port;
+    let f = tokio::task::spawn_blocking(move || net::check_firewall(p, exe().as_deref())).await.map_err(|e| e.to_string())?;
+    Ok(firewall_json(&f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_elevated_command_is_exactly_the_built_netsh_command() {
+        let c = net::firewall_add_rule_command(17870, net::FirewallProfile::Private, Some(std::path::Path::new(r"D:\a b\it's\plinth.exe")));
+        let args = netsh_arguments(&c);
+        assert!(args.starts_with("advfirewall firewall add rule name=\"Plinth gateway TCP 17870\""), "{args}");
+        assert!(args.contains("localport=17870 profile=private remoteip=localsubnet program=\"D:\\a b\\it's\\plinth.exe\""), "{args}");
+        let s = elevated_script(&c);
+        assert!(s.contains("-Verb RunAs") && s.contains("it''s"), "{s}");
+    }
+
+    #[tokio::test]
+    async fn rebind_turns_remote_on_and_off_on_the_same_gateway() {
+        let gw = Gateway::start(GatewayConfig { listen: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 0), ..GatewayConfig::default() }).await.unwrap();
+        let mut s = plinth_runtime::Settings::default();
+        s.enable_remote(Some(IpAddr::from([0, 0, 0, 0]))).unwrap();
+        let mut want = gateway_config(&s).unwrap();
+        want.listen.set_port(0);
+        let on = gw.rebind(want.listen, want.security.clone()).await.unwrap();
+        assert!(on.ip().is_unspecified());
+        let off = gw.rebind(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 0), SecurityConfig::default()).await.unwrap();
+        assert!(off.ip().is_loopback() && gw.addr() == off);
+        gw.shutdown().await;
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// A gateway that is open to the network, a settings path that cannot be written, and the open settings.
+    async fn open_gateway_and_settings() -> (tokio::sync::Mutex<Slot>, plinth_runtime::Settings) {
+        let mut s = plinth_runtime::Settings::default();
+        s.gateway_port = free_port();
+        s.enable_remote(Some(IpAddr::from([0, 0, 0, 0]))).unwrap();
+        let open = gateway_config(&s).unwrap();
+        let gw = Gateway::start(GatewayConfig { listen: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), s.gateway_port), ..GatewayConfig::default() }).await.unwrap();
+        gw.rebind(open.listen, open.security.clone()).await.unwrap();
+        assert!(gw.addr().ip().is_unspecified());
+        (tokio::sync::Mutex::new(Slot::Pending(gw)), s)
+    }
+
+    async fn shutdown_slot(slot: tokio::sync::Mutex<Slot>) {
+        if let Slot::Pending(g) = slot.into_inner() {
+            g.shutdown().await;
+        }
+    }
+
+    async fn bound(slot: &tokio::sync::Mutex<Slot>) -> SocketAddr {
+        match &*slot.lock().await {
+            Slot::Pending(g) => g.addr(),
+            _ => panic!("no gateway"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_closes_the_gateway_and_publishes_the_closed_state() {
+        let (slot, open) = open_gateway_and_settings().await;
+        let dir = tempfile::tempdir().unwrap();
+        // The parent of the settings file is a regular file, so the save cannot succeed.
+        let blocker = dir.path().join("not-a-folder");
+        std::fs::write(&blocker, b"x").unwrap();
+        let store = plinth_runtime::SettingsStore::at(blocker.join("settings.json"));
+        let published = std::sync::Mutex::new(plinth_runtime::Settings::default());
+
+        let r = save_or_close(&store, &published, &slot, open.clone()).await;
+        let (err, closing) = r.expect_err("the save must fail");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(closing, Ok(()), "closing the gateway worked");
+        // The gateway listens on this PC only and the published settings say the same.
+        let a = bound(&slot).await;
+        assert!(a.ip().is_loopback() && a.port() == open.gateway_port, "{a}");
+        let p = published.lock().unwrap().clone();
+        assert!(!p.remote.enabled && !p.remote.management_remote && p.remote.listen == "127.0.0.1");
+        // A closed gateway does not serve a request without the key from outside: the security is the closed default.
+        shutdown_slot(slot).await;
+    }
+
+    #[tokio::test]
+    async fn save_fails_and_the_move_to_this_pc_fails_too_the_gateway_is_closed_and_never_the_old_remote_address() {
+        let (slot, open) = open_gateway_and_settings().await;
+        let port = open.gateway_port;
+        // the settings cannot be written ...
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-folder");
+        std::fs::write(&blocker, b"x").unwrap();
+        let store = plinth_runtime::SettingsStore::at(blocker.join("settings.json"));
+        // ... and this PC's address cannot be bound for the move (simulated), while the wide one could be bound again
+        with_slot_gateway(&slot, |gw| gw.fail_binding_for_tests(Some(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), port)))).await;
+        let published = std::sync::Mutex::new(plinth_runtime::Settings::default());
+
+        let (_, closing) = save_or_close(&store, &published, &slot, open.clone()).await.expect_err("the save must fail");
+        assert!(closing.is_err(), "the move failed");
+        {
+            let g = slot.lock().await;
+            let Slot::Pending(gw) = &*g else { panic!("no gateway") };
+            assert!(gw.remote_refused(), "other devices are refused");
+            assert!(!gw.is_listening(), "the gateway is closed");
+        }
+        // nothing answers on this PC or on the old remote address
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+        let p = published.lock().unwrap().clone();
+        assert!(!p.remote.enabled && !p.remote.management_remote, "the published settings say closed");
+        shutdown_slot(slot).await;
+    }
+
+    #[tokio::test]
+    async fn the_status_shows_what_is_live_not_only_what_is_switched_on() {
+        let (slot, open) = open_gateway_and_settings().await;
+        let live = |slot: &tokio::sync::Mutex<Slot>| {
+            let g = slot.try_lock().unwrap();
+            match &*g {
+                Slot::Pending(gw) => gw.is_listening() && !gw.remote_refused() && !gw.addr().ip().is_loopback(),
+                _ => false,
+            }
+        };
+        assert!(open.remote.enabled && live(&slot), "switched on and reachable");
+        with_slot_gateway(&slot, |gw| gw.refuse_remote()).await;
+        assert!(open.remote.enabled && !live(&slot), "switched on in the settings, but refused right now");
+        shutdown_slot(slot).await;
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    fn on_settings() -> plinth_runtime::Settings {
+        let mut on = plinth_runtime::Settings::default();
+        on.gateway_port = free_port();
+        on.enable_remote(Some(IpAddr::from([0, 0, 0, 0]))).unwrap();
+        on
+    }
+
+    #[test]
+    fn a_failed_save_of_the_off_switch_does_not_reopen_remote_access_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = plinth_runtime::SettingsStore::at(&path);
+        // the file says "on" and the save of that state is confirmed
+        let on = on_settings();
+        store.save(&on).unwrap();
+        assert!(store.remote_confirmed());
+        // a restart trusts it
+        let (same, note) = settings_for_start(&store, store.load().unwrap());
+        assert!(same.remote.enabled && note.is_none());
+
+        // the user turns it off; the file cannot be replaced (its temporary file name is taken by a folder)
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let (slot, published) = (tokio::sync::Mutex::new(Slot::Empty), std::sync::Mutex::new(on.clone()));
+        let (e, _) = rt().block_on(save_or_close(&store, &published, &slot, closed(&on))).expect_err("the save must fail");
+        assert!(!e.to_string().is_empty());
+        assert!(store.load().unwrap().remote.enabled, "the file still says on");
+        assert!(!store.remote_confirmed(), "the confirmation was withdrawn first");
+
+        // restart 1: the file cannot be written yet. Remote access starts closed anyway.
+        let (s1, note1) = settings_for_start(&store, store.load().unwrap());
+        assert!(!s1.remote.enabled && !s1.remote.management_remote);
+        assert!(gateway_config(&s1).unwrap().listen.ip().is_loopback());
+        assert!(note1.unwrap().contains("stays closed"));
+
+        // restart 2: the file can be written. The closed state is saved.
+        std::fs::remove_dir(&tmp).unwrap();
+        let (s2, note2) = settings_for_start(&store, store.load().unwrap());
+        assert!(!s2.remote.enabled && note2.is_some());
+        assert!(!store.load().unwrap().remote.enabled, "the file now says off");
+        let (s3, note3) = settings_for_start(&store, store.load().unwrap());
+        assert!(!s3.remote.enabled && note3.is_none(), "and later starts are normal");
+    }
+
+    #[test]
+    fn when_the_off_state_and_the_withdrawal_cannot_be_written_the_next_start_is_closed_and_remote_has_to_be_turned_on_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = plinth_runtime::SettingsStore::at(&path);
+        let on = on_settings();
+        store.save(&on).unwrap();
+        assert!(store.remote_confirmed());
+        // Nothing can be written or removed any more: the settings file cannot be replaced (a folder holds its temporary
+        // name), and the confirmation record cannot be removed or overwritten (a folder stands where it is, so no marker of
+        // any kind can be created there either).
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        let record = path.with_extension("json.remote-confirmed");
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        std::fs::write(record.join("keep"), b"x").unwrap();
+
+        let (slot, published) = (tokio::sync::Mutex::new(Slot::Empty), std::sync::Mutex::new(on.clone()));
+        let (e, _) = rt().block_on(save_or_close(&store, &published, &slot, closed(&on))).expect_err("neither the off state nor the withdrawal can be written");
+        assert!(!e.to_string().is_empty());
+        assert!(!published.lock().unwrap().remote.enabled, "this run is closed");
+        assert!(store.load().unwrap().remote.enabled, "the old file still says on");
+
+        // restart: it starts closed, and only a new, successful turn-on brings remote access back
+        let (s, note) = settings_for_start(&store, store.load().unwrap());
+        assert!(!s.remote.enabled && gateway_config(&s).unwrap().listen.ip().is_loopback());
+        assert!(note.unwrap().contains("stays closed"));
+        // the turn-on in this session: the obstacles are gone and the save is confirmed
+        std::fs::remove_dir_all(&record).unwrap();
+        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        store.save(&on).unwrap();
+        let (again, note) = settings_for_start(&store, store.load().unwrap());
+        assert!(again.remote.enabled && note.is_none());
+    }
+
+    /// Holds the file open for reading only: on Windows it can then be neither removed nor overwritten while it stays readable.
+    #[cfg(windows)]
+    fn pin(p: &std::path::Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(p).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_valid_old_confirmation_that_can_be_neither_removed_nor_overwritten_is_outdated_by_the_revoke_entry_and_the_restart_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let secrets = Arc::new(plinth_runtime::secrets::MemorySecrets::default());
+        let store = plinth_runtime::SettingsStore::at(&path).with_secrets(secrets.clone());
+        let on = on_settings();
+        store.save(&on).unwrap();
+        assert!(store.remote_confirmed());
+        // the confirmation is stuck (held by another program), and the settings file cannot be replaced either
+        let record = path.with_extension("json.remote-confirmed");
+        let held = pin(&record);
+        assert!(std::fs::remove_file(&record).is_err() && std::fs::write(&record, b"x").is_err());
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+
+        let (slot, published) = (tokio::sync::Mutex::new(Slot::Empty), std::sync::Mutex::new(on.clone()));
+        let (e, _) = rt().block_on(save_or_close(&store, &published, &slot, closed(&on))).expect_err("the off state cannot be written");
+        assert!(!matches!(e, plinth_runtime::Error::RemoteRevokeUnwritten(_)), "the revoke entry could be written: {e:?}");
+        assert!(!published.lock().unwrap().remote.enabled, "this run is closed");
+        assert!(store.load().unwrap().remote.enabled, "the file still says on");
+        // restart: the old record is still valid text, but the revoke entry is newer
+        let (s, note) = settings_for_start(&store, store.load().unwrap());
+        assert!(!s.remote.enabled && gateway_config(&s).unwrap().listen.ip().is_loopback());
+        assert!(note.unwrap().contains("stays closed"));
+        drop(held);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn with_no_way_to_write_the_off_state_withdraw_the_record_or_write_the_revoke_entry_this_run_is_closed_and_the_page_says_the_next_start_may_not_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let secrets = Arc::new(plinth_runtime::secrets::MemorySecrets::default());
+        let store = plinth_runtime::SettingsStore::at(&path).with_secrets(secrets.clone());
+        let on = on_settings();
+        store.save(&on).unwrap();
+        let record = path.with_extension("json.remote-confirmed");
+        let held = pin(&record);
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        secrets.fail_writes.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let rt = rt();
+        let (slot, published) = rt.block_on(async {
+            let (slot, open) = open_gateway_and_settings().await;
+            (slot, std::sync::Mutex::new(open))
+        });
+        let (e, closing) = rt.block_on(save_or_close(&store, &published, &slot, closed(&on))).expect_err("nothing can be written");
+        assert!(matches!(e, plinth_runtime::Error::RemoteRevokeUnwritten(_)), "{e:?}");
+        assert_eq!(closing, Ok(()), "this PC only for this run");
+        assert!(!published.lock().unwrap().remote.enabled, "the published settings say closed");
+        let a = rt.block_on(bound(&slot));
+        assert!(a.ip().is_loopback(), "{a}");
+        // the page says plainly that the next start may not be closed
+        let said = save_failed((e, closing));
+        let said_en = super::super::errors::from_runtime(&plinth_runtime::Error::RemoteRevokeUnwritten("x".into())).english();
+        assert!(said_en.contains("next start") && !said.is_empty(), "{said} / {said_en}");
+        rt.block_on(shutdown_slot(slot));
+        drop(held);
+    }
+    #[test]
+    fn a_file_that_says_on_without_a_confirmation_starts_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = plinth_runtime::SettingsStore::at(&path);
+        let on = on_settings();
+        store.save(&on).unwrap();
+        // the record is gone (a file from a version that kept none, or deleted), or damaged
+        let record = path.with_extension("json.remote-confirmed");
+        std::fs::write(&record, b"revoked\n").unwrap();
+        assert!(!store.remote_confirmed());
+        let (s, note) = settings_for_start(&store, store.load().unwrap());
+        assert!(!s.remote.enabled && note.is_some());
+        assert!(!store.load().unwrap().remote.enabled);
+        // a file that says off needs nothing
+        let (s, note) = settings_for_start(&store, store.load().unwrap());
+        assert!(!s.remote.enabled && note.is_none());
+    }
+    #[tokio::test]
+    async fn a_good_save_keeps_the_gateway_open_and_publishes_the_new_settings() {
+        let (slot, open) = open_gateway_and_settings().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = plinth_runtime::SettingsStore::at(dir.path().join("settings.json"));
+        let published = std::sync::Mutex::new(plinth_runtime::Settings::default());
+        save_or_close(&store, &published, &slot, open.clone()).await.map_err(|e| e.0.to_string()).unwrap();
+        assert!(bound(&slot).await.ip().is_unspecified());
+        assert!(published.lock().unwrap().remote.enabled);
+        assert!(store.load().unwrap().remote.enabled);
+        assert!(store.remote_confirmed(), "a save of the on state that worked is confirmed");
+        shutdown_slot(slot).await;
+    }
+
+    #[test]
+    fn closed_settings_are_this_pc_only() {
+        let mut s = plinth_runtime::Settings::default();
+        s.enable_remote(Some(IpAddr::from([0, 0, 0, 0]))).unwrap();
+        s.remote.management_remote = true;
+        let c = closed(&s);
+        assert!(!c.remote.enabled && !c.remote.management_remote && c.remote.listen == "127.0.0.1");
+        let g = gateway_config(&c).unwrap();
+        assert!(g.listen.ip().is_loopback() && !g.security.remote);
+    }
+
+    #[test]
+    fn a_busy_port_is_said_plainly() {
+        assert!(bind_error("cannot listen on 0.0.0.0:17870: os error 10048 (is another program using this port?)", 17870).contains("remote_port_taken"));
+        assert!(bind_error("something else", 1).contains("remote_open_failed"));
+    }
+    #[test]
+    fn remote_off_listens_on_this_pc_only() {
+        let s = plinth_runtime::Settings::default();
+        let c = gateway_config(&s).unwrap();
+        assert!(c.listen.ip().is_loopback() && !c.security.remote);
+        let mut on = s.clone();
+        on.enable_remote(Some(IpAddr::from([0, 0, 0, 0]))).unwrap();
+        let c = gateway_config(&on).unwrap();
+        assert!(c.listen.ip().is_unspecified() && c.security.remote);
+    }
+}

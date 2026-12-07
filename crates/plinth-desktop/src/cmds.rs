@@ -1,0 +1,458 @@
+//! Tauri commands from ADR 0002 (plus `pick_folder`, `download_pause`, `chat_*`, listed in the README).
+//! Each takes at most one `req` object so the JS side passes `{ req: {...} }`.
+
+use crate::{
+    catalog::{self, ModelCard, ProbeReport, Verdict},
+    mock::{err, m as mj, mp, now_ms, volumes, LibEntry, LibFile, Mock, Plan, TaskCtl},
+    run,
+};
+use plinth_core::msg::Code;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{path::Path, sync::Arc};
+use tauri::{AppHandle, Emitter, State};
+
+type M<'a> = State<'a, Arc<Mock>>;
+type R<T> = Result<T, String>;
+
+fn nf(what: &str) -> String {
+    err(Code::HubNotFound, &[("what", json!(what))])
+}
+
+#[tauri::command]
+pub fn hardware_profile(m: M<'_>) -> Value {
+    let hw = m.hw();
+    json!({
+        "source": "mock",
+        "probe_ms": 412,
+        "cpu": { "name": "Intel Core i7", "cores": 14, "threads": 20 },
+        "ram": { "total_gb": 32.0, "free_gb": hw.ram_free_gb },
+        "gpus": [{ "name": "NVIDIA GeForce RTX 5070 Ti", "vendor": "nvidia", "vram_gb": hw.vram_gb, "driver": "581.15", "cuda_cc": "12.0" }],
+        "volumes": volumes(),
+        "os": "Windows 11"
+    })
+}
+
+#[derive(Deserialize)]
+pub struct SearchReq {
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    sort: String,
+}
+
+#[tauri::command]
+pub async fn hub_search(m: M<'_>, req: SearchReq) -> R<Vec<ModelCard>> {
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    let hw = m.hw();
+    if let Some(repo) = catalog::parse_repo(&req.query) {
+        return match catalog::card_for(&repo, hw) {
+            Some(c) => Ok(vec![c]),
+            None => Err(nf(&repo)),
+        };
+    }
+    let v = catalog::search(&req.query, &req.sort, hw);
+    if v.is_empty() {
+        return Err(nf(req.query.trim()));
+    }
+    Ok(v)
+}
+
+#[derive(Deserialize)]
+pub struct RepoReq {
+    repo: String,
+}
+
+#[tauri::command]
+pub async fn hub_probe(m: M<'_>, req: RepoReq) -> R<ProbeReport> {
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    catalog::probe(&req.repo, m.hw()).ok_or_else(|| nf(&req.repo))
+}
+
+#[derive(Deserialize)]
+pub struct CompatReq {
+    repo: String,
+    file: Option<String>,
+}
+
+#[tauri::command]
+pub fn hub_compat(m: M<'_>, req: CompatReq) -> R<Verdict> {
+    let c = catalog::card_for(&req.repo, m.hw()).ok_or_else(|| nf(&req.repo))?;
+    let f = req.file.and_then(|n| c.files.iter().find(|f| f.name == n)).unwrap_or(&c.files[c.recommended]);
+    Ok(f.verdict.clone())
+}
+
+#[derive(Deserialize)]
+pub struct TierReq {
+    vram_gb: Option<f64>,
+}
+
+#[tauri::command]
+pub fn catalog_starters(m: M<'_>, req: TierReq) -> Value {
+    let hw = m.hw();
+    let vram = req.vram_gb.unwrap_or(hw.vram_gb);
+    let (label, tier) = catalog::tier_label(vram);
+    let picks: Vec<Value> = catalog::starters(tier.max(vram.min(tier)), hw.ram_free_gb).into_iter().map(|(role, c)| json!({ "role": role, "card": c })).collect();
+    json!({ "tier": label, "tier_vram_gb": tier, "detected_vram_gb": hw.vram_gb, "picks": picks })
+}
+
+#[tauri::command]
+pub fn library_list(m: M<'_>) -> Vec<LibEntry> {
+    m.inner.lock().unwrap().library.clone()
+}
+
+#[derive(Deserialize)]
+pub struct ImportReq {
+    path: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+fn scan(dir: &Path, depth: u32, out: &mut Vec<(String, u64)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() && depth < 2 {
+            scan(&p, depth + 1, out);
+        } else if let Some(ext) = p.extension().and_then(|x| x.to_str()) {
+            if ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("safetensors") {
+                if let Ok(md) = e.metadata() {
+                    out.push((p.file_name().unwrap().to_string_lossy().into_owned(), md.len()));
+                }
+            }
+        }
+    }
+}
+
+/// Read-only scan. Nothing is moved, copied or rewritten in the user's folder.
+#[tauri::command]
+pub fn library_import_folder(m: M<'_>, req: ImportReq) -> R<Value> {
+    let p = Path::new(&req.path);
+    if !p.is_dir() {
+        return Err(err(Code::LibFolderMissing, &[("path", json!(req.path))]));
+    }
+    let mut files = vec![];
+    scan(p, 0, &mut files);
+    files.sort();
+    if files.is_empty() {
+        return Err(err(Code::LibNoWeights, &[]));
+    }
+    let total: f64 = files.iter().map(|f| f.1 as f64).sum::<f64>() / 1e9;
+    let root = m.inner.lock().unwrap().settings["library_root"].as_str().unwrap_or("").to_string();
+    let same_volume = !root.is_empty() && root[..1].eq_ignore_ascii_case(&req.path[..1.min(req.path.len())]);
+    let guess = files.iter().find_map(|f| {
+        let stem = f.0.to_lowercase();
+        catalog::all_cards(m.hw()).into_iter().find(|c| stem.contains(&c.name.to_lowercase().replace("-instruct", "")) ).map(|c| c.repo)
+    });
+    if req.confirm {
+        let mut g = m.inner.lock().unwrap();
+        let id = format!("lib-{}", g.library.len() + 1);
+        let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "imported-model".into());
+        let lf = files.iter().map(|f| LibFile { name: f.0.clone(), size_gb: f.1 as f64 / 1e9, hash_state: "unchecked" }).collect();
+        g.library.push(LibEntry { id, repo: guess.clone().unwrap_or_else(|| format!("local/{name}")), name, source: "import", path: req.path.clone(), files: lf, size_gb: total, added_ms: now_ms() });
+    }
+    Ok(json!({
+        "path": req.path, "added": req.confirm, "total_gb": total, "same_volume": same_volume, "guess_repo": guess,
+        "files": files.iter().map(|f| json!({ "name": f.0, "size_gb": f.1 as f64 / 1e9 })).collect::<Vec<_>>(),
+        "note": if same_volume { mj(Code::LibNoteSameDisk) } else { mj(Code::LibNoteOtherDisk) }
+    }))
+}
+
+#[tauri::command]
+pub async fn pick_folder(app: AppHandle) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog().file().set_title(crate::i18n::tr("dialog.pick_folder", &[])).blocking_pick_folder().map(|p| p.to_string())
+}
+
+#[derive(Deserialize)]
+pub struct PlanReq {
+    repo: String,
+    file: Option<String>,
+    engine: Option<String>,
+    library_root: Option<String>,
+}
+
+fn engine_label(id: &str) -> (&'static str, &'static str, u32, bool) {
+    // (name, build label, size MB, needs derived pack)
+    match id {
+        "llama_cpp" => ("llama.cpp", "llama.cpp b6421 (CUDA 12)", 41, false),
+        "strata" => ("Strata", "Strata 0.9.4", 380, true),
+        "polystrata" => ("PolyStrata", "PolyStrata 0.4.1", 310, false),
+        _ => ("Basalt", "Basalt 0.6.2", 220, true),
+    }
+}
+
+#[tauri::command]
+pub fn prepare_plan(m: M<'_>, req: PlanReq) -> R<Value> {
+    let c = catalog::card_for(&req.repo, m.hw()).ok_or_else(|| nf(&req.repo))?;
+    let f = req.file.as_ref().and_then(|n| c.files.iter().find(|f| &f.name == n)).unwrap_or(&c.files[c.recommended]).clone();
+    let engine = req.engine.clone().filter(|e| !e.is_empty()).unwrap_or_else(|| if f.verdict.engine.is_empty() { "llama_cpp".into() } else { f.verdict.engine.clone() });
+    if f.verdict.level == "unsupported" {
+        return Err(err(Code::PlanUnsupported, &[]));
+    }
+    let (g_lib, root) = {
+        let g = m.inner.lock().unwrap();
+        (g.library.clone(), req.library_root.clone().unwrap_or_else(|| g.settings["library_root"].as_str().unwrap_or("D:\\Plinth").to_string()))
+    };
+    let have = g_lib.iter().any(|l| l.repo == req.repo && l.files.iter().any(|x| x.name == f.name));
+    let n = f.split.max(1);
+    let downloads: Vec<Value> = (1..=n)
+        .map(|i| {
+            let name = if n > 1 { f.name.replacen("00001", &format!("{i:05}"), 1) } else { f.name.clone() };
+            json!({ "name": name, "size_gb": f.size_gb / n as f64, "reuse": have })
+        })
+        .collect();
+    let reuse_gb = if have { f.size_gb } else { 0.0 };
+    let download_gb = f.size_gb - reuse_gb;
+    let (ename, elabel, emb, needs_convert) = engine_label(&engine);
+    let installed = m.inner.lock().unwrap().engines_installed.contains(&engine);
+    let disk_needed = download_gb + if needs_convert { f.size_gb * 0.3 } else { 0.0 } + if installed { 0.0 } else { emb as f64 / 1024.0 };
+    let vols = volumes();
+    let letter = root.chars().next().unwrap_or('D').to_ascii_uppercase();
+    let mut free = vols.iter().find(|v| v["mount"].as_str().map(|s| s.starts_with(letter)).unwrap_or(false)).and_then(|v| v["free_gb"].as_f64()).unwrap_or(100.0);
+    if m.fail_mode() == "space" {
+        free = 2.0;
+    }
+    let mut problems: Vec<Value> = vec![];
+    if free < disk_needed * 1.05 {
+        problems.push(mp(Code::PlanDiskLow, &[("drive", json!(letter.to_string())), ("free", json!((free * 1e9) as u64)), ("needed", json!((disk_needed * 1e9) as u64))]));
+    }
+    let id = m.next_id("plan");
+    let pj = json!({
+        "id": id, "repo": req.repo, "name": c.name, "file": f.name, "quant": f.quant, "engine": engine, "engine_name": ename,
+        "library_root": root, "downloads": downloads, "download_gb": download_gb, "reuse_gb": reuse_gb, "disk_needed_gb": disk_needed,
+        "free_gb": free, "ok": problems.is_empty(), "problems": problems, "needs_convert": needs_convert, "verdict": f.verdict,
+        "engine_install": { "needed": !installed, "label": elabel, "size_mb": emb },
+        "steps": [
+            { "key": "check", "label_key": "prepare.step.check", "detail": mj(Code::PlanStepCheck) },
+            { "key": "download", "label_key": "prepare.step.download", "detail": if have { mj(Code::PlanStepDlReuse) } else { mp(Code::PlanStepDownload, &[("size", json!((download_gb * 1e9) as u64))]) } },
+            { "key": "convert", "label_key": "prepare.step.convert", "detail": if needs_convert { mp(Code::PlanStepConvertWrite, &[("approx", json!(true)), ("size", json!((f.size_gb * 0.3 * 1e9) as u64)), ("path", json!(root))]) } else { mj(Code::PlanStepNoConvert) } },
+            { "key": "launch", "label_key": "prepare.step.launch", "detail": mj(Code::PlanStepLaunch) }
+        ]
+    });
+    m.inner.lock().unwrap().plans.insert(id.clone(), Plan { id, repo: req.repo, file: f.name, engine, library_root: root, json: pj.clone() });
+    Ok(pj)
+}
+
+#[derive(Deserialize)]
+pub struct RunReq {
+    plan_id: String,
+    #[serde(default)]
+    mode: String,
+}
+
+fn spawn_prepare(app: AppHandle, m: &Arc<Mock>, plan_id: &str, mode: &str) -> R<String> {
+    let plan = m.inner.lock().unwrap().plans.get(plan_id).cloned().ok_or_else(|| err(Code::PlanExpired, &[]))?;
+    let task = m.next_id("task");
+    let ctl = Arc::new(TaskCtl::default());
+    m.inner.lock().unwrap().tasks.insert(task.clone(), ctl.clone());
+    let (mm, t, mode) = (m.clone(), task.clone(), mode.to_string());
+    tauri::async_runtime::spawn(async move { run::run_prepare(app, mm, t, plan, mode, ctl).await });
+    Ok(task)
+}
+
+#[tauri::command]
+pub fn prepare_run(app: AppHandle, m: M<'_>, req: RunReq) -> R<String> {
+    let mode = if req.mode.is_empty() { "prepare_and_start" } else { &req.mode };
+    spawn_prepare(app, &m, &req.plan_id, mode)
+}
+
+#[tauri::command]
+pub fn download_start(app: AppHandle, m: M<'_>, req: PlanReq) -> R<Value> {
+    let plan = prepare_plan(m.clone(), req)?;
+    let id = plan["id"].as_str().unwrap().to_string();
+    let task = spawn_prepare(app, &m, &id, "download_only")?;
+    Ok(json!({ "task_id": task, "plan": plan }))
+}
+
+#[derive(Deserialize)]
+pub struct TaskReq {
+    task_id: String,
+    #[serde(default)]
+    paused: bool,
+}
+
+#[tauri::command]
+pub fn download_pause(m: M<'_>, req: TaskReq) -> R<()> {
+    let g = m.inner.lock().unwrap();
+    let t = g.tasks.get(&req.task_id).ok_or_else(|| err(Code::NoSuchTask, &[]))?;
+    t.paused.store(req.paused, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn download_cancel(m: M<'_>, req: TaskReq) -> R<()> {
+    let g = m.inner.lock().unwrap();
+    let t = g.tasks.get(&req.task_id).ok_or_else(|| err(Code::NoSuchTask, &[]))?;
+    t.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+    t.paused.store(false, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn engine_list(m: M<'_>) -> Value {
+    let inst = m.inner.lock().unwrap().engines_installed.clone();
+    let mk = |id: &str, role: &str, note: Value, gated: bool| {
+        let (name, label, mb, conv) = engine_label(id);
+        json!({ "id": id, "name": name, "role": role, "note": note, "build": label, "size_mb": mb, "needs_convert": conv, "installed": inst.contains(id), "gated": gated })
+    };
+    json!([
+        mk("llama_cpp", "general", mj(Code::EngineNoteLlama), false),
+        mk("strata", "specialist", mj(Code::EngineNoteStrata), false),
+        mk("polystrata", "specialist", mj(Code::EngineNotePolystrata), false),
+        mk("basalt", "experimental", mj(Code::EngineNoteBasalt), true)
+    ])
+}
+
+#[derive(Deserialize)]
+pub struct EngineReq {
+    engine: String,
+}
+
+#[tauri::command]
+pub fn engine_install(app: AppHandle, m: M<'_>, req: EngineReq) -> String {
+    let task = m.next_id("engine");
+    let (mm, t, e) = (m.inner().clone(), task.clone(), req.engine);
+    tauri::async_runtime::spawn(async move {
+        let (_, label, _, _) = engine_label(&e);
+        for i in 0..=10 {
+            let _ = app.emit("task://progress", json!({ "task_id": t, "kind": "engine", "step": "download", "state": "running", "pct": i as f64 / 10.0, "message": mp(Code::PrepInstallingEngine, &[("detail", json!(label))]) }));
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+        mm.inner.lock().unwrap().engines_installed.insert(e.clone());
+        mm.log(&app, "info", "engines", format!("Installed {label}"));
+        let _ = app.emit("task://progress", json!({ "task_id": t, "kind": "engine", "step": "download", "state": "done", "pct": 1.0, "message": mj(Code::ProgressInstallDone) }));
+    });
+    task
+}
+
+#[derive(Deserialize)]
+pub struct StartReq {
+    repo: String,
+    file: String,
+    engine: String,
+    #[serde(default)]
+    preset: Value,
+}
+
+#[tauri::command]
+pub fn instance_start(app: AppHandle, m: M<'_>, req: StartReq) -> R<()> {
+    if req.repo.is_empty() {
+        return Err(err(Code::NoModelChosen, &[]));
+    }
+    let mm = m.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = run::start_instance(&app, &mm, &req.repo, &req.file, &req.engine, req.preset).await;
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub fn instance_stop(app: AppHandle, m: M<'_>) {
+    let mm = m.inner().clone();
+    tauri::async_runtime::spawn(async move { run::stop_instance(&app, &mm).await });
+}
+
+#[tauri::command]
+pub fn instance_status(m: M<'_>) -> Value {
+    let i = m.inner.lock().unwrap().instance.clone();
+    json!({ "instance": i, "launch_spec": if i.state == "stopped" { Value::Null } else { json!(format!("{}.exe -m \"{}\" -c {} --host 127.0.0.1 --port {}", if i.engine == "llama_cpp" { "llama-server" } else { &i.engine }, i.file, i.ctx, i.port)) } })
+}
+
+#[tauri::command]
+pub fn gateway_status(m: M<'_>) -> Value {
+    let g = m.inner.lock().unwrap();
+    json!({ "mock": true, "listening": g.gateway_error.is_none(), "address": format!("127.0.0.1:{}", g.settings["gateway_port"]), "base_url": format!("http://127.0.0.1:{}/v1", g.settings["gateway_port"]), "error": g.gateway_error, "requests": g.requests, "active_model": if g.instance.state == "running" { json!(g.instance.name) } else { Value::Null } })
+}
+
+#[tauri::command]
+pub fn settings_get(m: M<'_>) -> Value {
+    let mut s = m.inner.lock().unwrap().settings.clone();
+    s["ui_language_effective"] = json!(crate::i18n::lang());
+    s
+}
+
+fn merge(a: &mut Value, b: &Value) {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            for (k, v) in y {
+                merge(x.entry(k.clone()).or_insert(Value::Null), v);
+            }
+        }
+        (a, b) => *a = b.clone(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SettingsReq {
+    patch: Value,
+}
+
+#[tauri::command]
+pub fn settings_set(app: AppHandle, m: M<'_>, req: SettingsReq) -> Value {
+    let lang_changed = req.patch.get("ui_language").is_some();
+    let out = {
+        let mut g = m.inner.lock().unwrap();
+        let mut s = g.settings.clone();
+        // like the real backend: the Hugging Face token is never kept as a value, only whether there is one
+        let mut patch = req.patch.clone();
+        if let Value::Object(m) = &mut patch {
+            for k in ["hf_token", "token"] {
+                if let Some(v) = m.remove(k) {
+                    s["token_set"] = Value::Bool(v.as_str().map(|t| !t.trim().is_empty()).unwrap_or(false));
+                }
+            }
+        }
+        merge(&mut s, &patch);
+        g.settings = s.clone();
+        s
+    };
+    m.save_settings();
+    let mut out = out;
+    if lang_changed {
+        crate::i18n::set_from_setting(out["ui_language"].as_str().unwrap_or("system"));
+        crate::refresh_tray_menu(&app);
+        m.emit_instance(&app);
+    }
+    out["ui_language_effective"] = json!(crate::i18n::lang());
+    out
+}
+
+#[derive(Deserialize)]
+pub struct TailReq {
+    #[serde(default)]
+    n: usize,
+}
+
+#[tauri::command]
+pub fn logs_tail(m: M<'_>, req: TailReq) -> Vec<crate::mock::LogLine> {
+    let g = m.inner.lock().unwrap();
+    let n = if req.n == 0 { 200 } else { req.n };
+    let skip = g.logs.len().saturating_sub(n);
+    g.logs.iter().skip(skip).cloned().collect()
+}
+
+#[derive(Deserialize)]
+pub struct ChatReq {
+    messages: Vec<Value>,
+}
+
+#[tauri::command]
+pub fn chat_send(app: AppHandle, m: M<'_>, req: ChatReq) -> String {
+    let id = m.next_id("chat");
+    let prompt = req.messages.iter().rev().find(|x| x["role"] == "user").and_then(|x| x["content"].as_str()).unwrap_or("").to_string();
+    let (mm, i) = (m.inner().clone(), id.clone());
+    tauri::async_runtime::spawn(async move { run::run_chat(app, mm, i, prompt).await });
+    id
+}
+
+#[derive(Deserialize)]
+pub struct IdReq {
+    id: String,
+}
+
+#[tauri::command]
+pub fn chat_cancel(m: M<'_>, req: IdReq) {
+    m.inner.lock().unwrap().chat_cancel.insert(req.id);
+}
+

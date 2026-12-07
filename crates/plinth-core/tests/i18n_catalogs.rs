@@ -1,0 +1,170 @@
+//! The UI catalogs (`plinth-desktop/ui/i18n`) against the table of message codes.
+//!
+//! Every code has its keys in both languages, every template parses, every parameter a template reads is declared by
+//! its code, and every declared parameter is used. The two catalogs have the same keys.
+
+use plinth_core::{
+    msg::{Code, Shape},
+    tmpl::{Catalog, Template},
+};
+use std::collections::BTreeSet;
+
+/// Parameters a code carries as data (for the log, the diagnostics zip or a button) that no sentence needs to show.
+const DATA_ONLY: &[(&str, &str)] = &[
+    ("core_hash_mismatch", "actual"),
+    ("core_hash_mismatch", "expected"),
+    ("link_failed", "cross_volume"),
+    ("link_failed", "size"),
+    ("json_unreadable", "detail"),
+    ("hub_auth_required", "what"),
+    ("hub_unreachable", "attempts"),
+    ("hub_unreachable", "what"),
+    ("hub_http", "endpoint"),
+    ("hub_http", "what"),
+    ("hub_bad_response", "detail"),
+    ("hub_bad_response", "endpoint"),
+    ("hub_bad_response", "what"),
+    ("hub_bad_header", "kind"),
+    ("hub_header_too_large", "cap"),
+    ("hub_header_too_large", "needed"),
+    ("no_build", "engine"),
+    ("engine_hash_mismatch", "actual"),
+    ("engine_hash_mismatch", "expected"),
+    ("already_running", "id"),
+    ("start_out_of_memory", "detail"),
+    ("start_port_in_use", "detail"),
+    ("start_unknown_arch", "detail"),
+    ("download_hash_mismatch", "actual"),
+    ("download_hash_mismatch", "expected"),
+    ("all_endpoints_failed", "attempts"),
+    ("file_not_found", "file"),
+];
+
+const ZH: &str = include_str!("../../plinth-desktop/ui/i18n/zh-CN.json");
+const EN: &str = include_str!("../../plinth-desktop/ui/i18n/en.json");
+
+fn catalogs() -> (Catalog, Catalog) {
+    (Catalog::from_json(ZH).expect("zh-CN.json is a flat object of strings"), Catalog::from_json(EN).expect("en.json is a flat object of strings"))
+}
+
+fn keys_of(code: Code) -> Vec<String> {
+    let w = code.as_str();
+    match code.shape() {
+        Shape::Text => vec![format!("msg.{w}")],
+        Shape::WhatWhy => vec![format!("msg.{w}.what"), format!("msg.{w}.why")],
+    }
+}
+
+#[test]
+fn locale_markers_and_sentence_separator() {
+    let (zh, en) = catalogs();
+    assert!(!zh.english && en.english, "_locale must be zh-CN in zh-CN.json and en in en.json");
+    assert_eq!(zh.get("sep.sentence"), Some("。"));
+    assert_eq!(en.get("sep.sentence"), Some(". "));
+}
+
+#[test]
+fn both_catalogs_have_the_same_keys() {
+    let (zh, en) = catalogs();
+    let (a, b): (BTreeSet<_>, BTreeSet<_>) = (zh.entries.keys().cloned().collect(), en.entries.keys().cloned().collect());
+    let only_zh: Vec<_> = a.difference(&b).collect();
+    let only_en: Vec<_> = b.difference(&a).collect();
+    assert!(only_zh.is_empty() && only_en.is_empty(), "only in zh-CN: {only_zh:?}; only in en: {only_en:?}");
+}
+
+#[test]
+fn every_code_has_its_keys_in_both_languages() {
+    let (zh, en) = catalogs();
+    let mut missing = vec![];
+    for c in Code::ALL {
+        for k in keys_of(*c) {
+            for (lang, cat) in [("zh-CN", &zh), ("en", &en)] {
+                if cat.get(&k).is_none_or(str::is_empty) {
+                    missing.push(format!("{lang}: {k}"));
+                }
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{} missing: {missing:#?}", missing.len());
+}
+
+#[test]
+fn no_message_key_without_a_code() {
+    let (zh, _) = catalogs();
+    let known: BTreeSet<String> = Code::ALL.iter().flat_map(|c| keys_of(*c)).collect();
+    let stray: Vec<_> = zh.entries.keys().filter(|k| k.starts_with("msg.") && !known.contains(*k)).collect();
+    assert!(stray.is_empty(), "keys with no code: {stray:?}");
+}
+
+#[test]
+fn every_template_parses() {
+    let (zh, en) = catalogs();
+    let mut bad = vec![];
+    for (lang, cat) in [("zh-CN", &zh), ("en", &en)] {
+        for (k, v) in &cat.entries {
+            if let Err(e) = Template::parse(v) {
+                bad.push(format!("{lang} {k}: {e}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn templates_read_only_declared_params_and_use_all_of_them() {
+    let (zh, en) = catalogs();
+    let mut problems = vec![];
+    for c in Code::ALL {
+        let declared: BTreeSet<String> = c.params().iter().map(|s| s.to_string()).collect();
+        for (lang, cat) in [("zh-CN", &zh), ("en", &en)] {
+            let mut used = BTreeSet::new();
+            for k in keys_of(*c) {
+                if let Some(Ok(t)) = cat.get(&k).map(Template::parse) {
+                    used.extend(t.params());
+                }
+            }
+            for u in used.difference(&declared) {
+                problems.push(format!("{lang} {}: reads {{{u}}}, which the code does not declare", c.as_str()));
+            }
+            for d in declared.difference(&used) {
+                if DATA_ONLY.contains(&(c.as_str(), d.as_str())) {
+                    continue;
+                }
+                problems.push(format!("{lang} {}: declares {d}, which no template uses", c.as_str()));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{} problems: {problems:#?}", problems.len());
+}
+
+#[test]
+fn sentences_end_the_way_each_language_writes_them() {
+    let (zh, en) = catalogs();
+    let mut bad = vec![];
+    for (k, v) in &zh.entries {
+        if k.starts_with("msg.") && v.trim_end().ends_with('。') {
+            bad.push(format!("zh-CN {k}: ends with 。"));
+        }
+    }
+    for c in Code::ALL {
+        if c.shape() == Shape::WhatWhy {
+            let what = en.get(&format!("msg.{}.what", c.as_str())).unwrap_or("");
+            if what.trim_end().ends_with('.') {
+                bad.push(format!("en msg.{}.what ends with a period (the catalog joins what and why)", c.as_str()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn english_display_comes_from_the_english_catalog() {
+    let c = plinth_core::msg::Coded::new(Code::NoModelRunning);
+    assert_eq!(c.english(), en_text("msg.no_model_running"));
+    assert_ne!(c.english(), "msg.no_model_running", "en.json must hold the text, not the key");
+}
+
+fn en_text(key: &str) -> String {
+    let (_, en) = catalogs();
+    en.get(key).unwrap().to_string()
+}

@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Main window: core events plus the folder picker. App commands are listed in build.rs-free allowlist via invoke_handler.","local":true,"windows":["main"],"permissions":["core:default","dialog:allow-open"]}}

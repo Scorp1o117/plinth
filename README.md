@@ -1,0 +1,79 @@
+# Plinth
+
+Plinth is a Windows desktop app and command line that runs local language models for you. It checks your hardware, judges
+whether a Hugging Face model will run on it (without downloading the whole model first), downloads the files, starts an
+inference engine, and gives every other app one fixed local address: `http://127.0.0.1:17870/v1` (OpenAI-compatible, and
+Anthropic Messages for tools such as Claude Code).
+
+**Status: 0.1.0, not released yet.** There is no installer to download from this repository so far. The code is here so you can
+read it, build it and report problems.
+
+- **Windows x64 only.** There is no macOS or Linux build.
+- **Engines are downloaded on demand, never bundled.** llama.cpp is the main engine. Strata, PolyStrata and Basalt run
+  one model family only (Qwen4-35B-A3B from SC117), verified on one NVIDIA PC (RTX 5070 Ti 16 GB); Plinth refuses other models
+  on them. **Basalt and PolyStrata are experimental**, and Basalt stays hidden until you switch it on in Settings.
+- The interface is in English and Simplified Chinese.
+- The installer will not be code-signed in 0.1.0 (Windows SmartScreen will warn). App updates are signed with a separate key.
+- Remote access is off by default. When you turn it on it is plain HTTP for a trusted local network.
+
+## What is in this repository
+
+| Path | What it is |
+| --- | --- |
+| `crates/plinth-core` | content-addressed file store, model manifests, build fingerprints |
+| `crates/plinth-hub` | judge a Hugging Face model from file lists and GGUF/safetensors headers: fit, VRAM estimate, quantization |
+| `crates/plinth-runtime` | hardware profile, resumable downloader, data root and settings |
+| `crates/plinth-engines` | engine adapters, process supervisor, unified local gateway, engine updates |
+| `crates/plinth-cli` | `plinth.exe`, the command line, built for people and for agents |
+| `crates/plinth-desktop` | the Tauri 2 desktop app (plain HTML, CSS and ES modules, no front-end framework) |
+| `docs/` | architecture notes, the CLI contract, release notes |
+| `design/` | tokens, icons, brand marks, mockups |
+
+## Command line for agents
+
+`plinth.exe` is meant to be driven by scripts and coding agents: every command has a JSON mode, stable exit codes, and no
+prompts. The full contract is in [docs/cli-for-agents.md](docs/cli-for-agents.md). A ready-made agent skill is in
+[skills/plinth-cli](skills/plinth-cli/SKILL.md).
+
+## Build
+
+You need Windows 10 or 11 x64, Rust 1.85 or newer (MSVC toolchain, `x86_64-pc-windows-msvc`), the Visual Studio Build Tools
+with the Windows SDK, and Node.js only for the desktop tools.
+
+```powershell
+cargo test --workspace
+cargo build --release -p plinth-cli        # target\release\plinth.exe
+cargo build -p plinth-desktop --features custom-protocol   # debug desktop app with the UI embedded
+```
+
+The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`; see
+[crates/plinth-desktop/README.md](crates/plinth-desktop/README.md). `scripts/msvc-env.ps1` is the maintainers' portable-toolchain
+helper and is not needed with a normal Rust and Build Tools install. The proof scripts in `crates/plinth-desktop/tools` write
+into a work folder that `PLINTH_WORK` selects (default: the folder above your checkout).
+
+Where the app looks for updates and where its links point is set in `crates/plinth-desktop/release-config.env`
+(`Scorp1o117/plinth`).
+
+## Reporting problems
+
+Use the issue forms ("Report an issue" in the app fills the bug form for you, after showing a preview). Security problems go
+through [SECURITY.md](SECURITY.md), not a public issue.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 SC117. The UI font is Resource Han Rounded
+(SIL Open Font License 1.1, see `crates/plinth-desktop/ui/fonts/OFL.txt`). Third-party Rust crates are listed in
+`crates/plinth-desktop/licenses/THIRD-PARTY-NOTICES.txt`. The inference engines Plinth downloads keep their own licenses.
+
+---
+
+## 中文简介
+
+Plinth 是一个只支持 **Windows x64** 的本地大模型工具（桌面应用加命令行）：检测你的硬件，不用先下载整个模型就能判断 Hugging Face
+上的模型能不能跑，下载文件，启动推理引擎，并给所有软件一个固定的本地地址 `http://127.0.0.1:17870/v1`（兼容 OpenAI，也兼容 Anthropic Messages）。
+
+- **状态：0.1.0，尚未发布。** 这个仓库目前没有安装包可下载。
+- 推理引擎按需下载，不随安装包分发。llama.cpp 是主要引擎；Strata、PolyStrata、Basalt 只在一台 NVIDIA 电脑上用 Qwen4-35B-A3B 验证过，其他模型会被拒绝，其中 **Basalt 和 PolyStrata 是实验性**的。
+- 界面支持简体中文和英文。远程访问默认关闭。
+- 构建见上面的 Build。命令行契约见 [docs/cli-for-agents.md](docs/cli-for-agents.md)。
+- 许可证：Apache-2.0。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要开公开 issue。

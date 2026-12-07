@@ -1,0 +1,8 @@
+{
+  "name": "plinth-desktop-tools",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Only the Tauri CLI. The UI has no build step and no runtime dependencies.",
+  "scripts": { "tauri": "tauri" },
+  "devDependencies": { "@tauri-apps/cli": "^2" }
+}

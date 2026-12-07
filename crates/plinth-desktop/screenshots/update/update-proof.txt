@@ -1,0 +1,22 @@
+PASS  the test public key is compiled in and the old version is 0.1.0  current 0.1.0, key_configured true
+PASS  default build: the update source is the latest GitHub release of Scorp1o117/plinth, and no setting overrides it  {"endpoint":"https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json","source_configured":true}
+PASS  nothing newer: "already the newest"  {"state":"none","message":{"code":"app_update_latest","params":{}}}
+PASS  package changed after signing is rejected  error: [object Object]
+PASS  package signed with another key is rejected  error: [object Object]
+PASS  nothing was installed after the two rejections  
+PASS  "only remind": the new version is announced, not downloaded  available 0.2.0
+PASS  "auto": downloaded, verified, kept for the next start  ready, pending {"notes":"Plinth 0.2.0 (local update test)","version":"0.2.0"}
+PASS  the installer has not run yet  
+PASS  next start: the stand-in installer ran with the updater arguments  installer started, args: /P /UPDATE /R /ARGS
+PASS  next start: the app exited to let the installer replace it  
+PASS  second start does not run the installer again and drops the package  installer log present: false, package left: false
+
+server requests:
+2026-12-07T00:09:06.441Z GET /same/latest.json
+2026-12-07T00:09:06.458Z GET /badsig/latest.json
+2026-12-07T00:09:06.461Z GET /files/plinth_0.2.0_x64-setup-tampered.exe
+2026-12-07T00:09:07.375Z GET /foreignkey/latest.json
+2026-12-07T00:09:07.377Z GET /files/plinth_0.2.0_x64-setup.exe
+2026-12-07T00:09:07.472Z GET /ok/latest.json
+2026-12-07T00:09:08.351Z GET /ok/latest.json
+2026-12-07T00:09:08.353Z GET /files/plinth_0.2.0_x64-setup.exe

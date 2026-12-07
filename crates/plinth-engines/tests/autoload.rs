@@ -1,0 +1,904 @@
+//! Auto-load, model settings and the speed test, end to end on the fake engine: a request names a model that is not
+//! running, the gateway checks the resources, starts it and answers. See `plinth_engines::autoload`.
+
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::*;
+use plinth_engines::adapter::NoProgress;
+use plinth_engines::gateway::{Gateway, GatewayConfig, SecurityConfig};
+use plinth_engines::host::{EngineHost, LoadOrigin};
+use plinth_engines::manage::{AdapterFactory, HostManager};
+use plinth_engines::supervisor::StartOptions;
+use plinth_engines::*;
+use plinth_hub::gguf::builder::{GgufBuilder, V};
+use serde_json::{json, Value};
+
+const KEY: &str = "test-access-key-0123456789abcdef";
+const ALPHA: &str = "o/r/main/alpha.gguf";
+const BETA: &str = "o/r/main/beta.gguf";
+
+/// Re-run by the supervisor as the "engine" process; never part of a normal test run.
+#[test]
+#[ignore]
+fn fake_engine_process() {
+    run_fake_engine();
+}
+
+fn fast() -> StartOptions {
+    StartOptions { ready_timeout: Duration::from_secs(30), poll_interval: Duration::from_millis(50) }
+}
+
+fn client() -> reqwest::Client {
+    plinth_engines::download::http_client_builder().no_proxy().build().unwrap()
+}
+
+/// A small llama-shaped GGUF header: enough for the estimator.
+fn tiny_gguf() -> Vec<u8> {
+    let mut b = GgufBuilder::new()
+        .kv("general.architecture", V::Str("llama".into()))
+        .kv("llama.block_count", V::U32(4))
+        .kv("llama.embedding_length", V::U32(256))
+        .kv("llama.attention.head_count", V::U32(4))
+        .kv("llama.attention.head_count_kv", V::U32(4))
+        .kv("llama.feed_forward_length", V::U32(512))
+        .kv("llama.context_length", V::U32(4096))
+        .tensor("token_embd.weight", &[256, 1000], 1);
+    for i in 0..4 {
+        b = b.tensor(&format!("blk.{i}.attn_q.weight"), &[256, 256], 1).tensor(&format!("blk.{i}.ffn_up.weight"), &[256, 512], 1);
+    }
+    b.build(4096)
+}
+
+fn put_model(root: &std::path::Path, id: &str) {
+    let p = root.join("lib").join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, tiny_gguf()).unwrap();
+}
+
+fn roomy_pc() -> HardwareFacts {
+    HardwareFacts { gpus: vec![], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) }
+}
+
+struct Rig {
+    h: Arc<EngineHost>,
+    m: Arc<HostManager>,
+    base: String,
+    loads: Arc<AtomicUsize>,
+}
+
+/// A library with the models alpha and beta, a gateway and a manager whose factory counts how often a model is
+/// loaded and gives every load a fake engine that takes `load_ms` to become ready.
+async fn rig(dir: &std::path::Path, listen: &str, security: SecurityConfig, load_ms: u64) -> Rig {
+    rig_as(dir, listen, security, load_ms, None).await
+}
+
+/// [`rig`] whose fake engine presents itself as `engine` (to meet that engine's own rules).
+async fn rig_as(dir: &std::path::Path, listen: &str, security: SecurityConfig, load_ms: u64, engine: Option<EngineId>) -> Rig {
+    rig_with(dir, listen, security, load_ms, engine, plinth_engines::Backend::Cpu).await
+}
+
+/// [`rig_as`] whose fake engine reports `backend` as the build it plans to run.
+async fn rig_with(dir: &std::path::Path, listen: &str, security: SecurityConfig, load_ms: u64, engine: Option<EngineId>, backend: plinth_engines::Backend) -> Rig {
+    rig_full(dir, listen, security, load_ms, engine, backend, None).await
+}
+
+/// [`rig_with`] whose fake build lists `devices` the way `llama-server --list-devices` does.
+async fn rig_full(dir: &std::path::Path, listen: &str, security: SecurityConfig, load_ms: u64, engine: Option<EngineId>, backend: plinth_engines::Backend, devices: Option<Vec<plinth_engines::devices::BackendDevice>>) -> Rig {
+    put_model(dir, ALPHA);
+    put_model(dir, BETA);
+    let lib = Library::new(dir.join("lib"));
+    let gw = Gateway::start(GatewayConfig { listen: listen.parse().unwrap(), security, ..Default::default() }).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", gw.addr().port());
+    let h = Arc::new(EngineHost::new(lib.clone(), gw));
+    let loads = Arc::new(AtomicUsize::new(0));
+    let (l2, lib2) = (loads.clone(), lib.clone());
+    let factory: AdapterFactory = Arc::new(move |_| {
+        l2.fetch_add(1, Ordering::SeqCst);
+        let mut a = FakeAdapter::new(&lib2, "fake-engine");
+        a.load_ms = load_ms;
+        a.engine = engine;
+        a.backend = backend;
+        a.devices = devices.clone();
+        Ok(Arc::new(a))
+    });
+    let m = HostManager::attach(&h, factory);
+    m.set_hardware_override(Some(roomy_pc()));
+    Rig { h, m, base, loads }
+}
+
+fn chat(model: &str) -> Value {
+    json!({"model": model, "messages": [{"role": "user", "content": "hi"}]})
+}
+
+async fn post(c: &reqwest::Client, url: String, body: &Value) -> (u16, Value) {
+    let r = c.post(url).json(body).send().await.unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+}
+
+async fn allow(c: &reqwest::Client, base: &str, id: &str) {
+    let (s, v) = post(c, format!("{base}/plinth/v1/models/settings"), &json!({"model": id, "auto_load": "allow"})).await;
+    assert_eq!(s, 200, "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_for_an_allowed_model_starts_it_and_is_answered() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    assert!(r.h.running().is_none());
+    allow(&c, &r.base, ALPHA).await;
+
+    // GET /v1/models lists the model that may load, not loaded yet
+    let v: Value = c.get(format!("{}/v1/models", r.base)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["data"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!((v["data"][0]["id"].as_str(), v["data"][0]["loaded"].as_bool()), (Some("alpha"), Some(false)), "{v}");
+    assert!(r.h.running().is_none(), "listing must not load anything");
+
+    // the model is named by its file name
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "Hello from fake-engine");
+    let run = r.h.running().expect("loaded");
+    assert_eq!(run.origin, LoadOrigin::Auto);
+    assert_eq!(run.model_name, "alpha");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 1);
+
+    // a second request finds it running; the listing now says loaded
+    let (s, _) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200);
+    assert_eq!(r.loads.load(Ordering::SeqCst), 1, "no second load");
+    let v: Value = c.get(format!("{}/v1/models", r.base)).send().await.unwrap().json().await.unwrap();
+    let flags: Vec<(String, bool)> = v["data"].as_array().unwrap().iter().map(|m| (m["id"].as_str().unwrap().to_string(), m["loaded"].as_bool().unwrap())).collect();
+    assert!(flags.iter().any(|(_, l)| *l), "{v}");
+    // the record has the model that answered
+    let recs = r.h.metrics.recent_requests(10);
+    assert_eq!(recs.last().unwrap().model.as_deref(), Some("fake-engine"));
+    r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_does_not_allow_it_is_never_started() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 503, "{v}");
+    assert_eq!(v["error"]["type"], "no_model_running");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 0);
+    assert!(r.h.running().is_none());
+    // an explicit deny after an allow turns it off again
+    allow(&c, &r.base, ALPHA).await;
+    let (s, _) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": ALPHA, "auto_load": "deny"})).await;
+    assert_eq!(s, 200);
+    let (s, _) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 503);
+    // and an unknown name is not a model to start either
+    allow(&c, &r.base, ALPHA).await;
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("gpt-4o")).await;
+    assert_eq!(s, 503, "{v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_that_arrive_during_a_load_share_it() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 800).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    let url = format!("{}/v1/chat/completions", r.base);
+    let t0 = Instant::now();
+    let body = chat("alpha");
+    let (a, b, d) = tokio::join!(post(&c, url.clone(), &body), post(&c, url.clone(), &body), post(&c, url.clone(), &body));
+    for (s, v) in [&a, &b, &d] {
+        assert_eq!(*s, 200, "{v}");
+    }
+    assert!(t0.elapsed() >= Duration::from_millis(700), "they waited for the load");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 1, "one load for three requests");
+    r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_that_outlasts_the_wait_goes_on_in_the_background() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 2500).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    let (s, v) = post(&c, format!("{}/plinth/v1/autoload", r.base), &json!({"timeout_secs": 1})).await;
+    assert_eq!((s, v["timeout_secs"].as_u64()), (200, Some(1)), "{v}");
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 504, "{v}");
+    assert_eq!(v["error"]["type"], "load_timeout");
+    // the load was not dropped: the model comes up, and the next request is answered without a second load
+    let t0 = Instant::now();
+    while r.h.running().is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the load never finished");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 1);
+    r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_running_model_is_never_unloaded() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    r.h.switch_to(Arc::new(FakeAdapter::new(&r.h.library, "beta-running")), &dummy_model(), &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress)
+        .await
+        .unwrap();
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 409, "{v}");
+    assert_eq!(v["error"]["type"], "another_model_running");
+    assert_eq!(r.h.running().unwrap().alias, "beta-running", "the running model is untouched");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 0);
+    // a request that names the running model, or another name, is served by it as before
+    let (s, _) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("beta-running")).await;
+    assert_eq!(s, 200);
+    r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_does_not_fit_is_refused_with_a_code_and_nothing_starts() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    r.m.set_hardware_override(Some(HardwareFacts { gpus: vec![], ram_total_bytes: 32 << 30, ram_free_bytes: Some(200 << 20) }));
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 503, "{v}");
+    assert_eq!(v["error"]["type"], "not_enough_ram");
+    assert!(v["error"]["message"].as_str().unwrap().contains("RAM"), "{v}");
+    assert_eq!(v["error"]["code"], "not_enough_ram", "{v}");
+    assert_eq!(v["error"]["params"]["available"], 200u64 << 20, "{v}");
+    assert!(v["error"]["params"]["needed"].as_u64().unwrap() > 0, "{v}");
+    assert!(r.h.running().is_none());
+    assert!(r.h.supervisor.status().await.is_none(), "no process was started");
+    // the same question through the estimate route
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", r.base), &json!({"model": ALPHA})).await;
+    assert_eq!(s, 200);
+    assert_eq!((v["report"]["fits"].as_bool(), v["report"]["code"].as_str()), (Some(false), Some("not_enough_ram")), "{v}");
+    // more room: it loads (the failed attempt is not remembered)
+    r.m.set_hardware_override(Some(roomy_pc()));
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn embeddings_requests_load_the_model_as_an_embeddings_model() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    let (s, v) = post(&c, format!("{}/v1/embeddings", r.base), &json!({"model": "alpha", "input": "hi"})).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(r.h.running().unwrap().options.embedding);
+    r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_saved_default_profile_is_what_auto_load_starts() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/profiles", r.base), &json!({"model": ALPHA, "profile": {"name": "Long chat", "preset": "balanced", "context": 8192, "alias": "chatty"}})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": ALPHA, "auto_load": "allow", "default_profile": "Long chat"})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["model"]["default_profile"], "Long chat");
+    assert_eq!(v["model"]["api_name"], "chatty", "clients name the model by its profile alias: {v}");
+    // the profile's alias, not the file name, is what a request uses
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("chatty")).await;
+    assert_eq!(s, 200, "{v}");
+    let run = r.h.running().unwrap();
+    assert_eq!((run.options.context, run.options.alias.as_deref(), run.preset), (Some(8192), Some("chatty"), PresetId::Balanced), "{run:?}");
+    r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_unload_stops_only_what_auto_load_started() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    r.m.set_idle_timing(Duration::from_millis(50), Duration::from_millis(300));
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    // off by default: an auto-loaded model stays
+    let (s, _) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(r.h.running().is_some(), "idle unload is off by default");
+    // on: one "minute" is 300 ms here
+    let (s, v) = post(&c, format!("{}/plinth/v1/autoload", r.base), &json!({"idle_unload_minutes": 1})).await;
+    assert_eq!(s, 200, "{v}");
+    let t0 = Instant::now();
+    while r.h.running().is_some() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the idle model was not stopped");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(r.h.gateway.backend().is_none());
+    // a model somebody loaded by hand stays however long it is idle
+    r.h.switch_to(Arc::new(FakeAdapter::new(&r.h.library, "by-hand")), &dummy_model(), &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress)
+        .await
+        .unwrap();
+    assert_eq!(r.h.running().unwrap().origin, LoadOrigin::Manual);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(r.h.running().map(|x| x.alias), Some("by-hand".to_string()));
+    r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_from_another_device_needs_the_permission_to_start_a_model() {
+    let Some(lan) = plinth_engines::net::lan_ipv4_addresses().into_iter().find(|a| a.recommended()) else {
+        eprintln!("no LAN address on this machine; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "0.0.0.0:0", SecurityConfig::remote_with_key(KEY), 0).await;
+    let c = client();
+    let port = r.base.rsplit(':').next().unwrap().to_string();
+    let lan_base = format!("http://{}:{port}", lan.ip);
+    // this PC allows it with its key; a remote request needs the remote switch as well
+    let auth = |b: reqwest::RequestBuilder| b.bearer_auth(KEY);
+    let r1 = auth(c.post(format!("{}/plinth/v1/models/settings", r.base))).json(&json!({"model": ALPHA, "auto_load": "allow"})).send().await.unwrap();
+    assert_eq!(r1.status(), 200);
+    // not listed for the remote client, and refused
+    let v: Value = auth(c.get(format!("{lan_base}/v1/models"))).send().await.unwrap().json().await.unwrap();
+    assert!(v["data"].as_array().unwrap().is_empty(), "{v}");
+    let resp = auth(c.post(format!("{lan_base}/v1/chat/completions"))).json(&chat("alpha")).send().await.unwrap();
+    assert_eq!(resp.status(), 403);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "remote_auto_load_disabled", "{v}");
+    assert!(r.h.running().is_none());
+    // the key is still required
+    assert_eq!(c.post(format!("{lan_base}/v1/chat/completions")).json(&chat("alpha")).send().await.unwrap().status(), 401);
+    // with the separate switch on, the remote request starts it
+    let r2 = auth(c.post(format!("{}/plinth/v1/autoload", r.base))).json(&json!({"allow_remote": true})).send().await.unwrap();
+    assert_eq!(r2.status(), 200);
+    let resp = auth(c.post(format!("{lan_base}/v1/chat/completions"))).json(&chat("alpha")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(r.h.running().unwrap().origin, LoadOrigin::Auto);
+    r.h.stop().await.unwrap();
+}
+
+// ---- start, switch and stop are atomic (EngineHost's operation lock) ----
+//
+// Every interleaving below is forced with the host's pause points (`EngineHost::gate`), so there is no sleeping
+// and no repeating: the test stops the host exactly where the race would be and then lets it go on.
+
+async fn manual(h: &Arc<EngineHost>, name: &str) -> plinth_engines::Result<plinth_engines::host::RunReport> {
+    h.switch_to(Arc::new(FakeAdapter::new(&h.library, name)), &dummy_model(), &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_auto_load_that_loses_the_race_to_a_manual_load_refuses_and_leaves_that_model_running() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    // a person's load takes the lock and has not started anything yet
+    let held = r.h.gate("switch.locked");
+    let manual_task = tokio::spawn({
+        let h = r.h.clone();
+        async move { manual(&h, "manual-b").await.map(|_| ()) }
+    });
+    held.reached().await;
+    assert!(r.h.running().is_none(), "nothing runs yet, so the auto-load's own look finds the host idle");
+    // the request for alpha gets past every earlier check and is about to start
+    let about_to_start = r.h.gate("start.requested");
+    let request = tokio::spawn({
+        let (c, url) = (c.clone(), format!("{}/v1/chat/completions", r.base));
+        async move { post(&c, url, &chat("alpha")).await }
+    });
+    about_to_start.reached().await;
+    // both go on; the manual load holds the lock, so the auto-load starts after it
+    about_to_start.open();
+    held.open();
+    manual_task.await.unwrap().unwrap();
+    let (status, v) = request.await.unwrap();
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(v["error"]["type"], "another_model_running", "{v}");
+    assert_eq!(v["error"]["params"]["model"], "manual-b", "{v}");
+    let run = r.h.running().expect("the manual model is still there");
+    assert_eq!((run.alias.as_str(), run.origin), ("manual-b", LoadOrigin::Manual));
+    assert_eq!(r.h.supervisor.status().await.unwrap().alias, "manual-b");
+    let (s, _) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("manual-b")).await;
+    assert_eq!(s, 200, "and it still answers");
+    r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_unload_stops_the_instance_it_looked_at_and_not_the_one_that_replaced_it() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    r.m.set_idle_timing(Duration::from_millis(20), Duration::from_millis(100));
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    let (s, _) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200);
+    let observed_gen = r.h.running().unwrap().generation;
+    let observed = r.h.gate("idle.observed");
+    let done = r.h.gate("idle.done");
+    let (s, v) = post(&c, format!("{}/plinth/v1/autoload", r.base), &json!({"idle_unload_minutes": 1})).await;
+    assert_eq!(s, 200, "{v}");
+    // the timer has decided that the auto-loaded model is idle and is about to stop it
+    observed.reached().await;
+    // ... and a person loads another model in that moment
+    manual(&r.h, "replacement").await.unwrap();
+    let replacement = r.h.running().unwrap();
+    assert!(replacement.generation > observed_gen);
+    assert_eq!(replacement.origin, LoadOrigin::Manual);
+    observed.open();
+    done.reached().await;
+    done.open();
+    let still = r.h.running().expect("the replacement was not stopped by the timer");
+    assert_eq!((still.alias.as_str(), still.generation), ("replacement", replacement.generation));
+    assert!(r.h.gateway.backend().is_some());
+    let (s, _) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("replacement")).await;
+    assert_eq!(s, 200);
+    r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_arrives_during_a_start_waits_for_it_and_stops_what_it_made() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let live = r.h.gate("switch.started");
+    let start = tokio::spawn({
+        let h = r.h.clone();
+        async move { manual(&h, "starting").await.map(|_| ()) }
+    });
+    live.reached().await; // the instance is up and the start still holds the lock
+    let asked = r.h.gate("stop.requested");
+    let stop = tokio::spawn({
+        let h = r.h.clone();
+        async move { h.stop().await.map(|_| ()) }
+    });
+    asked.reached().await;
+    asked.open();
+    live.open();
+    start.await.unwrap().unwrap();
+    stop.await.unwrap().unwrap();
+    // nothing half-stopped is left: no record, no backend, no process
+    assert!(r.h.running().is_none());
+    assert!(r.h.gateway.backend().is_none());
+    assert!(r.h.supervisor.status().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_switches_at_once_run_one_after_the_other() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let first_locked = r.h.gate("switch.locked");
+    let a = tokio::spawn({
+        let h = r.h.clone();
+        async move { manual(&h, "first").await.map(|_| ()) }
+    });
+    first_locked.reached().await;
+    let second_asked = r.h.gate("switch.requested");
+    let b = tokio::spawn({
+        let h = r.h.clone();
+        async move { manual(&h, "second").await.map(|_| ()) }
+    });
+    second_asked.reached().await;
+    second_asked.open();
+    first_locked.open();
+    a.await.unwrap().unwrap();
+    b.await.unwrap().unwrap();
+    // the second replaced the first; only its instance exists
+    assert_eq!(r.h.running().unwrap().alias, "second");
+    assert_eq!(r.h.supervisor.status().await.unwrap().alias, "second");
+    assert_eq!(r.h.gateway.backend().unwrap().alias, "second");
+    r.h.stop().await.unwrap();
+}
+
+/// Remote auto-load and the model list follow the authorization the gateway verified for *this* request, not the global
+/// `management_remote` switch: both keys against both switches.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_auto_load_follows_the_requests_own_key_not_the_global_management_switch() {
+    const MKEY: &str = "management-key-0123456789abcdefghij";
+    let Some(lan) = plinth_engines::net::lan_ipv4_addresses().into_iter().find(|a| a.recommended()) else {
+        eprintln!("no LAN address on this machine; skipped");
+        return;
+    };
+    let t = tempfile::tempdir().unwrap();
+    let sec = |management_remote: bool| SecurityConfig { management_remote, management_key: Some(MKEY.into()), auth_failures_per_minute: 1000, ..SecurityConfig::remote_with_key(KEY) };
+    let r = rig(t.path(), "0.0.0.0:0", sec(false), 0).await;
+    let c = client();
+    let port = r.base.rsplit(':').next().unwrap().to_string();
+    let lan_base = format!("http://{}:{port}", lan.ip);
+    // with a management key configured only it opens the management routes, also from this PC
+    let rs = c.post(format!("{}/plinth/v1/models/settings", r.base)).bearer_auth(MKEY).json(&json!({"model": ALPHA, "auto_load": "allow"})).send().await.unwrap();
+    assert_eq!(rs.status(), 200);
+
+    for management_remote in [false, true] {
+        for allow_remote in [false, true] {
+            r.h.gateway.set_security(sec(management_remote)).unwrap();
+            let mut cfg = r.m.auto_load_config();
+            cfg.allow_remote = allow_remote;
+            r.m.set_auto_load_config(cfg).unwrap();
+            let case = format!("management_remote={management_remote} allow_remote={allow_remote}");
+
+            // the management key does not open the inference routes at all
+            let resp = c.post(format!("{lan_base}/v1/chat/completions")).bearer_auth(MKEY).json(&chat("alpha")).send().await.unwrap();
+            assert_eq!(resp.status(), 401, "{case}: management key on a chat route");
+            assert_eq!(c.get(format!("{lan_base}/v1/models")).bearer_auth(MKEY).send().await.unwrap().status(), 401, "{case}");
+            assert!(r.h.running().is_none(), "{case}");
+
+            // the access key: the model list and auto-load need `allow_remote`, and only that
+            let v: Value = c.get(format!("{lan_base}/v1/models")).bearer_auth(KEY).send().await.unwrap().json().await.unwrap();
+            assert_eq!(!v["data"].as_array().unwrap().is_empty(), allow_remote, "{case}: model list {v}");
+            let resp = c.post(format!("{lan_base}/v1/chat/completions")).bearer_auth(KEY).json(&chat("alpha")).send().await.unwrap();
+            if allow_remote {
+                assert_eq!(resp.status(), 200, "{case}");
+                assert_eq!(r.h.running().unwrap().origin, LoadOrigin::Auto);
+                r.h.stop().await.unwrap();
+            } else {
+                assert_eq!(resp.status(), 403, "{case}");
+                let v: Value = resp.json().await.unwrap();
+                assert_eq!(v["error"]["type"], "remote_auto_load_disabled", "{case}: {v}");
+                assert!(r.h.running().is_none(), "{case}: nothing was started");
+            }
+
+            // the management route is where the management key and `management_remote` matter
+            let m = c.get(format!("{lan_base}/plinth/v1/models")).bearer_auth(MKEY).send().await.unwrap();
+            assert_eq!(m.status(), if management_remote { 200 } else { 403 }, "{case}");
+            assert_eq!(c.get(format!("{lan_base}/plinth/v1/models")).bearer_auth(KEY).send().await.unwrap().status(), if management_remote { 401 } else { 403 }, "{case}: access key on a management route");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn model_settings_routes_validate_and_the_listing_shows_them() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    // a projector next to the model marks it as a vision model
+    let dir = t.path().join("lib/models/o/r/main");
+    std::fs::write(dir.join("mmproj-F16.gguf"), tiny_gguf()).unwrap();
+    std::fs::create_dir_all(t.path().join("lib/models/shared")).unwrap();
+    std::fs::write(t.path().join("lib/models/shared/mmproj-other.gguf"), tiny_gguf()).unwrap();
+    let v: Value = c.get(format!("{}/plinth/v1/models", r.base)).send().await.unwrap().json().await.unwrap();
+    let alpha = v["data"].as_array().unwrap().iter().find(|m| m["id"] == ALPHA).unwrap().clone();
+    assert_eq!((alpha["vision"].as_bool(), alpha["mmproj"].as_str(), alpha["mmproj_source"].as_str(), alpha["auto_load"].as_str()), (Some(true), Some("o/r/main/mmproj-F16.gguf"), Some("folder"), Some("deny")), "{alpha}");
+    // projector files are not models
+    assert!(v["data"].as_array().unwrap().iter().all(|m| !m["id"].as_str().unwrap().contains("mmproj")));
+    let p: Value = c.get(format!("{}/plinth/v1/models/projectors", r.base)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(p["data"].as_array().unwrap().len(), 2, "{p}");
+    // override to a projector elsewhere in the library, then vision off
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": ALPHA, "mmproj": {"mode": "file", "file": "shared/mmproj-other.gguf"}})).await;
+    assert_eq!((s, v["model"]["mmproj"].as_str(), v["model"]["mmproj_source"].as_str()), (200, Some("shared/mmproj-other.gguf"), Some("override")), "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": ALPHA, "mmproj": {"mode": "none"}})).await;
+    assert_eq!((s, v["model"]["vision"].as_bool(), v["model"]["mmproj_source"].as_str()), (200, Some(false), Some("off")), "{v}");
+    // a missing projector or a bad profile is refused and changes nothing
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": ALPHA, "mmproj": {"mode": "file", "file": "shared/missing.gguf"}})).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (404, Some("mmproj_not_found")), "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/profiles", r.base), &json!({"model": ALPHA, "profile": {"name": " ", "context": 10}})).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (422, Some("invalid_model_settings")), "{v}");
+    let (s, _) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": "../../etc/passwd", "auto_load": "allow"})).await;
+    assert!(s == 400 || s == 404, "{s}");
+    // profiles: save two, make one the default, delete it
+    for name in ["Fast", "Long"] {
+        let (s, v) = post(&c, format!("{}/plinth/v1/models/profiles", r.base), &json!({"model": ALPHA, "profile": {"name": name, "context": 2048}})).await;
+        assert_eq!(s, 200, "{v}");
+    }
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": ALPHA, "default_profile": "Long"})).await;
+    assert_eq!((s, v["settings"]["default_profile"].as_str()), (200, Some("Long")));
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/profiles/delete", r.base), &json!({"model": ALPHA, "name": "Long"})).await;
+    assert_eq!((s, v["settings"]["default_profile"].is_null(), v["settings"]["profiles"].as_array().unwrap().len()), (200, true, 1), "{v}");
+    let g: Value = c.get(format!("{}/plinth/v1/models/settings?model=o%2Fr%2Fmain%2Falpha.gguf", r.base)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(g["settings"]["profiles"][0]["name"], "Fast");
+    assert_eq!(g["settings"]["mmproj"]["mode"], "none");
+    // the settings file sits next to the model
+    assert!(dir.join("plinth.model.json").is_file());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manual_load_uses_a_saved_profile_and_the_running_model_is_described() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    let (s, _) = post(&c, format!("{}/plinth/v1/models/profiles", r.base), &json!({"model": BETA, "profile": {"name": "Small", "context": 1024, "alias": "small-beta"}})).await;
+    assert_eq!(s, 200);
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/load", r.base), &json!({"model": BETA, "profile": "Small", "wait": true})).await;
+    assert_eq!(s, 200, "{v}");
+    let run: Value = c.get(format!("{}/plinth/v1/running", r.base)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(run["running"]["options"]["context"], 1024, "{run}");
+    assert_eq!(run["running"]["origin"], "manual");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/load", r.base), &json!({"model": BETA, "profile": "Nope"})).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (404, Some("profile_not_found")));
+    r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_speed_test_measures_stores_and_can_be_cancelled() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    // nothing to test without a running model
+    let (s, v) = post(&c, format!("{}/plinth/v1/bench", r.base), &json!({})).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (409, Some("no_model_running")), "{v}");
+    let (s, _) = post(&c, format!("{}/plinth/v1/bench/cancel", r.base), &json!({})).await;
+    assert_eq!(s, 409);
+
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/load", r.base), &json!({"model": ALPHA, "wait": true})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/bench", r.base), &json!({})).await;
+    assert_eq!(s, 202, "{v}");
+    // only one at a time
+    let (s, v) = post(&c, format!("{}/plinth/v1/bench", r.base), &json!({})).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (409, Some("bench_running")), "{v}");
+    let last = wait_bench(&c, &r.base).await;
+    assert_eq!(last["status"], "completed", "{last}");
+    assert_eq!(last["engine"], "strata");
+    assert_eq!(last["model"], "alpha");
+    let cases = last["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 2, "{last}");
+    assert_eq!((cases[0]["target_prompt_tokens"].as_u64(), cases[1]["target_prompt_tokens"].as_u64()), (Some(512), Some(2048)));
+    for case in cases {
+        assert_eq!(case["generated_tokens"], 128, "{case}");
+        assert!(case["ttft_ms"].as_f64().unwrap() > 0.0 && case["decode_tps"].as_f64().unwrap() > 0.0 && case["prefill_tps"].as_f64().unwrap() > 0.0, "{case}");
+        let p = case["prompt_tokens"].as_u64().unwrap();
+        let want = case["target_prompt_tokens"].as_u64().unwrap();
+        assert!(p * 10 >= want * 8 && p * 10 <= want * 12, "about the asked prompt size: {case}");
+    }
+    assert!(last["hardware"].get("ram_total_bytes").is_some());
+    assert_eq!(last["build"]["version"], "fake");
+    // stored with everything needed to compare runs
+    let stored = std::fs::read_to_string(t.path().join("lib/metrics/benchmarks.jsonl")).unwrap();
+    assert_eq!(stored.lines().count(), 1);
+    let res: Value = c.get(format!("{}/plinth/v1/bench/results?model=alpha", r.base)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(res["data"].as_array().unwrap().len(), 1);
+    let none: Value = c.get(format!("{}/plinth/v1/bench/results?engine=llama_cpp", r.base)).send().await.unwrap().json().await.unwrap();
+    assert!(none["data"].as_array().unwrap().is_empty());
+
+    // a test that is cancelled is reported as such and is not stored
+    let (s, _) = post(&c, format!("{}/plinth/v1/bench", r.base), &json!({})).await;
+    assert_eq!(s, 202);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (s, v) = post(&c, format!("{}/plinth/v1/bench/cancel", r.base), &json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let last = wait_bench(&c, &r.base).await;
+    assert_eq!(last["status"], "cancelled", "{last}");
+    assert_eq!(std::fs::read_to_string(t.path().join("lib/metrics/benchmarks.jsonl")).unwrap().lines().count(), 1);
+    r.h.stop().await.unwrap();
+}
+
+async fn wait_bench(c: &reqwest::Client, base: &str) -> Value {
+    let t0 = Instant::now();
+    loop {
+        let v: Value = c.get(format!("{base}/plinth/v1/bench")).send().await.unwrap().json().await.unwrap();
+        if v["running"] == false {
+            return v["last"].clone();
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "the speed test never finished: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+const GAMMA: &str = "o/r/main/gamma.gguf";
+
+/// A GGUF that names an architecture the estimator has no shape for: the file reads, the estimate cannot be made.
+fn put_unestimable(root: &std::path::Path, id: &str) {
+    let b = GgufBuilder::new().kv("general.architecture", V::Str("mystery".into())).tensor("token_embd.weight", &[256, 1000], 1).build(4096);
+    let p = root.join("lib").join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, b).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_load_refuses_with_its_own_code_for_a_missing_estimate_unreadable_memory_and_too_little_memory() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    put_unestimable(t.path(), GAMMA);
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    allow(&c, &r.base, GAMMA).await;
+    let url = format!("{}/v1/chat/completions", r.base);
+
+    // the file reads but no estimate can be made: refused, not started on a guess
+    let (s, v) = post(&c, url.clone(), &chat("gamma")).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (422, Some("estimate_unavailable")), "{v}");
+    assert!(r.h.supervisor.status().await.is_none() && r.h.running().is_none(), "nothing was started");
+
+    // the system will not say how much memory is free
+    r.m.set_hardware_override(Some(HardwareFacts { ram_free_bytes: None, ..roomy_pc() }));
+    let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("memory_unreadable")), "{v}");
+    assert!(r.h.supervisor.status().await.is_none() && r.h.running().is_none(), "nothing was started");
+
+    // not enough memory
+    r.m.set_hardware_override(Some(HardwareFacts { ram_free_bytes: Some(200 << 20), ..roomy_pc() }));
+    let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("not_enough_ram")), "{v}");
+    assert!(r.h.supervisor.status().await.is_none() && r.h.running().is_none(), "nothing was started");
+
+    // a real estimate and a readable free-RAM number that is big enough: it starts
+    r.m.set_hardware_override(Some(roomy_pc()));
+    let (s, v) = post(&c, url, &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    r.h.stop().await.unwrap();
+}
+
+fn gpu_pc(free_mib: Option<u64>) -> HardwareFacts {
+    use plinth_engines::{GpuFacts, GpuVendor};
+    HardwareFacts {
+        gpus: vec![GpuFacts {
+            name: "Test GPU".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_total_mib: 16384,
+            vram_free_mib: free_mib,
+            compute_capability: Some((8, 9)),
+            driver_version: None,
+        }],
+        ..roomy_pc()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_load_of_a_gpu_start_needs_a_real_free_video_memory_reading_and_a_cpu_start_does_not() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_with(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, None, plinth_engines::Backend::Cuda12).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    let url = format!("{}/v1/chat/completions", r.base);
+    let nothing_started = || r.h.running().is_none();
+
+    // the card is there but reports no free video memory: not "90% of the total", a refusal with its own code
+    r.m.set_hardware_override(Some(gpu_pc(None)));
+    let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("vram_unreadable")), "{v}");
+    assert!(nothing_started() && r.h.supervisor.status().await.is_none(), "nothing was started");
+
+    // the hardware data names no card although the plan chose a GPU build: the comparison is not skipped
+    r.m.set_hardware_override(Some(roomy_pc()));
+    let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("vram_unreadable")), "{v}");
+    assert!(nothing_started());
+
+    // a real reading that is too low
+    r.m.set_hardware_override(Some(gpu_pc(Some(50))));
+    let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("not_enough_vram")), "{v}");
+    assert!(nothing_started());
+
+    // a real reading that is big enough: it starts
+    r.m.set_hardware_override(Some(gpu_pc(Some(12000))));
+    let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    r.h.stop().await.unwrap();
+
+    // a CPU-only launch needs no video memory reading, whatever the card says
+    let t2 = tempfile::tempdir().unwrap();
+    let cpu = rig_with(t2.path(), "127.0.0.1:0", SecurityConfig::default(), 0, None, plinth_engines::Backend::Cpu).await;
+    allow(&c, &cpu.base, ALPHA).await;
+    cpu.m.set_hardware_override(Some(gpu_pc(None)));
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", cpu.base), &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    cpu.h.stop().await.unwrap();
+}
+
+fn device(id: &str, name: &str) -> plinth_engines::devices::BackendDevice {
+    plinth_engines::devices::BackendDevice { id: id.into(), name: name.into() }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_load_of_a_gpu_start_needs_the_probed_card_to_be_the_device_the_backend_will_use() {
+    let t = tempfile::tempdir().unwrap();
+    // the build sees two CUDA devices, the probe read one card
+    let r = rig_full(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, None, plinth_engines::Backend::Cuda12, Some(vec![device("CUDA0", "Test GPU"), device("CUDA1", "Other GPU")])).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    r.m.set_hardware_override(Some(gpu_pc(Some(12000))));
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("vram_unreadable")), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap_or("").contains("sees 2"), "{v}");
+    assert!(r.h.running().is_none() && r.h.supervisor.status().await.is_none(), "nothing was started");
+
+    // the build sees the one card the probe read: it starts
+    let t2 = tempfile::tempdir().unwrap();
+    let ok = rig_full(t2.path(), "127.0.0.1:0", SecurityConfig::default(), 0, None, plinth_engines::Backend::Cuda12, Some(vec![device("CUDA0", "Test GPU")])).await;
+    allow(&c, &ok.base, ALPHA).await;
+    ok.m.set_hardware_override(Some(gpu_pc(Some(12000))));
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", ok.base), &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    ok.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_load_runs_the_processor_plan_when_the_estimate_chose_it_and_otherwise_compares_the_card() {
+    use plinth_engines::{GpuFacts, GpuVendor};
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_with(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, None, plinth_engines::Backend::Cuda12).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    let url = format!("{}/v1/chat/completions", r.base);
+    // a card so small that the best plan is the processor, with no reading of its free memory: the start is made to
+    // match the plan (nothing on the card) instead of being refused or left to the engine
+    let tiny = HardwareFacts { gpus: vec![GpuFacts { name: "Test GPU".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 1, vram_free_mib: None, compute_capability: None, driver_version: None }], ..roomy_pc() };
+    r.m.set_hardware_override(Some(tiny));
+    let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    r.h.stop().await.unwrap();
+    // a card that is big enough but reports nothing is still refused: that plan is a GPU plan
+    r.m.set_hardware_override(Some(gpu_pc(None)));
+    let (s, v) = post(&c, url, &chat("alpha")).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("vram_unreadable")), "{v}");
+}
+
+fn polystrata(h: &EngineHost, name: &str) -> Arc<FakeAdapter> {
+    let mut a = FakeAdapter::new(&h.library, name);
+    a.engine = Some(EngineId::Polystrata);
+    Arc::new(a)
+}
+
+async fn start_polystrata(h: &Arc<EngineHost>, hw: &HardwareFacts) -> plinth_engines::Result<plinth_engines::host::RunReport> {
+    h.switch_to(polystrata(h, "poly"), &dummy_model(), &LaunchOptions::default(), PresetId::Balanced, hw, &fast(), &NoProgress).await
+}
+
+fn refusal(e: plinth_engines::Error) -> (plinth_core::msg::Code, serde_json::Map<String, Value>) {
+    match e {
+        plinth_engines::Error::Refused { code, params, .. } => (code, params),
+        other => panic!("expected a refusal, got {other}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_polystrata_free_ram_floor_is_checked_in_the_start_before_the_running_model_is_touched() {
+    use plinth_core::msg::Code;
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::Polystrata)).await;
+    let floor = plinth_engines::POLYSTRATA_FREE_RAM_BYTES;
+    assert_eq!(floor, 12_000_000_000);
+    let no_ram_facts = HardwareFacts::default();
+
+    // another engine is running, and holds the memory
+    r.h.set_free_ram_override(Some(Some(5_000_000_000)));
+    manual(&r.h, "other-engine").await.expect("an engine without a floor starts whatever is free");
+    let before = r.h.running().unwrap();
+
+    // too little: refused with the needed and available numbers, and the running instance is not touched
+    let (code, params) = refusal(start_polystrata(&r.h, &no_ram_facts).await.unwrap_err());
+    assert_eq!(code, Code::RamFloor);
+    assert_eq!((params["needed"].as_u64(), params["available"].as_u64()), (Some(floor), Some(5_000_000_000)));
+    let after = r.h.running().expect("still running");
+    assert_eq!((after.alias.as_str(), after.generation, after.port), ("other-engine", before.generation, before.port));
+    assert!(matches!(r.h.supervisor.status().await.unwrap().state, plinth_engines::supervisor::InstanceState::Ready), "the engine was not stopped");
+
+    // the lower of what the caller measured and what the host reads now counts
+    r.h.set_free_ram_override(Some(Some(20_000_000_000)));
+    let low_facts = HardwareFacts { ram_free_bytes: Some(3_000_000_000), ..Default::default() };
+    let (code, params) = refusal(start_polystrata(&r.h, &low_facts).await.unwrap_err());
+    assert_eq!((code, params["available"].as_u64()), (Code::RamFloor, Some(3_000_000_000)));
+
+    // nobody can say how much is free: refused with its own code
+    r.h.set_free_ram_override(Some(None));
+    let (code, _) = refusal(start_polystrata(&r.h, &no_ram_facts).await.unwrap_err());
+    assert_eq!(code, Code::MemoryUnreadable);
+    assert_eq!(r.h.running().unwrap().generation, before.generation, "still untouched");
+    r.h.stop().await.unwrap();
+
+    // the other entries get the same floor: a request for a model (the gateway's auto-load) ...
+    r.h.set_free_ram_override(Some(Some(5_000_000_000)));
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("ram_floor")), "{v}");
+    assert_eq!(v["error"]["params"]["needed"], floor, "{v}");
+    // ... and the management API's manual load, which keeps the refusal's code instead of "load_failed"
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/load", r.base), &json!({"model": BETA, "wait": true})).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("ram_floor")), "{v}");
+    assert!(r.h.supervisor.status().await.is_none() && r.h.running().is_none(), "nothing was started");
+
+    // enough free memory: it starts
+    r.h.set_free_ram_override(Some(Some(20_000_000_000)));
+    start_polystrata(&r.h, &no_ram_facts).await.expect("with the floor free it starts");
+    assert_eq!(r.h.running().unwrap().engine, EngineId::Polystrata);
+    r.h.stop().await.unwrap();
+}

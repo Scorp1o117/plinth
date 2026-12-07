@@ -1,0 +1,24 @@
+/target/
+node_modules/
+*.log
+
+design/mockups/tools/last-*.json
+
+# Local scratch and evidence (proofs write here by default when PLINTH_WORK points at the checkout)
+/tmp/
+
+# Secrets and keys: never committed (the updater key lives outside the repository)
+/secrets/
+/keys-test/
+*.key
+*.key.password.txt
+*.pem
+*.pfx
+.env
+.env.*
+
+# Models, engine packs and diagnostics bundles are large local files
+*.gguf
+*.basalt
+*.safetensors
+plinth-diagnostics-*.zip

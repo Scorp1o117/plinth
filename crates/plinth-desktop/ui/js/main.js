@@ -1,0 +1,216 @@
+// Shell: routing, top bar, global actions. Screens live in js/screens/*.js.
+import { $, $$, ico, toast, later, openDlg, copyButton, go, bad, autoPlainBadges, fmtTps } from './util.js';
+import { S, init, refresh, subscribe, running } from './store.js';
+import { inTauri, api } from './api.js';
+import { TERMS } from './glossary.js';
+import * as workspace from './screens/workspace.js';
+import * as models from './screens/models.js';
+import * as prepare from './screens/prepare.js';
+import * as chat from './screens/chat.js';
+import * as tuning from './screens/tuning.js';
+import * as assets from './screens/assets.js';
+import * as logs from './screens/logs.js';
+import * as help from './screens/help.js';
+import * as monitor from './screens/monitor.js';
+import * as settings from './screens/settings.js';
+import * as feedback from './screens/feedback.js';
+import * as onboarding from './onboarding.js';
+import * as hub from './hub.js';
+import { renderRail } from './rail.js';
+import { TITLES, parse, hashOf } from './routes.js';
+import { t, th, lz, raw, loadCatalogs, resolve, applyStatic } from './i18n.js';
+
+// Panels, by name. Which view and tab shows which panel is in js/routes.js.
+const SCREENS = { workspace, models, prepare, chat, tuning, assets, monitor, logs, settings, feedback, help };
+const q = new URLSearchParams(location.search);
+export const STILL = q.has('still');
+let current = null; // the panel on screen (see js/routes.js): a screen module's name
+let currentView = null; // the rail entry it belongs to
+
+/* ---------- theme ---------- */
+const THEMES = ['system', 'light', 'dark'];
+const TH_ICON = { system: 'monitor', light: 'sun', dark: 'moon' };
+const TH_NAME = { system: lz('common.follow_system'), light: lz('common.light'), dark: lz('common.dark') };
+/** Draws the theme: the attribute, the top-bar button and its label (the label follows the language). */
+function paintTheme(mode) {
+  if (mode === 'system') document.documentElement.removeAttribute('data-theme'); else document.documentElement.dataset.theme = mode;
+  $('#btn-theme').innerHTML = ico(TH_ICON[mode]);
+  $('#btn-theme').setAttribute('aria-label', t('app.switch_theme_currently', { TH_NAME: TH_NAME[mode] }));
+  $$('input[name=theme]').forEach((r) => { r.checked = r.value === mode; });
+}
+export function setTheme(mode, silent = true) {
+  paintTheme(mode);
+  if (S.settings) S.settings.theme = mode;
+  api.setSettings({ theme: mode });
+  if (!silent) toast(t('app.appearance', { TH_NAME: TH_NAME[mode] }), TH_ICON[mode]);
+}
+
+/* ---------- router ---------- */
+async function route(first) {
+  let r = parse(location.hash);
+  // An address from before the merge (#/tuning, #/assets, #/logs, #/feedback): show the new address instead of adding a history entry.
+  if (r.moved) history.replaceState(null, '', hashOf(r));
+  const name = r.panel;
+  const sameView = currentView === r.view;
+  current = name; currentView = r.view;
+  $$('[data-view]').forEach((s) => { s.hidden = s.dataset.view !== name; });
+  $$('[data-nav]').forEach((a) => { if (a.dataset.nav === r.view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+  $('#main').scrollTop = 0;
+  document.title = `${TITLES[r.view]} · Plinth`;
+  await SCREENS[name].render();
+  if (current !== name) return; // another route() took over while this panel was loading
+  // Moving to another tab of the same view keeps focus on the tab strip; moving to another view puts it on the page title.
+  if (!first) $(`[data-view="${name}"] ${sameView ? `#vt-${r.view}-${r.tab}` : `#h-${name}`}`)?.focus({ preventScroll: true });
+}
+export const view = () => currentView;
+export const panel = () => current;
+
+/* ---------- status pill ---------- */
+/** " · GPU memory 3.2 GB · 126 tok/s" while generating, else empty. The speed is the engine's own, or the last finished answer's. */
+function liveText() {
+  const m = S.mon.model;
+  if (m?.state !== 'generating') return '';
+  const g = S.mon.sample?.gpus?.[0];
+  const sp = hub.liveTps(m);
+  const parts = [];
+  if (g?.vram_used_mib != null) parts.push(th('app.gpu_memory_gb', { vram_used_mib: raw((g.vram_used_mib / 1024).toFixed(1)) }));
+  if (sp != null) parts.push(`${fmtTps(sp)} tok/s`);
+  return parts.length ? ` · ${parts.join(' · ')}` : '';
+}
+
+function renderStatus() {
+  const i = S.instance;
+  const dot = { running: 'running', starting: 'starting', stopping: 'stopping', error: 'error' }[i.state] || 'stopped';
+  const run = S.run && !S.run.finished && !S.run.error && !S.run.cancelled;
+  const txt = i.state === 'running' ? t('app.running', { name: i.name, port: i.port })
+    : i.state === 'starting' ? t('app.starting', { name: i.name })
+    : i.state === 'stopping' ? t('common.stopping')
+    : i.state === 'error' ? t('app.failed_to_start', { name: i.name })
+    : t('common.no_model_is_running');
+  $('#status-dot').dataset.s = dot;
+  $('#status-text').textContent = `${S.gateway?.listening ? t('app.service_connected') : t('app.service_not_connected')} · ${txt}${run ? t('app.preparing') : ''}`;
+  // While a model is generating, the pill also carries the live numbers and links to the monitor page.
+  const live = liveText();
+  const lv = $('#status-live');
+  if (lv && lv.textContent !== live) { lv.textContent = live; lv.hidden = !live; }
+  $('#mock-chip').hidden = !S.gateway?.mock;
+  const u = S.update || {};
+  const chip = $('#update-chip');
+  chip.hidden = !['available', 'downloading', 'ready'].includes(u.state);
+  chip.textContent = u.state === 'ready' ? t('app.update_ready') : u.state === 'downloading' ? t('app.downloading_update') : t('common.new_version_available');
+}
+
+/* ---------- global actions ---------- */
+export const ACTIONS = {
+  theme() { setTheme(THEMES[(THEMES.indexOf(S.settings?.theme || 'system') + 1) % 3], false); },
+  async 'refresh-all'(el) {
+    const i = el.querySelector('svg'); i.classList.add('spin');
+    await refresh(['hw', 'instance', 'gateway', 'library', 'engines', 'settings']).catch(() => {});
+    later(() => { i.classList.remove('spin'); toast(t('app.status_refreshed'), 'refresh'); }, 500);
+  },
+  'dlg-close'(el) { document.getElementById(el.dataset.dlg)?.close(); },
+  term(el) { showTerm(el.dataset.term); },
+  'goto-help'() { $('#dlg-term').close(); go('help'); },
+  copy(el) { copyButton(el, el.dataset.copy, el.dataset.done || t('common.copied')); },
+  goto(el) { go(el.dataset.to); },
+  'open-onboarding'() { onboarding.open(0, true); },
+  'resume-onboarding'() { onboarding.open(S.settings?.onboarding?.step || 0, false); },
+  'open-settings'() { go('settings'); },
+  'big-ok'() { $('#dlg-big').close('ok'); },
+  'open-logs'() { go('monitor/logs'); },
+  'choose-location'() { go('prepare'); },
+  'choose-file'() { go('models'); },
+  'open-workspace'() { go('workspace'); },
+};
+
+function showTerm(id) {
+  const term = TERMS.find((x) => x.id === id);
+  if (!term) return;
+  $('#term-t').textContent = term.name;
+  $('#term-short').textContent = term.short;
+  $('#term-long').textContent = term.long;
+  openDlg($('#dlg-term'));
+}
+
+const registry = [ACTIONS];
+for (const s of Object.values(SCREENS)) if (s.actions) registry.push(s.actions);
+if (onboarding.actions) registry.push(onboarding.actions);
+registry.push(hub.actions);
+
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-action]');
+  if (!el || el.disabled) return;
+  // aria-disabled keeps the button focusable: say no with a shake (the tutorial's own handlers explain why).
+  if (el.getAttribute('aria-disabled') === 'true' && !el.dataset.action.startsWith('onb-')) { bad(el); return; }
+  // While the tutorial is open its own actions win (it reuses a few names from the screens).
+  const order = document.getElementById('onb')?.open && onboarding.actions ? [onboarding.actions, ...registry] : registry;
+  for (const r of order) if (r[el.dataset.action]) { r[el.dataset.action](el, e); return; }
+});
+document.addEventListener('input', (e) => { for (const s of Object.values(SCREENS)) s.onInput?.(e); onboarding.onInput?.(e); });
+document.addEventListener('change', (e) => { for (const s of Object.values(SCREENS)) s.onChange?.(e); onboarding.onChange?.(e); hub.onChange(e); });
+document.addEventListener('keydown', (e) => { for (const s of Object.values(SCREENS)) s.onKey?.(e); onboarding.onKey?.(e); });
+// A dialog opened with showModal() closes on backdrop click.
+document.addEventListener('click', (e) => { if (e.target instanceof HTMLDialogElement && e.target.id !== 'onb') e.target.close(); });
+
+/* ---------- language ---------- */
+/** Words everything that is on screen again: the rail, the static text, the top bar and the panel. */
+export async function repaintLanguage() {
+  document.title = `${TITLES[currentView] || TITLES.workspace} · Plinth`;
+  renderRail();
+  applyStatic();
+  paintTheme(S.settings?.theme || 'system');
+  renderStatus();
+  if (current) await SCREENS[current].render();
+  onboarding.relang?.();
+}
+/** Settings → Appearance → Language. `value` is system, zh-CN or en. Applies at once; the tray menu follows on the Rust side. */
+export async function changeLanguage(value) {
+  const s = await api.setSettings({ ui_language: value });
+  if (s && typeof s === 'object') S.settings = { ...S.settings, ...s };
+  resolve(value, S.settings?.ui_language_effective);
+  await repaintLanguage();
+}
+
+/* ---------- boot ---------- */
+autoPlainBadges();
+async function boot() {
+  try { await loadCatalogs(); } catch (e) { document.body.textContent = String(e.message || e); return; }
+  resolve('system', undefined);
+  applyStatic();
+  renderRail();
+  if (!inTauri) {
+    document.body.innerHTML = t('app.plinth_open_this_page_inside');
+    return;
+  }
+  try { await init(); } catch (e) {
+    $('#status-text').textContent = t('app.the_backend_isnt_responding', { message: e.message });
+    return;
+  }
+  resolve(S.settings.ui_language, S.settings.ui_language_effective);
+  applyStatic();
+  renderRail();
+  setTheme(S.settings.theme || 'system');
+  subscribe((what) => {
+    // Live samples come once a second: touch only the text that changed, never rebuild a screen.
+    if (what === 'sample' || what === 'mstate' || what === 'mrequest') {
+      renderStatus();
+      if (current === 'monitor') monitor.update(what);
+      else if (current === 'workspace') workspace.updateStrip();
+      return;
+    }
+    renderStatus();
+    onboarding.update?.(what);
+    if (what === 'log' && current !== 'logs') return;
+    if (what === 'chat' && current !== 'chat') return;
+    SCREENS[current]?.update ? SCREENS[current].update(what) : SCREENS[current]?.render(what);
+  });
+  renderStatus();
+  window.addEventListener('hashchange', () => route(false));
+  route(true);
+  if (!S.settings.onboarding?.done && !S.settings.onboarding?.skipped && !q.has('noonb')) onboarding.open(S.settings.onboarding?.step || 0);
+  const od = q.get('onb'); if (od !== null) onboarding.open(+od, true);
+  if (q.has('dev')) window.__plinth = { S, go, onboarding, api };
+}
+window.__plinth = { S, go, onboarding, api, show: () => current };
+boot();
+

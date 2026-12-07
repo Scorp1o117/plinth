@@ -1,0 +1,25 @@
+//! Plinth runtime: hardware profile, resumable downloader into the content store, library root
+//! layout and settings. See `docs/adr/0002-release-architecture.md` ("plinth-runtime").
+//!
+//! The crate is async (tokio) only where it talks to the network; the hardware probe, settings
+//! and library import are plain synchronous calls that a Tauri command can run on a blocking thread.
+
+pub mod budget;
+pub mod download;
+pub mod error;
+pub mod hardware;
+pub mod library;
+pub mod progress;
+pub mod secrets;
+pub mod settings;
+pub(crate) mod util;
+
+pub use download::{
+    AssetRequest, DownloadHandle, DownloadOutcome, DownloadPlacement, DownloadRequest, Downloader, DownloaderConfig,
+};
+pub use error::{Error, Result};
+pub use hardware::{GpuClass, HardwareProfile, HardwareSummary};
+pub use library::{ImportPlacement, ImportReport, Library};
+pub use progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
+pub use settings::{Settings, SettingsStore};
+pub use util::link_count;

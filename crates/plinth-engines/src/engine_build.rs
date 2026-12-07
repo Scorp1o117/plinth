@@ -1,0 +1,302 @@
+//! Builds of engines that are more than one flat folder: Strata and PolyStrata (engine folder plus a
+//! Python control server), Basalt (engine, Python service, CUDA runtime).
+//!
+//! A build lives in `<library>/engines/<engine>/<version>-<backend>/` with an `engine.json`. The
+//! engine files are hardlinked from the existing install (same volume, no extra disk). The Python
+//! interpreter and control-server tree are recorded by absolute path and used in place: a
+//! virtual environment cannot be moved by linking its files, and the control tree is large.
+//! Nothing here writes into the folder the build came from.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::adapter::{Progress, ProgressEvent};
+use crate::error::{Error, IoContext, Result};
+use crate::library::{utc_iso, Library};
+use crate::types::*;
+
+const ENGINE_JSON: &str = "engine.json";
+const ROOT_PREFIX: &str = "root:";
+/// `lib:<relative path>`: a part shared between builds that lives below the library root
+/// (`components/<id>/...`), recorded relative so a moved library still works.
+const LIB_PREFIX: &str = "lib:";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EngineJson {
+    engine: EngineId,
+    version: String,
+    backend: Backend,
+    commit: Option<String>,
+    mode: InstallMode,
+    /// Path of the main executable relative to the build folder.
+    server_exe: String,
+    /// Folder holding the executable, relative to the build folder.
+    bin_dir: String,
+    /// `root:<relative path>` for parts linked into the build folder, otherwise an absolute path.
+    components: BTreeMap<String, String>,
+    imported_from: Option<PathBuf>,
+    created_at: String,
+}
+
+/// One file or folder to hardlink into the build folder.
+#[derive(Debug, Clone)]
+pub struct LinkItem {
+    pub from: PathBuf,
+    /// Relative to the build folder.
+    pub to: PathBuf,
+}
+
+pub struct BuildMeta {
+    pub build: BuildRef,
+    pub commit: Option<String>,
+    pub server_exe_rel: PathBuf,
+    /// `(name, relative path inside the build folder)`
+    pub linked_components: Vec<(String, PathBuf)>,
+    /// `(name, absolute path used in place)`
+    pub external_components: Vec<(String, PathBuf)>,
+    /// `(name, path relative to the library root)`: shared components installed by Plinth.
+    pub library_components: Vec<(String, PathBuf)>,
+    pub imported_from: PathBuf,
+}
+
+fn rel_string(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+/// The build in `dir` (a folder with an `engine.json`), if it is complete.
+pub fn installed_from(dir: &Path) -> Option<InstalledBuild> {
+    let j: EngineJson = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).ok()?).ok()?;
+    let server_exe = dir.join(&j.server_exe);
+    if !server_exe.is_file() {
+        return None;
+    }
+    let library_root = dir.ancestors().nth(3);
+    let components = j
+        .components
+        .iter()
+        .map(|(k, v)| {
+            let path = if let Some(rel) = v.strip_prefix(ROOT_PREFIX) {
+                dir.join(rel)
+            } else if let (Some(rel), Some(root)) = (v.strip_prefix(LIB_PREFIX), library_root) {
+                root.join(rel)
+            } else {
+                PathBuf::from(v)
+            };
+            (k.clone(), path)
+        })
+        .collect();
+    Some(InstalledBuild {
+        build: BuildRef { engine: j.engine, version: j.version, backend: j.backend },
+        root: dir.to_path_buf(),
+        bin_dir: if j.bin_dir.is_empty() { dir.to_path_buf() } else { dir.join(&j.bin_dir) },
+        server_exe,
+        mode: j.mode,
+        commit: j.commit,
+        components,
+    })
+}
+
+/// Builds of `engine` in the library: the active one first (`active.json`, written by an update or a rollback), then
+/// the others, newest first. Without a pointer the newest build is first.
+pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> {
+    let mut v: Vec<InstalledBuild> = std::fs::read_dir(lib.engines_dir(engine))
+        .map(|rd| rd.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).filter_map(|e| installed_from(&e.path())).collect())
+        .unwrap_or_default();
+    v.sort_by(|a, b| b.build.version.cmp(&a.build.version).then_with(|| a.root.cmp(&b.root)));
+    crate::active::put_active_first(lib, engine, &mut v);
+    v
+}
+
+/// Hardlinks every item into the build folder and writes `engine.json`. Idempotent: a build that
+/// is already there is returned as it is. Fails (and removes the links it made) when a link cannot
+/// be made, for example across volumes; nothing is ever copied.
+pub fn import_build(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &dyn Progress) -> Result<InstalledBuild> {
+    let dest = lib.build_dir(meta.build.engine, &meta.build.dir_name());
+    if let Some(done) = installed_from(&dest) {
+        return Ok(done);
+    }
+    let task = format!("import {} {}", meta.build.engine, meta.build.dir_name());
+    let mut files = Vec::new();
+    for it in items {
+        collect_files(&it.from, &it.to, &mut files)?;
+    }
+    let total = files.len() as u64;
+    let mut made: Vec<PathBuf> = Vec::new();
+    for (i, (from, to)) in files.iter().enumerate() {
+        let target = dest.join(to);
+        if let Some(p) = target.parent() {
+            std::fs::create_dir_all(p).at(p)?;
+        }
+        if let Err(e) = std::fs::hard_link(from, &target) {
+            for m in &made {
+                let _ = std::fs::remove_file(m);
+            }
+            return Err(Error::Unsupported(format!(
+                "could not hardlink {} into the library ({e}). The engine files must be on the same drive as the library; \
+                 nothing was copied or changed.",
+                from.display()
+            )));
+        }
+        made.push(target);
+        sink.event(ProgressEvent { task: task.clone(), done_bytes: i as u64 + 1, total_bytes: Some(total), message: None });
+    }
+    write_engine_json(&dest, meta, InstallMode::Hardlinked)?;
+    installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: meta.build.engine.label().into() })
+}
+
+/// Writes `engine.json` into `dir` (which must already hold the build files). Used by the
+/// importer, and by the installers on their staging folder before it is renamed into place.
+/// For an installed build `meta.imported_from` is ignored when `mode` is `Downloaded`.
+pub fn write_engine_json(dir: &Path, meta: &BuildMeta, mode: InstallMode) -> Result<()> {
+    let mut components = BTreeMap::new();
+    for (name, rel) in &meta.linked_components {
+        components.insert(name.clone(), format!("{ROOT_PREFIX}{}", rel_string(rel)));
+    }
+    for (name, rel) in &meta.library_components {
+        components.insert(name.clone(), format!("{LIB_PREFIX}{}", rel_string(rel)));
+    }
+    for (name, path) in &meta.external_components {
+        components.insert(name.clone(), path.to_string_lossy().into_owned());
+    }
+    let bin_dir = meta.server_exe_rel.parent().map(rel_string).unwrap_or_default();
+    let json = EngineJson {
+        engine: meta.build.engine,
+        version: meta.build.version.clone(),
+        backend: meta.build.backend,
+        commit: meta.commit.clone(),
+        mode,
+        server_exe: rel_string(&meta.server_exe_rel),
+        bin_dir,
+        components,
+        imported_from: (mode != InstallMode::Downloaded).then(|| meta.imported_from.clone()),
+        created_at: utc_iso(std::time::SystemTime::now()),
+    };
+    let path = dir.join(ENGINE_JSON);
+    std::fs::create_dir_all(dir).at(dir)?;
+    std::fs::write(&path, serde_json::to_vec_pretty(&json).map_err(|source| Error::Json { path: path.clone(), source })?).at(&path)
+}
+
+/// All regular files below `from` (or `from` itself), paired with their place below `to`.
+fn collect_files(from: &Path, to: &Path, out: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    let meta = std::fs::metadata(from).at(from)?;
+    if meta.is_file() {
+        out.push((from.to_path_buf(), to.to_path_buf()));
+        return Ok(());
+    }
+    for e in std::fs::read_dir(from).at(from)?.flatten() {
+        collect_files(&e.path(), &to.join(e.file_name()), out)?;
+    }
+    Ok(())
+}
+
+/// Size of all files below `dir`.
+pub fn tree_size(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return std::fs::metadata(dir).map(|m| m.len()).unwrap_or(0) };
+    rd.flatten().map(|e| tree_size(&e.path())).sum()
+}
+
+/// Folders never searched when looking for a build: they hold models, derived files, runs or
+/// large source trees, never an engine install.
+const SKIP_DIRS: &[&str] = &[
+    ".git", "node_modules", "__pycache__", "downloads", "build", "msvc", "sdk", "vsenv", "tmp", "packs", "derived", "runs",
+    "models", "venv", "python", "tests", "test", "docs", "web",
+];
+
+/// Files called `name` (case-insensitive) below `root`, at most `depth` folders deep. Read-only.
+pub fn find_files(root: &Path, name: &str, depth: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    walk(root, name, depth, &mut out);
+    out
+}
+
+fn walk(dir: &Path, name: &str, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut subdirs = Vec::new();
+    for e in rd.flatten() {
+        let Ok(t) = e.file_type() else { continue };
+        if t.is_file() && e.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+            out.push(e.path());
+        } else if t.is_dir() && depth > 0 {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if !n.starts_with('.') && !SKIP_DIRS.contains(&n.as_str()) {
+                subdirs.push(e.path());
+            }
+        }
+    }
+    for d in subdirs {
+        walk(&d, name, depth - 1, out);
+    }
+}
+
+/// A Python interpreter that can run the control servers: `<venv>/Scripts/python.exe` found in or
+/// below `root` (the interpreters of virtual environments carry the installed packages).
+pub fn find_venv_python(root: &Path) -> Option<PathBuf> {
+    // `venv` is on the skip list for engine searches, so look for it by name here.
+    for rel in ["venv/Scripts/python.exe", "Scripts/python.exe", ".venv/Scripts/python.exe", "data/venv/Scripts/python.exe"] {
+        let p = rel.split('/').fold(root.to_path_buf(), |acc, part| acc.join(part));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::NoProgress;
+
+    fn meta() -> BuildMeta {
+        BuildMeta {
+            build: BuildRef { engine: EngineId::Basalt, version: "v1".into(), backend: Backend::Cuda13 },
+            commit: Some("abc".into()),
+            server_exe_rel: PathBuf::from("src/bin/basalt.exe"),
+            linked_components: vec![("serve_dir".into(), PathBuf::from("src/serve"))],
+            external_components: vec![("python".into(), PathBuf::from(r"D:\venv\Scripts\python.exe"))],
+            library_components: vec![],
+            imported_from: PathBuf::from("proto"),
+        }
+    }
+
+    #[test]
+    fn import_hardlinks_the_tree_and_records_components() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("proto");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::create_dir_all(src.join("serve/sub")).unwrap();
+        std::fs::write(src.join("bin/basalt.exe"), b"exe").unwrap();
+        std::fs::write(src.join("serve/__init__.py"), b"x").unwrap();
+        std::fs::write(src.join("serve/sub/a.py"), b"y").unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let items = [
+            LinkItem { from: src.join("bin/basalt.exe"), to: PathBuf::from("src/bin/basalt.exe") },
+            LinkItem { from: src.join("serve"), to: PathBuf::from("src/serve") },
+        ];
+        let b = import_build(&lib, &meta(), &items, &NoProgress).unwrap();
+        assert_eq!(b.mode, InstallMode::Hardlinked);
+        assert!(b.server_exe.ends_with("src/bin/basalt.exe") && b.server_exe.is_file());
+        assert_eq!(b.bin_dir, b.root.join("src/bin"));
+        assert!(b.components["serve_dir"].join("sub/a.py").is_file());
+        assert_eq!(b.components["python"], PathBuf::from(r"D:\venv\Scripts\python.exe"));
+        // the same bytes, not a copy: writing through one name shows through the other
+        std::fs::write(&b.server_exe, b"exe2").unwrap();
+        assert_eq!(std::fs::read(src.join("bin/basalt.exe")).unwrap(), b"exe2");
+        // idempotent
+        assert_eq!(import_build(&lib, &meta(), &items, &NoProgress).unwrap().root, b.root);
+        assert_eq!(installed_builds(&lib, EngineId::Basalt).len(), 1);
+    }
+
+    #[test]
+    fn find_files_skips_model_and_derived_folders() {
+        let t = tempfile::tempdir().unwrap();
+        for d in ["a/engine", "derived/x", "models/y"] {
+            std::fs::create_dir_all(t.path().join(d)).unwrap();
+            std::fs::write(t.path().join(d).join("Tool.EXE"), b"x").unwrap();
+        }
+        let found = find_files(t.path(), "tool.exe", 4);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("a/engine/Tool.EXE") || found[0].ends_with(r"a\engine\Tool.EXE"));
+    }
+}

@@ -1,0 +1,428 @@
+//! One-click update of PolyStrata and Basalt against a local fake GitHub and a stand-in engine (`examples/fake_engine.rs`, built by
+//! `cargo test`): sources and trust, the start-up test, rollback, going back to a build that is already there, and every way an
+//! update has to leave the old build alone. (Strata's source is covered by unit tests in `update/other.rs`; the real update of
+//! all three engines is proved by hand against github.com.) Nothing leaves the machine.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use plinth_engines::adapter::NoProgress;
+use plinth_engines::engine_build;
+use plinth_engines::update::github::GithubClient;
+use plinth_engines::update::other::{read_record, CompatStatus};
+use plinth_engines::update::{ChecksumTrust, UpdateOptions, UpdateOutcome, UpdateSupport, Updater};
+use plinth_engines::*;
+use sha2::{Digest, Sha256};
+
+// ---- the fake server ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct St {
+    /// repo -> (tag, files)
+    releases: HashMap<String, (String, Vec<(String, Vec<u8>)>)>,
+    omit_digest: bool,
+    corrupt: bool,
+    dl_hits: usize,
+}
+
+struct Fake {
+    base: String,
+    st: Arc<Mutex<St>>,
+}
+
+fn sha(b: &[u8]) -> String {
+    hex::encode(Sha256::digest(b))
+}
+
+fn example(name: &str) -> PathBuf {
+    let me = std::env::current_exe().unwrap();
+    for a in me.ancestors().skip(1) {
+        let p = a.join("examples").join(name);
+        if p.is_file() {
+            return p;
+        }
+    }
+    panic!("{name} was not found above {}: run `cargo test -p plinth-engines` (it builds the examples)", me.display());
+}
+
+fn zip_of(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+        let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (n, b) in files {
+            w.start_file(*n, o).unwrap();
+            w.write_all(b).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    buf
+}
+
+fn engine_exe() -> Vec<u8> {
+    std::fs::read(example("fake_engine.exe")).unwrap()
+}
+
+fn poly_zip(label: &str, src: &str) -> (String, Vec<u8>) {
+    let build = format!(r#"{{"version": "0.1.66", "cuda": "13.0", "src": "{src}"}}"#);
+    (
+        format!("strata-poly-windows-x64-{src}.zip"),
+        zip_of(&[("strata-poly.exe", engine_exe()), ("strata-vision.exe", engine_exe()), ("BUILD.json", build.into_bytes()), ("version.txt", label.as_bytes().to_vec())]),
+    )
+}
+
+fn basalt_zip(tag: &str, format_version: u32) -> (String, Vec<u8>) {
+    let top = format!("basalt-{tag}-windows-x64");
+    let f = |n: &str| format!("{top}/{n}");
+    (
+        format!("{top}.zip"),
+        zip_of(&[
+            (&f("bin/basalt.exe"), engine_exe()),
+            (&f("bin/version.txt"), tag.as_bytes().to_vec()),
+            (&f("serve/__init__.py"), b"".to_vec()),
+            (&f("tools/model_file.py"), format!("MAGIC = b\"BASALTMF\"\nVERSION = {format_version}\n").into_bytes()),
+            (&f("requirements.txt"), b"pypdf==7.0.1\n".to_vec()),
+        ]),
+    )
+}
+
+fn release_json(base: &str, st: &St, repo: &str, tag_asked: Option<&str>) -> Option<String> {
+    let (tag, files) = st.releases.get(repo)?;
+    if tag_asked.is_some_and(|t| t != tag) {
+        return None;
+    }
+    let assets: Vec<_> = files
+        .iter()
+        .map(|(n, b)| serde_json::json!({ "name": n, "size": b.len(), "digest": if st.omit_digest { serde_json::Value::Null } else { format!("sha256:{}", sha(b)).into() }, "browser_download_url": format!("{base}/dl/{repo}/{n}") }))
+        .collect();
+    Some(serde_json::json!({ "tag_name": tag, "name": tag, "html_url": format!("https://github.com/{repo}/releases/tag/{tag}"), "published_at": "2026-12-05T00:00:00Z", "prerelease": false, "body": "notes", "assets": assets }).to_string())
+}
+
+fn start_fake() -> Fake {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let st = Arc::new(Mutex::new(St::default()));
+    let (st2, base2) = (st.clone(), base.clone());
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { return };
+            let (st, base) = (st2.clone(), base2.clone());
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut first = String::new();
+                r.read_line(&mut first).unwrap();
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let mut st = st.lock().unwrap();
+                let (code, body): (&str, Vec<u8>) = if let Some(rest) = path.strip_prefix("/dl/") {
+                    if first.starts_with("GET") {
+                        st.dl_hits += 1;
+                    }
+                    let (repo, name) = rest.rsplit_once('/').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+                    match st.releases.get(&repo).and_then(|(_, f)| f.iter().find(|(n, _)| *n == name)) {
+                        Some((_, b)) => {
+                            let mut b = b.clone();
+                            if st.corrupt {
+                                let m = b.len() / 2;
+                                b[m] ^= 0xFF;
+                            }
+                            ("200 OK", b)
+                        }
+                        None => ("404 Not Found", vec![]),
+                    }
+                } else if let Some(rest) = path.strip_prefix("/repos/") {
+                    let (repo, tail) = rest.split_once("/releases/").unwrap_or((rest, ""));
+                    let tag = tail.strip_prefix("tags/");
+                    match release_json(&base, &st, repo, tag) {
+                        Some(j) => ("200 OK", j.into_bytes()),
+                        None => ("404 Not Found", br#"{"message":"Not Found"}"#.to_vec()),
+                    }
+                } else {
+                    ("404 Not Found", vec![])
+                };
+                let _ = write!(s, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(&body);
+            });
+        }
+    });
+    Fake { base, st }
+}
+
+impl Fake {
+    fn publish(&self, repo: &str, tag: &str, files: Vec<(String, Vec<u8>)>) {
+        self.st.lock().unwrap().releases.insert(repo.into(), (tag.into(), files));
+    }
+    fn dl_hits(&self) -> usize {
+        self.st.lock().unwrap().dl_hits
+    }
+    fn updater(&self, lib: &Library) -> Updater {
+        let gh = GithubClient::new(lib, &[], None).unwrap().with_bases(&self.base, &self.base).with_token(None);
+        Updater::new(lib.clone(), &[], None).unwrap().with_github(gh)
+    }
+}
+
+// ---- builds that are already installed -----------------------------------------------------------
+
+fn write_engine_json(dir: &Path, engine: &str, version: &str, server_exe: &str, bin_dir: &str, components: serde_json::Value) {
+    std::fs::write(
+        dir.join("engine.json"),
+        serde_json::json!({ "engine": engine, "version": version, "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": server_exe, "bin_dir": bin_dir,
+            "components": components, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z" })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn install_old_poly(lib: &Library) {
+    let d = lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13");
+    std::fs::create_dir_all(&d).unwrap();
+    for n in ["strata-poly.exe", "strata-vision.exe"] {
+        std::fs::write(d.join(n), engine_exe()).unwrap();
+    }
+    std::fs::write(d.join("version.txt"), "poly.10").unwrap();
+    for n in ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"] {
+        std::fs::write(d.join(n), format!("old {n}")).unwrap();
+    }
+    write_engine_json(&d, "polystrata", "0.1.66", "strata-poly.exe", "", serde_json::json!({}));
+}
+
+fn install_old_basalt(lib: &Library) {
+    let d = lib.build_dir(EngineId::Basalt, "v0.6.2-cuda13");
+    std::fs::create_dir_all(d.join("src").join("bin")).unwrap();
+    std::fs::create_dir_all(d.join("src").join("tools")).unwrap();
+    std::fs::create_dir_all(d.join("runtime")).unwrap();
+    std::fs::create_dir_all(d.join("converter")).unwrap();
+    std::fs::write(d.join("src").join("bin").join("basalt.exe"), engine_exe()).unwrap();
+    std::fs::write(d.join("src").join("bin").join("version.txt"), "v0.6.2").unwrap();
+    std::fs::write(d.join("src").join("tools").join("model_file.py"), "VERSION = 2\n").unwrap();
+    std::fs::write(d.join("runtime").join("cudart64_13.dll"), "cuda").unwrap();
+    std::fs::write(d.join("converter").join("convert.py"), "# converter").unwrap();
+    write_engine_json(&d, "basalt", "v0.6.2", "src/bin/basalt.exe", "src/bin", serde_json::json!({ "runtime_dir": "root:runtime", "converter_dir": "root:converter", "python": example("fake_engine.exe").to_string_lossy() }));
+}
+
+fn setup() -> (tempfile::TempDir, Library, Fake) {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    install_old_poly(&lib);
+    install_old_basalt(&lib);
+    (t, lib, start_fake())
+}
+
+fn active(lib: &Library, engine: EngineId) -> String {
+    engine_build::installed_builds(lib, engine)[0].build.version.clone()
+}
+
+fn dirs(lib: &Library, engine: EngineId) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(lib.engines_dir(engine)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "active.json").collect();
+    v.sort();
+    v
+}
+
+const POLY: &str = "simplexai-labs/PolyStrata";
+const BASALT: &str = "jesdga95/basalt";
+
+fn publish_poly(fake: &Fake, tag: &str, src: &str) {
+    fake.publish(POLY, tag, vec![poly_zip(tag, src)]);
+}
+
+// ---- PolyStrata ---------------------------------------------------------------------------------
+
+#[test]
+fn polystrata_checks_updates_tests_the_new_build_and_goes_back_and_forth() {
+    let (_t, lib, fake) = setup();
+    publish_poly(&fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    let u = fake.updater(&lib);
+
+    let i = u.check(EngineId::Polystrata, true);
+    assert_eq!(i.support, UpdateSupport::Automatic);
+    assert!(i.update_available, "{i:?}");
+    assert_eq!(i.latest_version.as_deref(), Some("v0.2.20-poly.11"));
+    assert_eq!(i.checksum_trust, Some(ChecksumTrust::GithubOfficial));
+    assert!(i.sha256_published && i.other_gpus.is_some());
+    assert_eq!(fake.dl_hits(), 0, "a check downloads nothing");
+
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}: {:?}", rep.message, rep.failed_step);
+    assert_eq!(rep.from.as_deref(), Some("0.1.66"));
+    assert_eq!(rep.to.as_deref(), Some("0.1.66+2b4f42c5"));
+    assert_eq!(rep.checksum_trust, Some(ChecksumTrust::GithubOfficial));
+    assert!(rep.smoke.as_ref().unwrap().passed);
+    assert!(rep.message.contains("v0.2.20-poly.11"), "{}", rep.message);
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5");
+    assert_eq!(dirs(&lib, EngineId::Polystrata), ["0.1.66+2b4f42c5-cuda13", "0.1.66-cuda13"]);
+    // the CUDA libraries are the old build's, linked; the old build is untouched; the update is on record
+    let new = lib.build_dir(EngineId::Polystrata, "0.1.66+2b4f42c5-cuda13");
+    assert_eq!(std::fs::read_to_string(new.join("cudart64_13.dll")).unwrap(), "old cudart64_13.dll");
+    assert!(lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13").join("strata-poly.exe").is_file());
+    assert_eq!(read_record(&new).unwrap().release_tag, "v0.2.20-poly.11");
+    // the tokenizer files of PolyStrata are small and made again by themselves
+    assert_eq!(rep.derived.as_ref().unwrap().status, CompatStatus::NothingPrepared);
+
+    // nothing newer now
+    let again = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest);
+    assert!(!u.check(EngineId::Polystrata, true).update_available);
+
+    // back, and forward again without a download
+    let hits = fake.dl_hits();
+    let back = u.rollback(EngineId::Polystrata, false).unwrap();
+    assert_eq!((back.from.as_str(), back.to.as_str()), ("0.1.66+2b4f42c5", "0.1.66"));
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66");
+    assert!(u.check(EngineId::Polystrata, true).update_available);
+    let fwd = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(fwd.outcome, UpdateOutcome::SwitchedToExisting, "{}", fwd.message);
+    assert_eq!(fake.dl_hits(), hits);
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5");
+}
+
+#[test]
+fn a_new_build_that_fails_its_start_up_test_is_not_used_and_leaves_no_folder() {
+    let (_t, lib, fake) = setup();
+    publish_poly(&fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    let u = fake.updater(&lib);
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions { test_fail_smoke: true, ..Default::default() }, &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed);
+    assert_eq!(rep.failed_step.as_deref(), Some("smoke_test"));
+    assert!(!rep.smoke.as_ref().unwrap().passed);
+    assert_eq!(rep.active_version.as_deref(), Some("0.1.66"));
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66");
+    assert_eq!(dirs(&lib, EngineId::Polystrata), ["0.1.66-cuda13"], "no half-made build is left (a leftover `.installing` folder would be listed)");
+    // with no previous build there is nothing to roll back to
+    assert!(u.rollback(EngineId::Polystrata, false).is_err());
+}
+
+#[test]
+fn a_package_without_a_published_checksum_or_with_damaged_bytes_is_never_installed() {
+    let (_t, lib, fake) = setup();
+    publish_poly(&fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    let u = fake.updater(&lib);
+    fake.st.lock().unwrap().omit_digest = true;
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions { force_refresh: true, ..Default::default() }, &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
+    assert_eq!(fake.dl_hits(), 0, "nothing is downloaded without a checksum to check it against");
+    assert!(rep.message.contains("still active"), "{}", rep.message);
+    {
+        let mut st = fake.st.lock().unwrap();
+        st.omit_digest = false;
+        st.corrupt = true;
+    }
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions { force_refresh: true, ..Default::default() }, &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
+    assert!(matches!(rep.failed_step.as_deref(), Some("download") | Some("verify")), "{:?}", rep.failed_step);
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66");
+    assert_eq!(dirs(&lib, EngineId::Polystrata), ["0.1.66-cuda13"]);
+}
+
+#[test]
+fn a_running_engine_is_not_updated_and_a_big_download_is_refused() {
+    let (_t, lib, fake) = setup();
+    publish_poly(&fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    let u = fake.updater(&lib);
+    let e = u.update(EngineId::Polystrata, &UpdateOptions { engine_running: true, ..Default::default() }, &NoProgress).unwrap_err();
+    assert!(matches!(e, Error::AlreadyRunning { .. }), "{e}");
+    let e = u.update(EngineId::Polystrata, &UpdateOptions { max_download_bytes: 1000, ..Default::default() }, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("above the"), "{e}");
+    assert_eq!(fake.dl_hits(), 0);
+}
+
+// ---- Basalt ---------------------------------------------------------------------------------------
+
+#[test]
+fn basalt_updates_to_a_release_that_reads_the_same_pack_format_and_keeps_its_converter_and_runtime() {
+    let (_t, lib, fake) = setup();
+    fake.publish(BASALT, "v0.7.2", vec![basalt_zip("v0.7.2", 2)]);
+    let u = fake.updater(&lib);
+    let i = u.check(EngineId::Basalt, true);
+    assert!(i.update_available && i.support == UpdateSupport::Automatic, "{i:?}");
+    assert_eq!(i.derived.as_ref().unwrap().status, CompatStatus::NothingPrepared, "no pack was converted in this library");
+
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.7.2");
+    let b = &engine_build::installed_builds(&lib, EngineId::Basalt)[0];
+    assert!(b.server_exe.ends_with("bin/basalt.exe") || b.server_exe.ends_with("bin\\basalt.exe"), "{:?}", b.server_exe);
+    // the top folder of the archive is gone; converter and runtime are the old build's files, linked
+    assert!(b.root.join("serve").join("__init__.py").is_file());
+    assert_eq!(std::fs::read_to_string(b.components["converter_dir"].join("convert.py")).unwrap(), "# converter");
+    assert_eq!(std::fs::read_to_string(b.components["runtime_dir"].join("cudart64_13.dll")).unwrap(), "cuda");
+    assert!(b.components["python"].is_file());
+    assert_eq!(plinth_engines::basalt::build_format_version(b), Some(2));
+    assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13", "v0.7.2-cuda13"]);
+    // both builds read the format of the pack
+    assert_eq!(plinth_engines::basalt::build_format_version(&engine_build::installed_builds(&lib, EngineId::Basalt)[1]), Some(2));
+    assert_eq!(u.rollback(EngineId::Basalt, false).unwrap().to, "v0.6.2");
+}
+
+/// A converted pack stamped for the old Basalt build, with a header that says format 2 like the new releases do.
+fn stamp_pack_made_by_old_basalt(lib: &Library) {
+    let old = &engine_build::installed_builds(lib, EngineId::Basalt)[0];
+    for f in plinth_engines::basalt::CONVERTER_FILES {
+        let p = old.components["converter_dir"].join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, format!("# {f}")).unwrap();
+    }
+    let ad = plinth_engines::basalt::BasaltAdapter::new(lib.clone());
+    let (dir, _) = ad.pack_status(old).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let pack = dir.join(plinth_engines::basalt::PACK_NAME);
+    let mut head = b"BASALTMF".to_vec();
+    head.extend_from_slice(&2u32.to_le_bytes());
+    head.extend_from_slice(&[0u8; 52]);
+    std::fs::write(&pack, head).unwrap();
+    plinth_core::fingerprint::write_stamp(&dir, &ad.pack_inputs(old).unwrap(), &[pack]).unwrap();
+    assert!(ad.pack_status(old).unwrap().1.usable());
+}
+
+#[test]
+fn a_converted_pack_made_by_the_old_basalt_needs_conversion_for_the_new_release_although_both_write_format_2() {
+    let (_t, lib, fake) = setup();
+    stamp_pack_made_by_old_basalt(&lib);
+    fake.publish(BASALT, "v0.7.2", vec![basalt_zip("v0.7.2", 2)]);
+    let u = fake.updater(&lib);
+    let d = u.check(EngineId::Basalt, true).derived.expect("the pack is looked at");
+    assert_eq!(d.status, CompatStatus::NeedsConversionRequant, "{}", d.detail);
+    assert_eq!(d.conversion_bytes, Some(45_200_000_000));
+    assert!(d.detail.contains("made by Basalt v0.6.2") && d.detail.contains("never does that by itself"), "{}", d.detail);
+    // the update goes through, says the same, converts nothing, and the model stays on the build its pack belongs to
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    assert_eq!(rep.derived.as_ref().unwrap().status, CompatStatus::NeedsConversionRequant);
+    let ad = plinth_engines::basalt::BasaltAdapter::new(lib.clone());
+    let builds = engine_build::installed_builds(&lib, EngineId::Basalt);
+    assert_eq!(builds[0].build.version, "v0.7.2");
+    assert!(!ad.pack_status(&builds[0]).unwrap().1.usable());
+    assert!(ad.pack_status(&builds[1]).unwrap().1.usable(), "the old pack still belongs to the old build");
+    assert_eq!(ad.pick_build_for(&LaunchOptions::default()).unwrap().0.build.version, "v0.6.2");
+}
+#[test]
+fn a_release_whose_name_and_size_disagree_with_the_pinned_one_is_refused() {
+    let (_t, lib, fake) = setup();
+    // the name Plinth has pinned (v0.7.1), other bytes
+    fake.publish(BASALT, "v0.7.1", vec![basalt_zip("v0.7.1", 2)]);
+    let u = fake.updater(&lib);
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
+    assert!(rep.message.contains("pinned"), "{}", rep.message);
+    assert_eq!(fake.dl_hits(), 0);
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
+    assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13"]);
+}
+
+#[test]
+fn a_release_without_the_executable_does_not_install() {
+    let (_t, lib, fake) = setup();
+    let (name, _) = basalt_zip("v0.7.2", 2);
+    fake.publish(BASALT, "v0.7.2", vec![(name, zip_of(&[("basalt-v0.7.2-windows-x64/serve/__init__.py", vec![])]))]);
+    let rep = fake.updater(&lib).update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
+    assert_eq!(rep.failed_step.as_deref(), Some("unpack"));
+    assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13"]);
+}

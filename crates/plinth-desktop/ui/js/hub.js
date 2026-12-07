@@ -1,0 +1,418 @@
+// The llama.cpp hub features (release plan item 10) on the UI side: per-model settings (auto-load, vision, saved launch
+// profiles), the global auto-load settings, what is running, the speed test and the resource check.
+// All of it goes through api.hub(), the gateway's management API behind an allow-list in Rust. A refusal comes back as an
+// Error whose text is a plain sentence chosen by the refusal's code, with `.code` kept for the caller.
+import { api, ApiError } from './api.js';
+import { S, notify, subscribe } from './store.js';
+import { esc, ico, toast, fmtGb, fmtTps, fmtMs, ENGINE_NAME } from './util.js';
+import { t, th, ta, lz, raw, hasKey, msgText } from './i18n.js';
+
+export const H = {
+  models: new Map(),   // library id -> row of GET /models (api_name, vision, mmproj, auto_load, profiles, default_profile, loaded ...)
+  meta: new Map(),     // library id -> saved settings (profiles in full), from GET /models/settings
+  ready: false, loading: false, error: null,
+  auto: null,          // { timeout_secs, idle_unload_minutes, allow_remote }
+  running: null,       // GET /running -> engine, build, options, preset, origin ... or null
+  bench: { running: false, progress: null, last: null, error: null, starting: false },
+  results: null,       // finished speed tests, newest first
+  fits: new Map(),     // key -> { at, report }
+  fitBusy: new Set(),
+  projectors: null,    // library ids of every mmproj*.gguf, for the vision setting
+  open: new Set(),     // ids of the model-settings blocks the user opened
+};
+
+export const PRESET_NAME = { balanced: lz('hub.balanced'), long_context: lz('hub.long_context'), low_vram: lz('hub.low_vram') };
+export const ENGINE_LABEL = { llama_cpp: 'llama.cpp', strata: 'Strata', polystrata: 'PolyStrata', basalt: lz('common.basalt_engine') };
+
+/**
+ * A refusal of the management API as an Error. The body is { error: { type, code, params, message } }: `code` and `params`
+ * word the refusal from the catalog (msg.<code>); a code without a message falls back to the backend's English `message`.
+ */
+function plainError(body, status) {
+  const e = body?.error || {};
+  const code = e.code || e.type;
+  const known = code && (hasKey(`msg.${code}`) || hasKey(`msg.${code}.what`));
+  const err = known
+    ? new ApiError(JSON.stringify({ code, params: e.params || {} }))
+    : new Error(e.message ? t('hub.couldnt_finish', { message: e.message }) : t('hub.couldnt_finish_2', { status }));
+  return Object.assign(err, { code, status, backend: e.message });
+}
+
+/** Calls a management route. Resolves the answer body, or throws the refusal as an Error with a plain sentence. */
+export async function ask(method, path, body, query) {
+  const r = await api.hub(method, path, body, query);
+  if (r.status >= 200 && r.status < 300) return r.body;
+  throw plainError(r.body, r.status);
+}
+
+/* ---------- which library file is which ---------- */
+/** The library id (`owner/repo/revision/file.gguf`) of a model the app knows by repo and file name, or null. */
+export function idOf(repo, file) {
+  const l = S.library.find((x) => x.repo === repo);
+  if (!l) return null;
+  const base = (n) => String(n).split('/').pop().toLowerCase();
+  const f = l.files.find((x) => x.name === file) || l.files.find((x) => x.kind !== 'mmproj' && base(x.name) === base(file));
+  return f?.id || null;
+}
+export const rowOf = (id) => (id ? H.models.get(id) : null);
+
+/* ---------- reading ---------- */
+export async function loadModels() {
+  if (H.loading) return;
+  H.loading = true;
+  try {
+    const r = await ask('GET', '/models');
+    H.models = new Map((r.data || []).map((m) => [m.id, m]));
+    H.ready = true; H.error = null;
+  } catch (e) { H.error = e.message; H.ready = true; }
+  H.loading = false;
+  notify('hub');
+}
+/** Reads the list once; later calls are free. */
+export function ensureModels() { if (!H.ready && !H.loading) loadModels(); }
+
+export async function settingsOf(id) {
+  const r = await ask('GET', '/models/settings', null, `model=${encodeURIComponent(id)}`);
+  keep(id, r);
+  return r.settings;
+}
+const asking = new Set(), failed = new Set();
+/** Reads the saved settings (profiles in full) of a model once; asks again after the library changed. */
+export function ensureMeta(id) {
+  if (!id || H.meta.has(id) || asking.has(id) || failed.has(id)) return;
+  asking.add(id);
+  settingsOf(id).catch(() => failed.add(id)).finally(() => { asking.delete(id); notify('hub'); });
+}
+function keep(id, r) {
+  if (r.settings) H.meta.set(id, r.settings);
+  if (r.model) H.models.set(id, r.model);
+}
+
+/** The model's default launch profile, when it exists and was saved for the engine that is about to start; else null (start with the plain options). */
+export async function defaultProfileFor(repo, file, engine) {
+  const id = idOf(repo, file);
+  if (!id) return null;
+  try {
+    const set = H.meta.get(id) || await settingsOf(id);
+    const p = set?.profiles?.find((x) => x.name === set.default_profile);
+    return p && (!p.engine || p.engine === engine) ? p.name : null;
+  } catch { return null; }
+}
+
+export async function loadAuto() {
+  try { H.auto = await ask('GET', '/autoload'); } catch (e) { H.auto = null; H.autoError = e.message; }
+  notify('hub');
+}
+export async function setAuto(patch) {
+  H.auto = await ask('POST', '/autoload', patch);
+  notify('hub');
+  return H.auto;
+}
+
+export async function loadRunning() {
+  try { H.running = (await ask('GET', '/running')).running || null; } catch { H.running = null; }
+  notify('hub');
+}
+
+/* ---------- changing per-model settings ---------- */
+export async function setAutoLoad(id, allow) {
+  const r = await ask('POST', '/models/settings', { model: id, auto_load: allow ? 'allow' : 'deny' });
+  keep(id, r);
+  notify('hub');
+  return r;
+}
+/** mode: auto | none | file (with `file`, a library id of an mmproj*.gguf). */
+export async function setMmproj(id, mode, file) {
+  const r = await ask('POST', '/models/settings', { model: id, mmproj: mode === 'file' ? { mode, file } : { mode } });
+  keep(id, r);
+  notify('hub');
+  return r;
+}
+export async function projectors() { return (await ask('GET', '/models/projectors')).data || []; }
+
+export async function saveProfile(id, profile) {
+  const r = await ask('POST', '/models/profiles', { model: id, profile });
+  keep(id, r);
+  notify('hub');
+  return r;
+}
+export async function deleteProfile(id, name) {
+  const r = await ask('POST', '/models/profiles/delete', { model: id, name });
+  keep(id, r);
+  notify('hub');
+  return r;
+}
+export async function setDefaultProfile(id, name) {
+  const r = await ask('POST', '/models/settings', { model: id, default_profile: name });
+  keep(id, r);
+  notify('hub');
+  return r;
+}
+
+/** The profile name rules of the backend, checked before asking: a sentence, or '' when the name is fine. */
+export function profileNameProblem(name, existing = [], except = '') {
+  if (!name) return t('hub.give_the_profile_a_name');
+  if (name !== name.trim()) return t('hub.the_name_cant_start_or');
+  if ([...name].length > 48) return t('hub.the_name_can_be_at');
+  if ([...name].some((c) => c < ' ' || c === '\x7f')) return t('hub.the_name_cant_contain_control');
+  if (existing.some((n) => n !== except && n.toLowerCase() === name.toLowerCase())) return t('hub.a_profile_with_this_name');
+  if (!except && existing.length >= 32) return t('hub.a_model_can_have_at');
+  return '';
+}
+
+/* ---------- the resource check ---------- */
+/** What the engine says about loading this model with these options: fits or not, memory needed, what a projector or a draft model adds. */
+export async function fit(id, opt = {}) {
+  const key = JSON.stringify([id, opt]);
+  const hit = H.fits.get(key);
+  if (hit && Date.now() - hit.at < 15000) return hit.report;
+  const r = await ask('POST', '/models/fit', { model: id, ...opt });
+  H.fits.set(key, { at: Date.now(), report: r.report });
+  return r.report;
+}
+export const dropFits = () => H.fits.clear();
+
+const EXTRA_NAME = { mmproj: lz('hub.vision_projector_mmproj'), draft: lz('hub.draft_model'), mtp: lz('hub.mtp_prediction_block') };
+export const extraName = (e) => EXTRA_NAME[e.kind] || e.label || t('hub.extra_model');
+
+/* ---------- the speed test ---------- */
+let benchTimer = null;
+function takeBench(s) {
+  const was = H.bench.running;
+  H.bench.running = !!s.running; H.bench.progress = s.progress || null; H.bench.last = s.last || null;
+  clearTimeout(benchTimer);
+  if (H.bench.running) benchTimer = setTimeout(() => benchStatus().catch(() => {}), 700);
+  else if (was) loadResults();
+  notify('bench');
+}
+export async function benchStatus() { takeBench(await ask('GET', '/bench')); }
+export async function startBench() {
+  H.bench.error = null; H.bench.starting = true; notify('bench');
+  try { await ask('POST', '/bench'); await benchStatus(); } catch (e) { H.bench.error = e.message; throw e; } finally { H.bench.starting = false; notify('bench'); }
+}
+export async function cancelBench() { await ask('POST', '/bench/cancel'); await benchStatus(); }
+export async function loadResults() {
+  try { H.results = (await ask('GET', '/bench/results', null, 'limit=100')).data || []; } catch { H.results = H.results || []; }
+  notify('bench');
+}
+
+/* ---------- live numbers: speed while a request runs, progress while a model loads ---------- */
+/** Tokens per second of the request running right now (the engine's own figure), else the last finished answer's. */
+export const liveTps = (m) => (m?.state === 'generating' && m.live_decode_tps != null ? m.live_decode_tps : (m?.engine_speed || m?.last_speed)?.decode_tps ?? null);
+export const isLiveTps = (m) => m?.state === 'generating' && m.live_decode_tps != null;
+const STAGE = { starting: lz('hub.starting_engine'), loading_weights: lz('hub.loading_weights'), warming_up: lz('hub.warming_up'), finishing: lz('hub.finishing') };
+/** Progress of a model load: a 0..1 fraction (or null), and the words next to the bar. An estimate says so. */
+export function loadInfo(m) {
+  const p = m?.loading_progress, est = m?.loading_progress_source === 'estimate';
+  const stage = STAGE[m?.loading_stage] || '';
+  const pct = p == null ? null : Math.max(0, Math.min(1, p));
+  return { pct, estimate: est, text: `${pct == null ? t('hub.loading') : t('hub.about', { pct: Math.round(pct * 100) })}${pct != null && est ? t('common.estimate') : ''}${stage ? ` · ${stage}` : ''}` };
+}
+
+/** What GET /running says, read once per loaded model (reset by the 'instance' notice below). */
+export function ensureRunning() {
+  if (S.instance?.state !== 'running' || H.running || H.runningAsked === S.instance.started_ms) return;
+  H.runningAsked = S.instance.started_ms;
+  loadRunning();
+}
+export function ensureBench() {
+  if (H.benchAsked) return;
+  H.benchAsked = true;
+  benchStatus().catch(() => {});
+  loadResults();
+}
+
+/** The resource check for a model with the options in `opt`, from the cache. The first call starts the request and tells the page with a 'hub' notice. */
+export function fitNow(id, opt = {}) {
+  if (!id) return null;
+  const key = JSON.stringify([id, opt]);
+  const hit = H.fits.get(key);
+  if (hit && Date.now() - hit.at < 15000) return hit.report;
+  if (!H.fitBusy.has(key)) {
+    H.fitBusy.add(key);
+    fit(id, opt).catch(() => { H.fits.set(key, { at: Date.now(), report: null }); }).finally(() => { H.fitBusy.delete(key); notify('hub'); });
+  }
+  return hit?.report ?? null;
+}
+const gbOf = (b) => (b / 1e9).toFixed(2);
+/** "All on the GPU", "28 of 40 layers on the GPU"... from the engine's English offload label. */
+function offloadText(o) {
+  if (!o) return '';
+  if (o === 'fully on the GPU') return t('hub.all_on_the_gpu');
+  if (o === 'CPU only') return t('hub.cpu_only');
+  let m = /^(\d+)\/(\d+) layers on the GPU$/.exec(o);
+  if (m) return t('hub.of_other_on_the_gpu', { m: m[1], m2: m[2] });
+  m = /^experts of (\d+)\/(\d+) layers in RAM$/.exec(o);
+  if (m) return t('hub.expert_weights_of_of_layers', { m: m[2], m2: m[1] });
+  return '';
+}
+/** The engine's verdict on a launch, worded from its fields (the engine's English `message` stays behind a Details toggle). Returns { fits, text, raw }. */
+export function fitText(r) {
+  if (!r) return null;
+  const num = (v) => (v != null ? `${gbOf(v)} GB` : '—');
+  let text;
+  if (r.fits) {
+    text = `${t('hub.fits_needs_about_of_vram', { need_vram_bytes: num(r.need_vram_bytes), need_ram_bytes: num(r.need_ram_bytes) })}${offloadText(r.offload) ? t('hub.text', { offload: offloadText(r.offload) }) : ''}`;
+  } else {
+    const why = r.code && (hasKey(`msg.${r.code}`) || hasKey(`msg.${r.code}.what`)) ? msgText({ code: r.code, params: r.params || {} }) : t('hub.doesnt_fit_like_this');
+    const have = [r.free_vram_bytes != null ? t('hub.of_vram_free', { free_vram_bytes: num(r.free_vram_bytes) }) : '', r.free_ram_bytes != null ? t('hub.of_memory_free', { free_ram_bytes: num(r.free_ram_bytes) }) : ''].filter(Boolean).join(t('common.text'));
+    text = `${t('hub.doesnt_fit', { why })}${r.need_vram_bytes ? th('hub.needs_about_of_vram_and', { need_vram_bytes: raw(num(r.need_vram_bytes)), need_ram_bytes: raw(num(r.need_ram_bytes)), have: raw(have ? t('hub.currently', { have }) : '') }) : ''}`;
+  }
+  const detail = [r.message, ...(r.notes || [])].filter(Boolean).join('\n');
+  return { fits: !!r.fits, text, raw: detail, estimated: r.estimated !== false };
+}
+/** A Details toggle with the engine's own English text; stays open across redraws. */
+export const rawDetails = (key, raw) => (raw ? `<details class="est-raw" data-keep="${esc(key)}"${H.open.has(`keep:${key}`) ? ' open' : ''}><summary class="t-meta">${t('hub.details')}</summary><p class="t-meta mono">${esc(raw).replace(/\n/g, '<br>')}</p></details>` : '');
+
+/** Legend rows ([class, label, "x.xx"]) for what the projector, draft model and MTP blocks add to video memory. */
+export const extraRows = (r) => (r?.extras || []).filter((e) => (e.vram_bytes || 0) > 0).map((e) => ['c4', extraName(e), gbOf(e.vram_bytes)]);
+
+/* ---------- the speed test: one panel for the workspace and the monitor ---------- */
+const STEP = { starting: lz('hub.preparing'), 'warm-up': lz('hub.warming_up') };
+export function stepText(step = '') {
+  const m = /^prompt (\d+)/.exec(step);
+  return m ? t('hub.test_with_a_token_prompt', { m: m[1] }) : STEP[step] || step || t('hub.preparing');
+}
+export const buildText = (b = {}) => [b.version, b.backend].filter(Boolean).join(' · ') || '—';
+export const engineName = (id) => ENGINE_NAME?.[id] || ENGINE_LABEL[id] || id || '—';
+
+/** prefill / decode / first-token time of one result: three numbers a person can compare. */
+export function benchStats(r) {
+  const s = r?.summary || {};
+  const st = (k, v, u) => `<div class="stat"><span class="t-meta">${k}</span><b class="tabular">${v}<span class="unit"> ${u}</span></b></div>`;
+  return `<dl class="stat-grid bench-stats">${st(t('common.reading_the_prompt_prefill'), s.prefill_tps != null ? fmtTps(s.prefill_tps) : '—', 'tok/s')}${st(t('common.generating_decode'), s.decode_tps != null ? fmtTps(s.decode_tps) : '—', 'tok/s')}${st(t('common.first_token'), s.ttft_ms != null ? fmtMs(s.ttft_ms) : '—', '')}</dl>`;
+}
+export const resultMeta = (r) => `${esc(engineName(r.engine))} · ${esc(buildText(r.build))} · ${esc(optionsText(r.options, r.preset))}`;
+
+/** The benchmark panel body. `id` makes the element ids unique when the panel is on two pages. */
+export function benchPanel(id, compact = false) {
+  const b = H.bench, run = S.instance?.state === 'running';
+  const p = b.progress, pct = p && p.steps_total ? Math.min(1, p.steps_done / p.steps_total) : 0;
+  const last = b.last;
+  let body;
+  if (b.running) {
+    body = `<div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('hub.benchmark_progress')}"><i></i></div>
+      <p class="t-meta" id="${id}-step">${th('hub.step_of', { steps_done: raw((p?.steps_done ?? 0) + 1), steps_total: raw(p?.steps_total ?? '?'), step: stepText(p?.step) })}</p>
+      <div class="chips"><button class="btn btn-outline sm" data-action="bench-cancel">${ico('close', true)}${t('hub.cancel_benchmark')}</button></div>`;
+  } else {
+    body = `<div class="chips"><button class="btn btn-primary sm" data-action="bench-start" ${run && !b.starting ? '' : 'aria-disabled="true"'}>${ico('gauge', true)}${b.starting ? t('hub.starting') : t('common.benchmark')}</button>${!run ? t('hub.start_a_model_first_to') : ''}</div>
+      ${b.error ? `<div class="notice caution" role="alert">${ico('error')}<div class="grow"><p class="t-meta">${esc(b.error)}</p></div></div>` : ''}
+      ${last ? (compact ? `<p class="t-meta">${last.status === 'completed' ? t('hub.latest_benchmark_prompt_generation_tok', { prefill_tps: fmtTps(last.summary.prefill_tps), decode_tps: fmtTps(last.summary.decode_tps), ttft_ms: fmtMs(last.summary.ttft_ms) }) : last.status === 'cancelled' ? t('hub.the_last_benchmark_was_cancelled') : `${t('hub.the_last_benchmark_failed')}${esc(last.error || t('hub.unknown_reason'))}`}</p>` : `<div class="bench-last">${last.status === 'completed' ? benchStats(last) : `<p class="t-meta">${last.status === 'cancelled' ? t('hub.the_last_benchmark_was_cancelled_2') : `${t('hub.the_last_benchmark_failed')}${esc(last.error || t('hub.unknown_reason'))}`}</p>`}<p class="t-meta">${esc(last.model || '')} · ${resultMeta(last)}</p></div>`) : (run && !compact ? t('hub.a_benchmark_makes_the_running') : '')}`;
+  }
+  return `<div class="bench" id="${id}">${body}</div>`;
+}
+
+export const actions = {
+  async 'bench-start'(b) { try { await startBench(); } catch (e) { toast(e.message, 'error'); } },
+  async 'bench-cancel'() { try { await cancelBench(); toast(t('hub.benchmark_cancelled'), 'close'); } catch (e) { toast(e.message, 'error'); } },
+};
+
+/* ---------- text helpers ---------- */
+/** "Context 8192 · GPU layers: 32 · ..." from the launch options the engine reports. */
+export function optionsText(o = {}, preset) {
+  const p = [];
+  if (preset) p.push(PRESET_NAME[preset] || preset);
+  if (o.context) p.push(t('hub.context', { context: o.context }));
+  if (o.gpu_layers != null) p.push(t('hub.gpu_layers', { gpu_layers: o.gpu_layers }));
+  if (o.n_cpu_moe != null) p.push(t('hub.experts_of_layers_in_memory', { n_cpu_moe: o.n_cpu_moe }));
+  if (o.mmproj === 'off') p.push(t('hub.vision_off'));
+  else if (o.mmproj?.file) p.push(t('hub.vision_chosen_file'));
+  if (o.draft_model) p.push(t('hub.draft_model'));
+  if (o.mtp) p.push('MTP');
+  if (o.embedding) p.push(t('hub.embedding_mode'));
+  return p.join(' · ') || t('common.recommended');
+}
+export const profileText = (p) => optionsText({ context: p.context, gpu_layers: p.gpu_layers, n_cpu_moe: p.n_cpu_moe, draft_model: p.draft_model, mtp: p.mtp, embedding: p.embedding }, p.preset);
+
+/** The vision tag of a model that has a projector. Colour: mist (information about what the model can do). Sage is for a ready state and lavender for beta (design/brand/BRAND.md), so neither fits a capability. */
+export const visionBadge = (row) => (row?.vision ? `<span class="badge mist plain" title="${esc(row.mmproj || '')}">${ico('eye', true)}${t('hub.vision')}</span>` : '');
+/** The auto-load tag of a model the gateway loaded for a request. Colour: mist, as asked. */
+export const autoBadge = () => `<span class="badge mist plain">${ico('bolt', true)}${t('common.auto_load')}</span>`;
+
+/** A switch the same way the settings page draws one. */
+export const switchHtml = (attrs, on, label, disabled = false) => `<label class="switch"><input type="checkbox" ${attrs} ${on ? 'checked' : ''} ${disabled ? 'disabled' : ''}><span class="track"></span><span>${esc(label)}</span></label>`;
+
+/* ---------- per-model settings: auto-load and vision ---------- */
+export const AUTO_NOTE = lz('hub.when_a_request_needs_this');
+
+export async function loadProjectors() {
+  try { H.projectors = await projectors(); } catch { H.projectors = []; }
+  notify('hub');
+}
+const base = (id) => String(id).split('/').pop();
+const projSize = (id) => { for (const l of S.library) { const f = l.files.find((x) => x.id === id); if (f) return f.size_gb; } return null; };
+
+/** One sentence about the vision projector of a model row: which file, from where, how big. */
+export function visionText(row) {
+  const sz = row.mmproj ? projSize(row.mmproj) : null;
+  const size = sz != null ? t('hub.text_2', { sz: fmtGb(sz) }) : '';
+  switch (row.mmproj_source) {
+    case 'folder': return t('hub.uses_from_the_same_folder', { mmproj: base(row.mmproj), size });
+    case 'override': return t('hub.uses_your_chosen', { mmproj: base(row.mmproj), size });
+    case 'off': return t('hub.turned_off_this_model_is');
+    default: return t('hub.no_vision_projector_file_found');
+  }
+}
+
+let uid = 0;
+function visionControl(id, row) {
+  const projs = H.projectors || [];
+  const cur = row.mmproj_source === 'off' ? 'none' : row.mmproj_source === 'override' ? `file:${row.mmproj}` : 'auto';
+  const n = `mm-${++uid}`;
+  const files = projs.map((p) => `<option value="file:${esc(p)}"${cur === `file:${p}` ? ' selected' : ''}>${esc(base(p))}${projSize(p) != null ? th('hub.text_3', { p: raw(fmtGb(projSize(p))) }) : ''}</option>`).join('');
+  const missing = row.mmproj_source === 'override' && !projs.includes(row.mmproj) ? `<option value="file:${esc(row.mmproj)}" selected>${th('hub.file_not_found', { mmproj: base(row.mmproj) })}</option>` : '';
+  return `<div class="field ms-vision"><label for="${n}">${t('hub.vision_image_input')}</label>
+    <select class="input" id="${n}" data-hub="mmproj" data-id="${esc(id)}">
+      <option value="auto"${cur === 'auto' ? ' selected' : ''}>${t('hub.automatic_use_the_one_in')}</option>
+      <optgroup label="${ta('hub.choose_file')}">${files || `<option disabled>${t('hub.no_other_vision_projector_files')}</option>`}${missing}</optgroup>
+      <option value="none"${cur === 'none' ? ' selected' : ''}>${t('hub.off_use_as_a_text')}</option>
+    </select><span class="hint">${esc(visionText(row))}</span></div>`;
+}
+
+/** The model settings block of one model file: the auto-load switch (with the one-line rule) and the vision setting. */
+export function modelSettingsBlock(id) {
+  const row = H.models.get(id);
+  if (!row) return '';
+  if (H.projectors == null) { H.projectors = []; loadProjectors(); }
+  const auto = row.auto_load === 'allow';
+  const showVision = row.mmproj_source !== 'none' || (H.projectors || []).length > 0;
+  return `<details class="model-set" data-id="${esc(id)}"${H.open.has(id) ? ' open' : ''}>
+    <summary class="t-meta">${t('hub.model_settings')} ${auto ? t('common.allow_auto_load') : t('hub.dont_auto_load')}${row.vision ? t('hub.vision_on') : row.mmproj_source === 'off' ? t('hub.vision_off_2') : ''}</summary>
+    <div class="ms-body">
+      <div class="ms-auto">${switchHtml(`data-hub="autoload" data-id="${esc(id)}"`, auto, t('common.allow_auto_load'))}<p class="t-meta">${AUTO_NOTE}</p></div>
+      ${showVision ? visionControl(id, row) : ''}
+      ${row.settings_error ? `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-meta">${th('hub.the_saved_settings_for_this', { settings_error: row.settings_error })}</p></div></div>` : ''}
+    </div></details>`;
+}
+
+export async function onChange(e) {
+  const box = e.target, k = box.dataset?.hub;
+  if (!k) return;
+  const id = box.dataset.id;
+  try {
+    if (k === 'autoload') { await setAutoLoad(id, box.checked); toast(box.checked ? t('hub.this_model_can_now_be') : t('hub.this_model_will_no_longer'), 'bolt'); }
+    else if (k === 'mmproj') {
+      const v = box.value;
+      await (v === 'auto' || v === 'none' ? setMmproj(id, v) : setMmproj(id, 'file', v.slice(5)));
+      dropFits();
+      toast(v === 'none' ? t('hub.vision_turned_off') : v === 'auto' ? t('hub.vision_use_the_file_in') : t('hub.switched_to_the_vision_projector'), 'eye');
+    }
+  } catch (err) {
+    if (k === 'autoload') box.checked = !box.checked;
+    toast(err.message, 'error');
+    await loadModels();
+  }
+}
+// The open/closed state of a settings block survives a redraw.
+document.addEventListener('toggle', (e) => {
+  const d = e.target;
+  if (d?.matches?.('details.model-set')) { if (d.open) H.open.add(d.dataset.id); else H.open.delete(d.dataset.id); }
+  if (d?.matches?.('details[data-keep]')) { const k = `keep:${d.dataset.keep}`; if (d.open) H.open.add(k); else H.open.delete(k); }
+}, true);
+
+// A change of the running model (UI start, stop, auto-load, idle unload) changes what /running says.
+subscribe((what) => {
+  if (what === 'instance') { H.running = null; if (S.instance?.state === 'running') loadRunning(); }
+  // The library may have changed (a download finished, a folder was imported): read the model list again on next use.
+  if (what === 'refresh') { H.ready = false; H.meta.clear(); failed.clear(); dropFits(); }
+});

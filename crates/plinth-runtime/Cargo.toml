@@ -1,0 +1,32 @@
+[package]
+name = "plinth-runtime"
+description = "Plinth runtime: hardware profile, resumable downloader into the store, data root and settings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+plinth-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+fs4.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+futures-util.workspace = true
+getrandom = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security_Credentials"] }
+winreg.workspace = true
+
+[dev-dependencies]
+same-file.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

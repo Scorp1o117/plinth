@@ -1,0 +1,332 @@
+[
+ {
+  "name": "studio",
+  "group": "nav",
+  "fillable": true
+ },
+ {
+  "name": "prepare",
+  "group": "nav",
+  "fillable": true
+ },
+ {
+  "name": "tuning",
+  "group": "nav",
+  "fillable": true
+ },
+ {
+  "name": "assets",
+  "group": "nav",
+  "fillable": true
+ },
+ {
+  "name": "logs",
+  "group": "nav",
+  "fillable": true
+ },
+ {
+  "name": "discover",
+  "group": "nav",
+  "fillable": true
+ },
+ {
+  "name": "chat",
+  "group": "nav",
+  "fillable": true
+ },
+ {
+  "name": "help",
+  "group": "nav",
+  "fillable": true
+ },
+ {
+  "name": "settings",
+  "group": "nav",
+  "fillable": true
+ },
+ {
+  "name": "feedback",
+  "group": "nav",
+  "fillable": true
+ },
+ {
+  "name": "pulse",
+  "group": "nav",
+  "fillable": true
+ },
+ {
+  "name": "gauge",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "thermo",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "bolt",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "key",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "eye",
+  "group": "ui",
+  "fillable": true
+ },
+ {
+  "name": "eye-off",
+  "group": "ui",
+  "fillable": false
+ },
+ {
+  "name": "engine-llama",
+  "group": "engine",
+  "fillable": true
+ },
+ {
+  "name": "engine-strata",
+  "group": "engine",
+  "fillable": true
+ },
+ {
+  "name": "engine-polystrata",
+  "group": "engine",
+  "fillable": true
+ },
+ {
+  "name": "engine-basalt",
+  "group": "engine",
+  "fillable": true
+ },
+ {
+  "name": "download",
+  "group": "action",
+  "fillable": false
+ },
+ {
+  "name": "mirror-switch",
+  "group": "action",
+  "fillable": false
+ },
+ {
+  "name": "resume",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "convert",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "verify",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "start",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "stop",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "pause",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "restart",
+  "group": "action",
+  "fillable": false
+ },
+ {
+  "name": "refresh",
+  "group": "action",
+  "fillable": false
+ },
+ {
+  "name": "terminal",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "copy",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "check",
+  "group": "action",
+  "fillable": false
+ },
+ {
+  "name": "api",
+  "group": "action",
+  "fillable": false
+ },
+ {
+  "name": "send",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "save",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "reset",
+  "group": "action",
+  "fillable": false
+ },
+ {
+  "name": "external",
+  "group": "action",
+  "fillable": false
+ },
+ {
+  "name": "link",
+  "group": "action",
+  "fillable": false
+ },
+ {
+  "name": "folder",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "gpu",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "ram",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "cpu",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "disk",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "dedup",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "cache",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "stale-cache",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "globe",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "clock",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "lock",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "flask",
+  "group": "data",
+  "fillable": true
+ },
+ {
+  "name": "warning",
+  "group": "status",
+  "fillable": true
+ },
+ {
+  "name": "error",
+  "group": "status",
+  "fillable": true
+ },
+ {
+  "name": "success",
+  "group": "status",
+  "fillable": true
+ },
+ {
+  "name": "info",
+  "group": "status",
+  "fillable": true
+ },
+ {
+  "name": "loader",
+  "group": "status",
+  "fillable": false
+ },
+ {
+  "name": "sun",
+  "group": "ui",
+  "fillable": false
+ },
+ {
+  "name": "moon",
+  "group": "ui",
+  "fillable": true
+ },
+ {
+  "name": "monitor",
+  "group": "ui",
+  "fillable": true
+ },
+ {
+  "name": "search",
+  "group": "ui",
+  "fillable": false
+ },
+ {
+  "name": "plus",
+  "group": "ui",
+  "fillable": false
+ },
+ {
+  "name": "minus",
+  "group": "ui",
+  "fillable": false
+ },
+ {
+  "name": "close",
+  "group": "ui",
+  "fillable": false
+ },
+ {
+  "name": "chevron-down",
+  "group": "ui",
+  "fillable": false
+ },
+ {
+  "name": "chevron-right",
+  "group": "ui",
+  "fillable": false
+ }
+]

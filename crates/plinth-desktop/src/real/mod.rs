@@ -1,0 +1,268 @@
+//! The real backend: plinth-runtime (settings, library, downloads, hardware), plinth-hub (search, probe, compatibility,
+//! catalog) and plinth-engines (llama.cpp, supervisor, gateway). The command contract is the one the mock follows.
+
+mod appdata;
+mod cache;
+mod chat;
+mod cmds;
+mod diag;
+mod engine;
+mod engupd;
+mod errors;
+mod feedback;
+mod guard;
+mod hfupd;
+mod hub;
+mod hubmap;
+mod hw;
+mod migrate;
+mod library;
+mod lifecycle;
+mod monitor;
+mod notify;
+mod prepare;
+mod qeng;
+mod remote;
+mod settings;
+mod state;
+mod updater;
+mod urlcheck;
+
+use state::{App, Slot};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{atomic::AtomicBool, atomic::AtomicU64, Arc, Mutex},
+};
+use tauri::{Manager, RunEvent, WindowEvent};
+
+fn build_app() -> Arc<App> {
+    // plinth-hub uses reqwest 0.13 with rustls; it needs a crypto provider chosen once per process.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = settings::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    // The earlier Plinth (0.3.x) used this folder too. If its files are here and this is the first start: copy the small ones
+    // to backup-0.3 first, then bring over what maps. Before anything of ours is read or written.
+    let migration = migrate::first_start(&dir, appdata::legacy_dir().as_deref());
+    // The Hugging Face token and the remote keys live in Windows Credential Manager. A throw-away profile (PLINTH_DATA_DIR set,
+    // PLINTH_CRED_TARGET not) keeps them in its own files, so tests never touch the real entries.
+    let store = plinth_runtime::SettingsStore::at(dir.join("settings.json"));
+    let fixture_profile = std::env::var_os("PLINTH_DATA_DIR").is_some() && std::env::var_os("PLINTH_CRED_TARGET").is_none();
+    let store = if cfg!(windows) && !fixture_profile { store.with_secrets(Arc::new(plinth_runtime::secrets::CredentialStore::for_user())) } else { store };
+    let (loaded, secrets_report) = store.load_report().unwrap_or_else(|e| {
+        eprintln!("settings could not be read, starting with the defaults: {e}");
+        (Default::default(), Default::default())
+    });
+    // A remote-access change whose save failed must not come back as "on" from the old file (see remote::settings_for_start).
+    let (loaded, remote_note) = remote::settings_for_start(&store, loaded);
+    diag::track_secrets(&loaded);
+    let ui_path = dir.join("desktop-ui.json");
+    let mut ui = settings::load_ui(&ui_path);
+    if let Some(rec) = &migration {
+        ui["migration"] = rec.clone();
+    }
+    let catalog = Arc::new(hubmap::load_catalog(&dir));
+    let app = Arc::new(App {
+        store,
+        ui_path,
+        settings: Mutex::new(loaded),
+        settings_gate: tokio::sync::Mutex::new(()),
+        ui: Mutex::new(ui),
+        hw: Mutex::new(None),
+        slot: tokio::sync::Mutex::new(Slot::Empty),
+        gateway_error: Mutex::new(None),
+        gateway_addr: Mutex::new(String::new()),
+        instance: Mutex::new(state::Instance::stopped()),
+        launch_spec: Mutex::new(None),
+        run_dir: Mutex::new(None),
+        logs: Mutex::new(VecDeque::new()),
+        plans: Mutex::new(HashMap::new()),
+        tasks: Mutex::new(HashMap::new()),
+        chat_cancel: Mutex::new(HashSet::new()),
+        seq: AtomicU64::new(0),
+        probes: Mutex::new(HashMap::new()),
+        hub: Mutex::new(None),
+        catalog: Mutex::new(catalog),
+        http: reqwest::Client::builder().no_proxy().build().expect("http client"),
+        quitting: AtomicBool::new(false),
+        eng_update: Mutex::new(engupd::Status::default()),
+    });
+    if let Some(text) = remote_note {
+        eprintln!("{text}");
+        app.logs.lock().unwrap().push_back(state::LogLine { ts_ms: state::now_ms(), level: "warn", source: "gateway", text });
+    }
+    for line in secrets_log_lines(&secrets_report) {
+        app.logs.lock().unwrap().push_back(state::LogLine { ts_ms: state::now_ms(), level: line.0, source: "settings", text: line.1 });
+    }
+    if let Some(rec) = &migration {
+        app.save_ui(); // the record for the first tutorial page; migration-progress.json is what stops a second run
+        eprintln!("{}", migrate::log_line(rec));
+        if rec["error"].is_object() {
+            app.logs.lock().unwrap().push_back(state::LogLine { ts_ms: state::now_ms(), level: "warn", source: "migrate", text: migrate::log_line(rec) });
+        }
+    }
+    app
+}
+
+/// What the first load did with the token and the keys, as log lines (level, text). Values never appear.
+fn secrets_log_lines(r: &plinth_runtime::settings::SecretsReport) -> Vec<(&'static str, String)> {
+    fn label(n: &str) -> &str {
+        match n {
+        plinth_runtime::secrets::HF_TOKEN => "The Hugging Face token",
+        plinth_runtime::secrets::REMOTE_ACCESS_KEY => "The remote access key",
+        plinth_runtime::secrets::REMOTE_MANAGEMENT_KEY => "The remote management key",
+            other => other,
+        }
+    }
+    let mut out = Vec::new();
+    for n in &r.migrated {
+        out.push(("info", format!("{} was moved from settings.json to Windows Credential Manager", label(n))));
+    }
+    for (n, why) in &r.failed {
+        out.push(("warn", format!("{} could not be moved to or read from Windows Credential Manager ({why}); it stays where it was", label(n))));
+    }
+    out
+}
+
+/// Quit: stop the engine and close the gateway, then exit. Used by the tray menu and by the quit_app command.
+pub fn quit(st: &Arc<App>, h: &tauri::AppHandle) {
+    st.quitting.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (st, h) = (st.clone(), h.clone());
+    tauri::async_runtime::spawn(async move {
+        engine::shutdown(&st, &h).await;
+        h.exit(0);
+    });
+}
+
+pub fn run() {
+    let app_state = build_app();
+    let setup_state = app_state.clone();
+    let window_state = app_state.clone();
+    let built = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(app_state.clone())
+        .invoke_handler(tauri::generate_handler![
+            cmds::hardware_profile,
+            cmds::hub_search,
+            cmds::hub_probe,
+            cmds::hub_compat,
+            cmds::catalog_starters,
+            cmds::catalog_refresh,
+            cmds::library_list,
+            cmds::library_import_folder,
+            cmds::pick_folder,
+            cmds::download_start,
+            cmds::download_pause,
+            cmds::download_cancel,
+            cmds::engine_list,
+            cmds::engine_install,
+            cmds::engine_install_plan,
+            engupd::engine_updates_check,
+            engupd::engine_update_status,
+            engupd::engine_update_run,
+            engupd::engine_update_cancel,
+            engupd::engine_rollback,
+            engupd::engine_update_prepare,
+            cmds::prepare_plan,
+            cmds::prepare_run,
+            cmds::instance_start,
+            cmds::instance_stop,
+            cmds::instance_status,
+            cmds::gateway_status,
+            cmds::settings_get,
+            cmds::settings_set,
+            cmds::logs_tail,
+            cmds::chat_send,
+            cmds::chat_cancel,
+            cmds::quit_app,
+            cmds::update_status,
+            cmds::update_check,
+            cmds::update_download,
+            cmds::diagnostics_export,
+            cmds::reveal_path,
+            cmds::cache_scan,
+            cmds::cache_clean,
+            cmds::hf_updates_check,
+            cmds::hf_updates_dismiss,
+            cmds::feedback_info,
+            cmds::about_info,
+            cmds::open_url,
+            cmds::issue_prefill,
+            cmds::issue_open,
+            cmds::github_star,
+            cmds::github_signin_start,
+            cmds::github_signin_cancel,
+            cmds::github_signout,
+            cmds::legacy_notice,
+            cmds::legacy_import,
+            cmds::legacy_dismiss,
+            hub::hub_call,
+            monitor::metrics_snapshot,
+            monitor::metrics_history,
+            monitor::metrics_export_csv,
+            remote::remote_status,
+            remote::remote_keys,
+            remote::remote_enable,
+            remote::remote_disable,
+            remote::remote_management,
+            remote::remote_regenerate,
+            remote::firewall_check,
+            remote::firewall_open,
+        ])
+        // Closing the window keeps the app (and a running model) alive in the tray, unless "close to tray" is off: then it quits.
+        .on_window_event(move |w, ev| {
+            if let WindowEvent::CloseRequested { api, .. } = ev {
+                api.prevent_close();
+                if lifecycle::close_to_tray(&window_state) {
+                    let _ = w.hide();
+                } else {
+                    quit(&window_state, w.app_handle());
+                }
+            }
+        })
+        .setup(move |app| {
+            let quit_state = setup_state.clone();
+            settings::apply_language_at_start(&setup_state);
+            crate::build_tray(app, move |h| quit(&quit_state, h))?;
+            // The window starts hidden (tauri.conf.json); a start by Windows at sign-in stays in the tray.
+            if !lifecycle::is_autostart_launch() {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                }
+            }
+            let (st, h) = (setup_state.clone(), app.handle().clone());
+            tauri::async_runtime::spawn(async move {
+                let slot = state::start_gateway(&st).await;
+                match &slot {
+                    Slot::Failed => {
+                        let msg = st.gateway_error.lock().unwrap().clone().map(|c| c.english()).unwrap_or_default();
+                        st.log(&h, "error", "gateway", msg);
+                    }
+                    _ => st.log(&h, "info", "gateway", format!("The unified API is open: http://{}/v1", st.gateway_addr.lock().unwrap())),
+                }
+                *st.slot.lock().await = slot;
+                // With a library chosen, the engine host (and its metrics sampler) starts with the app, so the monitor has data
+                // before the first model is loaded.
+                if st.settings().active_library.is_some() {
+                    let root = st.library_root().await;
+                    let _ = engine::ensure_host(&st, &h, &root).await;
+                }
+                let _ = st.hardware().await; // warm the hardware probe so the first screen is instant
+                lifecycle::after_start(st.clone(), h.clone()).await;
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Plinth");
+    built.run(move |_app, ev| {
+        if let RunEvent::ExitRequested { api, code, .. } = ev {
+            // `code == None` means "the last window closed"; the tray keeps the app. Quit calls `exit(0)`.
+            if code.is_none() && !app_state.quitting.load(std::sync::atomic::Ordering::SeqCst) {
+                api.prevent_exit();
+            }
+        }
+    });
+}

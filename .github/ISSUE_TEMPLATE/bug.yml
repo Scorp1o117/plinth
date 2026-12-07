@@ -1,0 +1,42 @@
+name: Bug report / 问题反馈
+description: Plinth failed, got stuck or behaved wrongly / Plinth 出错了、卡住了或者行为不对
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting. If you came here from "Report this problem" inside Plinth, the version, hardware, failed step and log below are already filled in; you only need to say what happened. Tokens, keys, e-mail addresses and user-folder names were removed from the log by Plinth. If the log was cut short, drag the zip from Settings, Diagnostics package, into the Logs box.
+
+        谢谢你来反馈。如果你是从 Plinth 里点“报告这个问题”来到这里的，下面的版本、硬件、失败的步骤和日志已经替你填好了，你只需要补充“发生了什么”。日志里的令牌、密钥、邮箱和用户名路径已经被去掉。如果日志被截短了，请把 Plinth“设置 → 诊断包”导出的 zip 拖进“日志”框里。
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened / 发生了什么
+      description: What you did, what you saw, what you expected. / 你做了什么、看到了什么、本来期望什么。
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Plinth version / Plinth 版本
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware / 硬件
+      description: GPU, VRAM, RAM, Windows version. Plinth fills this in. / 显卡、显存、内存、系统。Plinth 会自动填。
+      render: text
+  - type: input
+    id: step
+    attributes:
+      label: Failed step / 失败的步骤
+      description: For example download, convert, start, chat. / 比如“下载”“转换”“启动”“对话”。
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log excerpt / 日志摘录
+      description: Plinth removed tokens, keys and user names. If it is long, attach the diagnostics zip instead. / Plinth 已经去掉了令牌、密钥和用户名。太长时请改为附上诊断包 zip。
+      render: text
