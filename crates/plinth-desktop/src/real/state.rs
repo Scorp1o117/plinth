@@ -325,3 +325,38 @@ pub async fn start_gateway(app: &Arc<App>) -> Slot {
         }
     }
 }
+
+#[cfg(test)]
+impl App {
+    /// A minimal app for unit tests: the default settings and interface preferences under `dir`, no network calls.
+    /// The files are read the way the first start reads them, so a test can write an old `settings.json` first.
+    pub(crate) fn for_test(dir: &std::path::Path) -> App {
+        let store = SettingsStore::at(dir.join("settings.json"));
+        let settings = store.load().unwrap_or_default();
+        App {
+            store,
+            ui_path: dir.join("desktop-ui.json"),
+            settings: Mutex::new(settings),
+            settings_gate: tokio::sync::Mutex::new(()),
+            ui: Mutex::new(super::settings::load_ui(&dir.join("desktop-ui.json"))),
+            hw: Mutex::new(None),
+            slot: tokio::sync::Mutex::new(Slot::Empty),
+            gateway_error: Mutex::new(None),
+            gateway_addr: Mutex::new(String::new()),
+            instance: Mutex::new(Instance::stopped()),
+            launch_spec: Mutex::new(None),
+            run_dir: Mutex::new(None),
+            logs: Mutex::new(VecDeque::new()),
+            plans: Mutex::new(HashMap::new()),
+            tasks: Mutex::new(HashMap::new()),
+            chat_cancel: Mutex::new(HashSet::new()),
+            seq: AtomicU64::new(0),
+            probes: Mutex::new(HashMap::new()),
+            hub: Mutex::new(None),
+            catalog: Mutex::new(Arc::new(super::hubmap::load_catalog(dir))),
+            http: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().expect("http client"),
+            quitting: AtomicBool::new(false),
+            eng_update: Mutex::new(super::engupd::Status::default()),
+        }
+    }
+}

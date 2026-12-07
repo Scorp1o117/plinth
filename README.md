@@ -9,9 +9,10 @@ Anthropic Messages for tools such as Claude Code).
 read it, build it and report problems.
 
 - **Windows x64 only.** There is no macOS or Linux build.
-- **Engines are downloaded on demand, never bundled.** llama.cpp is the main engine. Strata, PolyStrata and Basalt run
-  one model family only (Qwen4-35B-A3B from SC117), verified on one NVIDIA PC (RTX 5070 Ti 16 GB); Plinth refuses other models
-  on them. **Basalt and PolyStrata are experimental**, and Basalt stays hidden until you switch it on in Settings.
+- **Engines are downloaded on demand, never bundled.** llama.cpp is the main engine. Strata, PolyStrata and Basalt are
+  listed and can be started like it; they are only verified with one model family (Qwen4-35B-A3B from SC117, on one NVIDIA PC,
+  RTX 5070 Ti 16 GB), so another model is offered with a warning and the engine decides. Basalt converts the model once (about
+  37 GB, only after you agree); PolyStrata needs about 12 GB of free RAM.
 - The interface is in English and Simplified Chinese.
 - The installer will not be code-signed in 0.1.0 (Windows SmartScreen will warn). App updates are signed with a separate key.
 - Remote access is off by default. When you turn it on it is plain HTTP for a trusted local network.
@@ -78,7 +79,7 @@ Plinth 是一个只支持 **Windows x64** 的本地大模型工具（桌面应�
 上的模型能不能跑，下载文件，启动推理引擎，并给所有软件一个固定的本地地址 `http://127.0.0.1:17870/v1`（兼容 OpenAI，也兼容 Anthropic Messages）。
 
 - **状态：0.1.0，尚未发布。** 这个仓库目前没有安装包可下载。
-- 推理引擎按需下载，不随安装包分发。llama.cpp 是主要引擎；Strata、PolyStrata、Basalt 只在一台 NVIDIA 电脑上用 Qwen4-35B-A3B 验证过，其他模型会被拒绝，其中 **Basalt 和 PolyStrata 是实验性**的。
+- 推理引擎按需下载，不随安装包分发。llama.cpp 是主要引擎；Strata、PolyStrata、Basalt 和它一样直接列出、可以直接启动，但只用 Qwen4-35B-A3B 在一台 NVIDIA 电脑上验证过，其他模型会先给出警告，由引擎决定能不能跑。Basalt 要先把模型转换一次（约 37 GB，你确认后才会开始）；PolyStrata 启动需要约 12 GB 空闲内存。
 - 界面支持简体中文和英文。远程访问默认关闭。
 - 构建见上面的 Build。命令行契约见 [docs/cli-for-agents.md](docs/cli-for-agents.md)。
 - 许可证：Apache-2.0。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要开公开 issue。

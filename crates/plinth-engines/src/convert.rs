@@ -146,8 +146,9 @@ pub struct Job {
     pub steps: Vec<Step>,
     /// Files that must exist (relative to the work folder) before the folder is stamped.
     pub required: Vec<&'static str>,
-    /// Source files that must be the published ones before the first step.
-    pub sources: Vec<(String, PathBuf, Pinned)>,
+    /// Source files that must be the published ones before the first step. A file outside the verified set has no
+    /// published hash (`None`): it is checked to exist, and the converter decides whether it can read it.
+    pub sources: Vec<(String, PathBuf, Option<Pinned>)>,
 }
 
 impl Job {
@@ -233,13 +234,19 @@ fn hash_with_progress(path: &Path, task: &str, sink: &dyn Progress) -> Result<St
     Ok(hex::encode(h.finalize()))
 }
 
-/// Every source must be the published file. Cached by size and modification time.
+/// Every source must be the published file, when it has one. Cached by size and modification time.
 pub fn verify_sources(lib: &Library, job: &Job, sink: &dyn Progress) -> Result<()> {
     let cp = cache_path(lib);
     let mut cache: VerifiedCache = std::fs::read(&cp).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut changed = false;
     for (role, path, pin) in &job.sources {
         let size = std::fs::metadata(path).at(path)?.len();
+        let Some(pin) = pin else {
+            if size == 0 {
+                return Err(Error::Unsupported(format!("{role}: {} is empty, so no converter can read it. Nothing is converted.", path.display())));
+            }
+            continue;
+        };
         if size != pin.size {
             return Err(Error::Unsupported(format!(
                 "{role}: {} is {size} bytes but the published file is {} bytes. It is incomplete or not the verified model file, so nothing is converted.",
@@ -918,9 +925,28 @@ mod tests {
         let f = t.path().join("m.gguf");
         std::fs::write(&f, b"abc").unwrap();
         let mut j = job(vec![], vec![]);
-        j.sources = vec![("weights:shard-1".into(), f, Pinned { name: "m.gguf", size: 5, sha256: "00" })];
+        j.sources = vec![("weights:shard-1".into(), f, Some(Pinned { name: "m.gguf", size: 5, sha256: "00" }))];
         let e = verify_sources(&lib, &j, &NoProgress).unwrap_err().to_string();
         assert!(e.contains("incomplete") && e.contains("3 bytes"), "{e}");
+    }
+
+    #[test]
+    fn a_source_without_a_published_hash_is_checked_for_existence_only() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let f = t.path().join("other.gguf");
+        std::fs::write(&f, b"abc").unwrap();
+        let mut j = job(vec![], vec![]);
+        j.sources = vec![("weights:shard-1".into(), f.clone(), None)];
+        verify_sources(&lib, &j, &NoProgress).unwrap();
+        // a file that is gone is still refused, and the role names it
+        std::fs::remove_file(&f).unwrap();
+        let e = verify_sources(&lib, &j, &NoProgress).unwrap_err().to_string();
+        assert!(e.contains("other.gguf"), "{e}");
+        // an empty file cannot be converted either
+        std::fs::write(&f, b"").unwrap();
+        let e = verify_sources(&lib, &j, &NoProgress).unwrap_err().to_string();
+        assert!(e.contains("empty"), "{e}");
     }
 
     #[test]
@@ -931,12 +957,12 @@ mod tests {
         std::fs::write(&f, b"abc").unwrap();
         let sha: &'static str = Box::leak(hex::encode(Sha256::digest(b"abc")).into_boxed_str());
         let mut j = job(vec![], vec![]);
-        j.sources = vec![("weights:shard-1".into(), f.clone(), Pinned { name: "m.gguf", size: 3, sha256: sha })];
+        j.sources = vec![("weights:shard-1".into(), f.clone(), Some(Pinned { name: "m.gguf", size: 3, sha256: sha }))];
         verify_sources(&lib, &j, &NoProgress).unwrap();
         assert!(cache_path(&lib).is_file());
         // a cached source is not hashed again: a pin whose hash is wrong still passes while size and mtime match...
         let mut j2 = j.clone();
-        j2.sources[0].2.sha256 = "ff";
+        j2.sources[0].2.as_mut().unwrap().sha256 = "ff";
         assert!(verify_sources(&lib, &j2, &NoProgress).is_err(), "the cache only answers for the pinned hash it recorded");
         // ...and a changed file is hashed again and caught
         std::fs::write(&f, b"abd").unwrap();

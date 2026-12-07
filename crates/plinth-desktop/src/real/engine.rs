@@ -283,11 +283,15 @@ pub async fn start_instance(app: &Arc<App>, handle: &AppHandle, repo: &str, file
     let host = ensure_host(app, handle, &root).await.map_err(fail)?;
     let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
-        tokio::task::spawn_blocking(move || qeng::ready_or_explain(&a2, &r2, id, &p2).and_then(|_| qeng::make(&a2, &r2, id)))
+        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain(&a2, &r2, id, &p2).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
             .await
             .map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))
             .map_err(fail)?
-            .map_err(fail)?
+            .map_err(fail)?;
+        for w in &pre.0 {
+            app.log(handle, "warn", "engines", w.clone());
+        }
+        pre.1
     } else {
         // llama.cpp: an engine build over 1 GB would need a confirmation, so it is never fetched from here.
         let facts = engine_facts(&*app.hardware().await);
@@ -462,7 +466,7 @@ pub async fn shutdown(app: &Arc<App>, handle: &AppHandle) {
 pub fn engine_list_json(app: &App, root: &Path, facts: &HardwareFacts) -> Value {
     let info = build_info(app, root, facts);
     let installed = info.installed;
-    let mut v = vec![json!({ "id": "llama_cpp", "name": "llama.cpp", "role": "general", "note": Coded::new(Code::EngineNoteLlama), "build": info.label, "linked": info.found_existing.is_some(), "size_mb": info.size_mb, "needs_convert": false, "installed": installed, "gated": false, "support": { "level": "recommended", "reasons": [] } })];
+    let mut v = vec![json!({ "id": "llama_cpp", "name": "llama.cpp", "role": "general", "note": Coded::new(Code::EngineNoteLlama), "build": info.label, "linked": info.found_existing.is_some(), "size_mb": info.size_mb, "needs_convert": false, "installed": installed, "support": { "level": "recommended", "reasons": [] } })];
     for id in qeng::Q4 {
         v.push(qeng::info(app, root, facts, id));
     }

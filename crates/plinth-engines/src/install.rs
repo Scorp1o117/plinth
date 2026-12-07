@@ -180,9 +180,9 @@ impl InstallPlan {
 
 /// Said with the Basalt install: where the engine comes from and what it was and was not verified with.
 pub const BASALT_EXE_NOTE: &str = "Basalt itself comes from the official release v0.7.1 (jesdga95/basalt, MIT, 114 MB, checked against the checksum Plinth has pinned). \
-    The converter is the one from the official v0.7.1 source (a separate 9.8 MB download, checked against its pinned checksum): the converter of v0.6.2 makes packs that v0.7.x refuses (\"the layer count is not whole groups of 4\"), so a pack belongs to the Basalt version that made it, and v0.7.1 needs a pack of its own, converted again (about 38 GB, never started by Plinth). \
-    Plinth adds two steps of its own to that conversion for the pinned model file: it hides the file's next-token block, and it re-encodes the 24 Q6_K down-expert tensors of layers 16 to 39 as Q8_0 into a side file of about 7 GB (the engine has no fast kernel for Q6_K down experts), which is deleted when the pack has passed its checks. \
-    Basalt stays experimental until a v0.7.1 pack has been shown to load Qwen4-35B-A3B on this PC.";
+    The converter is the one from the official v0.7.1 source (a separate 9.8 MB download, checked against its pinned checksum): the converter of v0.6.2 makes packs that v0.7.x refuses (\"the layer count is not whole groups of 4\"), so a pack belongs to the Basalt version that made it, and v0.7.1 needs a pack of its own, converted again (about 37 GB, only after you agree). \
+    Plinth adds steps of its own to that conversion for the pinned model file: it hides the file's next-token block, it re-encodes the 24 Q6_K down-expert tensors of layers 16 to 39 as Q8_0 into a side file of about 7 GB (the engine has no fast kernel for Q6_K down experts), which is deleted when the pack has passed its checks, and it makes the MTP drafter from the file's own next-token layer. \
+    Verified with Qwen4-35B-A3B from SC117 on one NVIDIA PC only.";
 
 pub fn plan_install(lib: &Library, engine: EngineId) -> Result<InstallPlan> {
     let comp = |c: Component| PlanItem { name: c.short().into(), label: c.label().into(), assets: c.assets(), present: component_ready(lib, c) };

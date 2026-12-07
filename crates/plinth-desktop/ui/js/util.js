@@ -15,7 +15,7 @@ export const fmtNum = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ?
 
 export const ENGINE_NAME = { llama_cpp: 'llama.cpp', strata: 'Strata', polystrata: 'PolyStrata', basalt: lz('common.basalt_engine') };
 export const ENGINE_BADGE = { llama_cpp: 'sand', strata: 'sage', polystrata: 'lavender', basalt: 'mist' };
-/** Badge colour for an engine name on a model card: beta and experimental engines are lavender, the rest are plain info. */
+/** Badge colour for an engine name on a model card: the Qwen4 specialist engines are lavender, the rest are plain info. */
 export const ENGINE_KIND = { llama_cpp: 'mist', strata: 'mist', polystrata: 'lavender', basalt: 'lavender' };
 export const ENGINE_ICON = { llama_cpp: 'engine-llama', strata: 'engine-strata', polystrata: 'engine-polystrata', basalt: 'engine-basalt' };
 export const LEVEL_ICON = { smooth: 'success', slow: 'clock', insufficient: 'warning', unsupported: 'error' };

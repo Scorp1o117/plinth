@@ -43,8 +43,9 @@ pub struct LibraryArgs {
     /// Basalt converter folder (default: data/basalt-v*/src in the scanned folder).
     #[arg(long)]
     converter: Option<PathBuf>,
-    /// Switch on the experimental Basalt engine. Also PLINTH_EXPERIMENTAL=1.
+    /// Accepted for old scripts and recorded commands; it does nothing now. Basalt needs no switch.
     #[arg(long)]
+    #[allow(dead_code)]
     experimental: bool,
 }
 
@@ -100,10 +101,6 @@ impl LibraryArgs {
         Ok(a)
     }
 
-    fn experimental(&self) -> bool {
-        self.experimental || std::env::var("PLINTH_EXPERIMENTAL").is_ok_and(|v| v == "1")
-    }
-
     pub(crate) fn adapter_for(&self, id: EngineId) -> Res<Adapter> {
         let lib = self.library()?;
         let origin = "a folder you added";
@@ -136,7 +133,7 @@ impl LibraryArgs {
                 Adapter::Poly(Arc::new(a))
             }
             EngineId::Basalt => {
-                let mut a = BasaltAdapter::new(lib).with_experimental(self.experimental());
+                let mut a = BasaltAdapter::new(lib);
                 for d in self.scan_dirs() {
                     a = a.with_scan_dir(d, origin);
                 }
@@ -938,6 +935,8 @@ struct Prepared {
     opts: LaunchOptions,
     preset: PresetId,
     hw: HardwareFacts,
+    /// Model-scope warnings shown before the start; the engine decides whether it can run the model.
+    warnings: Vec<String>,
 }
 
 fn prepare_run(args: &RunArgs) -> Res<Prepared> {
@@ -948,11 +947,17 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     let hw = HardwareFacts::probe_basic();
     let is_pack = args.gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     let model = if is_pack { plinth_engines::strata::native_model(&args.gguf)? } else { ModelFiles::from_gguf(&args.gguf)? };
-    // Say plainly, before anything is imported or started, whether this engine can run this model.
+    // Say plainly, before anything is imported or started, what this engine was verified with. A model outside that
+    // set is a warning, not a refusal: the engine decides. Only a file the engine cannot be given at all stops here.
+    let mut warnings: Vec<String> = Vec::new();
     if engine != EngineId::LlamaCpp {
         let s = adapter.probe_model(&model, &hw);
+        warnings = s.warnings.clone();
+        for w in &warnings {
+            out::note(format!("warning: {w}"));
+        }
         if s.level == SupportLevel::Unsupported {
-            return Err(format!("{} cannot run this model here:\n  - {}", engine.label(), s.reasons.join("\n  - ")).into());
+            return Err(format!("{} cannot be started on this PC with this file:\n  - {}", engine.label(), s.reasons.join("\n  - ")).into());
         }
     }
     if adapter.installed().is_empty() {
@@ -974,7 +979,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         build: named_build(&adapter.installed(), engine, args.build.as_deref())?,
         ..Default::default()
     };
-    Ok(Prepared { adapter: ad, model, opts, preset, hw })
+    Ok(Prepared { adapter: ad, model, opts, preset, hw, warnings })
 }
 
 /// The id `plinth models list` prints for a model file in the library (`owner/repo/revision/file.gguf`), when it is one.
@@ -1019,7 +1024,7 @@ pub fn run_model(args: RunArgs) -> Res<u8> {
             let model_id = library_model_id(&p.adapter.library(), &args.gguf);
             out::print_json(json!({
                 "dry_run": true, "model": model_json(&p.model, &args.gguf, &model_id), "engine": a.id().as_str(), "preset": p.preset.as_str(),
-                "steps": plan.steps, "explain": explain, "notes": notes, "command_line": spec.command_line(), "bat": spec.to_bat(),
+                "steps": plan.steps, "warnings": p.warnings, "explain": explain, "notes": notes, "command_line": spec.command_line(), "bat": spec.to_bat(),
                 "files": spec.files.iter().map(|f| json!({ "name": f.name, "contents": f.contents })).collect::<Vec<_>>(),
             }))?;
             return Ok(exit::OK);
@@ -1086,7 +1091,7 @@ async fn run_async(args: RunArgs, p: Prepared, security: gateway::SecurityConfig
             "starting",
             json!({
                 "model": model_json(&p.model, &args.gguf, &model_id), "engine": p.adapter.dynamic().id().as_str(), "preset": p.preset.as_str(),
-                "ready_timeout_secs": args.ready_timeout, "url": crate::instance::base_url(host.gateway.addr()),
+                "warnings": p.warnings, "ready_timeout_secs": args.ready_timeout, "url": crate::instance::base_url(host.gateway.addr()),
             }),
         );
     } else {

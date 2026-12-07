@@ -282,6 +282,7 @@ pub struct EngineCompat {
     pub verdict: Verdict,
     /// True only for file and engine combinations that were run end to end (see `data/verified.json`).
     pub verified: bool,
+    /// Kept for the JSON shape. No engine is experimental any more, so this is false; the verification scope is in `reasons`.
     pub experimental: bool,
     /// Plain-language reasons.
     pub reasons: Vec<String>,
@@ -376,19 +377,14 @@ pub fn judge_qwen_engines(engine: EngineId, arch: &str, file_sha256: Option<&str
     };
     let Some(e) = entry else {
         let why = format!(
-            "{} only runs the Qwen4-35B-A3B files it was verified on. This file ('{arch}') is not one of them.",
+            "{} has only been verified with the Qwen4-35B-A3B files from SC117, on one NVIDIA PC. This file ('{arch}') is not one of them; Plinth offers the engine anyway and the engine decides.",
             engine.label()
         );
-        return mk(
-            Verdict::Unsupported { cause: Cause::EngineScope, reason: why.clone() },
-            false,
-            engine == EngineId::Basalt,
-            vec![why],
-        );
+        return mk(Verdict::Runnable, false, false, vec![why]);
     };
     if hw.compute_capability.is_none() {
         let why = format!("{} needs an NVIDIA GPU with CUDA.", engine.label());
-        return mk(Verdict::Unsupported { cause: Cause::Hardware, reason: why.clone() }, true, e.experimental, vec![why]);
+        return mk(Verdict::Unsupported { cause: Cause::Hardware, reason: why.clone() }, true, false, vec![why]);
     }
     let mut reasons = vec![format!(
         "Verified: {} ran this exact file. Evidence: {}.",
@@ -396,10 +392,7 @@ pub fn judge_qwen_engines(engine: EngineId, arch: &str, file_sha256: Option<&str
         e.evidence
     )];
     reasons.push(verified().hardware_note.clone());
-    if e.experimental {
-        reasons.push("Basalt is experimental and stays behind an opt-in switch.".into());
-    }
-    mk(Verdict::Runnable, true, e.experimental, reasons)
+    mk(Verdict::Runnable, true, false, reasons)
 }
 
 /// Safetensors-only repository: nothing runs it directly.
@@ -523,12 +516,13 @@ mod tests {
             let r = judge_qwen_engines(e, "qwen4exp", Some(sha), &hw);
             assert_eq!(r.verdict, Verdict::Runnable, "{e:?}");
             assert!(r.verified);
-            assert_eq!(r.experimental, e == EngineId::Basalt);
+            assert!(!r.experimental, "no engine is experimental any more");
             let other = judge_qwen_engines(e, "qwen4exp", Some("00"), &hw);
-            assert!(matches!(other.verdict, Verdict::Unsupported { cause: Cause::EngineScope, .. }));
+            assert_eq!(other.verdict, Verdict::Runnable, "another file set is offered, not refused");
             assert!(!other.verified);
+            assert!(other.reasons[0].contains("only been verified with") && other.reasons[0].contains("engine decides"), "{:?}", other.reasons);
             let llama_like = judge_qwen_engines(e, "llama", None, &hw);
-            assert!(matches!(llama_like.verdict, Verdict::Unsupported { .. }));
+            assert_eq!(llama_like.verdict, Verdict::Runnable, "another architecture is offered too");
         }
         // native pack is verified for Strata only
         let pack = "38360e9a979b538e88f13b9225b635a2db817d5f8a2db7a6fbdb3d6922cb4e3b";

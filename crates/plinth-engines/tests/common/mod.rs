@@ -234,7 +234,7 @@ impl EngineAdapter for FakeAdapter {
         }
     }
     fn probe_support(&self, _: &HardwareFacts) -> Support {
-        Support { level: SupportLevel::Works, reasons: vec![] }
+        Support { level: SupportLevel::Works, reasons: vec![], warnings: vec![] }
     }
     fn discover_existing(&self) -> Vec<FoundBuild> {
         vec![]

@@ -36,7 +36,7 @@ impl EngineId {
             EngineId::LlamaCpp => "llama.cpp",
             EngineId::Strata => "Strata",
             EngineId::Polystrata => "PolyStrata",
-            EngineId::Basalt => "Basalt (experimental)",
+            EngineId::Basalt => "Basalt",
         }
     }
 }
@@ -116,6 +116,10 @@ pub enum SupportLevel {
 pub struct Support {
     pub level: SupportLevel,
     pub reasons: Vec<String>,
+    /// Model-scope warnings: the file set is outside the one this engine was verified with. They do not
+    /// change the level; the engine is still offered and decides at start whether it can run the model.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// A build of an engine that already exists on disk and was found without changing anything.

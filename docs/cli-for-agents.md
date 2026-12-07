@@ -190,6 +190,14 @@ and `model` from it; keep the process running (start it in the background).
 starts the gateway with no model; a request that names a model with auto-load `allow` starts it.
 `plinth quickstart REPO --json` does probe, download, run, one chat, stop in one go (`--dry-run` first).
 
+**Strata, PolyStrata and Basalt take any model, with a warning.** Plinth offers these three engines for any GGUF (and
+the Strata native pack); it only guarantees Qwen4-35B-A3B, which is the one model they were verified with. A model outside
+that set is a warning, not a refusal: `run` prints it on stderr, `run --json` puts it in the `warnings` field of the
+`starting` line (and of `--dry-run`), `engine prepare --plan-only --json` puts it in `warnings`, and the engine decides at
+start. A file the engine cannot even be given (a missing PLE table next to a `.strata` pack, missing tokenizer files, a
+`.strata` pack passed to an engine that reads GGUF) is still refused, and the message names the file. The old
+`--experimental` flag is accepted and does nothing; Basalt needs no switch.
+
 **Benchmark.** With the gateway running:
 
     plinth bench run --json                # about a minute; exit 0 when it completed, 1 when it did not

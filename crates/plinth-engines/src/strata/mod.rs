@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use plinth_core::fingerprint::{self, Inputs, SourceInput, Status};
+use plinth_core::hash::sha256_file;
 use serde_json::Value;
 
 use crate::adapter::{EngineAdapter, Progress, ProgressEvent};
@@ -110,10 +111,9 @@ impl StrataAdapter {
         let installed = self.installed();
         let first = installed.first().cloned().ok_or_else(|| Error::NoBuild { engine: "Strata".into() })?;
         let usable = |b: &InstalledBuild| match route {
-            Route::Gguf => self.gguf_status(b).is_ok_and(|(_, s)| s.usable()),
-            Route::Native => Self::tokenizer_inputs(b).and_then(|i| derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &i)).is_ok_and(|(_, s)| s.usable()),
+            Route::Gguf => self.gguf_status_for(b, model).is_ok_and(|(_, s)| s.usable()),
+            Route::Native => Self::tokenizer_inputs_for(b, Some(model)).and_then(|i| derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &i)).is_ok_and(|(_, s)| s.usable()),
         };
-        let _ = model;
         if usable(&first) {
             return Ok((first, None));
         }
@@ -158,8 +158,17 @@ impl StrataAdapter {
 
     /// The identity the GGUF-derived files must have to be used with this build and control tree.
     pub fn gguf_inputs(&self, build: &InstalledBuild) -> Result<Inputs> {
+        self.gguf_inputs_for(build, None)
+    }
+
+    /// The same identity for one model: the verified file set keeps its published hashes, any other file
+    /// is named by its own size and modification time so two models never share converted files.
+    pub fn gguf_inputs_for(&self, build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
         let env = PyEnv::from_build(build)?;
-        let mut sources = qwen4::gguf_sources();
+        let mut sources = match model {
+            Some(m) => qwen4::conversion_sources(m),
+            None => qwen4::gguf_sources(),
+        };
         for (name, sha) in control::tool_shas(&env.control_dir, &GGUF_TOOLS)? {
             sources.push(SourceInput::new(format!("tool:{name}"), sha));
         }
@@ -187,7 +196,7 @@ impl StrataAdapter {
         Ok(Job {
             engine: EngineId::Strata,
             kind: GGUF_KIND,
-            inputs: self.gguf_inputs(build)?,
+            inputs: self.gguf_inputs_for(build, Some(model))?,
             steps: vec![
                 step("trunk", "Cut the 40-layer trunk out of the GGUF (qwen4_split_gguf.py)", "qwen4_split_gguf.py", &["--gguf", &shard1, "--out", "{work}/trunk40.gguf"], 24_125_226_112, &["trunk40.gguf"]),
                 step("pack", "Pack the dense weights and tokenizer (iq_pack.py)", "iq_pack.py", &["--gguf", "{work}/trunk40.gguf", "--out", "{work}/pack", "--compat-bf16"], 809_652_736, &["pack"]),
@@ -201,7 +210,7 @@ impl StrataAdapter {
                 ),
             ],
             required: vec!["trunk40.gguf", "expert-profile.bin", "pack/dense.bin", "pack/tokenizer/tokenizer.json"],
-            sources: GGUF_SHARDS.iter().enumerate().map(|(i, p)| (format!("weights:shard-{}", i + 1), model.shards[i].clone(), *p)).collect(),
+            sources: qwen4::conversion_files(model),
         })
     }
 
@@ -210,9 +219,27 @@ impl StrataAdapter {
         derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &self.gguf_inputs(build)?)
     }
 
-    fn tokenizer_inputs(build: &InstalledBuild) -> Result<Inputs> {
+    /// The same for one model (see [`Self::gguf_inputs_for`]).
+    pub fn gguf_status_for(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<(PathBuf, Status)> {
+        derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &self.gguf_inputs_for(build, Some(model))?)
+    }
+
+    /// The tokenizer identity for one native pack: the four tokenizer files by their own hashes (the
+    /// verified files hash to the published values, so the pinned pack's folder keeps its name).
+    fn tokenizer_inputs_for(build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
         let env = PyEnv::from_build(build)?;
-        let mut sources: Vec<SourceInput> = NATIVE_TOKENIZER.iter().map(|p| SourceInput::new(format!("tokenizer:{}", p.file_name()), p.sha256)).collect();
+        let mut sources: Vec<SourceInput> = match model {
+            Some(m) => m
+                .companions
+                .iter()
+                .map(|p| {
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("tokenizer").to_string();
+                    let (sha, _) = sha256_file(p).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", p.display())))?;
+                    Ok(SourceInput::new(format!("tokenizer:{name}"), sha))
+                })
+                .collect::<Result<Vec<SourceInput>>>()?,
+            None => NATIVE_TOKENIZER.iter().map(|p| SourceInput::new(format!("tokenizer:{}", p.file_name()), p.sha256)).collect(),
+        };
         for (name, sha) in control::tool_shas(&env.control_dir, &["strata_tokenizer.py"])? {
             sources.push(SourceInput::new(format!("tool:{name}"), sha));
         }
@@ -291,20 +318,14 @@ impl StrataAdapter {
     /// Converts the tokenizer files of the native pack once and stamps the result.
     fn native_tokenizer(&self, build: &InstalledBuild, model: &ModelFiles, sink: &dyn Progress) -> Result<(PathBuf, String)> {
         let env = PyEnv::from_build(build)?;
-        let inputs = Self::tokenizer_inputs(build)?;
+        let inputs = Self::tokenizer_inputs_for(build, Some(model))?;
         let (dir, st) = derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &inputs)?;
         let fp = inputs.fingerprint().map_err(|e| Error::Unsupported(e.to_string()))?;
         if st.usable() {
             return Ok((dir.join("tokenizer"), fp));
         }
-        // the four files must be the published ones
-        for (p, pin) in model.companions.iter().zip(NATIVE_TOKENIZER.iter()) {
-            let (sha, _) = plinth_core::hash::sha256_file(p).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", p.display())))?;
-            if sha != pin.sha256 {
-                return Err(Error::Unsupported(format!("{} is not the published tokenizer file (hash {sha}).", p.display())));
-            }
-        }
-        let source = model.companions[0].parent().unwrap_or(Path::new(".")).to_path_buf();
+        // the four files are the ones next to this pack; the identity above names them by hash
+        let source = model.companions.first().and_then(|p| p.parent()).unwrap_or(Path::new(".")).to_path_buf();
         let partial = PathBuf::from(format!("{}.partial", dir.display()));
         for d in [&partial, &dir] {
             if d.exists() {
@@ -445,8 +466,18 @@ impl EngineAdapter for StrataAdapter {
     }
 
     fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
-        let check = if qwen4::is_strata_native(model.first()) { qwen4::check_native(model) } else { qwen4::check_gguf("Strata", model) };
-        qwen4::model_support("Strata", self.probe_support(hw), check)
+        let base = self.probe_support(hw);
+        if qwen4::is_strata_native(model.first()) {
+            match qwen4::native_requirement(model) {
+                Ok(()) => qwen4::model_support(base, qwen4::native_warnings(model)),
+                Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why], warnings: qwen4::native_warnings(model) },
+            }
+        } else {
+            match qwen4::require_gguf("Strata", model) {
+                Ok(()) => qwen4::model_support(base, qwen4::gguf_warnings("Strata", model)),
+                Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why], warnings: Vec::new() },
+            }
+        }
     }
 
     fn discover_existing(&self) -> Vec<FoundBuild> {
@@ -532,22 +563,23 @@ impl EngineAdapter for StrataAdapter {
 
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
         let route = if qwen4::is_strata_native(model.first()) { Route::Native } else { Route::Gguf };
-        let check = match route {
-            Route::Native => qwen4::check_native(model),
-            Route::Gguf => qwen4::check_gguf("Strata", model),
-        };
-        check.map_err(|why| Error::Unsupported(format!("{} {why}", qwen4::scope_sentence("Strata", WHAT))))?;
+        let model_warnings = match route {
+            Route::Native => qwen4::native_requirement(model).map(|()| qwen4::native_warnings(model)),
+            Route::Gguf => qwen4::require_gguf("Strata", model).map(|()| qwen4::gguf_warnings("Strata", model)),
+        }
+        .map_err(|why| Error::Unsupported(why))?;
         let (build, other_build) = self.pick_build_for(route, model, opts)?;
         PyEnv::from_build(&build)?;
         let mut steps = Vec::new();
-        let mut warnings: Vec<String> = crate::vision::ignored_warning("Strata", model.first(), opts.mmproj.as_ref()).into_iter().collect();
+        let mut warnings: Vec<String> = model_warnings;
+        warnings.extend(crate::vision::ignored_warning("Strata", model.first(), opts.mmproj.as_ref()));
         warnings.extend(other_build);
         let mut extra = 0u64;
         let mut derived_plan = None;
         match route {
             Route::Native => {
                 steps.push("Use the Strata pack and the PLE table where they are stored; nothing is copied or moved.".to_string());
-                let inputs = Self::tokenizer_inputs(&build)?;
+                let inputs = Self::tokenizer_inputs_for(&build, Some(model))?;
                 let (_, st) = derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &inputs)?;
                 if st.usable() {
                     steps.push("The tokenizer is already converted (stamped copy in the library).".into());
@@ -558,7 +590,7 @@ impl EngineAdapter for StrataAdapter {
             }
             Route::Gguf => {
                 steps.push("Use the two GGUF files where they are stored; nothing is copied or moved.".to_string());
-                let (dir, st) = self.gguf_status(&build)?;
+                let (dir, st) = self.gguf_status_for(&build, model)?;
                 if st.usable() {
                     steps.push(format!("Use the converted trunk, pack and expert profile in {} (stamp checked).", dir.display()));
                 } else {
@@ -584,10 +616,10 @@ impl EngineAdapter for StrataAdapter {
                 fp
             }
             Route::Gguf => {
-                let (mut dir, mut st) = self.gguf_status(&plan.build)?;
+                let (mut dir, mut st) = self.gguf_status_for(&plan.build, &plan.model)?;
                 if matches!(st, Status::Missing) {
                     dir = convert::run(&self.library, &self.gguf_job(&plan.build, &plan.model)?, sink)?;
-                    st = self.gguf_status(&plan.build)?.1;
+                    st = self.gguf_status_for(&plan.build, &plan.model)?.1;
                 }
                 match st {
                     Status::Fresh { fingerprint } => {
@@ -691,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_support_states_the_scope_and_probe_model_refuses_others() {
+    fn probe_support_states_the_scope_and_another_model_is_a_warning() {
         let t = tempfile::tempdir().unwrap();
         let a = StrataAdapter::new(Library::new(t.path()));
         let hw = HardwareFacts::default();
@@ -706,10 +738,18 @@ mod tests {
             companions: vec![],
         };
         let s = a.probe_model(&m, &hw);
+        // the level is the hardware gate (no NVIDIA card here); the model is a warning, offered to the user
         assert_eq!(s.level, SupportLevel::Unsupported);
-        assert!(s.reasons[0].contains("\"llama\""), "{:?}", s.reasons);
+        assert!(!s.reasons.iter().any(|r| r.contains("\"llama\"")), "{:?}", s.reasons);
+        assert!(s.warnings[0].contains("Only verified with Qwen4-35B-A3B") && s.warnings[0].contains("llama"), "{:?}", s.warnings);
+        // on a PC that passes the gate, the engine is offered for the same file
+        let gpu = crate::hardware::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::hardware::GpuVendor::Nvidia, vram_total_mib: 16303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let hw = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
+        let s = a.probe_model(&m, &hw);
+        assert_ne!(s.level, SupportLevel::Unsupported, "{:?}", s.reasons);
+        // the plan does not refuse the model either (with no build installed it stops at that)
         let e = a.plan(&m, &LaunchOptions::default()).unwrap_err().to_string();
-        assert!(e.contains("only been verified with one model"), "{e}");
+        assert!(!e.contains("only been verified"), "{e}");
     }
 
     #[test]

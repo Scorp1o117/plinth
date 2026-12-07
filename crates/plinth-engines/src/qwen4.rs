@@ -98,7 +98,8 @@ pub fn pinned_expert_types() -> Vec<(u64, u32, u32, u32)> {
 pub fn scope_sentence(engine: &str, what: &str) -> String {
     format!(
         "{engine} has only been verified with one model: {MODEL} from SC117 ({what}), on an NVIDIA \
-         RTX 5070 Ti with 16 GB video memory and 32 GB RAM. Any other model is refused before the engine starts."
+         RTX 5070 Ti with 16 GB video memory and 32 GB RAM. Any other model is tried as well; Plinth \
+         warns first and the engine decides."
     )
 }
 
@@ -111,83 +112,153 @@ pub fn gguf_sources() -> Vec<SourceInput> {
         .collect()
 }
 
+/// Is this exactly the verified GGUF file set (two parts, their published sizes)? Header-level and
+/// cheap; the published hashes are checked by a conversion's own source check.
+pub fn is_pinned_set(model: &ModelFiles) -> bool {
+    model.shards.len() == GGUF_SHARDS.len()
+        && model.shards.iter().zip(GGUF_SHARDS.iter()).all(|(p, pin)| std::fs::metadata(p).is_ok_and(|m| m.len() == pin.size))
+}
+
 fn mib(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
-/// Is this the verified GGUF file set? `Err` holds a plain sentence for the user.
-///
-/// The check is by header (architecture `qwen4exp`) and exact file sizes. It does not hash the
-/// 36 GB; the pinned hashes are used when a stamp is written or checked.
-pub fn check_gguf(engine: &str, model: &ModelFiles) -> Result<(), String> {
-    let arch = model.facts.architecture.as_deref().unwrap_or("unknown");
-    if model.shards.first().is_some_and(|p| is_strata_native(p)) {
-        return Err(format!(
-            "{engine} reads the GGUF files of {MODEL}; this is a Strata native pack. Use the Strata engine for it."
-        ));
+/// A stable 64-hex identity for a model file that has no published hash: its path, size and
+/// modification time. A plan can be drawn without hashing tens of GB first, and a changed file
+/// changes the identity.
+pub fn file_identity(p: &Path) -> String {
+    let meta = std::fs::metadata(p).ok();
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    plinth_core::hash::sha256_bytes(format!("{}|{size}|{mtime}", p.to_string_lossy().to_lowercase()).as_bytes())
+}
+
+/// The identity of a conversion's model inputs. The verified set keeps its two published hashes, so
+/// stamps and derived folders written before this stay valid; any other file is named by
+/// [`file_identity`].
+pub fn conversion_sources(model: &ModelFiles) -> Vec<SourceInput> {
+    if is_pinned_set(model) {
+        return gguf_sources();
     }
-    if arch != "qwen4exp" {
-        return Err(format!(
-            "{engine} has only been verified with {MODEL} from SC117, whose file says its architecture is \"qwen4exp\". \
-             This file says \"{arch}\", so it is not supported here. Use llama.cpp for other models."
-        ));
-    }
-    let sizes_ok = model.shards.len() == GGUF_SHARDS.len()
-        && model.shards.iter().zip(GGUF_SHARDS.iter()).all(|(p, pin)| std::fs::metadata(p).is_ok_and(|m| m.len() == pin.size));
-    if !sizes_ok {
-        return Err(format!(
-            "This looks like a Qwen4 model, but {engine} has only been verified with the {MODEL} UD-Q4_K_XL files from SC117 \
-             (2 parts, {} and {}). Other quantizations and other builds of the model were not tested.",
-            mib(GGUF_SHARDS[0].size),
-            mib(GGUF_SHARDS[1].size)
-        ));
-    }
-    Ok(())
+    model.shards.iter().enumerate().map(|(i, p)| SourceInput::new(format!("weights:shard-{}", i + 1), file_identity(p))).collect()
+}
+
+/// The files a conversion reads, with the published hash when they are the verified set. A file
+/// without one is still checked to exist before a step reads it.
+pub fn conversion_files(model: &ModelFiles) -> Vec<(String, std::path::PathBuf, Option<Pinned>)> {
+    let pinned = is_pinned_set(model);
+    model
+        .shards
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (format!("weights:shard-{}", i + 1), p.clone(), pinned.then(|| GGUF_SHARDS[i])))
+        .collect()
 }
 
 pub fn is_strata_native(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata"))
 }
 
-/// Is this the verified native Strata pack (Compact + PLE Q4)? `shards` = [pack, ple];
-/// `companions` = the four tokenizer files.
-pub fn check_native(model: &ModelFiles) -> Result<(), String> {
-    let pack = model.shards.first().ok_or("no model file")?;
-    let name = pack.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if !is_strata_native(pack) {
-        return Err("The Strata native route needs a .strata pack file.".into());
-    }
-    if name != NATIVE_PACK.file_name() {
+/// What a GGUF route cannot do at all: `Err` names the file. These are the checks that stay a
+/// refusal, because the engine cannot be given a command for this file.
+pub fn require_gguf(engine: &str, model: &ModelFiles) -> Result<(), String> {
+    let Some(first) = model.shards.first() else {
+        return Err(format!("{engine} needs a GGUF model file, and this model has none."));
+    };
+    if is_strata_native(first) {
         return Err(format!(
-            "Strata has only been verified with the Compact pack of {MODEL} from SC117 ({}). \"{name}\" is a different pack \
-             (the Balanced and Ultra packs need more video memory and were not tested).",
-            NATIVE_PACK.file_name()
+            "{engine} reads GGUF files, and {} is a Strata native pack, not a GGUF file. Use the Strata engine for it.",
+            first.display()
         ));
     }
-    let want = [(pack.as_path(), &NATIVE_PACK), (model.shards.get(1).map(|p| p.as_path()).unwrap_or(Path::new("")), &NATIVE_PLE)];
-    for (p, pin) in want {
-        match std::fs::metadata(p) {
-            Ok(m) if m.len() == pin.size => {}
-            Ok(m) => {
-                return Err(format!(
-                    "{} is {} bytes but the verified file is {} bytes; it was probably not downloaded completely or is a different release.",
-                    p.display(),
-                    m.len(),
-                    pin.size
-                ))
-            }
-            Err(_) => return Err(format!("{} is missing ({} from the same SC117 repository is needed next to the pack).", p.display(), pin.file_name())),
-        }
+    Ok(())
+}
+
+/// Warnings for a GGUF file set outside the one the engine was verified with. Never a refusal: the
+/// user may start anyway and the engine decides.
+pub fn gguf_warnings(engine: &str, model: &ModelFiles) -> Vec<String> {
+    if model.shards.is_empty() {
+        return Vec::new();
     }
-    if model.companions.len() != NATIVE_TOKENIZER.len() {
-        return Err("The four tokenizer files (tokenizer.json, tokenizer_config.json, chat_template.jinja, generation_config.json) are needed.".into());
+    let arch = model.facts.architecture.as_deref().unwrap_or("unknown");
+    if arch != "qwen4exp" {
+        return vec![format!(
+            "Only verified with {MODEL} (its file says qwen4exp; this file says \"{arch}\"). {engine} may not \
+             run this model: Plinth starts it anyway and shows the engine's own error if it cannot."
+        )];
     }
-    for (p, pin) in model.companions.iter().zip(NATIVE_TOKENIZER.iter()) {
-        if p.file_name() != Some(std::ffi::OsStr::new(pin.file_name())) || std::fs::metadata(p).map(|m| m.len()).ok() != Some(pin.size) {
-            return Err(format!("{} is not the tokenizer file published with this pack ({}, {} bytes).", p.display(), pin.file_name(), pin.size));
+    if !is_pinned_set(model) {
+        return vec![format!(
+            "Only verified with {MODEL}: the UD-Q4_K_XL files from SC117 (2 parts, {} and {}). These files are a \
+             different size or quantization, so {engine} may not run them: Plinth starts it anyway and shows the \
+             engine's own error if it cannot.",
+            mib(GGUF_SHARDS[0].size),
+            mib(GGUF_SHARDS[1].size)
+        )];
+    }
+    Vec::new()
+}
+
+/// What the Strata native route cannot do at all: `Err` names the missing file. The control server
+/// reads the pack, the PLE table next to it and the four tokenizer files.
+pub fn native_requirement(model: &ModelFiles) -> Result<(), String> {
+    let Some(pack) = model.shards.first() else {
+        return Err("The Strata native route needs a .strata pack file, and this model has none.".into());
+    };
+    if !is_strata_native(pack) {
+        return Err(format!("The Strata native route needs a .strata pack file, and {} is not one.", pack.display()));
+    }
+    let dir = pack.parent().unwrap_or(Path::new("."));
+    let ple = model.shards.get(1).cloned().unwrap_or_else(|| dir.join(NATIVE_PLE.file_name()));
+    if !ple.is_file() {
+        return Err(format!("{} is missing: the Strata native route reads the PLE table next to the pack ({}, {}).", ple.display(), NATIVE_PLE.file_name(), mib(NATIVE_PLE.size)));
+    }
+    for pin in NATIVE_TOKENIZER.iter() {
+        let want = pin.file_name();
+        if !model.companions.iter().any(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some(want)) {
+            return Err(format!(
+                "{} is missing: the Strata control server reads the four tokenizer files of the pack (tokenizer/{want}).",
+                dir.join("tokenizer").join(want).display()
+            ));
         }
     }
     Ok(())
+}
+
+/// Warnings for a Strata native pack outside the one verified with this engine (pack name, file
+/// sizes). Never a refusal.
+pub fn native_warnings(model: &ModelFiles) -> Vec<String> {
+    let Some(pack) = model.shards.first() else { return Vec::new() };
+    let name = pack.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let mut details: Vec<String> = Vec::new();
+    if name != NATIVE_PACK.file_name() {
+        details.push(format!("\"{name}\" is a different Strata pack ({} is the verified one).", NATIVE_PACK.file_name()));
+    }
+    for (p, pin) in std::iter::once((pack.as_path(), &NATIVE_PACK)).chain(model.shards.iter().skip(1).map(|p| (p.as_path(), &NATIVE_PLE))) {
+        if let Ok(m) = std::fs::metadata(p) {
+            if m.len() != pin.size {
+                details.push(format!("{} is {} bytes; the published file is {} bytes.", p.display(), m.len(), pin.size));
+            }
+        }
+    }
+    for (p, pin) in model.companions.iter().zip(NATIVE_TOKENIZER.iter()) {
+        if p.file_name().and_then(|n| n.to_str()) != Some(pin.file_name()) || std::fs::metadata(p).map(|m| m.len()).ok() != Some(pin.size) {
+            details.push(format!("{} is not the tokenizer file of the verified pack ({}).", p.display(), pin.file_name()));
+        }
+    }
+    if details.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![format!(
+        "Only verified with {MODEL}: one Strata Compact pack on one NVIDIA PC. Strata may not run this pack: \
+         Plinth starts it anyway and shows the engine's own error if it cannot."
+    )];
+    out.extend(details);
+    out
 }
 
 /// Where the tokenizer files of a native pack are expected: `<pack folder>/tokenizer/`.
@@ -277,19 +348,17 @@ impl Gate {
 /// Builds a [`Support`] whose first reason is the scope sentence.
 pub fn support(level: SupportLevel, scope: String, mut reasons: Vec<String>) -> Support {
     reasons.insert(0, scope);
-    Support { level, reasons }
+    Support { level, reasons, warnings: Vec::new() }
 }
 
-/// Plain-language answer to "can this engine run this model on this PC?".
-pub fn model_support(engine: &str, base: Support, model_check: Result<(), String>) -> Support {
-    match model_check {
-        Ok(()) => {
-            let mut s = base;
-            s.reasons.push(format!("This is the verified {MODEL} file set."));
-            s
-        }
-        Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why, format!("(Checked for {engine}.)")] },
+/// Plain-language answer to "can this engine run this model on this PC?". Warnings for a model outside
+/// the verified set leave the level alone: the engine is still offered and decides at start.
+pub fn model_support(mut base: Support, warnings: Vec<String>) -> Support {
+    if warnings.is_empty() {
+        base.reasons.push(format!("This is the verified {MODEL} file set."));
     }
+    base.warnings.extend(warnings);
+    base
 }
 
 #[cfg(test)]
@@ -310,28 +379,45 @@ mod tests {
     }
 
     #[test]
-    fn another_architecture_gets_a_plain_refusal() {
+    fn another_architecture_gets_a_warning_not_a_refusal() {
         let m = model("llama", vec![PathBuf::from("a.gguf")]);
-        let e = check_gguf("PolyStrata", &m).unwrap_err();
-        assert!(e.contains("only been verified with Qwen4-35B-A3B"), "{e}");
-        assert!(e.contains("\"llama\""), "{e}");
-        assert!(e.contains("llama.cpp"), "{e}");
+        assert!(require_gguf("PolyStrata", &m).is_ok());
+        let w = gguf_warnings("PolyStrata", &m);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("Only verified with Qwen4-35B-A3B") && w[0].contains("may not run this model"), "{}", w[0]);
+        assert!(w[0].contains("\"llama\""), "{}", w[0]);
     }
 
     #[test]
-    fn qwen4_with_other_sizes_is_refused_as_untested_quantization() {
+    fn qwen4_with_other_sizes_is_offered_with_the_file_set_warning() {
         let t = tempfile::tempdir().unwrap();
         let a = t.path().join("a-00001-of-00002.gguf");
         std::fs::write(&a, b"x").unwrap();
         let m = model("qwen4exp", vec![a.clone(), a]);
-        let e = check_gguf("Basalt", &m).unwrap_err();
-        assert!(e.contains("UD-Q4_K_XL") && e.contains("Other quantizations"), "{e}");
+        let w = gguf_warnings("Basalt", &m);
+        assert!(w[0].contains("Only verified with Qwen4-35B-A3B") && w[0].contains("UD-Q4_K_XL"), "{}", w[0]);
     }
 
     #[test]
-    fn a_strata_pack_is_refused_by_gguf_engines() {
+    fn a_strata_pack_is_refused_by_gguf_engines_and_the_file_is_named() {
         let m = model("qwen4exp", vec![PathBuf::from("x.strata")]);
-        assert!(check_gguf("PolyStrata", &m).unwrap_err().contains("Strata native pack"));
+        let e = require_gguf("PolyStrata", &m).unwrap_err();
+        assert!(e.contains("Strata native pack") && e.contains("x.strata"), "{e}");
+    }
+
+    #[test]
+    fn a_native_pack_without_its_ple_table_or_tokenizer_names_the_missing_file() {
+        let t = tempfile::tempdir().unwrap();
+        let pack = t.path().join("m.strata");
+        std::fs::write(&pack, b"x").unwrap();
+        let m = ModelFiles { name: "m".into(), shards: vec![pack.clone()], total_bytes: 1, facts: Default::default(), companions: vec![] };
+        let e = native_requirement(&m).unwrap_err();
+        assert!(e.contains("PLE") && e.contains(NATIVE_PLE.file_name()), "{e}");
+        let ple = t.path().join(NATIVE_PLE.file_name());
+        std::fs::write(&ple, b"x").unwrap();
+        let m = ModelFiles { shards: vec![pack, ple], ..m };
+        let e = native_requirement(&m).unwrap_err();
+        assert!(e.contains("tokenizer/") && e.contains("is missing"), "{e}");
     }
 
     #[test]

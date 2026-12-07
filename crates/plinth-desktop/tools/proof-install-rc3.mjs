@@ -198,7 +198,7 @@ try {
   const inv2 = (c, a) => p2.evaluate(([c2, a2]) => window.__TAURI_INTERNALS__.invoke(c2, a2), [c, a]);
   await p2.waitForSelector('#onb-t', { timeout: 30000 });
   const runCheck = async (lang, name) => {
-    await inv2('settings_set', { req: { patch: { library_root: win(libB), experimental_basalt: true, ui_language: lang, onboarding: { done: true, step: 8 } } } });
+    await inv2('settings_set', { req: { patch: { library_root: win(libB), ui_language: lang, onboarding: { done: true, step: 8 } } } });
     await p2.reload(); await p2.waitForTimeout(2500);
     await p2.evaluate(() => { location.hash = '#/settings'; }); await p2.waitForTimeout(1500);
     await p2.locator('[data-action="engupd-check"]').first().click();

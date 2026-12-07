@@ -134,7 +134,8 @@ trait EngineAdapter {
   by driver and compute capability, Vulkan, CPU), or an existing local build imported read-only.
 * Strata, PolyStrata and Basalt are ported from the Node prototype
   (`<workspace>\local-inference-manager\src\adapters.js`, `strata-gguf.js`,
-  `polystrata.js`, `basalt-*.js`) for Qwen4-35B-A3B only; Basalt stays gated as experimental.
+  `polystrata.js`, `basalt-*.js`) and are verified with Qwen4-35B-A3B only. Every model is offered to them, with a warning
+  before the start, and the engine decides; Basalt has no gate.
 * Supervisor: one resident instance at a time (first release), random free backend port, health by
   polling the engine's own endpoint, crash capture with the last log lines, clean stop on app exit
   (Job Object so children die with Plinth).

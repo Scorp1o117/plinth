@@ -423,7 +423,15 @@ async fn plan_q4(app: &Arc<App>, req: &PlanReq, id: plinth_engines::EngineId, hw
     let (a, r, mpath, f) = (app.clone(), root.to_path_buf(), model_path.clone(), facts);
     let qp = tokio::task::spawn_blocking(move || qeng::plan_blocking(&a, &r, id, &mpath, &f, free)).await.map_err(|e| e.to_string())?.map_err(|u| u.plain())?;
     let mut pj = qp.json.clone();
-    let big_json = qp.big.json();
+    let mut big_json = qp.big.json();
+    // A model outside the verified set says so in the same confirmation that asks for the download or the conversion.
+    if let Some(w) = pj["warnings"].as_array().and_then(|a| a.first()).cloned() {
+        if w["code"].as_str() == Some("qeng_model_unverified") {
+            if let Some(r) = big_json["reasons"].as_array_mut() {
+                r.insert(0, w);
+            }
+        }
+    }
     let mut problems: Vec<Value> = pj["problems"].as_array().cloned().unwrap_or_default();
     if let Some(r) = qp.big.refused() {
         problems.push(r.to_json());

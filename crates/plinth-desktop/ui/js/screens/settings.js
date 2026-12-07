@@ -330,7 +330,6 @@ function advancedCard() {
   return `<section class="card" aria-labelledby="h-adv">
     <header><h2 class="t-card" id="h-adv">${t('settings.experimental_and_advanced')}</h2></header>
     <div class="stack-sm">
-      ${sw('experimental_basalt', t('settings.show_the_experimental_basalt_engine'), s.experimental_basalt, t('settings.conversion_writes_about_37_gb'))}
       <div class="field"><span class="lbl">${t('settings.appearance')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.appearance')}">${[['system', t('common.follow_system')], ['light', t('common.light')], ['dark', t('common.dark')]].map(([k, l]) => `<label><input type="radio" name="theme" value="${k}" ${(s.theme || 'system') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
       <div class="field"><span class="lbl">${t('settings.language')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.language')}">${[['system', t('common.follow_system')], ['zh-CN', t('lang.zh-CN')], ['en', t('lang.en')]].map(([k, l]) => `<label><input type="radio" name="ui_language" value="${k}" ${(s.ui_language || 'system') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div><span class="hint">${t('settings.language_note')}</span></div>
       <label class="switch"><input type="checkbox" disabled><span class="track"></span><span>${t('settings.anonymous_statistics_always_off')}</span></label>
