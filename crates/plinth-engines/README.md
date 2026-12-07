@@ -325,8 +325,12 @@ the projector (`Some(path)` or `None`, a decision), every part of the draft mode
 plan and the launch use (the engine is given the first part with `-md`), so nothing re-pairs a projector or re-opens a draft model
 after the estimate. Only what the chosen engine reads is resolved: `EngineAdapter::side_inputs` (`SideInputs`) says a launch of
 llama.cpp takes a projector and a draft model and the native engines take neither, so a projector next to a model whose engine
-ignores it is not locked and cannot refuse that engine's start. The gateway's auto-load chooses the engine first, then resolves the
-model's files for it and estimates (`ResolvedInputs::resolve_with`); the management load and the CLI's `models run` do the same. A
+ignores it is not locked and cannot refuse that engine's start. The saved draft model is a reference, not a file: `resolve_launch`
+keeps the id from the profile, and `modelmeta::resolve_draft` looks it up only when the engine that will start reads a draft - so a
+saved profile whose draft file was removed still fits and starts on a native engine, while llama.cpp keeps the 404 `draft_not_found`
+it always had (the fit, the management load and auto-load all resolve it that way, after the engine is chosen). The gateway's
+auto-load chooses the engine first, then resolves the model's files for it and estimates (`ResolvedInputs::resolve_with`); the
+management load and the CLI's `models run` do the same. A
 caller without a record (the desktop's prepare, the update restart) has the Host resolve it under the locks it takes, retrying
 while the pairing settles. Under the locks the Host locks every file of the set, checks the journals of every file, compares the
 identities (a draft part added, removed or replaced changes the set), and re-runs an automatic projector pairing - a same-name

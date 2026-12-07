@@ -411,6 +411,11 @@ pub struct ResolvedLaunch {
     pub options: LaunchOptions,
     /// The profile used, when one was.
     pub profile: Option<String>,
+    /// The draft model the saved profile names, as the model id below `<library>/models` it was saved as. It is deliberately not
+    /// looked up here: whether it is read at all depends on the engine that starts, so a config may name a draft for llama.cpp and be
+    /// started with an engine that takes none (and a draft file that is gone must not refuse that engine). [`resolve_draft`] turns the
+    /// reference into a file for the engine that reads one.
+    pub draft: Option<String>,
 }
 
 /// Works out the launch for `id`: the named profile, else the model's default profile, else llama.cpp with the
@@ -424,6 +429,7 @@ pub fn resolve_launch(lib: &Library, id: &str, profile: Option<&str>, embedding:
         None => meta.selected_default(),
     };
     let mut o = LaunchOptions::default();
+    let mut draft = None;
     let (engine, preset) = match chosen {
         Some(p) => {
             o.alias = p.alias.clone();
@@ -433,9 +439,8 @@ pub fn resolve_launch(lib: &Library, id: &str, profile: Option<&str>, embedding:
             o.embedding = p.embedding;
             o.mtp = p.mtp;
             o.tuning = p.tuning.clone();
-            if let Some(d) = &p.draft_model {
-                o.draft_model = Some(resolve_model_file(lib, d).map_err(|m| ManageError::new(404, Code::DraftNotFound, m))?);
-            }
+            // a reference, not a file: resolved only for an engine that reads a draft model (see `resolve_draft`)
+            draft = p.draft_model.clone();
             (p.engine, p.preset)
         }
         None => (EngineId::LlamaCpp, PresetId::Balanced),
@@ -449,7 +454,19 @@ pub fn resolve_launch(lib: &Library, id: &str, profile: Option<&str>, embedding:
         // a file that is gone is passed on as it is: the plan then warns and the model runs without vision
         MmprojSetting::File { file } => Some(MmprojChoice::File(resolve_model_file(lib, file).unwrap_or_else(|_| lib.root().join("models").join(file)))),
     };
-    Ok(ResolvedLaunch { model_path, engine, preset, options: o, profile: chosen.map(|p| p.name.clone()) })
+    Ok(ResolvedLaunch { model_path, engine, preset, options: o, profile: chosen.map(|p| p.name.clone()), draft })
+}
+
+/// The draft model to start with, from its saved reference: a file below the library's models, looked up only for an engine whose side
+/// inputs include a draft model ([`crate::adapter::SideInputs::draft`]). For every other engine the reference is dropped without a
+/// lookup: the saved config stays valid when the draft file is gone, and an engine that never reads it starts anyway. A draft the
+/// engine would read and that is missing is the 404 `draft_not_found` it always was.
+pub fn resolve_draft(lib: &Library, draft: Option<&str>, side: crate::adapter::SideInputs) -> Result<Option<PathBuf>, ManageError> {
+    if !side.draft {
+        return Ok(None);
+    }
+    let Some(id) = draft else { return Ok(None) };
+    resolve_model_file(lib, id).map(Some).map_err(|m| ManageError::new(404, Code::DraftNotFound, m))
 }
 
 #[cfg(test)]
@@ -657,7 +674,8 @@ mod tests {
         s.set_default_profile(M, Some("Small")).unwrap();
         let r = resolve_launch(&lib, M, None, false).unwrap();
         assert_eq!((r.preset, r.options.context, r.options.gpu_layers, r.options.alias.as_deref(), r.options.mtp), (PresetId::LowVram, Some(2048), Some(12), Some("small"), true));
-        assert!(r.options.draft_model.unwrap().ends_with("draft.gguf"));
+        assert_eq!(r.draft.as_deref(), Some("o/shared/main/draft.gguf"));
+        assert!(r.options.draft_model.is_none(), "the saved reference is looked up for the engine that starts, not when the config is read");
         assert_eq!(r.profile.as_deref(), Some("Small"));
         // an explicit name beats the default
         assert_eq!(resolve_launch(&lib, M, Some("plain"), false).unwrap().options.context, None);
@@ -673,5 +691,32 @@ mod tests {
             Some(MmprojChoice::File(p)) => assert!(p.ends_with("mmproj-F16.gguf") && p.is_absolute(), "{p:?}"),
             o => panic!("{o:?}"),
         }
+    }
+
+    #[test]
+    fn a_saved_draft_is_resolved_only_for_an_engine_that_reads_one() {
+        use crate::adapter::SideInputs;
+        let (_d, lib) = lib_with(&[M]);
+        let s = ModelStore::new(&lib);
+        let mut p = LaunchProfile::new("Draft");
+        p.draft_model = Some("o/shared/main/draft.gguf".into());
+        s.save_profile(M, p).unwrap();
+        s.set_default_profile(M, Some("Draft")).unwrap();
+        let l = resolve_launch(&lib, M, None, false).unwrap();
+        assert_eq!(l.draft.as_deref(), Some("o/shared/main/draft.gguf"));
+        assert!(l.options.draft_model.is_none(), "reading the config does not look the file up");
+        // llama.cpp reads a draft: a saved one that is gone is the 404 with the draft's own code
+        let e = resolve_draft(&lib, l.draft.as_deref(), SideInputs::for_engine(EngineId::LlamaCpp)).unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (404, "draft_not_found"));
+        // an engine that reads none drops the reference without a lookup: the saved config stays valid
+        assert_eq!(resolve_draft(&lib, l.draft.as_deref(), SideInputs::NONE).unwrap(), None);
+        // a draft that is there resolves to its file below the library's models
+        std::fs::create_dir_all(lib.root().join("models").join("o/shared/main")).unwrap();
+        std::fs::write(lib.root().join("models").join("o/shared/main/draft.gguf"), b"x").unwrap();
+        let file = resolve_draft(&lib, l.draft.as_deref(), SideInputs::for_engine(EngineId::LlamaCpp)).unwrap().unwrap();
+        assert!(file.ends_with("draft.gguf") && file.is_absolute(), "{file:?}");
+        // no saved draft at all: nothing to look up for either engine
+        assert_eq!(resolve_draft(&lib, None, SideInputs::for_engine(EngineId::LlamaCpp)).unwrap(), None);
+        assert_eq!(resolve_draft(&lib, None, SideInputs::NONE).unwrap(), None);
     }
 }

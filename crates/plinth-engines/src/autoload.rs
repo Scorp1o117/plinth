@@ -351,6 +351,10 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
     }
     let adapter = (me.factory)(launch.engine).map_err(|e| ManageError::new(503, Code::EngineUnavailable, plain(&e)))?;
 
+    // The saved draft model is looked up only for an engine that reads one (see `resolve_draft`): the same saved profile starts on a
+    // native engine even when the draft file was removed since it was saved.
+    launch.options.draft_model = crate::modelmeta::resolve_draft(&me.library, launch.draft.as_deref(), adapter.side_inputs())?;
+
     // The launch's files for that engine: a vision projector and a draft model are side inputs of llama.cpp only (`SideInputs`), so
     // the record holds what this engine reads - resolved once, before the estimate, with the identities the Host will lock and check.
     let inputs = {

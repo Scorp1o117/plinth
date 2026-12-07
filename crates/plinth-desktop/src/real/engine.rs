@@ -10,7 +10,7 @@ use super::{
 };
 use plinth_engines::{
     adapter::{EngineAdapter, Progress, ProgressEvent},
-    modelmeta::{resolve_launch, resolve_model_file, MmprojSetting, ModelStore},
+    modelmeta::{resolve_draft, resolve_launch, resolve_model_file, MmprojSetting, ModelStore},
     download::RuntimeDownloader,
     host::EngineHost,
     llama_cpp::{catalog as lcat, LlamaCppAdapter},
@@ -367,7 +367,12 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
             if l.engine.as_str() != eng_id {
                 return Err(fail(ui(Code::ProfileEngineMismatch, &[("profile", json!(name)), ("profile_engine", json!(l.engine.label())), ("current_engine", json!(eng_label))], &[GO_WORKSPACE])));
             }
-            (l.preset, l.options, l.profile)
+            // A saved draft model is looked up only when this engine reads one: a draft saved for llama.cpp that is gone must not
+            // refuse a native engine's start of the same profile.
+            let mut o = l.options;
+            o.draft_model = resolve_draft(&lib, l.draft.as_deref(), adapter_dyn.side_inputs())
+                .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+            (l.preset, o, l.profile)
         }
         (None, Some(name)) => return Err(fail(ui(Code::ProfileNotInLibrary, &[("profile", json!(name))], &[]))),
         // No profile: the options saved for this file in the parameters tab, plus the model's vision setting.

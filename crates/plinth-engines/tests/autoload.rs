@@ -404,6 +404,59 @@ async fn a_split_draft_with_a_missing_part_is_refused_before_it_is_estimated() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_saved_draft_that_is_gone_blocks_only_the_engine_that_reads_drafts() {
+    // A saved profile may name a draft model for llama.cpp. When that file is removed the config stays valid, and an engine that
+    // never reads a draft starts from it; on llama.cpp the same profile keeps the 404 the draft always had.
+    let native = tempfile::tempdir().unwrap();
+    let r = rig_as(native.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::Strata)).await;
+    let c = client();
+    // a profile saved the way a draft usually is - for llama.cpp - and then asked for with an explicit native engine: the request's
+    // engine wins and the draft that is gone is never looked up
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/profiles", r.base), &json!({"model": ALPHA, "profile": {"name": "Llama draft", "engine": "llama_cpp", "draft_model": "o/shared/main/gone.gguf"}})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", r.base), &json!({"model": ALPHA, "profile": "Llama draft", "engine": "strata"})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["report"]["engine"].as_str(), v["report"]["fits"].as_bool()), (Some("strata"), Some(true)), "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/load", r.base), &json!({"model": ALPHA, "profile": "Llama draft", "engine": "strata", "wait": true})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(r.h.running().map(|x| x.engine), Some(EngineId::Strata), "{v}");
+    r.h.stop().await.unwrap();
+    // a profile whose own engine is the native one: its fit, its load and its auto-load all work without the draft
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/profiles", r.base), &json!({"model": ALPHA, "profile": {"name": "Draft", "engine": "strata", "draft_model": "o/shared/main/gone.gguf"}})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": ALPHA, "auto_load": "allow", "default_profile": "Draft"})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", r.base), &json!({"model": ALPHA, "profile": "Draft"})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["report"]["engine"], "strata", "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/load", r.base), &json!({"model": ALPHA, "profile": "Draft", "wait": true})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(r.h.running().map(|x| x.engine), Some(EngineId::Strata), "{v}");
+    r.h.stop().await.unwrap();
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(r.h.running().map(|x| x.engine), Some(EngineId::Strata));
+    assert_eq!(r.loads.load(Ordering::SeqCst), 3, "two manual loads and one auto-load");
+    r.h.stop().await.unwrap();
+
+    // the same profile on the engine that reads drafts: fit, load and auto-load keep the draft's own 404
+    let cuda = tempfile::tempdir().unwrap();
+    let l = rig_as(cuda.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp)).await;
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/profiles", l.base), &json!({"model": ALPHA, "profile": {"name": "Draft", "engine": "llama_cpp", "draft_model": "o/shared/main/gone.gguf"}})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", l.base), &json!({"model": ALPHA, "profile": "Draft", "engine": "llama_cpp"})).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (404, Some("draft_not_found")), "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/load", l.base), &json!({"model": ALPHA, "profile": "Draft", "engine": "llama_cpp", "wait": true})).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (404, Some("draft_not_found")), "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/settings", l.base), &json!({"model": ALPHA, "auto_load": "allow", "default_profile": "Draft"})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", l.base), &chat("alpha")).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (404, Some("draft_not_found")), "{v}");
+    assert_eq!(l.loads.load(Ordering::SeqCst), 0);
+    assert!(l.h.running().is_none() && l.h.supervisor.status().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_side_input_the_engine_does_not_read_blocks_nothing() {
     let t = tempfile::tempdir().unwrap();
     // the fake engine presents itself as Strata, which takes no vision projector at all
