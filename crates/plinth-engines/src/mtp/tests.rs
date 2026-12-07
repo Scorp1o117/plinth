@@ -661,29 +661,29 @@ fn a_journal_that_meets_a_shared_new_shard_is_refused_and_left_alone() {
 #[test]
 fn a_start_and_a_maintenance_never_hold_the_same_file_together() {
     let f = fx();
-    let start = start_lock(&f.lib, &f.path).unwrap();
+    let start = start_lock(&f.path).unwrap();
     assert_eq!(start.kind(), LockKind::Start);
     // maintenance first is refused while the start holds it
-    let e = maintenance_lock(&f.lib, &f.path).unwrap_err();
+    let e = maintenance_lock(&f.path).unwrap_err();
     assert!(e.to_string().contains("in use"), "{e}");
     // two starts share the lock (Plinth allows one instance, but the lock itself is a shared one)
-    let second = start_lock(&f.lib, &f.path).unwrap();
+    let second = start_lock(&f.path).unwrap();
     drop((start, second));
-    let maint = maintenance_lock(&f.lib, &f.path).unwrap();
+    let maint = maintenance_lock(&f.path).unwrap();
     assert_eq!(maint.kind(), LockKind::Maintenance);
     // a start is refused while maintenance holds it
-    let e = start_lock(&f.lib, &f.path).unwrap_err();
+    let e = start_lock(&f.path).unwrap_err();
     assert!(e.to_string().contains("being upgraded"), "{e}");
     drop(maint);
-    assert!(start_lock(&f.lib, &f.path).is_ok(), "the lock is released with the guard");
+    assert!(start_lock(&f.path).is_ok(), "the lock is released with the guard");
     // the model-level entry the host uses takes one shared lock per shard
-    let locks = start_locks(&f.lib, &model_files(&f.path)).unwrap();
+    let locks = start_locks(&model_files(&f.path)).unwrap();
     assert_eq!(locks.len(), 1);
-    assert!(maintenance_lock(&f.lib, &f.path).is_err());
+    assert!(maintenance_lock(&f.path).is_err());
     // another file is not affected
     let other = f.path.with_file_name("other.gguf");
     std::fs::write(&other, b"x").unwrap();
-    assert!(maintenance_lock(&f.lib, &other).is_ok());
+    assert!(maintenance_lock(&other).is_ok());
 }
 
 /// The cross-process half: this test binary, started again with `MTP_LOCK_HELPER_*` set, takes a lock and prints `held`; as a normal
@@ -691,12 +691,11 @@ fn a_start_and_a_maintenance_never_hold_the_same_file_together() {
 #[test]
 fn lock_holder_child() {
     let Ok(path) = std::env::var("MTP_LOCK_HELPER_PATH") else { return };
-    let lib = Library::new(std::env::var("MTP_LOCK_HELPER_LIB").expect("the helper library"));
     let kind = std::env::var("MTP_LOCK_HELPER_KIND").unwrap_or_else(|_| "start".into());
     let lock = if kind == "maintenance" {
-        maintenance_lock(&lib, Path::new(&path)).expect("the helper takes the exclusive lock")
+        maintenance_lock(Path::new(&path)).expect("the helper takes the exclusive lock")
     } else {
-        start_lock(&lib, Path::new(&path)).expect("the helper takes the shared lock")
+        start_lock(Path::new(&path)).expect("the helper takes the shared lock")
     };
     println!("held {}", lock.kind() as u8);
     std::io::stdout().flush().unwrap();
@@ -704,12 +703,11 @@ fn lock_holder_child() {
     drop(lock);
 }
 
-fn spawn_lock_holder(f: &Fx, kind: &str) -> std::process::Child {
+fn spawn_lock_holder(path: &Path, kind: &str) -> std::process::Child {
     use std::io::BufRead;
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["mtp::tests::lock_holder_child", "--exact", "--nocapture"])
-        .env("MTP_LOCK_HELPER_PATH", &f.path)
-        .env("MTP_LOCK_HELPER_LIB", f.lib.root())
+        .env("MTP_LOCK_HELPER_PATH", path)
         .env("MTP_LOCK_HELPER_KIND", kind)
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -730,19 +728,53 @@ fn spawn_lock_holder(f: &Fx, kind: &str) -> std::process::Child {
 
 #[test]
 fn a_lock_holds_across_processes_in_both_directions() {
-    let f = fx();
+    // The file is outside any library (as a model a CLI runs and an app upgrades may be): each process has its own library, and no
+    // library is part of the lock's name, so both find the same lock.
+    let dir = tempfile::tempdir().unwrap();
+    let external = dir.path().join("outside-any-library.gguf");
+    std::fs::write(&external, b"GGUF").unwrap();
+    let _lib_a = Library::new(dir.path().join("library-a"));
+    let _lib_b = Library::new(dir.path().join("library-b"));
     // a start in another process refuses this process's maintenance
-    let mut child = spawn_lock_holder(&f, "start");
-    let e = maintenance_lock(&f.lib, &f.path).unwrap_err();
+    let mut child = spawn_lock_holder(&external, "start");
+    let e = maintenance_lock(&external).unwrap_err();
     assert!(e.to_string().contains("in use"), "{e}");
     let _ = child.kill();
     let _ = child.wait();
     // and a maintenance in another process refuses this process's start
-    let mut child = spawn_lock_holder(&f, "maintenance");
-    let e = start_lock(&f.lib, &f.path).unwrap_err();
+    let mut child = spawn_lock_holder(&external, "maintenance");
+    let e = start_lock(&external).unwrap_err();
     assert!(e.to_string().contains("being upgraded"), "{e}");
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn the_same_file_through_a_hard_link_or_another_library_has_one_lock() {
+    let f = fx();
+    // the model and a store blob are one file with two names (the downloader materialises models that way)
+    let link = f.lib.root().join("store/ab/same-bytes.gguf");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::fs::hard_link(&f.path, &link).unwrap();
+    let start = start_lock(&f.path).unwrap();
+    let e = maintenance_lock(&link).unwrap_err();
+    assert!(e.to_string().contains("in use"), "{e}");
+    drop(start);
+    let maint = maintenance_lock(&link).unwrap();
+    let e = start_lock(&f.path).unwrap_err();
+    assert!(e.to_string().contains("being upgraded"), "{e}");
+    drop(maint);
+    // and the path goes through another library, which makes no difference
+    let other_lib = tempfile::tempdir().unwrap();
+    let _other = Library::new(other_lib.path());
+    let start = start_lock(&link).unwrap();
+    assert!(maintenance_lock(&f.path).is_err(), "still one lock, whatever library is asking");
+    drop(start);
+    // a copy is another file (another identity), so it has its own lock
+    let copy = f.lib.root().join("models/a-copy.gguf");
+    std::fs::copy(&f.path, &copy).unwrap();
+    let _copy_lock = maintenance_lock(&copy).unwrap();
+    assert!(maintenance_lock(&f.path).is_ok(), "the original is not the copy");
 }
 
 /// Tries to replace the journal while the recovery runs: while the protected handle is held the rename must fail (Windows), and the

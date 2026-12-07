@@ -102,7 +102,7 @@ fn a_file_that_is_not_a_program_fails_the_start_instead_of_waiting_for_a_click()
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let gateway = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
-            EngineHost::new(lib, gateway).supervisor.start(&spec, &StartOptions::default()).await
+            EngineHost::new(lib, gateway).supervisor.start(&spec, &StartOptions::default(), vec![]).await
         })
     })
     .expect("the engine start of a file that is not a program hung: Windows is waiting for a click on a message box");

@@ -38,6 +38,18 @@ pub fn run_fake_engine() {
     let name = env_or("PLINTH_FAKE_NAME", "fake");
     let messages = env_or("PLINTH_FAKE_MESSAGES", "1") == "1";
     let load_ms: u64 = env_or("PLINTH_FAKE_LOAD_MS", "0").parse().unwrap();
+    if env_or("PLINTH_FAKE_BLOCK_ACCESS_LOG", "0") == "1" {
+        // A directory where the gateway will want its access log: the start succeeds and opening the log then fails.
+        if let Ok(rd) = std::fs::read_dir("runs") {
+            let newest = rd
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+            if let Some(e) = newest {
+                let _ = std::fs::create_dir_all(e.path().join("access.jsonl"));
+            }
+        }
+    }
     let exit_after: Option<u64> = std::env::var("PLINTH_FAKE_EXIT_AFTER_MS").ok().and_then(|v| v.parse().ok());
     eprintln!("fake engine {name}: loading model ({load_ms} ms)");
     let llama_log = env_or("PLINTH_FAKE_LLAMA_LOG", "0") == "1";
@@ -221,16 +233,28 @@ pub struct FakeAdapter {
     pub identity: Option<InputIdentity>,
     /// Counts real starts of this engine (`launch_spec` is asked once per start, and never by a plan, a probe or the recommendation).
     pub starts: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// Make the fake engine put a directory where the gateway opens `access.jsonl`, so that post-start step fails.
+    pub block_access_log: bool,
 }
 
 impl FakeAdapter {
     pub fn new(library: &Library, name: &str) -> Self {
-        Self { library: library.clone(), name: name.into(), messages: true, load_ms: 0, exit_after_ms: None, slow_ms: 0, token_ms: 0, llama: false, break_stream: false, engine: None, backend: Backend::Cpu, devices: None, identity: None, starts: None }
+        Self { library: library.clone(), name: name.into(), messages: true, load_ms: 0, exit_after_ms: None, slow_ms: 0, token_ms: 0, llama: false, break_stream: false, engine: None, backend: Backend::Cpu, devices: None, identity: None, starts: None, block_access_log: false }
     }
 }
 
 pub fn dummy_model() -> ModelFiles {
-    ModelFiles { name: "dummy".into(), shards: vec![PathBuf::from("dummy.gguf")], total_bytes: 1, facts: Default::default(), companions: vec![] }
+    // A real (tiny) file, created once per test process: a start locks the model file by its identity, so the file has to exist. All
+    // the starts in one test process share it, which is fine (their locks are shared ones).
+    static DUMMY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let path = DUMMY.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("plinth-dummy-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("dummy.gguf");
+        std::fs::write(&p, b"GGUF").unwrap();
+        p
+    });
+    ModelFiles { name: "dummy".into(), shards: vec![path.clone()], total_bytes: 1, facts: Default::default(), companions: vec![] }
 }
 
 impl EngineAdapter for FakeAdapter {
@@ -330,6 +354,9 @@ impl EngineAdapter for FakeAdapter {
         }
         if let Some(ms) = self.exit_after_ms {
             env.insert("PLINTH_FAKE_EXIT_AFTER_MS".into(), ms.to_string());
+        }
+        if self.block_access_log {
+            env.insert("PLINTH_FAKE_BLOCK_ACCESS_LOG".into(), "1".into());
         }
         LaunchSpec {
             engine: self.id(),

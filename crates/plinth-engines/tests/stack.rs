@@ -49,6 +49,13 @@ async fn run(h: &EngineHost, a: FakeAdapter) -> host::RunReport {
     .unwrap()
 }
 
+/// A model file of this test alone: occupancy locks are per file, so a test that checks them must not share the shared dummy.
+fn own_model(dir: &std::path::Path) -> ModelFiles {
+    let path = dir.join("model.gguf");
+    std::fs::write(&path, b"GGUF").unwrap();
+    ModelFiles { name: "own".into(), shards: vec![path], total_bytes: 4, facts: Default::default(), companions: vec![] }
+}
+
 fn client() -> reqwest::Client {
     plinth_engines::download::http_client_builder().no_proxy().build().unwrap()
 }
@@ -223,10 +230,10 @@ async fn only_one_instance_can_be_resident_and_stop_frees_the_port() {
     let plan = a.plan(&dummy_model(), &LaunchOptions::default()).unwrap();
     let spec = |p: &Prepared| a.launch_spec(p, &a.presets()[0], &HardwareFacts::default());
     let p1 = a.prepare(&plan, &NoProgress).unwrap();
-    let st = sup.start(&spec(&p1), &fast()).await.unwrap();
+    let st = sup.start(&spec(&p1), &fast(), vec![]).await.unwrap();
     assert!(st.run_dir.join("launch.bat").is_file() && st.run_dir.join("launch.json").is_file());
     let p2 = a.prepare(&plan, &NoProgress).unwrap();
-    assert!(matches!(sup.start(&spec(&p2), &fast()).await, Err(Error::AlreadyRunning { .. })));
+    assert!(matches!(sup.start(&spec(&p2), &fast(), vec![]).await, Err(Error::AlreadyRunning { .. })));
     let stopped = sup.stop().await.unwrap();
     assert_eq!(stopped.port, st.port);
     assert!(tokio::net::TcpStream::connect(("127.0.0.1", st.port)).await.is_err());
@@ -246,7 +253,7 @@ async fn a_crash_is_reported_with_the_last_log_lines() {
     a.exit_after_ms = Some(1200);
     let plan = a.plan(&dummy_model(), &LaunchOptions::default()).unwrap();
     let p = a.prepare(&plan, &NoProgress).unwrap();
-    sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast()).await.unwrap();
+    sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast(), vec![]).await.unwrap();
     let t0 = Instant::now();
     loop {
         let s = sup.status().await.unwrap();
@@ -262,7 +269,7 @@ async fn a_crash_is_reported_with_the_last_log_lines() {
     let p2 = a.prepare(&plan, &NoProgress).unwrap();
     let mut b = FakeAdapter::new(&lib, "ok");
     b.exit_after_ms = None;
-    sup.start(&b.launch_spec(&p2, &b.presets()[0], &HardwareFacts::default()), &fast()).await.unwrap();
+    sup.start(&b.launch_spec(&p2, &b.presets()[0], &HardwareFacts::default()), &fast(), vec![]).await.unwrap();
     sup.stop().await.unwrap();
 }
 
@@ -276,7 +283,7 @@ async fn start_up_failures_carry_the_log_tail() {
     a.load_ms = 60_000; // never healthy before it exits
     let plan = a.plan(&dummy_model(), &LaunchOptions::default()).unwrap();
     let p = a.prepare(&plan, &NoProgress).unwrap();
-    match sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast()).await {
+    match sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast(), vec![]).await {
         Err(Error::StartFailed { reason, log_tail }) => {
             assert!(reason.contains("exit code 3"), "{reason}");
             assert!(log_tail.contains("CUDA out of memory"), "{log_tail}");
@@ -290,7 +297,7 @@ async fn start_up_failures_carry_the_log_tail() {
     b.load_ms = 60_000;
     let p = b.prepare(&plan, &NoProgress).unwrap();
     let opts = StartOptions { ready_timeout: Duration::from_millis(800), poll_interval: Duration::from_millis(50) };
-    match sup.start(&b.launch_spec(&p, &b.presets()[0], &HardwareFacts::default()), &opts).await {
+    match sup.start(&b.launch_spec(&p, &b.presets()[0], &HardwareFacts::default()), &opts, vec![]).await {
         Err(Error::StartFailed { reason, log_tail }) => {
             assert!(reason.contains("did not become ready"), "{reason}");
             assert!(log_tail.contains("fake engine slow"), "{log_tail}");
@@ -442,7 +449,82 @@ async fn a_start_up_crash_is_also_pushed() {
     a.load_ms = 60_000;
     let plan = a.plan(&dummy_model(), &LaunchOptions::default()).unwrap();
     let p = a.prepare(&plan, &NoProgress).unwrap();
-    assert!(sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast()).await.is_err());
+    assert!(sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast(), vec![]).await.is_err());
     assert!(matches!(next_event(&mut rx).await, Started { .. }));
     assert!(matches!(next_event(&mut rx).await, Crashed { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_lock_is_held_until_the_engine_process_has_really_exited() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let sup = Arc::new(supervisor::Supervisor::new(lib.clone()));
+    let a = FakeAdapter::new(&lib, "holding");
+    let model = own_model(t.path());
+    let plan = a.plan(&model, &LaunchOptions::default()).unwrap();
+    let p = a.prepare(&plan, &NoProgress).unwrap();
+    let path = model.shards[0].clone();
+    let lock = plinth_engines::mtp::start_lock(&path).unwrap();
+    sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast(), vec![lock]).await.unwrap();
+    let gate = sup.gate("engine.exited");
+    let stopping = {
+        let sup = sup.clone();
+        tokio::spawn(async move { sup.stop().await })
+    };
+    gate.reached().await;
+    // the process has exited and been reaped, but the exit watcher has not let go of the model's locks yet: maintenance waits
+    let e = plinth_engines::mtp::maintenance_lock(&path).unwrap_err();
+    assert!(e.to_string().contains("in use"), "{e}");
+    gate.open();
+    stopping.await.unwrap().unwrap();
+    assert!(plinth_engines::mtp::maintenance_lock(&path).is_ok(), "after the exit the file can be upgraded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_cannot_open_its_access_log_stops_the_engine_and_frees_the_model() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, _base) = host(t.path(), local_cfg()).await;
+    let mut a = FakeAdapter::new(&h.library, "no-access-log");
+    a.block_access_log = true;
+    let model = own_model(t.path());
+    let e = h
+        .switch_to(Arc::new(a), &model, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Io { .. }), "the access log is what failed: {e}");
+    assert!(h.supervisor.status().await.is_none(), "the engine was stopped instead of being left running");
+    let path = model.shards[0].clone();
+    let mut freed = false;
+    for _ in 0..100 {
+        if plinth_engines::mtp::maintenance_lock(&path).is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(freed, "the model's lock was not released after the engine was stopped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_that_exits_during_the_native_probe_leaves_no_shared_lock() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, _base) = host(t.path(), local_cfg()).await;
+    let mut a = FakeAdapter::new(&h.library, "dies-during-probe");
+    // it answers ready at once and exits while the host talks to its native API (or a moment later); either way the watcher must let
+    // go of the shared lock, because nothing registered it separately after the probe
+    a.exit_after_ms = Some(150);
+    let model = own_model(t.path());
+    let _ = h
+        .switch_to(Arc::new(a), &model, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress)
+        .await;
+    let path = model.shards[0].clone();
+    let mut freed = false;
+    for _ in 0..200 {
+        if plinth_engines::mtp::maintenance_lock(&path).is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(freed, "the crashed engine's shared lock was never released");
 }
