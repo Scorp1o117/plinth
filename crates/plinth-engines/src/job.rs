@@ -7,8 +7,11 @@
 //! * [`JobObject::spawn`] starts a program **suspended**, puts it into the job, applies the working-set ceiling and only then
 //!   lets it run, so the limit holds from its first instruction.
 //! * A process the program starts is in the job too (a job is inherited). The kernel tells the job's watcher about every new
-//!   member the moment it joins, and the watcher sets the ceiling on it right then; a poll ([`JobObject::limit_working_sets`]) is
-//!   the backstop. A member whose ceiling cannot be set is a failure ([`JobObject::limit_failure`]), never ignored.
+//!   member the moment it joins, and the watcher sets the ceiling on it right then and keeps reading it back for 3 seconds
+//!   (every millisecond at first), because the ceiling of a process that a launcher starts (the venv `python.exe` starts the
+//!   real interpreter) was seen going back to the inherited soft limit milliseconds after it was set. A poll
+//!   ([`JobObject::limit_working_sets`]) is the backstop and reads back every member each time, never remembering that one
+//!   was limited. A member whose ceiling cannot be set is a failure ([`JobObject::limit_failure`]), never ignored.
 //! * The private-memory limit is the job's own (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`) and applies to every member from creation.
 
 const GIB: u64 = 1 << 30;
@@ -39,11 +42,10 @@ impl MemoryLimits {
 
 #[cfg(windows)]
 mod imp {
-    use std::collections::HashSet;
     use std::ffi::c_void;
     use std::process::{Child, Command};
     use std::sync::{Arc, Mutex};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
     use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus, OVERLAPPED};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject,
@@ -85,12 +87,6 @@ mod imp {
         }
     }
 
-    fn pid_of(process: HANDLE) -> Option<u32> {
-        // SAFETY: plain FFI call on a handle the caller owns.
-        let pid = unsafe { windows_sys::Win32::System::Threading::GetProcessId(process) };
-        (pid != 0).then_some(pid)
-    }
-
     /// Process ids that are in the job now (at most 64).
     fn job_pids(job: HANDLE) -> Vec<u32> {
         use windows_sys::Win32::System::JobObjects::JobObjectBasicProcessIdList;
@@ -106,33 +102,82 @@ mod imp {
         buf[1..].iter().take(n as usize).map(|&p| p as u32).collect()
     }
 
+    /// The working-set maximum and the quota flags a process has now (read back from the process, not from what was set).
+    fn read_working_set(pid: u32) -> std::io::Result<(u64, u32)> {
+        use windows_sys::Win32::System::Memory::GetProcessWorkingSetSizeEx;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: the handle is opened and closed here; the out pointers are valid stack data.
+        unsafe {
+            let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if p.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let (mut min, mut max, mut flags) = (0usize, 0usize, 0u32);
+            let ok = GetProcessWorkingSetSizeEx(p, &mut min, &mut max, &mut flags);
+            let e = std::io::Error::last_os_error();
+            CloseHandle(p);
+            if ok == 0 {
+                return Err(e);
+            }
+            Ok((max as u64, flags))
+        }
+    }
+
+    /// Whether the process has the hard ceiling (at most `max`, enforced), read back from the process.
+    fn has_ceiling(pid: u32, max: u64) -> bool {
+        use windows_sys::Win32::System::Memory::QUOTA_LIMITS_HARDWS_MAX_ENABLE;
+        matches!(read_working_set(pid), Ok((m, flags)) if m <= max && flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE != 0)
+    }
+
+    /// What [`Shared::ensure_limited`] found.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Member {
+        /// The process has its ceiling (verified by reading it back).
+        Limited,
+        /// The process is no longer in the job (it ended): nothing to limit.
+        Gone,
+        /// The process is in the job and its ceiling could not be set (recorded as the job's failure).
+        Failed,
+    }
+
     /// What the job's owner and its watcher share.
     struct Shared {
         limits: Option<MemoryLimits>,
-        /// Processes that already have the working-set ceiling.
-        limited: Mutex<HashSet<u32>>,
         /// The first process whose ceiling could not be set, and why.
         failure: Mutex<Option<String>>,
     }
 
     impl Shared {
-        /// Gives a member of the job its ceiling once. A process that has left the job meanwhile is not a failure; one that is
+        /// Makes sure a member of the job has its ceiling: reads it back and sets it again if it is not in force. This is done
+        /// every time and never remembered, because a ceiling can be taken away after it was set (the ceiling of a process that
+        /// a launcher starts, such as the venv `python.exe`, was seen going back to the inherited soft limit a few
+        /// milliseconds after the watcher had set it). A process that has left the job meanwhile is not a failure; one that is
         /// still in it and cannot be limited is.
-        fn limit_member(&self, job: HANDLE, pid: u32) {
-            let Some(l) = self.limits else { return };
-            if !self.limited.lock().unwrap().insert(pid) {
-                return;
+        fn ensure_limited(&self, job: HANDLE, pid: u32) -> Member {
+            let Some(l) = self.limits else { return Member::Limited };
+            if has_ceiling(pid, l.working_set_max) {
+                return Member::Limited;
             }
-            if let Err(e) = set_working_set_of_pid(pid, l.working_set_max) {
-                if job_pids(job).contains(&pid) {
+            match set_working_set_of_pid(pid, l.working_set_max) {
+                Ok(()) => Member::Limited,
+                Err(e) => {
+                    if !job_pids(job).contains(&pid) {
+                        return Member::Gone;
+                    }
                     let mut f = self.failure.lock().unwrap();
                     if f.is_none() {
                         *f = Some(format!("the working-set limit could not be set on process {pid}: {e}"));
                     }
+                    Member::Failed
                 }
             }
         }
     }
+
+    /// How long the watcher keeps checking a new member after it joined, for a ceiling taken away again.
+    const WATCH_NEW_MEMBER: std::time::Duration = std::time::Duration::from_secs(3);
+    /// Within this time of its joining a member is checked every millisecond, then every 10 ms.
+    const WATCH_FAST: std::time::Duration = std::time::Duration::from_millis(300);
 
     pub struct JobObject {
         h: HANDLE,
@@ -179,7 +224,7 @@ mod imp {
                     CloseHandle(h);
                     return Err(e);
                 }
-                let shared = Arc::new(Shared { limits, limited: Default::default(), failure: Default::default() });
+                let shared = Arc::new(Shared { limits, failure: Default::default() });
                 let mut me = Self { h, shared, port: std::ptr::null_mut(), watcher: None };
                 if limits.is_some() {
                     // a failure here drops `me`, which closes the job
@@ -207,18 +252,33 @@ mod imp {
                 let (shared, job, port_addr) = (self.shared.clone(), self.h as usize, port as usize);
                 self.watcher = Some(std::thread::Builder::new().name("plinth-job-watcher".into()).spawn(move || {
                     let (job, port) = (job as HANDLE, port_addr as HANDLE);
+                    // members that joined lately and are still checked: (pid, when it joined)
+                    let mut recent: Vec<(u32, std::time::Instant)> = Vec::new();
                     loop {
+                        let wait = match recent.iter().map(|(_, t)| t.elapsed()).min() {
+                            None => u32::MAX,
+                            Some(age) if age < WATCH_FAST => 1,
+                            Some(_) => 10,
+                        };
                         let (mut what, mut key, mut ov): (u32, usize, *mut OVERLAPPED) = (0, 0, std::ptr::null_mut());
                         // SAFETY: valid out pointers; the port outlives this thread (`Drop` joins it before closing the port).
-                        let ok = GetQueuedCompletionStatus(port, &mut what, &mut key, &mut ov, u32::MAX);
+                        let ok = GetQueuedCompletionStatus(port, &mut what, &mut key, &mut ov, wait);
                         if ok == 0 && ov.is_null() {
-                            return; // the port is gone
+                            if std::io::Error::last_os_error().raw_os_error() != Some(WAIT_TIMEOUT as i32) {
+                                return; // the port is gone
+                            }
+                            // nothing joined: look again at the recent members
+                            recent.retain(|&(pid, since)| since.elapsed() < WATCH_NEW_MEMBER && shared.ensure_limited(job, pid) == Member::Limited);
+                            continue;
                         }
                         if key == KEY_STOP {
                             return;
                         }
                         if key == KEY_JOB && what == JOB_OBJECT_MSG_NEW_PROCESS {
-                            shared.limit_member(job, ov as usize as u32);
+                            let pid = ov as usize as u32;
+                            if shared.ensure_limited(job, pid) == Member::Limited {
+                                recent.push((pid, std::time::Instant::now()));
+                            }
                         }
                     }
                 })?);
@@ -235,9 +295,6 @@ mod imp {
             }
             if let Some(l) = self.shared.limits {
                 set_hard_working_set(process as HANDLE, l.working_set_max)?;
-                if let Some(pid) = pid_of(process as HANDLE) {
-                    self.shared.limited.lock().unwrap().insert(pid);
-                }
             }
             Ok(())
         }
@@ -265,12 +322,22 @@ mod imp {
         pub fn limit_working_sets(&self) -> Result<(), String> {
             if self.shared.limits.is_some() {
                 for pid in self.pids() {
-                    self.shared.limit_member(self.h, pid);
+                    self.shared.ensure_limited(self.h, pid);
                 }
             }
             match self.limit_failure() {
                 Some(f) => Err(f),
                 None => Ok(()),
+            }
+        }
+
+        /// The members of the job that have no working-set ceiling in force right now, read back from each process (empty when
+        /// the job has no limits). A member can show up here for a few milliseconds after it joined; the watcher and the poll
+        /// put the ceiling on it again.
+        pub fn unlimited_members(&self) -> Vec<u32> {
+            match self.shared.limits {
+                Some(l) => self.pids().into_iter().filter(|&p| !has_ceiling(p, l.working_set_max)).collect(),
+                None => Vec::new(),
             }
         }
 
@@ -383,6 +450,9 @@ mod imp {
         }
         pub fn limit_failure(&self) -> Option<String> {
             None
+        }
+        pub fn unlimited_members(&self) -> Vec<u32> {
+            Vec::new()
         }
         pub fn assign(&self, _process: *mut c_void) -> std::io::Result<()> {
             Ok(())
@@ -645,6 +715,39 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         assert!(!marker.exists(), "the program ran although its limit could not be applied");
         assert!(job.pids().is_empty(), "nothing is left in the job");
+    }
+
+    #[test]
+    fn a_launcher_started_interpreter_keeps_its_ceiling() {
+        // The venv `python.exe` is a launcher that starts the real interpreter as a child. That child's ceiling was seen going
+        // back to the inherited soft limit milliseconds after it had been set. Needs a venv python (a launcher), named by
+        // PLINTH_TEST_VENV_PYTHON; without one the test has nothing to check.
+        let Some(python) = std::env::var_os("PLINTH_TEST_VENV_PYTHON") else {
+            eprintln!("PLINTH_TEST_VENV_PYTHON is not set: skipped");
+            return;
+        };
+        const MIB: u64 = 1 << 20;
+        let job = JobObject::with_memory_limits(MemoryLimits { working_set_max: 1024 * MIB, private_max: 8192 * MIB }).unwrap();
+        let mut cmd = Command::new(python);
+        cmd.args(["-c", "import time; time.sleep(5)"]).stdin(Stdio::null()).stdout(Stdio::null());
+        let mut child = job.spawn(&mut cmd, 0x0800_0000).unwrap();
+        let t = Instant::now();
+        let mut most_members = 0;
+        let mut worst: Option<(Duration, Vec<u32>)> = None;
+        // from 400 ms after the start (the watcher's first millisecond-checks are done) every member has its ceiling at every look
+        while t.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(5));
+            most_members = most_members.max(job.pids().len());
+            let bad = job.unlimited_members();
+            if t.elapsed() > Duration::from_millis(400) && !bad.is_empty() && worst.is_none() {
+                worst = Some((t.elapsed(), bad));
+            }
+        }
+        job.terminate();
+        let _ = child.wait();
+        assert!(most_members >= 1);
+        assert!(worst.is_none(), "a member of the job lost its ceiling: {worst:?}");
+        assert_eq!(job.limit_failure(), None);
     }
 
     #[test]

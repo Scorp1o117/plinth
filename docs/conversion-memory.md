@@ -39,8 +39,14 @@ already over it. So:
    (`convert::run_limited_output`): same job, same limits, same failure rule.
 5. **Grandchildren keep the job** (a job is inherited). The ceiling for a *new member* does not depend on polling: the job reports
    every new member through an I/O completion port the moment it joins, and a watcher thread sets the ceiling on it then. A
-   poll of the job's members (several times a second, while the step runs) is only the backstop. The private-memory ceiling applies to a new member
-   from creation, as a property of the job.
+   poll of the job's members (several times a second, while the step runs) is the backstop.
+   The ceiling is **read back from the process, never remembered as done**: the watcher checks a new member every millisecond for
+   its first 300 ms and every 10 ms up to 3 s, and the poll reads every member each time, and each sets the ceiling again where
+   it is not in force. This is needed because the venv `python.exe` is a launcher that starts the real interpreter, and that
+   interpreter's ceiling was seen going back to the inherited soft limit about 5 ms after it was set (found in the end-to-end
+   conversion proof, `docs/evidence/conversion-limits/`); with a set-once rule it ran with no ceiling for the rest of the step.
+   The ceiling is in force again about 8 ms after the reset; a step is only without it for that long. The private-memory ceiling
+   applies to a new member from creation, as a property of the job.
 
 ## When a limit cannot be applied
 
