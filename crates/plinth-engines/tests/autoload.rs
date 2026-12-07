@@ -279,6 +279,42 @@ async fn a_model_that_does_not_fit_is_refused_for_a_request_and_only_warned_when
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_fit_route_estimates_the_tuning_that_will_start_and_refuses_a_bad_one() {
+    // The Studio's verdict card asks this route with the parameters it will start with. A q8_0 conversation cache and a longer
+    // context have to move the estimate, or the card describes a launch that will not happen (f16 KV at another context).
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    r.m.set_hardware_override(Some(roomy_pc()));
+    let url = format!("{}/plinth/v1/models/fit", r.base);
+    let need = |v: &Value| v["report"]["need_vram_bytes"].as_u64().unwrap_or(0) + v["report"]["need_ram_bytes"].as_u64().unwrap_or(0);
+
+    let (s, f16) = post(&c, url.clone(), &json!({"model": ALPHA, "context": 2048})).await;
+    assert_eq!(s, 200, "{f16}");
+    assert_eq!(f16["report"]["context"], 2048, "{f16}");
+    let (s, q8) = post(&c, url.clone(), &json!({"model": ALPHA, "context": 2048, "tuning": {"cache_type": "q8_0"}})).await;
+    assert_eq!(s, 200, "{q8}");
+    assert_eq!(q8["report"]["context"], 2048, "{q8}");
+    assert!(need(&q8) < need(&f16), "a q8_0 cache is smaller than f16: {} vs {}", need(&q8), need(&f16));
+
+    // the context in the request is the one estimated (the model was trained for 4096, so 4096 is not capped away)
+    let (s, long) = post(&c, url.clone(), &json!({"model": ALPHA, "context": 4096, "tuning": {"cache_type": "q8_0"}})).await;
+    assert_eq!(s, 200, "{long}");
+    assert_eq!(long["report"]["context"], 4096, "{long}");
+    assert!(need(&long) > need(&q8), "a longer context needs more cache: {} vs {}", need(&long), need(&q8));
+
+    // a partial tuning leaves the rest of the profile's alone, and an empty object changes nothing at all
+    let (s, same) = post(&c, url.clone(), &json!({"model": ALPHA, "context": 2048, "tuning": {"cache_type": "q8_0", "threads": null}})).await;
+    assert_eq!(s, 200, "{same}");
+    assert_eq!(need(&same), need(&q8), "{same}");
+
+    // a cache type no engine has is refused with its own code, never silently estimated as f16
+    let (s, bad) = post(&c, url, &json!({"model": ALPHA, "tuning": {"cache_type": "q5_1"}})).await;
+    assert_eq!(s, 422, "{bad}");
+    assert_eq!(bad["error"]["type"], "invalid_model_settings", "{bad}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn embeddings_requests_load_the_model_as_an_embeddings_model() {
     let t = tempfile::tempdir().unwrap();
     let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;

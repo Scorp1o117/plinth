@@ -75,7 +75,7 @@ const fail = (where, msg) => { P.err = msg; P.errAt = where; };
 
 function profileRow(p, def, lock) {
   if (P.editing === p.name) {
-    return `<li class="prof-row"><span class="grow"><label class="sr" for="prof-rename">${t('tuning.new_name')}</label><input class="input" id="prof-rename" value="${esc(p.name)}" maxlength="48" data-prof-old="${esc(p.name)}" autocomplete="off"></span>
+    return `<li class="prof-row"><span class="grow"><label class="sr" for="prof-rename">${t('tuning.new_name')}</label><input class="input" id="prof-rename" value="${esc(p.name)}" maxlength="96" data-prof-old="${esc(p.name)}" autocomplete="off"></span>
       <span class="chips"><button class="btn btn-primary sm" data-action="prof-rename-ok" data-name="${esc(p.name)}">${ico('check', true)}${t('tuning.save')}</button><button class="btn btn-ghost sm" data-action="prof-rename-cancel">${t('common.cancel')}</button></span></li>${P.errAt === p.name ? errLine(P.err) : ''}`;
   }
   const isDef = def === p.name;
@@ -97,7 +97,7 @@ function profileBar() {
     <p class="t-meta">${t('tuning.a_profile_is_a_combination')}</p>
     ${ps.length ? `<ul class="items prof-list">${ps.map((p) => profileRow(p, def, lock)).join('')}</ul>` : `<p class="t-meta">${t('tuning.no_profile_saved_yet_set')}</p>`}
     <div class="prof-new">
-      <div class="field"><label for="prof-name">${t('tuning.name_of_the_new_profile')}</label><input class="input" id="prof-name" value="${esc(P.name)}" maxlength="48" placeholder="${ta('tuning.for_example_long_chats')}" autocomplete="off"></div>
+      <div class="field"><label for="prof-name">${t('tuning.name_of_the_new_profile')}</label><input class="input" id="prof-name" value="${esc(P.name)}" maxlength="96" placeholder="${ta('tuning.for_example_long_chats')}" autocomplete="off"></div>
       <div class="field"><label for="prof-preset">${t('tuning.preset')}</label><select class="input" id="prof-preset">${Object.entries(PRESET_NAME).map(([k, l]) => `<option value="${k}"${P.preset === k ? ' selected' : ''}>${l}</option>`).join('')}</select></div>
       <button class="btn btn-outline" data-action="prof-create">${ico('plus', true)}${t('tuning.save_the_current_options_as')}</button>
     </div>
@@ -145,7 +145,9 @@ export async function render() {
   const cur = S.current, c = cardOf(cur.repo), f = fileOf(c, cur.file), v = T.vals, p = T.probe, L = p?.layers || 48;
   const e = estimate(c, f), lock = locked(), d = lock ? 'disabled' : '';
   // What a projector (vision), a draft model and MTP blocks add, from the engine's own resource check.
-  const rep = fitNow(curId(), { engine: cur.engine, context: v.ctx }), exr = extraRows(rep), fv = fitText(rep), exGb = exr.reduce((a, r) => a + Number(r[2]), 0);
+  // The verdict card asks with exactly what will start: the context and the engine tuning of these controls (an empty value is
+  // Plinth's default and adds nothing), so a q8_0 cache is not estimated as f16.
+  const rep = fitNow(curId(), { engine: cur.engine, context: v.ctx, tuning: tuningOf(v) }), exr = extraRows(rep), fv = fitText(rep), exGb = exr.reduce((a, r) => a + Number(r[2]), 0);
   e.used += exGb;
   // The slider reaches the model's whole trained length: a 131072- or 262144-token model is a selling point, and the old
   // 65536 cap hid it (audit row 40). Memory is the limit Plinth warns about, not a policy number.

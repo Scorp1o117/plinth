@@ -183,7 +183,12 @@ export function render() {
   const saved = S.savedGb || 0;
   // Video memory split: weights and chat cache as before, plus what the projector, draft model and MTP blocks add (from the engine's own resource check).
   ensureModels(); ensureRunning(); ensureBench();
-  const rep = on ? fitNow(idOf(i.repo, i.file), { engine: i.engine, preset: H.running?.preset || undefined, context: H.running?.options?.context || undefined }) : null;
+  // A running model's card asks with the tuning it was started with, so the estimate is of that launch. The engine options are
+  // flat on the running options (LaunchOptions flattens Tuning): only the ones it was started with are there, and an absent one
+  // stays out of the request so the profile's value is used.
+  const ro = H.running?.options || {};
+  const tuned = { cache_type: ro.cache_type, flash_attn: ro.flash_attn, batch: ro.batch, threads: ro.threads, parallel: ro.parallel, ram_keep_gib: ro.ram_keep_gib, vram_reserve_mib: ro.vram_reserve_mib, pool_workers: ro.pool_workers, prefill: ro.prefill, conversation_cache_mib: ro.conversation_cache_mib };
+  const rep = on ? fitNow(idOf(i.repo, i.file), { engine: i.engine, preset: H.running?.preset || undefined, context: ro.context || undefined, tuning: tuned }) : null;
   const exRows = on ? extraRows(rep) : [];
   const exGb = exRows.reduce((a, r) => a + Number(r[2]), 0);
   const usedGb = i.vram_mb / 1024, wGb = Math.max(0, usedGb * 0.85 - exGb);

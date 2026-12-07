@@ -16,7 +16,6 @@ use plinth_engines::{
     llama_cpp::{catalog as lcat, LlamaCppAdapter},
     supervisor::{EngineEvent, InstanceState, StartOptions},
     BuildRef, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, MmprojChoice, ModelFiles, PresetId, Tuning,
-    CacheType,
 };
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
@@ -516,6 +515,7 @@ pub fn engine_list_json(app: &App, root: &Path, facts: &HardwareFacts) -> Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plinth_engines::CacheType;
 
     #[test]
     fn the_parameters_screen_options_become_the_launch_tuning_and_an_empty_one_adds_nothing() {

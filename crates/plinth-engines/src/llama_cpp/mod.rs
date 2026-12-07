@@ -946,6 +946,32 @@ mod tests {
     }
 
     #[test]
+    fn the_preview_shows_the_tuning_flags_a_start_would_pass_and_probes_nothing_for_a_cpu_build() {
+        // The run preview is read-only: it decides the same command line without running an engine program, so the tuning a
+        // start would pass has to be in it too, or the preview would show a launch that is not the one that happens.
+        let t = tempfile::tempdir().unwrap();
+        let a = adapter_with_fake_build(t.path());
+        let f = GgufFacts { architecture: Some("llama".into()), block_count: Some(32), ..Default::default() };
+        let tuned = LaunchOptions {
+            context: Some(4096),
+            tuning: Tuning { cache_type: Some(CacheType::Q8_0), flash_attn: Some(true), batch: Some(1024), threads: Some(6), ..Default::default() },
+            ..Default::default()
+        };
+        let p = prepared(f, 4_000 * MIB, Backend::Cpu, tuned);
+        let preset = a.presets().into_iter().find(|x| x.id == PresetId::Balanced).unwrap();
+        let hw = crate::hardware::HardwareFacts::default();
+        let spec = a.launch_spec(&p, &preset, &hw);
+        let preview = a.launch_spec_preview(&p, &preset, &hw);
+        let (start, shown) = (spec.args.join(" "), preview.spec.args.join(" "));
+        for want in ["-np 1 -b 1024 -ub 256", "-t 6", "-fa on", "--cache-type-k q8_0 --cache-type-v q8_0"] {
+            assert!(start.contains(want), "{want} missing from the start: {start}");
+            assert!(shown.contains(want), "{want} missing from the preview: {shown}");
+        }
+        assert_eq!(preview.spec.args, spec.args, "a preview shows the command line a start would use");
+        assert!(preview.probes.is_empty(), "a CPU build is not probed: {:?}", preview.probes);
+    }
+
+    #[test]
     fn a_quantized_cache_without_flash_attention_is_a_plan_warning() {
         let t = tempfile::tempdir().unwrap();
         let a = adapter_with_fake_build(t.path());

@@ -387,6 +387,27 @@ impl Tuning {
         *self == Tuning::default()
     }
 
+    /// Every field `other` sets replaces this one's; a field it leaves empty keeps what this one had. A request that names some
+    /// tuning (the Studio's parameters, a fit question) says nothing about the fields it leaves out, and the saved profile's
+    /// value for those stays: an empty value is Plinth's default, never "unset it".
+    pub fn merge_from(&mut self, other: &Tuning) {
+        fn keep<T: Copy>(a: &mut Option<T>, b: Option<T>) {
+            if b.is_some() {
+                *a = b;
+            }
+        }
+        keep(&mut self.cache_type, other.cache_type);
+        keep(&mut self.flash_attn, other.flash_attn);
+        keep(&mut self.batch, other.batch);
+        keep(&mut self.threads, other.threads);
+        keep(&mut self.parallel, other.parallel);
+        keep(&mut self.ram_keep_gib, other.ram_keep_gib);
+        keep(&mut self.vram_reserve_mib, other.vram_reserve_mib);
+        keep(&mut self.pool_workers, other.pool_workers);
+        keep(&mut self.prefill, other.prefill);
+        keep(&mut self.conversation_cache_mib, other.conversation_cache_mib);
+    }
+
     /// The names of the fields set, in the order of the struct.
     pub fn set_fields(&self) -> Vec<&'static str> {
         let mut v = Vec::new();
@@ -771,6 +792,20 @@ fn quote_cmd(a: &str) -> String {
 mod tests {
     use super::*;
     use crate::gguf::testutil::Builder;
+
+    #[test]
+    fn a_partial_tuning_changes_only_the_fields_it_names() {
+        let saved = Tuning { cache_type: Some(CacheType::F16), flash_attn: Some(true), batch: Some(512), threads: Some(8), ..Default::default() };
+        let mut t = saved.clone();
+        t.merge_from(&Tuning { cache_type: Some(CacheType::Q8_0), ..Default::default() });
+        assert_eq!((t.cache_type, t.flash_attn, t.batch, t.threads), (Some(CacheType::Q8_0), Some(true), Some(512), Some(8)));
+        // an empty request changes nothing (an empty value is Plinth's default, never "unset the profile's")
+        t.merge_from(&Tuning::default());
+        assert_eq!(t, Tuning { cache_type: Some(CacheType::Q8_0), ..saved });
+        // and every field can be replaced
+        t.merge_from(&Tuning { flash_attn: Some(false), batch: Some(1024), threads: Some(6), parallel: Some(2), ram_keep_gib: Some(3), vram_reserve_mib: Some(0), pool_workers: Some(1), prefill: Some(512), conversation_cache_mib: Some(2048), ..Default::default() });
+        assert_eq!((t.flash_attn, t.batch, t.threads, t.parallel, t.ram_keep_gib, t.vram_reserve_mib, t.pool_workers, t.prefill, t.conversation_cache_mib), (Some(false), Some(1024), Some(6), Some(2), Some(3), Some(0), Some(1), Some(512), Some(2048)));
+    }
 
     #[test]
     fn engine_ids_parse() {
