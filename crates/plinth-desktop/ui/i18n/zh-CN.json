@@ -1578,6 +1578,7 @@
   "settings.unrecorded": "没有记录",
   "settings.unrecorded_conversions": "没有记录的转换",
   "settings.update_address": "更新地址",
+  "settings.update_address_from_build": "这个版本构建时使用的地址",
   "settings.update_address_placeholder": "未设置，这个版本没有更新来源",
   "settings.update_download_progress": "更新下载进度",
   "settings.update_mode": "更新方式",

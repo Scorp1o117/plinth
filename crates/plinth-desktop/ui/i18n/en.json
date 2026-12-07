@@ -1578,6 +1578,7 @@
   "settings.unrecorded": "Unrecorded",
   "settings.unrecorded_conversions": "Unrecorded conversions",
   "settings.update_address": "Update address",
+  "settings.update_address_from_build": "The address this build was made with",
   "settings.update_address_placeholder": "Not set. This build has no update source",
   "settings.update_download_progress": "Update download progress",
   "settings.update_mode": "Update mode",

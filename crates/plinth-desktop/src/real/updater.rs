@@ -17,7 +17,7 @@ use super::{
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -39,7 +39,13 @@ pub fn mode(app: &App) -> String {
 
 /// The address to ask, if there is one: the setting wins, then the build configuration.
 pub fn endpoint(app: &App) -> Option<String> {
-    app.ui.lock().unwrap().get("update_endpoint").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(crate::release::update_endpoint)
+    let setting = app.ui.lock().unwrap().get("update_endpoint").and_then(|v| v.as_str()).map(str::to_string);
+    used_endpoint(setting.as_deref(), crate::release::update_endpoint())
+}
+
+/// An empty setting does not hide the address the build was configured with; only a build without either has no source.
+fn used_endpoint(setting: Option<&str>, build: Option<String>) -> Option<String> {
+    setting.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or(build)
 }
 
 fn updates_dir(app: &App) -> PathBuf {
@@ -113,9 +119,50 @@ fn pending_info(app: &App) -> Option<Value> {
 }
 
 fn clear_pending(app: &App) {
-    let d = updates_dir(app);
+    clear_pending_dir(&updates_dir(app));
+}
+
+fn clear_pending_dir(d: &Path) {
     let _ = std::fs::remove_file(d.join("pending.json"));
     let _ = std::fs::remove_file(d.join("pending.bin"));
+}
+
+/// What the start after an attempted install finds: the running version says whether the installer replaced this build.
+#[derive(Debug, PartialEq)]
+enum AttemptedInstall {
+    /// The running build is the version the earlier start was installing, so the update went through.
+    Updated { from: String, to: String },
+    /// The version did not change, so the install failed or did not run.
+    Failed,
+}
+
+const FAILED_ATTEMPT_LOG: &str = "An earlier start already tried to install this update without success. It was dropped and will be checked again later";
+
+impl AttemptedInstall {
+    fn outcome(meta: &Value, running: &str) -> Self {
+        let to = meta["version"].as_str().unwrap_or("").trim();
+        if !to.is_empty() && running == to {
+            let from = meta["from"].as_str().unwrap_or("").trim();
+            Self::Updated { from: if from.is_empty() { "an earlier version".into() } else { from.into() }, to: to.into() }
+        } else {
+            Self::Failed
+        }
+    }
+
+    /// The log line for this outcome: a plain success line, or the warning a real failed install keeps.
+    fn line(&self) -> (&'static str, String) {
+        match self {
+            Self::Updated { from, to } => ("info", format!("Updated from {from} to {to}")),
+            Self::Failed => ("warn", FAILED_ATTEMPT_LOG.into()),
+        }
+    }
+}
+
+/// The record of an attempted install is cleared either way; its outcome is returned for the log.
+fn finish_attempted(dir: &Path, meta: &Value, running: &str) -> AttemptedInstall {
+    let outcome = AttemptedInstall::outcome(meta, running);
+    clear_pending_dir(dir);
+    outcome
 }
 
 /// Ask the server. In `auto` mode a newer version is downloaded to disk at once (not installed).
@@ -208,7 +255,7 @@ pub async fn download(app: &Arc<App>, h: &AppHandle, install_now: bool) -> Resul
     let d = updates_dir(app);
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     std::fs::write(d.join("pending.bin"), &bytes).map_err(|e| coded_string(&Coded::new(Code::AppUpdateSaveFailed).with("detail", e.to_string())))?;
-    let meta = json!({ "version": u.version, "notes": u.body, "raw": u.raw_json, "saved_ms": now_ms(), "attempted": false });
+    let meta = pending_record(&u.version, &u.current_version.to_string(), u.body.clone(), u.raw_json.clone());
     std::fs::write(d.join("pending.json"), serde_json::to_vec_pretty(&meta).unwrap_or_default()).map_err(|e| e.to_string())?;
     set_status(h, json!({ "state": "ready", "version": ver, "message": Coded::new(Code::AppUpdateReady).to_json() }));
     notify::send(app, h, "update", "update_downloaded", &[("version", json!(ver))]);
@@ -231,6 +278,12 @@ async fn install(app: &Arc<App>, h: &AppHandle, u: &Update, bytes: &[u8]) -> Res
     })
 }
 
+/// The record written when a package is kept for the next start. `from` is the build it will replace, so the start after a
+/// successful install can log the pair instead of warning about an attempted update.
+fn pending_record(version: &str, from: &str, notes: Option<String>, raw: Value) -> Value {
+    json!({ "version": version, "from": from, "notes": notes, "raw": raw, "saved_ms": now_ms(), "attempted": false })
+}
+
 /// At start: a package kept from an earlier run is verified again and installed (once). Returns true if the installer was
 /// started (the process is about to exit).
 pub async fn install_pending(app: &Arc<App>, h: &AppHandle) -> bool {
@@ -241,8 +294,8 @@ pub async fn install_pending(app: &Arc<App>, h: &AppHandle) -> bool {
         return false;
     };
     if meta["attempted"] == json!(true) {
-        app.log(h, "warn", "update", "An earlier start already tried to install this update without success. It was dropped and will be checked again later");
-        clear_pending(app);
+        let (level, text) = finish_attempted(&d, &meta, &h.package_info().version.to_string()).line();
+        app.log(h, level, "update", text);
         return false;
     }
     let updater = match build(app, h) {
@@ -315,5 +368,73 @@ mod tests {
         assert!(validate_endpoint("http://localhost@evil.test/latest.json").is_err());
         assert!(validate_endpoint("http://localhostevil.test/latest.json").is_err());
         assert!(validate_endpoint("https://").is_err());
+    }
+
+    #[test]
+    fn a_release_build_keeps_its_source_until_a_setting_overrides_it() {
+        let build = Some("https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json".to_string());
+        // The default setting is empty: the address the build was made with is the source.
+        assert_eq!(used_endpoint(Some(""), build.clone()), build);
+        assert_eq!(used_endpoint(Some("   "), build.clone()), build);
+        assert_eq!(used_endpoint(None, build.clone()), build);
+        // A setting wins over the build address.
+        assert_eq!(used_endpoint(Some(" https://example.org/latest.json "), build), Some("https://example.org/latest.json".to_string()));
+        // A build without either has no source, and the card must still say so.
+        assert_eq!(used_endpoint(None, None), None);
+        assert_eq!(used_endpoint(Some(""), None), None);
+    }
+
+    #[test]
+    fn a_saved_update_records_the_build_it_will_replace() {
+        let meta = pending_record("0.2.0", "0.1.0", Some("notes".into()), json!({ "version": "0.2.0" }));
+        assert_eq!(meta["version"], "0.2.0");
+        assert_eq!(meta["from"], "0.1.0");
+        assert_eq!(meta["attempted"], false);
+        assert_eq!(meta["notes"], "notes");
+    }
+
+    fn attempted_dir() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("pending.json"), "{}").unwrap();
+        std::fs::write(d.path().join("pending.bin"), b"package").unwrap();
+        d
+    }
+
+    #[test]
+    fn a_successful_install_clears_the_marker_and_logs_the_versions() {
+        // The new build starts with the record of the install that replaced the old one: same version as the package.
+        let d = attempted_dir();
+        let meta = json!({ "version": "0.2.0", "from": "0.1.0", "attempted": true });
+        let outcome = finish_attempted(d.path(), &meta, "0.2.0");
+        assert_eq!(outcome, AttemptedInstall::Updated { from: "0.1.0".into(), to: "0.2.0".into() });
+        let (level, line) = outcome.line();
+        assert_eq!(level, "info");
+        assert_eq!(line, "Updated from 0.1.0 to 0.2.0");
+        assert!(!d.path().join("pending.json").exists());
+        assert!(!d.path().join("pending.bin").exists());
+    }
+
+    #[test]
+    fn a_failed_install_keeps_the_warning_and_clears_the_marker() {
+        // The version did not change: the installer did not replace this build, so the old warning is still right.
+        let d = attempted_dir();
+        let meta = json!({ "version": "0.2.0", "from": "0.1.0", "attempted": true });
+        let outcome = finish_attempted(d.path(), &meta, "0.1.0");
+        assert_eq!(outcome, AttemptedInstall::Failed);
+        let (level, line) = outcome.line();
+        assert_eq!(level, "warn");
+        assert_eq!(line, FAILED_ATTEMPT_LOG);
+        assert!(!d.path().join("pending.json").exists());
+        assert!(!d.path().join("pending.bin").exists());
+    }
+
+    #[test]
+    fn an_old_record_without_the_old_version_still_counts_as_a_success() {
+        // Records written before `from` existed can still be finished on the new build.
+        let meta = json!({ "version": "0.2.0", "attempted": true });
+        assert_eq!(
+            AttemptedInstall::outcome(&meta, "0.2.0"),
+            AttemptedInstall::Updated { from: "an earlier version".into(), to: "0.2.0".into() }
+        );
     }
 }
