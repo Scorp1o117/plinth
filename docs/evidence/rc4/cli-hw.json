@@ -14,7 +14,7 @@
       "name": "NVIDIA GeForce RTX 5070 Ti",
       "source": "nvidia_smi",
       "vendor": "nvidia",
-      "vram_free_mib": 13158,
+      "vram_free_mib": 13231,
       "vram_total_mib": 16303
     },
     {
@@ -29,7 +29,7 @@
     }
   ],
   "memory": {
-    "free_bytes": 16370696192,
+    "free_bytes": 16423976960,
     "total_bytes": 33929129984
   },
   "notes": [
@@ -80,7 +80,7 @@
     "name": "Windows 11 Home China",
     "version": "10.0.26300.9974"
   },
-  "probe_ms": 858,
+  "probe_ms": 848,
   "schema": 1,
   "summary": {
     "cpu": {
@@ -96,7 +96,7 @@
       "params": {
         "cc": "12.0",
         "class": "high_end",
-        "free": 13797163008,
+        "free": 13873709056,
         "name": "NVIDIA GeForce RTX 5070 Ti",
         "vram": 17094934528
       }
@@ -113,7 +113,7 @@
     "memory": {
       "code": "hw_memory",
       "params": {
-        "free": 16370696192,
+        "free": 16423976960,
         "total": 33929129984
       }
     },
@@ -121,7 +121,7 @@
       {
         "code": "hw_drive",
         "params": {
-          "free": 263443046400,
+          "free": 263434436608,
           "media": "nvme",
           "mount": "C",
           "total": 511059161088
@@ -130,7 +130,7 @@
       {
         "code": "hw_drive",
         "params": {
-          "free": 1611712839680,
+          "free": 1610802884608,
           "media": "nvme",
           "mount": "D",
           "total": 2048180350976
@@ -159,7 +159,7 @@
       "disk_model": "SAMSUNG MZVLB512HBJQ-000L7",
       "filesystem": "NTFS",
       "fixed": true,
-      "free_bytes": 263443046400,
+      "free_bytes": 263434436608,
       "label": null,
       "media_type": "nvme",
       "mount": "C:\\",
@@ -169,7 +169,7 @@
       "disk_model": "WD PC SN740 SDDPTQE-2T00",
       "filesystem": "NTFS",
       "fixed": true,
-      "free_bytes": 1611712839680,
+      "free_bytes": 1610802884608,
       "label": "SN740 2T",
       "media_type": "nvme",
       "mount": "<D>\\",

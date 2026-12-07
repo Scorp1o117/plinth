@@ -1,10 +1,10 @@
 {
   "version": "0.1.0",
   "notes": "Plinth 0.1.0 (RC4: plinth.exe is in the installer)",
-  "pub_date": "2026-12-07T04:02:02Z",
+  "pub_date": "2026-12-07T04:19:07Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQzJKcHBTeXEwaTh3bnk0SGg2ZXZoR3Q4VVp3SEZYcDBwclJQV2pHd0FDSW81UmRxUm5FSDBpWmhBSkIzR2xGNkFhMDVtYjB2L2Z4RFMwc1lOYTZIRm9RdGUwYldJT3dvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjE2MTIyCWZpbGU6UGxpbnRoXzAuMS4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuMApFZ2RFeDVqMy91d2ZkYUFmL1RhbHhtbFEyQ0h6YjlNRnlzQW1Td0grUTJEWm1NMzUvdVhXd1lNeDNNUjdaVXNVc2x4NmZkLzlhSEtLUGR5RHd3cGhDZz09Cg==",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQzJKcHBTeXEwaS9Rb2xjL3pKVTlwQzYzZXA0TVlObk9Qa2ttcmZ2YVhtVU4zMm1oWXpEUzc5ZXhTOEFtUDVRZFVuaW80SERlcHlUa3NUcEM4a01jQ3NIdS9iTll2aUFJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjE3MTQ3CWZpbGU6UGxpbnRoXzAuMS4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuMApaN0RCcnRvSEpvTWMyVGl3OE93YTlDOXJMSjEya0tnOFJmUnB3ZFFoVU82V0pZTVZVTVhqZ1N5Vklvd1MxQ1QrVWQ0RWI2T2ZLVFNVa21NRkF0dXJBQT09Cg==",
       "url": "https://github.com/Scorp1o117/plinth/releases/download/v0.1.0/Plinth_0.1.0_x64-setup.exe"
     }
   }
