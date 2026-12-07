@@ -72,6 +72,13 @@ pub enum Error {
     /// memory). `message` is English, for logs and API clients.
     #[error("{message}")]
     Refused { code: Code, message: String, params: serde_json::Map<String, serde_json::Value> },
+
+    /// An in-place MTP upgrade failed and its rollback could not finish: the file is half patched, the journal that holds its
+    /// original bytes is kept, and the file must not be used until it is restored.
+    #[error(
+        "{path} needs recovery: {reason} The journal at {journal} is kept; restore it from the model's MTP notice before the file is used."
+    )]
+    NeedsRecovery { path: PathBuf, journal: PathBuf, reason: String },
 }
 
 impl Error {
@@ -143,6 +150,14 @@ impl plinth_core::msg::HasCode for Error {
             Error::Gateway(m) => Coded::new(Code::GatewayFailed).with("detail", m.clone()),
             Error::Budget(b) => b.coded(),
             Error::Refused { code, params, .. } => Coded { code: *code, params: params.clone() },
+            Error::NeedsRecovery { path, journal, reason } => Coded::new(Code::Unsupported).with(
+                "detail",
+                format!(
+                    "{} needs recovery: {reason} The journal at {} is kept; restore it from the model's MTP notice before the file is used.",
+                    path.display(),
+                    journal.display()
+                ),
+            ),
         }
     }
 }

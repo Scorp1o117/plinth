@@ -392,6 +392,12 @@ impl EngineHost {
         conversions: Conversions,
         approved: Option<&InputIdentity>,
     ) -> Result<RunReport> {
+        // An MTP upgrade or recovery of this model's files, or a journal it left, must finish before the file is mapped: Plinth never
+        // starts a model whose shard is being patched, and never loads a half-patched one. This is the one place every start goes
+        // through (a person's, the lifecycle's, the gateway's auto-load), so none of them can overlap an upgrade.
+        if let Some(why) = crate::mtp::start_refusal(model) {
+            return Err(crate::error::Error::Unsupported(why));
+        }
         let preset = adapter
             .presets()
             .into_iter()
