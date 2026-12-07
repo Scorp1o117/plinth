@@ -564,6 +564,29 @@ mod budget {
         Budget::new(lib.root(), u64::MAX).used().unwrap()
     }
 
+    /// The path as the ledger records it: library-relative, `/` between parts, lower case.
+    fn key(lib: &Library, path: &std::path::Path) -> String {
+        path.strip_prefix(lib.root()).unwrap().to_string_lossy().replace('\\', "/").to_lowercase()
+    }
+
+    /// Adds `bytes` to the ledger with no path record, as a step of the same library that records no path (or an older build) leaves
+    /// them: counted, but nothing can claim them later.
+    fn add_unattributed(lib: &Library, bytes: u64) {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lib.root().join(FILE_NAME)).unwrap();
+        f.lock().unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&s).unwrap_or(serde_json::json!({ "version": 1, "log": [] }));
+        let now = v["used_bytes"].as_u64().unwrap_or(0);
+        v["used_bytes"] = serde_json::json!(now + bytes);
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.set_len(0).unwrap();
+        f.write_all(v.to_string().as_bytes()).unwrap();
+        f.flush().unwrap();
+        f.unlock().unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_download_that_does_not_fit_is_refused_before_any_request() {
         let srv = TestServer::start().await;
@@ -640,23 +663,7 @@ mod budget {
         // The estimate was fine when the download started; then another process uses 5 MiB of
         // the same library budget (it writes the shared ledger under its lock).
         wait_for(|| sink.events().iter().any(|e| e.bytes_done > 0), "the first bytes").await;
-        {
-            use std::io::{Read, Seek, SeekFrom, Write};
-            // The ledger is written lazily, so the first bytes event can come before the file exists.
-            // Create it when missing (an empty file reads as an empty ledger) and share the lock.
-            let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lib.root().join(FILE_NAME)).unwrap();
-            f.lock().unwrap();
-            let mut s = String::new();
-            f.read_to_string(&mut s).unwrap();
-            let mut v: serde_json::Value = serde_json::from_str(&s).unwrap_or(serde_json::json!({ "version": 1, "log": [] }));
-            let now = v["used_bytes"].as_u64().unwrap_or(0);
-            v["used_bytes"] = serde_json::json!(now + 5 * MIB as u64);
-            f.seek(SeekFrom::Start(0)).unwrap();
-            f.set_len(0).unwrap();
-            f.write_all(v.to_string().as_bytes()).unwrap();
-            f.flush().unwrap();
-            f.unlock().unwrap();
-        }
+        add_unattributed(&lib, 5 * MIB as u64);
 
         let e = h.wait().await.unwrap_err();
         let msg = e.to_string();
@@ -687,5 +694,118 @@ mod budget {
         let dl = Downloader::with_budget(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink), None).unwrap();
         dl.download(request("o/r", "a.bin", &a)).await.unwrap();
         assert!(!lib.root().join(FILE_NAME).exists());
+    }
+
+    /// A part written before the ledger existed is room that was never charged: finishing the download counts and records only the
+    /// bytes this run wrote, deleting the blob gives back those and nothing else, and the bytes of the old part are never refunded
+    /// because they never had a record. An unrelated charge of another step is not pulled into the blob either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finishing_a_part_from_before_the_ledger_refunds_only_what_this_run_wrote() {
+        let srv = TestServer::start().await;
+        let bytes = data(8 * MIB, 47);
+        srv.put("o/r", "resumed.bin", bytes.clone());
+        srv.set_mode(|m| m.throttle = Some(Duration::from_millis(8)));
+        let d = tempfile::tempdir().unwrap();
+        let lib = library(&d);
+        // the first part is written by a downloader without a budget: no ledger, no record for it
+        let sink = Arc::new(CollectSink::default());
+        let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), sink.clone()).unwrap();
+        let h = dl.start(request("o/r", "resumed.bin", &bytes)).unwrap();
+        wait_for(|| sink.events().iter().any(|e| e.bytes_done >= 2 * MIB as u64), "2 MiB downloaded").await;
+        // let at least one resume state save happen before the app is gone
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        h.abort();
+        let _ = h.wait().await;
+        drop(dl);
+        assert!(!lib.root().join(FILE_NAME).exists(), "the first download had no budget");
+        assert!(part_files(&lib).iter().any(|n| n.ends_with(".part")));
+        // another step of this library left a charge with no path record
+        let unattributed = 3 * MIB as u64;
+        add_unattributed(&lib, unattributed);
+
+        srv.set_mode(|m| m.throttle = None);
+        let budget = Budget::new(lib.root(), 64 * MIB as u64);
+        let dl2 = Downloader::with_budget(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink), Some(budget.clone())).unwrap();
+        let out = dl2.download(request("o/r", "resumed.bin", &bytes)).await.unwrap();
+        assert!(out.resumed_bytes >= MIB as u64, "resumed {}", out.resumed_bytes);
+        let used_now = used(&lib);
+        assert!(used_now > unattributed);
+        let written_here = used_now - unattributed;
+        assert!(written_here < bytes.len() as u64, "the part from before the ledger is not charged");
+        assert_eq!(budget.charged_paths().unwrap(), vec![(key(&lib, &out.blob), written_here)], "the record is this run's bytes only");
+        assert_eq!(budget.dead_records().unwrap().count, 0);
+        // deleting the blob gives back what was charged for it, and not the whole file (with a record of the full size it would
+        // have refunded part of the unrelated charge as well)
+        let blob = out.blob.clone();
+        let deleted = plinth_runtime::budget::Deleted { path: blob, freed: bytes.len() as u64 };
+        assert_eq!(budget.give_back_deleted(&[deleted], "cache cleanup").unwrap().bytes, written_here);
+        assert_eq!(used(&lib), unattributed, "the unrelated charge stays");
+    }
+
+    /// Every resumed run adds its own bytes to the record of the same partial file: two resumes and the run that finishes the file
+    /// leave one record, and deleting the blob gives back exactly what was charged - not a byte more, none left behind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_download_resumed_twice_records_the_sum_of_all_runs() {
+        let srv = TestServer::start().await;
+        let bytes = data(16 * MIB, 48);
+        srv.put("o/r", "twice.bin", bytes.clone());
+        srv.set_mode(|m| m.throttle = Some(Duration::from_millis(12)));
+        let d = tempfile::tempdir().unwrap();
+        let lib = library(&d);
+        let budget = Budget::new(lib.root(), 64 * MIB as u64);
+        let mut seen = 0u64;
+        for (round, target) in [(1u64, 2 * MIB as u64), (2, 6 * MIB as u64)] {
+            let sink = Arc::new(CollectSink::default());
+            let dl = Downloader::with_budget(lib.clone(), cfg(&[&srv.url]), sink.clone(), Some(budget.clone())).unwrap();
+            let h = dl.start(request("o/r", "twice.bin", &bytes)).unwrap();
+            wait_for(|| sink.events().iter().any(|e| e.bytes_done >= target), "the round's bytes").await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            h.abort();
+            let _ = h.wait().await;
+            drop(dl);
+            let now = used(&lib);
+            assert!(now > seen, "round {round} counted nothing (was {seen}, now {now})");
+            let paths = budget.charged_paths().unwrap();
+            assert_eq!(paths.len(), 1, "one partial file carries the charges: {paths:?}");
+            assert!(paths[0].0.starts_with("downloads/") && paths[0].0.ends_with(".part"), "{}", paths[0].0);
+            assert_eq!(paths[0].1, now, "the partial file is recorded with every byte charged so far");
+            seen = now;
+        }
+        assert!(seen < bytes.len() as u64, "the two aborted runs wrote only part of it: {seen}");
+        srv.set_mode(|m| m.throttle = None);
+        let out = Downloader::with_budget(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink), Some(budget.clone())).unwrap().download(request("o/r", "twice.bin", &bytes)).await.unwrap();
+        assert!(out.resumed_bytes > 0);
+        let total = used(&lib);
+        assert!(total > seen, "the finishing run's bytes are added to what the resumes charged");
+        assert_eq!(budget.charged_paths().unwrap(), vec![(key(&lib, &out.blob), total)], "one record, on the blob, with every charged byte");
+        assert_eq!(budget.dead_records().unwrap().count, 0, "no record is left on a part that is gone");
+        let blob = out.blob.clone();
+        let deleted = plinth_runtime::budget::Deleted { path: blob, freed: bytes.len() as u64 };
+        // the ledger counts bytes written, so a chunk that a resume wrote again is charged again: the file on disk is 16 MiB,
+        // the record may be more, and the delete gives back what the disk really freed
+        let refund = budget.give_back_deleted(&[deleted], "cache cleanup").unwrap().bytes;
+        assert_eq!(refund, bytes.len() as u64, "the blob gives back every byte it holds");
+        assert_eq!(used(&lib), total - refund, "only the chunks a resume wrote twice stay counted");
+    }
+
+    /// An unrelated charge with no path record (another step's, or an older build's) is never given back by deleting a blob: the
+    /// refund is what the blob was charged, and the rest stays counted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unattributed_charge_is_not_refunded_by_deleting_a_blob() {
+        let srv = TestServer::start().await;
+        let bytes = data(3 * MIB, 49);
+        srv.put("o/r", "a.bin", bytes.clone());
+        let d = tempfile::tempdir().unwrap();
+        let lib = library(&d);
+        let budget = Budget::new(lib.root(), 64 * MIB as u64);
+        let dl = Downloader::with_budget(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink), Some(budget.clone())).unwrap();
+        let out = dl.download(request("o/r", "a.bin", &bytes)).await.unwrap();
+        add_unattributed(&lib, 5 * MIB as u64);
+        assert_eq!(used(&lib), bytes.len() as u64 + 5 * MIB as u64);
+        let blob = out.blob.clone();
+        let deleted = plinth_runtime::budget::Deleted { path: blob, freed: bytes.len() as u64 };
+        assert_eq!(budget.give_back_deleted(&[deleted], "cache cleanup").unwrap().bytes, bytes.len() as u64);
+        assert_eq!(used(&lib), 5 * MIB as u64, "the unattributed charge stays");
+        assert!(budget.charged_paths().unwrap().is_empty(), "nothing claims those bytes");
     }
 }

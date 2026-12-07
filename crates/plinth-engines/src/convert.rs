@@ -271,10 +271,15 @@ impl NativeCtx<'_> {
     /// the step count, and in between the bytes reported here are added to the last measure.
     pub fn wrote(&self, n: u64) -> Result<()> {
         if let Some(t) = self.tally {
-            t.wrote(n).map_err(Error::from)?;
             // What this step wrote into its folder is charged to that folder, so a cleanup of the folder can give the charged
-            // bytes back (and never a byte it did not charge).
+            // bytes back (and never a byte it did not charge). The charge is recorded even when the first call reports an overrun:
+            // those bytes are in the ledger already, and the refund of a step that deletes its output takes back only what its
+            // record names.
+            let over = t.wrote(n).err();
             t.charge_path(self.work, n).map_err(Error::from)?;
+            if let Some(e) = over {
+                return Err(e.into());
+            }
         }
         let mut h = self.held.lock().unwrap_or_else(|p| p.into_inner());
         if h.looked.elapsed() >= POLL_INTERVAL {
@@ -868,7 +873,11 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
                         if now > counted {
                             let grew = now - counted;
                             counted = now;
-                            if let Err(e) = t.wrote(grew).and_then(|()| t.charge_path(work, grew)) {
+                            if let Err(e) = t.wrote(grew) {
+                                stop = Some(e.into());
+                            }
+                            // recorded even after an overrun, so the refund of a deleted output takes back every byte it counted
+                            if let Err(e) = t.charge_path(work, grew) {
                                 stop = Some(e.into());
                             }
                         }
@@ -924,7 +933,11 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
         let mut stop: Option<Error> = None;
         if let Some(t) = &tally {
             if now > counted {
-                if let Err(e) = t.wrote(now - counted).and_then(|()| t.charge_path(work, now - counted)) {
+                if let Err(e) = t.wrote(now - counted) {
+                    stop = Some(e.into());
+                }
+                // recorded even after an overrun, so the refund of a deleted output takes back every byte it counted
+                if let Err(e) = t.charge_path(work, now - counted) {
                     stop = Some(e.into());
                 }
             }

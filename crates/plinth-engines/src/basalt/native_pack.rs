@@ -41,7 +41,7 @@ use crate::download::{DownloadRequest, Downloader};
 use crate::error::{Error, IoContext, Result};
 use crate::library::Library;
 use crate::model_digest;
-use plinth_runtime::budget::{Budget, Deleted};
+use plinth_runtime::budget::{Budget, Deleted, Tally};
 
 /// The repository of the full pack and of the patch (Apache-2.0, public).
 pub const REPO: &str = "SC117/Qwen4-35B-A3B-abliterated-Basalt";
@@ -520,7 +520,7 @@ pub fn apply(src: &Path, patch: &Path, dst: &Path, expected_dst: &str, expected_
     }
     let partial = partial_path(dst);
     // An earlier interrupted run leaves a partial file, never a final one; it is not trusted for a resume, so it starts over.
-    let _ = std::fs::remove_file(&partial);
+    delete_unfinished(limits, &partial, None, "an unfinished Basalt patch output was deleted");
     let space_dir = dst.parent().unwrap_or(Path::new("."));
     let free = free_space(limits, space_dir)?;
     if free < limits.reserve {
@@ -546,12 +546,36 @@ pub fn apply(src: &Path, patch: &Path, dst: &Path, expected_dst: &str, expected_
             seconds: started.elapsed().as_secs_f64(),
         }),
         Err(e) => {
-            let _ = std::fs::remove_file(&partial);
-            if let Some(t) = tally.as_ref() {
-                t.refund();
-            }
+            // The unfinished output goes back only when it is really gone: a partial whose delete failed still holds its bytes (and
+            // its record), so nothing is given back for it - a later run or the cache page can then give them back once.
+            delete_unfinished(limits, &partial, tally.as_ref(), "a failed Basalt patch output was deleted");
             Err(e)
         }
+    }
+}
+
+/// Deletes the unfinished output of a run (`dst.partial`) and gives back what the ledger charged for it - but only when it is
+/// really gone: a partial whose delete failed still holds its bytes on disk, so they stay counted and keep their record, and a
+/// later run (or the cache page) can give them back once it really deletes them. Bytes that were on disk before the ledger existed
+/// have no record and are never given back; the meter is finished first, so what this run charged reaches the ledger before the
+/// refund takes it out again.
+fn delete_unfinished(limits: &Limits, partial: &Path, tally: Option<&Tally>, what: &str) {
+    if !partial.exists() {
+        return;
+    }
+    let freed = std::fs::metadata(partial).map(|m| m.len()).unwrap_or(0);
+    let gone = match std::fs::remove_file(partial) {
+        Ok(()) => true,
+        Err(_) => !partial.exists(),
+    };
+    if !gone {
+        return;
+    }
+    if let Some(t) = tally {
+        let _ = t.finish();
+    }
+    if let Some(b) = &limits.budget {
+        let _ = b.give_back_deleted(&[Deleted { path: partial.to_path_buf(), freed }], what);
     }
 }
 
@@ -873,9 +897,10 @@ impl GetReport {
 /// Gets the pack the plan names: the full download, or the patch downloaded and applied to the base. The finished file is checked
 /// by size and SHA-256 (the downloader and [`apply`] both do that) and its digest is recorded, so no later step reads it again.
 /// `patch_file` is a local patch instead of the download (the CLI's `--patch`, and the one real proof); `None` downloads it.
-/// With a budget (`limits.budget`, given to the downloader as well) the bytes are charged as they are written and recorded on the
-/// path that exists afterwards: the download on the file it lands on, the applied pack on the final name, and the patch given back
-/// as soon as it is deleted below. A record that stayed on a path the file left would count bytes nothing can refund.
+/// With a budget (`limits.budget`, given to the downloader as well) nothing is recorded here: the downloader charges its own bytes
+/// on the partial file and moves that record to the file it lands on (a resumed download therefore records only what it charged),
+/// the applier charges its output on `….partial` and moves the record with the rename, and the patch is given back below as soon as
+/// it is deleted. A record made here from `spec.size` would put bytes on the pack that this run never charged.
 pub fn get(lib: &Library, plan: &PackPlan, downloader: &dyn Downloader, patch_file: Option<&Path>, limits: &Limits, sink: &dyn Progress) -> Result<GetReport> {
     let started = Instant::now();
     if plan.ready {
@@ -888,11 +913,6 @@ pub fn get(lib: &Library, plan: &PackPlan, downloader: &dyn Downloader, patch_fi
         Route::Full => {
             let urls = plan.urls.clone().unwrap_or_else(|| public_urls(spec.file, spec.revision, spec.repo));
             downloader.download(&DownloadRequest { urls, dest: plan.target.clone(), expected_sha256: spec.sha256.to_string(), expected_size: spec.size }, sink)?;
-            // The downloader added the bytes with its own meter; the ledger learns where they went from here, so a cleanup
-            // that deletes the pack can give them back and no record is left on a path the pack never took.
-            if let Some(b) = &limits.budget {
-                let _ = b.record_charged(&plan.target, spec.size);
-            }
             record(lib, &plan.target, spec.sha256)?;
             Ok(GetReport { path: plan.target.clone(), route: "full", downloaded_bytes: spec.size, written_bytes: 0, seconds: started.elapsed().as_secs_f64() })
         }
@@ -904,9 +924,6 @@ pub fn get(lib: &Library, plan: &PackPlan, downloader: &dyn Downloader, patch_fi
                     local = lib.downloads_dir().join("basalt-p3-delta.bin");
                     let urls = plan.urls.clone().unwrap_or_else(|| public_urls(spec.patch_file, spec.revision, spec.repo));
                     downloader.download(&DownloadRequest { urls, dest: local.clone(), expected_sha256: spec.patch_sha256.to_string(), expected_size: spec.patch_size }, sink)?;
-                    if let Some(b) = &limits.budget {
-                        let _ = b.record_charged(&local, spec.patch_size);
-                    }
                     &local
                 }
             };
@@ -914,7 +931,8 @@ pub fn get(lib: &Library, plan: &PackPlan, downloader: &dyn Downloader, patch_fi
             // the bytes were hashed as they were written; the record names this very file (the rename kept it)
             model_digest::record(lib, &plan.target, spec.sha256, model_digest::Origin::Download)?;
             if patch_file.is_none() {
-                // The patch is no longer needed: the full pack is there. Its bytes are the ledger's to give back with the file.
+                // The patch is no longer needed: the full pack is there. Its bytes are the ledger's to give back with the file,
+                // and only what the ledger charged for it (a resumed patch download charged only its own bytes).
                 if std::fs::remove_file(patch_path).is_ok() {
                     if let Some(b) = &limits.budget {
                         let deleted = Deleted { path: patch_path.to_path_buf(), freed: spec.patch_size };

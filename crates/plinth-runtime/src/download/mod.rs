@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::budget::{Budget, BudgetError, Tally};
+use crate::budget::{Budget, BudgetError, Deleted, Tally};
 use crate::error::{Error, IoContext, Result};
 use crate::library::Library;
 use crate::progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
@@ -772,24 +772,26 @@ impl Job {
             Err(Error::Cancelled) => {
                 hasher.abort();
                 let (p, s) = (job.part.clone(), job.state_path.clone());
-                if let Some(m) = &job.tally {
-                    m.refund(); // the partial file is deleted below
-                }
+                let tally = job.tally.take();
                 drop(job);
-                let _ = std::fs::remove_file(&p);
-                let _ = std::fs::remove_file(&s);
+                let freed = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                if really_deleted(&p) {
+                    let _ = std::fs::remove_file(&s);
+                    give_the_part_back(&inner, &p, freed, tally.as_ref(), "the cancelled download's partial file");
+                }
                 return Err(Error::Cancelled);
             }
             Err(e) if budget_abort => {
                 // The budget ran out: delete the partial file, there is no room to resume into.
                 hasher.abort();
                 let (p, s) = (job.part.clone(), job.state_path.clone());
-                if let Some(m) = &job.tally {
-                    m.refund();
-                }
+                let tally = job.tally.take();
                 drop(job);
-                let _ = std::fs::remove_file(&p);
-                let _ = std::fs::remove_file(&s);
+                let freed = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                if really_deleted(&p) {
+                    let _ = std::fs::remove_file(&s);
+                    give_the_part_back(&inner, &p, freed, tally.as_ref(), "the partial file of a download that passed the disk budget");
+                }
                 return Err(e);
             }
             Err(e) => {
@@ -798,9 +800,13 @@ impl Job {
                 if no_ranges {
                     // Such a server cannot resume, so a half file is of no use: start over next time.
                     let (p, s) = (job.part.clone(), job.state_path.clone());
+                    let tally = job.tally.take();
                     drop(job);
-                    let _ = std::fs::remove_file(&p);
-                    let _ = std::fs::remove_file(&s);
+                    let freed = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    if really_deleted(&p) {
+                        let _ = std::fs::remove_file(&s);
+                        give_the_part_back(&inner, &p, freed, tally.as_ref(), "the partial file of a server that cannot resume");
+                    }
                 } else {
                     job.save();
                 }
@@ -816,8 +822,8 @@ impl Job {
         job.emit(TaskState::Verifying);
         let digest = hasher.finish().await?;
         let final_endpoint = job.endpoint.clone();
-        // The step's meter stays here: the store blob that the import below links is charged to this ledger before the tally is
-        // finished, so a cleanup that deletes the blob gives back exactly these bytes.
+        // The completed file's bytes were charged on the partial file as they came in; the meter stays here so the record can
+        // follow them to where they end up (the store blob, the asset's destination, or the quarantine folder).
         let tally = job.tally.take();
         drop(job); // closes the file handles
 
@@ -825,6 +831,11 @@ impl Job {
         if let Some(expected) = &req.expected_sha256 {
             if *expected != digest {
                 let quarantined = quarantine(&lib, &part, &state_path, &req, expected, &digest)?;
+                // The bytes are still on disk, in the quarantine folder: the record follows the file, so the charge is not left on
+                // a path that no longer exists (and a cleanup that deletes the quarantined file can give it back).
+                if let Some(t) = &tally {
+                    let _ = t.rename_charged(&part, &quarantined);
+                }
                 return Err(Error::HashMismatch { expected: expected.clone(), actual: digest, quarantined });
             }
         }
@@ -863,6 +874,10 @@ impl Job {
             })
             .await
             .map_err(|e| Error::Internal(e.to_string()))??;
+            // The file was renamed onto its destination, so the bytes it holds stayed: the record moves with it.
+            if let Some(t) = &tally {
+                let _ = t.rename_charged(&part, dest);
+            }
             return Ok(DownloadOutcome {
                 task_id,
                 placement: DownloadPlacement::Stored,
@@ -877,7 +892,7 @@ impl Job {
                 elapsed_ms: started.elapsed().as_millis() as u64,
             });
         }
-        let (blob, dest) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf)> {
+        let (blob, dest, placement) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf, Placement)> {
             let _g = lib2.lock_store();
             let mut cas = lib2.open_cas()?;
             // the version of the file that was hashed while it came in: its size and modification time now, before it is linked
@@ -895,16 +910,22 @@ impl Job {
             if let Some(at) = hashed_version {
                 let _ = crate::digests::record_at(lib2.root(), &dest, &digest2, crate::digests::Origin::Download, at);
             }
-            Ok((o.blob, dest))
+            Ok((o.blob, dest, o.placement))
         })
         .await
         .map_err(|e| Error::Internal(e.to_string()))??;
 
-        // What was charged for this file as its bytes came in is now the store blob at `blob`: record that, so the cache page can
-        // give those bytes back if it deletes that blob (and only then). A ledger that cannot be written leaves the charge
-        // unrecorded, which costs a refund, never room.
-        if let Some(t) = &tally {
-            let _ = t.charge_path(&blob, size);
+        // The import hardlinked the partial file's bytes into the store and removed the part: the record (exactly what this
+        // ledger charged for them, this run's bytes and an earlier run's when the download was resumed) moves to the blob, so the
+        // cache page gives back those bytes if it deletes the blob, and no record stays on the deleted part. A blob another
+        // process had already stored keeps its own record; the part that was made here was deleted, so its bytes go back.
+        match placement {
+            Placement::AlreadyPresent => give_the_part_back(&inner, &part, size, tally.as_ref(), "a downloaded part the store already had"),
+            _ => {
+                if let Some(t) = &tally {
+                    let _ = t.rename_charged(&part, &blob);
+                }
+            }
         }
 
         Ok(DownloadOutcome {
@@ -963,7 +984,15 @@ impl Job {
 
     fn on_written(&mut self, idx: usize, n: u64) {
         if let Some(m) = &self.tally {
+            // The bytes are charged on the partial file as they are written: the record then holds exactly what this run charged,
+            // a resumed file adds its own bytes to the record an earlier run left on the same path (and none to bytes that were on
+            // disk before the ledger existed), and the record follows the file when it becomes the store blob or the asset.
+            // Both calls are made even when the first one reports an overrun: the bytes of that last write are in the ledger and
+            // the record has to name them, or a refund after the failed run would leave them counted.
             if let Err(e) = m.wrote(n) {
+                self.budget_err.get_or_insert(e);
+            }
+            if let Err(e) = m.charge_path(&self.part, n) {
                 self.budget_err.get_or_insert(e);
             }
         }
@@ -1339,6 +1368,31 @@ fn check_space(dir: &Path, needed: u64, reserve: u64) -> Result<()> {
         return Err(Error::InsufficientSpace { dir: dir.into(), needed: needed.saturating_add(reserve), available });
     }
     Ok(())
+}
+
+/// Deletes a file, and says whether its bytes are really off the disk afterwards (`false` when the delete failed and the file is
+/// still there, so nothing may be given back for it).
+fn really_deleted(path: &Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(_) => !path.exists(),
+    }
+}
+
+/// A partial file that is gone (deleted here, or by the store import): its bytes go back to the ledger, and only those this ledger
+/// charged for that path - this run's bytes and, for a resumed download, an earlier run's that were charged on the same file. Bytes
+/// that were on disk before the ledger existed were never charged and are never given back. The meter is finished first, so its
+/// bytes and their record reach the ledger and the refund takes them out again.
+fn give_the_part_back(inner: &Inner, part: &Path, freed: u64, tally: Option<&Tally>, what: &str) {
+    if part.exists() {
+        return;
+    }
+    if let Some(t) = tally {
+        let _ = t.finish();
+    }
+    if let Some(b) = &inner.budget {
+        let _ = b.give_back_deleted(&[Deleted { path: part.to_path_buf(), freed }], what);
+    }
 }
 
 /// `downloads/quarantine/<name>.<unix>.bad` plus a `.json` note. Never touches the store.

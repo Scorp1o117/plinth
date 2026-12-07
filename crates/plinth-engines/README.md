@@ -702,15 +702,16 @@ digits is an error, never "no limit". The implementation is `plinth_runtime::bud
   `unzip`; exact size of the selected entries), every conversion step (`Step::est_bytes`, and the
   whole job first), and the install and update flows as a whole (download plus about twice as
   much for unpacking, an estimate; the unpack then asks again with the exact size).
-* While writing the step reports its bytes. When the real total passes the budget, the download
-  deletes its partial file, an unpack stops (the caller removes the staging folder), and a
-  conversion step's program is ended and its output deleted. The deleted bytes are taken back
-  out of the ledger.
+* While writing the step reports its bytes, and the path it writes them into: a download charges its partial file, so a
+  resumed download adds only its own bytes to what an earlier run charged for the same file (bytes that were on disk before
+  the ledger existed have no record), and the record follows the file onto the store blob or the asset's destination. When the
+  real total passes the budget, the download deletes its partial file, an unpack stops (the caller removes the staging folder),
+  and a conversion step's program is ended and its output deleted. The deleted bytes are taken back out of the ledger, and only
+  those really deleted: a partial that could not be deleted keeps its bytes counted and its record with them.
 * Hardlinks (library imports, derived-folder adoption) write nothing and are not counted.
 * The native pack counts like any other write: the 34.4 GB download (or the 4.17 GB patch), the pack the applier rebuilds
   (charged on its `.partial` file, moved to the final name by the rename), and the patch is given back as soon as it is
-  deleted. A download whose bytes another component added records its path after the fact
-  (`Budget::record_charged`), so a cleanup can still give those bytes back.
+  deleted, for what it was charged.
 * Errors reuse existing variants so the desktop's exhaustive matches keep compiling:
   `plinth_runtime::Error::InvalidRequest` and `plinth_engines::Error::Unsupported`, both with
   the full sentence. `Library::budget()`, `Downloader::with_budget`, `Updater::with_budget` and
