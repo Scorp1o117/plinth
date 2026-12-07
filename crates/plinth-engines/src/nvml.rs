@@ -150,7 +150,7 @@ fn program_files(known: impl Fn(&GUID) -> Option<PathBuf>) -> Option<PathBuf> {
 
 /// One of the shell's known folders, by its `FOLDERID_*` id, as `SHGetKnownFolderPath` gives it: never a value from an environment variable.
 /// `None` when the call fails.
-fn known_folder(id: &GUID) -> Option<PathBuf> {
+pub(crate) fn known_folder(id: &GUID) -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     let mut raw: *mut u16 = std::ptr::null_mut();

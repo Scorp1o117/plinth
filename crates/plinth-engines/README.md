@@ -502,10 +502,17 @@ sizes a plan, the CLI and the app show come from that table, never from prose. D
 only when its name and size match a tier's shard 1, and it is the old shard only when Plinth's recorded SHA-256 for that version
 of the file is the old one (the new one means up to date; anything else is not ours and is never offered a patch). A candidate
 without a valid record is read once (`hash mtp shard`, cancellable, with progress, recorded by path, size and modification
-time) - never a library-wide sweep. A start and an upgrade or recovery exclude each other through a per-file lock under
-`<library>/locks/` (a hash of the canonical path): a start holds it shared from before its plan until the model stops, an
-upgrade or recovery holds it exclusive from before the plan check and the download to the commit or the rollback, and the lock
-is a file, so the app and a CLI in another process see each other. The upgrade also refuses while another program has the file
+time) - never a library-wide sweep. A start and an upgrade or recovery exclude each other through a per-file lock named after the
+file's identity (volume serial number and file index on Windows, device and inode elsewhere) in the user's local app-data folder
+(`FOLDERID_LocalAppData`\Plinth\locks through the shell's known-folder API, the platform's local data folder elsewhere), so the
+same file through another library, another path or a hard link has one lock. A start holds it shared from before its plan, and the
+supervisor's exit watcher keeps it until the engine process has exited and been reaped - not merely until it was asked to stop -
+so a maintenance job cannot take the file while a dying engine still reads it; an upgrade or recovery holds it exclusive from
+before the plan check and the download to the commit or the rollback, and the lock is a file, so the app and a CLI in another
+process see each other. The safe route replaces the directory entry (a new file, a new identity): the exclusive lock is the one
+of the file the path names when the upgrade starts and is held across the replace, and a start that opened the old identity keeps
+blocking maintenance of that path until it exits, because maintenance must take that old identity's lock first. Lock files are
+tiny and reused; nothing cleans them up. The upgrade also refuses while another program has the file
 open (a running engine keeps it open; the desktop also refuses while its own instance runs it), downloads the patch through the
 library's resumable downloader (charged to `PLINTH_MAX_NEW_BYTES`), checks the patch's SHA-256 and the `BPDELTA1` header
 against the pinned old/new hashes, and then applies it in one of two ways. **Safe** (default): the patched file is written

@@ -190,8 +190,9 @@ runs from the card, is cancellable and reports progress; "暂不" keeps the noti
 verified copy, then one atomic replace; 原地: a journal first, offered only when the second copy does not fit and the file is not
 shared with the content store - the block then says why and points at the safe route, which keeps the store's blob and every
 other link on the old bytes) and never starts without the user's yes or while the model runs or another program has the file
-open. Starts and MTP jobs exclude each other through a lock file per model under `<library>/locks`: the loaded model holds it
-shared until it stops, an upgrade or recovery holds it exclusive, so a running model refuses an upgrade and an upgrade refuses a
+open. Starts and MTP jobs exclude each other through a lock file per file in the user's local app-data folder (`Plinth\locks`),
+named after the file's identity, so the same file has one lock in every library: the loaded model holds it shared until its engine
+process has exited, an upgrade or recovery holds it exclusive, so a running model refuses an upgrade and an upgrade refuses a
 start - in this app, in a CLI, and across the two. `real/mtp.rs` binds `plinth_engines::mtp` to the app; at start it replays any
 journal a crash left behind (`recover_all`) before the gateway opens, logging what it restored; a journal whose file has since
 become a shared store blob is refused as not applicable - the file is untouched, the journal is kept and the log says it can be

@@ -8,6 +8,15 @@
 //! the pinned table itself, never from prose. This module holds that table ([`TIERS`]), the cheap detection ([`check`],
 //! [`check_hashed`]), the upgrade ([`plan`], [`upgrade`]) and the recovery ([`recover`]).
 //!
+//! **One lock per file, not per path.** A start holds a model file shared and an MTP upgrade or recovery holds it exclusively,
+//! through a lock file named after the file's identity (volume serial number and file index on Windows, device and inode elsewhere)
+//! in the user's local app-data folder (`FOLDERID_LocalAppData`Plinthlocks, the shell's known folder; the platform's local data
+//! folder elsewhere), so the same file through another library, another path or a hard link has exactly one lock. The safe route
+//! replaces the directory entry with a new file, a new identity: the exclusive lock is the one of the file the path names when the
+//! upgrade starts and is held across the replace, and a start that opened the old identity keeps blocking maintenance of that path
+//! until it exits, because maintenance must take that old identity's lock first. Lock files are tiny and reused; nothing cleans
+//! them up.
+//!
 //! **Detection is cheap first.** A file is a candidate only when its name and size are a pinned tier's shard 1. It is confirmed old
 //! only when Plinth's recorded SHA-256 for that very file (path, size, modification time; see [`crate::model_digest`]) is the old
 //! shard's; the new hash means up to date; any other hash means it is not ours (a user's own edit is never offered a patch). A
@@ -499,23 +508,66 @@ fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
+/// The Windows information block of an open file: its link count, and the volume and file numbers that identify it.
+#[cfg(windows)]
+fn file_info(file: &File) -> Option<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns a live file handle for the call, and `info` is a valid out parameter.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    (ok != 0).then_some(info)
+}
+
 /// How many directory entries point at the bytes of an open file (1 = unshared). `None` when it cannot be told. This is the count
 /// that matters for a write: it is read from the very handle the write goes through, so a file replaced between a plan and the write
 /// (or a link added meanwhile) cannot be mistaken for the file that was checked.
 pub fn hard_links_of(file: &File) -> Option<u64> {
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: `file` owns a live file handle for the call, and `info` is a valid out parameter.
-        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-        (ok != 0).then_some(info.nNumberOfLinks as u64)
+        file_info(file).map(|i| i.nNumberOfLinks as u64)
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         file.metadata().ok().map(|m| m.nlink())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// The identity of an open file: the volume and the file (Windows: `dwVolumeSerialNumber`, `nFileIndexHigh`/`nFileIndexLow`;
+/// elsewhere `dev` and `ino`). Two paths, two libraries and a hard link to the same bytes all give the same identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileIdentity {
+    volume: u64,
+    index: u64,
+}
+
+impl FileIdentity {
+    /// The lock file's name: `<volume>-<file index>.lock`, hex, so it is one short flat name per file.
+    fn lock_name(self) -> String {
+        format!("{:x}-{:016x}.lock", self.volume, self.index)
+    }
+}
+
+fn file_identity(file: &File) -> Option<FileIdentity> {
+    #[cfg(windows)]
+    {
+        let i = file_info(file)?;
+        Some(FileIdentity {
+            volume: i.dwVolumeSerialNumber as u64,
+            index: ((i.nFileIndexHigh as u64) << 32) | i.nFileIndexLow as u64,
+        })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata().ok()?;
+        Some(FileIdentity { volume: m.dev(), index: m.ino() })
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -608,9 +660,9 @@ pub enum LockKind {
     Maintenance,
 }
 
-/// A cross-process lock on one model file, held by the open lock file inside; dropping it releases the lock. The file lives in
-/// `<library>/locks/<sha256 of the canonical path>.lock` and is never deleted: a process that holds it must keep the name, and an
-/// empty few-byte file per model that was ever started or patched is cheap.
+/// A cross-process lock on one model file, held by the open lock file inside; dropping it releases the lock. The lock file lives in
+/// the user's local app-data folder, named after the file's identity, and is never deleted: a process that holds it must keep the
+/// name, and an empty few-byte file per model that was ever started or patched is cheap.
 #[derive(Debug)]
 pub struct FileLock {
     _file: File,
@@ -623,24 +675,67 @@ impl FileLock {
     }
 }
 
-/// The lock file of one model file: `<library>/locks/<sha256 of the canonical path, lower-cased>.lock`. The canonical path (lower
-/// case on Windows) makes the CLI and the app agree on the same model however they spell the path; the hash keeps the name short and
-/// the folder flat.
-fn open_lock_file(lib: &Library, path: &Path) -> Result<File> {
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let mut h = Sha256::new();
-    h.update(canonical.to_string_lossy().to_lowercase().as_bytes());
-    let dir = lib.root().join("locks");
+/// The one folder this user's lock files live in: `%LOCALAPPDATA%Plinthlocks` through the shell's known-folder API on Windows
+/// (never an environment variable, the same way the driver folders are found), the platform's local data folder elsewhere. No model or
+/// library decides it, so the same file reached through two libraries still has one lock.
+fn lock_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let local = crate::nvml::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)?;
+        Some(local.join("Plinth").join("locks"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| Path::new(&h).join("Library").join("Application Support").join("Plinth").join("locks"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local").join("share")))
+            .map(|d| d.join("Plinth").join("locks"))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
+/// The lock file of one model file, found by the file's identity (not by its path or library): `<volume>-<file index>.lock` in
+/// [`lock_dir`]. The model file must exist: its identity is what a start and an upgrade agree on.
+fn open_lock_file(path: &Path) -> Result<File> {
+    let model = File::open(path).map_err(|e| {
+        // a program that keeps the file closed to everyone (an engine mapping it, another check reading it) also hides its identity;
+        // the sentence says what to do about it instead of showing the raw sharing violation
+        #[cfg(windows)]
+        if e.raw_os_error() == Some(32) {
+            return Error::Unsupported(format!(
+                "{} is open by another program (an engine that runs it, a download, or a check still reading it). Stop it first.",
+                path.display()
+            ));
+        }
+        Error::Io { path: path.to_path_buf(), source: e }
+    })?;
+    let Some(id) = file_identity(&model) else {
+        return Err(Error::Unsupported(format!(
+            "Plinth cannot read the volume and file number of {}, so it cannot lock it safely.",
+            path.display()
+        )));
+    };
+    let Some(dir) = lock_dir() else {
+        return Err(Error::Unsupported("Plinth cannot find this user's local app-data folder for its lock files.".into()));
+    };
     std::fs::create_dir_all(&dir).at(&dir)?;
-    let file = dir.join(format!("{}.lock", hex::encode(h.finalize())));
+    let file = dir.join(id.lock_name());
     OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&file).map_err(|e| Error::Io { path: file, source: e })
 }
 
 /// The shared lock a start holds from before its plan until the engine has stopped using the model (its whole run: a running engine
 /// keeps the file mapped, and the upgrade never patches a file in use). Refused while an upgrade or recovery of the file holds the
 /// exclusive lock, in this process or another.
-pub fn start_lock(lib: &Library, path: &Path) -> Result<FileLock> {
-    let f = open_lock_file(lib, path)?;
+pub fn start_lock(path: &Path) -> Result<FileLock> {
+    let f = open_lock_file(path)?;
     match f.try_lock_shared() {
         Ok(()) => Ok(FileLock { _file: f, kind: LockKind::Start }),
         Err(std::fs::TryLockError::WouldBlock) => Err(Error::Unsupported(format!(
@@ -653,8 +748,8 @@ pub fn start_lock(lib: &Library, path: &Path) -> Result<FileLock> {
 
 /// The exclusive lock an MTP upgrade (either route) or a recovery holds from before it checks the plan and downloads to the commit or
 /// the rollback. Refused while a start holds the file (loading or running it), in this process or another.
-pub fn maintenance_lock(lib: &Library, path: &Path) -> Result<FileLock> {
-    let f = open_lock_file(lib, path)?;
+pub fn maintenance_lock(path: &Path) -> Result<FileLock> {
+    let f = open_lock_file(path)?;
     match f.try_lock() {
         Ok(()) => Ok(FileLock { _file: f, kind: LockKind::Maintenance }),
         Err(std::fs::TryLockError::WouldBlock) => Err(Error::Unsupported(format!(
@@ -666,13 +761,13 @@ pub fn maintenance_lock(lib: &Library, path: &Path) -> Result<FileLock> {
 }
 
 /// The shared locks of every shard of `model`, taken in path order (two starts cannot deadlock) and released together.
-pub fn start_locks(lib: &Library, model: &ModelFiles) -> Result<Vec<FileLock>> {
+pub fn start_locks(model: &ModelFiles) -> Result<Vec<FileLock>> {
     let mut paths: Vec<PathBuf> = model.shards.clone();
     paths.sort();
     paths.dedup();
     let mut held = Vec::with_capacity(paths.len());
     for p in paths {
-        held.push(start_lock(lib, &p)?);
+        held.push(start_lock(&p)?);
     }
     Ok(held)
 }
@@ -784,7 +879,7 @@ pub(crate) fn upgrade_in(
     let _job = begin_job(path)?;
     // The cross-process exclusive lock of this file: from before the journal recovery, the plan check and the download to the commit
     // or the rollback. A start in this or another process (the app's gateway, a CLI run) is refused while it is held.
-    let _file_lock = maintenance_lock(lib, path)?;
+    let _file_lock = maintenance_lock(path)?;
     // A journal left by a crash of an earlier run: restore it first, so the file is the old shard again.
     let recovered = recover_locked(tiers, lib, path, budget.as_ref(), sink)?.is_some();
     if let Some(why) = in_use(path) {
@@ -1043,7 +1138,7 @@ pub(crate) fn recover_with_budget(
 ) -> Result<Option<Recovery>> {
     let _job = begin_job(path)?;
     // The cross-process exclusive lock: a start that is loading or running the file refuses the recovery, and the recovery refuses it.
-    let _file_lock = maintenance_lock(lib, path)?;
+    let _file_lock = maintenance_lock(path)?;
     recover_locked(tiers, lib, path, budget.as_ref(), sink)
 }
 

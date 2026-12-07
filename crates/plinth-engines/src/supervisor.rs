@@ -7,9 +7,10 @@
 //! * a watcher task per instance waits for the process and pushes [`EngineEvent`]s (started,
 //!   ready, crashed, stopped) to every subscriber, so a desktop app needs no polling.
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
@@ -18,7 +19,9 @@ use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::error::{Error, IoContext, Result};
+use crate::host::Gate;
 use crate::job::JobObject;
+use crate::mtp::FileLock;
 use crate::library::{utc_iso, Library};
 use crate::types::{EngineId, LaunchSpec};
 
@@ -101,11 +104,16 @@ impl StartOptions {
     }
 }
 
+/// The pause points a test can register (see [`Supervisor::gate`]): the model's locks are let go at `engine.exited`, after the
+/// process has exited and been reaped.
+type Gates = Arc<StdMutex<HashMap<&'static str, Arc<Gate>>>>;
+
 pub struct Supervisor {
     library: Library,
     http: reqwest::Client,
     current: Current,
     events: broadcast::Sender<EngineEvent>,
+    gates: Gates,
 }
 
 impl Supervisor {
@@ -116,7 +124,23 @@ impl Supervisor {
             .build()
             .expect("reqwest client");
         let (events, _) = broadcast::channel(64);
-        Self { library, http, current: Arc::new(Mutex::new(None)), events }
+        Self { library, http, current: Arc::new(Mutex::new(None)), events, gates: Default::default() }
+    }
+
+    /// Registers a pause point for the next engine exit. For tests; see [`Gate`].
+    #[doc(hidden)]
+    pub fn gate(&self, point: &'static str) -> Arc<Gate> {
+        let g = Gate::new();
+        self.gates.lock().unwrap_or_else(|p| p.into_inner()).insert(point, g.clone());
+        g
+    }
+
+    /// Where a test can stop the exit watcher (a no-op when no gate is registered for `point`).
+    async fn sync_point(gates: &Gates, point: &'static str) {
+        let g = gates.lock().unwrap_or_else(|p| p.into_inner()).remove(point);
+        if let Some(g) = g {
+            g.pass().await;
+        }
     }
 
     /// Receives every [`EngineEvent`] from now on. A slow receiver misses the oldest events
@@ -132,8 +156,11 @@ impl Supervisor {
     /// Starts the engine and waits until it is healthy. Fails if another instance is resident.
     ///
     /// `spec` may contain the [`RUN_DIR`](crate::types::RUN_DIR) placeholder and extra files; both
-    /// are resolved against the new run folder before the process starts.
-    pub async fn start(&self, spec: &LaunchSpec, opts: &StartOptions) -> Result<InstanceStatus> {
+    /// are resolved against the new run folder before the process starts. `locks` are the model's occupancy locks: the process
+    /// lifecycle owns them from the spawn on, and the exit watcher drops them only after the child (process tree) has exited and been
+    /// reaped, so a maintenance job cannot take the file while a dying engine still reads it. A start that fails before the spawn
+    /// drops them at once; one that fails after it stops the process it made.
+    pub async fn start(&self, spec: &LaunchSpec, opts: &StartOptions, locks: Vec<FileLock>) -> Result<InstanceStatus> {
         let (run_dir, started) = {
             let mut cur = self.current.lock().await;
             if let Some(inst) = cur.as_ref() {
@@ -147,6 +174,7 @@ impl Supervisor {
             write_run_files(&run_dir, &spec)?;
             let stdout = std::fs::File::create(run_dir.join("stdout.log")).at(run_dir.join("stdout.log"))?;
             let stderr = std::fs::File::create(run_dir.join("stderr.log")).at(run_dir.join("stderr.log"))?;
+            let job = JobObject::new().at(&run_dir)?;
             let mut cmd = Command::new(&spec.command);
             // An engine command that is not a program (a wrong interpreter path in the build) must fail the start, never wait on
             // a Windows message box: the box blocks `CreateProcessW` and, behind std's start lock, every other program start.
@@ -160,14 +188,18 @@ impl Supervisor {
                 .kill_on_drop(true);
             #[cfg(windows)]
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            let child = cmd.spawn().map_err(|e| Error::StartFailed {
+            let mut child = cmd.spawn().map_err(|e| Error::StartFailed {
                 reason: format!("could not start {}: {e}", spec.command.display()),
                 log_tail: String::new(),
             })?;
-            let job = JobObject::new().at(&run_dir)?;
             #[cfg(windows)]
             if let Some(h) = child.raw_handle() {
-                job.assign(h).at(&run_dir)?;
+                if let Err(e) = job.assign(h).at(&run_dir) {
+                    // The process exists and is not in the job: kill it, reap it, and only then let the locks go.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
             }
             let status = InstanceStatus {
                 id: run_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -180,7 +212,7 @@ impl Supervisor {
                 state: InstanceState::Starting,
             };
             let (kill_tx, kill_rx) = oneshot::channel();
-            let watcher = tokio::spawn(watch(self.current.clone(), self.events.clone(), status.id.clone(), child, kill_rx));
+            let watcher = tokio::spawn(watch(self.current.clone(), self.events.clone(), status.id.clone(), child, kill_rx, locks, self.gates.clone()));
             *cur = Some(Instance { status: status.clone(), job, kill: Some(kill_tx), watcher });
             (run_dir, status)
         };
@@ -297,23 +329,38 @@ pub(crate) fn log_tail_text(path: &Path, max_bytes: u64) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// Waits for the child to end. If nobody asked it to stop, records the crash and pushes the event.
-async fn watch(current: Current, events: broadcast::Sender<EngineEvent>, id: String, mut child: Child, kill: oneshot::Receiver<()>) {
+/// Waits for the child to end. If nobody asked it to stop, records the crash and pushes the event. It owns the model's occupancy
+/// locks and drops them only after `wait()` returned - after a requested stop, a crash, or an exit during start-up - so the locks
+/// live exactly as long as the process (the job object takes the tree down with it).
+async fn watch(
+    current: Current,
+    events: broadcast::Sender<EngineEvent>,
+    id: String,
+    mut child: Child,
+    kill: oneshot::Receiver<()>,
+    locks: Vec<FileLock>,
+    gates: Gates,
+) {
     let code = tokio::select! {
-        r = child.wait() => r.ok().and_then(|s| s.code()),
+        r = child.wait() => Some(r.ok().and_then(|s| s.code())),
         _ = kill => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            return; // a requested stop; `stop()` reports it
+            None // a requested stop; `stop()` reports it
         }
     };
-    let mut cur = current.lock().await;
-    if let Some(inst) = cur.as_mut() {
-        if inst.status.id == id && matches!(inst.status.state, InstanceState::Starting | InstanceState::Ready) {
-            inst.status.state = InstanceState::Crashed { exit_code: code, log_tail: log_tail(&inst.status.run_dir, 40) };
-            let _ = events.send(EngineEvent::Crashed { status: inst.status.clone() });
+    if let Some(code) = code {
+        let mut cur = current.lock().await;
+        if let Some(inst) = cur.as_mut() {
+            if inst.status.id == id && matches!(inst.status.state, InstanceState::Starting | InstanceState::Ready) {
+                inst.status.state = InstanceState::Crashed { exit_code: code, log_tail: log_tail(&inst.status.run_dir, 40) };
+                let _ = events.send(EngineEvent::Crashed { status: inst.status.clone() });
+            }
         }
     }
+    // The process (tree) has exited and been reaped: only now may the model's locks be let go. The test pause sits exactly here.
+    Supervisor::sync_point(&gates, "engine.exited").await;
+    drop(locks);
 }
 fn write_run_files(run_dir: &Path, spec: &LaunchSpec) -> Result<()> {
     for f in &spec.files {

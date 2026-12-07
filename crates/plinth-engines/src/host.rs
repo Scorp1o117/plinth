@@ -32,10 +32,6 @@ pub struct EngineHost {
     last_switch: std::sync::Mutex<Option<Restart>>,
     /// The model that is loaded now, cleared when it stops or crashes.
     running: Arc<std::sync::Mutex<Option<RunInfo>>>,
-    /// The shared occupancy locks of the loaded model's files (one per shard, see `crate::mtp::start_lock`), held for the whole run
-    /// and tagged with the instance that owns them: while they are here an MTP upgrade or recovery of one of those files is refused,
-    /// in this process and in the CLI.
-    start_locks: Arc<std::sync::Mutex<Option<(String, Vec<crate::mtp::FileLock>)>>>,
     /// Serializes everything that starts, switches or stops the instance (and an engine update that stops it).
     /// One operation at a time: a stop cannot land in the middle of a start, and two starts cannot stop each other's
     /// half-started instance. Held across the whole operation, including the wait for the model to become ready.
@@ -60,7 +56,7 @@ pub struct Gate {
 }
 
 impl Gate {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self { reached: tokio::sync::Semaphore::new(0), go: tokio::sync::Semaphore::new(0) })
     }
 
@@ -74,7 +70,7 @@ impl Gate {
         self.go.add_permits(1);
     }
 
-    async fn pass(&self) {
+    pub(crate) async fn pass(&self) {
         self.reached.add_permits(1);
         self.go.acquire().await.expect("gate closed").forget();
     }
@@ -202,19 +198,11 @@ impl EngineHost {
         gateway.set_metrics(Some(metrics.clone()));
         let m = metrics.clone();
         let running: Arc<std::sync::Mutex<Option<RunInfo>>> = Arc::new(std::sync::Mutex::new(None));
-        let start_locks: Arc<std::sync::Mutex<Option<(String, Vec<crate::mtp::FileLock>)>>> = Arc::new(std::sync::Mutex::new(None));
         let running_ev = running.clone();
-        let locks_ev = start_locks.clone();
-        let clear_running = move |port: u16, instance: &str| {
+        let clear_running = move |port: u16| {
             let mut r = running_ev.lock().unwrap();
             if r.as_ref().is_some_and(|i| i.port == port) {
                 *r = None;
-            }
-            // the instance that held the files is gone: an upgrade may go ahead (an older instance's late event cannot clear the
-            // locks of the model that replaced it: they are tagged with that instance's id)
-            let mut l = locks_ev.lock().unwrap();
-            if l.as_ref().is_some_and(|(id, _)| id == instance) {
-                *l = None;
             }
         };
         tokio::spawn(async move {
@@ -224,7 +212,7 @@ impl EngineHost {
                     EngineEvent::Ready { .. } => m.engine_ready(),
                     EngineEvent::Crashed { status } => {
                         backend.clear_if_port(status.port);
-                        clear_running(status.port, &status.id);
+                        clear_running(status.port);
                         let code = match &status.state {
                             crate::supervisor::InstanceState::Crashed { exit_code, .. } => *exit_code,
                             _ => None,
@@ -232,7 +220,7 @@ impl EngineHost {
                         m.engine_error(format!("the engine exited (exit code {})", code.map_or("unknown".to_string(), |c| c.to_string())));
                     }
                     EngineEvent::Stopped { status } => {
-                        clear_running(status.port, &status.id);
+                        clear_running(status.port);
                         m.engine_stopped()
                     }
                 }
@@ -245,7 +233,6 @@ impl EngineHost {
             metrics,
             last_switch: std::sync::Mutex::new(None),
             running,
-            start_locks,
             op: tokio::sync::Mutex::new(()),
             gates: Default::default(),
             free_ram_override: Default::default(),
@@ -415,11 +402,12 @@ impl EngineHost {
         conversions: Conversions,
         approved: Option<&InputIdentity>,
     ) -> Result<RunReport> {
-        // Occupancy: a shared lock per shard, taken before the plan and held for the whole run (a running engine keeps its files
-        // mapped, and Plinth never upgrades a file in use). The lock is a file under the library, so the app's gateway and a CLI in
-        // another process refuse each other's starts and upgrades; the in-process check below adds the friendlier message and
-        // catches a journal still waiting to be replayed.
-        let start_locks = crate::mtp::start_locks(&self.library, model)?;
+        // Occupancy: a shared lock per shard, taken before the plan and handed to the supervisor with the spawn, so the process
+        // lifecycle owns it until the engine has exited (a running engine keeps its files mapped, and Plinth never upgrades a file in
+        // use). The lock file is found by the file's identity in the user's local data folder, so the app's gateway and a CLI in
+        // another process - even in another library - refuse each other's starts and upgrades; the in-process check below adds the
+        // friendlier message and catches a journal still waiting to be replayed.
+        let mut start_locks = Some(crate::mtp::start_locks(model)?);
         if let Some(why) = crate::mtp::start_refusal(model) {
             return Err(crate::error::Error::Unsupported(why));
         }
@@ -469,15 +457,19 @@ impl EngineHost {
 
         self.gateway.set_backend(None);
         *self.running.lock().unwrap() = None;
-        // The resident instance is about to go: its start locks go with it, so a failed start below cannot leave them held.
-        *self.start_locks.lock().unwrap() = None;
         let _ = self.supervisor.stop().await;
         let mut started = None;
         let model_file = model.shards.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| model.name.clone());
         for attempt in 0..2 {
             // the progress estimate of the loading bar is worked out from how long loads of this file took before
             self.metrics.set_load_hint(&model_file, model.total_bytes);
-            let tried = match self.supervisor.start(&spec, start).await {
+            // The first attempt takes the locks held since before the plan; a retry takes them again (the failed attempt's locks are
+            // already with its exit watcher, and shared locks do not exclude each other).
+            let locks = match start_locks.take() {
+                Some(l) => l,
+                None => crate::mtp::start_locks(model)?,
+            };
+            let tried = match self.supervisor.start(&spec, start, locks).await {
                 Ok(s) => match blocking(|| adapter.warm_up(&spec, start.ready_timeout)) {
                     Ok(()) => Ok(s),
                     Err(e) => {
@@ -508,7 +500,12 @@ impl EngineHost {
             }
         }
         let status = started.ok_or_else(|| crate::error::Error::StartFailed { reason: "the engine was not started".into(), log_tail: String::new() })?;
-        self.gateway.set_access_log(Some(&status.run_dir.join("access.jsonl")))?;
+        // The engine is running now. A failure here (the access log cannot be opened) must stop it, not leave it running: the stop
+        // reaps the process, and its exit watcher then lets go of the model's locks.
+        if let Err(e) = self.gateway.set_access_log(Some(&status.run_dir.join("access.jsonl"))) {
+            let _ = self.supervisor.stop().await;
+            return Err(e);
+        }
         let native = gateway::probe_native_messages(spec.endpoint.port).await;
         self.gateway.set_backend(Some(ActiveBackend {
             port: spec.endpoint.port,
@@ -532,8 +529,6 @@ impl EngineHost {
             ready_ms: crate::metrics::now_ms(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1,
         });
-        // The start succeeded: the model keeps the library's locks until that instance stops (or the next switch replaces it).
-        *self.start_locks.lock().unwrap() = Some((status.id.clone(), start_locks));
         // a model that just became ready has not been idle yet
         self.gateway.touch_activity();
         self.sync_point("switch.started").await;
@@ -699,7 +694,6 @@ impl EngineHost {
     async fn stop_locked(&self) -> Result<InstanceStatus> {
         self.gateway.set_backend(None);
         *self.running.lock().unwrap() = None;
-        *self.start_locks.lock().unwrap() = None;
         self.supervisor.stop().await
     }
 
