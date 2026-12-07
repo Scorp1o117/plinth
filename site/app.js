@@ -1,0 +1,905 @@
+/* Plinth Official Website — Interactive Controller
+ * Zero dependencies, zero external network calls, zero telemetry.
+ */
+
+const COPY_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<rect x="9" y="9" width="13" height="13" rx="2"/>' +
+  '<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>' +
+  "</svg>";
+
+const CHECK_SVG =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<polyline points="20 6 9 17 4 12"/>' +
+  "</svg>";
+
+const I18N = {
+  zh: {
+    pageTitle: "Plinth — Windows 本地大模型一站式推理平台",
+    pageDesc: "Plinth 是面向 Windows x64 的开源本地大模型推理平台（Rust + Tauri），选定 Hugging Face 模型后自动判断硬件兼容性、匹配推理引擎、校验下载并提供固定本机地址 127.0.0.1:17870/v1",
+    skip: "跳到正文",
+    themeLabel: "切换深色或浅色主题",
+    "nav.workflow": "工作流",
+    "nav.interface": "界面预览",
+    "nav.engines": "推理引擎",
+    "nav.cli": "命令行",
+    "nav.requirements": "系统要求",
+
+    "hero.slabHeadline": "本地大模型的一站式底座",
+    "hero.ctaPrimary": "即将发布 · 查看 Releases",
+    "hero.ctaNote": "v0.1.0 正在最终独立评审中，当前 v0.1.0-rc.5 仅用于自更新测试",
+    "hero.badgeSoon": "即将发布 · v0.1.0",
+    "hero.badgeZero": "零遥测 · 纯本地",
+    "hero.title": "选好模型，交给 Plinth",
+    "hero.lead": "在 Windows 上挑选任意 Hugging Face 模型，Plinth 仅读取文件头就能判断这台电脑能不能跑、推荐合适量化并自动匹配推理引擎，随后断点续传校验下载、一键启动，并把稳定的本机接口统一交给所有聊天软件与编程 Agent",
+    "hero.apiLabel": "统一本机地址",
+    "hero.ctaStar": "查看源码 / Star",
+    "hero.ctaIssues": "反馈与建议",
+
+    "common.copy": "复制地址",
+    "common.copied": "已复制",
+    "common.copyCmd": "复制命令",
+    "toast.apiCopied": "已复制统一接口地址 http://127.0.0.1:17870/v1",
+    "toast.cmdCopied": "已复制命令到剪贴板",
+    "toast.copyFailed": "浏览器限制自动复制，请手动选中文本复制",
+
+    "workflow.title": "从挑模型到接入应用，四步走通",
+    "workflow.desc": "不用先下载几十 GB 试错，也不必手动拼接引擎参数与端口",
+    "workflow.s1.badge": "01 硬件预判",
+    "workflow.s1.title": "先算显存，再决定下不下",
+    "workflow.s1.body": "直接读取 Hugging Face 仓库的 GGUF / safetensors 文件头，结合本机显存、内存与磁盘空间给出流畅、较慢或放不下的结论",
+    "workflow.s1.meta": "仅读文件头",
+    "workflow.s1.meta2": "不浪费流量",
+    "workflow.s2.badge": "02 匹配引擎",
+    "workflow.s2.title": "自动挑选引擎与量化档位",
+    "workflow.s2.body": "根据模型架构与本机硬件自动选择合适引擎与量化文件，引擎按需下载且不随安装包捆绑，更新前先跑启动冒烟测试",
+    "workflow.s2.meta": "4 套引擎",
+    "workflow.s2.meta2": "支持一键回滚",
+    "workflow.s3.badge": "03 校验下载",
+    "workflow.s3.title": "断点续传与硬链接去重",
+    "workflow.s3.body": "下载全程 SHA-256 校验，损坏文件自动隔离，已存在的本地模型文件夹可直接按内容寻址硬链接导入，不重复占空间",
+    "workflow.s3.meta2": "磁盘预算守护",
+    "workflow.s4.badge": "04 统一接口",
+    "workflow.s4.title": "换模型不改端口，直接接入",
+    "workflow.s4.body": "固定在 127.0.0.1:17870/v1 提供 OpenAI 与 Anthropic Messages 接口，直接对接 Cherry Studio、Chatbox、VS Code 与 Claude Code",
+    "workflow.s4.meta2": "可选局域网密钥",
+
+    "gallery.title": "桌面端真实界面一览",
+    "gallery.desc": "切换上方语言或明暗主题，下方真机截图也会同步切换",
+    "gallery.tabs.studio": "工作台",
+    "gallery.tabs.monitor": "实时监控",
+    "gallery.tabs.tuning": "显存预估与参数",
+    "gallery.tabs.bench": "内建测速",
+    "gallery.liveBadge": "真实后端截图",
+
+    "engines.title": "四套推理引擎，按需下载与一键更新",
+    "engines.desc": "点击下方任意引擎卡片查看适用范围、文件格式与真实校验状态",
+    "engines.llama.badge": "主力引擎",
+    "engines.llama.short": "通用 GGUF 引擎，直接读取文件，覆盖绝大多数热门开源模型",
+    "engines.strata.badge": "原生包",
+    "engines.strata.short": "面向 Qwen4-35B-A3B 的原生格式推理引擎，转换需用户显式确认",
+    "engines.polystrata.badge": "实验功能",
+    "engines.polystrata.short": "面向 Qwen4-35B-A3B 的双分片直读引擎，启动需至少 12 GB 空闲内存",
+    "engines.basalt.badge": "实验功能",
+    "engines.basalt.short": "默认隐藏于设置中，固定官方 v0.7.1 并支持 Qwen4 MTP 草稿模型",
+    "engines.spec.format": "文件格式",
+    "engines.spec.scope": "模型范围",
+    "engines.spec.update": "更新保护",
+    "engines.spec.status": "当前状态",
+    "engines.note": "所有推理引擎均按需下载并校验官方 SHA-256，不随安装包分发；若新版本要求重新转换已生成文件，Plinth 会提前告知耗时与磁盘占用，绝不擅自后台转换",
+
+    "features.title": "为日常顺手与工程可控而打磨",
+    "features.desc": "原生 Tauri 2 + Rust 架构，无冗余框架，所有状态透明可查",
+    "features.f1.badge": "新手引导",
+    "features.f1.title": "8 步开箱向导",
+    "features.f1.body": "首次打开自动扫描本机显卡与内存，按档位推荐入门模型，一路带你下载、试聊并把接口填进 Cherry Studio、VS Code 或 Claude Code",
+    "features.f1.meta": "随时暂停与跳过",
+    "features.f2.badge": "实时监控",
+    "features.f2.title": "性能、显存与测速面板",
+    "features.f2.body": "通过 NVML 每秒采样显卡显存、内存与 GPU 利用率，同步记录预填充速度、解码 tok/s、首字延迟与历史请求曲线，支持一键跑内建测速",
+    "features.f2.meta": "历史记录可导出",
+    "features.f3.badge": "安全更新",
+    "features.f3.title": "引擎一键更新 + 应用自更新",
+    "features.f3.body": "四套引擎都可检查更新并先做启动测试，失败自动保留旧版，随时可回滚；应用本体内建签名验证的自动更新通道",
+    "features.f3.meta": "启动冒烟验证",
+    "features.f4.badge": "内容寻址",
+    "features.f4.title": "文件指纹去重与多套配置",
+    "features.f4.body": "同一份权重只存一次，其余位置通过硬链接指向，避免磁盘重复占用；每个模型都可保存多组上下文长度、层数与 KV 缓存配置并按需自动加载",
+    "features.f4.meta": "支持模型自动加载",
+    "features.f5.badge": "局域网访问",
+    "features.f5.title": "可选局域网共享，密钥托管",
+    "features.f5.body": "默认仅监听本机 127.0.0.1，打开局域网访问后启用独立访问密钥保护；Hugging Face Token 与网关密钥统一存入 Windows 凭据管理器，不写明文",
+    "features.f5.meta": "默认关闭远程",
+    "features.f6.badge": "中英双语",
+    "features.f6.title": "简中 / English 与零遥测",
+    "features.f6.body": "桌面界面完整支持简体中文与英文即时切换，明暗主题自适应；问题反馈附带脱敏预览，全程零埋点、零统计、不上传隐私",
+    "features.f6.meta": "简中 / English",
+
+    "cli.title": "随包附带 plinth.exe，专为 Agent 与脚本打造",
+    "cli.desc": "与应用共用同一份模型库与端口设置，每条命令均支持 --json、稳定退出码与无交互执行",
+    "cli.tabs.probe": "探测硬件与模型",
+    "cli.tabs.download": "预检与下载",
+    "cli.tabs.run": "启动与调用",
+    "cli.tabs.bench": "测速与采样",
+    "cli.tabs.status": "状态与停止",
+    "cli.docLink": "完整 CLI 契约",
+    "cli.c2": "无交互 stdin 提示",
+    "cli.c3": "稳定退出码 0/1/2/3/4/5/6/64",
+    "cli.c5": "内附 skills/plinth-cli 技能说明",
+
+    "limits.title": "系统要求与现阶段坦诚说明",
+    "limits.desc": "我们把边界和已知限制写在前面，方便你评估是否适合自己的设备",
+    "limits.l1.badge": "平台与显卡",
+    "limits.l1.title": "仅支持 Windows x64，推荐 NVIDIA CUDA 显卡",
+    "limits.l1.body": "目前只提供 Windows 10 / 11 x64 版本，暂无 macOS 或 Linux 构建；安装包为每用户目录安装，无需管理员权限，推荐使用 NVIDIA 显卡（CUDA）以获得最佳速度",
+    "limits.l1.meta": "每用户安装 · 免管理员",
+    "limits.l2.badge": "实验功能",
+    "limits.l2.title": "Basalt 与 PolyStrata 为实验引擎",
+    "limits.l2.body": "llama.cpp 为通用主力引擎；Strata、PolyStrata 与 Basalt 当前仅针对 Qwen4-35B-A3B（SC117 文件集）并在单台 RTX 5070 Ti 16 GB 机器上验证，Basalt 默认隐藏需在设置中开启",
+    "limits.l2.meta": "不兼容组合会直接拒绝",
+    "limits.l3.badge": "SmartScreen 提示",
+    "limits.l3.title": "0.1.0 安装包暂未购买 Windows 代码签名",
+    "limits.l3.body": "首次运行安装包时 Windows SmartScreen 会弹出保护提示，请先对照 Releases 页面核对 SHA-256 哈希，确认一致后点击「更多信息 → 仍要运行」继续安装（应用自更新已具备独立签名保护）",
+    "limits.l3.meta": "建议先核对 SHA-256",
+    "limits.l4.badge": "版本与协议",
+    "limits.l4.title": "v0.1.0 评审收尾中，Apache-2.0 开源",
+    "limits.l4.body": "正式版 0.1.0 正在进行最终独立评审，尚未开放面向用户的安装包（v0.1.0-rc.5 仅为自更新流程测试包）；全部源码已在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
+    "limits.l4.meta": "欢迎 Star 与反馈",
+
+    "cta.badge": "v0.1.0 即将发布",
+    "cta.title": "关注 Plinth 0.1.0 发布动态，或直接参与反馈",
+    "cta.desc": "点亮仓库 Star 即可第一时间跟进正式安装包上线，遇到兼容或使用问题也欢迎在 Issues 里告诉我们",
+    "cta.releases": "Releases（即将发布）",
+    "cta.star": "GitHub Star",
+    "cta.issues": "提交问题 / 建议",
+
+    "footer.meta": "Apache-2.0 开源协议 · Resource Han Rounded（SIL OFL 1.1）· 纯静态零遥测",
+    "footer.issues": "问题反馈",
+    "footer.notes": "0.1.0 发布说明",
+    "footer.cli": "Agent CLI 文档"
+  },
+  en: {
+    pageTitle: "Plinth — One Base for Every Local Engine on Windows",
+    pageDesc: "Plinth is an open-source Windows x64 desktop app and agent-ready CLI for running local LLMs. Check hardware fit from headers, match engines, download with SHA-256 verification, and serve 127.0.0.1:17870/v1.",
+    skip: "Skip to content",
+    themeLabel: "Toggle light or dark theme",
+    "nav.workflow": "Workflow",
+    "nav.interface": "Interface",
+    "nav.engines": "Engines",
+    "nav.cli": "Agent CLI",
+    "nav.requirements": "Requirements",
+
+    "hero.slabHeadline": "one base for every local engine.",
+    "hero.ctaPrimary": "Coming soon · Releases",
+    "hero.ctaNote": "v0.1.0 is in final independent review. v0.1.0-rc.5 is an auto-update test build only.",
+    "hero.badgeSoon": "Coming soon · v0.1.0",
+    "hero.badgeZero": "Zero Telemetry · Local",
+    "hero.title": "pick a model. plinth runs it.",
+    "hero.lead": "Pick any Hugging Face model on Windows. Plinth inspects file headers to judge hardware fit before downloading, selects an engine, verifies every byte by SHA-256, and serves one fixed local API for all your chat apps and coding agents.",
+    "hero.apiLabel": "Fixed local endpoint",
+    "hero.ctaStar": "Source & Star",
+    "hero.ctaIssues": "Issues & Feedback",
+
+    "common.copy": "Copy URL",
+    "common.copied": "Copied",
+    "common.copyCmd": "Copy command",
+    "toast.apiCopied": "Copied http://127.0.0.1:17870/v1",
+    "toast.cmdCopied": "Command copied to clipboard",
+    "toast.copyFailed": "Clipboard blocked by browser. Copy the text manually.",
+
+    "workflow.title": "from hugging face to local api.",
+    "workflow.desc": "No guessing VRAM limits, no downloading 30 GB only to hit OOM, and no juggling engine ports.",
+    "workflow.s1.badge": "01 FIT CHECK",
+    "workflow.s1.title": "Judge fit from headers first",
+    "workflow.s1.body": "Reads GGUF and safetensors headers directly to estimate VRAM, RAM, and context fit against your GPU before downloading a single weight file.",
+    "workflow.s1.meta": "Header-only probe",
+    "workflow.s1.meta2": "Zero wasted bandwidth",
+    "workflow.s2.badge": "02 ENGINE MATCH",
+    "workflow.s2.title": "Match engine & quantization",
+    "workflow.s2.body": "Selects the right engine and quant build for your hardware. Engines download on demand, pass a startup smoke test before updates, and roll back cleanly.",
+    "workflow.s2.meta": "4 engines",
+    "workflow.s2.meta2": "Safe rollback",
+    "workflow.s3.badge": "03 VERIFIED STORE",
+    "workflow.s3.title": "Resumable fetch & hardlink dedup",
+    "workflow.s3.body": "Every download is resumable and SHA-256 verified with quarantine on corruption. Existing local folders import via content-addressed hardlinks without copying.",
+    "workflow.s3.meta2": "Disk budget guards",
+    "workflow.s4.badge": "04 FIXED API",
+    "workflow.s4.title": "One stable local address",
+    "workflow.s4.body": "Serves OpenAI-compatible and Anthropic Messages endpoints at 127.0.0.1:17870/v1. Switch models freely without reconfiguring Cherry Studio, VS Code, or Claude Code.",
+    "workflow.s4.meta2": "Optional LAN key",
+
+    "gallery.title": "inside the desktop app.",
+    "gallery.desc": "Real Windows desktop captures. Toggle language or light/dark theme above to switch screenshots live.",
+    "gallery.tabs.studio": "Studio",
+    "gallery.tabs.monitor": "Live Monitor",
+    "gallery.tabs.tuning": "VRAM & Tuning",
+    "gallery.tabs.bench": "Benchmark",
+    "gallery.liveBadge": "Real backend capture",
+
+    "engines.title": "four engines, on demand.",
+    "engines.desc": "Select any engine below to inspect its file format, verified scope, and update guarantees.",
+    "engines.llama.badge": "STABLE",
+    "engines.llama.short": "General GGUF engine reading files directly for most popular open models.",
+    "engines.strata.badge": "NATIVE",
+    "engines.strata.short": "Native pack engine for Qwen4-35B-A3B with explicit user-confirmed conversion.",
+    "engines.polystrata.badge": "EXPERIMENTAL",
+    "engines.polystrata.short": "Dual-shard direct engine for Qwen4-35B-A3B requiring at least 12 GB free RAM.",
+    "engines.basalt.badge": "EXPERIMENTAL",
+    "engines.basalt.short": "Hidden by default in Settings. Pins official v0.7.1 with Qwen4 MTP draft support.",
+    "engines.spec.format": "Format",
+    "engines.spec.scope": "Model scope",
+    "engines.spec.update": "Update safety",
+    "engines.spec.status": "Status",
+    "engines.note": "All engines download on demand with official SHA-256 verification and are never bundled. If a new build requires reconverting existing packs, Plinth reports disk and time cost up front and never converts automatically.",
+
+    "features.title": "built for daily use and control.",
+    "features.desc": "Native Rust and Tauri 2 desktop architecture with no heavy front-end framework and transparent local state.",
+    "features.f1.badge": "ONBOARDING",
+    "features.f1.title": "8-step guided setup",
+    "features.f1.body": "Scans your GPU and RAM on first launch, recommends starter tiers for your PC, tests chat live, and gives copy-paste setup steps for popular clients.",
+    "features.f1.meta": "Pause or skip anytime",
+    "features.f2.badge": "TELEMETRY",
+    "features.f2.title": "Live monitor & built-in benchmark",
+    "features.f2.body": "Samples NVML VRAM, system RAM, and GPU load every second alongside live prefill/decode tok/s, TTFT, request history, and one-click speed benchmarks.",
+    "features.f2.meta": "Exportable history",
+    "features.f3.badge": "UPDATES",
+    "features.f3.title": "Safe engine updates & self-updater",
+    "features.f3.body": "All four engines update in one click with a startup smoke test before switching and instant rollback. The desktop app ships a separately signed self-updater.",
+    "features.f3.meta": "Smoke-tested switch",
+    "features.f4.badge": "STORAGE",
+    "features.f4.title": "Content-addressed store & profiles",
+    "features.f4.body": "Identical blobs are stored once by SHA-256 and shared via hardlinks. Save multiple context, offload, and KV-cache profiles per model with optional auto-load.",
+    "features.f4.meta": "Auto-load ready",
+    "features.f5.badge": "SECURITY",
+    "features.f5.title": "Optional LAN access with keys",
+    "features.f5.body": "Loopback-only by default. Enabling LAN mode adds access-key protection while storing HF tokens and keys in Windows Credential Manager rather than plain files.",
+    "features.f5.meta": "Remote off by default",
+    "features.f6.badge": "BILINGUAL",
+    "features.f6.title": "English / Chinese & zero telemetry",
+    "features.f6.body": "Full Simplified Chinese and English UI with light and dark Basalt Period themes. Issue reports redact secrets with a preview first. Zero analytics or tracking.",
+    "features.f6.meta": "EN / 简体中文",
+
+    "cli.title": "command line for agents.",
+    "cli.desc": "plinth.exe ships beside the desktop app, sharing your library and port with --json output and deterministic exit codes.",
+    "cli.tabs.probe": "Probe HW & Hub",
+    "cli.tabs.download": "Dry-Run & Fetch",
+    "cli.tabs.run": "Run & Query API",
+    "cli.tabs.bench": "Bench & Metrics",
+    "cli.tabs.status": "Status & Stop",
+    "cli.docLink": "Full CLI contract",
+    "cli.c2": "Zero stdin prompts",
+    "cli.c3": "Stable exit codes 0/1/2/3/4/5/6/64",
+    "cli.c5": "Ships with skills/plinth-cli",
+
+    "limits.title": "requirements & honest notes.",
+    "limits.desc": "Clear boundaries up front so you know exactly what 0.1.0 supports today.",
+    "limits.l1.badge": "PLATFORM",
+    "limits.l1.title": "Windows x64 only, NVIDIA CUDA recommended",
+    "limits.l1.body": "Currently supports Windows 10 and 11 x64 only (no macOS or Linux build). Per-user NSIS installation requires no administrator rights. An NVIDIA CUDA GPU is recommended.",
+    "limits.l1.meta": "Per-user install · No admin",
+    "limits.l2.badge": "EXPERIMENTAL",
+    "limits.l2.title": "Basalt & PolyStrata are experimental",
+    "limits.l2.body": "llama.cpp is the main general engine. Strata, PolyStrata, and Basalt currently target Qwen4-35B-A3B (SC117 file set) verified on one RTX 5070 Ti 16 GB PC. Basalt stays hidden until enabled in Settings.",
+    "limits.l2.meta": "Refuses unsupported models",
+    "limits.l3.badge": "SMARTSCREEN",
+    "limits.l3.title": "0.1.0 installer is not code-signed yet",
+    "limits.l3.body": "Because the 0.1.0 installer lacks an Authenticode certificate, Windows SmartScreen will show a warning on first run. Verify the SHA-256 hash on the Release page, then choose More info -> Run anyway. App self-updates carry a separate updater signature.",
+    "limits.l3.meta": "Verify SHA-256 first",
+    "limits.l4.badge": "STATUS & LICENSE",
+    "limits.l4.title": "v0.1.0 in final review, Apache-2.0 open source",
+    "limits.l4.body": "0.1.0 is undergoing final independent review and has no public end-user installer yet (v0.1.0-rc.5 is an internal auto-update test build). Full source is open under Apache-2.0 on GitHub.",
+    "limits.l4.meta": "Star or open an issue",
+
+    "cta.badge": "v0.1.0 coming soon",
+    "cta.title": "follow the 0.1.0 release or share feedback.",
+    "cta.desc": "Star the repository to catch the first public installer, or open an issue if you hit a hardware or model edge case.",
+    "cta.releases": "Releases (Coming soon)",
+    "cta.star": "Star on GitHub",
+    "cta.issues": "Open an Issue",
+
+    "footer.meta": "Apache-2.0 License · Resource Han Rounded (SIL OFL 1.1) · Pure static, zero telemetry",
+    "footer.issues": "Issues",
+    "footer.notes": "0.1.0 Release Notes",
+    "footer.cli": "Agent CLI Docs"
+  }
+};
+
+const GALLERY_DATA = {
+  studio: {
+    images: {
+      zh: { light: "./assets/screenshots/workspace-zh-light.png", dark: "./assets/screenshots/workspace-zh-dark.png" },
+      en: { light: "./assets/screenshots/workspace-en-light.png", dark: "./assets/screenshots/workspace-zh-dark.png" }
+    },
+    meta: "RTX 5070 Ti · llama.cpp · :17870",
+    zh: {
+      title: "工作台 · 一眼看清运行状态与接口地址",
+      desc: "玄武岩主卡集中呈现当前模型、显存占用、实时生成速度与停止/对话入口，下方一键复制固定网关地址",
+      alt: "Plinth 桌面端工作台界面，显示运行中的 Qwen3-0.6B 模型、实时生成速度与统一本机接口地址"
+    },
+    en: {
+      title: "Studio · Live status, speed, and fixed API in one view",
+      desc: "The signature basalt slab surfaces the active model, VRAM usage, generation speed, and controls, paired with a one-click local endpoint copy bar.",
+      alt: "Plinth desktop Studio view showing Qwen3-0.6B running on llama.cpp with live VRAM metrics and fixed 127.0.0.1:17870/v1 endpoint"
+    }
+  },
+  monitor: {
+    images: {
+      zh: { light: "./assets/screenshots/monitor-zh-light.png", dark: "./assets/screenshots/monitor-zh-dark.png" },
+      en: { light: "./assets/screenshots/monitor-en-light.png", dark: "./assets/screenshots/monitor-zh-dark.png" }
+    },
+    meta: "NVML 1 Hz · 332–497 tok/s · Context Telemetry",
+    zh: {
+      title: "实时监控 · 速度、上下文与显卡占用一目了然",
+      desc: "每秒通过 NVML 采样显存、内存与 GPU 利用率，实时追踪当前请求生成速度与上下文窗口占用比例",
+      alt: "Plinth 实时监控界面，显示 llama.cpp 推理速度、上下文占用以及 NVML 显存与显卡利用率数据"
+    },
+    en: {
+      title: "Live Monitor · Throughput, context window, and NVML metrics",
+      desc: "Tracks prefill/generation tok/s, time to first token, context window usage, and real-time GPU VRAM, RAM, and utilization.",
+      alt: "Plinth Live Monitor screen displaying tok/s speed metrics, context window bar, and NVML GPU VRAM utilization"
+    }
+  },
+  tuning: {
+    images: {
+      zh: { light: "./assets/screenshots/tuning-light.png", dark: "./assets/screenshots/tuning-dark.png" },
+      en: { light: "./assets/screenshots/tuning-light.png", dark: "./assets/screenshots/tuning-dark.png" }
+    },
+    meta: "Profiles · KV Cache · Flash Attention · Live CLI",
+    zh: {
+      title: "显存预估与参数 · 保存配置并预览真实启动命令",
+      desc: "调整上下文长度、显卡层数、KV 缓存精度与 Flash Attention 时实时重算显存拆分，并在右侧透明展示实际执行的引擎命令",
+      alt: "Plinth 运行选项与显存预估界面，展示参数滑块、显存拆分条和实时启动命令预览"
+    },
+    en: {
+      title: "VRAM Estimate & Tuning · Saved profiles and transparent launch args",
+      desc: "Adjust context length, GPU layers, KV cache precision, and Flash Attention with live VRAM breakdown and the exact engine command line.",
+      alt: "Plinth tuning view showing saved profiles, context and GPU layer sliders, VRAM estimate breakdown, and launch command preview"
+    }
+  },
+  bench: {
+    images: {
+      zh: { light: "./assets/screenshots/bench-light.png", dark: "./assets/screenshots/bench-dark.png" },
+      en: { light: "./assets/screenshots/bench-light.png", dark: "./assets/screenshots/bench-dark.png" }
+    },
+    meta: "Prefill 18509 tok/s · Decode 526 tok/s · TTFT 29 ms",
+    zh: {
+      title: "内建测速与硬件总览 · 同机横向对比不同引擎与配置",
+      desc: "环形图直观呈现显存与内存分配及去重节省空间，一键测出预填充、解码速度与首字延迟，方便对比不同引擎和参数组合",
+      alt: "Plinth 内建测速与硬件总览界面，包含显存与内存环形图、去重统计和测速结果"
+    },
+    en: {
+      title: "Built-in Benchmark · Compare engines and configs side by side",
+      desc: "Inspect VRAM and RAM ring breakdowns, content-addressed deduplication savings, and repeatable prefill, decode, and TTFT benchmarks.",
+      alt: "Plinth workspace benchmark view showing VRAM and memory ring charts, deduplication stats, and prefill/decode speed results"
+    }
+  }
+};
+
+const ENGINE_DATA = {
+  llama: {
+    name: "llama.cpp",
+    badgeClass: "pill-badge--sage",
+    zh: {
+      badge: "主力引擎",
+      desc: "Plinth 的默认主力推理引擎，直接加载标准 GGUF 模型文件，无需格式转换，适合从 0.5B 到 30B+ 的主流开源对话、代码与视觉模型，支持一键检查更新、启动前冒烟验证与随时回退上一版本",
+      format: "GGUF 直接读取",
+      scope: "绝大多数 Hugging Face GGUF",
+      update: "冒烟测试通过才切换，可回滚",
+      status: "默认启用 · 推荐日常使用"
+    },
+    en: {
+      badge: "STABLE",
+      desc: "Plinth's default general-purpose inference engine. Loads standard GGUF models directly with zero conversion, covering mainstream chat, code, and vision models with smoke-tested one-click updates and rollback.",
+      format: "GGUF direct read",
+      scope: "Most Hugging Face GGUF repos",
+      update: "Smoke-tested before switch",
+      status: "Enabled by default · Recommended"
+    }
+  },
+  strata: {
+    name: "Strata",
+    badgeClass: "pill-badge--mist",
+    zh: {
+      badge: "原生包",
+      desc: "面向 Qwen4-35B-A3B（SC117 文件集）的原生打包推理引擎，在测试机 RTX 5070 Ti 16 GB 上完成验证；其他不兼容模型会被明确拒绝，任何格式转换都需用户确认空间与耗时后才会执行",
+      format: "Native 转换包",
+      scope: "Qwen4-35B-A3B（SC117）",
+      update: "变更转换工具时提前提示",
+      status: "专用验证 · 单机 16 GB 显存"
+    },
+    en: {
+      badge: "NATIVE",
+      desc: "Native-pack inference engine targeting Qwen4-35B-A3B (SC117 file set), verified on an RTX 5070 Ti 16 GB PC. Other models are refused cleanly, and conversions run only after explicit user confirmation.",
+      format: "Native converted pack",
+      scope: "Qwen4-35B-A3B (SC117 set)",
+      update: "Warns before reconversion",
+      status: "Verified on 16 GB RTX 5070 Ti"
+    }
+  },
+  polystrata: {
+    name: "PolyStrata",
+    badgeClass: "pill-badge--lavender",
+    zh: {
+      badge: "实验功能",
+      desc: "面向 Qwen4-35B-A3B 的双分片直读引擎，启动需至少 12 GB 空闲系统内存；目前已完成引擎层验证，桌面端全流程运行记录仍在持续补齐中，因此明确标注为实验功能",
+      format: "双分片直接读取",
+      scope: "Qwen4-35B-A3B（SC117）",
+      update: "支持一键更新与版本回退",
+      status: "实验功能 · 需 ≥12 GB 空闲内存"
+    },
+    en: {
+      badge: "EXPERIMENTAL",
+      desc: "Dual-shard direct-read engine for Qwen4-35B-A3B requiring at least 12 GB of free system RAM to start. Engine-level runs are verified while full desktop proof runs are still being completed.",
+      format: "Dual-shard direct read",
+      scope: "Qwen4-35B-A3B (SC117 set)",
+      update: "One-click update & rollback",
+      status: "Experimental · >= 12 GB free RAM"
+    }
+  },
+  basalt: {
+    name: "Basalt",
+    badgeClass: "pill-badge--lavender",
+    zh: {
+      badge: "实验功能",
+      desc: "默认隐藏，需在设置中主动开启；当前固定官方 v0.7.1 构建并内置校验值，针对 Qwen4-35B-A3B 自动构建隔离的 .basalt 包与 MTP 草稿模型（约 0.3 GB 显存），保留旧版包互不干扰",
+      format: ".basalt 包 + MTP 草稿",
+      scope: "Qwen4-35B-A3B（SC117）",
+      update: "官方 v0.7.1 固定校验值",
+      status: "实验功能 · 默认在设置中隐藏"
+    },
+    en: {
+      badge: "EXPERIMENTAL",
+      desc: "Hidden until switched on in Settings. Pins official v0.7.1 with verified checksums, builds version-scoped .basalt packs and MTP draft models (~0.3 GB VRAM) for Qwen4-35B-A3B while keeping older packs intact.",
+      format: ".basalt pack + MTP drafter",
+      scope: "Qwen4-35B-A3B (SC117 set)",
+      update: "Pinned v0.7.1 checksum",
+      status: "Experimental · Opt-in in Settings"
+    }
+  }
+};
+
+const CLI_DATA = {
+  probe: {
+    exitCode: "exit 0",
+    cmd: "plinth hw --json\nplinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json",
+    out: '{\n  "schema": 1,\n  "cpu": {\n    "name": "8-Core x64 CPU",\n    "physical_cores": 8,\n    "logical_cores": 16,\n    "max_mhz": 4700\n  },\n  "cuda_driver_version": "13.5",\n  "gpus": [{\n    "name": "NVIDIA GeForce RTX 5070 Ti",\n    "vendor": "nvidia",\n    "vram_total_mib": 16303,\n    "vram_free_mib": 13652,\n    "compute_capability": "12.0",\n    "integrated": false\n  }],\n  "memory": {\n    "total_bytes": 33929129984,\n    "free_bytes": 16761458688\n  },\n  "os": { "name": "Windows 11", "arch": "x86_64" },\n  "probe_ms": 852,\n  "…": "…"\n}',
+    zh: {
+      cmdTitle: "PowerShell · 探测本机与 Hugging Face 仓库",
+      cmdNote: "仅读取 GGUF / safetensors 文件头，不下载模型本体，适合 Claude Code、Codex 与自动化脚本直接判断",
+      outTitle: "plinth hw --json 输出节选 (stdout)",
+      outNote: "%LOCALAPPDATA%\\Plinth\\plinth.exe · 设置里可一键加入用户 PATH"
+    },
+    en: {
+      cmdTitle: "PowerShell · Probe hardware and Hugging Face repo",
+      cmdNote: "Reads GGUF and safetensors headers only without downloading weights. Ideal for Claude Code, Codex, and CI scripts.",
+      outTitle: "plinth hw --json excerpt (stdout)",
+      outNote: "%LOCALAPPDATA%\\Plinth\\plinth.exe · Optional user PATH toggle in Settings"
+    }
+  },
+  download: {
+    exitCode: "exit 0 / 2",
+    cmd: "plinth download Qwen/Qwen3-0.6B-GGUF `\n  Qwen3-0.6B-Q8_0.gguf --dry-run --json\n\nplinth download Qwen/Qwen3-0.6B-GGUF `\n  Qwen3-0.6B-Q8_0.gguf --json",
+    out: '{\n  "schema": 1,\n  "dry_run": true,\n  "repo": "Qwen/Qwen3-0.6B-GGUF",\n  "revision": "main",\n  "file": "Qwen3-0.6B-Q8_0.gguf",\n  "bytes": 639446688,\n  "already_in_store": false,\n  "would_write_bytes": 639446688,\n  "guards": {\n    "ok": true,\n    "needed_bytes": 639446688,\n    "reserve_bytes": 1073741824,\n    "budget": null,\n    "disk": {\n      "enough": true,\n      "needs_free_bytes": 1713188512,\n      "…": "…"\n    }\n  },\n  "…": "…"\n}',
+    zh: {
+      cmdTitle: "PowerShell · 先 dry-run 校验预算，再断点续传下载",
+      cmdNote: "--dry-run 不创建任何目录或文件；若磁盘空间不足或超过 PLINTH_MAX_NEW_BYTES 预算则直接以退出码 2 拒绝",
+      outTitle: "download --dry-run --json 输出节选 (stdout)",
+      outNote: "exit 0 允许写入 · exit 2 磁盘或预算守卫拒绝"
+    },
+    en: {
+      cmdTitle: "PowerShell · Dry-run budget check, then verified download",
+      cmdNote: "--dry-run writes nothing to disk. If free space or PLINTH_MAX_NEW_BYTES is exceeded, it refuses cleanly with exit code 2.",
+      outTitle: "download --dry-run --json excerpt (stdout)",
+      outNote: "exit 0 allowed · exit 2 refused by disk or budget guard"
+    }
+  },
+  run: {
+    exitCode: "NDJSON stream",
+    cmd: 'plinth run Qwen3-0.6B-Q8_0.gguf --json\n\ncurl http://127.0.0.1:17870/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d \'{"model":"Qwen3-0.6B-Q8_0",\n       "messages":[{"role":"user","content":"Hi"}]}\'',
+    out: '{\n  "schema": 1,\n  "event": "ready",\n  "url": "http://127.0.0.1:17870",\n  "api_base": "http://127.0.0.1:17870/v1",\n  "messages_url": "http://127.0.0.1:17870/v1/messages",\n  "model": "Qwen3-0.6B-Q8_0",\n  "engine": "llama_cpp",\n  "port": 17870,\n  "native_messages": true,\n  "remote": null,\n  "…": "…"\n}',
+    zh: {
+      cmdTitle: "PowerShell · 启动统一网关并按 OpenAI 接口调用",
+      cmdNote: "就绪后会输出一行 event: ready 的 JSON，携带 api_base、messages_url、model 与 pid，直接供下游 Agent 接入",
+      outTitle: "run --json 就绪事件节选 (stdout NDJSON)",
+      outNote: "同时兼容 OpenAI /v1/chat/completions 与 Anthropic /v1/messages"
+    },
+    en: {
+      cmdTitle: "PowerShell · Launch gateway and query OpenAI API",
+      cmdNote: "Emits a ready JSON line with api_base, messages_url, model, and pid once the local gateway answers.",
+      outTitle: "run --json ready event excerpt (stdout NDJSON)",
+      outNote: "Supports OpenAI /v1/chat/completions and Anthropic /v1/messages"
+    }
+  },
+  bench: {
+    exitCode: "exit 0",
+    cmd: "plinth bench run --json\nplinth metrics live --count 3 --json",
+    out: '{\n  "schema": 1,\n  "id": 1,\n  "status": "completed",\n  "error": null,\n  "engine": "llama_cpp",\n  "alias": "Qwen3-0.6B-Q8_0",\n  "preset": "balanced",\n  "summary": {\n    "prefill_tps": 18509.2,\n    "decode_tps": 526.4,\n    "ttft_ms": 29.0\n  },\n  "cases": [{\n    "target_prompt_tokens": 512,\n    "generated_tokens": 128,\n    "…": "…"\n  }],\n  "…": "…"\n}',
+    zh: {
+      cmdTitle: "PowerShell · 对运行中的网关执行测速与实时指标采样",
+      cmdNote: "bench run 约一分钟内测完预填充、解码速度与首字延迟；metrics live 按行输出实时硬件与推理采样",
+      outTitle: "bench run --json 结果节选 (stdout)",
+      outNote: "结果自动归档至模型库，支持 plinth bench results --json 检索"
+    },
+    en: {
+      cmdTitle: "PowerShell · Benchmark live gateway and stream metrics",
+      cmdNote: "bench run measures prefill, decode speed, and TTFT against the active model; metrics live streams JSON samples per line.",
+      outTitle: "bench run --json excerpt (stdout)",
+      outNote: "Archived in library · retrieve with plinth bench results --json"
+    }
+  },
+  status: {
+    exitCode: "exit 0 / 3",
+    cmd: "plinth status --json\nplinth stop --model-only --json",
+    out: '// running (exit 0)\n{\n  "schema": 1,\n  "running": true,\n  "url": "http://127.0.0.1:17870",\n  "gateway": "ok",\n  "listen": "127.0.0.1:17870",\n  "model": {\n    "state": "ready",\n    "alias": "Qwen3-0.6B-Q8_0",\n    "engine": "llama_cpp",\n    "…": "…"\n  },\n  "remote": { "enabled": false, "…": "…" },\n  "…": "…"\n}\n\n// stopped (exit 3)\n{\n  "schema": 1,\n  "running": false,\n  "url": "http://127.0.0.1:17870",\n  "reason": "…"\n}',
+    zh: {
+      cmdTitle: "PowerShell · 查询运行状态或仅卸载模型保留网关",
+      cmdNote: "应用打开时 CLI 可直接看到桌面端托管的网关状态，--model-only 只卸载模型且绝不会强行关闭桌面应用",
+      outTitle: "status --json 输出节选 (stdout)",
+      outNote: "管理操作自动携带 Windows 凭据管理器中的本机管理令牌"
+    },
+    en: {
+      cmdTitle: "PowerShell · Inspect gateway status or unload model",
+      cmdNote: "Sees the desktop app's running gateway automatically. --model-only unloads the model without closing the desktop app.",
+      outTitle: "status --json excerpt (stdout)",
+      outNote: "State-changing calls authenticate via Windows Credential Manager token"
+    }
+  }
+};
+
+const state = {
+  lang: document.documentElement.getAttribute("data-lang") === "en" ? "en" : "zh",
+  theme: document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light",
+  gallery: "studio",
+  engine: "llama",
+  cli: "probe"
+};
+
+let toastTimer = null;
+
+function t(key) {
+  return (I18N[state.lang] && I18N[state.lang][key]) || I18N.zh[key] || key;
+}
+
+function showToast(message) {
+  const toast = document.getElementById("toast");
+  const msg = document.getElementById("toast-msg");
+  if (!toast || !msg) return;
+  msg.textContent = message;
+  toast.classList.add("is-visible");
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toast.classList.remove("is-visible");
+  }, 2400);
+}
+
+async function copyText(text, buttonEl, labelKey, toastKey) {
+  let ok = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+
+  if (!ok) {
+    try {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      ok = document.execCommand("copy");
+      document.body.removeChild(area);
+    } catch {
+      ok = false;
+    }
+  }
+
+  if (ok) {
+    showToast(t(toastKey));
+    if (buttonEl) {
+      buttonEl.classList.add("is-copied");
+      buttonEl.innerHTML = CHECK_SVG + "<span>" + t("common.copied") + "</span>";
+      window.clearTimeout(buttonEl._resetTimer);
+      buttonEl._resetTimer = window.setTimeout(() => {
+        buttonEl.classList.remove("is-copied");
+        buttonEl.innerHTML = COPY_SVG + "<span>" + t(labelKey) + "</span>";
+      }, 1800);
+    }
+  } else {
+    showToast(t("toast.copyFailed"));
+  }
+}
+
+function applyTranslations() {
+  document.documentElement.setAttribute("lang", state.lang === "en" ? "en" : "zh-CN");
+  document.documentElement.setAttribute("data-lang", state.lang);
+  document.title = t("pageTitle");
+
+  const metaDesc = document.querySelector('meta[name="description"]');
+  if (metaDesc) metaDesc.setAttribute("content", t("pageDesc"));
+
+  const themeBtn = document.getElementById("theme-toggle");
+  if (themeBtn) {
+    themeBtn.setAttribute("aria-label", t("themeLabel"));
+    themeBtn.setAttribute("title", t("themeLabel"));
+  }
+
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    const key = el.getAttribute("data-i18n");
+    if (key) el.textContent = t(key);
+  });
+
+  document.querySelectorAll("[data-set-lang]").forEach((btn) => {
+    const isActive = btn.getAttribute("data-set-lang") === state.lang;
+    btn.setAttribute("aria-pressed", String(isActive));
+  });
+
+  renderGallery(false);
+  renderEngine();
+  renderCli();
+}
+
+function setTheme(nextTheme) {
+  state.theme = nextTheme === "dark" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", state.theme);
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.setAttribute("content", state.theme === "dark" ? "#111213" : "#EEEFEF");
+  try {
+    localStorage.setItem("plinth-theme", state.theme);
+  } catch {}
+  renderGallery(true);
+}
+
+function setLang(nextLang) {
+  state.lang = nextLang === "en" ? "en" : "zh";
+  try {
+    localStorage.setItem("plinth-lang", state.lang);
+  } catch {}
+  applyTranslations();
+}
+
+function renderGallery(animate) {
+  const item = GALLERY_DATA[state.gallery] || GALLERY_DATA.studio;
+  const img = document.getElementById("gallery-img");
+  const title = document.getElementById("gallery-caption-title");
+  const desc = document.getElementById("gallery-caption-desc");
+  const meta = document.getElementById("gallery-meta");
+  const panel = document.getElementById("gallery-panel");
+
+  document.querySelectorAll("[data-gallery]").forEach((btn) => {
+    const selected = btn.getAttribute("data-gallery") === state.gallery;
+    btn.setAttribute("aria-selected", String(selected));
+    btn.setAttribute("tabindex", selected ? "0" : "-1");
+    if (selected && panel) panel.setAttribute("aria-labelledby", btn.id);
+  });
+
+  const copy = item[state.lang] || item.zh;
+  const nextSrc = (item.images[state.lang] && item.images[state.lang][state.theme]) || item.images.zh.light;
+
+  if (title) title.textContent = copy.title;
+  if (desc) desc.textContent = copy.desc;
+  if (meta) meta.textContent = item.meta;
+
+  if (img) {
+    img.alt = copy.alt;
+    if (img.getAttribute("src") !== nextSrc) {
+      if (animate) {
+        const pre = new Image();
+        pre.onload = () => {
+          img.setAttribute("src", nextSrc);
+          img.classList.remove("is-swapping");
+        };
+        pre.onerror = () => {
+          img.setAttribute("src", nextSrc);
+          img.classList.remove("is-swapping");
+        };
+        img.classList.add("is-swapping");
+        pre.src = nextSrc;
+      } else {
+        img.setAttribute("src", nextSrc);
+      }
+    }
+  }
+}
+
+function renderEngine() {
+  const item = ENGINE_DATA[state.engine] || ENGINE_DATA.llama;
+  const copy = item[state.lang] || item.zh;
+  const panel = document.getElementById("engine-detail-panel");
+
+  document.querySelectorAll("[data-engine]").forEach((btn) => {
+    const selected = btn.getAttribute("data-engine") === state.engine;
+    btn.setAttribute("aria-selected", String(selected));
+    btn.setAttribute("tabindex", selected ? "0" : "-1");
+    if (selected && panel) panel.setAttribute("aria-labelledby", btn.id);
+  });
+
+  const nameEl = document.getElementById("eng-detail-name");
+  const badgeEl = document.getElementById("eng-detail-badge");
+  const descEl = document.getElementById("eng-detail-desc");
+  const formatEl = document.getElementById("eng-spec-format");
+  const scopeEl = document.getElementById("eng-spec-scope");
+  const updateEl = document.getElementById("eng-spec-update");
+  const statusEl = document.getElementById("eng-spec-status");
+
+  if (nameEl) nameEl.textContent = item.name;
+  if (badgeEl) {
+    badgeEl.className = "pill-badge " + item.badgeClass;
+    badgeEl.textContent = copy.badge;
+  }
+  if (descEl) descEl.textContent = copy.desc;
+  if (formatEl) formatEl.textContent = copy.format;
+  if (scopeEl) scopeEl.textContent = copy.scope;
+  if (updateEl) updateEl.textContent = copy.update;
+  if (statusEl) statusEl.textContent = copy.status;
+}
+
+function renderCli() {
+  const item = CLI_DATA[state.cli] || CLI_DATA.probe;
+  const copy = item[state.lang] || item.zh;
+  const panel = document.getElementById("cli-panel");
+
+  document.querySelectorAll("[data-cli]").forEach((btn) => {
+    const selected = btn.getAttribute("data-cli") === state.cli;
+    btn.setAttribute("aria-selected", String(selected));
+    btn.setAttribute("tabindex", selected ? "0" : "-1");
+    if (selected && panel) panel.setAttribute("aria-labelledby", btn.id);
+  });
+
+  const cmdTitle = document.getElementById("cli-cmd-title");
+  const cmdCode = document.getElementById("cli-cmd-code");
+  const cmdNote = document.getElementById("cli-cmd-note");
+  const outTitle = document.getElementById("cli-out-title");
+  const outCode = document.getElementById("cli-out-code");
+  const outNote = document.getElementById("cli-out-note");
+  const exitBadge = document.getElementById("cli-exit-badge");
+
+  if (cmdTitle) cmdTitle.textContent = copy.cmdTitle;
+  if (cmdCode) cmdCode.textContent = item.cmd;
+  if (cmdNote) cmdNote.textContent = copy.cmdNote;
+  if (outTitle) outTitle.textContent = copy.outTitle;
+  if (outCode) outCode.textContent = item.out;
+  if (outNote) outNote.textContent = copy.outNote;
+  if (exitBadge) exitBadge.textContent = item.exitCode;
+}
+
+function wireTabKeyboard(containerId, selector, onSelect) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  container.addEventListener("keydown", (event) => {
+    const tabs = Array.from(container.querySelectorAll(selector));
+    const idx = tabs.indexOf(document.activeElement);
+    if (idx === -1) return;
+
+    let nextIdx = -1;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = tabs.length - 1;
+
+    if (nextIdx !== -1) {
+      event.preventDefault();
+      const target = tabs[nextIdx];
+      target.focus();
+      onSelect(target);
+    }
+  });
+}
+
+function initScrollReveal() {
+  const targets = document.querySelectorAll(".reveal");
+  if (!targets.length) return;
+
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reduced || !("IntersectionObserver" in window)) {
+    targets.forEach((el) => el.classList.add("is-in"));
+    return;
+  }
+
+  document.documentElement.classList.add("js-ready");
+
+  const observer = new IntersectionObserver(
+    (entries) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) {
+          entry.target.classList.add("is-in");
+          observer.unobserve(entry.target);
+        }
+      });
+    },
+    { threshold: 0.08, rootMargin: "0px 0px -24px 0px" }
+  );
+
+  targets.forEach((el) => {
+    const rect = el.getBoundingClientRect();
+    if (rect.top < window.innerHeight * 0.92) {
+      el.classList.add("is-in");
+    } else {
+      observer.observe(el);
+    }
+  });
+}
+
+function init() {
+  // Language switcher
+  document.querySelectorAll("[data-set-lang]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setLang(btn.getAttribute("data-set-lang"));
+    });
+  });
+
+  // Theme switcher
+  const themeBtn = document.getElementById("theme-toggle");
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      setTheme(state.theme === "dark" ? "light" : "dark");
+    });
+  }
+
+  // Unified API Copy button
+  const copyApiBtn = document.getElementById("copy-api-btn");
+  if (copyApiBtn) {
+    copyApiBtn.addEventListener("click", () => {
+      copyText("http://127.0.0.1:17870/v1", copyApiBtn, "common.copy", "toast.apiCopied");
+    });
+  }
+
+  // Gallery tabs
+  document.querySelectorAll("[data-gallery]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.gallery = btn.getAttribute("data-gallery");
+      renderGallery(true);
+    });
+  });
+  wireTabKeyboard("gallery-tabs", "[data-gallery]", (btn) => {
+    state.gallery = btn.getAttribute("data-gallery");
+    renderGallery(true);
+  });
+
+  // Engine tabs
+  document.querySelectorAll("[data-engine]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.engine = btn.getAttribute("data-engine");
+      renderEngine();
+    });
+  });
+  wireTabKeyboard("engine-tabs", "[data-engine]", (btn) => {
+    state.engine = btn.getAttribute("data-engine");
+    renderEngine();
+  });
+
+  // CLI tabs
+  document.querySelectorAll("[data-cli]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.cli = btn.getAttribute("data-cli");
+      renderCli();
+    });
+  });
+  wireTabKeyboard("cli-tabs", "[data-cli]", (btn) => {
+    state.cli = btn.getAttribute("data-cli");
+    renderCli();
+  });
+
+  // CLI copy button
+  const cliCopyBtn = document.getElementById("cli-copy-btn");
+  if (cliCopyBtn) {
+    cliCopyBtn.addEventListener("click", () => {
+      const item = CLI_DATA[state.cli] || CLI_DATA.probe;
+      copyText(item.cmd, cliCopyBtn, "common.copyCmd", "toast.cmdCopied");
+    });
+  }
+
+  applyTranslations();
+  initScrollReveal();
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", init);
+} else {
+  init();
+}
