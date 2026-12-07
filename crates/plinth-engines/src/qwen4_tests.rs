@@ -769,6 +769,19 @@ mod native_tokenizer {
         model: ModelFiles,
     }
 
+    impl Fx {
+        /// The plan an approval is made of: the pack and the PLE table are read once (with progress), so the plan's identity is of
+        /// content instead of a preview, and planning again names the files as they are now. The CLI and the desktop do exactly this
+        /// before they show a plan for approval, and nothing is carried out for a plan that was not (see
+        /// [`the_plan_of_a_native_pack_carries_the_identity_of_its_files_and_prepare_holds_them_to_it`]).
+        fn plan_for_approval(&self) -> PrepPlan {
+            let plan = self.strata.plan(&self.model, &LaunchOptions::default()).unwrap();
+            let resolved = self.strata.resolve_inputs(plan, &NoProgress).unwrap();
+            assert!(resolved.input_identity.as_ref().is_some_and(|i| i.hashed), "the read makes the identity one of content");
+            resolved
+        }
+    }
+
     /// A library with a fake Strata build whose Python is `python`, and a native pack whose tokenizer converts to `tokenizer_bytes`.
     fn fixture(python: &Path, tokenizer_bytes: u64) -> Fx {
         let t = tempfile::tempdir().unwrap();
@@ -806,6 +819,26 @@ mod native_tokenizer {
         e.coded().code
     }
 
+    /// What a folder holds (relative path and size), sorted: what a run added there.
+    fn tree_of(dir: &Path) -> Vec<(String, u64)> {
+        fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, u64)>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                let m = e.metadata().unwrap();
+                if m.is_dir() {
+                    walk(base, &p, out);
+                } else {
+                    out.push((p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"), m.len()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
     #[test]
     fn a_native_pack_without_its_converted_tokenizer_plans_a_conversion_that_asks_for_approval() {
         let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
@@ -834,24 +867,28 @@ mod native_tokenizer {
         let missing = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
         let d = missing.derived.clone().expect("a conversion to run once");
         convert::run_capped(&fx.lib, &fx.strata.native_tokenizer_job(&missing.build, &fx.model).unwrap(), &NoProgress, Some(d.needs_bytes + convert::CAP_SLACK)).unwrap();
-        let plan = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
+        // the plan a person approves: its pack and PLE table are read (they are small here) before the files are looked up
+        let plan = fx.plan_for_approval();
         assert!(plan.derived.is_none() && plan.input_identity.as_ref().is_some_and(|i| i.hashed), "ready, and its identity is of content");
         let prepared = fx.strata.prepared_readonly(&plan).unwrap();
         assert!(prepared.artifacts["tokenizer"].join("tokenizer.json").is_file());
-        // the folder disappears between the plan and the lookup a preview makes: reported, and nothing is made (no folder, no lock)
-        let derived_root = fx.lib.root().join("derived");
-        std::fs::remove_dir_all(&derived_root).unwrap();
+        // the folder disappears between the plan and the lookup a preview makes: reported, and nothing is made (no folder, no lock).
+        // Only the converted folder goes: the library's digest record (`derived/.model-digests.json`) lives beside it, and the files of
+        // the model are unchanged, so the plan is still the one the person approved.
+        std::fs::remove_dir_all(&d.dir).unwrap();
+        let before = tree_of(&fx.lib.root().join("derived"));
         let e = fx.strata.prepared_readonly(&plan).unwrap_err().to_string();
         assert!(e.contains("has to be made once") && e.contains(&d.dir.display().to_string()), "the refusal names what is missing: {e}");
-        assert!(!derived_root.exists(), "a preview makes nothing, not even the folder");
+        assert!(!d.dir.exists(), "a preview makes nothing, not even the folder");
         assert!(!PathBuf::from(format!("{}.partial", d.dir.display())).exists(), "no work folder either");
+        assert_eq!(tree_of(&fx.lib.root().join("derived")), before, "nothing was added to the library's derived folder");
     }
 
     #[test]
     fn a_small_write_cap_stops_the_native_tokenizer_and_nothing_is_stamped() {
         let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
         let fx = fixture(&py, 5_000_000);
-        let mut plan = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
+        let mut plan = fx.plan_for_approval();
         plan.write_cap = Some(1_000_000);
         let e = fx.strata.prepare(&plan, &NoProgress).unwrap_err();
         assert_eq!(cap_code(&e), Code::ConvertWriteCapReached, "{e}");

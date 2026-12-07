@@ -875,6 +875,14 @@ mod native_tokenizer_tests {
         pack: PathBuf,
     }
 
+    /// The plan page's step before it shows an approval: the pack and the PLE table are read once (the tokenizer files on every plan), so
+    /// the plan's identity is of content and not a preview. A plan that was not read that way cannot be approved and is not carried out,
+    /// which is what the start check says on its own (see [`approved_identity_tests::a_plan_with_no_identity_of_content_cannot_be_approved`]).
+    fn resolve_for_approval(fx: &Fx) {
+        let model = model_files(&fx.pack).unwrap_or_else(|e| panic!("{}", e.plain()));
+        resolve_model_for_approval(&fx.root, &model, &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain()));
+    }
+
     fn fixture(python: &Path, tokenizer_bytes: u64) -> Fx {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("lib");
@@ -918,6 +926,7 @@ mod native_tokenizer_tests {
         let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let fx = fixture(&py, 3_000_000);
         let app = App::for_test(&fx.root);
+        resolve_for_approval(&fx);
         // no approval was given: a start does not begin the conversion by itself
         let e = ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack).unwrap_err();
         assert_eq!(e.coded.code, Code::QengNeedsConvert, "{}", e.plain());
@@ -954,6 +963,7 @@ mod native_tokenizer_tests {
         let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let fx = fixture(&py, 1_000_000);
         let app = App::for_test(&fx.root);
+        resolve_for_approval(&fx);
         let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
         let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
         let approved = approved_inputs(&json!({ "q4": plan_blocking(&app, &fx.root, EngineId::Strata, &fx.pack, &facts, None).unwrap_or_else(|e| panic!("{}", e.plain())).json })).unwrap();
@@ -979,6 +989,7 @@ mod native_tokenizer_tests {
         let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let fx = fixture(&py, 5_000_000);
         let app = App::for_test(&fx.root);
+        resolve_for_approval(&fx);
         let a = make(&app, &fx.root, EngineId::Strata).unwrap_or_else(|e| panic!("{}", e.plain()));
         let model = model_files(&fx.pack).unwrap_or_else(|e| panic!("{}", e.plain()));
         let mut plan = a.plan(&model, &LaunchOptions::default()).unwrap();
@@ -997,6 +1008,7 @@ mod native_tokenizer_tests {
         let _g = BUDGET_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let fx = fixture(&py, 50_000_000);
         let app = App::for_test(&fx.root);
+        resolve_for_approval(&fx);
         let a = make(&app, &fx.root, EngineId::Strata).unwrap_or_else(|e| panic!("{}", e.plain()));
         let model = model_files(&fx.pack).unwrap_or_else(|e| panic!("{}", e.plain()));
         let mut plan = a.plan(&model, &LaunchOptions::default()).unwrap();
