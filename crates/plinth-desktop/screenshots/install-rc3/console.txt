@@ -12,7 +12,7 @@ PASS  first start: the library is empty (no model listed, library folder has no 
 PASS  tutorial: the hardware check sees this PC  -- {"cpu":{"cores":8,"name":"AMD Ryzen 7 9800X3D 8-Core Processor","threads":16},"gpus":[{"cuda_cc":"12.0","driver":"621.40
 PASS  import: the Qwen3-0.6B file from disk is in the library (by link, not downloaded)  -- models\local\main\imported\Qwen3-0.6B-Q8_0.gguf
 PASS  import: it is a hard link of the file on disk (same file, no new bytes)  -- 639446688 bytes
-PASS  location: the library stays in the test folder  -- D:\Workspace\plinth\tmp\install-rc3\lib
+PASS  location: the library stays in the test folder  -- <work>\tmp\install-rc3\lib
 PASS  prepare: llama.cpp is in the new library from the build already on disk (nothing downloaded)  -- b12971-cuda13
 PASS  start: the model runs on the installed app  -- running Qwen3-0.6B-Q8_0.gguf
 PASS  chat in the app: the model answered  -- 浣?鐢ㄤ竴鍙ヨ瘽浠嬬粛浣犺嚜宸?|| main 鎴戞槸AI鍔╂墜锛岃嚧鍔涗簬涓虹敤鎴锋彁渚涘府鍔╁拰鏀寔銆?PASS  chat through 127.0.0.1:17870 works (OpenAI-style request from outside the app)  -- HTTP 200, reply "pong"

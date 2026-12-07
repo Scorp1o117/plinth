@@ -54,13 +54,13 @@ export function leaks(text) {
 
 function selfTest() {
   const cases = [
-    ['http://192.168.1.160:17870/v1', 'http://192.168.x.x:17870/v1'],
+    ['http://192.168.1.20:17870/v1', 'http://192.168.x.x:17870/v1'],
     ['10.0.0.5 and 10.20.30.40', '10.x.x.x and 10.x.x.x'],
     ['172.16.0.9 172.31.255.1 172.32.0.1 172.15.0.1', '172.x.x.x 172.x.x.x 172.32.0.1 172.15.0.1'],
     ['100.64.1.2 100.127.0.1 100.128.0.1 100.63.0.1', '100.x.x.x 100.x.x.x 100.128.0.1 100.63.0.1'],
     ['SDK 10.0.28000.0 and rustc 1.100.1 and 127.0.0.1:17870 and 0.0.0.0', 'SDK 10.0.28000.0 and rustc 1.100.1 and 127.0.0.1:17870 and 0.0.0.0'],
     ['fe80::1a2b:3c4d:5e6f:7a8b%12 fd7a:115c:a1e0::1', 'fdxx:: fdxx::'],
-    [String.raw`C:\Users\15403\AppData\Roaming\Plinth`, String.raw`C:\Users\<user>\AppData\Roaming\Plinth`],
+    [String.raw`C:\Users\someone\AppData\Roaming\Plinth`, String.raw`C:\Users\<user>\AppData\Roaming\Plinth`],
     ['c:/users/Someone/x', 'c:/Users/<user>/x'],
     [String.raw`"C:\\Users\\bob\\x"`, String.raw`"C:\\Users\\<user>\\x"`],
     [String.raw`C:\Users\Public\x`, String.raw`C:\Users\Public\x`],

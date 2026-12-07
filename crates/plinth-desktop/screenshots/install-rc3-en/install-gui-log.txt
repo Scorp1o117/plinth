@@ -1,4 +1,4 @@
-﻿driving Plinth_en_only-setup.exe /D=D:\Workspace\plinth\tmp\install-rc3\en-only\app
+﻿driving Plinth_en_only-setup.exe /D=<work>\tmp\install-rc3\en-only\app
 page 1: title [Plinth Setup] buttons [1:Next > | 2:Cancel] checkboxes []
 press [Next >]
 page 2: title [Plinth Setup ] buttons [3:< Back | 1:Next > | 2:Cancel] checkboxes [Browse...=0 | Destination Folder=0]

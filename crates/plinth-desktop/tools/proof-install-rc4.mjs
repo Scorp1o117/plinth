@@ -6,8 +6,8 @@
 //   3. switch the language; 4. drive the uninstaller through its GUI pages and check what stays.
 // Screenshots: screenshots/install-rc4/. Output: install-rc4-proof.txt there.
 // Phases: 1 setup GUI + plinth.exe in the folder, 2 first-run tutorial and chat + the installed command line against the running app + the PATH switch, 3 language, 4 (dropped: engine card), 5 token + silent update + uninstall GUI + reinstall GUI, settings, credential and PATH survive or are taken back.
-// Usage: node tools/proof-install-rc4.mjs      (env: PLINTH_PLAYWRIGHT_FROM, PLINTH_PROOF_DIR)
-// Everything lives under D:\Workspace\plinth\tmp. D:\Workspace\plinth\models and the prototype folder are not touched; the model and
+// Usage: node tools/proof-install-rc4.mjs      (env: PLINTH_WORK, PLINTH_PLAYWRIGHT_FROM, PLINTH_PROOF_DIR)
+// <work> is PLINTH_WORK (see tools/workdir.mjs). Everything lives under <work>\tmp. <work>\models and the prototype folder are not touched; the model and
 // the engine are only read (hard-linked into the test library from metrics-test-library).
 import './clean-logs.mjs';
 import { scrub } from './scrub.mjs';
@@ -15,19 +15,24 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WORK } from './workdir.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '../../..');
 const shots = path.join(here, '../screenshots/install-rc4');
 mkdirSync(shots, { recursive: true });
-const base = `${process.env.PLINTH_PROOF_DIR || 'D:/Workspace/plinth/tmp'}/install-rc4`;
+const base = `${process.env.PLINTH_PROOF_DIR || `${WORK}/tmp`}/install-rc4`;
 const setup = `${base}/setup.exe`;
 const inst = `${base}/app`;
 const profile = `${base}/profile`;
 const lib = `${base}/lib`;
-const srcModelDir = 'D:/Workspace/plinth/metrics-test-library/models/Qwen/Qwen3-0.6B-GGUF/main';
+const srcModelDir = `${WORK}/metrics-test-library/models/Qwen/Qwen3-0.6B-GGUF/main`;
 const srcModel = `${srcModelDir}/Qwen3-0.6B-Q8_0.gguf`;
-const srcEngines = 'D:/Workspace/plinth/metrics-test-library/engines';
+const srcEngines = `${WORK}/metrics-test-library/engines`;
+// The test inputs live in the maintainer's work folder, not in the checkout: stop with a clear message when they are not there.
+for (const [what, p] of [['the test model folder', srcModelDir], ['the test engine folder', srcEngines]]) {
+  if (!existsSync(p)) { console.error(`proof-install-rc4: ${what} is missing: ${p}\nSet PLINTH_WORK to the folder that holds metrics-test-library (and, for scratch output, tmp). It is ${process.env.PLINTH_WORK ? 'set to ' + process.env.PLINTH_WORK : 'not set, so the folder above this checkout was used'}.`); process.exit(2); }
+}
 const CRED = 'Plinth/test-rc4-install'; // a throw-away Credential Manager prefix: the owner's real entries are never touched
 const credNames = ['hf_token', 'remote_access_key', 'remote_management_key', 'remote_revoke'];
 const results = [];

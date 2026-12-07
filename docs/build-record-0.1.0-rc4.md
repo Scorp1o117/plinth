@@ -75,6 +75,8 @@ The user PATH on this PC is a plain string (`REG_SZ`), so the `REG_EXPAND_SZ` ca
 
 Logs the proofs write now pass through `scrub()` (`tools/scrub.mjs`: private IPv4 and IPv6 ranges (LAN and tailnet) become `x.x` placeholders, user-profile paths, the workspace folder as `<work>`, `<workspace>`, `<D>` and `<host>` placeholders). `tools/clean-logs.mjs` is imported by `drive.mjs` and wraps stdout, stderr and the `.txt/.md/.log` files a proof writes; `proof-install-rc4.mjs` scrubs the CLI outputs it saves and the installer GUI logs. `node tools/scrub.mjs --check` finds nothing in the committed rc4 evidence. Pictures cannot be scrubbed afterwards: the proof hides paths and addresses in the page text before each shot, the installer's own GUI pictures (they show the install folder) are not committed, and two tutorial pictures that showed the typed model folder in an input field (`rc4-04`, `rc4-05`) were left out. The proof script hides that field in pictures since `c27457e`/`2dfb913`; I removed these two pictures anyway rather than review them.
 
+After this run, the paths in `proof-install-rc4.mjs` and `proof-install-rc3.mjs` changed: they read `PLINTH_WORK` through `tools/workdir.mjs` instead of a fixed `D:` folder, and stop with a message when the test model or engine folder is missing. `scripts/release-build.ps1` reads the updater key from `<work>\secrets` the same way. None of this is in the installer, so the SHA-256 above is unchanged and the proofs were not rerun.
+
 ## Limits
 
 - Not run: app self-update end to end (older installed version updating from GitHub). It needs the published repository and a test release. The silent `/UPDATE` over the install was run and keeps the PATH entry.

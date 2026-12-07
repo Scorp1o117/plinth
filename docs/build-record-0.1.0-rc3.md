@@ -33,7 +33,7 @@ The files added after the build (this record, `tools/proof-install-rc3.mjs`, `to
 $env:PLINTH_MAX_NEW_BYTES = '5000000000'
 $env:PLINTH_REPO = 'Scorp1o117/plinth'
 $env:TAURI_SIGNING_PRIVATE_KEY = <content of plinth-updater.key>
-$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = <password>  # both read from D:\Workspace\plinth\secrets, never printed or committed
+$env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = <password>  # both read from <work>\secrets, never printed or committed
 cd crates\plinth-desktop; .\node_modules\.bin\tauri.cmd build --bundles nsis
 ```
 
@@ -46,7 +46,7 @@ The worktree had no `target/` folder, so this was a cold build.
 
 | | |
 |---|---|
-| File | `D:\Workspace\plinth\haddock\target\release\bundle\nsis\Plinth_0.1.0_x64-setup.exe` |
+| File | `<work>\haddock\target\release\bundle\nsis\Plinth_0.1.0_x64-setup.exe` |
 | Size | 10,410,808 bytes (9.93 MiB) |
 | SHA-256 | `b447a0fb34bd5a392597f2fb9cf0d6c4f95f34c4903546f9fd053fb7d62fa4df` |
 | Updater signature | `Plinth_0.1.0_x64-setup.exe.sig`, 436 bytes, next to the setup; a copy is in `docs/evidence/rc3/` (a signature is public) |
@@ -73,7 +73,7 @@ file name above and the tag `v0.1.0`, and `latest.json` must be uploaded as an a
 
 ## Proofs on the installed build
 
-All run on `plinth-desktop.exe` installed by the setup's own GUI into `D:\Workspace\plinth\tmp\install-rc3\app`, with throw-away profiles and a throw-away Credential Manager prefix (`PLINTH_CRED_TARGET`), so the owner's own profile and credential entries were not used. Nothing was downloaded; `D:\Workspace\plinth\models` was not touched.
+All run on `plinth-desktop.exe` installed by the setup's own GUI into `<work>\tmp\install-rc3\app`, with throw-away profiles and a throw-away Credential Manager prefix (`PLINTH_CRED_TARGET`), so the owner's own profile and credential entries were not used. Nothing was downloaded; `<work>\models` was not touched.
 
 | Proof | Result | Output |
 |---|---|---|

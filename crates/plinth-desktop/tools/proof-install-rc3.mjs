@@ -6,8 +6,8 @@
 //   3. switch the language; 4. drive the uninstaller through its GUI pages and check what stays.
 // Screenshots: screenshots/install-rc3/. Output: install-rc3-proof.txt there.
 // Phases: 1 setup GUI, 2 first-run tutorial and chat, 3 language, 4 engine update card (Basalt, no conversion), 5 token + uninstall GUI + reinstall GUI, settings and credential survive.
-// Usage: node tools/proof-install-rc3.mjs      (env: PLINTH_PLAYWRIGHT_FROM, PLINTH_PROOF_DIR)
-// Everything lives under D:\Workspace\plinth\tmp. D:\Workspace\plinth\models and the prototype folder are not touched; the model and
+// Usage: node tools/proof-install-rc3.mjs      (env: PLINTH_WORK, PLINTH_PLAYWRIGHT_FROM, PLINTH_PROOF_DIR)
+// <work> is PLINTH_WORK (see tools/workdir.mjs). Everything lives under <work>\tmp. <work>\models and the prototype folder are not touched; the model and
 // the engine are only read (hard-linked into the test library from metrics-test-library).
 import './clean-logs.mjs';
 import { scrub } from './scrub.mjs';
@@ -15,19 +15,24 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WORK } from './workdir.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '../../..');
 const shots = path.join(here, '../screenshots/install-rc3');
 mkdirSync(shots, { recursive: true });
-const base = `${process.env.PLINTH_PROOF_DIR || 'D:/Workspace/plinth/tmp'}/install-rc3`;
+const base = `${process.env.PLINTH_PROOF_DIR || `${WORK}/tmp`}/install-rc3`;
 const setup = `${base}/setup.exe`;
 const inst = `${base}/app`;
 const profile = `${base}/profile`;
 const lib = `${base}/lib`;
-const srcModelDir = 'D:/Workspace/plinth/metrics-test-library/models/Qwen/Qwen3-0.6B-GGUF/main';
+const srcModelDir = `${WORK}/metrics-test-library/models/Qwen/Qwen3-0.6B-GGUF/main`;
 const srcModel = `${srcModelDir}/Qwen3-0.6B-Q8_0.gguf`;
-const srcEngines = 'D:/Workspace/plinth/metrics-test-library/engines';
+const srcEngines = `${WORK}/metrics-test-library/engines`;
+// The test inputs live in the maintainer's work folder, not in the checkout: stop with a clear message when they are not there.
+for (const [what, p] of [['the test model folder', srcModelDir], ['the test engine folder', srcEngines]]) {
+  if (!existsSync(p)) { console.error(`proof-install-rc3: ${what} is missing: ${p}\nSet PLINTH_WORK to the folder that holds metrics-test-library (and, for scratch output, tmp). It is ${process.env.PLINTH_WORK ? 'set to ' + process.env.PLINTH_WORK : 'not set, so the folder above this checkout was used'}.`); process.exit(2); }
+}
 const CRED = 'Plinth/test-rc3-install'; // a throw-away Credential Manager prefix: the owner's real entries are never touched
 const credNames = ['hf_token', 'remote_access_key', 'remote_management_key', 'remote_revoke'];
 const results = [];
@@ -179,7 +184,8 @@ await sleep(2000);
 // Only the check is run. Nothing is updated and nothing is converted: the folders are listed before and after, and no converter process may appear.
 const profileE = `${base}/profile-eng`;
 const libB = `${base}/lib-basalt`;
-const prep = 'D:/Workspace/plinth/engines-test-library-prep';
+const prep = `${WORK}/engines-test-library-prep`;
+if (!existsSync(prep)) { console.error(`proof-install-rc3: the prepared engine folder is missing: ${prep}\nSet PLINTH_WORK to the folder that holds engines-test-library-prep.`); process.exit(2); }
 rmSync(profileE, { recursive: true, force: true });
 mkdirSync(libB, { recursive: true });
 for (const d of ['engines', 'derived']) if (!existsSync(`${libB}/${d}`)) ps(`New-Item -ItemType Junction -Path '${win(libB)}\\${d}' -Target '${win(prep)}\\${d}' | Out-Null`);

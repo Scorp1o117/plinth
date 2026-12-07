@@ -1,4 +1,4 @@
-﻿driving setup.exe /D=D:\Workspace\plinth\tmp\install-rc3\app
+﻿driving setup.exe /D=<work>\tmp\install-rc3\app
 page 1: title [Plinth 安装] buttons [1:下一步(N) > | 2:取消(C)] checkboxes []
 press [下一步(N) >]
 page 2: title [Plinth 安装 ] buttons [3:< 上一步(P) | 1:下一步(N) > | 2:取消(C)] checkboxes [浏览(B)...=0 | 安装目录=0]

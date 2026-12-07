@@ -4,13 +4,15 @@
 #   3. tauri build --bundles nsis --config tauri.release.json   (compiles the desktop app, bundles, signs the updater file)
 #   4. tools\make-latest-json.mjs                    (latest.json, checked against the public key in tauri.conf.json)
 # Nothing is pushed or published. The updater key and its password are read from -SecretsDir and never printed.
-# Usage:  pwsh scripts\release-build.ps1 [-SecretsDir D:\Workspace\plinth\secrets] [-Notes "text"]
+# Usage:  pwsh scripts\release-build.ps1 [-SecretsDir <work>\secrets] [-Notes "text"]
+# <work> is PLINTH_WORK, or the folder that holds this checkout when it is not set.
 param(
-  [string]$SecretsDir = 'D:\Workspace\plinth\secrets',
+  [string]$SecretsDir = '',
   [string]$Notes = 'Plinth 0.1.0'
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (-not $SecretsDir) { $work = if ($env:PLINTH_WORK) { $env:PLINTH_WORK } else { (Resolve-Path (Join-Path $root '..')).Path }; $SecretsDir = Join-Path $work 'secrets' }
 $desktop = Join-Path $root 'crates\plinth-desktop'
 . (Join-Path $desktop 'scripts-env.ps1')                 # MSVC, SDK, CARGO_BUILD_JOBS=4 unless set
 if (-not $env:PLINTH_MAX_NEW_BYTES) { $env:PLINTH_MAX_NEW_BYTES = '5000000000' }
