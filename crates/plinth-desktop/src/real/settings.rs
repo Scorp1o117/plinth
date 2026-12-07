@@ -9,15 +9,10 @@ use plinth_core::msg::Code;
 use serde_json::{json, Map, Value};
 use std::{path::PathBuf, sync::Arc};
 
-/// Where settings live. `PLINTH_DATA_DIR` points tests at a throw-away profile; otherwise `%APPDATA%\Plinth`.
+/// Where settings live: the folder the command line uses too (`plinth_runtime::settings::data_dir`): `PLINTH_DATA_DIR` for a
+/// throw-away profile, otherwise `%APPDATA%\Plinth`.
 pub fn data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("PLINTH_DATA_DIR") {
-        return PathBuf::from(d);
-    }
-    match std::env::var_os("APPDATA") {
-        Some(a) => PathBuf::from(a).join("Plinth"),
-        None => PathBuf::from(".").join("Plinth"),
-    }
+    plinth_runtime::settings::data_dir().unwrap_or_else(|_| PathBuf::from(".").join("Plinth"))
 }
 
 pub fn ui_defaults() -> Value {

@@ -80,6 +80,8 @@ export const api = {
   hfDismiss: (repo) => call('hf_updates_dismiss', { repo }),
   feedbackInfo: () => call('feedback_info'),
   aboutInfo: () => call('about_info'),
+  cliInfo: () => call('cli_info'),
+  cliSetPath: (on) => call('cli_set_path', { req: { on } }),
   openUrl: (url) => call('open_url', { url }),
   issuePrefill: (what, why, step, coded, opts = {}) => call('issue_prefill', { what, why, step, ...opts, ...(coded?.code ? { code: coded.code, params: coded.params || {} } : {}) }),
   /** `opts.preview_id` names the preview the user saw; without it nothing opens. `opts.include_logs` false leaves the log lines out. */

@@ -414,6 +414,9 @@ Section Install
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
+  ; PLINTH: the command line (plinth.exe) ships next to the app; a running copy would block the update of its file
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\plinth.exe" "plinth.exe"
+
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
@@ -562,6 +565,17 @@ Section Uninstall
   !endif
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+
+  ; PLINTH: a running command line (for example `plinth serve`) would keep its file in use
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\plinth.exe" "plinth.exe"
+
+  ; PLINTH: take back the user PATH entry the app added for plinth.exe (the "Add plinth to my PATH" switch), unless this is an
+  ; update. The app does it itself and prints nothing; it only touches HKCU\Environment and its own record under HKCU\Software.
+  ${If} $UpdateMode <> 1
+    ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --remove-cli-path'
+    ${EndIf}
+  ${EndIf}
 
   ; Delete the app directory and its content from disk
   ; Copy main executable

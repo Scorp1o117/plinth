@@ -18,13 +18,13 @@ use crate::out::{self, exit};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-const DEFAULT_URL: &str = "http://127.0.0.1:17870";
 
 #[derive(Args)]
 pub struct StatusArgs {
-    /// Gateway base address. Must be this PC (127.0.0.1, ::1 or localhost).
-    #[arg(long, default_value = DEFAULT_URL)]
-    url: String,
+    /// Gateway base address. Must be this PC (127.0.0.1, ::1 or localhost). Default: the gateway port in the shared settings.json
+    /// (17870 unless changed in the desktop app), which is where the desktop app's gateway listens too.
+    #[arg(long)]
+    url: Option<String>,
     /// Management key, when the gateway needs one for /plinth/v1 (remote mode).
     #[arg(long, env = "PLINTH_MANAGEMENT_KEY", hide_env_values = true)]
     key: Option<String>,
@@ -32,9 +32,10 @@ pub struct StatusArgs {
 
 #[derive(Args)]
 pub struct StopArgs {
-    /// Gateway base address. Must be this PC (127.0.0.1, ::1 or localhost).
-    #[arg(long, default_value = DEFAULT_URL)]
-    url: String,
+    /// Gateway base address. Must be this PC (127.0.0.1, ::1 or localhost). Default: the gateway port in the shared settings.json
+    /// (17870 unless changed in the desktop app), which is where the desktop app's gateway listens too.
+    #[arg(long)]
+    url: Option<String>,
     /// Management key, when the gateway needs one for /plinth/v1 (remote mode).
     #[arg(long, env = "PLINTH_MANAGEMENT_KEY", hide_env_values = true)]
     key: Option<String>,
@@ -70,7 +71,7 @@ fn is_down(e: &reqwest::Error) -> bool {
 }
 
 pub fn status(a: StatusArgs) -> Res<u8> {
-    let base = local_base(&a.url)?;
+    let base = local_base(&a.url.clone().unwrap_or_else(plinth_runtime::settings::default_gateway_url))?;
     runtime()?.block_on(async move {
         let c = client(Duration::from_secs(10))?;
         let mut rb = c.get(format!("{base}/plinth/v1/status"));
@@ -122,7 +123,7 @@ pub fn status(a: StatusArgs) -> Res<u8> {
 }
 
 pub fn stop(a: StopArgs) -> Res<u8> {
-    let base = local_base(&a.url)?;
+    let base = local_base(&a.url.clone().unwrap_or_else(plinth_runtime::settings::default_gateway_url))?;
     runtime()?.block_on(async move {
         let c = client(Duration::from_secs(30))?;
         let route = if a.model_only { "stop" } else { "shutdown" };
@@ -145,6 +146,17 @@ pub fn stop(a: StopArgs) -> Res<u8> {
         };
         let code = r.status();
         let body: Value = r.json().await.unwrap_or(Value::Null);
+        if code.as_u16() == 501 && !a.model_only {
+            // the desktop app hosts this gateway: it has no "end the program" hook, and the command line does not close the app
+            let why = format!("the gateway at {base} belongs to the Plinth desktop app, which the command line does not close. Use `plinth stop --model-only` to unload its model, or close the app.");
+            let e: Box<dyn std::error::Error> = Box::new(out::CliError::new(plinth_core::msg::Coded::new(plinth_core::msg::Code::StopFailed).with("detail", why.clone()), why));
+            return Err(e);
+        }
+        if code.as_u16() == 501 && !a.model_only {
+            // the desktop app hosts this gateway: it has no "end the program" hook, and the command line does not close the app
+            let why = format!("the gateway at {base} belongs to the Plinth desktop app, which the command line does not close. Use `plinth stop --model-only` to unload its model, or close the app.");
+            return Err(Box::new(out::CliError::new(plinth_core::msg::Coded::new(plinth_core::msg::Code::StopFailed).with("detail", why.clone()), why)));
+        }
         if !code.is_success() {
             return Err(out::api_error(code.as_u16(), &body, "the gateway refused the stop request"));
         }

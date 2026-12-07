@@ -10,6 +10,29 @@ contract: what every command prints, how it fails, what it may write, and which 
 
 Short version for an agent: [`skills/plinth-cli/SKILL.md`](../skills/plinth-cli/SKILL.md).
 
+## Where plinth.exe is
+
+The Plinth setup installs `plinth.exe` next to the app, in the per-user install folder (`%LOCALAPPDATA%\Plinth` unless the
+person chose another folder). Nothing is added to the PATH by default, so an agent should not rely on typing `plinth`.
+Find the program in this order and keep the first hit:
+
+1. `plinth` itself, when `Get-Command plinth` finds it (the person turned on **Settings, Command line, "Add plinth to my PATH"**, or put it there).
+2. The install folder the setup recorded: `(Get-ItemProperty 'HKCU:\Software\SC117\Plinth').'(default)'`, then `\plinth.exe`.
+   In PowerShell: `$plinth = Join-Path (Get-ItemProperty 'HKCU:\Software\SC117\Plinth').'(default)' 'plinth.exe'`.
+3. Windows' own list of programs: `InstallLocation` under `HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Plinth` (it is quoted).
+4. The default `%LOCALAPPDATA%\Plinth\plinth.exe`.
+
+The desktop app shows the same path in Settings, Command line, with a copy button. Then call it by the full path:
+`& $plinth hw --json`. The "Add plinth to my PATH" switch edits only the user's PATH (`HKCU\Environment`), is off by default, and
+uninstalling Plinth removes the entry again if the app added it.
+
+The CLI and the desktop app are one installation, not two. They read and write the same `%APPDATA%\Plinth\settings.json`
+(library folders, mirrors, proxy, gateway port, remote switch) and use the same Credential Manager entries for the Hugging Face
+token and the remote keys; `PLINTH_DATA_DIR` moves both to another folder (tests and throw-away profiles). While the desktop app
+is open, its gateway answers on the port in that file (17870 by default), so `plinth status --json` shows the app's gateway and
+its model (`running: true`), and `plinth stop --model-only` unloads the app's model. `plinth stop` without `--model-only` refuses
+for a gateway the desktop app hosts (it says so, exit 1): the command line does not close the app. Starting `plinth run` or
+`plinth run` and `plinth serve` listen on `127.0.0.1:17870` by default (they do not follow the app's port setting), so while the app is open they cannot start there: the address is taken. Pass `--listen 127.0.0.1:<other port>` to get a second gateway, or talk to the app's gateway instead.
 ## The five rules
 
 1. `--json` is a global flag, accepted by every command. `PLINTH_JSON=1` turns it on for the whole session.

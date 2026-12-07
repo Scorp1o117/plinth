@@ -315,6 +315,55 @@ fn status_and_stop_stay_on_this_pc() {
     assert_eq!(o.code, 64, "{}", o.stderr);
 }
 
+/// A gateway stand-in on `port`: answers GET /plinth/v1/status like the desktop app's gateway (a running model) and
+/// POST /plinth/v1/shutdown with 501, which is what a gateway without an "end the program" hook says.
+fn fake_desktop_gateway(port: u16) -> std::thread::JoinHandle<()> {
+    use std::io::Write;
+    let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut c, _)) = l.accept() else { return };
+            let mut buf = [0u8; 2048];
+            let n = c.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let (code, body) = if req.starts_with("GET /plinth/v1/status") {
+                ("200 OK", r#"{"uptime_secs":5,"pid":4242,"listen":"127.0.0.1:0","model":{"state":"running","alias":"fake","engine":"llama_cpp","pid":1,"requests_in_flight":0,"requests_total":0}}"#)
+            } else if req.starts_with("POST /plinth/v1/shutdown") {
+                ("501 Not Implemented", r#"{"error":{"code":"unavailable","message":"stopping the program is not available here"}}"#)
+            } else {
+                ("404 Not Found", "{}")
+            };
+            let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    })
+}
+
+#[test]
+fn status_and_stop_follow_the_port_in_the_shared_settings_and_see_the_desktop_gateway() {
+    let data = scratch("shared-data");
+    let port = free_port();
+    // the file the desktop app writes (the same data folder, PLINTH_DATA_DIR standing in for %APPDATA%\Plinth)
+    std::fs::write(data.join("settings.json"), format!(r#"{{"schema":1,"gateway_port":{port}}}"#)).unwrap();
+    let server = fake_desktop_gateway(port);
+    let o = finish(command(&["status", "--json"]).env("PLINTH_DATA_DIR", &data));
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    assert_eq!(v["running"], true, "{v}");
+    assert_eq!(v["url"], format!("http://127.0.0.1:{port}"));
+    assert_eq!(v["model"]["state"], "running");
+    // `plinth stop` does not close the desktop app: it says so and points at --model-only
+    let o = finish(command(&["stop", "--json"]).env("PLINTH_DATA_DIR", &data));
+    assert_ne!(o.code, 0, "{}", o.stdout);
+    let e = o.error();
+    assert!(e["error"]["message"].as_str().unwrap().contains("desktop app") && e["error"]["message"].as_str().unwrap().contains("--model-only"), "{e}");
+    // without a settings file the default port is the one asked, so a closed port answers "nothing running"
+    let empty = scratch("empty-data");
+    let o = finish(command(&["status", "--json"]).env("PLINTH_DATA_DIR", &empty));
+    assert!(o.code == 3 || o.code == 0, "{}", o.stderr); // 3 unless something listens on 17870 on this PC
+    assert!(o.json()["url"].as_str().unwrap().ends_with(":17870"), "{}", o.stdout);
+    drop(server);
+}
+
 #[test]
 fn hub_starters_wraps_the_picks_in_an_object() {
     let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plinth-hub/data/catalog.json");

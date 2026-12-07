@@ -9,6 +9,8 @@
 // Usage: node tools/proof-install-rc3.mjs      (env: PLINTH_PLAYWRIGHT_FROM, PLINTH_PROOF_DIR)
 // Everything lives under D:\Workspace\plinth\tmp. D:\Workspace\plinth\models and the prototype folder are not touched; the model and
 // the engine are only read (hard-linked into the test library from metrics-test-library).
+import './clean-logs.mjs';
+import { scrub } from './scrub.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -38,7 +40,12 @@ const desktopLnk = path.join(process.env.USERPROFILE, 'Desktop', 'Plinth.lnk');
 const startLnk = path.join(process.env.APPDATA, 'Microsoft/Windows/Start Menu/Programs/Plinth.lnk');
 const uninstKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Plinth';
 const win = (p) => p.replace(/\//g, '\\');
-const drive = (args) => spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(here, 'drive-nsis.ps1'), ...args, '-Shots', shots], { stdio: 'ignore' }).status;
+const drive = (args) => {
+  const code = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(here, 'drive-nsis.ps1'), ...args, '-Shots', shots], { stdio: 'ignore' }).status;
+  // the page logs are written by the PowerShell driver: scrub them (install paths) before anything reads or commits them
+  for (const f of readdirSync(shots)) if (/-gui-log\.txt$/.test(f)) { const t = readFileSync(`${shots}/${f}`, 'utf8'); if (scrub(t) !== t) writeFileSync(`${shots}/${f}`, scrub(t)); }
+  return code;
+};
 const logOf = (prefix) => (existsSync(`${shots}/${prefix}-gui-log.txt`) ? readFileSync(`${shots}/${prefix}-gui-log.txt`, 'utf8').replace(/^\uFEFF/, '') : '');
 
 credNames.forEach((n) => { try { execFileSync('cmdkey', [`/delete:${CRED}/secret/${n}`], { stdio: 'ignore' }); } catch { /* none */ } });

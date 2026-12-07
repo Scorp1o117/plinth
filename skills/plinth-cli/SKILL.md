@@ -7,6 +7,18 @@ description: Drive plinth.exe from an agent or script: probe this PC, judge and 
 
 Full contract (every command, JSON shapes, exit codes, guards): [`docs/cli-for-agents.md`](../../docs/cli-for-agents.md).
 
+## Finding plinth.exe
+
+The Plinth setup installs `plinth.exe` next to the app (`%LOCALAPPDATA%\Plinth` by default) and does not put it on the PATH
+unless the person turned on Settings, Command line, "Add plinth to my PATH". Do not assume `plinth` resolves. In PowerShell:
+
+    $plinth = (Get-Command plinth -ErrorAction SilentlyContinue).Source
+    if (-not $plinth) { $plinth = Join-Path (Get-ItemProperty 'HKCU:\Software\SC117\Plinth').'(default)' 'plinth.exe' }
+    & $plinth hw --json
+
+The command line and the desktop app share one `%APPDATA%\Plinth\settings.json` and one library. If the app is open,
+`plinth status --json` shows its gateway (`running: true`) and `plinth stop --model-only` unloads its model; `plinth stop`
+alone does not close the app and says so. See "Where plinth.exe is" in the full contract.
 ## Rules
 
 - Add `--json` to every command. stdout is one JSON object with `"schema": 1` (one object per line for `run`, `serve`,

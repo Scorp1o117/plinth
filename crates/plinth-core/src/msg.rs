@@ -352,6 +352,8 @@ codes! {
     AutostartWriteFailed = "autostart_write_failed" ["detail"] Text;
     AutostartRemoveFailed = "autostart_remove_failed" ["detail"] Text;
     AutostartUnsupported = "autostart_unsupported" [] Text;
+    CliPathFailed = "cli_path_failed" ["detail"] Text;
+    CliNotInstalled = "cli_not_installed" [] Text;
 
     HubRouteNotAllowed = "hub_route_not_allowed" [] Text;
     GatewayNotOpen = "gateway_not_open" [] Text;

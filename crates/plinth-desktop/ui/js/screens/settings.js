@@ -72,6 +72,32 @@ function startupCard() {
   </section>`;
 }
 
+function cliCard() {
+  const c = T.cli;
+  if (!c) return ''; // not loaded yet, or a build without the command-line commands (the demo backend): no card
+  const body = c.installed
+    ? `<p class="t-meta">${t('settings.cli_intro')}</p>
+    <div class="api-pill">${ico('terminal')}<div class="grow"><span class="t-meta">${t('settings.cli_location')}</span><code id="cli-path">${esc(c.path)}</code></div><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(c.path)}">${ico('copy', true)}<span>${t('common.copy')}</span></button></div>
+    <label class="switch"><input type="checkbox" data-cli="path" ${c.on_path ? 'checked' : ''}><span class="track"></span><span>${t('settings.cli_add_to_path')}<span class="hint"> ${t('settings.cli_add_to_path_hint')}</span></span></label>
+    <p class="t-meta">${c.on_path ? t('settings.cli_try_short') : th('settings.cli_try_full', { path: c.path })}</p>`
+    : `<p class="t-meta">${t('settings.cli_missing')}</p>`;
+  return `<section class="card" id="sec-cli" aria-labelledby="h-cli">
+    <header><h2 class="t-card" id="h-cli">${t('settings.cli_title')}</h2></header>
+    <div class="stack-sm">${body}</div>
+  </section>`;
+}
+async function loadCli() {
+  T.cli = null;
+  try { T.cli = await api.cliInfo(); } catch { T.cli = null; }
+  if (T.cli && el()?.offsetParent !== null) render();
+}
+async function cliPathChange(box) {
+  box.disabled = true;
+  try { T.cli = await api.cliSetPath(box.checked); toast(box.checked ? t('settings.cli_added') : t('settings.cli_removed')); }
+  catch (e) { toast(e.message, 'error'); T.cli = await api.cliInfo().catch(() => T.cli); }
+  render();
+}
+
 function networkCard() {
   const s = S.settings || {};
   return `<section class="card" aria-labelledby="h-net">
@@ -324,10 +350,11 @@ export function render() {
     <p class="t-meta">${t('settings.updates_startup_network_disk_cleanup')}</p>
   </div>
   ${legacyBanner()}
-  <div class="grid g-2">${updateCard()}${startupCard()}${engUpdCard()}${cacheCard()}${diagCard()}${networkCard()}<div class="stack">${autoLoadCard()}${snippetCard()}</div>${advancedCard().replace('<section class="card"', '<section class="card span-all"')}</div>`;
+  <div class="grid g-2">${updateCard()}${startupCard()}${cliCard()}${engUpdCard()}${cacheCard()}${diagCard()}${networkCard()}<div class="stack">${autoLoadCard()}${snippetCard()}</div>${advancedCard().replace('<section class="card"', '<section class="card span-all"')}</div>`;
   applyVars(el());
   if (!H.auto && !H.autoAsked) { H.autoAsked = true; loadAuto(); }
   if (S.remote?.enabled && T.fw === undefined) loadFw();
+  if (T.cli === undefined) loadCli();
 }
 
 export function update(what) {
@@ -462,6 +489,7 @@ export async function onChange(e) {
   const box = e.target;
   if (!el().contains(box) && !box.closest?.('[data-view=workspace]')) return;
   if (box.id === 'diag-engine-log') { T.diagEngine = box.checked; return; }
+  if (box.dataset?.cli === 'path') return cliPathChange(box);
   if (box.dataset?.r) return remoteSwitch(box);
   if (box.dataset?.al && el().contains(box)) return autoChange(box);
   if (box.name === 'update_mode') return patch({ update_mode: box.value });

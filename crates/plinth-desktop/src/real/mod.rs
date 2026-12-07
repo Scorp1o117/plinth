@@ -4,6 +4,7 @@
 mod appdata;
 mod cache;
 mod chat;
+mod cli;
 mod cmds;
 mod diag;
 mod engine;
@@ -135,7 +136,12 @@ pub fn quit(st: &Arc<App>, h: &tauri::AppHandle) {
 }
 
 pub fn run() {
+    // The uninstaller calls this before it deletes the files: take back the PATH entry the app added, then leave. No window, no profile.
+    if std::env::args().any(|a| a == "--remove-cli-path") {
+        std::process::exit(cli::remove_on_uninstall());
+    }
     let app_state = build_app();
+    cli::follow_install_folder();
     let setup_state = app_state.clone();
     let window_state = app_state.clone();
     let built = tauri::Builder::default()
@@ -189,6 +195,8 @@ pub fn run() {
             cmds::hf_updates_dismiss,
             cmds::feedback_info,
             cmds::about_info,
+            cli::cli_info,
+            cli::cli_set_path,
             cmds::open_url,
             cmds::issue_prefill,
             cmds::issue_open,

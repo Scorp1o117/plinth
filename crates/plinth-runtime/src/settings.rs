@@ -22,6 +22,41 @@ pub const DEFAULT_ENDPOINTS: [&str; 2] = ["https://hf-mirror.com", "https://hugg
 /// GitHub mirrors tried before the official address, in order (`<mirror>/<official url>`).
 pub const DEFAULT_GITHUB_MIRRORS: [&str; 1] = ["https://gh-proxy.com"];
 
+/// The Plinth data folder, the one place the desktop app and the command line both keep `settings.json`:
+/// `PLINTH_DATA_DIR` when set, else `%APPDATA%\Plinth` (without `APPDATA`, not Windows: `$XDG_CONFIG_HOME` or `~/.config`).
+pub fn data_dir() -> Result<PathBuf> {
+    if let Some(d) = std::env::var_os("PLINTH_DATA_DIR").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(d));
+    }
+    let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
+        .ok_or_else(|| Error::Settings("cannot find %APPDATA%".into()))?;
+    Ok(base.join("Plinth"))
+}
+
+/// The gateway port the app and `plinth status` agree on: `gateway_port` of the shared `settings.json`, else the default.
+/// Only that one number is read from the file (no secrets are touched), and any problem gives the default.
+pub fn configured_gateway_port() -> u16 {
+    data_dir().ok().map(|d| gateway_port_in(&d.join("settings.json"))).unwrap_or(DEFAULT_GATEWAY_PORT)
+}
+
+fn gateway_port_in(settings_file: &Path) -> u16 {
+    std::fs::read(settings_file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("gateway_port").and_then(|p| p.as_u64()))
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p >= 1024)
+        .unwrap_or(DEFAULT_GATEWAY_PORT)
+}
+
+/// `http://127.0.0.1:<configured gateway port>`: where the desktop app's gateway (or `plinth run`) listens by default.
+pub fn default_gateway_url() -> String {
+    format!("http://127.0.0.1:{}", configured_gateway_port())
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -343,15 +378,15 @@ impl SettingsStore {
 
     /// `%APPDATA%\Plinth\settings.json`. Without `APPDATA` (not Windows) it falls back to
     /// `$XDG_CONFIG_HOME` or `~/.config`.
+    ///
+    /// The desktop app and the command line use the same folder, so they share one `settings.json` and one library list.
+    /// `PLINTH_DATA_DIR` replaces the folder for both (throw-away profiles in tests and proofs); a throw-away profile
+    /// without `PLINTH_CRED_TARGET` keeps its secrets in its own files, never in the real Credential Manager entries.
     pub fn default_location() -> Result<SettingsStore> {
-        let base = std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
-            .ok_or_else(|| Error::Settings("cannot find %APPDATA%".into()))?;
-        let store = SettingsStore::at(base.join("Plinth").join("settings.json"));
+        let store = SettingsStore::at(data_dir()?.join("settings.json"));
         // The real user profile keeps its token and keys in Windows Credential Manager.
-        Ok(if cfg!(windows) { store.with_secrets(Arc::new(CredentialStore::for_user())) } else { store })
+        let fixture_profile = std::env::var_os("PLINTH_DATA_DIR").is_some() && std::env::var_os("PLINTH_CRED_TARGET").is_none();
+        Ok(if cfg!(windows) && !fixture_profile { store.with_secrets(Arc::new(CredentialStore::for_user())) } else { store })
     }
 
     pub fn path(&self) -> &Path {
@@ -561,6 +596,23 @@ impl SettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cli_reads_the_gateway_port_the_app_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("settings.json");
+        assert_eq!(gateway_port_in(&f), DEFAULT_GATEWAY_PORT, "no file");
+        // the file the store writes is the file the CLI reads
+        let store = SettingsStore::at(f.clone());
+        let mut s = Settings::default();
+        s.gateway_port = 17999;
+        store.save(&s).unwrap();
+        assert_eq!(gateway_port_in(&f), 17999);
+        for bad in ["not json", r#"{"gateway_port": 80}"#, r#"{"gateway_port": 70000}"#, r#"{"gateway_port": "x"}"#, "{}"] {
+            std::fs::write(&f, bad).unwrap();
+            assert_eq!(gateway_port_in(&f), DEFAULT_GATEWAY_PORT, "{bad}");
+        }
+    }
 
     #[test]
     fn missing_file_gives_defaults_and_roundtrip_works() {

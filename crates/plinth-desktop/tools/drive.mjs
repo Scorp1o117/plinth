@@ -1,5 +1,6 @@
 // Launches the built app with a throwaway data dir and attaches over the WebView2 debug port.
 // Used for smoke runs and screenshots: `node tools/drive.mjs <script.mjs>` imports { launch } from here.
+import './clean-logs.mjs'; // everything a proof prints or writes as .txt/.md/.log is scrubbed of LAN addresses, user names and workspace paths
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';

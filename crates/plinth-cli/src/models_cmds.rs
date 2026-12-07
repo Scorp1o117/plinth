@@ -496,9 +496,9 @@ pub enum BenchCommand {
     /// Takes about a minute; exit 0 when it completed, 1 when it did not.
     #[command(after_long_help = "Example:\n  plinth bench run --url http://127.0.0.1:17870 --json")]
     Run {
-        /// Gateway base address.
-        #[arg(long, default_value = "http://127.0.0.1:17870")]
-        url: String,
+        /// Gateway base address. Default: the gateway port in the shared settings.json (17870 unless changed in the desktop app).
+        #[arg(long)]
+        url: Option<String>,
         /// Management key, when the gateway needs one for /plinth/v1.
         #[arg(long, env = "PLINTH_MANAGEMENT_KEY", hide_env_values = true)]
         key: Option<String>,
@@ -558,7 +558,8 @@ pub fn bench_cmd(cmd: BenchCommand) -> Res<u8> {
     }
 }
 
-async fn bench_run(url: String, key: Option<String>) -> Res<u8> {
+async fn bench_run(url: Option<String>, key: Option<String>) -> Res<u8> {
+    let url = url.unwrap_or_else(plinth_runtime::settings::default_gateway_url);
     let as_json = out::json();
     let c = plinth_engines::download::http_client_builder().no_proxy().timeout(Duration::from_secs(30)).build()?;
     let base = format!("{}/plinth/v1", url.trim_end_matches('/'));
