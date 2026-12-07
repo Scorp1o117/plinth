@@ -482,6 +482,15 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
   has to equal what the script found. `Accept::SplitChecked { parts }` (`convert::split_report_accepted`) accepts the step only when
   `problem_count` is 0, the part count is right, `reconciled` is true and every count adds up. Anything missing or unreadable means no
   stamp. The report format is taken from `verify_pack.py`'s source and from fixtures, not from a live Basalt run.
+* The verify rule. A Basalt pack's stamp (`rules.verify_rule` in `build_stamp.json`) and the marker of each checking step
+  (`steps/<name>.done`, line `verify-rule=...`) carry `basalt::verify_rule_id()`: the version of the acceptance rules
+  (`VERIFY_RULE_VERSION`) with a short hash of `verify_split.py`. The rule is not part of the fingerprint, so a pack made before it
+  keeps its folder. A pack with no rule or another one is planned as a conversion whose body is done: `convert::plan` says `missing`
+  with only the checking steps to run (and the pack's size as already written, so it counts toward the cap), and `run` moves the folder
+  back to its partial name, takes the stamp away, marks `convert` done and runs requant/mtp (if the model needs them), `verify`, the split
+  check over every part and the clean-ups again. When they pass the stamp is written with the new rule; when one fails the pack is not
+  used and its files stay for the next run. An old partial folder works the same way: a checking step's marker with no rule or another
+  rule, or a pack verifier's marker with no `steps/verify.out`, is not done, so it runs again while the converted body is reused.
 * A step's printed output is kept in `steps/<name>.out` (the last 1 MiB), which is how a later step reads a verifier's report.
 * Write limits: the user approves a write cap (`plinth engine prepare --max-write-bytes`, the desktop's confirmed size plus what an
   interrupted run left). `run_capped` holds the whole work folder (temp files, finished and resumed steps) to the cap and to a

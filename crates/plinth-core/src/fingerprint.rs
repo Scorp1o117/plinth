@@ -16,6 +16,7 @@
 //!
 //! `check` never reports an artifact as usable unless it is [`Status::Fresh`].
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -113,6 +114,11 @@ pub struct Stamp {
     #[serde(default)]
     pub artifacts: Vec<ArtifactRef>,
     pub created_unix: u64,
+    /// Named rules the artifact was accepted by, for example the version of the checks it passed (`verify_rule`). Not part of the
+    /// fingerprint: the same inputs keep the same folder, and the rule says whether the checks that passed are the current ones.
+    /// Absent in a stamp made before the rule existed, which is not the same as a rule that matches.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rules: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +180,11 @@ impl Status {
 ///
 /// `artifacts` are existing files (relative to `dir`, or absolute); their sizes are recorded.
 pub fn write_stamp(dir: &Path, inputs: &Inputs, artifacts: &[PathBuf]) -> Result<Stamp> {
+    write_stamp_with(dir, inputs, artifacts, BTreeMap::new())
+}
+
+/// [`write_stamp`] that also records the `rules` the artifact was accepted by.
+pub fn write_stamp_with(dir: &Path, inputs: &Inputs, artifacts: &[PathBuf], rules: BTreeMap<String, String>) -> Result<Stamp> {
     let normalized = inputs.normalized()?;
     let fingerprint = normalized.fingerprint()?;
     let mut refs = Vec::new();
@@ -195,6 +206,7 @@ pub fn write_stamp(dir: &Path, inputs: &Inputs, artifacts: &[PathBuf]) -> Result
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0),
+        rules,
     };
 
     fs::create_dir_all(dir).at(dir)?;
@@ -208,6 +220,11 @@ pub fn write_stamp(dir: &Path, inputs: &Inputs, artifacts: &[PathBuf]) -> Result
     }
     fs::rename(&tmp, &path).at(&path)?;
     Ok(stamp)
+}
+
+/// The stamp in `dir`, as written; `None` when there is none or it cannot be read.
+pub fn read_stamp(dir: &Path) -> Option<Stamp> {
+    serde_json::from_slice(&fs::read(dir.join(STAMP_FILE)).ok()?).ok()
 }
 
 /// Compare the stamp in `dir` against the inputs the artifact is about to be used with.

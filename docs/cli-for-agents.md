@@ -138,7 +138,7 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `engine update E` (before) | the update report | **downloads** a new build beside the old (0.2 to 0.7 GB), smoke test, switch | yes | `--dry-run`; exit 6 failed, 4 busy |
 | `engine rollback E` (before) | the rollback report | switches the active-build pointer | no | exit 4 when it runs |
 | `engine prepare --engine E GGUF` (a Strata native `.strata` pack is accepted too: its tokenizer is a conversion held to `--max-write-bytes`) | `{prepared,fingerprint,artifacts,plan,...}` | **converts**: derived files, up to tens of GB (the 35B Strata pack is about 23 GB) | yes | the only command that converts, never automatically; `--dry-run` (= `--plan-only`); exit 5 cancelled |
-| `run MODEL` | events (below) | a run folder with logs (KBs) | until stopped | `--dry-run` (= `--print-only`) prints the command and writes nothing |
+| `run MODEL` | events (below) | a run folder with logs (KBs) | until stopped | `--dry-run` (= `--print-only`) prints the command and writes nothing: it imports no build, reads no model file to hash it, records no digest and converts nothing (see below) |
 | `serve` | events (below) | run folders for models it auto-loads | until stopped | |
 | `gateway --backend-port P` | events (below) | nothing | until stopped | in front of an engine you started yourself |
 | `models list` (before) | `{models:[...]}` | nothing | no | |
@@ -186,7 +186,7 @@ and `model` from it; keep the process running (start it in the background).
     curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/json" \
          -d '{"model":"<ready.model>","messages":[{"role":"user","content":"Say hi"}]}'
 
-`plinth run MODEL --dry-run --json` prints the engine command line and the plan and starts nothing. `plinth serve --json`
+`plinth run MODEL --dry-run --json` prints the engine command line and the plan and starts nothing, and writes nothing: no build is imported, no model file is read to hash it, no digest is recorded and nothing is converted. It always carries `"dry_run": true`, `"writes_nothing": true`, `ready`, `steps`, `derived` (what would be converted: `state`, `needs_bytes`, `needs_exact`, `already_written_bytes`), `inputs` (`hashed`: whether the model files were read before), `estimate` (`bytes`, `exact`), `import` (the build a start would import, when the library has none) and `not_ready` (why there is no command). `command_line`, `bat` and `files` are filled only when `ready` is true, that is when the converted files are all there and the model files are known; otherwise they are `null` and the way to make them is `plinth engine prepare` (which asks for a write cap). `plinth serve --json`
 starts the gateway with no model; a request that names a model with auto-load `allow` starts it.
 `plinth quickstart REPO --json` does probe, download, run, one chat, stop in one go (`--dry-run` first).
 

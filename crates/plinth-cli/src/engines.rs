@@ -968,6 +968,8 @@ struct Prepared {
     hw: HardwareFacts,
     /// Model-scope warnings shown before the start; the engine decides whether it can run the model.
     warnings: Vec<String>,
+    /// A preview (`--dry-run`) of an engine with no build in the library: the build a real start would import. Nothing is imported.
+    would_import: Option<plinth_engines::types::FoundBuild>,
 }
 
 fn prepare_run(args: &RunArgs) -> Res<Prepared> {
@@ -991,10 +993,13 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
             return Err(format!("{} cannot be started on this PC with this file:\n  - {}", engine.label(), s.reasons.join("\n  - ")).into());
         }
     }
+    let mut would_import = None;
     if adapter.installed().is_empty() {
         let found = adapter.discover_existing();
         let best = found.into_iter().max_by_key(|f| f.backend.rank());
         match best {
+            // a preview writes nothing: it names the build a start would import and imports none
+            Some(f) if args.print_only => would_import = Some(f),
             Some(f) => {
                 out::note(format!("No build in the library yet; importing {} {} from {} (hardlink, nothing is copied).", f.version, f.backend.label(), f.root.display()));
                 adapter.import(&f, &progress())?;
@@ -1007,10 +1012,10 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         context: args.context,
         gpu_layers: args.gpu_layers,
         n_cpu_moe: args.n_cpu_moe,
-        build: named_build(&adapter.installed(), engine, args.build.as_deref())?,
+        build: if would_import.is_some() { None } else { named_build(&adapter.installed(), engine, args.build.as_deref())? },
         ..Default::default()
     };
-    Ok(Prepared { adapter: ad, model, opts, preset, hw, warnings })
+    Ok(Prepared { adapter: ad, model, opts, preset, hw, warnings, would_import })
 }
 
 /// The id `plinth models list` prints for a model file in the library (`owner/repo/revision/file.gguf`), when it is one.
@@ -1041,47 +1046,111 @@ pub fn run_model(args: RunArgs) -> Res<u8> {
         );
     }
     if args.print_only {
-        let a = p.adapter.dynamic();
-        let plan = a.plan(&p.model, &p.opts)?;
-        // files nobody has hashed yet are read once first; `prepare` refuses a plan that is only a preview
-        let plan = a.resolve_inputs(plan, &progress())?;
-        let prepared = a.prepare(&plan, &progress())?;
-        let preset = a.presets().into_iter().find(|x| x.id == p.preset).ok_or("this engine has no such preset")?;
-        let spec = a.launch_spec(&prepared, &preset, &p.hw);
-        let explain: Vec<String> = match &p.adapter {
-            Adapter::Llama(l) => l.explain_launch(&prepared, &preset, &p.hw),
-            _ => Vec::new(),
-        };
-        let notes = a.launch_notes(&prepared, &p.hw);
-        if out::json() {
-            let model_id = library_model_id(&p.adapter.library(), &args.gguf);
-            out::print_json(json!({
-                "dry_run": true, "model": model_json(&p.model, &args.gguf, &model_id), "engine": a.id().as_str(), "preset": p.preset.as_str(),
-                "steps": plan.steps, "warnings": p.warnings, "explain": explain, "notes": notes, "command_line": spec.command_line(), "bat": spec.to_bat(),
-                "files": spec.files.iter().map(|f| json!({ "name": f.name, "contents": f.contents })).collect::<Vec<_>>(),
-            }))?;
-            return Ok(exit::OK);
-        }
-        for s in &plan.steps {
-            println!("  - {s}");
-        }
-        for s in &explain {
-            println!("  - {s}");
-        }
-        for n in &notes {
-            println!("  ! {n}");
-        }
-        println!("\n{}\n\n{}", spec.command_line(), spec.to_bat());
-        for f in &spec.files {
-            println!("--- {} (written to the run folder) ---\n{}", f.name, f.contents);
-        }
-        return Ok(exit::OK);
+        return preview_run(&args, &p);
     }
     let listen = crate::defaults::listen(args.listen);
     let security = crate::remote::resolve(&args.remote, listen)?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(run_async(args, p, security))
 }
+
+/// `plinth run --dry-run` (`--print-only`): what a start would do, and nothing written. It never imports a build, never reads model
+/// files to hash them, never converts and never calls `prepare` for a plan that has anything left to make: such a plan is shown with
+/// its conversion and its write estimate, and the command line only appears when the files are all there (ready, and their identity
+/// already known), because then `prepare` only looks them up (and is given a write cap of 0, so that it could not write if it tried).
+fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
+    let a = p.adapter.dynamic();
+    let lib = p.adapter.library();
+    let model_id = library_model_id(&lib, &args.gguf);
+    let model = model_json(&p.model, &args.gguf, &model_id);
+    let engine = a.id();
+    let estimate = plinth_engines::write_estimate::preview(&lib, engine, &p.model).map(|e| json!({ "bytes": e.bytes, "exact": e.exact }));
+    let mut steps: Vec<String> = Vec::new();
+    let mut body = json!({
+        "dry_run": true, "writes_nothing": true, "model": model, "engine": engine.as_str(), "preset": p.preset.as_str(), "warnings": p.warnings,
+        "ready": false, "import": null, "derived": null, "inputs": null, "estimate": estimate,
+        "explain": [], "notes": [], "command_line": null, "bat": null, "files": [],
+    });
+    let mut not_ready: Option<String> = None;
+    let mut launch: Option<(String, String, Vec<(String, String)>, Vec<String>, Vec<String>)> = None;
+    if let Some(f) = &p.would_import {
+        steps.push(format!("No build in the library yet: a start would import {} {} from {} (hardlink, nothing is copied). A preview imports nothing.", f.version, f.backend.label(), f.root.display()));
+        body["import"] = json!({ "version": f.version, "backend": f.backend.label(), "root": f.root.display().to_string(), "origin": f.origin, "bytes": f.size_bytes });
+        not_ready = Some("no build is in the library yet, so nothing can be planned or launched; the sizes above are an estimate from the model file".into());
+    } else {
+        let plan = a.plan(&p.model, &p.opts)?;
+        steps.extend(plan.steps.iter().cloned());
+        body["inputs"] = json!(plan.input_identity);
+        if let Some(d) = &plan.derived {
+            body["derived"] = json!({
+                "dir": d.dir, "fingerprint": d.fingerprint, "state": d.state.to_string(), "needs_bytes": d.needs_bytes, "needs_exact": d.write_exact,
+                "already_written_bytes": d.written_bytes, "free_bytes": d.free_bytes, "steps": d.conversion_steps,
+            });
+            not_ready = Some(format!("{} files still have to be made (about {}{}); a preview converts nothing. Run `plinth engine prepare` (it asks for a write cap), then start", d.dir.display(), gb(d.needs_bytes), if d.write_exact { "" } else { ", an estimate" }));
+        } else if plan.input_identity.as_ref().is_some_and(|i| !i.hashed) {
+            not_ready = Some("the model files have not been read yet to find out exactly which files they are (done once, by the start or by `plinth engine prepare`); a preview reads and records nothing".into());
+        }
+        if not_ready.is_none() {
+            let mut plan = plan;
+            // nothing is left to make: `prepare` only looks the files up. A cap of 0 makes sure that it could not write anything.
+            plan.write_cap = Some(0);
+            let prepared = a.prepare(&plan, &progress())?;
+            let preset = a.presets().into_iter().find(|x| x.id == p.preset).ok_or("this engine has no such preset")?;
+            let spec = a.launch_spec(&prepared, &preset, &p.hw);
+            let explain: Vec<String> = match &p.adapter {
+                Adapter::Llama(l) => l.explain_launch(&prepared, &preset, &p.hw),
+                _ => Vec::new(),
+            };
+            let notes = a.launch_notes(&prepared, &p.hw);
+            launch = Some((spec.command_line(), spec.to_bat(), spec.files.iter().map(|f| (f.name.clone(), f.contents.clone())).collect(), explain, notes));
+        }
+    }
+    body["ready"] = json!(launch.is_some());
+    body["steps"] = json!(steps);
+    body["not_ready"] = json!(not_ready);
+    if let Some((cmd, bat, files, explain, notes)) = &launch {
+        body["command_line"] = json!(cmd);
+        body["bat"] = json!(bat);
+        body["files"] = json!(files.iter().map(|(n, c)| json!({ "name": n, "contents": c })).collect::<Vec<_>>());
+        body["explain"] = json!(explain);
+        body["notes"] = json!(notes);
+    }
+    if out::json() {
+        out::print_json(body)?;
+        return Ok(exit::OK);
+    }
+    for s in &steps {
+        println!("  - {s}");
+    }
+    match &launch {
+        Some((cmd, bat, files, explain, notes)) => {
+            for s in explain {
+                println!("  - {s}");
+            }
+            for n in notes {
+                println!("  ! {n}");
+            }
+            println!("\n{cmd}\n\n{bat}");
+            for (name, contents) in files {
+                println!("--- {name} (written to the run folder) ---\n{contents}");
+            }
+        }
+        None => {
+            if let Some(e) = &estimate_text(&body) {
+                println!("  write estimate: {e}");
+            }
+            println!("Not ready to start: {}.", not_ready.unwrap_or_default());
+            println!("Nothing was imported, read, converted or written.");
+        }
+    }
+    Ok(exit::OK)
+}
+
+fn estimate_text(body: &Value) -> Option<String> {
+    let e = body.get("estimate").filter(|e| e.is_object())?;
+    Some(format!("{}{}", gb(e["bytes"].as_u64()?), if e["exact"].as_bool() == Some(true) { "" } else { " (an estimate, an upper bound from the model's own tensors)" }))
+}
+
 
 /// Resolves when the user asks to stop: Ctrl+C, Ctrl+Break, or the console window being closed.
 pub(crate) async fn stop_signal() {

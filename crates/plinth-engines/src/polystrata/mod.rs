@@ -178,6 +178,7 @@ impl PolyStrataAdapter {
             required: vec!["tokenizer/tokenizer/tokenizer.json"],
             sources: qwen4::conversion_files(&self.library, model),
             write_exact: tok_est.exact,
+            verify: None,
         })
     }
 
