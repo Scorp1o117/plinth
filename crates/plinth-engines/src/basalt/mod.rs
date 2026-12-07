@@ -1044,6 +1044,21 @@ impl EngineAdapter for BasaltAdapter {
 
     fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
         let base = self.probe_support(hw);
+        // The published native pack is the model Basalt was verified with: it is offered as its own model, with no file-set warning.
+        if native_pack::is_model(&self.library, model) {
+            return base;
+        }
+        if model.shards.len() == 1 && model.first().extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
+            return Support {
+                level: SupportLevel::Unsupported,
+                reasons: vec![format!(
+                    "Basalt reads the published {} as it is; {} is another .basalt file, and Plinth has no conversion for it.",
+                    native_pack::MODEL_NAME,
+                    model.first().display()
+                )],
+                warnings: Vec::new(),
+            };
+        }
         match qwen4::require_gguf("Basalt", model) {
             Ok(()) => {
                 let mut warnings = qwen4::gguf_warnings("Basalt", model);
@@ -1164,39 +1179,48 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
+        // The native NVFP4 pack is a model of its own: only the model whose only file is that published `.basalt` pack is planned as
+        // it is. A GGUF, whatever its name or architecture, is never replaced by it, and a `.basalt` that is not the published one is
+        // refused instead of converted (Basalt reads packs, not GGUF files, and Plinth has no conversion for an arbitrary pack).
+        if native_pack::is_model(&self.library, model) {
+            let pack = model.first().to_path_buf();
+            let build = self.pick_build(opts)?;
+            let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
+            warnings.extend(crate::vision::ignored_warning("Basalt", model.first(), opts.mmproj.as_ref()));
+            let steps = vec![
+                format!(
+                    "Run {} as it is (the published SHA-256 is checked; no conversion, and no GGUF file is read).",
+                    native_pack::MODEL_NAME
+                ),
+                format!("Start Basalt {} with a generated basalt_config.json.", build.build.version),
+            ];
+            return Ok(PrepPlan {
+                engine: EngineId::Basalt,
+                model: model.clone(),
+                options: opts.clone(),
+                build,
+                steps,
+                extra_disk_bytes: 0,
+                warnings,
+                derived: None,
+                write_cap: None,
+                input_identity: Some(qwen4::input_identity(&self.library, model)),
+                native_pack: Some(pack),
+            });
+        }
+        if model.shards.len() == 1 && model.first().extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
+            return Err(Error::Unsupported(format!(
+                "Basalt only reads packs it can identify. {} is a .basalt file that is not the published {} (name, size and published SHA-256), and Plinth has no conversion for it. Use a GGUF file, or choose {} from the library.",
+                model.first().display(),
+                native_pack::MODEL_NAME,
+                native_pack::MODEL_NAME
+            )));
+        }
         qwen4::require_gguf("Basalt", model).map_err(|why| Error::Unsupported(why))?;
         let (build, other_build) = self.pick_build_for(opts, model)?;
         let input_identity = Some(qwen4::input_identity(&self.library, model));
-        // The native NVFP4 pack of this model, when the library holds the published file (by its digest record): Basalt reads it as
-        // it is, with the engine's fast W4A4 path, and nothing is converted from the GGUF.
-        if native_pack::applies_to(model) {
-            if let Some(pack) = native_pack::installed(&self.library) {
-                let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
-                warnings.extend(qwen4::content_warnings(&self.library, "Basalt", model));
-                warnings.extend(other_build);
-                warnings.extend(crate::vision::ignored_warning("Basalt", model.first(), opts.mmproj.as_ref()));
-                let steps = vec![
-                    format!(
-                        "Use the native NVFP4 pack {} published by SC117 (the published SHA-256 is checked; nothing is converted and the GGUF files are not needed while it runs).",
-                        pack.display()
-                    ),
-                    format!("Start Basalt {} with a generated basalt_config.json.", build.build.version),
-                ];
-                return Ok(PrepPlan {
-                    engine: EngineId::Basalt,
-                    model: model.clone(),
-                    options: opts.clone(),
-                    build,
-                    steps,
-                    extra_disk_bytes: 0,
-                    warnings,
-                    derived: None,
-                    write_cap: None,
-                    input_identity,
-                    native_pack: Some(pack),
-                });
-            }
-        }
+        // A GGUF is always its own conversion on Basalt. The native pack is offered as a separate model on the prepare page and in
+        // the notice (see `native_pack::offer`); it is never planned, prepared or started in place of this file.
         let (adapter, rq, mtp_plan, model_warnings) = pack_decisions(&build.build.version, model)?;
         let (dir, st) = self.pack_status_for(&build, model)?;
         let mut steps = vec!["Basalt reads the converted pack; the GGUF files are not needed while it runs.".to_string()];
@@ -1873,34 +1897,81 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
     }
 
     #[test]
-    fn a_recorded_native_pack_is_used_as_it_is_and_a_replaced_one_is_refused_at_prepare() {
+    fn a_gguf_is_never_replaced_by_the_native_pack_and_the_pack_is_a_model_of_its_own() {
         use plinth_core::msg::{Code, HasCode};
         let t = tempfile::tempdir().unwrap();
         let (lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
         let m = fake_pinned_gguf(t.path());
         qwen4::resolve_content(&lib, &m, &crate::adapter::NoProgress).unwrap();
-        // the published native pack in the library, with the digest record the get-pack action writes
+        // the published native pack in the library, with the record the get-pack action writes
         let pack = native_pack::target(&lib);
         std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
-        // the published size (sparse: it holds nothing and takes no disk), with the record the get-pack action writes
         crate::qwen4_tests::sparse_file(&pack, native_pack::SIZE_BYTES);
         crate::model_digest::record(&lib, &pack, native_pack::SHA256, crate::model_digest::Origin::Download).unwrap();
-        // the plan uses it as it is: no conversion, the pack is the artifact
+        // 1. the selected GGUF is its own conversion, whatever is in the library
         let plan = ad.plan(&m, &LaunchOptions::default()).unwrap();
-        assert_eq!(plan.native_pack.as_deref(), Some(pack.as_path()));
-        assert!(plan.derived.is_none() && plan.extra_disk_bytes == 0, "{plan:?}");
-        assert!(plan.steps.iter().any(|s| s.contains("native NVFP4")), "{:?}", plan.steps);
-        let prepared = ad.prepare(&plan, &crate::adapter::NoProgress).unwrap();
-        assert_eq!(prepared.artifacts["pack"], pack);
+        assert!(plan.native_pack.is_none(), "a GGUF is never planned on the native pack");
+        assert!(plan.derived.is_some(), "the GGUF gets its own conversion");
+        assert_eq!(plan.model.name, m.name);
+        // 2. next to it the pack is offered as another model: this file is not proven to be the SC117 weights
+        let offer = native_pack::offer(&lib, &m, None, false, &crate::adapter::NoProgress).unwrap().unwrap();
+        assert!(!offer.same_model, "a small same-name file is not the published set");
+        // 3. the published pack itself is a model of its own: choosing it plans it as it is
+        let entry = native_pack::model_entry(&lib);
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::hard_link(&pack, &entry).unwrap();
+        crate::model_digest::record(&lib, &entry, native_pack::SHA256, crate::model_digest::Origin::Download).unwrap();
+        let native = native_pack::model_files(&entry).unwrap();
+        assert_eq!(native.name, native_pack::MODEL_NAME);
+        assert!(native_pack::is_model(&lib, &native));
+        assert_eq!(native_pack::installed_model(&lib), Some(entry.clone()));
+        let np = ad.plan(&native, &LaunchOptions::default()).unwrap();
+        assert_eq!(np.native_pack.as_deref(), Some(entry.as_path()));
+        assert!(np.derived.is_none() && np.extra_disk_bytes == 0, "{np:?}");
+        assert!(np.input_identity.as_ref().is_some_and(|i| i.hashed));
+        let prepared = ad.prepare(&np, &crate::adapter::NoProgress).unwrap();
+        assert_eq!(prepared.artifacts["pack"], entry);
         assert!(prepared.fingerprint.starts_with("basalt-native-"), "{}", prepared.fingerprint);
-        // a replaced pack is no longer the published file: the next plan converts again, and the approved plan refuses it
-        std::fs::write(&pack, b"another file, not the pack").unwrap();
+        // 4. a replaced pack is refused at prepare, never converted
+        std::fs::write(&entry, b"another file, not the pack").unwrap();
+        let e = ad.prepare(&np, &crate::adapter::NoProgress).unwrap_err();
+        assert_eq!(e.coded().code, Code::PlanInputChanged, "{e}");
+        // the model file is no longer the published one, so it is not planned as it
+        let native_now = native_pack::model_files(&entry).unwrap();
+        let e = ad.plan(&native_now, &LaunchOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("not the published"), "{e}");
+        // 5. and the GGUF is still its own conversion after all of that
         let again = ad.plan(&m, &LaunchOptions::default()).unwrap();
-        assert!(again.native_pack.is_none(), "the record no longer fits the file");
-        let e = ad.prepare(&plan, &crate::adapter::NoProgress).unwrap_err();
-        assert!(e.to_string().contains("not the published file"), "{e}");
-        let _ = Code::PlanInputChanged;
+        assert!(again.native_pack.is_none(), "the pack never takes the selected file's place");
     }
+
+    #[test]
+    fn the_offer_says_same_model_only_for_the_sc117_files_proven_by_digest() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let dir = t.path().join("sc117");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pinned = ModelFiles { name: "m".into(), shards: vec![], total_bytes: 0, facts: Default::default(), companions: vec![] };
+        for (i, p) in GGUF_SHARDS.iter().enumerate() {
+            let f = dir.join(format!("pinned-{i}.gguf"));
+            crate::qwen4_tests::sparse_file(&f, p.size);
+            crate::model_digest::record(&lib, &f, p.sha256, crate::model_digest::Origin::Download).unwrap();
+            pinned.shards.push(f);
+        }
+        assert!(native_pack::selected_is_sc117(&lib, &pinned));
+        let o = native_pack::offer(&lib, &pinned, None, false, &crate::adapter::NoProgress).unwrap().unwrap();
+        assert!(o.same_model);
+        // the same sizes with another digest are another model
+        std::fs::write(&pinned.shards[0], b"other").unwrap();
+        crate::model_digest::record(&lib, &pinned.shards[0], &"0".repeat(64), crate::model_digest::Origin::Download).unwrap();
+        assert!(!native_pack::selected_is_sc117(&lib, &pinned));
+        // and so is a small Qwen4-tagged file with the same name
+        let other = fake_qwen4exp_gguf(&dir, 3, Some(1), None, "qwen4exp");
+        assert!(!native_pack::selected_is_sc117(&lib, &other));
+        let o = native_pack::offer(&lib, &other, None, false, &crate::adapter::NoProgress).unwrap().unwrap();
+        assert!(!o.same_model);
+    }
+
     fn fake_qwen4exp_gguf(dir: &Path, blocks: u32, interval: Option<u32>, nextn: Option<u32>, arch: &str) -> ModelFiles {
         let mut b = crate::gguf::testutil::Builder::new().str("general.architecture", arch).u32(&format!("{arch}.block_count"), blocks);
         if let Some(i) = interval {

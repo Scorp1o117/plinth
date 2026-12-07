@@ -24,7 +24,7 @@ use tauri::AppHandle;
 pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, confirmed: bool) -> Result<String, String> {
     let plan = app.plans.lock().unwrap().get(plan_id).cloned().ok_or_else(|| err(Code::PlanExpired, &[]))?;
     let np = plan.json["q4"]["native_pack"].clone();
-    if np.is_null() {
+    if np.is_null() || np["selected"] == json!(true) {
         return Err(err(Code::PlanExpired, &[]));
     }
     guard::check_run(&json!({ "confirm": np["confirm"] }), confirmed).map_err(|u| u.plain())?;
@@ -87,12 +87,17 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, ctl: Arc<
             // Plan again from the library as it is now: the route and the bytes must be the ones the user approved (the base may
             // have been removed or replaced since the page showed the plan).
             let fresh: PackPlan = native_pack::plan(&lib, None, true, &sink).map_err(|e| errors::from_engines(&e))?;
-            if fresh.ready {
-                return Ok(native_pack::GetReport { path: fresh.target.clone(), route: "none", downloaded_bytes: 0, written_bytes: 0, seconds: 0.0 });
-            }
             let now = fresh.download_bytes.saturating_add(fresh.write_bytes);
-            if fresh.route.name() != want_route || now != want_bytes {
+            // A pack that appeared since the page was shown needs no bytes; anything else changed is a new plan the user must approve.
+            if !fresh.ready && (fresh.route.name() != want_route || now != want_bytes) {
                 return Err(ui(Code::QengWriteChanged, &[("confirmed", json!(want_bytes)), ("now", json!(now))], &[errors::REPREPARE_RETRY]));
+            }
+            // P2: the confirm checked the library root's ledger, not a ledger under official/basalt; check the same root again with the
+            // numbers as they are now, before the first byte is written.
+            let guard_target = fresh.target.parent().unwrap_or(&r2).to_path_buf();
+            let guard_plan = guard::Big { download_bytes: fresh.download_bytes, write_bytes: fresh.write_bytes, target: guard_target, ledger_root: r2.clone(), free_bytes: None };
+            if let Some(r) = guard_plan.refused() {
+                return Err(UiErr::new(r, &[errors::REPREPARE_RETRY]));
             }
             let _ = shown2;
             let budget = plinth_runtime::budget::Budget::from_env(&r2).map_err(|e| errors::from_engines(&plinth_engines::Error::from(e)))?;
@@ -113,7 +118,10 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, ctl: Arc<
     match res {
         Ok(Ok(r)) => {
             app.log(&h, "info", "prepare", format!("The native Basalt pack is at {} ({} bytes, {:.1}s)", r.path.display(), r.written_bytes.max(r.downloaded_bytes), r.seconds));
-            ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": m(Code::QengReady) }));
+            if let Some(m) = &r.model {
+                app.log(&h, "info", "prepare", format!("The native Basalt pack is also a model of its own: {} ({})", m.display(), native_pack::MODEL_NAME));
+            }
+            ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": m(Code::QengReady), "model_path": r.model.as_ref().map(|p| p.to_string_lossy()), "model_name": native_pack::MODEL_NAME }));
             if r.route == "patch" {
                 ev(&h, &task, "convert", "done", json!({ "pct": 1.0, "message": m(Code::QengConvertDone) }));
             } else {
@@ -137,4 +145,3 @@ fn end_cancelled(app: &Arc<App>, h: &AppHandle, task: &str) {
     app.log(h, "warn", "prepare", "Getting the native Basalt pack was cancelled; the unfinished output was removed");
     ev(h, task, "download", "cancelled", json!({ "message": m(Code::PrepCancelledCleaned) }));
 }
-

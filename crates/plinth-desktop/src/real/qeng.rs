@@ -155,7 +155,14 @@ pub fn engines_for(app: &App, root: &Path, model: &ModelFiles, facts: &HardwareF
 }
 
 pub fn model_files(path: &Path) -> Result<ModelFiles, UiErr> {
-    let r = if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata")) { strata::native_model(path) } else { ModelFiles::from_gguf(path) };
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let r = if ext.eq_ignore_ascii_case("strata") {
+        strata::native_model(path)
+    } else if ext.eq_ignore_ascii_case("basalt") {
+        plinth_engines::basalt::native_pack::model_files(path)
+    } else {
+        ModelFiles::from_gguf(path)
+    };
     r.map_err(|e| errors::from_engines(&e))
 }
 
@@ -263,14 +270,48 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         return Err(ui(Code::QengUnsupported, &[("engine", json!(label(id))), ("reason", json!(sup.reasons.join(" ")))], &[errors::SWITCH_LLAMACPP]));
     }
     let lib = EngLibrary::new(root);
-    // the native Basalt pack of this model, if this is the model it is for: the patched/full route, and whether it is already in
-    // the library. Finding the official base reads it once when Plinth holds no digest for it (progress goes to the plan screen).
-    let pack = if id == EngineId::Basalt && plinth_engines::basalt::native_pack::applies_to(&model) {
-        Some(plinth_engines::basalt::native_pack::plan(&lib, free, true, sink).map_err(|e| errors::from_engines(&e))?)
+    // The native Basalt pack is a model of its own. Next to a GGUF on Basalt the plan shows an offer for it (with the proof that the
+    // selected GGUF is the same weights or the plain statement that it is another model); the plan itself is always the selected
+    // model, for a GGUF its own conversion. The offer never changes what is prepared or started.
+    let basalt_native = id == EngineId::Basalt && plinth_engines::basalt::native_pack::is_model(&lib, &model);
+    let offer = if id == EngineId::Basalt && !basalt_native {
+        plinth_engines::basalt::native_pack::offer(&lib, &model, free, true, sink).map_err(|e| errors::from_engines(&e))?
     } else {
         None
     };
-    let pack_ready = pack.as_ref().is_some_and(|p| p.ready);
+    let offer_json = match (&offer, basalt_native) {
+        (Some(offer), _) => {
+            let (same, ready) = (offer.same_model, offer.plan.ready);
+            let mut v = offer.plan.json();
+            let entry = plinth_engines::basalt::native_pack::installed_model(&lib);
+            let map = v.as_object_mut().expect("an object");
+            map.insert("recommended".into(), json!(true));
+            map.insert("model_name".into(), json!(plinth_engines::basalt::native_pack::MODEL_NAME));
+            map.insert("model_repo".into(), json!(plinth_engines::basalt::native_pack::REPO));
+            map.insert("model_file".into(), json!(plinth_engines::basalt::native_pack::FILE));
+            map.insert("same_model".into(), json!(same));
+            map.insert("selected".into(), json!(false));
+            map.insert("state".into(), json!(if ready { "ready" } else { "missing" }));
+            map.insert("model_path".into(), entry.as_ref().map_or(Value::Null, |p| json!(p.to_string_lossy())));
+            let target = offer.plan.target.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| root.to_path_buf());
+            map.insert("confirm".into(), Big { download_bytes: offer.plan.download_bytes, write_bytes: offer.plan.write_bytes, target, ledger_root: root.to_path_buf(), free_bytes: free }.json());
+            v
+        }
+        (None, true) => {
+            let pack = model.first().to_path_buf();
+            let entry = plinth_engines::basalt::native_pack::installed_model(&lib);
+            json!({
+                "recommended": true, "selected": true, "state": "ready", "route": "none",
+                "model_name": plinth_engines::basalt::native_pack::MODEL_NAME,
+                "model_repo": plinth_engines::basalt::native_pack::REPO,
+                "model_file": plinth_engines::basalt::native_pack::FILE,
+                "model_path": entry.map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| pack.to_string_lossy().into_owned()),
+                "size_bytes": plinth_engines::basalt::native_pack::SIZE_BYTES,
+                "sha256": plinth_engines::basalt::native_pack::SHA256,
+            })
+        }
+        (None, false) => Value::Null,
+    };
     let ip = install::plan_install(&lib, id).map_err(|e| errors::from_engines(&e))?;
     let installed = a.installed();
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root) } else { vec![] };
@@ -309,11 +350,11 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
     } else {
         warnings.extend(sup.warnings.iter().skip(1).map(|w| json!(w)));
         steps.push(if linkable { mp(Code::QengStepInstallLink, &[("engine", json!(label(id)))]) } else { mp(Code::QengStepInstallDl, &[("engine", json!(label(id))), ("size", json!(install_bytes))]) });
-        if pack_ready {
-            // the published native pack is already in the library: no conversion and no estimate, the run plans again after the install
+        if basalt_native {
+            // The selected model is the published pack itself: there is nothing to convert (this only plans it as it is).
             write_bytes = 0;
             needs_prepare = false;
-            steps.push(json!("Use the native NVFP4 pack already in the library (its published SHA-256 is checked); nothing is converted."));
+            steps.push(json!("Run the native Basalt pack as it is (its published SHA-256 is checked); nothing is converted."));
         } else {
             write_bytes = estimated_write(&lib, id, &model);
             // no build yet, so nothing can be planned: the estimate is the only sign of work, and the run plans again after the install
@@ -321,7 +362,7 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
             steps.push(m(Code::QengStepSizesApprox));
         }
     }
-    let big = Big { download_bytes: install_bytes, write_bytes, target: root.to_path_buf(), free_bytes: free };
+    let big = Big { download_bytes: install_bytes, write_bytes, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
     let mut problems: Vec<Value> = vec![];
     if let Some(f) = free {
         let need = install_bytes + write_bytes + plinth_engines::convert::SPACE_MARGIN;
@@ -343,18 +384,11 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
             "note": ip.note,
         },
         "derived": derived_json, "write_gb": gb(write_bytes), "write_exact": exact, "model_gb": gb(model.total_bytes), "native": strata_native,
-        // The native Basalt pack this model should run on, when Basalt is the engine: the route (the patch from the official base, or
-        // the full download), the exact bytes and the confirm block of that big action. `ready` means the library already holds the
-        // published file and the plan above uses it.
-        "native_pack": pack.as_ref().map(|p| {
-            let mut v = p.json();
-            let o = v.as_object_mut().expect("an object");
-            o.insert("recommended".into(), json!(true));
-            o.insert("state".into(), json!(if p.ready { "ready" } else { "missing" }));
-            let target = p.target.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| root.to_path_buf());
-            o.insert("confirm".into(), Big { download_bytes: p.download_bytes, write_bytes: p.write_bytes, target, free_bytes: free }.json());
-            v
-        }),
+        // The native Basalt pack as a model of its own, offered next to this plan (never used in its place): the route to get it, the
+        // exact bytes and the confirm block, the library entry it becomes, and whether the selected GGUF is proven to be the same
+        // weights (`same_model`) or the offer says plainly that it is another model (SC117 abliterated). `selected` is true only when
+        // this plan *is* the native pack model and no GGUF is being prepared.
+        "native_pack": offer_json,
         // the identity of the model files the user approves, the same with or without an engine installed: a GGUF model by the
         // digests Plinth holds for it, a native pack by its pack, its PLE table and its four tokenizer files. Only an identity of
         // content (`hashed`) can be approved; the run holds the files to it at every step, and the start too.
@@ -668,7 +702,7 @@ pub fn install_plan_blocking(app: &App, root: &Path, id: EngineId, free: Option<
     let installed = a.installed();
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root) } else { vec![] };
     let dl = if installed.is_empty() && found.is_empty() { ip.download_bytes() } else { 0 };
-    let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), free_bytes: free };
+    let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
     Ok(json!({
         "engine": id.as_str(), "engine_name": label(id), "installed": !installed.is_empty(),
         "link_existing": found.first().map(|f| f.root.to_string_lossy().into_owned()),
@@ -826,7 +860,32 @@ mod tests {
     }
 
     #[test]
-    fn a_basalt_plan_of_qwen4_recommends_the_native_pack_and_takes_the_full_route_without_a_base() {
+    fn selecting_the_native_pack_model_plans_it_as_it_is_and_not_a_conversion() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = plinth_engines::Library::new(&root);
+        let entry = plinth_engines::basalt::native_pack::model_entry(&lib);
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::File::create(&entry).unwrap().set_len(plinth_engines::basalt::native_pack::SIZE_BYTES).unwrap();
+        plinth_engines::model_digest::record(&lib, &entry, plinth_engines::basalt::native_pack::SHA256, plinth_engines::model_digest::Origin::Download).unwrap();
+        let app = App::for_test(&root);
+        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
+        let q = plan_blocking(&app, &root, EngineId::Basalt, &entry, &facts, Some(1 << 40), &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let np = &q.json["native_pack"];
+        assert_eq!(np["selected"], json!(true), "{}", q.json);
+        assert_eq!(np["state"], json!("ready"));
+        assert_eq!(np["model_name"], json!(plinth_engines::basalt::native_pack::MODEL_NAME));
+        assert_eq!(np["model_path"], json!(entry.to_string_lossy()));
+        assert_eq!(q.json["needs_convert"], json!(false), "the pack is run as it is");
+        assert_eq!(q.json["write_gb"], json!(0.0));
+        assert_eq!(q.json["inputs"]["hashed"], json!(true));
+        assert!(q.json["derived"].is_null(), "{}", q.json);
+        assert!(np.get("confirm").is_none(), "nothing is downloaded or written for this model");
+    }
+
+    #[test]
+    fn a_gguf_plan_offers_the_native_pack_as_another_model_and_keeps_its_own_conversion() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("lib");
         let dir = root.join("models").join("SC117").join("Qwen4-35B-A3B").join("main");

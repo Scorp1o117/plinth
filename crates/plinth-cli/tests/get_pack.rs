@@ -100,4 +100,3 @@ fn a_local_base_pack_that_is_not_the_official_one_is_refused_and_writes_nothing(
     assert!(wrote_nothing(&lib));
     assert!(base.exists(), "the base is only read");
 }
-

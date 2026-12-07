@@ -37,10 +37,15 @@ fn ledger(limit: Result<Option<u64>, plinth_runtime::budget::BudgetError>, targe
 }
 
 /// What the plan asks of the disk, in the shape the confirm dialog shows.
+#[derive(Clone)]
 pub struct Big {
     pub download_bytes: u64,
     pub write_bytes: u64,
+    /// The path the dialog shows: the drive and the folder the bytes go to.
     pub target: PathBuf,
+    /// The library root whose ledger `.budget.json` counts these bytes. The runtime charges the library root, so a plan whose target
+    /// is a subfolder (the native pack's `official/basalt`) must still be checked against the root's ledger.
+    pub ledger_root: PathBuf,
     pub free_bytes: Option<u64>,
 }
 
@@ -62,7 +67,7 @@ impl Big {
 
     /// [`refused`](Self::refused) with the limit given, so a test can set one without the process environment.
     fn refused_at(&self, limit: Result<Option<u64>, plinth_runtime::budget::BudgetError>) -> Option<Coded> {
-        let (limit, used, ledger) = match ledger(limit, &self.target) {
+        let (limit, used, ledger) = match ledger(limit, &self.ledger_root) {
             Ok(Some(t)) => t,
             Ok(None) => return None,
             // a value that is not a number stops the plan and says what to write: it must not switch the ceiling off
@@ -83,7 +88,7 @@ impl Big {
         if self.write_bytes > CONFIRM_WRITE_BYTES {
             reasons.push(Coded::new(Code::GuardReasonWrite).with("size", self.write_bytes));
         }
-        let (hard_limit, budget_used) = match ledger(plinth_runtime::budget::limit_from_env(), &self.target) {
+        let (hard_limit, budget_used) = match ledger(plinth_runtime::budget::limit_from_env(), &self.ledger_root) {
             Ok(Some((limit, used, _))) => (json!(limit), json!(used)),
             _ => (Value::Null, Value::Null),
         };
@@ -94,6 +99,7 @@ impl Big {
             "new_bytes": self.download_bytes + self.write_bytes,
             "target_disk": disk_label(&self.target),
             "target_path": self.target.to_string_lossy(),
+            "ledger": ledger_label(&self.ledger_root),
             "free_bytes": self.free_bytes,
             "reasons": reasons,
             "hard_limit": hard_limit,
@@ -144,7 +150,7 @@ mod tests {
     use super::*;
 
     fn big(dl: u64, wr: u64) -> Big {
-        Big { download_bytes: dl, write_bytes: wr, target: PathBuf::from("D:\\Plinth"), free_bytes: Some(1_700_000_000_000) }
+        Big { download_bytes: dl, write_bytes: wr, target: PathBuf::from("D:\\Plinth"), ledger_root: PathBuf::from("D:\\Plinth"), free_bytes: Some(1_700_000_000_000) }
     }
 
     #[test]
@@ -176,6 +182,35 @@ mod tests {
 
     /// Rows 46 and 47: one meaning for `PLINTH_MAX_NEW_BYTES`, the library's total over all runs. An action is measured
     /// against the room that is left, not against the whole limit, and the refusal names the ledger to delete.
+    /// The native pack's confirm shows `official/basalt` as its target, but the runtime charges the library root's ledger. The confirm
+    /// must read that root, not a ledger that would sit under the subfolder. This is the P2 of the ninth review.
+    #[test]
+    fn the_ledger_is_the_librarys_root_even_when_the_target_is_a_subfolder() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let target = root.join("official").join("basalt");
+        std::fs::create_dir_all(&target).unwrap();
+        let b = plinth_runtime::budget::Budget::new(&root, 1000);
+        let tally = b.begin("an earlier run", 600).unwrap();
+        tally.wrote(600).unwrap();
+        tally.finish().unwrap();
+        // the old bug's ledger, under the display target, says nothing was used; it must not decide anything
+        std::fs::write(target.join(plinth_runtime::budget::FILE_NAME), br#"{"version":1,"used_bytes":0,"charged":{},"log":[]}"#).unwrap();
+        let plan = Big { download_bytes: 500, write_bytes: 0, target: target.clone(), ledger_root: root.clone(), free_bytes: None };
+        let c = plan.refused_at(Ok(Some(1000))).expect("600 of the root's 1000 are used; 500 does not fit");
+        assert_eq!(c.code, Code::GuardRefused);
+        assert_eq!(c.params["used"], json!(600));
+        assert_eq!(c.params["ledger"], json!(root.join(plinth_runtime::budget::FILE_NAME).to_string_lossy()));
+        let j = plan.json();
+        assert_eq!(j["target_path"], json!(target.to_string_lossy()), "the dialog still shows where the bytes go");
+        assert_eq!(j["ledger"], json!(root.join(plinth_runtime::budget::FILE_NAME).to_string_lossy()));
+        // 400 left: 300 fits, and exactly 400 fits
+        let fits = Big { download_bytes: 300, ..plan.clone() };
+        assert!(fits.refused_at(Ok(Some(1000))).is_none());
+        let exact = Big { download_bytes: 400, ..plan };
+        assert!(exact.refused_at(Ok(Some(1000))).is_none());
+    }
+
     #[test]
     fn the_ceiling_is_the_librarys_total_over_all_runs() {
         let t = tempfile::tempdir().unwrap();
@@ -183,6 +218,7 @@ mod tests {
         b.begin("an earlier run", 600).unwrap().wrote(600).unwrap();
         let mut plan = big(0, 500);
         plan.target = t.path().to_path_buf();
+        plan.ledger_root = t.path().to_path_buf();
         let c = plan.refused_at(Ok(Some(1000))).expect("500 does not fit in the 400 left");
         assert_eq!(c.code, Code::GuardRefused);
         assert_eq!(c.params["size"], json!(500));
@@ -194,9 +230,11 @@ mod tests {
         // exactly the room is allowed, and a download plus a write are added up
         let mut fits = big(200, 200);
         fits.target = t.path().to_path_buf();
+        fits.ledger_root = t.path().to_path_buf();
         assert!(fits.refused_at(Ok(Some(1000))).is_none());
         let mut both = big(300, 200);
         both.target = t.path().to_path_buf();
+        both.ledger_root = t.path().to_path_buf();
         assert!(both.refused_at(Ok(Some(1000))).is_some());
         // no limit means no refusal at all
         assert!(plan.refused_at(Ok(None)).is_none());

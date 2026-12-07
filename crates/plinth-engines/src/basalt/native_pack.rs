@@ -41,6 +41,7 @@ use crate::download::{DownloadRequest, Downloader};
 use crate::error::{Error, IoContext, Result};
 use crate::library::Library;
 use crate::model_digest;
+use crate::types::ModelFiles;
 use plinth_runtime::budget::{Budget, Deleted, Tally};
 
 /// The repository of the full pack and of the patch (Apache-2.0, public).
@@ -119,11 +120,6 @@ pub struct NativePack {
 /// The native Basalt pack of Qwen4-35B-A3B, final values.
 pub const NATIVE_PACK: NativePack = NativePack { repo: NATIVE.repo, file: NATIVE.file, size_bytes: NATIVE.size, sha256: NATIVE.sha256 };
 
-/// Whether this model is the one the native pack is for: Qwen4-35B-A3B (the abliterated release; its GGUF header says `qwen4exp`).
-pub fn applies_to(model: &crate::types::ModelFiles) -> bool {
-    model.facts.architecture.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("qwen4exp")) || model.name.to_ascii_lowercase().contains("qwen4-35b-a3b")
-}
-
 /// `<library>/official/basalt`.
 pub fn official_dir(lib: &Library) -> PathBuf {
     lib.root().join("official").join("basalt")
@@ -132,6 +128,107 @@ pub fn official_dir(lib: &Library) -> PathBuf {
 /// Where the pinned pack lives in this library.
 pub fn target(lib: &Library) -> PathBuf {
     official_dir(lib).join(FILE)
+}
+
+/// The name the published pack has as a model of its own, in the library and in every sentence that offers it.
+pub const MODEL_NAME: &str = "SC117 Qwen4-35B-A3B abliterated, native Basalt pack";
+
+/// The library entry of the native pack as a model of its own: `models/SC117/<pack repo>/main/<file>`, the same layout as every
+/// other model, so the models page lists it and chooses it like any other. It is a hardlink to [`target`] (no copy, no new bytes).
+pub fn model_entry(lib: &Library) -> PathBuf {
+    lib.root().join("models").join("SC117").join("Qwen4-35B-A3B-abliterated-Basalt").join("main").join(FILE)
+}
+
+/// Whether this model is the published native pack itself, and not a GGUF that some rule might have been tempted to replace: exactly
+/// one `.basalt` shard with the published name and size, whose digest is either unknown (a preview until it is read) or the published
+/// one. Nothing about a GGUF, its name or its header makes this true.
+pub fn is_model(lib: &Library, model: &ModelFiles) -> bool {
+    let Some(p) = model.shards.first() else { return false };
+    if model.shards.len() != 1 || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
+        return false;
+    }
+    if p.file_name().and_then(|n| n.to_str()) != Some(FILE) || !std::fs::metadata(p).is_ok_and(|m| m.len() == SIZE_BYTES) {
+        return false;
+    }
+    model_digest::known(lib, p).is_none_or(|sha| sha == SHA256)
+}
+
+/// The model a native pack file is, for a plan, a start and the approval: its own name, one shard (the pack) and the facts of the
+/// model it holds. The file is only measured here; its content is named by a digest record or read once by the caller.
+pub fn model_files(pack: &Path) -> Result<ModelFiles> {
+    let len = std::fs::metadata(pack).at(pack)?.len();
+    let facts = crate::gguf::GgufFacts {
+        architecture: Some("qwen4exp".into()),
+        block_count: Some(crate::qwen4::PINNED_BLOCK_COUNT),
+        full_attention_interval: Some(crate::qwen4::PINNED_ATTENTION_INTERVAL),
+        nextn_predict_layers: Some(crate::qwen4::PINNED_NEXTN_LAYERS),
+        ..Default::default()
+    };
+    Ok(ModelFiles { name: MODEL_NAME.into(), shards: vec![pack.to_path_buf()], total_bytes: len, facts, companions: vec![] })
+}
+
+/// Puts the pack in the library as a model of its own, once, as a hardlink and with a digest record for that path. The pack itself
+/// stays where [`get`] wrote it; choosing the model later is a normal start of the `.basalt` file. Refuses when the entry holds
+/// something else instead of overwriting it.
+pub fn install_model(lib: &Library) -> Result<PathBuf> {
+    let src = target(lib);
+    let dst = model_entry(lib);
+    if !src.is_file() {
+        return Err(Error::Unsupported(format!("The native Basalt pack is not in {} yet, so it cannot be added as a model.", src.display())));
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).at(parent)?;
+    }
+    if dst.exists() {
+        let sha = digest(lib, &dst, true, &crate::adapter::NoProgress)?;
+        if sha != SHA256 {
+            return Err(Error::Unsupported(format!(
+                "{} already holds another file (its SHA-256 is {sha}, not the published {SHA256}). It was not replaced; delete it to have Plinth add the native pack as a model there.",
+                dst.display()
+            )));
+        }
+        return Ok(dst);
+    }
+    std::fs::hard_link(&src, &dst).map_err(|e| Error::Io { path: dst.clone(), source: e })?;
+    model_digest::record(lib, &dst, SHA256, model_digest::Origin::Download)?;
+    Ok(dst)
+}
+
+/// The library entry, when it holds the published pack and its digest is on record for that path (the state in which the models page
+/// can choose it like any other model). Reads no file when the record is there.
+pub fn installed_model(lib: &Library) -> Option<PathBuf> {
+    let p = model_entry(lib);
+    (p.is_file() && model_digest::known(lib, &p).as_deref() == Some(SHA256)).then_some(p)
+}
+
+/// Whether the GGUF the user selected is proven by content to be the SC117 abliterated file set the native pack holds: the two
+/// pinned shards, their sizes and the published SHA-256 on record. Only then may an offer say it is the same model in another
+/// format; sizes alone, another content or another model are not that proof.
+pub fn selected_is_sc117(lib: &Library, model: &ModelFiles) -> bool {
+    crate::qwen4::set_state(lib, model) == crate::qwen4::SetState::Verified
+}
+
+/// The native pack offered next to a GGUF on Basalt: the pack is a model of its own, and `same_model` says whether the selected GGUF
+/// is proven to be the same weights (SC117's abliterated Qwen4-35B-A3B) or another model that the offer must not describe as a copy.
+pub struct Offer {
+    pub same_model: bool,
+    pub plan: PackPlan,
+}
+
+impl Offer {
+    pub fn plan(&self) -> &PackPlan {
+        &self.plan
+    }
+}
+
+/// The offer for a GGUF on Basalt, when the library holds no native pack yet or does. `record` is the CLI's and the desktop's rule
+/// for reading the official base pack once (see [`plan`]); the selected GGUF's own proof comes from records only ([`selected_is_sc117`]).
+pub fn offer(lib: &Library, model: &ModelFiles, free: Option<u64>, record: bool, sink: &dyn Progress) -> Result<Option<Offer>> {
+    let is_gguf = model.shards.first().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if !is_gguf {
+        return Ok(None);
+    }
+    Ok(Some(Offer { same_model: selected_is_sc117(lib, model), plan: plan(lib, free, record, sink)? }))
 }
 
 /// The digest Plinth holds for `path`, reading the file once when it holds none (or the record no longer fits the file). Nothing is
@@ -879,6 +976,9 @@ pub fn plan_with(spec: &Spec, lib: &Library, free: Option<u64>, record: bool, si
 #[derive(Debug, Clone, PartialEq)]
 pub struct GetReport {
     pub path: PathBuf,
+    /// The model entry the pack was also added as (`models/SC117/...`), when this is the published pack. Choosing it later is a
+    /// normal start of that `.basalt` file, with its own digest and approval.
+    pub model: Option<PathBuf>,
     pub route: &'static str,
     pub downloaded_bytes: u64,
     pub written_bytes: u64,
@@ -888,8 +988,8 @@ pub struct GetReport {
 impl GetReport {
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
-            "path": self.path.to_string_lossy(), "route": self.route, "downloaded_bytes": self.downloaded_bytes,
-            "written_bytes": self.written_bytes, "seconds": self.seconds,
+            "path": self.path.to_string_lossy(), "model": self.model.as_ref().map(|p| p.to_string_lossy()), "route": self.route,
+            "downloaded_bytes": self.downloaded_bytes, "written_bytes": self.written_bytes, "seconds": self.seconds,
         })
     }
 }
@@ -904,7 +1004,8 @@ impl GetReport {
 pub fn get(lib: &Library, plan: &PackPlan, downloader: &dyn Downloader, patch_file: Option<&Path>, limits: &Limits, sink: &dyn Progress) -> Result<GetReport> {
     let started = Instant::now();
     if plan.ready {
-        return Ok(GetReport { path: plan.target.clone(), route: "none", downloaded_bytes: 0, written_bytes: 0, seconds: 0.0 });
+        let model = if plan.spec == NATIVE { Some(install_model(lib)?) } else { None };
+        return Ok(GetReport { path: plan.target.clone(), model, route: "none", downloaded_bytes: 0, written_bytes: 0, seconds: 0.0 });
     }
     let dir = official_dir(lib);
     std::fs::create_dir_all(&dir).at(&dir)?;
@@ -914,7 +1015,8 @@ pub fn get(lib: &Library, plan: &PackPlan, downloader: &dyn Downloader, patch_fi
             let urls = plan.urls.clone().unwrap_or_else(|| public_urls(spec.file, spec.revision, spec.repo));
             downloader.download(&DownloadRequest { urls, dest: plan.target.clone(), expected_sha256: spec.sha256.to_string(), expected_size: spec.size }, sink)?;
             record(lib, &plan.target, spec.sha256)?;
-            Ok(GetReport { path: plan.target.clone(), route: "full", downloaded_bytes: spec.size, written_bytes: 0, seconds: started.elapsed().as_secs_f64() })
+            let model = if plan.spec == NATIVE { Some(install_model(lib)?) } else { None };
+            Ok(GetReport { path: plan.target.clone(), model, route: "full", downloaded_bytes: spec.size, written_bytes: 0, seconds: started.elapsed().as_secs_f64() })
         }
         Route::Patch { base } => {
             let local;
@@ -940,7 +1042,8 @@ pub fn get(lib: &Library, plan: &PackPlan, downloader: &dyn Downloader, patch_fi
                     }
                 }
             }
-            Ok(GetReport { path: r.output, route: "patch", downloaded_bytes: if patch_file.is_none() { spec.patch_size } else { 0 }, written_bytes: r.bytes, seconds: started.elapsed().as_secs_f64() })
+            let model = if plan.spec == NATIVE { Some(install_model(lib)?) } else { None };
+            Ok(GetReport { path: r.output, model, route: "patch", downloaded_bytes: if patch_file.is_none() { spec.patch_size } else { 0 }, written_bytes: r.bytes, seconds: started.elapsed().as_secs_f64() })
         }
     }
 }

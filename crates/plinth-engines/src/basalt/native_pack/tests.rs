@@ -349,6 +349,52 @@ fn the_plan_is_ready_when_the_published_pack_is_already_recorded() {
 }
 
 #[test]
+fn the_published_pack_is_added_to_the_library_as_a_model_of_its_own_once() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let pack = target(&lib);
+    std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    crate::qwen4_tests::sparse_file(&pack, SIZE_BYTES);
+    model_digest::record(&lib, &pack, SHA256, model_digest::Origin::Download).unwrap();
+    let entry = install_model(&lib).unwrap();
+    assert_eq!(entry, model_entry(&lib));
+    assert_eq!(std::fs::metadata(&entry).unwrap().len(), SIZE_BYTES);
+    assert_eq!(model_digest::known(&lib, &entry).as_deref(), Some(SHA256));
+    assert_eq!(installed_model(&lib), Some(entry.clone()));
+    // a second time changes nothing (the hardlink is already the published file)
+    let before = std::fs::metadata(&entry).unwrap().modified().unwrap();
+    assert_eq!(install_model(&lib).unwrap(), entry);
+    assert_eq!(std::fs::metadata(&entry).unwrap().modified().unwrap(), before);
+    // a different file at that entry is refused, not overwritten
+    std::fs::remove_file(&entry).unwrap();
+    std::fs::write(&entry, b"not the pack").unwrap();
+    let e = install_model(&lib).unwrap_err();
+    assert!(e.to_string().contains("already holds another file"), "{e}");
+    assert_eq!(std::fs::read(&entry).unwrap(), b"not the pack");
+}
+
+#[test]
+fn only_the_published_basalt_file_is_the_native_model() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let pack = target(&lib);
+    std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    crate::qwen4_tests::sparse_file(&pack, SIZE_BYTES);
+    let m = model_files(&pack).unwrap();
+    assert!(is_model(&lib, &m), "no record yet: a preview of the published file");
+    assert_eq!(m.name, MODEL_NAME);
+    // a GGUF with the same name and tag is not the pack
+    let gguf = t.path().join("Qwen4-35B-A3B-abliterated-NVFP4.gguf");
+    std::fs::write(&gguf, crate::gguf::testutil::Builder::new().str("general.architecture", "qwen4exp").build()).unwrap();
+    let g = ModelFiles { name: m.name.clone(), shards: vec![gguf], total_bytes: 1, facts: Default::default(), companions: vec![] };
+    assert!(!is_model(&lib, &g));
+    // a .basalt of another size is not it either
+    let other = t.path().join("other.basalt");
+    std::fs::write(&other, b"BASALTMF").unwrap();
+    assert!(!is_model(&lib, &model_files(&other).unwrap()));
+}
+
+#[test]
 fn installed_answers_only_for_the_published_size_and_the_record_of_that_file() {
     let s = small();
     let (_t, lib) = lib_with_base(&s);
