@@ -1,0 +1,50 @@
+plinth: Rust at <workspace>\toolchains\rust, MSVC 14.44.35207, SDK 10.0.28000.0
+version override: Cargo.toml -> 0.1.0-rc.5 (restored when the script ends)
+version override: Cargo.lock -> 0.1.0-rc.5 (restored when the script ends)
+version override: crates/plinth-desktop/tauri.conf.json -> 0.1.0-rc.5 (restored when the script ends)
+   Compiling plinth-core v0.1.0-rc.5 (<work>\haddock\crates\plinth-core)
+   Compiling plinth-hub v0.1.0-rc.5 (<work>\haddock\crates\plinth-hub)
+   Compiling plinth-runtime v0.1.0-rc.5 (<work>\haddock\crates\plinth-runtime)
+   Compiling plinth-engines v0.1.0-rc.5 (<work>\haddock\crates\plinth-engines)
+   Compiling plinth-cli v0.1.0-rc.5 (<work>\haddock\crates\plinth-cli)
+    Finished `release` profile [optimized] target(s) in 49.94s
+        Info Looking up installed tauri packages to check mismatched versions...
+   Compiling plinth-core v0.1.0-rc.5 (<work>\haddock\crates\plinth-core)
+   Compiling plinth-desktop v0.1.0-rc.5 (<work>\haddock\crates\plinth-desktop)
+   Compiling plinth-runtime v0.1.0-rc.5 (<work>\haddock\crates\plinth-runtime)
+   Compiling plinth-hub v0.1.0-rc.5 (<work>\haddock\crates\plinth-hub)
+   Compiling plinth-engines v0.1.0-rc.5 (<work>\haddock\crates\plinth-engines)
+    Finished `release` profile [optimized] target(s) in 2m 11s
+       Built application at: <work>\haddock\target\release\plinth-desktop.exe
+        Info Patching <work>\haddock\target\release\plinth-desktop.exe with bundle type information: nsis
+        Info Target: x64
+     Running makensis to produce <work>\haddock\target\release\bundle\nsis\Plinth_0.1.0-rc.5_x64-setup.exe
+    Finished 1 bundle at:
+        <work>\haddock\target\release\bundle\nsis\Plinth_0.1.0-rc.5_x64-setup.exe (14.76 MiB)
+
+    Finished 1 updater signature at:
+        <work>\haddock\target\release\bundle\nsis\Plinth_0.1.0-rc.5_x64-setup.exe.sig
+
+PASS  manifest address it is served from  -- https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json
+PASS  version is a plain semver (0.1.0-rc.5 is below 0.1.0)  -- 0.1.0-rc.5
+PASS  version equals the one in the installer file name  -- Plinth_0.1.0-rc.5_x64-setup.exe -> 0.1.0-rc.5
+INFO  version given with --version: 0.1.0-rc.5; tauri.conf.json in the checkout says 0.1.0-rc.5 (the build used a temporary override, so they may differ)
+PASS  pub_date is an RFC 3339 time  -- 2026-12-07T05:32:14Z
+PASS  windows-x86_64 entry has a signature and an https url
+PASS  url is the release asset of tag v0.1.0-rc.5  -- https://github.com/Scorp1o117/plinth/releases/download/v0.1.0-rc.5/Plinth_0.1.0-rc.5_x64-setup.exe
+PASS  manifest signature is the .sig file, byte for byte
+PASS  signature taken from latest.json verifies against the public key in tauri.conf.json (file, trusted comment, tamper test)
+      public key id (tauri.conf.json): C2D89A694B2AB48B
+      signature key id:                C2D89A694B2AB48B
+      trusted comment: timestamp:1796621534	file:Plinth_0.1.0-rc.5_x64-setup.exe	version:0.1.0-rc.5
+      file signature verifies:          true
+      trusted comment signature verifies: true
+      one flipped byte is rejected:     true
+PASS  trusted comment in the .sig names this file  -- Plinth_0.1.0-rc.5_x64-setup.exe
+PASS  trusted comment in the .sig names this version  -- 0.1.0-rc.5
+PASS  latest.json on disk is the manifest that was checked
+setup size 15480382 bytes; wrote <work>\haddock\target\release\bundle\nsis\latest.json
+wrote <work>\haddock\target\release\bundle\nsis\release-notes.md
+Plinth_0.1.0-rc.5_x64-setup.exe  15,480,382 bytes  SHA-256 511a8480cb76d7a5ad67c2492537a1188b3e41f590725b38291ba30e2c16407c  (194 s)
+version files restored: git status of Cargo.toml, Cargo.lock and tauri.conf.json is clean
+EXIT 0  elapsed 194.6707777 s

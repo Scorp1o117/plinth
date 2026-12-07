@@ -1,0 +1,20 @@
+copy of the installed program: 36959744 bytes, plinth --version: plinth 0.1.0-rc.4
+PASS  the copy is rc.4 and has the real updater key built in  -- 0.1.0-rc.4, key_configured true
+PASS  refused: the genuine signature of the rc.4 setup (real key) put on the rc.5 package  -- state error, rejected true, package kept: false; log: 05:41:19Z [warn] The update check did not succeed: The signature check failed, so this update was discarded and not installed. (The signature verification failed)
+PASS  refused: a well-formed signature of the rc.5 package made with a key that is not the one in the app  -- state error, rejected true, package kept: false; log: 05:41:27Z [warn] The update check did not succeed: The signature check failed, so this update was discarded and not installed. (The signature was created with a different key than the one provided)
+PASS  CONTROL: the real rc.5 manifest content, same route, same package: accepted  -- state ready, package kept: true; log: 05:41:38Z [info] The update package 0.1.0-rc.5 was downloaded (15480382 bytes) and its signature checks out
+
+update lines in the copy's log:
+  05:41:11Z [info] Found version 0.1.0-rc.5 (current 0.1.0-rc.4)
+  05:41:11Z [info] Downloading 0.1.0-rc.5: https://github.com/Scorp1o117/plinth/releases/download/v0.1.0-rc.5/Plinth_0.1.0-rc.5_x64-setup.exe
+  05:41:19Z [error] The update package 0.1.0-rc.5 was rejected: The signature check failed, so this update was discarded and not installed. (The signature verification failed)
+  05:41:19Z [warn] The update check did not succeed: The signature check failed, so this update was discarded and not installed. (The signature verification failed)
+  05:41:21Z [info] Found version 0.1.0-rc.5 (current 0.1.0-rc.4)
+  05:41:21Z [info] Downloading 0.1.0-rc.5: https://github.com/Scorp1o117/plinth/releases/download/v0.1.0-rc.5/Plinth_0.1.0-rc.5_x64-setup.exe
+  05:41:27Z [error] The update package 0.1.0-rc.5 was rejected: The signature check failed, so this update was discarded and not installed. (The signature was created with a different key than the one provided)
+  05:41:27Z [warn] The update check did not succeed: The signature check failed, so this update was discarded and not installed. (The signature was created with a different key than the one provided)
+  05:41:33Z [info] Found version 0.1.0-rc.5 (current 0.1.0-rc.4)
+  05:41:33Z [info] Downloading 0.1.0-rc.5: https://github.com/Scorp1o117/plinth/releases/download/v0.1.0-rc.5/Plinth_0.1.0-rc.5_x64-setup.exe
+  05:41:38Z [info] The update package 0.1.0-rc.5 was downloaded (15480382 bytes) and its signature checks out
+
+4 of 4 checks passed

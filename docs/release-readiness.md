@@ -114,7 +114,7 @@ and remote rebinding behave as documented. Remote access is off by default; when
   - Strata `0.1.74` to `0.1.75.1` (control `0.1.75.2`, 677.0 MB, 57.5 s): start-up test passed. The new control bundle changes the conversion tools, so the card says the existing prepared files need a conversion (about 25 GB, about 60 minutes), nothing was converted, and `prepare --plan-only` shows the model still runs on 0.1.74 with a warning. Forced failure, go back and switch to the existing build worked.
 - Not proven: an update to a real newer llama.cpp release from GitHub on this PC, the restart-failure rollback on a real engine, and loading Qwen4 on Basalt v0.7.0, which refuses the existing pack (see "RC5.1" below).
 
-**App self-update.** `tools/proof-update.mjs`, 12 of 12, on a test-key build against a local server. The release build has the real public key and the update address `https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json` (from `release-config.env`); the repository and its first release do not exist yet, so a check finds nothing until the owner creates them.
+**App self-update.** `tools/proof-update.mjs`, 12 of 12, on a test-key build against a local server. The release build has the real public key and the update address `https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json` (from `release-config.env`); the repository and its first release did not exist when this was written; the end-to-end run with a published test release is in "Self-update end to end" above.
 **Languages.** zh-CN and English catalogs have 1,845 keys each (`tools/check-i18n.mjs`); the backend sends codes and parameters. Engine detail lines from the engine layer (a log excerpt in a failure) stay English.
 **Item-6 features.** Autostart, tray, notifications, proxy, auto-load, cache cleanup, earlier-Plinth import (`tools/proof-misc.mjs`); hub features, monitor, feedback with an issue preview (`tools/proof-feedback.mjs`),
 token field (`tools/proof-token.mjs`), migration with retry (`tools/proof-migrate.mjs`). Download speed limit is not supported and says so.
@@ -123,6 +123,24 @@ token field (`tools/proof-token.mjs`), migration with retry (`tools/proof-migrat
 
 Release notes: [release-notes-0.1.0.md](release-notes-0.1.0.md), zh-CN and English sections, from the review's list of known limits, updated to the current state.
 The review's verdict was "not passed" for `20fe414`. A new independent review of the rc2 commit has not happened. Criterion 7 is not met until it does.
+
+## Self-update end to end (final review P1-5): closed
+
+On 2026-12-07 an installed `0.1.0-rc.4` updated itself to `0.1.0-rc.5` from a normal (not pre-release) GitHub Release of `Scorp1o117/plinth`, on the owner's PC, with the real updater key, in both update modes. Source of both builds: `aa9bc46`. Full record: [build-record-0.1.0-rc.4-rc.5-selfupdate.md](build-record-0.1.0-rc.4-rc.5-selfupdate.md); evidence in `docs/evidence/selfupdate/`; proof `tools/proof-selfupdate.mjs`.
+
+| | |
+|---|---|
+| rc.4 (installed only) | 15,479,446 bytes, SHA-256 `6c0312717cad00023ab097e09409f7fe9d7e54f0544e3cd0ef82ea0330adc09e` |
+| rc.5 (published as `v0.1.0-rc.5`, "0.1.0-rc.5 (test build)", latest, kept online) | 15,480,382 bytes, SHA-256 `511a8480cb76d7a5ad67c2492537a1188b3e41f590725b38291ba30e2c16407c` |
+| Release asset downloaded from the `latest.json` URL | same SHA-256; `verify-updater-sig` true, true, true |
+| Automatic mode | found in 2.4 s, downloaded and verified in 12.6 s, installed on the next start, rc.5 running 8 s after the quit; 19 of 19 checks |
+| Notify-only mode | "Update now and restart": app exits after 9 s, rc.5 running after 15 s; 17 of 17 checks |
+| Download source and signature | log: `Downloading 0.1.0-rc.5: https://github.com/Scorp1o117/plinth/releases/download/v0.1.0-rc.5/...`, `downloaded (15480382 bytes) and its signature checks out`; the kept package has the built SHA-256 |
+| Survived | all 32 settings values, the local management token and the Hugging Face token entry in Credential Manager (same stored-value fingerprint and write time), library; a chat on Qwen3-0.6B answered on rc.5 |
+| Refusal | a copy of rc.4 refuses a wrong-file signature and a wrong-key signature, keeps nothing, and accepts the genuine one on the same route as a control; 4 of 4 |
+| Baseline before publishing | the check failed with "Could not reach the update server" (404), as the page predicted |
+
+Not proven by this run: an update from a build without the debug port setting (the installer and the relaunch only inherit it, they do not use it), SmartScreen behaviour for a human (the setups are not Authenticode-signed), the update to the real 0.1.0. Two small defects found and left alone: a misleading "dropped" warning on the first start after an automatic update, and the placeholder `This build has no update source` in the Updates card. The rejection test had to use manifests served by `httpbin.org` because release builds refuse plain http even for 127.0.0.1.
 
 ### Review findings and their fixes
 
@@ -352,7 +370,7 @@ The same SHA-256 is in [release-notes-0.1.0.md](release-notes-0.1.0.md) (zh-CN a
 - **Token proof** on the installed build: 25 of 25 (`docs/evidence/rc4/proof-token.txt`). Monitor and hub-feature proofs were not rerun; nothing they cover changed.
 - **`latest.json`** regenerated and checked, 8 of 8 (`docs/evidence/rc4/latest-json-check.txt`, copy in `docs/evidence/rc4/latest.json`).
 - **Evidence scrubbed:** the proof scripts now remove LAN and tailnet addresses, user names and local paths from what they print and write (`tools/scrub.mjs`, `tools/clean-logs.mjs`). Pictures cannot be scrubbed; the installer's own GUI pictures (they show the install folder) are not committed.
-- **Still not done: the real app self-update end to end** (an installed older version finding and installing a newer one from GitHub). It needs the published repository `Scorp1o117/plinth` and a test release.
+- **Done later: the real app self-update end to end** (rc.4 to rc.5 from a published test release): see "Self-update end to end" above.
 
 ## rc3 build and proof
 
@@ -368,7 +386,7 @@ The same SHA-256 is in [release-notes-0.1.0.md](release-notes-0.1.0.md) (zh-CN a
 - **Uninstall, then reinstall:** program files, shortcuts and the Windows entry go; settings, the model library and the Credential Manager entry stay, as the uninstall page says. After the reinstall the settings, the language and the token (`token_set`) are as before and the tutorial does not open again.
 - **Installer language:** the setup holds English and Chinese and NSIS picks by the Windows display language (English for everything but zh-CN). Not run on an English Windows. An English-only copy of the same setup script (`tools/make-en-installer-probe.ps1`, not shipped) was driven through all pages and the uninstaller: `screenshots/install-rc3-en/`.
 - **CLI (rc3; superseded by rc4, whose setup contains `plinth.exe`):** the setup does not contain `plinth.exe` (only `plinth-desktop.exe`, the uninstaller and `licenses\`). `plinth --help`, `plinth hw --json` and `plinth status --json` (nothing running: exit 3, `running: false`) were run with a release `plinth.exe` built from the same commit, in the installed folder as working directory; outputs in `docs/evidence/rc3/cli-*`. If the owner wants the CLI to come with the installer, that is a packaging change not made here.
-- **Not done: the real app self-update end to end** (an installed older version finding and installing a newer one from GitHub). It needs the published repository `Scorp1o117/plinth` and a test release (a newer version tag with the setup and `latest.json` as assets). Until then the updater is proven only by the signature check against the public key, the local test-key proof and `latest.json` validation above; no installed copy has updated itself from GitHub.
+- **Done later: the real app self-update end to end** (an installed rc.4 updated itself to a published rc.5): see "Self-update end to end" above. At the time of rc3 this was open.
 
 ## rc2 installer proof
 

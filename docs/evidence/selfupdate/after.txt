@@ -1,0 +1,15 @@
+phase after, 2026-12-07T05:49:14.068Z
+Windows: Microsoft Windows 11 ��ͥ�� ���İ� 10.0.26300.0
+Windows uninstall entry: {"DisplayName":"Plinth","Publisher":"SC117","DisplayVersion":"0.1.0-rc.5"}
+Entries named exactly Plinth in Installed apps (HKCU; the old 0.3.1 entry has another name): 1
+Credential Manager before the start: {"Plinth/secret/local_management_token":"present sha256:42a7df5099b2 bytes:43 written:2026-12-07T05:39:47Z","Plinth/secret/hf_token":"present sha256:db385f1a4ba4 bytes:43 written:2026-12-07T05:39:51Z"}
+PASS  the app says the new version: 0.1.0-rc.5  -- update_status.current 0.1.0-rc.5, about 0.1.0-rc.5, uninstall entry 0.1.0-rc.5
+PASS  app, About, Windows entry and the bundled plinth --version agree  -- plinth --version: plinth 0.1.0-rc.5
+update address in the app: https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json; key configured: true; mode: auto
+library in use: the test library copy
+PASS  the model started on the new version  -- running after 2 s, Qwen3-0.6B-Q8_0.gguf
+PASS  chat through the app's gateway works  -- HTTP 200, reply "The sea is a vast and mysterious expanse of water that shapes our world."
+Credential Manager: {"Plinth/secret/local_management_token":"present sha256:42a7df5099b2 bytes:43 written:2026-12-07T05:39:47Z","Plinth/secret/hf_token":"present sha256:db385f1a4ba4 bytes:43 written:2026-12-07T05:39:51Z"}
+PASS  Credential Manager entries present
+
+5 of 5 checks passed

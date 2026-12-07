@@ -1,0 +1,103 @@
+plinth: Rust at <workspace>\toolchains\rust, MSVC 14.44.35207, SDK 10.0.28000.0
+version override: Cargo.toml -> 0.1.0-rc.4 (restored when the script ends)
+version override: Cargo.lock -> 0.1.0-rc.4 (restored when the script ends)
+version override: crates/plinth-desktop/tauri.conf.json -> 0.1.0-rc.4 (restored when the script ends)
+   Compiling windows-sys v0.61.2
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling winapi-util v0.1.11
+   Compiling same-file v1.0.6
+   Compiling tokio v1.54.1
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling plinth-core v0.1.0-rc.4 (<work>\haddock\crates\plinth-core)
+   Compiling winreg v0.56.0
+   Compiling tokio-util v0.7.20
+   Compiling tower v0.5.3
+   Compiling tokio-rustls v0.26.6
+   Compiling h2 v0.4.21
+   Compiling tower-http v0.6.11
+   Compiling hyper v1.13.0
+   Compiling hyper-util v0.1.21
+   Compiling hyper-rustls v0.27.10
+   Compiling axum v0.8.9
+   Compiling reqwest v0.13.5
+   Compiling plinth-runtime v0.1.0-rc.4 (<work>\haddock\crates\plinth-runtime)
+   Compiling plinth-hub v0.1.0-rc.4 (<work>\haddock\crates\plinth-hub)
+   Compiling plinth-engines v0.1.0-rc.4 (<work>\haddock\crates\plinth-engines)
+   Compiling plinth-cli v0.1.0-rc.4 (<work>\haddock\crates\plinth-cli)
+    Finished `release` profile [optimized] target(s) in 1m 03s
+        Info Looking up installed tauri packages to check mismatched versions...
+   Compiling windows-sys v0.61.2
+   Compiling plinth-desktop v0.1.0-rc.4 (<work>\haddock\crates\plinth-desktop)
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling winapi-util v0.1.11
+   Compiling same-file v1.0.6
+   Compiling tokio v1.54.1
+   Compiling walkdir v2.5.1
+   Compiling tauri-utils v2.11.0
+   Compiling softbuffer v0.4.8
+   Compiling muda v0.22.2
+   Compiling tray-icon v0.27.0
+   Compiling tokio-util v0.7.20
+   Compiling h2 v0.4.21
+   Compiling tauri-runtime v2.13.0
+   Compiling tower v0.5.3
+   Compiling hyper v1.13.0
+   Compiling hyper-util v0.1.21
+   Compiling tauri-runtime-wry v2.13.0
+   Compiling tokio-rustls v0.26.6
+   Compiling window-vibrancy v0.8.1
+   Compiling hyper-rustls v0.27.10
+   Compiling tauri v2.13.0
+   Compiling tower-http v0.6.11
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling reqwest v0.13.5
+   Compiling plinth-core v0.1.0-rc.4 (<work>\haddock\crates\plinth-core)
+   Compiling winreg v0.56.0
+   Compiling plinth-runtime v0.1.0-rc.4 (<work>\haddock\crates\plinth-runtime)
+   Compiling tauri-plugin-fs v2.8.0
+   Compiling plinth-hub v0.1.0-rc.4 (<work>\haddock\crates\plinth-hub)
+   Compiling axum v0.8.9
+   Compiling zip v9.9.0
+   Compiling tempfile v3.27.0
+   Compiling rfd v0.18.0
+   Compiling tauri-plugin-dialog v2.9.0
+   Compiling tauri-plugin-updater v2.14.1
+   Compiling plinth-engines v0.1.0-rc.4 (<work>\haddock\crates\plinth-engines)
+   Compiling tauri-plugin-notification v2.8.1
+   Compiling tauri-plugin-opener v2.7.3
+    Finished `release` profile [optimized] target(s) in 2m 42s
+       Built application at: <work>\haddock\target\release\plinth-desktop.exe
+        Info Patching <work>\haddock\target\release\plinth-desktop.exe with bundle type information: nsis
+        Info Target: x64
+     Running makensis to produce <work>\haddock\target\release\bundle\nsis\Plinth_0.1.0-rc.4_x64-setup.exe
+    Finished 1 bundle at:
+        <work>\haddock\target\release\bundle\nsis\Plinth_0.1.0-rc.4_x64-setup.exe (14.76 MiB)
+
+    Finished 1 updater signature at:
+        <work>\haddock\target\release\bundle\nsis\Plinth_0.1.0-rc.4_x64-setup.exe.sig
+
+PASS  manifest address it is served from  -- https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json
+PASS  version is a plain semver (0.1.0-rc.5 is below 0.1.0)  -- 0.1.0-rc.4
+PASS  version equals the one in the installer file name  -- Plinth_0.1.0-rc.4_x64-setup.exe -> 0.1.0-rc.4
+INFO  version given with --version: 0.1.0-rc.4; tauri.conf.json in the checkout says 0.1.0-rc.4 (the build used a temporary override, so they may differ)
+PASS  pub_date is an RFC 3339 time  -- 2026-12-07T05:28:50Z
+PASS  windows-x86_64 entry has a signature and an https url
+PASS  url is the release asset of tag v0.1.0-rc.4  -- https://github.com/Scorp1o117/plinth/releases/download/v0.1.0-rc.4/Plinth_0.1.0-rc.4_x64-setup.exe
+PASS  manifest signature is the .sig file, byte for byte
+PASS  signature taken from latest.json verifies against the public key in tauri.conf.json (file, trusted comment, tamper test)
+      public key id (tauri.conf.json): C2D89A694B2AB48B
+      signature key id:                C2D89A694B2AB48B
+      trusted comment: timestamp:1796621330	file:Plinth_0.1.0-rc.4_x64-setup.exe	version:0.1.0-rc.4
+      file signature verifies:          true
+      trusted comment signature verifies: true
+      one flipped byte is rejected:     true
+PASS  trusted comment in the .sig names this file  -- Plinth_0.1.0-rc.4_x64-setup.exe
+PASS  trusted comment in the .sig names this version  -- 0.1.0-rc.4
+PASS  latest.json on disk is the manifest that was checked
+setup size 15479446 bytes; wrote <work>\haddock\target\release\bundle\nsis\latest.json
+wrote <work>\haddock\target\release\bundle\nsis\release-notes.md
+Plinth_0.1.0-rc.4_x64-setup.exe  15,479,446 bytes  SHA-256 6c0312717cad00023ab097e09409f7fe9d7e54f0544e3cd0ef82ea0330adc09e  (242 s)
+version files restored: git status of Cargo.toml, Cargo.lock and tauri.conf.json is clean
+EXIT 0  elapsed 242.6239901 s

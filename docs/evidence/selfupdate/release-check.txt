@@ -1,0 +1,18 @@
+release check, 2026-12-07T05:49:50.6992106Z
+--- gh release view v0.1.0-rc.5
+{"assets":[{"name":"latest.json","size":987},{"name":"Plinth_0.1.0-rc.5_x64-setup.exe","size":15480382},{"name":"Plinth_0.1.0-rc.5_x64-setup.exe.sig","size":448}],"isDraft":false,"isPrerelease":false,"name":"0.1.0-rc.5 (test build)","publishedAt":"2026-12-07T05:40:32Z","tagName":"v0.1.0-rc.5","targetCommitish":"aa9bc46bc5a79ecab256af7dd062e31b41e27587","url":"https://github.com/Scorp1o117/plinth/releases/tag/v0.1.0-rc.5"}
+--- releases/latest tag: v0.1.0-rc.5
+--- all releases:
+0.1.0-rc.5 (test build)	Latest	v0.1.0-rc.5	2026-12-07T05:40:32Z
+--- GET releases/latest/download/latest.json -> version 0.1.0-rc.5, url https://github.com/Scorp1o117/plinth/releases/download/v0.1.0-rc.5/Plinth_0.1.0-rc.5_x64-setup.exe
+byte-identical to the built latest.json: True
+downloaded asset sha256: 511A8480CB76D7A5AD67C2492537A1188B3E41F590725B38291BA30E2C16407C
+built rc.5 sha256:      511A8480CB76D7A5AD67C2492537A1188B3E41F590725B38291BA30E2C16407C
+--- verify-updater-sig on the downloaded asset
+public key id (tauri.conf.json): C2D89A694B2AB48B
+signature key id:                C2D89A694B2AB48B
+trusted comment: timestamp:1796621534	file:Plinth_0.1.0-rc.5_x64-setup.exe	version:0.1.0-rc.5
+file signature verifies:          true
+trusted comment signature verifies: true
+one flipped byte is rejected:     true
+--- rc.4 was not published: release v0.1.0-rc.4 not found

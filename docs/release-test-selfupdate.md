@@ -1,6 +1,6 @@
 # Test release: does the installed app update itself from one GitHub Release to the next?
 
-Status: steps for the owner's machine. Nothing here has been run yet; the build and the publish need the owner's PC, the updater key and a GitHub login.
+Status: run once on the owner's PC on 2026-12-07 (rc.4 installed, rc.5 published, rc.4 updated itself twice, in both update modes). Result and numbers: [build-record-0.1.0-rc.4-rc.5-selfupdate.md](build-record-0.1.0-rc.4-rc.5-selfupdate.md); evidence in `docs/evidence/selfupdate/`; the proof script is `crates/plinth-desktop/tools/proof-selfupdate.mjs`. The steps below are the plan; the notes at the end of this page list what differed.
 
 ## What this proves
 
@@ -180,3 +180,11 @@ cd crates\plinth-desktop
 node --test tools\test-make-latest-json.mjs      # version rules and make-latest-json checks, with a key pair the test generates
 node --test tools\test-release-build-e2e.mjs     # the whole script in a scratch repo with a fake cargo and a fake tauri
 ```
+
+## What the first run showed that differs from this page
+
+- **No local http server for the negative test.** A release build only talks https to the update address (the updater plugin refuses http outside debug builds; the app says The update address must use https.), loopback included. The refusal proof therefore serves its manifests from https://httpbin.org/base64/<manifest> and points them at the published rc.5 asset (proof-selfupdate.mjs negative, needs rc.5 published). The local-server cases of proof-update.mjs need the debug test build.
+- **Step 5.3, notify mode:** the last two log lines (The update package ... signature checks out, Installing ...) are written within milliseconds of the exit and could not be read from outside. Automatic mode shows all of them.
+- **Step 6.5 is confirmed:** the first start of rc.5 after an automatic update logs An earlier start already tried to install this update without success. It was dropped and will be checked again later and removes pending.bin and pending.json, although the update worked. Only the wording is misleading.
+- **The Windows list also holds an old Plinth 0.3.1 entry** (the earlier prototype). The check in step 6.2 counts the entries named exactly Plinth.
+- The download counters in the GitHub API stayed at 0 after the downloads; the proof of the source is the log line with the asset URL and the SHA-256 of the kept package.
