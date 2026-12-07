@@ -83,10 +83,12 @@ export function noticesHtml(plan) {
   return list.map((n) => `<div class="notice">${ico('warning')}<span>${esc(msgText(n))}</span></div>`).join('');
 }
 
-/** The native Basalt pack of Qwen4-35B-A3B: the recommended choice on Basalt, its route, size, speed line and requirement. */
+/** The SC117 native Basalt pack, offered as its own model next to a GGUF (never in its place): its relation to the selected file,
+ * the route and size of getting it, the speed line and the requirement. */
 function nativePackBlock(plan) {
   const np = plan?.q4?.native_pack;
   if (!np) return '';
+  const selected = np.selected === true;
   const ready = np.state === 'ready';
   const refused = np.confirm?.refused;
   const s = np.speed || {};
@@ -94,11 +96,18 @@ function nativePackBlock(plan) {
   const route = np.route === 'patch'
     ? th('prepare.basalt_native_patch', { download: raw(fmtGb((np.download_bytes || 0) / 1e9)), write: raw(fmtGb((np.write_bytes || 0) / 1e9)) })
     : th('prepare.basalt_native_full', { download: raw(fmtGb((np.download_bytes || 0) / 1e9)) });
-  return `<div class="notice">${ico('download')}<div class="grow"><p class="t-item">${t('prepare.basalt_native_title')} · ${esc(fmtGb((np.size_bytes || 0) / 1e9))}</p>
+  const status = selected ? t('prepare.basalt_native_selected') : ready ? t('prepare.basalt_native_ready') : route;
+  const relation = selected ? '' : `<p class="t-meta">${np.same_model ? t('prepare.basalt_native_same') : t('prepare.basalt_native_different')}</p>`;
+  const action = selected ? ''
+    : ready && np.model_path ? `<div class="chips"><button class="btn btn-primary sm" data-action="prep-use-native">${ico('start', true)}${t('prepare.basalt_native_choose')}</button></div>`
+    : ready ? `<div class="chips"><button class="btn btn-primary sm" data-action="prep-get-pack">${ico('plus', true)}${t('prepare.basalt_native_add')}</button></div>`
+    : `<div class="chips"><button class="btn btn-primary sm" data-action="prep-get-pack">${ico('download', true)}${t('prepare.basalt_native_get')}</button></div>`;
+  return `<div class="notice">${ico('download')}<div class="grow"><p class="t-item">${esc(np.model_name || t('prepare.basalt_native_title'))} · ${esc(fmtGb((np.size_bytes || 0) / 1e9))}</p>
+    ${relation}
     <p class="t-meta">${speed}</p>
-    <p class="t-meta">${ready ? t('prepare.basalt_native_ready') : route}</p>
+    <p class="t-meta">${status}</p>
     <p class="t-meta">${th('prepare.basalt_native_requires', { requires: np.requires || '' })}</p>
-    ${refused ? `<p class="t-meta">${esc(msgText(refused))}</p>` : ready ? '' : `<div class="chips"><button class="btn btn-primary sm" data-action="prep-get-pack">${ico('download', true)}${t('prepare.basalt_native_get')}</button></div>`}</div></div>`;
+    ${refused ? `<p class="t-meta">${esc(msgText(refused))}</p>` : action}</div></div>`;
 }
 
 export function planHtml(plan) {
@@ -164,7 +173,12 @@ export async function start(mode = 'prepare_and_start') {
 }
 
 export async function render() {
-  const cur = S.current, c = cur && cardOf(cur.repo), f = c && fileOf(c, cur.file);
+  const cur = S.current;
+  // A model in the library that has no Hub card (the native Basalt pack is one) is still a model to prepare: build the little the
+  // page needs from the library row, so choosing it there starts it like any other.
+  const libRow = cur && S.library.find((l) => l.repo === cur.repo && l.files.some((x) => x.name === cur.file));
+  const c = (cur && cardOf(cur.repo)) || (libRow ? { name: libRow.name, repo: libRow.repo, engines: ['basalt'], files: libRow.files } : null);
+  const f = c && fileOf(c, cur.file);
   const run = S.run;
   const busy = run && !run.finished && !run.error && !run.cancelled;
   if (!c) {
@@ -224,10 +238,17 @@ export const actions = {
   async 'prep-cancel'() { await api.downloadCancel(S.run.task_id); },
   'prep-focus-loc'() { $('#loc')?.focus(); },
   async 'prep-recheck'() { await ensurePlan(true); render(); },
+  async 'prep-use-native'() {
+    const np = P.plan?.q4?.native_pack;
+    if (!np?.model_repo || !np?.model_file) return;
+    await setCurrent({ repo: np.model_repo, file: np.model_file, engine: 'basalt' });
+    go('prepare');
+  },
   async 'prep-get-pack'() {
     const plan = P.plan;
     const np = plan?.q4?.native_pack;
-    if (!np) return;
+    if (!np || np.selected === true) return;
+    if (np.state === 'ready' && np.model_path) return;
     if (S.run && !S.run.finished && !S.run.error && !S.run.cancelled) return;
     if (np.confirm?.refused) { toast(msgText(np.confirm.refused), 'error'); return; }
     const yes = await confirmBig(np.confirm, { title: t('prepare.basalt_native_title'), intro: t('prepare.basalt_native_confirm'), ok: t('common.confirm_and_start') });

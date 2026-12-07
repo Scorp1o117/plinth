@@ -95,7 +95,7 @@ mod tests {
         assert_eq!(soon.iter().map(|c| c.code).collect::<Vec<_>>(), [Code::BasaltGgufCompat, Code::BasaltNativePackSoon]);
         assert!(soon.iter().all(|c| c.missing().is_empty()), "{soon:?}");
         let text = soon[1].english();
-        assert!(text.contains("being prepared") && text.contains("offered in Plinth"), "{text}");
+        assert!(text.contains("will be offered") && text.contains("in Plinth"), "{text}");
         assert!(!text.contains("http") && !text.contains('/') && !text.to_lowercase().contains("hugging face"), "no link and no made-up name: {text}");
         // once it is known: the same warning, and the link with its size and hash
         let known = NativePack {

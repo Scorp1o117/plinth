@@ -38,7 +38,7 @@ pub(super) fn file_kind(name: &str) -> &'static str {
 
 pub(super) fn is_weights(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.ends_with(".gguf") || n.ends_with(".safetensors") || n.ends_with(".strata")
+    n.ends_with(".gguf") || n.ends_with(".safetensors") || n.ends_with(".strata") || n.ends_with(".basalt")
 }
 
 /// A folder of imported files whose names and sizes equal the Hub files of a repository: the same model, already here.
@@ -128,13 +128,13 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
         let mut files = vec![];
         walk(&rev.path(), &rev.path(), &mut files, 0);
         files.sort();
-        let ggufs: Vec<&(String, u64)> = files.iter().filter(|f| { let l = f.0.to_ascii_lowercase(); l.ends_with(".gguf") || l.ends_with(".strata") }).collect();
+        let ggufs: Vec<&(String, u64)> = files.iter().filter(|f| { let l = f.0.to_ascii_lowercase(); l.ends_with(".gguf") || l.ends_with(".strata") || l.ends_with(".basalt") }).collect();
         let fl = file.to_ascii_lowercase();
         let pick = ggufs
             .iter()
             .find(|f| f.0.eq_ignore_ascii_case(file) || f.0.rsplit('/').next().map(|n| n.eq_ignore_ascii_case(file)).unwrap_or(false))
             .or_else(|| if fl.is_empty() { None } else { ggufs.iter().find(|f| f.0.to_ascii_lowercase().contains(&fl) && !f.0.to_ascii_lowercase().contains("mmproj")) })
-            .or_else(|| ggufs.iter().find(|f| f.0.to_ascii_lowercase().ends_with(".strata")))
+            .or_else(|| ggufs.iter().find(|f| { let l = f.0.to_ascii_lowercase(); l.ends_with(".strata") || l.ends_with(".basalt") }))
             .or_else(|| ggufs.iter().find(|f| !f.0.to_ascii_lowercase().contains("mmproj") && (f.0.contains("00001-of-") || !f.0.contains("-of-"))));
         if let Some(p) = pick {
             best = Some(rev.path().join(p.0.replace('/', "\\")));

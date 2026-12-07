@@ -418,25 +418,32 @@ written last, then checked as fresh. A missing or stale artifact is converted by
 section), into the same folder. The Strata native tokenizer (the four JSON/Jinja files through
 Strata's own `extract_hf`, a few seconds) is cached and stamped the same way.
 
-**The native NVFP4 pack is the recommended route.** `basalt/native_pack.rs` pins the pack this model should run
-on: `SC117/Qwen4-35B-A3B-abliterated-Basalt` / `Qwen4-35B-A3B-abliterated-NVFP4.basalt`, 34,384,266,513 bytes,
+**The native NVFP4 pack is a model of its own.** `basalt/native_pack.rs` pins it:
+`SC117/Qwen4-35B-A3B-abliterated-Basalt` / `Qwen4-35B-A3B-abliterated-NVFP4.basalt`, 34,384,266,513 bytes,
 SHA-256 `e61ae948…a057` (`NATIVE`; the GGUF notice's `NATIVE_PACK` reads the same constants, so the link and the
-fetched file cannot disagree). Basalt reads it as it is — no conversion and no derived folder — once it is in
-`<library>/official/basalt/` and its digest is recorded. When the library holds the official base pack
-(`jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-NVFP4.basalt`, SHA-256 `82d6bdee…9371`) the plan offers the
-4.17 GB `BPDELTA1` patch instead of the 34.4 GB download: the applier is pure Rust and streaming, reads the source
-read-only, checks the header, the source length, the source and output hashes, the record order and bounds (each record
-names a span of the base and carries the bytes that replace it) and that no byte follows the last record, writes
-`<name>.partial` while hashing both sides, and renames it only when the output is the pinned SHA-256; the base stays as
-it was and the downloaded patch is deleted after. Under `PLINTH_MAX_NEW_BYTES` both routes count against the library's
-ledger: the download is charged as it is written and recorded on the file it lands on, the patch is given back as soon as
-Plinth deletes it, and the applier's output is charged on `<name>.partial` with the record moved to the final name by the
-rename, so deleting the pack gives its bytes back once. Both routes are
-approved plans with exact download and write bytes, the target disk and its free space; the desktop shows the
-recommendation (measured 235.7 / 337.8 / 200.7 tok/s decode, 9,603 tok/s prefill, 16.9 GiB experts, RTX 50 / sm_120)
-and the CLI is `plinth engine get-pack [basalt]` (`--dry-run` writes nothing; `--patch` and `--base` take local
-files for an offline apply, the base is still checked against its published SHA-256). A GGUF converted to a pack
-remains the compatibility route, and its notice says so.
+fetched file cannot disagree). Plinth never substitutes it for a model the user selected: a GGUF on Basalt is always that
+file's own conversion (with the compatibility notice), and the prepare page offers this pack next to it as a separate model,
+named "SC117 Qwen4-35B-A3B abliterated, native Basalt pack". The offer says whether the selected GGUF is proven by the
+pinned SC117 digests on record to be the same weights (then it may call it the same model in Basalt's native format), and
+otherwise says plainly that it is another model (SC117's abliterated weights), not a faster copy. Choosing the pack
+explicitly adds it to the model library at
+`<library>/models/SC117/Qwen4-35B-A3B-abliterated-Basalt/main/<file>` (a hardlink to
+`<library>/official/basalt/<file>`, with its own digest record) and starts it like any model: the adapter plans it as
+it is, the approval covers the pack's content, and a replaced pack is refused with `plan_input_changed`, never converted.
+When the library holds the official base pack (`jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-NVFP4.basalt`,
+SHA-256 `82d6bdee…9371`) the offer's plan uses the 4.17 GB `BPDELTA1` patch instead of the 34.4 GB download: the
+applier is pure Rust and streaming, reads the source read-only, checks the header, the source length, the source and output
+hashes, the record order and bounds (each record names a span of the base and carries the bytes that replace it) and that
+no byte follows the last record, writes `<name>.partial` while hashing both sides, and renames it only when the output is
+the pinned SHA-256; the base stays as it was and the downloaded patch is deleted after. Under `PLINTH_MAX_NEW_BYTES` both
+routes count against the library's ledger: the download is charged as it is written and recorded on the file it lands on,
+the patch is given back as soon as Plinth deletes it, and the applier's output is charged on `<name>.partial` with the
+record moved to the final name by the rename, so deleting the pack gives its bytes back once. Both routes are approved plans
+with exact download and write bytes, the target disk and its free space; the offer shows the measured line
+(235.7 / 337.8 / 200.7 tok/s decode, 9,603 tok/s prefill, 16.9 GiB experts, RTX 50 / sm_120) and the CLI is
+`plinth engine get-pack [basalt]` (`--dry-run` writes nothing; `--patch` and `--base` take local files for an
+offline apply, the base is still checked against its published SHA-256). A GGUF converted to a pack remains the
+compatibility route, and its notice says so.
 
 **No Basalt gate.** `BasaltAdapter::new(...)` plans and runs like the others; the old `--experimental`
 flag is still accepted and ignored, so scripts and recorded commands keep working. The official v0.7.1

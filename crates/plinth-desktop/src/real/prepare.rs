@@ -129,7 +129,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, 
             problems.push(Coded::new(Code::PlanDiskLow).with("drive", root.to_string_lossy().chars().next().unwrap_or('D').to_ascii_uppercase().to_string()).with("free", free).with("needed", needed));
         }
     }
-    let big = Big { download_bytes: dl_bytes + engine_dl, write_bytes: 0, target: root.clone(), free_bytes: free };
+    let big = Big { download_bytes: dl_bytes + engine_dl, write_bytes: 0, target: root.clone(), ledger_root: root.clone(), free_bytes: free };
     if let Some(r) = big.refused() {
         problems.push(r);
     }

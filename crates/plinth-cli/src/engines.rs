@@ -762,7 +762,16 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     let ad = lib.adapter_for(id)?;
     let a = ad.dynamic();
     // a Strata native pack (`.strata`) is prepared like a GGUF: its tokenizer is a conversion that needs approval
-    let model = if gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata")) { plinth_engines::strata::native_model(&gguf)? } else { ModelFiles::from_gguf(&gguf)? };
+    let model = if gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata")) {
+        plinth_engines::strata::native_model(&gguf)?
+    } else if gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
+        if id != EngineId::Basalt {
+            return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt for it.", id.label(), gguf.display())));
+        }
+        plinth_engines::basalt::native_pack::model_files(&gguf)?
+    } else {
+        ModelFiles::from_gguf(&gguf)?
+    };
     if a.installed().is_empty() {
         return Err(missing_error(
             plinth_core::msg::Coded::new(plinth_core::msg::Code::NoBuild).with("engine", id.as_str()),
@@ -810,6 +819,19 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
         _ => None,
     };
     let guards_ok = guards.as_ref().is_none_or(|g| g["ok"].as_bool().unwrap_or(true));
+    // The native Basalt pack is a model of its own, offered next to this GGUF plan, never used in its place. Its digests are on record
+    // after resolve_inputs; a --plan-only preview may not have read them, so the offer says it is not proven, not that it is the same.
+    let native_offer = if id == EngineId::Basalt && model.shards.first().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+        let same = plinth_engines::basalt::native_pack::selected_is_sc117(&lib.library()?, &model);
+        Some(json!({
+            "model_name": plinth_engines::basalt::native_pack::MODEL_NAME,
+            "same_model": same,
+            "different": !same,
+            "get": "plinth engine get-pack basalt",
+        }))
+    } else {
+        None
+    };
     let plan_json = json!({
         "model": { "name": model.name, "parts": model.shards.len(), "bytes": model.total_bytes },
         "steps": plan.steps,
@@ -821,6 +843,7 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
         })),
         "warnings": plan.warnings,
         "notices": notices,
+        "native_pack_offer": &native_offer,
         "guards": guards,
     });
     if !as_json {
@@ -845,6 +868,13 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
         }
         for n in &notices {
             println!("  ! {n}");
+        }
+        if let Some(n) = &native_offer {
+            if n["same_model"] == json!(true) {
+                println!("  The same weights are also offered as their own model, {} (Basalt native format); get it with {}", n["model_name"].as_str().unwrap_or(""), n["get"].as_str().unwrap_or("plinth engine get-pack basalt"));
+            } else {
+                println!("  {} is also offered, as a different model (SC117 abliterated weights), not a faster copy of this file; get it with {}", n["model_name"].as_str().unwrap_or(""), n["get"].as_str().unwrap_or("plinth engine get-pack basalt"));
+            }
         }
     }
     if plan_only {
@@ -1182,7 +1212,17 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     let hw_preview = if args.print_only { Some(HardwareFacts::probe_without_processes()) } else { None };
     let hw = hw_preview.as_ref().map_or_else(HardwareFacts::probe_basic, |p| p.facts.clone());
     let is_pack = args.gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata"));
-    let model = if is_pack { plinth_engines::strata::native_model(&args.gguf)? } else { ModelFiles::from_gguf(&args.gguf)? };
+    let is_basalt_pack = args.gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
+    if is_basalt_pack && engine != EngineId::Basalt {
+        return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt for it.", engine.label(), args.gguf.display())).into());
+    }
+    let model = if is_pack {
+        plinth_engines::strata::native_model(&args.gguf)?
+    } else if is_basalt_pack {
+        plinth_engines::basalt::native_pack::model_files(&args.gguf)?
+    } else {
+        ModelFiles::from_gguf(&args.gguf)?
+    };
     // Say plainly, before anything is imported or started, what this engine was verified with. A model outside that
     // set is a warning, not a refusal: the engine decides. Only a file the engine cannot be given at all stops here.
     let mut warnings: Vec<String> = Vec::new();
