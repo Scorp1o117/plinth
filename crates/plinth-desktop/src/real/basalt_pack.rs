@@ -95,8 +95,14 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, ctl: Arc<
                 return Err(ui(Code::QengWriteChanged, &[("confirmed", json!(want_bytes)), ("now", json!(now))], &[errors::REPREPARE_RETRY]));
             }
             let _ = shown2;
-            let dl: Arc<dyn Downloader> = Arc::new(RuntimeDownloader::with_config(&r2, DownloaderConfig::from_settings(&a2.settings())).map_err(|e| errors::from_engines(&e))?);
             let budget = plinth_runtime::budget::Budget::from_env(&r2).map_err(|e| errors::from_engines(&plinth_engines::Error::from(e)))?;
+            // the same ledger for the download and the patch it may apply: the bytes are charged as they are written, and the
+            // pack's path records them (`native_pack::get` does that for the download; the applier's own meter for the output)
+            let dl: Arc<dyn Downloader> = Arc::new(
+                RuntimeDownloader::with_config(&r2, DownloaderConfig::from_settings(&a2.settings()))
+                    .map_err(|e| errors::from_engines(&e))?
+                    .with_budget(budget.clone()),
+            );
             // the output is the approved size (the patch route); the full route is the downloader's own write
             let limits = Limits::capped(fresh.write_bytes).with_budget(budget);
             native_pack::get(&lib, &fresh, dl.as_ref(), None, &limits, &sink).map_err(|e| errors::from_engines(&e))

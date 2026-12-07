@@ -138,7 +138,7 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `engine update E` (before) | the update report | **downloads** a new build beside the old (0.2 to 0.7 GB), smoke test, switch | yes | `--dry-run`; exit 6 failed, 4 busy |
 | `engine rollback E` (before) | the rollback report | switches the active-build pointer | no | exit 4 when it runs |
 | `engine prepare --engine E GGUF` (a Strata native `.strata` pack is accepted too: its tokenizer is a conversion held to `--max-write-bytes`) | `{prepared,fingerprint,artifacts,plan,...}` | **converts**: derived files, up to tens of GB (the 35B Strata pack is about 23 GB) | yes | the only command that converts, never automatically; `--dry-run` (= `--plan-only`); exit 5 cancelled |
-| `engine get-pack [basalt]` | `{engine,dry_run,writes_nothing,ok,plan,guards}` | **downloads** the native pack: 34.4 GB, or the 4.17 GB patch when the official base is in the library; writes it into `official/basalt/` and records its digest | yes | `--dry-run` writes nothing; `--patch`/`--base` take local files (the base is still checked against its published SHA-256); exit 2 when a guard refuses, 5 cancelled |
+| `engine get-pack [basalt]` | `{engine,dry_run,writes_nothing,ok,plan,guards}` | **downloads** the native pack: 34.4 GB, or the 4.17 GB patch when the official base is in the library; writes it into `official/basalt/` and records its digest (the download and any pack it rebuilds are charged against `PLINTH_MAX_NEW_BYTES`; the patch is given back once it is deleted) | yes | `--dry-run` writes nothing; `--patch`/`--base` take local files (the base is still checked against its published SHA-256); exit 2 when a guard refuses, 5 cancelled |
 | `run MODEL` | events (below) | a run folder with logs (KBs) | until stopped | `--dry-run` (= `--print-only`) prints the command and writes nothing: it imports no build, reads no model file to hash it, records no digest and converts nothing (see below) |
 | `serve` | events (below) | run folders for models it auto-loads | until stopped | |
 | `gateway --backend-port P` | events (below) | nothing | until stopped | in front of an engine you started yourself |
@@ -273,9 +273,13 @@ These hold for every command and cannot be switched off from the command line.
 
 - **`PLINTH_MAX_NEW_BYTES`** is a hard cap on new bytes one library may add, counted over all its runs (a plain number of bytes such as `5000000000`; `5GB` is rejected, never read as "no limit"). A download,
   an engine install or update, or a conversion that would pass it is refused before it starts (exit 2, `budget_exceeded`).
-  The desktop app reads the same number with the same meaning, from `<library>/.budget.json`. Bytes Plinth deletes itself (a
-  cleanup, a failed step) are given back; bytes deleted in Explorer are not, so a refusal says to delete that ledger file to
-  start a new budget. `--dry-run` shows `guards.budget` with what is left.
+  The desktop app reads the same number with the same meaning, from `<library>/.budget.json`, which also records the paths
+  Plinth charged (the store blob of a download, the folder of a conversion, the native Basalt pack and the patch it was built
+  from). Bytes are given back only for a charged path that
+  Plinth itself deletes and that really leaves the disk (the cache page's cleanup, or a failed step that deletes its output); a
+  file that was in the library before the ledger existed, an untracked store temp file, or anything else this ledger never
+  charged frees space but gives no room back. Bytes deleted in Explorer are not noticed, so a refusal says to delete that ledger
+  file to start a new budget. `--dry-run` shows `guards.budget` with what is left.
 - **Free space.** A write needs its size plus a reserve (512 MiB) free on the drive. `--dry-run` reports it
   as `guards.disk`.
 - **Never converts by itself.** Only `engine prepare` converts, and only when you run it. `run`, `serve` and

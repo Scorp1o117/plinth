@@ -980,8 +980,9 @@ fn get_pack_cmd(lib: LibraryArgs, engine: String, dry_run: bool, patch: Option<P
     if !as_json {
         pack_plan_text(&plan);
     }
-    let dl = RuntimeDownloader::new(library.root())?;
     let budget = plinth_runtime::budget::Budget::from_env(library.root())?;
+    // the pack's download is charged through the same ledger as the patch the applier may write
+    let dl = RuntimeDownloader::new(library.root())?.with_budget(budget.clone());
     let limits = native_pack::Limits::capped(plan.write_bytes).with_budget(budget);
     let started = Instant::now();
     match native_pack::get(&library, &plan, &dl, patch.as_deref(), &limits, &p) {
