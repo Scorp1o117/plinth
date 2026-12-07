@@ -875,15 +875,14 @@ mod native_tokenizer {
         assert!(!job.final_dir(&fx.lib).unwrap().exists());
     }
     #[test]
-    fn the_plan_of_a_native_pack_carries_the_identity_of_its_tokenizer_files_and_prepare_holds_them_to_it() {
+    fn the_plan_of_a_native_pack_carries_the_identity_of_its_files_and_prepare_holds_them_to_it() {
         let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
         let fx = fixture(&py, 1_000_000);
+        // the plan alone: the four tokenizer files are read (they are small), but the pack and the PLE table have no digest yet,
+        // so the identity is a preview. It is the read before the approval (`resolve_inputs`) that makes it content.
         let plan = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
-        let id = plan.input_identity.clone().expect("a native plan carries the identity of what it converts");
-        assert!(id.hashed, "the four files are small and read to plan: the identity is of their content");
-        // it is the four files alone, so it is the same without an engine build
-        assert_eq!(qwen4::native_tokenizer_identity(&fx.model).unwrap(), id);
-        assert_eq!(qwen4::identity_now(&fx.lib, &fx.model).unwrap(), id);
+        let shown = plan.input_identity.clone().expect("a native plan carries the identity of its files");
+        assert!(!shown.hashed, "the pack and the PLE table are read once before the plan is approved, not in it");
         // a plan with no identity of content is not carried out: nothing is converted
         let mut bare = plan.clone();
         bare.input_identity = None;
@@ -891,13 +890,25 @@ mod native_tokenizer {
         let e = fx.strata.prepare(&bare, &NoProgress).unwrap_err();
         assert_eq!(cap_code(&e), Code::PlanInputsUnresolved, "{e}");
         let mut preview = plan.clone();
-        preview.input_identity = Some(identity_of(id.id.clone(), false));
+        preview.input_identity = Some(identity_of(shown.id.clone(), false));
         preview.write_cap = Some(1 << 30);
         assert_eq!(cap_code(&fx.strata.prepare(&preview, &NoProgress).unwrap_err()), Code::PlanInputsUnresolved);
         let job = fx.strata.native_tokenizer_job(&plan.build, &fx.model).unwrap();
         assert!(!job.partial_dir(&fx.lib).unwrap().exists() && !job.final_dir(&fx.lib).unwrap().exists(), "nothing was converted");
+        // read once, with progress, the plan is of content: the pack, the PLE table and the tokenizer files
+        let events = Events(Default::default());
+        let resolved = fx.strata.resolve_inputs(plan.clone(), &events).unwrap();
+        let id = resolved.input_identity.clone().unwrap();
+        assert!(id.hashed);
+        let tasks: Vec<String> = events.0.lock().unwrap().iter().map(|e| e.task.clone()).collect();
+        assert!(tasks.iter().any(|t| t == "hash weights:shard-1") && tasks.iter().any(|t| t == "hash weights:shard-2"), "each of the two large files is read: {tasks:?}");
+        let sizes: Vec<Option<u64>> = events.0.lock().unwrap().iter().map(|e| e.total_bytes).collect();
+        assert!(sizes.iter().all(Option::is_some) && sizes.iter().flatten().all(|n| *n > 0), "the read says how big each file is: {sizes:?}");
+        // the same identity without a plan at all: it belongs to the files
+        assert_eq!(qwen4::native_input_identity(&fx.lib, &fx.model).unwrap(), id);
+        assert_eq!(qwen4::identity_now(&fx.lib, &fx.model).unwrap(), id);
         // a tokenizer file replaced after the approval: refused, and the plan says to plan again
-        let mut approved = plan.clone();
+        let mut approved = resolved.clone();
         approved.write_cap = Some(1 << 30);
         std::fs::write(&fx.model.companions[0], b"another template").unwrap();
         let e = fx.strata.prepare(&approved, &NoProgress).unwrap_err();
@@ -913,5 +924,153 @@ mod native_tokenizer {
 
     fn identity_of(id: String, hashed: bool) -> crate::types::InputIdentity {
         crate::types::InputIdentity { id, hashed }
+    }
+}
+
+// ---- a native pack's approval covers the pack and the PLE it starts from ------------------------------------------------------
+//
+// The tokenizer files are small and read at every plan; the `.strata` pack and the PLE table are large and named by Plinth's own
+// digest records (read once, then trusted while size and modification time stay the same, as for a GGUF model). A pack or a PLE
+// replaced after the approval is `plan_input_changed` at prepare and at the host's start, even though the tokenizer is untouched.
+mod native_pack_approval {
+    use super::*;
+    use crate::adapter::ProgressEvent;
+    use crate::gateway::{Gateway, GatewayConfig};
+    use crate::host::EngineHost;
+    use crate::supervisor::StartOptions;
+    use std::sync::Arc;
+
+    struct Fx {
+        _t: tempfile::TempDir,
+        lib: Library,
+        model: ModelFiles,
+        strata: StrataAdapter,
+    }
+
+    /// A library with a Strata build and a native pack (its PLE table and four tokenizer files next to it), and the tokenizer
+    /// already converted and stamped so that `prepare` has nothing to run (this module needs no Python).
+    fn fixture() -> Fx {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let scratch = t.path().join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let build = strata_build(&lib, &scratch);
+        let dir = t.path().join("model");
+        std::fs::create_dir_all(dir.join("tokenizer")).unwrap();
+        let pack = dir.join("m.strata");
+        std::fs::write(&pack, b"pack of a native model").unwrap();
+        // the PLE table is a GGUF file: `native_model` reads its tensor list
+        gguf(&dir, crate::qwen4::NATIVE_PLE.file_name(), true, 1);
+        for p in crate::qwen4::NATIVE_TOKENIZER.iter() {
+            std::fs::write(dir.join("tokenizer").join(p.file_name()), format!("{} template", p.file_name())).unwrap();
+        }
+        let model = crate::strata::native_model(&pack).unwrap();
+        let strata = StrataAdapter::new(lib.clone());
+        let inputs = StrataAdapter::tokenizer_inputs_for(&build, Some(&model)).unwrap();
+        let (tdir, st) = crate::derived::lookup(&lib, EngineId::Strata, "native-tokenizer", &inputs).unwrap();
+        assert!(matches!(st, plinth_core::fingerprint::Status::Missing));
+        stamp(&tdir, &inputs, "tokenizer/tokenizer.json");
+        Fx { _t: t, lib, model, strata }
+    }
+
+    /// The plan the user approves: the pack and the PLE read once (with progress), and the plan made for them.
+    fn approve(fx: &Fx) -> PrepPlan {
+        let plan = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap();
+        let mut resolved = fx.strata.resolve_inputs(plan, &NoProgress).unwrap();
+        resolved.input_identity.as_ref().unwrap().hashed.then_some(()).expect("the approval is of content");
+        resolved.write_cap = Some(1 << 30);
+        resolved
+    }
+
+    /// Replaces the pack or the PLE table, leaving the four tokenizer files as they were.
+    fn replace(fx: &Fx, which: &str) {
+        let f = match which {
+            "pack" => &fx.model.shards[0],
+            _ => &fx.model.shards[1],
+        };
+        std::fs::write(f, format!("another {which}, another content")).unwrap();
+    }
+
+    #[test]
+    fn a_pack_or_a_ple_replaced_after_the_approval_is_refused_at_prepare_and_an_unchanged_pack_prepares() {
+        for which in ["pack", "ple"] {
+            let fx = fixture();
+            let approved = approve(&fx);
+            // the same files still prepare: the approval is not over-strict
+            let prepared = fx.strata.prepare(&approved, &NoProgress).unwrap();
+            assert!(prepared.artifacts["tokenizer"].join("tokenizer.json").is_file(), "{which}");
+            // only that file replaced, the tokenizer untouched: refused, and nothing is converted or reused
+            replace(&fx, which);
+            let e = fx.strata.prepare(&approved, &NoProgress).unwrap_err();
+            assert_eq!(e.coded().code, Code::PlanInputChanged, "{which}: {e}");
+            assert_eq!(e.coded().params["model"], "m", "{which}");
+            assert!(matches!(e, Error::Refused { .. }), "{which}");
+            // read again (a replan does that), it is content, and still not the approved content
+            qwen4::resolve_content(&fx.lib, &fx.model, &NoProgress).unwrap();
+            assert!(qwen4::identity_now(&fx.lib, &fx.model).unwrap().hashed, "{which}: the new file has a digest now");
+            let e = fx.strata.prepare(&approved, &NoProgress).unwrap_err();
+            assert_eq!(e.coded().code, Code::PlanInputChanged, "{which}: {e}");
+            // planning again shows the files as they are now, and that plan is a new approval
+            let fresh = approve(&fx);
+            assert_ne!(fresh.input_identity, approved.input_identity, "{which}");
+            assert!(fx.strata.prepare(&fresh, &NoProgress).is_ok(), "{which}: the new files prepare");
+        }
+    }
+
+    #[test]
+    fn the_identity_of_a_native_pack_names_every_large_file_by_content_and_is_a_preview_until_they_are_read() {
+        let fx = fixture();
+        // the plan alone: only the tokenizer files have been read
+        let preview = fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap().input_identity.unwrap();
+        assert!(!preview.hashed && !preview.approvable());
+        // the read reports each large file by name and size (part 1 and part 2 of the set)
+        let events = Events(Default::default());
+        let approved = fx.strata.resolve_inputs(fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap(), &events).unwrap();
+        let id = approved.input_identity.unwrap();
+        assert!(id.hashed && id.approvable());
+        let got: Vec<(String, Option<u64>)> = events.0.lock().unwrap().iter().map(|e: &ProgressEvent| (e.task.clone(), e.total_bytes)).collect();
+        for part in [1, 2] {
+            let (task, total) = got.iter().find(|(t, _)| t == &format!("hash weights:shard-{part}")).unwrap_or_else(|| panic!("no event for part {part}: {got:?}"));
+            assert_eq!(*total, Some(std::fs::metadata(&fx.model.shards[part - 1]).unwrap().len()), "part {part} says how many bytes it has");
+            assert!(task.ends_with(&format!("shard-{part}")));
+        }
+        // reading again changes nothing: the records answer while size and time stay the same
+        let again = fx.strata.resolve_inputs(fx.strata.plan(&fx.model, &LaunchOptions::default()).unwrap(), &NoProgress).unwrap();
+        assert_eq!(again.input_identity, Some(id.clone()));
+    }
+
+    /// The host's own start path: it plans again under its operation lock and holds that plan to the approval. A pack or a PLE
+    /// that is not the approved one is refused there (the desktop's earlier check is not the only one); an unchanged pack passes
+    /// the check and goes on to prepare and launch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_host_refuses_a_native_pack_or_ple_that_is_not_the_approved_one() {
+        for which in ["pack", "ple"] {
+            let fx = fixture();
+            let approved = approve(&fx);
+            replace(&fx, which);
+            let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+            let host = EngineHost::new(fx.lib.clone(), gw);
+            let adapter: Arc<dyn EngineAdapter> = Arc::new(StrataAdapter::new(fx.lib.clone()));
+            let e = host
+                .switch_to_approved(adapter, &fx.model, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &StartOptions::default(), approved.input_identity.as_ref(), &NoProgress)
+                .await
+                .unwrap_err();
+            assert_eq!(e.coded().code, Code::PlanInputChanged, "{which}: {e}");
+            assert_eq!(e.coded().params["model"], "m", "{which}");
+            assert!(host.running().is_none(), "{which}: nothing was started");
+        }
+        // unchanged: the approval is accepted, the files are prepared and the launch is tried (the fixture's engine is not a
+        // program, so the launch itself fails; what matters is that the start got past the approval and the preparation)
+        let fx = fixture();
+        let approved = approve(&fx);
+        let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+        let host = EngineHost::new(fx.lib.clone(), gw);
+        let adapter: Arc<dyn EngineAdapter> = Arc::new(StrataAdapter::new(fx.lib.clone()));
+        let e = host
+            .switch_to_approved(adapter, &fx.model, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &StartOptions::default(), approved.input_identity.as_ref(), &NoProgress)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::StartFailed { .. }), "the unchanged pack is not refused by the approval: {e}");
+        assert!(!matches!(e.coded().code, Code::PlanInputChanged | Code::PlanInputsUnresolved), "{e}");
     }
 }

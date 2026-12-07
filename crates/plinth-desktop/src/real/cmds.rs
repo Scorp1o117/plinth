@@ -134,8 +134,8 @@ impl From<PlanArgs> for PlanReq {
 }
 
 #[tauri::command]
-pub async fn prepare_plan(app: A<'_>, req: PlanArgs) -> R<Value> {
-    prepare::plan(app.inner(), req.into()).await
+pub async fn prepare_plan(handle: AppHandle, app: A<'_>, req: PlanArgs) -> R<Value> {
+    prepare::plan(app.inner(), &handle, req.into()).await
 }
 
 #[derive(Deserialize)]
@@ -156,7 +156,7 @@ pub fn prepare_run(handle: AppHandle, app: A<'_>, req: RunReq) -> R<String> {
 #[tauri::command]
 pub async fn download_start(handle: AppHandle, app: A<'_>, req: PlanArgs) -> R<Value> {
     let confirm = req.confirm;
-    let plan = prepare::plan(app.inner(), req.into()).await?;
+    let plan = prepare::plan(app.inner(), &handle, req.into()).await?;
     let id = plan["id"].as_str().unwrap_or_default().to_string();
     let task = prepare::spawn_run(app.inner(), handle, &id, "download_only", confirm)?;
     Ok(json!({ "task_id": task, "plan": plan }))

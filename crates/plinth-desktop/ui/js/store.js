@@ -6,6 +6,7 @@ export const S = {
   library: [], engines: [], logs: [], cards: new Map(),
   current: null,          // { repo, file, engine }
   run: null,              // active prepare: { task_id, plan, steps, error, mode, finished }
+  planRead: null,         // a plan is reading a large model file: { file, part, parts, bytes_done, bytes_total, pct, message }
   chat: { messages: [], busy: false, id: null, stats: null },
   update: { state: 'idle' },   // the app's own update (settings screen, top bar chip)
   gh: null,                    // GitHub device sign-in: { state, user_code, verification_uri, ... }
@@ -128,6 +129,8 @@ export async function wire() {
       return;
     }
     if (p.kind === 'import') { S.importing = p.state === 'running' ? { pct: p.pct, message: p.message || null } : null; notify('import'); return; }
+    // a plan that is reading a model file before it can be approved: shown on the prepare screen while the plan is made
+    if (p.kind === 'plan') { S.planRead = p.state === 'running' ? p : null; notify('plan'); return; }
     const r = S.run;
     if (!r || r.task_id !== p.task_id) return;
     const st = r.steps[p.step];

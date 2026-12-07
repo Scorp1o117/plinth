@@ -256,7 +256,7 @@ pub fn check_approved_inputs(lib: &Library, plan: &PrepPlan) -> crate::Result<()
 
 /// [`check_approved_inputs`] with the identity of the files as they are now given by `now_of`: the same two refusals for a plan
 /// without an identity of content (`PlanInputsUnresolved`) and for files that are not the ones approved (`PlanInputChanged`).
-/// The Strata native route uses it with the identity of its tokenizer files.
+/// The Strata native route uses it with the identity of its pack, its PLE table and its tokenizer files.
 pub fn check_identity(plan: &PrepPlan, now_of: impl FnOnce() -> crate::Result<InputIdentity>) -> crate::Result<()> {
     // the plan's own identity first: one that is not of content is refused before the files are looked at
     if !plan.input_identity.as_ref().is_some_and(InputIdentity::approvable) {
@@ -297,25 +297,44 @@ pub fn hold_to_approved(approved: Option<&InputIdentity>, now: Option<&InputIden
     Ok(())
 }
 
-/// The identity of what a native Strata pack's tokenizer conversion reads: its four tokenizer files, by content (they are small,
-/// so they are read to plan). It needs no engine: the converter and control-package versions belong to the identity of the
-/// derived folder (its fingerprint), not to the question "which files did the user approve".
-pub fn native_tokenizer_identity(model: &ModelFiles) -> crate::Result<InputIdentity> {
+/// The identity of what a native Strata start actually reads, by content: the `.strata` pack (every pack part of the set), the PLE
+/// table and the four tokenizer files. The pack and the PLE are large, so they are named by the digests Plinth holds for them
+/// ([`model_digest::known`]): read once (before the plan is approved, see [`resolve_content`]) and then trusted only while the
+/// file's size and modification time are the ones that were hashed, exactly like a GGUF model's parts. A part with no such record
+/// makes the whole identity a preview, which cannot be approved. The tokenizer files are small and are read here.
+///
+/// What the derived folder is named by is a different question (tokenizer + converter + control-package versions, see
+/// `StrataAdapter::tokenizer_inputs_for`); this identity only answers "which files did the user approve".
+pub fn native_input_identity(lib: &Library, model: &ModelFiles) -> crate::Result<InputIdentity> {
     let mut parts = Vec::new();
+    let mut hashed = true;
+    for (i, p) in model.shards.iter().enumerate() {
+        let role = if is_strata_native(p) { format!("pack:shard-{}", i + 1) } else { format!("ple:shard-{}", i + 1) };
+        match model_digest::known(lib, p) {
+            Some(sha) => parts.push(format!("{role}={sha}")),
+            None => {
+                hashed = false;
+                parts.push(format!("{UNHASHED}{role}={}", file_identity(p)));
+            }
+        }
+    }
+    let mut tokenizer = Vec::new();
     for p in &model.companions {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("tokenizer").to_string();
         let (sha, _) = plinth_core::hash::sha256_file(p).map_err(|e| crate::Error::Unsupported(format!("could not hash {}: {e}", p.display())))?;
-        parts.push(format!("tokenizer:{name}={sha}"));
+        tokenizer.push(format!("tokenizer:{name}={sha}"));
     }
-    parts.sort();
-    Ok(InputIdentity { id: plinth_core::hash::sha256_bytes(parts.join("\n").as_bytes()), hashed: true })
+    tokenizer.sort();
+    parts.extend(tokenizer);
+    Ok(InputIdentity { id: plinth_core::hash::sha256_bytes(parts.join("\n").as_bytes()), hashed })
 }
 
-/// The identity of the model's files as they are now, whatever the engine and whether it is installed: a native pack by its
-/// tokenizer files ([`native_tokenizer_identity`]), a GGUF model by the digests Plinth holds for its parts ([`input_identity`]).
+/// The identity of the model's files as they are now, whatever the engine and whether it is installed: a native pack by its pack,
+/// its PLE and its tokenizer files ([`native_input_identity`]), a GGUF model by the digests Plinth holds for its parts
+/// ([`input_identity`]). No file is read that Plinth has a digest for.
 pub fn identity_now(lib: &Library, model: &ModelFiles) -> crate::Result<InputIdentity> {
     if is_strata_native(model.first()) {
-        native_tokenizer_identity(model)
+        native_input_identity(lib, model)
     } else {
         Ok(input_identity(lib, model))
     }

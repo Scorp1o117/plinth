@@ -207,11 +207,13 @@ pub struct FakeAdapter {
     /// The devices the build's own backend lists (`--list-devices`); the binding to the probed card is decided from them.
     /// `None`: the adapter binds nothing (as most engines do).
     pub devices: Option<Vec<plinth_engines::devices::BackendDevice>>,
+    /// The identity of the model files the plan reports (what a user approved). `None`: the plan names none.
+    pub identity: Option<InputIdentity>,
 }
 
 impl FakeAdapter {
     pub fn new(library: &Library, name: &str) -> Self {
-        Self { library: library.clone(), name: name.into(), messages: true, load_ms: 0, exit_after_ms: None, slow_ms: 0, token_ms: 0, llama: false, break_stream: false, engine: None, backend: Backend::Cpu, devices: None }
+        Self { library: library.clone(), name: name.into(), messages: true, load_ms: 0, exit_after_ms: None, slow_ms: 0, token_ms: 0, llama: false, break_stream: false, engine: None, backend: Backend::Cpu, devices: None, identity: None }
     }
 }
 
@@ -273,7 +275,7 @@ impl EngineAdapter for FakeAdapter {
             extra_disk_bytes: 0,
             warnings: vec![],
             derived: None,
-            write_cap: None, input_identity: None,
+            write_cap: None, input_identity: self.identity.clone(),
         })
     }
     fn prepare(&self, plan: &PrepPlan, _: &dyn Progress) -> Result<Prepared> {
