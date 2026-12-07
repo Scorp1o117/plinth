@@ -1,0 +1,12 @@
+﻿driving Plinth_en_only-setup.exe /D=D:\Workspace\plinth\tmp\install-rc3\en-only\app
+page 1: title [Plinth Setup] buttons [1:Next > | 2:Cancel] checkboxes []
+press [Next >]
+page 2: title [Plinth Setup ] buttons [3:< Back | 1:Next > | 2:Cancel] checkboxes [Browse...=0 | Destination Folder=0]
+press [Next >]
+page 3: title [Plinth Setup ] buttons [3:< Back(off) | 1:Next > | 2:Cancel(off)] checkboxes [Show details=0]
+press [Next >]
+page 4: title [Plinth Setup ] buttons [3:< Back(off) | 1:Finish | 2:Cancel(off)] checkboxes [Run Plinth=1 | Create desktop shortcut=1]
+clicked check box [Run Plinth] -> 0
+page 5: title [Plinth Setup ] buttons [3:< Back(off) | 1:Finish | 2:Cancel(off)] checkboxes [Run Plinth=0 | Create desktop shortcut=1]
+press [Finish]
+finished, 5 pages

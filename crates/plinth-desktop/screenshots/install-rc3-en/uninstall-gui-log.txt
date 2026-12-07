@@ -1,0 +1,6 @@
+﻿driving uninstall.exe 
+page 1: title [Plinth Uninstall ] buttons [1:Uninstall | 2:Cancel] checkboxes []
+press [Uninstall]
+page 2: title [Plinth Uninstall ] buttons [3:< Back(off) | 1:Close | 2:Cancel(off)] checkboxes [Show details=0]
+press [Close]
+finished, 2 pages

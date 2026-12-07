@@ -1,0 +1,47 @@
+PASS  before: the test profile and the test library are empty
+PASS  before: no earlier Plinth install, shortcut or Windows entry on this PC
+PASS  setup GUI: driven through its pages with UI Automation, finished by itself  exit 0, 5 pages
+PASS  setup GUI: the "run Plinth" box on the finish page was cleared, the desktop-shortcut box left on  clicked check box [运行 Plinth(R)] -> 0
+PASS  installed: program, uninstaller and licenses are in the install folder  licenses, licenses\LICENSE.txt, licenses\NOTICE.txt, licenses\THIRD-PARTY-NOTICES.txt, plinth-desktop.exe, uninstall.exe
+PASS  installed: Windows lists Plinth 0.1.0 by SC117 (per-user entry)  {"DisplayName":"Plinth","Publisher":"SC117","DisplayVersion":"0.1.0"}
+PASS  installed: Start menu shortcut and desktop shortcut exist
+PASS  installed: the setup is not Authenticode-signed (SmartScreen will warn), as the release notes say
+PASS  the profile folder has no settings.json before the first start
+PASS  first start: the first-run tutorial opens on its own (empty profile)  欢迎使用 Plinth
+PASS  first start: the library is empty (no model listed, library folder has no files)
+PASS  tutorial: the hardware check sees this PC  {"cpu":{"cores":8,"name":"AMD Ryzen 7 9800X3D 8-Core Processor","threads":16},"gpus":[{"cuda_cc":"12.0","driver":"621.40
+PASS  import: the Qwen3-0.6B file from disk is in the library (by link, not downloaded)  models\local\main\imported\Qwen3-0.6B-Q8_0.gguf
+PASS  import: it is a hard link of the file on disk (same file, no new bytes)  639446688 bytes
+PASS  location: the library stays in the test folder  D:\Workspace\plinth\tmp\install-rc3\lib
+PASS  prepare: llama.cpp is in the new library from the build already on disk (nothing downloaded)  b12971-cuda13
+PASS  start: the model runs on the installed app  running Qwen3-0.6B-Q8_0.gguf
+PASS  chat in the app: the model answered  你 用一句话介绍你自己 || main 我是AI助手，致力于为用户提供帮助和支持。
+PASS  chat through 127.0.0.1:17870 works (OpenAI-style request from outside the app)  HTTP 200, reply "pong"
+PASS  the gateway lists the model at /v1/models  ["Qwen3-0.6B-Q8_0"]
+PASS  tutorial: finished, the workspace opens and the tutorial does not come back  {"choices":{"model":{"engine":"llama_cpp","file":"Qwen3-0.6B-Q8_0.gguf","repo":"local/main"}},"done":true,"skipped":false,"step":0}
+PASS  language: switching to English changes the whole window without a restart  ui_language en, effective en
+PASS  language: the Chinese window had Chinese navigation before the switch  工作台 模型 准备 对话 监控 设置 帮助与反馈
+PASS  the model stops cleanly  stopped
+PASS  engine card (English): Basalt shows the installed v0.6.2 and the latest v0.7.1  Basalt engine Installed v0.6.2 (cuda13) · Latest v0.7.1 Checksum: pinned in Plinth The files already converted for your model do not work with the new build. Pl
+PASS  engine card (English): the saved files are marked "needs conversion (requantize)" with Q6_K, Q8_0, size and minutes  The files already converted for your model do not work with the new build. Plinth would convert again, and first re-encode the 24 Q6_K down-expert tensors of your model as Q8_0, because the new build has no fast kernel for them. That takes about 10 min and 45.
+PASS  engine card (backend answer): installed v0.6.2, latest v0.7.1, derived status needs_conversion_requant, 45 GB class, about 10 minutes  {"installed":"v0.6.2","latest":"v0.7.1","trust":"pinned","status":"needs_conversion_requant","bytes":45200000000,"minutes":10,"can_update":true}
+PASS  engine card (Chinese): the same state, worded in Chinese  你的模型已经转换好的文件在新版本上不能用。重新转换时，Plinth 会先把模型里 24 个 Q6_K 的 down 专家张量重新编码成 Q8_0，因为新版本没有它们的快速内核。大约需要 10 分钟，峰值占用 45.2 GB 磁盘空间，其中包
+PASS  engine card: the check only looked: no Basalt update or conversion started
+PASS  engine card: the prepared Basalt folders (engines, derived) are unchanged after the check
+PASS  engine card: no converter, python or basalt process was started  0 before, 0 after
+PASS  before uninstall: token saved (token_set true) in the credential entry, language en, library folder set  token_set true, credential entry true, en
+PASS  before uninstall: settings.json does not hold the token
+PASS  uninstaller GUI: driven through its pages with UI Automation  exit 0, 2 pages
+PASS  uninstall: the program files are gone
+PASS  uninstall: Start menu shortcut, desktop shortcut and the Windows entry are gone
+PASS  uninstall: settings stay (settings.json in the profile)
+PASS  uninstall: the Credential Manager entry stays (the uninstaller does not delete saved secrets, as the uninstall page says)
+PASS  uninstall: the model library stays, and the original model file on disk is untouched
+PASS  reinstall: setup GUI driven again, finished by itself  exit 0
+PASS  reinstall: program, uninstaller, shortcuts and the Windows entry are back
+PASS  after reinstall: the same settings (language, library folder, tutorial done) and the token is still set  en, token_set true, tutorial done true
+PASS  after reinstall: the first-run tutorial does not open again
+PASS  after reinstall: the library still lists the model
+PASS  clean-up: the throw-away credential entry is deleted again
+
+45/45 checks passed

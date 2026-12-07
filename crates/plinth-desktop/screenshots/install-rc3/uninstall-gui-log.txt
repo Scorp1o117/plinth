@@ -1,0 +1,6 @@
+﻿driving uninstall.exe 
+page 1: title [Plinth 卸载 ] buttons [1:卸载(U) | 2:取消(C)] checkboxes []
+press [卸载(U)]
+page 2: title [Plinth 卸载 ] buttons [3:< 上一步(P)(off) | 1:关闭(L) | 2:取消(C)(off)] checkboxes [显示详情(D)=0]
+press [关闭(L)]
+finished, 2 pages
