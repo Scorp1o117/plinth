@@ -246,7 +246,7 @@ pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport
     let moe = m.experts.unwrap_or(0) > 1;
     let verified = variants.iter().any(|v| !v.verified_engines.is_empty());
     // Best first, llama.cpp last ([`plinth_engines::recommend`]): the same order the prepare screen and the Studio use.
-    let fields = engine_fields(&engine_order(app, root, facts, &ModelShape { architecture: Some(m.architecture.clone()), native_pack: false }));
+    let fields = engine_fields(&engine_order(app, root, facts, &ModelShape { architecture: Some(m.architecture.clone()), native_pack: false, basalt_pack: false }));
     Ok(json!({
         "repo": rep.repo, "name": name, "author": rep.repo.split('/').next().unwrap_or(""),
         "params_b": params_b, "arch": m.architecture,
@@ -292,7 +292,7 @@ pub fn card_from_entry(app: &Arc<App>, root: &std::path::Path, e: &CatalogEntry,
     let params_b = (e.parameters as f64 / 1e7).round() / 100.0;
     let moe = e.experts.unwrap_or(0) > 1;
     // Best first, llama.cpp last ([`plinth_engines::recommend`]), the same order the live probe gives a card.
-    let fields = engine_fields(&engine_order(app, root, facts, &ModelShape { architecture: Some(e.architecture.clone()), native_pack: false }));
+    let fields = engine_fields(&engine_order(app, root, facts, &ModelShape { architecture: Some(e.architecture.clone()), native_pack: false, basalt_pack: false }));
     json!({
         "repo": e.repo, "name": card_name(&e.repo), "author": e.repo.split('/').next().unwrap_or(""),
         "params_b": params_b, "arch": e.architecture, "task": task_label(e.pipeline_tag.as_deref(), e.multimodal),

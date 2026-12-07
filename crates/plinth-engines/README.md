@@ -108,6 +108,12 @@ or closing the console window.
   --batch-size/--threads`) or `plinth run` with the same four flags; an empty value is Plinth's own default and
   adds no flag. A quantized cache with Flash Attention explicitly off is a plan warning (llama.cpp refuses
   that start).
+* **The fit estimate is the launch's own.** `fit` takes the Flash Attention setting (`-fa on/off`) and the
+  micro-batch (`-ub`) from the same resolved launch the adapter builds its arguments from: FA off materialises
+  the score matrices and costs video memory, and a smaller `-b`/`-ub` shrinks the compute and sliding-window
+  buffers. It never estimates an FA-on launch for a start that turns FA off. An estimate that settles on the
+  processor (`CpuOnly`) is only turned into a processor start for llama.cpp, which has `-ngl 0`; the specialist
+  engines are card engines and keep their real video-memory check.
 * Flags proven by the prototype on this machine: `-np 1`, small `-b/-ub`, explicit `-c`,
   `-ot per_layer_token_embd=CPU`, partial offload. `--no-webui` is added (the backend is only reached
   through the gateway).
@@ -324,8 +330,9 @@ override it.
 (`LaunchOptions.draft_model`, `.mtp`) become `-md`, `-ngld 99`, `--spec-type draft-simple|draft-mtp`. The flags were
 checked to parse with llama-server b12971; they were not run with a real draft model.
 
-**Estimator.** `plinth_hub::estimate` takes `ExtraModel` (mmproj, draft, MTP) and reports them in `Plan.extras`.
-The calibration bounds are unchanged. `fit::POLYSTRATA_FREE_RAM_BYTES` repeats the constant in the desktop
+**Estimator.** `plinth_hub::estimate` takes `ExtraModel` (mmproj, draft, MTP) and reports them in `Plan.extras`. The
+caller sets `Estimator::flash_attention` and `Estimator::ubatch` from the launch the adapter resolved (`-fa` and `-ub`),
+so the fit question and the start describe the same buffers; the calibration bounds are otherwise unchanged. `fit::POLYSTRATA_FREE_RAM_BYTES` repeats the constant in the desktop
 (`plinth-desktop/src/real/qeng.rs`); the desktop can re-export this one.
 
 **Interrupted requests.** Before this work the log guard already wrote a record with `client_aborted` when the client
@@ -456,6 +463,10 @@ explicitly adds it to the model library at
 `<library>/models/SC117/Qwen4-35B-A3B-abliterated-Basalt/main/<file>` (a hardlink to
 `<library>/official/basalt/<file>`, with its own digest record) and starts it like any model: the adapter plans it as
 it is, the approval covers the pack's content, and a replaced pack is refused with `plan_input_changed`, never converted.
+A `.basalt` is never parsed as a GGUF: `ModelFiles::open` builds it with the pack's own facts for the gateway, the model
+list and the fit question; the recommendation order only offers it to Basalt (on an RTX 50), and a fit question for it on
+llama.cpp says it needs Basalt instead of answering about a GGUF. `plinth run x.basalt` picks Basalt, and
+`--engine llama_cpp` on it is a usage error.
 When the library holds the official base pack (`jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-NVFP4.basalt`,
 SHA-256 `82d6bdee…9371`) the offer's plan uses the 4.17 GB `BPDELTA1` patch instead of the 34.4 GB download: the
 applier is pure Rust and streaming, reads the source read-only, checks the header, the source length, the source and output

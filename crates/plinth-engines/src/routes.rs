@@ -237,7 +237,7 @@ async fn fit(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Value), Manag
     let asked_engine = asked_engine.is_some();
     if launch.profile.is_none() && !asked_engine {
         let path = launch.model_path.clone();
-        let model = tokio::task::spawn_blocking(move || ModelFiles::from_gguf(&path).ok()).await.ok().flatten();
+        let model = tokio::task::spawn_blocking(move || ModelFiles::open(&path).ok()).await.ok().flatten();
         if let Some(model) = model {
             let hw = me.hardware().await;
             if let Some(engine) = crate::autoload::recommended_start_engine(me.factory.clone(), hw, model, launch.options.clone()).await {
@@ -253,7 +253,7 @@ async fn fit(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Value), Manag
     let (opts, preset) = (launch.options.clone(), launch.preset);
     let hw = me.hardware().await;
     let report = tokio::task::spawn_blocking(move || {
-        match ModelFiles::from_gguf(&path) {
+        match ModelFiles::open(&path) {
             Ok(m) => crate::fit::check(&*adapter, &m, &opts, preset, &hw),
             Err(e) => crate::fit::FitReport::refuse(adapter.id(), Code::EstimateUnavailable, e.to_string()),
         }

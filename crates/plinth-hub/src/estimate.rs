@@ -53,8 +53,9 @@ impl Hardware {
         self.ram_bytes.saturating_sub(reserve)
     }
 
-    /// Flash attention (and so quantised KV and small attention scratch) needs Volta or newer on NVIDIA.
-    fn flash_attention(&self) -> bool {
+    /// Flash attention (and so quantised KV and small attention scratch) needs Volta or newer on NVIDIA. What the launch
+    /// actually asks for can differ: the caller sets `Estimator::flash_attention` from the same tuning the start passes on.
+    pub fn flash_attention_supported(&self) -> bool {
         self.compute_capability.map(|(maj, _)| maj >= 7).unwrap_or(true)
     }
 }
@@ -369,8 +370,8 @@ impl ModelShape {
 }
 
 /// The compute buffer of one micro-batch for a model of this shape (see [`Overhead`]).
-fn compute_for(s: &ModelShape, o: &Overhead, flash_attention: bool, ctx: u64) -> u64 {
-    let ub = o.ubatch;
+fn compute_for(s: &ModelShape, o: &Overhead, flash_attention: bool, ubatch: u64, ctx: u64) -> u64 {
+    let ub = ubatch.max(1);
     let n_embd = s.n_embd.max(256);
     // an unknown feed-forward width is taken as the common 3x
     let n_ff = if s.n_ff > 0 { s.n_ff } else { 3 * n_embd };
@@ -776,7 +777,7 @@ impl ExtraModel {
     fn cost(&self, ctx: u64, kv: KvType, o: &Overhead, flash: bool, on_gpu: bool) -> ExtraCost {
         let kv_bytes = self.kv.iter().map(|l| layer_kv_bytes(l, ctx, kv, o.ubatch)).sum::<u64>() + self.state_bytes;
         let compute = match &self.compute_shape {
-            Some(s) => compute_for(s, o, flash, ctx),
+            Some(s) => compute_for(s, o, flash, o.ubatch, ctx),
             None => self.compute_fixed,
         };
         let total = self.weights_bytes + kv_bytes + compute;
@@ -877,24 +878,35 @@ pub struct Estimator<'a> {
     pub hw: &'a Hardware,
     pub overhead: &'a Overhead,
     pub kv: KvType,
+    /// Whether Flash Attention is on in the launch this estimate is for. It changes the compute buffer (off materialises the
+    /// score matrices), so it must be the launch's own setting, not only what the card supports.
+    pub flash_attention: bool,
+    /// The micro-batch (`-ub`) the launch will pass. The compute buffers and the sliding-window KV cache are sized for it.
+    pub ubatch: u64,
     /// Second models loaded next to the main one (projector, draft, MTP). Empty for a plain model.
     pub extras: Vec<ExtraModel>,
 }
 
 impl<'a> Estimator<'a> {
     pub fn new(shape: &'a ModelShape, weights: &'a WeightProfile, hw: &'a Hardware) -> Self {
-        Estimator { shape, weights, hw, overhead: overhead_for("llama_cpp"), kv: KvType::F16, extras: Vec::new() }
+        let overhead = overhead_for("llama_cpp");
+        Estimator { shape, weights, hw, overhead, kv: KvType::F16, flash_attention: hw.flash_attention_supported(), ubatch: overhead.ubatch, extras: Vec::new() }
+    }
+
+    /// The overhead table with this estimate's micro-batch, for the costs that are sized by it.
+    fn overhead(&self) -> Overhead {
+        Overhead { ubatch: self.ubatch, ..self.overhead.clone() }
     }
 
     /// llama.cpp compute buffer on the GPU (or on the CPU when no GPU is used) for one micro-batch.
     fn compute_gpu(&self, ctx: u64) -> u64 {
-        compute_for(self.shape, self.overhead, self.hw.flash_attention(), ctx)
+        compute_for(self.shape, self.overhead, self.flash_attention, self.ubatch, ctx)
     }
 
     /// Pinned host twin of the compute buffer, present when a GPU is used.
     fn compute_host(&self, ctx: u64) -> u64 {
         let o = self.overhead;
-        o.ubatch * (o.host_compute_per_embd * self.shape.n_embd.max(256) + ctx * 2)
+        self.ubatch * (o.host_compute_per_embd * self.shape.n_embd.max(256) + ctx * 2)
     }
 
     fn compute_bytes(&self, ctx: u64) -> u64 {
@@ -902,7 +914,7 @@ impl<'a> Estimator<'a> {
     }
 
     fn layer_kv(&self, il: usize, ctx: u64) -> u64 {
-        layer_kv_bytes(&self.shape.kv[il], ctx, self.kv, self.overhead.ubatch)
+        layer_kv_bytes(&self.shape.kv[il], ctx, self.kv, self.ubatch)
     }
 
     /// Cost of putting a set of layers on the GPU (`on_gpu(il)`), with `experts_on_gpu(il)` deciding about experts.
@@ -939,8 +951,9 @@ impl<'a> Estimator<'a> {
             ram.compute = self.compute_gpu(ctx);
         }
         ram.fixed = self.overhead.host_fixed_bytes;
+        let overhead = self.overhead();
         for x in &self.extras {
-            let c = x.cost(ctx, self.kv, self.overhead, self.hw.flash_attention(), any_gpu);
+            let c = x.cost(ctx, self.kv, &overhead, self.flash_attention, any_gpu);
             let p = if any_gpu { &mut vram } else { &mut ram };
             p.weights += c.weights_bytes;
             p.kv += c.kv_bytes;
@@ -953,7 +966,7 @@ impl<'a> Estimator<'a> {
         let uv = self.hw.usable_vram();
         let ur = self.hw.usable_ram();
         let (vram, ram) = (vram_parts.total(), ram_parts.total());
-        let kv_total = self.shape.kv_bytes(ctx, self.kv, self.overhead.ubatch);
+        let kv_total = self.shape.kv_bytes(ctx, self.kv, self.ubatch);
         let fits_vram = vram <= uv;
         let fits_ram = ram <= ur;
         let tight = !fits_ram && ram <= self.hw.ram_bytes * 95 / 100;
@@ -972,7 +985,10 @@ impl<'a> Estimator<'a> {
             vram_parts,
             ram_parts,
             tight,
-            extras: self.extras.iter().map(|x| x.cost(ctx, self.kv, self.overhead, self.hw.flash_attention(), !matches!(offload, Offload::CpuOnly))).collect(),
+            extras: {
+                let overhead = self.overhead();
+                self.extras.iter().map(|x| x.cost(ctx, self.kv, &overhead, self.flash_attention, !matches!(offload, Offload::CpuOnly))).collect()
+            },
             reasons: vec![],
         };
         p.reasons = self.reasons(&p);
