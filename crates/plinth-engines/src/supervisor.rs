@@ -4,8 +4,12 @@
 //! * readiness is the engine's own health endpoint, polled until it answers 200;
 //! * stdout/stderr go to `<library>/runs/<ts>-<engine>/`, and a crash returns the last log lines;
 //! * every child is in a Windows Job Object, so it dies with Plinth;
-//! * a watcher task per instance waits for the process and pushes [`EngineEvent`]s (started,
-//!   ready, crashed, stopped) to every subscriber, so a desktop app needs no polling.
+//! * one cleanup task per instance owns the child, its job and the model's occupancy locks from the spawn on, takes the whole job
+//!   down and lets the locks go only after the kernel accounts for no process at all - never early, and never before a dropped start
+//!   future has had its instance stopped;
+//! * that task pushes [`EngineEvent`]s (started, ready, crashed, stopped) to every subscriber, so a desktop app needs no polling;
+//! * the cleanup's completion is a shared [`CleanupPhase`] in a `watch` channel: every stop, start and dropped wait observes it and
+//!   none can consume it, so only the task's own "job empty, locks released" ever counts as finished.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -29,6 +33,16 @@ use crate::types::{EngineId, LaunchSpec};
 pub fn free_port() -> std::io::Result<u16> {
     let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
     Ok(l.local_addr()?.port())
+}
+
+/// Where an instance's cleanup task stands. Only [`CleanupPhase::Done`] means the kernel accounts for no process of the engine's job
+/// and the model's locks have been let go; a channel that closed without it is *not* a confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupPhase {
+    /// The child is running, or its job is being taken down; the model's locks are still held.
+    Running,
+    /// The job is empty and the locks are released.
+    Done,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -80,10 +94,12 @@ struct Instance {
     /// Tells the cleanup task to stop the child. A `watch` channel, not a oneshot: the stop call and the start's drop guard can both
     /// send, and the task only needs the fact.
     stop: tokio::sync::watch::Sender<bool>,
-    /// Resolves after the job is empty and the model's locks are let go.
-    done: Option<oneshot::Receiver<()>>,
-    /// The cleanup task; nothing waits on it (the `done` channel says when it is finished), it is kept so the task cannot be lost
-    /// track of.
+    /// Where the cleanup task stands: a `watch` channel, so any number of stops, starts and dropped waits can observe it and none
+    /// can consume it (a one-shot receiver could: a second stop then took "gone" for "finished", cleared the instance and let the next
+    /// engine run beside the old one's helpers).
+    cleanup: tokio::sync::watch::Receiver<CleanupPhase>,
+    /// The cleanup task; nothing waits on its handle (the cleanup phase says when it is finished), it is kept so the task cannot be
+    /// lost track of.
     _watcher: JoinHandle<()>,
 }
 
@@ -132,6 +148,9 @@ pub struct Supervisor {
     /// How long the exit watcher keeps asking the kernel for the job's process count before it reports `CleanupStuck`; it never
     /// lets the locks go before the count is 0. A test can shorten it.
     cleanup_timeout: StdMutex<Duration>,
+    /// The current instance's stop channel, kept outside `current` so a stop can be requested from a `Drop` without awaiting (the
+    /// host's start guard). An entry whose id no longer matches the current instance is ignored.
+    stop_request: StdMutex<Option<(String, tokio::sync::watch::Sender<bool>)>>,
 }
 
 impl Supervisor {
@@ -152,6 +171,7 @@ impl Supervisor {
             fail_query: StdMutex::new(None),
             fail_terminate: StdMutex::new(None),
             cleanup_timeout: StdMutex::new(CLEANUP_TIMEOUT),
+            stop_request: StdMutex::new(None),
         }
     }
 
@@ -310,7 +330,7 @@ impl Supervisor {
             };
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             let (assign_tx, assign_rx) = oneshot::channel();
-            let (done_tx, done_rx) = oneshot::channel();
+            let (cleanup_tx, cleanup_rx) = tokio::sync::watch::channel(CleanupPhase::Running);
             let job = Arc::new(job);
             let watcher = tokio::spawn(watch(
                 self.current.clone(),
@@ -323,9 +343,10 @@ impl Supervisor {
                 job.clone(),
                 cleanup,
                 assign_tx,
-                done_tx,
+                cleanup_tx,
             ));
-            *cur = Some(Instance { status: status.clone(), job, stop: stop_tx.clone(), done: Some(done_rx), _watcher: watcher });
+            *cur = Some(Instance { status: status.clone(), job, stop: stop_tx.clone(), cleanup: cleanup_rx, _watcher: watcher });
+            *self.stop_request.lock().unwrap_or_else(|p| p.into_inner()) = Some((status.id.clone(), stop_tx.clone()));
             drop(cur);
             // The start future owns nothing that a dropped `start` could lose: the cleanup task has the child, the job and the
             // locks, and this guard tells it to stop the instance if the caller goes away before the start has finished.
@@ -347,8 +368,11 @@ impl Supervisor {
         };
         if let Err(source) = assigned {
             guard.disarm();
-            if let Some(done) = self.take_done(&started.id).await {
-                let _ = tokio::time::timeout(cleanup.timeout, done).await;
+            // The task kills and reaps the process and lets the locks go; wait for that confirmation, so the caller's next start cannot
+            // run beside it. The phase is observed, not consumed.
+            let mut cleanup_rx = { self.current.lock().await.as_ref().filter(|i| i.status.id == started.id).map(|i| i.cleanup.clone()) };
+            if let Some(rx) = cleanup_rx.as_mut() {
+                let _ = self.await_cleanup(rx).await;
             }
             return Err(Error::Io { path: started.run_dir.clone(), source });
         }
@@ -418,10 +442,39 @@ impl Supervisor {
         }
     }
 
-    /// The cleanup task's completion signal of the instance `id`, taken at most once.
-    async fn take_done(&self, id: &str) -> Option<oneshot::Receiver<()>> {
-        let mut cur = self.current.lock().await;
-        cur.as_mut().filter(|i| i.status.id == id).and_then(|i| i.done.take())
+    /// Waits (at most the cleanup timeout plus a margin) for an instance's cleanup task to confirm that its job is empty and the
+    /// model's locks are let go. The phase is observed, never consumed: any number of stops may wait on their own receiver clones.
+    async fn await_cleanup(&self, cleanup: &mut tokio::sync::watch::Receiver<CleanupPhase>) -> bool {
+        let wait = self.cleanup_timeout() + Duration::from_secs(2);
+        let confirmed = async {
+            loop {
+                let done = *cleanup.borrow_and_update() == CleanupPhase::Done;
+                if done {
+                    return true;
+                }
+                if cleanup.changed().await.is_err() {
+                    // the task ended without saying the job was empty: not a confirmation
+                    return false;
+                }
+            }
+        };
+        tokio::time::timeout(wait, confirmed).await.unwrap_or(false)
+    }
+
+    /// Asks the cleanup task of the instance `id` to stop it, without awaiting: the Host's start guard calls this from `Drop`. A
+    /// stale id (the instance is gone or was replaced) is ignored. Used by tests too.
+    #[doc(hidden)]
+    pub fn request_stop(&self, id: &str) {
+        let tx = {
+            let requests = self.stop_request.lock().unwrap_or_else(|p| p.into_inner());
+            match requests.as_ref() {
+                Some((current, tx)) if current == id => Some(tx.clone()),
+                _ => None,
+            }
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(true);
+        }
     }
 
     /// Current instance, `None` when nothing was started. A crash shows up here as soon as the
@@ -435,20 +488,18 @@ impl Supervisor {
     /// [`InstanceState::CleanupStuck`], the cleanup task keeps retrying in the background, and the locks stay held until the count
     /// is 0.
     pub async fn stop(&self) -> Result<InstanceStatus> {
-        let (status, stop_tx, done) = {
+        let (status, stop_tx, mut cleanup) = {
             let mut cur = self.current.lock().await;
             let Some(inst) = cur.as_mut() else { return Err(Error::NotRunning) };
             let _crashed = matches!(inst.status.state, InstanceState::Crashed { .. });
             if !_crashed {
                 inst.status.state = InstanceState::Stopping;
             }
-            (inst.status.clone(), inst.stop.clone(), inst.done.take())
+            (inst.status.clone(), inst.stop.clone(), inst.cleanup.clone())
         };
         let _ = stop_tx.send(true);
-        let cleaned = match done {
-            Some(done) => tokio::time::timeout(self.cleanup_timeout() + Duration::from_secs(2), done).await.is_ok(),
-            None => true,
-        };
+        // The phase is observed, not taken: a second stop (or a dropped first wait) must still see "not finished" when it is not.
+        let cleaned = self.await_cleanup(&mut cleanup).await;
         if cleaned {
             // The cleanup task removes a stopped instance itself, and leaves a crashed one for the UI: a stop takes that one away.
             let mut cur = self.current.lock().await;
@@ -560,11 +611,8 @@ impl Drop for StartGuard {
 /// Whether a crashed instance's cleanup task has finished and let the model's locks go, checked without blocking. A receiver that
 /// already has its value (or whose task ended) is finished; an empty one (or one a stop is waiting on) means the cleanup, and the
 /// locks, may still be there.
-fn cleanup_finished(inst: &mut Instance) -> bool {
-    match inst.done.as_mut() {
-        Some(done) => !matches!(done.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
-        None => false,
-    }
+fn cleanup_finished(inst: &Instance) -> bool {
+    *inst.cleanup.borrow() == CleanupPhase::Done
 }
 
 /// Records the stuck cleanup on the current instance, once; later calls only update the count.
@@ -597,7 +645,7 @@ async fn watch(
     job: Arc<JobObject>,
     cleanup: Cleanup,
     assign: oneshot::Sender<std::io::Result<()>>,
-    done: oneshot::Sender<()>,
+    phase: tokio::sync::watch::Sender<CleanupPhase>,
 ) {
     let id = status.id.clone();
     let mut requested = false;
@@ -713,7 +761,8 @@ async fn watch(
         }
     }
     drop(locks);
-    let _ = done.send(());
+    // The one confirmation every stop, start and dropped wait observes: only now is the job empty and the model's locks let go.
+    let _ = phase.send(CleanupPhase::Done);
 }
 
 fn write_run_files(run_dir: &Path, spec: &LaunchSpec) -> Result<()> {

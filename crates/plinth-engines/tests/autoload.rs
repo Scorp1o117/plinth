@@ -53,6 +53,25 @@ fn tiny_gguf() -> Vec<u8> {
     b.build(4096)
 }
 
+/// A GGUF header declaring a model far too large for the rig's PC: the same file name, a larger model.
+fn big_gguf() -> Vec<u8> {
+    let mut b = GgufBuilder::new()
+        .kv("general.architecture", V::Str("llama".into()))
+        .kv("llama.block_count", V::U32(64))
+        .kv("llama.embedding_length", V::U32(8192))
+        .kv("llama.attention.head_count", V::U32(64))
+        .kv("llama.attention.head_count_kv", V::U32(8))
+        .kv("llama.feed_forward_length", V::U32(28672))
+        .kv("llama.context_length", V::U32(32768))
+        .tensor("token_embd.weight", &[8192, 128256], 1);
+    for i in 0..64 {
+        b = b
+            .tensor(&format!("blk.{i}.attn_q.weight"), &[8192, 8192], 1)
+            .tensor(&format!("blk.{i}.ffn_up.weight"), &[8192, 28672], 1);
+    }
+    b.build(1 << 20)
+}
+
 fn put_model(root: &std::path::Path, id: &str) {
     let p = root.join("lib").join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -164,6 +183,30 @@ async fn a_request_for_an_allowed_model_starts_it_and_is_answered() {
     let recs = r.h.metrics.recent_requests(10);
     assert_eq!(recs.last().unwrap().model.as_deref(), Some("fake-engine"));
     r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn autoload_refuses_a_model_replaced_between_its_estimate_and_the_host_lock() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    let model_path = t.path().join("lib").join("models").join(ALPHA.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let gate = r.h.gate("autoload.estimated");
+    let url = format!("{}/v1/chat/completions", r.base);
+    let body = chat("alpha");
+    let request = tokio::spawn(async move { c.post(url).json(&body).send().await.unwrap().json::<Value>().await.unwrap() });
+    gate.reached().await;
+    // a same-name download replaced the model after the estimate and before the Host's locks: a bigger file with a new identity
+    let replacement = model_path.with_extension("gguf.new");
+    std::fs::write(&replacement, big_gguf()).unwrap();
+    std::fs::rename(&replacement, &model_path).unwrap();
+    gate.open();
+    let v = request.await.unwrap();
+    assert_eq!(v["error"]["type"], "plan_input_changed", "{v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 0, "the replaced file was started on the estimate of the old one");
+    assert!(r.h.running().is_none());
+    assert!(r.h.supervisor.status().await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

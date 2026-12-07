@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::adapter::NoProgress;
-use crate::host::LoadOrigin;
+use crate::host::{EstimatedFiles, LoadOrigin};
 use crate::library::Library;
 use crate::manage::{plain, AdapterFactory, Inner, LibraryModel, LoadState, ManageError};
 use crate::modelmeta::{resolve_launch, AutoLoadPolicy};
@@ -330,7 +330,10 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
         .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))??;
     let hw = me.hardware().await;
     let path = launch.model_path.clone();
-    let model = tokio::task::spawn_blocking(move || ModelFiles::open(&path).map_err(|e| plain(&e)))
+    // The estimate below (the engine choice, `fit::check_auto`, the headers and sizes it reads) is made from these files:
+    // `EstimatedFiles::open` reads their identities and then the model itself, and the Host refuses the start if the files it locks
+    // are not those any more - a same-name download may legally replace one between the estimate and the Host's locks.
+    let (model, estimates) = tokio::task::spawn_blocking(move || EstimatedFiles::open(&path).map_err(|e| plain(&e)))
         .await
         .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))?
         .map_err(|e| ManageError::new(422, Code::ModelUnreadable, e))?;
@@ -378,6 +381,9 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
         return Err(ManageError::new(503, Code::MemoryUnreadable, "Plinth could not read how much memory is free, so it will not load a model for a request."));
     }
 
+    // The estimate is done; a download's same-name replace may happen from here on, and the Host must not start the new file on the
+    // estimate of the old one (a test stops here to do exactly that).
+    host.sync_point("autoload.estimated").await;
     // Never unload another model. The checks above looked at a moment that is already past, so the start itself
     // looks again under the host's lock (a person may have loaded something meanwhile) and refuses with 409.
     host.switch_to_if_idle(
@@ -389,6 +395,7 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
         &StartOptions::configured(),
         &NoProgress,
         LoadOrigin::Auto,
+        Some(&estimates),
     )
     .await
     .map(|_| ())

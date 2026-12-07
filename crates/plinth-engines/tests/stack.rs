@@ -597,6 +597,113 @@ async fn the_lock_is_held_while_a_helper_of_the_engine_still_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_second_stop_never_takes_an_unfinished_cleanup_for_a_finished_one() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let sup = Arc::new(supervisor::Supervisor::new(lib.clone()));
+    let mut a = FakeAdapter::new(&lib, "stuck-stop");
+    a.exit_after_ms = Some(1200);
+    a.helper_ms = Some(10_000);
+    let model = own_model(t.path());
+    let plan = a.plan(&model, &LaunchOptions::default()).unwrap();
+    let p = a.prepare(&plan, &NoProgress).unwrap();
+    let lock = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
+    sup.set_cleanup_timeout(Duration::from_millis(300));
+    sup.fail_next_job_terminate_for(Duration::from_millis(8000));
+    sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast(), vec![lock]).await.unwrap();
+    // the root exits and its helper keeps the job (and the model's locks) while the terminate fails
+    let mut crashed = false;
+    for _ in 0..200 {
+        match sup.status().await.map(|s| s.state) {
+            Some(InstanceState::Crashed { .. }) | Some(InstanceState::CleanupStuck { .. }) => {
+                crashed = true;
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    assert!(crashed, "the crash was never recorded");
+    // the first stop cannot confirm the cleanup (its wait is shorter than the terminate failure) ...
+    let e1 = sup.stop().await.unwrap_err();
+    assert!(e1.to_string().contains("still running"), "{e1}");
+    // ... and a second stop must not take the finished-looking state for a finished cleanup
+    let e2 = sup.stop().await.unwrap_err();
+    assert!(e2.to_string().contains("still running"), "{e2}");
+    let st = sup.status().await.expect("the instance is kept while its cleanup runs");
+    assert!(matches!(st.state, InstanceState::Crashed { .. } | InstanceState::CleanupStuck { .. }), "{:?}", st.state);
+    // and a new start is refused, not started beside the old engine's helper
+    let b = FakeAdapter::new(&lib, "second");
+    let plan2 = b.plan(&model, &LaunchOptions::default()).unwrap();
+    let p2 = b.prepare(&plan2, &NoProgress).unwrap();
+    let lock2 = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
+    let e3 = sup.start(&b.launch_spec(&p2, &b.presets()[0], &HardwareFacts::default()), &fast(), vec![lock2]).await.unwrap_err();
+    assert!(e3.to_string().contains("Nothing was started"), "a start ran beside the old engine's cleanup: {e3}");
+    // after the terminate works the helper is killed, the job empties and the locks go; the instance may then be replaced
+    let mut freed = false;
+    for _ in 0..400 {
+        if plinth_engines::mtp::maintenance_lock(&model.shards[0]).is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(freed, "the stuck cleanup never let the model go");
+    for _ in 0..200 {
+        if sup.status().await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let lock3 = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
+    sup.start(&b.launch_spec(&p2, &b.presets()[0], &HardwareFacts::default()), &fast(), vec![lock3]).await.unwrap();
+    sup.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_switch_after_a_timed_out_stop_is_refused_instead_of_starting_beside_the_old_engine() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, _base) = host(t.path(), local_cfg()).await;
+    let h = Arc::new(h);
+    let mut a = FakeAdapter::new(&h.library, "host-stuck");
+    // the first switch succeeds; the engine then crashes and leaves its helper while the terminate keeps failing
+    a.exit_after_ms = Some(1200);
+    a.helper_ms = Some(10_000);
+    h.supervisor.set_cleanup_timeout(Duration::from_millis(300));
+    h.supervisor.fail_next_job_terminate_for(Duration::from_millis(8000));
+    let model = own_model(t.path());
+    h.switch_to(Arc::new(a), &model, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress).await.unwrap();
+    let mut crashed = false;
+    for _ in 0..200 {
+        match h.supervisor.status().await.map(|s| s.state) {
+            Some(InstanceState::Crashed { .. }) | Some(InstanceState::CleanupStuck { .. }) => {
+                crashed = true;
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    assert!(crashed, "the crash was never recorded");
+    // a second switch stops first: the stop does not confirm the cleanup, so the switch must refuse and keep the old instance
+    let b = FakeAdapter::new(&h.library, "host-second");
+    let e = h.switch_to(Arc::new(b), &model, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress).await.unwrap_err();
+    assert!(e.to_string().contains("still running"), "{e}");
+    assert!(h.supervisor.status().await.is_some(), "the switch cleared an instance whose cleanup had not finished");
+    // after the terminate works the old instance goes and the switch starts the new one
+    let mut freed = false;
+    for _ in 0..400 {
+        if plinth_engines::mtp::maintenance_lock(&model.shards[0]).is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(freed, "the host never let the old engine go");
+    let b = FakeAdapter::new(&h.library, "host-second");
+    h.switch_to(Arc::new(b), &model, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress).await.unwrap();
+    h.supervisor.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_crashed_instance_whose_cleanup_is_unfinished_refuses_the_next_start() {
     let t = tempfile::tempdir().unwrap();
     let lib = Library::new(t.path().join("lib"));
@@ -681,6 +788,52 @@ async fn dropping_the_start_future_still_cleans_up_and_releases_the_model() {
     }
     assert!(freed, "the locks of a cancelled start were never released");
     assert!(left_starting, "the instance stayed in Starting after the start call was dropped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_host_start_during_the_native_probe_stops_the_engine_without_a_stop_call() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, _base) = host(t.path(), local_cfg()).await;
+    let h = Arc::new(h);
+    let model = own_model(t.path());
+    let gate = h.gate("switch.probing");
+    let h2 = h.clone();
+    let model2 = model.clone();
+    let task = tokio::spawn(async move {
+        h2.switch_to(
+            Arc::new(FakeAdapter::new(&h2.library, "probe-drop")),
+            &model2,
+            &LaunchOptions::default(),
+            PresetId::Balanced,
+            &HardwareFacts::default(),
+            &fast(),
+            &NoProgress,
+        )
+        .await
+    });
+    gate.reached().await;
+    // the engine is ready and the model is locked, but nothing is published yet
+    assert!(h.gateway.backend().is_none());
+    task.abort();
+    let _ = task.await;
+    // nobody calls `stop`: the host's own guard asks the cleanup task to stop the instance it made
+    let (mut gone, mut freed) = (false, false);
+    for _ in 0..400 {
+        if h.supervisor.status().await.is_none() {
+            gone = true;
+        }
+        if plinth_engines::mtp::maintenance_lock(&model.shards[0]).is_ok() {
+            freed = true;
+        }
+        if gone && freed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(gone, "the dropped start left its instance in the supervisor");
+    assert!(freed, "the dropped start kept the model locked");
+    assert!(h.gateway.backend().is_none(), "the unpublished engine was published");
+    assert!(h.running().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
