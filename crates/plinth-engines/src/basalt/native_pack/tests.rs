@@ -2,7 +2,7 @@ use super::*;
 use crate::adapter::NoProgress;
 use plinth_core::msg::HasCode;
 use crate::download::RuntimeDownloader;
-use plinth_runtime::budget::Budget;
+use plinth_runtime::budget::{Budget, Deleted};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 
@@ -222,6 +222,25 @@ fn the_disk_budget_counts_the_output_and_a_failed_run_gives_its_bytes_back() {
     assert_eq!(used, 0, "what the failed run wrote is given back");
 }
 
+/// A finished apply leaves one charge record, on the file that exists: the bytes were charged while they were written to `.partial`,
+/// and the record moves with the rename, so deleting the finished pack can give them back once and nothing stays on a dead path.
+#[test]
+fn a_finished_apply_records_its_charge_on_the_final_path() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let patch = patch_for(src, dst, &[(0, 16)]);
+    let (t, s, p, d) = files(src, &patch);
+    let budget = Budget::new(t.path(), 10_000);
+    let limits = roomy().with_budget(Some(budget.clone()));
+    apply(&s, &p, &d, &sha(dst), None, &limits, &NoProgress).unwrap();
+    assert_eq!(budget.used().unwrap(), 16);
+    assert_eq!(budget.charged_paths().unwrap(), vec![("out.basalt".to_string(), 16)], "the record is on the file that exists");
+    assert_eq!(budget.dead_records().unwrap().count, 0);
+    let r = budget.give_back_deleted(&[Deleted { path: d.clone(), freed: 16 }], "cache cleanup").unwrap();
+    assert_eq!((r.bytes, budget.used().unwrap()), (16, 0), "the cleanup gives back exactly the charge, once");
+    assert_eq!(budget.give_back_deleted(&[Deleted { path: d, freed: 16 }], "cache cleanup").unwrap().bytes, 0);
+}
+
 #[test]
 fn a_cancelled_run_leaves_neither_the_final_file_nor_the_partial() {
     struct Stop;
@@ -427,6 +446,43 @@ fn the_patch_route_applies_the_downloaded_patch_and_records_the_output() {
     assert_eq!(r2.downloaded_bytes, 0);
     assert_eq!(std::fs::read(&p2.target).unwrap(), s.pack);
     assert!(patch_file.exists(), "a local patch is not the library's to delete");
+}
+
+/// The full route charges the pack through the downloader and records where it went: the file that exists, so a cleanup of it gives
+/// the bytes back once.
+#[test]
+fn the_full_route_records_the_downloaded_pack_on_its_path() {
+    let s = small();
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let mut plan = plan_with(&s.spec, &lib, None, true, &NoProgress).unwrap();
+    plan.urls = Some(vec![serve(s.pack.clone())]);
+    let budget = Budget::new(lib.root(), 1 << 30);
+    let d = RuntimeDownloader::new(lib.root()).unwrap().with_budget(Some(budget.clone()));
+    get(&lib, &plan, &d, None, &roomy().with_budget(Some(budget.clone())), &NoProgress).unwrap();
+    assert_eq!(budget.used().unwrap(), s.pack.len() as u64);
+    assert_eq!(budget.charged_paths().unwrap(), vec![("official/basalt/native.basalt".to_string(), s.pack.len() as u64)]);
+    assert_eq!(budget.dead_records().unwrap().count, 0);
+    let pack = official_dir(&lib).join(&s.spec.file);
+    let r = budget.give_back_deleted(&[Deleted { path: pack, freed: s.pack.len() as u64 }], "cache cleanup").unwrap();
+    assert_eq!((r.bytes, budget.used().unwrap()), (s.pack.len() as u64, 0));
+}
+
+/// The patch route charges what it downloads and what it rebuilds: the patch's record is given back with the file as soon as the pack
+/// is built (it is deleted right there), and the pack's record stays on the file that exists.
+#[test]
+fn the_patch_route_records_the_pack_and_gives_the_patch_back_when_it_is_deleted() {
+    let s = small();
+    let (_t, lib) = lib_with_base(&s);
+    let mut plan = plan_with(&s.spec, &lib, None, true, &NoProgress).unwrap();
+    plan.urls = Some(vec![serve(s.patch.clone())]);
+    let budget = Budget::new(lib.root(), 1 << 30);
+    let d = RuntimeDownloader::new(lib.root()).unwrap().with_budget(Some(budget.clone()));
+    get(&lib, &plan, &d, None, &Limits::capped(s.spec.size).with_budget(Some(budget.clone())), &NoProgress).unwrap();
+    assert_eq!(budget.used().unwrap(), s.pack.len() as u64, "the patch's bytes went back with the file, the pack's stay");
+    assert_eq!(budget.charged_paths().unwrap(), vec![("official/basalt/native.basalt".to_string(), s.pack.len() as u64)]);
+    assert_eq!(budget.dead_records().unwrap().count, 0);
+    assert!(!lib.downloads_dir().join("basalt-p3-delta.bin").exists());
 }
 
 #[test]

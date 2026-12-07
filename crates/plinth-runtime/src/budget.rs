@@ -250,6 +250,26 @@ impl Budget {
         })
     }
 
+    /// Records that `bytes` a finished step already added to the total belong to `path` (the native pack's download: the
+    /// blocking downloader adds the bytes through its own meter, which is gone by the time the caller learns where the file
+    /// landed, so there is no meter left to call [`Tally::charge_path`] on). The record never exceeds what the ledger counts
+    /// for that path (the same clamp as a meter's charges), so a later refund cannot give back more than was charged, and
+    /// nothing is recorded for a path whose bytes the ledger does not hold. Returns the bytes recorded (0 when none).
+    pub fn record_charged(&self, path: &Path, bytes: u64) -> Result<u64, BudgetError> {
+        if bytes == 0 || !self.path.exists() {
+            return Ok(0);
+        }
+        let Some(key) = self.key_of(path) else { return Ok(0) };
+        let mut charges = BTreeMap::new();
+        charges.insert(key.clone(), bytes);
+        self.with_ledger(true, |l| {
+            let before = l.charged.get(&key).copied().unwrap_or(0);
+            add_charges(l, &charges);
+            let after = l.charged.get(&key).copied().unwrap_or(0);
+            (after.saturating_sub(before), true)
+        })
+    }
+
     /// The library root the charged paths are relative to (the folder the ledger sits in).
     fn root(&self) -> Option<&Path> {
         self.path.parent()
@@ -544,6 +564,26 @@ impl Tally {
         st.charged.insert(key.clone(), total);
         st.unflushed_charged.insert(key, pending);
         Ok(())
+    }
+
+    /// [`Budget::rename_charged`] through the meter of the step that charged the path: what this step charged `from` moves to
+    /// `to` as well, and is flushed first, so neither a later flush nor a [`refund`](Self::refund) can bring the old record back.
+    /// A closed meter moves nothing (its charges are the ledger's already).
+    pub fn rename_charged(&self, from: &Path, to: &Path) -> Result<u64, BudgetError> {
+        let (Some(from_key), Some(to_key)) = (self.budget.key_of(from), self.budget.key_of(to)) else { return Ok(0) };
+        if from_key == to_key {
+            return Ok(0);
+        }
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        if st.closed {
+            return Ok(0);
+        }
+        self.flush(&mut st)?;
+        if let Some(bytes) = st.charged.remove(&from_key) {
+            st.charged.insert(to_key, bytes);
+        }
+        drop(st);
+        self.budget.rename_charged(from, to)
     }
 
     /// Reports `n` bytes that were just written. Returns [`BudgetError::Overrun`] as soon as the
@@ -939,6 +979,33 @@ mod tests {
         assert_eq!(r.bytes, 100);
         assert_eq!(b.used().unwrap(), 50);
         assert_eq!(b.dead_records().unwrap().count, 1, "the dead one is still there");
+    }
+
+    /// A step whose bytes another component added (the native pack's download, behind the blocking downloader whose meter is gone
+    /// by the time the caller knows where the file landed) records where they went afterwards: the record never exceeds what the
+    /// ledger counts, a cleanup gives it back once, and nothing is invented for bytes the ledger does not hold.
+    #[test]
+    fn a_record_made_after_the_step_attributes_bytes_the_ledger_already_counts() {
+        let d = lib();
+        let b = Budget::new(d.path(), 10_000);
+        let pack = d.path().join("official/basalt/native.basalt");
+        std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+        std::fs::write(&pack, b"ab").unwrap();
+        {
+            // the downloader's meter: the bytes go into the total and no path is recorded with them
+            let m = b.begin("download native.basalt", 800).unwrap();
+            m.wrote(800).unwrap();
+        }
+        assert_eq!(b.used().unwrap(), 800);
+        assert!(b.charged_paths().unwrap().is_empty(), "the downloader's meter records no path");
+        assert_eq!(b.record_charged(&pack, 800).unwrap(), 800);
+        assert_eq!(b.charged_paths().unwrap(), vec![("official/basalt/native.basalt".to_string(), 800)]);
+        assert_eq!(b.used().unwrap(), 800, "recording where bytes went adds none");
+        assert_eq!(b.record_charged(&pack, 800).unwrap(), 0, "a record never exceeds what is counted");
+        assert_eq!(b.charged_paths().unwrap().len(), 1, "and it does not grow the record either");
+        let r = b.give_back_deleted(&[Deleted { path: pack.clone(), freed: 800 }], "cache cleanup").unwrap();
+        assert_eq!((r.bytes, b.used().unwrap()), (800, 0));
+        assert_eq!(b.give_back_deleted(&[Deleted { path: pack, freed: 800 }], "cache cleanup").unwrap().bytes, 0, "nothing twice");
     }
 
     #[test]

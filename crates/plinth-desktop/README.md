@@ -187,7 +187,8 @@ All of it goes through one Rust command, `hub_call {method, path, query, body}` 
 
 ## Disk use
 
-The disk budget (`PLINTH_MAX_NEW_BYTES`, a guard for tests and unattended runs, unset for normal users) is one cumulative total per library over all runs. It counts model downloads, engine and tool downloads, unpacking, conversion output and engine updates. It does not count the app's own update download (`<data>\updates`, one signed installer kept in memory while it downloads), and it has no reservation across processes: two programs using one library each see only what the other has already written. The desktop guard (`real/guard.rs`) applies the same number to each action on its own. The texts in the confirm dialog and the budget errors say this (`common.stops_automatically_if_exceeded`, `msg.budget_*`, `msg.guard_*`).
+The disk budget (`PLINTH_MAX_NEW_BYTES`, a guard for tests and unattended runs, unset for normal users) is one cumulative total per library over all runs. It counts model downloads, engine and tool downloads, unpacking, conversion output, the native Basalt pack (the download, or the patch and the pack it rebuilds; the patch is given back as soon as it is deleted) and engine updates. It does not count the app's own update download (`<data>\updates`, one signed installer kept in memory while it downloads), and it has no reservation across processes: two programs using one library each see only what the other has already written. The desktop guard (`real/guard.rs`) asks that book for the room that is left, so a plan is refused when what is already counted leaves less than it
+needs. The texts in the confirm dialog and the budget errors say this (`common.stops_automatically_if_exceeded`, `msg.budget_*`, `msg.guard_*`).
 
 `target/` is about 3.6 GB after a debug build and a custom-protocol build. Local Tauri CLI: 17 MB in `node_modules/`.
 

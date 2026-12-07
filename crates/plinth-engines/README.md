@@ -411,7 +411,10 @@ fetched file cannot disagree). Basalt reads it as it is — no conversion and no
 read-only, checks the header, the source length, the source and output hashes, the record order and bounds (each record
 names a span of the base and carries the bytes that replace it) and that no byte follows the last record, writes
 `<name>.partial` while hashing both sides, and renames it only when the output is the pinned SHA-256; the base stays as
-it was and the downloaded patch is deleted after. Both routes are
+it was and the downloaded patch is deleted after. Under `PLINTH_MAX_NEW_BYTES` both routes count against the library's
+ledger: the download is charged as it is written and recorded on the file it lands on, the patch is given back as soon as
+Plinth deletes it, and the applier's output is charged on `<name>.partial` with the record moved to the final name by the
+rename, so deleting the pack gives its bytes back once. Both routes are
 approved plans with exact download and write bytes, the target disk and its free space; the desktop shows the
 recommendation (measured 235.7 / 337.8 / 200.7 tok/s decode, 9,603 tok/s prefill, 16.9 GiB experts, RTX 50 / sm_120)
 and the CLI is `plinth engine get-pack [basalt]` (`--dry-run` writes nothing; `--patch` and `--base` take local
@@ -704,6 +707,10 @@ digits is an error, never "no limit". The implementation is `plinth_runtime::bud
   conversion step's program is ended and its output deleted. The deleted bytes are taken back
   out of the ledger.
 * Hardlinks (library imports, derived-folder adoption) write nothing and are not counted.
+* The native pack counts like any other write: the 34.4 GB download (or the 4.17 GB patch), the pack the applier rebuilds
+  (charged on its `.partial` file, moved to the final name by the rename), and the patch is given back as soon as it is
+  deleted. A download whose bytes another component added records its path after the fact
+  (`Budget::record_charged`), so a cleanup can still give those bytes back.
 * Errors reuse existing variants so the desktop's exhaustive matches keep compiling:
   `plinth_runtime::Error::InvalidRequest` and `plinth_engines::Error::Unsupported`, both with
   the full sentence. `Library::budget()`, `Downloader::with_budget`, `Updater::with_budget` and
