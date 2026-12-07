@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Plinth — Windows 本地大模型一站式推理平台</title>
-  <meta name="description" content="Plinth 是面向 Windows x64 的开源本地大模型推理平台（Rust + Tauri），选定 Hugging Face 模型后自动判断硬件兼容性、匹配推理引擎、校验下载并提供固定本机地址 127.0.0.1:17870/v1" />
+  <meta name="description" content="Plinth 是面向 Windows x64 的开源本地大模型推理平台（Rust + Tauri），选定 Hugging Face 模型后自动判断硬件兼容性、推荐并自由切换推理引擎、校验下载并提供固定本机地址 127.0.0.1:17870/v1" />
   <meta name="theme-color" content="#EEEFEF" />
   <link rel="canonical" href="https://scorp1o117.github.io/plinth/" />
 
@@ -178,7 +178,7 @@
 
             <h1 class="hero-title" data-i18n="hero.title">选好模型，交给 Plinth</h1>
             <p class="hero-lead" data-i18n="hero.lead">
-              在 Windows 上挑选任意 Hugging Face 模型，Plinth 仅读取文件头就能判断这台电脑能不能跑、推荐合适量化并自动匹配推理引擎，随后断点续传校验下载、一键启动，并把稳定的本机接口统一交给所有聊天软件与编程 Agent
+              在 Windows 上挑选任意 Hugging Face 模型，Plinth 仅读取文件头就能判断这台电脑能不能跑、推荐合适量化与推理引擎（也可自由切换与调参），随后断点续传校验下载、一键启动，并把稳定的本机接口统一交给所有聊天软件与编程 Agent
             </p>
 
             <!-- Copyable Unified API Pill -->
@@ -237,7 +237,7 @@
             <p class="section-eyebrow">WORKFLOW · 4 STEPS</p>
             <h2 class="section-title" data-i18n="workflow.title">从挑模型到接入应用，四步走通</h2>
           </div>
-          <p class="section-desc" data-i18n="workflow.desc">不用先下载几十 GB 试错，也不必手动拼接引擎参数与端口</p>
+          <p class="section-desc" data-i18n="workflow.desc">不用先下载几十 GB 试错，默认替你推荐省心起步，也保留模型、引擎与参数的全部自选空间</p>
         </div>
 
         <div class="grid-4">
@@ -269,14 +269,14 @@
                   <path d="m2 12 10 5 10-5" />
                 </svg>
               </div>
-              <span class="pill-badge pill-badge--mist" data-i18n="workflow.s2.badge">02 匹配引擎</span>
+              <span class="pill-badge pill-badge--mist" data-i18n="workflow.s2.badge">02 推荐与自选</span>
             </div>
-            <h3 class="card-title" data-i18n="workflow.s2.title">自动挑选引擎与量化档位</h3>
-            <p class="card-body" data-i18n="workflow.s2.body">根据模型架构与本机硬件自动选择合适引擎与量化文件，引擎按需下载且不随安装包捆绑，更新前先跑启动冒烟测试</p>
+            <h3 class="card-title" data-i18n="workflow.s2.title">自动推荐，模型引擎自由选</h3>
+            <p class="card-body" data-i18n="workflow.s2.body">自动挑选只是建议，你可以自由选择模型、量化文件与推理引擎；工作台会列出该模型可用的全部引擎随时切换，参数也可手动微调并存为多套配置</p>
             <div class="card-spacer"></div>
             <div class="card-footer">
               <span class="card-meta mono" data-i18n="workflow.s2.meta">4 套引擎</span>
-              <span class="card-meta" data-i18n="workflow.s2.meta2">支持一键回滚</span>
+              <span class="card-meta" data-i18n="workflow.s2.meta2">自由切换与多配置</span>
             </div>
           </article>
 
@@ -428,7 +428,7 @@
             <button type="button" class="engine-card" role="tab" id="eng-tab-polystrata" aria-selected="false" aria-controls="engine-detail-panel" data-engine="polystrata" tabindex="-1">
               <div class="engine-card-head">
                 <h3 class="engine-name">PolyStrata</h3>
-                <span class="pill-badge pill-badge--lavender" data-i18n="engines.polystrata.badge">实验功能</span>
+                <span class="pill-badge pill-badge--lavender" data-i18n="engines.polystrata.badge">双分片</span>
               </div>
               <p class="engine-short" data-i18n="engines.polystrata.short">面向 Qwen4-35B-A3B 的双分片直读引擎，启动需至少 12 GB 空闲内存</p>
               <span class="engine-format mono">Dual-Shard Direct</span>
@@ -437,9 +437,9 @@
             <button type="button" class="engine-card" role="tab" id="eng-tab-basalt" aria-selected="false" aria-controls="engine-detail-panel" data-engine="basalt" tabindex="-1">
               <div class="engine-card-head">
                 <h3 class="engine-name">Basalt</h3>
-                <span class="pill-badge pill-badge--lavender" data-i18n="engines.basalt.badge">实验功能</span>
+                <span class="pill-badge pill-badge--sand" data-i18n="engines.basalt.badge">MTP 加速</span>
               </div>
-              <p class="engine-short" data-i18n="engines.basalt.short">默认隐藏于设置中，固定官方 v0.7.1 并支持 Qwen4 MTP 草稿模型</p>
+              <p class="engine-short" data-i18n="engines.basalt.short">固定官方 v0.7.1，面向 Qwen4-35B-A3B 并支持 MTP 草稿模型</p>
               <span class="engine-format mono">.basalt Pack · MTP</span>
             </button>
           </div>
@@ -782,14 +782,15 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
             <div class="card-head">
               <div class="card-icon card-icon--lavender" aria-hidden="true">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M9 3h6" />
-                  <path d="M10 3v6.5L4.5 19a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 9.5V3" />
+                  <rect x="4" y="4" width="16" height="16" rx="2" />
+                  <rect x="9" y="9" width="6" height="6" />
+                  <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" />
                 </svg>
               </div>
-              <span class="pill-badge pill-badge--lavender" data-i18n="limits.l2.badge">实验功能</span>
+              <span class="pill-badge pill-badge--lavender" data-i18n="limits.l2.badge">引擎范围</span>
             </div>
-            <h3 class="card-title" data-i18n="limits.l2.title">Basalt 与 PolyStrata 为实验引擎</h3>
-            <p class="card-body" data-i18n="limits.l2.body">llama.cpp 为通用主力引擎；Strata、PolyStrata 与 Basalt 当前仅针对 Qwen4-35B-A3B（SC117 文件集）并在单台 RTX 5070 Ti 16 GB 机器上验证，Basalt 默认隐藏需在设置中开启</p>
+            <h3 class="card-title" data-i18n="limits.l2.title">Basalt 与 PolyStrata 目前仅适配 Qwen4-35B-A3B</h3>
+            <p class="card-body" data-i18n="limits.l2.body">Basalt 与 PolyStrata 当前仅支持 Qwen4-35B-A3B，并仅在一台 RTX 5070 Ti 16 GB 机器上完成验证；不兼容的模型与引擎组合会被直接拒绝，Basalt 首次转换约需 37 GB 空间，仅在用户明确同意后才开始</p>
             <div class="card-spacer"></div>
             <div class="card-footer">
               <span class="card-meta" data-i18n="limits.l2.meta">不兼容组合会直接拒绝</span>
