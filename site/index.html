@@ -702,15 +702,34 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
                     <path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1" />
                     <path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1" />
                   </svg>
-                  <span id="cli-out-title">结构化输出示例 (stdout)</span>
+                  <span id="cli-out-title">输出节选 (stdout)</span>
                 </span>
                 <span class="pill-badge pill-badge--mist mono" id="cli-exit-badge">exit 0</span>
               </div>
               <pre class="terminal-pre"><code id="cli-out-code">{
   "schema": 1,
-  "os": "Windows 11 x64",
-  "gpus": [{ "name": "RTX 5070 Ti", "vram_gb": 16.0 }],
-  "summary": "high_tier_16gb"
+  "cpu": {
+    "name": "8-Core x64 CPU",
+    "physical_cores": 8,
+    "logical_cores": 16,
+    "max_mhz": 4700
+  },
+  "cuda_driver_version": "13.5",
+  "gpus": [{
+    "name": "NVIDIA GeForce RTX 5070 Ti",
+    "vendor": "nvidia",
+    "vram_total_mib": 16303,
+    "vram_free_mib": 13652,
+    "compute_capability": "12.0",
+    "integrated": false
+  }],
+  "memory": {
+    "total_bytes": 33929129984,
+    "free_bytes": 16761458688
+  },
+  "os": { "name": "Windows 11", "arch": "x86_64" },
+  "probe_ms": 852,
+  "…": "…"
 }</code></pre>
               <div class="terminal-foot mono" id="cli-out-note">%LOCALAPPDATA%\Plinth\plinth.exe · Settings 可一键加入用户 PATH</div>
             </div>

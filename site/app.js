@@ -462,85 +462,85 @@ const CLI_DATA = {
   probe: {
     exitCode: "exit 0",
     cmd: "plinth hw --json\nplinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json",
-    out: '{\n  "schema": 1,\n  "os": "Windows 11 x64",\n  "gpus": [{ "name": "RTX 5070 Ti", "vram_gb": 16.0 }],\n  "summary": "high_tier_16gb"\n}',
+    out: '{\n  "schema": 1,\n  "cpu": {\n    "name": "8-Core x64 CPU",\n    "physical_cores": 8,\n    "logical_cores": 16,\n    "max_mhz": 4700\n  },\n  "cuda_driver_version": "13.5",\n  "gpus": [{\n    "name": "NVIDIA GeForce RTX 5070 Ti",\n    "vendor": "nvidia",\n    "vram_total_mib": 16303,\n    "vram_free_mib": 13652,\n    "compute_capability": "12.0",\n    "integrated": false\n  }],\n  "memory": {\n    "total_bytes": 33929129984,\n    "free_bytes": 16761458688\n  },\n  "os": { "name": "Windows 11", "arch": "x86_64" },\n  "probe_ms": 852,\n  "…": "…"\n}',
     zh: {
       cmdTitle: "PowerShell · 探测本机与 Hugging Face 仓库",
       cmdNote: "仅读取 GGUF / safetensors 文件头，不下载模型本体，适合 Claude Code、Codex 与自动化脚本直接判断",
-      outTitle: "结构化输出示例 (stdout)",
+      outTitle: "plinth hw --json 输出节选 (stdout)",
       outNote: "%LOCALAPPDATA%\\Plinth\\plinth.exe · 设置里可一键加入用户 PATH"
     },
     en: {
       cmdTitle: "PowerShell · Probe hardware and Hugging Face repo",
       cmdNote: "Reads GGUF and safetensors headers only without downloading weights. Ideal for Claude Code, Codex, and CI scripts.",
-      outTitle: "Structured output (stdout)",
+      outTitle: "plinth hw --json excerpt (stdout)",
       outNote: "%LOCALAPPDATA%\\Plinth\\plinth.exe · Optional user PATH toggle in Settings"
     }
   },
   download: {
     exitCode: "exit 0 / 2",
-    cmd: "plinth download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --dry-run --json\nplinth download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --json",
-    out: '{\n  "schema": 1,\n  "repo": "Qwen/Qwen3-0.6B-GGUF",\n  "file": "Qwen3-0.6B-Q8_0.gguf",\n  "would_write_bytes": 639446688,\n  "guards": { "ok": true, "disk": { "enough": true } }\n}',
+    cmd: "plinth download Qwen/Qwen3-0.6B-GGUF `\n  Qwen3-0.6B-Q8_0.gguf --dry-run --json\n\nplinth download Qwen/Qwen3-0.6B-GGUF `\n  Qwen3-0.6B-Q8_0.gguf --json",
+    out: '{\n  "schema": 1,\n  "dry_run": true,\n  "repo": "Qwen/Qwen3-0.6B-GGUF",\n  "revision": "main",\n  "file": "Qwen3-0.6B-Q8_0.gguf",\n  "bytes": 639446688,\n  "already_in_store": false,\n  "would_write_bytes": 639446688,\n  "guards": {\n    "ok": true,\n    "needed_bytes": 639446688,\n    "reserve_bytes": 1073741824,\n    "budget": null,\n    "disk": {\n      "enough": true,\n      "needs_free_bytes": 1713188512,\n      "…": "…"\n    }\n  },\n  "…": "…"\n}',
     zh: {
       cmdTitle: "PowerShell · 先 dry-run 校验预算，再断点续传下载",
       cmdNote: "--dry-run 不创建任何目录或文件；若磁盘空间不足或超过 PLINTH_MAX_NEW_BYTES 预算则直接以退出码 2 拒绝",
-      outTitle: "dry-run 守卫检查输出 (stdout)",
+      outTitle: "download --dry-run --json 输出节选 (stdout)",
       outNote: "exit 0 允许写入 · exit 2 磁盘或预算守卫拒绝"
     },
     en: {
       cmdTitle: "PowerShell · Dry-run budget check, then verified download",
       cmdNote: "--dry-run writes nothing to disk. If free space or PLINTH_MAX_NEW_BYTES is exceeded, it refuses cleanly with exit code 2.",
-      outTitle: "Dry-run guard output (stdout)",
+      outTitle: "download --dry-run --json excerpt (stdout)",
       outNote: "exit 0 allowed · exit 2 refused by disk or budget guard"
     }
   },
   run: {
     exitCode: "NDJSON stream",
-    cmd: "plinth run Qwen3-0.6B-Q8_0.gguf --json\ncurl http://127.0.0.1:17870/v1/chat/completions -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"Qwen3-0.6B\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hi\"}]}'",
-    out: '{\n  "schema": 1,\n  "event": "ready",\n  "url": "http://127.0.0.1:17870",\n  "api_base": "http://127.0.0.1:17870/v1",\n  "engine": "llama.cpp",\n  "port": 17870\n}',
+    cmd: 'plinth run Qwen3-0.6B-Q8_0.gguf --json\n\ncurl http://127.0.0.1:17870/v1/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d \'{"model":"Qwen3-0.6B-Q8_0",\n       "messages":[{"role":"user","content":"Hi"}]}\'',
+    out: '{\n  "schema": 1,\n  "event": "ready",\n  "url": "http://127.0.0.1:17870",\n  "api_base": "http://127.0.0.1:17870/v1",\n  "messages_url": "http://127.0.0.1:17870/v1/messages",\n  "model": "Qwen3-0.6B-Q8_0",\n  "engine": "llama_cpp",\n  "port": 17870,\n  "native_messages": true,\n  "remote": null,\n  "…": "…"\n}',
     zh: {
       cmdTitle: "PowerShell · 启动统一网关并按 OpenAI 接口调用",
       cmdNote: "就绪后会输出一行 event: ready 的 JSON，携带 api_base、messages_url、model 与 pid，直接供下游 Agent 接入",
-      outTitle: "流式就绪事件 (stdout NDJSON)",
+      outTitle: "run --json 就绪事件节选 (stdout NDJSON)",
       outNote: "同时兼容 OpenAI /v1/chat/completions 与 Anthropic /v1/messages"
     },
     en: {
       cmdTitle: "PowerShell · Launch gateway and query OpenAI API",
       cmdNote: "Emits a ready JSON line with api_base, messages_url, model, and pid once the local gateway answers.",
-      outTitle: "Streaming ready event (stdout NDJSON)",
+      outTitle: "run --json ready event excerpt (stdout NDJSON)",
       outNote: "Supports OpenAI /v1/chat/completions and Anthropic /v1/messages"
     }
   },
   bench: {
     exitCode: "exit 0",
     cmd: "plinth bench run --json\nplinth metrics live --count 3 --json",
-    out: '{\n  "schema": 1,\n  "model": "Qwen3-0.6B-Q8_0",\n  "prefill_tok_s": 18509.2,\n  "decode_tok_s": 526.4,\n  "ttft_ms": 29\n}',
+    out: '{\n  "schema": 1,\n  "id": 1,\n  "status": "completed",\n  "error": null,\n  "engine": "llama_cpp",\n  "alias": "Qwen3-0.6B-Q8_0",\n  "preset": "balanced",\n  "summary": {\n    "prefill_tps": 18509.2,\n    "decode_tps": 526.4,\n    "ttft_ms": 29.0\n  },\n  "cases": [{\n    "target_prompt_tokens": 512,\n    "generated_tokens": 128,\n    "…": "…"\n  }],\n  "…": "…"\n}',
     zh: {
       cmdTitle: "PowerShell · 对运行中的网关执行测速与实时指标采样",
       cmdNote: "bench run 约一分钟内测完预填充、解码速度与首字延迟；metrics live 按行输出实时硬件与推理采样",
-      outTitle: "测速结果示例 (stdout)",
+      outTitle: "bench run --json 结果节选 (stdout)",
       outNote: "结果自动归档至模型库，支持 plinth bench results --json 检索"
     },
     en: {
       cmdTitle: "PowerShell · Benchmark live gateway and stream metrics",
       cmdNote: "bench run measures prefill, decode speed, and TTFT against the active model; metrics live streams JSON samples per line.",
-      outTitle: "Benchmark output (stdout)",
+      outTitle: "bench run --json excerpt (stdout)",
       outNote: "Archived in library · retrieve with plinth bench results --json"
     }
   },
   status: {
     exitCode: "exit 0 / 3",
     cmd: "plinth status --json\nplinth stop --model-only --json",
-    out: '{\n  "schema": 1,\n  "running": true,\n  "url": "http://127.0.0.1:17870",\n  "model": { "state": "ready", "alias": "Qwen3-0.6B", "engine": "llama.cpp" },\n  "remote": { "enabled": false }\n}',
+    out: '// running (exit 0)\n{\n  "schema": 1,\n  "running": true,\n  "url": "http://127.0.0.1:17870",\n  "gateway": "ok",\n  "listen": "127.0.0.1:17870",\n  "model": {\n    "state": "ready",\n    "alias": "Qwen3-0.6B-Q8_0",\n    "engine": "llama_cpp",\n    "…": "…"\n  },\n  "remote": { "enabled": false, "…": "…" },\n  "…": "…"\n}\n\n// stopped (exit 3)\n{\n  "schema": 1,\n  "running": false,\n  "url": "http://127.0.0.1:17870",\n  "reason": "…"\n}',
     zh: {
       cmdTitle: "PowerShell · 查询运行状态或仅卸载模型保留网关",
       cmdNote: "应用打开时 CLI 可直接看到桌面端托管的网关状态，--model-only 只卸载模型且绝不会强行关闭桌面应用",
-      outTitle: "网关状态快照 (stdout)",
+      outTitle: "status --json 输出节选 (stdout)",
       outNote: "管理操作自动携带 Windows 凭据管理器中的本机管理令牌"
     },
     en: {
       cmdTitle: "PowerShell · Inspect gateway status or unload model",
       cmdNote: "Sees the desktop app's running gateway automatically. --model-only unloads the model without closing the desktop app.",
-      outTitle: "Gateway status snapshot (stdout)",
+      outTitle: "status --json excerpt (stdout)",
       outNote: "State-changing calls authenticate via Windows Credential Manager token"
     }
   }
