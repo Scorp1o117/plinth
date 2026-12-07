@@ -38,6 +38,9 @@ pub enum InstanceState {
     Ready,
     Stopping,
     Crashed { exit_code: Option<i32>, log_tail: String },
+    /// The root process exited but processes it started are still in its job (or the kernel could not say): the model's locks stay
+    /// held and a start is refused until they are gone. `active` is `None` when the query itself failed.
+    CleanupStuck { active: Option<u32>, since: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -74,9 +77,14 @@ struct Instance {
     /// Shared with the exit watcher, which keeps it alive until the whole job is empty: the job's handle must not close (its
     /// `KILL_ON_JOB_CLOSE` would fire) before the watcher has reaped the engine's processes.
     job: Arc<JobObject>,
-    /// Tells the watcher to kill the child.
-    kill: Option<oneshot::Sender<()>>,
-    watcher: JoinHandle<()>,
+    /// Tells the cleanup task to stop the child. A `watch` channel, not a oneshot: the stop call and the start's drop guard can both
+    /// send, and the task only needs the fact.
+    stop: tokio::sync::watch::Sender<bool>,
+    /// Resolves after the job is empty and the model's locks are let go.
+    done: Option<oneshot::Receiver<()>>,
+    /// The cleanup task; nothing waits on it (the `done` channel says when it is finished), it is kept so the task cannot be lost
+    /// track of.
+    _watcher: JoinHandle<()>,
 }
 
 type Current = Arc<Mutex<Option<Instance>>>;
@@ -118,6 +126,12 @@ pub struct Supervisor {
     gates: Gates,
     /// For tests: the next engine process is made unassignable to its job (the assignment waits this long and fails).
     fail_assign: StdMutex<Option<Duration>>,
+    /// For tests: the next engine process' job reports a query failure (and a terminate failure) for this long.
+    fail_query: StdMutex<Option<Duration>>,
+    fail_terminate: StdMutex<Option<Duration>>,
+    /// How long the exit watcher keeps asking the kernel for the job's process count before it reports `CleanupStuck`; it never
+    /// lets the locks go before the count is 0. A test can shorten it.
+    cleanup_timeout: StdMutex<Duration>,
 }
 
 impl Supervisor {
@@ -128,13 +142,46 @@ impl Supervisor {
             .build()
             .expect("reqwest client");
         let (events, _) = broadcast::channel(64);
-        Self { library, http, current: Arc::new(Mutex::new(None)), events, gates: Default::default(), fail_assign: StdMutex::new(None) }
+        Self {
+            library,
+            http,
+            current: Arc::new(Mutex::new(None)),
+            events,
+            gates: Default::default(),
+            fail_assign: StdMutex::new(None),
+            fail_query: StdMutex::new(None),
+            fail_terminate: StdMutex::new(None),
+            cleanup_timeout: StdMutex::new(CLEANUP_TIMEOUT),
+        }
     }
 
     /// For tests: the next engine process is made unassignable to its job, so the start's failure path can be exercised.
     #[doc(hidden)]
     pub fn fail_next_job_assign_after(&self, delay: Duration) {
         *self.fail_assign.lock().unwrap_or_else(|p| p.into_inner()) = Some(delay);
+    }
+
+    /// For tests: the next engine process' job fails its process query (and its terminate) for `age`.
+    #[doc(hidden)]
+    pub fn fail_next_job_query_for(&self, age: Duration) {
+        *self.fail_query.lock().unwrap_or_else(|p| p.into_inner()) = Some(age);
+        *self.fail_terminate.lock().unwrap_or_else(|p| p.into_inner()) = Some(age);
+    }
+
+    /// For tests: the next engine process' job fails its terminate for `age`.
+    #[doc(hidden)]
+    pub fn fail_next_job_terminate_for(&self, age: Duration) {
+        *self.fail_terminate.lock().unwrap_or_else(|p| p.into_inner()) = Some(age);
+    }
+
+    /// For tests: how long the cleanup waits before it reports `CleanupStuck` (it keeps the locks either way).
+    #[doc(hidden)]
+    pub fn set_cleanup_timeout(&self, timeout: Duration) {
+        *self.cleanup_timeout.lock().unwrap_or_else(|p| p.into_inner()) = timeout;
+    }
+
+    fn cleanup_timeout(&self) -> Duration {
+        *self.cleanup_timeout.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Registers a pause point for the next engine exit. For tests; see [`Gate`].
@@ -180,17 +227,26 @@ impl Supervisor {
 
     /// Starts the engine and waits until it is healthy. Fails if another instance is resident.
     ///
-    /// `spec` may contain the [`RUN_DIR`](crate::types::RUN_DIR) placeholder and extra files; both
-    /// are resolved against the new run folder before the process starts. `locks` are the model's occupancy locks: the process
-    /// lifecycle owns them from the spawn on, and the exit watcher drops them only after the child (process tree) has exited and been
-    /// reaped, so a maintenance job cannot take the file while a dying engine still reads it. A start that fails before the spawn
-    /// drops them at once; one that fails after it stops the process it made.
+    /// `spec` may contain the [`RUN_DIR`](crate::types::RUN_DIR) placeholder and extra files; both are resolved against the new run
+    /// folder before the process starts. `locks` are the model's occupancy locks: the process lifecycle owns them from the spawn on -
+    /// a detached cleanup task takes the child, its job and the locks before the first `await` - and lets them go only after the
+    /// kernel accounts for no process of the engine, so a maintenance job cannot take the file while a dying engine or a helper it
+    /// started still reads it. A start that fails before the spawn drops them at once.
     pub async fn start(&self, spec: &LaunchSpec, opts: &StartOptions, locks: Vec<FileLock>) -> Result<InstanceStatus> {
-        let (run_dir, started) = {
+        let cleanup = Cleanup { timeout: self.cleanup_timeout(), poll: CLEANUP_POLL };
+        let (started, mut guard, assign_rx) = {
             let mut cur = self.current.lock().await;
             if let Some(inst) = cur.as_ref() {
-                if !matches!(inst.status.state, InstanceState::Crashed { .. }) {
-                    return Err(Error::AlreadyRunning { id: inst.status.id.clone() });
+                match &inst.status.state {
+                    InstanceState::Crashed { .. } => {}
+                    InstanceState::CleanupStuck { active, .. } => {
+                        return Err(Error::Unsupported(format!(
+                            "the engine Plinth stopped still has {} process{} in its job; the model's files stay locked until they exit. Nothing was started.",
+                            active.map_or("an unknown number of".to_string(), |n| n.to_string()),
+                            if *active == Some(1) { "" } else { "es" }
+                        )));
+                    }
+                    _ => return Err(Error::AlreadyRunning { id: inst.status.id.clone() }),
                 }
                 *cur = None;
             }
@@ -203,6 +259,12 @@ impl Supervisor {
             if let Some(delay) = self.fail_assign.lock().unwrap_or_else(|p| p.into_inner()).take() {
                 job.fail_assign_after_for_tests(delay);
             }
+            if let Some(age) = self.fail_query.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                job.fail_query_for_tests(age);
+            }
+            if let Some(age) = self.fail_terminate.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                job.fail_terminate_for_tests(age);
+            }
             let mut cmd = Command::new(&spec.command);
             // An engine command that is not a program (a wrong interpreter path in the build) must fail the start, never wait on
             // a Windows message box: the box blocks `CreateProcessW` and, behind std's start lock, every other program start.
@@ -214,22 +276,15 @@ impl Supervisor {
                 .stdout(stdout)
                 .stderr(stderr)
                 .kill_on_drop(true);
+            // Created suspended: the cleanup task below puts the process into its job and resumes it before it runs its first
+            // instruction, so every helper it starts later joins the job too, and a process that never gets into the job is killed and
+            // reaped there, by the task that already owns the child and the model's locks.
             #[cfg(windows)]
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            let mut child = cmd.spawn().map_err(|e| Error::StartFailed {
+            cmd.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
+            let child = cmd.spawn().map_err(|e| Error::StartFailed {
                 reason: format!("could not start {}: {e}", spec.command.display()),
                 log_tail: String::new(),
             })?;
-            #[cfg(windows)]
-            if let Some(h) = child.raw_handle() {
-                if let Err(e) = job.assign(h).at(&run_dir) {
-                    // The process exists and is not in the job: kill it and wait for it to be gone (both are async and must be
-                    // awaited - a dropped future would not run), so the model's locks are let go only after the exit is confirmed.
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(e);
-                }
-            }
             let status = InstanceStatus {
                 id: run_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                 engine: spec.engine,
@@ -240,36 +295,84 @@ impl Supervisor {
                 started_at: utc_iso(SystemTime::now()),
                 state: InstanceState::Starting,
             };
-            let (kill_tx, kill_rx) = oneshot::channel();
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let (assign_tx, assign_rx) = oneshot::channel();
+            let (done_tx, done_rx) = oneshot::channel();
             let job = Arc::new(job);
             let watcher = tokio::spawn(watch(
                 self.current.clone(),
                 self.events.clone(),
-                status.id.clone(),
+                status.clone(),
                 child,
-                kill_rx,
+                stop_rx,
                 locks,
                 self.gates.clone(),
                 job.clone(),
+                cleanup,
+                assign_tx,
+                done_tx,
             ));
-            *cur = Some(Instance { status: status.clone(), job, kill: Some(kill_tx), watcher });
-            (run_dir, status)
+            *cur = Some(Instance { status: status.clone(), job, stop: stop_tx.clone(), done: Some(done_rx), _watcher: watcher });
+            drop(cur);
+            // The start future owns nothing that a dropped `start` could lose: the cleanup task has the child, the job and the
+            // locks, and this guard tells it to stop the instance if the caller goes away before the start has finished.
+            (status, StartGuard::new(stop_tx), assign_rx)
         };
-        self.emit(EngineEvent::Started { status: started });
-
+        self.emit(EngineEvent::Started { status: started.clone() });
+        // The job assignment and the resume happen in the cleanup task, which owns the child: it says whether the engine really
+        // started. A failure leaves nothing running (the task kills and reaps the suspended process) and the locks are let go only
+        // after that.
+        let assigned = match assign_rx.await {
+            Ok(r) => r,
+            Err(_) => {
+                guard.disarm();
+                return Err(Error::StartFailed {
+                    reason: "the engine's cleanup task stopped before the process could be put into its job".into(),
+                    log_tail: log_tail(&started.run_dir, 40),
+                });
+            }
+        };
+        if let Err(source) = assigned {
+            guard.disarm();
+            if let Some(done) = self.take_done(&started.id).await {
+                let _ = tokio::time::timeout(cleanup.timeout, done).await;
+            }
+            return Err(Error::Io { path: started.run_dir.clone(), source });
+        }
         let url = format!("http://127.0.0.1:{}{}", spec.endpoint.port, spec.endpoint.health_path);
         let deadline = Instant::now() + opts.ready_timeout;
         loop {
             {
                 let mut cur = self.current.lock().await;
                 let Some(inst) = cur.as_mut() else {
-                    return Err(Error::StartFailed { reason: "the instance was stopped while starting".into(), log_tail: log_tail(&run_dir, 40) });
+                    guard.disarm();
+                    return Err(Error::StartFailed {
+                        reason: "the instance was stopped while starting".into(),
+                        log_tail: log_tail(&started.run_dir, 40),
+                    });
                 };
-                if let InstanceState::Crashed { exit_code, log_tail } = &inst.status.state {
-                    let reason = format!("the engine exited during start-up (exit code {})", exit_code.map_or("unknown".into(), |c| c.to_string()));
-                    let tail = log_tail.clone();
-                    *cur = None;
-                    return Err(Error::StartFailed { reason, log_tail: tail });
+                match &inst.status.state {
+                    InstanceState::Crashed { exit_code, log_tail } => {
+                        let reason = format!(
+                            "the engine exited during start-up (exit code {})",
+                            exit_code.map_or("unknown".into(), |c| c.to_string())
+                        );
+                        let tail = log_tail.clone();
+                        *cur = None;
+                        guard.disarm();
+                        return Err(Error::StartFailed { reason, log_tail: tail });
+                    }
+                    InstanceState::CleanupStuck { active, .. } => {
+                        guard.disarm();
+                        return Err(Error::StartFailed {
+                            reason: format!(
+                                "the engine exited during start-up and {} of its processes are still running; Plinth keeps the model's files locked until they exit",
+                                active.map_or("some".to_string(), |n| n.to_string())
+                            ),
+                            log_tail: log_tail(&started.run_dir, 40),
+                        });
+                    }
+                    _ => {}
                 }
             }
             if let Ok(r) = self.http.get(&url).send().await {
@@ -282,14 +385,16 @@ impl Supervisor {
                             let status = inst.status.clone();
                             drop(cur);
                             self.emit(EngineEvent::Ready { status: status.clone() });
+                            guard.disarm();
                             return Ok(status);
                         }
                     }
                 }
             }
             if Instant::now() >= deadline {
-                let tail = log_tail(&run_dir, 40);
+                let tail = log_tail(&started.run_dir, 40);
                 let _ = self.stop().await;
+                guard.disarm();
                 return Err(Error::StartFailed {
                     reason: format!("the engine did not become ready within {} seconds", opts.ready_timeout.as_secs()),
                     log_tail: tail,
@@ -299,35 +404,65 @@ impl Supervisor {
         }
     }
 
+    /// The cleanup task's completion signal of the instance `id`, taken at most once.
+    async fn take_done(&self, id: &str) -> Option<oneshot::Receiver<()>> {
+        let mut cur = self.current.lock().await;
+        cur.as_mut().filter(|i| i.status.id == id).and_then(|i| i.done.take())
+    }
+
     /// Current instance, `None` when nothing was started. A crash shows up here as soon as the
     /// watcher has seen the process end; `subscribe()` pushes the same fact without polling.
     pub async fn status(&self) -> Option<InstanceStatus> {
         self.current.lock().await.as_ref().map(|i| i.status.clone())
     }
 
-    /// Stops the resident instance: kills the whole process tree and waits until the port is free.
+    /// Stops the resident instance: kills the whole process tree and waits until its processes are gone and the model's locks are
+    /// let go. A job the kernel keeps reporting processes for is not taken for an empty one: the instance stays with
+    /// [`InstanceState::CleanupStuck`], the cleanup task keeps retrying in the background, and the locks stay held until the count
+    /// is 0.
     pub async fn stop(&self) -> Result<InstanceStatus> {
-        let mut inst = self.current.lock().await.take().ok_or(Error::NotRunning)?;
-        let was_crashed = matches!(inst.status.state, InstanceState::Crashed { .. });
-        inst.status.state = InstanceState::Stopping;
-        inst.job.terminate();
-        if let Some(k) = inst.kill.take() {
-            let _ = k.send(());
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(10), &mut inst.watcher).await;
-        // Windows can keep the listening socket for a moment after the process is gone.
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, inst.status.port));
-        for _ in 0..50 {
-            if tokio::net::TcpStream::connect(addr).await.is_err() {
-                break;
+        let (status, stop_tx, done) = {
+            let mut cur = self.current.lock().await;
+            let Some(inst) = cur.as_mut() else { return Err(Error::NotRunning) };
+            let _crashed = matches!(inst.status.state, InstanceState::Crashed { .. });
+            if !_crashed {
+                inst.status.state = InstanceState::Stopping;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            (inst.status.clone(), inst.stop.clone(), inst.done.take())
+        };
+        let _ = stop_tx.send(true);
+        let cleaned = match done {
+            Some(done) => tokio::time::timeout(self.cleanup_timeout() + Duration::from_secs(2), done).await.is_ok(),
+            None => true,
+        };
+        if cleaned {
+            // The cleanup task removes a stopped instance itself, and leaves a crashed one for the UI: a stop takes that one away.
+            let mut cur = self.current.lock().await;
+            if cur.as_ref().is_some_and(|i| i.status.id == status.id) {
+                *cur = None;
+            }
+            drop(cur);
+            // Windows can keep the listening socket for a moment after the process is gone.
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, status.port));
+            for _ in 0..50 {
+                if tokio::net::TcpStream::connect(addr).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
-        if !was_crashed {
-            self.emit(EngineEvent::Stopped { status: inst.status.clone() });
+        if !cleaned {
+            return Err(Error::Unsupported(format!(
+                "the engine's processes are still running ({}); Plinth keeps the model's files locked until they exit and tries again in the background.",
+                match self.status().await.map(|s| s.state) {
+                    Some(InstanceState::CleanupStuck { active, .. }) => active.map_or("an unknown number of them".to_string(), |n| format!("{n} of them")),
+                    _ => "an unknown number of them".to_string(),
+                }
+            )));
         }
-        Ok(inst.status)
+        Ok(InstanceStatus { state: InstanceState::Stopping, ..status })
     }
+
     /// Last `n` lines of the current (or last crashed) instance's logs.
     pub async fn log_tail(&self, n: usize) -> Option<String> {
         let cur = self.current.lock().await;
@@ -368,56 +503,195 @@ pub(crate) fn log_tail_text(path: &Path, max_bytes: u64) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// Waits for the child to end. If nobody asked it to stop, records the crash and pushes the event. It owns the model's occupancy
-/// locks and drops them only after `wait()` returned - after a requested stop, a crash, or an exit during start-up - so the locks
-/// live exactly as long as the process (the job object takes the tree down with it).
+/// How long the exit watcher keeps asking the kernel for the job's process count before it reports
+/// [`InstanceState::CleanupStuck`](crate::supervisor::InstanceState::CleanupStuck). It keeps the locks and keeps retrying however long
+/// it takes; this only decides when the state says so.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often the exit watcher looks at the job while it waits for it to empty.
+const CLEANUP_POLL: Duration = Duration::from_millis(20);
+
+/// What the cleanup task needs to know about waiting.
+#[derive(Debug, Clone, Copy)]
+struct Cleanup {
+    timeout: Duration,
+    poll: Duration,
+}
+
+/// Signals the cleanup task to stop the instance when a `start` call is dropped before it has finished: the child, the job and the
+/// model's locks are the task's, so a cancelled start stops the engine instead of leaving it running behind a caller that thinks it
+/// failed. Disarmed only when `start` returns success.
+struct StartGuard {
+    stop: tokio::sync::watch::Sender<bool>,
+    armed: bool,
+}
+
+impl StartGuard {
+    fn new(stop: tokio::sync::watch::Sender<bool>) -> Self {
+        Self { stop, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.stop.send(true);
+        }
+    }
+}
+
+/// Records the stuck cleanup on the current instance, once; later calls only update the count.
+async fn mark_cleanup_stuck(current: &Current, id: &str, active: Option<u32>) {
+    let mut cur = current.lock().await;
+    let Some(inst) = cur.as_mut().filter(|i| i.status.id == id) else { return };
+    match &mut inst.status.state {
+        InstanceState::CleanupStuck { active: seen, .. } => {
+            if *seen != active {
+                *seen = active;
+            }
+        }
+        _ => inst.status.state = InstanceState::CleanupStuck { active, since: utc_iso(SystemTime::now()) },
+    }
+}
+
+/// Waits for the child to end and then for its whole job to empty. If nobody asked it to stop, records the crash and pushes the event.
+/// It owns the child, the job and the model's occupancy locks from the spawn on - before `start` awaits anything - and drops the locks
+/// only after the kernel accounts for no process at all, so the locks live exactly as long as the engine and everything it started.
+/// It never gives them up early: a job that cannot be emptied or queried is reported as [`InstanceState::CleanupStuck`] and retried
+/// here, in this task, however long it takes.
 async fn watch(
     current: Current,
     events: broadcast::Sender<EngineEvent>,
-    id: String,
+    status: InstanceStatus,
     mut child: Child,
-    kill: oneshot::Receiver<()>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
     locks: Vec<FileLock>,
     gates: Gates,
     job: Arc<JobObject>,
+    cleanup: Cleanup,
+    assign: oneshot::Sender<std::io::Result<()>>,
+    done: oneshot::Sender<()>,
 ) {
-    let code = tokio::select! {
-        r = child.wait() => Some(r.ok().and_then(|s| s.code())),
-        _ = kill => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            None // a requested stop; `stop()` reports it
-        }
+    let id = status.id.clone();
+    let mut requested = false;
+    // The process was created suspended: it is put into its job and resumed here, before it runs its first instruction, so every
+    // helper it starts later joins the job too. A failure is killed and reaped in this task, which also holds the model's locks.
+    #[cfg(windows)]
+    let started = match child.raw_handle() {
+        Some(h) => job.assign(h).and_then(|()| crate::job::resume_process(child.id().unwrap_or(0))),
+        None => Err(std::io::Error::other("the process handle was gone before it could be put into its job")),
     };
-    if let Some(code) = code {
-        let mut cur = current.lock().await;
-        if let Some(inst) = cur.as_mut() {
-            if inst.status.id == id && matches!(inst.status.state, InstanceState::Starting | InstanceState::Ready) {
-                inst.status.state = InstanceState::Crashed { exit_code: code, log_tail: log_tail(&inst.status.run_dir, 40) };
-                let _ = events.send(EngineEvent::Crashed { status: inst.status.clone() });
+    #[cfg(not(windows))]
+    let started: std::io::Result<()> = Ok(());
+    let _ = assign.send(match &started {
+        Ok(()) => Ok(()),
+        // a fresh error: the caller must not depend on this task's copy
+        Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+    });
+    let mut crash: Option<InstanceState> = None;
+    if let Err(e) = started {
+        requested = true;
+        eprintln!("plinth: the engine could not be put into its job: {e}");
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    } else {
+        let code = tokio::select! {
+            r = child.wait() => Some(r.ok().and_then(|s| s.code())),
+            _ = stop.changed() => {
+                requested = true;
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                None
+            }
+        };
+        if let (Some(code), false) = (code, requested) {
+            let mut cur = current.lock().await;
+            if let Some(inst) = cur.as_mut() {
+                if inst.status.id == id && matches!(inst.status.state, InstanceState::Starting | InstanceState::Ready) {
+                    let state = InstanceState::Crashed { exit_code: code, log_tail: log_tail(&inst.status.run_dir, 40) };
+                    crash = Some(state.clone());
+                    inst.status.state = state;
+                    let _ = events.send(EngineEvent::Crashed { status: inst.status.clone() });
+                }
             }
         }
     }
     // The root process is gone. The test pause sits right after that exit (its helper processes may still run): at this point, and
     // until the cleanup below is done, the model's locks are still held.
     Supervisor::sync_point(&gates, "engine.exited").await;
-    // The engine may have started helpers that are still reading the model (a loader, a server child). Take the whole job down
-    // unless it is empty, and wait until the kernel accounts for no process at all; the model's locks are let go only after that. This
-    // cleanup lives in this task, which owns the child, the job and the locks from the spawn on, so it continues even when the
-    // `start` call that made the instance is cancelled.
-    if job.active_processes() > 0 {
-        job.terminate();
+    // Take the whole job down and wait until the kernel accounts for no process at all. Every failure (a terminate that fails, a
+    // query that cannot answer) is treated as "processes may still be there": the locks stay and the next look tries again.
+    if let Err(e) = job.terminate() {
+        eprintln!("plinth: the engine's job could not be terminated: {e}");
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while job.active_processes() > 0 && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let started = Instant::now();
+    let mut stuck: Option<Instant> = None;
+    loop {
+        let active = job.active_processes();
+        if matches!(active, Ok(0)) {
+            break;
+        }
+        if stuck.is_none() {
+            if active.is_err() || started.elapsed() >= cleanup.timeout {
+                stuck = Some(Instant::now());
+            }
+        }
+        if stuck.is_some() {
+            if let Err(e) = job.terminate() {
+                eprintln!("plinth: the engine's job could not be terminated again: {e}");
+            }
+            if active.is_err() {
+                eprintln!("plinth: the engine's job could not say how many processes it holds; keeping the model's locks");
+            }
+            mark_cleanup_stuck(&current, &id, active.as_ref().ok().copied()).await;
+        }
+        tokio::time::sleep(cleanup.poll).await;
     }
-    if job.active_processes() > 0 {
-        eprintln!("plinth: the engine's job still reports processes after it was terminated; the model's locks are let go anyway");
+    // Every process of the engine's job has exited and been reaped: the state goes back to the crash (or the stopped instance goes
+    // away) and only now are the model's locks let go.
+    {
+        let mut cur = current.lock().await;
+        enum After {
+            Keep,
+            RestoreCrash,
+            Stopped(InstanceStatus),
+            CrashTaken,
+        }
+        let after = match cur.as_ref().filter(|i| i.status.id == id) {
+            Some(inst) if requested => {
+                if matches!(inst.status.state, InstanceState::Crashed { .. }) {
+                    After::CrashTaken
+                } else {
+                    After::Stopped(InstanceStatus { state: InstanceState::Stopping, ..inst.status.clone() })
+                }
+            }
+            Some(inst) if stuck.is_some() && crash.is_some() && matches!(inst.status.state, InstanceState::CleanupStuck { .. }) => After::RestoreCrash,
+            Some(_) => After::Keep,
+            None => After::Keep,
+        };
+        match after {
+            After::Keep => {}
+            After::RestoreCrash => {
+                if let Some(inst) = cur.as_mut() {
+                    if let Some(c) = crash {
+                        inst.status.state = c;
+                    }
+                }
+            }
+            After::Stopped(st) => {
+                *cur = None;
+                let _ = events.send(EngineEvent::Stopped { status: st });
+            }
+            After::CrashTaken => *cur = None,
+        }
     }
-    // Every process of the engine's job has exited and been reaped: only now may the model's locks be let go.
     drop(locks);
+    let _ = done.send(());
 }
+
 fn write_run_files(run_dir: &Path, spec: &LaunchSpec) -> Result<()> {
     for f in &spec.files {
         // names come from adapters, but never let one leave the run folder

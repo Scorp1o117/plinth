@@ -81,6 +81,15 @@ pub enum Error {
     NeedsRecovery { path: PathBuf, journal: PathBuf, reason: String },
 }
 
+impl From<plinth_runtime::filelock::LockError> for Error {
+    fn from(e: plinth_runtime::filelock::LockError) -> Self {
+        match e {
+            plinth_runtime::filelock::LockError::Io { path, source } => Error::Io { path, source },
+            plinth_runtime::filelock::LockError::Refused(m) => Error::Unsupported(m),
+        }
+    }
+}
+
 impl Error {
     /// 409: a start that must not replace the running model found one.
     pub fn another_model_running(alias: &str) -> Self {

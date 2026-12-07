@@ -840,7 +840,7 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
             }
         }
         if sink.cancelled() {
-            jobobj.terminate();
+            let _ = jobobj.terminate();
             let _ = child.kill();
             let _ = child.wait();
             std::thread::sleep(Duration::from_millis(150));
@@ -852,7 +852,7 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
         }
         // the backstop of the job's watcher: a member that has no ceiling and cannot get one ends the conversion
         if let Err(why) = jobobj.limit_working_sets() {
-            jobobj.terminate();
+            let _ = jobobj.terminate();
             let _ = child.kill();
             let _ = child.wait();
             std::thread::sleep(Duration::from_millis(150));
@@ -901,7 +901,7 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
                     }
                     if let Some(e) = stop {
                         // over a limit: end the program, delete what it wrote, give the bytes back
-                        jobobj.terminate();
+                        let _ = jobobj.terminate();
                         let _ = child.kill();
                         let _ = child.wait();
                         std::thread::sleep(Duration::from_millis(150));
@@ -927,7 +927,7 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
         }
     };
     // a worker process that outlived the parent must not keep writing
-    jobobj.terminate();
+    let _ = jobobj.terminate();
     std::thread::sleep(Duration::from_millis(150));
     while let Ok(l) = rx.try_recv() {
         lines.push(l);

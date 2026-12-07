@@ -101,6 +101,16 @@ the file as one request. `remote::head_url` returns size, final URL and range su
 one-byte range request) and `remote::init_tls` installs the ring TLS provider that reqwest 0.13
 needs before the first client is built.
 
+### Model file locks
+
+`filelock` is the one cross-process lock protocol for model files: a lock file named after the file's identity (volume
+serial number and file index on Windows, device and inode elsewhere) in the user's local app-data folder, so the same file
+through another library, another path or a hard link has one lock. A start holds it shared; an upgrade, a recovery or a same-name
+download replace holds it exclusive, and taking a lock re-checks that the path still names the locked file afterwards (a replace
+in between is retried on the new identity). A replacement locks the new file's identity before the rename and holds both
+until the entry is the new file. `materialize_into_models` refuses to replace a model an engine is running (the start's shared
+lock) with "is in use: a start is loading or running it".
+
 ### Known limits
 
 * `Cas::import` always hashes the file again (ADR 0001 decision), so every download is read twice

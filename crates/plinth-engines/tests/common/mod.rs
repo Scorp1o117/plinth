@@ -69,14 +69,18 @@ pub fn run_fake_engine() {
     }
     if let Some(ms) = std::env::var("PLINTH_FAKE_HELPER_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
         // A helper process that outlives the root but stays in the engine's job: the supervisor must take the whole job down before
-        // it lets go of the model's locks.
-        #[cfg(windows)]
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "ping", "-n", &(ms / 1000 + 3).to_string(), "127.0.0.1"])
-            .stdout(std::process::Stdio::null())
-            .spawn();
-        #[cfg(not(windows))]
-        let _ = std::process::Command::new("sleep").arg((ms / 1000 + 3).to_string()).spawn();
+        // it lets go of the model's locks. It is spawned a moment after the engine started, so it is created by a process that is
+        // already in the job (a child created before the assignment would not join it on Windows).
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            #[cfg(windows)]
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "ping", "-n", &(ms / 1000 + 3).to_string(), "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn();
+            #[cfg(not(windows))]
+            let _ = std::process::Command::new("sleep").arg((ms / 1000 + 3).to_string()).spawn();
+        });
     }
     eprintln!("fake engine {name}: loading model ({load_ms} ms)");
     let llama_log = env_or("PLINTH_FAKE_LLAMA_LOG", "0") == "1";
@@ -274,6 +278,11 @@ pub struct FakeAdapter {
     pub helper_ms: Option<u64>,
     /// Fails the first `warm_up` with a `StartFailed`, so the host's retry path runs.
     pub fail_first_warm_up: bool,
+    /// With `fail_first_warm_up`: leaves an MTP journal on every model shard as the first attempt fails, as a maintenance job that
+    /// wrote one between the attempts would.
+    pub journal_on_first_failure: bool,
+    /// The shards of the last plan this adapter prepared (the fake's `warm_up` has no other way to find them).
+    pub last_shards: std::sync::Mutex<Vec<PathBuf>>,
     /// Exits (code 3) when the host probes the native API, so the instance crashes during that probe.
     pub exit_on_probe: bool,
     /// When set, the plan's input identity is content `fake-content-<n>`; `retry_launch` bumps it once, as a maintenance job that
@@ -304,6 +313,8 @@ impl FakeAdapter {
             hold_file: None,
             helper_ms: None,
             fail_first_warm_up: false,
+            journal_on_first_failure: false,
+            last_shards: std::sync::Mutex::new(Vec::new()),
             exit_on_probe: false,
             retry_input_change: None,
             warm_ups: std::sync::atomic::AtomicUsize::new(0),
@@ -395,8 +406,12 @@ impl EngineAdapter for FakeAdapter {
     }
 
     fn resolve_inputs(&self, mut plan: PrepPlan, _: &dyn Progress) -> Result<PrepPlan> {
+        *self.last_shards.lock().unwrap_or_else(|p| p.into_inner()) = plan.model.shards.clone();
         if let Some(n) = &self.retry_input_change {
-            plan.input_identity = Some(InputIdentity { id: format!("fake-content-{}", n.load(std::sync::atomic::Ordering::SeqCst)), hashed: true });
+            // The first read of the inputs returns the approved content; a retry re-reads them after the file was replaced (the
+            // maintenance job that also made the first attempt fail did it), so the retry must refuse the changed content.
+            let read = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            plan.input_identity = Some(InputIdentity { id: format!("fake-content-{read}"), hashed: true });
         }
         Ok(plan)
     }
@@ -404,14 +419,20 @@ impl EngineAdapter for FakeAdapter {
     fn warm_up(&self, _spec: &LaunchSpec, _timeout: std::time::Duration) -> Result<()> {
         let n = self.warm_ups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.fail_first_warm_up && n == 0 {
+            if self.journal_on_first_failure {
+                // a cross-process maintenance job that also made the first attempt fail left its journal behind, after the first
+                // attempt had taken its locks and checked for one
+                for shard in self.last_shards.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+                    let _ = std::fs::write(plinth_engines::mtp::journal_path(shard), b"MTPJRNL2");
+                }
+            }
             return Err(Error::StartFailed { reason: "the fake engine fails its first warm-up for the retry test".into(), log_tail: "fake: first warm-up failed".into() });
         }
         Ok(())
     }
 
     fn retry_launch(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, _failure: &str) -> Option<(LaunchSpec, String)> {
-        let n = self.retry_input_change.as_ref()?;
-        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.retry_input_change.as_ref()?;
         Some((self.launch_spec(prepared, preset, hw), "retrying with the same launch".into()))
     }
     fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {

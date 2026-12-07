@@ -9,20 +9,19 @@
 //! [`check_hashed`]), the upgrade ([`plan`], [`upgrade`]) and the recovery ([`recover`]).
 //!
 //! **One lock per file, not per path.** A start holds a model file shared and an MTP upgrade or recovery holds it exclusively,
-//! through a lock file named after the file's identity (volume serial number and file index on Windows, device and inode elsewhere)
-//! in the user's local app-data folder (`FOLDERID_LocalAppData`Plinthlocks, the shell's known folder; the platform's local data
-//! folder elsewhere), so the same file through another library, another path or a hard link has exactly one lock. The safe route
-//! replaces the directory entry with a new file, a new identity: the exclusive lock is the one of the file the path names when the
-//! upgrade starts and is held across the replace, and a start that opened the old identity keeps blocking maintenance of that path
-//! until it exits, because maintenance must take that old identity's lock first. Lock files are tiny and reused; nothing cleans
-//! them up.
+//! through the lock protocol of [`plinth_runtime::filelock`]: a lock file named after the file's identity (volume serial number and
+//! file index on Windows, device and inode elsewhere) in the user's local app-data folder, so the same file through another library,
+//! another path or a hard link has exactly one lock. The safe route replaces the directory entry with a new file, a new identity: the
+//! exclusive lock is the one of the file the path names when the upgrade starts and is held across the replace, and a start that
+//! opened the old identity keeps blocking maintenance of that path until it exits, because maintenance must take that old identity's
+//! lock first.
 //!
 //! **A lock protects the file the path names.** The directory entry of a model path is only changed (the safe route's replace, a
-//! recovery) while holding the exclusive lock of the identity it currently names. Taking a lock opens the path, reads the identity,
-//! locks it, and then checks that the path still names that file: a replace in between is retried on the new identity, never locked as
-//! the old file. Every route then checks that the handle it writes through has the locked identity. The safe route also takes the
-//! exclusive lock of the temporary file's identity before the replace, so the new identity is protected from the moment it is created
-//! as the replacement, and holds both until the replace is done and the new digest recorded.
+//! recovery, a download of the same name) while holding the exclusive lock of the identity it currently names. Taking a lock opens
+//! the path, reads the identity, locks it, and then checks that the path still names that file: a replace in between is retried on
+//! the new identity, never locked as the old file. Every route then checks that the handle it writes through has the locked
+//! identity. The safe route also takes the exclusive lock of the temporary file's identity before the replace, so the new identity is
+//! protected from the moment it is created as the replacement, and holds both until the replace is done and the new digest recorded.
 //!
 //! **Detection is cheap first.** A file is a candidate only when its name and size are a pinned tier's shard 1. It is confirmed old
 //! only when Plinth's recorded SHA-256 for that very file (path, size, modification time; see [`crate::model_digest`]) is the old
@@ -55,6 +54,10 @@ use crate::error::{Error, IoContext, Result};
 use crate::library::Library;
 use crate::model_digest;
 use plinth_runtime::budget::{Budget, Deleted, Tally};
+use plinth_runtime::filelock::{file_identity, identity_of};
+
+/// The lock protocol's types, re-exported where the engine code uses them.
+pub use plinth_runtime::filelock::{FileIdentity, FileLock, LockKind};
 
 use crate::types::ModelFiles;
 
@@ -546,43 +549,6 @@ pub fn hard_links_of(file: &File) -> Option<u64> {
     }
 }
 
-/// The identity of an open file: the volume and the file (Windows: `dwVolumeSerialNumber`, `nFileIndexHigh`/`nFileIndexLow`;
-/// elsewhere `dev` and `ino`). Two paths, two libraries and a hard link to the same bytes all give the same identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct FileIdentity {
-    volume: u64,
-    index: u64,
-}
-
-impl FileIdentity {
-    /// The lock file's name: `<volume>-<file index>.lock`, hex, so it is one short flat name per file.
-    fn lock_name(self) -> String {
-        format!("{:x}-{:016x}.lock", self.volume, self.index)
-    }
-}
-
-fn file_identity(file: &File) -> Option<FileIdentity> {
-    #[cfg(windows)]
-    {
-        let i = file_info(file)?;
-        Some(FileIdentity {
-            volume: i.dwVolumeSerialNumber as u64,
-            index: ((i.nFileIndexHigh as u64) << 32) | i.nFileIndexLow as u64,
-        })
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = file.metadata().ok()?;
-        Some(FileIdentity { volume: m.dev(), index: m.ino() })
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = file;
-        None
-    }
-}
-
 /// How many directory entries point at the bytes of `path` (1 = unshared). `None` when it cannot be told. A read-only open of the
 /// path: for the checks that precede a write, use [`hard_links_of`] on the handle the write goes through.
 pub fn hard_links(path: &Path) -> Option<u64> {
@@ -658,148 +624,17 @@ fn begin_job(path: &Path) -> Result<JobGuard> {
     Ok(JobGuard { key })
 }
 
-/// What a lock on a model file is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LockKind {
-    /// A start, and the model it runs: shared, held for as long as the file is in use.
-    Start,
-    /// An MTP upgrade or recovery: exclusive, so no start can begin meanwhile.
-    Maintenance,
-}
-
-/// A cross-process lock on one model file, held by the open lock file inside; dropping it releases the lock. The lock file lives in
-/// the user's local app-data folder, named after the file's identity, and is never deleted: a process that holds it must keep the
-/// name, and an empty few-byte file per model that was ever started or patched is cheap.
-#[derive(Debug)]
-pub struct FileLock {
-    _file: File,
-    kind: LockKind,
-    identity: FileIdentity,
-}
-
-impl FileLock {
-    pub fn kind(&self) -> LockKind {
-        self.kind
-    }
-
-    /// The identity of the file this lock protects: the volume and file number the operating system gives it.
-    pub(crate) fn identity(&self) -> FileIdentity {
-        self.identity
-    }
-}
-
-/// The one folder this user's lock files live in: `%LOCALAPPDATA%\Plinth\locks` through the shell's known-folder API on Windows
-/// (never an environment variable, the same way the driver folders are found), the platform's local data folder elsewhere. No model or
-/// library decides it, so the same file reached through two libraries still has one lock.
-fn lock_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let local = crate::nvml::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)?;
-        Some(local.join("Plinth").join("locks"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|h| Path::new(&h).join("Library").join("Application Support").join("Plinth").join("locks"))
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::env::var_os("XDG_DATA_HOME")
-            .filter(|d| !d.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local").join("share")))
-            .map(|d| d.join("Plinth").join("locks"))
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        None
-    }
-}
-
-/// The lock file of one identity (not of a path or a library): `<volume>-<file index>.lock` in [`lock_dir`].
-fn lock_file_for(id: FileIdentity) -> Result<File> {
-    let Some(dir) = lock_dir() else {
-        return Err(Error::Unsupported("Plinth cannot find this user's local app-data folder for its lock files.".into()));
-    };
-    std::fs::create_dir_all(&dir).at(&dir)?;
-    let file = dir.join(id.lock_name());
-    OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&file).map_err(|e| Error::Io { path: file, source: e })
-}
-
-/// The identity of the file `path` names now.
-fn identity_of(path: &Path) -> Result<FileIdentity> {
-    let model = File::open(path).map_err(|e| {
-        // a program that keeps the file closed to everyone (an engine mapping it, another check reading it) also hides its identity;
-        // the sentence says what to do about it instead of showing the raw sharing violation
-        #[cfg(windows)]
-        if e.raw_os_error() == Some(32) {
-            return Error::Unsupported(format!(
-                "{} is open by another program (an engine that runs it, a download, or a check still reading it). Stop it first.",
-                path.display()
-            ));
-        }
-        Error::Io { path: path.to_path_buf(), source: e }
-    })?;
-    file_identity(&model).ok_or_else(|| {
-        Error::Unsupported(format!("Plinth cannot read the volume and file number of {}, so it cannot lock it safely.", path.display()))
-    })
-}
-
-/// How many times [`acquire`] tries when the path keeps being replaced.
-const ACQUIRE_TRIES: usize = 5;
-
-/// The refusal of a lock held by the other kind of job.
-fn lock_refused(kind: LockKind, path: &Path) -> Error {
-    match kind {
-        LockKind::Start => Error::Unsupported(format!(
-            "{} is being upgraded or restored by an MTP job; wait for it to finish before starting the model.",
-            path.display()
-        )),
-        LockKind::Maintenance => Error::Unsupported(format!(
-            "{} is in use: a start is loading or running it. Stop the model before the MTP upgrade.",
-            path.display()
-        )),
-    }
-}
-
-/// Takes a lock on the file `path` names **now**, and checks after locking that the path still names that file: a directory entry
-/// replaced in between is noticed, the lock is let go, and the next try locks whatever the path names then (bounded, so a path that
-/// keeps changing is refused instead of a lock of the wrong file being returned). After this, while the lock is held, Plinth cannot
-/// replace the entry: the safe route and a recovery only change it under the exclusive lock of the identity it names.
-fn acquire(path: &Path, kind: LockKind) -> Result<FileLock> {
-    for _ in 0..ACQUIRE_TRIES {
-        let before = identity_of(path)?;
-        let file = lock_file_for(before)?;
-        match if kind == LockKind::Start { file.try_lock_shared() } else { file.try_lock() } {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Err(lock_refused(kind, path)),
-            Err(std::fs::TryLockError::Error(e)) => return Err(Error::Io { path: path.to_path_buf(), source: e }),
-        }
-        let lock = FileLock { _file: file, kind, identity: before };
-        // a test can replace the directory entry exactly here, between reading the identity and trusting the lock
-        #[cfg(test)]
-        test_hooks::pause_after_lock();
-        if File::open(path).ok().and_then(|f| file_identity(&f)) == Some(before) {
-            return Ok(lock);
-        }
-        drop(lock);
-    }
-    Err(Error::Unsupported(format!(
-        "{} kept being replaced while Plinth tried to lock it; nothing was started, upgraded or restored. Try again when nothing else is changing it.",
-        path.display()
-    )))
-}
-
 /// The shared lock a start holds from before its plan until the engine has stopped using the model (its whole run: a running engine
 /// keeps the file mapped, and the upgrade never patches a file in use). Refused while an upgrade or recovery of the file holds the
 /// exclusive lock, in this process or another.
 pub fn start_lock(path: &Path) -> Result<FileLock> {
-    acquire(path, LockKind::Start)
+    plinth_runtime::filelock::start_lock(path).map_err(Into::into)
 }
 
 /// The exclusive lock an MTP upgrade (either route) or a recovery holds from before it checks the plan and downloads to the commit or
 /// the rollback. Refused while a start holds the file (loading or running it), in this process or another.
 pub fn maintenance_lock(path: &Path) -> Result<FileLock> {
-    acquire(path, LockKind::Maintenance)
+    plinth_runtime::filelock::maintenance_lock(path).map_err(Into::into)
 }
 
 /// The shared locks of every shard of `model`, taken in path order (two starts cannot deadlock) and released together.
@@ -1062,18 +897,16 @@ fn apply_safe(
         delete_and_give_back(budget, &tmp, "an unfinished MTP output was deleted");
         return Err(e);
     }
-    // The temporary file is a new identity, and the replace makes it the model file: it is locked before that happens, so the new
-    // identity is protected from the moment it is created as the replacement.
-    let tmp_lock = acquire(&tmp, LockKind::Maintenance)?;
-    // The path must still be the old file: a replace by something else would be overwritten by ours.
-    if identity_of(path).ok() != Some(lock.identity()) {
-        delete_and_give_back(budget, &tmp, "an MTP output was deleted because the model changed under the upgrade");
-        return Err(Error::Unsupported(format!("{} changed while the patched copy was being built; nothing was replaced.", path.display())));
-    }
-    if let Err(e) = replace_file(&tmp, path) {
-        delete_and_give_back(budget, &tmp, "an MTP output that could not replace the model was deleted");
-        return Err(e);
-    }
+    // The temporary file is a new identity, and the replace makes it the model file: the protocol locks it before that happens and
+    // checks that the entry still names the locked file, so the new identity is protected from the moment it is created as the
+    // replacement and a replace by something else is not overwritten by ours.
+    let tmp_lock = match plinth_runtime::filelock::replace_locked(path, &tmp, lock) {
+        Ok(l) => l,
+        Err(e) => {
+            delete_and_give_back(budget, &tmp, "an MTP output was deleted because the model changed under the upgrade");
+            return Err(Error::from(e));
+        }
+    };
     // The bytes the applier charged on the temp file are now the model file, so the record follows it (the old copy is gone).
     if let Some(b) = budget {
         let _ = b.rename_charged(&tmp, path);
@@ -1084,26 +917,6 @@ fn apply_safe(
 /// The temp file the safe route writes: `<file>.mtp-new` beside the original (same volume, so the replace is one rename).
 pub fn temp_path(path: &Path) -> PathBuf {
     with_suffix(path, ".mtp-new")
-}
-
-/// Replaces `to` with `from` in one operation: `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` on Windows, `rename` elsewhere.
-fn replace_file(from: &Path, to: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
-        let wide = |p: &Path| -> Vec<u16> { p.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect() };
-        let (a, b) = (wide(from), wide(to));
-        // SAFETY: both pointers are NUL-terminated wide strings that outlive the call.
-        let ok = unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
-        if ok == 0 {
-            return Err(Error::Io { path: to.to_path_buf(), source: std::io::Error::last_os_error() });
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        crate::fsretry::rename(from, to).map_err(|source| Error::Io { path: to.to_path_buf(), source })
-    }
 }
 
 /// `Some(sentence)` when another program has `path` open in a way that would make patching it unsafe: the model is loaded by an
@@ -1856,7 +1669,7 @@ impl Progress for NoProgress {
 /// locked file, and replace the directory entry exactly in that window.
 #[cfg(test)]
 pub(crate) mod test_hooks {
-    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::sync::{Arc, Condvar, Mutex};
 
     /// One pause: the acquire announces that it holds the lock and waits until the test lets it look at the path again.
     #[derive(Default)]
@@ -1891,18 +1704,10 @@ pub(crate) mod test_hooks {
         }
     }
 
-    static PAUSE: OnceLock<Mutex<Option<Arc<Pause>>>> = OnceLock::new();
-
-    /// Makes the next lock acquisition pause after it took the lock.
-    pub(crate) fn pause_next_acquire(pause: Arc<Pause>) {
-        *PAUSE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|p| p.into_inner()) = Some(pause);
-    }
-
-    pub(crate) fn pause_after_lock() {
-        let p = PAUSE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(p) = p {
-            p.pass();
-        }
+    /// Makes the next lock acquisition of `path` pause after it took the lock (the protocol's own hook, in the runtime, where the
+    /// lock lives).
+    pub(crate) fn pause_next_acquire(path: &std::path::Path, pause: Arc<Pause>) {
+        plinth_runtime::filelock::test_hooks::pause_after_lock(path, Arc::new(move || pause.pass()));
     }
 }
 
