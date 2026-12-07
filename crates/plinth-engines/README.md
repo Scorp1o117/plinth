@@ -274,7 +274,9 @@ called with the app's adapter factory (the CLI's `plinth serve` and `plinth run`
 
 **Per-model settings** live in `plinth.model.json` next to the model (schema 1, keyed by file name, written
 atomically, validated when read; one bad entry does not hide the others): `auto_load`, `mmproj`
-(`auto` | `none` | a library file), up to 32 named launch profiles and a default profile. Global settings are in
+(`auto` | `none` | a library file), up to 32 named launch profiles, a default profile, and `basalt_down_experts`
+(`as_is` | `q5_1` | `q8_0`, the Basalt conversion's choice for a file's Q5_K down experts; absent = `as_is`).
+Global settings are in
 `<library>/autoload.json`. `modelmeta::resolve_launch` turns a profile (or the default, or plain llama.cpp/Balanced)
 into launch options; `POST /models/load` takes `profile` and still lets `engine`, `preset`, `context` and `alias`
 override it.
@@ -405,19 +407,25 @@ release (the pinned one) loads this model from a pack Plinth converts for it wit
 trunk adapter (`basalt/trunk_adapter.py`, hides the file's next-token layer), the requantize step
 (`basalt/requant.rs`, re-encodes every down-expert tensor whose ggml type the device-planned MoE tail of
 v0.7.x does not read (`DM_D_FMTS`: IQ4_NL, Q2_0, NVFP4, Q5_1, Q5_0, Q8_0) into a type it does, decided per
-tensor from the GGUF header: the SC117 file's 16 Q5_K downs of layers 0 to 15 and 24 Q6_K downs of layers
-16 to 39, all as Q8_0, into a side file that the adapter shows to the unchanged `convert.py`; the file is
-deleted after the checks) and the MTP
+tensor from the GGUF header: the SC117 file's 24 Q6_K downs of layers 16 to 39 as Q8_0 — the engine's start
+check refuses them otherwise — and the 16 Q5_K downs of layers 0 to 15 as the model's setting says, into a
+side file that the adapter shows to the unchanged `convert.py`; the file is deleted after the checks) and the MTP
 drafter step. A file whose layer count or expert types a build is known to refuse is converted anyway
 with a warning; the engine decides at start. Basalt is not built from source.
 
-**Why Q8_0 and not Q5_1.** Both encoders are implemented and bit-exact against ggml's `quantize_row_q8_0_ref`
-and `quantize_row_q5_1_ref`; the step measures both on the real L0-L15 Q5_K tensors (relative RMS error
-0.5567 % as Q8_0 and 2.6333 % as Q5_1, 4.7 times as much) and writes Q8_0 (`requant::DOWN_ENCODING`),
-the rule being Q5_1 only while its error stays within twice Q8_0's. Q8_0 down next to Q4_K, Q5_K or Q6_K
-gate/up is a pair the kernels cover (`DM_PAIRS`); a Q5_K gate/up has no Q5_1 pair, so such a layer would get
-Q8_0 anyway. The evidence with the numbers, the pack sizes and the benchmark is in
-`docs/evidence/basalt-official-vs-ours`.
+**What happens to the Q5_K downs: the model's choice, left as they are by default.** The Q6_K downs have no
+choice: the engine refuses them at start, so they are always Q8_0. The Q5_K downs only switch the
+device-planned MoE tail on, and turning it on was measured slower on this PC, so the default
+(`requant::DEFAULT_DOWN_CHOICE` = `AsIs`) leaves them exactly as before this step existed: the pack stays
+38.7 GB and the engine runs its host-planned tail for those 16 layers. A model that wants the tail puts
+`"basalt_down_experts": "q5_1"` or `"q8_0"` in its own `plinth.model.json` (next to its GGUF, schema 1;
+`ModelMeta::basalt_down_experts`), which converts it into another pack (the choice is part of the pack
+identity). Both encoders are implemented and bit-exact against ggml's `quantize_row_q8_0_ref` and
+`quantize_row_q5_1_ref`; on the real L0-L15 tensors Q5_1 adds 2.6333 % relative RMS error against Q8_0's
+0.5567 % (4.64 times) for 0.27 GB of pack instead of 1.61 GB. Q8_0 down next to Q4_K, Q5_K or Q6_K gate/up is
+a pair the kernels cover (`DM_PAIRS`); a Q5_K gate/up has no Q5_1 pair, so such a layer gets Q8_0 even with
+`q5_1`. The measured pack sizes, both benchmarks and the tail's log line are in
+`docs/evidence/basalt-official-vs-ours` ("Round 8").
 
 ## Install, prepare and the Basalt RAM budget
 

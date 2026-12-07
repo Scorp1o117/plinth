@@ -1,6 +1,6 @@
 # Basalt official Qwen4-35B-A3B pack vs our converted pack
 
-A measurement, not a product change. No Plinth code was changed. Date: 2026-12-07. (The section "Round 7" at the end measures a change to Plinth's own conversion: the Q5_K down experts are re-encoded too, so the engine's device-planned MoE tail turns on.)
+A measurement, not a product change. No Plinth code was changed. Date: 2026-12-07. (The section "Round 7" at the end measures a change to Plinth's own conversion: the Q5_K down experts are re-encoded too, so the engine's device-planned MoE tail turns on. "Round 8" makes that a per-model choice and measures all three packs to pick the default.)
 
 Question: how fast is Basalt's official `Qwen4-35B-A3B-NVFP4.basalt` (34.4 GB) next to the pack Plinth converts from the SC117 UD-Q4_K_XL GGUF, on this PC, with the same engine and the same settings?
 
@@ -111,7 +111,7 @@ What the engine said about our pack (`logs/ours-*.bench-progress.log`, `logs/our
 | Q8_0 | 4,563,402,752 | +1.61 GB | **0.5567 %** | 1.0000 of `0.5 d + 127·abs(d - f16(d))` |
 | Q5_1 | 3,221,225,472 | +0.27 GB | **2.6333 %** | 1.0000 of `0.5 d + 31·abs(d - f16(d)) + abs(min - f16(min))` |
 
-Q5_1's error is **4.64 times** Q8_0's (per layer 4.6 to 4.9), more than twice, so the step writes Q8_0 (`requant::DOWN_ENCODING`) and the Q5_1 encoder stays implemented and tested. For context: layer 16's Q6_K downs as Q8_0 are 0.5342 %; over all 40 tensors the step reported 335,544,320 blocks, worst error 0.5602 of a Q8_0 step, 1.0000197 of the per-value bound, relative RMS 0.542 %.
+Q5_1's error is **4.64 times** Q8_0's (per layer 4.6 to 4.9), more than twice, so the step wrote Q8_0 at the time (then one fixed constant, `DOWN_ENCODING`; Round 8 makes it a per-model choice, `DownChoice`) and the Q5_1 encoder stays implemented and tested. For context: layer 16's Q6_K downs as Q8_0 are 0.5342 %; over all 40 tensors the step reported 335,544,320 blocks, worst error 0.5602 of a Q8_0 step, 1.0000197 of the per-value bound, relative RMS 0.542 %.
 
 **The conversion** (`logs/q5k/convert-q5k.*`): `plinth engine prepare <shard 1> --engine basalt --build v0.7.1` with the release CLI from this branch (commit `ce127c9`), `PLINTH_MAX_NEW_BYTES` raised to 383 GB for that one command only (the library's budget ledger already counted 328.0 GB and the plan needs 53.5 GB). The plan: 53.5 GB (exact, the files are the verified set), write cap 53.6 GB, 7 steps, pack identity `pack-b1547bca0ce8a415` (fingerprint `b1547bca0ce8a415…`) — the step's identity changed, so the old packs are stale, as expected. Prepared in 234.4 s (250.9 s wall by the watcher), exit 0, 53.45 GB written (the ledger's own delta: 11.41 GB re-encoding side file + 1.72 GB drafter folder + 40.33 GB pack and its small files; both temporary items deleted after the checks), lowest available RAM 5.35 GB during it.
 
@@ -139,7 +139,59 @@ and the words "the device-planned MoE tail is off" are in none of their logs. `v
 
 The run with more free RAM is the interesting one. With 18.0 GB available the engine's plan fitted the whole complement (12.08 GiB resident, 11.15 GiB pinned in RAM), loaded 23.9 GiB, and left the PC with 0.60 GB available: the watcher stopped it after 10 s under 1.5 GB, in the middle of the third repetition. What it finished decodes at 161 / 272 / 182 tok/s — 0.84 to 0.96 of the old pack — with the tail on and every expert resident. Its log is `logs/q5k/attempts/1-mtp-at-18gb-stopped.*`.
 
-**What this says.** The re-encoding does exactly what it was meant to do: the device-planned MoE tail is planned on the device for every layer, and the warning is gone. But on this 32 GB PC it does not make the pack faster: the 16 Q5_K downs grow from 6.56 to 8.5 bits per weight, the expert section grows by 1.5 GiB (21.4 → 22.9), and each expert is about 7 % bigger, so the VRAM cache holds fewer of them (4,843 slots in 10.8 GiB against 5,336 in 11.1 GiB). With 15 to 17 GB free the pack no longer fits, so 4 to 12 GiB of experts are read from the SSD and decode falls to 0.34-0.51 (MTP) or 0.84-1.00 (spec 0) of the old pack; with 18 GB free it fits, but the engine's own RAM plan leaves the machine at 0.60 GB available, and decode is still 0.84-0.96 of the old pack. Prompt reading does not benefit at all (0.24-0.74 of the old pack here, and the old pack was already 0.18-0.63 of the official one): that needs the all-NVFP4 W4A4 path, which only the native pack has. This is what the native `Qwen4-35B-A3B-NVFP4.basalt` is for — 16.9 GiB of experts, all of it fitting here — and it is why a GGUF on Basalt is offered as a compatibility route with the notice Plinth now shows. The other encoding of the two is one constant away (`requant::DOWN_ENCODING` = `DownEncoding::Q5_1`): it would keep the pack at 39.0 GB (+0.27 GB instead of +1.61 GB, 21.7 GiB of experts) and so keep it fitting as the old one did, at 4.64 times the added error. The twice-the-error rule above chose Q8_0; a decision to trade error for fit is the owner's, not this step's.
+**What this says.** The re-encoding does exactly what it was meant to do: the device-planned MoE tail is planned on the device for every layer, and the warning is gone. But on this 32 GB PC it does not make the pack faster: the 16 Q5_K downs grow from 6.56 to 8.5 bits per weight, the expert section grows by 1.5 GiB (21.4 → 22.9), and each expert is about 7 % bigger, so the VRAM cache holds fewer of them (4,843 slots in 10.8 GiB against 5,336 in 11.1 GiB). With 15 to 17 GB free the pack no longer fits, so 4 to 12 GiB of experts are read from the SSD and decode falls to 0.34-0.51 (MTP) or 0.84-1.00 (spec 0) of the old pack; with 18 GB free it fits, but the engine's own RAM plan leaves the machine at 0.60 GB available, and decode is still 0.84-0.96 of the old pack. Prompt reading does not benefit at all (0.24-0.74 of the old pack here, and the old pack was already 0.18-0.63 of the official one): that needs the all-NVFP4 W4A4 path, which only the native pack has. This is what the native `Qwen4-35B-A3B-NVFP4.basalt` is for — 16.9 GiB of experts, all of it fitting here — and it is why a GGUF on Basalt is offered as a compatibility route with the notice Plinth now shows. The other encoding of the two was one constant away (`DownEncoding::Q5_1`): it keeps the pack at 39.0 GB (+0.27 GB instead of +1.61 GB) at 4.64 times the added error. The twice-the-error rule above chose Q8_0 here; Round 8 makes the choice per model and measures all three.
+
+## Round 8: the Q5_K downs as a per-model choice, and why the default leaves them as they are (2026-12-07)
+
+**The question.** Round 7 showed that turning the device-planned MoE tail on (the 16 Q5_K downs of layers 0-15 re-encoded as Q8_0) makes this PC slower: the expert section no longer fits. This round adds the third answer, leave them as the file has them, makes the choice a setting of the model, and picks the default by speed: Q5_1 becomes the default only if it is faster than the old pack on decode and not slower on the 16K prompt read; otherwise the old behaviour stays the default and both encoders sit behind the setting, off.
+
+**The four packs of the same file.** The choice is part of the pack identity (with the step's code and the two tables), so every choice makes its own folder, and all of them coexist in the library.
+
+| Pack folder | Q5_K downs | Pack bytes | Against the old pack | MoE tail |
+|---|---|---:|---:|---|
+| `pack-6972ae648a41bdee` (Round 6, kept) | left as they are | 38,717,441,500 | — | off for layers 0-15 |
+| `pack-dd083698611b6933` (**the new default**) | left as they are | 38,717,441,500 | ±0 | off for layers 0-15 |
+| `pack-3bdc036f1cd33d85` (new) | Q5_1 | 38,985,876,956 | +0.27 GB | on for every layer |
+| `pack-b1547bca0ce8a415` (Round 7, kept) | Q8_0 | 40,328,054,236 | +1.61 GB | on for every layer |
+
+The default pack has the **same SHA-256 as the old one**, `62b1c226d3c9762b08d3ec01004db8dfe9807eace4c9e982fdaf7bfcbe244193`, so a model that says nothing gets exactly the bytes it got before this choice existed; only the folder name changes, because the step's code and the choice are in the identity (the old folder is reported stale and its checks are run again, as in Round 7).
+
+**The two conversions** (`logs/q5-1/`, `logs/default/`), both through the normal `plinth engine prepare`, both exit 0, both with the write cap the owner's rule gives (the plan's own need plus 1 GB, on top of what the library's ledger already counted):
+
+| Run | Plan (exact) | Ledger before → cap | Written | Time | Lowest available RAM |
+|---|---:|---:|---:|---:|---:|
+| Q5_1 pack | 50,823,049,575 | 381,458,504,293 → 439,518,271,781 | 50,770,011,916 | 208.3 s (224.7 s wall) | 6.13 GB |
+| Default pack | 47,333,388,647 | 432,228,476,209 → 480,600,000,000 | 47,280,308,747 | 196.8 s wall | 5.28 GB |
+
+The Q5_1 side file is 10,066,341,817 bytes (3.2 GB as Q5_1 + 6.8 GB as Q8_0 for the Q6_K downs, which no choice can leave), the default one 6,845,111,620; the BF16 drafter folder is 1,717,692,660 in both and is deleted after the checks, as are the side files. The model's choice lives in the `plinth.model.json` next to the GGUF, so the two shards were hardlinked into `<library>\models\local\sc117\main` and the settings file written there (the folder the PC's model lives in is read only for this work; the links take no space and were removed afterwards).
+
+**The benchmarks** (same flags as every other row here: `--kv int8 --max-context 16384 --ple-io direct --max-running 1`, `-t conv,struct,prose -p 1024,4096,16000 -r 3`, no `--community`, through `run-monitored.ps1`; the Q5_1 logs are in `logs/q5-1/`). The old and Q8_0 rows are the ones in "Round 7".
+
+| Configuration | Decode conv / struct / prose, tok/s | Prompt 1K / 4K / 16K, tok/s | Expert cache (slots) / RAM / from the SSD | Available RAM at start → lowest | Run time |
+|---|---:|---:|---|---:|---:|
+| Old pack, `--drafter mtp` (tail off) | 188.0 / 292.0 / 190.1 | 1,547 / 3,502 / 2,163 | 11,338 MiB (5,336) / 11,631 MiB / none | 17.8 → 2.54 GB | 157 s |
+| Q5_1 pack, `--drafter mtp` (tail on) | **101.0 / 226.1 / 139.6** | **640 / 1,180 / 1,934** | 9,881 MiB (4,588) / 6,215 MiB / 3,127 experts, 6,831 MiB | 15.3 → 2.92 GB | 220 s |
+| Q8_0 pack, `--drafter mtp` (tail on) | 63.2 / 135.5 / 96.4 | 527 / 1,477 / 1,606 | 7,582 MiB (3,314) / 4,545 MiB / 5,296 experts, 12,130 MiB | 15.0 → 2.85 GB | 317 s |
+| Old pack, `--spec 0` (tail off) | 138.2 / 149.9 / 144.4 | 2,834 / 5,966 / 3,283 | 11,792 MiB (5,555) / 12,994 MiB / none | 19.1 → 2.03 GB | 228 s |
+| Q5_1 pack, `--spec 0` (tail on) | **104.3 / 145.5 / 125.3** | **744 / 1,487 / 1,810** | 10,230 MiB (4,750) / 7,595 MiB / 2,359 experts, 5,151 MiB | 15.8 → 2.06 GB | 275 s |
+| Q8_0 pack, `--spec 0` (tail on) | 116.1 / 149.3 / 129.6 | 823 / 1,438 / 1,829 | 11,063 MiB (4,843) / 9,096 MiB / 1,787 experts, 4,096 MiB | 16.7 → 2.59 GB | 256 s |
+
+The Q5_1 rows are means of 3 with these standard deviations: decode 9.8 / 9.5 / 6.9 (MTP) and 9.7 / 4.8 / 4.9 (`--spec 0`); prompt 23.7 / 67.6 / 400.6 and 21.4 / 138.4 / 75.6.
+
+**The tail is on** in both Q5_1 runs; the engine's own lines are kept in `logs/q5-1/engine-lines.txt`:
+
+```
+basalt generate: experts Q4_K/Q5_1, layers 0-15: decode device-planned tail + grouped kernels, prefill MMQ, CPU tier dot
+basalt generate: experts Q4_K/Q8_0, layers 16-23: decode device-planned tail + grouped kernels, prefill MMQ, CPU tier dot
+basalt generate: experts Q5_K/Q8_0, layers 24-39: decode device-planned tail + grouped kernels, prefill MMQ, CPU tier dot
+basalt verify: the MoE tail planned on the device
+```
+
+and the words "the device-planned MoE tail is off" are in neither log.
+
+**The choice: leave them as they are.** Q5_1 decodes at 0.54 / 0.77 / 0.73 of the old pack (101.0 / 226.1 / 139.6 against 188.0 / 292.0 / 190.1) and reads the 16K prompt at 0.89 (MTP) and 0.55 (`--spec 0`) of it, so it is not faster on decode and it is slower on the prompt: by the rule above the default stays `AsIs` and the encoders are only reached by a model's own setting, off by default. The reason is the same one Round 7 found, in smaller measure: the expert cache holds 4,588 instead of 5,336 experts, 6.2 instead of 11.6 GiB stay in RAM, and 3,127 experts (6.7 GiB) are read from the SSD while generating. The Q5_1 pack is much better than the Q8_0 one with the drafter (101/226/140 against 63/136/96, 1,934 against 1,606 at the 16K prompt) and about equal without it (104/146/125 against 116/149/130, 1,810 against 1,829), so it is the one a model should ask for if it wants the tail; Q8_0 stays for the least error, +1.61 GB.
+
+**The setting.** A model puts `"basalt_down_experts": "q5_1"` (or `"q8_0"`, or `"as_is"`) in its own `plinth.model.json` next to its GGUF; absent means `as_is`. It only decides what happens to the Q5_K downs: the Q6_K downs are always Q8_0, because the engine refuses to start a pack that has them as Q6_K, and a layer whose gate/up has no pair for Q5_1 gets Q8_0 even when the setting asks for Q5_1. The setting never decides whether a model runs: a file that cannot be read, or a value the step does not know, is the default. Both encoders are implemented bit for bit after ggml and the error measurement on all 16 real down tensors is in `q5k-requant/` (Q5_1 adds 2.6333 % relative RMS error against Q8_0's 0.5567 %, 4.64 times, for 0.27 GB instead of 1.61 GB).
 
 ## Commands (paths shortened: `<library>` is the Plinth library folder, `<official-pack-dir>` is the folder with the official pack)
 
@@ -188,6 +240,30 @@ run-monitored.ps1 -Exe "$B\bin\basalt-bench.exe" -Tag ours-q5k-mtp -OutDir logs\
     -ArgLine "--model $P $base --drafter mtp --logs logs\q5k\bench-ours-q5k-mtp"
 ```
 
+Round 8 (the choice; Plinth from this branch). The model's shards are hardlinked into the library first, because the setting is read from the `plinth.model.json` next to the GGUF and the folder the PC's model lives in was not written:
+
+```powershell
+$env:PLINTH_LIBRARY = '<library>'
+$M = '<library>\models\local\sc117\main'
+New-Item -ItemType Directory -Force $M | Out-Null
+New-Item -ItemType HardLink -Path "$M\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf" -Target '<models>\SC117\Qwen4-35B-A3B-abliterated-UD-GGUF\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf'
+New-Item -ItemType HardLink -Path "$M\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf" -Target '<models>\SC117\Qwen4-35B-A3B-abliterated-UD-GGUF\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf'
+Set-Content "$M\plinth.model.json" '{"schema":1,"models":{"Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf":{"basalt_down_experts":"q5_1"}}}'
+
+# The Q5_1 pack: ledger 381.46 GB + plan 50.82 GB + 1 GB
+$env:PLINTH_MAX_NEW_BYTES = '439518271781'
+.\target\release\plinth.exe engine prepare "$M\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf" --engine basalt --build v0.7.1
+
+# The two benchmarks, $P = <library>\derived\basalt\pack-3bdc036f1cd33d85\qwen4-35b-a3b-ud-q4-k-xl.basalt ($base and $B as above)
+$B\bin\basalt-bench.exe --model $P $base --drafter mtp --logs logs\q5-1\bench-q5-1-mtp
+$B\bin\basalt-bench.exe --model $P $base --spec 0      --logs logs\q5-1\bench-q5-1-spec0
+
+# The default pack: the settings file removed, ledger 432.23 GB + plan 47.33 GB + 1 GB
+Remove-Item "$M\plinth.model.json"
+$env:PLINTH_MAX_NEW_BYTES = '480600000000'
+.\target\release\plinth.exe engine prepare "$M\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf" --engine basalt --build v0.7.1
+```
+
 Every run went through `run-monitored.ps1` in this folder, which waits while `cargo` or `rustc` runs, samples available RAM, video memory and the engine's memory every second, and stops the command if available RAM stays under 1.5 GB for 10 s.
 
 ## Files
@@ -196,14 +272,16 @@ Every run went through `run-monitored.ps1` in this folder, which waits while `ca
 |---|---|
 | `run-monitored.ps1` | The watcher described above |
 | `logs/<run>.results.json` | The `basalt-bench -o json` output: per-repetition values, summary, engine arguments, expert placement, driver |
-| `logs/<run>.bench-progress.log` | The bench's progress lines (load time, engine warnings, per-test speeds) |
 | `logs/<run>.monitor-summary.json`, `logs/<run>.samples.csv` | Waits, lowest available RAM, peak VRAM and engine RAM; the per-second samples (seconds, available GB, VRAM MiB, working set GB, private GB) |
-| `logs/<run>.engine.log` | The engine's own log |
 | `logs/convert-ours.*` | The reconversion: plan and result, progress, monitor summary, samples |
 | `logs/attempts/`, `logs/superseded-ram-reserve-4096/` | The attempts under "What went wrong" |
 | `logs/q5k/convert-q5k.*` | Round 7's conversion: the plan and result, progress, monitor summary, samples |
-| `logs/q5k/ours-q5k-mtp.*`, `logs/q5k/ours-q5k-spec0.*` | Round 7's two completed runs, in the same shape as `logs/<run>.*` above, with the engine's own log in `logs/q5k/bench-<tag>/engine.log` |
+| `logs/q5k/ours-q5k-mtp.*`, `logs/q5k/ours-q5k-spec0.*` | Round 7's two completed runs: monitor summary and samples (the engine's lines are quoted in that section) |
 | `logs/q5k/attempts/1-mtp-at-18gb-stopped.*` | The run the RAM rule stopped (0.60 GB available after 2 of 3 repetitions), with its engine log |
 | `q5k-requant/measure.py`, `measure.out`, `measure.json` | The Q5_1/Q8_0 error and size measurement on all 16 real L0-15 down tensors |
+| `logs/q5-1/convert-q5-1.*` | Round 8's Q5_1 conversion: the plan and result JSON, monitor summary, samples |
+| `logs/q5-1/ours-q5-1-mtp.*`, `logs/q5-1/ours-q5-1-spec0.*` | Round 8's two runs on the Q5_1 pack: monitor summary and samples |
+| `logs/q5-1/engine-lines.txt` | The engine's own lines of those two runs (the tail, the expert cache) |
+| `logs/default/convert-default.*` | Round 8's conversion with no setting: the default pack (the plan and result, monitor summary, samples) |
 
-`<run>` is `off-dflash2`, `off-mtp`, `off-spec0`, `ours-mtp` or `ours-spec0`. Logs have local folders replaced by `<library>`, `<models>`, `<repo>`, `<bench-raw>` and similar, and the user name removed. The engine's per-window draft logs (0.3 to 0.8 MB each) are not included.
+`<run>` is `off-dflash2`, `off-mtp`, `off-spec0`, `ours-mtp` or `ours-spec0`. The engine's and the bench's own logs are not kept (they name this PC's folders); the lines quoted in this document are from them. Logs have local folders replaced by `<library>`, `<models>`, `<repo>`, `<bench-raw>` and similar, and the user name removed. The engine's per-window draft logs (0.3 to 0.8 MB each) are not included.

@@ -14,16 +14,18 @@
 //! Q8_0 and Q5_1 are both implemented and both measured ([`DEFAULT_DOWN_CHOICE`], the measured trade-off in its doc comment). The
 //! Q6_K downs are always re-encoded as Q8_0: the engine's start check refuses a Q6_K down with every gate/up format it has a pair
 //! for, so the pack would not load at all. The Q5_K downs only switch the device-planned tail on, so a model chooses what happens to
-//! them in its `plinth.model.json` ([`DownChoice`]): as they are (`AsIs`, the pack stays small and the tail stays off), or Q5_1 /
-//! Q8_0. The target is decided per tensor from the GGUF header, and a layer whose gate/up has no pair for the chosen format falls
-//! back to Q8_0 (Q5_1 down exists next to IQ gate/up formats only in part of `DM_PAIRS`, Q8_0 down next to Q4_K, Q5_K and Q6_K).
+//! them in its `plinth.model.json` ([`DownChoice`]): as they are (`AsIs`, the default: the pack stays small and the tail stays off),
+//! or Q5_1 / Q8_0. The target is decided per tensor from the GGUF header, and a layer whose gate/up has no pair for the chosen format
+//! falls back to Q8_0 (Q5_1 down exists next to IQ gate/up formats only in part of `DM_PAIRS`, Q8_0 down next to Q4_K, Q5_K and Q6_K).
 //!
 //! The result goes to a side file next to the pack being made (`requant-<key>.bin`) with an index (`requant.json`) that the trunk
 //! adapter reads: it shows these tensors to the pinned converter at the side file's offsets and types. No copy of the GGUF is made,
 //! and the side file is deleted when the pack has passed its checks.
 //!
-//! What this fixes is decode: the tail is planned on the device again. It does not make prompt reading faster, which the official
-//! all-NVFP4 pack does with its W4A4 path; the measurement in `docs/evidence/basalt-official-vs-ours` keeps that apart.
+//! What the tail can fix is decode: turned on, the tail is planned on the device again. On this PC that was measured slower than the
+//! pack that leaves the Q5_K downs as they are ([`DEFAULT_DOWN_CHOICE`]), so the default does not turn it on. No choice makes prompt
+//! reading faster either: that is the official all-NVFP4 pack's W4A4 path, which the measurement in
+//! `docs/evidence/basalt-official-vs-ours` keeps apart.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -99,11 +101,10 @@ impl PairTable {
         let pairs: Vec<String> = self.pairs.iter().map(|(g, d)| format!("{g}/{d}")).collect();
         let downs: Vec<String> = self.downs.iter().map(|d| d.to_string()).collect();
         format!(
-            "plinth-requant {STEP_VERSION} code {code}\nthe down tensor of a layer whose type the device-planned MoE tail does not read ({}) is re-encoded: a Q6_K one as Q8_0 (the engine refuses it at start); a Q5_K one as {} (the model's choice, default {}), or as {} when its gate/up has no kernel pair for that; a type the tail reads is left as it is\n{}\n{}\n{}",
+            "plinth-requant {STEP_VERSION} code {code}\nthe down tensor of a layer whose type the device-planned MoE tail does not read ({}) is re-encoded: a Q6_K one as Q8_0 (the engine refuses it at start); a Q5_K one as {} (the model's setting, {} when it says nothing), or as Q8_0 when its gate/up has no pair for that; a type the tail reads is left as it is\n{}\n{}\n{}",
             downs.join(" "),
             choice.text(),
             DEFAULT_DOWN_CHOICE.text(),
-            DownEncoding::Q8_0.name(),
             self.versions,
             self.source,
             pairs.join(" ")
@@ -248,11 +249,23 @@ impl DownChoice {
 
 /// The choice a model gets when its `plinth.model.json` says nothing.
 ///
-/// Decided by measurement on this PC (`docs/evidence/basalt-official-vs-ours`, "Round 7"): Q5_1 turns the device-planned MoE tail
-/// on for the 16 Q5_K layers at almost no growth, and its decode is measured against the pack that leaves the Q5_K downs as they
-/// are; Q8_0 costs 1.61 GB more and does not fit this 32 GB PC. The error Q5_1 adds over Q8_0 on those tensors is 2.6333 % against
-/// 0.5567 % relative RMS (4.64 times).
-pub const DEFAULT_DOWN_CHOICE: DownChoice = DownChoice::Q5_1;
+/// **Left as they are**, decided by measurement on this PC (`docs/evidence/basalt-official-vs-ours`, "Round 8"): the other two
+/// choices turn the device-planned MoE tail on for the 16 Q5_K layers, and on a 32 GB PC that is slower than the pack that leaves the
+/// Q5_K downs as they are. Three packs of the same file, same engine (v0.7.1), same flags, decode conversation / structured / prose
+/// and the 16K prompt read (tok/s):
+///
+/// | Q5_K downs | Pack bytes | MTP decode | MTP 16K prompt | `--spec 0` decode | `--spec 0` 16K prompt |
+/// |---|---:|---:|---:|---:|---:|
+/// | left as they are (the default) | 38,717,441,500 | 188.0 / 292.0 / 190.1 | 2,163 | 138.2 / 149.9 / 144.4 | 3,283 |
+/// | Q5_1 (tail on) | 38,985,876,956 | 101.0 / 226.1 / 139.6 | 1,934 | 104.3 / 145.5 / 125.3 | 1,810 |
+/// | Q8_0 (tail on) | 40,328,054,236 | 63.2 / 135.5 / 96.4 | 1,606 | 116.1 / 149.3 / 129.6 | 1,829 |
+///
+/// The tail is on in both re-encoded packs (the engine's log says so), but the expert section no longer fits this PC's RAM and VRAM
+/// as the old pack did: the bigger packs read 4 to 12 GiB of experts from the SSD, and the prompt read does not benefit at all. So the
+/// step keeps the pack that has the tail off, exactly as before this choice existed, and a model that wants the tail asks for it. On
+/// the tensors it does re-encode, Q5_1 adds 2.6333 % relative RMS error against Q8_0's 0.5567 % (4.64 times) for 0.27 GB instead of
+/// 1.61 GB.
+pub const DEFAULT_DOWN_CHOICE: DownChoice = DownChoice::AsIs;
 
 impl Default for DownChoice {
     fn default() -> Self {

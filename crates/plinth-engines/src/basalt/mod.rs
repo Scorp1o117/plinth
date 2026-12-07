@@ -1203,11 +1203,13 @@ impl EngineAdapter for BasaltAdapter {
                     }
                 }
                 let made: Vec<String> = per_target.iter().map(|(e, n, b)| format!("{n} as {} ({:.1} GB)", e.name(), *b as f64 / 1e9)).collect();
-                let choice = down_choice_of(model);
-                let tail = if choice == requant::DownChoice::AsIs {
-                    " The file's Q5_K down tensors are left as they are (the model's setting), so the device-planned MoE tail stays off for those layers and the engine reads their experts with its slower host-planned tail."
-                } else {
-                    " The file's Q5_K down tensors are included because the model's setting asks for the device-planned MoE tail, which needs every down tensor in a format its kernels read."
+                let tail = match down_choice_of(model) {
+                    requant::DownChoice::AsIs => " The file's Q5_K down tensors, where it has them, are left as they are (the model's setting, or the default when it says nothing): the device-planned MoE tail stays off for those layers, so the engine reads their experts with its slower host-planned tail.".to_string(),
+                    choice => format!(
+                        " The file's Q5_K down tensors, where it has them, are re-encoded as {} because the model's setting ({}) asks for the device-planned MoE tail, which needs every down tensor in a format its kernels read.",
+                        choice.encoding().map_or("Q8_0", |e| e.name()),
+                        choice.text()
+                    ),
                 };
                 steps.push(format!(
                     "Basalt {}'s device-planned MoE tail reads a layer's down experts only as one of the formats its kernels cover (IQ4_NL, Q2_0, NVFP4, Q5_1, Q5_0, Q8_0), and its start check refuses Q6_K down experts next to these gate/up formats. Plinth re-encodes {} down tensors of this file (layers {} to {}) the way ggml does it, into a temporary file of {:.1} GB that it deletes when the pack has passed its checks: {}.{} The pack gets about {:.1} GB bigger; nothing else in the model changes.",
