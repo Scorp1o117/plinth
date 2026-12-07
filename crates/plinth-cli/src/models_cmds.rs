@@ -199,7 +199,7 @@ pub enum ModelsCommand {
         lib: LibraryArgs,
         /// A model id as `plinth models list` prints it, or the path of a shard file. Default: every model in the library.
         model: Option<String>,
-        /// Read a candidate's bytes once when Plinth has no valid SHA-256 for it (a full hash of 12-38 GB).
+        /// Read a candidate's bytes once when Plinth has no valid SHA-256 for it (a full hash of 12.9-40.5 GB: the pinned tiers' shards).
         #[arg(long)]
         hash: bool,
     },
@@ -381,7 +381,7 @@ fn mtp_path(lib: &plinth_engines::Library, model: &str) -> Res<std::path::PathBu
     manage::resolve_model(lib, model).map_err(err)
 }
 
-/// Progress for a 12-38 GB read and a patch download: one line per event, on stderr, so `--json` stays clean.
+/// Progress for a 12.9-40.5 GB read and a patch download: one line per event, on stderr, so `--json` stays clean.
 struct CliProgress;
 
 impl plinth_engines::adapter::Progress for CliProgress {

@@ -3,9 +3,10 @@
 //!
 //! Official `Qwen/Qwen4-35B-A3B` changed its MTP weights on 2026-12-07 (commit `e45bb952`): only `mtp.*` / `blk.40.*` changed, the
 //! L0-L39 weights and the file size are byte-identical. Every tier of `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` and
-//! `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` therefore gets a new shard 1 plus a 0.4-0.9 GB patch (`mtp_patch/<TIER>-mtp-….bin`)
-//! that rebuilds the new shard from the old one. This module holds the pinned table of those coordinates ([`TIERS`]), the cheap
-//! detection ([`check`], [`check_hashed`]) and the upgrade ([`plan`], [`upgrade`], [`recover`]).
+//! `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` therefore gets a new shard 1 (12.95-40.53 GB) plus a 0.49-1.72 GB patch
+//! (`mtp_patch/<TIER>-mtp-….bin`) that rebuilds the new shard from the old one. The sizes a plan, the CLI and the app show come from
+//! the pinned table itself, never from prose. This module holds that table ([`TIERS`]), the cheap detection ([`check`],
+//! [`check_hashed`]), the upgrade ([`plan`], [`upgrade`]) and the recovery ([`recover`]).
 //!
 //! **Detection is cheap first.** A file is a candidate only when its name and size are a pinned tier's shard 1. It is confirmed old
 //! only when Plinth's recorded SHA-256 for that very file (path, size, modification time; see [`crate::model_digest`]) is the old
@@ -445,13 +446,7 @@ pub(crate) fn plan_for(c: &Check, path: &Path, prefer_in_place: bool, free_overr
     let shared = links.map_or(true, |n| n > 1);
     let in_place_available = free >= in_place && !shared;
     let in_place_refused = if shared {
-        Some(match links {
-            Some(n) if n > 1 => format!(
-                "{} is one of {n} hard links to the same bytes (a model the downloader stored is linked to the content store), so patching it in place would change the content store and every other link at once. Only the safe route may modify a shared file: it writes a verified copy and replaces this path's entry; the other link and the store keep the old bytes, and no space is freed until they are deleted.",
-                path.display()
-            ),
-            _ => format!("Plinth cannot tell how many hard links {} has, so it does not patch it in place.", path.display()),
-        })
+        shared_refusal(path, links)
     } else if free < in_place {
         Some(format!("The in-place route needs {} free next to {} (the patch and its journal), and only {:.1} GB is free.", gb(in_place), path.display(), free as f64 / 1e9))
     } else {
@@ -504,27 +499,65 @@ fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
-/// How many directory entries point at the bytes of `path` (1 = unshared). `None` when it cannot be told.
-pub fn hard_links(path: &Path) -> Option<u64> {
+/// How many directory entries point at the bytes of an open file (1 = unshared). `None` when it cannot be told. This is the count
+/// that matters for a write: it is read from the very handle the write goes through, so a file replaced between a plan and the write
+/// (or a link added meanwhile) cannot be mistaken for the file that was checked.
+pub fn hard_links_of(file: &File) -> Option<u64> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
-        let f = File::open(path).ok()?;
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: `f` owns a live file handle for the call, and `info` is a valid out parameter.
-        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) };
+        // SAFETY: `file` owns a live file handle for the call, and `info` is a valid out parameter.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
         (ok != 0).then_some(info.nNumberOfLinks as u64)
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).ok().map(|m| m.nlink())
+        file.metadata().ok().map(|m| m.nlink())
     }
     #[cfg(not(any(windows, unix)))]
     {
-        let _ = path;
+        let _ = file;
         None
+    }
+}
+
+/// How many directory entries point at the bytes of `path` (1 = unshared). `None` when it cannot be told. A read-only open of the
+/// path: for the checks that precede a write, use [`hard_links_of`] on the handle the write goes through.
+pub fn hard_links(path: &Path) -> Option<u64> {
+    File::open(path).ok().and_then(|f| hard_links_of(&f))
+}
+
+/// `Some(sentence)` when an in-place write through `path` would change bytes other names point at (the content store's blob, another
+/// model), or when the count cannot be read: such a file may only take the safe route, which replaces this path's entry.
+fn shared_refusal(path: &Path, links: Option<u64>) -> Option<String> {
+    match links {
+        Some(1) => None,
+        Some(n) => Some(format!(
+            "{} is one of {n} hard links to the same bytes (a model the downloader stored is linked to the content store), so patching it in place would change the content store and every other link at once. Only the safe route may modify a shared file: it writes a verified copy and replaces this path's entry; the other link and the store keep the old bytes, and no space is freed until they are deleted.",
+            path.display()
+        )),
+        None => Some(format!("Plinth cannot tell how many hard links {} has, so it does not patch it in place.", path.display())),
+    }
+}
+
+/// The refusal of a replay into a file that is not the journal's file: a shared file is somebody's blob (a re-downloaded shard
+/// materialised from the store, another model), so writing the journal's bytes into it would change every link.
+fn journal_not_applicable(path: &Path, links: Option<u64>) -> String {
+    let journal = journal_path(path);
+    match links {
+        Some(n) if n > 1 => format!(
+            "The journal at {} does not apply to this file: {} is one of {n} hard links to the same bytes (a model linked to the content store), and replaying the journal would change every link. The file is left untouched and the journal is kept as not applicable to this file; it can be deleted once you confirm the file is the shard you want.",
+            journal.display(),
+            path.display()
+        ),
+        _ => format!(
+            "The journal at {} does not apply to this file: Plinth cannot tell how many hard links {} has, and it never replays a journal into a file it cannot check. The file is left untouched and the journal is kept.",
+            journal.display(),
+            path.display()
+        ),
     }
 }
 
@@ -564,6 +597,84 @@ fn begin_job(path: &Path) -> Result<JobGuard> {
     }
     g.insert(key.clone(), "an MTP job");
     Ok(JobGuard { key })
+}
+
+/// What a lock on a model file is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockKind {
+    /// A start, and the model it runs: shared, held for as long as the file is in use.
+    Start,
+    /// An MTP upgrade or recovery: exclusive, so no start can begin meanwhile.
+    Maintenance,
+}
+
+/// A cross-process lock on one model file, held by the open lock file inside; dropping it releases the lock. The file lives in
+/// `<library>/locks/<sha256 of the canonical path>.lock` and is never deleted: a process that holds it must keep the name, and an
+/// empty few-byte file per model that was ever started or patched is cheap.
+#[derive(Debug)]
+pub struct FileLock {
+    _file: File,
+    kind: LockKind,
+}
+
+impl FileLock {
+    pub fn kind(&self) -> LockKind {
+        self.kind
+    }
+}
+
+/// The lock file of one model file: `<library>/locks/<sha256 of the canonical path, lower-cased>.lock`. The canonical path (lower
+/// case on Windows) makes the CLI and the app agree on the same model however they spell the path; the hash keeps the name short and
+/// the folder flat.
+fn open_lock_file(lib: &Library, path: &Path) -> Result<File> {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut h = Sha256::new();
+    h.update(canonical.to_string_lossy().to_lowercase().as_bytes());
+    let dir = lib.root().join("locks");
+    std::fs::create_dir_all(&dir).at(&dir)?;
+    let file = dir.join(format!("{}.lock", hex::encode(h.finalize())));
+    OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&file).map_err(|e| Error::Io { path: file, source: e })
+}
+
+/// The shared lock a start holds from before its plan until the engine has stopped using the model (its whole run: a running engine
+/// keeps the file mapped, and the upgrade never patches a file in use). Refused while an upgrade or recovery of the file holds the
+/// exclusive lock, in this process or another.
+pub fn start_lock(lib: &Library, path: &Path) -> Result<FileLock> {
+    let f = open_lock_file(lib, path)?;
+    match f.try_lock_shared() {
+        Ok(()) => Ok(FileLock { _file: f, kind: LockKind::Start }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Unsupported(format!(
+            "{} is being upgraded or restored by an MTP job; wait for it to finish before starting the model.",
+            path.display()
+        ))),
+        Err(std::fs::TryLockError::Error(e)) => Err(Error::Io { path: path.to_path_buf(), source: e }),
+    }
+}
+
+/// The exclusive lock an MTP upgrade (either route) or a recovery holds from before it checks the plan and downloads to the commit or
+/// the rollback. Refused while a start holds the file (loading or running it), in this process or another.
+pub fn maintenance_lock(lib: &Library, path: &Path) -> Result<FileLock> {
+    let f = open_lock_file(lib, path)?;
+    match f.try_lock() {
+        Ok(()) => Ok(FileLock { _file: f, kind: LockKind::Maintenance }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Unsupported(format!(
+            "{} is in use: a start is loading or running it. Stop the model before the MTP upgrade.",
+            path.display()
+        ))),
+        Err(std::fs::TryLockError::Error(e)) => Err(Error::Io { path: path.to_path_buf(), source: e }),
+    }
+}
+
+/// The shared locks of every shard of `model`, taken in path order (two starts cannot deadlock) and released together.
+pub fn start_locks(lib: &Library, model: &ModelFiles) -> Result<Vec<FileLock>> {
+    let mut paths: Vec<PathBuf> = model.shards.clone();
+    paths.sort();
+    paths.dedup();
+    let mut held = Vec::with_capacity(paths.len());
+    for p in paths {
+        held.push(start_lock(lib, &p)?);
+    }
+    Ok(held)
 }
 
 /// Why a start of `model` must wait: one of its files is being upgraded or restored right now, or an unfinished journal waits for a
@@ -671,6 +782,9 @@ pub(crate) fn upgrade_in(
     let started = Instant::now();
     // One upgrade or recovery of this file at a time, and no start of it while this runs.
     let _job = begin_job(path)?;
+    // The cross-process exclusive lock of this file: from before the journal recovery, the plan check and the download to the commit
+    // or the rollback. A start in this or another process (the app's gateway, a CLI run) is refused while it is held.
+    let _file_lock = maintenance_lock(lib, path)?;
     // A journal left by a crash of an earlier run: restore it first, so the file is the old shard again.
     let recovered = recover_locked(tiers, lib, path, budget.as_ref(), sink)?.is_some();
     if let Some(why) = in_use(path) {
@@ -764,6 +878,20 @@ fn delete_and_give_back(budget: Option<&Budget>, path: &Path, what: &str) -> boo
     }
     if let Some(b) = budget {
         let _ = b.give_back_deleted(&[Deleted { path: path.to_path_buf(), freed }], what);
+    }
+    true
+}
+
+/// Moves a journal that was used but could not be deleted out of the start guard's way (`<file>.mtp-journal.done` is ignored) and moves
+/// its ledger record with it, but only after the rename worked, so a later delete of the `.done` file gives back exactly what the
+/// journal was charged - once.
+fn retire_journal(budget: Option<&Budget>, journal: &Path, path: &Path) -> bool {
+    let done = journal_done_path(path);
+    if std::fs::rename(journal, &done).is_err() {
+        return false;
+    }
+    if let Some(b) = budget {
+        let _ = b.rename_charged(journal, &done);
     }
     true
 }
@@ -865,6 +993,21 @@ fn hold_model(path: &Path) -> Result<File> {
     })
 }
 
+/// Opens the journal for the whole replay: one read-only handle that on Windows shares reads only (no other writer, and no delete or
+/// rename, while the replay runs) and that is held until the restored file is verified. The parse, the dry-run hash and the replay all
+/// read this handle, so a journal swapped by path after the dry run cannot change what is written; on Unix, where a rename cannot be
+/// refused, the open handle still pins the same bytes.
+fn hold_journal(journal: &Path) -> Result<File> {
+    let mut o = OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0x0000_0001); // FILE_SHARE_READ: nobody may write, delete or rename it while the replay runs
+    }
+    o.open(journal).map_err(|e| Error::Io { path: journal.to_path_buf(), source: e })
+}
+
 /// One restored file: the journal of an in-place upgrade that did not finish was replayed, and the file is the old shard again.
 #[derive(Debug, Clone)]
 pub struct Recovery {
@@ -899,6 +1042,8 @@ pub(crate) fn recover_with_budget(
     sink: &dyn Progress,
 ) -> Result<Option<Recovery>> {
     let _job = begin_job(path)?;
+    // The cross-process exclusive lock: a start that is loading or running the file refuses the recovery, and the recovery refuses it.
+    let _file_lock = maintenance_lock(lib, path)?;
     recover_locked(tiers, lib, path, budget.as_ref(), sink)
 }
 
@@ -912,12 +1057,24 @@ fn recover_locked(tiers: &'static [Pinned], lib: &Library, path: &Path, budget: 
     if !journal.is_file() {
         return Ok(None);
     }
+    // One protected handle for the parse, the dry-run hash and the replay: nobody can replace or delete the journal under us.
+    let jh = hold_journal(&journal)?;
     // Everything is checked before one byte is written: the journal's format and completeness, the tier it belongs to, and that the
     // file's bytes outside the ranges still are the old shard (with the journal's bytes standing in for the ranges).
-    let j = read_journal(tiers, &journal, path)?;
+    let j = read_journal(tiers, &journal, &jh, path)?;
+    // The file the exclusive handle points at is the one that is written: its link count is read from that handle, and a shared file
+    // (a re-downloaded shard materialised from the store) is refused before any write, with the journal kept as not applicable.
     let file = hold_model(path)?;
-    verify_restored(&file, &journal, &j, sink)?;
-    restore_from_journal(&file, &journal, &j, sink)?;
+    let links = hard_links_of(&file);
+    if links.map_or(true, |n| n > 1) {
+        return Err(Error::Unsupported(journal_not_applicable(path, links)));
+    }
+    verify_restored(&file, &journal, &jh, &j, sink)?;
+    let links = hard_links_of(&file);
+    if links.map_or(true, |n| n > 1) {
+        return Err(Error::Unsupported(journal_not_applicable(path, links)));
+    }
+    restore_from_journal(&file, &journal, &jh, &j, sink)?;
     let sha = hash_handle(&file, path, sink)?;
     if !sha.eq_ignore_ascii_case(&j.src_sha256) {
         return Err(Error::Unsupported(format!(
@@ -927,6 +1084,8 @@ fn recover_locked(tiers: &'static [Pinned], lib: &Library, path: &Path, budget: 
             journal.display()
         )));
     }
+    // The replay is done and verified: the handle goes now, because its share mode denies the delete (and the rename) it took.
+    drop(jh);
     let freed = std::fs::metadata(&journal).map(|m| m.len()).unwrap_or(0);
     if delete_if_exists(&journal) {
         if let Some(b) = budget {
@@ -934,8 +1093,8 @@ fn recover_locked(tiers: &'static [Pinned], lib: &Library, path: &Path, budget: 
         }
     } else {
         // The bytes are restored and verified, so the model may be used; the journal only could not be removed. Keep it out of the
-        // start guard's way (`<file>.mtp-journal.done` is ignored) and let the next recovery delete it.
-        let _ = std::fs::rename(&journal, journal_done_path(path));
+        // start guard's way (`<file>.mtp-journal.done` is ignored), its charge moving with it, and let the next recovery delete it.
+        retire_journal(budget, &journal, path);
     }
     model_digest::record(lib, path, &sha, model_digest::Origin::Local)?;
     Ok(Some(Recovery { path: path.to_path_buf(), journal, bytes: j.ranges.iter().map(|r| r.length).sum(), sha256: sha }))
@@ -1218,6 +1377,12 @@ fn hash_file_range(rd: &mut impl Read, h: &mut Sha256, mut left: u64, buf: &mut 
 fn patch_in_place(tiers: &'static [Pinned], path: &Path, patch: &Path, tier: &Pinned, budget: Option<&Budget>, sink: &dyn Progress) -> Result<()> {
     let journal = journal_path(path);
     let file = hold_model(path)?;
+    // The link count of the handle the patch will be written through: a hard link added after the plan (or a file that was replaced
+    // by a shared one once the plan said it was unshared) would make this write change the store and every other link, so it is
+    // refused before the journal is written.
+    if let Some(why) = shared_refusal(path, hard_links_of(&file)) {
+        return Err(Error::Unsupported(format!("{why} The upgrade was stopped before one byte was written; use the safe route.")));
+    }
     let mut hf = File::open(patch).at(patch)?;
     let mut hb = [0u8; bpd::HEADER_BYTES as usize];
     hf.read_exact(&mut hb).at(patch)?;
@@ -1238,6 +1403,15 @@ fn patch_in_place(tiers: &'static [Pinned], path: &Path, patch: &Path, tier: &Pi
         delete_and_give_back(budget, &journal_tmp_path(path), "an unfinished MTP journal was deleted");
         return Err(e);
     }
+    // Second look right before the first byte goes into the model: a hard link can be added while the file is open, and the write
+    // must not change other names even then. The journal is not needed for a file that is not written, so it goes.
+    if let Some(why) = shared_refusal(path, hard_links_of(&file)) {
+        if let Some(t) = &tally {
+            let _ = t.finish();
+        }
+        delete_and_give_back(budget, &journal, "the MTP journal of a refused in-place upgrade was deleted");
+        return Err(Error::Unsupported(format!("{why} The upgrade was stopped before one byte was written; use the safe route.")));
+    }
     let result = patch_bytes_in_place(&file, path, patch, tier, sink);
     if let Some(t) = &tally {
         let _ = t.finish();
@@ -1247,7 +1421,7 @@ fn patch_in_place(tiers: &'static [Pinned], path: &Path, patch: &Path, tier: &Pi
             // Done: the journal is dead. If it cannot be deleted (another program opened it), it is renamed out of the start guard's
             // way and the next recovery deletes it; its charge stays with the file until then.
             if !delete_and_give_back(budget, &journal, "the MTP journal was deleted after the upgrade") {
-                let _ = std::fs::rename(&journal, journal_done_path(path));
+                retire_journal(budget, &journal, path);
             }
             return Ok(());
         }
@@ -1268,24 +1442,30 @@ fn patch_in_place(tiers: &'static [Pinned], path: &Path, patch: &Path, tier: &Pi
 /// Restores the original bytes from a validated journal into `file` and verifies the result. Used by the rollback and by
 /// [`recover_locked`]; both call it with a non-cancellable sink when it matters.
 fn rollback(file: &File, path: &Path, journal: &Path, tiers: &'static [Pinned], budget: Option<&Budget>) -> Result<()> {
-    let j = read_journal(tiers, journal, path)?;
-    verify_restored(file, journal, &j, &NoProgress)?;
-    restore_from_journal(file, journal, &j, &NoProgress)?;
+    // The same protected handle the upgrade wrote with: parse, dry-run hash and replay read the bytes that were verified.
+    let jh = hold_journal(journal)?;
+    let j = read_journal(tiers, journal, &jh, path)?;
+    verify_restored(file, journal, &jh, &j, &NoProgress)?;
+    restore_from_journal(file, journal, &jh, &j, &NoProgress)?;
     let sha = hash_handle(file, path, &NoProgress)?;
     if !sha.eq_ignore_ascii_case(&j.src_sha256) {
         return Err(Error::Unsupported(format!("after restoring, the file hashes to {sha} instead of the old shard {}", j.src_sha256)));
     }
-    delete_and_give_back(budget, journal, "the MTP journal was replayed and deleted");
+    drop(jh);
+    if !delete_and_give_back(budget, journal, "the MTP journal was replayed and deleted") {
+        retire_journal(budget, journal, path);
+    }
     Ok(())
 }
 
 /// Where the payload of each range sits in the journal, from its header; validates the whole file before anything is written.
-fn read_journal(tiers: &'static [Pinned], journal: &Path, path: &Path) -> Result<Journal> {
-    let len = std::fs::metadata(journal).at(journal)?.len();
+fn read_journal(tiers: &'static [Pinned], journal: &Path, jh: &File, path: &Path) -> Result<Journal> {
+    let len = jh.metadata().at(journal)?.len();
     if len < JOURNAL_HEADER {
         return Err(Error::Unsupported(format!("{} is shorter than an MTP journal header; it is left alone and nothing is replayed.", journal.display())));
     }
-    let mut f = File::open(journal).at(journal)?;
+    let mut f = jh.try_clone().at(journal)?;
+    f.seek(SeekFrom::Start(0)).at(journal)?;
     let mut hb = [0u8; JOURNAL_HEADER as usize];
     f.read_exact(&mut hb).at(journal)?;
     if &hb[..8] != JOURNAL_MAGIC {
@@ -1361,11 +1541,11 @@ fn read_journal(tiers: &'static [Pinned], journal: &Path, path: &Path) -> Result
 /// Hashes the model as it would be after a replay, without writing: the ranges are taken from the journal, every other byte from the
 /// file. A file that does not come out as the journal's source (another file of the same size, a model that changed) is refused
 /// before any byte is written.
-fn verify_restored(file: &File, journal: &Path, j: &Journal, sink: &dyn Progress) -> Result<()> {
+fn verify_restored(file: &File, journal: &Path, jh: &File, j: &Journal, sink: &dyn Progress) -> Result<()> {
     let task = "restore MTP journal".to_string();
     let total = j.file_size;
     let mut m = file.try_clone().at(journal)?;
-    let mut jr = File::open(journal).at(journal)?;
+    let mut jr = jh.try_clone().at(journal)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; bpd::BUF];
     let mut pos = 0u64;
@@ -1403,10 +1583,10 @@ fn verify_restored(file: &File, journal: &Path, j: &Journal, sink: &dyn Progress
 }
 
 /// Writes the original bytes of every range of `journal` back into `file` (the caller verified the result first and hashes it again).
-fn restore_from_journal(file: &File, journal: &Path, j: &Journal, sink: &dyn Progress) -> Result<()> {
+fn restore_from_journal(file: &File, journal: &Path, jh: &File, j: &Journal, sink: &dyn Progress) -> Result<()> {
     let task = "restore MTP journal".to_string();
     let total = j.ranges.iter().map(|r| r.length).sum::<u64>();
-    let mut jr = BufReader::with_capacity(bpd::BUF, File::open(journal).at(journal)?);
+    let mut jr = BufReader::with_capacity(bpd::BUF, jh.try_clone().at(journal)?);
     let mut m = file.try_clone().at(journal)?;
     let mut buf = vec![0u8; bpd::BUF];
     let mut done = 0u64;

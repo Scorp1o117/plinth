@@ -122,7 +122,7 @@ pub struct PathReq {
 }
 
 /// Read the file once (only when Plinth has no valid digest for it) and report what it is. A background task with progress and a
-/// cancel button, because a 12-38 GB file takes a while; one at a time (the UI starts it from the model's card).
+/// cancel button, because a 12.9-40.5 GB file takes a while; one at a time (the UI starts it from the model's card).
 #[tauri::command]
 pub async fn mtp_check(handle: AppHandle, app: A<'_>, req: PathReq) -> R<Value> {
     let root = app.library_root().await;
