@@ -45,7 +45,7 @@ use tokio::sync::watch;
 
 use crate::adapter::NoProgress;
 use crate::host::LoadOrigin;
-use crate::inputs::ResolvedInputs;
+use crate::inputs::{InputFile, ResolvedInputs};
 use crate::library::Library;
 use crate::manage::{plain, AdapterFactory, Inner, LibraryModel, LoadState, ManageError};
 use crate::modelmeta::{resolve_launch, AutoLoadPolicy};
@@ -331,14 +331,17 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
         .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))??;
     let hw = me.hardware().await;
     let path = launch.model_path.clone();
-    // The launch's files are resolved once here - the model's shards and companions, the vision projector (or the decision that there
-    // is none) and the draft model - with the identities read before the facts the choice and the fit use. The estimate counts those
-    // exact files, and the Host locks and checks them; a projector or draft model that appears or is replaced in between is refused.
-    let resolve_opts = launch.options.clone();
-    let (model, inputs) = tokio::task::spawn_blocking(move || ResolvedInputs::open(&path, &resolve_opts).map_err(|e| plain(&e)))
-        .await
-        .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))?
-        .map_err(|e| ManageError::new(422, Code::ModelUnreadable, e))?;
+    // Two openings: the model's identities are read first and the facts the engine choice and the estimate use from a second one, so a
+    // file replaced in between is refused by the Host instead of being started on the facts of the file it replaced.
+    let (model, model_files) = tokio::task::spawn_blocking(move || -> crate::error::Result<(ModelFiles, Vec<InputFile>)> {
+        let first = ModelFiles::open(&path)?;
+        let files = ResolvedInputs::model_identities(&first)?;
+        let model = ModelFiles::open(&path)?;
+        Ok((model, files))
+    })
+    .await
+    .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))?
+    .map_err(|e| ManageError::new(422, Code::ModelUnreadable, plain(&e)))?;
     // A saved profile names the engine and wins. Without one, the recommendation order decides ([`crate::recommend`]): its first
     // entry that can start now, since a request never converts files. It is chosen once, here; nothing switches engine by itself.
     if launch.profile.is_none() {
@@ -347,6 +350,17 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
         }
     }
     let adapter = (me.factory)(launch.engine).map_err(|e| ManageError::new(503, Code::EngineUnavailable, plain(&e)))?;
+
+    // The launch's files for that engine: a vision projector and a draft model are side inputs of llama.cpp only (`SideInputs`), so
+    // the record holds what this engine reads - resolved once, before the estimate, with the identities the Host will lock and check.
+    let inputs = {
+        let (m, o) = (model.clone(), launch.options.clone());
+        let side = adapter.side_inputs();
+        tokio::task::spawn_blocking(move || ResolvedInputs::resolve_with(&m, &o, side, model_files).map_err(|e| plain(&e)))
+            .await
+            .map_err(|e| ManageError::new(500, Code::Internal, e.to_string()))?
+            .map_err(|e| ManageError::new(422, Code::ModelUnreadable, e))?
+    };
 
     // the resource check, with the same estimator the model hub uses
     let report = {

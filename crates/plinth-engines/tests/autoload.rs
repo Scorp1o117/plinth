@@ -72,10 +72,33 @@ fn big_gguf() -> Vec<u8> {
     b.build(1 << 20)
 }
 
-fn put_model(root: &std::path::Path, id: &str) {
+fn put_file(root: &std::path::Path, id: &str, bytes: &[u8]) {
     let p = root.join("lib").join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, tiny_gguf()).unwrap();
+    std::fs::write(p, bytes).unwrap();
+}
+
+fn put_model(root: &std::path::Path, id: &str) {
+    put_file(root, id, &tiny_gguf());
+}
+
+/// A GGUF file with a real header and `len` bytes of (unwritten, sparse) tail: the estimate reads the header and the length only,
+/// which is how a draft model of several gigabytes is made in a test without writing one.
+fn put_sparse_model(root: &std::path::Path, id: &str, len: u64) {
+    use std::io::Write;
+    let p = root.join("lib").join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let mut f = std::fs::File::create(&p).unwrap();
+    f.write_all(&tiny_gguf()).unwrap();
+    f.set_len(len).unwrap();
+}
+
+/// Saves a launch profile that names `draft` as its draft model and makes it the model's default, so an auto-load uses it.
+async fn draft_profile(c: &reqwest::Client, base: &str, name: &str, draft: &str) {
+    let (s, v) = post(c, format!("{base}/plinth/v1/models/profiles"), &json!({"model": ALPHA, "profile": {"name": name, "draft_model": draft}})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(c, format!("{base}/plinth/v1/models/settings"), &json!({"model": ALPHA, "auto_load": "allow", "default_profile": name})).await;
+    assert_eq!(s, 200, "{v}");
 }
 
 fn roomy_pc() -> HardwareFacts {
@@ -286,6 +309,127 @@ async fn autoload_refuses_a_draft_model_replaced_after_its_estimate() {
     assert_eq!(r.loads.load(Ordering::SeqCst), 0, "the new draft model was started on the estimate of the old one");
     assert!(r.h.running().is_none());
     assert!(r.h.supervisor.status().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_draft_model_is_estimated_as_all_of_its_parts() {
+    let t = tempfile::tempdir().unwrap();
+    // a CUDA build and one probed card, so the draft's weights have to fit the card's free memory
+    let r = rig_full(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp), plinth_engines::Backend::Cuda12, Some(vec![device("CUDA0", "Test GPU")])).await;
+    let c = client();
+    // a two-part draft model, 2 GiB per part: the first part alone would fit the 3000 MiB of free video memory, all the parts the
+    // engine's loader opens do not - the estimate must count the second one too
+    put_sparse_model(t.path(), "o/shared/main/draft-00001-of-00002.gguf", 2 << 30);
+    put_sparse_model(t.path(), "o/shared/main/draft-00002-of-00002.gguf", 2 << 30);
+    // the same size as a single file, for the control
+    put_sparse_model(t.path(), "o/shared/main/draft-single.gguf", 2 << 30);
+    r.m.set_hardware_override(Some(gpu_pc(Some(3000))));
+    draft_profile(&c, &r.base, "Split", "o/shared/main/draft-00001-of-00002.gguf").await;
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("not_enough_vram")), "{v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 0, "the split draft was started on the estimate of its first part");
+    assert!(r.h.running().is_none());
+    assert!(r.h.supervisor.status().await.is_none());
+
+    // one part of that size alone fits and starts: it was the second part that was not counted
+    draft_profile(&c, &r.base, "Single", "o/shared/main/draft-single.gguf").await;
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 1);
+    r.h.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn autoload_refuses_a_split_draft_whose_second_part_was_replaced() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp)).await;
+    let c = client();
+    put_model(t.path(), "o/shared/main/draft-00001-of-00002.gguf");
+    put_model(t.path(), "o/shared/main/draft-00002-of-00002.gguf");
+    let second = t.path().join("lib").join("models").join("o").join("shared").join("main").join("draft-00002-of-00002.gguf");
+    draft_profile(&c, &r.base, "Split", "o/shared/main/draft-00001-of-00002.gguf").await;
+    let gate = r.h.gate("autoload.estimated");
+    let url = format!("{}/v1/chat/completions", r.base);
+    let body = chat("alpha");
+    let request = tokio::spawn(async move { c.post(url).json(&body).send().await.unwrap().json::<Value>().await.unwrap() });
+    gate.reached().await;
+    // the second part was replaced under the same name: the estimate sized the old one, the launch would load the new
+    let replacement = second.with_extension("gguf.new");
+    std::fs::write(&replacement, big_gguf()).unwrap();
+    std::fs::rename(&replacement, &second).unwrap();
+    gate.open();
+    let v = request.await.unwrap();
+    assert_eq!(v["error"]["type"], "plan_input_changed", "{v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 0, "the replaced part was loaded on the estimate of the old one");
+    assert!(r.h.running().is_none());
+    assert!(r.h.supervisor.status().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_model_keeps_every_part_of_its_draft_model_locked() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp)).await;
+    let c = client();
+    put_model(t.path(), "o/shared/main/draft-00001-of-00002.gguf");
+    put_model(t.path(), "o/shared/main/draft-00002-of-00002.gguf");
+    let second = t.path().join("lib").join("models").join("o").join("shared").join("main").join("draft-00002-of-00002.gguf");
+    draft_profile(&c, &r.base, "Split", "o/shared/main/draft-00001-of-00002.gguf").await;
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(r.h.running().is_some());
+    // every part is held with the start's shared locks, not only the one the launch names with -md
+    assert!(
+        plinth_engines::mtp::maintenance_lock(&second).is_err(),
+        "a maintenance lock was taken on a draft part a running engine holds"
+    );
+    r.h.stop().await.unwrap();
+    assert!(plinth_engines::mtp::maintenance_lock(&second).is_ok(), "the draft part stayed locked after the engine exited");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_draft_with_a_missing_part_is_refused_before_it_is_estimated() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::LlamaCpp)).await;
+    let c = client();
+    // only the first part: its name says there are two, and the engine's loader would fail after the estimate had passed
+    put_model(t.path(), "o/shared/main/draft-00001-of-00002.gguf");
+    draft_profile(&c, &r.base, "Split", "o/shared/main/draft-00001-of-00002.gguf").await;
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (422, Some("model_unreadable")), "{v}");
+    let message = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("draft model"), "the message names the draft model: {v}");
+    assert!(message.contains("cannot be found"), "the message names the missing part: {v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 0);
+    assert!(r.h.running().is_none() && r.h.supervisor.status().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_input_the_engine_does_not_read_blocks_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    // the fake engine presents itself as Strata, which takes no vision projector at all
+    let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::Strata)).await;
+    let c = client();
+    allow(&c, &r.base, ALPHA).await;
+    let model_path = t.path().join("lib").join("models").join(ALPHA.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let mmproj = model_path.with_file_name("mmproj-alpha.gguf");
+    std::fs::write(&mmproj, tiny_gguf()).unwrap();
+    let gate = r.h.gate("autoload.estimated");
+    let url = format!("{}/v1/chat/completions", r.base);
+    let body = chat("alpha");
+    let request = tokio::spawn(async move { c.post(url).json(&body).send().await.unwrap().json::<Value>().await.unwrap() });
+    gate.reached().await;
+    // a projector next to the model is replaced between the estimate and the Host's locks: Strata never reads it, so the start goes
+    // ahead and the file was never part of the resolved set - a llama.cpp start of the same files is refused (the test above)
+    let replacement = model_path.with_file_name("mmproj-alpha.new.gguf");
+    std::fs::write(&replacement, big_gguf()).unwrap();
+    std::fs::rename(&replacement, &mmproj).unwrap();
+    gate.open();
+    let v = request.await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "Hello from fake-engine", "{v}");
+    assert_eq!(r.h.running().unwrap().engine, EngineId::Strata);
+    assert_eq!(r.loads.load(Ordering::SeqCst), 1);
+    assert!(plinth_engines::mtp::maintenance_lock(&mmproj).is_ok(), "a projector the engine does not read was locked");
+    r.h.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1367,7 +1367,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     };
     // One resolved set for the estimate, the plan and the launch: the Host locks these files and checks their identities, and the plan
     // uses the projector and draft model it names - nothing pairs a projector again after this point.
-    let estimates = plinth_engines::host::ResolvedInputs::resolve_with(&model, &opts, model_files)?;
+    let estimates = plinth_engines::host::ResolvedInputs::resolve_with(&model, &opts, adapter.side_inputs(), model_files)?;
     Ok(Prepared { adapter: ad, model, opts, preset, hw, hw_preview, warnings, would_import, notices, order, explicit: explicit.is_some(), estimates })
 }
 
