@@ -263,8 +263,8 @@ These hold for every command and cannot be switched off from the command line.
 - **Downloads are verified** by SHA-256 and resumable; a bad file is quarantined, not used.
 - **Local only.** `status`, `stop` and `bench run` accept only a clean address of this PC: `http://` and `127.0.0.1`, `::1` or
   `localhost`, a port, nothing else. A user name or password, a path other than `/`, a query or a fragment is refused with a
-  message that names the wrong part and does not repeat what you typed (it may hold a secret). The management key
-  (`--key` or `PLINTH_MANAGEMENT_KEY`) is sent only to such an address, and only after the gateway there has proved that it knows the local management token (reads such as `status --key` included; without `--key` a read is a plain request). The local management token is not sent at all. No redirect is followed and no proxy is used: a gateway does not redirect, so a redirect is treated as "not Plinth". A device on the network
+  message that names the wrong part and does not repeat what you typed (it may hold a secret). `--key` and
+   `PLINTH_MANAGEMENT_KEY` are accepted by `status`, `stop` and `bench run` and **ignored**: these commands only talk to this PC, where they prove themselves with the local management token and send no key (a relay in the middle would read it). The keys are for other devices. The local management token is not sent either. No redirect is followed and no proxy is used: a gateway does not redirect, so a redirect is treated as "not Plinth". A device on the network
   cannot call `POST /plinth/v1/shutdown`: management routes answer 403 to non-loopback peers, and the shutdown route refuses
   remote entries on its own.
 - **Changing anything through the management API needs a proof of the local management token.** Every management request that
@@ -293,8 +293,10 @@ every request that changes something.
   (`POST`, `PUT`, `PATCH`, `DELETE`), including `shutdown` and `stop`. A gateway that has no token (Credential Manager could
   not give one) answers `503` there and still serves models and reads. Reads (`GET /plinth/v1/status`, `/models`, `/metrics`
   ...) stay open on loopback and do not show the token, a key or a path beyond what they showed before.
-- **Remote mode keeps its own rules.** The access key and the management key work as before for other devices and, while remote
-  access is on, for this PC; from this PC a state-changing call needs the key and the token. Other devices never need the token.
+- **Remote mode keeps its own rules for other devices.** The access key and the management key work as before for other devices
+  (and for a script on this PC that sends one). From this PC a request with a valid proof needs no key, also with remote access,
+  remote management and no loopback exemption: `status`, `stop`, `bench run` and the app send the proof and no key. A state-changing
+  call from this PC still needs the proof, a key does not replace it. Other devices never need or can use the proof.
 - **Browsers.** A web page may call the management API only when its origin is the app's own (`http://tauri.localhost`,
   `https://tauri.localhost`, `tauri://localhost`). A page on another localhost port (`http://localhost:5173`, a dev server, a
   chat web UI) gets `403 origin_not_allowed` on every management route, token or not. The inference routes (`/v1/...`) keep
@@ -311,8 +313,9 @@ every request that changes something.
   `x-plinth-local-proof: <server_nonce>.<client_proof>`, where
   `client_proof = HMAC-SHA256(token, "plinth-client-v1" | server_nonce | client_nonce | METHOD | path?query | SHA-256(body))`.
   The path and query that are signed are the ones the HTTP client puts on the wire (a space or a non-ASCII character in the query
-  is percent-encoded first). A read that carries the management key runs steps (1) and (2) only, then sends the request with the
-  key; if no token exists yet for this Windows user, such a command fails with `local_token_required` instead of sending the key.
+  is percent-encoded first). Reads carry a proof as well (an empty body); `status` without a token on this PC (the app never ran as you) is a plain request,
+  which a gateway that is not in remote mode answers as well. The gateway admits a request from this PC with a valid proof
+  **before** it looks for a key.
   (4) The gateway recomputes it, compares in constant time and uses the nonce up (also when the proof is wrong), so a replay, an
   expired nonce, or a proof reused for another method, path, query or body gets `401`. All values are base64url without padding.
 - **Never printed.** Not by the CLI (not with `--json`, not in errors), not in the access log, not in diagnostics bundles (the

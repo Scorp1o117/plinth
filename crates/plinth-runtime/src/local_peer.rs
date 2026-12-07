@@ -18,7 +18,12 @@
 //! ```
 //!
 //! All values are base64url without padding. HMAC is HMAC-SHA-256 (RFC 2104) and is compared in constant time. A challenge
-//! request carries no credentials at all (not even a management key), so nothing secret reaches an unverified listener.
+//! request carries no credentials at all, so nothing secret reaches an unverified listener.
+//!
+//! The proof also **replaces every key on this PC**: a request from this PC with a valid proof is admitted by the gateway without
+//! the remote access key or the management key, whatever the remote settings are. The built-in clients therefore never send a
+//! key to a local address, and a program that sits in the middle and passes the challenge through finds none to read. The keys are
+//! for other devices only.
 //!
 //! Limits: the proof does not encrypt anything. A program that sits between the client and a real gateway can still read the
 //! traffic and pass on the one request the user made, once. It cannot make another request and it never learns the token.
@@ -290,13 +295,6 @@ async fn challenge(client: &reqwest::Client, origin: &str, token: &LocalToken) -
     Ok((cn, sn))
 }
 
-/// Makes the program at `origin` prove that it knows `token`, and nothing more. For a request that carries a secret of its own
-/// (the management key) but needs no proof from the caller, such as a read: run this first, and send the request only when it
-/// returns `Ok`.
-pub async fn verify(client: &reqwest::Client, origin: &str, token: &LocalToken) -> Result<(), PeerError> {
-    challenge(client, origin, token).await.map(|_| ())
-}
-
 /// The URL as the HTTP client will put it on the wire, and its path and query as the gateway will read them. The proof signs
 /// these, not the text the caller wrote: the URL parser percent-encodes a space or a non-ASCII character in the query, and
 /// resolves `..` in the path.
@@ -316,10 +314,12 @@ pub async fn prove(client: &reqwest::Client, origin: &str, token: &LocalToken, m
     Ok(format!("{}.{}", base64url(&sn), base64url(&client_proof(token, &sn, &cn, method, target, body))))
 }
 
-/// Sends a request that changes something to the gateway at `origin`: first the challenge, then the request with its proof.
+/// Sends a request to the gateway at `origin`: first the challenge, then the request with its proof (a write, a read with an
+/// empty `body`, or an inference request). **No key goes with it**: the gateway admits a valid proof from this PC without the
+/// remote access key or management key, so the built-in clients never send a key to a local address.
 /// `body` is sent as JSON (the bytes the proof covers are the bytes sent), and the proof covers the path and query as they go
-/// on the wire ([`wire_target`]). `decorate` adds what else the request carries (a management key); it is called only after
-/// the gateway has proved itself, so no secret goes to an unverified program.
+/// on the wire ([`wire_target`]). `decorate` adds what else the request needs (a timeout, say). It must not add a key: a
+/// relay that passes the challenge through would read it.
 pub async fn send_signed(
     client: &reqwest::Client,
     origin: &str,
@@ -340,25 +340,6 @@ pub async fn send_signed(
         rb = rb.header(reqwest::header::CONTENT_TYPE, "application/json").body(bytes);
     }
     Ok(decorate(rb).send().await?)
-}
-
-/// Sends a read to the gateway at `origin`. Without `key` it is a plain request. With one, the gateway has to prove that it
-/// knows `token` first (see [`verify`]) and only then gets the request with the key, so the key never goes to an unverified
-/// program. `target` is the path and query.
-pub async fn send_read(client: &reqwest::Client, origin: &str, token: Option<&LocalToken>, target: &str, key: Option<&str>, timeout: Option<Duration>) -> Result<reqwest::Response, PeerError> {
-    let (url, _) = wire_target(origin, target)?;
-    let mut rb = client.get(url);
-    if let Some(t) = timeout {
-        rb = rb.timeout(t);
-    }
-    let Some(key) = key else {
-        return Ok(rb.send().await?);
-    };
-    let Some(token) = token else {
-        return Err(PeerError::Local("there is no local management token for this Windows user yet, so the gateway cannot be told from another program: start Plinth (the app, or `plinth serve`) once as this user".into()));
-    };
-    verify(client, origin, token).await?;
-    Ok(rb.bearer_auth(key).send().await?)
 }
 
 #[cfg(test)]

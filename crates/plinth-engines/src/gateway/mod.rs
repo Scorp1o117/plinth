@@ -916,8 +916,43 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
         };
     }
 
+    // body size, before anything is read
+    let declared = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    let limit = if class == RouteClass::Management { MAX_MANAGEMENT_BODY } else { sec.max_body_bytes };
+    if declared.is_some_and(|n| n > limit as u64) {
+        return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", &mut g);
+    }
+    let mut body = req.into_body();
+
+    // A request from this PC that proves it knows the Windows user's local management token (header `x-plinth-local-proof`,
+    // answered from a challenge, single use, bound to method, path, query and body) needs no key, whatever the remote settings
+    // are: the built-in clients (the command line and the app) never send a key to a local address, so a program in between
+    // cannot read one. It is checked before any key rule. A proof that does not hold is refused, not passed on to the key rules.
+    // Other devices cannot use it; they have their keys.
+    let host_is_local = headers.get(header::HOST).and_then(|h| h.to_str().ok()).map(is_local_host).unwrap_or(false);
+    if method != Method::OPTIONS && from_this_pc && host_is_local {
+        if let Some(proof) = headers.get(plinth_runtime::local_peer::PROOF_HEADER).and_then(|v| v.to_str().ok()) {
+            let Some(token) = st.local_token.read().unwrap().clone() else {
+                g.entry.auth = Some("denied");
+                return openai_error(503, Coded::new(Code::NotImplementedHere).with("what", "proofs of the local management token (this program has no local management token)"), "this program has no local management token", "not_implemented", &mut g);
+            };
+            // the proof covers the body, so it is read here and handed on
+            let bytes = match axum::body::to_bytes(body, limit).await {
+                Ok(b) => b,
+                Err(_) => return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", &mut g),
+            };
+            if let Err(why) = st.challenges.check(&token, Some(proof), method.as_str(), &format!("{path}{query}"), &bytes, Instant::now()) {
+                g.entry.auth = Some("failed");
+                return openai_error(401, Coded::new(Code::LocalTokenRequired), &format!("this request needs proof that it comes from the Windows user who runs Plinth ({}); use the Plinth app or the plinth command of that user", why.reason()), "unauthorized", &mut g);
+            }
+            body = Body::from(bytes);
+            g.entry.auth = Some(security::Auth::LocalProof.as_str());
+            admitted = Some(security::Auth::LocalProof);
+        }
+    }
+
     // access control (a CORS preflight carries no credentials and gets no data)
-    if method != Method::OPTIONS {
+    if method != Method::OPTIONS && admitted.is_none() {
         match security::decide(&sec, &st.limiter, peer.ip(), class, &headers, Instant::now()) {
             Decision::Allow(a) => {
                 g.entry.auth = Some(a.as_str());
@@ -948,34 +983,16 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
             }
         }
     }
-    // body size, before anything is read
-    let declared = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    let limit = if class == RouteClass::Management { MAX_MANAGEMENT_BODY } else { sec.max_body_bytes };
-    if declared.is_some_and(|n| n > limit as u64) {
-        return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", &mut g);
-    }
-
-    // Anything that changes something through the management API needs proof that the caller knows the Windows user's local
-    // management token, from this PC too: any program on the PC can reach 127.0.0.1, only this user's programs can read the
-    // token. The proof answers a challenge, is bound to this method, path and body, and works once; the token itself is never
-    // sent. Another device uses the management key (checked above) and needs no proof. Reading status stays open on this PC.
-    let mut body = req.into_body();
-    if method != Method::OPTIONS && class == RouteClass::Management && from_this_pc && changes_state(&method) {
-        let Some(token) = st.local_token.read().unwrap().clone() else {
+    // Anything that changes something through the management API needs the proof above from this PC too (any program on
+    // the PC can reach 127.0.0.1, only this user's programs can read the token); a key is not a substitute. Another device
+    // uses the management key (checked above) and needs no proof. Reading status stays open on this PC.
+    if method != Method::OPTIONS && class == RouteClass::Management && from_this_pc && changes_state(&method) && admitted != Some(security::Auth::LocalProof) {
+        if st.local_token.read().unwrap().is_none() {
             g.entry.auth = Some("denied");
             return openai_error(503, Coded::new(Code::NotImplementedHere).with("what", "changing anything through the management API (this program has no local management token)"), "changing anything through the management API is not available: this program has no local management token", "not_implemented", &mut g);
-        };
-        // the proof covers the body, so it is read here and handed on
-        let bytes = match axum::body::to_bytes(body, limit).await {
-            Ok(b) => b,
-            Err(_) => return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", &mut g),
-        };
-        let proof = headers.get(plinth_runtime::local_peer::PROOF_HEADER).and_then(|v| v.to_str().ok());
-        if let Err(why) = st.challenges.check(&token, proof, method.as_str(), &format!("{path}{query}"), &bytes, Instant::now()) {
-            g.entry.auth = Some("failed");
-            return openai_error(401, Coded::new(Code::LocalTokenRequired), &format!("this request changes something and needs proof that it comes from the Windows user who runs Plinth ({}); use the Plinth app or the plinth command of that user", why.reason()), "unauthorized", &mut g);
         }
-        body = Body::from(bytes);
+        g.entry.auth = Some("failed");
+        return openai_error(401, Coded::new(Code::LocalTokenRequired), &format!("this request changes something and needs proof that it comes from the Windows user who runs Plinth ({}); use the Plinth app or the plinth command of that user", plinth_runtime::local_peer::Reject::Missing.reason()), "unauthorized", &mut g);
     }
 
     let mut resp = route(&st, g, method, &path, &query, &headers, body, limit, admitted).await;

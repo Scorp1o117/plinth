@@ -31,18 +31,21 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
         "chat_template_kwargs": { "enable_thinking": false },
     });
     let started = Instant::now();
-    // With remote access on, the gateway wants the access key from this PC too.
-    let mut rq = app.http.post(&url).json(&body);
-    {
-        let s = app.settings();
-        if s.remote.enabled && !s.remote.loopback_exempt {
-            if let Some(k) = &s.remote.access_key {
-                rq = rq.bearer_auth(k);
-            }
-        }
-    }
-    let resp = match rq.send().await {
+    // The request proves that it comes from this Windows user (the gateway proves the same first) and carries no access key: the
+    // gateway admits a valid proof from this PC without one, so a program in the middle finds no key to read. The reply is
+    // streamed as before. Without a token (Credential Manager gave none) it goes out plain, which a gateway that is not in remote
+    // mode answers as well; the key is never sent.
+    let origin = format!("http://{addr}");
+    let sent = match super::hub::local_token() {
+        Some(token) => plinth_runtime::local_peer::send_signed(&app.http, &origin, &token, reqwest::Method::POST, "/v1/chat/completions", Some(&body), |rq| rq).await,
+        None => app.http.post(&url).json(&body).send().await.map_err(plinth_runtime::local_peer::PeerError::Transport),
+    };
+    let resp = match sent {
         Ok(r) => r,
+        Err(plinth_runtime::local_peer::PeerError::Unverified(why)) => {
+            app.log(&h, "error", "gateway", format!("The chat request was not sent: the program at the gateway address did not prove that it is Plinth ({why})"));
+            return done_err(&h, &id, ui(Code::LocalPeerUnverified, &[], &[OPEN_LOGS, RETRY]));
+        }
         Err(e) => {
             app.log(&h, "error", "gateway", format!("The chat request failed: {e}"));
             return done_err(&h, &id, ui(Code::ChatGatewayDown, &[], &[OPEN_LOGS, RETRY]));

@@ -635,6 +635,73 @@ fn serve_with_no_flags_listens_on_the_apps_port_and_uses_its_library() {
     let _ = child.wait();
 }
 
+/// A relay between the command line and a gateway that records what the command line sent: the stand-in for a program that
+/// passes the challenge through and reads the rest.
+fn recording_relay(to: u16) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    use std::io::Write;
+    let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<u8>>> = Default::default();
+    let s2 = seen.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut client, _)) = l.accept() {
+            let Ok(mut server) = std::net::TcpStream::connect(("127.0.0.1", to)) else { continue };
+            let (mut c2, mut s_down) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            let s3 = s2.clone();
+            std::thread::spawn(move || {
+                let mut b = [0u8; 4096];
+                while let Ok(n) = client.read(&mut b) {
+                    if n == 0 || server.write_all(&b[..n]).is_err() {
+                        break;
+                    }
+                    s3.lock().unwrap().extend_from_slice(&b[..n]);
+                }
+                let _ = server.shutdown(std::net::Shutdown::Both);
+            });
+            std::thread::spawn(move || {
+                let mut b = [0u8; 4096];
+                while let Ok(n) = s_down.read(&mut b) {
+                    if n == 0 || c2.write_all(&b[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = c2.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// `--key` is accepted and never sent: through a relay, `status`, `bench run` and `stop` work against a real gateway and the
+/// relay sees neither the key nor the token, only proofs.
+#[test]
+fn no_key_and_no_token_goes_to_a_local_gateway_through_a_relay() {
+    let data = scratch("relay-data");
+    let port = free_port();
+    app_settings(&data, Some(&scratch("relay-lib")), Some(port));
+    let mut c = command(&["serve", "--json"]);
+    c.env("PLINTH_DATA_DIR", &data).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = c.spawn().expect("start plinth serve");
+    ready_event(&mut child);
+    let token = fixture_token();
+    let (via, recorded) = recording_relay(port);
+    let url = format!("http://127.0.0.1:{via}");
+    let o = finish(command(&["status", "--json", "--url", &url, "--key", "hunter2-management-key"]).env("PLINTH_DATA_DIR", &data));
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.json()["running"], true);
+    let o = finish(command(&["stop", "--json", "--url", &url, "--key", "hunter2-management-key"]).env("PLINTH_DATA_DIR", &data));
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let text = String::from_utf8_lossy(&recorded.lock().unwrap()).into_owned();
+    let lower = text.to_ascii_lowercase();
+    assert!(lower.contains("x-plinth-local-proof:") && text.contains("POST /plinth/v1/shutdown"), "the relay saw the requests: {text}");
+    assert!(!text.contains(token.expose()) && !lower.contains("hunter2") && !lower.contains("authorization") && !lower.contains("bearer"), "a secret went over the wire: {text}");
+    let t = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(t.elapsed() < Duration::from_secs(30), "serve did not end after `plinth stop`");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn hub_starters_wraps_the_picks_in_an_object() {    let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plinth-hub/data/catalog.json");
     let o = jplinth(&["hub", "starters", s(&catalog), "--vram-gib", "16", "--ram-gib", "32", "--cc", "8.9"]);
