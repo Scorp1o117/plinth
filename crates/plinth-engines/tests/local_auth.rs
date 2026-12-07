@@ -240,6 +240,52 @@ async fn the_challenge_is_answered_without_credentials_and_shows_no_token() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_carries_the_management_key_goes_out_only_after_the_gateway_proved_itself() {
+    let sec = SecurityConfig { management_remote: true, management_key: Some(MKEY.into()), ..SecurityConfig::remote_with_key(KEY) };
+    let r = rig(sec, Some(local_token())).await;
+    let tok = local_token();
+    // the real gateway: the key is accepted
+    let resp = local_peer::send_read(&strict(), &r.base, Some(&tok), "/plinth/v1/status", Some(MKEY), None).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    // without a key it is a plain request (here the gateway wants one)
+    let resp = local_peer::send_read(&strict(), &r.base, None, "/plinth/v1/status", None, None).await.unwrap();
+    assert_eq!(resp.status(), 401);
+    // a key and no token to check the gateway with: nothing is sent at all
+    let (origin, seen) = fake_listener(|_| http_json("200 OK", "{}")).await;
+    let e = local_peer::send_read(&strict(), &origin, None, "/plinth/v1/status", Some(MKEY), None).await.unwrap_err();
+    assert!(matches!(e, PeerError::Local(_)), "{e}");
+    assert!(seen.lock().unwrap().is_empty());
+    // another program on the port: only the challenge reaches it, never the key
+    let wrong = http_json("200 OK", &json!({"server_nonce": base64url_of(&[1u8; 32]), "server_proof": base64url_of(&[2u8; 32]), "expires_in": 30}).to_string());
+    let (origin, seen) = fake_listener(move |_| wrong.clone()).await;
+    let e = local_peer::send_read(&strict(), &origin, Some(&tok), "/plinth/v1/status", Some(MKEY), None).await.unwrap_err();
+    assert!(matches!(e, PeerError::Unverified(_)), "{e}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].starts_with("GET /plinth/v1/auth/challenge?c="), "{}", seen[0]);
+    let all = seen.join("\n").to_ascii_lowercase();
+    assert!(!all.contains("authorization") && !all.contains(&MKEY.to_ascii_lowercase()), "{all}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_proof_covers_the_query_as_it_goes_on_the_wire() {
+    let r = rig(SecurityConfig::default(), Some(local_token())).await;
+    // a space and a non-ASCII character: the URL parser encodes them, and the proof is made over the encoded text
+    for target in ["/plinth/v1/autoload?note=a b&x=\u{e9}", "/plinth/v1/autoload?name=\u{4e2d}\u{6587}%20x", "/plinth/v1/x/../autoload?a=1"] {
+        let resp = local_peer::send_signed(&strict(), &r.base, &local_token(), reqwest::Method::POST, target, Some(&json!({})), |rb| rb).await.unwrap();
+        assert_eq!(resp.status(), 200, "{target}: {}", resp.text().await.unwrap());
+    }
+    // the text as typed is not what is sent: a proof over it is refused
+    let typed = "/plinth/v1/autoload?note=a b";
+    let proof = proof_for(&r.base, "POST", typed, b"{}").await;
+    let (url, wire) = local_peer::wire_target(&r.base, typed).unwrap();
+    assert_ne!(wire, typed);
+    let resp = bare().post(url).header(PROOF_HEADER, proof).header("content-type", "application/json").body("{}").send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_gateway_that_does_not_know_the_token_is_not_trusted_and_gets_nothing() {
     // another token: the gateway of someone else, or a program that took the port
     let other = plinth_runtime::local_token::LocalToken::parse("another-local-token-0123456789-abcdefghijklmnopq").unwrap();

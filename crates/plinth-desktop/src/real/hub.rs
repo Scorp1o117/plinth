@@ -94,11 +94,9 @@ pub async fn hub_call(app: A<'_>, req: HubReq) -> R<Value> {
     if addr.is_empty() || app.gateway_error.lock().unwrap().is_some() {
         return Err(super::errors::err(Code::GatewayNotOpen, &[]));
     }
-    let mut url = format!("http://{addr}/plinth/v1{}", req.path);
-    if !req.query.is_empty() {
-        url.push('?');
-        url.push_str(&req.query);
-    }
+    // The path and query as the gateway will read them: they are signed (a POST) as they go on the wire, see `local_peer::wire_target`.
+    let target = format!("/plinth/v1{}{}", req.path, if req.query.is_empty() { String::new() } else { format!("?{}", req.query) });
+    let origin = format!("http://{addr}");
     let key = local_key(&app.settings());
     let sent = if method == "POST" {
         // POST changes something: the gateway has to prove that it knows the local token first, then the request carries a
@@ -106,9 +104,8 @@ pub async fn hub_call(app: A<'_>, req: HubReq) -> R<Value> {
         let Some(token) = local_token() else {
             return Err(super::errors::err(Code::LocalTokenRequired, &[]));
         };
-        let target = format!("/plinth/v1{}{}", req.path, if req.query.is_empty() { String::new() } else { format!("?{}", req.query) });
         let body = req.body.unwrap_or_else(|| json!({}));
-        plinth_runtime::local_peer::send_signed(&app.http, &format!("http://{addr}"), &token, reqwest::Method::POST, &target, Some(&body), |rq| {
+        plinth_runtime::local_peer::send_signed(&app.http, &origin, &token, reqwest::Method::POST, &target, Some(&body), |rq| {
             let rq = rq.timeout(Duration::from_secs(40));
             match &key {
                 Some(k) => rq.bearer_auth(k),
@@ -117,17 +114,16 @@ pub async fn hub_call(app: A<'_>, req: HubReq) -> R<Value> {
         })
         .await
     } else {
-        let mut rq = app.http.get(&url).timeout(Duration::from_secs(40));
-        if let Some(k) = &key {
-            rq = rq.bearer_auth(k);
-        }
-        rq.send().await.map_err(plinth_runtime::local_peer::PeerError::Transport)
+        // A read without a key is a plain request. A read that carries the key is sent only after the gateway proved that it
+        // knows the local token: the key is a secret too, and another program may have taken the port.
+        plinth_runtime::local_peer::send_read(&app.http, &origin, local_token().as_ref(), &target, key.as_deref(), Some(Duration::from_secs(40))).await
     };
     let resp = match sent {
         Ok(r) => r,
         // the gateway refused the challenge itself (a key is needed, too many attempts): an answer, like any refusal
         Err(plinth_runtime::local_peer::PeerError::Refused { status, body }) => return Ok(json!({ "status": status, "body": body })),
         Err(plinth_runtime::local_peer::PeerError::Unverified(_)) => return Err(super::errors::err(Code::LocalPeerUnverified, &[])),
+        Err(plinth_runtime::local_peer::PeerError::Local(_)) => return Err(super::errors::err(Code::LocalTokenRequired, &[])),
         Err(e) => return Err(super::errors::err(Code::GatewayUnreachable, &[("detail", json!(e.to_string()))])),
     };
     let status = resp.status().as_u16();

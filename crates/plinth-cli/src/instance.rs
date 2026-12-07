@@ -125,6 +125,23 @@ pub fn peer_error(e: plinth_runtime::local_peer::PeerError) -> Box<dyn std::erro
     }
 }
 
+/// A read of the gateway at `base` (a cleaned [`local_base`]), `target` being the path and query. Without `key` it is a plain
+/// request. A request that carries the management key goes out only after the gateway has proved that it knows the local
+/// management token of this Windows user (see [`plinth_runtime::local_peer::verify`]): the key is a secret too, and another
+/// program may have taken the port. If the program cannot prove it, nothing else is sent to it.
+pub async fn read(c: &reqwest::Client, base: &str, target: &str, key: Option<&str>) -> Result<reqwest::Response, plinth_runtime::local_peer::PeerError> {
+    use plinth_runtime::local_peer::{self, PeerError};
+    let token = if key.is_some() {
+        match plinth_runtime::local_token::read_for_user() {
+            Ok(t) => t,
+            Err(e) => return Err(PeerError::Local(format!("the local management token cannot be read from Windows Credential Manager: {e}"))),
+        }
+    } else {
+        None
+    };
+    local_peer::send_read(c, base, token.as_ref(), target, key, None).await
+}
+
 /// The token for a gateway this process hosts: read, or created on the first start. When it cannot be had, the gateway still
 /// serves models and answers reads, but everything that changes something through the management API (`plinth stop`
 /// included) is off for this run. The cause is a note on stderr, not the token.
@@ -146,13 +163,9 @@ pub fn status(a: StatusArgs) -> Res<u8> {
     let base = local_base(&a.url.clone().unwrap_or_else(plinth_runtime::settings::default_gateway_url))?;
     runtime()?.block_on(async move {
         let c = client(Duration::from_secs(10))?;
-        let mut rb = c.get(format!("{base}/plinth/v1/status"));
-        if let Some(k) = &a.key {
-            rb = rb.bearer_auth(k);
-        }
-        let r = match rb.send().await {
+        let r = match read(&c, &base, "/plinth/v1/status", a.key.as_deref()).await {
             Ok(r) => r,
-            Err(e) if is_down(&e) => {
+            Err(plinth_runtime::local_peer::PeerError::Transport(e)) if is_down(&e) => {
                 if out::json() {
                     out::print_json(json!({ "running": false, "url": base, "reason": e.to_string() }))?;
                 } else {
@@ -160,7 +173,7 @@ pub fn status(a: StatusArgs) -> Res<u8> {
                 }
                 return Ok(exit::MISSING);
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(peer_error(e)),
         };
         let code = r.status();
         let body: Value = r.json().await.unwrap_or(Value::Null);

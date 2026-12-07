@@ -412,7 +412,7 @@ fn a_listener_that_cannot_prove_it_knows_the_token_gets_the_challenge_and_nothin
     let token = fixture_token();
     let nonce = |b: u8| plinth_runtime::settings::base64url(&[b; 32]);
     let wrong = json_reply("200 OK", &serde_json::json!({"server_nonce": nonce(1), "server_proof": nonce(2), "expires_in": 30}).to_string());
-    for cmd in [vec!["stop"], vec!["stop", "--model-only"], vec!["bench", "run"]] {
+    for cmd in [vec!["status"], vec!["stop"], vec!["stop", "--model-only"], vec!["bench", "run"]] {
         let wrong = wrong.clone();
         let (port, seen) = capture_listener(move |_| wrong.clone());
         let url = format!("http://127.0.0.1:{port}");

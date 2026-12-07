@@ -264,7 +264,7 @@ These hold for every command and cannot be switched off from the command line.
 - **Local only.** `status`, `stop` and `bench run` accept only a clean address of this PC: `http://` and `127.0.0.1`, `::1` or
   `localhost`, a port, nothing else. A user name or password, a path other than `/`, a query or a fragment is refused with a
   message that names the wrong part and does not repeat what you typed (it may hold a secret). The management key
-  (`--key` or `PLINTH_MANAGEMENT_KEY`) is sent only to such an address, and the local management token is not sent at all. No redirect is followed and no proxy is used: a gateway does not redirect, so a redirect is treated as "not Plinth". A device on the network
+  (`--key` or `PLINTH_MANAGEMENT_KEY`) is sent only to such an address, and only after the gateway there has proved that it knows the local management token (reads such as `status --key` included; without `--key` a read is a plain request). The local management token is not sent at all. No redirect is followed and no proxy is used: a gateway does not redirect, so a redirect is treated as "not Plinth". A device on the network
   cannot call `POST /plinth/v1/shutdown`: management routes answer 403 to non-loopback peers, and the shutdown route refuses
   remote entries on its own.
 - **Changing anything through the management API needs a proof of the local management token.** Every management request that
@@ -310,6 +310,9 @@ every request that changes something.
   constant time; if it is wrong, nothing else is sent. (3) The client sends the request with the header
   `x-plinth-local-proof: <server_nonce>.<client_proof>`, where
   `client_proof = HMAC-SHA256(token, "plinth-client-v1" | server_nonce | client_nonce | METHOD | path?query | SHA-256(body))`.
+  The path and query that are signed are the ones the HTTP client puts on the wire (a space or a non-ASCII character in the query
+  is percent-encoded first). A read that carries the management key runs steps (1) and (2) only, then sends the request with the
+  key; if no token exists yet for this Windows user, such a command fails with `local_token_required` instead of sending the key.
   (4) The gateway recomputes it, compares in constant time and uses the nonce up (also when the proof is wrong), so a replay, an
   expired nonce, or a proof reused for another method, path, query or body gets `401`. All values are base64url without padding.
 - **Never printed.** Not by the CLI (not with `--json`, not in errors), not in the access log, not in diagnostics bundles (the

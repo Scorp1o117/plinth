@@ -564,12 +564,7 @@ async fn bench_run(url: Option<String>, key: Option<String>) -> Res<u8> {
     let url = crate::instance::local_base(&url.unwrap_or_else(plinth_runtime::settings::default_gateway_url))?;
     let as_json = out::json();
     let c = crate::instance::client(Duration::from_secs(30))?;
-    let base = format!("{url}/plinth/v1");
-    // reads need no proof; the start and the cancel change something and carry one (the token itself is never sent)
-    let auth = |b: reqwest::RequestBuilder| match &key {
-        Some(k) => b.bearer_auth(k),
-        None => b,
-    };
+    // the start and the cancel change something and carry a proof (the token itself is never sent); a read that carries the key is sent only after the gateway has proved itself
     let empty = json!({});
     let write = |route: &str| crate::instance::send_signed(&c, &url, reqwest::Method::POST, format!("/plinth/v1/{route}"), Some(&empty), key.as_deref());
     let r = write("bench").await.map_err(crate::instance::peer_error)?;
@@ -595,7 +590,7 @@ async fn bench_run(url: Option<String>, key: Option<String>) -> Res<u8> {
             }
             _ = tokio::time::sleep(Duration::from_millis(700)) => {}
         }
-        let st: Value = auth(c.get(format!("{base}/bench"))).send().await?.json().await?;
+        let st: Value = crate::instance::read(&c, &url, "/plinth/v1/bench", key.as_deref()).await.map_err(crate::instance::peer_error)?.json().await?;
         if st.get("running").and_then(Value::as_bool).unwrap_or(false) {
             let step = st.pointer("/progress/step").and_then(Value::as_str).unwrap_or("").to_string();
             if step != last_step {

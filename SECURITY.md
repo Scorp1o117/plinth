@@ -47,7 +47,8 @@ that proof first. If it is wrong, it stops, sends nothing else (no key, no body)
 else is listening on that port. Only then does the request go out, with `x-plinth-local-proof` =
 `<server nonce>.<HMAC-SHA256(token, "plinth-client-v1" | server nonce | client nonce | METHOD | path?query | SHA-256(body))>`.
 The gateway checks it and uses the nonce up, so a recorded request cannot be replayed, and a proof made for one request is
-useless for any other path, method, query or body. Every client of the management API (the command line and the app) follows
+useless for any other path, method, query or body. The management key is checked the same way: a request that carries it (a read such as `plinth status --key` included) goes out
+only after the gateway has passed the challenge. Every client of the management API (the command line and the app) follows
 no redirects and uses no proxy.
 
 What this does not give you: the proof is not encryption. A program that sits between you and a real gateway can still read

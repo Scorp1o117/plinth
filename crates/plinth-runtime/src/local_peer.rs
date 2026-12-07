@@ -267,9 +267,9 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy()
 }
 
-/// Makes the program at `origin` (`http://127.0.0.1:17870`) prove that it knows `token`, and returns the proof header for the
-/// request `method` `target` with `body`. Nothing secret is sent: the challenge request has no credentials.
-pub async fn prove(client: &reqwest::Client, origin: &str, token: &LocalToken, method: &str, target: &str, body: &[u8]) -> Result<String, PeerError> {
+/// Runs the challenge against the program at `origin` (`http://127.0.0.1:17870`) and checks its proof. Returns the two nonces.
+/// Nothing secret is sent: the challenge request has no credentials.
+async fn challenge(client: &reqwest::Client, origin: &str, token: &LocalToken) -> Result<([u8; 32], [u8; 32]), PeerError> {
     let cn = random_nonce().map_err(PeerError::Local)?;
     let resp = client.get(format!("{origin}{CHALLENGE_PATH}?c={}", base64url(&cn))).timeout(Duration::from_secs(10)).send().await?;
     let status = resp.status();
@@ -287,12 +287,39 @@ pub async fn prove(client: &reqwest::Client, origin: &str, token: &LocalToken, m
     if !ct_eq(&server_proof(token, &cn, &sn), &proof) {
         return Err(PeerError::Unverified("its proof is wrong: it does not know the local management token".into()));
     }
+    Ok((cn, sn))
+}
+
+/// Makes the program at `origin` prove that it knows `token`, and nothing more. For a request that carries a secret of its own
+/// (the management key) but needs no proof from the caller, such as a read: run this first, and send the request only when it
+/// returns `Ok`.
+pub async fn verify(client: &reqwest::Client, origin: &str, token: &LocalToken) -> Result<(), PeerError> {
+    challenge(client, origin, token).await.map(|_| ())
+}
+
+/// The URL as the HTTP client will put it on the wire, and its path and query as the gateway will read them. The proof signs
+/// these, not the text the caller wrote: the URL parser percent-encodes a space or a non-ASCII character in the query, and
+/// resolves `..` in the path.
+pub fn wire_target(origin: &str, target: &str) -> Result<(reqwest::Url, String), PeerError> {
+    let url = reqwest::Url::parse(&format!("{origin}{target}")).map_err(|_| PeerError::Local("the address of the request is not valid".into()))?;
+    let wire = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    };
+    Ok((url, wire))
+}
+
+/// Makes the program at `origin` (`http://127.0.0.1:17870`) prove that it knows `token`, and returns the proof header for the
+/// request `method` `target` (path and query, as [`wire_target`] gives them) with `body`. Nothing secret is sent.
+pub async fn prove(client: &reqwest::Client, origin: &str, token: &LocalToken, method: &str, target: &str, body: &[u8]) -> Result<String, PeerError> {
+    let (cn, sn) = challenge(client, origin, token).await?;
     Ok(format!("{}.{}", base64url(&sn), base64url(&client_proof(token, &sn, &cn, method, target, body))))
 }
 
 /// Sends a request that changes something to the gateway at `origin`: first the challenge, then the request with its proof.
-/// `body` is sent as JSON (the bytes the proof covers are the bytes sent). `decorate` adds what else the request carries (a
-/// management key); it is called only after the gateway has proved itself, so no secret goes to an unverified program.
+/// `body` is sent as JSON (the bytes the proof covers are the bytes sent), and the proof covers the path and query as they go
+/// on the wire ([`wire_target`]). `decorate` adds what else the request carries (a management key); it is called only after
+/// the gateway has proved itself, so no secret goes to an unverified program.
 pub async fn send_signed(
     client: &reqwest::Client,
     origin: &str,
@@ -306,12 +333,32 @@ pub async fn send_signed(
         Some(v) => serde_json::to_vec(v).map_err(|e| PeerError::Local(e.to_string()))?,
         None => Vec::new(),
     };
-    let proof = prove(client, origin, token, method.as_str(), target, &bytes).await?;
-    let mut rb = client.request(method, format!("{origin}{target}")).header(PROOF_HEADER, proof);
+    let (url, wire) = wire_target(origin, target)?;
+    let proof = prove(client, origin, token, method.as_str(), &wire, &bytes).await?;
+    let mut rb = client.request(method, url).header(PROOF_HEADER, proof);
     if body.is_some() {
         rb = rb.header(reqwest::header::CONTENT_TYPE, "application/json").body(bytes);
     }
     Ok(decorate(rb).send().await?)
+}
+
+/// Sends a read to the gateway at `origin`. Without `key` it is a plain request. With one, the gateway has to prove that it
+/// knows `token` first (see [`verify`]) and only then gets the request with the key, so the key never goes to an unverified
+/// program. `target` is the path and query.
+pub async fn send_read(client: &reqwest::Client, origin: &str, token: Option<&LocalToken>, target: &str, key: Option<&str>, timeout: Option<Duration>) -> Result<reqwest::Response, PeerError> {
+    let (url, _) = wire_target(origin, target)?;
+    let mut rb = client.get(url);
+    if let Some(t) = timeout {
+        rb = rb.timeout(t);
+    }
+    let Some(key) = key else {
+        return Ok(rb.send().await?);
+    };
+    let Some(token) = token else {
+        return Err(PeerError::Local("there is no local management token for this Windows user yet, so the gateway cannot be told from another program: start Plinth (the app, or `plinth serve`) once as this user".into()));
+    };
+    verify(client, origin, token).await?;
+    Ok(rb.bearer_auth(key).send().await?)
 }
 
 #[cfg(test)]
@@ -437,5 +484,17 @@ mod tests {
         // expired ones are dropped first
         ch.issue(&token(), &base64url(&[9u8; 32]), now + NONCE_TTL * 2).unwrap();
         assert_eq!(ch.open_count(), 1);
+    }
+
+    #[test]
+    fn the_signed_target_is_the_one_on_the_wire() {
+        let (url, wire) = wire_target("http://127.0.0.1:1", "/plinth/v1/autoload?note=a b&x=\u{e9}").unwrap();
+        assert_eq!(wire, "/plinth/v1/autoload?note=a%20b&x=%C3%A9");
+        assert_eq!(format!("{}?{}", url.path(), url.query().unwrap()), wire);
+        // dot segments are resolved by the parser, so the signed path is the resolved one
+        assert_eq!(wire_target("http://127.0.0.1:1", "/plinth/v1/x/../stop").unwrap().1, "/plinth/v1/stop");
+        // nothing to encode: unchanged; no query: no question mark
+        assert_eq!(wire_target("http://127.0.0.1:1", "/plinth/v1/models?id=a%2Fb").unwrap().1, "/plinth/v1/models?id=a%2Fb");
+        assert_eq!(wire_target("http://127.0.0.1:1", "/plinth/v1/stop").unwrap().1, "/plinth/v1/stop");
     }
 }
