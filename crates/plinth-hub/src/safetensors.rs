@@ -11,8 +11,9 @@ use serde_json::Value;
 
 use crate::error::{HubError, Result};
 
-/// Largest JSON header accepted (real ones are well under 20 MB even for 1000-tensor models).
-pub const MAX_HEADER_JSON: u64 = 100 << 20;
+/// Largest JSON header accepted (real ones are well under 20 MB even for 1000-tensor models). One value with the
+/// remote reader's window cap and the GGUF string cap, so the same file is accepted by every reader.
+pub const MAX_HEADER_JSON: u64 = 256 << 20;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct StTensor {

@@ -61,9 +61,10 @@ impl std::fmt::Debug for SecurityConfig {
 }
 
 impl SecurityConfig {
-    /// Remote mode with these keys and otherwise the safe defaults.
+    /// Remote mode with these keys and otherwise the safe defaults. The body limit is the settings default (64 MiB, so a
+    /// remote client can send the image a local client can); a settings file overrides it.
     pub fn remote_with_key(access_key: impl Into<String>) -> Self {
-        Self { remote: true, access_key: Some(access_key.into()), max_body_bytes: 16 << 20, ..Self::default() }
+        Self { remote: true, access_key: Some(access_key.into()), max_body_bytes: plinth_runtime::settings::DEFAULT_REMOTE_MAX_BODY_MIB as usize * (1 << 20), ..Self::default() }
     }
 
     /// Takes the gateway's security settings from the user's settings. Fails when remote mode is on
@@ -415,7 +416,10 @@ mod tests {
         assert!(SecurityConfig::from_settings(&s.remote).is_err(), "enabled without a key refuses");
         s.enable_remote(None).unwrap();
         let c = SecurityConfig::from_settings(&s.remote).unwrap();
-        assert!(c.remote && c.access_key.is_some() && c.max_body_bytes == 16 << 20);
+        assert!(c.remote && c.access_key.is_some());
+        // Row 73 of the limits audit: a remote client may send the image a local client can (64 MiB, from the settings default).
+        assert_eq!(c.max_body_bytes, plinth_runtime::settings::DEFAULT_REMOTE_MAX_BODY_MIB as usize * (1 << 20));
+        assert_eq!(c.max_body_bytes, 64 << 20);
     }
 
     #[test]

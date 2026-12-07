@@ -26,8 +26,9 @@ use crate::hash::{check_sha256, sha256_file, BUF_SIZE};
 
 pub use index::{BlobEntry, Index, Storage, INDEX_VERSION};
 
-/// Space that must stay free after a fallback copy.
-pub const DEFAULT_COPY_RESERVE: u64 = 1 << 30;
+/// Space that must stay free after a fallback copy. A half GiB is still far more than a write needs to fail safely, and the
+/// old 1 GiB refused copies a drive with room for them (see the download reserve in plinth-runtime, same value).
+pub const DEFAULT_COPY_RESERVE: u64 = 512 << 20;
 
 /// Creates hardlinks. A trait so tests can force the failure path.
 pub trait Linker: Send + Sync {

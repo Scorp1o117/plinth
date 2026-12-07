@@ -149,6 +149,19 @@ pub async fn clean(app: &Arc<App>, confirm: bool) -> Result<Value, String> {
     Ok(out)
 }
 
+/// Bytes that left the disk come out of the library's disk budget (`.budget.json`), so a cleanup gives the room back instead of
+/// spending it for ever. `reclaimable` counts only files nobody links to any more, which is exactly what left the disk.
+pub(crate) fn give_back(root: &Path, freed: u64) -> Result<(), String> {
+    if freed == 0 {
+        return Ok(());
+    }
+    let limit = plinth_runtime::budget::limit_from_env().ok().flatten().unwrap_or(0);
+    plinth_runtime::budget::Budget::new(root, limit)
+        .give_back(freed, "cache cleanup: unreferenced store blobs and unfinished derived folders")
+        .map(|_| ())
+        .map_err(|e| super::errors::from_runtime(&plinth_runtime::Error::Budget(e)).plain())
+}
+
 pub fn clean_blocking(root: &Path) -> Result<Value, String> {
     let lib = Library::open(root).map_err(|e| super::errors::from_runtime(&e).plain())?;
     let _lock = lib.lock_store();
@@ -167,7 +180,10 @@ pub fn clean_blocking(root: &Path) -> Result<Value, String> {
             Err(e) => failed.push(format!("{}: {e}", p.display())),
         }
     }
-    Ok(json!({ "blobs_removed": rep.items.len(), "blob_reclaim_bytes": blob_reclaim, "derived_removed": der_removed, "derived_reclaim_bytes": der_reclaim, "freed_bytes": blob_reclaim + der_reclaim, "failed": failed, "deleted": rep.deleted }))
+    // The bytes that left the disk come out of the library's disk budget, so a cleanup gives the room back.
+    let freed = blob_reclaim + der_reclaim;
+    give_back(root, freed)?;
+    Ok(json!({ "blobs_removed": rep.items.len(), "blob_reclaim_bytes": blob_reclaim, "derived_removed": der_removed, "derived_reclaim_bytes": der_reclaim, "freed_bytes": freed, "budget_given_back_bytes": freed, "failed": failed, "deleted": rep.deleted }))
 }
 
 #[cfg(test)]
@@ -186,6 +202,23 @@ mod tests {
         let mut got: Vec<_> = stale_derived(t.path()).into_iter().map(|(p, w)| (p.file_name().unwrap().to_string_lossy().to_string(), w)).collect();
         got.sort();
         assert_eq!(got, vec![("gguf-bbbb.partial".to_string(), "partial"), ("gguf-cccc".to_string(), "no_stamp")]);
+    }
+
+    /// Rows 46 and 47: a cleanup through the app gives the deleted bytes back, so the next conversion is not refused for room
+    /// the disk has again.
+    #[test]
+    fn a_cleanup_gives_its_bytes_back_to_the_librarys_disk_budget() {
+        let t = tempfile::tempdir().unwrap();
+        let b = plinth_runtime::budget::Budget::new(t.path(), 1000);
+        b.begin("an earlier conversion", 700).unwrap().wrote(700).unwrap();
+        give_back(t.path(), 400).unwrap();
+        assert_eq!(plinth_runtime::budget::Budget::new(t.path(), 1000).used().unwrap(), 300);
+        give_back(t.path(), 0).unwrap();
+        assert_eq!(plinth_runtime::budget::Budget::new(t.path(), 1000).used().unwrap(), 300, "nothing deleted, nothing given back");
+        // a library with no ledger is not given one by a cleanup
+        let empty = tempfile::tempdir().unwrap();
+        give_back(empty.path(), 100).unwrap();
+        assert!(!empty.path().join(plinth_runtime::budget::FILE_NAME).exists());
     }
 
     #[test]

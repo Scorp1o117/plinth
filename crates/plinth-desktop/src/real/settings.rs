@@ -68,6 +68,8 @@ pub async fn get(app: &Arc<App>) -> Value {
     out.insert("library_root_chosen".into(), json!(explicit));
     out.insert("library_roots".into(), json!(s.library_roots.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>()));
     out.insert("endpoints".into(), json!(s.endpoints));
+    out.insert("chat".into(), json!(s.chat));
+    out.insert("downloads".into(), json!(s.downloads));
     out.insert("proxy".into(), json!(s.proxy.clone().unwrap_or_default()));
     out.insert("token_set".into(), json!(s.hf_token.is_some()));
     out.insert("gateway_port".into(), json!(s.gateway_port));
@@ -119,6 +121,15 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             }
             "proxy" => {
                 s.proxy = v.as_str().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+                net_changed = true;
+            }
+            // The chat's own settings: a reply length (empty = no limit from Plinth) and the thinking switch (empty = on).
+            "chat" => {
+                s.chat = serde_json::from_value(v).map_err(|_| err(Code::SettingsBadFormat, &[]))?;
+            }
+            // How much of the line the downloader uses. Empty fields keep the defaults (2 files, 4 range requests).
+            "downloads" => {
+                s.downloads = serde_json::from_value(v).map_err(|_| err(Code::SettingsBadFormat, &[]))?;
                 net_changed = true;
             }
             "token" | "hf_token" => {

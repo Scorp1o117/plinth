@@ -441,8 +441,10 @@ pub struct CatalogOptions {
     pub depth: ReadDepth,
 }
 
-/// The most response bytes a catalog run may read (a quick read of one repository costs about 68 KB).
-pub const DEFAULT_MAX_BYTES: u64 = 50_000_000;
+/// The most response bytes a catalog run may read (a quick read of one repository costs about 68 KB, so this is about
+/// 3000 repositories' worth of headers: a loose limit, raised from 50 MB because a busy day of the trending list can reach
+/// that). A run that hits it still records every repository it did not read, so nothing disappears silently.
+pub const DEFAULT_MAX_BYTES: u64 = 200_000_000;
 
 /// A file far smaller than its quantisation label allows is not the whole model (a draft head, a vision tower or a
 /// stub that sits next to the real files).

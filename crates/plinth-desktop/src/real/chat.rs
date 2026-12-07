@@ -29,20 +29,34 @@ async fn send(http: &reqwest::Client, origin: &str, token: Option<&plinth_runtim
     plinth_runtime::local_peer::send_signed(http, origin, token, reqwest::Method::POST, "/v1/chat/completions", Some(body), |rq| rq).await.map_err(SendError::Peer)
 }
 
+/// The body of the chat request. Split out so a test can check it without a model.
+///
+/// `max_tokens` is only sent when the chat settings name a number: empty means no limit from Plinth, and the engine writes
+/// until the model's context is full (it then stops with `finish_reason: "length"` like any truncation, which is why the
+/// setting exists at all). `enable_thinking` is on unless the setting says otherwise — a model whose chat template has no such
+/// switch ignores it, and a reasoning model answers better with its thinking shown (it is streamed separately and shown as
+/// quiet text above the answer, never mixed into the reply).
+fn chat_body(alias: &str, messages: &[Value], s: &plinth_runtime::settings::ChatSettings) -> Value {
+    let mut body = json!({
+        "model": alias,
+        "messages": messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "chat_template_kwargs": { "enable_thinking": s.thinking.unwrap_or(true) },
+    });
+    if let Some(n) = s.max_tokens {
+        body["max_tokens"] = json!(n);
+    }
+    body
+}
+
 pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Value>) {
     let inst = app.instance.lock().unwrap().clone();
     if inst.state != "running" {
         return done_err(&h, &id, ui(Code::ChatNoModel, &[], &[GO_LAUNCH]));
     }
     let addr = app.gateway_addr.lock().unwrap().clone();
-    let body = json!({
-        "model": inst.alias,
-        "messages": messages,
-        "stream": true,
-        "stream_options": { "include_usage": true },
-        "max_tokens": 1024,
-        "chat_template_kwargs": { "enable_thinking": false },
-    });
+    let body = chat_body(&inst.alias, &messages, &app.settings().chat);
     let started = Instant::now();
     // The request proves that it comes from this Windows user (the gateway proves the same first) and carries no access key: the
     // gateway admits a valid proof from this PC without one, so a program in the middle finds no key to read. The reply is
@@ -115,6 +129,13 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
                 usage_tokens = Some(n);
             }
             let delta = v["choices"][0]["delta"]["content"].as_str().unwrap_or("");
+            // A reasoning model streams its thinking before the answer (`reasoning_content`, or `thinking` on the other
+            // shape). It goes out as its own field so the page can show it above the answer and keep it out of the reply.
+            let think = v["choices"][0]["delta"]["reasoning_content"].as_str().or_else(|| v["delta"]["thinking"].as_str()).unwrap_or("");
+            if !think.is_empty() {
+                let el = started.elapsed().as_millis() as u64;
+                let _ = h.emit("chat://delta", json!({ "id": id, "thinking": think, "done": false, "elapsed_ms": el }));
+            }
             if delta.is_empty() {
                 continue;
             }
@@ -134,6 +155,7 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plinth_runtime::settings::ChatSettings;
 
     /// A loopback listener that notes whether anything connected to it.
     fn watched() -> (std::net::TcpListener, String) {
@@ -162,6 +184,26 @@ mod tests {
         // nothing answers properly, so the exchange ends in an error; what matters is that the connection was made
         let _ = send(&reqwest::Client::new(), &origin, Some(&token), &body).await;
         assert!(listener.accept().is_ok(), "a token must make the request go out");
+    }
+
+    /// Row 41: no number means no limit from Plinth; a number is sent as `max_tokens`. Row 42: thinking is on by default and
+    /// follows the switch when it is set.
+    #[test]
+    fn the_reply_length_is_left_out_unless_a_number_is_set_and_thinking_is_on_by_default() {
+        let dflt = ChatSettings::default();
+        let b = chat_body("m", &[json!({ "role": "user", "content": "hi" })], &dflt);
+        assert!(b.get("max_tokens").is_none(), "empty means the engine stops at the end of its context: {b}");
+        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], true, "thinking is asked for unless switched off");
+        assert_eq!((b["stream"].clone(), b["model"].clone()), (json!(true), json!("m")), "the rest of the request is as before");
+        assert_eq!(b["stream_options"]["include_usage"], true);
+
+        let set = ChatSettings { max_tokens: Some(4096), thinking: Some(false) };
+        let b = chat_body("m", &[], &set);
+        assert_eq!(b["max_tokens"], 4096);
+        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
+
+        let on = ChatSettings { max_tokens: Some(1), thinking: Some(true) };
+        assert_eq!(chat_body("m", &[], &on)["chat_template_kwargs"]["enable_thinking"], true);
     }
 
     #[test]

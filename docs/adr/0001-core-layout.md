@@ -45,7 +45,7 @@ gateway are separate later crates that depend on it, never the other way round.
   at once, before a multi-gigabyte read. The original is only read; its attributes, name and
   contents are never changed. The only side effect on it is a higher link count.
 * If the link fails and the caller allowed a copy (`CopyPolicy::allow`), the store checks free space
-  (`size + reserve`, default reserve 1 GiB) and copies while hashing. The result carries a warning
+  (`size + reserve`, default reserve 512 MiB) and copies while hashing. The result carries a warning
   and the index records `storage: "copy"`. Without that explicit permission the import fails with
   `LinkFailed` and stores nothing.
 * The source file is checked (size and modification time) before and after hashing; a change

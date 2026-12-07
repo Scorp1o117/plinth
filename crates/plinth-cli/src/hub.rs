@@ -108,8 +108,8 @@ pub struct CatalogArgs {
     /// in either one gets an entry or a failure record with its reason.
     #[arg(long, default_value_t = 50)]
     pub top: usize,
-    /// Stop reading after this many megabytes of response data (a repository costs about 68 KB). Default 50.
-    #[arg(long, default_value_t = 50)]
+    /// Stop reading after this many megabytes of response data (a repository costs about 68 KB). Default 200.
+    #[arg(long, default_value_t = catalog::DEFAULT_MAX_BYTES / 1_000_000)]
     pub max_mb: u64,
     /// Output file.
     #[arg(long, default_value = "catalog.json")]

@@ -11,7 +11,7 @@ which moment, and what happens when a limit cannot be applied. The code is `crat
 |---|---|---|
 | Working-set ceiling | one quarter of the PC's RAM, **never below 2 GiB, never above 8 GiB** | every process of the conversion, children included |
 | Private-memory (commit) ceiling | 8 GiB | every process of the conversion, children included |
-| Disk | `PLINTH_MAX_NEW_BYTES` and the free-space reserve | the conversion as a whole (checked before it starts and while it runs) |
+| Disk | `PLINTH_MAX_NEW_BYTES` (the library's total over all runs) and the free-space reserve | the conversion as a whole (checked before it starts and while it runs) |
 
 * The **2 GiB floor** (`WORKING_SET_FLOOR`) exists because a conversion program needs about that much for its interpreter, its
   libraries and its buffers. On a PC with less than 8 GiB of RAM the ceiling is therefore more than a quarter of the RAM; below

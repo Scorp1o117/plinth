@@ -101,6 +101,23 @@ async function cliPathChange(box) {
   render();
 }
 
+/* Downloads at once and range requests per file (the CLI's --concurrency reads them too). Empty means the default
+   (2 files, 4 requests); the numbers are checked here so a typo does not reach settings.json. */
+const DL_MAX = { parallel_files: 16, range_requests: 32 };
+async function downloadChange(box) {
+  const k = box.dataset.dl;
+  const v = box.value.trim();
+  const n = Number(v);
+  if (v && !(Number.isInteger(n) && n >= 1 && n <= DL_MAX[k])) return bad(box, th('settings.the_number_must_be_between', { max: DL_MAX[k] }));
+  try {
+    S.settings = await api.setSettings({ downloads: { ...(S.settings?.downloads || {}), [k]: v ? n : null } });
+    toast(t('settings.settings_saved'));
+  } catch (e) {
+    toast(e.message, 'error');
+    S.settings = await api.settings().catch(() => S.settings);
+  }
+}
+
 function networkCard() {
   const s = S.settings || {};
   return `<section class="card" aria-labelledby="h-net">
@@ -110,6 +127,8 @@ function networkCard() {
       <div class="field"><label for="s-proxy">${t('settings.network_proxy')} <span class="hint">${t('settings.optional_downloads_and_update_checks')}</span></label><input class="input mono" id="s-proxy" data-s="proxy" value="${esc(s.proxy || '')}" placeholder="http://127.0.0.1:7890" autocomplete="off"></div>
       ${tokenField()}
       <div class="field"><label for="s-limit">${t('settings.download_speed_limit')}</label><input class="input" id="s-limit" disabled value="${ta('settings.not_supported_yet')}"><span class="hint">${t('settings.the_download_engine_has_no')}</span></div>
+      <div class="field"><label for="s-par">${t('settings.downloads_at_once')}</label><input class="input mono" id="s-par" type="number" min="1" max="16" data-dl="parallel_files" value="${s.downloads?.parallel_files ?? ''}" placeholder="2"><span class="hint">${t('settings.downloads_at_once_hint')}</span></div>
+      <div class="field"><label for="s-rng">${t('settings.requests_per_file')}</label><input class="input mono" id="s-rng" type="number" min="1" max="32" data-dl="range_requests" value="${s.downloads?.range_requests ?? ''}" placeholder="4"><span class="hint">${t('settings.requests_per_file_hint')}</span></div>
       <div class="field"><label for="s-port">${t('settings.unified_api_port')}</label><input class="input mono" id="s-port" type="number" min="1024" max="65535" data-s="gateway_port" value="${s.gateway_port || 17870}"><span class="hint">${t('settings.if_you_change_it_update')}</span></div>
     </div>
     ${remoteBlock()}
@@ -494,6 +513,7 @@ export async function onChange(e) {
   if (!el().contains(box) && !box.closest?.('[data-view=workspace]')) return;
   if (box.id === 'diag-engine-log') { T.diagEngine = box.checked; return; }
   if (box.dataset?.cli === 'path') return cliPathChange(box);
+  if (box.dataset?.dl) return downloadChange(box);
   if (box.dataset?.r) return remoteSwitch(box);
   if (box.dataset?.al && el().contains(box)) return autoChange(box);
   if (box.name === 'update_mode') return patch({ update_mode: box.value });

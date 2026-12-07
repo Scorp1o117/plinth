@@ -161,6 +161,7 @@ export async function wire() {
     if (c.id !== p.id) return;
     const last = c.messages[c.messages.length - 1];
     if (p.error) { c.error = p.error; c.busy = false; notify('chat'); return; }
+    if (p.thinking) last.thinking = (last.thinking || '') + p.thinking;
     if (p.delta) last.content += p.delta;
     if (p.tok_s) c.stats = { tok_s: p.tok_s, vram_mb: p.vram_mb, tokens: p.tokens, elapsed_ms: p.elapsed_ms };
     if (p.done) { c.busy = false; last.done = true; if (p.cancelled) last.cancelled = true; }

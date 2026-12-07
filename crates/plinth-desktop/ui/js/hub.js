@@ -153,7 +153,7 @@ export async function setDefaultProfile(id, name) {
 export function profileNameProblem(name, existing = [], except = '') {
   if (!name) return t('hub.give_the_profile_a_name');
   if (name !== name.trim()) return t('hub.the_name_cant_start_or');
-  if ([...name].length > 48) return t('hub.the_name_can_be_at');
+  if ([...name].length > 96) return t('hub.the_name_can_be_at');
   if ([...name].some((c) => c < ' ' || c === '\x7f')) return t('hub.the_name_cant_contain_control');
   if (existing.some((n) => n !== except && n.toLowerCase() === name.toLowerCase())) return t('hub.a_profile_with_this_name');
   if (!except && existing.length >= 32) return t('hub.a_model_can_have_at');
