@@ -91,7 +91,9 @@ pub struct Overhead {
     pub engine: &'static str,
     /// CUDA/driver context and library workspaces on the GPU, outside llama.cpp's own buffers.
     pub gpu_context_bytes: u64,
-    /// Micro-batch (`-ub`) the compute buffers are sized for. Plinth launches llama.cpp with 256.
+    /// Micro-batch the compute buffer and the sliding-window KV cache are sized for: llama.cpp's `-ub` (256), or the
+    /// specialist engines' conservative prefill (512), whose launch passes `--prefill` when a person set one. Read it together
+    /// with the table it sits in, never as a separate default ([`Estimator::for_engine`] sets both).
     pub ubatch: u64,
     /// Private memory of the engine process on the host (runtime, CUDA driver state, tokenizer), outside llama.cpp's own
     /// buffers and not counting memory-mapped weights or shared library pages. Measured 350 to 410 MiB.
@@ -889,8 +891,17 @@ pub struct Estimator<'a> {
 
 impl<'a> Estimator<'a> {
     pub fn new(shape: &'a ModelShape, weights: &'a WeightProfile, hw: &'a Hardware) -> Self {
-        let overhead = overhead_for("llama_cpp");
-        Estimator { shape, weights, hw, overhead, kv: KvType::F16, flash_attention: hw.flash_attention_supported(), ubatch: overhead.ubatch, extras: Vec::new() }
+        let table = overhead_for("llama_cpp");
+        Self::for_engine(shape, weights, hw, table.engine, table.ubatch)
+    }
+
+    /// The estimator of one adapter's launch: the overhead table of `engine` and the micro-batch `ubatch` its compute buffer and
+    /// sliding-window KV cache are sized for, set together so a table can never be swapped without its micro-batch. A caller
+    /// takes `ubatch` from the launch it estimates (`plinth-engines`' `fit` does it in one place, for the fit question and for
+    /// auto-load).
+    pub fn for_engine(shape: &'a ModelShape, weights: &'a WeightProfile, hw: &'a Hardware, engine: &str, ubatch: u64) -> Self {
+        let overhead = overhead_for(engine);
+        Estimator { shape, weights, hw, overhead, kv: KvType::F16, flash_attention: hw.flash_attention_supported(), ubatch: ubatch.max(1), extras: Vec::new() }
     }
 
     /// The overhead table with this estimate's micro-batch, for the costs that are sized by it.
