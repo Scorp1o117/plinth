@@ -62,6 +62,6 @@ pub use adapter::{EngineAdapter, NoProgress, Progress, ProgressEvent};
 pub use devices::GpuBinding;
 pub use error::{Error, Result};
 pub use fit::POLYSTRATA_FREE_RAM_BYTES;
-pub use hardware::{GpuFacts, GpuVendor, HardwareFacts};
+pub use hardware::{GpuFacts, GpuVendor, HardwareFacts, PreviewProbe, NVIDIA_SMI_QUERY};
 pub use library::Library;
 pub use types::*;

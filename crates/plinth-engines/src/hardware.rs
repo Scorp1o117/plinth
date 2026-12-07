@@ -90,6 +90,80 @@ impl HardwareFacts {
             ram_free_bytes: Some(ram::total_and_free().1).filter(|v| *v > 0),
         }
     }
+
+    /// The facts a preview (`plinth run --dry-run`) may use: it starts no program, neither `nvidia-smi` nor anything else. The memory
+    /// comes from the operating system's own API, and the graphics card from NVML — the NVIDIA driver's library, which `nvidia-smi`
+    /// itself uses, loaded into this process (the metrics read the same way, see [`crate::metrics`]). What NVML cannot answer is left
+    /// out and named in [`PreviewProbe::unknown`], together with the probe a real start would run; the facts it does hold are the real
+    /// ones, so a preview on a PC whose driver answers NVML shows the command line a real start would use.
+    pub fn probe_without_processes() -> PreviewProbe {
+        preview_probe(nvml_gpus())
+    }
+}
+
+/// The command a real start runs to read the graphics card; the preview names it for the facts it could not read.
+pub const NVIDIA_SMI_QUERY: &str = "nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version,compute_cap --format=csv,noheader,nounits";
+
+/// What [`HardwareFacts::probe_without_processes`] found, and what it could not find because reading it needs a program.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewProbe {
+    /// The facts known without starting a program.
+    pub facts: HardwareFacts,
+    /// Whether the graphics cards came from NVML (a library in this process): `false` when this PC's NVIDIA driver did not answer, so
+    /// the card facts are unknown rather than absent.
+    pub gpu_read: bool,
+    /// The facts a preview left out, in words, and what a real start reads them with: empty when nothing is missing.
+    pub unknown: Vec<String>,
+}
+
+/// The cards NVIDIA's own library lists, or `None` when it cannot be loaded (no NVIDIA driver on this PC, or not Windows): no program is
+/// started either way. `Some(vec![])` means the driver answered and there is no NVIDIA card.
+#[cfg(windows)]
+fn nvml_gpus() -> Option<Vec<GpuFacts>> {
+    const MIB: u64 = 1024 * 1024;
+    let nvml = nvml_wrapper::Nvml::init().ok()?;
+    let n = nvml.device_count().ok()?;
+    let driver = nvml.sys_driver_version().ok();
+    let mut out = Vec::new();
+    for i in 0..n {
+        let Ok(d) = nvml.device_by_index(i) else { continue };
+        let (Ok(name), Ok(mem)) = (d.name(), d.memory_info()) else { continue };
+        let compute_capability = d
+            .cuda_compute_capability()
+            .ok()
+            .and_then(|c| Some((u32::try_from(c.major).ok()?, u32::try_from(c.minor).ok()?)));
+        out.push(GpuFacts {
+            name,
+            vendor: GpuVendor::Nvidia,
+            vram_total_mib: mem.total / MIB,
+            vram_free_mib: Some(mem.free / MIB),
+            compute_capability,
+            driver_version: driver.clone(),
+        });
+    }
+    Some(out)
+}
+
+#[cfg(not(windows))]
+fn nvml_gpus() -> Option<Vec<GpuFacts>> {
+    None
+}
+
+/// [`HardwareFacts::probe_without_processes`] with the answer of NVIDIA's library given, so that both outcomes are tested on any PC and
+/// without a card; nothing here starts a program.
+fn preview_probe(gpus: Option<Vec<GpuFacts>>) -> PreviewProbe {
+    let (total, free) = ram::total_and_free();
+    let (gpus, gpu_read, unknown) = match gpus {
+        Some(cards) => (cards, true, Vec::new()),
+        None => (
+            Vec::new(),
+            false,
+            vec![format!(
+                "the graphics card: its name, its video memory and how much of it is free, the driver version and the compute capability. This PC's NVIDIA driver did not answer NVML, and a preview starts no program. A real start reads them with `{NVIDIA_SMI_QUERY}`, so the command line shown here is the one for a start that finds no card: a real start that finds one may put part of the model on it"
+            )],
+        ),
+    };
+    PreviewProbe { facts: HardwareFacts { gpus, ram_total_bytes: total, ram_free_bytes: Some(free).filter(|v| *v > 0) }, gpu_read, unknown }
 }
 
 fn probe_nvidia_smi() -> Vec<GpuFacts> {
@@ -158,6 +232,34 @@ mod ram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn card(name: &str, free: Option<u64>) -> GpuFacts {
+        GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: free, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) }
+    }
+
+    #[test]
+    fn a_preview_that_could_read_the_card_has_nothing_left_to_probe() {
+        let p = preview_probe(Some(vec![card("NVIDIA GeForce RTX 5070 Ti", Some(15_000))]));
+        assert!(p.gpu_read && p.unknown.is_empty(), "nothing is missing, so nothing is named: {p:?}");
+        assert_eq!(p.facts.gpus[0].name, "NVIDIA GeForce RTX 5070 Ti");
+        assert_eq!(p.facts.primary_gpu().and_then(|g| g.vram_free_mib), Some(15_000));
+    }
+
+    #[test]
+    fn a_driver_that_lists_no_card_leaves_nothing_unknown() {
+        // the driver answered: no NVIDIA card is a fact, not a gap, so a real start is not told apart from this preview
+        let p = preview_probe(Some(vec![]));
+        assert!(p.gpu_read && p.unknown.is_empty() && p.facts.gpus.is_empty(), "{p:?}");
+    }
+
+    #[test]
+    fn a_driver_that_did_not_answer_names_the_card_facts_and_the_probe_a_real_start_runs() {
+        let p = preview_probe(None);
+        assert!(!p.gpu_read && p.facts.gpus.is_empty(), "nothing is guessed: {p:?}");
+        let text = p.unknown.join(" ");
+        assert!(text.contains("graphics card") && text.contains(NVIDIA_SMI_QUERY), "the gap is named with what fills it: {text}");
+        assert!(text.contains("starts no program") && text.contains("finds no card"), "{text}");
+    }
 
     #[test]
     fn parses_nvidia_smi_csv() {
