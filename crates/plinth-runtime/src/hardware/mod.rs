@@ -285,6 +285,17 @@ impl HardwareProfile {
     }
 }
 
+/// The physical cores of this PC, or the logical processors when the system will not say. An engine's "all cores" is this
+/// number: two threads on the two hardware threads of one core only fight over that core. The registry-free native call on
+/// Windows, [`std::thread::available_parallelism`] (logical processors) everywhere else.
+pub fn physical_cores() -> u32 {
+    #[cfg(windows)]
+    if let Some(n) = win::cpu().and_then(|c| c.physical_cores).filter(|n| *n > 0) {
+        return n;
+    }
+    std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+}
+
 fn note(field: &str, level: NoteLevel, detail: &str) -> ProbeNote {
     ProbeNote { field: field.into(), level, detail: detail.into() }
 }

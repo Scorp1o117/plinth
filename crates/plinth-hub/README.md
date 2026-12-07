@@ -84,7 +84,7 @@ one adds a note naming the verified variant of the same repository.
 * Weights: exact from the tensor tables (type, dimensions). `token_embd` and per-layer embedding tables are RAM-only; without `output.weight` a copy of `token_embd` goes on the GPU too.
 * KV cache: `context x kv_heads x (key_len + value_len) x bytes` per attention layer; sliding-window layers are capped at `window + 512`; MLA stores `kv_lora_rank + rope_dim`; hybrid models count only their attention layers (`full_attention_interval`); recurrent state is added per recurrent layer.
 * Usable VRAM is the card minus `512 MiB + 4%`; usable RAM is installed minus `clamp(15%, 3, 12) GiB`.
-* Plan classes in preference order: full GPU, MoE experts on CPU (`--n-cpu-moe`), `N` GPU layers (`-ngl`), CPU only. The recommended context starts at 4096 and rises (32k when fully on the GPU, else 16k, never above the trained context) while the class stays the same.
+* Plan classes in preference order: full GPU, MoE experts on CPU (`--n-cpu-moe`), `N` GPU layers (`-ngl`), CPU only. The recommended context starts at 4096 and rises up the ladder to the model's **own trained length** while the class stays the same (there used to be a policy cap of 32k on a full card and 16k otherwise, which hid a 131072-token model).
 
 ## Calibration (estimate against real runs)
 
@@ -179,7 +179,8 @@ Rough edges found while doing this by hand with the existing commands (the first
 2. `plinth download` takes the repository and the file as two arguments and `hub probe` does not print the file name, so the name has to be read from the JSON.
    The download prints about 150 progress lines, and the Chinese text of `plinth hw` is garbled in a console that is not UTF-8.
 3. The probe recommends the largest context that fits (32768, 4.7 GiB VRAM for a 0.6 B model) while `plinth run` defaults to 4096 and `quickstart` to 8192.
-   Three different numbers for one model confuse.
+   Three different numbers for one model confuse. `plinth run` now starts at the most context that fits (its Balanced preset walks the same
+   ladder); `quickstart` keeps its 8192 as a first run, because it is a first run.
 4. The model path that `run` needs is deep (`models\<owner>\<repo>\main\<file>`).
 5. There is no `plinth stop`: the foreground process is stopped with Ctrl+C. `--smoke` and `quickstart` stop themselves.
 6. `--print-only` imports the engine build into the library as a side effect (hardlinks, 0 bytes).

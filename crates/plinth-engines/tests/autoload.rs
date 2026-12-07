@@ -250,7 +250,7 @@ async fn another_running_model_is_never_unloaded() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_model_that_does_not_fit_is_refused_with_a_code_and_nothing_starts() {
+async fn a_model_that_does_not_fit_is_refused_for_a_request_and_only_warned_when_a_person_asks() {
     let t = tempfile::tempdir().unwrap();
     let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
     let c = client();
@@ -265,10 +265,12 @@ async fn a_model_that_does_not_fit_is_refused_with_a_code_and_nothing_starts() {
     assert!(v["error"]["params"]["needed"].as_u64().unwrap() > 0, "{v}");
     assert!(r.h.running().is_none());
     assert!(r.h.supervisor.status().await.is_none(), "no process was started");
-    // the same question through the estimate route
+    // the same model through the estimate route: a person's question is answered with a warning, never a refusal (the
+    // engine decides whether it runs; audit row 25)
     let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", r.base), &json!({"model": ALPHA})).await;
     assert_eq!(s, 200);
-    assert_eq!((v["report"]["fits"].as_bool(), v["report"]["code"].as_str()), (Some(false), Some("not_enough_ram")), "{v}");
+    assert_eq!((v["report"]["fits"].as_bool(), v["report"]["code"].as_str()), (Some(true), None), "{v}");
+    assert!(v["report"]["notes"].as_array().is_some_and(|n| n.iter().any(|x| x.as_str().is_some_and(|s| s.contains("has to be free")))), "{v}");
     // more room: it loads (the failed attempt is not remembered)
     r.m.set_hardware_override(Some(roomy_pc()));
     let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
@@ -849,63 +851,34 @@ async fn start_polystrata(h: &Arc<EngineHost>, hw: &HardwareFacts) -> plinth_eng
     h.switch_to(polystrata(h, "poly"), &dummy_model(), &LaunchOptions::default(), PresetId::Balanced, hw, &fast(), &NoProgress).await
 }
 
-fn refusal(e: plinth_engines::Error) -> (plinth_core::msg::Code, serde_json::Map<String, Value>) {
-    match e {
-        plinth_engines::Error::Refused { code, params, .. } => (code, params),
-        other => panic!("expected a refusal, got {other}"),
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn the_polystrata_free_ram_floor_is_checked_in_the_start_before_the_running_model_is_touched() {
-    use plinth_core::msg::Code;
+async fn the_polystrata_ram_figure_is_a_note_in_every_start_path_and_never_a_refusal() {
     let t = tempfile::tempdir().unwrap();
     let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::Polystrata)).await;
     let floor = plinth_engines::POLYSTRATA_FREE_RAM_BYTES;
     assert_eq!(floor, 12_000_000_000);
     let no_ram_facts = HardwareFacts::default();
 
-    // another engine is running, and holds the memory
+    // 5 GB free, below the 12 GB the verified run had: the table is mapped and pageable, so the start goes ahead and the report
+    // says what was read (audit row 22)
     r.h.set_free_ram_override(Some(Some(5_000_000_000)));
-    manual(&r.h, "other-engine").await.expect("an engine without a floor starts whatever is free");
-    let before = r.h.running().unwrap();
-
-    // too little: refused with the needed and available numbers, and the running instance is not touched
-    let (code, params) = refusal(start_polystrata(&r.h, &no_ram_facts).await.unwrap_err());
-    assert_eq!(code, Code::RamFloor);
-    assert_eq!((params["needed"].as_u64(), params["available"].as_u64()), (Some(floor), Some(5_000_000_000)));
-    let after = r.h.running().expect("still running");
-    assert_eq!((after.alias.as_str(), after.generation, after.port), ("other-engine", before.generation, before.port));
-    assert!(matches!(r.h.supervisor.status().await.unwrap().state, plinth_engines::supervisor::InstanceState::Ready), "the engine was not stopped");
-
-    // the lower of what the caller measured and what the host reads now counts
-    r.h.set_free_ram_override(Some(Some(20_000_000_000)));
-    let low_facts = HardwareFacts { ram_free_bytes: Some(3_000_000_000), ..Default::default() };
-    let (code, params) = refusal(start_polystrata(&r.h, &low_facts).await.unwrap_err());
-    assert_eq!((code, params["available"].as_u64()), (Code::RamFloor, Some(3_000_000_000)));
-
-    // nobody can say how much is free: refused with its own code
-    r.h.set_free_ram_override(Some(None));
-    let (code, _) = refusal(start_polystrata(&r.h, &no_ram_facts).await.unwrap_err());
-    assert_eq!(code, Code::MemoryUnreadable);
-    assert_eq!(r.h.running().unwrap().generation, before.generation, "still untouched");
+    let rep = start_polystrata(&r.h, &no_ram_facts).await.expect("the RAM figure is a note, not a gate");
+    assert!(rep.notes.iter().any(|n| n.contains("PolyStrata maps")), "{:?}", rep.notes);
+    assert_eq!(r.h.running().unwrap().engine, EngineId::Polystrata);
     r.h.stop().await.unwrap();
 
-    // the other entries get the same floor: a request for a model (the gateway's auto-load) ...
-    r.h.set_free_ram_override(Some(Some(5_000_000_000)));
+    // the management API's manual load goes the same way instead of answering 'ram_floor'
     let c = client();
-    allow(&c, &r.base, ALPHA).await;
-    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
-    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("ram_floor")), "{v}");
-    assert_eq!(v["error"]["params"]["needed"], floor, "{v}");
-    // ... and the management API's manual load, which keeps the refusal's code instead of "load_failed"
     let (s, v) = post(&c, format!("{}/plinth/v1/models/load", r.base), &json!({"model": BETA, "wait": true})).await;
-    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("ram_floor")), "{v}");
-    assert!(r.h.supervisor.status().await.is_none() && r.h.running().is_none(), "nothing was started");
+    assert_eq!(s, 200, "{v}");
+    assert!(v["notes"].as_array().is_some_and(|n| n.iter().any(|x| x.as_str().is_some_and(|s| s.contains("PolyStrata maps")))), "{v}");
+    assert_eq!(r.h.running().map(|x| x.engine), Some(EngineId::Polystrata), "{v}");
+    r.h.stop().await.unwrap();
 
-    // enough free memory: it starts
-    r.h.set_free_ram_override(Some(Some(20_000_000_000)));
-    start_polystrata(&r.h, &no_ram_facts).await.expect("with the floor free it starts");
+    // a figure nobody can read says nothing and does not stop a start either
+    r.h.set_free_ram_override(Some(None));
+    let rep = start_polystrata(&r.h, &no_ram_facts).await.expect("an unreadable figure does not stop a start");
+    assert!(!rep.notes.iter().any(|n| n.contains("PolyStrata maps")), "{:?}", rep.notes);
     assert_eq!(r.h.running().unwrap().engine, EngineId::Polystrata);
     r.h.stop().await.unwrap();
 }

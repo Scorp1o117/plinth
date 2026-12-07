@@ -320,9 +320,16 @@ export function optionsText(o = {}, preset) {
   if (o.draft_model) p.push(t('hub.draft_model'));
   if (o.mtp) p.push('MTP');
   if (o.embedding) p.push(t('hub.embedding_mode'));
+  // the engine tuning a profile or a running launch carries (an empty field is Plinth's default and says nothing)
+  const g = o.tuning || {};
+  if (g.cache_type) p.push(t('hub.cache_type', { cache_type: g.cache_type }));
+  if (g.flash_attn != null) p.push(g.flash_attn ? 'Flash Attention' : t('hub.flash_attention_off'));
+  if (g.batch) p.push(t('hub.batch_size_tokens', { batch: g.batch }));
+  if (g.threads) p.push(t('hub.threads_count', { threads: g.threads }));
+  if (g.parallel > 1) p.push(t('hub.parallel_slots', { parallel: g.parallel }));
   return p.join(' · ') || t('common.recommended');
 }
-export const profileText = (p) => optionsText({ context: p.context, gpu_layers: p.gpu_layers, n_cpu_moe: p.n_cpu_moe, draft_model: p.draft_model, mtp: p.mtp, embedding: p.embedding }, p.preset);
+export const profileText = (p) => optionsText({ context: p.context, gpu_layers: p.gpu_layers, n_cpu_moe: p.n_cpu_moe, draft_model: p.draft_model, mtp: p.mtp, embedding: p.embedding, tuning: p.tuning }, p.preset);
 
 /** The vision tag of a model that has a projector. Colour: mist (information about what the model can do). Sage is for a ready state and lavender for beta (design/brand/BRAND.md), so neither fits a capability. */
 export const visionBadge = (row) => (row?.vision ? `<span class="badge mist plain" title="${esc(row.mmproj || '')}">${ico('eye', true)}${t('hub.vision')}</span>` : '');

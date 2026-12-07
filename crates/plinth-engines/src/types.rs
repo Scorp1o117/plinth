@@ -288,6 +288,188 @@ pub struct LaunchOptions {
     /// so the plan that was approved is the plan that runs. Never saved with a model's launch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_cpu: bool,
+    /// Tuning the user set. Every field is optional; an empty one means Plinth's own default for the engine.
+    #[serde(flatten)]
+    pub tuning: Tuning,
+}
+
+/// The precision of the conversation memory (the KV cache). llama.cpp takes it as `--cache-type-k/v`, the Strata engines as
+/// `--kv` (`f16` is `fp16`, `q8_0` is `int8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CacheType {
+    #[serde(rename = "f16")]
+    F16,
+    #[serde(rename = "q8_0")]
+    Q8_0,
+    #[serde(rename = "q4_0")]
+    Q4_0,
+}
+
+impl CacheType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CacheType::F16 => "f16",
+            CacheType::Q8_0 => "q8_0",
+            CacheType::Q4_0 => "q4_0",
+        }
+    }
+
+    /// Bytes per cached element (the same figures the hub estimator uses).
+    pub fn bytes_per_element(self) -> f64 {
+        match self {
+            CacheType::F16 => 2.0,
+            CacheType::Q8_0 => 34.0 / 32.0,
+            CacheType::Q4_0 => 18.0 / 32.0,
+        }
+    }
+
+    /// The word the Strata engines' `--kv` takes for it.
+    pub fn strata_word(self) -> &'static str {
+        match self {
+            CacheType::F16 => "fp16",
+            CacheType::Q8_0 => "int8",
+            CacheType::Q4_0 => "q4_0",
+        }
+    }
+}
+
+impl FromStr for CacheType {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" => Ok(CacheType::F16),
+            "q8_0" | "int8" => Ok(CacheType::Q8_0),
+            "q4_0" => Ok(CacheType::Q4_0),
+            other => Err(format!("unknown cache type {other:?}; use f16, q8_0 or q4_0")),
+        }
+    }
+}
+
+/// Engine tuning a person can set per model (a launch profile keeps the same fields). `None` is "Plinth's default": what the
+/// engine gets then is decided by Plinth from the PC (see each adapter), never a fixed number from a past test run.
+/// Which fields an engine takes is [`Tuning::supported`]; a field the engine has no option for is ignored with a plan warning.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tuning {
+    /// Precision of the conversation memory (llama.cpp `--cache-type-k/v`, Strata and PolyStrata `--kv`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_type: Option<CacheType>,
+    /// Flash Attention on or off (llama.cpp `-fa`). Unset leaves it to llama.cpp (auto).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flash_attn: Option<bool>,
+    /// Tokens processed together (llama.cpp `-b`; `-ub` follows when it is smaller).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<u32>,
+    /// CPU threads (llama.cpp `-t`, PolyStrata and the Strata GGUF route `--threads`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
+    /// Requests served at once (llama.cpp `-np`); the context is shared between them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<u32>,
+    /// GiB of the model the Strata GGUF route keeps in RAM (`--ram-keep-gib`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_keep_gib: Option<u32>,
+    /// MiB of video memory Strata and PolyStrata leave free (`--vram-reserve`, `--vram-reserve-mib`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_reserve_mib: Option<u32>,
+    /// Strata GGUF route `--pool-workers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_workers: Option<u32>,
+    /// Strata GGUF route `--prefill`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill: Option<u32>,
+    /// MiB of RAM for the conversation cache (`--conversation-cache-mib`, Strata GGUF route and PolyStrata).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_cache_mib: Option<u32>,
+}
+
+impl Tuning {
+    pub fn is_empty(&self) -> bool {
+        *self == Tuning::default()
+    }
+
+    /// The names of the fields set, in the order of the struct.
+    pub fn set_fields(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.cache_type.is_some() {
+            v.push("cache_type");
+        }
+        if self.flash_attn.is_some() {
+            v.push("flash_attn");
+        }
+        if self.batch.is_some() {
+            v.push("batch");
+        }
+        if self.threads.is_some() {
+            v.push("threads");
+        }
+        if self.parallel.is_some() {
+            v.push("parallel");
+        }
+        if self.ram_keep_gib.is_some() {
+            v.push("ram_keep_gib");
+        }
+        if self.vram_reserve_mib.is_some() {
+            v.push("vram_reserve_mib");
+        }
+        if self.pool_workers.is_some() {
+            v.push("pool_workers");
+        }
+        if self.prefill.is_some() {
+            v.push("prefill");
+        }
+        if self.conversation_cache_mib.is_some() {
+            v.push("conversation_cache_mib");
+        }
+        v
+    }
+
+    /// The fields an engine has an option for. `strata_native` is the Strata route of a `.strata` pack, whose engine program
+    /// (`strata-q4-lite`) takes `--kv` and `--vram-reserve` and ignores the rest of what the GGUF route takes: its own serve
+    /// path lists `--threads`, `--conversation-cache-mib` and `--ple-io` as ignored (`strata_control/qwen4_family.py`). Basalt
+    /// picks all of these itself and takes none.
+    pub fn supported(engine: EngineId, strata_native: bool) -> &'static [&'static str] {
+        match (engine, strata_native) {
+            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel"],
+            (EngineId::Strata, true) => &["cache_type", "vram_reserve_mib"],
+            (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib"],
+            (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib"],
+            (EngineId::Basalt, _) => &[],
+        }
+    }
+
+    /// The fields that are set and that `engine` has no option for.
+    pub fn ignored_by(&self, engine: EngineId, strata_native: bool) -> Vec<&'static str> {
+        let ok = Self::supported(engine, strata_native);
+        self.set_fields().into_iter().filter(|f| !ok.contains(f)).collect()
+    }
+
+    /// A plan warning for the fields set that `engine` ignores, or `None`.
+    pub fn ignored_warning(&self, engine: EngineId, strata_native: bool) -> Option<String> {
+        let ignored = self.ignored_by(engine, strata_native);
+        (!ignored.is_empty()).then(|| format!("{} has no option for {}, so {} not used.", engine.label(), ignored.join(", "), if ignored.len() == 1 { "it is" } else { "they are" }))
+    }
+
+    /// The rules a saved profile's tuning must meet; the message names the field.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let ranges: [(&str, Option<u32>, u32, u32); 8] = [
+            ("batch", self.batch, 1, 65_536),
+            ("threads", self.threads, 1, 1024),
+            ("parallel", self.parallel, 1, 64),
+            ("ram_keep_gib", self.ram_keep_gib, 1, 1024),
+            ("vram_reserve_mib", self.vram_reserve_mib, 0, 1_048_576),
+            ("pool_workers", self.pool_workers, 0, 1024),
+            ("prefill", self.prefill, 1, 1_048_576),
+            ("conversation_cache_mib", self.conversation_cache_mib, 0, 1_048_576),
+        ];
+        for (name, value, lo, hi) in ranges {
+            if let Some(n) = value {
+                if n < lo || n > hi {
+                    return Err(format!("{name} must be between {lo} and {hi}"));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What to do about a vision projector, when not left to the automatic choice.

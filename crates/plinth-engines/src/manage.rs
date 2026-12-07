@@ -546,7 +546,7 @@ impl Management for HostManager {
                     };
                     // a refusal (the engine's RAM floor, another model) keeps its own code
                     let rep = host
-                        .switch_to(adapter, &model, &opts, preset, &hw, &StartOptions { ready_timeout: Duration::from_secs(900), ..Default::default() }, &NoProgress)
+                        .switch_to(adapter, &model, &opts, preset, &hw, &StartOptions::configured(), &NoProgress)
                         .await
                         .map_err(|e| manage_error(&e, 500, Code::LoadFailed))?;
                     Ok((Some(rep.spec.endpoint.alias.clone()), rep.notes))

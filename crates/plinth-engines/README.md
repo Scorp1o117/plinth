@@ -64,14 +64,24 @@ or closing the console window.
 * **import** hardlinks the files into `<library>/engines/llama_cpp/<version>-<backend>/` (no extra
   disk) and falls back to a reference in `engine.json` when the volumes differ. The source folder is
   never written to.
-* **Presets** (`balanced`, `long_context`, `low_vram`) set context (4096 / 32768 / 2048, capped at the
-  model's training length), batch sizes, and how much of the model goes on the GPU:
-  `-ngl 99` when it fits, otherwise `--n-cpu-moe N` for mixture-of-experts models (attention and
-  shared weights stay on the GPU, expert weights of the first N layers stay in RAM) or a partial `-ngl`
-  for dense models. The split is computed from free video memory minus a reserve of 1 GiB compute
-  buffer + KV-cache estimate + a per-preset margin; `low_vram` caps the budget at 6 GiB.
-  `-ot per_layer_token_embd=CPU` is added when the model has that tensor. Explicit
-  `--gpu-layers`, `--n-cpu-moe` and `--context` override the preset.
+* **Presets** (`balanced`, `long_context`, `low_vram`) set a starting context (4096 / 32768 / 2048), batch
+  sizes, and how much of the model goes on the GPU: `-ngl 99` when it fits, otherwise `--n-cpu-moe N` for
+  mixture-of-experts models (attention and shared weights stay on the GPU, expert weights of the first N
+  layers stay in RAM) or a partial `-ngl` for dense models. The split is computed from free video memory
+  minus a reserve of 512 MiB compute buffer + KV-cache estimate (at the launch's cache type) + a per-preset
+  margin; `low_vram` caps the budget at 6 GiB. `-ot per_layer_token_embd=CPU` is added when the model has
+  that tensor. Explicit `--gpu-layers`, `--n-cpu-moe` and `--context` override the preset.
+* **Balanced context is the most that fits.** Nobody chose a context: from 4096 up the ladder to the
+  model's training length, the launch takes the longest context at which the same layers stay on the card
+  (within a tenth), the conversation memory fits the free video memory beside them, and the cache takes a
+  quarter of the free RAM at most. Without a training length or a free-VRAM reading it stays at 4096; a
+  context someone gave always wins, capped at the training length.
+* **Tuning is a setting.** Cache type (`--cache-type-k/-v`), Flash Attention (`-fa`), batch (`-b`, with
+  `-ub` pulled down when it is smaller), threads (`-t`) and parallel slots (`-np`, default 1) come from the
+  settings screen, the model's launch profile (`plinth models profile save --cache-type/--flash-attn/
+  --batch-size/--threads`) or `plinth run` with the same four flags; an empty value is Plinth's own default and
+  adds no flag. A quantized cache with Flash Attention explicitly off is a plan warning (llama.cpp refuses
+  that start).
 * Flags proven by the prototype on this machine: `-np 1`, small `-b/-ub`, explicit `-c`,
   `-ot per_layer_token_embd=CPU`, partial offload. `--no-webui` is added (the backend is only reached
   through the gateway).
@@ -368,18 +378,25 @@ still refused, and the message names the file.
 | PolyStrata | the two shards read directly | same control server (the PolyStrata fork), launching `strata-poly.exe` | exe size and SHA-256 pinned, `BUILD.json` CUDA 13, three CUDA DLLs, `server.py` names `strata-poly` |
 | Basalt | `.basalt` pack | `basalt.exe serve --config <run>/basalt_config.json` | `BUILD-RECEIPT.json` says v0.6.2 / commit 5772b8e8 and `basalt.exe` equals the receipt and the pin |
 
-Parameters are the prototype's verified ones (see the tests in each module): Strata native
-`--device 0 --kv int8 --vram-reserve 1536 --max-ctx N`; Strata GGUF `--gpu 0 --kv int8
---vram-reserve-mib 1536 --pool-workers 0 --prefill 256 --ple-io direct --ram-keep-gib 8 --mmap-experts
---conversation-cache-mib 0 --max-context N`; PolyStrata `--threads 8 --vram-reserve-mib 1536 --kv fp16
+The flags are the prototype's verified ones **as settings, not as constants** (`control::EngineTuning`;
+see the tests in each module): Strata native `--device 0 --kv <cache> --vram-reserve <reserve> --max-ctx N`;
+Strata GGUF `--gpu 0 --kv <cache> --vram-reserve-mib <reserve> --pool-workers <0> --prefill <256>
+--ple-io direct --ram-keep-gib <free RAM less the OS room> --mmap-experts --conversation-cache-mib <0>
+--max-context N`; PolyStrata `--threads <all physical cores> --vram-reserve-mib <reserve> --kv <cache>
 --conversation-cache-mib 0 --max-context N`; Basalt `kv fp16, parallel 1, mmap-experts, resident-budget
-4 GiB, expert-cache auto`. Only two presets exist (the verified context of 1536 tokens, 2048 for Basalt,
-and 1024); no long-context preset because none was verified. Support is never `Recommended`: `Works`
-for Strata and PolyStrata, `Limited` for Basalt.
+4 GiB, expert-cache auto`. The reserved video memory is 512 MiB unless set; `--ram-keep-gib` is the free
+RAM less the larger of 3 GiB and 15 % of the installed RAM, never below 1 GiB (8 GiB when free RAM cannot
+be read); `--threads` is every physical core; the conversation cache stays off unless set, because nothing
+documents it for this build on Windows. Basalt takes none of these: it works its own out. The context of a
+Strata or PolyStrata start is the verified 1536 tokens **as a floor**, raised to the longest context that
+fits the free video memory after the model's own bytes and the reserve (and a quarter of the free RAM for
+the cache), capped at the model's training length; `low_vram` stays at 1024. Support is never
+`Recommended`: `Works` for Strata and PolyStrata, `Limited` for Basalt.
 
-**Hardware gates.** NVIDIA, driver 580 or later; video memory 12000 MiB (Strata, PolyStrata) or
-15000 MiB (Basalt); PolyStrata also 30 GB RAM; Basalt only compute capability 12.x (the build is
-compiled for sm_120). Each failed gate is a sentence in `reasons`.
+**Hardware gates.** NVIDIA, driver 580 or later; that is a refusal (the build cannot run). Video memory
+12000 MiB (Strata, PolyStrata) or 15000 MiB (Basalt) and, for PolyStrata, the 30 GB of RAM the verified run
+had, are **warnings**: the free-memory check at start and the engine decide, and the reasons keep the
+verified numbers. Basalt only compute capability 12.x (the build is compiled for sm_120).
 
 **Builds.** `import` hardlinks the engine folder into `<library>/engines/<engine>/<version>-cuda13/`
 and writes `engine.json`. The Python interpreter (a venv cannot be moved by linking) and the control

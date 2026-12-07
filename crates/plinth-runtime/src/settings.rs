@@ -55,6 +55,53 @@ fn gateway_port_of(v: &serde_json::Value) -> u16 {
     v.get("gateway_port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024).unwrap_or(DEFAULT_GATEWAY_PORT)
 }
 
+/// How long an engine may take to become ready when nothing else says: 30 minutes. The old default was 600 s, sized for the
+/// fastest disk a 38 GB pack was ever loaded from; a spinning or external disk gets close to ten minutes of pure reading before
+/// the engine has even started.
+pub const DEFAULT_READY_TIMEOUT_SECS: u64 = 1800;
+
+/// The engine numbers of `settings.json` as the engine crate reads them: plain, secret-free fields only, so a start or a
+/// conversion never has to open the credential store. `None` is "Plinth's default" (0 in the file, or no value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EngineLimits {
+    /// Working-set ceiling of a conversion program (MiB).
+    pub conversion_working_set_mib: Option<u64>,
+    /// Private-memory ceiling of a conversion program (MiB).
+    pub conversion_private_mib: Option<u64>,
+    /// How long an engine may take to become ready (seconds).
+    pub ready_timeout_secs: Option<u64>,
+}
+
+impl EngineLimits {
+    /// Read from the shared `settings.json`. A file that cannot be read, a bad value or a missing one is "Plinth's default".
+    pub fn read() -> EngineLimits {
+        data_dir().ok().and_then(|d| saved_json(&d.join("settings.json"))).map(|v| Self::of(&v)).unwrap_or_default()
+    }
+
+    /// [`EngineLimits::read`] for a settings file already parsed.
+    pub fn of(v: &serde_json::Value) -> EngineLimits {
+        let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).filter(|x| *x > 0);
+        EngineLimits {
+            conversion_working_set_mib: n("conversion_working_set_mib"),
+            conversion_private_mib: n("conversion_private_mib"),
+            ready_timeout_secs: n("engine_ready_timeout_secs"),
+        }
+    }
+
+    /// The ready timeout in force: the setting, else [`DEFAULT_READY_TIMEOUT_SECS`].
+    pub fn ready_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.ready_timeout_secs.unwrap_or(DEFAULT_READY_TIMEOUT_SECS))
+    }
+}
+
+/// A MiB setting: 0 is "Plinth's default"; anything else must be at least `least`.
+fn check_mib(name: &str, v: &mut u32, least: u32) -> Result<()> {
+    if *v != 0 && *v < least {
+        return Err(Error::Settings(format!("{name} must be 0 (Plinth's default) or at least {least} MiB; it is {v}")));
+    }
+    Ok(())
+}
+
 /// The address `plinth run`, `serve` and `gateway` bind when no `--listen` is given: the app's saved gateway port on this PC's
 /// loopback address. The app's saved bind address is honoured only when it is a loopback one; a saved LAN address (remote
 /// access) is never taken over silently, because opening the gateway to other devices needs an access key and an explicit
@@ -122,6 +169,15 @@ pub struct Settings {
     pub chat: ChatSettings,
     /// How much of the line the downloader uses: files and range requests at a time.
     pub downloads: DownloadSettings,
+    /// Working-set ceiling of every conversion program, in MiB. 0 (the default) is Plinth's own: half the installed RAM, at
+    /// least 2 GiB (see `MemoryLimits::for_conversion`). A person raises it on a PC that has the RAM for a converter that keeps
+    /// more of the model it maps.
+    pub conversion_working_set_mib: u32,
+    /// Private-memory (commit) ceiling of every conversion program, in MiB. 0 (the default) is Plinth's own 8 GiB.
+    pub conversion_private_mib: u32,
+    /// How long an engine may take to become ready before the start fails, in seconds. 0 (the default) is Plinth's own
+    /// [`DEFAULT_READY_TIMEOUT_SECS`]; a 38 GB pack on a slow or external disk is what needs more.
+    pub engine_ready_timeout_secs: u32,
 }
 
 impl Default for Settings {
@@ -140,6 +196,9 @@ impl Default for Settings {
             telemetry: false,
             chat: ChatSettings::default(),
             downloads: DownloadSettings::default(),
+            conversion_working_set_mib: 0,
+            conversion_private_mib: 0,
+            engine_ready_timeout_secs: 0,
         }
     }
 }
@@ -160,6 +219,9 @@ impl fmt::Debug for Settings {
             .field("telemetry", &self.telemetry)
             .field("chat", &self.chat)
             .field("downloads", &self.downloads)
+            .field("conversion_working_set_mib", &self.conversion_working_set_mib)
+            .field("conversion_private_mib", &self.conversion_private_mib)
+            .field("engine_ready_timeout_secs", &self.engine_ready_timeout_secs)
             .finish()
     }
 }
@@ -225,6 +287,16 @@ impl Settings {
             }
         }
         self.telemetry = false;
+        // The engine and conversion numbers: 0 is "Plinth's default", anything else is checked here so a typed value that
+        // cannot hold anything is refused at the settings screen instead of in the middle of a conversion.
+        check_mib("conversion_working_set_mib", &mut self.conversion_working_set_mib, 512)?;
+        check_mib("conversion_private_mib", &mut self.conversion_private_mib, 512)?;
+        if self.engine_ready_timeout_secs != 0 && !(30..=86_400).contains(&self.engine_ready_timeout_secs) {
+            return Err(Error::Settings(format!(
+                "engine_ready_timeout_secs must be 0 (Plinth's default) or a number of seconds from 30 to 86400; it is {}",
+                self.engine_ready_timeout_secs
+            )));
+        }
         Ok(())
     }
 
@@ -730,6 +802,29 @@ mod tests {
             s.remote.max_body_mib = v;
             assert_eq!(s.validate().is_ok(), ok, "{v}");
         }
+    }
+
+    #[test]
+    fn the_engine_numbers_are_read_from_the_file_and_zero_is_the_default() {
+        // the plain, secret-free fields plinth-engines reads without opening the credential store
+        let v: serde_json::Value = serde_json::from_str(r#"{"conversion_working_set_mib": 12288, "conversion_private_mib": 0, "engine_ready_timeout_secs": 3600}"#).unwrap();
+        let l = EngineLimits::of(&v);
+        assert_eq!((l.conversion_working_set_mib, l.conversion_private_mib, l.ready_timeout_secs), (Some(12288), None, Some(3600)));
+        assert_eq!(l.ready_timeout(), std::time::Duration::from_secs(3600));
+        assert_eq!(EngineLimits::of(&serde_json::json!({})), EngineLimits::default());
+        // a value that cannot hold anything is refused at save/load, not in the middle of a conversion
+        let mut s = Settings::default();
+        s.conversion_working_set_mib = 100;
+        assert!(s.validate().is_err());
+        s.conversion_working_set_mib = 0;
+        s.engine_ready_timeout_secs = 5;
+        assert!(s.validate().is_err());
+        s.engine_ready_timeout_secs = 1800;
+        s.conversion_private_mib = 24576;
+        s.validate().unwrap();
+        // an old file without the keys still loads, and a 0 in it is Plinth's default
+        let old: Settings = serde_json::from_str(r#"{"gateway_port": 17870}"#).unwrap();
+        assert_eq!((old.conversion_working_set_mib, old.conversion_private_mib, old.engine_ready_timeout_secs), (0, 0, 0));
     }
 
     #[test]

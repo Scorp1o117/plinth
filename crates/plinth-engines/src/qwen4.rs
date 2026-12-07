@@ -562,18 +562,36 @@ pub struct Gate {
 impl Gate {
     /// `Works` when everything fits; `Unsupported` with the reasons otherwise.
     pub fn check(&self, hw: &HardwareFacts) -> (SupportLevel, Vec<String>) {
+        let (level, why, _) = self.evaluate(hw, false);
+        (level, why)
+    }
+
+    /// Like [`Gate::check`], but a video-memory or RAM shortfall is a warning and the engine stays
+    /// offered: the engine decides at start, and Plinth only says what it knows. No NVIDIA card, an
+    /// old driver, or the wrong compute capability stay `Unsupported`, because the build cannot run.
+    pub fn check_advisory(&self, hw: &HardwareFacts) -> (SupportLevel, Vec<String>, Vec<String>) {
+        self.evaluate(hw, true)
+    }
+
+    fn evaluate(&self, hw: &HardwareFacts, advisory: bool) -> (SupportLevel, Vec<String>, Vec<String>) {
         let mut why = Vec::new();
+        let mut warnings = Vec::new();
         let Some(gpu) = hw.gpus.iter().filter(|g| g.vendor == GpuVendor::Nvidia).max_by_key(|g| g.vram_total_mib) else {
             why.push(format!("{} needs an NVIDIA graphics card; none was found.", self.engine));
-            return (SupportLevel::Unsupported, why);
+            return (SupportLevel::Unsupported, why, warnings);
         };
         let mut ok = true;
         if gpu.vram_total_mib < self.min_vram_mib {
-            ok = false;
-            why.push(format!(
+            let line = format!(
                 "{} needs about {} MiB of video memory (the verified run used that much); {} has {} MiB.",
                 self.engine, self.min_vram_mib, gpu.name, gpu.vram_total_mib
-            ));
+            );
+            if advisory {
+                warnings.push(format!("{line} It may not fit; the engine decides when it starts."));
+            } else {
+                ok = false;
+                why.push(line);
+            }
         } else {
             why.push(format!("{} has {} MiB of video memory (needs {}).", gpu.name, gpu.vram_total_mib, self.min_vram_mib));
         }
@@ -601,15 +619,20 @@ impl Gate {
             }
         }
         if self.min_ram_bytes > 0 && hw.ram_total_bytes > 0 && hw.ram_total_bytes < self.min_ram_bytes {
-            ok = false;
-            why.push(format!(
-                "{} keeps a large table in RAM and needs at least {:.0} GB; this PC has {:.1} GB.",
+            let line = format!(
+                "{} keeps a large table in RAM and was verified with at least {:.0} GB; this PC has {:.1} GB.",
                 self.engine,
                 self.min_ram_bytes as f64 / 1e9,
                 hw.ram_total_bytes as f64 / 1e9
-            ));
+            );
+            if advisory {
+                warnings.push(format!("{line} It pages from disk when RAM runs short."));
+            } else {
+                ok = false;
+                why.push(line);
+            }
         }
-        (if ok { SupportLevel::Works } else { SupportLevel::Unsupported }, why)
+        (if ok { SupportLevel::Works } else { SupportLevel::Unsupported }, why, warnings)
     }
 }
 
@@ -709,5 +732,33 @@ mod tests {
         let w = why.join(" ");
         assert!(w.contains("video memory") && w.contains("driver"), "{w}");
         assert_eq!(gate.check(&HardwareFacts::default()).0, SupportLevel::Unsupported);
+    }
+
+    #[test]
+    fn a_memory_shortfall_is_a_warning_in_the_advisory_gate_and_the_verified_numbers_stay_worded() {
+        // audit rows 6 and 7: a 16 GB PC with an 8 GB card is not refused for a figure the verified run happened to have;
+        // the reasons keep the verified numbers and the engine decides at start
+        let gate = Gate { engine: "PolyStrata", min_vram_mib: 12_000, min_driver: 580, cc_major: None, min_ram_bytes: 30_000_000_000 };
+        let gpu = |vram, drv: &str| GpuFacts {
+            name: "RTX 4070".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_total_mib: vram,
+            vram_free_mib: None,
+            compute_capability: Some((12, 0)),
+            driver_version: Some(drv.into()),
+        };
+        let hw = |g: GpuFacts| HardwareFacts { gpus: vec![g], ram_total_bytes: 16 << 30, ram_free_bytes: None };
+        let (level, reasons, warnings) = gate.check_advisory(&hw(gpu(8192, "621.40")));
+        assert_eq!(level, SupportLevel::Works, "a shortfall is not a refusal any more: {reasons:?}");
+        let w = warnings.join(" ");
+        assert!(w.contains("12000") && w.contains("engine decides"), "{warnings:?}");
+        assert!(w.contains("30 GB") && w.contains("pages from disk"), "{warnings:?}");
+        // a driver that is too old stays a refusal: that build cannot run
+        assert_eq!(gate.check_advisory(&hw(gpu(8192, "550.10"))).0, SupportLevel::Unsupported);
+        // and no NVIDIA card at all, too
+        assert_eq!(gate.check_advisory(&HardwareFacts::default()).0, SupportLevel::Unsupported);
+        // Basalt keeps the strict gate it had: its VRAM figure and compute capability are unchanged (audit rows 8, 9)
+        let basalt = Gate { engine: "Basalt", min_vram_mib: 15_000, min_driver: 580, cc_major: Some(12), min_ram_bytes: 0 };
+        assert_eq!(basalt.check(&hw(gpu(8192, "621.40"))).0, SupportLevel::Unsupported);
     }
 }

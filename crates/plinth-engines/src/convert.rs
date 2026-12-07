@@ -744,6 +744,8 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
     let counted_from = held_at_start;
     let mut counted = counted_from;
     let mut last_look = Instant::now();
+    // looks in a row that saw free RAM below the floor (see CONVERSION_FREE_RAM_FLOOR)
+    let mut low_looks = 0u32;
     // A limit stops the step like a cancel does: its files go, the finished steps stay. A cap stop leaves how much the step had
     // written, so that the next plan asks for more than that.
     let stop_for_limit = |e: &Error, held: u64| {
@@ -869,6 +871,16 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
                     // the disk budget counts what the program wrote since the last look; the write limits look at what the whole
                     // folder holds, the temporary files of the program and the finished steps of earlier runs included
                     let mut stop: Option<Error> = None;
+                    if let Some(free) = free_ram_now() {
+                        if free < CONVERSION_FREE_RAM_FLOOR {
+                            low_looks += 1;
+                            if low_looks >= FREE_RAM_LOW_LOOKS {
+                                stop = Some(free_ram_low(free, CONVERSION_FREE_RAM_FLOOR));
+                            }
+                        } else {
+                            low_looks = 0;
+                        }
+                    }
                     if let Some(t) = &tally {
                         if now > counted {
                             let grew = now - counted;
@@ -973,14 +985,46 @@ fn run_step(job: &Job, step: &Step, work: &Path, index: usize, base_done: u64, s
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// The limits of a conversion program: a quarter of the RAM as the working-set ceiling (2 GiB at least, 8 GiB at most) and 8 GiB
-/// of private memory. See `docs/conversion-memory.md`.
+/// The free RAM a conversion must keep: the rule the proofs used by hand ("free RAM was sampled every 2 s with a stop under
+/// 3 GB", `docs/release-readiness.md`), now a stop in the product. It protects what the working-set ceiling cannot: the OS and the
+/// other programs need room, and the ceiling only says how much one converter may keep.
+pub const CONVERSION_FREE_RAM_FLOOR: u64 = 3 << 30;
+/// How many looks in a row (about 3 s) free RAM has to be below the floor before the step ends: a momentary dip is not a reason
+/// to throw an hour of work away, a real shortage is.
+const FREE_RAM_LOW_LOOKS: u32 = 12;
+
+/// The limits of a conversion program: half the installed RAM as the working-set ceiling (2 GiB at least), 8 GiB of private
+/// memory, or what the person set in `settings.json`. See `docs/conversion-memory.md`.
 fn conversion_limits() -> MemoryLimits {
     #[cfg(test)]
     if let Some(l) = tests::LIMITS_OVERRIDE.with(|c| c.get()) {
         return l;
     }
-    MemoryLimits::for_conversion(crate::hardware::total_ram_bytes())
+    MemoryLimits::with_settings(crate::hardware::total_ram_bytes(), &plinth_runtime::EngineLimits::read())
+}
+
+/// Free RAM now, for the stop above. `None` when the system will not say (no stop then: nothing to compare).
+fn free_ram_now() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(v) = tests::FREE_RAM_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    crate::hardware::free_ram_bytes()
+}
+
+fn free_ram_low(free: u64, floor: u64) -> Error {
+    let mut params = serde_json::Map::new();
+    params.insert("available".into(), free.into());
+    params.insert("floor".into(), floor.into());
+    Error::refused(
+        plinth_core::msg::Code::ConvertFreeRamLow,
+        format!(
+            "The conversion was stopped because only {} MiB of RAM was left free; it keeps {} MiB free so the PC stays usable. Nothing was kept from this step.",
+            free >> 20,
+            floor >> 20
+        ),
+        params,
+    )
 }
 
 fn memory_limit_unavailable(e: &std::io::Error) -> Error {
@@ -1181,6 +1225,8 @@ mod tests {
     thread_local! {
         /// Limits a test runs its steps with, on this thread, instead of the ones of the RAM.
         pub(super) static LIMITS_OVERRIDE: std::cell::Cell<Option<MemoryLimits>> = const { std::cell::Cell::new(None) };
+        /// A free-RAM reading a test wants the free-RAM stop to see: `Some(None)` is "the system will not say".
+        pub(super) static FREE_RAM_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
     }
     use plinth_core::fingerprint::SourceInput;
     use sha2::{Digest, Sha256};

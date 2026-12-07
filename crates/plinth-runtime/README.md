@@ -143,7 +143,11 @@ repo or revision.
 ## Settings
 
 `%APPDATA%\Plinth\settings.json`: `library_roots`, `active_library`, `endpoints`, `proxy`,
-`hf_token`, `gateway_port` (17870), `language` (`zh-CN`), `telemetry` (always `false`). Atomic
+`hf_token`, `gateway_port` (17870), `language` (`zh-CN`), `telemetry` (always `false`), and three
+engine numbers: `conversion_working_set_mib` and `conversion_private_mib` (a conversion program's
+working-set and private-memory ceilings) and `engine_ready_timeout_secs` (how long a start may take to
+become ready). `0` in any of them is Plinth's own default (half the installed RAM / 8 GiB / 1800 s), and
+`EngineLimits::read()` hands them to `plinth-engines` without opening the credential store. Atomic
 save, unknown fields ignored, `Debug` hides the token. `SettingsStore::at(path)` for tests; only
 `default_location()` looks at `%APPDATA%`.
 

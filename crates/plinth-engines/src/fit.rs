@@ -8,15 +8,18 @@
 //! Nothing here starts a process, changes a file or unloads a model. The answer is a [`FitReport`];
 //! when `fits` is false, `code` is a stable machine name and `message` says it in words.
 //!
-//! Error codes: `not_enough_vram`, `not_enough_ram`, `ram_floor` (PolyStrata needs a fixed amount of free
-//! RAM), `needs_preparation` (the engine would have to convert files first), `estimate_unavailable` (the
-//! model file cannot be read), `engine_unavailable` (the adapter cannot plan the launch, for example no
-//! build is installed).
+//! Error codes: `not_enough_vram`, `not_enough_ram`, `needs_preparation` (the engine would have to convert files
+//! first), `estimate_unavailable` (the model file cannot be read), `engine_unavailable` (the adapter cannot plan the
+//! launch, for example no build is installed).
 //!
 //! What the numbers are: free video memory (NVML) and free RAM (the OS) now, against the estimate with
-//! headroom ([`VRAM_HEADROOM_BYTES`], [`RAM_HEADROOM_BYTES`]). Free RAM that cannot be read passes with a
-//! note. The estimate for plain llama.cpp models is calibrated; the figures for the projector, draft and
-//! MTP blocks and for the Strata family are not measured, and the notes say so.
+//! headroom ([`VRAM_HEADROOM_BYTES`], [`RAM_HEADROOM_BYTES`]). The file-backed weights of a mapped model are not counted as
+//! memory that must be free: what has to fit is the conversation memory, the compute buffers and the process itself, so a model
+//! the engine can page in runs (audit row 25). PolyStrata's 11.5 GB table is a note, never a refusal (row 22), and a start a
+//! person asked for is warned rather than refused when the estimate says tight; only a start nobody watches is refused, and
+//! only when the private memory does not fit. Free RAM that cannot be read passes with a note. The estimate for plain llama.cpp
+//! models is calibrated; the figures for the projector, draft and MTP blocks and for the Strata family are not measured, and the
+//! notes say so.
 
 use std::fs::File;
 use std::io::Read;
@@ -38,9 +41,10 @@ use crate::llama_cpp::{resolve_parts, CpuMoe, Offload as LlamaOffload};
 use crate::types::{Backend, EngineId, LaunchOptions, ModelFiles, PresetId};
 use crate::vision;
 
-/// PolyStrata maps its 11.5 GB per-layer embedding table into memory, so about this much RAM must be free before
-/// it starts (the owner's figure). The desktop has the same constant for its own check
-/// (`plinth-desktop/src/real/qeng.rs`); Strata and Basalt have no such figure.
+/// PolyStrata maps its 11.5 GB per-layer embedding table into memory. This is the free RAM the verified run had, and it is a
+/// **note**, not a gate: the pages are file-backed and clean, so the OS can evict them and the engine can read them back from
+/// disk (audit row 22). The desktop has the same constant for its own label (`plinth-desktop/src/real/qeng.rs`); Strata and
+/// Basalt have no such figure.
 pub const POLYSTRATA_FREE_RAM_BYTES: u64 = 12_000_000_000;
 /// Video memory kept free on top of the estimate (display, other programs).
 pub const VRAM_HEADROOM_BYTES: u64 = 256 << 20;
@@ -67,7 +71,12 @@ pub struct FitReport {
     /// Where the weights go, in words ("fully on the GPU", "CPU only", ...).
     pub offload: Option<String>,
     pub need_vram_bytes: u64,
+    /// All of the system RAM the model may touch; the file-backed weights in it can be paged out.
     pub need_ram_bytes: u64,
+    /// The part of [`Self::need_ram_bytes`] that must be free at once: the conversation memory, the compute buffers and the
+    /// process itself. It is what a start needs even when the weight file is mapped and mostly read from disk (the audit's
+    /// row 25: a mapped expert weight need not be free before the start).
+    pub need_ram_private_bytes: u64,
     pub free_vram_bytes: Option<u64>,
     pub free_ram_bytes: Option<u64>,
     /// What the projector, draft model and MTP blocks add.
@@ -99,6 +108,7 @@ impl FitReport {
             offload: None,
             need_vram_bytes: 0,
             need_ram_bytes: 0,
+            need_ram_private_bytes: 0,
             free_vram_bytes: None,
             free_ram_bytes: None,
             extras: vec![],
@@ -171,8 +181,15 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     let mut notes: Vec<String> = Vec::new();
     let llama = engine == EngineId::LlamaCpp;
 
-    // The launch the engine will make: context and offload.
-    let resolved = resolve_parts(model, opts, backend, preset, hw);
+    // The launch the engine will make: context and offload. The Strata engines work their context out themselves (from the
+    // card and the RAM, never below the verified 1536), so the estimate is made for that same number, not for one number
+    // here and another at the launch.
+    let mut effective = opts.clone();
+    if matches!(engine, EngineId::Strata | EngineId::Polystrata) {
+        let t = crate::control::EngineTuning::for_engine(engine, opts, hw);
+        effective.context = Some(crate::control::engine_context(preset, opts, model, hw, &t));
+    }
+    let resolved = resolve_parts(model, &effective, backend, preset, hw);
     notes.extend(resolved.notes.iter().cloned());
 
     let parsed = match read_model(model) {
@@ -184,7 +201,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
             // Other engines can take model packs that are not GGUF; the estimate does not apply to them. The graphics
             // card is still needed to run them, so its free memory has to be readable.
             notes.push(format!("No memory estimate could be made ({why})."));
-            let mut r = unestimated(engine, hw, &resolved.context, notes);
+            let mut r = unestimated(engine, hw, &resolved.context, notes, mode.auto);
             if let Some(message) = gpu_refusal(hw, launch_uses_gpu(engine, backend, opts, false)) {
                 refuse_vram_unreadable(&mut r, message);
             }
@@ -210,7 +227,11 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         est.overhead = overhead_for("strata");
         notes.push(format!("The memory figures for {} are not measured; they use the Strata defaults.", engine.as_str()));
     }
-    est.kv = KvType::F16;
+    est.kv = match opts.tuning.cache_type {
+        Some(crate::types::CacheType::Q8_0) => KvType::Q8_0,
+        Some(crate::types::CacheType::Q4_0) => KvType::Q4_0,
+        _ => KvType::F16,
+    };
 
     // Second models loaded next to the main one.
     let mut mmproj_used = false;
@@ -279,6 +300,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         }
     }
     let free_ram = hw.ram_free_bytes;
+    let private_ram = plan.ram_parts.kv.saturating_add(plan.ram_parts.compute).saturating_add(plan.ram_parts.fixed);
     let mut report = FitReport {
         fits: true,
         code: None,
@@ -290,6 +312,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         offload: Some(offload_label(&plan.offload)),
         need_vram_bytes: plan.vram_bytes,
         need_ram_bytes: plan.ram_bytes,
+        need_ram_private_bytes: private_ram.min(plan.ram_bytes),
         free_vram_bytes: free_vram,
         free_ram_bytes: free_ram,
         extras: plan.extras.clone(),
@@ -313,7 +336,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     if free_ram.is_none() {
         report.notes.push("Free RAM could not be read, so RAM is not checked.".into());
     }
-    judge(&mut report, engine, needs_gpu);
+    judge(&mut report, engine, needs_gpu, mode.auto);
     report
 }
 
@@ -368,8 +391,8 @@ fn fit_params(needed: u64, available: u64) -> serde_json::Map<String, serde_json
     m
 }
 
-/// The free RAM an engine needs before it may start at all, whatever the model: PolyStrata maps a table of
-/// about 11.5 GB; the other engines have no fixed floor.
+/// The free RAM the verified PolyStrata run had, when the engine has one: a note, never a gate (see
+/// [`POLYSTRATA_FREE_RAM_BYTES`]). The other engines have no such figure.
 pub fn ram_floor(engine: EngineId) -> Option<u64> {
     (engine == EngineId::Polystrata).then_some(POLYSTRATA_FREE_RAM_BYTES)
 }
@@ -377,7 +400,9 @@ pub fn ram_floor(engine: EngineId) -> Option<u64> {
 /// Applies the free-memory comparison and the engine's own floor to a filled report.
 /// `needs_gpu`: the start uses the card, so the comparison with its free memory always runs. A report with no video memory
 /// need for such a start has no GPU estimate and is refused, not passed because zero is below any free memory.
-fn judge(r: &mut FitReport, engine: EngineId, needs_gpu: bool) {
+/// `auto`: a start nobody is watching. It is refused when even the private RAM does not fit; a start a person asked for is
+/// warned instead, because Plinth may advise and the engine decides (audit rows 22 and 25).
+fn judge(r: &mut FitReport, engine: EngineId, needs_gpu: bool, auto: bool) {
     let gib = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
     if needs_gpu && r.free_vram_bytes.is_some() && r.need_vram_bytes == 0 {
         r.fits = false;
@@ -399,23 +424,37 @@ fn judge(r: &mut FitReport, engine: EngineId, needs_gpu: bool) {
         }
     }
     if let Some(free) = r.free_ram_bytes {
+        // PolyStrata maps a table of about 11.5 GB and the pages of a mapping are file-backed and clean, so the OS can
+        // drop them under pressure: a shortfall is a note, never a refusal (row 22).
         if engine == EngineId::Polystrata && free < POLYSTRATA_FREE_RAM_BYTES {
-            r.fits = false;
-            r.code = Some(Code::RamFloor.as_str().into());
-            r.params = fit_params(POLYSTRATA_FREE_RAM_BYTES, free);
-            r.message = format!(
-                "PolyStrata needs {} of free RAM to start and only {} is free.",
-                gib(POLYSTRATA_FREE_RAM_BYTES),
-                gib(free)
-            );
-            return;
+            r.notes.push(format!(
+                "PolyStrata maps a table of about 11.5 GB and {} of free RAM was read: below the {} the verified run had. It pages from disk instead of refusing; it may load slowly.",
+                gib(free),
+                gib(POLYSTRATA_FREE_RAM_BYTES)
+            ));
         }
-        if r.need_ram_bytes + RAM_HEADROOM_BYTES > free {
-            r.fits = false;
-            r.code = Some(Code::NotEnoughRam.as_str().into());
-            r.params = fit_params(r.need_ram_bytes, free);
-            r.message = format!("The model needs about {} of RAM and only {} is free.", gib(r.need_ram_bytes), gib(free));
-            return;
+        // The file-backed weights (the mapped model and experts) need not be free: what must fit is the conversation memory,
+        // the compute buffers and the process itself (row 25).
+        let private = if r.need_ram_private_bytes > 0 { r.need_ram_private_bytes } else { r.need_ram_bytes };
+        if private + RAM_HEADROOM_BYTES > free {
+            if auto {
+                r.fits = false;
+                r.code = Some(Code::NotEnoughRam.as_str().into());
+                r.params = fit_params(private, free);
+                r.message = format!("The model needs about {} of RAM that has to be free and only {} is free.", gib(private), gib(free));
+                return;
+            }
+            r.notes.push(format!(
+                "The model needs about {} of RAM that has to be free and only {} is free, so it will be slow while the system makes room.",
+                gib(private),
+                gib(free)
+            ));
+        } else if r.need_ram_bytes + RAM_HEADROOM_BYTES > free {
+            r.notes.push(format!(
+                "The whole model is about {} and {} of RAM is free; the rest is mapped from the file and read as it is used, so it runs without all of it in RAM.",
+                gib(r.need_ram_bytes),
+                gib(free)
+            ));
         }
     }
     r.message = format!(
@@ -426,7 +465,7 @@ fn judge(r: &mut FitReport, engine: EngineId, needs_gpu: bool) {
 }
 
 /// A report for a model that could not be estimated: only the engine floor applies.
-fn unestimated(engine: EngineId, hw: &HardwareFacts, context: &u32, notes: Vec<String>) -> FitReport {
+fn unestimated(engine: EngineId, hw: &HardwareFacts, context: &u32, notes: Vec<String>, auto: bool) -> FitReport {
     let mut r = FitReport {
         fits: true,
         code: None,
@@ -438,13 +477,14 @@ fn unestimated(engine: EngineId, hw: &HardwareFacts, context: &u32, notes: Vec<S
         offload: None,
         need_vram_bytes: 0,
         need_ram_bytes: 0,
+        need_ram_private_bytes: 0,
         free_vram_bytes: hw.primary_gpu().and_then(|g| g.vram_free_mib).map(|f| f * MIB),
         free_ram_bytes: hw.ram_free_bytes,
         extras: vec![],
         notes,
         cpu_fallback: false,
     };
-    judge(&mut r, engine, false);
+    judge(&mut r, engine, false, auto);
     if r.fits {
         r.message = "No estimate for this model; only the engine's own limits were checked.".into();
     }
@@ -731,14 +771,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let m = model(&write(dir.path(), "m.gguf", &llama(8)));
         // a reading is there and the report claims no video memory need: not a pass, a refusal (no GPU estimate)
-        let mut r = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(20 << 30)), &4096, vec![]);
+        let mut r = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(20 << 30)), &4096, vec![], false);
         assert!(r.fits && r.need_vram_bytes == 0);
-        judge(&mut r, EngineId::LlamaCpp, true);
+        judge(&mut r, EngineId::LlamaCpp, true, false);
         assert!(!r.fits);
         assert_eq!(r.code.as_deref(), Some("estimate_unavailable"));
         // a start that stays off the card is not held to it
-        let mut cpu = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(20 << 30)), &4096, vec![]);
-        judge(&mut cpu, EngineId::LlamaCpp, false);
+        let mut cpu = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(20 << 30)), &4096, vec![], false);
+        judge(&mut cpu, EngineId::LlamaCpp, false, false);
         assert!(cpu.fits);
         // and a real need is compared with the reading, in both a low and a high case
         let o = LaunchOptions { gpu_layers: Some(99), ..Default::default() };
@@ -808,12 +848,49 @@ mod tests {
     }
 
     #[test]
-    fn no_free_ram_refuses_with_a_code() {
+    fn little_free_ram_is_a_warning_for_a_person_and_a_refusal_only_for_a_start_nobody_watches() {
         let dir = tempfile::tempdir().unwrap();
         let m = model(&write(dir.path(), "m.gguf", &llama(8)));
-        let r = run(&m, &LaunchOptions::default(), &hw(Some(12000), Some(300 << 20)), Backend::Cuda12, EngineId::LlamaCpp);
-        assert!(!r.fits);
-        assert_eq!(r.code.as_deref(), Some("not_enough_ram"));
+        let tight = hw(Some(12000), Some(300 << 20));
+        // a person asked for this start: the engine decides, Plinth says what it sees (audit rows 22 and 25)
+        let r = run(&m, &LaunchOptions::default(), &tight, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(r.fits, "{r:?}");
+        assert_eq!(r.code, None);
+        assert!(r.notes.iter().any(|n| n.contains("has to be free")), "{:?}", r.notes);
+        // nobody is watching: the same start is refused, because a wrong guess is somebody else's outage
+        let a = run_auto(&m, &LaunchOptions::default(), &tight, Backend::Cuda12, GpuBinding::Unneeded);
+        assert!(!a.fits, "{a:?}");
+        assert_eq!(a.code.as_deref(), Some("not_enough_ram"));
+    }
+
+    #[test]
+    fn mapped_weights_count_as_pageable_and_only_the_private_memory_has_to_be_free() {
+        // the shape of a 7 GB MoE whose experts are mapped from the file: 3 GB free RAM is not the whole model, and the model
+        // still runs because the engine pages the experts in (audit row 25)
+        let mut r = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(3 << 30)), &4096, vec![], false);
+        r.need_ram_bytes = 7 << 30;
+        r.need_ram_private_bytes = 1100 << 20;
+        judge(&mut r, EngineId::LlamaCpp, false, false);
+        assert!(r.fits, "{r:?}");
+        assert!(r.notes.iter().any(|n| n.contains("mapped from the file")), "{:?}", r.notes);
+        // an unattended start with the same figures also runs: the mapped experts need not be free
+        let mut a = r.clone();
+        a.notes.clear();
+        judge(&mut a, EngineId::LlamaCpp, false, true);
+        assert!(a.fits, "{a:?}");
+        // but the private memory (conversation memory, compute buffers, the process) must fit even when nobody watches
+        let mut b = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(3 << 30)), &4096, vec![], false);
+        b.need_ram_bytes = 7 << 30;
+        b.need_ram_private_bytes = 2_500 << 20;
+        judge(&mut b, EngineId::LlamaCpp, false, true);
+        assert!(!b.fits && b.code.as_deref() == Some("not_enough_ram"), "{b:?}");
+        // and a person's start of the same model is warned, not refused
+        b.notes.clear();
+        b.fits = true;
+        b.code = None;
+        judge(&mut b, EngineId::LlamaCpp, false, false);
+        assert!(b.fits, "{b:?}");
+        assert!(b.notes.iter().any(|n| n.contains("has to be free")), "{:?}", b.notes);
     }
 
     #[test]
@@ -837,12 +914,20 @@ mod tests {
     }
 
     #[test]
-    fn the_polystrata_ram_floor_refuses() {
+    fn the_polystrata_ram_figure_is_a_note_and_never_a_refusal() {
         let dir = tempfile::tempdir().unwrap();
         let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        // 8 GB free: below the 12 GB the verified run had. The table is file-backed and pageable, so the start goes ahead
+        // (audit row 22) for a person and for auto-load alike.
         let r = run(&m, &LaunchOptions::default(), &hw(Some(12000), Some(8_000_000_000)), Backend::Cuda12, EngineId::Polystrata);
-        assert!(!r.fits);
-        assert_eq!(r.code.as_deref(), Some("ram_floor"));
+        assert!(r.fits, "{r:?}");
+        assert_eq!(r.code, None);
+        assert!(r.notes.iter().any(|n| n.contains("PolyStrata maps")), "{:?}", r.notes);
+        let a = run_auto(&m, &LaunchOptions::default(), &hw(Some(12000), Some(8_000_000_000)), Backend::Cuda12, GpuBinding::Unneeded);
+        assert!(a.fits, "{a:?}");
+        // a figure that cannot be read says nothing at all
+        let blind = run(&m, &LaunchOptions::default(), &hw(Some(12000), None), Backend::Cuda12, EngineId::Polystrata);
+        assert!(blind.fits && !blind.notes.iter().any(|n| n.contains("PolyStrata maps")), "{blind:?}");
         let ok = run(&m, &LaunchOptions::default(), &hw(Some(12000), Some(20_000_000_000)), Backend::Cuda12, EngineId::Polystrata);
         assert!(ok.fits, "{ok:?}");
         assert!(ok.notes.iter().any(|n| n.contains("not measured")));
@@ -925,9 +1010,10 @@ mod tests {
         assert_eq!(r.code.as_deref(), Some("estimate_unavailable"));
         let other = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::Basalt);
         assert!(other.fits && !other.estimated, "{other:?}");
-        // the PolyStrata floor still applies without an estimate
+        // a report without an estimate still gets the PolyStrata note, and still runs
         let low = run(&m, &LaunchOptions::default(), &hw(Some(12000), Some(5_000_000_000)), Backend::Cuda12, EngineId::Polystrata);
-        assert_eq!(low.code.as_deref(), Some("ram_floor"));
+        assert!(low.fits && low.code.is_none(), "{low:?}");
+        assert!(low.notes.iter().any(|n| n.contains("PolyStrata maps")), "{:?}", low.notes);
     }
 
     #[test]

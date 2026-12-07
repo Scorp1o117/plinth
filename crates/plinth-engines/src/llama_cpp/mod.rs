@@ -17,7 +17,7 @@ use crate::adapter::{EngineAdapter, Progress};
 use crate::download::Downloader;
 use crate::error::{Error, IoContext, Result};
 use crate::gguf::GgufFacts;
-use crate::hardware::HardwareFacts;
+use crate::hardware::{GpuFacts, HardwareFacts};
 use crate::library::Library;
 use crate::supervisor::free_port;
 use crate::types::*;
@@ -80,6 +80,20 @@ impl LlamaCppAdapter {
         }
         if r.ple_to_cpu {
             v.push("A very large embedding table in this model is kept in RAM instead of video memory.".into());
+        }
+        let t = &prepared.options.tuning;
+        if let Some(c) = t.cache_type {
+            v.push(format!("The conversation memory is kept as {} (--cache-type-k and --cache-type-v).", c.as_str()));
+        }
+        if let Some(fa) = t.flash_attn {
+            v.push(format!("Flash Attention is {}.", if fa { "on" } else { "off" }));
+        }
+        v.push(format!("Tokens are processed {} at a time (batch {}, micro-batch {}).", r.batch, r.batch, r.ubatch));
+        if let Some(n) = t.threads {
+            v.push(format!("The processor part uses {n} threads."));
+        }
+        if let Some(n) = t.parallel.filter(|n| *n > 1) {
+            v.push(format!("{n} requests are served at once; they share the {} tokens of context.", r.context));
         }
         v.extend(r.notes);
         v
@@ -176,6 +190,13 @@ impl EngineAdapter for LlamaCppAdapter {
             _ => {}
         }
         warnings.extend(vision.warnings);
+        if opts.tuning.cache_type.is_some_and(|c| c != CacheType::F16) && opts.tuning.flash_attn == Some(false) {
+            warnings.push("A quantized conversation memory (cache type q8_0 or q4_0) needs Flash Attention; with it off llama.cpp refuses to start.".into());
+        }
+        // a tuning field llama.cpp has no option for (the Strata reserves, for example) is said, never silently dropped
+        if let Some(w) = opts.tuning.ignored_warning(EngineId::LlamaCpp, false) {
+            warnings.push(w);
+        }
         if let Some(d) = &opts.draft_model {
             if !d.is_file() {
                 return Err(Error::Unsupported(format!("the draft model {} does not exist", d.display())));
@@ -381,17 +402,165 @@ pub(crate) struct Resolved {
 
 const MIB: u64 = 1 << 20;
 
-/// Rough KV-cache size for `ctx` tokens at f16, used only to leave room for it on the GPU.
-/// An upper bound for hybrid models; falls back to a typical 8 KV heads x 128 when the header
-/// does not say.
-fn kv_estimate_mib(f: &GgufFacts, ctx: u32) -> u64 {
+/// Video memory kept free beside the weights and the conversation memory: the CUDA context (230 MiB measured) and the compute
+/// buffer of `-ub 256`. The per-preset margin comes on top. This was a flat 1024 MiB, about twice what was measured, on top of
+/// the same margin.
+const COMPUTE_RESERVE_MIB: u64 = 512;
+
+/// The context a Balanced start begins from and never goes below (capped at the model's training length).
+pub const CONTEXT_FLOOR: u32 = 4096;
+/// The contexts tried above the floor, smallest first, besides the model's own training length.
+const CONTEXT_STEPS: [u32; 8] = [8192, 16384, 32768, 65536, 131_072, 262_144, 524_288, 1_048_576];
+
+/// Rough KV-cache size for `ctx` tokens at `bytes_per_element` (2.0 for f16), used to leave room for it on the GPU and to
+/// choose the context. An upper bound for hybrid models; falls back to a typical 8 KV heads x 128 when the header does not say.
+fn kv_estimate_mib(f: &GgufFacts, ctx: u32, bytes_per_element: f64) -> u64 {
+    (kv_bytes_per_token(f, bytes_per_element) * f64::from(ctx) / MIB as f64) as u64
+}
+
+/// The conversation memory one token costs, in bytes: keys and values of every layer (see [`kv_estimate_mib`]).
+pub(crate) fn kv_bytes_per_token(f: &GgufFacts, bytes_per_element: f64) -> f64 {
     let layers = f.block_count.unwrap_or(32);
     let kv_heads = f.head_count_kv.or(f.head_count).unwrap_or(8);
     let head_dim = f
         .key_length
         .or_else(|| Some(f.embedding_length? / f.head_count?))
         .unwrap_or(128);
-    2 * layers * u64::from(ctx) * kv_heads * head_dim * 2 / MIB
+    2.0 * layers as f64 * kv_heads as f64 * head_dim as f64 * bytes_per_element
+}
+
+/// Whether a launch at some context fits the memory that is free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    Yes,
+    No,
+    /// The offload was chosen by the user or by llama.cpp itself, or the free video memory is unknown: Plinth cannot say.
+    Unknown,
+}
+
+/// Where the weights go at one context, and what Plinth knows about whether that fits.
+struct Placement {
+    offload: Offload,
+    fit: Fit,
+    notes: Vec<String>,
+}
+
+/// The facts [`resolve_parts`] decides from.
+struct Basis<'a> {
+    model: &'a ModelFiles,
+    o: &'a LaunchOptions,
+    gpu: Option<&'a GpuFacts>,
+    cpu_only: bool,
+    margin_mib: u64,
+    vram_cap_mib: Option<u64>,
+    kv_bytes: f64,
+}
+
+impl Basis<'_> {
+    fn kv_mib(&self, ctx: u32) -> u64 {
+        kv_estimate_mib(&self.model.facts, ctx, self.kv_bytes)
+    }
+
+    /// The offload for `context`: what the user asked for, else what the free video memory allows after the reserve.
+    fn place(&self, context: u32) -> Placement {
+        let (o, f, model) = (self.o, &self.model.facts, self.model);
+        if self.cpu_only {
+            return Placement { offload: Offload::CpuOnly, fit: Fit::Yes, notes: vec![] };
+        }
+        if o.gpu_layers.is_some() || o.n_cpu_moe.is_some() {
+            let offload = Offload::Explicit { gpu_layers: Some(o.gpu_layers.unwrap_or(99)), cpu_moe: o.n_cpu_moe.map_or(CpuMoe::None, CpuMoe::FirstLayers) };
+            return Placement { offload, fit: Fit::Unknown, notes: vec![] };
+        }
+        let Some(free) = self.gpu.and_then(|g| g.vram_free_mib) else {
+            // No reading of the free video memory: do not pretend that 90% of the total is free. The auto-load and the fit
+            // check refuse such a start; a start a person asked for lets llama.cpp work out how much fits.
+            let notes = vec!["Plinth could not read how much video memory is free, so llama.cpp decides how much goes on the graphics card.".to_string()];
+            return Placement { offload: Offload::Explicit { gpu_layers: None, cpu_moe: CpuMoe::None }, fit: Fit::Unknown, notes };
+        };
+        let budget = self.vram_cap_mib.map_or(free, |c| c.min(free));
+        let kv = self.kv_mib(context);
+        let reserve = COMPUTE_RESERVE_MIB + kv + self.margin_mib;
+        let usable = budget.saturating_sub(reserve);
+        let on_gpu_mib = (model.total_bytes.saturating_sub(f.ple_bytes)) / MIB;
+        let layers = f.block_count;
+        // what the weights placed on the card take, and whether they fit beside the reserve
+        let fits = |weights_mib: u64| if weights_mib + reserve <= budget { Fit::Yes } else { Fit::No };
+        if on_gpu_mib <= usable {
+            Placement { offload: Offload::Explicit { gpu_layers: Some(99), cpu_moe: CpuMoe::None }, fit: Fit::Yes, notes: vec![] }
+        } else if let (true, Some(n)) = (f.is_moe() && f.expert_bytes > 0, layers) {
+            // Attention and shared weights stay on the GPU; experts fill what is left.
+            let experts_mib = f.expert_bytes / MIB;
+            let rest_mib = on_gpu_mib.saturating_sub(experts_mib);
+            let per_layer = (experts_mib / n.max(1)).max(1);
+            let experts_on_gpu = (usable.saturating_sub(rest_mib) / per_layer).min(n);
+            let on_cpu = (n - experts_on_gpu) as u32;
+            let notes = vec![format!("Estimate: about {usable} MiB of video memory is usable after leaving room for the conversation memory.")];
+            let fit = fits(rest_mib + per_layer * experts_on_gpu);
+            let cpu_moe = if on_cpu as u64 >= n { CpuMoe::All } else { CpuMoe::FirstLayers(on_cpu) };
+            Placement { offload: Offload::Explicit { gpu_layers: Some(99), cpu_moe }, fit, notes }
+        } else if let Some(n) = layers {
+            let per_layer = (on_gpu_mib / (n + 1)).max(1);
+            let fit_layers = (usable / per_layer).min(n + 1) as u32;
+            let notes = vec![format!("Estimate: about {usable} MiB of video memory is usable after leaving room for the conversation memory.")];
+            Placement { offload: Offload::Explicit { gpu_layers: Some(fit_layers), cpu_moe: CpuMoe::None }, fit: fits(per_layer * u64::from(fit_layers)), notes }
+        } else {
+            let notes = vec!["The model file does not say how many layers it has, so llama.cpp decides how much goes on the graphics card.".to_string()];
+            Placement { offload: Offload::Explicit { gpu_layers: None, cpu_moe: CpuMoe::None }, fit: Fit::Unknown, notes }
+        }
+    }
+
+    /// How much of the model sits on the card, as a number to compare two placements by (a full offload is the biggest).
+    fn gpu_share(&self, o: &Offload) -> u64 {
+        match o {
+            Offload::CpuOnly => 0,
+            Offload::Explicit { gpu_layers: None, .. } => 0,
+            Offload::Explicit { gpu_layers: Some(g), cpu_moe: CpuMoe::None } => {
+                if u64::from(*g) >= self.model.facts.block_count.unwrap_or(98) + 1 || *g >= 99 {
+                    u64::MAX
+                } else {
+                    u64::from(*g)
+                }
+            }
+            Offload::Explicit { cpu_moe: CpuMoe::All, .. } => 0,
+            Offload::Explicit { cpu_moe: CpuMoe::FirstLayers(k), .. } => self.model.facts.block_count.unwrap_or(0).saturating_sub(u64::from(*k)),
+        }
+    }
+
+    /// A longer context may not push more of the model onto the processor than a tenth of what the card held at the floor.
+    fn same_class(&self, base: &Offload, cand: &Offload) -> bool {
+        let (a, b) = (self.gpu_share(base), self.gpu_share(cand));
+        if a == u64::MAX {
+            return b == u64::MAX;
+        }
+        b + (a / 10).max(1) >= a
+    }
+
+    /// The most context that fits (see [`resolve_parts`]): the largest of the floor, the steps and the training length at
+    /// which the model stays in the same place on the card and the conversation memory leaves free RAM. `None` when Plinth
+    /// cannot tell (the training length is unknown, the offload was chosen by someone else): the floor then stays.
+    fn auto_context(&self, train: Option<u32>, free_ram_mib: Option<u64>) -> Option<u32> {
+        let train = train?;
+        let floor = CONTEXT_FLOOR.min(train);
+        let base = self.place(floor);
+        if base.fit != Fit::Yes {
+            return None;
+        }
+        let rungs = CONTEXT_STEPS.iter().copied().filter(|c| *c > floor && *c < train).chain(std::iter::once(train)).filter(|c| *c > floor);
+        let mut best = floor;
+        for c in rungs {
+            let cand = self.place(c);
+            let ram_ok = match free_ram_mib {
+                // a quarter of the free RAM at most goes to the conversation memory; the weights are mapped and need not be free
+                Some(free) => self.kv_mib(c) <= free / 4,
+                None => self.gpu_share(&cand.offload) == u64::MAX,
+            };
+            if cand.fit != Fit::Yes || !self.same_class(&base.offload, &cand.offload) || !ram_ok {
+                break;
+            }
+            best = c;
+        }
+        (best > floor).then_some(best)
+    }
 }
 
 pub(crate) fn resolve(p: &Prepared, preset: PresetId, hw: &HardwareFacts) -> Resolved {
@@ -401,87 +570,76 @@ pub(crate) fn resolve(p: &Prepared, preset: PresetId, hw: &HardwareFacts) -> Res
 /// What a launch of `model` with `o` on a build of this `backend` will do: context and offload. [`resolve`]
 /// with the pieces of a [`Prepared`] taken apart, so the resource check can ask the same question before anything
 /// is prepared.
+///
+/// The context of a Balanced start nobody chose is **the most that fits**: from [`CONTEXT_FLOOR`] up the ladder to the model's
+/// training length, as long as the layers on the card stay the same (within a tenth), the conversation memory (at the cache type
+/// the launch uses, by the KV estimate) fits the free video memory beside them, and it takes a quarter of the free RAM at most.
+/// Without a training length in the file, with the offload chosen by the user or by llama.cpp, or without a reading of the free
+/// video memory, it stays at the floor. The other presets keep their own number (Long context 32768, Low video memory 2048), and
+/// a context the user gave always wins (capped at the training length).
 pub(crate) fn resolve_parts(model: &ModelFiles, o: &LaunchOptions, backend: Backend, preset: PresetId, hw: &HardwareFacts) -> Resolved {
     let f = &model.facts;
     let (base_ctx, batch, ubatch, margin_mib, vram_cap_mib) = match preset {
-        PresetId::Balanced => (4096u32, 512u32, 256u32, 512u64, None),
+        PresetId::Balanced => (CONTEXT_FLOOR, 512u32, 256u32, 512u64, None),
         PresetId::LongContext => (32768, 512, 256, 768, None),
         PresetId::LowVram => (2048, 256, 128, 256, Some(6144u64)),
     };
-    let mut context = o.context.unwrap_or(base_ctx);
+    // a batch the user chose: `-b` is it, `-ub` stays at the preset's value unless that is more than the batch
+    let batch = o.tuning.batch.filter(|b| *b > 0).unwrap_or(batch);
+    let ubatch = ubatch.min(batch);
+    let gpu = hw.primary_gpu();
+    let cpu_only = gpu.is_none() || backend == Backend::Cpu || o.force_cpu;
+    let basis = Basis { model, o, gpu, cpu_only, margin_mib, vram_cap_mib, kv_bytes: o.tuning.cache_type.unwrap_or(CacheType::F16).bytes_per_element() };
+    let train = f.context_length.and_then(|c| u32::try_from(c).ok());
     let mut notes = Vec::new();
-    if let Some(train) = f.context_length.and_then(|c| u32::try_from(c).ok()) {
+    let mut context = match o.context {
+        Some(c) => c,
+        None if preset == PresetId::Balanced => {
+            let free_ram_mib = hw.ram_free_bytes.map(|b| b / MIB);
+            match basis.auto_context(train, free_ram_mib) {
+                Some(c) => {
+                    notes.push(format!("The context is {c} tokens: the most that fits in video memory and RAM with this model (it was trained for {}).", train.unwrap_or(c)));
+                    c
+                }
+                None => base_ctx,
+            }
+        }
+        None => base_ctx,
+    };
+    if let Some(train) = train {
         if context > train {
             context = train;
             notes.push(format!("The model was trained for at most {train} tokens, so the context is capped there."));
         }
     }
     let ple_to_cpu = f.has_per_layer_token_embd;
-
-    let gpu = hw.primary_gpu();
-    let cpu_only = gpu.is_none() || backend == Backend::Cpu || o.force_cpu;
-    let offload = if cpu_only {
-        Offload::CpuOnly
-    } else if o.gpu_layers.is_some() || o.n_cpu_moe.is_some() {
-        Offload::Explicit {
-            gpu_layers: Some(o.gpu_layers.unwrap_or(99)),
-            cpu_moe: o.n_cpu_moe.map_or(CpuMoe::None, CpuMoe::FirstLayers),
-        }
-    } else if gpu.and_then(|g| g.vram_free_mib).is_none() {
-        // No reading of the free video memory: do not pretend that 90% of the total is free. The auto-load and the fit
-        // check refuse such a start; a start a person asked for lets llama.cpp work out how much fits.
-        notes.push("Plinth could not read how much video memory is free, so llama.cpp decides how much goes on the graphics card.".into());
-        Offload::Explicit { gpu_layers: None, cpu_moe: CpuMoe::None }
-    } else {
-        let free = gpu.and_then(|g| g.vram_free_mib).expect("checked above");
-        let budget = vram_cap_mib.map_or(free, |c| c.min(free));
-        let reserve = 1024 + kv_estimate_mib(f, context) + margin_mib;
-        let usable = budget.saturating_sub(reserve);
-        let on_gpu_mib = (model.total_bytes.saturating_sub(f.ple_bytes)) / MIB;
-        let layers = f.block_count;
-        if on_gpu_mib <= usable {
-            Offload::Explicit { gpu_layers: Some(99), cpu_moe: CpuMoe::None }
-        } else if let (true, Some(n)) = (f.is_moe() && f.expert_bytes > 0, layers) {
-            // Attention and shared weights stay on the GPU; experts fill what is left.
-            let experts_mib = f.expert_bytes / MIB;
-            let rest_mib = on_gpu_mib.saturating_sub(experts_mib);
-            let per_layer = (experts_mib / n.max(1)).max(1);
-            let experts_on_gpu = (usable.saturating_sub(rest_mib) / per_layer).min(n);
-            let on_cpu = (n - experts_on_gpu) as u32;
-            notes.push(format!(
-                "Estimate: about {} MiB of video memory is usable after leaving room for the conversation memory.",
-                usable
-            ));
-            if on_cpu as u64 >= n {
-                Offload::Explicit { gpu_layers: Some(99), cpu_moe: CpuMoe::All }
-            } else {
-                Offload::Explicit { gpu_layers: Some(99), cpu_moe: CpuMoe::FirstLayers(on_cpu) }
-            }
-        } else if let Some(n) = layers {
-            let per_layer = (on_gpu_mib / (n + 1)).max(1);
-            let fit = (usable / per_layer).min(n + 1) as u32;
-            notes.push(format!("Estimate: about {usable} MiB of video memory is usable after leaving room for the conversation memory."));
-            Offload::Explicit { gpu_layers: Some(fit), cpu_moe: CpuMoe::None }
-        } else {
-            notes.push("The model file does not say how many layers it has, so llama.cpp decides how much goes on the graphics card.".into());
-            Offload::Explicit { gpu_layers: None, cpu_moe: CpuMoe::None }
-        }
-    };
-    Resolved { context, batch, ubatch, offload, ple_to_cpu, notes }
+    let placed = basis.place(context);
+    notes.extend(placed.notes);
+    Resolved { context, batch, ubatch, offload: placed.offload, ple_to_cpu, notes }
 }
 
 fn build_args(p: &Prepared, preset: PresetId, hw: &HardwareFacts) -> Vec<String> {
     let r = resolve(p, preset, hw);
+    let t = &p.options.tuning;
     let mut a: Vec<String> = vec![
         "-c".into(),
         r.context.to_string(),
         "-np".into(),
-        "1".into(),
+        t.parallel.filter(|n| *n > 0).unwrap_or(1).to_string(),
         "-b".into(),
         r.batch.to_string(),
         "-ub".into(),
         r.ubatch.to_string(),
     ];
+    if let Some(n) = t.threads.filter(|n| *n > 0) {
+        a.extend(["-t".into(), n.to_string()]);
+    }
+    if let Some(fa) = t.flash_attn {
+        a.extend(["-fa".into(), if fa { "on" } else { "off" }.into()]);
+    }
+    if let Some(ct) = t.cache_type {
+        a.extend(["--cache-type-k".into(), ct.as_str().into(), "--cache-type-v".into(), ct.as_str().into()]);
+    }
     match &r.offload {
         Offload::CpuOnly => a.extend(["-ngl".into(), "0".into()]),
         Offload::Explicit { gpu_layers, cpu_moe } => {
@@ -691,6 +849,114 @@ mod tests {
         let p = prepared(moe_facts(), 36_000 * MIB, Backend::Cpu, LaunchOptions::default());
         let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
         assert!(s.contains("-ngl 0") && !s.contains("-ot"), "{s}");
+    }
+
+    fn small_dense_facts() -> GgufFacts {
+        GgufFacts { architecture: Some("qwen3".into()), block_count: Some(28), context_length: Some(40_960), head_count: Some(16), head_count_kv: Some(8), key_length: Some(128), ..Default::default() }
+    }
+
+    fn hw_ram(vram_free: u64, ram_free_gib: u64) -> HardwareFacts {
+        HardwareFacts { ram_free_bytes: Some(ram_free_gib << 30), ..hw(vram_free) }
+    }
+
+    #[test]
+    fn the_balanced_context_is_the_most_that_fits_up_to_the_training_length() {
+        // a 0.6B-class model on a roomy PC: the whole training length (the old default was 4096)
+        let p = prepared(small_dense_facts(), 700 * MIB, Backend::Cuda12, LaunchOptions::default());
+        let r = resolve(&p, PresetId::Balanced, &hw_ram(13_700, 20));
+        assert_eq!(r.context, 40_960);
+        assert!(r.notes.iter().any(|n| n.contains("the most that fits") && n.contains("40960")), "{:?}", r.notes);
+        // the conversation memory may take a quarter of the free RAM: 8 GiB free is 2048 MiB, which holds 16384 tokens at f16 ...
+        assert_eq!(resolve(&p, PresetId::Balanced, &hw_ram(13_700, 8)).context, 16_384);
+        // ... and 32768 tokens once the memory is kept as q8_0 (the cache type is part of the arithmetic)
+        let q8 = prepared(small_dense_facts(), 700 * MIB, Backend::Cuda12, LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q8_0), ..Default::default() }, ..Default::default() });
+        assert_eq!(resolve(&q8, PresetId::Balanced, &hw_ram(13_700, 8)).context, 32_768);
+        // not enough video memory beside the weights: the rungs stop where the card is full
+        let mid = resolve(&p, PresetId::Balanced, &hw_ram(2_300, 20)).context;
+        assert!((4096..40_960).contains(&mid), "{mid}");
+        // a context the user chose wins, and is capped at the training length
+        let own = prepared(small_dense_facts(), 700 * MIB, Backend::Cuda12, LaunchOptions { context: Some(100_000), ..Default::default() });
+        assert_eq!(resolve(&own, PresetId::Balanced, &hw_ram(13_700, 20)).context, 40_960);
+        let own = prepared(small_dense_facts(), 700 * MIB, Backend::Cuda12, LaunchOptions { context: Some(6_000), ..Default::default() });
+        assert_eq!(resolve(&own, PresetId::Balanced, &hw_ram(13_700, 20)).context, 6_000);
+        // the opt-in presets keep their own numbers
+        assert_eq!(resolve(&p, PresetId::LongContext, &hw_ram(13_700, 20)).context, 32_768);
+        assert_eq!(resolve(&p, PresetId::LowVram, &hw_ram(13_700, 20)).context, 2_048);
+    }
+
+    #[test]
+    fn the_balanced_context_stays_at_the_floor_when_nothing_says_more_would_fit() {
+        // no training length in the file
+        let mut f = small_dense_facts();
+        f.context_length = None;
+        let p = prepared(f, 700 * MIB, Backend::Cuda12, LaunchOptions::default());
+        assert_eq!(resolve(&p, PresetId::Balanced, &hw_ram(13_700, 20)).context, 4096);
+        // a model of 80 layers that is already split between the card and the processor: a longer context would push layers off the card
+        let f = GgufFacts { architecture: Some("llama".into()), block_count: Some(80), context_length: Some(131_072), ..Default::default() };
+        let p = prepared(f, 40_000 * MIB, Backend::Cuda12, LaunchOptions::default());
+        assert_eq!(resolve(&p, PresetId::Balanced, &hw_ram(13_700, 64)).context, 4096);
+        // no reading of the free video memory
+        let mut h = hw_ram(13_700, 20);
+        h.gpus[0].vram_free_mib = None;
+        let p = prepared(small_dense_facts(), 700 * MIB, Backend::Cuda12, LaunchOptions::default());
+        assert_eq!(resolve(&p, PresetId::Balanced, &h).context, 4096);
+        // a model whose training length is below the floor is capped there
+        let mut f = small_dense_facts();
+        f.context_length = Some(2048);
+        assert_eq!(resolve(&prepared(f, 700 * MIB, Backend::Cuda12, LaunchOptions::default()), PresetId::Balanced, &hw_ram(13_700, 20)).context, 2048);
+    }
+
+    #[test]
+    fn a_processor_only_start_gets_the_longer_context_too_when_the_ram_holds_the_conversation_memory() {
+        let p = prepared(small_dense_facts(), 700 * MIB, Backend::Cpu, LaunchOptions::default());
+        assert_eq!(resolve(&p, PresetId::Balanced, &hw_ram(13_700, 20)).context, 40_960);
+        assert_eq!(resolve(&p, PresetId::Balanced, &hw_ram(13_700, 4)).context, 8_192);
+    }
+
+    #[test]
+    fn the_compute_reserve_is_512_mib_so_a_model_that_needs_the_other_512_stays_whole_on_the_card() {
+        // reserve = 512 (compute) + 512 (KV at 4096 for 32 layers x 8 heads x 128) + 512 (margin) = 1536; the old flat 1024 made it 2048
+        let f = GgufFacts { architecture: Some("llama".into()), block_count: Some(32), ..Default::default() };
+        let p = prepared(f, 3_600 * MIB, Backend::Cuda12, LaunchOptions { context: Some(4096), ..Default::default() });
+        let s = build_args(&p, PresetId::Balanced, &hw(5_200)).join(" ");
+        assert!(s.contains("-ngl 99"), "{s}");
+        let s = build_args(&p, PresetId::Balanced, &hw(5_000)).join(" ");
+        assert!(!s.contains("-ngl 99"), "just under the line it is split: {s}");
+    }
+
+    #[test]
+    fn the_tuning_controls_reach_the_command_line_and_an_empty_one_adds_nothing() {
+        let f = GgufFacts { architecture: Some("llama".into()), block_count: Some(32), ..Default::default() };
+        let plain = prepared(f.clone(), 4_000 * MIB, Backend::Cuda12, LaunchOptions::default());
+        let s = build_args(&plain, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(s.contains("-np 1 -b 512 -ub 256"), "{s}");
+        for absent in [" -t ", " -fa ", "--cache-type"] {
+            assert!(!s.contains(absent), "{absent} must not be there by default: {s}");
+        }
+        let tuned = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q8_0), flash_attn: Some(true), batch: Some(1024), threads: Some(6), parallel: Some(2), ..Default::default() }, ..Default::default() };
+        let p = prepared(f.clone(), 4_000 * MIB, Backend::Cuda12, tuned);
+        let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+        for want in ["-np 2 -b 1024 -ub 256", "-t 6", "-fa on", "--cache-type-k q8_0 --cache-type-v q8_0"] {
+            assert!(s.contains(want), "{want} missing: {s}");
+        }
+        // a batch below the micro-batch pulls it down; Flash Attention can be switched off explicitly
+        let small = LaunchOptions { tuning: Tuning { batch: Some(128), flash_attn: Some(false), ..Default::default() }, ..Default::default() };
+        let s = build_args(&prepared(f, 4_000 * MIB, Backend::Cuda12, small), PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(s.contains("-b 128 -ub 128") && s.contains("-fa off"), "{s}");
+    }
+
+    #[test]
+    fn a_quantized_cache_without_flash_attention_is_a_plan_warning() {
+        let t = tempfile::tempdir().unwrap();
+        let a = adapter_with_fake_build(t.path());
+        let dir = t.path().join("models/o/m/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_gguf(&dir.join("m-Q4_K_M.gguf"), "llama");
+        let model = ModelFiles::from_gguf(&dir.join("m-Q4_K_M.gguf")).unwrap();
+        let bad = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q4_0), flash_attn: Some(false), ..Default::default() }, ..Default::default() };
+        assert!(a.plan(&model, &bad).unwrap().warnings.iter().any(|w| w.contains("needs Flash Attention")));
+        let ok = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q4_0), flash_attn: Some(true), ..Default::default() }, ..Default::default() };
+        assert!(!a.plan(&model, &ok).unwrap().warnings.iter().any(|w| w.contains("needs Flash Attention")));
     }
 
     /// An adapter over a temp library that holds one (fake) CPU build, and a model folder inside it.

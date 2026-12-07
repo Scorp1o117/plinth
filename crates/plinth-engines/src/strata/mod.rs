@@ -359,16 +359,16 @@ impl StrataAdapter {
     }
 }
 /// `device` is the card number the engine is told to use: [`HardwareFacts::launch_gpu_index`], the same card the memory
-/// estimate reads.
-pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device: usize) -> Vec<String> {
+/// estimate reads. `t` holds the person's tuning, each value from `settings.json`/the model profile or from Plinth's default.
+pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device: usize, t: &control::EngineTuning) -> Vec<String> {
     let mut a: Vec<String> = ["--model".to_string(), pack.to_string_lossy().into_owned(), "--ple-gguf".into(), ple.to_string_lossy().into_owned(), "--max-ctx".into(), ctx.to_string()].into();
     a.extend(["--device".to_string(), device.to_string()]);
-    a.extend(["--kv", "int8", "--vram-reserve", "1536"].map(String::from));
+    a.extend(["--kv", t.kv, "--vram-reserve", &t.vram_reserve_mib.to_string()].map(String::from));
     a
 }
 
-/// `device` as for [`native_args`].
-pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Path, ctx: u32, device: usize) -> Vec<String> {
+/// `device` as for [`native_args`]. `t` as there.
+pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Path, ctx: u32, device: usize, t: &control::EngineTuning) -> Vec<String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut a: Vec<String> = vec![
         "--pack".into(),
@@ -391,8 +391,21 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Pat
     a.extend(["--gpu".to_string(), device.to_string()]);
     a.extend(
         [
-            "--kv", "int8", "--vram-reserve-mib", "1536", "--pool-workers", "0", "--prefill", "256", "--ple-io", "direct", "--ram-keep-gib", "8", "--mmap-experts",
-            "--conversation-cache-mib", "0",
+            "--kv",
+            t.kv,
+            "--vram-reserve-mib",
+            &t.vram_reserve_mib.to_string(),
+            "--pool-workers",
+            &t.pool_workers.to_string(),
+            "--prefill",
+            &t.prefill.to_string(),
+            "--ple-io",
+            "direct",
+            "--ram-keep-gib",
+            &t.ram_keep_gib.to_string(),
+            "--mmap-experts",
+            "--conversation-cache-mib",
+            &t.conversation_cache_mib.to_string(),
         ]
         .map(String::from),
     );
@@ -435,12 +448,14 @@ impl EngineAdapter for StrataAdapter {
     }
 
     fn probe_support(&self, hw: &HardwareFacts) -> Support {
-        let (level, why) = GATE.check(hw);
+        let (level, why, warnings) = GATE.check_advisory(hw);
         let mut reasons = vec![
             "Routes: the native Strata pack, or GGUF files converted by the Strata tools. The verified settings use about 14 GB of video memory and keep the rest of the model in RAM.".to_string(),
         ];
         reasons.extend(why);
-        qwen4::support(level, qwen4::scope_sentence("Strata", WHAT), reasons)
+        let mut s = qwen4::support(level, qwen4::scope_sentence("Strata", WHAT), reasons);
+        s.warnings.splice(0..0, warnings);
+        s
     }
 
     fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
@@ -500,7 +515,7 @@ impl EngineAdapter for StrataAdapter {
     }
 
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
-        (GATE.check(hw).0 != SupportLevel::Unsupported).then(|| BuildRef { engine: EngineId::Strata, version: ENGINE_VERSION.into(), backend: Backend::Cuda13 })
+        (GATE.check_advisory(hw).0 != SupportLevel::Unsupported).then(|| BuildRef { engine: EngineId::Strata, version: ENGINE_VERSION.into(), backend: Backend::Cuda13 })
     }
 
     fn install(&self, version: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {
@@ -565,6 +580,10 @@ impl EngineAdapter for StrataAdapter {
         }
         warnings.extend(crate::vision::ignored_warning("Strata", model.first(), opts.mmproj.as_ref()));
         warnings.extend(other_build);
+        // a tuning field this route's engine has no option for is said, never silently dropped
+        if let Some(w) = opts.tuning.ignored_warning(EngineId::Strata, route == Route::Native) {
+            warnings.push(w);
+        }
         let mut extra = 0u64;
         let mut derived_plan = None;
         match route {
@@ -718,13 +737,14 @@ impl EngineAdapter for StrataAdapter {
         // the card the memory estimate reads (see `HardwareFacts::launch_gpu_index`)
         let device = hw.launch_gpu_index().unwrap_or(0);
         let env = PyEnv::from_build(&prepared.build).expect("checked in plan");
-        let ctx = control::context_for(preset.id, &prepared.options, 1536);
+        let t = control::EngineTuning::for_engine(EngineId::Strata, &prepared.options, hw);
+        let ctx = control::engine_context(preset.id, &prepared.options, &prepared.model, hw, &t);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
         let engine_dir = prepared.build.bin_dir.clone();
         let cfg = if qwen4::is_strata_native(prepared.model.first()) {
             ControlConfig {
                 exe: prepared.build.server_exe.clone(),
-                args: native_args(&prepared.model.shards[0], &ple_of(prepared), ctx, device),
+                args: native_args(&prepared.model.shards[0], &ple_of(prepared), ctx, device, &t),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 arch: "qwen4exp_q4_lite",
@@ -736,7 +756,7 @@ impl EngineAdapter for StrataAdapter {
             let gguf_exe = prepared.build.components.get("gguf_exe").cloned().unwrap_or_else(|| prepared.build.bin_dir.join("strata.exe"));
             ControlConfig {
                 exe: gguf_exe,
-                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device),
+                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device, &t),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 arch: "qwen4exp_q4_lite",
@@ -770,11 +790,25 @@ pub fn native_model(pack: &Path) -> Result<ModelFiles> {
 mod tests {
     use super::*;
 
+    /// The values the verified run passed, as a person could set them (and as the audit's "old values" name them).
+    fn verified() -> control::EngineTuning {
+        control::EngineTuning { kv: "int8", kv_bytes: control::kv_word_bytes("int8"), threads: 8, vram_reserve_mib: 1536, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 }
+    }
+
     #[test]
     fn native_arguments_are_the_verified_ones() {
-        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0);
+        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified());
         assert_eq!(&a[..6], ["--model", "p.strata", "--ple-gguf", "ple.gguf", "--max-ctx", "1536"]);
         assert!(a.join(" ").ends_with("--device 0 --kv int8 --vram-reserve 1536"));
+    }
+
+    #[test]
+    fn the_reserve_and_the_cache_type_follow_the_setting() {
+        let mut t = verified();
+        t.vram_reserve_mib = 512;
+        t.kv = "q4_0";
+        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &t).join(" ");
+        assert!(a.ends_with("--kv q4_0 --vram-reserve 512"), "{a}");
     }
 
     #[test]
@@ -786,20 +820,35 @@ mod tests {
         let device = hw.launch_gpu_index().unwrap();
         assert_eq!(hw.gpus[device].name, "big");
         assert_eq!(hw.primary_gpu().map(|g| g.name.as_str()), Some("big"));
-        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, device).join(" ");
+        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, device, &verified()).join(" ");
         assert!(n.contains("--device 1 "), "{n}");
-        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, device).join(" ");
+        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, device, &verified()).join(" ");
         assert!(g.contains("--gpu 1 "), "{g}");
         assert!(!n.contains("--device 0") && !g.contains("--gpu 0"));
     }
 
     #[test]
     fn gguf_arguments_are_the_verified_ones() {
-        let a = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0);
+        let a = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified());
         let j = a.join(" ");
         assert!(j.contains("--gpu 0 --kv int8"), "{j}");
         assert!(j.starts_with("--pack pk --native t.gguf --native-dense-gguf t.gguf --ple-gguf s2.gguf --expert-profile prof.bin --expert-cache auto --spec 2 --max-context 1024"), "{j}");
         for want in ["--kv int8", "--vram-reserve-mib 1536", "--ple-io direct", "--ram-keep-gib 8", "--mmap-experts", "--conversation-cache-mib 0", "--pool-workers 0", "--prefill 256"] {
+            assert!(j.contains(want), "{want} missing: {j}");
+        }
+    }
+
+    #[test]
+    fn the_gguf_route_takes_the_settings_the_engine_has_options_for() {
+        let mut t = verified();
+        t.vram_reserve_mib = 512;
+        t.ram_keep_gib = 3;
+        t.pool_workers = 2;
+        t.prefill = 512;
+        t.conversation_cache_mib = 4096;
+        t.kv = "fp16";
+        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 2048, 0, &t).join(" ");
+        for want in ["--kv fp16", "--vram-reserve-mib 512", "--ram-keep-gib 3", "--pool-workers 2", "--prefill 512", "--conversation-cache-mib 4096"] {
             assert!(j.contains(want), "{want} missing: {j}");
         }
     }

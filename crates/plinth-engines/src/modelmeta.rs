@@ -40,7 +40,7 @@ use serde_json::Value;
 
 use crate::library::Library;
 use crate::manage::{resolve_model, ManageError};
-use crate::types::{EngineId, LaunchOptions, MmprojChoice, PresetId};
+use crate::types::{EngineId, LaunchOptions, MmprojChoice, PresetId, Tuning};
 
 pub const SCHEMA: u32 = 1;
 pub const FILE_NAME: &str = "plinth.model.json";
@@ -96,6 +96,11 @@ pub struct LaunchProfile {
     pub draft_model: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mtp: bool,
+    /// Engine tuning: cache type, Flash Attention, batch, threads, slots and the Strata-family reserves. Optional fields; an
+    /// empty one is Plinth's own default for the engine (see [`Tuning`]). Saved with the profile, so a launch profile with
+    /// q8_0 cache and six threads runs exactly that.
+    #[serde(default, skip_serializing_if = "Tuning::is_empty")]
+    pub tuning: Tuning,
 }
 
 fn default_engine() -> EngineId {
@@ -119,6 +124,7 @@ impl LaunchProfile {
             embedding: false,
             draft_model: None,
             mtp: false,
+            tuning: Tuning::default(),
         }
     }
 }
@@ -194,6 +200,7 @@ impl ModelMeta {
             if let Some(d) = &p.draft_model {
                 check_id("the draft model", d)?;
             }
+            p.tuning.validate().map_err(|e| format!("profile {:?}: {e}", p.name))?;
         }
         if let Some(d) = &self.default_profile {
             if !self.profiles.iter().any(|p| &p.name == d) {
@@ -425,6 +432,7 @@ pub fn resolve_launch(lib: &Library, id: &str, profile: Option<&str>, embedding:
             o.n_cpu_moe = p.n_cpu_moe;
             o.embedding = p.embedding;
             o.mtp = p.mtp;
+            o.tuning = p.tuning.clone();
             if let Some(d) = &p.draft_model {
                 o.draft_model = Some(resolve_model_file(lib, d).map_err(|m| ManageError::new(404, Code::DraftNotFound, m))?);
             }
@@ -504,6 +512,29 @@ mod tests {
         assert_eq!((m.auto_load, m.profiles, m.default_profile.as_deref()), (AutoLoadPolicy::Allow, vec![p], Some("Long chat")));
         // the temporary file is gone
         assert!(!d.path().join("models/o/r/main").join(format!("{FILE_NAME}.tmp")).exists());
+    }
+
+    #[test]
+    fn a_profile_keeps_the_engine_tuning_and_the_launch_uses_it() {
+        let (d, lib) = lib_with(&[M]);
+        let s = ModelStore::new(&lib);
+        let mut p = LaunchProfile::new("Tuned");
+        p.tuning = Tuning { cache_type: Some(crate::types::CacheType::Q8_0), flash_attn: Some(true), batch: Some(1024), threads: Some(6), ..Default::default() };
+        s.save_profile(M, p.clone()).unwrap();
+        s.set_default_profile(M, Some("Tuned")).unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(d.path().join("models/o/r/main").join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(raw["models"]["m-Q4_K_M.gguf"]["profiles"][0]["tuning"]["cache_type"], "q8_0");
+        assert_eq!(raw["models"]["m-Q4_K_M.gguf"]["profiles"][0]["tuning"]["threads"], 6);
+        let l = resolve_launch(&lib, M, None, false).unwrap();
+        assert_eq!(l.options.tuning, p.tuning);
+        // a number that cannot hold anything is refused by the profile rules and nothing is written
+        let mut bad = LaunchProfile::new("Bad");
+        bad.tuning.threads = Some(0);
+        assert!(s.save_profile(M, bad).is_err());
+        // an empty tuning adds no key at all: it is Plinth's default, not a value
+        s.save_profile(M, LaunchProfile::new("Plain")).unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(d.path().join("models/o/r/main").join(FILE_NAME)).unwrap()).unwrap();
+        assert!(raw["models"]["m-Q4_K_M.gguf"]["profiles"][1].get("tuning").is_none(), "{raw}");
     }
 
     #[test]

@@ -287,8 +287,21 @@ pub struct RunArgs {
     #[arg(long)]
     n_cpu_moe: Option<u32>,
     /// Seconds to wait for the model to load.
-    #[arg(long, default_value_t = 600)]
+    #[arg(long, default_value_t = 1800)]
     ready_timeout: u64,
+    /// Conversation-memory type: f16, q8_0 or q4_0 (llama.cpp --cache-type-k/-v, the Strata engines --kv). Omitted is
+    /// Plinth's own choice for the engine.
+    #[arg(long, value_name = "TYPE")]
+    cache_type: Option<String>,
+    /// Flash Attention: on or off (llama.cpp -fa). Omitted leaves it to llama.cpp.
+    #[arg(long, value_name = "on|off")]
+    flash_attn: Option<String>,
+    /// Tokens processed together (llama.cpp -b; -ub follows when it is smaller).
+    #[arg(long)]
+    batch_size: Option<u32>,
+    /// CPU threads (llama.cpp -t, PolyStrata --threads). Omitted is every physical core.
+    #[arg(long)]
+    threads: Option<u32>,
     /// Use this installed build (for example v0.7.0) instead of the one Plinth would pick.
     #[arg(long)]
     build: Option<String>,
@@ -1205,11 +1218,27 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
             None => return Err(format!("no {0} build available: run `plinth engine install --engine {1}` or `plinth engine import --engine {1} --scan <folder>` first", engine.label(), engine.as_str()).into()),
         }
     }
+    // The engine tuning: an empty value is Plinth's default, exactly as in the settings screen and the model profile.
+    let flash_attn = match args.flash_attn.as_deref() {
+        None => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(other) => return Err(out::usage(format!("--flash-attn must be on or off; it is {other:?}")).into()),
+    };
+    let tuning = plinth_engines::Tuning {
+        cache_type: args.cache_type.as_deref().map(parse_word).transpose()?,
+        flash_attn,
+        batch: args.batch_size,
+        threads: args.threads,
+        ..Default::default()
+    };
     let opts = LaunchOptions {
         alias: args.alias.clone(),
         context: args.context,
         gpu_layers: args.gpu_layers,
         n_cpu_moe: args.n_cpu_moe,
+        tuning,
+        // a preview of an engine that is not installed names the build a start would import; nothing is imported, so no build is named
         build: if would_import.is_some() { None } else { named_build(&adapter.installed(), engine, args.build.as_deref())? },
         ..Default::default()
     };

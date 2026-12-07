@@ -84,6 +84,9 @@ pub struct Verdict {
     pub gpu_layers: Option<u32>,
     pub total_layers: u32,
     pub cpu_moe: bool,
+    /// The model's RAM share is above 85 % of the free RAM: a label ("may be slow while the system makes room"), not a
+    /// verdict. The weights are mapped from the file and the engine pages them (audit row 30).
+    pub ram_tight: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -159,6 +162,7 @@ fn judge(m: &Model, size_gb: f64, quant: &str, hw: Hw) -> Verdict {
         gpu_layers: None,
         total_layers,
         cpu_moe: false,
+        ram_tight: false,
     };
     if !m.supported {
         let mut v = mk("unsupported", Coded::new(Code::VerdictArchUnsupported).with("arch", m.arch).with("tag", FIXTURE_TAG).to_json());
@@ -198,11 +202,13 @@ fn judge(m: &Model, size_gb: f64, quant: &str, hw: Hw) -> Verdict {
     if let Some(_) = m.moe {
         let gpu_part = size_gb * 0.18 + kv(8192) + overhead;
         let ram_part = size_gb * 0.82 + 1.0;
-        if gpu_part <= usable && ram_part <= hw.ram_free_gb * 0.85 {
+        if gpu_part <= usable && ram_part <= hw.ram_free_gb {
             let mut v = mk("slow", Coded::new(Code::VerdictMoe).with("cpu_moe_layers", m.layers).with("total_layers", m.layers).to_json());
             v.vram_gb = gpu_part;
             v.ram_gb = ram_part;
             v.cpu_moe = true;
+            // above 85 % of the free RAM the card says so, but a model that fits at all is offered: the engine decides (row 30)
+            v.ram_tight = ram_part > hw.ram_free_gb * 0.85;
             v.engine_note = Coded::new(Code::VerdictEngineEstimated).with("tag", FIXTURE_TAG).to_json();
             return v;
         }
@@ -211,9 +217,10 @@ fn judge(m: &Model, size_gb: f64, quant: &str, hw: Hw) -> Verdict {
         if budget > 1.0 {
             let frac = (budget / size_gb).clamp(0.0, 1.0);
             let ram_part = size_gb * (1.0 - frac) + 1.0;
-            if ram_part <= hw.ram_free_gb * 0.85 {
+            if ram_part <= hw.ram_free_gb {
                 let gl = (m.layers as f64 * frac).floor() as u32;
                 let mut v = mk("slow", Coded::new(Code::VerdictPartial).with("gpu_layers", gl).with("total_layers", m.layers).to_json());
+                v.ram_tight = ram_part > hw.ram_free_gb * 0.85;
                 v.vram_gb = size_gb * frac + kv(8192) + overhead;
                 v.ram_gb = ram_part;
                 v.gpu_layers = Some((m.layers as f64 * frac).floor() as u32);
@@ -222,7 +229,9 @@ fn judge(m: &Model, size_gb: f64, quant: &str, hw: Hw) -> Verdict {
             }
         }
     }
-    let mut v = mk("insufficient", Coded::new(Code::VerdictNotFit).with("vram", (need * 1073741824.0) as u64).with("ram", (1.5 * 1073741824.0) as u64).with("have_vram", (hw.vram_gb * 1073741824.0) as u64).with("have_ram", (hw.ram_free_gb * 1073741824.0) as u64).to_json());
+    // The RAM figure shown is the model's own size (the whole model has to live somewhere), not a fixed 1.5 GiB floor: the
+    // RAM part is a label, and only the video memory decides this verdict.
+    let mut v = mk("insufficient", Coded::new(Code::VerdictNotFit).with("vram", (need * 1073741824.0) as u64).with("ram", (size_gb * 1073741824.0) as u64).with("have_vram", (hw.vram_gb * 1073741824.0) as u64).with("have_ram", (hw.ram_free_gb * 1073741824.0) as u64).to_json());
     v.vram_gb = need;
     v
 }
@@ -382,4 +391,27 @@ pub fn starters(tier_vram_gb: f64, ram_free_gb: f64) -> Vec<(&'static str, Model
         out.push(("strongest", ok.last().unwrap().clone()));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_whose_ram_share_is_between_85_percent_and_all_of_the_free_ram_is_offered_with_a_label() {
+        // audit row 30: 85 % of the free RAM used to turn the card's verdict into "insufficient". It is a label now: a model
+        // whose RAM part fits the free RAM at all is offered (the weights are mapped and the engine pages them), and the
+        // 85 % line only raises ram_tight.
+        let moe = MODELS.iter().find(|m| m.moe.is_some()).unwrap();
+        // a 20 GB model file: its RAM share is 0.82 * 20 + 1 = 17.4 GB, between 0.85 * 18 = 15.3 and the 18 GB that are free
+        let v = judge(moe, 20.0, "Q4_K_M", Hw { vram_gb: 8.0, ram_free_gb: 18.0 });
+        assert_eq!(v.level, "slow", "{v:?}");
+        assert!(v.ram_tight, "the label says the RAM share is high: {v:?}");
+        assert!(v.ram_gb > 15.3 && v.ram_gb <= 18.0, "{}", v.ram_gb);
+        // beyond the free RAM it is still not "insufficient" unless the video memory is: 12 GB free is below the share
+        let v = judge(moe, 20.0, "Q4_K_M", Hw { vram_gb: 8.0, ram_free_gb: 12.0 });
+        assert_eq!(v.level, "insufficient", "{v:?}");
+        // the 1.5 GiB figure is no longer what the refusal quotes: it quotes the model's own size
+        assert_eq!(v.reason["params"]["ram"], (20.0 * 1073741824.0) as u64, "{v:?}");
+    }
 }

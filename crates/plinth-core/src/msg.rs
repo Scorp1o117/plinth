@@ -109,6 +109,7 @@ codes! {
     PlanInputsUnresolved = "plan_inputs_unresolved" ["model"] WhatWhy;
     ConvertMemoryLimitUnavailable = "convert_memory_limit_unavailable" ["detail"] WhatWhy;
     ConvertMemoryExceeded = "convert_memory_exceeded" ["limit"] WhatWhy;
+    ConvertFreeRamLow = "convert_free_ram_low" ["available", "floor"] WhatWhy;
     ConvertWriteCapReached = "convert_write_cap_reached" ["written", "cap"] WhatWhy;
     ConvertSpaceReserveReached = "convert_space_reserve_reached" ["written", "free", "reserve"] WhatWhy;
     ConvertFreeSpaceUnreadable = "convert_free_space_unreadable" ["dir"] WhatWhy;

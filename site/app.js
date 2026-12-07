@@ -79,7 +79,7 @@ const I18N = {
     "engines.strata.badge": "原生包",
     "engines.strata.short": "原生打包推理引擎，已验证 Qwen4-35B-A3B，转换需用户确认",
     "engines.polystrata.badge": "双分片",
-    "engines.polystrata.short": "双分片直读引擎，已验证 Qwen4-35B-A3B，启动需 ≥12 GB 内存",
+    "engines.polystrata.short": "双分片直读引擎，已验证 Qwen4-35B-A3B，映射 11.5 GB 的表，内存不够时从磁盘分页",
     "engines.basalt.badge": "MTP 加速",
     "engines.basalt.short": "固定官方 v0.7.1，已验证 Qwen4-35B-A3B 并支持 MTP 草稿模型",
     "engines.spec.format": "文件格式",
@@ -223,7 +223,7 @@ const I18N = {
     "engines.strata.badge": "NATIVE",
     "engines.strata.short": "Native pack engine verified on Qwen4-35B-A3B with explicit conversion consent.",
     "engines.polystrata.badge": "DUAL-SHARD",
-    "engines.polystrata.short": "Dual-shard direct engine verified on Qwen4-35B-A3B, needing >= 12 GB free RAM.",
+    "engines.polystrata.short": "Dual-shard direct engine verified on Qwen4-35B-A3B; it maps an 11.5 GB table and pages it from disk when RAM is short.",
     "engines.basalt.badge": "MTP DRAFT",
     "engines.basalt.short": "Pins official v0.7.1, verified on Qwen4-35B-A3B with MTP draft support.",
     "engines.spec.format": "Format",
@@ -421,19 +421,19 @@ const ENGINE_DATA = {
     badgeClass: "pill-badge--lavender",
     zh: {
       badge: "双分片",
-      desc: "双分片直读引擎，无需事先格式转换，保留至少 12 GB 空闲内存安全检查；目前在单台 RTX 5070 Ti 16 GB 机器上保证兼容 Qwen4-35B-A3B（SC117 文件集），其他模型也可尝试，启动前提示仅验证过 Qwen4-35B-A3B，能否运行由引擎决定，失败直接展示引擎报错",
+      desc: "双分片直读引擎，无需事先格式转换；它把约 11.5 GB 的逐层表映射进内存，内存不足时从磁盘分页，Plinth 只提示不拦启动；目前在单台 RTX 5070 Ti 16 GB 机器上保证兼容 Qwen4-35B-A3B（SC117 文件集），其他模型也可尝试，启动前提示仅验证过 Qwen4-35B-A3B，能否运行由引擎决定，失败直接展示引擎报错",
       format: "双分片直接读取",
       scope: "已验证 Qwen4-35B-A3B · 可试其他模型",
       update: "支持一键更新与版本回退",
-      status: "默认开放 · 需 ≥12 GB 空闲内存"
+      status: "默认开放 · 映射 11.5 GB 逐层表"
     },
     en: {
       badge: "DUAL-SHARD",
-      desc: "Dual-shard direct-read engine with no pre-conversion and a >= 12 GB free RAM check. Guaranteed on Qwen4-35B-A3B (SC117 set) on one RTX 5070 Ti 16 GB PC; other models can be tried after a pre-launch notice, with the engine deciding and its own error shown on failure.",
+      desc: "Dual-shard direct-read engine with no pre-conversion; it maps an 11.5 GB per-layer table and pages it from disk when RAM is short, so Plinth warns rather than refusing. Guaranteed on Qwen4-35B-A3B (SC117 set) on one RTX 5070 Ti 16 GB PC; other models can be tried after a pre-launch notice, with the engine deciding and its own error shown on failure.",
       format: "Dual-shard direct read",
       scope: "Verified: Qwen4-35B-A3B · Others open",
       update: "One-click update & rollback",
-      status: "Open by default · >= 12 GB free RAM"
+      status: "Open by default · maps an 11.5 GB table"
     }
   },
   basalt: {

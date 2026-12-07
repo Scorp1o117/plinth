@@ -229,6 +229,18 @@ pub enum ProfileCommand {
         /// Use the model's own MTP head for speculative decoding.
         #[arg(long)]
         mtp: bool,
+        /// Conversation-memory type: f16, q8_0 or q4_0. Omitted is Plinth's own choice for the engine.
+        #[arg(long, value_name = "TYPE")]
+        cache_type: Option<String>,
+        /// Flash Attention: on or off. Omitted leaves it to the engine.
+        #[arg(long, value_name = "on|off")]
+        flash_attn: Option<String>,
+        /// Tokens processed together.
+        #[arg(long)]
+        batch_size: Option<u32>,
+        /// CPU threads. Omitted is every physical core.
+        #[arg(long)]
+        threads: Option<u32>,
         /// Make this the default profile of the model.
         #[arg(long)]
         default: bool,
@@ -348,7 +360,25 @@ fn profile(cmd: ProfileCommand) -> Res<u8> {
             }
             Ok(exit::OK)
         }
-        ProfileCommand::Save { lib, model, name, engine, preset, context, gpu_layers, n_cpu_moe, alias, embedding, draft_model, mtp, default } => {
+        ProfileCommand::Save {
+            lib,
+            model,
+            name,
+            engine,
+            preset,
+            context,
+            gpu_layers,
+            n_cpu_moe,
+            alias,
+            embedding,
+            draft_model,
+            mtp,
+            cache_type,
+            flash_attn,
+            batch_size,
+            threads,
+            default,
+        } => {
             let lib = lib.library()?;
             let mut p = LaunchProfile::new(name.clone());
             p.engine = parse_word::<EngineId>(&engine)?;
@@ -360,6 +390,18 @@ fn profile(cmd: ProfileCommand) -> Res<u8> {
             p.embedding = embedding;
             p.draft_model = draft_model;
             p.mtp = mtp;
+            p.tuning = plinth_engines::Tuning {
+                cache_type: cache_type.as_deref().map(parse_word).transpose()?,
+                flash_attn: match flash_attn.as_deref() {
+                    None => None,
+                    Some("on") => Some(true),
+                    Some("off") => Some(false),
+                    Some(other) => return Err(out::usage(format!("--flash-attn must be on or off; it is {other:?}")).into()),
+                },
+                batch: batch_size,
+                threads,
+                ..Default::default()
+            };
             let store = ModelStore::new(&lib);
             store.save_profile(&model, p.clone()).map_err(err)?;
             if default {

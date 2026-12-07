@@ -363,7 +363,7 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
         &launch.options,
         launch.preset,
         &hw,
-        &StartOptions { ready_timeout: Duration::from_secs(900), ..Default::default() },
+        &StartOptions::configured(),
         &NoProgress,
         LoadOrigin::Auto,
     )

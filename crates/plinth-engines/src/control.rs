@@ -14,6 +14,7 @@ use serde_json::json;
 use crate::derived;
 use crate::engine_build::find_venv_python;
 use crate::error::{Error, Result};
+use crate::hardware::HardwareFacts;
 use crate::types::*;
 
 /// Python and the control server tree of one build.
@@ -195,6 +196,136 @@ pub fn context_for(preset: PresetId, opts: &LaunchOptions, balanced: u32) -> u32
     })
 }
 
+/// The context both engines were verified with. It is the least a Balanced start gets.
+pub const VERIFIED_CONTEXT: u32 = 1536;
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// Video memory the engines leave free by default. The verified runs passed 1536 MiB; llama.cpp gets by with 256 to 768 MiB of
+/// margin beside its own compute buffer, so a third of the old value is kept free here, and `vram_reserve_mib` changes it.
+pub const DEFAULT_VRAM_RESERVE_MIB: u32 = 512;
+
+/// How much of the model the Strata GGUF route keeps in RAM when nothing else says: what the verified run passed.
+pub const VERIFIED_RAM_KEEP_GIB: u32 = 8;
+/// Never tell the engine to keep less than this much of the model in RAM, however full the PC is.
+pub const RAM_KEEP_FLOOR_GIB: u32 = 1;
+
+/// The RAM the operating system and the other programs are left with when the engine is told how much of the model to keep:
+/// the larger of 3 GiB and 15 % of the installed RAM, at most 12 GiB (the same rule as the hub estimator's usable RAM).
+/// Above that share, a bigger `--ram-keep-gib` would take the room Windows needs to keep the PC responsive.
+pub fn os_ram_reserve_bytes(total_ram_bytes: u64) -> u64 {
+    (total_ram_bytes * 15 / 100).clamp(3 * GIB, 12 * GIB)
+}
+
+/// Everything a Strata-family start passes to its engine, each value from the person's tuning or from Plinth's default. A
+/// missing setting is never a fixed number from a past test run: the default is worked out from this PC.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngineTuning {
+    /// The `--kv` word (`int8` for Strata, `fp16` for PolyStrata when nothing is set).
+    pub kv: &'static str,
+    /// Bytes per cached element for that word, the input of the context arithmetic.
+    pub kv_bytes: f64,
+    /// `--threads` (PolyStrata): all physical cores unless set.
+    pub threads: u32,
+    /// `--vram-reserve` / `--vram-reserve-mib`.
+    pub vram_reserve_mib: u32,
+    /// `--conversation-cache-mib`: 0 keeps the conversation cache off, as the verified run passed it. The engine can size the
+    /// cache itself when the flag is absent, but nothing documents that for this build on Windows, so Plinth keeps it off.
+    pub conversation_cache_mib: u32,
+    /// `--ram-keep-gib` (Strata GGUF route): the loose share of the free RAM that still leaves the OS its room.
+    pub ram_keep_gib: u32,
+    /// `--pool-workers` and `--prefill` (Strata GGUF route), the verified values unless set.
+    pub pool_workers: u32,
+    pub prefill: u32,
+}
+
+impl EngineTuning {
+    /// The values for one engine. `strata_native` is only needed to say what "Plinth's default" is for the cache type; the
+    /// Strata engines take `--kv fp16|int8`, llama.cpp and Basalt take their own numbers and never call this.
+    pub fn for_engine(engine: EngineId, opts: &LaunchOptions, hw: &HardwareFacts) -> EngineTuning {
+        let default_kv = if engine == EngineId::Polystrata { "fp16" } else { "int8" };
+        Self::of(opts, hw, default_kv)
+    }
+
+    /// [`EngineTuning::for_engine`] with the engine's own default cache word.
+    pub fn of(opts: &LaunchOptions, hw: &HardwareFacts, default_kv: &'static str) -> EngineTuning {
+        let t = &opts.tuning;
+        let kv = t.cache_type.map_or(default_kv, |c| c.strata_word());
+        EngineTuning {
+            kv,
+            kv_bytes: kv_word_bytes(kv),
+            threads: t.threads.filter(|n| *n > 0).unwrap_or_else(crate::hardware::physical_cores),
+            vram_reserve_mib: t.vram_reserve_mib.unwrap_or(DEFAULT_VRAM_RESERVE_MIB),
+            conversation_cache_mib: t.conversation_cache_mib.unwrap_or(0),
+            ram_keep_gib: t.ram_keep_gib.map_or_else(|| ram_keep_gib(hw), |n| n),
+            pool_workers: t.pool_workers.unwrap_or(0),
+            prefill: t.prefill.unwrap_or(256),
+        }
+    }
+
+    /// The `--kv` word for a cache type, else the engine's own default.
+    pub fn kv_word(opts: &LaunchOptions, default: &'static str) -> &'static str {
+        opts.tuning.cache_type.map_or(default, |c| c.strata_word())
+    }
+}
+
+/// `--ram-keep-gib` when nothing is set: the free RAM less the room the OS keeps, in whole GiB, never below
+/// [`RAM_KEEP_FLOOR_GIB`]; the verified 8 GiB when a free-RAM reading is not available. On this PC that is about what the
+/// verified run used; on a big PC it is the share the engine can actually hold.
+pub fn ram_keep_gib(hw: &HardwareFacts) -> u32 {
+    match hw.ram_free_bytes {
+        Some(free) => {
+            let keep = free.saturating_sub(os_ram_reserve_bytes(hw.ram_total_bytes)) / GIB;
+            u32::try_from(keep).unwrap_or(u32::MAX).max(RAM_KEEP_FLOOR_GIB)
+        }
+        None => VERIFIED_RAM_KEEP_GIB,
+    }
+}
+
+/// Bytes per cached element for a `--kv` word (the KV estimate's input).
+pub fn kv_word_bytes(word: &str) -> f64 {
+    match word {
+        "fp16" => CacheType::F16.bytes_per_element(),
+        "int8" => CacheType::Q8_0.bytes_per_element(),
+        "q4_0" => CacheType::Q4_0.bytes_per_element(),
+        _ => CacheType::F16.bytes_per_element(),
+    }
+}
+
+/// The context of a Strata or PolyStrata start. The user's choice wins; the Low video memory preset keeps its 1024. A Balanced
+/// start gets **at least** the verified 1536 tokens, and as much more as fits: what is left of the free video memory after the
+/// model's own bytes and the reserve the engine keeps free is spent on conversation memory at the cache type's cost per token
+/// (the same KV estimate llama.cpp uses), and the cache may take a quarter of the free RAM at most. It never goes past the
+/// model's training length, is rounded down to a multiple of 256, and stays at the verified value without a training length in
+/// the file or without a reading of the free video memory. The engine decides whether a context it cannot hold is refused.
+pub fn engine_context(preset: PresetId, opts: &LaunchOptions, model: &ModelFiles, hw: &HardwareFacts, tuning: &EngineTuning) -> u32 {
+    if let Some(c) = opts.context {
+        return c;
+    }
+    if preset == PresetId::LowVram {
+        return 1024;
+    }
+    let Some(train) = model.facts.context_length.and_then(|c| u32::try_from(c).ok()) else { return VERIFIED_CONTEXT };
+    let floor = VERIFIED_CONTEXT.min(train);
+    let per_token = crate::llama_cpp::kv_bytes_per_token(&model.facts, tuning.kv_bytes);
+    if per_token <= 0.0 {
+        return floor;
+    }
+    // Without a reading of the free video memory there is nothing to size the cache from: the verified value stays.
+    let Some(free) = hw.primary_gpu().and_then(|g| g.vram_free_mib) else { return floor };
+    let weights_mib = model.total_bytes.div_ceil(MIB);
+    let spare = free.saturating_sub(weights_mib).saturating_sub(u64::from(tuning.vram_reserve_mib));
+    let mut ctx = (u64::from(floor) + (spare as f64 * MIB as f64 / per_token) as u64).min(u64::from(train));
+    if let Some(free_ram) = hw.ram_free_bytes {
+        // a quarter of the free RAM at most for the conversation memory: the weights are mapped and need not be free
+        let ram_ctx = ((free_ram / 4) as f64 / per_token) as u64;
+        ctx = ctx.min(ram_ctx);
+    }
+    let rounded = (ctx / 256 * 256).min(u64::from(train));
+    (rounded as u32).max(floor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +397,98 @@ mod tests {
         assert_eq!(context_for(PresetId::Balanced, &o, 1536), 1536);
         assert_eq!(context_for(PresetId::LowVram, &o, 1536), 1024);
         assert_eq!(context_for(PresetId::LowVram, &LaunchOptions { context: Some(900), ..o }, 1536), 900);
+    }
+
+    fn small_model(train: Option<u32>) -> ModelFiles {
+        ModelFiles {
+            name: "m".into(),
+            shards: vec![],
+            total_bytes: 700 << 20,
+            facts: crate::gguf::GgufFacts {
+                architecture: Some("qwen3".into()),
+                block_count: Some(28),
+                context_length: train.map(u64::from),
+                head_count: Some(16),
+                head_count_kv: Some(8),
+                key_length: Some(128),
+                ..Default::default()
+            },
+            companions: vec![],
+        }
+    }
+
+    fn card(free_mib: Option<u64>, ram_free_gib: u64) -> HardwareFacts {
+        let gpu = crate::hardware::GpuFacts {
+            name: "Test GPU".into(),
+            vendor: crate::hardware::GpuVendor::Nvidia,
+            vram_total_mib: 16303,
+            vram_free_mib: free_mib,
+            compute_capability: Some((12, 0)),
+            driver_version: None,
+        };
+        HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: Some(ram_free_gib << 30) }
+    }
+
+    fn tuning() -> EngineTuning {
+        EngineTuning { kv: "int8", kv_bytes: kv_word_bytes("int8"), threads: 8, vram_reserve_mib: DEFAULT_VRAM_RESERVE_MIB, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 }
+    }
+
+    #[test]
+    fn the_engine_context_is_the_verified_floor_and_grows_to_what_the_card_and_ram_hold() {
+        let o = LaunchOptions::default();
+        let model = small_model(Some(40_960));
+        // a card with room: the whole training length (the old default was the verified 1536 for every PC)
+        assert_eq!(engine_context(PresetId::Balanced, &o, &model, &card(Some(14_000), 20), &tuning()), 40_960);
+        // a card with no room beside the weights: the verified value stays as the floor
+        assert_eq!(engine_context(PresetId::Balanced, &o, &model, &card(Some(600), 20), &tuning()), VERIFIED_CONTEXT);
+        // free RAM caps the conversation memory at a quarter of it
+        assert!(engine_context(PresetId::Balanced, &o, &model, &card(Some(14_000), 1), &tuning()) < 40_960);
+        // nobody can say what is free, or the file has no training length: the verified value
+        assert_eq!(engine_context(PresetId::Balanced, &o, &model, &card(None, 20), &tuning()), VERIFIED_CONTEXT);
+        assert_eq!(engine_context(PresetId::Balanced, &o, &small_model(None), &card(Some(14_000), 20), &tuning()), VERIFIED_CONTEXT);
+        // a context the person chose wins, the low-video-memory preset keeps its 1024, and it never passes the training length
+        let own = LaunchOptions { context: Some(20_000), ..Default::default() };
+        assert_eq!(engine_context(PresetId::Balanced, &own, &model, &card(Some(14_000), 20), &tuning()), 20_000);
+        assert_eq!(engine_context(PresetId::LowVram, &o, &model, &card(Some(14_000), 20), &tuning()), 1024);
+        let long = small_model(Some(2_048));
+        assert_eq!(engine_context(PresetId::Balanced, &o, &long, &card(Some(14_000), 20), &tuning()), 2_048);
+        // a q8_0 cache holds more tokens than f16 for the same video memory
+        let mut q8 = tuning();
+        q8.kv = "int8";
+        let mut f16 = tuning();
+        f16.kv = "fp16";
+        f16.kv_bytes = 2.0;
+        let tight = card(Some(2_000), 20);
+        assert!(engine_context(PresetId::Balanced, &o, &model, &tight, &q8) >= engine_context(PresetId::Balanced, &o, &model, &tight, &f16));
+    }
+
+    #[test]
+    fn the_settings_names_and_defaults_are_the_ones_the_audit_names() {
+        // the reserve, the RAM kept and the threads a person can set; empty is Plinth's default
+        let hw = card(Some(14_000), 14);
+        let t = EngineTuning::for_engine(EngineId::Strata, &LaunchOptions::default(), &hw);
+        assert_eq!((t.vram_reserve_mib, t.conversation_cache_mib, t.pool_workers, t.prefill), (512, 0, 0, 256));
+        assert_eq!(t.threads, crate::hardware::physical_cores());
+        // 32 GB installed, 14 GB free: the OS keeps 4.8 GiB, so 9 GiB of the model may stay
+        assert_eq!(t.ram_keep_gib, 9);
+        // the engine's own default cache type, and the person's wins
+        assert_eq!(t.kv, "int8");
+        assert_eq!(EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &hw).kv, "fp16");
+        let set = LaunchOptions { tuning: Tuning { cache_type: Some(CacheType::Q4_0), vram_reserve_mib: Some(0), conversation_cache_mib: Some(2048), ram_keep_gib: Some(2), pool_workers: Some(1), prefill: Some(512), threads: Some(4), ..Default::default() }, ..Default::default() };
+        let t = EngineTuning::for_engine(EngineId::Strata, &set, &hw);
+        assert_eq!((t.kv, t.vram_reserve_mib, t.conversation_cache_mib, t.ram_keep_gib, t.pool_workers, t.prefill, t.threads), ("q4_0", 0, 2048, 2, 1, 512, 4));
+        assert_eq!(t.kv_bytes, CacheType::Q4_0.bytes_per_element());
+        // the cache type words: llama.cpp's and the Strata engines' spelling of the same three
+        assert_eq!(("q8_0".parse::<CacheType>().unwrap().as_str(), "q8_0".parse::<CacheType>().unwrap().strata_word()), ("q8_0", "int8"));
+        assert_eq!(("fp16".parse::<CacheType>().unwrap().as_str(), "F16".parse::<CacheType>().unwrap().strata_word()), ("f16", "fp16"));
+        assert!("q5_1".parse::<CacheType>().is_err());
+        // and which fields an engine takes, so the screen can hide the rest with a reason
+        assert!(Tuning::supported(EngineId::Polystrata, false).contains(&"threads"));
+        assert!(!Tuning::supported(EngineId::Strata, false).contains(&"threads"));
+        assert_eq!(Tuning::supported(EngineId::Basalt, false).len(), 0);
+        let t = Tuning { batch: Some(128), ..Default::default() };
+        assert!(t.ignored_warning(EngineId::Strata, false).unwrap().contains("batch"));
+        assert!(Tuning { threads: Some(4), ..Default::default() }.ignored_warning(EngineId::Strata, true).is_some());
+        assert!(Tuning::default().ignored_warning(EngineId::Basalt, false).is_none());
     }
 }
