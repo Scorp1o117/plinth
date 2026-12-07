@@ -290,7 +290,11 @@ async fn start_up_failures_carry_the_log_tail() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(sup.status().await.is_none());
+    // A crashed instance stays visible until its cleanup has finished and the model's locks are gone (a start checks that); with no
+    // helper process left the cleanup is done at once, and `stop` lets go of the crashed instance for the second part.
+    let st = sup.status().await.expect("the crashed instance stays visible until its cleanup is done");
+    assert!(matches!(st.state, InstanceState::Crashed { .. }), "{:?}", st.state);
+    sup.stop().await.unwrap();
 
     // never becomes ready: times out, kills the process, still returns the log
     let mut b = FakeAdapter::new(&lib, "slow");
@@ -590,6 +594,57 @@ async fn the_lock_is_held_while_a_helper_of_the_engine_still_runs() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(freed, "the engine's helper processes kept the model locked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_instance_whose_cleanup_is_unfinished_refuses_the_next_start() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let sup = Arc::new(supervisor::Supervisor::new(lib.clone()));
+    let mut a = FakeAdapter::new(&lib, "crash-with-helper");
+    // the root exits on its own while a helper it started stays in its job, and the terminate keeps failing for a while: the crashed
+    // instance's cleanup (and its model locks) outlives the crash state
+    a.exit_after_ms = Some(1200);
+    a.helper_ms = Some(10_000);
+    let model = own_model(t.path());
+    let plan = a.plan(&model, &LaunchOptions::default()).unwrap();
+    let p = a.prepare(&plan, &NoProgress).unwrap();
+    let lock = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
+    sup.set_cleanup_timeout(Duration::from_millis(300));
+    sup.fail_next_job_terminate_for(Duration::from_millis(3000));
+    sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast(), vec![lock]).await.unwrap();
+    let mut crashed = false;
+    for _ in 0..200 {
+        match sup.status().await.map(|s| s.state) {
+            Some(InstanceState::Crashed { .. }) | Some(InstanceState::CleanupStuck { .. }) => {
+                crashed = true;
+                break;
+            }
+            _ => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+    assert!(crashed, "the crash was never recorded");
+    // a second start must refuse: the crashed instance's helper is still in its job and the model is still locked
+    let b = FakeAdapter::new(&lib, "second");
+    let plan2 = b.plan(&model, &LaunchOptions::default()).unwrap();
+    let p2 = b.prepare(&plan2, &NoProgress).unwrap();
+    let lock2 = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
+    let e = sup.start(&b.launch_spec(&p2, &b.presets()[0], &HardwareFacts::default()), &fast(), vec![lock2]).await.unwrap_err();
+    assert!(e.to_string().contains("still being cleaned up"), "a start ran beside the previous engine's cleanup: {e}");
+    assert!(sup.status().await.is_some(), "the crashed instance was dropped although its cleanup is unfinished");
+    // once the terminate works, the helper is killed, the job empties and the locks go; the crashed instance may then be replaced
+    let mut freed = false;
+    for _ in 0..400 {
+        if plinth_engines::mtp::maintenance_lock(&model.shards[0]).is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(freed, "the crashed instance's cleanup never let the model go");
+    let lock3 = plinth_engines::mtp::start_lock(&model.shards[0]).unwrap();
+    sup.start(&b.launch_spec(&p2, &b.presets()[0], &HardwareFacts::default()), &fast(), vec![lock3]).await.unwrap();
+    sup.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -231,14 +231,27 @@ impl Supervisor {
     /// folder before the process starts. `locks` are the model's occupancy locks: the process lifecycle owns them from the spawn on -
     /// a detached cleanup task takes the child, its job and the locks before the first `await` - and lets them go only after the
     /// kernel accounts for no process of the engine, so a maintenance job cannot take the file while a dying engine or a helper it
-    /// started still reads it. A start that fails before the spawn drops them at once.
+    /// started still reads it. A start that fails before the spawn drops them at once. A crashed instance is only replaced once its
+    /// cleanup task has finished and let the locks go; a start in between is refused and the crash (or its `CleanupStuck`) stays
+    /// visible.
     pub async fn start(&self, spec: &LaunchSpec, opts: &StartOptions, locks: Vec<FileLock>) -> Result<InstanceStatus> {
         let cleanup = Cleanup { timeout: self.cleanup_timeout(), poll: CLEANUP_POLL };
         let (started, mut guard, assign_rx) = {
             let mut cur = self.current.lock().await;
-            if let Some(inst) = cur.as_ref() {
+            if let Some(inst) = cur.as_mut() {
                 match &inst.status.state {
-                    InstanceState::Crashed { .. } => {}
+                    InstanceState::Crashed { .. } => {
+                        // The crash is recorded before the cleanup task has taken the job down and let the locks go, and that can take
+                        // the whole cleanup timeout: a start may only replace a crashed instance whose cleanup has finished, or the
+                        // new engine would run next to processes the old engine left behind. Leaving the instance in place keeps a
+                        // stuck cleanup visible (the task turns the state into `CleanupStuck` once its timeout passes).
+                        if !cleanup_finished(inst) {
+                            return Err(Error::Unsupported(format!(
+                                "the previous engine ({}) crashed and its processes are still being cleaned up; the model's files stay locked until they exit. Nothing was started.",
+                                inst.status.id
+                            )));
+                        }
+                    }
                     InstanceState::CleanupStuck { active, .. } => {
                         return Err(Error::Unsupported(format!(
                             "the engine Plinth stopped still has {} process{} in its job; the model's files stay locked until they exit. Nothing was started.",
@@ -358,7 +371,8 @@ impl Supervisor {
                             exit_code.map_or("unknown".into(), |c| c.to_string())
                         );
                         let tail = log_tail.clone();
-                        *cur = None;
+                        // The instance stays: its cleanup task may still be taking the job down, and the state must stay visible
+                        // until the model's locks are really gone (the next start checks `cleanup_finished`).
                         guard.disarm();
                         return Err(Error::StartFailed { reason, log_tail: tail });
                     }
@@ -540,6 +554,16 @@ impl Drop for StartGuard {
         if self.armed {
             let _ = self.stop.send(true);
         }
+    }
+}
+
+/// Whether a crashed instance's cleanup task has finished and let the model's locks go, checked without blocking. A receiver that
+/// already has its value (or whose task ended) is finished; an empty one (or one a stop is waiting on) means the cleanup, and the
+/// locks, may still be there.
+fn cleanup_finished(inst: &mut Instance) -> bool {
+    match inst.done.as_mut() {
+        Some(done) => !matches!(done.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
+        None => false,
     }
 }
 

@@ -913,7 +913,9 @@ digits is an error, never "no limit". The implementation is `plinth_runtime::bud
    the desktop needs no polling; a crash also detaches the gateway backend (clients get "no model is running"). The task owns
    the child, its job and the model's locks: a dropped `start` future stops the instance it made, a job that still reports
    processes (or cannot be queried) after the cleanup timeout is `CleanupStuck` with the count, is retried in the background,
-   and refuses a new start, and the locks are never let go before the kernel accounts for no process at all.
+   and refuses a new start, and the locks are never let go before the kernel accounts for no process at all. A crashed instance is
+   only replaced once its cleanup has finished (checked without blocking on the task's completion); until then the start is
+   refused and the crashed or stuck state stays visible.
 10. **Metrics and remote gateway** (this change, not in the ADR text): `EngineHost` gained a public
     `metrics` field and creates the service itself (`EngineHost::new(library, gateway)` is unchanged;
     `with_metrics` takes your own). `GatewayConfig` gained `security`; `ActiveBackend` gained
