@@ -51,6 +51,33 @@ pub fn run_fake_engine() {
         }
     }
     let exit_after: Option<u64> = std::env::var("PLINTH_FAKE_EXIT_AFTER_MS").ok().and_then(|v| v.parse().ok());
+    if let Some(p) = std::env::var_os("PLINTH_FAKE_HOLD_FILE") {
+        // Hold a file closed to every other program until this process exits, and say when it is held: a test proves the process is
+        // really gone by opening it.
+        let p = std::path::PathBuf::from(p);
+        #[cfg(windows)]
+        let hold = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).ok()
+        };
+        #[cfg(not(windows))]
+        let hold = std::fs::OpenOptions::new().read(true).open(&p).ok();
+        if let Some(f) = hold {
+            let _ = std::fs::write(p.with_extension("ready"), b"1");
+            std::mem::forget(f); // open until the process ends
+        }
+    }
+    if let Some(ms) = std::env::var("PLINTH_FAKE_HELPER_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        // A helper process that outlives the root but stays in the engine's job: the supervisor must take the whole job down before
+        // it lets go of the model's locks.
+        #[cfg(windows)]
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", &(ms / 1000 + 3).to_string(), "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn();
+        #[cfg(not(windows))]
+        let _ = std::process::Command::new("sleep").arg((ms / 1000 + 3).to_string()).spawn();
+    }
     eprintln!("fake engine {name}: loading model ({load_ms} ms)");
     let llama_log = env_or("PLINTH_FAKE_LLAMA_LOG", "0") == "1";
     if llama_log {
@@ -107,6 +134,12 @@ async fn fake_handler(req: Request, name: &str, messages: bool, started: std::ti
     let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap_or_default();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
     let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    if path == "/v1/messages" && env_or("PLINTH_FAKE_EXIT_ON_PROBE", "0") == "1" {
+        // the host's native API probe: the engine dies exactly while it is being asked (the crash the host must notice before it
+        // publishes the instance)
+        eprintln!("fake engine {name}: exiting while its native API is probed");
+        std::process::exit(3);
+    }
     if method.as_str() == "POST" {
         // a slow engine: it does not even send headers for this long
         if let Some(ms) = std::env::var("PLINTH_FAKE_SLOW_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -235,11 +268,46 @@ pub struct FakeAdapter {
     pub starts: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     /// Make the fake engine put a directory where the gateway opens `access.jsonl`, so that post-start step fails.
     pub block_access_log: bool,
+    /// The fake engine holds this file closed to everyone until it exits (a test proves the process really ended).
+    pub hold_file: Option<PathBuf>,
+    /// The fake engine spawns a helper that keeps running in its job after the root exits.
+    pub helper_ms: Option<u64>,
+    /// Fails the first `warm_up` with a `StartFailed`, so the host's retry path runs.
+    pub fail_first_warm_up: bool,
+    /// Exits (code 3) when the host probes the native API, so the instance crashes during that probe.
+    pub exit_on_probe: bool,
+    /// When set, the plan's input identity is content `fake-content-<n>`; `retry_launch` bumps it once, as a maintenance job that
+    /// replaced the model between the first attempt and the retry would.
+    pub retry_input_change: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// Counts `warm_up` calls (for `fail_first_warm_up`).
+    pub warm_ups: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeAdapter {
     pub fn new(library: &Library, name: &str) -> Self {
-        Self { library: library.clone(), name: name.into(), messages: true, load_ms: 0, exit_after_ms: None, slow_ms: 0, token_ms: 0, llama: false, break_stream: false, engine: None, backend: Backend::Cpu, devices: None, identity: None, starts: None, block_access_log: false }
+        Self {
+            library: library.clone(),
+            name: name.into(),
+            messages: true,
+            load_ms: 0,
+            exit_after_ms: None,
+            slow_ms: 0,
+            token_ms: 0,
+            llama: false,
+            break_stream: false,
+            engine: None,
+            backend: Backend::Cpu,
+            devices: None,
+            identity: None,
+            starts: None,
+            block_access_log: false,
+            hold_file: None,
+            helper_ms: None,
+            fail_first_warm_up: false,
+            exit_on_probe: false,
+            retry_input_change: None,
+            warm_ups: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 }
 
@@ -314,11 +382,37 @@ impl EngineAdapter for FakeAdapter {
             extra_disk_bytes: 0,
             warnings: vec![],
             derived: None,
-            write_cap: None, input_identity: self.identity.clone(), native_pack: None,
+            write_cap: None,
+            input_identity: match &self.retry_input_change {
+                Some(n) => Some(InputIdentity { id: format!("fake-content-{}", n.load(std::sync::atomic::Ordering::SeqCst)), hashed: true }),
+                None => self.identity.clone(),
+            },
+            native_pack: None,
         })
     }
     fn prepare(&self, plan: &PrepPlan, _: &dyn Progress) -> Result<Prepared> {
         self.prepared_readonly(plan)
+    }
+
+    fn resolve_inputs(&self, mut plan: PrepPlan, _: &dyn Progress) -> Result<PrepPlan> {
+        if let Some(n) = &self.retry_input_change {
+            plan.input_identity = Some(InputIdentity { id: format!("fake-content-{}", n.load(std::sync::atomic::Ordering::SeqCst)), hashed: true });
+        }
+        Ok(plan)
+    }
+
+    fn warm_up(&self, _spec: &LaunchSpec, _timeout: std::time::Duration) -> Result<()> {
+        let n = self.warm_ups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail_first_warm_up && n == 0 {
+            return Err(Error::StartFailed { reason: "the fake engine fails its first warm-up for the retry test".into(), log_tail: "fake: first warm-up failed".into() });
+        }
+        Ok(())
+    }
+
+    fn retry_launch(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, _failure: &str) -> Option<(LaunchSpec, String)> {
+        let n = self.retry_input_change.as_ref()?;
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some((self.launch_spec(prepared, preset, hw), "retrying with the same launch".into()))
     }
     fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
         Ok(Prepared {
@@ -357,6 +451,15 @@ impl EngineAdapter for FakeAdapter {
         }
         if self.block_access_log {
             env.insert("PLINTH_FAKE_BLOCK_ACCESS_LOG".into(), "1".into());
+        }
+        if let Some(p) = &self.hold_file {
+            env.insert("PLINTH_FAKE_HOLD_FILE".into(), p.to_string_lossy().into_owned());
+        }
+        if let Some(ms) = self.helper_ms {
+            env.insert("PLINTH_FAKE_HELPER_MS".into(), ms.to_string());
+        }
+        if self.exit_on_probe {
+            env.insert("PLINTH_FAKE_EXIT_ON_PROBE".into(), "1".into());
         }
         LaunchSpec {
             engine: self.id(),

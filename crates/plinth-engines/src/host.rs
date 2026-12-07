@@ -10,7 +10,7 @@ use crate::gateway::{self, ActiveBackend, Gateway};
 use crate::hardware::HardwareFacts;
 use crate::library::Library;
 use crate::metrics::{MetricsConfig, MetricsService};
-use crate::supervisor::{EngineEvent, InstanceStatus, StartOptions, Supervisor};
+use crate::supervisor::{EngineEvent, InstanceState, InstanceStatus, StartOptions, Supervisor};
 use crate::types::*;
 use plinth_core::msg::Code;
 
@@ -444,7 +444,7 @@ impl EngineHost {
         if let Some(approved) = approved {
             crate::qwen4::check_against_approved(approved, &plan)?;
         }
-        let plan = blocking(|| adapter.resolve_inputs(plan, sink))?;
+        let mut plan = blocking(|| adapter.resolve_inputs(plan, sink))?;
         if let Some(approved) = approved {
             crate::qwen4::check_against_approved(approved, &plan)?;
         }
@@ -492,6 +492,14 @@ impl EngineHost {
                     notes.push(why);
                     spec = again;
                     let _ = self.supervisor.stop().await;
+                    // A retry does not start on files that changed while the first attempt was failing: the locks are taken again
+                    // with the identity check above, and a start somebody approved a plan for is held to that content again (which
+                    // re-reads what changed). A file maintenance replaced in between is a plan-input change, not a start on it.
+                    let refreshed = blocking(|| adapter.resolve_inputs(plan.clone(), sink))?;
+                    if let Some(approved) = approved {
+                        crate::qwen4::check_against_approved(approved, &refreshed)?;
+                    }
+                    plan = refreshed;
                 }
                 Err(e) => {
                     self.metrics.engine_error(first_line(&e));
@@ -507,28 +515,60 @@ impl EngineHost {
             return Err(e);
         }
         let native = gateway::probe_native_messages(spec.endpoint.port).await;
-        self.gateway.set_backend(Some(ActiveBackend {
-            port: spec.endpoint.port,
-            alias: spec.endpoint.alias.clone(),
-            native_messages: native,
-            engine: Some(adapter.id()),
-        }));
-        *self.last_switch.lock().unwrap() = Some(Restart { adapter, model: model.clone(), opts: opts.clone(), preset: preset.id, hw: hw.clone(), ready_timeout: start.ready_timeout, origin });
-        *self.running.lock().unwrap() = Some(RunInfo {
-            engine: plan.engine,
-            build: plan.build.build.clone(),
-            commit: plan.build.commit.clone(),
-            model_name: model.name.clone(),
-            model_path: model.shards.first().cloned().unwrap_or_default(),
-            options: opts.clone(),
-            preset: preset.id,
-            hardware: hw.clone(),
-            origin,
-            port: spec.endpoint.port,
-            alias: spec.endpoint.alias.clone(),
-            ready_ms: crate::metrics::now_ms(),
-            generation: NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1,
-        });
+        // Publishing the backend and the running model is conditional on that instance still being the current, alive one: its exit
+        // watcher records a crash under the supervisor's lock, and this check takes the same lock, so an engine that died during the
+        // probe cannot be published as ready (there would be no second crash event to clean the records up again).
+        let published = self
+            .supervisor
+            .publish_if_alive(&status.id, || {
+                self.gateway.set_backend(Some(ActiveBackend {
+                    port: spec.endpoint.port,
+                    alias: spec.endpoint.alias.clone(),
+                    native_messages: native,
+                    engine: Some(adapter.id()),
+                }));
+                *self.last_switch.lock().unwrap() = Some(Restart { adapter, model: model.clone(), opts: opts.clone(), preset: preset.id, hw: hw.clone(), ready_timeout: start.ready_timeout, origin });
+                *self.running.lock().unwrap() = Some(RunInfo {
+                    engine: plan.engine,
+                    build: plan.build.build.clone(),
+                    commit: plan.build.commit.clone(),
+                    model_name: model.name.clone(),
+                    model_path: model.shards.first().cloned().unwrap_or_default(),
+                    options: opts.clone(),
+                    preset: preset.id,
+                    hardware: hw.clone(),
+                    origin,
+                    port: spec.endpoint.port,
+                    alias: spec.endpoint.alias.clone(),
+                    ready_ms: crate::metrics::now_ms(),
+                    generation: NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1,
+                });
+            })
+            .await;
+        if published.is_none() {
+            // The process may have exited a moment ago without the exit watcher having recorded it yet: give it a moment, so the error
+            // carries the crash and its last log lines like every other start-up failure.
+            let mut crash = None;
+            for _ in 0..40 {
+                match self.supervisor.status().await.map(|s| s.state) {
+                    Some(InstanceState::Crashed { exit_code, log_tail }) => {
+                        crash = Some((exit_code, log_tail));
+                        break;
+                    }
+                    Some(_) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+                    None => break,
+                }
+            }
+            let (reason, log_tail) = match crash {
+                Some((exit_code, log_tail)) => (
+                    format!("the engine exited during its first request after start-up (exit code {})", exit_code.map_or("unknown".into(), |c| c.to_string())),
+                    log_tail,
+                ),
+                None => ("the engine was stopped while it was being started".to_string(), String::new()),
+            };
+            let _ = self.supervisor.stop().await;
+            return Err(crate::error::Error::StartFailed { reason, log_tail });
+        }
         // a model that just became ready has not been idle yet
         self.gateway.touch_activity();
         self.sync_point("switch.started").await;

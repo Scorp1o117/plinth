@@ -66,9 +66,9 @@ mod imp {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
     use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus, OVERLAPPED};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject,
-        SetInformationJobObject, TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
     use super::{MemoryLimits, SpawnError};
 
@@ -203,6 +203,8 @@ mod imp {
         /// The port the kernel posts "a process joined the job" to, and the thread that reads it.
         port: HANDLE,
         watcher: Option<std::thread::JoinHandle<()>>,
+        /// For tests: the next assignment waits this long and fails.
+        fail_assign: Option<std::time::Duration>,
     }
 
     // SAFETY: a job handle is a kernel object handle, usable from any thread.
@@ -243,7 +245,7 @@ mod imp {
                     return Err(e);
                 }
                 let shared = Arc::new(Shared { limits, failure: Default::default() });
-                let mut me = Self { h, shared, port: std::ptr::null_mut(), watcher: None };
+                let mut me = Self { h, shared, port: std::ptr::null_mut(), watcher: None, fail_assign: None };
                 if limits.is_some() {
                     // a failure here drops `me`, which closes the job
                     me.start_watcher()?;
@@ -307,6 +309,10 @@ mod imp {
         /// Puts a running process (by raw handle) into the job. With memory limits, the process gets its working-set ceiling too,
         /// and an error means it has none.
         pub fn assign(&self, process: *mut c_void) -> std::io::Result<()> {
+            if let Some(d) = self.fail_assign {
+                std::thread::sleep(d);
+                return Err(std::io::Error::other("the job assignment was made to fail for a test"));
+            }
             // SAFETY: `process` is a live process handle owned by the caller.
             if unsafe { AssignProcessToJobObject(self.h, process as HANDLE) } == 0 {
                 return Err(std::io::Error::last_os_error());
@@ -397,6 +403,33 @@ mod imp {
                 TerminateJobObject(self.h, 1);
             }
         }
+
+        /// For tests: the next [`assign`](Self::assign) waits `delay` and fails, as if the process could not be joined to its job.
+        #[doc(hidden)]
+        pub fn fail_assign_after_for_tests(&mut self, delay: std::time::Duration) {
+            self.fail_assign = Some(delay);
+        }
+
+        /// How many processes the job holds right now, as the kernel accounts for them: 0 when every engine process - the root and
+        /// any helper it spawned - has gone. The supervisor holds a model's locks until this is 0.
+        pub fn active_processes(&self) -> u32 {
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut len = 0u32;
+            // SAFETY: a valid job handle, and `info` is a sized out parameter this call fills.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.h,
+                    JobObjectBasicAccountingInformation,
+                    &mut info as *mut _ as *mut c_void,
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    &mut len,
+                )
+            };
+            if ok == 0 {
+                return 0;
+            }
+            info.ActiveProcesses
+        }
     }
 
     /// Lets a process that was created suspended run: its one thread is resumed.
@@ -456,13 +489,21 @@ mod imp {
     use std::ffi::c_void;
     use std::process::{Child, Command};
     use super::SpawnError;
-    pub struct JobObject;
+    pub struct JobObject {
+        /// For tests: the next assignment waits this long and fails.
+        fail_assign: Option<std::time::Duration>,
+    }
     impl JobObject {
         pub fn new() -> std::io::Result<Self> {
-            Ok(Self)
+            Ok(Self { fail_assign: None })
         }
         pub fn with_memory_limits(_limits: super::MemoryLimits) -> std::io::Result<Self> {
-            Ok(Self)
+            Ok(Self { fail_assign: None })
+        }
+        /// For tests: the next [`assign`](Self::assign) waits `delay` and fails.
+        #[doc(hidden)]
+        pub fn fail_assign_after_for_tests(&mut self, delay: std::time::Duration) {
+            self.fail_assign = Some(delay);
         }
         pub fn peak_process_memory(&self) -> u64 {
             0
@@ -477,6 +518,10 @@ mod imp {
             Vec::new()
         }
         pub fn assign(&self, _process: *mut c_void) -> std::io::Result<()> {
+            if let Some(d) = self.fail_assign {
+                std::thread::sleep(d);
+                return Err(std::io::Error::other("the job assignment was made to fail for a test"));
+            }
             Ok(())
         }
         pub fn spawn(&self, cmd: &mut Command, _creation_flags: u32) -> Result<Child, SpawnError> {
@@ -485,6 +530,10 @@ mod imp {
         pub fn terminate(&self) {}
         pub fn pids(&self) -> Vec<u32> {
             Vec::new()
+        }
+        /// Nothing to account for without a job object: the direct child is what this platform tracks (see the Windows job above).
+        pub fn active_processes(&self) -> u32 {
+            0
         }
     }
 }
@@ -510,6 +559,32 @@ impl std::fmt::Display for SpawnError {
 impl std::error::Error for SpawnError {}
 
 pub use imp::JobObject;
+
+/// Whether a process id is still running. Windows asks the process object (`GetExitCodeProcess`); elsewhere there is no job object and
+/// the supervisor's watcher is the check, so this answers `true` and never refuses a start.
+pub fn process_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: plain FFI calls with a pid; the handle is closed exactly once.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code);
+            CloseHandle(h);
+            ok != 0 && code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        true
+    }
+}
 
 #[cfg(all(test, windows))]
 mod tests {

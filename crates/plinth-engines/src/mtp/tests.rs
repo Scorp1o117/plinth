@@ -834,3 +834,34 @@ fn a_retired_journal_takes_its_charge_and_the_deferred_delete_refunds_it_once() 
     let _ = delete_and_give_back(Some(&budget), &done, "an MTP journal that was already used was deleted");
     assert_eq!(budget.used().unwrap(), 0, "never refunded twice");
 }
+
+#[test]
+fn a_lock_taken_while_the_path_is_replaced_locks_the_file_the_path_names_now() {
+    let f = fx();
+    // another name for the old bytes, so the test can tell whether the old identity is still locked afterwards
+    let old_link = f.lib.root().join("store/ab/old-identity.gguf");
+    std::fs::create_dir_all(old_link.parent().unwrap()).unwrap();
+    std::fs::hard_link(&f.path, &old_link).unwrap();
+    let old_identity = identity_of(&f.path).unwrap();
+    let replacement = f.lib.root().join("models/replacement.gguf");
+    std::fs::write(&replacement, b"a different file").unwrap();
+    let new_identity = identity_of(&replacement).unwrap();
+    assert_ne!(old_identity, new_identity, "a new file is a new identity");
+    let pause = std::sync::Arc::new(test_hooks::Pause::default());
+    test_hooks::pause_next_acquire(pause.clone());
+    let path = f.path.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        let locked = maintenance_lock(&path).map(|l| l.identity());
+        tx.send(locked).unwrap();
+    });
+    pause.wait_paused(); // the lock of the old identity is held; the path has not been checked yet
+    std::fs::rename(&replacement, &f.path).unwrap(); // the directory entry now names another file
+    pause.resume();
+    let locked = rx.recv().unwrap().expect("the acquisition retries on the new file");
+    t.join().unwrap();
+    assert_eq!(locked, new_identity, "the lock is the identity the path names now, not the one it named a moment ago");
+    // the retry let go of the old identity: its other name can be locked, and the new file's lock was released with the guard
+    assert!(maintenance_lock(&old_link).is_ok(), "the old identity is not held any more");
+    assert!(maintenance_lock(&f.path).is_ok());
+}
