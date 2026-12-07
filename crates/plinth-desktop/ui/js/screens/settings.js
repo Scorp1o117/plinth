@@ -6,6 +6,7 @@ import { GUIDES, URL_, KEY_, remoteGuide, maskKeys } from '../onboarding.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
 import { t, th, ta, lz, raw, msgText, getLang } from '../i18n.js';
 import { engUpdCard, engUpdActions, paintEngUpd } from '../engupd.js';
+import { updateAddressField } from '../updatesrc.js';
 
 const el = () => $('[data-view=settings]');
 const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '' };
@@ -42,14 +43,16 @@ function updateCard() {
   const u = S.update || { state: 'idle' }, s = S.settings || {};
   const st = u.state || 'idle';
   const pct = Math.min(1, u.pct || 0);
+  const src = updateAddressField(s.update_endpoint, u, t('settings.update_address_placeholder'));
+  const status = u.version && ['available', 'downloading', 'ready', 'installing'].includes(st) ? th('settings.new_version', { version: u.version }) : esc(UPD[st] || st);
   return `<section class="card" id="sec-update" aria-labelledby="h-upd">
     <header><h2 class="t-card" id="h-upd">${t('settings.updates')}</h2><span class="badge mist">${t('settings.current')} ${esc(u.current || s.version || '')}</span></header>
-    <div class="notice" id="upd-state" data-state="${esc(st)}">${ico(st === 'error' ? 'warning' : st === 'available' || st === 'ready' ? 'download' : 'info')}<div class="grow"><p class="t-item">${esc(UPD[st] || st)}${u.version && ['available', 'downloading', 'ready', 'installing'].includes(st) ? th('settings.new_version', { version: u.version }) : ''}</p>${u.message ? `<p class="t-meta">${esc(msgText(u.message))}</p>` : ''}${u.notes ? `<p class="t-meta">${esc(u.notes)}</p>` : ''}</div></div>
+    <div class="notice" id="upd-state" data-state="${esc(st)}">${ico(st === 'error' ? 'warning' : st === 'available' || st === 'ready' ? 'download' : 'info')}<div class="grow"><p class="t-item">${status}</p>${u.message ? `<p class="t-meta">${esc(msgText(u.message))}</p>` : ''}${u.notes ? `<p class="t-meta">${esc(u.notes)}</p>` : ''}</div></div>
     ${st === 'downloading' ? `<div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('settings.update_download_progress')}"><i></i></div>` : ''}
     ${u.pending ? `<p class="t-meta">${ico('check', true)}${th('settings.the_downloaded_update_installs_on', { version: u.pending.version })}</p>` : ''}
     ${u.key_configured === false ? `<div class="notice">${ico('warning')}<span>${t('settings.this_build_doesnt_contain_the')}</span></div>` : ''}
     <div class="field"><span class="lbl">${t('settings.update_mode')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.update_mode')}">${[['auto', t('settings.download_automatically_install_on_next')], ['remind', t('settings.notify_only')]].map(([k, l]) => `<label><input type="radio" name="update_mode" value="${k}" ${(s.update_mode || 'auto') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
-    <div class="field"><label for="s-upd-ep">${t('settings.update_address')} <span class="hint">${t('settings.every_update_package_must_pass')}</span></label><input class="input mono" id="s-upd-ep" data-s="update_endpoint" value="${esc(s.update_endpoint || '')}" placeholder="${ta('settings.update_address_placeholder')}" spellcheck="false" autocomplete="off"></div>
+    <div class="field"><label for="s-upd-ep">${t('settings.update_address')} <span class="hint">${t('settings.every_update_package_must_pass')}</span></label><input class="input mono" id="s-upd-ep" data-s="update_endpoint" value="${esc(src.value)}" placeholder="${esc(src.placeholder)}" spellcheck="false" autocomplete="off">${src.fromBuild ? `<span class="hint">${t('settings.update_address_from_build')}</span>` : ''}</div>
     <div class="chips">
       <button class="btn btn-outline sm" data-action="upd-check" ${st === 'checking' || T.checking ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('settings.check_for_updates')}</button>
       ${st === 'available' ? `<button class="btn btn-primary sm" data-action="upd-install">${ico('download', true)}${t('settings.update_now_and_restart')}</button><button class="btn btn-ghost sm" data-action="upd-later">${t('settings.download_install_on_next_start')}</button>` : ''}
@@ -370,6 +373,8 @@ export function update(what) {
 
 async function patch(p, msg = lz('settings.settings_saved')) {
   try { S.settings = await api.setSettings(p); toast(msg); } catch (e) { toast(e.message, 'error'); S.settings = await api.settings(); }
+  // The effective source follows the setting, so the address field must not show the old one after a change.
+  if (Object.prototype.hasOwnProperty.call(p, 'update_endpoint')) S.update = await api.updateStatus().catch(() => S.update);
   render();
 }
 
