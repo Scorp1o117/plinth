@@ -29,7 +29,9 @@ zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 nvml-wrapper.workspace = true
-windows-sys.workspace = true
+# `GetWindowsDirectoryW`, and the shell's own known folders (`SHGetKnownFolderPath`) for the program folder old drivers install under:
+# the library's paths come from Windows, never from an environment variable this process was started with
+windows-sys = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell"] }
 # the driver's registration names the folder nvml.dll is in on installs that do not put it in the system folder
 winreg.workspace = true
 
