@@ -1066,6 +1066,7 @@
   "msg.remote_unknown_key": "不认识这个密钥",
   "msg.request_too_large": "请求太大了",
   "msg.reveal_not_allowed": "只能打开 Plinth 的数据文件夹和模型库里的文件",
+  "msg.rollback_build_untrusted": "没能回退到旧版本 {build}。{why}没有切换任何版本",
   "msg.rollback_done": "已从 llama.cpp {from} 回到 {to}",
   "msg.route_not_found": "统一接口没有 {method} {path} 这个地址",
   "msg.settings_bad_format": "设置的格式不对",

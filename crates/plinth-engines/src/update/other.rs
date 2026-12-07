@@ -1188,7 +1188,7 @@ impl Updater {
         if b.components.get("converter_dir").map(|p| p.as_path()) != Some(own.as_path()) {
             return Err("its converter is not the one inside the build (it would be another build's converter).".into());
         }
-        if let Some(m) = crate::build_manifest::read(&b.root) {
+        if let crate::build_manifest::ManifestState::Present(m) = crate::build_manifest::read(&b.root) {
             if !m.upstream.assets.iter().any(|a| a.name == pin.name && a.sha256 == pin.sha256 && a.size == pin.size) {
                 return Err(format!("its converter was not made from {}.", pin.name));
             }
@@ -1276,10 +1276,29 @@ impl Updater {
         if engine_running || crate::update::apply::exe_in_use(&current.server_exe) {
             return Err(Error::AlreadyRunning { id: format!("{} {}", engine.label(), current.build.version) });
         }
-        // a build with an install manifest is checked against it before it is started again (an older install has none)
-        if crate::build_manifest::read(&prev.root).is_some() {
-            if let Err(why) = crate::build_manifest::verify(&prev.root) {
-                return Err(Error::Unsupported(format!("The earlier build {} is not what Plinth installed ({why}), so Plinth stayed on {}.", prev.build.version, current.build.version)));
+        // The earlier build is checked before it is started again. A manifest that is there but cannot be read, or whose folder no
+        // longer matches it, is refused: the folder is not what Plinth installed, whatever its version says. A build with no
+        // manifest at all is only accepted through the one legacy path, an install record older than the manifest feature (a build
+        // installed before manifests existed); every install and update since writes one, so a missing manifest on a newer install
+        // is refused too. The refusal carries its own code and the reason.
+        match crate::build_manifest::read(&prev.root) {
+            crate::build_manifest::ManifestState::Present(_) => match crate::build_manifest::verify(&prev.root) {
+                Ok(m) => {
+                    if let Err(why) = m.check_build(engine, &prev.build.version) {
+                        return Err(rollback_refused(prev, current, &why));
+                    }
+                }
+                Err(why) => return Err(rollback_refused(prev, current, &why)),
+            },
+            crate::build_manifest::ManifestState::Bad(why) => return Err(rollback_refused(prev, current, &why)),
+            crate::build_manifest::ManifestState::Missing => {
+                if !crate::build_manifest::installed_before_manifests(&prev.root) {
+                    return Err(rollback_refused(
+                        prev,
+                        current,
+                        "it has no install manifest, and its install record is newer than the manifest feature, so it was not installed the way this Plinth installs a build",
+                    ));
+                }
             }
         }
         let probe = EngineTarget {
@@ -1343,21 +1362,35 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Is `b` a build Plinth itself made from the release `t` offers? The install manifest (written by a trusted install) or the
-/// update record names the release. A build that was installed by Plinth before manifests existed (`Downloaded`, no record) counts
-/// when its version is the offered one; it has no manifest, so it is not reused, but the release can be installed again over it.
-/// A folder put into the library by hand (`plinth engine import`: hardlinked or referenced) is never an update target, whatever
-/// its version says.
+/// update record names the release. A manifest that is there but cannot be used names nothing, so it is treated like a missing one
+/// here: the update record decides (and the release is installed again over that folder, never reused as it is). A build that was
+/// installed by Plinth before manifests existed (`Downloaded`, no record) counts when its version is the offered one; it has no
+/// manifest, so it is not reused, but the release can be installed again over it. A folder put into the library by hand
+/// (`plinth engine import`: hardlinked or referenced) is never an update target, whatever its version says.
 fn is_target_build(b: &InstalledBuild, t: &EngineTarget) -> bool {
     if b.build.engine != t.engine {
         return false;
     }
-    if let Some(m) = crate::build_manifest::read(&b.root) {
+    if let crate::build_manifest::ManifestState::Present(m) = crate::build_manifest::read(&b.root) {
         return m.upstream.release_tag == t.release_tag;
     }
     match read_record(&b.root) {
         Some(r) => r.release_tag == t.release_tag,
         None => b.mode == InstallMode::Downloaded && t.engine != EngineId::Polystrata && b.build.version == t.version,
     }
+}
+
+/// The refusal of a rollback: the earlier build is not what Plinth installed, and nothing was switched. Coded, with the build and
+/// the reason, so the window words it (`rollback_build_untrusted`).
+fn rollback_refused(prev: &InstalledBuild, current: &InstalledBuild, why: &str) -> Error {
+    let mut params = serde_json::Map::new();
+    params.insert("build".into(), prev.build.version.clone().into());
+    params.insert("why".into(), why.into());
+    Error::refused(
+        Code::RollbackBuildUntrusted,
+        format!("Plinth stayed on {}: the earlier build {} is not what Plinth installed ({}).", current.build.version, prev.build.version, why),
+        params,
+    )
 }
 
 /// For the proof: makes the start-up test of an update fail, to show that the old build stays active.

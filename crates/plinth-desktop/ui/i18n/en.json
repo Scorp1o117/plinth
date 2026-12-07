@@ -1066,6 +1066,7 @@
   "msg.remote_unknown_key": "Unknown key.",
   "msg.request_too_large": "The request is too large.",
   "msg.reveal_not_allowed": "Only Plinth's data folder and files in the model library can be opened.",
+  "msg.rollback_build_untrusted": "Could not go back to the earlier build {build}. {why} Nothing was switched.",
   "msg.rollback_done": "Went back from llama.cpp {from} to {to}.",
   "msg.route_not_found": "There is no route for {method} {path}.",
   "msg.settings_bad_format": "The settings are not in the right format.",

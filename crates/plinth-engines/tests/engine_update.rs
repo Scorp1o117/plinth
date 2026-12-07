@@ -210,10 +210,14 @@ fn write_engine_json(dir: &Path, engine: &str, version: &str, server_exe: &str, 
 }
 
 fn write_engine_json_mode(dir: &Path, engine: &str, version: &str, mode: &str, server_exe: &str, bin_dir: &str, components: serde_json::Value) {
+    write_engine_json_at(dir, engine, version, mode, server_exe, bin_dir, components, "2026-01-01T00:00:00.000Z")
+}
+
+fn write_engine_json_at(dir: &Path, engine: &str, version: &str, mode: &str, server_exe: &str, bin_dir: &str, components: serde_json::Value, created_at: &str) {
     std::fs::write(
         dir.join("engine.json"),
         serde_json::json!({ "engine": engine, "version": version, "backend": "cuda13", "commit": null, "mode": mode, "server_exe": server_exe, "bin_dir": bin_dir,
-            "components": components, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z" })
+            "components": components, "imported_from": null, "created_at": created_at })
         .to_string(),
     )
     .unwrap();
@@ -548,11 +552,12 @@ fn poly_updated_and_back(lib: &Library, fake: &Fake) -> (Updater, PathBuf) {
 #[test]
 fn a_build_that_is_not_as_its_manifest_says_is_not_reused_and_the_release_is_installed_again() {
     type Tamper = fn(&Path);
-    let tampers: [(&str, Tamper); 4] = [
+    let tampers: [(&str, Tamper); 5] = [
         ("a file changed", |d| std::fs::write(d.join("strata-vision.exe"), b"not the engine").unwrap()),
         ("a file added", |d| std::fs::write(d.join("extra.dll"), b"x").unwrap()),
         ("a file removed", |d| std::fs::remove_file(d.join("version.txt")).unwrap()),
         ("the manifest missing", |d| std::fs::remove_file(d.join(plinth_engines::build_manifest::MANIFEST_FILE)).unwrap()),
+        ("the manifest not JSON", |d| std::fs::write(d.join(plinth_engines::build_manifest::MANIFEST_FILE), b"{not json").unwrap()),
     ];
     for (what, tamper) in tampers {
         let (_t, lib, fake) = setup();
@@ -609,4 +614,105 @@ fn a_build_that_was_put_in_the_library_by_hand_is_never_the_update_even_with_the
         assert!(!by_hand.join(plinth_engines::build_manifest::MANIFEST_FILE).exists(), "{mode}");
         assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13", "v0.7.2-cuda13"], "{mode}");
     }
+}
+
+// ---- rollback: which earlier builds may be started again ---------------------------------------
+
+/// The refusal of a rollback as its code, the build it is about and the reason. The active build (the old one, after the update and
+/// the first rollback) has to stay active.
+fn rollback_refusal(u: &Updater, lib: &Library, what: &str) -> (plinth_core::msg::Code, String, String) {
+    match u.rollback(EngineId::Polystrata, false) {
+        Err(plinth_engines::Error::Refused { code, message, params }) => {
+            assert_eq!(active(lib, EngineId::Polystrata), "0.1.66", "{what}: nothing was switched");
+            (code, params["build"].as_str().unwrap_or("").to_string(), format!("{message} | {}", params["why"].as_str().unwrap_or("")))
+        }
+        other => panic!("{what}: the rollback must be refused with a code, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_rollback_refuses_an_earlier_build_that_has_a_manifest_it_cannot_use() {
+    use plinth_core::msg::Code;
+    type Tamper = fn(&Path);
+    let tampers: [(&str, Tamper, &str); 4] = [
+        ("not JSON", |d| std::fs::write(d.join(plinth_engines::build_manifest::MANIFEST_FILE), b"{not json").unwrap(), "not valid JSON"),
+        (
+            "another schema",
+            |d| {
+                let p = d.join(plinth_engines::build_manifest::MANIFEST_FILE);
+                let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+                v["schema"] = serde_json::json!(2);
+                std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+            },
+            "schema 2",
+        ),
+        ("a file changed", |d| std::fs::write(d.join("strata-vision.exe"), b"not the engine").unwrap(), "strata-vision.exe was changed"),
+        (
+            "a manifest of another build",
+            |d| {
+                let p = d.join(plinth_engines::build_manifest::MANIFEST_FILE);
+                let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+                v["version"] = serde_json::json!("v9.9.9");
+                std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+            },
+            "its manifest is for version v9.9.9",
+        ),
+    ];
+    for (what, tamper, why) in tampers {
+        let (_t, lib, fake) = setup();
+        let (u, new) = poly_updated_and_back(&lib, &fake);
+        let created = engine_build::installed_at(&new).expect("the update wrote an install record");
+        assert!(created.as_str() >= plinth_engines::build_manifest::MANIFEST_SINCE, "{what}: {created} is after the manifest feature");
+        tamper(&new);
+        let (code, build, text) = rollback_refusal(&u, &lib, what);
+        assert_eq!(code, Code::RollbackBuildUntrusted, "{what}");
+        assert_eq!(build, "0.1.66+2b4f42c5", "{what}");
+        assert!(text.contains(why), "{what}: {text}");
+        assert!(text.contains("not what Plinth installed"), "{what}: {text}");
+    }
+}
+
+#[test]
+fn a_rollback_refuses_a_missing_manifest_on_a_build_installed_after_manifests_existed() {
+    use plinth_core::msg::Code;
+    let (_t, lib, fake) = setup();
+    let (u, new) = poly_updated_and_back(&lib, &fake);
+    let created = engine_build::installed_at(&new).expect("the update wrote an install record");
+    assert!(created.as_str() >= plinth_engines::build_manifest::MANIFEST_SINCE, "{created} is after the manifest feature");
+    std::fs::remove_file(new.join(plinth_engines::build_manifest::MANIFEST_FILE)).unwrap();
+    let (code, build, text) = rollback_refusal(&u, &lib, "missing manifest");
+    assert_eq!(code, Code::RollbackBuildUntrusted, "{text}");
+    assert_eq!(build, "0.1.66+2b4f42c5");
+    assert!(text.contains("install record is newer than the manifest feature"), "{text}");
+}
+
+#[test]
+fn a_rollback_to_a_build_installed_before_manifests_existed_is_the_one_legacy_path() {
+    let (_t, lib, fake) = setup();
+    publish_poly(&fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    let u = fake.updater(&lib);
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    let old = lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13");
+    assert!(!old.join(plinth_engines::build_manifest::MANIFEST_FILE).exists(), "the stand-in old build predates manifests");
+    assert!(plinth_engines::build_manifest::installed_before_manifests(&old));
+    let back = u.rollback(EngineId::Polystrata, false).unwrap();
+    assert_eq!(back.to, "0.1.66");
+    // the new build it left behind has a manifest, and a rollback to it would be checked against it
+    let new = lib.build_dir(EngineId::Polystrata, POLY_NEW_DIR);
+    assert!(plinth_engines::build_manifest::verify(&new).is_ok());
+    std::fs::write(new.join("strata-vision.exe"), b"tampered").unwrap();
+    let (code, build, text) = rollback_refusal(&u, &lib, "round trip");
+    assert_eq!((code, build.as_str()), (plinth_core::msg::Code::RollbackBuildUntrusted, "0.1.66+2b4f42c5"), "{text}");
+    assert!(text.contains("strata-vision.exe was changed"), "{text}");
+}
+
+#[test]
+fn a_build_that_was_installed_before_manifests_but_whose_record_was_rewritten_is_not_taken_as_legacy() {
+    let (_t, lib, _fake) = setup();
+    let old = lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13");
+    write_engine_json_at(&old, "polystrata", "0.1.66", "downloaded", "strata-poly.exe", "", serde_json::json!({}), "2026-12-06T23:59:59.999Z");
+    assert!(plinth_engines::build_manifest::installed_before_manifests(&old), "one millisecond before the day the feature landed");
+    write_engine_json_at(&old, "polystrata", "0.1.66", "downloaded", "strata-poly.exe", "", serde_json::json!({}), plinth_engines::build_manifest::MANIFEST_SINCE);
+    assert!(!plinth_engines::build_manifest::installed_before_manifests(&old), "the day itself counts as after the feature");
 }

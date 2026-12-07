@@ -98,6 +98,13 @@ pub fn installed_from(dir: &Path) -> Option<InstalledBuild> {
     })
 }
 
+/// When the install record of the build in `dir` (`engine.json`) was written, ISO-8601 UTC: the moment it was installed (the record
+/// is written into the staging folder right before it is renamed into place). `None` when the record cannot be read as one.
+pub fn installed_at(dir: &Path) -> Option<String> {
+    let j: EngineJson = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).ok()?).ok()?;
+    Some(j.created_at)
+}
+
 /// Builds of `engine` in the library: the active one first (`active.json`, written by an update or a rollback), then
 /// the others, newest first. Without a pointer the newest build is first.
 pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> {

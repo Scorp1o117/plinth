@@ -137,6 +137,7 @@ codes! {
     UpdateStillActive = "update_still_active" ["engine", "old"] Text;
     RollbackDone = "rollback_done" ["to", "from"] Text;
     UpdateRolledBack = "update_rolled_back" ["engine", "from", "to"] Text;
+    RollbackBuildUntrusted = "rollback_build_untrusted" ["build", "why"] Text;
     // ---- the desktop's engine update screen
     EngineUpdateBusy = "engine_update_busy" [] Text;
     EngineUpdateNeedsStop = "engine_update_needs_stop" ["model"] WhatWhy;

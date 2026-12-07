@@ -190,11 +190,14 @@ pub(crate) fn source_digest(text: &str) -> String {
 struct CodeDigests {
     requant: String,
     mtp: String,
+    /// The GGUF reader (`gguf.rs`) both steps plan with: the tensor table it reads decides where a tensor's bytes start and what
+    /// type it is, so a change there can change the pack they make.
+    gguf: String,
 }
 
 impl CodeDigests {
     fn current() -> Self {
-        Self { requant: requant::code_digest().to_string(), mtp: mtp::code_digest().to_string() }
+        Self { requant: requant::code_digest().to_string(), mtp: mtp::code_digest().to_string(), gguf: crate::gguf::code_digest().to_string() }
     }
 }
 
@@ -600,6 +603,12 @@ impl BasaltAdapter {
         if trunk_adapter_for(&build.build.version, &pinned_facts()) {
             sources.push(SourceInput::new("converter:plinth-trunk-adapter.py", plinth_core::hash::sha256_bytes(TRUNK_ADAPTER_PY.replace("
 ", "\n").as_bytes())));
+        }
+        // and the GGUF reader both steps plan with, by its code: it decides where a tensor starts and what type it is, so a change
+        // here changes the pack those steps make. Named for the steps' plans only; a build that makes its pack without them has no
+        // such source.
+        if requant_for_pinned(&build.build.version) || mtp_for_pinned(&build.build.version) {
+            sources.push(SourceInput::new("converter:plinth-gguf", plinth_core::hash::sha256_bytes(crate::gguf::identity_text_with(&code.gguf).as_bytes())));
         }
         // and the requantize step, by its code version and the pair table it decided with
         if requant_for_pinned(&build.build.version) {
@@ -1386,9 +1395,9 @@ Connection: close
         let (lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
         let mut b = build_of(&ad, "v0.7.0");
         b.build.version = "v0.7.1".into();
-        let digests = |requant: &str, mtp: &str| CodeDigests { requant: requant.into(), mtp: mtp.into() };
-        // a pack made while the code digests were A and M
-        let made_with = ad.pack_inputs_with(&b, &digests("A", "M")).unwrap();
+        let digests = |requant: &str, mtp: &str, gguf: &str| CodeDigests { requant: requant.into(), mtp: mtp.into(), gguf: gguf.into() };
+        // a pack made while the code digests were A, M and G
+        let made_with = ad.pack_inputs_with(&b, &digests("A", "M", "G")).unwrap();
         let dir = derived::derived_dir(&lib, EngineId::Basalt, KIND, &made_with).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let pack = dir.join(PACK_NAME);
@@ -1398,14 +1407,25 @@ Connection: close
         std::fs::write(&pack, head).unwrap();
         plinth_core::fingerprint::write_stamp(&dir, &made_with, &[pack]).unwrap();
         let fresh = |d: &CodeDigests| derived::lookup(&lib, EngineId::Basalt, KIND, &ad.pack_inputs_with(&b, d).unwrap()).unwrap().1.usable();
-        assert!(fresh(&digests("A", "M")), "the same code finds its pack");
-        assert!(!fresh(&digests("B", "M")), "a changed requantize step makes the pack stale");
-        assert!(!fresh(&digests("A", "N")), "a changed drafter step makes the pack stale");
+        assert!(fresh(&digests("A", "M", "G")), "the same code finds its pack");
+        assert!(!fresh(&digests("B", "M", "G")), "a changed requantize step makes the pack stale");
+        assert!(!fresh(&digests("A", "N", "G")), "a changed drafter step makes the pack stale");
+        assert!(!fresh(&digests("A", "M", "H")), "a changed GGUF reader makes the pack stale");
         // the digests are in the identity text, and the running code's own are what `pack_inputs` uses
         assert_ne!(mtp::identity_text_with("M"), mtp::identity_text_with("N"));
         let table = requant::table_for("v0.7.1").or_else(|| requant::table_for("v0.7.0")).unwrap();
         assert_ne!(table.identity_text_with("A"), table.identity_text_with("B"));
+        assert_ne!(crate::gguf::identity_text_with("G"), crate::gguf::identity_text_with("H"));
         assert!(mtp::identity_text().contains(mtp::code_digest()) && table.identity_text().contains(requant::code_digest()));
+        assert!(crate::gguf::identity_text_with(crate::gguf::code_digest()).contains(crate::gguf::code_digest()));
+        // the GGUF reader is one source of the identity, named next to the two steps, and the running code is in it
+        let source_of = |d: &CodeDigests| {
+            let inputs = ad.pack_inputs_with(&b, d).unwrap();
+            let s = inputs.sources.iter().find(|s| s.role == "converter:plinth-gguf").unwrap_or_else(|| panic!("the GGUF reader is a source: {inputs:?}"));
+            s.sha256.clone()
+        };
+        assert_eq!(source_of(&digests("A", "M", "G")), plinth_core::hash::sha256_bytes(crate::gguf::identity_text_with("G").as_bytes()));
+        assert_ne!(source_of(&digests("A", "M", "G")), source_of(&digests("A", "M", "H")));
         assert_eq!(ad.pack_inputs(&b).unwrap().fingerprint().unwrap(), ad.pack_inputs_with(&b, &CodeDigests::current()).unwrap().fingerprint().unwrap());
         // the digest of source text ignores line endings and the tests that follow the code
         assert_eq!(source_digest("a
@@ -1421,13 +1441,17 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         // the header and both builds say format 2, the converter files are the same files
         let pack = find_pack(&ad.pack_status(&old).unwrap().0).unwrap();
         assert_eq!((pack_format_version(&pack), build_format_version(&old), build_format_version(&new)), (Some(2), Some(2), Some(2)));
-        // v0.7.0 adds only Plinth's trunk adapter to them (the pinned file needs it there, and v0.6.2 never gets it)
+        // v0.7.0 adds only Plinth's trunk adapter to them (the pinned file needs it there, and v0.6.2 never gets it), and the GGUF
+        // reader and requantize step its conversion plans with
         let (old_in, new_in) = (ad.pack_inputs(&old).unwrap(), ad.pack_inputs(&new).unwrap());
         assert_eq!(new_in.sources[..old_in.sources.len()], old_in.sources[..]);
-        assert_eq!(new_in.sources.len(), old_in.sources.len() + 2);
+        assert_eq!(new_in.sources.len(), old_in.sources.len() + 3);
         let adapter = &new_in.sources[old_in.sources.len()];
         assert_eq!((adapter.role.as_str(), adapter.sha256.as_str()), ("converter:plinth-trunk-adapter.py", plinth_core::hash::sha256_bytes(TRUNK_ADAPTER_PY.replace("
 ", "\n").as_bytes()).as_str()));
+        let gg = &new_in.sources[old_in.sources.len() + 1];
+        assert_eq!((gg.role.as_str(), gg.sha256.as_str()), ("converter:plinth-gguf", plinth_core::hash::sha256_bytes(crate::gguf::identity_text_with(crate::gguf::code_digest()).as_bytes()).as_str()));
+        assert!(old_in.sources.iter().all(|s| s.role != "converter:plinth-gguf"), "a v0.6.2 pack is made without the tensor-table steps");
         let rq = new_in.sources.last().unwrap();
         assert_eq!((rq.role.as_str(), rq.sha256.as_str()), ("converter:plinth-requant", plinth_core::hash::sha256_bytes(requant::table_for("v0.7.0").unwrap().identity_text().as_bytes()).as_str()));
         assert_ne!(old_in.fingerprint().unwrap(), new_in.fingerprint().unwrap());

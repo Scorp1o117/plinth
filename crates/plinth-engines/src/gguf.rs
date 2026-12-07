@@ -12,6 +12,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, IoContext, Result};
 
+/// The version of this reader as part of a Basalt pack's identity (a conversion step that plans with the tensor table names it).
+pub const READER_VERSION: u32 = 1;
+
+/// A digest of this file's code, the tests after `#[cfg(test)]` left out. The requantize and drafter steps plan with the tensor table
+/// read here (where a tensor's bytes start, its type, its shape), so a change to this reader can change the pack they make: the
+/// digest is part of the pack identity, next to the digests of those two steps' own code.
+pub fn code_digest() -> &'static str {
+    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| crate::basalt::source_digest(include_str!("gguf.rs")))
+}
+
+/// What a Basalt pack's identity says about this reader: its version and the digest of its code. The requantize and drafter steps
+/// add it to their sources, so a pack planned with another reader is another pack.
+pub fn identity_text_with(code: &str) -> String {
+    format!("plinth-gguf reader {READER_VERSION} code {code}")
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GgufFacts {
     pub version: u32,
