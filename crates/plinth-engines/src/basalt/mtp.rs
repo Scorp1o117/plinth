@@ -27,6 +27,14 @@ use crate::gguf::TensorTable;
 
 /// Version of this step's code and mapping; part of the pack identity.
 pub const STEP_VERSION: u32 = 1;
+
+/// A digest of this step's own code (this file without its tests): the mapping, the reading of the GGUF and the writing of the
+/// BF16 tensors. It is part of the pack identity next to [`STEP_VERSION`], so a change to the implementation makes the packs it
+/// made not fresh without anyone having to remember to raise the version.
+pub fn code_digest() -> &'static str {
+    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| super::source_digest(include_str!("mtp.rs")))
+}
 /// The Basalt build this step was written and proven for.
 pub const BUILD: &str = "v0.7.1";
 /// Folder of the BF16 tensors in the work folder.
@@ -124,7 +132,12 @@ const EXPERT_OUT: &str = "mtp.layers.0.mlp.experts.gate_up_proj";
 
 /// The text that names this step's code and mapping in the pack identity.
 pub fn identity_text() -> String {
-    let mut s = format!("plinth-mtp step {STEP_VERSION} build {BUILD} shape {SHAPE_ENV} n_vocab {N_VOCAB} draft-vocab {DRAFT_VOCAB_TXT_SHA256}\n");
+    identity_text_with(code_digest())
+}
+
+/// [`identity_text`] for a given digest of the step's code (tests change it to show that a changed implementation changes the identity).
+pub fn identity_text_with(code: &str) -> String {
+    let mut s = format!("plinth-mtp step {STEP_VERSION} code {code} build {BUILD} shape {SHAPE_ENV} n_vocab {N_VOCAB} draft-vocab {DRAFT_VOCAB_TXT_SHA256}\n");
     for sp in SPECS {
         s.push_str(&format!("{} {:?} -1:{}", sp.out, sp.shape, sp.minus_one));
         for (src, r0, r, c0, c) in sp.pieces {
@@ -719,7 +732,7 @@ mod tests {
     #[test]
     fn the_identity_changes_with_the_mapping_and_names_the_build() {
         let t = identity_text();
-        assert!(t.contains("step 1 build v0.7.1") && t.contains(DRAFT_VOCAB_TXT_SHA256) && t.contains("nextn.eh_proj.weight[0+2048,2048+2048]"));
+        assert!(t.contains(&format!("step {STEP_VERSION} code {} build v0.7.1", code_digest())) && t.contains(DRAFT_VOCAB_TXT_SHA256) && t.contains("nextn.eh_proj.weight[0+2048,2048+2048]"));
         assert!(for_build("v0.7.1") && !for_build("v0.7.0") && !for_build("v0.6.2"));
     }
 

@@ -1190,3 +1190,125 @@ fn an_update_cannot_claim_room_another_step_of_this_process_holds() {
     let rep = fake.updater(&lib).with_budget(Some(b.clone())).update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
 }
+
+// ---- the restart after an update ------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_after_an_update_that_did_not_switch_keeps_the_build_the_person_pinned() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    install_fake(&lib, 90);
+    install_fake(&lib, 100);
+    let fake = start_fake();
+    fake.publish(200, "ok");
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+    let host = EngineHost::new(lib.clone(), gw);
+    let adapter = Arc::new(LlamaCppAdapter::new(lib.clone(), Arc::new(plinth_engines::download::RuntimeDownloader::new(lib.root()).unwrap())));
+    let model_path = t.path().join("m.gguf");
+    std::fs::write(&model_path, vec![0u8; 512]).unwrap();
+    let model = ModelFiles { name: "m".into(), shards: vec![model_path], total_bytes: 512, facts: Default::default(), companions: vec![] };
+    let start = StartOptions { ready_timeout: Duration::from_secs(30), poll_interval: Duration::from_millis(50) };
+    // the model runs on the OLDER build, which the person named
+    let pinned = LaunchOptions { build: Some(BuildRef { engine: EngineId::LlamaCpp, version: "b90".into(), backend: Backend::Cpu }), ..LaunchOptions::default() };
+    host.switch_to(adapter, &model, &pinned, PresetId::Balanced, &HardwareFacts::default(), &start, &NoProgress).await.unwrap();
+    let build_of = |port: u16| {
+        let c = plinth_engines::download::http_client_builder().no_proxy().build().unwrap();
+        async move { c.get(format!("http://127.0.0.1:{port}/health")).send().await.unwrap().json::<serde_json::Value>().await.unwrap()["build"].as_u64().unwrap() }
+    };
+    assert_eq!(build_of(host.supervisor.status().await.unwrap().port).await, 90);
+
+    // the update does not switch (the download is damaged, so the checksum refuses it): the model comes back as it was started, on b90, not on the default b100
+    let u = fake.updater(&lib);
+    fake.st.lock().unwrap().corrupt = true;
+    let r = host.update_engine(&u, EngineId::LlamaCpp, &UpdateOptions::default(), IfRunning::StopUpdateRestart, &NoProgress).await.unwrap();
+    assert_eq!(r.update.as_ref().map(|u| u.outcome), Some(UpdateOutcome::Failed), "{:?}", r.update.map(|u| u.message));
+    assert_eq!((r.restarted, r.restart_error.as_deref()), (Some(true), None));
+    let st = host.supervisor.status().await.expect("running again");
+    assert_eq!(build_of(st.port).await, 90, "the build the person pinned");
+    assert_eq!(host.running().unwrap().options.build.map(|b| b.version), Some("b90".to_string()));
+
+    // an update that does switch moves the model to the new build, as before
+    fake.st.lock().unwrap().corrupt = false;
+    let r = host.update_engine(&u, EngineId::LlamaCpp, &UpdateOptions::default(), IfRunning::StopUpdateRestart, &NoProgress).await.unwrap();
+    assert_eq!(r.update.as_ref().map(|u| u.outcome), Some(UpdateOutcome::Updated), "{:?}", r.update.map(|u| u.message));
+    assert_eq!(r.restarted, Some(true), "{:?}", r.restart_error);
+    assert_eq!(build_of(host.supervisor.status().await.unwrap().port).await, 200);
+    host.shutdown().await;
+}
+
+/// The llama.cpp adapter that says every launch needs a conversion (as Basalt or Strata would when their files are not ready),
+/// and counts the preparations that were started.
+struct NeedsConversion {
+    inner: Arc<LlamaCppAdapter>,
+    prepared: std::sync::atomic::AtomicUsize,
+}
+
+impl EngineAdapter for NeedsConversion {
+    fn id(&self) -> EngineId {
+        self.inner.id()
+    }
+    fn probe_support(&self, hw: &HardwareFacts) -> Support {
+        self.inner.probe_support(hw)
+    }
+    fn discover_existing(&self) -> Vec<FoundBuild> {
+        self.inner.discover_existing()
+    }
+    fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
+        self.inner.recommend_build(hw)
+    }
+    fn install(&self, version: &BuildRef, sink: &dyn plinth_engines::adapter::Progress) -> Result<InstalledBuild> {
+        self.inner.install(version, sink)
+    }
+    fn import(&self, found: &FoundBuild, sink: &dyn plinth_engines::adapter::Progress) -> Result<InstalledBuild> {
+        self.inner.import(found, sink)
+    }
+    fn installed(&self) -> Vec<InstalledBuild> {
+        self.inner.installed()
+    }
+    fn presets(&self) -> Vec<Preset> {
+        self.inner.presets()
+    }
+    fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
+        let mut p = self.inner.plan(model, opts)?;
+        p.derived = Some(DerivedPlan { dir: PathBuf::from("derived"), fingerprint: "f".into(), state: "missing".into(), needs_bytes: 1, free_bytes: None, conversion_steps: vec!["convert".into()] });
+        Ok(p)
+    }
+    fn prepare(&self, plan: &PrepPlan, sink: &dyn plinth_engines::adapter::Progress) -> Result<Prepared> {
+        self.prepared.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.prepare(plan, sink)
+    }
+    fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
+        self.inner.launch_spec(prepared, preset, hw)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_after_an_update_never_starts_a_conversion_nobody_approved() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    install_fake(&lib, 100);
+    let fake = start_fake();
+    fake.publish(200, "ok");
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+    let host = EngineHost::new(lib.clone(), gw);
+    let inner = Arc::new(LlamaCppAdapter::new(lib.clone(), Arc::new(plinth_engines::download::RuntimeDownloader::new(lib.root()).unwrap())));
+    let adapter = Arc::new(NeedsConversion { inner, prepared: Default::default() });
+    let model_path = t.path().join("m.gguf");
+    std::fs::write(&model_path, vec![0u8; 512]).unwrap();
+    let model = ModelFiles { name: "m".into(), shards: vec![model_path], total_bytes: 512, facts: Default::default(), companions: vec![] };
+    let start = StartOptions { ready_timeout: Duration::from_secs(30), poll_interval: Duration::from_millis(50) };
+    // the person's own start approved the conversion the plan named: it is prepared
+    host.switch_to(adapter.clone(), &model, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &start, &NoProgress).await.unwrap();
+    assert_eq!(adapter.prepared.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // the restart after an update has approved nothing: its plan needs a conversion, so it does not prepare (nothing converts),
+    // on the new build or, after the update is taken back, on the old one
+    let r = host.update_engine(&fake.updater(&lib), EngineId::LlamaCpp, &UpdateOptions::default(), IfRunning::StopUpdateRestart, &NoProgress).await.unwrap();
+    assert_eq!(r.restarted, Some(false));
+    let why = r.restart_error.clone().unwrap_or_default();
+    assert!(why.contains("does not start a conversion"), "{why}");
+    assert_eq!(adapter.prepared.load(std::sync::atomic::Ordering::SeqCst), 1, "no preparation, so no conversion, was started by the update");
+    assert_eq!(r.old_build_restarted, Some(false));
+    assert!(host.supervisor.status().await.is_none(), "nothing runs: the model has to be started by the person");
+    host.shutdown().await;
+}

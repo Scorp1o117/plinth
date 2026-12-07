@@ -89,6 +89,26 @@ fn basalt_zip(tag: &str, format_version: u32) -> (String, Vec<u8>) {
     )
 }
 
+const CONV_REPO: &str = "stand-in/basalt-converter";
+
+/// The converter source of a stand-in Basalt release: `tools/convert` with every file the pack identity is made from, and the
+/// draft vocabulary. `marker` is in every file, so the converter of one release is told from another's.
+fn converter_zip(tag: &str, marker: &str, leave_out: Option<&str>) -> (String, Vec<u8>) {
+    let top = format!("basalt-{tag}");
+    let mut files: Vec<(String, Vec<u8>)> = plinth_engines::basalt::CONVERTER_FILES
+        .iter()
+        .filter(|f| Some(**f) != leave_out)
+        .map(|f| (format!("{top}/tools/convert/{f}"), format!("# {marker} {f}\n").into_bytes()))
+        .collect();
+    files.push((format!("{top}/data/draft-vocab/qwen4-mtp.txt"), b"0\n1\n".to_vec()));
+    let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+    (format!("basalt-{tag}-source.zip"), zip_of(&refs))
+}
+
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
 fn release_json(base: &str, st: &St, repo: &str, tag_asked: Option<&str>) -> Option<String> {
     let (tag, files) = st.releases.get(repo)?;
     if tag_asked.is_some_and(|t| t != tag) {
@@ -167,14 +187,32 @@ impl Fake {
         let gh = GithubClient::new(lib, &[], None).unwrap().with_bases(&self.base, &self.base).with_token(None);
         Updater::new(lib.clone(), &[], None).unwrap().with_github(gh)
     }
+    /// The updater with the converter pin of the stand-in Basalt release `tag`: the pinned converter source is `zip` (served by
+    /// this fake), or is not served at all when `zip` is `None`.
+    fn updater_with_converter_zip(&self, lib: &Library, tag: &str, zip: Option<(String, Vec<u8>)>) -> Updater {
+        let (name, bytes) = zip.clone().unwrap_or_else(|| converter_zip(tag, tag, None));
+        let asset = plinth_engines::assets::Asset { name: leak(name.clone()), url: leak(format!("{}/dl/{CONV_REPO}/{name}", self.base)), size: bytes.len() as u64, sha256: leak(sha(&bytes)) };
+        if zip.is_some() {
+            self.publish(CONV_REPO, "src", vec![(name, bytes)]);
+        }
+        self.updater(lib).with_basalt_converter_pin(tag, asset)
+    }
+    /// The updater for a stand-in Basalt release `tag` whose converter is complete and served.
+    fn updater_with_converter(&self, lib: &Library, tag: &str) -> Updater {
+        self.updater_with_converter_zip(lib, tag, Some(converter_zip(tag, tag, None)))
+    }
 }
 
 // ---- builds that are already installed -----------------------------------------------------------
 
 fn write_engine_json(dir: &Path, engine: &str, version: &str, server_exe: &str, bin_dir: &str, components: serde_json::Value) {
+    write_engine_json_mode(dir, engine, version, "downloaded", server_exe, bin_dir, components)
+}
+
+fn write_engine_json_mode(dir: &Path, engine: &str, version: &str, mode: &str, server_exe: &str, bin_dir: &str, components: serde_json::Value) {
     std::fs::write(
         dir.join("engine.json"),
-        serde_json::json!({ "engine": engine, "version": version, "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": server_exe, "bin_dir": bin_dir,
+        serde_json::json!({ "engine": engine, "version": version, "backend": "cuda13", "commit": null, "mode": mode, "server_exe": server_exe, "bin_dir": bin_dir,
             "components": components, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z" })
         .to_string(),
     )
@@ -339,7 +377,7 @@ fn a_running_engine_is_not_updated_and_a_big_download_is_refused() {
 fn basalt_updates_to_a_release_that_reads_the_same_pack_format_and_keeps_its_converter_and_runtime() {
     let (_t, lib, fake) = setup();
     fake.publish(BASALT, "v0.7.2", vec![basalt_zip("v0.7.2", 2)]);
-    let u = fake.updater(&lib);
+    let u = fake.updater_with_converter(&lib, "v0.7.2");
     let i = u.check(EngineId::Basalt, true);
     assert!(i.update_available && i.support == UpdateSupport::Automatic, "{i:?}");
     assert_eq!(i.derived.as_ref().unwrap().status, CompatStatus::NothingPrepared, "no pack was converted in this library");
@@ -351,7 +389,9 @@ fn basalt_updates_to_a_release_that_reads_the_same_pack_format_and_keeps_its_con
     assert!(b.server_exe.ends_with("bin/basalt.exe") || b.server_exe.ends_with("bin\\basalt.exe"), "{:?}", b.server_exe);
     // the top folder of the archive is gone; converter and runtime are the old build's files, linked
     assert!(b.root.join("serve").join("__init__.py").is_file());
-    assert_eq!(std::fs::read_to_string(b.components["converter_dir"].join("convert.py")).unwrap(), "# converter");
+    // the converter is the new release's own, inside the new build (the old build's is never carried over)
+    assert_eq!(b.components["converter_dir"], b.root.join("converter"));
+    assert_eq!(std::fs::read_to_string(b.components["converter_dir"].join("convert.py")).unwrap(), "# v0.7.2 convert.py\n");
     assert_eq!(std::fs::read_to_string(b.components["runtime_dir"].join("cudart64_13.dll")).unwrap(), "cuda");
     assert!(b.components["python"].is_file());
     assert_eq!(plinth_engines::basalt::build_format_version(b), Some(2));
@@ -386,7 +426,7 @@ fn a_converted_pack_made_by_the_old_basalt_needs_conversion_for_the_new_release_
     let (_t, lib, fake) = setup();
     stamp_pack_made_by_old_basalt(&lib);
     fake.publish(BASALT, "v0.7.2", vec![basalt_zip("v0.7.2", 2)]);
-    let u = fake.updater(&lib);
+    let u = fake.updater_with_converter(&lib, "v0.7.2");
     let d = u.check(EngineId::Basalt, true).derived.expect("the pack is looked at");
     assert_eq!(d.status, CompatStatus::NeedsConversionRequant, "{}", d.detail);
     assert_eq!(d.conversion_bytes, Some(47_300_000_000));
@@ -421,8 +461,152 @@ fn a_release_without_the_executable_does_not_install() {
     let (_t, lib, fake) = setup();
     let (name, _) = basalt_zip("v0.7.2", 2);
     fake.publish(BASALT, "v0.7.2", vec![(name, zip_of(&[("basalt-v0.7.2-windows-x64/serve/__init__.py", vec![])]))]);
-    let rep = fake.updater(&lib).update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    let rep = fake.updater_with_converter(&lib, "v0.7.2").update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
     assert_eq!(rep.failed_step.as_deref(), Some("unpack"));
     assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13"]);
+}
+
+#[test]
+fn a_basalt_update_brings_the_converter_of_its_own_release_and_prepare_is_not_refused_for_it() {
+    let (_t, lib, fake) = setup();
+    fake.publish(BASALT, "v0.7.2", vec![basalt_zip("v0.7.2", 2)]);
+    let u = fake.updater_with_converter(&lib, "v0.7.2");
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    let builds = engine_build::installed_builds(&lib, EngineId::Basalt);
+    let (new, old) = (&builds[0], &builds[1]);
+    assert_eq!((new.build.version.as_str(), old.build.version.as_str()), ("v0.7.2", "v0.6.2"));
+    // every file the pack identity is made from is the new release's; the old build keeps its own converter
+    for f in plinth_engines::basalt::CONVERTER_FILES {
+        assert_eq!(std::fs::read_to_string(new.root.join("converter").join(f)).unwrap(), format!("# v0.7.2 {f}\n"), "{f}");
+    }
+    assert_eq!(std::fs::read_to_string(old.root.join("converter").join("convert.py")).unwrap(), "# converter");
+    // the pack inputs of the new build can be made (a converter that a build refuses would fail here), and they differ from the old build's
+    let ad = plinth_engines::basalt::BasaltAdapter::new(lib.clone());
+    ad.pack_inputs(new).expect("the new build's converter is accepted");
+    // the converter is recorded in the install manifest, which the folder matches
+    let m = plinth_engines::build_manifest::verify(&new.root).expect("the new build is as its manifest says");
+    assert!(m.upstream.assets.iter().any(|a| a.name == "basalt-v0.7.2-source.zip"), "{:?}", m.upstream.assets);
+    // nothing was converted by the update
+    assert!(!ad.pack_status(new).unwrap().1.usable());
+    assert_eq!(rep.derived.as_ref().unwrap().status, CompatStatus::NothingPrepared);
+}
+
+#[test]
+fn a_basalt_update_whose_converter_cannot_be_fetched_or_is_incomplete_does_not_switch() {
+    // not served at all
+    let (_t, lib, fake) = setup();
+    fake.publish(BASALT, "v0.7.2", vec![basalt_zip("v0.7.2", 2)]);
+    let u = fake.updater_with_converter_zip(&lib, "v0.7.2", None);
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
+    assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13"], "no half-made build is left");
+    assert_eq!(std::fs::read_to_string(lib.build_dir(EngineId::Basalt, "v0.6.2-cuda13").join("converter").join("convert.py")).unwrap(), "# converter");
+
+    // served, but a file of the pack identity is missing from it: the old build's file is not used in its place
+    let (_t, lib, fake) = setup();
+    fake.publish(BASALT, "v0.7.2", vec![basalt_zip("v0.7.2", 2)]);
+    let u = fake.updater_with_converter_zip(&lib, "v0.7.2", Some(converter_zip("v0.7.2", "v0.7.2", Some("hc8.py"))));
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
+    assert_eq!(rep.failed_step.as_deref(), Some("unpack"));
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
+    assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13"]);
+}
+
+#[test]
+fn a_basalt_release_without_a_pinned_converter_is_not_offered() {
+    let (_t, lib, fake) = setup();
+    fake.publish(BASALT, "v0.7.2", vec![basalt_zip("v0.7.2", 2)]);
+    let u = fake.updater(&lib); // no pin for v0.7.2
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
+    assert!(rep.message.contains("converter"), "{}", rep.message);
+    assert_eq!(fake.dl_hits(), 0);
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
+}
+
+// ---- a build in the library is reused only when it is what the trusted install wrote ----------------
+
+const POLY_NEW_DIR: &str = "0.1.66+2b4f42c5-cuda13";
+
+/// PolyStrata updated, then gone back: the new build is in the library, not active. Returns its folder.
+fn poly_updated_and_back(lib: &Library, fake: &Fake) -> (Updater, PathBuf) {
+    publish_poly(fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    let u = fake.updater(lib);
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    let new = lib.build_dir(EngineId::Polystrata, POLY_NEW_DIR);
+    assert!(plinth_engines::build_manifest::verify(&new).is_ok(), "the trusted install wrote a manifest the folder matches");
+    u.rollback(EngineId::Polystrata, false).unwrap();
+    assert_eq!(active(lib, EngineId::Polystrata), "0.1.66");
+    (u, new)
+}
+
+#[test]
+fn a_build_that_is_not_as_its_manifest_says_is_not_reused_and_the_release_is_installed_again() {
+    type Tamper = fn(&Path);
+    let tampers: [(&str, Tamper); 4] = [
+        ("a file changed", |d| std::fs::write(d.join("strata-vision.exe"), b"not the engine").unwrap()),
+        ("a file added", |d| std::fs::write(d.join("extra.dll"), b"x").unwrap()),
+        ("a file removed", |d| std::fs::remove_file(d.join("version.txt")).unwrap()),
+        ("the manifest missing", |d| std::fs::remove_file(d.join(plinth_engines::build_manifest::MANIFEST_FILE)).unwrap()),
+    ];
+    for (what, tamper) in tampers {
+        let (_t, lib, fake) = setup();
+        let (u, new) = poly_updated_and_back(&lib, &fake);
+        tamper(&new);
+        assert!(plinth_engines::build_manifest::verify(&new).is_err(), "{what}");
+        let hits = fake.dl_hits();
+        let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(rep.outcome, UpdateOutcome::Updated, "{what}: {}", rep.message);
+        assert!(fake.dl_hits() > hits, "{what}: the release is downloaded and checked again");
+        assert!(rep.downloaded_bytes > 0 || fake.dl_hits() > hits, "{what}");
+        // the folder is the verified one again, and the folder that was put aside is gone
+        assert!(plinth_engines::build_manifest::verify(&new).is_ok(), "{what}");
+        assert!(!new.join("extra.dll").exists(), "{what}");
+        assert_eq!(std::fs::read_to_string(new.join("version.txt")).unwrap(), "v0.2.20-poly.11", "{what}");
+        assert_eq!(dirs(&lib, EngineId::Polystrata), [POLY_NEW_DIR, "0.1.66-cuda13"], "{what}");
+        assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5", "{what}");
+    }
+}
+
+#[test]
+fn a_build_that_is_as_its_manifest_says_is_reused_without_a_download() {
+    let (_t, lib, fake) = setup();
+    let (u, _new) = poly_updated_and_back(&lib, &fake);
+    let hits = fake.dl_hits();
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::SwitchedToExisting, "{}", rep.message);
+    assert_eq!(fake.dl_hits(), hits);
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5");
+}
+
+#[test]
+fn a_build_that_was_put_in_the_library_by_hand_is_never_the_update_even_with_the_same_version() {
+    for mode in ["hardlinked", "referenced"] {
+        let (_t, lib, fake) = setup();
+        // a hand-made folder with the name and version the update would install, no manifest and no update record
+        let by_hand = lib.build_dir(EngineId::Basalt, "v0.7.2-cuda13");
+        let old = lib.build_dir(EngineId::Basalt, "v0.6.2-cuda13");
+        std::fs::create_dir_all(by_hand.join("src").join("bin")).unwrap();
+        std::fs::write(by_hand.join("src").join("bin").join("basalt.exe"), engine_exe()).unwrap();
+        std::fs::write(by_hand.join("MINE.txt"), "mine").unwrap();
+        write_engine_json_mode(&by_hand, "basalt", "v0.7.2", mode, "src/bin/basalt.exe", "src/bin", serde_json::json!({}));
+        plinth_engines::active::write(&lib, EngineId::Basalt, "v0.6.2-cuda13", None, "test").unwrap();
+        assert!(old.is_dir());
+        fake.publish(BASALT, "v0.7.2", vec![basalt_zip("v0.7.2", 2)]);
+        let u = fake.updater_with_converter(&lib, "v0.7.2");
+        let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(rep.outcome, UpdateOutcome::Failed, "{mode}: {}", rep.message);
+        assert!(rep.message.contains("by hand"), "{mode}: {}", rep.message);
+        assert_eq!(fake.dl_hits(), 0, "{mode}: nothing is downloaded for a target that cannot be used");
+        // neither used nor touched
+        assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2", "{mode}");
+        assert_eq!(std::fs::read_to_string(by_hand.join("MINE.txt")).unwrap(), "mine", "{mode}");
+        assert!(!by_hand.join(plinth_engines::build_manifest::MANIFEST_FILE).exists(), "{mode}");
+        assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13", "v0.7.2-cuda13"], "{mode}");
+    }
 }

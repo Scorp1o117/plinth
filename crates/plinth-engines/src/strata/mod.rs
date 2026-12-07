@@ -313,17 +313,23 @@ impl StrataAdapter {
         }
         std::fs::create_dir_all(&partial).at(&partial)?;
         sink.event(ProgressEvent { task: "convert tokenizer".into(), done_bytes: 0, total_bytes: None, message: Some("Strata's own tokenizer converter".into()) });
-        let out = std::process::Command::new(&env.python)
-            .arg("-c")
+        // like every conversion program: created suspended inside the memory-limited job, never run without the limits
+        let mut cmd = std::process::Command::new(&env.python);
+        cmd.arg("-c")
             .arg(TOKENIZER_SCRIPT)
             .arg(&env.control_dir)
             .arg(&source)
             .arg(&partial)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("PYTHONNOUSERSITE", "1")
-            .env("PYTHONUTF8", "1")
-            .output()
-            .at(&env.python)?;
+            .env("PYTHONUTF8", "1");
+        let out = match crate::convert::run_limited_output(&mut cmd, "Strata's tokenizer converter") {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&partial);
+                return Err(e);
+            }
+        };
         if !out.status.success() || !partial.join("tokenizer").join("tokenizer.json").is_file() {
             let _ = std::fs::remove_dir_all(&partial);
             return Err(Error::Unsupported(format!(

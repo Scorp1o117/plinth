@@ -296,6 +296,34 @@ fn strip_first(name: &str) -> Option<&str> {
     name.split_once('/').map(|(_, rest)| rest).filter(|r| !r.is_empty())
 }
 
+/// Where an entry of the Basalt v0.7.1 source zip goes in a flat `converter` folder (tools/convert and the tools it imports, the
+/// shape the conversion identity is computed over), or `None` for an entry the converter does not need.
+pub(crate) fn basalt_071_converter_entry(n: &str) -> Option<PathBuf> {
+    let rest = strip_first(n)?;
+    let file = rest.rsplit('/').next()?;
+    if file.starts_with("test_") || rest.contains("/testdata/") || rest.contains("/__pycache__/") {
+        return None;
+    }
+    if let Some(r) = rest.strip_prefix("tools/convert/") {
+        return Some(Path::new("converter").join(r));
+    }
+    // the draft vocabulary the converter reads from data/draft-vocab/, which Plinth's drafter step writes as the pack's
+    if rest == "data/draft-vocab/qwen4-mtp.txt" {
+        return Some(Path::new("converter").join(crate::basalt::mtp::DRAFT_VOCAB_TXT));
+    }
+    matches!(rest, "tools/tokenizer.py" | "tools/model_file.py" | "tools/gguf_reader.py" | "tools/ggufq.py" | "LICENSE").then(|| Path::new("converter").join(file))
+}
+
+/// The converter folder below `root` holds every file the pack identity is made from.
+pub(crate) fn check_converter_files(root: &Path, zip: &Path) -> Result<()> {
+    for f in crate::basalt::CONVERTER_FILES.iter().copied().chain([crate::basalt::mtp::DRAFT_VOCAB_TXT]) {
+        if !root.join("converter").join(f).is_file() {
+            return Err(Error::Archive { archive: zip.to_path_buf(), reason: format!("the converter has no {f}") });
+        }
+    }
+    Ok(())
+}
+
 /// Installs one shared component (a no-op when its receipt is there).
 pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
     build_component(ctx, c, &|partial| match c {
@@ -348,28 +376,8 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
         }
         Component::BasaltConverter071 => {
             let zip = ctx.fetch(&assets::BASALT_SOURCE_071)?;
-            // the flat converter folder (tools/convert and the tools it imports), the shape the conversion identity is computed over
-            let conv = |n: &str| -> Option<PathBuf> {
-                let rest = strip_first(n)?;
-                let file = rest.rsplit('/').next()?;
-                if file.starts_with("test_") || rest.contains("/testdata/") || rest.contains("/__pycache__/") {
-                    return None;
-                }
-                if let Some(r) = rest.strip_prefix("tools/convert/") {
-                    return Some(Path::new("converter").join(r));
-                }
-                // the draft vocabulary the converter reads from data/draft-vocab/, which Plinth's drafter step writes as the pack's
-                if rest == "data/draft-vocab/qwen4-mtp.txt" {
-                    return Some(Path::new("converter").join(crate::basalt::mtp::DRAFT_VOCAB_TXT));
-                }
-                matches!(rest, "tools/tokenizer.py" | "tools/model_file.py" | "tools/gguf_reader.py" | "tools/ggufq.py" | "LICENSE").then(|| Path::new("converter").join(file))
-            };
-            extract::extract_zip(&zip, partial, &conv, "unpack basalt-converter", ctx.sink, ctx.budget.as_ref())?;
-            for f in crate::basalt::CONVERTER_FILES.iter().copied().chain([crate::basalt::mtp::DRAFT_VOCAB_TXT]) {
-                if !partial.join("converter").join(f).is_file() {
-                    return Err(Error::Archive { archive: zip.clone(), reason: format!("the converter has no {f}") });
-                }
-            }
+            extract::extract_zip(&zip, partial, &basalt_071_converter_entry, "unpack basalt-converter", ctx.sink, ctx.budget.as_ref())?;
+            check_converter_files(partial, &zip)?;
             let _ = std::fs::remove_file(&zip);
             Ok(())
         }        Component::BasaltSource => {
@@ -433,12 +441,19 @@ fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The source of a Strata or PolyStrata build installed from the pinned engine asset: the release its URL names.
+fn pinned_upstream(repo: &str, files: &[Asset]) -> crate::build_manifest::Upstream {
+    let tag = crate::update::release_of_url(files[0].url).unwrap_or_default();
+    crate::build_manifest::Upstream::pinned(repo, tag, files)
+}
+
 /// Unpacks the engine archive into a staging folder, lets `finish` check it and name it, then
 /// renames it to `<engine>/<version>-<backend>`.
 fn install_engine_files(
     ctx: &Ctx<'_>,
     engine: EngineId,
     asset: &Asset,
+    upstream: crate::build_manifest::Upstream,
     unpack: &dyn Fn(&Path, &Path) -> Result<()>,
     finish: &dyn Fn(&Path) -> Result<(BuildMeta, String)>,
 ) -> Result<InstalledBuild> {
@@ -458,6 +473,9 @@ fn install_engine_files(
         unpack(&archive, &staging)?;
         let (meta, dir_name) = finish(&staging)?;
         engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded)?;
+        // what the pinned checksums made, recorded before anything in the folder is run: an update that meets this build again
+        // checks its files against it before it reuses it
+        crate::build_manifest::write(&staging, engine, &meta.build.version, upstream.clone())?;
         let dest = parent.join(&dir_name);
         if dest.exists() {
             std::fs::remove_dir_all(&dest).at(&dest)?;
@@ -480,6 +498,7 @@ pub fn install_strata(ctx: &Ctx<'_>) -> Result<InstalledBuild> {
         ctx,
         EngineId::Strata,
         &assets::STRATA_ENGINE_CUDA13,
+        pinned_upstream(crate::update::STRATA_REPO, &[assets::STRATA_ENGINE_CUDA13, assets::STRATA_CONTROL, assets::STRATA_MAKE_PROFILE]),
         &|archive, staging| extract::extract_tar_gz(archive, staging, "unpack strata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ()),
         &|staging| {
             let info = crate::strata::detect_engine(staging).ok_or_else(|| {
@@ -516,6 +535,7 @@ pub fn install_polystrata(ctx: &Ctx<'_>) -> Result<InstalledBuild> {
         ctx,
         EngineId::Polystrata,
         &assets::POLY_ENGINE,
+        pinned_upstream(crate::update::POLYSTRATA_REPO, &[assets::POLY_ENGINE]),
         &|archive, staging| extract::extract_zip(archive, staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ()),
         &|staging| {
             for d in ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"] {
@@ -548,6 +568,7 @@ pub fn install_basalt(ctx: &Ctx<'_>) -> Result<InstalledBuild> {
         ctx,
         EngineId::Basalt,
         &assets::BASALT_RELEASE,
+        crate::build_manifest::Upstream::pinned(crate::update::BASALT_REPO, assets::BASALT_RELEASE_VERSION, &[assets::BASALT_RELEASE, assets::BASALT_SOURCE_071]),
         &|archive, staging| {
             let strip = |n: &str| -> Option<PathBuf> { n.split_once('/').map(|(_, rest)| rest).filter(|r| !r.is_empty()).map(PathBuf::from) };
             extract::extract_zip(archive, staging, &strip, "unpack basalt", ctx.sink, ctx.budget.as_ref()).map(|_| ())

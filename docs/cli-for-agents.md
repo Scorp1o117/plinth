@@ -256,7 +256,7 @@ These hold for every command and cannot be switched off from the command line.
 - **Free space.** A write needs its size plus a reserve (1 GiB, from settings) free on the drive. `--dry-run` reports it
   as `guards.disk`.
 - **Never converts by itself.** Only `engine prepare` converts, and only when you run it. `run`, `serve` and
-  `quickstart` never start a conversion.
+  `quickstart` never start a conversion. The one exception is PolyStrata's tokenizer (about 14 MB, a few seconds), which that engine makes again at its first start after an update. A restart after an engine update starts no other conversion. Every conversion runs under the memory limits in [conversion-memory.md](conversion-memory.md).
 - **Downloads are verified** by SHA-256 and resumable; a bad file is quarantined, not used.
 - **Local only.** `status` and `stop` accept only `127.0.0.1`, `::1` or `localhost`, and use the same management key
   rules as the management API (`--key` or `PLINTH_MANAGEMENT_KEY`). A device on the network cannot call

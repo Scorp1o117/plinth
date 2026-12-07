@@ -29,6 +29,7 @@ use crate::engine_build::{self, BuildMeta, LinkItem};
 use crate::error::{Error, Result};
 use crate::hardware::HardwareFacts;
 use crate::library::Library;
+use crate::native_step;
 use crate::qwen4::{self, Gate, GGUF_SHARDS};
 
 pub mod mtp;
@@ -117,7 +118,7 @@ pub fn mtp_for_pinned(version: &str) -> bool {
 }
 
 /// The tensor directories of the model's shards, for the requantize plan.
-fn shard_tables(shards: &[PathBuf]) -> Result<Vec<crate::gguf::TensorTable>> {
+pub(crate) fn shard_tables(shards: &[PathBuf]) -> Result<Vec<crate::gguf::TensorTable>> {
     shards.iter().map(|p| crate::gguf::read_tensor_table(p)).collect()
 }
 
@@ -174,6 +175,27 @@ pub fn layer_groups_refusal(version: &str, g: LayerGroups) -> Error {
     params.insert("layers".into(), g.layers.into());
     params.insert("group".into(), g.group.into());
     Error::refused(plinth_core::msg::Code::BasaltLayersNotGroups, layer_groups_sentence(version, g), params)
+}
+
+/// The digest of the code in `text` (a source file of this module): the text up to its tests, with line endings made the same, so
+/// a checkout with CRLF or LF gives one answer. Part of the pack identity ([`requant::code_digest`], [`mtp::code_digest`]).
+pub(crate) fn source_digest(text: &str) -> String {
+    let text = text.replace("
+", "\n");
+    let code = text.split("\n#[cfg(test)]").next().unwrap_or(&text);
+    plinth_core::hash::sha256_bytes(code.as_bytes())
+}
+
+/// The digests of Plinth's own conversion code that a pack's identity names.
+struct CodeDigests {
+    requant: String,
+    mtp: String,
+}
+
+impl CodeDigests {
+    fn current() -> Self {
+        Self { requant: requant::code_digest().to_string(), mtp: mtp::code_digest().to_string() }
+    }
 }
 
 /// The converter files whose hashes are part of the pack's identity.
@@ -454,25 +476,24 @@ impl BasaltAdapter {
                 ),
         ];
         if let Some(mp) = mtp_plan {
-            let (shards, vocab_txt) = (model.shards.clone(), conv.join(mtp::DRAFT_VOCAB_TXT));
+            let vocab_txt = conv.join(mtp::DRAFT_VOCAB_TXT);
             let bytes = mp.total_bytes + MTP_VOCAB_BYTES;
+            // The work is Plinth's own code, and it runs in a helper process (the converter starts it suspended inside the job with
+            // the memory limits), never in this process: see `native_step`.
+            let spec = native_step::Spec::Mtp { shards: model.shards.clone(), layer: mp.layer, vocab_txt };
             steps.insert(
                 0,
                 Step {
                     name: "mtp",
                     label: format!("Write the BF16 tensors of the MTP drafter layer (blk.{}) and its draft vocabulary into a temporary folder (Plinth)", mp.layer),
-                    program: PathBuf::new(),
-                    args: vec![],
-                    env: vec![],
+                    program: native_step::helper_exe()?,
+                    args: vec![native_step::ARG.into()],
+                    env: vec![spec.env()],
                     est_bytes: bytes,
                     outputs: vec![mtp::DIR_NAME, mtp::REPORT_NAME],
-                    accept: Accept::ExitZero,
+                    accept: Accept::NativeStepOk,
                     script: None,
-                    native: Some(NativeStep::new(move |ctx| {
-                        let hooks = requant::Hooks { cancelled: &|| ctx.cancelled(), progress: &|d, t, w| ctx.progress(d, t, w), wrote: &|n| ctx.wrote(n) };
-                        let r = mtp::run(&mp, &shards, ctx.work, &vocab_txt, &hooks)?;
-                        Ok(format!("mtp: {} tensors, {} bytes BF16, {} draft vocabulary ids", r.tensors.len(), r.bf16_bytes, r.draft_vocab_ids))
-                    })),
+                    native: None,
                 },
             );
             steps.push(Step {
@@ -502,25 +523,21 @@ impl BasaltAdapter {
             let table = requant::table_for(&build.build.version).expect("a plan exists only for a build with a table");
             let hashes: Vec<&str> = GGUF_SHARDS.iter().map(|p| p.sha256).collect();
             let key = requant::side_key(&hashes, table);
-            let (shards, plan) = (model.shards.clone(), rq.clone());
-            let layers = plan.tensors.len();
+            let layers = rq.tensors.len();
+            let spec = native_step::Spec::Requant { version: build.build.version.clone(), shards: model.shards.clone(), key };
             steps.insert(
                 0,
                 Step {
                     name: "requant",
                     label: format!("Re-encode the Q6_K down experts of {layers} layers as Q8_0 into a temporary file (Plinth)"),
-                    program: PathBuf::new(),
-                    args: vec![],
-                    env: vec![],
-                    est_bytes: plan.side_bytes,
+                    program: native_step::helper_exe()?,
+                    args: vec![native_step::ARG.into()],
+                    env: vec![spec.env()],
+                    est_bytes: rq.side_bytes,
                     outputs: vec![requant::INDEX_NAME],
-                    accept: Accept::ExitZero,
+                    accept: Accept::NativeStepOk,
                     script: None,
-                    native: Some(NativeStep::new(move |ctx| {
-                        let hooks = requant::Hooks { cancelled: &|| ctx.cancelled(), progress: &|d, t, w| ctx.progress(d, t, w), wrote: &|n| ctx.wrote(n) };
-                        let idx = requant::run(&plan, &shards, ctx.work, &key, &hooks)?;
-                        Ok(format!("requant: {} tensors, {} bytes, worst error {:.3} steps, relative rms {:.5}", idx.tensors.len(), idx.file_bytes, idx.quality.max_error_steps, idx.quality.relative_rms()))
-                    })),
+                    native: None,
                 },
             );
             steps.push(Step {
@@ -562,6 +579,10 @@ impl BasaltAdapter {
     /// refuses the pack v0.6.2 made), so the identity names the build's own version and a pack made by another version is not
     /// this build's pack.
     pub fn pack_inputs(&self, build: &InstalledBuild) -> Result<Inputs> {
+        self.pack_inputs_with(build, &CodeDigests::current())
+    }
+
+    fn pack_inputs_with(&self, build: &InstalledBuild, code: &CodeDigests) -> Result<Inputs> {
         let conv = build.components.get("converter_dir").ok_or_else(|| Error::Unsupported("The Basalt build records no converter folder.".into()))?;
         let mut sources = qwen4::gguf_sources();
         // the converter of v0.6.2 makes the pack that v0.7.0 refuses; a v0.7.0 build with it gets no conversion
@@ -577,17 +598,18 @@ impl BasaltAdapter {
         }
         // a build that needs the trunk adapter for the pinned files makes its pack with it: the adapter is part of the converter
         if trunk_adapter_for(&build.build.version, &pinned_facts()) {
-            sources.push(SourceInput::new("converter:plinth-trunk-adapter.py", plinth_core::hash::sha256_bytes(TRUNK_ADAPTER_PY.replace("\r\n", "\n").as_bytes())));
+            sources.push(SourceInput::new("converter:plinth-trunk-adapter.py", plinth_core::hash::sha256_bytes(TRUNK_ADAPTER_PY.replace("
+", "\n").as_bytes())));
         }
         // and the requantize step, by its code version and the pair table it decided with
         if requant_for_pinned(&build.build.version) {
             if let Some(t) = requant::table_for(&build.build.version) {
-                sources.push(SourceInput::new("converter:plinth-requant", plinth_core::hash::sha256_bytes(t.identity_text().as_bytes())));
+                sources.push(SourceInput::new("converter:plinth-requant", plinth_core::hash::sha256_bytes(t.identity_text_with(&code.requant).as_bytes())));
             }
         }
         // and the drafter step, by its code version, its tensor mapping and the draft vocabulary it uses
         if mtp_for_pinned(&build.build.version) {
-            sources.push(SourceInput::new("converter:plinth-mtp", plinth_core::hash::sha256_bytes(mtp::identity_text().as_bytes())));
+            sources.push(SourceInput::new("converter:plinth-mtp", plinth_core::hash::sha256_bytes(mtp::identity_text_with(&code.mtp).as_bytes())));
         }
         Ok(Inputs { engine_id: "basalt".into(), engine_version: Self::pack_engine_version(build), format_version: 1, prep_flags: prep_flags_for(&build.build.version), sources })
     }
@@ -752,7 +774,13 @@ fn warm_up_request(port: u16, alias: &str, timeout: std::time::Duration) -> Resu
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| fail(format!("could not reach the engine: {e}")))?;
     let _ = s.set_read_timeout(Some(timeout));
     let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /v1/chat/completions HTTP/1.1
+Host: 127.0.0.1:{port}
+Content-Type: application/json
+Connection: close
+Content-Length: {}
+
+{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).map_err(|e| fail(format!("could not send the first request: {e}")))?;
@@ -765,7 +793,9 @@ fn warm_up_request(port: u16, alias: &str, timeout: std::time::Duration) -> Resu
     if (200..300).contains(&status) {
         return Ok(());
     }
-    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+    let body = text.split("
+
+").nth(1).unwrap_or("").trim();
     Err(fail(format!("the engine refused its first request (HTTP {status}): {}", body.chars().take(600).collect::<String>())))
 }
 
@@ -1182,13 +1212,20 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn the_first_request_shows_a_refused_budget_as_a_failed_start_the_retry_can_read() {
-        let port = answer_once("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\": {\"message\": \"--resident-budget-gib 4.0 too high: 8.4 GiB free, 8.0 GiB reserve; max 0.4; the next request restarts it\"}}");
+        let port = answer_once("HTTP/1.1 503 Service Unavailable
+Content-Type: application/json
+Connection: close
+
+{\"error\": {\"message\": \"--resident-budget-gib 4.0 too high: 8.4 GiB free, 8.0 GiB reserve; max 0.4; the next request restarts it\"}}");
         let e = warm_up_request(port, "m", std::time::Duration::from_secs(5)).unwrap_err();
         assert!(matches!(e, Error::StartFailed { .. }));
         assert_eq!(engine_max_budget(&e.to_string()), Some(0.4));
-        let ok = answer_once("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}");
+        let ok = answer_once("HTTP/1.1 200 OK
+Content-Type: application/json
+Connection: close
+
+{}");
         warm_up_request(ok, "m", std::time::Duration::from_secs(5)).unwrap();
     }
 
@@ -1344,6 +1381,39 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_stamped_by_other_conversion_code_than_the_running_one_is_not_fresh() {
+        let t = tempfile::tempdir().unwrap();
+        let (lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let mut b = build_of(&ad, "v0.7.0");
+        b.build.version = "v0.7.1".into();
+        let digests = |requant: &str, mtp: &str| CodeDigests { requant: requant.into(), mtp: mtp.into() };
+        // a pack made while the code digests were A and M
+        let made_with = ad.pack_inputs_with(&b, &digests("A", "M")).unwrap();
+        let dir = derived::derived_dir(&lib, EngineId::Basalt, KIND, &made_with).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack = dir.join(PACK_NAME);
+        let mut head = b"BASALTMF".to_vec();
+        head.extend_from_slice(&2u32.to_le_bytes());
+        head.extend_from_slice(&[0u8; 52]);
+        std::fs::write(&pack, head).unwrap();
+        plinth_core::fingerprint::write_stamp(&dir, &made_with, &[pack]).unwrap();
+        let fresh = |d: &CodeDigests| derived::lookup(&lib, EngineId::Basalt, KIND, &ad.pack_inputs_with(&b, d).unwrap()).unwrap().1.usable();
+        assert!(fresh(&digests("A", "M")), "the same code finds its pack");
+        assert!(!fresh(&digests("B", "M")), "a changed requantize step makes the pack stale");
+        assert!(!fresh(&digests("A", "N")), "a changed drafter step makes the pack stale");
+        // the digests are in the identity text, and the running code's own are what `pack_inputs` uses
+        assert_ne!(mtp::identity_text_with("M"), mtp::identity_text_with("N"));
+        let table = requant::table_for("v0.7.1").or_else(|| requant::table_for("v0.7.0")).unwrap();
+        assert_ne!(table.identity_text_with("A"), table.identity_text_with("B"));
+        assert!(mtp::identity_text().contains(mtp::code_digest()) && table.identity_text().contains(requant::code_digest()));
+        assert_eq!(ad.pack_inputs(&b).unwrap().fingerprint().unwrap(), ad.pack_inputs_with(&b, &CodeDigests::current()).unwrap().fingerprint().unwrap());
+        // the digest of source text ignores line endings and the tests that follow the code
+        assert_eq!(source_digest("a
+b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
+        assert_ne!(source_digest("a\nb"), source_digest("a\nc"));
+    }
+
+    #[test]
     fn a_pack_made_by_v0_6_2_is_not_a_v0_7_0_pack_although_both_write_format_2() {
         let t = tempfile::tempdir().unwrap();
         let (_lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
@@ -1356,7 +1426,8 @@ mod tests {
         assert_eq!(new_in.sources[..old_in.sources.len()], old_in.sources[..]);
         assert_eq!(new_in.sources.len(), old_in.sources.len() + 2);
         let adapter = &new_in.sources[old_in.sources.len()];
-        assert_eq!((adapter.role.as_str(), adapter.sha256.as_str()), ("converter:plinth-trunk-adapter.py", plinth_core::hash::sha256_bytes(TRUNK_ADAPTER_PY.replace("\r\n", "\n").as_bytes()).as_str()));
+        assert_eq!((adapter.role.as_str(), adapter.sha256.as_str()), ("converter:plinth-trunk-adapter.py", plinth_core::hash::sha256_bytes(TRUNK_ADAPTER_PY.replace("
+", "\n").as_bytes()).as_str()));
         let rq = new_in.sources.last().unwrap();
         assert_eq!((rq.role.as_str(), rq.sha256.as_str()), ("converter:plinth-requant", plinth_core::hash::sha256_bytes(requant::table_for("v0.7.0").unwrap().identity_text().as_bytes()).as_str()));
         assert_ne!(old_in.fingerprint().unwrap(), new_in.fingerprint().unwrap());
@@ -1439,7 +1510,12 @@ mod tests {
         let job = ad.pack_job(&b71, &m).unwrap();
         let names: Vec<&str> = job.steps.iter().map(|s| s.name).collect();
         assert_eq!(names, ["requant", "mtp", "convert", "verify", "split-check", "mtp-clean", "requant-clean"]);
-        assert!(job.steps[1].native.is_some() && job.steps[5].native.is_some() && job.steps[6].native.is_some() && job.steps[2].native.is_none());
+        // the heavy steps run in the helper process (inside the job), only the file cleanups stay in this one
+        assert!(job.steps[5].native.is_some() && job.steps[6].native.is_some() && job.steps[2].native.is_none());
+        for i in [0, 1] {
+            let s = &job.steps[i];
+            assert!(s.native.is_none() && s.args == [native_step::ARG] && matches!(s.accept, Accept::NativeStepOk), "{}", s.name);
+        }
         assert_eq!(job.steps[1].outputs, [mtp::DIR_NAME, mtp::REPORT_NAME]);
         let step = |n: &str| job.steps.iter().find(|s| s.name == n).unwrap();
         // the converter is the pinned one, given the drafter's directory and vocabulary; the adapter gives it the drafter's sizes
@@ -1543,7 +1619,8 @@ mod tests {
         // the requantize step runs first, the convert and verify steps are shown its side file, and it is cleaned up last
         let names: Vec<&str> = job.steps.iter().map(|s| s.name).collect();
         assert_eq!(names, ["requant", "convert", "verify", "split-check", "requant-clean"]);
-        assert!(job.steps[0].native.is_some() && job.steps[4].native.is_some() && job.steps[1].native.is_none());
+        assert!(job.steps[4].native.is_some() && job.steps[1].native.is_none());
+        assert!(job.steps[0].native.is_none() && job.steps[0].args == [native_step::ARG] && matches!(job.steps[0].accept, Accept::NativeStepOk));
         for step in ["convert", "verify"] {
             assert!(env(step).contains(&("PLINTH_REQUANT_MAP".to_string(), "{work}/requant.json".to_string())), "{step}");
         }
