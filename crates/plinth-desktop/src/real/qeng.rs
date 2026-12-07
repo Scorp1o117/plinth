@@ -157,12 +157,12 @@ pub fn model_files(path: &Path) -> Result<ModelFiles, UiErr> {
 }
 
 /// What the conversion of this model is expected to write, when no build is installed yet and the adapter cannot plan: the
-/// verified file set has its measured sizes, any other file the upper bound of its own tensors (never the reference model's
+/// verified file set (content proven by its SHA-256) has its measured sizes, any other file or files that only have its sizes the upper bound of its own tensors (never the reference model's
 /// size). The plan made after the install is the one the approval is held to.
-fn estimated_write(id: EngineId, native: bool, model: &ModelFiles) -> u64 {
+fn estimated_write(lib: &EngLibrary, id: EngineId, native: bool, model: &ModelFiles) -> u64 {
     match (id, native) {
         (EngineId::Strata, true) => 15 << 20,
-        _ => plinth_engines::write_estimate::preview(id, model).map_or(15 << 20, |e| e.bytes),
+        _ => plinth_engines::write_estimate::preview(lib, id, model).map_or(15 << 20, |e| e.bytes),
     }
 }
 
@@ -173,6 +173,11 @@ pub fn approved_write_cap(plan: &Value) -> u64 {
     let approved = plan["confirm"]["write_bytes"].as_u64().unwrap_or(0);
     let held = plan["q4"]["derived"]["written_bytes"].as_u64().unwrap_or(0);
     approved.saturating_add(held).saturating_add(plinth_engines::convert::CAP_SLACK)
+}
+
+/// The identity of the model files the user was shown when they approved (`q4.inputs` of the plan), if the plan had one.
+pub fn approved_inputs(plan: &Value) -> Option<plinth_engines::types::InputIdentity> {
+    serde_json::from_value(plan["q4"]["inputs"].clone()).ok()
 }
 
 fn existing_builds(a: &dyn EngineAdapter, root: &Path) -> Vec<FoundBuild> {
@@ -255,7 +260,7 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         }
     } else {
         warnings.extend(sup.warnings.iter().skip(1).map(|w| json!(w)));
-        write_bytes = estimated_write(id, native, &model);
+        write_bytes = estimated_write(&lib, id, native, &model);
         steps.push(if linkable { mp(Code::QengStepInstallLink, &[("engine", json!(label(id)))]) } else { mp(Code::QengStepInstallDl, &[("engine", json!(label(id))), ("size", json!(install_bytes))]) });
         steps.push(m(Code::QengStepSizesApprox));
     }
@@ -283,6 +288,9 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
             "note": ip.note,
         },
         "derived": derived_json, "write_gb": gb(write_bytes), "write_exact": exact, "model_gb": gb(model.total_bytes), "native": native,
+        // the identity of the model files the user approves (digests when Plinth has them, else a preview of path, size and time);
+        // the run holds the files to it
+        "inputs": (!native).then(|| plinth_engines::qwen4::input_identity(&lib, &model)),
         "steps_detail": steps, "warnings": warnings, "problems": problems,
     });
     Ok(QPlan { json, big })
@@ -378,6 +386,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let facts = engine_facts(&hw);
     let confirmed_write = plan.json["confirm"]["write_bytes"].as_u64().unwrap_or(0);
     let write_cap = approved_write_cap(&plan.json);
+    let approved_inputs = approved_inputs(&plan.json);
     let _watch = spawn_watchdog(root.clone(), ctl.clone());
     let model_path = match super::library::find_model_path(&root, &plan.repo, &plan.file_label) {
         Some(p) => p,
@@ -453,19 +462,28 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let need_convert = qp.big.write_bytes > 0;
     if need_convert {
         app.log(&h, "info", "prepare", format!("Converting for {}: about {:.1} GB into {}", name, gb(qp.big.write_bytes), qp.json["derived"]["dir"].as_str().unwrap_or("")));
-        let (a2, r2, m2, c2, h2, t2) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone());
+        let (a2, r2, m2, c2, h2, t2, approved_inputs) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone(), approved_inputs.clone());
         let res = tokio::task::spawn_blocking(move || -> Result<(), plinth_engines::Error> {
             let a = make(&a2, &r2, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
             let model = model_files(&m2).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-            let mut plan = a.plan(&model, &LaunchOptions::default())?;
-            // the conversion may not write more than the user approved, whatever its steps estimated
-            plan.write_cap = Some(write_cap);
             let sink = Sink {
                 ctl: c2,
                 f: move |e: &ProgressEvent| {
                     ev(&h2, &t2, "convert", "running", json!({ "message": e.message.clone().unwrap_or_else(|| e.task.clone()), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
                 },
             };
+            let plan = a.plan(&model, &LaunchOptions::default())?;
+            // The files must be the ones the user approved. A preview is compared with a preview first; model files nobody has
+            // hashed yet are then read once (the sink shows the file and its size), and the digests are compared again.
+            if let Some(ap) = &approved_inputs {
+                plinth_engines::qwen4::check_against_approved(ap, &plan)?;
+            }
+            let mut plan = a.resolve_inputs(plan, &sink)?;
+            if let Some(ap) = &approved_inputs {
+                plinth_engines::qwen4::check_against_approved(ap, &plan)?;
+            }
+            // the conversion may not write more than the user approved, whatever its steps estimated
+            plan.write_cap = Some(write_cap);
             a.prepare(&plan, &sink).map(|_| ())
         })
         .await;
@@ -697,12 +715,23 @@ mod write_cap_tests {
         let f = t.path().join("other.gguf");
         std::fs::write(&f, b"GGUF").unwrap();
         let m = ModelFiles { name: "other".into(), shards: vec![f], total_bytes: 4, facts: Default::default(), companions: vec![] };
-        let basalt_size = estimated_write(EngineId::Basalt, false, &m);
+        let lib = EngLibrary::new(t.path().join("lib"));
+        let basalt_size = estimated_write(&lib, EngineId::Basalt, false, &m);
         assert_ne!(basalt_size, basalt::PACK_BYTES);
         assert!(basalt_size < basalt::PACK_BYTES, "a 4-byte file does not need the reference model's 36.9 GB: {basalt_size}");
-        let strata_size = estimated_write(EngineId::Strata, false, &m);
+        let strata_size = estimated_write(&lib, EngineId::Strata, false, &m);
         assert!(strata_size < 24_900_000_000, "{strata_size}");
         // a Strata native pack needs only its small tokenizer conversion
-        assert_eq!(estimated_write(EngineId::Strata, true, &m), 15 << 20);
+        assert_eq!(estimated_write(&lib, EngineId::Strata, true, &m), 15 << 20);
+    }
+
+    #[test]
+    fn the_identity_of_the_files_the_user_approved_is_read_back_from_the_plan_and_absent_without_one() {
+        let approved = json!({ "q4": { "inputs": { "id": "ab", "hashed": true } } });
+        let i = approved_inputs(&approved).unwrap();
+        assert_eq!((i.id.as_str(), i.hashed), ("ab", true));
+        // a native pack, or a plan made before the identity existed, has none: nothing to compare
+        assert!(approved_inputs(&json!({ "q4": { "inputs": null } })).is_none());
+        assert!(approved_inputs(&json!({ "q4": {} })).is_none());
     }
 }

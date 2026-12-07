@@ -79,7 +79,16 @@ pub trait EngineAdapter: Send + Sync {
     /// Checks that the model can run and says what preparation will do. Changes nothing.
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan>;
 
-    /// Carries the plan out (links, conversions) and returns a fingerprinted result.
+    /// Makes a plan executable. A plan of model files whose content Plinth has not hashed yet is a preview: its identity is made of
+    /// path, size and modification time, and `prepare` refuses it. This reads those files once (with progress events that name the
+    /// file and its size), plans again for the files as they are, and returns that plan, which carries the content identity
+    /// `prepare` holds the files to. Engines that read the model as it is return the plan unchanged (the default).
+    fn resolve_inputs(&self, plan: PrepPlan, _sink: &dyn Progress) -> Result<PrepPlan> {
+        Ok(plan)
+    }
+
+    /// Carries the plan out (links, conversions) and returns a fingerprinted result. A plan with an input identity is carried out
+    /// only while the files still have it, see [`PrepPlan::input_identity`].
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared>;
 
     /// The exact command line for a prepared model.

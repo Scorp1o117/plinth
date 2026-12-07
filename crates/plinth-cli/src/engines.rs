@@ -739,6 +739,23 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     }
     let opts = LaunchOptions { build: named_build(&a.installed(), id, build.as_deref())?, ..Default::default() };
     let mut plan = a.plan(&model, &opts)?;
+    let p = cancellable_progress(cancel_after);
+    if !plan_only {
+        // Model files whose content nobody has hashed yet are read once now (with progress that names the file and its size), and
+        // the plan below is the one made for them. `prepare` holds the files to this identity and refuses a plan that is only a preview.
+        plan = match a.resolve_inputs(plan, &p) {
+            Ok(r) => r,
+            Err(plinth_engines::Error::Cancelled) => {
+                if out::json() {
+                    out::print_json(json!({ "dry_run": false, "prepared": false, "cancelled": true, "reading_model_files": true }))?;
+                } else {
+                    println!("Cancelled while reading the model files. Nothing was converted.");
+                }
+                return Ok(exit::CANCELLED);
+            }
+            Err(e) => return Err(e.into()),
+        };
+    }
     // the write cap of the run: what the plan prints (an estimate unless the files are the verified set, and what an earlier,
     // interrupted run left counts) plus the small allowance for the folder's own files, or the amount given
     let write_cap = plan.derived.as_ref().filter(|d| d.state == "missing").map(|d| max_write_bytes.unwrap_or(d.needs_bytes.saturating_add(d.written_bytes).saturating_add(plinth_engines::convert::CAP_SLACK)));
@@ -753,6 +770,7 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     let plan_json = json!({
         "model": { "name": model.name, "parts": model.shards.len(), "bytes": model.total_bytes },
         "steps": plan.steps,
+        "inputs": plan.input_identity,
         "derived": plan.derived.as_ref().map(|d| json!({
             "dir": d.dir, "fingerprint": d.fingerprint, "state": d.state.to_string(), "needs_bytes": d.needs_bytes,
             "needs_exact": d.write_exact, "already_written_bytes": d.written_bytes, "write_cap_bytes": write_cap,
@@ -796,7 +814,6 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
         }
         return Ok(if guards_ok { exit::OK } else { exit::CHECK_FAILED });
     }
-    let p = cancellable_progress(cancel_after);
     let t = Instant::now();
     match a.prepare(&plan, &p) {
         Ok(prep) => {
@@ -1025,6 +1042,8 @@ pub fn run_model(args: RunArgs) -> Res<u8> {
     if args.print_only {
         let a = p.adapter.dynamic();
         let plan = a.plan(&p.model, &p.opts)?;
+        // files nobody has hashed yet are read once first; `prepare` refuses a plan that is only a preview
+        let plan = a.resolve_inputs(plan, &progress())?;
         let prepared = a.prepare(&plan, &progress())?;
         let preset = a.presets().into_iter().find(|x| x.id == p.preset).ok_or("this engine has no such preset")?;
         let spec = a.launch_spec(&prepared, &preset, &p.hw);

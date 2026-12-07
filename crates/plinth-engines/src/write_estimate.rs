@@ -19,6 +19,7 @@
 //! When the tensor directory of a file cannot be read, the estimate falls back to twice the file's size.
 
 use crate::gguf;
+use crate::library::Library;
 use crate::qwen4;
 use crate::types::{EngineId, ModelFiles};
 
@@ -44,10 +45,11 @@ pub struct Estimate {
     pub exact: bool,
 }
 
-/// Is this the verified file set the exact sizes were measured on? Header-level and cheap (sizes and the architecture); the
-/// conversion's own source check settles the content.
-pub fn is_verified(model: &ModelFiles) -> bool {
-    qwen4::is_pinned_set(model) && model.facts.architecture.as_deref() == Some("qwen4exp")
+/// Is this the verified file set the exact sizes were measured on? Only when its content is proven: the SHA-256 of every part
+/// is the published one ([`qwen4::SetState::Verified`]). Files that merely have the verified sizes, or whose digest Plinth has
+/// not computed yet, get the estimate and no exact figure. Reads no file contents.
+pub fn is_verified(lib: &Library, model: &ModelFiles) -> bool {
+    qwen4::set_state(lib, model) == qwen4::SetState::Verified && model.facts.architecture.as_deref() == Some("qwen4exp")
 }
 
 /// What the tensor directories of the model's files say.
@@ -78,7 +80,7 @@ fn shape(model: &ModelFiles) -> Shape {
         match gguf::read_tensor_table(shard) {
             Ok(t) => {
                 for e in &t.tensors {
-                    if e.name.contains("per_layer_token_embd") || e.name.contains("_exps") {
+                    if e.name == qwen4::PLE_TENSOR || e.name.contains("_exps") {
                         continue;
                     }
                     s.dense = s.dense.saturating_add(e.elements().saturating_mul(stored_width(e.ggml_type)));
@@ -95,8 +97,8 @@ fn shape(model: &ModelFiles) -> Shape {
 }
 
 /// The Strata GGUF route's three steps: trunk, pack, expert profile. The verified file set gets its measured sizes.
-pub fn strata_gguf_steps(model: &ModelFiles) -> ([u64; 3], bool) {
-    if is_verified(model) {
+pub fn strata_gguf_steps(lib: &Library, model: &ModelFiles) -> ([u64; 3], bool) {
+    if is_verified(lib, model) {
         return (STRATA_VERIFIED, true);
     }
     let s = shape(model);
@@ -104,8 +106,8 @@ pub fn strata_gguf_steps(model: &ModelFiles) -> ([u64; 3], bool) {
 }
 
 /// The Basalt pack, before the requantize and drafter steps' own sizes are added.
-pub fn basalt_pack_bytes(model: &ModelFiles) -> Estimate {
-    if is_verified(model) {
+pub fn basalt_pack_bytes(lib: &Library, model: &ModelFiles) -> Estimate {
+    if is_verified(lib, model) {
         return Estimate { bytes: crate::basalt::PACK_BYTES, exact: true };
     }
     let s = shape(model);
@@ -113,8 +115,8 @@ pub fn basalt_pack_bytes(model: &ModelFiles) -> Estimate {
 }
 
 /// The PolyStrata tokenizer conversion.
-pub fn polystrata_tokenizer_bytes(model: &ModelFiles) -> Estimate {
-    if is_verified(model) {
+pub fn polystrata_tokenizer_bytes(lib: &Library, model: &ModelFiles) -> Estimate {
+    if is_verified(lib, model) {
         Estimate { bytes: POLYSTRATA_VERIFIED, exact: true }
     } else {
         Estimate { bytes: TOKENIZER_BYTES, exact: false }
@@ -124,14 +126,14 @@ pub fn polystrata_tokenizer_bytes(model: &ModelFiles) -> Estimate {
 /// What converting `model` for `engine` is expected to write when no build is installed yet and no job can be planned: the
 /// route's estimate without the steps that depend on the build (the requantize and drafter steps of Basalt). The plan made
 /// once the build is there is the one the user's approval is held to; if it is larger the run asks again.
-pub fn preview(engine: EngineId, model: &ModelFiles) -> Option<Estimate> {
+pub fn preview(lib: &Library, engine: EngineId, model: &ModelFiles) -> Option<Estimate> {
     match engine {
         EngineId::Strata => {
-            let (steps, exact) = strata_gguf_steps(model);
+            let (steps, exact) = strata_gguf_steps(lib, model);
             Some(Estimate { bytes: steps.iter().sum(), exact })
         }
-        EngineId::Basalt => Some(basalt_pack_bytes(model)),
-        EngineId::Polystrata => Some(polystrata_tokenizer_bytes(model)),
+        EngineId::Basalt => Some(basalt_pack_bytes(lib, model)),
+        EngineId::Polystrata => Some(polystrata_tokenizer_bytes(lib, model)),
         _ => None,
     }
 }
@@ -159,6 +161,7 @@ mod tests {
     #[test]
     fn a_file_outside_the_verified_set_gets_a_size_from_its_own_tensors_and_is_marked_as_an_estimate() {
         let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
         // 1000 x 1000 F32 (dense), 1000 x 1000 Q8_0 (dense, stored as BF16), an expert tensor, and the PLE table
         let p = file(
             t.path(),
@@ -172,47 +175,49 @@ mod tests {
             4096,
         );
         let m = model_of(&p);
-        assert!(!is_verified(&m));
-        let (steps, exact) = strata_gguf_steps(&m);
+        assert!(!is_verified(&lib, &m));
+        let (steps, exact) = strata_gguf_steps(&lib, &m);
         assert!(!exact);
         // the dense bound counts the F32 at 4 bytes and the Q8_0 at 2, and leaves out the experts and the PLE table
         assert_eq!(steps[1], 4_000_000 + 2_000_000 + PACK_SLACK);
         assert_eq!(steps[2], PROFILE_BYTES);
         assert!(steps[0] >= m.total_bytes.saturating_sub(m.facts.ple_bytes) && steps[0] <= m.total_bytes + HEADER_SLACK);
-        let b = basalt_pack_bytes(&m);
+        let b = basalt_pack_bytes(&lib, &m);
         assert!(!b.exact);
         assert_eq!(b.bytes, m.total_bytes + 6_000_000 + BASALT_SLACK);
-        assert_eq!(polystrata_tokenizer_bytes(&m), Estimate { bytes: TOKENIZER_BYTES, exact: false });
+        assert_eq!(polystrata_tokenizer_bytes(&lib, &m), Estimate { bytes: TOKENIZER_BYTES, exact: false });
         // the preview adds the three Strata steps
-        assert_eq!(preview(EngineId::Strata, &m), Some(Estimate { bytes: steps.iter().sum(), exact: false }));
-        assert_eq!(preview(EngineId::LlamaCpp, &m), None);
+        assert_eq!(preview(&lib, EngineId::Strata, &m), Some(Estimate { bytes: steps.iter().sum(), exact: false }));
+        assert_eq!(preview(&lib, EngineId::LlamaCpp, &m), None);
     }
 
     #[test]
     fn the_estimate_of_a_bigger_model_is_bigger_so_the_reference_size_is_never_reused() {
         let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
         let small = file(t.path(), "s.gguf", &[("blk.0.attn_q.weight", &[100, 100], 8)], 1 << 10);
         let big = file(t.path(), "b.gguf", &[("blk.0.attn_q.weight", &[100, 100], 8)], 8 << 20);
         let (ms, mb) = (model_of(&small), model_of(&big));
         assert!(mb.total_bytes > ms.total_bytes);
-        assert!(basalt_pack_bytes(&mb).bytes > basalt_pack_bytes(&ms).bytes);
-        assert!(strata_gguf_steps(&mb).0[0] > strata_gguf_steps(&ms).0[0]);
+        assert!(basalt_pack_bytes(&lib, &mb).bytes > basalt_pack_bytes(&lib, &ms).bytes);
+        assert!(strata_gguf_steps(&lib, &mb).0[0] > strata_gguf_steps(&lib, &ms).0[0]);
         // and neither is the reference model's measured size
-        assert_ne!(basalt_pack_bytes(&ms).bytes, crate::basalt::PACK_BYTES);
-        assert_ne!(strata_gguf_steps(&ms).0, STRATA_VERIFIED);
+        assert_ne!(basalt_pack_bytes(&lib, &ms).bytes, crate::basalt::PACK_BYTES);
+        assert_ne!(strata_gguf_steps(&lib, &ms).0, STRATA_VERIFIED);
     }
 
     #[test]
     fn a_file_whose_tensor_directory_cannot_be_read_falls_back_to_twice_its_size() {
         let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
         let p = file(t.path(), "m.gguf", &[("blk.0.attn_q.weight", &[100, 100], 8)], 1 << 12);
         let mut m = model_of(&p);
         std::fs::write(&p, b"not a gguf file at all").unwrap();
         m.total_bytes = 1_000_000;
-        let (steps, exact) = strata_gguf_steps(&m);
+        let (steps, exact) = strata_gguf_steps(&lib, &m);
         assert!(!exact);
         assert_eq!(steps[0], 1_000_000 + HEADER_SLACK);
         assert_eq!(steps[1], 1_000_000 + PACK_SLACK);
-        assert_eq!(basalt_pack_bytes(&m).bytes, 2_000_000 + BASALT_SLACK);
+        assert_eq!(basalt_pack_bytes(&lib, &m).bytes, 2_000_000 + BASALT_SLACK);
     }
 }

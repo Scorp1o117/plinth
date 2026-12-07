@@ -251,7 +251,7 @@ fn install_old_basalt(lib: &Library) {
 }
 
 /// A model that is exactly the verified file set, by size (the files hold nothing; nothing reads them here).
-fn pinned_model(dir: &Path) -> ModelFiles {
+fn pinned_model(lib: &Library, dir: &Path) -> ModelFiles {
     let shards: Vec<PathBuf> = plinth_engines::qwen4::GGUF_SHARDS
         .iter()
         .enumerate()
@@ -261,23 +261,10 @@ fn pinned_model(dir: &Path) -> ModelFiles {
             f
         })
         .collect();
-    // the published hashes as a download records them, so the content counts as shown
-    let files = plinth_engines::qwen4::GGUF_SHARDS
-        .iter()
-        .enumerate()
-        .map(|(i, p)| plinth_core::manifest::ManifestFile { path: format!("pinned-{i}.gguf"), role: plinth_core::manifest::Role::Weights, size: p.size, sha256: p.sha256.to_string(), shared: false })
-        .collect();
-    plinth_core::manifest::Variant {
-        schema: plinth_core::manifest::MANIFEST_SCHEMA,
-        id: "pinned".into(),
-        family: "qwen4".into(),
-        variant: plinth_core::manifest::VariantTag::Custom,
-        name: "UD-Q4_K_XL".into(),
-        engines: vec![],
-        files,
+    // the published hashes as a download records them for these versions of the files, so the content counts as shown
+    for (f, p) in shards.iter().zip(plinth_engines::qwen4::GGUF_SHARDS.iter()) {
+        plinth_engines::model_digest::record(lib, f, p.sha256, plinth_engines::model_digest::Origin::Download).unwrap();
     }
-    .save(&dir.join(plinth_runtime::library::MANIFEST_FILE))
-    .unwrap();
     ModelFiles { name: "m".into(), shards, total_bytes: 0, facts: Default::default(), companions: vec![] }
 }
 
@@ -475,7 +462,7 @@ fn a_converted_pack_made_by_the_old_basalt_needs_conversion_for_the_new_release_
     assert_eq!(builds[0].build.version, "v0.7.2");
     assert!(!ad.pack_status(&builds[0]).unwrap().1.usable());
     assert!(ad.pack_status(&builds[1]).unwrap().1.usable(), "the old pack still belongs to the old build");
-    assert_eq!(ad.pick_build_for(&LaunchOptions::default(), &pinned_model(_t.path())).unwrap().0.build.version, "v0.6.2");
+    assert_eq!(ad.pick_build_for(&LaunchOptions::default(), &pinned_model(&lib, _t.path())).unwrap().0.build.version, "v0.6.2");
 }
 #[test]
 fn a_release_whose_name_and_size_disagree_with_the_pinned_one_is_refused() {

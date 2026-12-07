@@ -21,6 +21,7 @@ use plinth_core::manifest::{ManifestFile, Role, Variant, VariantTag, MANIFEST_SC
 use plinth_core::Error as CoreError;
 use serde::{Deserialize, Serialize};
 
+use crate::digests;
 use crate::error::{Error, IoContext, Result};
 use crate::hardware::HardwareProfile;
 use crate::progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
@@ -197,10 +198,20 @@ impl Library {
                 expect_sha256: None,
                 manifest: Some(manifest_id.clone()),
             };
+            // the version of the file that is hashed: its size and modification time before the bytes are read
+            let hashed_version = digests::stat(&abs);
             let file = match cas.import(&abs, &opts) {
                 Ok(o) => {
                     let dest = model_dir.join(rel);
                     let mat = cas.materialize(&o.hash, &dest, CopyPolicy::forbid())?;
+                    // Plinth has just hashed this file: the digest is recorded for that version of it (and for the link under
+                    // `models/`, which is the same file when it was hardlinked). A file that changed meanwhile records nothing.
+                    if let Some(at) = hashed_version {
+                        let _ = digests::record_at(&self.root, &abs, &o.hash, digests::Origin::Import, at);
+                        if o.placement == Placement::Hardlinked {
+                            let _ = digests::record_at(&self.root, &dest, &o.hash, digests::Origin::Import, at);
+                        }
+                    }
                     ImportedFile {
                         path: rel_str.clone(),
                         size: o.size,
@@ -218,6 +229,9 @@ impl Library {
                 }
                 Err(CoreError::LinkFailed { reason, .. }) => {
                     let (hash, n) = sha256_file(&abs)?;
+                    if let Some(at) = hashed_version {
+                        let _ = digests::record_at(&self.root, &abs, &hash, digests::Origin::Import, at);
+                    }
                     ImportedFile {
                         path: rel_str.clone(),
                         size: n,

@@ -83,6 +83,11 @@ async fn downloads_verifies_stores_and_links() {
     let cas = lib.open_cas().unwrap();
     assert!(cas.entry(&out.sha256).unwrap().manifests.contains("o/r@main"));
     assert!(cas.verify_blob(&out.sha256).is_ok());
+    // Plinth hashed this file as it came in: the digest is on record for this version of the file at the path the library
+    // gave it, and for no other path
+    assert_eq!(plinth_runtime::digests::recorded(lib.root(), &out.materialized), Some(out.sha256.clone()));
+    assert_eq!(plinth_runtime::digests::origin(lib.root(), &out.materialized), Some(plinth_runtime::digests::Origin::Download));
+    assert_eq!(plinth_runtime::digests::recorded(lib.root(), &out.blob), None);
 
     let ev = sink.events();
     assert_eq!(ev.first().unwrap().state, TaskState::Queued);
@@ -145,6 +150,8 @@ async fn store_hit_skips_the_network_even_for_another_repo() {
     assert_eq!(srv.requests(), requests_after_first, "no request for a hash the store already has");
     assert_eq!(second.blob, first.blob);
     assert!(same_file::is_same_file(&second.materialized, &first.blob).unwrap());
+    // a link to a blob that was already there was not hashed by this download: no digest is recorded for it
+    assert_eq!(plinth_runtime::digests::recorded(lib.root(), &second.materialized), None);
     assert_eq!(plinth_runtime::link_count(&first.blob), Some(3));
     assert_eq!(sink.events().last().unwrap().state, TaskState::Skipped);
 }

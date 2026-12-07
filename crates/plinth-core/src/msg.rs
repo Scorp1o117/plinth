@@ -102,6 +102,8 @@ codes! {
     StartPackTooOld = "start_pack_too_old" [] WhatWhy;
     BasaltLayersNotGroups = "basalt_layers_not_groups" ["version", "layers", "group"] WhatWhy;
     StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file"] WhatWhy;
+    PlanInputChanged = "plan_input_changed" ["model"] WhatWhy;
+    PlanInputsUnresolved = "plan_inputs_unresolved" ["model"] WhatWhy;
     ConvertMemoryLimitUnavailable = "convert_memory_limit_unavailable" ["detail"] WhatWhy;
     ConvertMemoryExceeded = "convert_memory_exceeded" ["limit"] WhatWhy;
     ConvertWriteCapReached = "convert_write_cap_reached" ["written", "cap"] WhatWhy;

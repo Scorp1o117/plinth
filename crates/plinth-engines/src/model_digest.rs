@@ -5,138 +5,62 @@
 //! stamp records and what a conversion resumes from is the SHA-256 of the file's bytes.
 //!
 //! Where a digest comes from, in this order:
-//! 1. the cache `<library>/derived/.model-digests.json`, keyed by path and valid only while the file's size and modification
-//!    time are the ones recorded with it;
-//! 2. the digest recorded when the model was downloaded or imported (`plinth.manifest.json` next to the file), accepted
-//!    only when the size equals the recorded one and the file is not newer than the manifest;
-//! 3. the old `derived/.source-verified.json` of earlier versions (files checked against the published hash);
-//! 4. otherwise [`ensure`] streams the file once, tells the user what it is doing and how big the file is, and records the
-//!    result in the cache.
+//! 1. the record `<library>/derived/.model-digests.json` ([`plinth_runtime::digests`]): written by Plinth itself when it
+//!    downloaded or imported the file and hashed it, or when it streamed the file on demand. An entry applies only to the
+//!    version of the file that was hashed: the same path, size and modification time as were read then. A copy at another
+//!    path, a restored backup with an older time and a file edited in place do not match it;
+//! 2. the old `derived/.source-verified.json` of earlier versions (files checked against the published hash), read only, under
+//!    the same condition;
+//! 3. otherwise [`ensure`] streams the file once, tells the user what it is doing and how big the file is, and records the
+//!    result.
+//!
+//! A `plinth.manifest.json` next to a file is not a source of digests. It is a sidecar that lives beside a file anyone can
+//! replace or copy, and its listing says nothing about which version of the file was hashed. It may name a candidate, never
+//! stand in for hashing.
 //!
 //! A digest proves content, nothing else. Whether a file is "the verified model" is decided by comparing the digest with
 //! the published hash ([`crate::qwen4::set_state`]), and the warnings about a model outside that set stay as they are.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::adapter::{Progress, ProgressEvent};
 use crate::error::{Error, IoContext, Result};
 use crate::library::Library;
 
-/// Where a digest was established.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Origin {
-    /// Streamed by Plinth from the file itself.
-    Local,
-    /// Verified when the model was downloaded.
-    Download,
-    /// Verified when the model was imported.
-    Import,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Entry {
-    size: u64,
-    mtime_ms: i64,
-    sha256: String,
-    how: Origin,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct Cache {
-    files: BTreeMap<String, Entry>,
-}
+pub use plinth_runtime::digests::{stat, Origin};
 
 /// `<library>/derived/.model-digests.json`
 pub fn cache_path(lib: &Library) -> PathBuf {
-    lib.root().join("derived").join(".model-digests.json")
+    plinth_runtime::digests::cache_path(lib.root())
 }
 
-fn legacy_cache_path(lib: &Library) -> PathBuf {
-    lib.root().join("derived").join(".source-verified.json")
-}
-
-fn key(p: &Path) -> String {
-    p.to_string_lossy().to_lowercase()
-}
-
-/// Size and modification time (ms since the epoch) of a file, as one value to compare.
-pub fn stat(p: &Path) -> Option<(u64, i64)> {
-    let m = std::fs::metadata(p).ok()?;
-    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
-    Some((m.len(), t))
-}
-
-fn load(lib: &Library) -> Cache {
-    std::fs::read(cache_path(lib)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-}
-
-fn is_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) && s == s.to_ascii_lowercase()
-}
-
-/// The digest recorded for this file when it was downloaded or imported: the `plinth.manifest.json` in its folder or one of
-/// the three above it, when the file is listed there with this size and has not been modified since the manifest was written.
-fn from_manifest(path: &Path, size: u64, mtime_ms: i64) -> Option<String> {
-    let mut dir = path.parent()?;
-    for _ in 0..4 {
-        let m = dir.join(plinth_runtime::library::MANIFEST_FILE);
-        if m.is_file() {
-            if mtime_ms > stat(&m)?.1 {
-                return None;
-            }
-            let v = plinth_core::manifest::Variant::load(&m).ok()?;
-            let rel = path.strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/").to_lowercase();
-            return v.files.iter().find(|f| f.path.to_lowercase() == rel && f.size == size && is_sha256(&f.sha256)).map(|f| f.sha256.clone());
-        }
-        dir = dir.parent()?;
-    }
-    None
-}
-
-/// The digest of this file when Plinth already has one that is valid for the file as it is now. Reads no file contents.
+/// The digest of this file when Plinth already has one that is valid for the file as it is now (the version that was hashed).
+/// Reads no file contents.
 pub fn known(lib: &Library, path: &Path) -> Option<String> {
-    let (size, mtime) = stat(path)?;
-    if let Some(e) = load(lib).files.get(&key(path)) {
-        if e.size == size && e.mtime_ms == mtime && is_sha256(&e.sha256) {
-            return Some(e.sha256.clone());
-        }
-    }
-    if let Some(sha) = from_manifest(path, size, mtime) {
-        return Some(sha);
-    }
-    // the cache of earlier versions: path -> (size, modified ms, sha256) of files that were checked against the published hash
-    #[derive(Deserialize, Default)]
-    struct Legacy {
-        files: BTreeMap<String, (u64, i64, String)>,
-    }
-    let legacy: Legacy = std::fs::read(legacy_cache_path(lib)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    legacy.files.get(&key(path)).filter(|(s, m, h)| *s == size && *m == mtime && is_sha256(h)).map(|(_, _, h)| h.clone())
+    plinth_runtime::digests::recorded(lib.root(), path).or_else(|| plinth_runtime::digests::legacy_recorded(lib.root(), path))
+}
+
+/// How the digest of this file was established, when there is one for the file as it is now.
+pub fn origin(lib: &Library, path: &Path) -> Option<Origin> {
+    plinth_runtime::digests::origin(lib.root(), path)
 }
 
 /// Remembers a digest for this file as it is now (size and modification time read here). `how` says where it was verified.
+/// Only for a digest Plinth computed from this very file a moment ago, see [`record_at`].
 pub fn record(lib: &Library, path: &Path, sha256: &str, how: Origin) -> Result<()> {
-    record_at(lib, path, sha256, how, stat(path).ok_or_else(|| Error::Unsupported(format!("{} cannot be read.", path.display())))?)
+    let at = stat(path).ok_or_else(|| Error::Unsupported(format!("{} cannot be read.", path.display())))?;
+    record_at(lib, path, sha256, how, at)
 }
 
-fn record_at(lib: &Library, path: &Path, sha256: &str, how: Origin, (size, mtime_ms): (u64, i64)) -> Result<()> {
-    let mut cache = load(lib);
-    cache.files.insert(key(path), Entry { size, mtime_ms, sha256: sha256.to_string(), how });
-    let cp = cache_path(lib);
-    if let Some(p) = cp.parent() {
-        std::fs::create_dir_all(p).at(p)?;
-    }
-    let tmp = cp.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&cache).expect("json")).at(&tmp)?;
-    std::fs::rename(&tmp, &cp).at(&cp)?;
-    Ok(())
+/// Remembers a digest for the version of the file whose size and modification time were `at` when it was hashed. A file that
+/// is no longer that version records nothing.
+pub fn record_at(lib: &Library, path: &Path, sha256: &str, how: Origin, at: (u64, i64)) -> Result<()> {
+    plinth_runtime::digests::record_at(lib.root(), path, sha256, how, at).map_err(|e| Error::Unsupported(e.to_string()))
 }
 
 /// The files among `paths` that have no digest yet, with their sizes: what [`ensure`] would have to read.
@@ -197,7 +121,6 @@ pub fn ensure(lib: &Library, role: &str, path: &Path, sink: &dyn Progress) -> Re
     record_at(lib, path, &sha, Origin::Local, before)?;
     Ok(sha)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,14 +148,9 @@ mod tests {
         assert_ne!(ensure(&lib, "weights", &f, &NoProgress).unwrap(), sha);
     }
 
-    #[test]
-    fn the_digest_recorded_at_download_is_used_only_while_the_file_is_not_newer_than_its_manifest() {
+    /// A `plinth.manifest.json` listing `rel` with `sha` and `size`, as an import writes it.
+    fn write_manifest(dir: &Path, rel: &str, sha: &str, size: u64) {
         use plinth_core::manifest::{ManifestFile, Role, Variant, VariantTag};
-        let t = tempfile::tempdir().unwrap();
-        let lib = lib_in(&t);
-        let f = t.path().join("m.gguf");
-        std::fs::write(&f, b"abc").unwrap();
-        let sha = hex::encode(Sha256::digest(b"abc"));
         let v = Variant {
             schema: plinth_core::manifest::MANIFEST_SCHEMA,
             id: "m".into(),
@@ -240,17 +158,70 @@ mod tests {
             variant: VariantTag::Custom,
             name: "m".into(),
             engines: vec![],
-            files: vec![ManifestFile { path: "m.gguf".into(), role: Role::Weights, size: 3, sha256: sha.clone(), shared: false }],
+            files: vec![ManifestFile { path: rel.into(), role: Role::Weights, size, sha256: sha.into(), shared: false }],
         };
-        v.save(&t.path().join(plinth_runtime::library::MANIFEST_FILE)).unwrap();
-        assert_eq!(known(&lib, &f), Some(sha), "listed with this size and not modified since");
-        // modified after the manifest was written: not trusted
-        std::fs::write(&f, b"abd").unwrap();
-        let later = std::time::SystemTime::now() + Duration::from_secs(60);
-        File::options().write(true).open(&f).unwrap().set_modified(later).unwrap();
-        assert!(known(&lib, &f).is_none());
+        v.save(&dir.join(plinth_runtime::library::MANIFEST_FILE)).unwrap();
     }
 
+    #[test]
+    fn a_manifest_next_to_a_file_is_never_taken_for_its_digest() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = lib_in(&t);
+        let f = t.path().join("m.gguf");
+        std::fs::write(&f, b"abc").unwrap();
+        let sha = hex::encode(Sha256::digest(b"abc"));
+        write_manifest(t.path(), "m.gguf", &sha, 3);
+        // it lists this file with this size and the file is not newer than it: still only a candidate, the file is hashed
+        assert_eq!(known(&lib, &f), None);
+        assert_eq!(unhashed(&lib, [&f]).len(), 1);
+        assert_eq!(ensure(&lib, "weights", &f, &NoProgress).unwrap(), sha);
+        assert_eq!(origin(&lib, &f), Some(Origin::Local));
+    }
+
+    #[test]
+    fn a_copy_with_an_older_time_and_an_old_manifest_digest_is_not_trusted() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = lib_in(&t);
+        let f = t.path().join("m.gguf");
+        std::fs::write(&f, b"abc").unwrap();
+        let old_sha = hex::encode(Sha256::digest(b"abc"));
+        write_manifest(t.path(), "m.gguf", &old_sha, 3);
+        // another file of the same size takes its place, with a time older than the manifest (a restored backup, a copy that
+        // keeps the time)
+        std::fs::write(&f, b"xyz").unwrap();
+        File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(86_400)).unwrap();
+        assert_eq!(known(&lib, &f), None);
+        let sha = ensure(&lib, "weights", &f, &NoProgress).unwrap();
+        assert_eq!(sha, hex::encode(Sha256::digest(b"xyz")));
+        assert_ne!(sha, old_sha);
+    }
+
+    #[test]
+    fn what_the_importer_hashed_is_the_digest_of_that_version_of_the_file_only() {
+        let t = tempfile::tempdir().unwrap();
+        let rt = plinth_runtime::Library::open(t.path().join("lib")).unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let src = t.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let f = src.join("m.gguf");
+        std::fs::write(&f, b"abc").unwrap();
+        let rep = rt.import_folder(&src, &plinth_runtime::progress::NullSink).unwrap();
+        let sha = hex::encode(Sha256::digest(b"abc"));
+        assert_eq!(rep.files[0].sha256, sha);
+        // the file imported, and the link the library holds, answer with the digest without a read
+        let src_file = rep.source.join("m.gguf");
+        assert_eq!(known(&lib, &src_file), Some(sha.clone()));
+        assert_eq!(origin(&lib, &src_file), Some(Origin::Import));
+        // the same bytes at another path were not hashed by anyone
+        let copy = t.path().join("copy.gguf");
+        std::fs::copy(&f, &copy).unwrap();
+        assert_eq!(known(&lib, &copy), None);
+        // the file edited in place and given back its old time is a version nobody hashed only if its time differs; with a new
+        // time the record does not apply
+        std::fs::write(&f, b"abd").unwrap();
+        File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(known(&lib, &src_file), None);
+    }
     #[test]
     fn a_file_that_cannot_be_read_or_is_cancelled_records_nothing() {
         struct Stop;

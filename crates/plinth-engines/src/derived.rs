@@ -136,6 +136,9 @@ pub struct Confirmation {
     pub sha256: String,
     /// Plain-language basis: "size and recorded hash match the published file, record is newer than the file" or "re-hashed".
     pub how: String,
+    /// The size and modification time of the file as they were when Plinth hashed it here. `None` when the confirmation rests on
+    /// a hash recorded by something else: only a hash Plinth computed itself is recorded as the file's digest.
+    pub hashed_at: Option<(u64, i64)>,
 }
 
 /// Confirms that `path` is the pinned published file.
@@ -163,6 +166,7 @@ pub fn confirm_source(role: &str, path: &Path, pin: &Pinned, recorded_sha: Optio
             role: role.into(),
             sha256: pin.sha256.into(),
             how: "size matches the published file; the recorded hash equals the published hash and the record is newer than the file".into(),
+            hashed_at: None,
         });
     }
     let why = match recorded_sha {
@@ -171,6 +175,7 @@ pub fn confirm_source(role: &str, path: &Path, pin: &Pinned, recorded_sha: Optio
         Some(_) => "the file was modified after the record was written".into(),
     };
     sink.event(ProgressEvent { task: format!("hash {role}"), done_bytes: 0, total_bytes: Some(size), message: Some(why.clone()) });
+    let before = crate::model_digest::stat(path);
     let (sha, _) = sha256_file(path).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", path.display())))?;
     if sha != pin.sha256 {
         return Err(Error::Unsupported(format!(
@@ -179,7 +184,7 @@ pub fn confirm_source(role: &str, path: &Path, pin: &Pinned, recorded_sha: Optio
             pin.sha256
         )));
     }
-    Ok(Confirmation { role: role.into(), sha256: sha, how: format!("re-hashed ({why}); equals the published hash") })
+    Ok(Confirmation { role: role.into(), sha256: sha, how: format!("re-hashed ({why}); equals the published hash"), hashed_at: before })
 }
 
 /// One output file of an artifact.

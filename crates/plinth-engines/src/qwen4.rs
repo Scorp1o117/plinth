@@ -13,7 +13,7 @@ use plinth_core::fingerprint::SourceInput;
 use crate::hardware::{GpuVendor, HardwareFacts};
 use crate::library::Library;
 use crate::model_digest;
-use crate::types::{ModelFiles, Support, SupportLevel};
+use crate::types::{InputIdentity, ModelFiles, PrepPlan, Support, SupportLevel};
 
 pub const MODEL: &str = "Qwen4-35B-A3B";
 
@@ -229,6 +229,69 @@ pub fn resolve_content(lib: &Library, model: &ModelFiles, sink: &dyn crate::adap
         model_digest::ensure(lib, &format!("weights:shard-{}", i + 1), p, sink)?;
     }
     Ok(())
+}
+
+/// The identity of the model's input files as they are now, from the digests Plinth already has (no file is read): `hashed` when
+/// every part has one, else a preview of path, size and modification time per part.
+pub fn input_identity(lib: &Library, model: &ModelFiles) -> InputIdentity {
+    let parts = shard_identities(lib, model);
+    let hashed = parts.iter().all(|(_, _, h)| *h);
+    let joined = parts.iter().map(|(role, id, _)| format!("{role}={id}")).collect::<Vec<_>>().join("\n");
+    InputIdentity { id: plinth_core::hash::sha256_bytes(joined.as_bytes()), hashed }
+}
+
+fn plan_refusal(code: plinth_core::msg::Code, model: &ModelFiles, message: String) -> crate::Error {
+    let mut params = serde_json::Map::new();
+    params.insert("model".into(), model.name.clone().into());
+    crate::Error::refused(code, message, params)
+}
+
+/// The check `prepare` makes before it reads, links or converts anything from the model files of a GGUF plan: the plan must
+/// carry an identity made of content digests (a plan of unhashed files is a preview, see [`resolve_plan`]), and the files must
+/// still have the identity the plan was approved with. A file replaced, restored or edited since is refused with a coded
+/// error that tells the user to plan again.
+pub fn check_approved_inputs(lib: &Library, plan: &PrepPlan) -> crate::Result<()> {
+    let model = &plan.model;
+    let Some(approved) = plan.input_identity.as_ref().filter(|a| a.hashed) else {
+        return Err(plan_refusal(
+            plinth_core::msg::Code::PlanInputsUnresolved,
+            model,
+            format!("Plinth has not read {} to find out exactly which files it is, so this plan cannot be carried out yet. Nothing was converted. Plan again: the files are read once, and then the plan can be approved.", model.name),
+        ));
+    };
+    let now = input_identity(lib, model);
+    if !now.hashed || now.id != approved.id {
+        return Err(plan_refusal(
+            plinth_core::msg::Code::PlanInputChanged,
+            model,
+            format!("The files of {} are not the ones this plan was approved for: a file was replaced, restored or edited after the approval. Nothing was converted. Plan again to see what the files are now, and approve that.", model.name),
+        ));
+    }
+    Ok(())
+}
+
+/// The files of `plan` against the identity the user approved (`approved`, from the plan that was shown): the same kind of
+/// identity is compared (digests with digests, a preview with a preview), and a difference is the coded refusal that tells the
+/// user to plan again. Call it on the fresh plan and again on the resolved one.
+pub fn check_against_approved(approved: &InputIdentity, plan: &PrepPlan) -> crate::Result<()> {
+    match &plan.input_identity {
+        Some(now) if !approved.same_inputs(now) => Err(plan_refusal(
+            plinth_core::msg::Code::PlanInputChanged,
+            &plan.model,
+            format!("The files of {} are not the ones this plan was approved for: a file was replaced, restored or edited after the approval. Nothing was converted. Plan again to see what the files are now, and approve that.", plan.model.name),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Makes a preview plan executable: reads each part that has no digest once (with progress), plans again so that the derived
+/// folder, the sizes and the steps are those of the files as they are now, and returns the plan with the identity of their
+/// content. The approved write cap stays.
+pub fn resolve_plan(lib: &Library, plan: PrepPlan, replan: impl Fn(&ModelFiles, &crate::types::LaunchOptions) -> crate::Result<PrepPlan>, sink: &dyn crate::adapter::Progress) -> crate::Result<PrepPlan> {
+    resolve_content(lib, &plan.model, sink)?;
+    let mut fresh = replan(&plan.model, &plan.options)?;
+    fresh.write_cap = plan.write_cap;
+    Ok(fresh)
 }
 
 /// What a plan says about reading the model files once: one sentence per part that has no digest yet.
