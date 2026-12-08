@@ -68,6 +68,12 @@ pub struct Instance {
     /// next: the UI offers one button that starts it. Nothing switches engine by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<FallbackOffer>,
+    /// The Host publish generation (`RunInfo::generation`) of a model the monitor took over from the Host's publish, if
+    /// this instance is one: the monitor ends exactly that instance when the Host no longer serves that generation (a
+    /// crash clears the publish) or serves a newer one, and leaves an instance the UI started to its own crash handler.
+    /// Not serialized: the page does not need it.
+    #[serde(skip)]
+    pub taken_over: Option<u64>,
 }
 
 /// The engine a failed start offers next, in words the UI can show in either language.
@@ -98,6 +104,7 @@ impl Instance {
             origin: "manual",
             profile: String::new(),
             fallback: None,
+            taken_over: None,
         }
     }
 }
