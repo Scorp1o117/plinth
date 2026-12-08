@@ -29,7 +29,7 @@ pub const RECORD_FILE: &str = "plinth-caps.json";
 const SCHEMA: u32 = 1;
 /// Bumped when a probe, a parser or the control self-test script changes what it asks or how it reads the answer. A record with an
 /// older number is ignored and the probes run again.
-pub const RULES: u32 = 1;
+pub const RULES: u32 = 2;
 
 /// Is `rel` (a path inside a build folder, with `/`) the record or the temporary file it is written through? The manifest does not list
 /// either.
@@ -68,6 +68,16 @@ pub struct ControlRecord {
     pub files: Vec<String>,
 }
 
+/// What `exe --features` said: the build-level question that needs no model file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeaturesRecord {
+    /// `true` when the engine printed a `features ` line; its facts are among the record's observations and its raw words in `raw`.
+    pub asked: bool,
+    /// Why it could not be asked, when `asked` is false.
+    pub why: Option<String>,
+    pub at: String,
+}
+
 /// What `exe --info <model> --kv` said about one model file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRecord {
@@ -91,9 +101,12 @@ pub struct Record {
     pub control: ControlRecord,
     /// The build-level observations: the control self-test and the facts the engine printed when it started.
     pub observations: Vec<Observation>,
-    /// The raw `key=value` words of the engine's start-up line.
+    /// The raw `key=value` words of the engine's `--features` and start-up lines (`loop`, `dflash2`, `version`, ...).
     #[serde(default)]
     pub raw: BTreeMap<String, String>,
+    /// The answer to `--features`; `None` when the build was not asked (only a Strata build is).
+    #[serde(default)]
+    pub features: Option<FeaturesRecord>,
     /// Per model, by content id.
     #[serde(default)]
     pub models: BTreeMap<String, ModelRecord>,
@@ -109,6 +122,7 @@ impl Record {
             control,
             observations: Vec::new(),
             raw: BTreeMap::new(),
+            features: None,
             models: BTreeMap::new(),
         }
     }

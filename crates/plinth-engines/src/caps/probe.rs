@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::library::{utc_iso, Library};
 use crate::types::{EngineId, InstalledBuild};
 
-use super::record::{control_digest, control_of, ControlRecord, Key, ModelRecord, Now, Observation, Record};
+use super::record::{control_digest, control_of, ControlRecord, FeaturesRecord, Key, ModelRecord, Now, Observation, Record};
 use super::{Cap, Evidence, Tri};
 
 /// How long a probe may take before it is stopped and counted as "cannot be asked".
@@ -106,10 +106,11 @@ fn lib_dirs(build: &InstalledBuild) -> Vec<PathBuf> {
     v
 }
 
-/// Runs `exe --info <model> --kv` from the exe's folder, with the build's library folders first on `PATH`.
-pub fn ask_engine(build: &InstalledBuild, model: &Path, runner: &Runner) -> Info {
+/// The engine started with `args` from the exe's folder, with the build's library folders first on `PATH`; `Err` is a sentence for "cannot
+/// be asked" (it did not start, did not answer in time, or exited non-zero), `Ok` is what a clean exit printed.
+fn run_engine(build: &InstalledBuild, args: &[&std::ffi::OsStr], runner: &Runner) -> Result<Ran, String> {
     let mut cmd = Command::new(&build.server_exe);
-    cmd.arg("--info").arg(model).arg("--kv");
+    cmd.args(args);
     if let Some(dir) = build.server_exe.parent() {
         cmd.current_dir(dir);
     }
@@ -118,17 +119,63 @@ pub fn ask_engine(build: &InstalledBuild, model: &Path, runner: &Runner) -> Info
     if let Ok(joined) = std::env::join_paths(paths) {
         cmd.env("PATH", joined);
     }
-    match run(&mut cmd, runner.timeout) {
+    let r = run(&mut cmd, runner.timeout)?;
+    if r.code != Some(0) {
+        let said = r.stderr.lines().chain(r.stdout.lines()).find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(200).collect::<String>();
+        return Err(format!("it exited with {}{}", r.code.map_or("no code".to_string(), |c| format!("code {c}")), if said.is_empty() { String::new() } else { format!(": {said}") }));
+    }
+    Ok(r)
+}
+
+/// Runs `exe --info <model> --kv` from the exe's folder, with the build's library folders first on `PATH`.
+pub fn ask_engine(build: &InstalledBuild, model: &Path, runner: &Runner) -> Info {
+    match run_engine(build, &["--info".as_ref(), model.as_os_str(), "--kv".as_ref()], runner) {
         Err(why) => Info::CannotBeAsked(why),
-        Ok(r) if r.code != Some(0) => {
-            let said = r.stderr.lines().chain(r.stdout.lines()).find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(200).collect::<String>();
-            Info::CannotBeAsked(format!("it exited with {}{}", r.code.map_or("no code".to_string(), |c| format!("code {c}")), if said.is_empty() { String::new() } else { format!(": {said}") }))
-        }
         Ok(r) => match parse_info(&r.stdout) {
             Some((line, pairs)) => Info::Answered { line, pairs },
             None => Info::CannotBeAsked("it exited 0 and printed no arch= line".into()),
         },
     }
+}
+
+/// What the engine said to `--features`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Features {
+    Answered { line: String, pairs: BTreeMap<String, String> },
+    /// An engine that does not know the switch (`unknown option --features`, exit 2), a failure, a timeout or an answer with no
+    /// `features ` line: not a "no".
+    CannotBeAsked(String),
+}
+
+/// The capabilities a `features` line states, as the keys the engine prints them under.
+const FEATURE_CAPS: [(&str, Cap); 4] = [("vision", Cap::NativeVision), ("mtp", Cap::Mtp), ("parallel", Cap::Parallel), ("serve", Cap::Serve)];
+
+/// Runs `exe --features` (no model file, no card) and reads the line that starts with `features ` as space-separated `key=value` words.
+pub fn ask_features(build: &InstalledBuild, runner: &Runner) -> Features {
+    match run_engine(build, &["--features".as_ref()], runner) {
+        Err(why) => Features::CannotBeAsked(why),
+        Ok(r) => match parse_startup(r.stdout.lines().chain(r.stderr.lines())).into_iter().find(|f| f.kind == StartupKind::Features) {
+            Some(f) => Features::Answered { line: f.line, pairs: f.pairs },
+            None => Features::CannotBeAsked("it exited 0 and printed no features line".into()),
+        },
+    }
+}
+
+/// What a `features` answer states: `vision`, `mtp`, `parallel` and `serve` are yes when 1 and no when 0. The line (which also carries
+/// the engine's own `version=`) is the evidence text; no version is ever read from it to decide anything. The other words (`loop`,
+/// `dflash2`, `version`) are kept raw by the caller.
+fn features_observations(pairs: &BTreeMap<String, String>, probe: &str, line: &str, at: &str) -> Vec<Observation> {
+    FEATURE_CAPS
+        .iter()
+        .filter_map(|(key, cap)| {
+            let state = match pairs.get(*key).map(String::as_str) {
+                Some("1") => Tri::Yes,
+                Some("0") => Tri::No,
+                _ => return None,
+            };
+            Some(Observation { cap: *cap, state, evidence: Evidence::EngineSaid { probe: probe.to_string(), line: line.to_string() }, at: at.to_string() })
+        })
+        .collect()
 }
 
 /// What an `--info` answer states about the build's capabilities. `images=1` is a yes and `images=0` a no for this model; the other words
@@ -251,26 +298,14 @@ pub fn startup_observations(engine: EngineId, facts: &StartupFacts, at: &str) ->
     if !matches!(engine, EngineId::Strata | EngineId::Polystrata) {
         return Vec::new();
     }
-    let said = |cap: Cap, state: Tri| Observation { cap, state, evidence: Evidence::EngineSaid { probe: "start-up line".into(), line: facts.line.clone() }, at: at.to_string() };
     let mut out = Vec::new();
-    let flag = |key: &str| match facts.pairs.get(key).map(String::as_str) {
-        Some("1") => Some(Tri::Yes),
-        Some("0") => Some(Tri::No),
-        _ => None,
-    };
     match facts.kind {
         StartupKind::Info => {
-            if flag("images") == Some(Tri::Yes) {
-                out.push(said(Cap::NativeVision, Tri::Yes));
+            if facts.pairs.get("images").map(String::as_str) == Some("1") {
+                out.push(Observation { cap: Cap::NativeVision, state: Tri::Yes, evidence: Evidence::EngineSaid { probe: "start-up line".into(), line: facts.line.clone() }, at: at.to_string() });
             }
         }
-        StartupKind::Features => {
-            for (key, cap) in [("vision", Cap::NativeVision), ("mtp", Cap::Mtp), ("parallel", Cap::Parallel), ("serve", Cap::Serve)] {
-                if let Some(state) = flag(key) {
-                    out.push(said(cap, state));
-                }
-            }
-        }
+        StartupKind::Features => out.extend(features_observations(&facts.pairs, "start-up line", &facts.line, at)),
         StartupKind::BasaltWeights => {}
     }
     out
@@ -358,7 +393,8 @@ pub fn parse_selftest(stdout: &str) -> Option<ControlReport> {
 // ---- one fresh record ---------------------------------------------------------------------------------------------------------
 
 /// Probes a build whose record is missing or stale: hashes the exe (unless the install manifest says), runs the control self-test when the
-/// build has a Python and a control folder, and returns the record to keep. The engine is not run here (that needs a model: [`ask_model`]).
+/// build has a Python and a control folder, asks a Strata build `--features` (no model file needed), and returns the record to keep. The
+/// answers that need a model file come from [`ask_model`].
 pub fn fresh_record(build: &InstalledBuild, now: &Now, runner: &Runner, notes: &mut Vec<String>) -> Record {
     let at = utc_iso(SystemTime::now());
     let exe_sha256 = now.sha256(build, notes);
@@ -388,9 +424,25 @@ pub fn fresh_record(build: &InstalledBuild, now: &Now, runner: &Runner, notes: &
         digest = control_digest(&dir, &files);
         control.files = files;
     }
+    // the build-level question to the engine itself: no model file, no card. Only a Strata build is asked (see `can_be_asked_about`)
+    let mut raw = BTreeMap::new();
+    let mut features = None;
+    if build.build.engine == EngineId::Strata {
+        let exe = build.server_exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        features = Some(match ask_features(build, runner) {
+            Features::Answered { line, pairs } => {
+                observations.extend(features_observations(&pairs, &format!("{exe} --features"), &line, &at));
+                raw = pairs;
+                FeaturesRecord { asked: true, why: None, at: at.clone() }
+            }
+            Features::CannotBeAsked(why) => FeaturesRecord { asked: false, why: Some(why), at: at.clone() },
+        });
+    }
     let key = Key { exe_sha256, exe_size: now.exe_size, exe_mtime_ns: now.exe_mtime_ns, control_digest: digest };
     let mut rec = Record::new(key, control);
     rec.written_at = at;
     rec.observations = observations;
+    rec.raw = raw;
+    rec.features = features;
     rec
 }

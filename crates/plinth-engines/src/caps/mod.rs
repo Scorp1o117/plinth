@@ -354,6 +354,9 @@ pub fn resolve(lib: &Library, build: &InstalledBuild, model: Option<&Path>, mode
     }
     let empty = Record::empty();
     let rec = rec.as_ref().unwrap_or(&empty);
+    if let Some(f) = rec.features.as_ref().filter(|f| !f.asked) {
+        notes.push(format!("the engine could not be asked --features: {}", f.why.as_deref().unwrap_or("no reason given")));
+    }
     let exe_sha256 = rec.key.exe_sha256.clone();
     // What a model's `--info` answered "yes" to is also a fact about the build (it reads pictures); a "no" is about that model only.
     let mut build_obs = rec.observations.clone();

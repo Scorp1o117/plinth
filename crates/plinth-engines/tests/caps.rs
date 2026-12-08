@@ -84,6 +84,16 @@ impl Fixture {
         std::fs::read_to_string(PathBuf::from(p)).map(|t| t.lines().count()).unwrap_or(0)
     }
 
+    /// What the stand-in answers to `--features` (a `features ...` line, `old`, `silent` or `hang`); without this it exits 1.
+    fn features(&self, answer: &str) {
+        std::fs::write(self.exe.with_file_name("fake_strata.features"), format!("{answer}\n")).unwrap();
+    }
+
+    /// How many times the stand-in was started with `--features`.
+    fn features_calls(&self) -> usize {
+        std::fs::read_to_string(self.exe.with_file_name("fake_strata.calls")).map(|t| t.lines().filter(|l| *l == "features").count()).unwrap_or(0)
+    }
+
     fn record_path(&self) -> PathBuf {
         self.dir.join(RECORD_FILE)
     }
@@ -244,6 +254,153 @@ fn what_the_engine_said_beats_the_table_and_a_declaration_never_decides() {
     assert!(c.sentence(Cap::NativeVision).contains("BUILD.json says vision"));
 }
 
+const FEATURES_077: &str = "features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1 version=0.1.77";
+
+fn verified_no_for(f: &Fixture) -> Table {
+    let sha = plinth_engines::download::sha256_file(&f.exe).unwrap();
+    Table::new(vec![Entry { exe_sha256: sha, control_digest: None, cap: Cap::NativeVision, state: Tri::No, note: "the stand-in".into(), proof: "measured by the test".into() }])
+}
+
+#[test]
+fn what_features_says_beats_a_verified_no_for_the_same_exe_and_the_version_decides_nothing() {
+    let f = Fixture::new();
+    f.features(FEATURES_077);
+    let table = verified_no_for(&f);
+    // no model file at all: `--features` is a question about the build
+    let c = run(&f, None, Mode::Record, &table);
+    let fact = c.get(Cap::NativeVision);
+    assert_eq!(fact.state, Tri::Yes, "engine said > verified: {fact:?}");
+    match &fact.evidence {
+        Evidence::EngineSaid { probe, line } => {
+            assert!(probe.ends_with("--features"), "{probe}");
+            assert_eq!(line, FEATURES_077, "the line as the engine printed it, which carries its own version for the person reading");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(c.sentence(Cap::NativeVision).contains("version=0.1.77"));
+    for cap in [Cap::Mtp, Cap::Parallel, Cap::Serve] {
+        assert_eq!(c.get(cap).state, Tri::Yes, "{cap:?}");
+        assert!(matches!(c.get(cap).evidence, Evidence::EngineSaid { .. }), "{cap:?}");
+        assert!(c.enabled(cap));
+    }
+    // the rest is kept raw, and it is a fact of the build: nothing under `models`
+    for (k, v) in [("loop", "1"), ("dflash2", "1"), ("version", "0.1.77"), ("vision", "1")] {
+        assert_eq!(c.build.raw.get(k).map(String::as_str), Some(v), "{k}");
+    }
+    assert!(c.models.is_empty());
+    let r = f.record();
+    assert_eq!(r["features"]["asked"], true);
+    assert_eq!(r["raw"]["version"], "0.1.77");
+    assert!(r["models"].as_object().unwrap().is_empty());
+    assert!(r["observations"].as_array().unwrap().iter().any(|o| o["cap"] == "native_vision" && o["state"] == "yes" && o["evidence"]["kind"] == "engine_said"));
+
+    // the version is never read to decide: the same words with another version, and with a "lower" one, decide the same
+    for (line, state) in [("features vision=1 version=0.0.1", Tri::Yes), ("features vision=1 version=9.9.9", Tri::Yes), ("features vision=0 version=9.9.9", Tri::No)] {
+        let g = Fixture::new();
+        g.features(line);
+        assert_eq!(run(&g, None, Mode::Preview, &Table::default()).get(Cap::NativeVision).state, state, "{line}");
+    }
+}
+
+#[test]
+fn features_vision_0_is_a_no_the_engine_said_itself() {
+    let f = Fixture::new();
+    f.features("features vision=0 mtp=0 loop=1 parallel=0 serve=1 version=0.1.80");
+    let c = run(&f, None, Mode::Preview, &Table::default());
+    let fact = c.get(Cap::NativeVision);
+    assert_eq!(fact.state, Tri::No);
+    assert!(matches!(fact.evidence, Evidence::EngineSaid { .. }));
+    assert!(!c.enabled(Cap::NativeVision) && !c.enabled(Cap::Mtp) && c.enabled(Cap::Serve));
+    // a word the line does not carry stays unknown, and unknown follows the policy
+    let g = Fixture::new();
+    g.features("features vision=1 version=0.1.77");
+    let c = run(&g, None, Mode::Preview, &Table::default());
+    assert_eq!(c.get(Cap::Mtp).state, Tri::Unknown);
+    assert!(!c.enabled(Cap::Mtp));
+}
+
+#[test]
+fn an_engine_that_does_not_know_features_is_unknown_and_never_no_and_the_table_still_answers() {
+    for answer in ["old", "silent", "hang"] {
+        let f = Fixture::new();
+        f.features(answer);
+        let runner = Runner { timeout: Duration::from_millis(1500) };
+        let c = caps::resolve(&f.lib, &f.build(), None, Mode::Preview, &Table::default(), &runner);
+        for cap in [Cap::NativeVision, Cap::Mtp, Cap::Parallel, Cap::Serve] {
+            assert_eq!(c.get(cap).state, Tri::Unknown, "{answer} {cap:?}");
+            assert_eq!(c.get(cap).evidence, Evidence::None, "{answer}: nothing the engine said");
+        }
+        assert!(!c.enabled(Cap::NativeVision));
+        assert!(c.notes.iter().any(|n| n.contains("--features")), "{answer}: {:?}", c.notes);
+        // and the measured table still decides for this exe
+        assert_eq!(caps::resolve(&f.lib, &f.build(), None, Mode::Preview, &verified_no_for(&f), &runner).get(Cap::NativeVision).state, Tri::No, "{answer}");
+    }
+    // an exit 2 "unknown option" is recorded as such, with the reason
+    let f = Fixture::new();
+    f.features("old");
+    caps::of(&f.lib, &f.build(), Mode::Record);
+    let r = f.record();
+    assert_eq!(r["features"]["asked"], false);
+    assert!(r["features"]["why"].as_str().unwrap().contains("unknown option --features"), "{r}");
+    // no sidecar at all: the stand-in exits 1 for a question it does not know
+    let g = Fixture::new();
+    assert_eq!(run(&g, None, Mode::Preview, &Table::default()).get(Cap::NativeVision).state, Tri::Unknown);
+}
+
+#[test]
+fn features_is_asked_once_per_build_and_before_info_and_both_answers_are_kept() {
+    let f = Fixture::new();
+    f.features("features vision=0 mtp=1 loop=1 parallel=1 serve=1 version=0.1.77");
+    f.says(IMAGES_ON);
+    let first = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
+    assert_eq!((f.features_calls(), f.info_calls()), (1, 1));
+    // the build said vision=0 for itself and the model said images=1: both are in the record, each where it belongs
+    let r = f.record();
+    assert!(r["observations"].as_array().unwrap().iter().any(|o| o["cap"] == "native_vision" && o["state"] == "no"), "{r}");
+    let model = r["models"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(model["observations"][0]["state"], "yes");
+    assert_eq!(model["raw"]["images"], "1");
+    assert!(model["raw"].get("loop").is_none(), "the build's words are not copied under the model");
+    assert_eq!(first.get(Cap::Mtp).state, Tri::Yes);
+    // a valid record answers without starting the exe again, with or without a model
+    caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Preview);
+    caps::of(&f.lib, &f.build(), Mode::Preview);
+    assert_eq!(f.features_calls(), 1, "a valid record is read, `--features` is not asked again");
+    // records made under the earlier rules are ignored and ask again
+    let mut r = f.record();
+    r["rules"] = serde_json::json!(1);
+    r.as_object_mut().unwrap().remove("features");
+    std::fs::write(f.record_path(), r.to_string()).unwrap();
+    let c = caps::of(&f.lib, &f.build(), Mode::Record);
+    assert!(!c.from_record && f.features_calls() == 2, "{:?}", c.notes);
+    assert_eq!(f.record()["rules"], record::RULES);
+    assert!(record::RULES >= 2);
+}
+
+#[test]
+fn only_a_strata_build_is_asked_features() {
+    let f = Fixture::new();
+    f.features(FEATURES_077);
+    // the same exe as a PolyStrata build: not asked, nothing recorded about it
+    let poly = f.lib.root().join("engines").join("polystrata").join("0.1.66-cuda13");
+    std::fs::create_dir_all(&poly).unwrap();
+    std::fs::copy(&f.exe, poly.join("strata-poly.exe")).unwrap();
+    std::fs::copy(f.exe.with_file_name("fake_strata.features"), poly.join("fake_strata.features")).unwrap();
+    std::fs::write(
+        poly.join("engine.json"),
+        serde_json::json!({
+            "engine": "polystrata", "version": "0.1.66", "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-poly.exe",
+            "bin_dir": "", "components": {}, "imported_from": null, "created_at": "2026-12-08T00:00:00.000Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let build = engine_build::installed_from(&poly).expect("the polystrata build");
+    let c = caps::of(&f.lib, &build, Mode::Record);
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Unknown);
+    assert_eq!(f.features_calls(), 0);
+    assert!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(poly.join(RECORD_FILE)).unwrap()).unwrap()["features"].is_null());
+}
 #[test]
 fn the_unknown_policy_of_every_capability_says_what_plinth_does() {
     for cap in Cap::ALL {

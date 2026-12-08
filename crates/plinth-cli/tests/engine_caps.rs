@@ -164,3 +164,24 @@ fn a_named_engine_with_no_build_exits_3_and_all_engines_with_none_exits_0() {
     let o = plinth(&["engine", "caps", "--no-such-flag"], &lib, &r);
     assert_eq!(o.code, 64, "{}\n{}", o.stdout, o.stderr);
 }
+
+#[test]
+fn an_engine_that_says_its_features_gives_pictures_with_no_model_file_and_nothing_is_written() {
+    let r = root("features");
+    let (lib, _model) = library(&r, "old");
+    let build = lib.join("engines").join("strata").join("0.1.77-cuda13");
+    std::fs::write(build.join("fake_strata.features"), "features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1 version=0.1.77\n").unwrap();
+    let before = tree(&r);
+    let o = plinth(&["engine", "caps", "--engine", "strata", "--json"], &lib, &r);
+    assert_eq!(o.code, 0, "{}\n{}", o.stdout, o.stderr);
+    let v = o.json();
+    let b = &v["builds"][0];
+    assert_eq!(b["facts"]["native_vision"]["state"], "yes", "{v}");
+    assert_eq!(b["facts"]["native_vision"]["evidence"]["kind"], "engine_said", "{v}");
+    assert_eq!(b["facts"]["native_vision"]["enabled"], true, "{v}");
+    assert_eq!(b["facts"]["serve"]["state"], "yes", "{v}");
+    assert_eq!(b["raw"]["dflash2"], "1", "the other words are kept as the engine said them: {v}");
+    assert_eq!(b["models"].as_object().unwrap().len(), 0, "it is a fact of the build, not of a model: {v}");
+    assert_eq!(before, tree(&r), "`engine caps` changed files on disk");
+    assert!(!build.join("plinth-caps.json").exists());
+}
