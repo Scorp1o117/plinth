@@ -118,7 +118,11 @@ or closing the console window.
   settings screen, the model's launch profile (`plinth models profile save --cache-type/--flash-attn/
   --batch-size/--threads`) or `plinth run` with the same four flags; an empty value is Plinth's own default and
   adds no flag. A quantized cache with Flash Attention explicitly off is a plan warning (llama.cpp refuses
-  that start).
+  that start). The vision projector's own place is a tuning field too (`projector_on_cpu`): "on" gives
+  `--no-mmproj-offload` alone, with every layer still on the card, and "off" gives nothing even on a launch
+  that has to stay on the processor - the person's choice wins in both directions. Unset keeps Plinth's rule
+  (a processor launch keeps the projector in system memory too), and a model without a projector adds no
+  flag whatever the choice.
 * **The fit estimate is the launch's own.** `fit` takes the Flash Attention setting (`-fa on/off`) and the
   micro-batch (`-ub`) from the same resolved launch the adapter builds its arguments from: FA off materialises
   the score matrices and costs video memory, and a smaller `-b`/`-ub` shrinks the compute and sliding-window

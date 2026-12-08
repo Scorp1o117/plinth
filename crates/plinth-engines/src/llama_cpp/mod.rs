@@ -628,6 +628,15 @@ pub(crate) fn resolve_parts(model: &ModelFiles, o: &LaunchOptions, backend: Back
     Resolved { context, batch, ubatch, flash_attn: o.tuning.flash_attn, offload: placed.offload, ple_to_cpu, notes }
 }
 
+/// Whether the vision projector of this launch stays in system memory (llama.cpp `--no-mmproj-offload`). The person's own
+/// tuning choice wins over everything, in both directions: chosen on, the projector stays in RAM even with every layer on the
+/// card; chosen off, it goes to the card even on a launch that must stay on the processor. With no choice, Plinth's own rule
+/// applies: a launch that has to stay on the processor ([`LaunchOptions::force_cpu`]) keeps the projector there too. A CPU build
+/// has nothing to switch off, and a launch without a projector adds no flag either way.
+fn projector_on_cpu(p: &Prepared) -> bool {
+    p.options.tuning.projector_on_cpu.unwrap_or(p.options.force_cpu && p.build.build.backend != Backend::Cpu)
+}
+
 fn build_args(p: &Prepared, preset: PresetId, hw: &HardwareFacts) -> Vec<String> {
     let r = resolve(p, preset, hw);
     let t = &p.options.tuning;
@@ -674,7 +683,7 @@ fn build_args(p: &Prepared, preset: PresetId, hw: &HardwareFacts) -> Vec<String>
     let forced_cpu = p.options.force_cpu && p.build.build.backend != Backend::Cpu;
     if let Some(m) = p.artifacts.get("mmproj") {
         a.extend(["--mmproj".into(), m.to_string_lossy().into_owned()]);
-        if forced_cpu {
+        if projector_on_cpu(p) {
             a.push("--no-mmproj-offload".into());
         }
     }
@@ -785,6 +794,37 @@ mod tests {
         let mut c = prepared(GgufFacts::default(), 4_000 * MIB, Backend::Cpu, LaunchOptions { force_cpu: true, ..Default::default() });
         c.artifacts.insert("mmproj".into(), PathBuf::from(r"D:\m\mmproj.gguf"));
         assert!(!build_args(&c, PresetId::Balanced, &hw(13_700)).join(" ").contains("no-mmproj-offload"));
+    }
+
+    #[test]
+    fn the_projector_can_stay_in_system_memory_on_its_own() {
+        let llama = || GgufFacts { architecture: Some("llama".into()), block_count: Some(32), ..Default::default() };
+        let proj = || PathBuf::from(r"D:\m\mmproj.gguf");
+        // the person's choice is about the projector only: every layer stays on the card (-ngl 99)
+        let opts = LaunchOptions { tuning: Tuning { projector_on_cpu: Some(true), ..Default::default() }, ..Default::default() };
+        let mut p = prepared(llama(), 4_000 * MIB, Backend::Cuda12, opts);
+        p.artifacts.insert("mmproj".into(), proj());
+        let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(s.contains("--no-mmproj-offload") && s.contains("-ngl 99") && !s.contains("-ngl 0"), "{s}");
+        // no choice: Plinth's own rule, as before (a launch for the card leaves the projector to the card)
+        p.options.tuning.projector_on_cpu = None;
+        let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(!s.contains("--no-mmproj-offload"), "{s}");
+        // an explicit "no" is never overridden by the automatic rule, even on a launch that must stay on the processor
+        p.options.force_cpu = true;
+        p.options.tuning.projector_on_cpu = Some(false);
+        let s = build_args(&p, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(s.contains("-ngl 0") && !s.contains("--no-mmproj-offload"), "{s}");
+        // the choose-nothing launch of auto-load's processor plan keeps the projector in RAM (the rule above), which the forced
+        // test pins too; and a model with no projector adds no flag whatever the person chose
+        let mut q = prepared(llama(), 4_000 * MIB, Backend::Cuda12, LaunchOptions { tuning: Tuning { projector_on_cpu: Some(true), ..Default::default() }, ..Default::default() });
+        let s = build_args(&q, PresetId::Balanced, &hw(13_700)).join(" ");
+        assert!(!s.contains("mmproj"), "{s}");
+        q.options.tuning.projector_on_cpu = Some(false);
+        assert!(!build_args(&q, PresetId::Balanced, &hw(13_700)).join(" ").contains("mmproj"));
+        // and the field is recorded as set, so an engine with no such option says so instead of dropping it in silence
+        assert_eq!(Tuning { projector_on_cpu: Some(true), ..Default::default() }.set_fields(), ["projector_on_cpu"]);
+        assert!(Tuning { projector_on_cpu: Some(true), ..Default::default() }.ignored_warning(EngineId::Strata, false).is_some());
     }
 
     #[test]
