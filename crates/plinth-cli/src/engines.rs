@@ -1419,11 +1419,15 @@ fn nothing_can_run(model: &ModelFiles, support: &[(EngineId, Support)]) -> Strin
 }
 
 /// The id `plinth models list` prints for a model file in the library (`owner/repo/revision/file.gguf`), when it is one.
+/// A file an import from another volume left where the user keeps it is not below `models/`: the folder that lists it
+/// names its id, the same id the listing gives it.
 fn library_model_id(lib: &Library, gguf: &std::path::Path) -> Option<String> {
     let models = std::fs::canonicalize(lib.root().join("models")).ok()?;
     let file = std::fs::canonicalize(gguf).ok()?;
-    let rel = file.strip_prefix(&models).ok()?;
-    Some(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+    if let Ok(rel) = file.strip_prefix(&models) {
+        return Some(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"));
+    }
+    plinth_engines::manage::model_id_of_file(lib, gguf)
 }
 
 fn model_json(m: &ModelFiles, path: &std::path::Path, id: &Option<String>) -> Value {

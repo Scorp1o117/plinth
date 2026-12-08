@@ -15,6 +15,7 @@ without review.
   local MSVC and SDK and keeps cargo and rustup out of the system folders. It is not part of the
   repository — it expects a toolchain that already exists on the machine — so a normal Rust and
   Build Tools install needs none of it.
+- **If `cargo` is not on your PATH, use the wrapper:** `scripts\cargo.cmd` (with `scripts\cargo.ps1` behind it) does the same setup as `scripts\msvc-env.ps1` and forwards every argument, so `scripts\cargo.cmd test -p plinth-runtime --lib` works from cmd, PowerShell, bash or an agent's shell without dot-sourcing anything. It is the same cargo, one command longer.
 - **Node.js only for the UI checks** and the proof scripts under `crates/plinth-desktop`. No
   `npm install`, no bundler, no front-end framework: the interface is plain HTML, CSS and ES
   modules in `crates/plinth-desktop/ui`.
@@ -46,6 +47,12 @@ cargo test -p plinth-engines  --lib      # engine adapters, supervisor, gateway
 
 Do not run the whole workspace before every change: the desktop crate alone pulls in about 500
 crates. `cargo test --workspace` is for a release build, not for a pull request.
+
+A test, or a proof script under `crates/plinth-desktop/tools`, that runs against a throw-away library must also keep the model
+lock files inside that throw-away folder: set `PLINTH_LOCK_DIR` (the `launch` in `tools/drive.mjs` and the CLI spawns in the proof
+scripts already do), or `plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir()` for a Rust test. The lock folder is one
+per user and named after each file's identity, so a run against a temp library would otherwise add one empty `.lock` file per file it
+touched to the owner's `%LOCALAPPDATA%\Plinth\locks`, and only the sweep of a later start would remove them (issue #20).
 
 CI (`.github/workflows/ci.yml`) runs one command on Windows:
 `cargo test -p plinth-runtime -p plinth-engines -p plinth-cli --lib`. It is deliberately small

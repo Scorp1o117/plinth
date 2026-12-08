@@ -1477,6 +1477,8 @@ mod tests {
     #[test]
     fn a_same_name_model_entry_is_replaced_only_under_the_lock_protocol() {
         use plinth_core::cas::{CopyPolicy, ImportOptions};
+        // this test takes model locks, so its lock files go to a throw-away folder of the test run, never to the owner's real one
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
         let t = tempfile::tempdir().unwrap();
         let lib = Library::open(t.path().join("lib")).unwrap();
         let mut cas = lib.open_cas().unwrap();

@@ -50,7 +50,7 @@ mkdirSync(evid, { recursive: true });
 const saveEv = (name, text) => writeFileSync(path.join(evid, name), scrub(String(text)));
 // the installed command line, run the way an agent does: from the installed folder, same data folder as the app
 const cli = (args, env = {}) => {
-  const r = spawnSync(`${inst}/plinth.exe`, args, { encoding: 'utf8', timeout: 90000, env: { ...process.env, PLINTH_DATA_DIR: profile, ...env } });
+  const r = spawnSync(`${inst}/plinth.exe`, args, { encoding: 'utf8', timeout: 90000, env: { ...process.env, PLINTH_DATA_DIR: profile, PLINTH_LOCK_DIR: path.join(profile, 'locks'), ...env } });
   return { code: r.status, out: r.stdout || '', err: r.stderr || '' };
 };
 const json = (s) => { try { return JSON.parse(s); } catch { return null; } };

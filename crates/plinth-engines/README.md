@@ -554,7 +554,9 @@ checks that the handle it writes through has the locked identity, and the safe r
 replace so the new file is protected from the moment it is created as the replacement until its digest is recorded. A download that
 finds a same-name entry with another content replaces it through the same protocol (it holds the entry's exclusive lock across the
 replace and locks the new file before the rename, refusing while an engine holds the model), so no download can switch the identity
-under a start that already holds it. Lock files are tiny and reused; nothing cleans them up. The upgrade also refuses while another program has the file
+under a start that already holds it. Lock files are tiny and reused; the first lock of a process sweeps the folder once and removes a
+lock file only after taking its exclusive lock itself, so a held lock is never deleted and a release never deletes one either (see
+`plinth-runtime`'s README, "Model file locks"). The upgrade also refuses while another program has the file
 open (a running engine keeps it open; the desktop also refuses while its own instance runs it), downloads the patch through the
 library's resumable downloader (charged to `PLINTH_MAX_NEW_BYTES`), checks the patch's SHA-256 and the `BPDELTA1` header
 against the pinned old/new hashes, and then applies it in one of two ways. **Safe** (default): the patched file is written
