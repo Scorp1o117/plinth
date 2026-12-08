@@ -98,12 +98,96 @@ pub fn tool_shas(control_dir: &Path, names: &[&str]) -> Result<Vec<(String, Stri
     derived::hash_files(&control_dir.join("tools"), names)
 }
 
+/// The run config's `"vision"` object: the program that reads the model's projector and writes the picture embeddings the
+/// engine is handed (`GENI … <file> …`). Strata's own setup writes exactly these keys for the GGUF route, with the reader on
+/// the CPU (`"gpu": False`); `exe`, `mmproj` and `model` are read without a default by the control server
+/// (`Vision.reader_args`), and the optional `gpu`, `threads`, `max_tokens`, `min_tokens` become the reader's own arguments.
+///
+/// A section whose files are not there ends the whole start on control 0.1.74.1 (there is no text-only fallback), so Plinth
+/// writes one only when both programs exist, at the plan, at the prepare and again at the launch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisionSection {
+    /// `strata-vision.exe`, beside the engine's own executable.
+    pub exe: PathBuf,
+    /// The projector (`mmproj-*.gguf`).
+    pub mmproj: PathBuf,
+    /// The trunk the reader pairs the pictures with: the GGUF shard Strata's engine reads as its text model.
+    pub model: PathBuf,
+    /// `false` is the CPU encoder (Strata's own default): no video memory, the reader's memory is ordinary RAM.
+    pub gpu: bool,
+    /// The most image tokens one picture may become: 300 on the CPU, the default Strata's setup writes.
+    pub max_tokens: u32,
+    /// The reader's threads (one per physical core unless set).
+    pub threads: u32,
+}
+
+impl VisionSection {
+    /// The CPU reader Strata's setup writes for the GGUF route: `"gpu": false`, 300 image tokens per picture.
+    pub fn cpu(exe: PathBuf, mmproj: PathBuf, model: PathBuf, threads: u32) -> Self {
+        Self { exe, mmproj, model, gpu: false, max_tokens: 300, threads }
+    }
+
+    /// The section for a prepared start, from the files the prepare kept: `None` when this start reads no images, or when either file
+    /// is gone now (a file removed between the prepare and the launch is not written into a run config the server cannot open).
+    /// `model` is the trunk Strata's engine reads as its text model.
+    pub fn of_prepared(prepared: &Prepared, model: PathBuf) -> Option<Self> {
+        let projector = prepared.artifacts.get(VISION_PROJECTOR)?.clone();
+        let reader = prepared.artifacts.get(VISION_READER)?.clone();
+        (projector.is_file() && reader.is_file()).then(|| Self::cpu(reader, projector, model, crate::hardware::physical_cores()))
+    }
+}
+
+/// The artifacts a start that reads pictures keeps: the projector and the reader program (`strata-vision.exe`).
+pub const VISION_PROJECTOR: &str = "mmproj";
+pub const VISION_READER: &str = "vision_reader";
+
+/// Holds a prepare to the pictures its plan was approved with. `pinned` is the plan's own projector when it pinned one: a file that
+/// cannot be used now refuses the start instead of quietly running text only (a run config whose vision section names a file the
+/// control server cannot open ends the start, and pictures are what the person approved). On success the two files are added to
+/// `artifacts` under [`VISION_PROJECTOR`] and [`VISION_READER`].
+pub fn check_vision_at_prepare(
+    pinned: Option<&Path>,
+    decision: &crate::vision::VisionDecision,
+    artifacts: &mut BTreeMap<String, PathBuf>,
+) -> Result<()> {
+    let mut on = |projector: PathBuf, reader: PathBuf| {
+        for (what, file) in [("vision projector", &projector), ("picture reader", &reader)] {
+            if !file.is_file() {
+                return Err(Error::Unsupported(format!(
+                    "The {what} {} was there when the plan was made and is gone now. The start is refused instead of running text only: a run config whose vision section names a file the control server cannot open ends the start, and you approved a start with pictures.",
+                    file.display()
+                )));
+            }
+        }
+        artifacts.insert(VISION_PROJECTOR.to_string(), projector);
+        artifacts.insert(VISION_READER.to_string(), reader);
+        Ok(())
+    };
+    match decision {
+        crate::vision::VisionDecision::On { projector, reader } => on(projector.clone(), reader.clone()),
+        crate::vision::VisionDecision::Off(why) => match pinned {
+            Some(file) => Err(Error::Unsupported(format!(
+                "The vision projector {} was there when the plan was made and cannot be used now ({why}). The start is refused instead of running text only: a run config whose vision section names a file the control server cannot open ends the start, and you approved a start with pictures.",
+                file.display()
+            ))),
+            None => Ok(()),
+        },
+    }
+}
+
 /// Everything that goes into `strata-run.json` besides host and port.
 pub struct ControlConfig {
     pub exe: PathBuf,
     pub args: Vec<String>,
     pub tokenizer: PathBuf,
+    /// The name clients see: Plinth's alias for this model.
     pub model_name: String,
+    /// The control server's own name for the file, when writing it matters: it derives the build from the run config's
+    /// `model_name` and drops `--vision` for a name it does not know, so Strata's GGUF route writes the family key here
+    /// (`qwen4-35b-a3b-ud-q4_k_xl`) and Plinth's alias into `"aliases"`.
+    pub family_model_name: Option<&'static str>,
+    /// The picture reader, when this start reads images (Strata's GGUF route, PolyStrata).
+    pub vision: Option<VisionSection>,
     /// `qwen4exp_q4_lite` for Strata (both routes), `qwen4exp` for PolyStrata.
     pub arch: &'static str,
     pub lib_dirs: Vec<PathBuf>,
@@ -138,6 +222,21 @@ pub fn run_config_json(c: &ControlConfig, port: u16) -> String {
     });
     if c.mtp_flag {
         cfg["mtp"] = json!(false);
+    }
+    if let Some(family) = c.family_model_name {
+        // the server reads the build from this name and keeps `--vision` only for a build it knows
+        cfg["model_name"] = json!(family);
+        cfg["aliases"] = json!([c.model_name]);
+    }
+    if let Some(v) = &c.vision {
+        cfg["vision"] = json!({
+            "exe": p(&v.exe),
+            "mmproj": p(&v.mmproj),
+            "model": p(&v.model),
+            "gpu": v.gpu,
+            "max_tokens": v.max_tokens,
+            "threads": v.threads,
+        });
     }
     serde_json::to_string_pretty(&cfg).expect("json")
 }
@@ -337,6 +436,8 @@ mod tests {
             args: vec!["--model".into(), "m".into()],
             tokenizer: PathBuf::from(r"D:\t"),
             model_name: "m".into(),
+            family_model_name: None,
+            vision: None,
             arch: "qwen4exp_q4_lite",
             lib_dirs: vec![PathBuf::from(r"D:\e")],
             log_name: "strata.log",
@@ -368,6 +469,46 @@ mod tests {
     }
 
     #[test]
+    fn a_vision_section_is_the_one_the_control_server_reads_and_the_family_name_carries_the_alias() {
+        let c = ControlConfig {
+            exe: PathBuf::from(r"D:\e\strata.exe"),
+            args: vec!["--pack".into(), "p".into(), "--vision".into()],
+            tokenizer: PathBuf::from(r"D:\t"),
+            model_name: "my alias".into(),
+            family_model_name: Some("qwen4-35b-a3b-ud-q4_k_xl"),
+            vision: Some(VisionSection::cpu(PathBuf::from(r"D:\e\strata-vision.exe"), PathBuf::from(r"D:\m\mmproj-F16.gguf"), PathBuf::from(r"D:\lib\trunk40.gguf"), 8)),
+            arch: "qwen4exp_q4_lite",
+            lib_dirs: vec![PathBuf::from(r"D:\e")],
+            log_name: "strata.log",
+            mtp_flag: true,
+        };
+        let v: serde_json::Value = serde_json::from_str(&run_config_json(&c, 4242)).unwrap();
+        // the build the server derives from the name, with Plinth's alias kept as the name clients can use
+        assert_eq!(v["model_name"], "qwen4-35b-a3b-ud-q4_k_xl");
+        assert_eq!(v["aliases"], serde_json::json!(["my alias"]));
+        // the reader's section: the three keys it dereferences, the CPU encoder and its image limit
+        assert_eq!(
+            v["vision"],
+            serde_json::json!({
+                "exe": r"D:\e\strata-vision.exe",
+                "mmproj": r"D:\m\mmproj-F16.gguf",
+                "model": r"D:\lib\trunk40.gguf",
+                "gpu": false,
+                "max_tokens": 300,
+                "threads": 8,
+            })
+        );
+        assert_eq!(v["args"], serde_json::json!(["--pack", "p", "--vision"]), "the engine's own arguments are untouched");
+
+        // a start without pictures writes neither the section nor the family name
+        let plain = ControlConfig { family_model_name: None, vision: None, model_name: "my alias".into(), ..c };
+        let v: serde_json::Value = serde_json::from_str(&run_config_json(&plain, 1)).unwrap();
+        assert!(v.get("vision").is_none(), "{v}");
+        assert_eq!(v["model_name"], "my alias");
+        assert!(v.get("aliases").is_none(), "{v}");
+    }
+
+    #[test]
     fn spec_runs_the_control_server_offline_without_key() {
         let env = PyEnv { python: PathBuf::from("py.exe"), control_dir: PathBuf::from(r"D:\ctl") };
         let c = ControlConfig {
@@ -375,6 +516,8 @@ mod tests {
             args: vec![],
             tokenizer: PathBuf::from("t"),
             model_name: "m".into(),
+            family_model_name: None,
+            vision: None,
             arch: "qwen4exp",
             lib_dirs: vec![],
             log_name: "strata-poly.log",

@@ -517,6 +517,25 @@ pub fn gguf_warnings(engine: &str, model: &ModelFiles) -> Vec<String> {
     Vec::new()
 }
 
+/// The Qwen4 build this file set is, in the control server's own words, or `None` when its name does not say.
+///
+/// The control server derives the build from the run config's `model_name` (`strata_control/qwen4_family.build_of_model_name`),
+/// and `serve/qwen4_kind.py` strips `--vision` - printing "this engine does not read images yet" - for any name that is not the
+/// family key of a build. Plinth writes this value as `model_name` and its alias into `aliases`.
+///
+/// The quant is part of the file's own name (`Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf`), and the control server
+/// knows three of them, the Unsloth builds. A file whose name names none of them gets no guess: its pictures stay off, with the
+/// reason in the plan.
+pub fn gguf_family_model_name(model: &ModelFiles) -> Option<&'static str> {
+    const BUILDS: [(&str, &str); 3] = [
+        ("ud-q4_k_xl", "qwen4-35b-a3b-ud-q4_k_xl"),
+        ("ud-iq4_xs", "qwen4-35b-a3b-ud-iq4_xs"),
+        ("ud-iq3_xxs", "qwen4-35b-a3b-ud-iq3_xxs"),
+    ];
+    let name = model.shards.first()?.file_name()?.to_string_lossy().to_ascii_lowercase();
+    BUILDS.iter().find(|(tag, _)| name.contains(tag)).map(|(_, key)| *key)
+}
+
 /// [`model_support`] for a GGUF file set: the content warnings join the others, and the "verified" line is written only when the
 /// content was shown to have the published hashes. Files that have the verified sizes but no digest yet get a sentence that says
 /// so instead; the label is never a claim Plinth has not checked.

@@ -316,6 +316,22 @@ pub(crate) fn engine_args(shard1: &Path, ctx: u32, t: &control::EngineTuning) ->
     a
 }
 
+/// What this start does with the model's pictures, from the one pairing Plinth made ([`crate::vision::resolve`]): the reader in the
+/// engine folder (`strata-vision.exe`, which ships beside `strata-poly.exe`) reads the projector on the CPU, and the control server
+/// writes it into the run config's `"vision"` section. PolyStrata needs no family name in the config (it is a Strata fork whose
+/// server does not derive a build from `model_name`), and `strata-poly.exe` itself is given no image argument at all.
+pub(crate) fn vision_decision(build: &InstalledBuild, pairing: &crate::vision::Vision) -> crate::vision::VisionDecision {
+    crate::vision::reader_decision(pairing, crate::vision::reader_exe(&build.bin_dir), None, false)
+}
+
+/// The picture reader's two files, when this start reads images and both are still there: the prepare refuses a start whose files are
+/// gone, and this is the second look taken in `launch_spec` for a file removed in between.
+fn vision_files(prepared: &Prepared) -> Option<(PathBuf, PathBuf)> {
+    let projector = prepared.artifacts.get(control::VISION_PROJECTOR)?.clone();
+    let reader = prepared.artifacts.get(control::VISION_READER)?.clone();
+    (projector.is_file() && reader.is_file()).then_some((projector, reader))
+}
+
 impl EngineAdapter for PolyStrataAdapter {
     fn id(&self) -> EngineId {
         EngineId::Polystrata
@@ -420,6 +436,12 @@ impl EngineAdapter for PolyStrataAdapter {
         control::presets()
     }
 
+    /// Pictures reach this engine through the control server's `"vision"` section and the reader beside it (see
+    /// [`vision_decision`]); the plan states what a start does with them.
+    fn supports_vision(&self) -> bool {
+        true
+    }
+
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
         qwen4::require_gguf("PolyStrata", model).map_err(|why| Error::Unsupported(why))?;
         let build = self.pick_build(opts)?;
@@ -427,7 +449,9 @@ impl EngineAdapter for PolyStrataAdapter {
         let mut steps = vec!["Read the GGUF files where they are stored; nothing is copied or moved.".to_string()];
         let mut warnings: Vec<String> = qwen4::gguf_warnings("PolyStrata", model);
         warnings.extend(qwen4::content_warnings(&self.library, "PolyStrata", model));
-        warnings.extend(crate::vision::ignored_warning("PolyStrata", model.first(), opts.mmproj.as_ref()));
+        // the one pairing of this plan: the sentence below and the launch are built from it, and it is pinned in the plan's options
+        let pairing = crate::vision::resolve(model.first(), opts.mmproj.as_ref());
+        warnings.extend(pairing.warnings.iter().cloned());
         // a tuning field PolyStrata has no option for is said, never silently dropped
         if let Some(w) = opts.tuning.ignored_warning(EngineId::Polystrata, false) {
             warnings.push(w);
@@ -444,8 +468,18 @@ impl EngineAdapter for PolyStrataAdapter {
             derived_plan = Some(d);
         }
         steps.push(format!("Start PolyStrata {} through the PolyStrata control server.", build.build.version));
+        // what this start does with the model's pictures: the same reader as Strata's GGUF route, on the CPU, and the engine itself
+        // is given no argument for it (its control server leaves `--vision` out for PolyStrata)
+        let vision = vision_decision(&build, &pairing);
+        steps.push(vision.sentence());
+        // the plan's projector becomes an explicit choice, so the prepare and the launch use the very file this plan showed
+        let mut plan_options = opts.clone();
+        plan_options.mmproj = Some(match pairing.file.clone() {
+            Some(file) => MmprojChoice::File(file),
+            None => MmprojChoice::Off,
+        });
         let input_identity = Some(qwen4::input_identity(&self.library, model));
-        Ok(PrepPlan { engine: EngineId::Polystrata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
+        Ok(PrepPlan { engine: EngineId::Polystrata, model: model.clone(), options: plan_options, build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
     }
 
     fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {
@@ -483,6 +517,16 @@ impl EngineAdapter for PolyStrataAdapter {
             }
         };
         let tok = resolve_tokenizer(&dir).ok_or_else(|| Error::Unsupported(format!("No tokenizer.json inside {}.", dir.display())))?;
+        // pictures: the plan's projector is an explicit choice; a file that cannot be used now refuses the start instead of quietly
+        // running text only (see `control::check_vision_at_prepare`)
+        let pairing = crate::vision::resolve(plan.model.first(), plan.options.mmproj.as_ref());
+        let decision = vision_decision(&plan.build, &pairing);
+        let pinned = match &plan.options.mmproj {
+            Some(MmprojChoice::File(p)) => Some(p.as_path()),
+            _ => None,
+        };
+        let mut artifacts = BTreeMap::from([("tokenizer".to_string(), tok)]);
+        control::check_vision_at_prepare(pinned, &decision, &mut artifacts)?;
         let port = free_port().map_err(|e| Error::Io { path: PathBuf::from("127.0.0.1"), source: e })?;
         Ok(Prepared {
             engine: EngineId::Polystrata,
@@ -491,7 +535,7 @@ impl EngineAdapter for PolyStrataAdapter {
             build: plan.build.clone(),
             port,
             fingerprint,
-            artifacts: BTreeMap::from([("tokenizer".to_string(), tok)]),
+            artifacts,
         })
     }
 
@@ -500,17 +544,36 @@ impl EngineAdapter for PolyStrataAdapter {
         let t = control::EngineTuning::for_engine(EngineId::Polystrata, &prepared.options, hw);
         let ctx = control::engine_context(preset.id, &prepared.options, &prepared.model, hw, &t);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
+        // the reader's `model` is the GGUF shard the engine reads (shard 1); PolyStrata's control server adds no `--vision` of its
+        // own for this engine, so the section is the whole of it
+        let section = control::VisionSection::of_prepared(prepared, prepared.model.first().to_path_buf());
         let cfg = ControlConfig {
             exe: prepared.build.server_exe.clone(),
             args: engine_args(prepared.model.first(), ctx, &t),
             tokenizer: prepared.artifacts["tokenizer"].clone(),
             model_name: alias.clone(),
+            family_model_name: None,
+            vision: section,
             arch: "qwen4exp",
             lib_dirs: vec![prepared.build.bin_dir.clone()],
             log_name: "strata-poly.log",
             mtp_flag: false,
         };
         control::control_spec(EngineId::Polystrata, &env, &cfg, prepared.port, alias)
+    }
+
+    fn launch_notes(&self, prepared: &Prepared, _hw: &HardwareFacts) -> Vec<String> {
+        if !prepared.artifacts.contains_key(control::VISION_PROJECTOR) {
+            return Vec::new();
+        }
+        match vision_files(prepared) {
+            Some((projector, reader)) => vec![format!(
+                "Images are on: {} reads the vision projector {} on the CPU, so it takes no video memory; the first picture of a conversation takes a moment longer than a text-only turn.",
+                reader.file_name().and_then(|n| n.to_str()).unwrap_or("the picture reader"),
+                projector.display()
+            )],
+            None => vec!["Images are off for this start: the vision projector or the picture reader was removed between the plan and the launch. Load it again to run with pictures.".into()],
+        }
     }
 }
 
@@ -592,5 +655,94 @@ mod tests {
         let s = a.probe_model(&m, &hw);
         assert_ne!(s.level, SupportLevel::Unsupported, "{:?}", s.reasons);
         assert!(s.warnings[0].contains("may not run this model"), "{:?}", s.warnings);
+    }
+
+    // ---- pictures: the same reader section as Strata's GGUF route, and no engine argument at all --------------------------
+
+    fn set(t: &Path) -> ModelFiles {
+        let dir = t.join("model");
+        let first = crate::qwen4_tests::gguf_with(&dir, "set-00001-of-00002.gguf", &[], 1);
+        crate::qwen4_tests::gguf_with(&dir, "set-00002-of-00002.gguf", &[], 1);
+        ModelFiles::from_gguf(&first).unwrap()
+    }
+
+    #[test]
+    fn the_plan_says_whether_pictures_are_on_and_that_the_reader_runs_on_the_cpu() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let build = crate::qwen4_tests::poly_build(&lib, t.path());
+        std::fs::write(build.bin_dir.join(crate::vision::READER_EXE), b"reader").unwrap();
+        let a = PolyStrataAdapter::new(lib.clone());
+        let m = set(t.path());
+
+        // no projector: off, and the plan says what is missing
+        let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
+        assert!(plan.steps.iter().any(|s| s.starts_with("Images are off:") && s.contains("no vision projector")), "{:?}", plan.steps);
+        assert_eq!(plan.options.mmproj, Some(MmprojChoice::Off), "the plan pins \"no pictures\" as a decision");
+
+        // one next to the model: on, read on the CPU by strata-vision.exe in the engine folder, and nothing is added to the engine
+        let projector = m.first().parent().unwrap().join("mmproj-BF16.gguf");
+        std::fs::write(&projector, crate::gguf::testutil::Builder::new().str("general.architecture", "clip").tensor("t").build()).unwrap();
+        let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
+        let on = plan.steps.iter().find(|s| s.starts_with("Images are on:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(on.contains(crate::vision::READER_EXE) && on.contains("mmproj-BF16.gguf") && on.contains("CPU") && on.contains("no video memory"), "{on}");
+        for s in plan.steps.iter().chain(plan.warnings.iter()) {
+            assert!(!s.contains("llama.cpp") && !s.contains("does not take image input"), "{s}");
+        }
+        // and the engine's own arguments say nothing about pictures
+        let args = engine_args(m.first(), 1536, &control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &HardwareFacts::default()));
+        assert!(!args.iter().any(|a| a.starts_with("--vision")), "{args:?}");
+    }
+
+    #[test]
+    fn the_run_config_carries_the_reader_for_shard_1_and_the_engine_arguments_are_unchanged() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let build = crate::qwen4_tests::poly_build(&lib, t.path());
+        let a = PolyStrataAdapter::new(lib.clone());
+        let m = set(t.path());
+        let engine_dir = t.path().join("engine");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        let reader = engine_dir.join(crate::vision::READER_EXE);
+        std::fs::write(&reader, b"reader").unwrap();
+        let projector = t.path().join("mmproj-BF16.gguf");
+        std::fs::write(&projector, b"projector").unwrap();
+        let tokenizer = t.path().join("tokenizer");
+        std::fs::create_dir_all(&tokenizer).unwrap();
+        let prepared = Prepared {
+            engine: EngineId::Polystrata,
+            model: m.clone(),
+            options: LaunchOptions::default(),
+            build: build.clone(),
+            port: 4242,
+            fingerprint: "f".into(),
+            artifacts: BTreeMap::from([
+                ("tokenizer".to_string(), tokenizer),
+                (control::VISION_PROJECTOR.to_string(), projector.clone()),
+                (control::VISION_READER.to_string(), reader.clone()),
+            ]),
+        };
+        let preset = a.presets().remove(0);
+        let spec = a.launch_spec(&prepared, &preset, &HardwareFacts::default());
+        let cfg: serde_json::Value = serde_json::from_str(&spec.files.iter().find(|f| f.name == "strata-run.json").unwrap().contents).unwrap();
+        assert_eq!(cfg["arch"], "qwen4exp");
+        assert!(cfg.get("aliases").is_none(), "PolyStrata's server derives no build from the name: {cfg}");
+        // the same section Strata's GGUF route writes: the reader, the projector, shard 1 as its model, on the CPU
+        let v = &cfg["vision"];
+        assert_eq!(PathBuf::from(v["exe"].as_str().unwrap()), reader);
+        assert_eq!(PathBuf::from(v["mmproj"].as_str().unwrap()), projector, "the projector is the model's mmproj, not a summary");
+        assert_eq!(PathBuf::from(v["model"].as_str().unwrap()), m.shards[0], "the reader pairs pictures with the GGUF the engine reads");
+        assert_eq!((v["gpu"].as_bool(), v["max_tokens"].as_u64()), (Some(false), Some(300)));
+        // the engine itself is given no image argument, exactly as before: the same arguments, unchanged
+        let args: Vec<String> = cfg["args"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+        assert_eq!(args[..2], ["--model".to_string(), m.shards[0].to_string_lossy().into_owned()], "{args:?}");
+        assert!(args.iter().any(|a| a == "--max-context") && args.iter().any(|a| a == "--kv"), "{args:?}");
+        assert!(!args.iter().any(|a| a.starts_with("--vision")), "{args:?}");
+
+        // the projector removed after the prepare: no section at all, and the report says why
+        std::fs::remove_file(&projector).unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&a.launch_spec(&prepared, &preset, &HardwareFacts::default()).files[0].contents).unwrap();
+        assert!(cfg.get("vision").is_none(), "{cfg}");
+        assert!(a.launch_notes(&prepared, &HardwareFacts::default()).iter().any(|n| n.contains("Images are off for this start")), "the report says why");
     }
 }

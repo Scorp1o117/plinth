@@ -457,9 +457,9 @@ async fn a_saved_draft_that_is_gone_blocks_only_the_engine_that_reads_drafts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_side_input_the_engine_does_not_read_blocks_nothing() {
+async fn a_projector_beside_a_strata_model_is_part_of_the_start_and_a_replaced_one_is_refused() {
     let t = tempfile::tempdir().unwrap();
-    // the fake engine presents itself as Strata, which takes no vision projector at all
+    // Strata's GGUF route reads the projector through its control server (`strata-vision.exe`, the run config's "vision" section)
     let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::Strata)).await;
     let c = client();
     allow(&c, &r.base, ALPHA).await;
@@ -471,18 +471,17 @@ async fn a_side_input_the_engine_does_not_read_blocks_nothing() {
     let body = chat("alpha");
     let request = tokio::spawn(async move { c.post(url).json(&body).send().await.unwrap().json::<Value>().await.unwrap() });
     gate.reached().await;
-    // a projector next to the model is replaced between the estimate and the Host's locks: Strata never reads it, so the start goes
-    // ahead and the file was never part of the resolved set - a llama.cpp start of the same files is refused (the test above)
+    // a projector next to the model is replaced between the estimate and the Host's locks: it is part of the resolved set for this
+    // engine too (the reader is handed the file), so the start is refused instead of reading a file nobody estimated
     let replacement = model_path.with_file_name("mmproj-alpha.new.gguf");
     std::fs::write(&replacement, big_gguf()).unwrap();
     std::fs::rename(&replacement, &mmproj).unwrap();
     gate.open();
     let v = request.await.unwrap();
-    assert_eq!(v["choices"][0]["message"]["content"], "Hello from fake-engine", "{v}");
-    assert_eq!(r.h.running().unwrap().engine, EngineId::Strata);
-    assert_eq!(r.loads.load(Ordering::SeqCst), 1);
-    assert!(plinth_engines::mtp::maintenance_lock(&mmproj).is_ok(), "a projector the engine does not read was locked");
-    r.h.stop().await.unwrap();
+    assert_eq!(v["error"]["type"], "plan_input_changed", "{v}");
+    assert_eq!(r.loads.load(Ordering::SeqCst), 0, "the model was started on a projector nobody estimated");
+    assert!(r.h.running().is_none());
+    assert!(r.h.supervisor.status().await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

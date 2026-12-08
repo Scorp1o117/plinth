@@ -324,6 +324,23 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
             }
         }
     }
+    if !llama && vision::route_of(engine) == vision::VisionRoute::Reader {
+        // Strata's GGUF route and PolyStrata hand the projector to a separate program (`strata-vision.exe`) that runs on the CPU: it is
+        // not part of the model the card holds and never counts as engine video memory. Its own memory is ordinary RAM, and it is named
+        // here instead of being hidden (the model's own figures are unchanged by it).
+        let v = vision::resolve(model.first(), opts.mmproj.as_ref());
+        notes.extend(v.warnings.iter().cloned());
+        if let Some(file) = &v.file {
+            match std::fs::metadata(file) {
+                Ok(m) => notes.push(format!(
+                    "Images are on: the picture reader loads the vision projector {} on the CPU (about {} MiB of RAM, the file's own size) and takes no video memory, so the model's figures above are unchanged.",
+                    label_of(file),
+                    m.len().div_ceil(MIB)
+                )),
+                Err(e) => notes.push(format!("The vision projector {} could not be measured: {e}", file.display())),
+            }
+        }
+    }
 
     let ctx = u64::from(resolved.context);
     let offload = hub_offload(&resolved.offload, &shape, &est, ctx, cpu_only);
@@ -1045,9 +1062,19 @@ mod tests {
         let r = run(&m, &off, &h, Backend::Cuda12, EngineId::LlamaCpp);
         assert!(r.extras.is_empty());
         assert_eq!(r.need_vram_bytes, plain.need_vram_bytes);
-        // Other engines do not take one.
+        // The engines with a separate picture reader (Strata's GGUF route, PolyStrata) load the projector on the CPU: it is not an
+        // extra model and not engine video memory, so the model's figures do not move, and the reader's RAM is said instead.
         let strata = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::Strata);
-        assert!(strata.extras.is_empty());
+        assert!(strata.extras.is_empty(), "the projector is the reader's, not the engine's: {strata:?}");
+        assert!(strata.notes.iter().any(|n| n.contains("Images are on") && n.contains("CPU") && n.contains("no video memory")), "{:?}", strata.notes);
+        assert!(strata.notes.iter().any(|n| n.contains("mmproj-f16.gguf") && n.contains("MiB of RAM")), "the reader's RAM is named, not hidden: {:?}", strata.notes);
+        let poly = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::Polystrata);
+        assert!(poly.notes.iter().any(|n| n.contains("Images are on")), "{:?}", poly.notes);
+        // with no projector there is no reader note at all, and the numbers are the same as with one
+        std::fs::remove_file(&proj).unwrap();
+        let without = run(&m, &LaunchOptions::default(), &h, Backend::Cuda12, EngineId::Strata);
+        assert!(!without.notes.iter().any(|n| n.contains("Images are on")), "{:?}", without.notes);
+        assert_eq!((without.need_vram_bytes, without.need_ram_bytes), (strata.need_vram_bytes, strata.need_ram_bytes), "the projector is no engine memory");
     }
 
     #[test]

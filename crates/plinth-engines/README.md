@@ -334,8 +334,9 @@ the projector (`Some(path)` or `None`, a decision), every part of the draft mode
 (`ResolvedInputs::open`: identities first, the model with its headers second), and its `options` are the options the estimate, the
 plan and the launch use (the engine is given the first part with `-md`), so nothing re-pairs a projector or re-opens a draft model
 after the estimate. Only what the chosen engine reads is resolved: `EngineAdapter::side_inputs` (`SideInputs`) says a launch of
-llama.cpp takes a projector and a draft model and the native engines take neither, so a projector next to a model whose engine
-ignores it is not locked and cannot refuse that engine's start. The saved draft model is a reference, not a file: `resolve_launch`
+llama.cpp takes a projector and a draft model, Strata's two routes and PolyStrata take the projector (read by
+`strata-vision.exe`, written in the run config's `vision` section) and no draft model, and a Basalt pack is converted from the
+projector; a side input an engine does not read is not locked and cannot refuse that engine's start. The saved draft model is a reference, not a file: `resolve_launch`
 keeps the id from the profile, and `modelmeta::resolve_draft` looks it up only when the engine that will start reads a draft - so a
 saved profile whose draft file was removed still fits and starts on a native engine, while llama.cpp keeps the 404 `draft_not_found`
 it always had (the fit, the management load and auto-load all resolve it that way, after the engine is chosen). The gateway's
@@ -357,14 +358,22 @@ Global settings are in
 into launch options; `POST /models/load` takes `profile` and still lets `engine`, `preset`, `context` and `alias`
 override it.
 
-**Vision.** A GGUF with an `mmproj*.gguf` in the same folder gets `--mmproj` (`LaunchOptions.mmproj`:
-`None` = folder, `Some(File)` = override, `Some(Off)` = vision off). Before this work the launch never passed
-`--mmproj`; the model listing only hid mmproj files. Engines that cannot use a projector
-(`EngineAdapter::supports_vision()` is false) ignore it and say so in `Plan.warnings`. Draft model and MTP
+**Vision.** A GGUF with an `mmproj*.gguf` in the same folder uses it (`LaunchOptions.mmproj`: `None` = folder,
+`Some(File)` = override, `Some(Off)` = vision off). llama.cpp gets `--mmproj <file>`. Strata's GGUF route and PolyStrata hand
+the file to `strata-vision.exe` through the run config's `"vision"` section (`exe`, `mmproj`, `model`, `gpu: false`,
+`max_tokens: 300`, `threads`, all of them read by the control server's reader); `strata.exe` is then also given a bare
+`--vision` as its last argument, because the control server drops that flag unless the run config's `model_name` is the
+family build - so Plinth writes `qwen4-35b-a3b-ud-q4_k_xl` there and its own alias in `aliases` - while `strata-poly.exe` is
+given no image argument at all. A projector that is gone when the start is carried out refuses the start instead of a quiet
+text-only one (control 0.1.74.1 ends the whole start when the `vision` section names a file it cannot open). `Plan.steps`
+says for every start whether images are on (the reader runs on the CPU, no video memory) or why they are off. A Basalt pack is
+still converted without the vision tower (`--no-vision`), and its plan says so. Draft model and MTP
 (`LaunchOptions.draft_model`, `.mtp`) become `-md`, `-ngld 99`, `--spec-type draft-simple|draft-mtp`. The flags were
 checked to parse with llama-server b12971; they were not run with a real draft model.
 
 **Estimator.** `plinth_hub::estimate` takes `ExtraModel` (mmproj, draft, MTP) and reports them in `Plan.extras`. The
+reader engines' projector is not an `ExtraModel`: `strata-vision.exe` holds it on the CPU, so the fit names its RAM in a note
+and the model's video-memory figures do not move. The
 caller sets the whole parameter set from the launch the adapter resolved, in one place (`fit::launch_overhead`):
 `Estimator::flash_attention` and `Estimator::ubatch` come from `-fa` and `-ub` for llama.cpp, and for the Strata family
 the Strata overhead table comes with the micro-batch that table is the conservative value for (512), or with the
