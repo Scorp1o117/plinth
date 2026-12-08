@@ -313,7 +313,7 @@ pub(crate) async fn recommended_start_engine(factory: AdapterFactory, hw: crate:
     tokio::task::spawn_blocking(move || {
         let of = |engine: EngineId| factory(engine).ok();
         let order = recommend::engine_order_with(&hw, &model, &of);
-        let startable = recommend::startable_now(&order, &model, &opts, &of);
+        let startable = recommend::startable_now(&order, &model, &opts, &hw, &of);
         recommend::first_ready(&order, |engine| startable.contains(&engine)).map(|c| c.engine)
     })
     .await

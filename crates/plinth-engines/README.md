@@ -21,14 +21,13 @@ screen and Studio):
 | an AMD Radeon (RDNA 3, RDNA 4, integrated) | Strata, PolyStrata, llama.cpp |
 | an AMD Radeon of RDNA 2 | llama.cpp, Strata, PolyStrata |
 | an AMD Radeon of RDNA 1 | PolyStrata, llama.cpp, Strata (listed, no package) |
-| an Intel Arc | Strata (SYCL), llama.cpp |
-| an integrated Intel GPU, or no card | llama.cpp |
+| an Intel Arc Battlemage G31 | Strata (SYCL), llama.cpp |
+| another Intel GPU, or no card | llama.cpp |
 
 The order is a function of the card class (`src/hwclass.rs`) and of which engines document the model's family
-(`src/families.rs`, as data): a family only one specialist lists puts that specialist first by itself. llama.cpp
-is always the last fallback, and the only choice when nothing above can run the model here. A compute capability
-that could not be read is not Blackwell: the engines stay listed, and their own probes say what they cannot
-confirm. An entry stays only while the engine can run the model: its own `probe_model` (the card class, a driver,
+(`src/families.rs`, as data). When Basalt is the only specialist for a GGUF, llama.cpp comes first and Basalt
+remains available for conversion. If the GPU target is unknown, llama.cpp comes first, with Vulkan when a GPU
+was detected. The specialist probes explain which hardware details they could not confirm. An entry stays only while the engine can run the model: its own `probe_model` (the card class, a driver,
 the file format) and the model family its Windows package documents (`.strata` and `.basalt` packs, and the
 architectures in `families.rs`, such as `qwen4exp`). A file set outside an engine's *verified* set stays listed
 with a warning — the limits audit's warnings are not turned back into removals.

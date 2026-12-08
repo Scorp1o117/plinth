@@ -82,6 +82,12 @@ impl HardwareFacts {
         self.launch_gpu_index().map(|i| &self.gpus[i])
     }
 
+    /// Index of the primary card within a vendor's device list.
+    pub(crate) fn launch_vendor_index(&self, vendor: GpuVendor) -> Option<usize> {
+        let index = self.launch_gpu_index()?;
+        (self.gpus[index].vendor == vendor).then(|| self.gpus[..index].iter().filter(|g| g.vendor == vendor).count())
+    }
+
     /// More than one card is installed. The numbering an engine uses for a device (CUDA orders the cards fastest
     /// first, `nvidia-smi` by bus) is not known to Plinth, so with several cards it cannot tell for sure which one a
     /// launch will use and whose free memory is the one that counts.
@@ -211,9 +217,6 @@ fn merge_listed(primary: Vec<GpuFacts>, listed: Vec<GpuFacts>) -> Vec<GpuFacts> 
     let mut out = primary;
     for g in listed {
         if g.vendor == GpuVendor::Nvidia && nvidia_read {
-            continue;
-        }
-        if out.iter().any(|x| x.vendor == g.vendor && x.name.eq_ignore_ascii_case(&g.name)) {
             continue;
         }
         out.push(g);

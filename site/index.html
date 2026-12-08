@@ -402,7 +402,7 @@
             <p class="section-eyebrow">INFERENCE ENGINES · ON DEMAND</p>
             <h2 class="section-title" data-i18n="engines.title">四套推理引擎，按需下载与一键更新</h2>
           </div>
-          <p class="section-desc" data-i18n="engines.desc">Plinth 按显卡和模型家族推荐引擎：RTX 50 上普通 GGUF 是 PolyStrata、Strata、Basalt、llama.cpp，Basalt 原生包则 Basalt 优先；其他 NVIDIA 显卡是 PolyStrata、Strata、llama.cpp；GTX 10 与 V100 用 Strata 的 CUDA 12 包；AMD Radeon 是 Strata、PolyStrata、llama.cpp（RX 6000 由 llama.cpp 领跑）；Intel Arc 是 Strata、llama.cpp；没有这些显卡或模型家族没人支持时用 llama.cpp</p>
+          <p class="section-desc" data-i18n="engines.desc">Plinth 按显卡和模型家族推荐引擎：RTX 50 上普通 GGUF 是 PolyStrata、Strata、Basalt、llama.cpp，Basalt 原生包则 Basalt 优先；RTX 30/40 优先 PolyStrata，RTX 20 优先 Strata；GTX 10 与 V100 用 Strata 的 CUDA 12 包；RX 7000/9000 和 Strix Halo 优先 Strata，RX 6000 优先 llama.cpp，RX 5000 优先 PolyStrata；Intel Arc 的 Windows SYCL 包限 Battlemage G31；没有这些显卡或模型家族没人支持时用 llama.cpp</p>
         </div>
 
         <div class="engine-showcase">
@@ -421,7 +421,7 @@
                 <h3 class="engine-name">Strata</h3>
                 <span class="pill-badge pill-badge--mist" data-i18n="engines.strata.badge">原生包</span>
               </div>
-              <p class="engine-short" data-i18n="engines.strata.short">原生打包推理引擎；Windows 有 NVIDIA CUDA 12/13、AMD HIP（RX 6000/7000/9000）和 Intel Arc SYCL 包，已验证 Qwen4-35B-A3B，转换需用户确认</p>
+              <p class="engine-short" data-i18n="engines.strata.short">原生打包推理引擎；Windows 有 NVIDIA CUDA 12/13、AMD HIP（RX 6000/7000/9000）和 Intel Arc Battlemage G31 的 SYCL 包，已验证 Qwen4-35B-A3B，转换需用户确认</p>
               <span class="engine-format mono">Native Pack · CUDA · HIP · SYCL</span>
             </button>
 
@@ -789,8 +789,8 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
               </div>
               <span class="pill-badge pill-badge--lavender" data-i18n="limits.l2.badge">引擎范围</span>
             </div>
-            <h3 class="card-title" data-i18n="limits.l2.title">Strata / PolyStrata / Basalt 在 Plinth 里只保证 Qwen4-35B-A3B</h3>
-            <p class="card-body" data-i18n="limits.l2.body">三套引擎在 Plinth 里只在一台 RTX 5070 Ti 16 GB 机器上真跑过 Qwen4-35B-A3B；AMD、Intel 和 CUDA 12 的安装包只做到下载、校验和解压，没有在对应显卡上跑过，界面会照实说明；其他模型也可尝试，启动前会提示仅验证过 Qwen4-35B-A3B，能否运行由引擎决定，失败直接展示引擎报错；保留内存与磁盘检查，Basalt 首次约 37 GB 转换需用户明确同意后才开始</p>
+            <h3 class="card-title" data-i18n="limits.l2.title">专用引擎的实测范围是 Qwen4-35B-A3B</h3>
+            <p class="card-body" data-i18n="limits.l2.body">三套引擎在 Plinth 里只在一台 RTX 5070 Ti 16 GB 机器上真跑过 Qwen4-35B-A3B；AMD、Intel 和 CUDA 12 的安装包只做到下载、校验和解压，没有在对应显卡上跑过，界面会照实说明；其他模型也可尝试，启动前会提示仅验证过 Qwen4-35B-A3B，能否运行由引擎决定，失败直接展示引擎报错；手动启动没有固定内存或显存下限，网关自动加载仍按可用内存与显存估算；转换会检查磁盘空间，Basalt 首次约 37 GB 转换需用户明确同意后才开始</p>
             <div class="card-spacer"></div>
             <div class="card-footer">
               <span class="card-meta" data-i18n="limits.l2.meta">其他模型可尝试 · 透传引擎报错</span>

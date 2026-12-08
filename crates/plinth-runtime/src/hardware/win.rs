@@ -9,8 +9,6 @@ use winreg::RegKey;
 use super::parse::{is_integrated, vendor_of};
 use super::{CpuInfo, GpuInfo, GpuSource, MediaType, OsInfo};
 
-const DISPLAY_CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
-
 pub fn cpu() -> Option<CpuInfo> {
     let key = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", KEY_READ)
@@ -81,25 +79,37 @@ pub fn os() -> Option<OsInfo> {
     Some(OsInfo { name, version, build, arch: std::env::consts::ARCH.to_string() })
 }
 
-/// Display adapters from the display class registry key, with their 64-bit VRAM size.
-/// Adapters without a memory size (virtual displays such as remote-desktop drivers) are skipped.
+/// Driver facts for present and started display devices, including the 64-bit VRAM size when reported.
 pub fn display_adapters() -> Vec<GpuInfo> {
-    let Ok(class) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(DISPLAY_CLASS, KEY_READ) else {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{self as setup, SP_DEVINFO_DATA};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+
+    // SAFETY: the class GUID is valid and the optional enumerator and parent window are absent.
+    let devices = unsafe { setup::SetupDiGetClassDevsW(&setup::GUID_DEVCLASS_DISPLAY, std::ptr::null(), std::ptr::null_mut(), setup::DIGCF_PRESENT) };
+    if devices == INVALID_HANDLE_VALUE as isize {
         return vec![];
-    };
+    }
     let mut out: Vec<GpuInfo> = Vec::new();
-    for sub in class.enum_keys().flatten() {
-        if sub.len() != 4 || !sub.bytes().all(|b| b.is_ascii_digit()) {
+    for index in 0.. {
+        let mut device = SP_DEVINFO_DATA { cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
+        // SAFETY: `devices` is a live set and `device` is sized for SetupAPI.
+        if unsafe { setup::SetupDiEnumDeviceInfo(devices, index, &mut device) } == 0 {
+            break;
+        }
+        let (mut status, mut problem) = (0, 0);
+        // SAFETY: `DevInst` comes from this enumeration and both output pointers are valid.
+        if unsafe { setup::CM_Get_DevNode_Status(&mut status, &mut problem, device.DevInst, 0) } != setup::CR_SUCCESS || status & setup::DN_STARTED == 0 {
             continue;
         }
-        let Ok(k) = class.open_subkey_with_flags(&sub, KEY_READ) else { continue };
+        // SAFETY: `device` belongs to `devices`. RegKey owns and closes the returned driver key.
+        let handle = unsafe { setup::SetupDiOpenDevRegKey(devices, &device, setup::DICS_FLAG_GLOBAL, 0, setup::DIREG_DRV, KEY_READ) };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            continue;
+        }
+        let k = RegKey::predef(handle);
         let Ok(name) = k.get_value::<String, _>("DriverDesc") else { continue };
         let lower = name.to_lowercase();
         if lower.contains("microsoft basic") || lower.contains("remote display") || lower.contains("virtual") {
-            continue;
-        }
-        let Some(bytes) = vram_bytes(&k) else { continue };
-        if bytes == 0 || out.iter().any(|g| g.name == name) {
             continue;
         }
         let provider: Option<String> = k.get_value("ProviderName").ok();
@@ -108,13 +118,15 @@ pub fn display_adapters() -> Vec<GpuInfo> {
             integrated: is_integrated(&name, vendor),
             name,
             vendor,
-            vram_total_mib: Some(bytes / (1024 * 1024)),
+            vram_total_mib: vram_bytes(&k).filter(|b| *b > 0).map(|b| b / (1024 * 1024)),
             vram_free_mib: None,
             driver_version: k.get_value("DriverVersion").ok(),
             compute_capability: None,
             source: GpuSource::Registry,
         });
     }
+    // SAFETY: the set came from SetupAPI and is no longer in use.
+    unsafe { setup::SetupDiDestroyDeviceInfoList(devices) };
     out
 }
 
@@ -122,7 +134,7 @@ pub fn display_adapters() -> Vec<GpuInfo> {
 fn vram_bytes(k: &RegKey) -> Option<u64> {
     use winreg::enums::RegType;
     let name = "HardwareInformation.qwMemorySize";
-    let v = k.get_raw_value(name).ok()?;
+    let v = k.get_raw_value(name).or_else(|_| k.get_raw_value("HardwareInformation.MemorySize")).ok()?;
     match v.vtype {
         RegType::REG_QWORD | RegType::REG_BINARY if v.bytes.len() >= 8 => Some(u64::from_le_bytes(v.bytes[..8].try_into().ok()?)),
         RegType::REG_DWORD | RegType::REG_BINARY if v.bytes.len() >= 4 => Some(u32::from_le_bytes(v.bytes[..4].try_into().ok()?) as u64),

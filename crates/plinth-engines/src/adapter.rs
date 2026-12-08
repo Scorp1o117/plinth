@@ -118,6 +118,32 @@ pub trait EngineAdapter: Send + Sync {
     /// Checks that the model can run and says what preparation will do. Changes nothing.
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan>;
 
+    /// Plan against an installed backend for this PC. An explicitly selected build remains the caller's choice.
+    fn plan_for_hardware(&self, model: &ModelFiles, opts: &LaunchOptions, hw: &HardwareFacts) -> Result<PrepPlan> {
+        if opts.build.is_some() || !matches!(self.id(), EngineId::Strata | EngineId::Polystrata | EngineId::LlamaCpp) {
+            return self.plan(model, opts);
+        }
+        let Some(wanted) = self.recommend_build(hw) else { return self.plan(model, opts) };
+        let installed = self.installed();
+        if installed.is_empty() || installed.iter().all(|b| b.build.backend == wanted.backend) {
+            return self.plan(model, opts);
+        }
+        let mut compatible = installed.iter().find(|b| b.build.backend == wanted.backend);
+        if compatible.is_none() && self.id() != EngineId::LlamaCpp {
+            compatible = installed.iter().find(|b| crate::install::compatible_package(self.id(), hw, b.build.backend));
+        }
+        if self.id() == EngineId::LlamaCpp && compatible.is_none() {
+            use crate::types::Backend;
+            compatible = installed.iter().find(|b| match b.build.backend {
+                Backend::Cpu | Backend::Vulkan => true,
+                backend => opts.force_cpu || hw.primary_gpu().is_none()
+                    || crate::llama_cpp::catalog::compatible_cuda(backend, hw),
+            });
+        }
+        let build = compatible.ok_or_else(|| crate::error::Error::NoBuild { engine: format!("{} ({})", self.id().label(), wanted.backend.label()) })?;
+        self.plan(model, &LaunchOptions { build: Some(build.build.clone()), ..opts.clone() })
+    }
+
     /// Makes a plan executable. A plan of model files whose content Plinth has not hashed yet is a preview: its identity is made of
     /// path, size and modification time, and `prepare` refuses it. This reads those files once (with progress events that name the
     /// file and its size), plans again for the files as they are, and returns that plan, which carries the content identity

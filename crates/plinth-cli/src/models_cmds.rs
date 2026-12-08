@@ -638,7 +638,7 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
 fn order_for(lib: &LibraryArgs, model: &ModelFiles, hw: &HardwareFacts, opts: &LaunchOptions) -> (Vec<EngineChoice>, Vec<EngineId>) {
     let of = |id: EngineId| lib.adapter_for(id).ok().map(|a| a.dynamic());
     let order = recommend::engine_order_with(hw, model, &of);
-    let ready = recommend::startable_now(&order, model, opts, &of);
+    let ready = recommend::startable_now(&order, model, opts, hw, &of);
     (order, ready)
 }
 

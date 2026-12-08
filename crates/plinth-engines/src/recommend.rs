@@ -116,14 +116,22 @@ pub fn is_rtx50(hw: &HardwareFacts) -> bool {
 /// PC. An engine whose answer is [`SupportLevel::Unsupported`] is not in the list; an engine that would only warn stays,
 /// with the warning.
 pub fn engine_order(hw: &HardwareFacts, shape: &ModelShape, support: &dyn Fn(EngineId) -> Support) -> Vec<EngineChoice> {
-    seats(hw, shape)
+    let mut order: Vec<_> = seats(hw, shape)
         .into_iter()
         .filter(|s| reads(s.engine, shape))
         .filter_map(|s| {
             let answer = support(s.engine);
             (answer.level != SupportLevel::Unsupported).then(|| EngineChoice { engine: s.engine, tier: s.tier, reason: s.reason, level: answer.level, support: answer })
         })
-        .collect()
+        .collect();
+    // When neither direct specialist handles this GGUF, prefer reading it directly in llama.cpp over the Basalt
+    // conversion. A native Basalt pack is the route for which Basalt leads.
+    if !shape.basalt_pack && order.first().is_some_and(|c| c.engine == EngineId::Basalt) {
+        if let Some(llama) = order.iter().position(|c| c.engine == EngineId::LlamaCpp) {
+            order.swap(0, llama);
+        }
+    }
+    order
 }
 
 /// The engine the order recommends: the first entry. `None` when nothing can run this model here.
@@ -161,12 +169,13 @@ pub fn startable_now(
     order: &[EngineChoice],
     model: &ModelFiles,
     opts: &crate::types::LaunchOptions,
+    hw: &HardwareFacts,
     adapter_of: &dyn Fn(EngineId) -> Option<std::sync::Arc<dyn crate::adapter::EngineAdapter>>,
 ) -> Vec<EngineId> {
     order
         .iter()
         .filter(|c| {
-            adapter_of(c.engine).is_some_and(|a| match a.plan(model, opts) {
+            adapter_of(c.engine).is_some_and(|a| match a.plan_for_hardware(model, opts, hw) {
                 Ok(p) => p.extra_disk_bytes == 0 && p.derived.as_ref().map_or(true, |d| d.state == "ready"),
                 Err(_) => false,
             })
@@ -184,8 +193,8 @@ pub fn first_ready<'a>(order: &'a [EngineChoice], ready: impl Fn(EngineId) -> bo
 /// The seats of the rule on this PC, best first, llama.cpp last, each with the reason it is there.
 ///
 /// The order is a function of the card class ([`HwClass`]), never of the model: which engine can read the file is
-/// [`reads`]'s question, and a family only one specialist lists therefore puts that specialist first by itself (GLM 5.3
-/// Flash and DeepSeek V4.1 Flash on Windows: Basalt only).
+/// [`reads`]'s question. Some GGUF families list only Basalt among the specialists. The final order prefers llama.cpp
+/// for those families because it can read GGUF without conversion.
 ///
 /// Two rules shape the list:
 ///
@@ -233,11 +242,11 @@ fn seats(hw: &HardwareFacts, shape: &ModelShape) -> Vec<Seat> {
             no_package(EngineId::Polystrata, Tier::Nvidia),
             seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
         ],
-        // A capability nobody could read: the engines stay listed; their own probes say what they can and cannot confirm.
+        // When no CUDA target can be selected, lead with the safe Vulkan fallback. The specialists stay listed.
         HwClass::Nvidia(NvidiaGen::Unknown) => vec![
-            seat(EngineId::Polystrata, Tier::Nvidia, Code::EngineChoicePolystrata),
-            seat(EngineId::Strata, Tier::Nvidia, Code::EngineChoiceStrata),
             seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+            no_package(EngineId::Polystrata, Tier::Nvidia),
+            no_package(EngineId::Strata, Tier::Nvidia),
         ],
         // AMD: Strata's HIP packages are maintainer-tested on RDNA 3 and 4; PolyStrata's cover RDNA 1 to 4 and the
         // integrated parts. RDNA 2 has a package from each and no validated run, so llama.cpp's Vulkan build is offered
@@ -265,11 +274,11 @@ fn seats(hw: &HardwareFacts, shape: &ModelShape) -> Vec<Seat> {
             no_package(EngineId::Polystrata, Tier::Amd),
         ],
         // Intel Arc: Strata's SYCL package is the only specialist build for it (the Windows one is not documented as run).
-        HwClass::Intel(IntelKind::Arc) => vec![
+        HwClass::Intel(IntelKind::ArcG31) => vec![
             seat(EngineId::Strata, Tier::Intel, Code::EngineChoiceStrataIntel),
             seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
         ],
-        HwClass::Intel(IntelKind::Integrated) | HwClass::Cpu => vec![seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback)],
+        HwClass::Intel(IntelKind::Arc | IntelKind::Integrated) | HwClass::Cpu => vec![seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback)],
     }
 }
 
@@ -383,9 +392,9 @@ mod tests {
             ("blackwell + qwen3.8-flash-next (same arch)", rtx5070ti, || gguf("qwen4exp"), &["polystrata", "strata", "basalt", "llama_cpp"]),
             ("blackwell + qwen3.6", rtx5070ti, || gguf("qwen35moe"), &["polystrata", "strata", "basalt", "llama_cpp"]),
             ("blackwell + gemma4", rtx5070ti, || gguf("gemma4"), &["polystrata", "basalt", "llama_cpp"]),
-            ("blackwell + glm5 (Basalt only on Windows)", rtx5070ti, || gguf("glm5-next"), &["basalt", "llama_cpp"]),
-            ("blackwell + deepseek41", rtx5070ti, || gguf("deepseek41"), &["basalt", "llama_cpp"]),
-            ("blackwell + qwen3.8-27b", rtx5070ti, || gguf("qwen35"), &["basalt", "llama_cpp"]),
+            ("blackwell + glm5 (Basalt is the only specialist)", rtx5070ti, || gguf("glm5-next"), &["llama_cpp", "basalt"]),
+            ("blackwell + deepseek41", rtx5070ti, || gguf("deepseek41"), &["llama_cpp", "basalt"]),
+            ("blackwell + qwen3.8-27b", rtx5070ti, || gguf("qwen35"), &["llama_cpp", "basalt"]),
             ("blackwell + lfm2.5", rtx5070ti, || gguf("lfm2moe"), &["polystrata", "llama_cpp"]),
             ("blackwell + a plain llama GGUF", rtx5070ti, || gguf("llama"), &["llama_cpp"]),
             ("blackwell + a native Basalt pack", rtx5070ti, basalt_pack, &["basalt"]),
@@ -408,11 +417,12 @@ mod tests {
             ("rdna3 + qwen4", || amd("AMD Radeon RX 7900 XTX"), || gguf("qwen4exp"), &["strata", "polystrata", "llama_cpp"]),
             ("rdna2 + qwen4 (neither has a validated run)", || amd("AMD Radeon RX 6800 XT"), || gguf("qwen4exp"), &["llama_cpp", "strata", "polystrata"]),
             ("rdna1 + qwen4 (PolyStrata only)", || amd("AMD Radeon RX 5700 XT"), || gguf("qwen4exp"), &["polystrata", "llama_cpp", "strata"]),
-            ("strix halo + qwen3.6", || amd("AMD Radeon(TM) 890M Graphics"), || gguf("qwen35moe"), &["strata", "polystrata", "llama_cpp"]),
+            ("strix halo + qwen3.6", || amd("AMD Radeon 8060S Graphics"), || gguf("qwen35moe"), &["strata", "polystrata", "llama_cpp"]),
             ("an AMD card whose family is unknown", || amd("AMD Radeon Pro V520"), || gguf("qwen4exp"), &["llama_cpp", "strata", "polystrata"]),
             ("amd + glm5 (Basalt only, and Basalt needs Blackwell)", || amd("AMD Radeon RX 9070 XT"), || gguf("glm5-next"), &["llama_cpp"]),
             // --- Intel and the processor alone ---
-            ("intel arc + qwen4", || intel("Intel(R) Arc(TM) B580 Graphics"), || gguf("qwen4exp"), &["strata", "llama_cpp"]),
+            ("intel G31 + qwen4", || intel("Intel Arc Pro B70 Graphics"), || gguf("qwen4exp"), &["strata", "llama_cpp"]),
+            ("intel B580 + qwen4", || intel("Intel Arc B580 Graphics"), || gguf("qwen4exp"), &["llama_cpp"]),
             ("intel integrated + qwen4", || intel("Intel(R) UHD Graphics 770"), || gguf("qwen4exp"), &["llama_cpp"]),
             ("no card + qwen4", HardwareFacts::default, || gguf("qwen4exp"), &["llama_cpp"]),
         ];
@@ -434,7 +444,7 @@ mod tests {
         );
         assert_eq!(codes(&rtx5070ti(), &basalt_pack()), [Code::EngineChoiceBasalt]);
         assert_eq!(codes(&amd("AMD Radeon RX 9070 XT"), &gguf("qwen4exp")), [Code::EngineChoiceStrataAmd, Code::EngineChoicePolystrataAmd, Code::EngineChoiceFallback]);
-        assert_eq!(codes(&intel("Intel(R) Arc(TM) B580 Graphics"), &gguf("qwen4exp")), [Code::EngineChoiceStrataIntel, Code::EngineChoiceFallback]);
+        assert_eq!(codes(&intel("Intel Arc Pro B70 Graphics"), &gguf("qwen4exp")), [Code::EngineChoiceStrataIntel, Code::EngineChoiceFallback]);
         assert_eq!(codes(&nv("Tesla P40", Some((6, 1))), &gguf("qwen4exp")), [Code::EngineChoiceStrataCuda12, Code::EngineChoiceNoPackage, Code::EngineChoiceFallback]);
         // the no-package row names the engine it is about
         let o = engine_order(&nv("Tesla P40", Some((6, 1))), &gguf("qwen4exp"), &all_work);
@@ -532,6 +542,6 @@ mod tests {
         let hw = HardwareFacts { gpus: vec![g], ..rtx5070ti() };
         assert!(!is_blackwell(&hw), "a capability nobody could read is not 12.x");
         assert_eq!(HwClass::of(&hw), HwClass::Nvidia(NvidiaGen::Unknown));
-        assert_eq!(order(&hw, &gguf("qwen4exp")), ["polystrata", "strata", "llama_cpp"]);
+        assert_eq!(order(&hw, &gguf("qwen4exp")), ["llama_cpp", "polystrata", "strata"]);
     }
 }

@@ -613,18 +613,36 @@ pub struct Gate {
 }
 
 impl Gate {
+    fn candidates(&self, hw: &HardwareFacts, preferred: Backend) -> Vec<Backend> {
+        match preferred {
+            // Strata's CUDA 13 archive omits sm_80, while its CUDA 12 archive includes it.
+            Backend::Cuda13 if self.engine == "Strata" && hw.primary_gpu().and_then(|g| g.compute_capability) == Some((8, 0)) => vec![Backend::Cuda12],
+            Backend::Cuda13 => vec![Backend::Cuda13, Backend::Cuda12],
+            // Strix Halo (gfx1151) also appears in Strata's Windows RDNA 3 archive.
+            Backend::HipIgpu => vec![Backend::HipIgpu, Backend::HipRdna3],
+            other => vec![other],
+        }
+    }
+
     /// The variant this PC would install, when the engine has a Windows package for its card.
     pub fn package(&self, hw: &HardwareFacts) -> Option<Backend> {
-        let preferred = hwclass::needed(hw).backend()?;
-        let mut candidates = vec![preferred];
-        if preferred == Backend::Cuda13 && self.packages.iter().any(|(p, _)| *p == Backend::Cuda12) {
-            candidates.push(Backend::Cuda12);
+        if !self.cards.is_empty() && !self.cards.contains(&HwClass::of(hw)) {
+            return None;
         }
-        candidates.into_iter().find(|b| {
-            self.packages.iter().find(|(p, _)| p == b).is_some_and(|(_, min)| match min {
-                Some((major, minor)) => hw.primary_gpu().and_then(|g| g.driver_at_least(*major, *minor)) != Some(false),
-                None => true,
-            })
+        let preferred = hwclass::needed(hw).backend()?;
+        self.candidates(hw, preferred).into_iter().find(|&b| self.driver_matches(hw, b))
+    }
+
+    pub(crate) fn supports_package(&self, hw: &HardwareFacts, backend: Backend) -> bool {
+        hwclass::needed(hw).backend().is_some_and(|preferred| {
+            self.candidates(hw, preferred).contains(&backend) && self.driver_matches(hw, backend)
+        })
+    }
+
+    fn driver_matches(&self, hw: &HardwareFacts, backend: Backend) -> bool {
+        self.packages.iter().find(|(p, _)| *p == backend).is_some_and(|(_, min)| match min {
+            Some((major, minor)) => hw.primary_gpu().and_then(|g| g.driver_at_least(*major, *minor)) == Some(true),
+            None => true,
         })
     }
 
@@ -667,16 +685,13 @@ impl Gate {
             }
             Needed::Unknown(dunno) => {
                 why.push(format!("{} is listed, but Plinth cannot pick its package: {dunno}.", self.engine));
-                warnings.push("Choose this engine only if you know which AMD package your card needs.".into());
+                warnings.push("Choose an existing build only if it matches this card's hardware target.".into());
                 return (SupportLevel::Limited, why, warnings);
             }
             Needed::One(preferred) => {
                 // The package this card needs first, then the CUDA 12 one as the fallback for an NVIDIA card whose driver is
                 // too old for CUDA 13 (Pascal and Volta already need CUDA 12, so only a CUDA 13 card is retried).
-                let mut candidates = vec![preferred];
-                if preferred == Backend::Cuda13 && self.packages.iter().any(|(p, _)| *p == Backend::Cuda12) {
-                    candidates.push(Backend::Cuda12);
-                }
+                let candidates = self.candidates(hw, preferred);
                 let shipped: Vec<(Backend, Option<(u32, u32)>)> =
                     candidates.iter().filter_map(|b| self.packages.iter().find(|(p, _)| p == b).copied()).collect();
                 if shipped.is_empty() {
@@ -714,7 +729,7 @@ impl Gate {
                         }
                         None => {
                             why.push("The NVIDIA driver version could not be read, so this CUDA package cannot be confirmed.".into());
-                            return (SupportLevel::Unsupported, why, warnings);
+                            return (SupportLevel::Limited, why, warnings);
                         }
                     }
                 }
@@ -748,7 +763,7 @@ fn class_label(class: HwClass) -> String {
             AmdFamily::Unknown => "family unknown",
         }),
         HwClass::Intel(k) => match k {
-            IntelKind::Arc => "an Intel Arc card".to_string(),
+            IntelKind::Arc | IntelKind::ArcG31 => "an Intel Arc card".to_string(),
             IntelKind::Integrated => "an integrated Intel GPU".to_string(),
         },
         HwClass::Cpu => "no graphics card".to_string(),
@@ -914,7 +929,8 @@ mod tests {
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,
         };
-        assert_eq!(STRATA.check(&no_driver).0, SupportLevel::Unsupported);
+        assert_eq!(STRATA.check(&no_driver).0, SupportLevel::Limited);
+        assert_eq!(STRATA.package(&no_driver), None);
         // the CUDA 12 floor is 576.02, and 576.00 is not 576.02
         assert_eq!(STRATA.check(&nv("Tesla P40", 24_576, (6, 1), "576.00")).0, SupportLevel::Unsupported);
         assert_eq!(STRATA.check(&nv("Tesla P40", 24_576, (6, 1), "576.02")).0, SupportLevel::Works);
@@ -940,7 +956,10 @@ mod tests {
         assert_eq!(STRATA.package(&amd("AMD Radeon RX 7900 XTX")), Some(Backend::HipRdna3));
         assert_eq!(POLY.package(&amd("AMD Radeon RX 6800 XT")), Some(Backend::HipRdna2));
         assert_eq!(POLY.package(&amd("AMD Radeon RX 5700 XT")), Some(Backend::HipRdna1));
-        assert_eq!(POLY.package(&amd("AMD Radeon(TM) 780M Graphics")), Some(Backend::HipIgpu));
+        assert_eq!(POLY.package(&amd("AMD Radeon(TM) 780M Graphics")), None);
+        assert_eq!(POLY.package(&amd("AMD Radeon 8060S Graphics")), Some(Backend::HipIgpu));
+        assert_eq!(STRATA.package(&amd("AMD Radeon 8060S Graphics")), Some(Backend::HipRdna3));
+        assert_eq!(STRATA.package(&nv("A100", 40_000, (8, 0), "621.40")), Some(Backend::Cuda12));
         // Strata ships no RDNA 1 package: listed with the reason, not hidden and not refused as impossible
         assert_eq!(STRATA.package(&amd("AMD Radeon RX 5700 XT")), None);
         assert_eq!(STRATA.check(&amd("AMD Radeon RX 5700 XT")).0, SupportLevel::Limited);
@@ -952,11 +971,13 @@ mod tests {
 
     #[test]
     fn an_intel_arc_gets_the_sycl_package_and_nothing_runs_on_the_processor() {
-        let arc = HardwareFacts {
+        let mut arc = HardwareFacts {
             gpus: vec![GpuFacts { name: "Intel(R) Arc(TM) B580 Graphics".into(), vendor: GpuVendor::Intel, vram_total_mib: 12_288, vram_free_mib: None, compute_capability: None, driver_version: None }],
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,
         };
+        assert_eq!(STRATA.package(&arc), None);
+        arc.gpus[0].name = "Intel Arc Pro B70 Graphics".into();
         assert_eq!(STRATA.package(&arc), Some(Backend::Sycl));
         assert_eq!(STRATA.check(&arc).0, SupportLevel::Works);
         assert_eq!(POLY.package(&arc), None);

@@ -390,7 +390,7 @@ pub fn judge_llama_cpp(arch: &str, plan: Option<&Plan>, file_sha256: Option<&str
     mk(verdict, verified, reasons)
 }
 
-/// Strata, PolyStrata and Basalt: only the files they were verified on, and only with an NVIDIA GPU.
+/// File-level evidence for the specialists. The engine adapter checks the available package for the actual device.
 pub fn judge_qwen_engines(engine: EngineId, arch: &str, file_sha256: Option<&str>, hw: &Hardware) -> EngineCompat {
     let entry = file_sha256.and_then(|s| verified().lookup(engine, s));
     let mk = |verdict: Verdict, verified: bool, experimental: bool, reasons: Vec<String>| EngineCompat {
@@ -401,6 +401,10 @@ pub fn judge_qwen_engines(engine: EngineId, arch: &str, file_sha256: Option<&str
         reasons,
         engine_build: entry.map(|(e, _)| e.build.clone()),
     };
+    if engine == EngineId::Basalt && hw.compute_capability.is_some_and(|(major, _)| major != 12) {
+        let why = "Basalt's Windows build requires an NVIDIA Blackwell GPU.".to_string();
+        return mk(Verdict::Unsupported { cause: Cause::Hardware, reason: why.clone() }, entry.is_some(), false, vec![why]);
+    }
     let Some((e, matched)) = entry else {
         let why = format!(
             "{} has only been verified with the Qwen4-35B-A3B files from SC117, on one NVIDIA PC. This file ('{arch}') is not one of them; Plinth offers the engine anyway and the engine decides.",
@@ -408,19 +412,18 @@ pub fn judge_qwen_engines(engine: EngineId, arch: &str, file_sha256: Option<&str
         );
         return mk(Verdict::Runnable, false, false, vec![why]);
     };
-    if hw.compute_capability.is_none() {
-        let why = format!("{} needs an NVIDIA GPU with CUDA.", engine.label());
-        return mk(Verdict::Unsupported { cause: Cause::Hardware, reason: why.clone() }, true, false, vec![why]);
-    }
     let mut reasons = vec![match matched {
         VerifiedMatch::Exact => format!("Verified: {} ran this exact file. Evidence: {}.", engine.label(), e.evidence),
         VerifiedMatch::MtpUpdated => format!(
-            "Verified: {} ran this file's trunk (layers 0 to 39) end to end. The file itself was re-uploaded on 2026-12-07 with new MTP weights, so only its draft block (blk.40) differs from the one in that run. Evidence: {}.",
+            "Verified trunk: {} ran layers 0 to 39 end to end. The file re-uploaded on 2026-12-07 keeps those layers byte-identical. Its replacement MTP weights (blk.40) are outside that run's coverage. Evidence: {}.",
             engine.label(),
             e.evidence
         ),
     }];
     reasons.push(verified().hardware_note.clone());
+    if hw.compute_capability.is_none() {
+        reasons.push("This result describes the file. The engine checks whether a Windows package matches the card at start.".into());
+    }
     mk(Verdict::Runnable, true, false, reasons)
 }
 
@@ -584,8 +587,10 @@ mod tests {
         let pack = "38360e9a979b538e88f13b9225b635a2db817d5f8a2db7a6fbdb3d6922cb4e3b";
         assert!(judge_qwen_engines(EngineId::Strata, "qwen4exp", Some(pack), &hw).verified);
         assert!(!judge_qwen_engines(EngineId::PolyStrata, "qwen4exp", Some(pack), &hw).verified);
-        // needs NVIDIA
         let r = judge_qwen_engines(EngineId::Strata, "qwen4exp", Some(sha), &Hardware::new(16.0, 32.0));
+        assert_eq!(r.verdict, Verdict::Runnable, "file evidence is independent of CUDA detection");
+        hw.compute_capability = Some((8, 9));
+        let r = judge_qwen_engines(EngineId::Basalt, "qwen4exp", Some(sha), &hw);
         assert!(matches!(r.verdict, Verdict::Unsupported { cause: Cause::Hardware, .. }));
     }
 

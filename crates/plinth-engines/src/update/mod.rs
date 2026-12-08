@@ -628,7 +628,7 @@ pub fn asset_matches_backend(engine: EngineId, backend: Backend, name: &str) -> 
         Backend::HipRdna3 => "-hip-rdna3.tar.gz",
         Backend::HipRdna4 => "-hip-rx9070.tar.gz",
         Backend::Sycl => "-sycl.tar.gz",
-        _ => return false,
+        _ => "",
     };
     let poly = match backend {
         Backend::Cuda13 => "strata-poly-windows-x64-",
@@ -637,10 +637,10 @@ pub fn asset_matches_backend(engine: EngineId, backend: Backend, name: &str) -> 
         Backend::HipRdna3 => "-hip-rdna3-",
         Backend::HipRdna4 => "-hip-rdna4-",
         Backend::HipIgpu => "-hip-igpu-",
-        _ => return false,
+        _ => "",
     };
     match engine {
-        EngineId::Strata => name.starts_with("strata-q4-lite-") && name.contains("-windows-x86_64") && name.ends_with(strata),
+        EngineId::Strata => !strata.is_empty() && name.starts_with("strata-q4-lite-") && name.contains("-windows-x86_64") && name.ends_with(strata),
         EngineId::Polystrata => {
             if !(name.starts_with("strata-poly-windows-x64-") && name.ends_with(".zip")) {
                 return false;
@@ -648,7 +648,7 @@ pub fn asset_matches_backend(engine: EngineId, backend: Backend, name: &str) -> 
             if backend == Backend::Cuda13 {
                 !name.contains("-hip-")
             } else {
-                name.contains(poly)
+                !poly.is_empty() && name.contains(poly)
             }
         }
         _ => false,

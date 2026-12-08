@@ -223,8 +223,9 @@ pub async fn engine_install_plan(app: A<'_>, req: EngineReq) -> R<Value> {
     let root = app.library_root().await;
     let hw = app.hardware().await;
     let free = hw::free_bytes_for(&hw, &root);
+    let facts = hw::engine_facts(&hw);
     let a = app.inner().clone();
-    tokio::task::spawn_blocking(move || super::qeng::install_plan_blocking(&a, &root, id, free))
+    tokio::task::spawn_blocking(move || super::qeng::install_plan_blocking(&a, &root, id, &facts, free))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|u| u.plain())
@@ -239,19 +240,22 @@ pub async fn engine_install(handle: AppHandle, app: A<'_>, req: EngineReq) -> R<
         let root = app.library_root().await;
         let hw = app.hardware().await;
         let free = hw::free_bytes_for(&hw, &root);
+        let facts = hw::engine_facts(&hw);
+        let planning_facts = facts.clone();
         let (a, r2) = (app.clone(), root.clone());
-        let plan = tokio::task::spawn_blocking(move || super::qeng::install_plan_blocking(&a, &r2, id, free))
+        let plan = tokio::task::spawn_blocking(move || super::qeng::install_plan_blocking(&a, &r2, id, &planning_facts, free))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|u| u.plain())?;
         super::guard::check_run(&plan, req.confirm).map_err(|u| u.plain())?;
+        let approved_bytes = plan["download_bytes"].as_u64().unwrap_or(0);
         let task = app.next_id("engine");
         let ctl = Arc::new(super::state::TaskCtl::default());
         app.tasks.lock().unwrap().insert(task.clone(), ctl.clone());
         let t = task.clone();
         tauri::async_runtime::spawn(async move {
             let _done = DoneOnDrop(ctl.clone());
-            super::qeng::install_run(app, handle, t, root, id, ctl).await;
+            super::qeng::install_run(app, handle, t, root, id, facts, approved_bytes, ctl).await;
         });
         return Ok(task);
     }

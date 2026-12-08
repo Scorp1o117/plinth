@@ -179,8 +179,8 @@ fn release_of(b: &InstalledBuild) -> Option<String> {
         return Some(r.release_tag);
     }
     match b.build.engine {
-        EngineId::Strata => release_of_url(assets::STRATA_ENGINE_CUDA13.url),
-        EngineId::Polystrata => release_of_url(assets::POLY_ENGINE.url),
+        EngineId::Strata => assets::strata_package(b.build.backend).and_then(|p| release_of_url(p.asset.url)),
+        EngineId::Polystrata => assets::poly_package(b.build.backend).and_then(|p| release_of_url(p.asset.url)),
         EngineId::Basalt if b.build.version == assets::BASALT_RELEASE_VERSION => Some(assets::BASALT_RELEASE_VERSION.into()),
         _ => None,
     }
@@ -267,7 +267,7 @@ impl Updater {
         let feed: Value = serde_json::from_str(feed_text).map_err(|e| Error::Unsupported(format!("The Strata feed could not be read: {e}")))?;
         let find = |what: &str, pkgs: Option<&Vec<Value>>, want: &dyn Fn(&Value) -> bool| -> Result<Value> {
             pkgs.and_then(|v| v.iter().find(|p| want(p)).cloned())
-                .ok_or_else(|| Error::Unsupported(format!("The Strata feed lists no {what} for Windows with an NVIDIA card, so there is no update for this PC.")))
+                .ok_or_else(|| Error::Unsupported(format!("The Strata feed lists no {what} for the Windows {} build.", backend.label())))
         };
         let s = |p: &Value, k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let engine_pkg = find(
@@ -285,11 +285,15 @@ impl Updater {
             if !plinth_core::hash::is_valid_sha256(&sha) || size == 0 || name.is_empty() {
                 return Err(Error::Unsupported(format!("The Strata feed has an incomplete entry for {name:?}.")));
             }
-            let asset = rel
-                .assets
-                .iter()
-                .find(|a| a.name == name)
-                .ok_or_else(|| Error::Unsupported(format!("The Strata feed names {name}, but release {} does not carry that file.", rel.tag_name)))?;
+            let Some(asset) = rel.assets.iter().find(|a| a.name == name) else {
+                // The Windows SYCL entry in the new feed is still the previously published, pinned archive.
+                let pin = assets::STRATA_ENGINE_SYCL;
+                if backend == Backend::Sycl && name == pin.name && size == pin.size && sha == pin.sha256 && s(pkg, "url") == pin.url {
+                    files.push(TargetFile { name, url: pin.url.into(), size, sha256: Some(sha), trust: ChecksumTrust::Pinned });
+                    continue;
+                }
+                return Err(Error::Unsupported(format!("The Strata feed names {name}, but release {} does not carry that file.", rel.tag_name)));
+            };
             if asset.sha256().is_some_and(|d| d != sha) || (asset.size != 0 && asset.size != size) {
                 return Err(Error::Unsupported(format!("The Strata feed and GitHub disagree about {name} (checksum or size), so nothing was offered.")));
             }
@@ -314,7 +318,7 @@ impl Updater {
             published_at: rel.published_at.clone(),
             notes: rel.body.clone(),
             files,
-            backend: Backend::Cuda13,
+            backend,
             other_gpus: other_gpus_note(EngineId::Strata),
             metadata_via: f.via.clone(),
             origin: f.origin,
@@ -964,11 +968,11 @@ impl Updater {
                 "The downloaded Strata engine folder does not match its own engine-component.json (size or SHA-256 of an executable); it was not installed.",
             )
         })?;
-        if info.version != t.version {
+        if info.version != t.version || info.backend != t.backend {
             return Err(OFail::new(
                 "unpack",
-                Coded::new(Code::UpdateUnpackFailed).with("name", ename.clone()).with("detail", format!("it is version {}, not {}", info.version, t.version)),
-                format!("The Strata engine package says it is version {}, not the {} the release lists; it was not installed.", info.version, t.version),
+                Coded::new(Code::UpdateUnpackFailed).with("name", ename.clone()).with("detail", format!("expected {} {}, found {} {}", t.version, t.backend.label(), info.version, info.backend.label())),
+                format!("The Strata release lists {} {}, but its archive declares {} {}.", t.version, t.backend.label(), info.version, info.backend.label()),
             ));
         }
         let rel = |p: &Path| p.strip_prefix(self.lib.root()).map(Path::to_path_buf).unwrap_or_else(|_| p.to_path_buf());
@@ -1704,6 +1708,39 @@ mod tests {
         // a feed read through a mirror is only as good as the mirror
         let m = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched("https://mirror.example/https://api.github.com"), &strata_feed_text(), Backend::Cuda13).unwrap();
         assert_eq!(m.checksum_trust(), ChecksumTrust::MirrorOnly);
+    }
+
+    #[test]
+    fn strata_updates_keep_the_installed_backend() {
+        let (_t, u) = strata_updater();
+        let release = strata_release("v0.2.28", ENGINE_SHA);
+        let meta = fetched(github::DEFAULT_API);
+        let t = u.strata_from(&release, &meta, &strata_feed_text(), Backend::Cuda12).unwrap();
+        assert_eq!(t.backend, Backend::Cuda12);
+        assert!(t.files[0].name.ends_with("-cuda-cuda12.tar.gz"));
+
+        let mut feed: Value = serde_json::from_str(&strata_feed_text()).unwrap();
+        let p = assets::STRATA_ENGINE_SYCL;
+        feed["shape_engines"]["packages"].as_array_mut().unwrap().push(serde_json::json!({
+            "shape": "q4_lite", "platform": "windows-x86_64", "version": "0.1.74", "url": p.url, "size": p.size, "sha256": p.sha256
+        }));
+        let t = u.strata_from(&release, &meta, &feed.to_string(), Backend::Sycl).unwrap();
+        assert_eq!(t.backend, Backend::Sycl);
+        assert_eq!(t.files[0].trust, ChecksumTrust::Pinned);
+        assert_eq!(t.files[0].url, p.url);
+    }
+
+    #[test]
+    fn update_archive_names_match_each_engines_own_backend_list() {
+        use crate::update::asset_matches_backend;
+        for p in assets::POLY_PACKAGES {
+            assert!(asset_matches_backend(EngineId::Polystrata, p.backend, p.asset.name), "{:?}", p.backend);
+            assert!(!asset_matches_backend(EngineId::Strata, p.backend, p.asset.name));
+        }
+        for p in assets::STRATA_PACKAGES {
+            assert!(asset_matches_backend(EngineId::Strata, p.backend, p.asset.name), "{:?}", p.backend);
+            assert!(!asset_matches_backend(EngineId::Polystrata, p.backend, p.asset.name));
+        }
     }
 
     #[test]

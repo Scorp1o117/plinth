@@ -33,7 +33,7 @@ use crate::types::*;
 /// Wording of the scope sentence in `probe_support`.
 const WHAT: &str = "the Compact pack or the UD-Q4_K_XL GGUF files";
 
-const GATE: Gate = Gate {
+pub(crate) const GATE: Gate = Gate {
     engine: "Strata",
     // Every Windows package Strata v0.2.28 ships for the q4_lite (Qwen4) shape. The driver floors are the feed's own
     // `min_driver` values; the HIP and SYCL packages need a driver, not a CUDA version.
@@ -430,6 +430,24 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Pat
 pub(crate) struct EngineFolder {
     pub(crate) version: String,
     pub(crate) commit: Option<String>,
+    pub(crate) backend: Backend,
+}
+
+fn component_backend(comp: &Value, build: &Value) -> Option<Backend> {
+    let get = |key: &str| comp[key].as_str().or_else(|| build[key].as_str());
+    let archs = comp["archs"].as_array().or_else(|| build["archs"].as_array());
+    match get("backend") {
+        Some("cuda12") => Some(Backend::Cuda12),
+        Some("cuda13") => Some(Backend::Cuda13),
+        Some("cuda") | None => {
+            let cuda12 = get("variant") == Some("cuda12") || get("cuda").is_some_and(|v| v.starts_with("12"))
+                || archs.is_some_and(|a| a.iter().any(|v| matches!(v.as_str(), Some("sm_60" | "sm_61" | "sm_70"))));
+            Some(if cuda12 { Backend::Cuda12 } else { Backend::Cuda13 })
+        }
+        Some("hip") => archs?.iter().filter_map(Value::as_str).find_map(Backend::hip_of_gfx),
+        Some("sycl") => Some(Backend::Sycl),
+        _ => None,
+    }
 }
 
 /// Recognises the Strata engine folder: both executables present and equal to the hashes the
@@ -453,6 +471,7 @@ pub(crate) fn detect_engine(dir: &Path) -> Option<EngineFolder> {
     Some(EngineFolder {
         version: comp.get("version")?.as_str()?.to_string(),
         commit: build.get("commit").and_then(Value::as_str).map(str::to_string),
+        backend: component_backend(&comp, &build)?,
     })
 }
 
@@ -510,7 +529,7 @@ impl EngineAdapter for StrataAdapter {
                 out.push(FoundBuild {
                     engine: EngineId::Strata,
                     version: info.version,
-                    backend: Backend::Cuda13,
+                    backend: info.backend,
                     root: dir.to_path_buf(),
                     server_exe: exe.clone(),
                     commit: info.commit,
@@ -559,7 +578,7 @@ impl EngineAdapter for StrataAdapter {
             }
         }
         let meta = BuildMeta {
-            build: BuildRef { engine: EngineId::Strata, version: found.version.clone(), backend: Backend::Cuda13 },
+            build: BuildRef { engine: EngineId::Strata, version: found.version.clone(), backend: found.backend },
             commit: found.commit.clone(),
             server_exe_rel: PathBuf::from("strata-q4-lite.exe"),
             linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
@@ -754,7 +773,7 @@ impl EngineAdapter for StrataAdapter {
 
     fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
         // the card the memory estimate reads (see `HardwareFacts::launch_gpu_index`)
-        let device = hw.launch_gpu_index().unwrap_or(0);
+        let device = prepared.build.build.backend.gpu_vendor().and_then(|vendor| hw.launch_vendor_index(vendor)).unwrap_or(0);
         let env = PyEnv::from_build(&prepared.build).expect("checked in plan");
         let t = control::EngineTuning::for_engine(EngineId::Strata, &prepared.options, hw);
         let ctx = control::engine_context(preset.id, &prepared.options, &prepared.model, hw, &t);

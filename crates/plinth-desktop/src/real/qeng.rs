@@ -107,22 +107,14 @@ fn level(l: SupportLevel) -> &'static str {
     }
 }
 
-fn build_version(id: EngineId) -> &'static str {
-    match id {
-        EngineId::Strata => strata::ENGINE_VERSION,
-        EngineId::Polystrata => polystrata::ENGINE_VERSION,
-        _ => basalt::VERSION,
-    }
-}
-
 /// One engine row for `engine_list`. Reads the library and the hardware facts only; nothing is scanned or downloaded.
 pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Value {
     let (role, name) = ("specialist", label(id));
     let Ok(a) = make(app, root, id) else { return json!({ "id": id.as_str(), "name": name, "role": role, "installed": false, "note": Value::Null, "size_mb": 0 }) };
     let sup = a.probe_support(facts);
-    let installed = a.installed();
+    let installed = installed_for(a.as_ref(), facts);
     let lib = EngLibrary::new(root);
-    let plan = install::plan_install(&lib, id).ok();
+    let plan = install::plan_install_for(&lib, id, facts).ok();
     let missing: u64 = plan.as_ref().map(|p| p.download_bytes()).unwrap_or(0);
     let note = match id {
         EngineId::Strata => m(Code::EngineNoteStrata),
@@ -215,13 +207,17 @@ pub fn resolve_model_for_approval(root: &Path, model: &ModelFiles, sink: &dyn pl
     plinth_engines::qwen4::resolve_content(&EngLibrary::new(root), model, sink).map_err(|e| errors::from_engines(&e))
 }
 
-fn existing_builds(a: &dyn EngineAdapter, root: &Path) -> Vec<FoundBuild> {
-    a.discover_existing().into_iter().filter(|f| !f.root.starts_with(root)).collect()
+fn installed_for(a: &dyn EngineAdapter, facts: &HardwareFacts) -> Vec<InstalledBuild> {
+    let wanted = a.recommend_build(facts);
+    a.installed().into_iter().filter(|b| wanted.is_none() || install::compatible_package(a.id(), facts, b.build.backend)).collect()
 }
 
-/// Free RAM PolyStrata needs before it starts: it maps the 11.5 GB PLE table into memory, so about 12 GB must be free
-/// (the owner's figure; the machine's 6 GB floor for test runs is separate). Strata and Basalt have no such figure here.
-/// The engine host enforces the same floor on every start; this copy only drives the friendlier pre-check in the UI.
+fn existing_builds(a: &dyn EngineAdapter, root: &Path, facts: &HardwareFacts) -> Vec<FoundBuild> {
+    let wanted = a.recommend_build(facts);
+    a.discover_existing().into_iter().filter(|f| !f.root.starts_with(root) && (wanted.is_none() || install::compatible_package(a.id(), facts, f.backend))).collect()
+}
+
+/// Threshold for PolyStrata's RAM advisory. The 11.5 GB PLE table can page from disk when RAM is scarce.
 pub use plinth_engines::POLYSTRATA_FREE_RAM_BYTES;
 
 pub fn ram_need(id: EngineId) -> Option<u64> {
@@ -310,9 +306,9 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         }
         (None, false) => Value::Null,
     };
-    let ip = install::plan_install(&lib, id).map_err(|e| errors::from_engines(&e))?;
-    let installed = a.installed();
-    let found = if installed.is_empty() { existing_builds(a.as_ref(), root) } else { vec![] };
+    let ip = install::plan_install_for(&lib, id, facts).map_err(|e| errors::from_engines(&e))?;
+    let installed = installed_for(a.as_ref(), facts);
+    let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
     let linkable = !found.is_empty();
     let install_bytes = if installed.is_empty() && !linkable { ip.download_bytes() } else { 0 };
     let mut steps: Vec<Value> = vec![];
@@ -332,7 +328,7 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
     // the identity of the model's files, whether or not an engine is installed: the approval is of the files, not of a build
     let inputs = identity_now(&lib, &model)?;
     if !installed.is_empty() {
-        let plan: PrepPlan = a.plan(&model, &LaunchOptions::default()).map_err(|e| errors::from_engines(&e))?;
+        let plan: PrepPlan = a.plan_for_hardware(&model, &LaunchOptions::default(), facts).map_err(|e| errors::from_engines(&e))?;
         steps = plan.steps.iter().map(|s| json!(s)).collect();
         warnings.extend(plan.warnings.iter().filter(|w| !sup.warnings.contains(w)).map(|w| json!(w)));
         exact = plan.derived.as_ref().is_none_or(|d| d.state == "ready" || d.write_exact);
@@ -376,7 +372,7 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         "engine": id.as_str(), "engine_name": label(id), "needs_convert": needs_prepare,
         "support": { "level": level(sup.level), "reasons": sup.reasons },
         "engine_install": {
-            "needed": installed.is_empty(), "label": if let Some(b) = installed.first() { format!("{} {}", label(id), b.build.version) } else { format!("{} {}", label(id), build_version(id)) },
+            "needed": installed.is_empty(), "label": installed.first().map(|b| b.build.clone()).or_else(|| a.recommend_build(facts)).map(|b| format!("{} {} · {}", label(id), b.version, b.backend.label())).unwrap_or_else(|| label(id).to_string()),
             "size_mb": install_bytes / 1_000_000, "link_existing": found.first().map(|f| f.root.to_string_lossy().into_owned()),
             "parts": ip.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|x| x.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>(),
             "note": ip.note,
@@ -416,12 +412,12 @@ fn pct_of(e: &ProgressEvent) -> f64 {
 }
 
 /// Make sure a build is in the library: already there, hardlinked from an existing one, or downloaded (pinned and hash-checked).
-fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, sink: &dyn Progress) -> Result<InstalledBuild, plinth_engines::Error> {
+fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, facts: &HardwareFacts, approved_bytes: u64, sink: &dyn Progress) -> Result<InstalledBuild, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-    if let Some(b) = a.installed().into_iter().next() {
+    if let Some(b) = installed_for(a.as_ref(), facts).into_iter().next() {
         return Ok(b);
     }
-    if let Some(f) = existing_builds(a.as_ref(), root).into_iter().next() {
+    if let Some(f) = existing_builds(a.as_ref(), root, facts).into_iter().next() {
         app.log(h, "info", "engines", format!("Found {} {} on this PC ({}); linking it instead of downloading", label(id), f.version, f.root.display()));
         match a.import(&f, sink) {
             Ok(b) => return Ok(b),
@@ -429,7 +425,7 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, si
             Err(e) => {
                 // The folder cannot be linked as it is (for example the engine part without its Python part). Fall back to the
                 // pinned download, but only when that is small enough not to need the user's confirmation.
-                let dl = install::plan_install(&EngLibrary::new(root), id).map(|p| p.download_bytes()).unwrap_or(u64::MAX);
+                let dl = install::plan_install_for(&EngLibrary::new(root), id, facts).map(|p| p.download_bytes()).unwrap_or(u64::MAX);
                 if dl > guard::CONFIRM_DOWNLOAD_BYTES {
                     return Err(e);
                 }
@@ -437,8 +433,13 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, si
             }
         }
     }
+    let build = a.recommend_build(facts).ok_or_else(|| plinth_engines::Error::Unsupported(a.probe_support(facts).reasons.join(" ")))?;
+    let bytes = install::plan_install_for(&EngLibrary::new(root), id, facts)?.download_bytes();
+    if bytes > approved_bytes.max(guard::CONFIRM_DOWNLOAD_BYTES) {
+        return Err(plinth_engines::Error::Unsupported(format!("{} now needs a {} download ({bytes} bytes). Reopen the install plan and confirm the current package.", id.label(), build.backend.label())));
+    }
     app.log(h, "info", "engines", format!("Downloading and installing {} (pinned version, every file hash-checked)", label(id)));
-    a.install(&BuildRef { engine: id, version: build_version(id).into(), backend: Backend::Cuda13 }, sink)
+    a.install(&build, sink)
 }
 
 /// Watches what the run writes. Past the room the library has left under `PLINTH_MAX_NEW_BYTES` it cancels the task and says
@@ -489,6 +490,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     ev(&h, &task, "check", "running", json!({ "message": m(Code::PrepChecking) }));
     let hw = app.refresh_hardware().await;
     let facts = engine_facts(&hw);
+    let confirmed_download = plan.json["confirm"]["download_bytes"].as_u64().unwrap_or(0);
     let confirmed_write = plan.json["confirm"]["write_bytes"].as_u64().unwrap_or(0);
     let write_cap = approved_write_cap(&plan.json);
     let _watch = spawn_watchdog(root.clone(), ctl.clone());
@@ -519,6 +521,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     ev(&h, &task, "download", "running", json!({ "message": mp(Code::QengChecking, &[("name", json!(name))]), "pct": 0.0 }));
     let ins = {
         let (a2, h2, r2, t2, c2) = (app.clone(), h.clone(), root.clone(), task.clone(), ctl.clone());
+        let facts = facts.clone();
         tokio::task::spawn_blocking(move || {
             let (h3, t3) = (h2.clone(), t2.clone());
             let sink = Sink {
@@ -527,7 +530,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
                     ev(&h3, &t3, "download", "running", json!({ "message": mp(Code::QengInstalling, &[("name", json!(name)), ("detail", json!(e.message.clone().unwrap_or_else(|| e.task.clone())))]), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
                 },
             };
-            ensure_installed(&a2, &h2, &r2, id, &sink)
+            ensure_installed(&a2, &h2, &r2, id, &facts, confirmed_download, &sink)
         })
         .await
     };
@@ -606,7 +609,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
                 ev(&h2, &t2, "convert", "running", json!({ "message": e.message.clone().unwrap_or_else(|| e.task.clone()), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
             },
         };
-        prepare_step(&a2, &r2, id, &m2, &approved2, write_cap, &sink)
+        prepare_step(&a2, &r2, id, &m2, &facts, &approved2, write_cap, &sink)
     })
     .await;
     match res {
@@ -659,13 +662,14 @@ pub(crate) fn prepare_step(
     root: &Path,
     id: EngineId,
     model_path: &Path,
+    facts: &HardwareFacts,
     approved: &plinth_engines::types::InputIdentity,
     write_cap: u64,
     sink: &dyn Progress,
 ) -> Result<bool, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let model = model_files(model_path).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-    let plan = a.plan(&model, &LaunchOptions::default())?;
+    let plan = a.plan_for_hardware(&model, &LaunchOptions::default(), facts)?;
     // The files must be the ones the user approved, by content. A file Plinth holds no digest for (it changed since it was read) is
     // read once (the sink shows the file and its size), and its digest is then compared with the approved one. The plan is not used
     // before that.
@@ -693,12 +697,12 @@ fn end_cancelled(app: &Arc<App>, h: &AppHandle, root: &Path, task: &str, step: &
 }
 
 /// The plan for installing only the engine (the "install engine" button). Blocking.
-pub fn install_plan_blocking(app: &App, root: &Path, id: EngineId, free: Option<u64>) -> Result<Value, UiErr> {
+pub fn install_plan_blocking(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>) -> Result<Value, UiErr> {
     let a = make(app, root, id)?;
     let lib = EngLibrary::new(root);
-    let ip = install::plan_install(&lib, id).map_err(|e| errors::from_engines(&e))?;
-    let installed = a.installed();
-    let found = if installed.is_empty() { existing_builds(a.as_ref(), root) } else { vec![] };
+    let ip = install::plan_install_for(&lib, id, facts).map_err(|e| errors::from_engines(&e))?;
+    let installed = installed_for(a.as_ref(), facts);
+    let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
     let dl = if installed.is_empty() && found.is_empty() { ip.download_bytes() } else { 0 };
     let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
     Ok(json!({
@@ -726,7 +730,7 @@ fn eev_err(h: &AppHandle, task: &str, u: &UiErr) {
 }
 
 /// The engine install task behind the `engine_install` command for the three Qwen4 engines.
-pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBuf, id: EngineId, ctl: Arc<TaskCtl>) {
+pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBuf, id: EngineId, facts: HardwareFacts, approved_bytes: u64, ctl: Arc<TaskCtl>) {
     let name = label(id);
     let _watch = spawn_watchdog(root.clone(), ctl.clone());
     eev(&h, &task, "running", json!({ "message": mp(Code::QengChecking, &[("name", json!(name))]), "pct": 0.0 }));
@@ -740,7 +744,7 @@ pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBu
                     eev(&h3, &t3, "running", json!({ "message": mp(Code::QengInstalling, &[("name", json!(name)), ("detail", json!(e.message.clone().unwrap_or_else(|| e.task.clone())))]), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
                 },
             };
-            ensure_installed(&a2, &h2, &r2, id, &sink)
+            ensure_installed(&a2, &h2, &r2, id, &facts, approved_bytes, &sink)
         })
         .await
     };
@@ -769,13 +773,13 @@ pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBu
 }
 /// Before a start: the converted files must already be there. A start never begins a conversion by itself.
 /// `Ok` holds the model-scope warnings to show at the start; the engine decides whether it can run the model.
-pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path) -> Result<Vec<String>, UiErr> {
+pub fn ready_or_explain(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts) -> Result<Vec<String>, UiErr> {
     let a = make(app, root, id)?;
     let model = model_files(model_path)?;
     if a.installed().is_empty() {
         return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
     }
-    let plan = a.plan(&model, &LaunchOptions::default()).map_err(|e| errors::from_engines(&e))?;
+    let plan = a.plan_for_hardware(&model, &LaunchOptions::default(), facts).map_err(|e| errors::from_engines(&e))?;
     if let Some(d) = &plan.derived {
         if d.state != "ready" {
             return Err(ui(
@@ -1133,7 +1137,7 @@ mod native_tokenizer_tests {
         let app = App::for_test(&fx.root);
         resolve_for_approval(&fx);
         // no approval was given: a start does not begin the conversion by itself
-        let e = ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack).unwrap_err();
+        let e = ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack, &HardwareFacts::default()).unwrap_err();
         assert_eq!(e.coded.code, Code::QengNeedsConvert, "{}", e.plain());
         assert!(e.coded.params["size"].as_u64().unwrap() >= 16 << 20, "the plan names the size to approve: {:?}", e.coded.params);
         assert!(!fx.root.join("derived").join("strata").exists() || std::fs::read_dir(fx.root.join("derived").join("strata")).unwrap().next().is_none(), "nothing was converted");
@@ -1154,7 +1158,7 @@ mod native_tokenizer_tests {
         plan.write_cap = Some(approved_write_cap(&json!({ "confirm": { "write_bytes": need }, "q4": { "derived": { "written_bytes": 0 } } })));
         plinth_engines::qwen4::check_against_approved(&approved, &plan).unwrap_or_else(|e| panic!("the files are the ones approved: {e}"));
         a.prepare(&plan, &plinth_engines::NoProgress).unwrap();
-        assert!(ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack).is_ok());
+        assert!(ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack, &HardwareFacts::default()).is_ok());
         // a tokenizer file replaced after the approval is not the approved one: the run is refused before it converts
         std::fs::write(&model.companions[0], b"another template").unwrap();
         let later = a.plan(&model, &LaunchOptions::default()).unwrap();
@@ -1203,7 +1207,7 @@ mod native_tokenizer_tests {
         let e = a.prepare(&plan, &plinth_engines::NoProgress).unwrap_err();
         let u = errors::from_engines(&e);
         assert_eq!(u.coded.code, Code::ConvertWriteCapReached, "{}", u.plain());
-        let err = ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack).unwrap_err();
+        let err = ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack, &HardwareFacts::default()).unwrap_err();
         assert_eq!(err.coded.code, Code::QengNeedsConvert, "a stopped conversion is not used: {}", err.plain());
     }
 
@@ -1222,7 +1226,7 @@ mod native_tokenizer_tests {
         let e = result.unwrap_err();
         let u = errors::from_engines(&e);
         assert!(u.coded.code.as_str().starts_with("budget_"), "{} ({:?})", u.plain(), u.coded.code);
-        let err = ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack).unwrap_err();
+        let err = ready_or_explain(&app, &fx.root, EngineId::Strata, &fx.pack, &HardwareFacts::default()).unwrap_err();
         assert_eq!(err.coded.code, Code::QengNeedsConvert);
     }
 }
@@ -1498,11 +1502,11 @@ mod old_rule_pack_tests {
             assert!(q.needs_prepare, "{mode}: the state and the steps say there is work, not the byte count: {}", q.json);
             assert_eq!(q.json["needs_convert"], json!(true), "{mode}: {}", q.json);
             // a start does not begin the checks itself: the pack is not a result until they ran
-            let e = ready_or_explain(&app, &root, EngineId::Basalt, &model).unwrap_err();
+            let e = ready_or_explain(&app, &root, EngineId::Basalt, &model, &HardwareFacts::default()).unwrap_err();
             assert_eq!(e.coded.code, Code::QengNeedsConvert, "{mode}: {}", e.plain());
             let approved = check_approvable(&json!({ "q4": q.json.clone() }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));
             // the convert step of both modes: the same plan, the same cap, the same work decision
-            let worked = prepare_step(&app, &root, EngineId::Basalt, &model, &approved, approved_write_cap(&q.json), &plinth_engines::NoProgress)
+            let worked = prepare_step(&app, &root, EngineId::Basalt, &model, &HardwareFacts::default(), &approved, approved_write_cap(&q.json), &plinth_engines::NoProgress)
                 .unwrap_or_else(|e| panic!("{mode}: {e}"));
             assert!(worked, "{mode}: the checks ran, although the plan needs 0 new bytes");
             // the pack is stamped under the rule in force, and its body is the same file
@@ -1514,12 +1518,12 @@ mod old_rule_pack_tests {
             assert!(basalt::pack_verified(&dir), "{mode}: the stamp names the rule in force");
             assert_eq!(pack_body(&root, &model), before, "{mode}: the pack's bytes and modification time are unchanged");
             // the start check both modes need passes now, and the plan has nothing left to do
-            ready_or_explain(&app, &root, EngineId::Basalt, &model).unwrap_or_else(|u| panic!("{mode}: {}", u.plain()));
+            ready_or_explain(&app, &root, EngineId::Basalt, &model, &HardwareFacts::default()).unwrap_or_else(|u| panic!("{mode}: {}", u.plain()));
             let again = plan_blocking(&app, &root, EngineId::Basalt, &model, &facts(), None, &plinth_engines::NoProgress).unwrap_or_else(|u| panic!("{}", u.plain()));
             assert!(again.json["derived"].is_null() && !again.needs_prepare, "{mode}: {}", again.json);
             // running the convert step again does nothing
             let approved = check_approvable(&json!({ "q4": again.json.clone() }), "m").unwrap_or_else(|u| panic!("{}", u.plain()));
-            assert!(!prepare_step(&app, &root, EngineId::Basalt, &model, &approved, approved_write_cap(&again.json), &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{mode}: {e}")));
+            assert!(!prepare_step(&app, &root, EngineId::Basalt, &model, &HardwareFacts::default(), &approved, approved_write_cap(&again.json), &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{mode}: {e}")));
         }
     }
 }

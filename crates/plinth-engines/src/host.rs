@@ -621,7 +621,7 @@ impl EngineHost {
         let ram_note = self.ram_floor_note(adapter.id(), hw);
         // Plan and prepare first: a bad request must not stop the model that is running now. It is made under the locks taken above,
         // and it is made again from scratch for a retry, under that attempt's locks (see the loop).
-        let (mut plan, mut prepared) = self.plan_and_prepare(&*adapter, model, opts, approved, conversions, sink)?;
+        let (mut plan, mut prepared) = self.plan_and_prepare(&*adapter, model, opts, hw, approved, conversions, sink)?;
         let mut spec = adapter.launch_spec(&prepared, &preset, hw);
         let mut notes = adapter.launch_notes(&prepared, hw);
         if let Some(n) = ram_note {
@@ -658,7 +658,7 @@ impl EngineHost {
                         return Err(inputs_refusal(model, &why));
                     }
                     let failure = last_error.as_ref().map(|e| e.to_string()).unwrap_or_default();
-                    let (again_plan, again_prepared) = self.plan_and_prepare(&*adapter, model, opts, approved, conversions, sink)?;
+                    let (again_plan, again_prepared) = self.plan_and_prepare(&*adapter, model, opts, hw, approved, conversions, sink)?;
                     plan = again_plan;
                     prepared = again_prepared;
                     match adapter.retry_launch(&prepared, &preset, hw, &failure) {
@@ -791,11 +791,12 @@ impl EngineHost {
         adapter: &dyn EngineAdapter,
         model: &ModelFiles,
         opts: &LaunchOptions,
+        hw: &HardwareFacts,
         approved: Option<&InputIdentity>,
         conversions: Conversions,
         sink: &dyn Progress,
     ) -> Result<(crate::types::PrepPlan, crate::types::Prepared)> {
-        let mut plan = adapter.plan(model, opts)?;
+        let mut plan = adapter.plan_for_hardware(model, opts, hw)?;
         // A start that is allowed to convert has approved what its plan said, and no more: the executor holds the conversion to the
         // size the plan names (plus what an interrupted run left, and the folder's small files) and to the free-space reserve. The
         // desktop's prepare passes the amount the person confirmed on the page; this is the same bound for every other start.

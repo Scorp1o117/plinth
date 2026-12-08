@@ -199,7 +199,7 @@ impl HardwareProfile {
         notes.push(note(
             "gpus.registry",
             if added > 0 { NoteLevel::Degraded } else { NoteLevel::Ok },
-            &format!("display class registry key added {added} adapter(s) (name, driver, 64-bit VRAM size; no free VRAM)"),
+            &format!("display device driver keys added {added} present adapter(s) (name, driver, 64-bit VRAM size; no free VRAM)"),
         ));
 
         let cuda_driver_version = match &raw.smi_header {
@@ -376,11 +376,11 @@ fn native_os() -> Option<OsInfo> {
     None
 }
 #[cfg(windows)]
-fn native_adapters() -> Vec<GpuInfo> {
+pub fn native_adapters() -> Vec<GpuInfo> {
     win::display_adapters()
 }
 #[cfg(not(windows))]
-fn native_adapters() -> Vec<GpuInfo> {
+pub fn native_adapters() -> Vec<GpuInfo> {
     Vec::new()
 }
 #[cfg(windows)]

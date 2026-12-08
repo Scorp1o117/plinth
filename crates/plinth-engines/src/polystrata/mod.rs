@@ -33,7 +33,7 @@ const WHAT: &str = "the UD-Q4_K_XL GGUF files, read directly";
 /// The gate is informational for the memory figures: a shortfall is a warning, never `Unsupported`, because the free-memory
 /// check at start and the engine itself decide whether the model runs (audit rows 6 and 7). The driver is still a refusal
 /// (`check_advisory`), and the verified run's numbers stay in the reasons.
-const GATE: Gate = Gate {
+pub(crate) const GATE: Gate = Gate {
     engine: "PolyStrata",
     // PolyStrata v0.2.20-poly.12 ships a Windows CUDA 13 package and five HIP packages (RDNA 1 to 4 and an integrated
     // one) — but no CUDA 12 package, so Pascal and Volta are listed without one (see `Gate::evaluate`).
@@ -401,7 +401,7 @@ impl EngineAdapter for PolyStrataAdapter {
             }
         }
         let meta = BuildMeta {
-            build: BuildRef { engine: EngineId::Polystrata, version: found.version.clone(), backend: Backend::Cuda13 },
+            build: BuildRef { engine: EngineId::Polystrata, version: found.version.clone(), backend: found.backend },
             commit: found.commit.clone(),
             server_exe_rel: PathBuf::from("strata-poly.exe"),
             linked_components: vec![],

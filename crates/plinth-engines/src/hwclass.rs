@@ -9,11 +9,8 @@
 //!
 //! * **NVIDIA** — `nvidia-smi` on a real start ([`crate::hardware::NVIDIA_SMI_QUERY`]) and NVML on a preview: the
 //!   compute capability and the driver version are the driver's own answers.
-//! * **AMD and Intel** — the display adapters Windows itself lists, read from the display-adapter class key
-//!   `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}` (the same place Device
-//!   Manager reads). `ProviderName` names the vendor, `DriverDesc` the adapter, `MatchingDeviceId` the PCI id and
-//!   `HardwareInformation.qwMemorySize` the dedicated memory. This is what the AMD and Intel projects do themselves
-//!   ("setup reads the display adapters Windows lists", Strata `docs/AMD_HIP.md`).
+//! * **AMD and Intel** — SetupAPI enumerates present display devices. Their driver keys provide `ProviderName`,
+//!   `DriverDesc` and the dedicated memory. Driver keys left behind by removed adapters are never enumerated.
 //!
 //! **The AMD `gfx` target is read from the adapter's name**, not guessed from a PCI-id table: the driver's own name
 //! for the card ("AMD Radeon RX 7900 XTX", "AMD Radeon(TM) 780M Graphics") carries the model, and the model decides
@@ -104,8 +101,15 @@ impl AmdFamily {
         if n.is_empty() {
             return AmdFamily::Unknown;
         }
-        if let Some(b) = n.split_whitespace().find_map(Backend::hip_of_gfx) {
-            return AmdFamily::of_backend(b);
+        if let Some(gfx) = n.split_whitespace().find(|word| word.starts_with("gfx")) {
+            return match gfx.split(':').next().unwrap_or_default() {
+                "gfx1010" | "gfx1011" | "gfx1012" => AmdFamily::Rdna1,
+                "gfx1030" | "gfx1031" | "gfx1032" => AmdFamily::Rdna2,
+                "gfx1100" | "gfx1101" | "gfx1102" => AmdFamily::Rdna3,
+                "gfx1151" => AmdFamily::Igpu,
+                "gfx1200" | "gfx1201" => AmdFamily::Rdna4,
+                _ => AmdFamily::Unknown,
+            };
         }
         // RDNA 4: RX 9000, the Radeon AI PRO R9700 and its PRO W9000 siblings.
         if n.contains("rx 9") || n.contains("r9700") || n.contains("w9700") || n.contains("ai pro r9") || n.contains("w9000") {
@@ -123,25 +127,11 @@ impl AmdFamily {
         if n.contains("rx 5") || n.contains("w5700") || n.contains("w5500") {
             return AmdFamily::Rdna1;
         }
-        // Integrated parts: the model numbers AMD uses for them (the 780M of the 7040/8040 series, the 890M of Strix
-        // Point, the 8060S of Strix Halo), and the plain "Radeon Graphics" of a laptop APU.
-        for igpu in ["680m", "660m", "740m", "760m", "780m", "800m", "810m", "820m", "840m", "860m", "880m", "890m", "8050s", "8060s", "8040s", "ryzen ai", "strix", "radeon graphics", "vega"] {
-            if n.contains(igpu) {
-                return AmdFamily::Igpu;
-            }
+        // The Windows integrated package covers Strix Halo. A generic APU name is not evidence for this target.
+        if n.contains("8050s") || n.contains("8060s") || n.contains("strix halo") {
+            return AmdFamily::Igpu;
         }
         AmdFamily::Unknown
-    }
-
-    fn of_backend(b: Backend) -> AmdFamily {
-        match b {
-            Backend::HipRdna1 => AmdFamily::Rdna1,
-            Backend::HipRdna2 => AmdFamily::Rdna2,
-            Backend::HipRdna3 => AmdFamily::Rdna3,
-            Backend::HipRdna4 => AmdFamily::Rdna4,
-            Backend::HipIgpu => AmdFamily::Igpu,
-            _ => AmdFamily::Unknown,
-        }
     }
 
     /// The HIP package for this family, or `None` when Plinth cannot tell which one the card needs.
@@ -161,9 +151,9 @@ impl AmdFamily {
         match self {
             AmdFamily::Rdna1 => "gfx1010, gfx1011, gfx1012",
             AmdFamily::Rdna2 => "gfx1030, gfx1031, gfx1032",
-            AmdFamily::Rdna3 => "gfx1100, gfx1101, gfx1102, gfx1150, gfx1151",
+            AmdFamily::Rdna3 => "gfx1100, gfx1101, gfx1102",
             AmdFamily::Rdna4 => "gfx1200, gfx1201",
-            AmdFamily::Igpu => "gfx1150, gfx1151 and the other integrated parts",
+            AmdFamily::Igpu => "gfx1151 (Strix Halo)",
             AmdFamily::Unknown => "an unknown gfx target",
         }
     }
@@ -172,7 +162,9 @@ impl AmdFamily {
 /// What kind of Intel graphics a PC has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntelKind {
-    /// An Arc card: Alchemist or Battlemage. The only Intel part Strata ships a SYCL build for.
+    /// A Battlemage G31 device, the target listed in Strata's Windows SYCL feed.
+    ArcG31,
+    /// An Arc card whose target does not match the published Windows SYCL package.
     Arc,
     /// An integrated Intel GPU. Only llama.cpp's Vulkan build covers it.
     Integrated,
@@ -180,7 +172,10 @@ pub enum IntelKind {
 
 impl IntelKind {
     pub fn of_name(name: &str) -> IntelKind {
-        if name.to_ascii_lowercase().contains("arc") {
+        let name = name.to_ascii_lowercase();
+        if name.contains("bmg-g31") || (name.contains("arc") && name.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == "b70")) {
+            IntelKind::ArcG31
+        } else if name.contains("arc") {
             IntelKind::Arc
         } else {
             IntelKind::Integrated
@@ -231,7 +226,8 @@ impl HwClass {
                     family.gfx_targets()
                 )),
             },
-            HwClass::Intel(IntelKind::Arc) => Needed::One(Backend::Sycl),
+            HwClass::Intel(IntelKind::ArcG31) => Needed::One(Backend::Sycl),
+            HwClass::Intel(IntelKind::Arc) => Needed::Unknown("the Windows SYCL package lists only the Battlemage G31 target, and this adapter does not identify as G31".into()),
             HwClass::Intel(IntelKind::Integrated) => {
                 Needed::Impossible("no engine ships a package for an integrated Intel GPU; llama.cpp's Vulkan build runs on it".into())
             }
@@ -256,6 +252,7 @@ impl HwClass {
             HwClass::Amd(AmdFamily::Igpu) => "amd_igpu",
             HwClass::Amd(AmdFamily::Unknown) => "amd_unknown",
             HwClass::Intel(IntelKind::Arc) => "intel_arc",
+            HwClass::Intel(IntelKind::ArcG31) => "intel_arc_g31",
             HwClass::Intel(IntelKind::Integrated) => "intel_integrated",
             HwClass::Cpu => "cpu",
         }
@@ -288,92 +285,28 @@ pub fn needed(hw: &HardwareFacts) -> Needed {
     HwClass::of(hw).needed()
 }
 
-// ---- Reading the adapters Windows lists ------------------------------------------------------
-
-/// The display-adapter class key. Device Manager and every vendor setup read the same key; it holds one subkey per
-/// installed adapter (`0000`, `0001`, …) with `ProviderName`, `DriverDesc` and the memory size.
-#[cfg(windows)]
-const DISPLAY_CLASS_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
-
-/// The AMD, Intel and (when `nvidia-smi` is missing) NVIDIA adapters Windows lists, with the dedicated memory each
-/// driver reports. Nothing is started; this reads the registry only.
-#[cfg(windows)]
+/// Active display devices and their driver facts. The runtime uses the same probe for the desktop.
 pub fn probe_display_adapters() -> Vec<GpuFacts> {
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
-    use winreg::RegKey;
-
-    let Ok(class) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(DISPLAY_CLASS_KEY, KEY_READ) else { return Vec::new() };
-    let mut out: Vec<GpuFacts> = Vec::new();
-    for name in class.enum_keys().flatten() {
-        let Ok(key) = class.open_subkey_with_flags(&name, KEY_READ) else { continue };
-        let desc: String = key.get_value("DriverDesc").unwrap_or_default();
-        let provider: String = key.get_value("ProviderName").unwrap_or_default();
-        let vendor = vendor_of(&provider, &desc);
-        if vendor == GpuVendor::Other {
-            continue;
-        }
-        let desc = desc.trim().to_string();
-        if desc.is_empty() {
-            continue;
-        }
-        // A virtual display adapter ("Microsoft Basic Display Adapter", a remote-session mirror) is not a card.
-        let lower = desc.to_ascii_lowercase();
-        if lower.contains("microsoft") || lower.contains("basic display") || lower.contains("remote") {
-            continue;
-        }
-        let vram_total_mib = dedicated_mib(&key).unwrap_or(0);
-        // The same adapter is sometimes registered twice (once per output); keep the one with the larger figure.
-        if let Some(seen) = out.iter_mut().find(|g| g.name == desc && g.vendor == vendor) {
-            seen.vram_total_mib = seen.vram_total_mib.max(vram_total_mib);
-            continue;
-        }
-        out.push(GpuFacts { name: desc, vram_total_mib, vendor, vram_free_mib: None, compute_capability: None, driver_version: None });
-    }
-    out
-}
-
-#[cfg(not(windows))]
-pub fn probe_display_adapters() -> Vec<GpuFacts> {
-    Vec::new()
-}
-
-/// The vendor of an adapter from the driver's provider name, then from the adapter's name. `Other` for a vendor no
-/// engine supports.
-#[cfg(windows)]
-fn vendor_of(provider: &str, desc: &str) -> GpuVendor {
-    let p = provider.to_ascii_lowercase();
-    let d = desc.to_ascii_lowercase();
-    if p.contains("nvidia") || d.contains("nvidia") || d.contains("geforce") || d.contains("quadro") || d.contains("rtx ") || d.contains("tesla") {
-        return GpuVendor::Nvidia;
-    }
-    if p.contains("advanced micro devices") || p.contains("amd") || d.contains("radeon") || d.contains("amd") {
-        return GpuVendor::Amd;
-    }
-    if p.contains("intel") || d.contains("intel") {
-        return GpuVendor::Intel;
-    }
-    GpuVendor::Other
-}
-
-/// Dedicated video memory in MiB: `HardwareInformation.qwMemorySize` (a QWORD on current drivers), else
-/// `HardwareInformation.MemorySize` (four bytes, little endian, in bytes).
-#[cfg(windows)]
-fn dedicated_mib(key: &winreg::RegKey) -> Option<u64> {
-    const MIB: u64 = 1024 * 1024;
-    if let Ok(v) = key.get_value::<u64, _>("HardwareInformation.qwMemorySize") {
-        return (v > 0).then(|| v / MIB);
-    }
-    if let Ok(v) = key.get_value::<u32, _>("HardwareInformation.MemorySize") {
-        return (v > 0).then(|| u64::from(v) / MIB);
-    }
-    if let Ok(v) = key.get_raw_value("HardwareInformation.MemorySize") {
-        let b = v.bytes;
-        if b.len() >= 4 {
-            let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            return (v > 0).then(|| u64::from(v) / MIB);
-        }
-    }
-    None
+    use plinth_runtime::hardware::GpuVendor as Vendor;
+    plinth_runtime::hardware::native_adapters()
+        .into_iter()
+        .filter_map(|g| {
+            let vendor = match g.vendor {
+                Vendor::Nvidia => GpuVendor::Nvidia,
+                Vendor::Amd => GpuVendor::Amd,
+                Vendor::Intel => GpuVendor::Intel,
+                Vendor::Other => return None,
+            };
+            Some(GpuFacts {
+                name: g.name,
+                vendor,
+                vram_total_mib: g.vram_total_mib.unwrap_or(0),
+                vram_free_mib: g.vram_free_mib,
+                compute_capability: None,
+                driver_version: None,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -424,16 +357,18 @@ mod tests {
             ("AMD Radeon RX 6600", AmdFamily::Rdna2),
             ("AMD Radeon RX 5700 XT", AmdFamily::Rdna1),
             ("AMD Radeon RX 5500 XT", AmdFamily::Rdna1),
-            ("AMD Radeon(TM) 780M Graphics", AmdFamily::Igpu),
-            ("AMD Radeon 890M", AmdFamily::Igpu),
-            ("AMD Radeon(TM) Graphics", AmdFamily::Igpu),
+            ("AMD Radeon(TM) 780M Graphics", AmdFamily::Unknown),
+            ("AMD Radeon 890M", AmdFamily::Unknown),
+            ("AMD Radeon(TM) Graphics", AmdFamily::Unknown),
             ("AMD Ryzen AI Max+ 395 w/ Radeon 8060S", AmdFamily::Igpu),
             // a gfx target reads the same way, and the vendor's own strings are accepted
             ("gfx1201", AmdFamily::Rdna4),
             ("gfx1100", AmdFamily::Rdna3),
             ("gfx1030", AmdFamily::Rdna2),
             ("gfx1010", AmdFamily::Rdna1),
-            ("GFX1151", AmdFamily::Rdna3),
+            ("GFX1151", AmdFamily::Igpu),
+            ("gfx1035", AmdFamily::Unknown),
+            ("gfx1150", AmdFamily::Unknown),
             // no Radeon model number and no integrated pattern: the family is not guessed
             ("AMD Radeon Pro V520", AmdFamily::Unknown),
             ("", AmdFamily::Unknown),
@@ -447,6 +382,7 @@ mod tests {
     #[test]
     fn an_intel_adapter_is_arc_or_integrated() {
         assert_eq!(IntelKind::of_name("Intel(R) Arc(TM) B580 Graphics"), IntelKind::Arc);
+        assert_eq!(IntelKind::of_name("Intel(R) Arc(TM) Pro B70 Graphics"), IntelKind::ArcG31);
         assert_eq!(IntelKind::of_name("Intel(R) Arc(TM) A770 Graphics"), IntelKind::Arc);
         assert_eq!(IntelKind::of_name("Intel(R) UHD Graphics 770"), IntelKind::Integrated);
         assert_eq!(IntelKind::of_name("Intel(R) Iris(R) Xe Graphics"), IntelKind::Integrated);
@@ -489,6 +425,7 @@ mod tests {
             HwClass::Amd(AmdFamily::Igpu),
             HwClass::Amd(AmdFamily::Unknown),
             HwClass::Intel(IntelKind::Arc),
+            HwClass::Intel(IntelKind::ArcG31),
             HwClass::Intel(IntelKind::Integrated),
             HwClass::Cpu,
         ];

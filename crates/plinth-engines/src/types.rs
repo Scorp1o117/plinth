@@ -136,6 +136,16 @@ impl Backend {
     pub fn is_cuda(self) -> bool {
         matches!(self, Backend::Cuda12 | Backend::Cuda13)
     }
+    /// Device lists for these backends contain only cards from one vendor.
+    pub fn gpu_vendor(self) -> Option<crate::hardware::GpuVendor> {
+        use crate::hardware::GpuVendor;
+        match self {
+            Backend::Cuda12 | Backend::Cuda13 => Some(GpuVendor::Nvidia),
+            Backend::Sycl => Some(GpuVendor::Intel),
+            backend if backend.is_hip() => Some(GpuVendor::Amd),
+            _ => None,
+        }
+    }
     /// Higher is preferred when several installed builds could serve the same model.
     pub fn rank(self) -> u8 {
         match self {

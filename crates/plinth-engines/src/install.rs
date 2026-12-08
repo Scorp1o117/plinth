@@ -204,7 +204,7 @@ pub const BASALT_EXE_NOTE: &str = "Basalt itself comes from the official release
 
 pub fn plan_install(lib: &Library, engine: EngineId) -> Result<InstallPlan> {
     let comp = |c: Component| PlanItem { name: c.short().into(), label: c.label().into(), assets: c.assets(), present: component_ready(lib, c) };
-    let built = !engine_build::installed_builds(lib, engine).is_empty();
+    let installed = engine_build::installed_builds(lib, engine);
     // One engine item per Windows package. A PC installs the one its card needs (`Gate::package`), and the first is the
     // one `download_bytes` counts; the rest are listed so a person can see what exists for another card.
     let packages = |list: &[assets::Package]| -> Vec<PlanItem> {
@@ -213,7 +213,7 @@ pub fn plan_install(lib: &Library, engine: EngineId) -> Result<InstallPlan> {
                 name: "engine".into(),
                 label: format!("{} engine, {} package ({})", engine.label(), p.backend.label(), p.asset.name),
                 assets: vec![p.asset],
-                present: built,
+                present: installed.iter().any(|b| b.build.backend == p.backend && b.build.version == p.version),
             })
             .collect()
     };
@@ -256,31 +256,40 @@ pub fn plan_install(lib: &Library, engine: EngineId) -> Result<InstallPlan> {
 /// a card with no package at all gets the reasons from the adapter's probe instead of a plan.
 pub fn plan_install_for(lib: &Library, engine: EngineId, hw: &HardwareFacts) -> Result<InstallPlan> {
     let mut plan = plan_install(lib, engine)?;
-    let wanted = match engine {
-        EngineId::Strata | EngineId::Polystrata => crate::hwclass::needed(hw).backend(),
+    let backend = package_backend(engine, hw);
+    let asset = match (engine, backend) {
+        (EngineId::Strata, Some(b)) => assets::strata_package(b).map(|p| p.asset),
+        (EngineId::Polystrata, Some(b)) => assets::poly_package(b).map(|p| p.asset),
+        (EngineId::Basalt, Some(_)) => Some(assets::BASALT_RELEASE),
         _ => None,
     };
-    if let Some(b) = wanted {
-        let mut kept_first = false;
-        plan.items.retain(|i| {
-            if i.name != "engine" {
-                return true;
-            }
-            // The engine items carry exactly one asset each; keep the one whose backend the card needs.
-            let want = match engine {
-                EngineId::Strata => assets::strata_package(b),
-                EngineId::Polystrata => assets::poly_package(b),
-                _ => None,
-            };
-            let is_wanted = want.is_some_and(|p| i.assets.iter().any(|a| a.name == p.asset.name));
-            if is_wanted && !kept_first {
-                kept_first = true;
-                return true;
-            }
-            false
-        });
-    }
+    plan.items.retain(|i| match i.name.as_str() {
+        "engine" => asset.is_some_and(|a| i.assets.iter().any(|listed| listed.name == a.name)),
+        name if name == Component::PolyCuda.short() => backend.is_some_and(Backend::is_cuda),
+        _ => true,
+    });
     Ok(plan)
+}
+
+/// The packaged backend for this PC. Use the adapter's gate, including driver fallbacks.
+pub fn package_backend(engine: EngineId, hw: &HardwareFacts) -> Option<Backend> {
+    match engine {
+        EngineId::Strata => crate::strata::GATE.package(hw),
+        EngineId::Polystrata => crate::polystrata::GATE.package(hw),
+        EngineId::Basalt => crate::basalt::GATE.package(hw),
+        EngineId::LlamaCpp => None,
+    }
+}
+
+/// Whether an existing build can serve the same card as its recommended package.
+pub fn compatible_package(engine: EngineId, hw: &HardwareFacts, backend: Backend) -> bool {
+    match engine {
+        EngineId::Strata => crate::strata::GATE.supports_package(hw, backend),
+        EngineId::Polystrata => crate::polystrata::GATE.supports_package(hw, backend),
+        EngineId::LlamaCpp => matches!(backend, Backend::Cpu | Backend::Vulkan)
+            || crate::llama_cpp::catalog::compatible_cuda(backend, hw),
+        EngineId::Basalt => package_backend(engine, hw) == Some(backend),
+    }
 }
 
 /// Everything an installer needs.
@@ -574,6 +583,9 @@ pub fn install_strata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild>
             let info = crate::strata::detect_engine(staging).ok_or_else(|| {
                 Error::Unsupported("The downloaded Strata engine folder does not match its own engine-component.json (size or SHA-256 of an executable); it was not installed.".into())
             })?;
+            if info.backend != backend {
+                return Err(Error::Unsupported(format!("The Strata archive declares {}, but the install plan selected {}.", info.backend.label(), backend.label())));
+            }
             let rel = |p: &Path| rel_to_lib(ctx.lib, p);
             let meta = BuildMeta {
                 build: BuildRef { engine: EngineId::Strata, version: info.version, backend },
@@ -729,6 +741,16 @@ mod tests {
         let narrow = plan_install_for(&lib, EngineId::Strata, &rdna3).unwrap();
         let chosen: Vec<&Asset> = narrow.items.iter().filter(|i| i.name == "engine").flat_map(|i| i.assets.iter()).collect();
         assert_eq!(chosen, vec![&assets::STRATA_ENGINE_HIP_RDNA3]);
+        let hip = plan_install_for(&lib, EngineId::Polystrata, &rdna3).unwrap();
+        assert!(hip.all_assets().contains(&assets::POLY_ENGINE_HIP_RDNA3));
+        assert!(!hip.all_assets().contains(&assets::CUDART_13_0));
+        let mut nvidia = rdna3.clone();
+        nvidia.gpus[0].vendor = crate::GpuVendor::Nvidia;
+        nvidia.gpus[0].compute_capability = Some((8, 9));
+        nvidia.gpus[0].driver_version = Some("579.00".into());
+        let fallback = plan_install_for(&lib, EngineId::Strata, &nvidia).unwrap();
+        assert!(fallback.all_assets().contains(&assets::STRATA_ENGINE_CUDA12));
+        assert!(!fallback.all_assets().contains(&assets::STRATA_ENGINE_CUDA13));
         let p = plan_install(&lib, EngineId::Polystrata).unwrap();
         assert_eq!(p.items.iter().filter(|i| i.name == "engine").flat_map(|i| i.assets.iter()).count(), assets::POLY_PACKAGES.len());
         assert!(p.note.is_none());

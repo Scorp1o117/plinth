@@ -15,7 +15,7 @@ use plinth_engines::{
     host::EngineHost,
     llama_cpp::{catalog as lcat, LlamaCppAdapter},
     supervisor::{EngineEvent, InstanceState, StartOptions},
-    BuildRef, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, MmprojChoice, ModelFiles, PresetId, Tuning,
+    Backend, BuildRef, EngineId, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, MmprojChoice, ModelFiles, PresetId, Tuning,
 };
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
@@ -65,11 +65,13 @@ pub struct BuildInfo {
 /// What `ensure_build` would do, without doing it.
 pub fn build_info(app: &App, root: &Path, facts: &HardwareFacts) -> BuildInfo {
     let a = adapter(app, root);
-    if let Some(b) = a.installed().into_iter().next() {
+    let want = a.recommend_build(facts);
+    let priority = |backend| (want.as_ref().is_some_and(|b| b.backend == backend), Backend::rank(backend));
+    let compatible = |backend| plinth_engines::install::compatible_package(EngineId::LlamaCpp, facts, backend);
+    if let Some(b) = a.installed().into_iter().filter(|b| compatible(b.build.backend)).max_by_key(|b| priority(b.build.backend)) {
         return BuildInfo { installed: true, found_existing: None, label: format!("llama.cpp {} · {}", b.build.version, b.build.backend.label()), size_mb: 0 };
     }
-    let want = a.recommend_build(facts);
-    if let Some(f) = a.discover_existing().into_iter().max_by_key(|f| (f.version == lcat::RELEASE, f.backend.rank())) {
+    if let Some(f) = a.discover_existing().into_iter().filter(|f| compatible(f.backend)).max_by_key(|f| (priority(f.backend), f.version == lcat::RELEASE)) {
         return BuildInfo { installed: false, found_existing: Some(f.root.to_string_lossy().into_owned()), label: format!("llama.cpp {} · {}", f.version, f.backend.label()), size_mb: 0 };
     }
     match want {
@@ -97,15 +99,18 @@ pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_pr
     let res = tokio::task::spawn_blocking(move || -> Result<(InstalledBuild, &'static str), plinth_engines::Error> {
         let a = adapter(&app2, &root2);
         let sink = Fwd(on_progress);
-        if let Some(b) = a.installed().into_iter().next() {
+        let want = a.recommend_build(&facts);
+        let priority = |backend| (want.as_ref().is_some_and(|b| b.backend == backend), Backend::rank(backend));
+        let compatible = |backend| plinth_engines::install::compatible_package(EngineId::LlamaCpp, &facts, backend);
+        if let Some(b) = a.installed().into_iter().filter(|b| compatible(b.build.backend)).max_by_key(|b| priority(b.build.backend)) {
             return Ok((b, "installed"));
         }
         let found = a.discover_existing();
-        if let Some(f) = found.into_iter().max_by_key(|f| (f.version == lcat::RELEASE, f.backend.rank())) {
+        if let Some(f) = found.into_iter().filter(|f| compatible(f.backend)).max_by_key(|f| (priority(f.backend), f.version == lcat::RELEASE)) {
             app2.log(&h2, "info", "engines", format!("Found llama.cpp {} on this computer ({}). Hard-linking it instead of downloading", f.version, f.root.display()));
             return a.import(&f, &sink).map(|b| (b, "linked"));
         }
-        let want: BuildRef = a.recommend_build(&facts).ok_or_else(|| plinth_engines::Error::Unsupported("no llama.cpp build is available for this computer".into()))?;
+        let want: BuildRef = want.ok_or_else(|| plinth_engines::Error::Unsupported("no llama.cpp build is available for this computer".into()))?;
         app2.log(&h2, "info", "engines", format!("Downloading llama.cpp {} ({}) to {}", want.version, want.backend.label(), root2.display()));
         a.install(&want, &sink).map(|b| (b, "downloaded"))
     })
@@ -321,7 +326,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     let host = ensure_host(app, handle, &root).await.map_err(fail)?;
     let adapter_dyn: Arc<dyn EngineAdapter> = if let Some(id) = q4 {
         let (a2, r2, p2) = (app.clone(), root.clone(), path.clone());
-        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain(&a2, &r2, id, &p2).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
+        let facts = engine_facts(&*app.hardware().await);
+        let pre = tokio::task::spawn_blocking(move || qeng::ready_or_explain(&a2, &r2, id, &p2, &facts).and_then(|w| qeng::make(&a2, &r2, id).map(|a| (w, a))))
             .await
             .map_err(|e| UiErr::new(Coded::new(Code::InternalError).with("detail", e.to_string()), &[]))
             .map_err(fail)?

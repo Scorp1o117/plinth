@@ -41,7 +41,7 @@ use crate::supervisor::free_port;
 use crate::types::*;
 
 const WHAT: &str = "the UD-Q4_K_XL GGUF files converted to a .basalt pack";
-const GATE: Gate = Gate {
+pub(crate) const GATE: Gate = Gate {
     engine: "Basalt",
     // The official v0.7.1 Windows archive is one CUDA 13 build, and `docs/platforms.md` says the main card is always
     // sm_120 (sm_121 on Arm64); every other path and architecture is Blackwell-only.
@@ -1157,7 +1157,7 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
-        (GATE.check(hw).0 != SupportLevel::Unsupported).then(|| BuildRef { engine: EngineId::Basalt, version: crate::assets::BASALT_RELEASE_VERSION.into(), backend: Backend::Cuda13 })
+        GATE.package(hw).map(|backend| BuildRef { engine: EngineId::Basalt, version: crate::assets::BASALT_RELEASE_VERSION.into(), backend })
     }
 
     fn install(&self, version: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {

@@ -100,9 +100,11 @@ fn an_amd_card_gets_the_two_hip_engines() {
 
 #[test]
 fn an_intel_arc_gets_strata_then_llama_cpp() {
-    let hw = facts(gpu("Intel(R) Arc(TM) B580 Graphics", GpuVendor::Intel, 12_288, None));
+    let hw = facts(gpu("Intel Arc Pro B70 Graphics", GpuVendor::Intel, 32_768, None));
     let (_t, m) = model("m", "qwen4exp");
     assert_eq!(order(&hw, &m), ["strata", "llama_cpp"]);
+    let hw = facts(gpu("Intel Arc B580 Graphics", GpuVendor::Intel, 12_288, None));
+    assert_eq!(order(&hw, &m), ["llama_cpp"]);
     // an integrated Intel GPU has no specialist package at all
     let hw = facts(gpu("Intel(R) UHD Graphics 770", GpuVendor::Intel, 4_096, None));
     assert_eq!(order(&hw, &m), ["llama_cpp"]);
@@ -113,10 +115,9 @@ fn an_unknown_compute_capability_is_not_blackwell() {
     let hw = facts(gpu("NVIDIA GeForce RTX 5070 Ti", GpuVendor::Nvidia, 16_303, None));
     let (_t, m) = model("m", "qwen4exp");
     assert!(!recommend::is_blackwell(&hw), "a capability nobody read is not 12.x");
-    // and Basalt's own gate cannot confirm Blackwell either, so the order starts at PolyStrata and neither specialist is
-    // refused for a capability nobody read
+    // The general Vulkan build leads while no compatible CUDA package is known.
     let order = order(&hw, &m);
-    assert_eq!(order, ["polystrata", "strata", "llama_cpp"], "{order:?}");
+    assert_eq!(order, ["llama_cpp", "polystrata", "strata"], "{order:?}");
     assert!(!order.contains(&"basalt"));
 }
 

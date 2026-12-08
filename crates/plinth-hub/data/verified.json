@@ -1,5 +1,5 @@
 {
-  "note": "Engine and file combinations that were actually run end to end. Matching is by SHA-256 of the file, so a mirror or a re-upload of the same bytes counts. Four entries also name also_sha256: the same file after the official MTP re-upload of 2026-12-07, which changed only the MTP block (blk.40), so the trunk that ran is byte-identical. Strata, PolyStrata and Basalt are supported only for these files. Source: local-inference-manager (prototype) docs/real-acceptance.md, docs/plinth96-evidence.md, docs/plinth95-evidence.md and src/manifest.json.",
+  "note": "Engine and file combinations that were actually run end to end. Matching is by SHA-256 of the file, so a mirror or a re-upload of the same bytes counts. Four entries also name also_sha256: the same file after the official MTP re-upload of 2026-12-07, which changed only the MTP block (blk.40), so the trunk that ran is byte-identical. These entries describe the tested file scope. Other models can be tried with a warning. Source: local-inference-manager (prototype) docs/real-acceptance.md, docs/plinth96-evidence.md, docs/plinth95-evidence.md and src/manifest.json.",
   "hardware_note": "All runs were on one machine: Windows, NVIDIA GeForce RTX 5070 Ti 16 GB (compute capability 12.0). Other GPUs are untested.",
   "entries": [
     {

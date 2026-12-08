@@ -154,7 +154,7 @@ fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOpti
     if is_basalt_pack(model) && engine != EngineId::Basalt {
         return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, "This is SC117's native Basalt pack, a model of its own; it needs Basalt on an RTX 50 with a Basalt build, not a GGUF engine. Nothing is started.");
     }
-    let plan = match adapter.plan(model, opts) {
+    let plan = match adapter.plan_for_hardware(model, opts, hw) {
         Ok(p) => p,
         Err(e) => return FitReport::refuse(engine, Code::EngineUnavailable, e.to_string()).with("detail", e.to_string()),
     };
@@ -224,7 +224,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     if is_basalt_pack(model) {
         notes.push("The native Basalt pack is run as it is; its memory is not estimated from a GGUF header.".into());
         let mut r = unestimated(engine, hw, &resolved.context, notes, mode.auto);
-        if let Some(message) = gpu_refusal(hw, launch_uses_gpu(engine, backend, opts, false)) {
+        if let Some(message) = gpu_refusal(hw, backend, launch_uses_gpu(engine, backend, opts, false)) {
             refuse_vram_unreadable(&mut r, message);
         }
         return r;
@@ -240,7 +240,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
             // card is still needed to run them, so its free memory has to be readable.
             notes.push(format!("No memory estimate could be made ({why})."));
             let mut r = unestimated(engine, hw, &resolved.context, notes, mode.auto);
-            if let Some(message) = gpu_refusal(hw, launch_uses_gpu(engine, backend, opts, false)) {
+            if let Some(message) = gpu_refusal(hw, backend, launch_uses_gpu(engine, backend, opts, false)) {
                 refuse_vram_unreadable(&mut r, message);
             }
             return r;
@@ -377,7 +377,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         cpu_fallback,
     };
     if needs_gpu {
-        if let Some(message) = gpu_refusal(hw, true) {
+        if let Some(message) = gpu_refusal(hw, backend, true) {
             refuse_vram_unreadable(&mut report, message);
             return report;
         }
@@ -415,17 +415,22 @@ fn launch_uses_gpu(engine: EngineId, backend: Backend, opts: &LaunchOptions, mmp
 
 /// Why a start that needs the graphics card cannot be compared with its free memory, or `None` when it can: one card
 /// is there and reports what is free.
-fn gpu_refusal(hw: &HardwareFacts, needs_gpu: bool) -> Option<String> {
+fn gpu_refusal(hw: &HardwareFacts, backend: Backend, needs_gpu: bool) -> Option<String> {
     if !needs_gpu {
         return None;
     }
     let Some(gpu) = hw.primary_gpu() else {
         return Some("Plinth found no graphics card to read free video memory from, so it will not start a model that needs one.".into());
     };
-    if hw.several_gpus() {
+    let vendor = backend.gpu_vendor();
+    if vendor.is_some_and(|v| v != gpu.vendor) {
+        return Some(format!("Plinth cannot use the free memory of {} to size the {} backend.", gpu.name, backend.label()));
+    }
+    let available = hw.gpus.iter().filter(|card| vendor.is_none_or(|v| v == card.vendor)).count();
+    if available > 1 {
         return Some(format!(
             "This PC has {} graphics cards and Plinth cannot tell for sure which one the engine will use, so it will not compare the model with the free memory of one of them and will not start it by itself.",
-            hw.gpus.len()
+            available
         ));
     }
     if gpu.vram_free_mib.is_none() {

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use crate::hardware::HardwareFacts;
+use crate::hardware::{GpuVendor, HardwareFacts};
 use crate::types::Backend;
 
 /// One device line of `llama-server --list-devices`: `  CUDA0: NVIDIA GeForce RTX 5070 Ti (16275 MiB, 15037 MiB free)`.
@@ -62,16 +62,20 @@ pub fn parse_list_devices(text: &str) -> Vec<BackendDevice> {
 
 /// Decides the binding of a CUDA build from what it lists and what the probe saw. Pure, so the decision is tested without a GPU.
 pub fn bind_cuda(listed: &[BackendDevice], hw: &HardwareFacts) -> GpuBinding {
-    let Some(index) = hw.launch_gpu_index() else { return GpuBinding::Unneeded };
-    if listed.len() != hw.gpus.len() {
+    let Some(index) = hw.launch_vendor_index(GpuVendor::Nvidia) else {
+        return if hw.gpus.is_empty() { GpuBinding::Unneeded } else { GpuBinding::Unmappable("Plinth has no CUDA device matching the primary card.".into()) };
+    };
+    let nvidia: Vec<_> = hw.gpus.iter().filter(|g| g.vendor == GpuVendor::Nvidia).collect();
+    let listed: Vec<_> = listed.iter().filter(|d| d.id.starts_with("CUDA")).collect();
+    if listed.len() != nvidia.len() {
         return GpuBinding::Unmappable(format!(
             "This llama.cpp build sees {} graphics devices and Plinth read {} card{}, so Plinth cannot tell which device is the card whose free video memory it read.",
             listed.len(),
-            hw.gpus.len(),
-            if hw.gpus.len() == 1 { "" } else { "s" }
+            nvidia.len(),
+            if nvidia.len() == 1 { "" } else { "s" }
         ));
     }
-    for (i, (d, g)) in listed.iter().zip(&hw.gpus).enumerate() {
+    for (i, (d, g)) in listed.iter().zip(nvidia).enumerate() {
         if !d.id.starts_with("CUDA") || !d.name.trim().eq_ignore_ascii_case(g.name.trim()) {
             return GpuBinding::Unmappable(format!(
                 "Device {i} of this llama.cpp build is {} ({}) but Plinth read {} there, so Plinth cannot tell which device is the card whose free video memory it read.",
@@ -195,6 +199,14 @@ mod tests {
     fn one_matching_card_is_bound_to_its_index() {
         let listed = parse_list_devices("  CUDA0: NVIDIA GeForce RTX 5070 Ti (16275 MiB, 15037 MiB free)");
         assert_eq!(bind_cuda(&listed, &hw(vec![card("NVIDIA GeForce RTX 5070 Ti", 16303)])), GpuBinding::Device("CUDA0".into()));
+    }
+
+    #[test]
+    fn an_integrated_intel_card_is_not_part_of_the_cuda_device_list() {
+        let listed = parse_list_devices("  CUDA0: RTX 5070 Ti (16303 MiB, 15000 MiB free)\n  Vulkan0: Intel UHD (2048 MiB, 1024 MiB free)");
+        let mut intel = card("Intel UHD", 2048);
+        intel.vendor = GpuVendor::Intel;
+        assert_eq!(bind_cuda(&listed, &hw(vec![intel, card("RTX 5070 Ti", 16303)])), GpuBinding::Device("CUDA0".into()));
     }
 
     #[test]

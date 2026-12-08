@@ -595,9 +595,15 @@ fn mb(n: u64) -> String {
 fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<String>) -> Res<u8> {
     use plinth_engines::install::{self, Component};
     let library = lib.library()?;
-    let plan = install::plan_install(&library, id)?;
+    let hw = HardwareFacts::probe_basic();
+    let needs_engine = only.as_deref().is_none_or(|n| n == "engine");
+    let plan = if needs_engine { install::plan_install_for(&library, id, &hw)? } else { install::plan_install(&library, id)? };
+    if needs_engine && !plan.items.iter().any(|i| i.name == "engine") {
+        let support = lib.adapter_for(id)?.dynamic().probe_support(&hw);
+        return Err(format!("No compatible Windows package for {}. {}", id.label(), support.reasons.join(" ")).into());
+    }
     let items: Vec<_> = match only.as_deref() {
-        None => plan.items.iter().collect(),
+        None | Some("engine") => plan.items.iter().collect(),
         Some(n) => {
             let hit: Vec<_> = plan.items.iter().filter(|i| i.name == n).collect();
             if hit.is_empty() {
@@ -688,7 +694,6 @@ fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<Str
 
     let p = progress();
     let t = Instant::now();
-    let needs_engine = only.as_deref().is_none_or(|n| n == "engine");
     match (only.as_deref(), id) {
         (Some(n), _) if n != "engine" => {
             let c = Component::parse(n).ok_or_else(|| out::usage(format!("unknown part {n:?}")))?;
@@ -699,35 +704,17 @@ fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<Str
                 println!("installed {} in {:.1}s: {}", c.id(), t.elapsed().as_secs_f64(), dir.display());
             }
         }
-        (_, EngineId::Basalt) => {
-            let parts = install::with_ctx(&library, &None, &p, install::install_basalt_parts)?;
-            if out::json() {
-                out::print_json(json!({
-                    "engine": id.as_str(), "installed": ["python", "converter", "runtime", "source"], "seconds": t.elapsed().as_secs_f64(),
-                    "python": parts.python, "converter": parts.converter_dir, "runtime": parts.runtime_dir, "source": parts.source_dir,
-                    "note": install::BASALT_EXE_NOTE,
-                }))?;
-            } else {
-                println!("installed the Basalt parts in {:.1}s:", t.elapsed().as_secs_f64());
-                println!("  python:    {}", parts.python.display());
-                println!("  converter: {}", parts.converter_dir.display());
-                println!("  runtime:   {}", parts.runtime_dir.display());
-                println!("  source:    {}", parts.source_dir.display());
-                println!("\n{}", install::BASALT_EXE_NOTE);
-            }
-        }
         _ if needs_engine => {
             let a = lib.adapter_for(id)?.dynamic();
-            let want = plinth_engines::BuildRef {
-                engine: id,
-                version: if id == EngineId::Strata { plinth_engines::strata::ENGINE_VERSION } else { plinth_engines::polystrata::ENGINE_VERSION }.into(),
-                backend: Backend::Cuda13,
+            let want = a.recommend_build(&hw).ok_or_else(|| format!("No compatible Windows package for {}", id.label()))?;
+            let b = match a.installed().into_iter().find(|b| b.build == want) {
+                Some(b) => b,
+                None => a.install(&want, &p)?,
             };
-            let b = a.install(&want, &p)?;
             if out::json() {
                 out::print_json(json!({
                     "engine": id.as_str(), "installed": ["engine"], "folder": b.build.dir_name(), "server_exe": b.server_exe,
-                    "components": b.components, "seconds": t.elapsed().as_secs_f64(),
+                    "backend": b.build.backend, "components": b.components, "seconds": t.elapsed().as_secs_f64(),
                 }))?;
             } else {
                 println!("installed {} {} in {:.1}s: {}", id.label(), b.build.dir_name(), t.elapsed().as_secs_f64(), b.server_exe.display());
@@ -787,7 +774,7 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
         ));
     }
     let opts = LaunchOptions { build: named_build(&a.installed(), id, build.as_deref())?, ..Default::default() };
-    let mut plan = a.plan(&model, &opts)?;
+    let mut plan = a.plan_for_hardware(&model, &opts, &HardwareFacts::probe_basic())?;
     // A GGUF on Basalt is converted first and runs slower than a native pack: said here, in the plan card of the UI too, as a
     // coded warning (also when the converted pack is already there and reused). It never blocks anything.
     let notices: Vec<Coded> = if id == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
@@ -1292,10 +1279,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     let first = ModelFiles::open(&args.gguf)?;
     let model_files = plinth_engines::host::ResolvedInputs::model_identities(&first)?;
     let model = ModelFiles::open(&args.gguf)?;
-    // What can run this model here, best first: the owner's order (on an RTX 50 Basalt, PolyStrata, Strata, then llama.cpp; on any
-    // other NVIDIA card PolyStrata, Strata, then llama.cpp; llama.cpp alone otherwise), filtered by each engine's own answer about
-    // this model on this PC. Without `--engine` the first entry is the engine; with it, the choice always wins. A Basalt pack is read
-    // by Basalt only.
+    // Use the common hardware and model-family ranking unless the user picked an engine. Only Basalt reads a Basalt pack.
     let (order, support) = engine_order(&args.lib, &model, &hw)?;
     let engine = match explicit {
         Some(id) => id,
@@ -1326,11 +1310,20 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     for n in &notices {
         out::note(format!("warning: {n}"));
     }
-    if adapter.installed().is_empty() {
+    let installed = adapter.installed();
+    let wanted = adapter.recommend_build(&hw);
+    let compatible = |backend| {
+        plinth_engines::install::compatible_package(engine, &hw, backend)
+            || (engine == EngineId::LlamaCpp && hw.primary_gpu().is_none() && backend.is_cuda())
+    };
+    let needs_build = installed.is_empty()
+        || (args.build.is_none() && wanted.is_some() && !installed.iter().any(|b| compatible(b.build.backend)));
+    if needs_build {
         // A preview runs nothing: the build a start would import is listed by its path and what is on disk (no `--version` probe of an
         // external build). A real start and an import may run it.
         let found = if args.print_only { adapter.discover_existing_readonly() } else { adapter.discover_existing() };
-        let best = found.into_iter().max_by_key(|f| f.backend.rank());
+        let best = found.into_iter().filter(|f| wanted.is_none() || compatible(f.backend))
+            .max_by_key(|f| (wanted.as_ref().is_some_and(|b| b.backend == f.backend), f.backend.rank()));
         match best {
             // a preview writes nothing: it names the build a start would import and imports none
             Some(f) if args.print_only => would_import = Some(f),
@@ -1481,7 +1474,7 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
         }
         not_ready = Some("no build is in the library yet, so nothing can be planned or launched; the sizes above are an estimate from the model file".into());
     } else {
-        let plan = a.plan(&p.model, &p.opts)?;
+        let plan = a.plan_for_hardware(&p.model, &p.opts, &p.hw)?;
         steps.extend(plan.steps.iter().cloned());
         body["inputs"] = json!(plan.input_identity);
         if let Some(d) = &plan.derived {
