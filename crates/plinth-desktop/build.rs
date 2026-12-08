@@ -52,8 +52,28 @@ fn release_config() {
     println!("cargo:rustc-env=PLINTH_CFG_UPDATE_ENDPOINT={endpoint}");
 }
 
+/// The app identifier from `tauri.conf.json`: the AppUserModelID Windows carries on the shortcuts and on the process,
+/// and the app id a notification reports. Read here, like the release configuration above, so that the string lives in
+/// that one file instead of being typed again in Rust or in the installer (tauri-bundler fills `${BUNDLEID}` with it).
+fn app_identifier() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+    println!("cargo:rerun-if-changed={}", file.display());
+    let text = fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    let conf: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    let identifier = conf.get("identifier").and_then(serde_json::Value::as_str).unwrap_or_default().trim().to_string();
+    assert!(!identifier.is_empty(), "tauri.conf.json has no identifier");
+    // The same string is a toast app id, a shortcut property and the value of an NSIS `!define` (tauri-bundler puts it
+    // in for {{bundle_id}}): a quote, a `$` or a `;` would not survive the last one, and a space would not survive Windows.
+    assert!(
+        identifier.len() <= 128 && identifier.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '$' | ';')),
+        "tauri.conf.json: identifier {identifier:?} must be printable ASCII without quotes, $ or ;"
+    );
+    println!("cargo:rustc-env=PLINTH_APP_IDENTIFIER={identifier}");
+}
+
 fn main() {
     release_config();
+    app_identifier();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../design");
     let v = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/vendor");
     copy(&root.join("tokens/tokens.css"), &v.join("tokens.css"));

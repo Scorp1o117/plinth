@@ -14,6 +14,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+serde_json = { workspace = true }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
@@ -25,7 +26,7 @@ regex = "1"
 zip = { workspace = true }
 sha2.workspace = true
 winreg = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Security_Credentials", "Win32_UI_WindowsAndMessaging", "Win32_Globalization"] }
+windows-sys = { workspace = true, features = ["Win32_Security_Credentials", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Globalization"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }

@@ -6,7 +6,9 @@
 //! `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` therefore gets a new shard 1 (12.95-40.53 GB) plus a 0.49-1.72 GB patch
 //! (`mtp_patch/<TIER>-mtp-….bin`) that rebuilds the new shard from the old one. The sizes a plan, the CLI and the app show come from
 //! the pinned table itself, never from prose. This module holds that table ([`TIERS`]), the cheap detection ([`check`],
-//! [`check_hashed`]), the upgrade ([`plan`], [`upgrade`]) and the recovery ([`recover`]).
+//! [`check_hashed`]), the upgrade ([`plan`], [`upgrade`]) and the recovery ([`recover`]). The table also pins shard 2 of the file set for
+//! the 9 UD tiers, so a file set's identity is content end to end ([`crate::qwen4::is_sc117_set`]); the 2 GSQ tiers publish shard 1 only
+//! and say why in the table's note.
 //!
 //! **One lock per file, not per path.** A start holds a model file shared and an MTP upgrade or recovery holds it exclusively,
 //! through the lock protocol of [`plinth_runtime::filelock`]: a lock file named after the file's identity (volume serial number and
@@ -23,11 +25,14 @@
 //! identity. The safe route also takes the exclusive lock of the temporary file's identity before the replace, so the new identity is
 //! protected from the moment it is created as the replacement, and holds both until the replace is done and the new digest recorded.
 //!
-//! **Detection is cheap first.** A file is a candidate only when its name and size are a pinned tier's shard 1. It is confirmed old
-//! only when Plinth's recorded SHA-256 for that very file (path, size, modification time; see [`crate::model_digest`]) is the old
-//! shard's; the new hash means up to date; any other hash means it is not ours (a user's own edit is never offered a patch). A
-//! candidate without a valid record is [`State::Unknown`] until [`check_hashed`] streams it once (cancellable, with progress, and
-//! never while an engine has it open - see [`in_use`]).
+//! **Identity is content; name and size are only a prefilter.** A file is looked at only when its name and size are a pinned tier's
+//! shard 1, and it is that tier only when Plinth's recorded SHA-256 for that very file (path, size, modification time; see
+//! [`crate::model_digest`]) is the tier's old shard ([`State::Old`]) or its new one ([`State::UpToDate`]). The same name and size
+//! with any other content is an unknown file, never "old": a user's own edit or another model's file is never offered a patch, and
+//! the sentence says so. A candidate without a valid record is [`State::Unknown`] until [`check_hashed`] streams it once
+//! (cancellable, with progress, and never while an engine has it open - see [`in_use`]). The content question alone is answered by
+//! [`by_digest`] (which pinned shard these bytes are, whatever the file is called), and [`crate::qwen4`] reads this table to prove
+//! that a file set is SC117's abliterated one for every pinned tier, not only the measured `UD-Q4_K_XL` one.
 //!
 //! **The upgrade never touches a file it cannot verify.** The patch is downloaded with the library's own resumable downloader and
 //! charged to `PLINTH_MAX_NEW_BYTES` like any other write. The safe route (default) writes the patched file to a temp file next to
@@ -61,7 +66,19 @@ pub use plinth_runtime::filelock::{FileIdentity, FileLock, LockKind};
 
 use crate::types::ModelFiles;
 
-/// One pinned tier: the shard 1 of a GGUF repository, its old and new MTP digests, and the patch between them.
+/// A part of a tier's file set beyond shard 1: its path in the repository, its size and the SHA-256 of its bytes. Pinned only where
+/// the repository publishes the file at [`Pinned::revision`]; a README sentence about a file of another repository is not a published
+/// file of this one, and proves nothing about its bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct Part {
+    /// The part's path in the repository (the same folder and prefix as the tier's shard 1, with `-00002-of-` in place of `-00001-of-`).
+    pub file: &'static str,
+    pub size: u64,
+    pub sha256: &'static str,
+}
+
+/// One pinned tier: the shard 1 of a GGUF repository, its old and new MTP digests, the patch between them, and the rest of the file set
+/// where the repository publishes it.
 #[derive(Debug, Clone, Copy)]
 pub struct Pinned {
     /// The tier label the repository uses, e.g. `UD-Q4_K_XL` or `Q8_0`.
@@ -78,10 +95,48 @@ pub struct Pinned {
     pub old_sha256: &'static str,
     /// SHA-256 of the shard after it (the patch's output, and what [`State::UpToDate`] matches).
     pub new_sha256: &'static str,
+    /// Shard 2 of the same split, when the repository publishes it at [`Pinned::revision`] (`None` when it does not: see [`TIERS`]). It is
+    /// part of the file set's identity: when it is pinned, its size and content must be the published ones
+    /// ([`crate::qwen4::is_sc117_set`]).
+    pub shard2: Option<Part>,
     /// The patch's path in the repository (`mtp_patch/<TIER>-mtp-….bin`).
     pub patch_path: &'static str,
     pub patch_size: u64,
     pub patch_sha256: &'static str,
+}
+
+impl Pinned {
+    /// `true` when `sha256` is this tier's shard 1 before the MTP update: the file the patch applies to.
+    pub fn is_old(&self, sha256: &str) -> bool {
+        self.old_sha256.eq_ignore_ascii_case(sha256)
+    }
+
+    /// `true` when `sha256` is this tier's shard 1 after the MTP update: the patch's output, and a fresh download.
+    pub fn is_new(&self, sha256: &str) -> bool {
+        self.new_sha256.eq_ignore_ascii_case(sha256)
+    }
+
+    /// What this content proves for this tier: [`State::Old`], [`State::UpToDate`], or `None` when the digest is neither (another
+    /// file that happens to have the same name and size).
+    pub fn state_of(&self, sha256: &str) -> Option<State> {
+        if self.is_old(sha256) {
+            Some(State::Old)
+        } else if self.is_new(sha256) {
+            Some(State::UpToDate)
+        } else {
+            None
+        }
+    }
+}
+
+/// A tier's pinned shard 2, for a caller that must have one: [`crate::qwen4::GGUF_SHARDS`] reads the measured set's part 2 through this,
+/// so its path, size and SHA-256 are written once ([`UD_Q4_K_XL`]). A tier without a pinned shard 2 does not build, rather than yielding
+/// a constant nobody checked.
+pub const fn part2_of(tier: Pinned) -> Part {
+    match tier.shard2 {
+        Some(part) => part,
+        None => panic!("this tier pins no shard 2"),
+    }
 }
 
 /// The UD-Q4_K_XL tier, named separately because it is also the file set the three Qwen4 specialists and llama.cpp were verified
@@ -95,6 +150,11 @@ pub const UD_Q4_K_XL: Pinned = Pinned {
     size: 24_719_106_144,
     old_sha256: "aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511",
     new_sha256: "a61b69570bf33ed81ba1b6c43e634df5c3c89bcb9ac954b3b2c5f81b2060eb7d",
+    shard2: Some(Part {
+        file: "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf",
+        size: 11_520_258_240,
+        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+    }),
     patch_path: "mtp_patch/UD-Q4_K_XL-mtp-20261207.bin",
     patch_size: 593_886_776,
     patch_sha256: "e2ae5f480d59cdbe4e05b0048aea3c0bf3a6a8fd1e4f5a4e73c3f6bb83009463",
@@ -107,6 +167,13 @@ pub const UD_Q4_K_XL: Pinned = Pinned {
 /// `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` (HEAD `4c39dde13d1b3a25f31e68e5464f377631d808e3`), one entry per tier with
 /// the repository, the shard 1 path and size, the old and new SHA-256, and the patch path, size and SHA-256. Filling it was a
 /// data-only change: nothing else in Plinth names a tier.
+///
+/// Shard 2 was added for the 9 UD tiers on the owner's check of the same revisions (tree API and "SHA256SUMS.txt", where the `lfs.oid`
+/// is the SHA-256 of the bytes): every UD tier publishes its `-00002-of-00002.gguf`, six of them share one 11.52 GB file
+/// (`419b9385…`), and `UD-Q5_K_XL`, `UD-Q6_K_XL` and `UD-Q8_K_XL` have their own. The 2 GSQ tiers get no shard 2: that repository
+/// publishes shard 1 only (its "SHA256SUMS.txt" and the tree at its pinned revision hold no `-00002-` file), and its README's sentence
+/// that the Unsloth 11.52 GB second part is compatible is a sentence about a file of another repository, which nobody checked byte for
+/// byte. Their sets stay proven by shard 1's content and the split's shape ([`crate::qwen4::is_sc117_set`]).
 pub const TIERS: &[Pinned] = &[
     Pinned {
         tier: "IQ2_S",
@@ -116,6 +183,8 @@ pub const TIERS: &[Pinned] = &[
         size: 13_386_391_840,
         old_sha256: "91fd3071ef9aaf1aa9eb39dc9bef13357ce8ea1fa4a9ae8f92b15bc50bac9a53",
         new_sha256: "e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38",
+        // No pinned shard 2: this repository publishes shard 1 only (see the note on [`TIERS`]).
+        shard2: None,
         patch_path: "mtp_patch/IQ2_S-mtp-20261207.bin",
         patch_size: 486_792_760,
         patch_sha256: "a12fbcadca74d49bcd6d5ff123ee3834205596c322c9928b8913a5bdce2ab8b0",
@@ -128,6 +197,8 @@ pub const TIERS: &[Pinned] = &[
         size: 15_537_914_144,
         old_sha256: "2904df7370cc8d29e40ed27c240528baee0c058b63bc128181b5a6f15a825be2",
         new_sha256: "8c10000e08a4c97def0fdddf0aeda3bb9c801c832eb256d56aee03c0b5e4b4f3",
+        // No pinned shard 2: this repository publishes shard 1 only (see the note on [`TIERS`]).
+        shard2: None,
         patch_path: "mtp_patch/IQ3_XXS-mtp-20261207.bin",
         patch_size: 486_792_760,
         patch_sha256: "1d58a8c7921e29824de9710a214426dc5f447b620c935b6048b1346c59c0c01b",
@@ -140,6 +211,11 @@ pub const TIERS: &[Pinned] = &[
         size: 12_954_108_000,
         old_sha256: "6a87c51d3d7480882821c2afeceff9df9791484526e0caacbc729d20dc4087bb",
         new_sha256: "e26fdebdf2c17325c33a98760aabfa2f3f5e4ebcca2097b8b9c89f03ff2e4839",
+        shard2: Some(Part {
+            file: "UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00002-of-00002.gguf",
+            size: 11_520_258_240,
+            sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        }),
         patch_path: "mtp_patch/UD-IQ2_XS-mtp-20261207.bin",
         patch_size: 486_792_760,
         patch_sha256: "95bdf1a4ea71bff7a21e80800429967dad17884cd821619c9a72e29ff279c602",
@@ -152,6 +228,11 @@ pub const TIERS: &[Pinned] = &[
         size: 20_516_282_464,
         old_sha256: "ba74a00bd2cecd3c64af682668fc7d28175765f769c020b8026a37d998c0b50e",
         new_sha256: "7cfc30e5159a67346061c2084cf4e65f068b2b0ad17c12f255903767acdf317f",
+        shard2: Some(Part {
+            file: "UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00002-of-00002.gguf",
+            size: 11_520_258_240,
+            sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        }),
         patch_path: "mtp_patch/UD-IQ4_XS-mtp-20261207.bin",
         patch_size: 593_886_776,
         patch_sha256: "3d8f427ad2f4c7fb3071c696a4276257cc7913eafb1844b5c5ab8795f41d9b13",
@@ -164,6 +245,11 @@ pub const TIERS: &[Pinned] = &[
         size: 16_161_538_144,
         old_sha256: "3ab905d27f14f94ec895c537f969e1989ec7c5901967f9047c24c5a74399ad13",
         new_sha256: "d0ddbf1635bbb9fc23172aeb1d9782d3634bab620a6869268a13f3fe01218339",
+        shard2: Some(Part {
+            file: "UD-Q2_K_XL/Qwen4-35B-A3B-abliterated-UD-Q2_K_XL-00002-of-00002.gguf",
+            size: 11_520_258_240,
+            sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        }),
         patch_path: "mtp_patch/UD-Q2_K_XL-mtp-20261207.bin",
         patch_size: 486_792_760,
         patch_sha256: "45dbc326972eb944bdfa140ff55c6bdd979be5ed687534c85276419d8a3fbe53",
@@ -176,6 +262,11 @@ pub const TIERS: &[Pinned] = &[
         size: 19_360_743_520,
         old_sha256: "bf31f8e2b48fc6776471413c2d23ce49f23de60d65439616440051ebdafd6d4e",
         new_sha256: "4abe69b9844d2e5ec4f1eb91af014cf32d789277d19cc67126c8b149ce5bc9e7",
+        shard2: Some(Part {
+            file: "UD-Q3_K_XL/Qwen4-35B-A3B-abliterated-UD-Q3_K_XL-00002-of-00002.gguf",
+            size: 11_520_258_240,
+            sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        }),
         patch_path: "mtp_patch/UD-Q3_K_XL-mtp-20261207.bin",
         patch_size: 486_792_760,
         patch_sha256: "16cc7857c6f04942eb67a15d5c10e352b33ee634fd0e89dd2f5508470343bf9a",
@@ -188,6 +279,11 @@ pub const TIERS: &[Pinned] = &[
         size: 23_664_328_800,
         old_sha256: "2289d497f1037acc3880248f80f426b38cbde6ffaac2a7ca833c2c031b4c053b",
         new_sha256: "93808e18f16e4b34ed3a40d016f1eaa4464e520ccc4b247cba1d842d71137f4a",
+        shard2: Some(Part {
+            file: "UD-Q4_K_M/Qwen4-35B-A3B-abliterated-UD-Q4_K_M-00002-of-00002.gguf",
+            size: 11_520_258_240,
+            sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        }),
         patch_path: "mtp_patch/UD-Q4_K_M-mtp-20261207.bin",
         patch_size: 593_886_776,
         patch_sha256: "ae4bc2993148419b3933a1d48ddf183c61b29198fd71d78f74bab39d6a6c47d3",
@@ -201,6 +297,11 @@ pub const TIERS: &[Pinned] = &[
         size: 27_838_636_640,
         old_sha256: "fac4ee28a6f6e2a77a35c79c4107bf461a9132e5a6ae102bef54bd784f6ddb69",
         new_sha256: "2b7f55d6115eb64d3fefa73ff98a590feb1f52ea37ca2d0fb2fd1c43028e91f5",
+        shard2: Some(Part {
+            file: "UD-Q5_K_XL/Qwen4-35B-A3B-abliterated-UD-Q5_K_XL-00002-of-00002.gguf",
+            size: 15_360_344_256,
+            sha256: "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e",
+        }),
         patch_path: "mtp_patch/UD-Q5_K_XL-mtp-20261207.bin",
         patch_size: 707_674_168,
         patch_sha256: "438c1419856831f3d5cfca664b28bbc5e840121150defb0831f6390898437ee9",
@@ -213,6 +314,11 @@ pub const TIERS: &[Pinned] = &[
         size: 30_450_999_392,
         old_sha256: "408243acd4cf5ac1f1c9c41086cd64b32d96560347fd5c5685a4dc554497c53e",
         new_sha256: "220d5281bcbc33e5efdd568163f38e7e36bae3bbd2cc59803ddc5b35bdef3f66",
+        shard2: Some(Part {
+            file: "UD-Q6_K_XL/Qwen4-35B-A3B-abliterated-UD-Q6_K_XL-00002-of-00002.gguf",
+            size: 21_760_487_616,
+            sha256: "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+        }),
         patch_path: "mtp_patch/UD-Q6_K_XL-mtp-20261207.bin",
         patch_size: 915_168_824,
         patch_sha256: "23ee33367cb8ee19ebefb6f1f8d9c2b111dcc95216c4520c8d998295c421ade4",
@@ -225,6 +331,11 @@ pub const TIERS: &[Pinned] = &[
         size: 40_530_169_952,
         old_sha256: "c4ad2fd95951cf43f2e4fcddb65160b3fa7a1217caf0619fe8fe3affdcf47b0b",
         new_sha256: "547cc05a95fef0ba62db3e4fb516025509f27e09ee9f6f86fd031a3841ecd967",
+        shard2: Some(Part {
+            file: "UD-Q8_K_XL/Qwen4-35B-A3B-abliterated-UD-Q8_K_XL-00002-of-00002.gguf",
+            size: 21_760_487_616,
+            sha256: "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+        }),
         patch_path: "mtp_patch/UD-Q8_K_XL-mtp-20261207.bin",
         patch_size: 1_718_373_944,
         patch_sha256: "ecde0e73e0d9821f5785c71143272be43e8acdfb882cda5f15f835d84dea5a9e",
@@ -232,9 +343,18 @@ pub const TIERS: &[Pinned] = &[
 ];
 
 
-/// The tier with this shard 1 file name and size, if any (the name's last path part, compared without case; the size exactly).
+/// The tier whose shard 1 has this file name and size, if any (the name's last path part, compared without case; the size exactly).
+/// This is a **candidate**, a cheap prefilter that reads nothing and proves nothing: a same-name, same-size file with another content
+/// is not that tier. Confirm it with [`Pinned::state_of`] (or [`by_digest`]) before calling a file a tier's.
 pub fn matching(file_name: &str, size: u64) -> Option<&'static Pinned> {
     matching_in(TIERS, file_name, size)
+}
+
+/// The tier and the version of its shard these bytes are, by content alone: [`State::Old`] when `sha256` is the tier's shard before
+/// the MTP update, [`State::UpToDate`] when it is the shard after it. `None` for a digest no tier pins, whatever the file's name and
+/// size are. This is the content proof of a tier's identity; the name and size only select candidates ([`matching`]).
+pub fn by_digest(sha256: &str) -> Option<(&'static Pinned, State)> {
+    TIERS.iter().find_map(|p| p.state_of(sha256).map(|state| (p, state)))
 }
 
 fn matching_in(tiers: &'static [Pinned], file_name: &str, size: u64) -> Option<&'static Pinned> {
@@ -255,21 +375,34 @@ fn base_name(s: &str) -> &str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
-    /// Not the shard 1 of any pinned tier (by name and size): say nothing about it.
+    /// Not any pinned tier's shard 1: another name or size, or the right name and size with a content that is neither the old nor
+    /// the new shard of that tier. Nothing is said or done about such a file.
     NotOurs,
-    /// The pinned shard 1, but Plinth has no valid digest for it yet: [`check_hashed`] reads it once.
+    /// The name and size of a pinned tier's shard 1, but Plinth has no valid digest for the file yet: [`check_hashed`] reads it once.
     Unknown,
-    /// The pinned shard 1 with the new MTP weights already in it.
+    /// Content that is exactly the pinned shard 1 with the new MTP weights already in it.
     UpToDate,
-    /// The pinned shard 1 with the old MTP weights: the patch upgrades it.
+    /// Content that is exactly the pinned shard 1 with the old MTP weights: the patch upgrades it.
     Old,
+}
+
+impl State {
+    /// `true` when this state is a fact about the file's content (a pinned digest matched), not a candidate.
+    pub fn is_proven(self) -> bool {
+        matches!(self, State::Old | State::UpToDate)
+    }
 }
 
 /// The result of [`check`] / [`check_hashed`] for one file.
 #[derive(Debug, Clone)]
 pub struct Check {
     pub state: State,
+    /// The tier the file's content proves it is: `Some` only for [`State::Old`] and [`State::UpToDate`]. A file that only has a
+    /// tier's name and size is not that tier, so this is `None` for [`State::Unknown`] and [`State::NotOurs`].
     pub tier: Option<&'static Pinned>,
+    /// The tier whose shard 1 this file's name and size are (the prefilter that decides whether the file is looked at at all),
+    /// whether or not its content proves it. `None` for a file no tier names.
+    pub candidate: Option<&'static Pinned>,
     /// Plinth's digest for the file as it is now, when it has one.
     pub digest: Option<String>,
     pub size: u64,
@@ -278,11 +411,13 @@ pub struct Check {
 impl Check {
     pub fn json(&self) -> serde_json::Value {
         let tier = self.tier;
+        let candidate = self.candidate;
         serde_json::json!({
             "state": self.state,
             "digest": self.digest,
             "size_bytes": self.size,
             "tier": tier.map(|p| p.tier),
+            "candidate_tier": candidate.map(|p| p.tier),
             "repo": tier.map(|p| p.repo),
             "file": tier.map(|p| p.file),
             "patch_bytes": tier.map(|p| p.patch_size),
@@ -301,17 +436,17 @@ pub fn check(lib: &Library, path: &Path) -> Result<Check> {
 fn check_in(tiers: &'static [Pinned], lib: &Library, path: &Path) -> Result<Check> {
     let size = std::fs::metadata(path).at(path)?.len();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let Some(tier) = matching_in(tiers, &name, size) else {
-        return Ok(Check { state: State::NotOurs, tier: None, digest: None, size });
+    let Some(candidate) = matching_in(tiers, &name, size) else {
+        return Ok(Check { state: State::NotOurs, tier: None, candidate: None, digest: None, size });
     };
     let digest = model_digest::known(lib, path);
+    // The name and size made it a candidate; the digest is what says it is the tier. A candidate whose recorded content is neither of
+    // the tier's two shards is an unknown file, not "the old shard with a change".
     let state = match digest.as_deref() {
         None => State::Unknown,
-        Some(d) if d.eq_ignore_ascii_case(tier.old_sha256) => State::Old,
-        Some(d) if d.eq_ignore_ascii_case(tier.new_sha256) => State::UpToDate,
-        Some(_) => State::NotOurs,
+        Some(d) => candidate.state_of(d).unwrap_or(State::NotOurs),
     };
-    Ok(Check { state, tier: Some(tier), digest, size })
+    Ok(Check { state, tier: state.is_proven().then_some(candidate), candidate: Some(candidate), digest, size })
 }
 
 /// [`check`], and when the file is a candidate Plinth has no valid digest for, read it once (`hash mtp shard`, cancellable, with
@@ -326,16 +461,10 @@ pub(crate) fn check_hashed_in(tiers: &'static [Pinned], lib: &Library, path: &Pa
     if first.state != State::Unknown {
         return Ok(first);
     }
-    let tier = first.tier.expect("a candidate names a tier");
+    let candidate = first.candidate.expect("an unknown file has a candidate tier by name and size");
     let digest = model_digest::ensure(lib, "mtp shard", path, sink)?;
-    let state = if digest.eq_ignore_ascii_case(tier.old_sha256) {
-        State::Old
-    } else if digest.eq_ignore_ascii_case(tier.new_sha256) {
-        State::UpToDate
-    } else {
-        State::NotOurs
-    };
-    Ok(Check { state, tier: Some(tier), digest: Some(digest), size: first.size })
+    let state = candidate.state_of(&digest).unwrap_or(State::NotOurs);
+    Ok(Check { state, tier: state.is_proven().then_some(candidate), candidate: Some(candidate), digest: Some(digest), size: first.size })
 }
 
 /// How the patch is applied.
@@ -430,7 +559,7 @@ pub(crate) fn plan_in(tiers: &'static [Pinned], lib: &Library, path: &Path, pref
 
 /// [`plan`] for a check that was already made (the upgrade reuses the one it hashed for).
 pub(crate) fn plan_for(c: &Check, path: &Path, prefer_in_place: bool, free_override: Option<u64>) -> Result<Plan> {
-    let Some(tier) = c.tier else {
+    let Some(candidate) = c.candidate else {
         return Err(Error::Unsupported(format!(
             "{} is not the shard 1 of a tier Plinth knows the MTP patch for, so there is nothing to upgrade.",
             path.display()
@@ -449,12 +578,13 @@ pub(crate) fn plan_for(c: &Check, path: &Path, prefer_in_place: bool, free_overr
         }
         State::NotOurs => {
             return Err(Error::Unsupported(format!(
-                "{} has a SHA-256 that is neither the old nor the new shard of {}: it is not the file this patch applies to, and it is left alone.",
+                "{} has the name and size of the {} shard 1, but its SHA-256 is neither the old nor the new shard of it: it is an unknown file, not that tier, so the MTP patch is not offered and the file is left alone.",
                 path.display(),
-                tier.tier
+                candidate.tier
             )))
         }
     }
+    let tier = c.tier.expect("State::Old proves the tier by content");
     let dir = path.parent().unwrap_or(Path::new("."));
     let free = match free_override {
         Some(f) => f,
@@ -786,7 +916,7 @@ pub(crate) fn upgrade_in(
         return Err(Error::Unsupported(why));
     }
     let c = check_hashed_in(tiers, lib, path, sink)?;
-    let Some(tier) = c.tier else {
+    let Some(candidate) = c.candidate else {
         return Err(Error::Unsupported(format!("{} is not a shard 1 Plinth knows an MTP patch for.", path.display())));
     };
     match c.state {
@@ -795,12 +925,13 @@ pub(crate) fn upgrade_in(
         State::Unknown => return Err(Error::Unsupported(format!("Plinth could not establish the SHA-256 of {}.", path.display()))),
         State::NotOurs => {
             return Err(Error::Unsupported(format!(
-                "{} is neither the old nor the new shard of {}: it is left alone.",
+                "{} has the name and size of the {} shard 1, but its SHA-256 is neither the old nor the new shard of it: it is an unknown file, so it is left alone.",
                 path.display(),
-                tier.tier
+                candidate.tier
             )))
         }
     }
+    let tier = c.tier.expect("State::Old proves the tier by content");
     let p = plan_for(&c, path, mode == Mode::InPlace, None)?;
     if p.mode != mode {
         return Err(Error::Unsupported(format!(

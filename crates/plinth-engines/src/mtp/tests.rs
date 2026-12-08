@@ -48,6 +48,9 @@ struct Fx {
 }
 
 fn fx() -> Fx {
+    // the lock files belong to the temp library this test is about, never to the owner's real %LOCALAPPDATA%\Plinth\locks: the
+    // whole test binary gets one throw-away lock folder (issue #20)
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
     let src: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
     let mut dst = src.clone();
     for (at, len) in SPANS {
@@ -69,6 +72,8 @@ fn fx() -> Fx {
         size: src.len() as u64,
         old_sha256: leak(sha(&src)),
         new_sha256: leak(sha(&dst)),
+        // the fixture is a one-part split of its own: there is no published shard 2 for it
+        shard2: None,
         patch_path: "mtp_patch/UD-Q4_K_XL-mtp-20261207.bin",
         patch_size: patch.len() as u64,
         patch_sha256: leak(sha(&patch)),
@@ -183,6 +188,11 @@ fn the_pinned_table_is_well_formed() {
         assert!(t.patch_size < t.size, "{}: the patch is smaller than the shard it upgrades", t.tier);
         assert!(t.patch_path.starts_with("mtp_patch/"), "{}: patches live under mtp_patch/", t.tier);
         assert!(t.file.ends_with("-00001-of-00002.gguf"), "{}: the tier's shard 1 of a two-part split", t.tier);
+        if let Some(p2) = t.shard2 {
+            assert_eq!(p2.file, t.file.replace("-00001-of-", "-00002-of-"), "{}: shard 2 is the next part of the same file name", t.tier);
+            assert!(is_hex(p2.sha256) && p2.size > 0, "{}: shard 2 has a real size and a 64 lower-case hex SHA-256", t.tier);
+            assert!(p2.sha256 != t.old_sha256 && p2.sha256 != t.new_sha256, "{}: shard 2 is another file than shard 1", t.tier);
+        }
         assert!(t.repo.starts_with("SC117/Qwen4-35B-A3B-abliterated-"), "{}: the pinned repositories", t.tier);
         let name = std::path::Path::new(t.file).file_name().and_then(|n| n.to_str()).unwrap_or(t.file).to_ascii_lowercase();
         assert!(!names.contains(&name), "{}: every tier's shard 1 file name is unique", t.file);
@@ -205,20 +215,138 @@ fn a_tier_matches_by_file_name_and_size() {
 }
 
 #[test]
+fn every_tier_is_identified_by_its_content_alone() {
+    // one table, eleven tiers: the old shard's digest is `Old`, the new shard's is `UpToDate`, and every pinned digest names one tier
+    let mut seen: Vec<&str> = Vec::new();
+    for t in TIERS {
+        for (sha, want) in [(t.old_sha256, State::Old), (t.new_sha256, State::UpToDate)] {
+            let (found, state) = by_digest(sha).unwrap_or_else(|| panic!("{}: {sha} is pinned by the table but not identified", t.tier));
+            assert_eq!((found.tier, state), (t.tier, want), "{}: the content proves the tier and the version", t.tier);
+            assert!(!seen.contains(&sha), "{}: the digest {sha} is pinned by two tiers", t.tier);
+            seen.push(sha);
+            assert_eq!(t.state_of(sha), Some(want));
+        }
+        // the name and size are only the prefilter that decides whether a file is looked at
+        assert_eq!(matching(t.file, t.size).map(|p| p.tier), Some(t.tier), "{}", t.tier);
+        assert!(by_digest(&format!("{:064x}", 0)).is_none(), "a digest no tier pins identifies nothing");
+    }
+    assert_eq!(seen.len(), 22, "two pinned shards per tier");
+}
+
+#[test]
 fn the_recorded_digest_decides_between_old_new_and_not_ours() {
     let f = fx();
-    assert_eq!(check_in(f.tiers, &f.lib, &f.path).unwrap().state, State::Unknown, "no record yet");
+    // no digest yet: the name and size make it a candidate, never the tier
+    let c = check_in(f.tiers, &f.lib, &f.path).unwrap();
+    assert_eq!(c.state, State::Unknown, "no record yet");
+    assert!(c.tier.is_none(), "a name and a size are no proof");
+    assert_eq!(c.candidate.map(|p| p.tier), Some(f.tier.tier), "it is a candidate by name and size");
     record(&f, f.tier.old_sha256);
-    assert_eq!(check_in(f.tiers, &f.lib, &f.path).unwrap().state, State::Old);
+    let c = check_in(f.tiers, &f.lib, &f.path).unwrap();
+    assert_eq!((c.state, c.tier.map(|p| p.tier)), (State::Old, Some(f.tier.tier)), "the old shard's content is proven, so it is the tier");
     record(&f, f.tier.new_sha256);
-    assert_eq!(check_in(f.tiers, &f.lib, &f.path).unwrap().state, State::UpToDate);
+    let c = check_in(f.tiers, &f.lib, &f.path).unwrap();
+    assert_eq!((c.state, c.tier.map(|p| p.tier)), (State::UpToDate, Some(f.tier.tier)));
     record(&f, &"0".repeat(64));
-    assert_eq!(check_in(f.tiers, &f.lib, &f.path).unwrap().state, State::NotOurs, "a user's own file is never offered a patch");
+    let c = check_in(f.tiers, &f.lib, &f.path).unwrap();
+    assert_eq!(c.state, State::NotOurs, "a user's own file is never offered a patch");
+    assert!(c.tier.is_none(), "another content is not that tier, whatever the name and size");
+    assert_eq!(c.candidate.map(|p| p.tier), Some(f.tier.tier));
     // a file that is not a tier's shard 1 by name or size is not a candidate at all
     let other = f.path.with_file_name("something-else.gguf");
     std::fs::write(&other, &f.src).unwrap();
     let c = check_in(f.tiers, &f.lib, &other).unwrap();
-    assert_eq!((c.state, c.tier.is_none()), (State::NotOurs, true));
+    assert_eq!((c.state, c.tier.is_none(), c.candidate.is_none()), (State::NotOurs, true, true));
+}
+
+#[test]
+fn every_ud_tier_pins_its_second_part_and_the_gsq_tiers_do_not() {
+    // The owner's check of the two repositories at the pinned revisions (tree API and SHA256SUMS.txt, where lfs.oid is the SHA-256 of the
+    // bytes): shard 2 of every UD tier, its size and digest. Six tiers share one 11.52 GB file; Q5, Q6 and Q8 have their own.
+    let expected: &[(&str, u64, &str)] = &[
+        ("UD-IQ2_XS", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+        ("UD-IQ4_XS", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+        ("UD-Q2_K_XL", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+        ("UD-Q3_K_XL", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+        ("UD-Q4_K_M", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+        ("UD-Q4_K_XL", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+        ("UD-Q5_K_XL", 15_360_344_256, "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"),
+        ("UD-Q6_K_XL", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
+        ("UD-Q8_K_XL", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
+    ];
+    for (label, size, sha) in expected {
+        let t = tier(label).unwrap_or_else(|| panic!("{label} is a pinned tier"));
+        let p2 = t.shard2.unwrap_or_else(|| panic!("{label} publishes shard 2"));
+        assert_eq!((p2.size, p2.sha256), (*size, *sha), "{label}: the published second part");
+        assert_eq!(p2.file, t.file.replace("-00001-of-", "-00002-of-"), "{label}: same folder and prefix, the second part number");
+    }
+    // every UD tier is in that list and no other tier pins a second part; the GSQ repository publishes shard 1 only (its README's sentence
+    // about the Unsloth 11.52 GB file is about another repository's file, never verified byte for byte)
+    let ud: Vec<&str> = TIERS.iter().filter(|t| t.repo.ends_with("-UD-GGUF")).map(|t| t.tier).collect();
+    assert_eq!(ud.len(), 9, "9 tiers of the UD repository");
+    for label in &ud {
+        assert!(expected.iter().any(|(l, _, _)| l == label), "{label} is missing from the published list");
+    }
+    for label in ["IQ2_S", "IQ3_XXS"] {
+        assert!(tier(label).unwrap().shard2.is_none(), "{label}: the GSQ repository publishes no shard 2");
+    }
+    assert_eq!(TIERS.iter().filter(|t| t.shard2.is_some()).count(), 9, "shard 2 is pinned for the 9 UD tiers and no others");
+}
+
+#[test]
+fn a_same_name_and_size_with_another_content_is_an_unknown_file_not_the_tier() {
+    let f = fx();
+    // the right name and size, bytes that are neither the old nor the new shard (another model's file copied into its place)
+    let mut other = f.dst.clone();
+    other[0] ^= 0x01;
+    std::fs::write(&f.path, &other).unwrap();
+    let c = check_hashed_in(f.tiers, &f.lib, &f.path, &NoProgress).unwrap();
+    assert_eq!(c.state, State::NotOurs, "the file was read, and its content is neither pinned digest");
+    assert!(c.tier.is_none(), "same name and same size must not be reported as the tier");
+    assert_eq!(c.candidate.map(|p| p.tier), Some(f.tier.tier), "it stays a candidate by name and size, nothing more");
+    assert_eq!(c.digest.as_deref(), Some(sha(&other).as_str()), "the digest is the file's own");
+    // a plan or an upgrade says it is an unknown file, names the tier whose name and size it has, and touches nothing
+    let e = plan_in(f.tiers, &f.lib, &f.path, false, Some(u64::MAX)).unwrap_err();
+    let msg = e.to_string();
+    assert!(msg.contains("neither the old nor the new shard") && msg.contains("unknown file"), "{msg}");
+    assert!(msg.contains(f.tier.tier), "the tier whose name and size it has is named: {msg}");
+    let d = FakeDownloader { body: f.patch.clone(), budget: None };
+    let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, None, &d, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("unknown file"), "{e}");
+    assert!(!patch_file(&f.lib, f.tier).exists(), "no patch was downloaded");
+    assert_eq!(std::fs::read(&f.path).unwrap(), other, "the file is untouched");
+}
+
+#[test]
+fn a_content_proof_is_required_before_a_patch_is_offered() {
+    let f = fx();
+    // name and size match, but Plinth has no digest: not "old", and the plan says how to get the proof instead of guessing
+    assert_eq!(check_in(f.tiers, &f.lib, &f.path).unwrap().state, State::Unknown);
+    let e = plan_in(f.tiers, &f.lib, &f.path, false, Some(u64::MAX)).unwrap_err();
+    assert!(e.to_string().contains("mtp-check --hash"), "{e}");
+    // read once: the content is the old shard, the tier is proven, and the plan applies
+    let c = check_hashed_in(f.tiers, &f.lib, &f.path, &NoProgress).unwrap();
+    assert_eq!((c.state, c.tier.map(|p| p.tier)), (State::Old, Some(f.tier.tier)));
+    assert_eq!(plan_in(f.tiers, &f.lib, &f.path, false, Some(u64::MAX)).unwrap().tier.tier, f.tier.tier);
+    // and once the file has the new shard's bytes, the proof says up to date and there is nothing to upgrade
+    std::fs::write(&f.path, &f.dst).unwrap();
+    let c = check_hashed_in(f.tiers, &f.lib, &f.path, &NoProgress).unwrap();
+    assert_eq!((c.state, c.tier.map(|p| p.tier)), (State::UpToDate, Some(f.tier.tier)));
+    assert!(plan_in(f.tiers, &f.lib, &f.path, false, Some(u64::MAX)).unwrap_err().to_string().contains("already has the new MTP weights"));
+}
+
+#[test]
+fn an_unknown_tier_name_is_refused_the_same_way() {
+    assert!(tier("UD-Q9_XXL").is_none());
+    assert!(tier("").is_none());
+    assert!(tier("demo-00001-of-00001.gguf").is_none(), "a file name is not a tier label");
+    assert_eq!(tier("ud-q4_k_xl").map(|p| p.tier), Some("UD-Q4_K_XL"), "a pinned label is found without case");
+    // a file of no tier's name is refused exactly as before, whatever its content is
+    let f = fx();
+    let other = f.path.with_file_name("something-else.gguf");
+    std::fs::write(&other, &f.src).unwrap();
+    let e = plan_in(f.tiers, &f.lib, &other, false, Some(u64::MAX)).unwrap_err();
+    assert!(e.to_string().contains("nothing to upgrade"), "{e}");
 }
 
 #[test]
@@ -709,6 +837,8 @@ fn spawn_lock_holder(path: &Path, kind: &str) -> std::process::Child {
         .args(["mtp::tests::lock_holder_child", "--exact", "--nocapture"])
         .env("MTP_LOCK_HELPER_PATH", path)
         .env("MTP_LOCK_HELPER_KIND", kind)
+        // the same lock folder this process uses, so the two really are locking the same lock file
+        .env("PLINTH_LOCK_DIR", plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir())
         .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("start the lock helper");

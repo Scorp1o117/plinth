@@ -48,6 +48,12 @@ cargo test -p plinth-engines  --lib      # engine adapters, supervisor, gateway
 Do not run the whole workspace before every change: the desktop crate alone pulls in about 500
 crates. `cargo test --workspace` is for a release build, not for a pull request.
 
+A test, or a proof script under `crates/plinth-desktop/tools`, that runs against a throw-away library must also keep the model
+lock files inside that throw-away folder: set `PLINTH_LOCK_DIR` (the `launch` in `tools/drive.mjs` and the CLI spawns in the proof
+scripts already do), or `plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir()` for a Rust test. The lock folder is one
+per user and named after each file's identity, so a run against a temp library would otherwise add one empty `.lock` file per file it
+touched to the owner's `%LOCALAPPDATA%\Plinth\locks`, and only the sweep of a later start would remove them (issue #20).
+
 CI (`.github/workflows/ci.yml`) runs one command on Windows:
 `cargo test -p plinth-runtime -p plinth-engines -p plinth-cli --lib`. It is deliberately small
 — no `cargo fmt --check` (the tree is not rustfmt-clean yet), no clippy, no desktop or installer
