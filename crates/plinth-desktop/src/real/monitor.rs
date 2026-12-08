@@ -7,7 +7,7 @@
 
 use super::state::{now_ms, App, Instance, Slot};
 use plinth_core::msg::{Code, Coded};
-use plinth_engines::host::{LoadOrigin, RunInfo};
+use plinth_engines::host::{Ended, LoadOrigin, Published, RunInfo};
 use plinth_engines::metrics::{self, store, Bucket, MetricsEvent, MetricsService, ModelState, RequestRecord, RequestResult, Sample};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -47,12 +47,13 @@ fn window_shown(h: &AppHandle) -> bool {
 /// Forwards the service's events to the webview and keeps the instance the UI shows in step with the model state when
 /// something other than the UI changed it (a remote device loaded or stopped a model through the management API).
 /// `running` is the host's own word on the model it published: the metrics service can say `Ready` before the host has
-/// published it (the native-API probe comes first), so a load that began elsewhere has no origin until this changes.
+/// published it (the native-API probe comes first), so a load that began elsewhere has no origin until this changes, and
+/// a crash's reason and exit code come with the cleared publish, never from the metrics service afterwards.
 pub fn spawn_pump(
     app: Arc<App>,
     handle: AppHandle,
     mut rx: tokio::sync::broadcast::Receiver<MetricsEvent>,
-    mut running: tokio::sync::watch::Receiver<Option<RunInfo>>,
+    mut running: tokio::sync::watch::Receiver<Published>,
 ) {
     tauri::async_runtime::spawn(async move {
         loop {
@@ -64,7 +65,7 @@ pub fn spawn_pump(
                         }
                         let _ = handle.emit(ev.name(), ev.payload());
                         if let MetricsEvent::State(st) = &ev {
-                            sync_instance(&app, &handle, st).await;
+                            instance_sync(&AppWorld { app: &app, handle: &handle, watch: &running }, st).await;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -74,77 +75,77 @@ pub fn spawn_pump(
                     if changed.is_err() {
                         return;
                     }
-                    sync_published(&app, &handle).await;
+                    publish_sync(&AppWorld { app: &app, handle: &handle, watch: &running }).await;
                 }
             }
         }
     });
 }
 
-/// A model loaded or stopped by something other than the UI must show on the workspace too: another device through the
-/// management API, or the gateway itself loading it for a request (auto-load) and unloading it when it was idle. The UI's
-/// own starts and stops go through `starting` and `stopping`, which this leaves alone.
-async fn sync_instance(app: &Arc<App>, handle: &AppHandle, st: &metrics::ModelStatus) {
-    let (cur, origin) = {
-        let g = app.instance.lock().unwrap();
-        (g.state, g.origin)
+/// What must still hold for the monitor to write the page's instance. The check and the write happen in one critical
+/// section ([`commit_if`]), so a start, a stop or a newer publish that happened in the meantime is never overwritten.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum CommitFor {
+    /// Take over the model of this generation: the page must still show a load the UI did not start, and the Host must
+    /// still serve that generation.
+    Takeover(u64),
+    /// End the instance the monitor took over for this generation: the page must still show it, and the Host must no
+    /// longer serve that generation.
+    End(u64),
+    /// A transition the metrics events alone decide: the page must still be the instance it was decided from.
+    From { state: &'static str, origin: &'static str },
+}
+
+/// The one place the monitor writes the page's instance: one lock, the check and the write in one critical section.
+/// Returns whether it wrote; the caller logs and emits then, never between the check and the write.
+fn commit_if(page: &std::sync::Mutex<Instance>, published: &tokio::sync::watch::Receiver<Published>, for_: CommitFor, build: Instance) -> bool {
+    let mut g = page.lock().unwrap();
+    let now = published.borrow();
+    let ok = match for_ {
+        CommitFor::Takeover(gen) => shows_someone_elses_load(&g) && now.run.as_ref().is_some_and(|r| r.generation == gen),
+        CommitFor::End(gen) => g.taken_over == Some(gen) && now.run.as_ref().is_none_or(|r| r.generation != gen),
+        CommitFor::From { state, origin } => g.state == state && g.origin == origin,
     };
-    let next = match (st.state, cur) {
-        (ModelState::Idle, "running") => Some(Instance::stopped()),
-        // A load that began elsewhere: show it as starting, with the progress the metrics service reports.
-        (ModelState::Loading, "stopped") => Some(Instance {
-            state: "starting",
-            name: st.alias.clone().unwrap_or_default(),
-            engine: st.engine.map(|e| e.as_str().to_string()).unwrap_or_default(),
-            origin: "external",
-            message: Some(Coded::new(Code::InstExternalLoading)),
-            ..Instance::stopped()
-        }),
-        // That load failed or timed out: nothing is running.
-        (ModelState::Idle | ModelState::Error, "starting") if origin == "external" => Some(Instance::stopped()),
-        (ModelState::Ready | ModelState::Generating, "stopped") => running_from_host(app, st).await,
-        (ModelState::Ready | ModelState::Generating, "starting") if origin == "external" => running_from_host(app, st).await,
-        _ => None,
-    };
-    if let Some(i) = next {
-        if i.state == "running" {
-            app.log(handle, "info", "engines", if i.origin == "auto" { format!("A request triggered an automatic load: {}", i.name) } else { format!("The model {} was loaded from another device", i.name) });
+    if !ok {
+        return false;
+    }
+    *g = build;
+    true
+}
+
+/// True when the instance the UI shows is one the UI did not start itself: nothing, or a load that began elsewhere and
+/// was shown as `starting`/`external` before its origin was known. A start or stop of the UI's own keeps its state.
+fn shows_someone_elses_load(i: &Instance) -> bool {
+    i.state == "stopped" || (i.state == "starting" && i.origin == "external")
+}
+
+/// The page's next instance after the Host says the model of `cur`'s generation ended: the crash the watch carried (with
+/// its exit code, shown the way the desktop shows a crash of its own start), or stopped for a normal stop or a
+/// replacement. `cur` must be the instance the monitor took over; the caller checks the generation.
+fn ended_instance(cur: &Instance, why: &Ended) -> Instance {
+    match why {
+        Ended::Crashed { exit_code } => {
+            let mut i = cur.clone();
+            i.state = "error";
+            i.taken_over = None;
+            i.pid = 0;
+            i.message = Some(Coded::new(Code::EngineCrashed).with("exit_code", exit_code.map_or("?".to_string(), |c| c.to_string())));
+            i
         }
-        *app.instance.lock().unwrap() = i;
-        app.emit_instance(handle);
+        Ended::Stopped | Ended::Replaced => Instance::stopped(),
     }
 }
 
-/// The instance the UI shows for a model somebody else loaded, from what the engine host knows about it.
-async fn running_from_host(app: &Arc<App>, st: &metrics::ModelStatus) -> Option<Instance> {
-    let info = match &*app.slot.lock().await {
-        Slot::Host(h) => h.running(),
-        _ => None,
-    }?;
-    Some(instance_from_host(app, &info, st).await)
-}
-
-/// The Host published the model it serves (another device through the management API, or the gateway's auto-load) after
-/// the metrics service may already have reported it ready: take the instance, and the origin only the Host knows, from
-/// the Host's own published state. A start or stop the UI itself is doing is left alone.
-async fn sync_published(app: &Arc<App>, handle: &AppHandle) {
-    publish_sync(&AppWorld { app, handle }).await;
-}
-
-/// The Host's published model and the metrics status, read together.
-#[derive(Clone)]
-struct HostView {
-    running: Option<RunInfo>,
-    status: metrics::ModelStatus,
-}
-
-/// What one published-model sync needs: the Host's publish, the instance the page shows, and the memory read that awaits
-/// in the middle. The tests use a stand-in that pauses there and starts a model, the race the re-check closes.
+/// What one published-model sync needs from the app: the Host's publish value and metrics status, the page's instance,
+/// and the memory read that awaits in the middle. The tests use a stand-in that pauses there and starts a model, the race
+/// [`commit_if`] closes.
 trait PublishedWorld {
-    async fn host(&self) -> Option<HostView>;
-    async fn build_instance(&self, info: &RunInfo, status: &metrics::ModelStatus) -> Instance;
+    fn watch(&self) -> &tokio::sync::watch::Receiver<Published>;
+    async fn status(&self) -> Option<metrics::ModelStatus>;
+    async fn build_instance(&self, run: &RunInfo, status: &metrics::ModelStatus) -> Instance;
     fn instance(&self) -> Instance;
-    fn set_instance(&self, i: Instance);
+    fn commit(&self, for_: CommitFor, build: Instance) -> bool;
+    fn emit(&self);
     fn log_running(&self, i: &Instance);
     fn log_ended(&self, i: &Instance);
 }
@@ -152,27 +153,34 @@ trait PublishedWorld {
 struct AppWorld<'a> {
     app: &'a Arc<App>,
     handle: &'a AppHandle,
+    watch: &'a tokio::sync::watch::Receiver<Published>,
 }
 
 impl PublishedWorld for AppWorld<'_> {
-    async fn host(&self) -> Option<HostView> {
-        let slot = self.app.slot.lock().await;
-        match &*slot {
-            Slot::Host(h) => Some(HostView { running: h.running(), status: h.metrics.model_status() }),
+    fn watch(&self) -> &tokio::sync::watch::Receiver<Published> {
+        self.watch
+    }
+
+    async fn status(&self) -> Option<metrics::ModelStatus> {
+        match &*self.app.slot.lock().await {
+            Slot::Host(h) => Some(h.metrics.model_status()),
             _ => None,
         }
     }
 
-    async fn build_instance(&self, info: &RunInfo, status: &metrics::ModelStatus) -> Instance {
-        instance_from_host(self.app, info, status).await
+    async fn build_instance(&self, run: &RunInfo, status: &metrics::ModelStatus) -> Instance {
+        instance_from_host(self.app, run, status).await
     }
 
     fn instance(&self) -> Instance {
         self.app.instance.lock().unwrap().clone()
     }
 
-    fn set_instance(&self, i: Instance) {
-        *self.app.instance.lock().unwrap() = i;
+    fn commit(&self, for_: CommitFor, build: Instance) -> bool {
+        commit_if(&self.app.instance, self.watch, for_, build)
+    }
+
+    fn emit(&self) {
         self.app.emit_instance(self.handle);
     }
 
@@ -185,77 +193,94 @@ impl PublishedWorld for AppWorld<'_> {
     }
 }
 
+/// A model the Host published is taken over only while the page shows a load the UI did not start. The instance is built
+/// first (the memory read awaits); `commit_if` checks the page and the published generation again in one critical
+/// section, so a start, a stop or a newer publish begun meanwhile wins.
+async fn take_over(w: &impl PublishedWorld, run: &RunInfo, st: &metrics::ModelStatus) {
+    if !shows_someone_elses_load(&w.instance()) {
+        return;
+    }
+    let i = w.build_instance(run, st).await;
+    if w.commit(CommitFor::Takeover(run.generation), i.clone()) {
+        w.log_running(&i);
+        w.emit();
+    }
+}
+
+/// The Host's publish changed: it serves a model now, or the generation it served ended (with the reason). This is the
+/// first thing that takes a model over, and the only thing that ends a takeover — a crash's reason and exit code are in
+/// the same value that cleared the publish, so it cannot be mistaken for a stop.
 async fn publish_sync(w: &impl PublishedWorld) {
-    let Some(view) = w.host().await else { return };
-    // An instance the monitor took over ends when the Host no longer serves its generation (a crash clears the publish)
-    // or serves a newer one. The desktop's own crash handler only ends the instances the UI started.
+    let p = w.watch().borrow().clone();
     let cur = w.instance();
-    if let Some(ended) = end_of_takeover(&cur, view.running.as_ref(), &view.status) {
-        if w.instance().taken_over == cur.taken_over {
-            w.log_ended(&ended);
-            w.set_instance(ended);
+    if let Some(gen) = cur.taken_over {
+        // The Host no longer serves this generation: it ended (the value says why, and for which generation) or another
+        // model replaced it. A value that belongs to an even later generation can only mean replacement.
+        let gone = match &p.run {
+            Some(r) => r.generation != gen,
+            None => p.generation != 0,
+        };
+        if gone {
+            let why = p.ended.as_ref().filter(|_| p.generation == gen);
+            let build = match why {
+                Some(why) => ended_instance(&cur, why),
+                None => Instance::stopped(),
+            };
+            if w.commit(CommitFor::End(gen), build.clone()) {
+                w.log_ended(&build);
+                w.emit();
+            }
         }
     }
-    // Take the model the Host publishes now, unless the UI is starting or stopping one.
-    let Some(info) = view.running else { return };
-    if !shows_someone_elses_load(&w.instance()) {
-        return;
-    }
-    let i = w.build_instance(&info, &view.status).await;
-    // After the memory read: a start or stop begun meanwhile, or another published generation, wins over this take-over.
-    let Some(now) = w.host().await else { return };
-    if now.running.as_ref().map(|r| r.generation) != Some(info.generation) {
-        return;
-    }
-    if !shows_someone_elses_load(&w.instance()) {
-        return;
-    }
-    w.log_running(&i);
-    w.set_instance(i);
-}
-
-/// True when the instance the UI shows is one the UI did not start itself: nothing, or a load that began elsewhere and
-/// was shown as `starting`/`external` before its origin was known. A start or stop of the UI's own keeps its state.
-fn shows_someone_elses_load(i: &Instance) -> bool {
-    i.state == "stopped" || (i.state == "starting" && i.origin == "external")
-}
-
-/// The ended instance when the page shows a model the monitor took over for generation `gen` and the Host does not serve
-/// it any more: `published` is `None` (the publish was cleared by a crash or a stop) or another generation. `None` while
-/// the Host still serves that generation, or when the page shows something the UI started.
-fn end_of_takeover(cur: &Instance, published: Option<&RunInfo>, status: &metrics::ModelStatus) -> Option<Instance> {
-    let gen = cur.taken_over?;
-    match published {
-        Some(r) if r.generation == gen => None,
-        // A newer model replaced this one: the old one is simply gone, nothing crashed.
-        Some(_) => Some(Instance::stopped()),
-        None => Some(ended_instance(cur, status)),
+    // Take over the model the Host serves now, unless the UI is starting or stopping one.
+    if let Some(run) = p.run.as_ref() {
+        if let Some(st) = w.status().await {
+            take_over(w, run, &st).await;
+        }
     }
 }
 
-/// The instance the page shows after a taken-over model went away: the crash the metrics service recorded, shown the way
-/// the desktop shows a crash of its own start, or stopped when nothing was recorded.
-fn ended_instance(cur: &Instance, status: &metrics::ModelStatus) -> Instance {
-    if status.state != ModelState::Error {
-        return Instance::stopped();
+/// The metrics service's state changed. `Ready`/`Generating` can arrive before the Host published (the native-API probe
+/// comes first), so a model is taken over from the watch value here as well — through the same [`commit_if`], so the
+/// metrics entry can no more overwrite a manual start than the watch entry. The transitions that only the metrics
+/// service decides (loading, idle, a load that failed) go through [`commit_if`] too, checked against the page state they
+/// were decided from.
+async fn instance_sync(w: &impl PublishedWorld, st: &metrics::ModelStatus) {
+    let cur = w.instance();
+    match (st.state, cur.state, cur.origin) {
+        // A load that began elsewhere: show it as starting, with the progress the metrics service reports.
+        (ModelState::Loading, "stopped", _) => {
+            let i = Instance {
+                state: "starting",
+                name: st.alias.clone().unwrap_or_default(),
+                engine: st.engine.map(|e| e.as_str().to_string()).unwrap_or_default(),
+                origin: "external",
+                message: Some(Coded::new(Code::InstExternalLoading)),
+                ..Instance::stopped()
+            };
+            if w.commit(CommitFor::From { state: "stopped", origin: cur.origin }, i) {
+                w.emit();
+            }
+        }
+        (ModelState::Idle, "running", _) => {
+            if w.commit(CommitFor::From { state: "running", origin: cur.origin }, Instance::stopped()) {
+                w.emit();
+            }
+        }
+        // That load failed or timed out: nothing is running.
+        (ModelState::Idle | ModelState::Error, "starting", "external") => {
+            if w.commit(CommitFor::From { state: "starting", origin: "external" }, Instance::stopped()) {
+                w.emit();
+            }
+        }
+        (ModelState::Ready | ModelState::Generating, "stopped", _) | (ModelState::Ready | ModelState::Generating, "starting", "external") => {
+            let p = w.watch().borrow().clone();
+            if let Some(run) = p.run {
+                take_over(w, &run, st).await;
+            }
+        }
+        _ => {}
     }
-    let mut i = cur.clone();
-    i.state = "error";
-    i.taken_over = None;
-    i.pid = 0;
-    i.message = Some(Coded::new(Code::EngineCrashed).with("exit_code", exit_code_of(status)));
-    i
-}
-
-/// The exit code in the metrics service's crash sentence (`the engine exited (exit code 3)`), else `?`.
-fn exit_code_of(status: &metrics::ModelStatus) -> String {
-    status
-        .error
-        .as_deref()
-        .and_then(|e| e.rsplit_once("exit code "))
-        .map(|(_, rest)| rest.trim_end_matches(')').trim().to_string())
-        .filter(|c| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_digit()))
-        .unwrap_or_else(|| "?".into())
 }
 
 /// The instance the UI shows for a model the Host published. `pid` and `ctx_max` come from the metrics status (the last
@@ -574,44 +599,51 @@ mod tests {
         metrics::ModelStatus { state: ModelState::Ready, ..Default::default() }
     }
 
-    fn idle() -> metrics::ModelStatus {
-        metrics::ModelStatus { state: ModelState::Idle, ..Default::default() }
-    }
-
-    fn error_status(error: &str) -> metrics::ModelStatus {
-        metrics::ModelStatus { state: ModelState::Error, error: Some(error.into()), ..Default::default() }
-    }
-
     fn taken_over(generation: u64) -> Instance {
         Instance { state: "running", origin: "auto", taken_over: Some(generation), ..Instance::stopped() }
     }
 
-    /// The end rule: only the instance the monitor wrote is ended, and only when the Host no longer serves its generation.
-    /// A generation the page shows but the Host has replaced ends as stopped (nothing crashed); a cleared publish ends as
-    /// the metrics service's crash when it recorded one, else stopped.
-    #[test]
-    fn only_a_taken_over_instance_ends_and_only_when_its_generation_is_gone() {
-        let cur = taken_over(7);
-        assert!(end_of_takeover(&cur, Some(&auto_run()), &ready()).is_none(), "the generation the Host still serves is left alone");
-        let mut newer = auto_run();
-        newer.generation = 8;
-        let ended = end_of_takeover(&cur, Some(&newer), &ready()).expect("a newer publish ends the old instance");
-        assert_eq!(ended.state, "stopped");
-        assert_eq!(ended.taken_over, None);
-        let ended = end_of_takeover(&cur, None, &error_status("the engine exited (exit code 9)")).expect("a cleared publish ends it");
-        assert_eq!(ended.state, "error");
-        assert_eq!(ended.message.as_ref().map(|m| m.code), Some(Code::EngineCrashed));
-        assert_eq!(ended.message.as_ref().and_then(|m| m.params.get("exit_code")).and_then(|v| v.as_str()), Some("9"));
-        assert!(end_of_takeover(&Instance::stopped(), None, &ready()).is_none(), "nothing was taken over");
-        assert!(end_of_takeover(&Instance { state: "starting", origin: "manual", ..Instance::stopped() }, None, &ready()).is_none(), "the UI's own start is left to its crash handler");
-        assert_eq!(ended_instance(&taken_over(7), &idle()).state, "stopped", "no recorded crash means stopped");
+    fn serving(generation: u64) -> Published {
+        let mut info = auto_run();
+        info.generation = generation;
+        Published { generation, run: Some(info), ended: None }
     }
 
-    /// A stand-in for the app: it holds the Host's publish and the page's instance, and can pause inside the memory read
-    /// so a test can start or stop something while the sync is waiting.
+    fn ended(generation: u64, why: Ended) -> Published {
+        Published { generation, run: None, ended: Some(why) }
+    }
+
+    /// The commit is one check-and-set under one lock: the page must still show a load the UI did not start (takeover) or
+    /// the instance the monitor took over (end), and the Host's value must still match; otherwise nothing is written.
+    #[test]
+    fn commit_if_checks_and_writes_under_one_lock() {
+        let (tx, rx) = tokio::sync::watch::channel(serving(7));
+        let page = std::sync::Mutex::new(Instance::stopped());
+        assert!(commit_if(&page, &rx, CommitFor::Takeover(7), taken_over(7)));
+        // the page no longer shows a load the UI did not start: a second takeover is refused
+        assert!(!commit_if(&page, &rx, CommitFor::Takeover(7), Instance::stopped()));
+        // a newer publish makes an older takeover stale
+        *page.lock().unwrap() = Instance::stopped();
+        tx.send(serving(8)).unwrap();
+        assert!(!commit_if(&page, &rx, CommitFor::Takeover(7), taken_over(7)));
+        assert!(commit_if(&page, &rx, CommitFor::Takeover(8), taken_over(8)));
+        // the end path needs the page to still show that takeover and the Host not to serve it
+        assert!(!commit_if(&page, &rx, CommitFor::End(8), Instance::stopped()));
+        tx.send(ended(8, Ended::Stopped)).unwrap();
+        assert!(commit_if(&page, &rx, CommitFor::End(8), Instance::stopped()));
+        // a metrics-only transition is checked against the page state it was decided from
+        let page = std::sync::Mutex::new(Instance { state: "starting", origin: "manual", ..Instance::stopped() });
+        assert!(!commit_if(&page, &rx, CommitFor::From { state: "starting", origin: "external" }, Instance::stopped()));
+        assert!(commit_if(&page, &rx, CommitFor::From { state: "starting", origin: "manual" }, Instance::stopped()));
+    }
+
+    /// The stand-in: a real watch channel plus the page and the metrics status, and a memory read that can pause so a
+    /// test can start, stop or publish something meanwhile.
     struct FakeWorld {
-        host: std::sync::Mutex<Option<HostView>>,
-        instance: std::sync::Mutex<Instance>,
+        tx: tokio::sync::watch::Sender<Published>,
+        watch: tokio::sync::watch::Receiver<Published>,
+        page: std::sync::Mutex<Instance>,
+        status: std::sync::Mutex<metrics::ModelStatus>,
         pause: std::sync::atomic::AtomicBool,
         reached: tokio::sync::Notify,
         go: tokio::sync::Notify,
@@ -619,71 +651,101 @@ mod tests {
 
     impl FakeWorld {
         fn new() -> Arc<Self> {
+            let (tx, watch) = tokio::sync::watch::channel(Published { generation: 0, run: None, ended: None });
             Arc::new(Self {
-                host: std::sync::Mutex::new(None),
-                instance: std::sync::Mutex::new(Instance::stopped()),
+                tx,
+                watch,
+                page: std::sync::Mutex::new(Instance::stopped()),
+                status: std::sync::Mutex::new(ready()),
                 pause: std::sync::atomic::AtomicBool::new(false),
                 reached: tokio::sync::Notify::new(),
                 go: tokio::sync::Notify::new(),
             })
         }
 
-        fn publish(&self, running: Option<RunInfo>, status: metrics::ModelStatus) {
-            *self.host.lock().unwrap() = Some(HostView { running, status });
+        fn serve(&self, info: RunInfo) {
+            self.tx.send(Published { generation: info.generation, run: Some(info), ended: None }).unwrap();
+        }
+
+        fn end(&self, generation: u64, why: Ended) {
+            self.tx.send(ended(generation, why)).unwrap();
+        }
+
+        fn set(&self, i: Instance) {
+            *self.page.lock().unwrap() = i;
+        }
+
+        fn page(&self) -> Instance {
+            self.page.lock().unwrap().clone()
+        }
+
+        fn set_status(&self, st: metrics::ModelStatus) {
+            *self.status.lock().unwrap() = st;
         }
 
         fn pause_the_memory_read(&self) {
             self.pause.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-
-        fn set(&self, i: Instance) {
-            *self.instance.lock().unwrap() = i;
-        }
     }
 
     impl PublishedWorld for FakeWorld {
-        async fn host(&self) -> Option<HostView> {
-            self.host.lock().unwrap().clone()
+        fn watch(&self) -> &tokio::sync::watch::Receiver<Published> {
+            &self.watch
         }
 
-        async fn build_instance(&self, info: &RunInfo, _status: &metrics::ModelStatus) -> Instance {
+        async fn status(&self) -> Option<metrics::ModelStatus> {
+            Some(self.status.lock().unwrap().clone())
+        }
+
+        async fn build_instance(&self, run: &RunInfo, _status: &metrics::ModelStatus) -> Instance {
             if self.pause.load(std::sync::atomic::Ordering::SeqCst) {
                 self.reached.notify_one();
                 self.go.notified().await;
             }
-            let mut i = instance_from_parts(info, "repo/x".into(), "f.gguf".into(), "x".into(), 17870, 4242, None, 10);
-            i.taken_over = Some(info.generation);
+            let mut i = instance_from_parts(run, "repo/x".into(), "f.gguf".into(), "x".into(), 17870, 4242, None, 10);
+            i.taken_over = Some(run.generation);
             i
         }
 
         fn instance(&self) -> Instance {
-            self.instance.lock().unwrap().clone()
+            self.page()
         }
 
-        fn set_instance(&self, i: Instance) {
-            self.set(i);
+        fn commit(&self, for_: CommitFor, build: Instance) -> bool {
+            commit_if(&self.page, &self.watch, for_, build)
         }
 
+        fn emit(&self) {}
         fn log_running(&self, _i: &Instance) {}
         fn log_ended(&self, _i: &Instance) {}
     }
 
-    /// (a) A taken-over auto-load that crashes leaves running: the Host clears the publish and the metrics service records
-    /// the exit, so the page shows the crash instead of a model that is still running (the desktop's own crash handler never
-    /// saw this instance: it only knows the run directories of the UI's starts).
+    /// The watch takes over the published model: running, the origin the metrics events cannot carry (the badge source),
+    /// and the generation the monitor now owns.
     #[tokio::test]
-    async fn a_taken_over_auto_load_ends_when_the_engine_crashes() {
+    async fn the_watch_takes_over_the_published_model() {
         let w = FakeWorld::new();
-        w.publish(Some(auto_run()), ready());
+        w.serve(auto_run());
         publish_sync(&*w).await;
-        let i = w.instance();
+        let i = w.page();
         assert_eq!(i.state, "running");
         assert_eq!(i.origin, "auto");
         assert_eq!(i.taken_over, Some(7));
-        w.publish(None, error_status("the engine exited (exit code 3)"));
+        assert_eq!(i.message.as_ref().map(|m| m.code), Some(Code::InstAutoRunning));
+    }
+
+    /// P2-2 in production order: the cleared publish carries `Crashed` and the exit code, the metrics service has not
+    /// said anything yet (and never does) — the page must still show the crash, not a stop.
+    #[tokio::test]
+    async fn a_crash_travels_with_the_cleared_publish_and_is_not_taken_for_a_stop() {
+        let w = FakeWorld::new();
+        w.serve(auto_run());
         publish_sync(&*w).await;
-        let i = w.instance();
-        assert_eq!(i.state, "error", "the crashed auto-load must not stay running");
+        w.set_status(ready()); // the metrics service has not seen the crash
+        w.end(7, Ended::Crashed { exit_code: Some(3) });
+        publish_sync(&*w).await;
+        let i = w.page();
+        assert_eq!(i.state, "error", "the crash was taken for a stop");
         assert_eq!(i.taken_over, None);
         assert_eq!(i.origin, "auto");
         assert_eq!(i.pid, 0);
@@ -691,23 +753,85 @@ mod tests {
         assert_eq!(i.message.as_ref().and_then(|m| m.params.get("exit_code")).and_then(|v| v.as_str()), Some("3"));
     }
 
-    /// (a, without a recorded crash) An idle unload of a taken-over auto-load ends as stopped: no error is invented.
+    /// A normal stop ends stopped, not as an error.
     #[tokio::test]
-    async fn a_taken_over_auto_load_ends_stopped_when_the_publish_is_cleared_without_an_error() {
+    async fn a_normal_stop_of_a_taken_over_model_ends_stopped() {
         let w = FakeWorld::new();
-        w.publish(Some(auto_run()), ready());
+        w.serve(auto_run());
         publish_sync(&*w).await;
-        w.publish(None, idle());
+        w.end(7, Ended::Stopped);
         publish_sync(&*w).await;
-        assert_eq!(w.instance().state, "stopped");
-        assert_eq!(w.instance().taken_over, None);
+        assert_eq!(w.page().state, "stopped");
+        assert_eq!(w.page().taken_over, None);
     }
 
-    /// (b) The memory read awaits; a person starts a model meanwhile. After the await the manual state must win.
+    /// A newer publish replaces the old takeover, and an end value of the old generation cannot end the new instance.
     #[tokio::test]
-    async fn a_manual_start_during_the_memory_read_is_not_overwritten() {
+    async fn a_new_publish_replaces_the_old_takeover_and_only_its_own_end_ends_it() {
         let w = FakeWorld::new();
-        w.publish(Some(auto_run()), ready());
+        w.serve(auto_run());
+        publish_sync(&*w).await;
+        assert_eq!(w.page().taken_over, Some(7));
+        let mut newer = auto_run();
+        newer.generation = 8;
+        newer.alias = "second".into();
+        w.serve(newer);
+        publish_sync(&*w).await;
+        let i = w.page();
+        assert_eq!(i.taken_over, Some(8));
+        assert_eq!(i.alias, "second");
+        assert_eq!(i.state, "running");
+        // a late end of the older generation finds the page taken over for another one and does nothing
+        assert!(!w.commit(CommitFor::End(7), Instance::stopped()));
+        assert_eq!(w.page().taken_over, Some(8));
+        w.end(8, Ended::Stopped);
+        publish_sync(&*w).await;
+        assert_eq!(w.page().state, "stopped");
+    }
+
+    /// P2-1 on the metrics entry: `Ready` builds from the publish and pauses in the memory read; a manual start meanwhile
+    /// must survive.
+    #[tokio::test]
+    async fn the_metrics_entry_keeps_a_manual_start_begun_during_its_memory_read() {
+        let w = FakeWorld::new();
+        w.serve(auto_run());
+        w.set(Instance { state: "starting", origin: "external", ..Instance::stopped() });
+        w.pause_the_memory_read();
+        let w2 = w.clone();
+        let task = tokio::spawn(async move { instance_sync(&*w2, &ready()).await });
+        w.reached.notified().await;
+        w.set(Instance { state: "starting", origin: "manual", ..Instance::stopped() });
+        w.go.notify_one();
+        task.await.unwrap();
+        let i = w.page();
+        assert_eq!(i.state, "starting", "the metrics path overwrote a manual start");
+        assert_eq!(i.origin, "manual");
+        assert_eq!(i.taken_over, None);
+    }
+
+    /// P2-1 on the metrics entry: a newer publish during the memory read wins over the older build.
+    #[tokio::test]
+    async fn the_metrics_entry_does_not_commit_a_build_for_an_older_generation() {
+        let w = FakeWorld::new();
+        w.serve(auto_run());
+        w.pause_the_memory_read();
+        let w2 = w.clone();
+        let task = tokio::spawn(async move { instance_sync(&*w2, &ready()).await });
+        w.reached.notified().await;
+        let mut newer = auto_run();
+        newer.generation = 8;
+        w.serve(newer);
+        w.go.notify_one();
+        task.await.unwrap();
+        assert_eq!(w.page().state, "stopped", "the build for generation 7 was committed over a newer publish");
+        assert_eq!(w.page().taken_over, None);
+    }
+
+    /// The watch entry has the same race (kept from round 20): a manual start during the memory read wins.
+    #[tokio::test]
+    async fn the_watch_entry_keeps_a_manual_start_begun_during_its_memory_read() {
+        let w = FakeWorld::new();
+        w.serve(auto_run());
         w.pause_the_memory_read();
         let w2 = w.clone();
         let task = tokio::spawn(async move { publish_sync(&*w2).await });
@@ -715,51 +839,19 @@ mod tests {
         w.set(Instance { state: "starting", origin: "manual", ..Instance::stopped() });
         w.go.notify_one();
         task.await.unwrap();
-        let i = w.instance();
-        assert_eq!(i.state, "starting", "the takeover overwrote a start that began meanwhile");
+        let i = w.page();
+        assert_eq!(i.state, "starting", "the watch path overwrote a manual start");
         assert_eq!(i.origin, "manual");
         assert_eq!(i.taken_over, None);
     }
 
-    /// (b) The Host publishes another generation while the sync is paused in the memory read: the newer generation wins.
+    /// The metrics path takes over only after the Host has published: `Ready` alone (the window the watch exists for)
+    /// writes nothing.
     #[tokio::test]
-    async fn a_sync_paused_for_an_older_generation_does_not_replace_a_newer_publish() {
+    async fn the_metrics_entry_does_nothing_before_the_host_publishes() {
         let w = FakeWorld::new();
-        w.publish(Some(auto_run()), ready());
-        w.pause_the_memory_read();
-        let w2 = w.clone();
-        let task = tokio::spawn(async move { publish_sync(&*w2).await });
-        w.reached.notified().await;
-        let mut newer = auto_run();
-        newer.generation = 8;
-        newer.alias = "second".into();
-        w.publish(Some(newer), ready());
-        w.go.notify_one();
-        task.await.unwrap();
-        assert_eq!(w.instance().state, "stopped", "the paused sync for generation 7 took over over a newer publish");
-    }
-
-    /// (c) A newer publish replaces the instance the monitor took over; the old generation cannot end the new one, and the
-    /// new generation's own end ends exactly it once.
-    #[tokio::test]
-    async fn a_new_publish_replaces_the_old_takeover_and_only_its_own_end_ends_it() {
-        let w = FakeWorld::new();
-        w.publish(Some(auto_run()), ready());
-        publish_sync(&*w).await;
-        assert_eq!(w.instance().taken_over, Some(7));
-        let mut newer = auto_run();
-        newer.generation = 8;
-        newer.alias = "second".into();
-        w.publish(Some(newer), ready());
-        publish_sync(&*w).await;
-        let i = w.instance();
-        assert_eq!(i.taken_over, Some(8));
-        assert_eq!(i.alias, "second");
-        assert_eq!(i.state, "running");
-        w.publish(None, idle());
-        publish_sync(&*w).await;
-        assert_eq!(w.instance().state, "stopped");
-        publish_sync(&*w).await;
-        assert_eq!(w.instance().state, "stopped");
+        instance_sync(&*w, &ready()).await;
+        assert_eq!(w.page().state, "stopped");
+        assert_eq!(w.page().taken_over, None);
     }
 }
