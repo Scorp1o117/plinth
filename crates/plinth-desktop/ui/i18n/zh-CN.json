@@ -968,7 +968,7 @@
   "msg.local_verdict_insufficient": "文件比这台电脑的显存加内存还大，大概率放不下",
   "msg.local_verdict_slow": "显存放不下整个文件，需要借助内存，会慢一些（粗略估算）",
   "msg.local_verdict_smooth": "文件小于显存，应该能整个放进显卡（粗略估算）",
-  "msg.local_verdict_strata": "Strata 原生包：这个模型在 Strata 上已经验证过，显存约 14 GB，其余放在内存",
+  "msg.local_verdict_native": "{engine} 原生包：只有 {engine} 能读这个文件，不用再转换。下面的显存是按包的大小估算的",
   "msg.management_remote_disabled": "管理接口只能在本机使用，远程管理已关闭",
   "msg.mmproj_not_found": "找不到视觉文件：{detail}",
   "msg.model_files_missing.what": "模型文件还没有准备好",

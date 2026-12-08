@@ -968,7 +968,7 @@
   "msg.local_verdict_insufficient": "The file is larger than this computer's video memory plus memory, so it most likely will not fit.",
   "msg.local_verdict_slow": "The file does not fit in video memory and needs system memory, so it will be slower (rough estimate).",
   "msg.local_verdict_smooth": "The file is smaller than your video memory, so it should fit on the graphics card (rough estimate).",
-  "msg.local_verdict_strata": "Strata native pack: this model has been verified on Strata. It uses about 14 GB of video memory and the rest sits in memory.",
+  "msg.local_verdict_native": "Native pack for {engine}: only {engine} reads this file, so nothing has to be converted. The video memory below is estimated from the pack's size.",
   "msg.management_remote_disabled": "The management API can only be used from this PC; remote management is switched off.",
   "msg.mmproj_not_found": "The vision file was not found: {detail}",
   "msg.model_files_missing.what": "The model files are not ready",

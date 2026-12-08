@@ -45,6 +45,30 @@ pub(super) fn is_weights(name: &str) -> bool {
     n.ends_with(".gguf") || n.ends_with(".safetensors") || n.ends_with(".strata") || n.ends_with(".basalt")
 }
 
+/// The engine that reads a native pack, from the pack's own extension: only Strata reads a `.strata` pack, and only Basalt a
+/// `.basalt` one. A native pack is the model file the engine reads, not a file it converts first.
+pub fn pack_engine(name: &str) -> Option<&'static str> {
+    let n = name.to_ascii_lowercase();
+    if n.ends_with(".strata") {
+        Some("strata")
+    } else if n.ends_with(".basalt") {
+        Some("basalt")
+    } else {
+        None
+    }
+}
+
+/// The model a query names when it is one of this PC's own: `local/<folder>`, the id [`import_folder`] returns for a folder.
+/// The folder part is a real folder name, so it may hold a space ("Qwen3 8B"), unicode or any other character a Hub id never
+/// does: this is read before any Hub parsing, and such a query is never sent to the Hub.
+pub fn local_repo(query: &str) -> Option<String> {
+    let folder = query.trim().strip_prefix("local/")?.trim_end_matches('/');
+    if folder.is_empty() {
+        return None;
+    }
+    Some(format!("local/{folder}"))
+}
+
 /// A folder of imported files whose names and sizes equal the Hub files of a repository: the same model, already here.
 /// An imported folder is always preferred over a download of the same files.
 pub fn matching_import(root: &Path, hub_files: &[(String, u64, Option<String>)]) -> Option<String> {
@@ -256,12 +280,15 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     let entry = list(&root).into_iter().find(|e| e["repo"] == repo).ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
     let hw = hub_hardware(&*app.hardware().await);
     let files = entry["files"].as_array().cloned().unwrap_or_default();
-    let ggufs: Vec<&Value> = files.iter().filter(|f| f["name"].as_str().map(|n| n.to_ascii_lowercase().ends_with(".gguf") && !n.to_ascii_lowercase().contains("mmproj")).unwrap_or(false)).collect();
-    let native = files.iter().any(|f| f["name"].as_str().map(|n| n.to_ascii_lowercase().ends_with(".strata")).unwrap_or(false));
+    let lower = |f: &Value| f["name"].as_str().unwrap_or("").to_ascii_lowercase();
+    let ggufs: Vec<&Value> = files.iter().filter(|f| { let n = lower(f); n.ends_with(".gguf") && !n.contains("mmproj") }).collect();
+    // A `.strata` or `.basalt` pack is the model itself: nothing else in the folder counts towards its size.
+    let packs: Vec<&Value> = files.iter().filter(|f| pack_engine(&lower(f)).is_some()).collect();
+    let native = !packs.is_empty();
     if ggufs.is_empty() && !native {
         return Err(errors::err(Code::LibNoGguf, &[]));
     }
-    let size_gb: f64 = if native { files.iter().map(|f| f["size_gb"].as_f64().unwrap_or(0.0)).sum() } else { ggufs.iter().map(|f| f["size_gb"].as_f64().unwrap_or(0.0)).sum() };
+    let size_gb: f64 = if native { packs.iter().map(|f| f["size_gb"].as_f64().unwrap_or(0.0)).sum() } else { ggufs.iter().map(|f| f["size_gb"].as_f64().unwrap_or(0.0)).sum() };
     let (vram, ram) = (gib(hw.vram_bytes), gib(hw.ram_bytes));
     let (level, reason) = if size_gb + 1.5 <= vram * 0.92 {
         ("smooth", Coded::new(Code::LocalVerdictSmooth))
@@ -270,10 +297,8 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     } else {
         ("insufficient", Coded::new(Code::LocalVerdictInsufficient))
     };
-    let first = if native { files.iter().find_map(|f| f["name"].as_str().filter(|n| n.to_ascii_lowercase().ends_with(".strata"))).unwrap_or("").to_string() } else { ggufs[0]["name"].as_str().unwrap_or("").to_string() };
-    let mut verdict = json!({ "level": level, "reason": reason, "vram_gb": size_gb.min(vram), "ram_gb": (size_gb - vram).max(0.0), "disk_gb": size_gb, "ctx": 4096, "engine": "llama_cpp", "engine_note": Coded::new(Code::LocalEngineNote), "verified": false, "estimate": true, "gpu_layers": Value::Null, "total_layers": 0, "cpu_moe": false });
     // Which engines can run it, best first, llama.cpp last ([`plinth_engines::recommend`]): the adapters' own answer for the files on
-    // disk, so a native pack is Strata's route and a GGUF of another architecture is llama.cpp's alone.
+    // disk, so a native pack is its own engine's route and a GGUF of another architecture is llama.cpp's alone.
     let facts = super::hw::engine_facts(&*app.hardware().await);
     let order = match find_model_path(&root, repo, "") {
         Some(path) => {
@@ -290,19 +315,37 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
         }
         None => Vec::new(),
     };
-    if native && !order.is_empty() {
-        verdict = json!({ "level": "smooth", "level_label": "verified", "reason": Coded::new(Code::LocalVerdictStrata), "vram_gb": 14.0, "ram_gb": (size_gb - 14.0).max(0.0), "disk_gb": size_gb, "ctx": 1536, "engine": "strata", "engine_note": Coded::new(Code::LocalEngineVerified), "verified": true, "estimate": false, "gpu_layers": Value::Null, "total_layers": 0, "cpu_moe": false });
-    }
+    let mut fields = super::hubmap::engine_fields(&order);
+    // The engine the card offers: the order's first entry ([`plinth_engines::recommend`]), or, for a native pack the adapters
+    // here could not judge (this PC has no build for its engine, or the pack is not the published one), the one engine that reads
+    // that pack: `.basalt` is Basalt's, `.strata` is Strata's.
+    let engine = fields["engine_default"].as_str().map(str::to_string).or_else(|| packs.first().and_then(|f| pack_engine(&lower(f)).map(str::to_string)));
+    let Some(engine) = engine else { return Err(errors::err(Code::LibStrataRefused, &[])) };
     if order.is_empty() {
-        return Err(errors::err(Code::LibStrataRefused, &[]));
+        fields["engines"] = json!([engine]);
+        fields["engine_default"] = json!(engine);
     }
-    let fields = super::hubmap::engine_fields(&order);
+    let label = engine.parse::<plinth_engines::EngineId>().map(|id| id.label().to_string()).unwrap_or_else(|_| engine.clone());
+    let first = if native {
+        packs.iter().find(|f| pack_engine(&lower(f)) == Some(engine.as_str())).or_else(|| packs.first()).and_then(|f| f["name"].as_str()).unwrap_or("").to_string()
+    } else {
+        ggufs[0]["name"].as_str().unwrap_or("").to_string()
+    };
+    let mut verdict = json!({ "level": level, "reason": reason, "vram_gb": size_gb.min(vram), "ram_gb": (size_gb - vram).max(0.0), "disk_gb": size_gb, "ctx": 4096, "engine": engine, "engine_note": Coded::new(Code::LocalEngineNote), "verified": false, "estimate": true, "gpu_layers": Value::Null, "total_layers": 0, "cpu_moe": false });
+    if native {
+        // A native pack is the engine's own format, so the combination is a verified one and the engine is the pack's own, not
+        // a conversion route. The numbers stay the size's: only the engine's plan measures a run.
+        verdict["level_label"] = json!("verified");
+        verdict["reason"] = json!(Coded::new(Code::LocalVerdictNative).with("engine", label));
+        verdict["engine_note"] = json!(Coded::new(Code::LocalEngineVerified));
+        verdict["verified"] = json!(true);
+    }
     let name = repo.rsplit('/').next().unwrap_or(repo).to_string();
     Ok(json!({
         "repo": repo, "name": name, "author": "", "params_b": 0.0, "arch": "", "task": "text",
         "summary": Coded::new(Code::LocalSummary), "downloads": 0, "likes": 0, "verified": native,
         "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
-        "files": [{ "name": first, "quant": plinth_runtime::library::guess_quant(&name, &[PathBuf::from(&first)]).unwrap_or_default(), "size_gb": size_gb, "split": ggufs.len(), "recommended": true, "verdict": verdict.clone(), "variant_id": "" }],
+        "files": [{ "name": first, "quant": plinth_runtime::library::guess_quant(&name, &[PathBuf::from(&first)]).unwrap_or_default(), "size_gb": size_gb, "split": if native { 1 } else { ggufs.len() }, "recommended": true, "verdict": verdict.clone(), "variant_id": "" }],
         "recommended": 0, "verdict": verdict, "moe": false, "offline": false, "local": true,
     }))
 }
@@ -363,6 +406,72 @@ mod tests {
             rep.files
         );
         (library, src)
+    }
+
+    /// The smallest GGUF header Plinth reads: the signature, version 3, no tensors, and the architecture it is of.
+    fn minimal_gguf() -> Vec<u8> {
+        let mut b: Vec<u8> = b"GGUF".to_vec();
+        let u32le = |b: &mut Vec<u8>, n: u32| b.extend_from_slice(&n.to_le_bytes());
+        let u64le = |b: &mut Vec<u8>, n: u64| b.extend_from_slice(&n.to_le_bytes());
+        let s = |b: &mut Vec<u8>, v: &str| {
+            u64le(b, v.len() as u64);
+            b.extend_from_slice(v.as_bytes());
+        };
+        u32le(&mut b, 3);
+        u64le(&mut b, 0);
+        u64le(&mut b, 2);
+        s(&mut b, "general.architecture");
+        u32le(&mut b, 8);
+        s(&mut b, "qwen3");
+        s(&mut b, "qwen3.block_count");
+        u32le(&mut b, 4);
+        u32le(&mut b, 32);
+        b
+    }
+
+    /// A folder whose name has a space is an ordinary model of this PC: the card of `local/Qwen3 8B` is built from its files, with
+    /// the folder name read as it is (issue #39).
+    #[tokio::test]
+    async fn a_local_folder_whose_name_has_a_space_is_carded() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Qwen3 8B").join("imported");
+        write(&rev.join("Qwen3-8B-Q4_K_M.gguf"), &minimal_gguf());
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+
+        let card = local_card(&app, "local/Qwen3 8B").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(card["repo"], "local/Qwen3 8B", "{card}");
+        assert_eq!(card["files"][0]["name"], "Qwen3-8B-Q4_K_M.gguf", "{card}");
+        assert_eq!(card["files"][0]["verdict"]["engine"], "llama_cpp", "{card}");
+        assert_eq!(find_model_path(&library, "local/Qwen3 8B", "Qwen3-8B-Q4_K_M.gguf"), Some(rev.join("Qwen3-8B-Q4_K_M.gguf")));
+    }
+
+    /// A folder holding one `.basalt` pack is a model of its own (issue #39): the card offers the pack, one file, and hands the
+    /// prepare screen Basalt instead of refusing a folder that holds no GGUF.
+    #[tokio::test]
+    async fn a_folder_with_a_basalt_pack_is_carded_for_basalt() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Qwen3 8B").join("imported");
+        write(&rev.join("qwen4-35b-a3b.basalt"), &[9u8; 4096]);
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+
+        let card = local_card(&app, "local/Qwen3 8B").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(card["local"], true, "{card}");
+        assert_eq!(card["files"].as_array().map(Vec::len), Some(1), "the pack is the whole model: {card}");
+        assert_eq!(card["files"][0]["name"], "qwen4-35b-a3b.basalt", "{card}");
+        assert_eq!(card["engine_default"], "basalt", "the one engine that reads a .basalt pack: {card}");
+        assert_eq!(card["engines"], json!(["basalt"]), "{card}");
+        assert_eq!(card["verdict"]["engine"], "basalt", "{card}");
+        assert_eq!(card["verdict"]["verified"], true, "a native pack is the engine's own format: {card}");
+        assert_eq!(card["verdict"]["reason"]["code"], "local_verdict_native", "{card}");
+        // the file the card names is the one prepare resolves, so the pack is what Basalt is planned and started with
+        let file = card["files"][0]["name"].as_str().unwrap();
+        assert_eq!(find_model_path(&library, "local/Qwen3 8B", file), Some(rev.join("qwen4-35b-a3b.basalt")));
     }
 
     /// The stall of issue #4: onboarding asks for the card of the folder it just imported, and the import of another

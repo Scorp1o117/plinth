@@ -178,7 +178,7 @@ fn judge(m: &Model, size_gb: f64, quant: &str, hw: Hw) -> Verdict {
 
     // The SC117 pack that Strata runs natively: measured, not estimated.
     if m.verified && quant == "q4-lite" {
-        let mut v = mk("smooth", Coded::new(Code::LocalVerdictStrata).to_json());
+        let mut v = mk("smooth", Coded::new(Code::LocalVerdictNative).with("engine", "Strata").to_json());
         v.level_label = Some("verified");
         v.vram_gb = 12.3;
         v.ram_gb = 21.4;

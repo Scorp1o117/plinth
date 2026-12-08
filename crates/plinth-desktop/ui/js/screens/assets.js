@@ -54,6 +54,11 @@ export const actions = {
   },
   async 'asset-use'(b) {
     const l = S.library.find((x) => x.id === b.dataset.id);
-    try { await card(l.repo); await pick(l.repo, l.files[0]?.name, 'workspace'); } catch { toast(t('assets.plinth_couldnt_tell_which_model'), 'info'); go('models'); }
+    try {
+      await card(l.repo);
+      // The model file of the entry, never its vision projector: a native pack is the only file, a GGUF folder may hold an mmproj.
+      const w = l.files.find((f) => f.kind !== 'mmproj') || l.files[0];
+      await pick(l.repo, w?.name, 'workspace');
+    } catch { toast(t('assets.plinth_couldnt_tell_which_model'), 'info'); go('models'); }
   },
 };
