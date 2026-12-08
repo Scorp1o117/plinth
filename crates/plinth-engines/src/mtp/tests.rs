@@ -673,6 +673,186 @@ fn pending_journals_finds_a_journal_below_models() {
     assert!(journal_path(&f.path).exists());
 }
 
+/// A linker that refuses every hardlink, as one across volumes does (`ERROR_NOT_SAME_DEVICE`): the import of a folder the user keeps
+/// on another disk references its files in place and links nothing into the store or the model folder.
+struct CrossVolume;
+
+impl plinth_core::cas::Linker for CrossVolume {
+    fn hard_link(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        let code = 17;
+        #[cfg(not(windows))]
+        let code = 18;
+        Err(std::io::Error::from_raw_os_error(code))
+    }
+}
+
+/// The fixture tier's old shard imported from a folder the user keeps on another disk: the library's model folder holds only the
+/// manifest and the import sidecar, and the 1 MB shard stays in `elsewhere/`, the path the sidecar records.
+struct Imported {
+    fx: Fx,
+    source_dir: PathBuf,
+    source: PathBuf,
+    model_dir: PathBuf,
+}
+
+impl Imported {
+    /// The files beside the user's shard, by name and size: what a dry run must leave exactly as it was.
+    fn source_entries(&self) -> Vec<(String, u64)> {
+        let mut v: Vec<(String, u64)> = std::fs::read_dir(&self.source_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().len()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn model_entries(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(&self.model_dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+}
+
+/// [`fx`], and its shard imported from a folder outside the library (`bytes` is the content the user's copy has: the same size as the
+/// fixture shard, so the import records that content's digest for that file).
+fn imported_with(bytes: &[u8]) -> Imported {
+    import_into(fx(), bytes)
+}
+
+fn import_into(f: Fx, bytes: &[u8]) -> Imported {
+    let source_dir = f._dir.path().join("elsewhere").join("Demo-Q4_K_XL");
+    std::fs::create_dir_all(&source_dir).unwrap();
+    let source = source_dir.join("demo-00001-of-00001.gguf");
+    std::fs::write(&source, bytes).unwrap();
+    // the library's own copy goes away: the model is only where the user keeps it
+    std::fs::remove_file(&f.path).unwrap();
+
+    let lib = plinth_runtime::Library::open(f.lib.root()).unwrap();
+    let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+    let rep = lib.import_folder_with(cas, &source_dir, &plinth_runtime::progress::NullSink).unwrap();
+    assert!(
+        rep.files.iter().all(|x| x.placement == plinth_runtime::ImportPlacement::ReferencedInPlace),
+        "the fake linker refuses every hardlink, so nothing is linked into the model folder: {:?}",
+        rep.files
+    );
+    let source_abs = {
+        let c = std::fs::canonicalize(&source).unwrap();
+        let s = c.to_string_lossy().into_owned();
+        // the library stores paths without the verbatim prefix `canonicalize` adds on Windows
+        PathBuf::from(s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s))
+    };
+    Imported { fx: f, source_dir, source: source_abs, model_dir: rep.model_dir }
+}
+
+fn imported() -> Imported {
+    let f = fx();
+    let src = f.src.clone();
+    import_into(f, &src)
+}
+
+#[test]
+fn a_shard_imported_from_another_volume_is_found_where_it_stays_and_offered_the_patch() {
+    let i = imported();
+    // the model folder under `models/` holds no shard at all: only the manifest and the sidecar name the file on the other disk
+    assert_eq!(i.model_entries(), vec!["plinth.import.json".to_string(), "plinth.manifest.json".to_string()]);
+
+    let found = library_shards_in(i.fx.tiers, &i.fx.lib, None).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].path, i.source, "the file where its bytes are, not a path inside the library");
+    assert_eq!(found[0].check.state, State::Old, "the import recorded this content's digest, so no read is needed");
+    assert_eq!(found[0].check.tier.map(|p| p.tier), Some(i.fx.tier.tier));
+
+    // the patch is offered for that very file, on the volume it is on
+    let at_file = fs4::available_space(i.source.parent().unwrap()).unwrap();
+    let p = plan_in(i.fx.tiers, &i.fx.lib, &found[0].path, false, None).unwrap();
+    assert_eq!(p.path, i.source);
+    assert_eq!(p.mode, Mode::Safe);
+    // the plan reads the free space where the file is (a second reading of the same folder moves by a few KB as the disk is used)
+    assert!(p.free_bytes.abs_diff(at_file) < 1 << 26, "the free space of the file's own folder: plan {} Vs {} now", p.free_bytes, at_file);
+    assert_eq!(p.links, Some(1), "the user's own copy is unshared, so the in-place route is allowed when the space is short");
+}
+
+#[test]
+fn a_shard_imported_from_another_volume_whose_source_is_gone_is_not_offered() {
+    let i = imported();
+    std::fs::remove_file(&i.source).unwrap();
+    // the sidecar still names it, but the file is not there: nothing unreadable is offered
+    let found = library_shards_in(i.fx.tiers, &i.fx.lib, None).unwrap();
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn an_imported_shard_with_the_tier_name_and_size_and_other_content_is_not_that_tier() {
+    // same name, same size, other bytes: another model's file copied to the user's folder
+    let f = fx();
+    let mut other = f.src.clone();
+    other[0] ^= 0x01;
+    let i = imported_with(&other);
+
+    let found = library_shards_in(i.fx.tiers, &i.fx.lib, None).unwrap();
+    assert_eq!(found.len(), 1, "the name and size are still the tier's, so it is still a candidate: {found:?}");
+    assert_eq!(found[0].check.state, State::NotOurs, "its content is neither shard of the tier");
+    assert!(found[0].check.tier.is_none(), "same name and same size must not be reported as the tier");
+    assert_eq!(found[0].check.candidate.map(|p| p.tier), Some(i.fx.tier.tier));
+    // and a plan refuses it, naming the tier whose name and size it has, and touching nothing
+    let e = plan_in(i.fx.tiers, &i.fx.lib, &found[0].path, false, None).unwrap_err();
+    let msg = e.to_string();
+    assert!(msg.contains("unknown file") && msg.contains(i.fx.tier.tier), "{msg}");
+    assert_eq!(std::fs::read(&i.source).unwrap(), other, "the user's file is untouched");
+}
+
+#[test]
+fn the_dry_run_of_an_imported_shard_reads_it_and_writes_nothing() {
+    let i = imported();
+    let before = i.source_entries();
+    let found = library_shards_in(i.fx.tiers, &i.fx.lib, None).unwrap();
+    let p = plan_in(i.fx.tiers, &i.fx.lib, &found[0].path, true, None).unwrap();
+    assert_eq!((p.path.clone(), p.mode), (i.source.clone(), Mode::InPlace));
+    // nothing was written beside the user's shard: no journal, no temporary copy, the bytes and the folder as they were
+    assert!(!journal_path(&i.source).exists(), "a dry run left a journal beside the user's file");
+    assert!(!temp_path(&i.source).exists(), "a dry run left a second copy beside the user's file");
+    assert_eq!(std::fs::read(&i.source).unwrap(), i.fx.src, "the user's file is untouched");
+    assert_eq!(i.source_entries(), before, "nothing was written in the user's folder");
+    assert_eq!(i.model_entries(), vec!["plinth.import.json".to_string(), "plinth.manifest.json".to_string()], "and nothing in the library's model folder");
+}
+
+#[test]
+fn an_in_place_upgrade_of_an_imported_shard_patches_the_users_own_file() {
+    let i = imported();
+    let before = i.source_entries();
+    let d = FakeDownloader { body: i.fx.patch.clone(), budget: None };
+    let out = upgrade_in(i.fx.tiers, &i.fx.lib, &i.source, Mode::InPlace, None, &d, &NoProgress).unwrap();
+    assert_eq!((out.path.clone(), out.mode), (i.source.clone(), Mode::InPlace), "the patch is written through the user's own file");
+    assert_eq!(std::fs::read(&i.source).unwrap(), i.fx.dst, "the bytes on the user's disk are the new shard");
+    assert!(!journal_path(&i.source).exists() && !temp_path(&i.source).exists(), "neither the journal nor a copy is left beside it");
+    assert_eq!(i.source_entries(), before, "the user's folder holds its one file, and nothing new");
+    assert_eq!(model_digest::known(&i.fx.lib, &i.source).as_deref(), Some(i.fx.tier.new_sha256), "the new content is recorded for that path");
+    assert_eq!(
+        i.model_entries(),
+        vec!["plinth.import.json".to_string(), "plinth.manifest.json".to_string()],
+        "nothing is written in the library's model folder"
+    );
+}
+
+#[test]
+fn a_failed_in_place_upgrade_of_an_imported_shard_leaves_the_users_file_untouched() {
+    let i = imported();
+    let before = i.source_entries();
+    // the header promises the pinned new hash, the payload rebuilds something else: the write happens, the check fails, the journal
+    // puts the user's bytes back
+    let mut bad = i.fx.dst.clone();
+    bad[1000] ^= 0xff;
+    let patch = patch_with(&i.fx.src, &bad, &SPANS, Some(i.fx.tier.new_sha256));
+    let d = FakeDownloader { body: patch, budget: None };
+    let e = upgrade_in(i.fx.tiers, &i.fx.lib, &i.source, Mode::InPlace, None, &d, &NoProgress).unwrap_err();
+    assert!(matches!(e, Error::HashMismatch { .. }), "{e}");
+    assert_eq!(std::fs::read(&i.source).unwrap(), i.fx.src, "the file on the user's disk is the old shard again");
+    assert!(!journal_path(&i.source).exists(), "the journal is gone once the bytes are restored");
+    assert_eq!(i.source_entries(), before, "the user's folder is as it was");
+}
+
 #[cfg(windows)]
 #[test]
 fn an_upgrade_is_refused_while_another_program_has_the_file_open() {

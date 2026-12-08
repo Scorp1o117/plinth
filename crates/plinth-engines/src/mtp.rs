@@ -6,7 +6,8 @@
 //! `SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF` therefore gets a new shard 1 (12.95-40.53 GB) plus a 0.49-1.72 GB patch
 //! (`mtp_patch/<TIER>-mtp-….bin`) that rebuilds the new shard from the old one. The sizes a plan, the CLI and the app show come from
 //! the pinned table itself, never from prose. This module holds that table ([`TIERS`]), the cheap detection ([`check`],
-//! [`check_hashed`]), the upgrade ([`plan`], [`upgrade`]) and the recovery ([`recover`]). The table also pins shard 2 of the file set for
+//! [`check_hashed`]), the library-wide search for a tier's shard 1 ([`library_shards`]), the upgrade ([`plan`], [`upgrade`]) and the
+//! recovery ([`recover`]). The table also pins shard 2 of the file set for
 //! the 9 UD tiers, so a file set's identity is content end to end ([`crate::qwen4::is_sc117_set`]); the 2 GSQ tiers publish shard 1 only
 //! and say why in the table's note.
 //!
@@ -34,6 +35,12 @@
 //! [`by_digest`] (which pinned shard these bytes are, whatever the file is called), and [`crate::qwen4`] reads this table to prove
 //! that a file set is SC117's abliterated one for every pinned tier, not only the measured `UD-Q4_K_XL` one.
 //!
+//! **A model folder is read where its bytes are.** The library-wide search reads each model folder through
+//! [`plinth_runtime::library::folder_files`], so a model imported from another volume - whose shard stayed on the disk the user keeps
+//! it on, recorded in the folder's `plinth.import.json` - is found under that file's own path, and a referenced file whose source is
+//! gone is not offered at all. The path the search hands out is the path a plan and an upgrade take, so the temporary copy, the
+//! journal and the free-space reading all belong to the file's own volume.
+//!
 //! **The upgrade never touches a file it cannot verify.** The patch is downloaded with the library's own resumable downloader and
 //! charged to `PLINTH_MAX_NEW_BYTES` like any other write. The safe route (default) writes the patched file to a temp file next to
 //! the original, checks the output hash and replaces the original in one atomic rename, so a failure leaves the original untouched.
@@ -60,6 +67,7 @@ use crate::library::Library;
 use crate::model_digest;
 use plinth_runtime::budget::{Budget, Deleted, Tally};
 use plinth_runtime::filelock::{file_identity, identity_of};
+use plinth_runtime::library::{folder_files, import_sidecar, MANIFEST_FILE};
 
 /// The lock protocol's types, re-exported where the engine code uses them.
 pub use plinth_runtime::filelock::{FileIdentity, FileLock, LockKind};
@@ -465,6 +473,93 @@ pub(crate) fn check_hashed_in(tiers: &'static [Pinned], lib: &Library, path: &Pa
     let digest = model_digest::ensure(lib, "mtp shard", path, sink)?;
     let state = candidate.state_of(&digest).unwrap_or(State::NotOurs);
     Ok(Check { state, tier: state.is_proven().then_some(candidate), candidate: Some(candidate), digest: Some(digest), size: first.size })
+}
+
+/// One shard 1 candidate the library holds, and what it is.
+#[derive(Debug, Clone)]
+pub struct Found {
+    /// The file itself: the link in its model folder, or the file an import left where the user keeps it. A plan, a dry run and an
+    /// upgrade take this path, so everything they write lands beside these bytes, on the volume they are on.
+    pub path: PathBuf,
+    pub check: Check,
+}
+
+/// Every shard 1 candidate below `<library>/models`, with the cheap [`check`] of each: the files whose name and size are a pinned
+/// tier's shard 1 (the prefilter [`matching`] is, which proves nothing). Each model folder is read through
+/// [`plinth_runtime::library::folder_files`], so a model imported from another volume - its folder holds the manifest and the import
+/// sidecar, and its bytes stay where the user keeps them - is searched like any other, under the path its bytes are at (the file a
+/// plan or an upgrade is given, so the journal, the temp copy and the free-space reading are all on that file's own volume). A
+/// referenced file whose source is gone is left out by that reader: nothing unreadable is offered. Nothing here reads file contents;
+/// a candidate Plinth has no valid digest for is [`State::Unknown`] until [`library_shards_hashed`] streams it.
+pub fn library_shards(lib: &Library) -> Result<Vec<Found>> {
+    library_shards_in(TIERS, lib, None)
+}
+
+/// [`library_shards`], and a candidate Plinth has no valid digest for is read once (`hash mtp shard`, cancellable, with progress) and
+/// the result recorded, as [`check_hashed`] does.
+pub fn library_shards_hashed(lib: &Library, sink: &dyn Progress) -> Result<Vec<Found>> {
+    library_shards_in(TIERS, lib, Some(sink))
+}
+
+/// [`library_shards`] with the tier table given (tests use a fixture tier), and, when `sink` is given, one read of a candidate Plinth
+/// has no valid digest for.
+pub(crate) fn library_shards_in(tiers: &'static [Pinned], lib: &Library, sink: Option<&dyn Progress>) -> Result<Vec<Found>> {
+    let mut out = Vec::new();
+    for path in shard_paths_in(tiers, &lib.root().join("models")) {
+        // The listing is a snapshot of the folders: a file that went away while the library was read is not a candidate any more.
+        let checked = match sink {
+            Some(sink) => check_hashed_in(tiers, lib, &path, sink),
+            None => check_in(tiers, lib, &path),
+        };
+        match checked {
+            Ok(check) => out.push(Found { path, check }),
+            Err(Error::Io { .. }) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// The files below `dir` with the name and size of a pinned tier's shard 1, as the paths their bytes are at.
+///
+/// A model folder (one with a manifest or an import sidecar) is read as a whole through [`folder_files`], which is the one reader that
+/// knows a file an import kept on another volume, and whose list already leaves out a referenced source that is gone. Nothing below
+/// such a folder is walked again: the files it lists are all of it. Other folders are walked as before, so a folder a user filled by
+/// hand is still searched.
+fn shard_paths_in(tiers: &'static [Pinned], dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    walk_shard_paths(tiers, dir, 0, &mut out);
+    out
+}
+
+fn walk_shard_paths(tiers: &'static [Pinned], dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    if dir.join(MANIFEST_FILE).is_file() || import_sidecar(dir).is_some() {
+        for f in folder_files(dir) {
+            let name = f.path.rsplit('/').next().unwrap_or(&f.path);
+            if matching_in(tiers, name, f.size).is_some() {
+                out.push(f.absolute);
+            }
+        }
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            if depth < 8 {
+                walk_shard_paths(tiers, &e.path(), depth + 1, out);
+            }
+        } else if ft.is_file() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if matching_in(tiers, &name, e.metadata().map(|m| m.len()).unwrap_or(0)).is_some() {
+                out.push(e.path());
+            }
+        }
+    }
 }
 
 /// How the patch is applied.
