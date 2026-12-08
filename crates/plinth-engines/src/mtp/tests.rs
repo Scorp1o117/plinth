@@ -48,6 +48,9 @@ struct Fx {
 }
 
 fn fx() -> Fx {
+    // the lock files belong to the temp library this test is about, never to the owner's real %LOCALAPPDATA%\Plinth\locks: the
+    // whole test binary gets one throw-away lock folder (issue #20)
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
     let src: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
     let mut dst = src.clone();
     for (at, len) in SPANS {
@@ -709,6 +712,8 @@ fn spawn_lock_holder(path: &Path, kind: &str) -> std::process::Child {
         .args(["mtp::tests::lock_holder_child", "--exact", "--nocapture"])
         .env("MTP_LOCK_HELPER_PATH", path)
         .env("MTP_LOCK_HELPER_KIND", kind)
+        // the same lock folder this process uses, so the two really are locking the same lock file
+        .env("PLINTH_LOCK_DIR", plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir())
         .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("start the lock helper");

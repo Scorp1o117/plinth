@@ -111,6 +111,22 @@ in between is retried on the new identity). A replacement locks the new file's i
 until the entry is the new file. `materialize_into_models` refuses to replace a model an engine is running (the start's shared
 lock) with "is in use: a start is loading or running it".
 
+Lock files are tiny and reused, and nothing deletes one when it is released (another process may be waiting on that very file).
+The first lock of a process sweeps the folder once before it opens its own lock file: a `.lock` file is removed only after the
+sweep has taken the exclusive lock on it itself, non-blocking, and checked that the name still names the file it locked. One
+another process holds, shared or exclusive, is left alone, and so is one it cannot open or prove: the lock is the proof, and a
+plain delete would be no proof at all on Windows, where std opens files with `FILE_SHARE_DELETE` and the next process would
+lock a new file of the same name while the holder's lock is still in force. A sweep stops at 300 ms or 5,000 entries (measured on
+the maintainers' machine: 84 µs per stale lock file, 0.5 µs per entry that is not one), so a start pays that at most once and a
+folder with tens of thousands of entries never delays it by seconds; the rest waits for a later start, and the report is one
+`debug` line, never one per file.
+
+`PLINTH_LOCK_DIR` moves the folder for tests and the proof scripts only, and for a reason: a throw-away library makes every
+imported or converted file a new identity, so a test or proof run would otherwise add a lock file per file to the owner's real
+folder (issue #20: 6,837 empty files from one day). It is read once per process, logged once at `debug` level when it is set, and
+documented as internal: nothing may make the folder per-library, because one folder for every library and every process of this
+user is what gives a file reached through another library or a hard link one lock.
+
 ### Known limits
 
 * `Cas::import` always hashes the file again (ADR 0001 decision), so every download is read twice
@@ -163,7 +179,7 @@ save, unknown fields ignored, `Debug` hides the token. `SettingsStore::at(path)`
 
 ## Tests
 
-`cargo test -p plinth-runtime` (43 tests). Downloader tests run against a local HTTP server with
+`cargo test -p plinth-runtime` (130 tests: 86 in the library, 44 in `tests/`). Downloader tests run against a local HTTP server with
 fault injection (`tests/common`): Range resume after a simulated crash, fallback across endpoints
 without restarting from byte 0, unreachable first endpoint, both endpoints down, hash mismatch
 quarantine, no space, pause/resume/cancel, slot release on pause, 2-file and chunk concurrency

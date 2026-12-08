@@ -20,7 +20,9 @@ export async function launch({ port = 9222, data, env = {} } = {}) {
   mkdirSync(base, { recursive: true });
   const dir = data || mkdtempSync(path.join(base, 'pd-'));
   const proc = spawn(exe, [], {
-    env: { ...process.env, PLINTH_DATA_DIR: dir, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`, WEBVIEW2_USER_DATA_FOLDER: path.join(dir, 'wv'), ...env },
+    // PLINTH_LOCK_DIR: the app's lock files stay in this throw-away folder too, so a proof never adds one to the owner's own
+    // %LOCALAPPDATA%\Plinth\locks (every file of a temp library is a new identity, and the folder is otherwise never cleaned)
+    env: { ...process.env, PLINTH_DATA_DIR: dir, PLINTH_LOCK_DIR: path.join(dir, 'locks'), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`, WEBVIEW2_USER_DATA_FOLDER: path.join(dir, 'wv'), ...env },
     stdio: 'ignore',
   });
   let browser;
