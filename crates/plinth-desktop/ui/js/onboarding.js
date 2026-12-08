@@ -209,7 +209,11 @@ export function update(what) {
 }
 
 async function pickRepo(repo) {
-  const c = await live(repo); const f = c.files[c.recommended];
+  if (!repo) throw new Error(t('models.this_model_wasnt_found_search'));
+  const c = await live(repo);
+  // A folder imported from another disk is read where it stays; when it cannot be found, say so instead of stalling.
+  if (!c) throw new Error(t('models.this_model_wasnt_found_search'));
+  const f = c.files[c.recommended];
   if (f.verdict.level === 'unsupported') return toast(t('onb.this_model_isnt_supported_yet'), 'error');
   await save({ choices: { model: { repo, file: f.name, engine: f.verdict.engine || c.engines[0] || 'llama_cpp' } } });
   await setCurrent({ repo, file: f.name, engine: f.verdict.engine || c.engines[0] || 'llama_cpp' });
@@ -221,7 +225,7 @@ export const actions = {
   'onb-back'() { if (O.step > 0) goStep(O.step - 1); },
   'onb-skip'() { closeDlg(dlg()); toast(t('onb.the_tutorial_is_paused_you'), 'info'); },
   async 'onb-finish'() { await save({ done: true, skipped: false, step: 0 }); closeDlg(dlg()); go('workspace'); toast(t('onb.welcome_to_plinth')); },
-  'onb-pick'(b) { pickRepo(b.dataset.repo); },
+  'onb-pick'(b) { pickRepo(b.dataset.repo).catch((e) => toast(e.message, 'error')); },
   async 'onb-search'() {
     const q = $('#onb-q').value.trim(); if (!q) return bad($('#onb-q'));
     try { O.search = { list: await api.search(q) }; O.search.list.forEach((c) => S.cards.set(c.repo, c)); } catch (e) { O.search = { error: e.message }; }
@@ -232,7 +236,11 @@ export const actions = {
     if (S.importing) return;
     S.importing = { pct: 0, message: null }; update('import');
     try { await api.importFolder(O.imp.path, true); } catch (e) { S.importing = null; update('import'); O.imp = { path: O.imp.path, error: e.message }; return render(); }
-    S.importing = null; await refresh(['library']); await pickRepo(O.imp.local_repo || O.imp.guess_repo); },
+    S.importing = null;
+    // The import can finish and still leave nothing to choose (its files vanished, the library went away): the step shows
+    // that instead of waiting for a model that will never appear.
+    try { await refresh(['library']); await pickRepo(O.imp.local_repo || O.imp.guess_repo); } catch (e) { O.imp = { path: O.imp.path, error: e.message }; return render(); }
+  },
   async 'onb-loc'(b) { O.loc = b.dataset.path; S.settings = await api.setSettings({ library_root: O.loc }); render(); $(`[data-path="${CSS.escape(O.loc)}"]`)?.focus(); },
   async 'onb-run'(b) {
     try { await start('prepare_and_start'); const r = $('#onb-run'); r.innerHTML = runPart(); applyVars(r); } catch (e) { bad(b, e.message); }
