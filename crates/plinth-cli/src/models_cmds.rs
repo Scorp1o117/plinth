@@ -298,7 +298,7 @@ pub fn models(cmd: ModelsCommand) -> Res<u8> {
                 return Ok(exit::OK);
             }
             if rows.is_empty() {
-                println!("No models in {}", lib.root().join("models").display());
+                println!("No models in the library {}.", lib.root().display());
             }
             for m in rows {
                 println!("{}  ({}, {} part(s))", m.id, gb(m.size_bytes), m.shards);
@@ -435,7 +435,7 @@ fn mtp_check(lib: LibraryArgs, model: Option<&str>, hash: bool) -> Res<u8> {
         return Ok(exit::OK);
     }
     if rows.is_empty() {
-        println!("No shard 1 of a tier with a pinned MTP patch is in {}.", lib.root().join("models").display());
+        println!("No shard 1 of a tier with a pinned MTP patch is in the library {}.", lib.root().display());
         return Ok(exit::OK);
     }
     for r in &rows {

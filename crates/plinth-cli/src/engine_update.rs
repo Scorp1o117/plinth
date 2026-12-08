@@ -48,7 +48,8 @@ pub struct UpdateArgs {
     /// cpu, vulkan, cuda12 or cuda13. Default: the backend of the build in use.
     #[arg(long)]
     backend: Option<String>,
-    /// A small .gguf for the start-up test. Default: the smallest one under <library>/models.
+    /// A small .gguf for the start-up test. Default: the smallest one the library lists, including a model imported
+    /// from another volume (its weights stay in the folder the user keeps them in).
     #[arg(long)]
     smoke_model: Option<PathBuf>,
     /// Seconds to wait for the new build to start during the test.
