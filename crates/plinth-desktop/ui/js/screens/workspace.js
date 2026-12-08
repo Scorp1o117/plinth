@@ -193,7 +193,7 @@ export function render() {
   // flat on the running options (LaunchOptions flattens Tuning): only the ones it was started with are there, and an absent one
   // stays out of the request so the profile's value is used.
   const ro = H.running?.options || {};
-  const tuned = { cache_type: ro.cache_type, flash_attn: ro.flash_attn, batch: ro.batch, threads: ro.threads, parallel: ro.parallel, ram_keep_gib: ro.ram_keep_gib, vram_reserve_mib: ro.vram_reserve_mib, pool_workers: ro.pool_workers, prefill: ro.prefill, conversation_cache_mib: ro.conversation_cache_mib };
+  const tuned = { cache_type: ro.cache_type, flash_attn: ro.flash_attn, batch: ro.batch, threads: ro.threads, parallel: ro.parallel, ram_keep_gib: ro.ram_keep_gib, vram_reserve_mib: ro.vram_reserve_mib, pool_workers: ro.pool_workers, prefill: ro.prefill, conversation_cache_mib: ro.conversation_cache_mib, projector_on_cpu: ro.projector_on_cpu };
   const rep = on ? fitNow(idOf(i.repo, i.file), { engine: i.engine, preset: H.running?.preset || undefined, context: ro.context || undefined, tuning: tuned }) : null;
   const exRows = on ? extraRows(rep) : [];
   const exGb = exRows.reduce((a, r) => a + Number(r[2]), 0);

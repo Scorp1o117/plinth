@@ -142,7 +142,9 @@ fn sha256_file(p: &Path) -> std::io::Result<(u64, String)> {
         h.update(&buf[..r]);
         n += r as u64;
     }
-    Ok((n, format!("{:x}", h.finalize())))
+    // sha2 0.11 returns an `Array` that is not `LowerHex`; the digest is written out byte by byte so the hex string the
+    // copies are compared by is the same one the rest of Plinth uses.
+    Ok((n, h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()))
 }
 
 /// Copy one file and prove the copy: the size and SHA-256 of the copy must equal those of the original.

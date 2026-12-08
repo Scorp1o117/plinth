@@ -118,7 +118,11 @@ or closing the console window.
   settings screen, the model's launch profile (`plinth models profile save --cache-type/--flash-attn/
   --batch-size/--threads`) or `plinth run` with the same four flags; an empty value is Plinth's own default and
   adds no flag. A quantized cache with Flash Attention explicitly off is a plan warning (llama.cpp refuses
-  that start).
+  that start). The vision projector's own place is a tuning field too (`projector_on_cpu`): "on" gives
+  `--no-mmproj-offload` alone, with every layer still on the card, and "off" gives nothing even on a launch
+  that has to stay on the processor - the person's choice wins in both directions. Unset keeps Plinth's rule
+  (a processor launch keeps the projector in system memory too), and a model without a projector adds no
+  flag whatever the choice.
 * **The fit estimate is the launch's own.** `fit` takes the Flash Attention setting (`-fa on/off`) and the
   micro-batch (`-ub`) from the same resolved launch the adapter builds its arguments from: FA off materialises
   the score matrices and costs video memory, and a smaller `-b`/`-ub` shrinks the compute and sliding-window
@@ -374,7 +378,13 @@ XT); with the file missing the plan names it and the model's repository and star
 model files beside the model. Which engine does which is one table, `strata::caps_shim`, one function per capability, so no
 adapter compares a version itself. `Plan.steps` says for every start whether images are on (the reader runs on the CPU, no
 video memory) or why they are off. A Basalt pack is
-still converted without the vision tower (`--no-vision`), and its plan says so. Draft model and MTP
+another matter: the engine reads pictures from the pack's own `vision/mmproj` section, so the projector is a *converter* input
+(`convert.py --mmproj <file>` instead of `--no-vision`) and its content is part of the pack's identity (the `vision:projector`
+source, so a pack converted with the tower is another pack: about the projector's size bigger, and a pack converted before is
+converted again); the run config's model entry then carries `"vision": "dynamic"` (the engine's own encoder, no sidecar program)
+and without a projector no `vision` key is written at all. The projector has to be in the library already - Plinth does not
+download `mmproj-BF16.gguf` yet, so a Basalt user adds the file next to the GGUF files or chooses it as the model's projector.
+Draft model and MTP
 (`LaunchOptions.draft_model`, `.mtp`) become `-md`, `-ngld 99`, `--spec-type draft-simple|draft-mtp`. The flags were
 checked to parse with llama-server b12971; they were not run with a real draft model.
 
@@ -682,7 +692,7 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
 | Strata GGUF | `qwen4_split_gguf.py`, `iq_pack.py --compat-bf16`, `make_profile.py --no-base` | `trunk40.gguf`, `pack/`, `expert-profile.bin` | 24.9 GB |
 | Strata native pack (`.strata`) | `strata_tokenizer.py` (job `native-tokenizer`) | `tokenizer/tokenizer.json` | about 3x the tokenizer files read + 16 MiB (an upper bound) |
 | PolyStrata | `strata_tokenizer.py` | `tokenizer/tokenizer/` | 14 MB |
-| Basalt | `convert.py ... --no-vision --no-draft --compat-bf16`, `convert.py --verify`, `verify_split.py` | `*.basalt` pack | 36.9 GB |
+| Basalt | `convert.py ... --mmproj <projector>` (else `--no-vision`) `--no-draft --compat-bf16`, `convert.py --verify`, `verify_split.py` | `*.basalt` pack | 36.9 GB, plus the projector's own size when the tower is converted in |
 
 * Output goes to `<library>/derived/<engine>/<kind>-<fingerprint[..16]>/` with the `plinth-core`
   stamp written last. This is the layout adoption already uses, so adopted and converted files land

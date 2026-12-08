@@ -12,12 +12,12 @@ const KV_BYTES = { f16: 2, q8_0: 1.0625, q4_0: 0.5625 };
 // Every tuning value the person did not choose is '' : an empty value is "Plinth's default", worked out for this PC and this
 // engine at launch. The four controls used to show fixed numbers from the audit (f16, Flash Attention on, batch 512, 8
 // threads) that were saved and never passed; now they are passed, and the empty option keeps Plinth's own choice (row 84).
-const defaults = (c, f) => ({ ctx: f.verdict.ctx, ngl: f.verdict.gpu_layers ?? 99, cpu_moe: !!f.verdict.cpu_moe, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '' });
+const defaults = (c, f) => ({ ctx: f.verdict.ctx, ngl: f.verdict.gpu_layers ?? 99, cpu_moe: !!f.verdict.cpu_moe, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '' });
 
 // Which of the four controls each engine really has (plinth-engines' Tuning::supported): a control an engine has no option for
 // is shown disabled with the reason, never as a switch that does nothing.
 const TUNING_OF = {
-  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true },
+  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true },
   strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true },
   polystrata: { kv: true, threads: true, vram_reserve_mib: true, conversation_cache_mib: true },
   basalt: {},
@@ -53,6 +53,8 @@ export function argv() {
   if (sup.kv && v.kv) a.push(...(llama ? ['--cache-type-k', v.kv, '--cache-type-v', v.kv] : ['--kv', v.kv]));
   if (llama && sup.fa && v.fa) a.push('-fa', v.fa);
   if (llama && sup.batch && v.batch) a.push('-b', v.batch, '-ub', Math.min(256, Number(v.batch)));
+  // the projector's own choice: `--no-mmproj-offload` alone, never `-ngl 0`, so the model can stay on the card
+  if (llama && sup.projector_on_cpu && v.projector_on_cpu === 'on') a.push('--no-mmproj-offload');
   if (sup.threads && v.threads) a.push(llama ? '-t' : '--threads', v.threads);
   a.push('--host', '127.0.0.1', '--port', llama ? 18081 : 18082);
   return a.join(' ');
@@ -111,6 +113,8 @@ function tuningOf(v) {
   const sup = TUNING_OF[S.current.engine] || {}, t = {};
   if (sup.kv && v.kv) t.cache_type = v.kv;
   if (sup.fa && v.fa) t.flash_attn = v.fa === 'on';
+  // on, off, or nothing at all: an empty control is Plinth's own rule, and "off" is a real choice (the engine's default here)
+  if (sup.projector_on_cpu && v.projector_on_cpu) t.projector_on_cpu = v.projector_on_cpu === 'on';
   const nums = { batch: 'batch', threads: 'threads', parallel: 'parallel', vram_reserve_mib: 'vram_reserve_mib', ram_keep_gib: 'ram_keep_gib', pool_workers: 'pool_workers', prefill: 'prefill', conversation_cache_mib: 'conversation_cache_mib' };
   for (const [k, field] of Object.entries(nums)) {
     if (sup[k] && v[k] !== '' && v[k] != null) t[field] = Number(v[k]);
@@ -185,6 +189,7 @@ export async function render() {
           : param('ngl', th('tuning.layers_on_the_gpu', { L: raw(Math.min(v.ngl, L)), L2: raw(L) }), t('tuning.more_is_faster_if_vram'), `<input id="p-ngl" type="range" min="0" max="${L}" step="1" value="${Math.min(v.ngl, L)}" data-p="ngl" ${d}>`, 'offload')}
         ${param('kv', t('tuning.chat_cache_precision'), whyOr('kv', t('tuning.f16_is_the_most_accurate')), `<select class="input" id="p-kv" data-p="kv" ${d}${off('kv')}><option value=""${v.kv === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option>${['f16', 'q8_0', 'q4_0'].map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv')}
         ${param('fa', 'Flash Attention', whyOr('fa', t('tuning.a_faster_computation_method_that')), `<select class="input" id="p-fa" data-p="fa" ${d}${off('fa')}><option value=""${v.fa === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.fa === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.fa === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`)}
+        ${has('projector_on_cpu') ? param('projector_on_cpu', t('tuning.vision_projector_in_system_memory'), t('tuning.only_a_model_with_a_vision_projector_uses_it'), `<select class="input" id="p-projector_on_cpu" data-p="projector_on_cpu" ${d}><option value=""${v.projector_on_cpu === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.projector_on_cpu === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.projector_on_cpu === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`) : ''}
         ${param('batch', t('tuning.batch_size'), whyOr('batch', t('tuning.how_many_tokens_are_processed')), `<select class="input" id="p-batch" data-p="batch" ${d}${off('batch')}>${[['', t('tuning.plinths_default')], [128, 128], [256, 256], [512, 512], [1024, 1024], [2048, 2048]].map(([k, l]) => `<option value="${k}"${String(v.batch) === String(k) ? ' selected' : ''}>${l}</option>`).join('')}</select>`)}
         ${param('threads', t('tuning.cpu_threads'), whyOr('threads', t('tuning.the_part_kept_in_memory')), `<input class="input" id="p-threads" type="number" min="0" max="64" value="${esc(v.threads)}" placeholder="${ta('tuning.all_physical_cores')}" data-p="threads" ${d}${off('threads')}>`)}
       </div>

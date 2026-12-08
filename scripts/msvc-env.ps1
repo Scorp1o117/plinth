@@ -31,7 +31,8 @@ $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
 
 $env:INCLUDE = "$msvc\include;$sdk\Include\$sdkVer\ucrt;$sdk\Include\$sdkVer\um;$sdk\Include\$sdkVer\shared"
 $env:LIB     = "$shim;$msvc\lib\x64;$sdk\ucrt\x64;$sdk\um\x64"
-# The MSVC link.exe must come before Git's /usr/bin/link.
-$env:PATH    = "$msvc\bin\Hostx64\x64;$env:CARGO_HOME\bin;$env:PATH"
+# The MSVC link.exe must come before Git's /usr/bin/link, and the SDK's resource compiler (rc.exe) has to be on PATH too:
+# tauri-winres fails the desktop build without it, and `scripts\cargo.cmd` only sets up this file.
+$env:PATH    = "$sdk\bin\$sdkVer\x64;$msvc\bin\Hostx64\x64;$env:CARGO_HOME\bin;$env:PATH"
 
 Write-Host "plinth: Rust at $rustRoot, MSVC $msvcVer, SDK $sdkVer"

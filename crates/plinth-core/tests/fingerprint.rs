@@ -223,6 +223,32 @@ fn stale_when_prep_flags_change() {
     }
 }
 
+/// Basalt's vision tower is a converter input: the flag that asks the converter for it is part of the identity, and so is the
+/// projector's own content. A pack converted with the tower is therefore another pack than the text-only one Plinth made before
+/// (`crates/plinth-engines/src/basalt/mod.rs::prep_flags_for`), and neither stamp is reused for the other.
+#[test]
+fn a_pack_converted_with_the_vision_tower_is_not_the_pack_converted_without_it() {
+    let (_s, dir) = stamped();
+    let mut with_tower = base();
+    with_tower.prep_flags = vec!["--mmproj".into(), "--compat-bf16".into()];
+    let c = stale_changes(&dir, &with_tower);
+    assert_eq!(c.len(), 1, "the only difference is the flag that puts the tower in: {c:?}");
+    match &c[0] {
+        Change::PrepFlags { old, new } => {
+            assert_eq!(old, &["--compat-bf16", "--no-vision"]);
+            assert_eq!(new, &["--compat-bf16", "--mmproj"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    // the projector is named by its content: two projectors are two packs, and the same file under another path is one pack
+    let mut other_tower = with_tower.clone();
+    other_tower.sources.push(SourceInput::new("vision:projector", h('f')));
+    assert_ne!(with_tower.fingerprint().unwrap(), other_tower.fingerprint().unwrap());
+    let mut sorted = other_tower.clone();
+    sorted.prep_flags.reverse();
+    assert_eq!(sorted.fingerprint().unwrap(), other_tower.fingerprint().unwrap(), "the flag order is not part of it");
+}
+
 #[test]
 fn stale_names_the_source_whose_hash_changed() {
     let (_s, dir) = stamped();

@@ -458,6 +458,12 @@ pub struct Tuning {
     /// MiB of RAM for the conversation cache (`--conversation-cache-mib`, Strata GGUF route and PolyStrata).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_cache_mib: Option<u32>,
+    /// Keep the vision projector in system memory (llama.cpp `--no-mmproj-offload`), on its own: the model's own layers may still
+    /// go to the card (`-ngl`), so this is a different choice from [`LaunchOptions::force_cpu`]. Unset leaves it to Plinth's own
+    /// rule: a launch that has to stay on the processor keeps the projector there too, and every other launch lets the projector
+    /// go to the card with the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projector_on_cpu: Option<bool>,
 }
 
 impl Tuning {
@@ -484,6 +490,7 @@ impl Tuning {
         keep(&mut self.pool_workers, other.pool_workers);
         keep(&mut self.prefill, other.prefill);
         keep(&mut self.conversation_cache_mib, other.conversation_cache_mib);
+        keep(&mut self.projector_on_cpu, other.projector_on_cpu);
     }
 
     /// The names of the fields set, in the order of the struct.
@@ -519,6 +526,9 @@ impl Tuning {
         if self.conversation_cache_mib.is_some() {
             v.push("conversation_cache_mib");
         }
+        if self.projector_on_cpu.is_some() {
+            v.push("projector_on_cpu");
+        }
         v
     }
 
@@ -528,7 +538,7 @@ impl Tuning {
     /// picks all of these itself and takes none.
     pub fn supported(engine: EngineId, strata_native: bool) -> &'static [&'static str] {
         match (engine, strata_native) {
-            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel"],
+            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu"],
             (EngineId::Strata, true) => &["cache_type", "vram_reserve_mib"],
             (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib"],
             (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib"],
