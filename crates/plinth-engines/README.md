@@ -808,9 +808,12 @@ never to a mirror, and is never written to a log, cache or report.
    Before the first byte is fetched the checksums are settled (see "Where a checksum may come from").
 5. `llama-server --version` must report the announced build.
 6. Start-up test (`smoke.rs`), run from the new folder: with a small model (the smallest plain `.gguf`
-   up to 1.5 GB under `<library>/models`, or `--smoke-model`) the server loads it on a free loopback
+   up to 1.5 GB that the library lists, or `--smoke-model`) the server loads it on a free loopback
    port with `-c 512`, `/health` must say 200, one 8-token chat request must answer 200, then the server
-   is stopped. Without a model the server starts without one and must answer HTTP (a build without a
+   is stopped. Each model folder is read through `plinth_runtime::library::folder_files`, so a model
+   imported from another volume - its folder holds the manifest and `plinth.import.json`, and the
+   weights stay on the volume the user keeps them on - is a candidate too, at the path its bytes are at.
+   Without a model the server starts without one and must answer HTTP (a build without a
    model answers 404 to every path, which still proves the program and its DLLs load).
 7. `engine.json` (with the release, file names, sizes, SHA-256 and which address answered), rename to
    the final folder, then `active.json` is written last. Old builds are pruned afterwards (see below).

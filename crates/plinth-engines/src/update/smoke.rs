@@ -16,8 +16,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use plinth_core::msg::{Code, Coded};
+use plinth_runtime::library::{folder_files, import_sidecar};
 use serde::{Deserialize, Serialize};
 
+use crate::library::Library;
 use crate::llama_cpp::builds::{parse_version, read_version};
 use crate::supervisor::free_port;
 use crate::types::Backend;
@@ -281,32 +283,45 @@ fn one_line(s: &str) -> String {
     if t.is_empty() { "(none)".into() } else { t.join(" | ") }
 }
 
-/// The smallest plain `.gguf` under `<library>/models` (depth up to 6), at most `max_bytes`.
-/// Split files and other kinds of files are skipped. Reads folder entries only.
-pub fn find_tiny_model(models_dir: &Path, max_bytes: u64) -> Option<PathBuf> {
+/// The smallest plain `.gguf` the library lists, at most `max_bytes`.
+///
+/// Every model folder is read through [`plinth_runtime::library::folder_files`], so a model imported from another
+/// volume - its folder holds the manifest and `plinth.import.json`, and the weights stay on the volume the user keeps
+/// them on - is found where its bytes are, and the path returned is that file's own. A referenced source that is gone
+/// is not offered at all (the reader leaves it out), so the start-up test never reads a file that is not there. Split
+/// files, `mmproj` projectors and other kinds of files are skipped. Folder entries and the import sidecars are read,
+/// never a model file.
+pub fn find_tiny_model(lib: &Library, max_bytes: u64) -> Option<PathBuf> {
     fn walk(dir: &Path, depth: u32, max: u64, best: &mut Option<(u64, PathBuf)>) {
+        // The files this folder lists, wherever their bytes are kept: a link in the folder itself, or the source file
+        // an import from another volume referenced in place.
+        for f in folder_files(dir) {
+            if f.size <= 1024 || f.size > max {
+                continue;
+            }
+            let name = f.absolute.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            if !name.ends_with(".gguf") || name.contains("-of-0") || name.contains("mmproj") {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(l, _)| f.size < *l) {
+                *best = Some((f.size, f.absolute));
+            }
+        }
+        // A folder with an import sidecar is one model folder: the list above is all of it, wherever its files are.
+        if import_sidecar(dir).is_some() || depth == 0 {
+            return;
+        }
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for e in rd.flatten() {
-            let p = e.path();
-            let Ok(t) = e.file_type() else { continue };
-            if t.is_dir() {
-                if depth > 0 {
-                    walk(&p, depth - 1, max, best);
-                }
-            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) {
-                let name = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-                if name.contains("-of-0") || name.contains("mmproj") {
-                    continue;
-                }
-                let Ok(m) = e.metadata() else { continue };
-                if m.len() > 1024 && m.len() <= max && best.as_ref().is_none_or(|(l, _)| m.len() < *l) {
-                    *best = Some((m.len(), p));
-                }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
             }
+            walk(&e.path(), depth - 1, max, best);
         }
     }
     let mut best = None;
-    walk(models_dir, 6, max_bytes, &mut best);
+    walk(&lib.root().join("models"), 6, max_bytes, &mut best);
     best.map(|(_, p)| p)
 }
 
@@ -328,16 +343,58 @@ mod tests {
     #[test]
     fn finds_the_smallest_plain_gguf() {
         let t = tempfile::tempdir().unwrap();
-        let d = t.path().join("a").join("b");
+        let lib = Library::new(t.path());
+        let d = lib.root().join("models").join("a").join("b");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("big.gguf"), vec![0u8; 5000]).unwrap();
         std::fs::write(d.join("small.gguf"), vec![0u8; 3000]).unwrap();
         std::fs::write(d.join("tiny-00001-of-00002.gguf"), vec![0u8; 2000]).unwrap();
         std::fs::write(d.join("mmproj-x.gguf"), vec![0u8; 2000]).unwrap();
         std::fs::write(d.join("notes.txt"), vec![0u8; 2000]).unwrap();
-        assert_eq!(find_tiny_model(t.path(), 10_000).unwrap().file_name().unwrap(), "small.gguf");
-        assert!(find_tiny_model(t.path(), 2500).is_none());
-        assert!(find_tiny_model(&t.path().join("nope"), 10_000).is_none());
+        assert_eq!(find_tiny_model(&lib, 10_000).unwrap().file_name().unwrap(), "small.gguf");
+        assert!(find_tiny_model(&lib, 2500).is_none());
+        assert!(find_tiny_model(&Library::new(t.path().join("nope")), 10_000).is_none());
+    }
+
+    /// A model imported from another volume: no weight file in the folder at all, the manifest and the import sidecar
+    /// in it, and the weights in the folder the user keeps them in. The start-up test must pick that model, at the path
+    /// its bytes are at, and fall back to what is left in the library when the source is gone (issue #10).
+    #[test]
+    fn finds_a_model_imported_from_another_volume_where_it_stays() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        // a model of the library's own folder, larger than the imported one
+        let own = lib.root().join("models").join("own").join("repo").join("main");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("kept-Q8_0.gguf"), vec![0u8; 6000]).unwrap();
+        // the imported one, its bytes on the "other volume"
+        let source = t.path().join("elsewhere").join("keep");
+        std::fs::create_dir_all(&source).unwrap();
+        let weights = source.join("imported-Q4_K_M.gguf");
+        std::fs::write(&weights, vec![0u8; 3000]).unwrap();
+        let dir = lib.root().join("models").join("local").join("keep").join("imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = plinth_runtime::library::ImportSidecar {
+            schema: 1,
+            source_folder: source.clone(),
+            imported_unix: 0,
+            referenced: vec![plinth_runtime::library::ReferencedFile {
+                path: "imported-Q4_K_M.gguf".into(),
+                absolute: weights.clone(),
+                size: 3000,
+                sha256: "0".repeat(64),
+            }],
+        };
+        std::fs::write(dir.join(plinth_runtime::library::IMPORT_SIDECAR), serde_json::to_vec_pretty(&sidecar).unwrap()).unwrap();
+        // nothing links the weights into the folder
+        assert!(!dir.join("imported-Q4_K_M.gguf").exists());
+
+        // the smallest model the library lists is the imported one, at the path its bytes are at
+        assert_eq!(find_tiny_model(&lib, 10_000_000), Some(weights.clone()));
+
+        // a source that is gone is not offered: the model left in the library answers, and nothing unreadable
+        std::fs::remove_file(&weights).unwrap();
+        assert_eq!(find_tiny_model(&lib, 10_000_000), Some(own.join("kept-Q8_0.gguf")));
     }
 
     #[test]

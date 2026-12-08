@@ -217,7 +217,8 @@ pub struct UpdateOptions {
     pub to: Option<String>,
     /// Default: the backend of the active build.
     pub backend: Option<Backend>,
-    /// Model for the start-up test. Default: the smallest GGUF under `<library>/models` up to 1.5 GB.
+    /// Model for the start-up test. Default: the smallest GGUF the library lists up to 1.5 GB (a model imported from
+    /// another volume counts, wherever its bytes stay).
     pub smoke_model: Option<PathBuf>,
     /// The caller knows an instance of this engine is running (the desktop does).
     pub engine_running: bool,

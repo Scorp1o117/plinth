@@ -321,7 +321,7 @@ impl Updater {
         let model = opts
             .smoke_model
             .clone()
-            .or_else(|| smoke::find_tiny_model(&self.lib.root().join("models"), 1_500_000_000));
+            .or_else(|| smoke::find_tiny_model(&self.lib, 1_500_000_000));
         step(
             sink,
             "smoke_test",
