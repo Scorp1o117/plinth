@@ -7,7 +7,7 @@
 
 use super::state::{now_ms, App, Instance, Slot};
 use plinth_core::msg::{Code, Coded};
-use plinth_engines::host::LoadOrigin;
+use plinth_engines::host::{LoadOrigin, RunInfo};
 use plinth_engines::metrics::{self, store, Bucket, MetricsEvent, MetricsService, ModelState, RequestRecord, RequestResult, Sample};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -46,21 +46,36 @@ fn window_shown(h: &AppHandle) -> bool {
 
 /// Forwards the service's events to the webview and keeps the instance the UI shows in step with the model state when
 /// something other than the UI changed it (a remote device loaded or stopped a model through the management API).
-pub fn spawn_pump(app: Arc<App>, handle: AppHandle, mut rx: tokio::sync::broadcast::Receiver<MetricsEvent>) {
+/// `running` is the host's own word on the model it published: the metrics service can say `Ready` before the host has
+/// published it (the native-API probe comes first), so a load that began elsewhere has no origin until this changes.
+pub fn spawn_pump(
+    app: Arc<App>,
+    handle: AppHandle,
+    mut rx: tokio::sync::broadcast::Receiver<MetricsEvent>,
+    mut running: tokio::sync::watch::Receiver<Option<RunInfo>>,
+) {
     tauri::async_runtime::spawn(async move {
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if matches!(ev, MetricsEvent::Sample(_)) && !window_shown(&handle) {
-                        continue;
+            tokio::select! {
+                ev = rx.recv() => match ev {
+                    Ok(ev) => {
+                        if matches!(ev, MetricsEvent::Sample(_)) && !window_shown(&handle) {
+                            continue;
+                        }
+                        let _ = handle.emit(ev.name(), ev.payload());
+                        if let MetricsEvent::State(st) = &ev {
+                            sync_instance(&app, &handle, st).await;
+                        }
                     }
-                    let _ = handle.emit(ev.name(), ev.payload());
-                    if let MetricsEvent::State(st) = &ev {
-                        sync_instance(&app, &handle, st).await;
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+                changed = running.changed() => {
+                    if changed.is_err() {
+                        return;
                     }
+                    sync_published(&app, &handle).await;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
         }
     });
@@ -106,28 +121,69 @@ async fn running_from_host(app: &Arc<App>, st: &metrics::ModelStatus) -> Option<
         Slot::Host(h) => h.running(),
         _ => None,
     }?;
+    Some(instance_from_host(app, &info, st).await)
+}
+
+/// The Host published the model it serves (another device through the management API, or the gateway's auto-load) after
+/// the metrics service may already have reported it ready: take the instance, and the origin only the Host knows, from
+/// the Host's own published state. A start or stop the UI itself is doing is left alone.
+async fn sync_published(app: &Arc<App>, handle: &AppHandle) {
+    let (info, st) = {
+        let slot = app.slot.lock().await;
+        match &*slot {
+            Slot::Host(h) => (h.running(), h.metrics.model_status()),
+            _ => return,
+        }
+    };
+    let Some(info) = info else { return };
+    if !shows_someone_elses_load(&app.instance.lock().unwrap()) {
+        return;
+    }
+    let i = instance_from_host(app, &info, &st).await;
+    app.log(handle, "info", "engines", if i.origin == "auto" { format!("A request triggered an automatic load: {}", i.name) } else { format!("The model {} was loaded from another device", i.name) });
+    *app.instance.lock().unwrap() = i;
+    app.emit_instance(handle);
+}
+
+/// True when the instance the UI shows is one the UI did not start itself: nothing, or a load that began elsewhere and
+/// was shown as `starting`/`external` before its origin was known. A start or stop of the UI's own keeps its state.
+fn shows_someone_elses_load(i: &Instance) -> bool {
+    i.state == "stopped" || (i.state == "starting" && i.origin == "external")
+}
+
+/// The instance the UI shows for a model the Host published. `pid` and `ctx_max` come from the metrics status (the last
+/// one the service reported), `ram_mb` from the process itself.
+async fn instance_from_host(app: &Arc<App>, info: &RunInfo, st: &metrics::ModelStatus) -> Instance {
     let root = app.library_root().await;
     let (repo, file) = super::hub::split_model_path(&root, &info.model_path).map(|(r, f, _)| (r, f)).unwrap_or_default();
     let name = if repo.is_empty() { info.model_name.clone() } else { repo.rsplit('/').next().unwrap_or(&repo).trim_end_matches("-GGUF").to_string() };
-    let auto = info.origin == LoadOrigin::Auto;
     let pid = st.pid.unwrap_or(0);
-    let ram = tokio::task::spawn_blocking(move || super::engine::proc_mem_mb(pid)).await.unwrap_or(0);
-    Some(Instance {
+    let ram_mb = tokio::task::spawn_blocking(move || super::engine::proc_mem_mb(pid)).await.unwrap_or(0);
+    let port = app.settings.lock().unwrap().gateway_port;
+    instance_from_parts(info, repo, file, name, port, pid, st.ctx_max, ram_mb)
+}
+
+/// The instance the UI shows for a published model, with the origin the metrics events cannot carry. The UI's auto-load
+/// badge (workspace and monitor) is drawn from `origin == "auto"`.
+#[allow(clippy::too_many_arguments)]
+fn instance_from_parts(info: &RunInfo, repo: String, file: String, name: String, port: u16, pid: u32, ctx_max: Option<u32>, ram_mb: u32) -> Instance {
+    let auto = info.origin == LoadOrigin::Auto;
+    Instance {
         state: "running",
         repo,
         name,
         file,
         engine: info.engine.as_str().to_string(),
-        port: app.settings.lock().unwrap().gateway_port,
+        port,
         pid,
-        ram_mb: ram,
-        ctx: info.options.context.or(st.ctx_max).unwrap_or(0),
+        ram_mb,
+        ctx: info.options.context.or(ctx_max).unwrap_or(0),
         started_ms: now_ms(),
         alias: info.alias.clone(),
         origin: if auto { "auto" } else { "manual" },
         message: Some(Coded::new(if auto { Code::InstAutoRunning } else { Code::InstRemoteRunning })),
         ..Instance::stopped()
-    })
+    }
 }
 fn f64_of(v: Option<f32>) -> Value {
     v.map_or(Value::Null, |x| json!((x as f64 * 10.0).round() / 10.0))
@@ -346,5 +402,61 @@ mod tests {
         assert_eq!(s.len(), 5);
         assert_eq!(s[2]["requests"], 1);
         assert_eq!(s[0]["requests"], 0);
+    }
+
+    fn auto_run() -> RunInfo {
+        RunInfo {
+            engine: plinth_engines::EngineId::LlamaCpp,
+            build: plinth_engines::BuildRef {
+                engine: plinth_engines::EngineId::LlamaCpp,
+                version: "b12971".into(),
+                backend: plinth_engines::Backend::Cuda13,
+            },
+            commit: None,
+            model_name: "Qwen3-0.6B-Q8_0.gguf".into(),
+            model_path: std::path::PathBuf::from("D:/Plinth/models/Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf"),
+            options: plinth_engines::LaunchOptions { context: Some(4096), ..Default::default() },
+            preset: plinth_engines::PresetId::Balanced,
+            hardware: plinth_engines::HardwareFacts::default(),
+            origin: LoadOrigin::Auto,
+            port: 17870,
+            alias: "Qwen3-0.6B-Q8_0".into(),
+            ready_ms: 0,
+            generation: 7,
+        }
+    }
+
+    /// The window the metrics events cannot close: `Ready` is reported before the Host publishes (the native-API probe
+    /// comes first), so the origin is only known when `running_watch` changes, and it must reach the instance unchanged.
+    #[test]
+    fn a_published_auto_load_is_shown_as_an_auto_load() {
+        let i = instance_from_parts(&auto_run(), "Qwen/Qwen3-0.6B-GGUF".into(), "Qwen3-0.6B-Q8_0.gguf".into(), "Qwen3-0.6B-GGUF".into(), 17870, 4242, Some(8192), 87);
+        assert_eq!(i.state, "running");
+        // both badges (workspace and monitor) are drawn from exactly this value
+        assert_eq!(i.origin, "auto");
+        assert_eq!(i.message.as_ref().map(|m| m.code), Some(Code::InstAutoRunning));
+        assert_eq!(i.ctx, 4096, "the options' context wins over the engine's maximum");
+        assert_eq!(i.ram_mb, 87);
+        assert_eq!(i.pid, 4242);
+        assert_eq!(i.alias, "Qwen3-0.6B-Q8_0");
+    }
+
+    #[test]
+    fn a_published_manual_load_keeps_the_manual_origin() {
+        let mut info = auto_run();
+        info.origin = LoadOrigin::Manual;
+        let i = instance_from_parts(&info, "repo".into(), "f.gguf".into(), "repo".into(), 17870, 1, None, 0);
+        assert_eq!(i.origin, "manual");
+        assert_eq!(i.message.as_ref().map(|m| m.code), Some(Code::InstRemoteRunning));
+        assert_eq!(i.ctx, 4096);
+    }
+
+    #[test]
+    fn the_published_model_replaces_only_a_load_the_ui_did_not_start() {
+        assert!(shows_someone_elses_load(&Instance::stopped()), "a load the UI has not shown yet");
+        assert!(shows_someone_elses_load(&Instance { state: "starting", origin: "external", ..Instance::stopped() }), "the metrics events showed it starting before the publish");
+        assert!(!shows_someone_elses_load(&Instance { state: "starting", origin: "manual", ..Instance::stopped() }), "the UI's own start");
+        assert!(!shows_someone_elses_load(&Instance { state: "running", origin: "manual", ..Instance::stopped() }));
+        assert!(!shows_someone_elses_load(&Instance { state: "stopping", origin: "manual", ..Instance::stopped() }));
     }
 }

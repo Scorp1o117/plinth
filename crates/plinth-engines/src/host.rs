@@ -75,6 +75,12 @@ pub struct EngineHost {
     last_switch: std::sync::Mutex<Option<Restart>>,
     /// The model that is loaded now, cleared when it stops or crashes.
     running: Arc<std::sync::Mutex<Option<RunInfo>>>,
+    /// Tells the app's monitor when the model is published (and with which origin) or cleared. The metrics service can
+    /// report `Ready` before [`running`](Self::running) is set, because the native-API probe and the publish come after
+    /// it; this is where a caller that watched the metrics events learns the origin afterwards.
+    running_tx: tokio::sync::watch::Sender<Option<RunInfo>>,
+    /// Keeps the watch channel open before anyone subscribes (`watch::Sender::send` fails when no receiver is left).
+    _running_keep: tokio::sync::watch::Receiver<Option<RunInfo>>,
     /// Serializes everything that starts, switches or stops the instance (and an engine update that stops it).
     /// One operation at a time: a stop cannot land in the middle of a start, and two starts cannot stop each other's
     /// half-started instance. Held across the whole operation, including the wait for the model to become ready.
@@ -243,11 +249,14 @@ impl EngineHost {
         gateway.set_metrics(Some(metrics.clone()));
         let m = metrics.clone();
         let running: Arc<std::sync::Mutex<Option<RunInfo>>> = Arc::new(std::sync::Mutex::new(None));
+        let (running_tx, running_keep) = tokio::sync::watch::channel(None);
         let running_ev = running.clone();
+        let running_tx_ev = running_tx.clone();
         let clear_running = move |port: u16| {
             let mut r = running_ev.lock().unwrap();
             if r.as_ref().is_some_and(|i| i.port == port) {
                 *r = None;
+                let _ = running_tx_ev.send(None);
             }
         };
         tokio::spawn(async move {
@@ -278,6 +287,8 @@ impl EngineHost {
             metrics,
             last_switch: std::sync::Mutex::new(None),
             running,
+            running_tx,
+            _running_keep: running_keep,
             op: tokio::sync::Mutex::new(()),
             gates: Default::default(),
             free_ram_override: Default::default(),
@@ -336,6 +347,25 @@ impl EngineHost {
     /// The model that is loaded now (`None` while nothing runs, while one is loading, and after a crash).
     pub fn running(&self) -> Option<RunInfo> {
         self.running.lock().unwrap().clone()
+    }
+
+    /// Receives `Some` with the model's [`RunInfo`] when the host publishes it, and `None` when it stops or crashes.
+    /// The metrics service can report `Ready` before the publish (the native-API probe comes first), so a caller that
+    /// follows the metrics events must not read the origin once and give up: this changes when the publish happens.
+    pub fn running_watch(&self) -> tokio::sync::watch::Receiver<Option<RunInfo>> {
+        self.running_tx.subscribe()
+    }
+
+    /// Records the model the host serves now and tells the watchers of [`running_watch`](Self::running_watch).
+    fn publish_running(&self, info: RunInfo) {
+        *self.running.lock().unwrap() = Some(info.clone());
+        let _ = self.running_tx.send(Some(info));
+    }
+
+    /// Clears the published model (a switch replaces it, a stop or a shutdown ends it) and tells the watchers.
+    fn unpublish_running(&self) {
+        *self.running.lock().unwrap() = None;
+        let _ = self.running_tx.send(None);
     }
 
     /// Engine events (started, ready, crashed, stopped) as they happen.
@@ -539,7 +569,7 @@ impl EngineHost {
         }
 
         self.gateway.set_backend(None);
-        *self.running.lock().unwrap() = None;
+        self.unpublish_running();
         // A stop that did not confirm the old engine's job empty must not be followed by a start: its processes may still hold the
         // model. `NotRunning` is the one news that is fine (there was nothing to stop).
         match self.supervisor.stop().await {
@@ -642,7 +672,7 @@ impl EngineHost {
                     engine: Some(adapter.id()),
                 }));
                 *self.last_switch.lock().unwrap() = Some(Restart { adapter, model: model.clone(), opts: opts.clone(), preset: preset.id, hw: hw.clone(), ready_timeout: start.ready_timeout, origin });
-                *self.running.lock().unwrap() = Some(RunInfo {
+                self.publish_running(RunInfo {
                     engine: plan.engine,
                     build: plan.build.build.clone(),
                     commit: plan.build.commit.clone(),
@@ -894,7 +924,7 @@ impl EngineHost {
 
     async fn stop_locked(&self) -> Result<InstanceStatus> {
         self.gateway.set_backend(None);
-        *self.running.lock().unwrap() = None;
+        self.unpublish_running();
         self.supervisor.stop().await
     }
 

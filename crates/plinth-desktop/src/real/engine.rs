@@ -171,7 +171,7 @@ pub async fn ensure_host(app: &Arc<App>, handle: &AppHandle, root: &Path) -> Res
 /// management API (load, switch, stop; the gateway lets other devices use it only when remote management is on).
 fn on_new_host(app: &Arc<App>, handle: &AppHandle, h: &Arc<EngineHost>) {
     spawn_event_pump(app.clone(), handle.clone(), h.events());
-    super::monitor::spawn_pump(app.clone(), handle.clone(), h.metrics.subscribe());
+    super::monitor::spawn_pump(app.clone(), handle.clone(), h.metrics.subscribe(), h.running_watch());
     let weak = Arc::downgrade(app);
     let root = h.library.root().to_path_buf();
     let factory: plinth_engines::manage::AdapterFactory = Arc::new(move |id| match (id, weak.upgrade()) {
