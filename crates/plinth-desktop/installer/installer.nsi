@@ -377,9 +377,16 @@ Function .onInit
     !insertmacro MULTIUSER_INIT
   !endif
 
-  ; Abort downgrades if they are disabled, in the modes that skip the reinstall page choice:
-  ; silent, passive and update
-  !if "${ALLOWDOWNGRADES}" == "false"
+  ; PLINTH: a non-interactive run never replaces a NEWER installation, whatever `allowDowngrades` says
+  ; (tauri's default is true, and tauri's check ran only when it was false). This check has to live here and
+  ; not in `PageLeaveReinstall`: a silent run shows no page and answers no question, so a `/S` setup would
+  ; otherwise install over a newer Plinth without asking (NSIS runs no page choice in silent mode).
+  ; Silent (`/S`), passive (`/P`) and the in-app updater (`/P /UPDATE`) all stop here with a line on the
+  ; console and exit code 1; nothing has been installed or changed at this point.
+  ;
+  ; Refusing an older setup in `/UPDATE` mode is correct: the in-app updater only ever downloads and runs a
+  ; NEWER version (tauri-plugin-updater passes `/UPDATE` with the update it chose), so a setup that would go
+  ; backwards is not an update, and stopping is what keeps an accidental downgrade impossible.
   ${If} ${Silent}
   ${OrIf} $PassiveMode = 1
   ${OrIf} $UpdateMode = 1
@@ -390,19 +397,20 @@ Function .onInit
     ${Else}
       ReadRegStr $ExistingVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
     ${EndIf}
-    nsis_tauri_utils::SemverCompare "${VERSION}" $ExistingVersion
-    Pop $VersionCompareResult
-    ; If downgrading
-    ${If} $VersionCompareResult = -1
-      ${If} ${Silent}
-        !insertmacro WriteErrorToConsole "$(silentDowngrades)"
-      ${Else}
-        MessageBox MB_ICONSTOP "$(silentDowngrades)"
+    ; An installation whose registry has no version is not a known downgrade: it is treated like an upgrade,
+    ; as the reinstall page and the in-place install do.
+    ${If} $ExistingVersion != ""
+      nsis_tauri_utils::SemverCompare "${VERSION}" $ExistingVersion
+      Pop $VersionCompareResult
+      ${If} $VersionCompareResult = -1
+        ; `$(plinthDowngradeCancelled)` names both versions (see installer\strings.nsh)
+        StrCpy $PlinthInstalledVersion "$ExistingVersion"
+        !insertmacro WriteErrorToConsole "$(plinthDowngradeCancelled)$\n"
+        SetErrorLevel 1
+        Quit
       ${EndIf}
-      Abort
     ${EndIf}
   ${EndIf}
-  !endif
 FunctionEnd
 
 ; Sections run in the order they are declared,

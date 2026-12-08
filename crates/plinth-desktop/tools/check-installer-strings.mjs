@@ -158,12 +158,78 @@ if (printPrefix) {
   }
 }
 
+// ---- the non-interactive downgrade refusal (issue #36, review point 1)
+//
+// A silent setup (`/S`) runs no page functions, so the refusal has to be in `.onInit`, and it must not sit inside
+// an `!if "${ALLOWDOWNGRADES}"` block (tauri's default is true, which is how a `/S` run could replace a newer
+// Plinth). This is checked on the same file the strings are read from: the rendered installer, or the template.
+const nsiFile = rendered ? path.join(renderedDir, 'installer.nsi') : path.join(templatesDir, 'installer.nsi');
+const onInitProblems = [];
+{
+  const rel = path.relative(root, nsiFile);
+  if (!existsSync(nsiFile)) {
+    onInitProblems.push(`${rel}: not found, so the non-interactive downgrade refusal cannot be checked`);
+  } else {
+    const lines = readFileSync(nsiFile, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
+    const start = lines.findIndex((l) => /^\s*Function\s+\.onInit\s*$/.test(l));
+    const end = start < 0 ? -1 : lines.findIndex((l, i) => i > start && /^\s*FunctionEnd\s*$/.test(l));
+    if (start < 0 || end < 0) {
+      onInitProblems.push(`${rel}: no Function .onInit to check`);
+    } else {
+      const body = lines.slice(start, end + 1);
+      // Preprocessor conditionals active at each line; `!else` keeps the level and adds its own expression.
+      const active = [];
+      const depth = [];
+      for (const line of body) {
+        const t = line.trim();
+        if (/^;/.test(t)) { depth.push([...active]); continue; }
+        if (/^!(ifdef|ifndef|ifmacrodef|if)\b/.test(t)) {
+          active.push(t);
+          depth.push([...active]);
+          continue;
+        }
+        if (/^!elseif\b/.test(t)) { if (active.length) active[active.length - 1] = t; depth.push([...active]); continue; }
+        if (/^!else\b/.test(t)) { depth.push([...active]); continue; }
+        if (/^!endif\b/.test(t)) { active.pop(); depth.push([...active]); continue; }
+        depth.push([...active]);
+      }
+      const at = body.findIndex((l) => /\$\{If\}\s+\$VersionCompareResult\s*=\s*-1/.test(l));
+      if (at < 0) {
+        onInitProblems.push(`${rel}: .onInit has no \${If} \$VersionCompareResult = -1 branch`);
+      } else {
+        const near = body.slice(at, at + 12).join('\n');
+        if (!/SetErrorLevel\s+1\b/.test(near) || !/^\s*Quit\s*$/m.test(near)) {
+          onInitProblems.push(`${rel}:${start + at + 1}: the -1 branch does not stop the setup (SetErrorLevel 1 and Quit)`);
+        }
+        const conditions = depth[at] || [];
+        const guarded = conditions.filter((c) => /ALLOWDOWNGRADES/.test(c));
+        if (guarded.length) {
+          onInitProblems.push(`${rel}:${start + at + 1}: the downgrade refusal is inside a preprocessor conditional (${guarded.join(' / ')}); silent runs would replace a newer installation when it is off`);
+        }
+        // /S, /P and /P /UPDATE must all reach it: the enclosing LogicLib condition names the three modes.
+        const back = body.slice(Math.max(0, at - 18), at + 1).join('\n');
+        const missingModes = [['${Silent}', 'silent'], ['$PassiveMode', 'passive (/P)'], ['$UpdateMode', '/UPDATE']]
+          .filter(([token]) => !back.includes(token))
+          .map(([, name]) => name);
+        if (missingModes.length) {
+          onInitProblems.push(`${rel}:${start + at + 1}: the downgrade refusal does not cover ${missingModes.join(', ')}`);
+        }
+      }
+    }
+  }
+}
+
 if (problems.length) {
   console.error(`\n${problems.length} unsubstituted placeholder${problems.length === 1 ? '' : 's'}:`);
   for (const p of problems) {
     console.error(`  ${path.relative(root, p.file)}:${p.line}  ${p.name} [${p.lang}]: ${p.token}  --  ${fill(p.text)}`);
   }
-  process.exit(1);
 }
+if (onInitProblems.length) {
+  console.error(`\n${onInitProblems.length} problem${onInitProblems.length === 1 ? '' : 's'} in the non-interactive downgrade refusal:`);
+  for (const p of onInitProblems) console.error(`  ${p}`);
+}
+if (problems.length || onInitProblems.length) process.exit(1);
 console.log(`  no unsubstituted {{...}} or [...] placeholder in any language string`);
+console.log('  .onInit refuses a non-interactive run over a newer installation (silent, passive, /UPDATE), outside ALLOWDOWNGRADES');
 process.exit(0);

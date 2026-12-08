@@ -63,20 +63,17 @@ LangString plinthRepairMessage ${LANG_SIMPCHINESE} "已经安装了 Plinth ${VER
 LangString plinthRepairOption ${LANG_ENGLISH} "Repair ${VERSION} (reinstall, keeps models and settings)"
 LangString plinthRepairOption ${LANG_SIMPCHINESE} "修复 ${VERSION}（重新安装，保留模型和设置）"
 
-LangString plinthDowngradeMessage ${LANG_ENGLISH} "Plinth $PlinthInstalledVersion is installed, which is newer than this setup (${VERSION}). The default choice cancels: nothing on this PC changes.$\r$\n$\r$\nTo go back to an older version, uninstall Plinth first (Windows Settings > Apps), then run this setup again."
-LangString plinthDowngradeMessage ${LANG_SIMPCHINESE} "已安装的 Plinth 是 $PlinthInstalledVersion，比本安装程序（${VERSION}）更新。默认选项是取消：这台电脑上不会有任何改动。$\r$\n$\r$\n如果确实要退回旧版本，请先在 Windows 设置 > 应用 中卸载 Plinth，然后再运行本安装程序。"
-
-LangString plinthDowngradeCancelOption ${LANG_ENGLISH} "Cancel and keep Plinth $PlinthInstalledVersion (recommended)"
-LangString plinthDowngradeCancelOption ${LANG_SIMPCHINESE} "取消，保留 Plinth $PlinthInstalledVersion（推荐）"
-
-LangString plinthDowngradeInstallOption ${LANG_ENGLISH} "Install the older version ${VERSION} anyway (keeps models and settings)"
-LangString plinthDowngradeInstallOption ${LANG_SIMPCHINESE} "仍然安装较旧的版本 ${VERSION}（保留模型和设置）"
+LangString plinthDowngradeMessage ${LANG_ENGLISH} "Plinth $PlinthInstalledVersion is installed, which is newer than this setup (${VERSION}). This setup will not replace it, so the only choice here is Cancel: nothing on this PC changes.$\r$\n$\r$\nTo go back to an older version, uninstall Plinth first (Windows Settings > Apps), then run this setup again."
+LangString plinthDowngradeMessage ${LANG_SIMPCHINESE} "已安装的 Plinth 是 $PlinthInstalledVersion，比本安装程序（${VERSION}）更新。本安装程序不会替换它，所以这里只有一个选择：取消，不会改动这台电脑上的任何东西。$\r$\n$\r$\n如果确实要退回旧版本，请先在 Windows 设置 > 应用 中卸载 Plinth，然后再运行本安装程序。"
 
 LangString plinthCancelOption ${LANG_ENGLISH} "Cancel and change nothing"
 LangString plinthCancelOption ${LANG_SIMPCHINESE} "取消，不做任何改动"
 
-LangString plinthDowngradeCancelled ${LANG_ENGLISH} "Plinth $PlinthInstalledVersion is newer than this setup (${VERSION}); nothing was changed."
-LangString plinthDowngradeCancelled ${LANG_SIMPCHINESE} "已安装的 Plinth $PlinthInstalledVersion 比本安装程序（${VERSION}）更新；没有做任何改动。"
+; Written to the console of a silent or passive run that is older than the installed Plinth (`.onInit`), and to the
+; one of the page's backstop path. It is the message the in-app updater never sees, because it only installs a
+; newer version.
+LangString plinthDowngradeCancelled ${LANG_ENGLISH} "Plinth $PlinthInstalledVersion is installed, which is newer than this setup (${VERSION}); nothing was changed. Uninstall Plinth first if you really want this older version."
+LangString plinthDowngradeCancelled ${LANG_SIMPCHINESE} "已安装的 Plinth $PlinthInstalledVersion 比本安装程序（${VERSION}）更新；没有做任何改动。确实要安装这个较旧的版本，请先卸载 Plinth。"
 
 LangString plinthWixMessage ${LANG_ENGLISH} "Plinth $PlinthInstalledVersion was installed by a different installer (WiX). This setup removes that installation first and then installs ${VERSION}; your models, settings and engines are not part of it and are kept."
 LangString plinthWixMessage ${LANG_SIMPCHINESE} "已安装的 Plinth $PlinthInstalledVersion 是由另一种安装程序（WiX）安装的。本安装程序会先移除那个安装，再安装 ${VERSION}；你的模型、设置和引擎不在其中，会被保留。"

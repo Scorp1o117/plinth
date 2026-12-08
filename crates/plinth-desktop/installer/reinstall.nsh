@@ -10,12 +10,13 @@
 ;   2. The page shows both version numbers (installed -> this setup) and says in plain words that models,
 ;      settings and engines are kept. Removing Plinth stays a deliberate choice, through Windows "Apps" or
 ;      the uninstaller, both named on the page.
-;   3. A NEWER installation is never replaced by default: the page says so and the first (default) choice
-;      is Cancel. With `allowDowngrades` on, the second choice installs the older version anyway, still in
-;      place and still keeping the data.
+;   3. A NEWER installation is never replaced, and there is no way to make this setup install over it:
+;      the page says so and offers Cancel only, and a non-interactive run (`/S`, `/P`, `/P /UPDATE`) is
+;      refused in `.onInit` with exit code 1 before anything is installed, whatever `allowDowngrades` says.
+;      Going back to an older version stays a deliberate act: uninstall Plinth first.
 ;   4. The same version installed is a repair (reinstall), worded as such, with the same reassurance.
-;   5. Silent and passive installs never uninstall first either: their default is the same in-place update,
-;      and a silent or passive run over a NEWER installation stops without changing anything.
+;   5. Silent and passive installs never uninstall first either: their default is the same in-place update.
+;      (A downgrade in those modes never reaches this page: `.onInit` stops the run.)
 ; `FindWixInstall` and the WiX migration path are unchanged from tauri: a WiX installation has no
 ; uninstaller that keeps a user's data, so it is still removed before this setup installs (it is not a
 ; Plinth NSIS installation; the page says so).
@@ -160,14 +161,13 @@ Function PageReinstall
     StrCpy $ReinstallSecondOptionText "$(plinthCancelOption)"
     !insertmacro MUI_HEADER_TEXT "$(plinthReinstallTitle)" "$(plinthReinstallHeader)"
   ${ElseIf} $VersionCompareResult = -1
-    ; PLINTH: a newer installation: the default is Cancel, and the page says so
+    ; PLINTH: a newer installation is never replaced. The page says so and its one and only choice is Cancel;
+    ; the message says how to go back (uninstall first). There is no "install anyway" choice, whatever
+    ; `allowDowngrades` says, so the text and the choices agree, and a non-interactive run is refused in
+    ; `.onInit` before it gets this far.
     StrCpy $ReinstallMessage "$(plinthDowngradeMessage)"
-    StrCpy $ReinstallFirstOptionText "$(plinthDowngradeCancelOption)"
-    !if "${ALLOWDOWNGRADES}" == "true"
-      StrCpy $ReinstallSecondOptionText "$(plinthDowngradeInstallOption)"
-    !else
-      StrCpy $ReinstallSecondOptionText "$(plinthCancelOption)"
-    !endif
+    StrCpy $ReinstallFirstOptionText "$(plinthCancelOption)"
+    StrCpy $ReinstallSecondOptionText ""
     !insertmacro MUI_HEADER_TEXT "$(plinthReinstallTitle)" "$(plinthReinstallHeader)"
   ${Else}
     Abort
@@ -198,25 +198,26 @@ Function PageReinstall
     Pop $ReinstallFirstOption
     ${NSD_OnClick} $ReinstallFirstOption PageReinstallUpdateSelection
 
-    ${NSD_CreateRadioButton} 30u 70u -30u 8u $ReinstallSecondOptionText
-    Pop $ReinstallSecondOption
-    ; Disable this radio button if downgrading and downgrades are disabled
-    !if "${ALLOWDOWNGRADES}" == "false"
-      ${IfThen} $VersionCompareResult = -1 ${|} EnableWindow $ReinstallSecondOption 0 ${|}
-    !endif
-    ${NSD_OnClick} $ReinstallSecondOption PageReinstallUpdateSelection
+    ; PLINTH: over a newer installation the page has no second choice at all: Cancel is the only one, so
+    ; there is nothing to disable and no way to install an older version over a newer one from here.
+    ${If} $VersionCompareResult <> -1
+      ${NSD_CreateRadioButton} 30u 70u -30u 8u $ReinstallSecondOptionText
+      Pop $ReinstallSecondOption
+      ${NSD_OnClick} $ReinstallSecondOption PageReinstallUpdateSelection
+    ${EndIf}
 
     ; Check the first radio button if this the first time
     ; we enter this page or if the second button wasn't
     ; selected the last time we were on this page.
-    ; PLINTH: the first button is the default choice for the case at hand (update,
-    ; repair, or cancel when a newer version is installed), so `$ReinstallPageCheck`
-    ; is set here as well: the leave function reads it, not the control state.
-    ${If} $ReinstallPageCheck <> 2
+    ; PLINTH: the first button is the default choice for the case at hand (update, repair, or the single
+    ; Cancel when a newer version is installed), so `$ReinstallPageCheck` is set here as well: the leave
+    ; function reads it, not the control state.
+    ${If} $ReinstallPageCheck = 2
+    ${AndIf} $ReinstallSecondOption != 0
+      SendMessage $ReinstallSecondOption ${BM_SETCHECK} ${BST_CHECKED} 0
+    ${Else}
       SendMessage $ReinstallFirstOption ${BM_SETCHECK} ${BST_CHECKED} 0
       StrCpy $ReinstallPageCheck 1
-    ${Else}
-      SendMessage $ReinstallSecondOption ${BM_SETCHECK} ${BST_CHECKED} 0
     ${EndIf}
 
     ${NSD_SetFocus} $ReinstallFirstOption
@@ -257,9 +258,9 @@ Function PageLeaveReinstall
     Goto reinst_uninstall
   ${EndIf}
 
-  ; PLINTH: silent and passive installs show no page. Their default is the default
-  ; choice of the page: update or repair in place, and stop (change nothing) when a
-  ; newer version is installed.
+  ; PLINTH: a silent or passive run answers no page, so a downgrade is refused in `.onInit`, before anything is
+  ; installed. This branch is the backstop for a passive run that gets this far: nothing is replaced and the
+  ; setup stops with exit code 1.
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
     ${If} $VersionCompareResult = -1
@@ -268,16 +269,13 @@ Function PageLeaveReinstall
     Goto reinst_done
   ${EndIf}
 
-  ; PLINTH: the first (default) option: update or repair in place, or cancel when the
-  ; installed version is newer. The second option: cancel, or "install the older
-  ; version anyway" when the installed version is newer (never an uninstall).
-  ${If} $ReinstallPageCheck = 1
-    ${If} $VersionCompareResult = -1
-      Goto reinst_cancel
-    ${EndIf}
-    Goto reinst_done
-  ${EndIf}
+  ; PLINTH: a newer installation is never replaced. The page's single choice over one is Cancel, so this is
+  ; the only thing the leave function can do there; there is no "install anyway" path, whatever
+  ; `allowDowngrades` says. For update and repair the first option installs in place, the second cancels.
   ${If} $VersionCompareResult = -1
+    Goto reinst_cancel
+  ${EndIf}
+  ${If} $ReinstallPageCheck = 1
     Goto reinst_done
   ${EndIf}
   Goto reinst_cancel
