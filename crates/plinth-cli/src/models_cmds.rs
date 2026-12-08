@@ -397,23 +397,38 @@ impl plinth_engines::adapter::Progress for CliProgress {
 
 fn mtp_check(lib: LibraryArgs, model: Option<&str>, hash: bool) -> Res<u8> {
     let lib = lib.library()?;
-    let paths: Vec<std::path::PathBuf> = match model {
-        Some(m) => vec![mtp_path(&lib, m)?],
-        None => manage::list_library_models(&lib).into_iter().filter_map(|m| manage::resolve_model(&lib, &m.id).ok()).collect(),
-    };
     let mut rows = Vec::new();
-    for path in paths {
-        let c = if hash {
-            plinth_engines::mtp::check_hashed(&lib, &path, &CliProgress)?
-        } else {
-            plinth_engines::mtp::check(&lib, &path)?
-        };
-        if c.state == plinth_engines::mtp::State::NotOurs && model.is_none() {
-            continue;
+    match model {
+        Some(m) => {
+            let path = mtp_path(&lib, m)?;
+            let c = if hash {
+                plinth_engines::mtp::check_hashed(&lib, &path, &CliProgress)?
+            } else {
+                plinth_engines::mtp::check(&lib, &path)?
+            };
+            let mut v = c.json();
+            v["path"] = json!(path.display().to_string());
+            rows.push(v);
         }
-        let mut v = c.json();
-        v["path"] = json!(path.display().to_string());
-        rows.push(v);
+        None => {
+            // The library's own search: each model folder is read through plinth_runtime::library::folder_files, so a model imported
+            // from another volume (whose bytes stay where the user keeps them) is seen under the path its bytes are at, and a source
+            // that is gone is not listed at all.
+            let found = if hash {
+                plinth_engines::mtp::library_shards_hashed(&lib, &CliProgress)?
+            } else {
+                plinth_engines::mtp::library_shards(&lib)?
+            };
+            for f in found {
+                // A candidate whose recorded content is neither shard of its tier is reported by name, never as that tier.
+                if f.check.state == plinth_engines::mtp::State::NotOurs {
+                    continue;
+                }
+                let mut v = f.check.json();
+                v["path"] = json!(f.path.display().to_string());
+                rows.push(v);
+            }
+        }
     }
     if out::json() {
         out::print_json(json!({ "models": rows }))?;
