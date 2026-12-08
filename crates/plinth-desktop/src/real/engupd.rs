@@ -375,6 +375,7 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
                 let mut g = app.instance.lock().unwrap();
                 g.state = "running";
                 g.pid = st.pid.unwrap_or(0);
+                g.instance_id = st.id.clone();
                 g.started_ms = now_ms();
                 g.message = Some(Coded::new(Code::InstRunning));
             }

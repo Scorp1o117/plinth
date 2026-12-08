@@ -205,8 +205,7 @@ fn set_instance(app: &Arc<App>, handle: &AppHandle, f: impl FnOnce(&mut Instance
     {
         let mut g = app.instance.lock().unwrap();
         f(&mut g);
-        // The UI's own start, stop, switch or crash owns the page from now on: the monitor never writes over it. A
-        // stopped page is owned by nobody, so the next load (auto-load, another device) can be shown again.
+        // The UI owns the operation. A stopped page is free, and a new Host publication can succeed a finished UI error.
         g.owner = if g.state == "stopped" { Owner::None } else { Owner::Ui };
     }
     app.emit_instance(handle);
@@ -455,20 +454,21 @@ pub fn spawn_event_pump(app: Arc<App>, handle: AppHandle, mut rx: tokio::sync::b
         loop {
             match rx.recv().await {
                 Ok(EngineEvent::Crashed { status }) => {
-                    let (current_dir, state) = (app.run_dir.lock().unwrap().clone(), app.instance.lock().unwrap().state);
-                    if state != "running" || current_dir.as_deref() != Some(status.run_dir.as_path()) {
-                        continue;
-                    }
                     let InstanceState::Crashed { exit_code, log_tail } = &status.state else { continue };
                     let u = errors::from_engines(&plinth_engines::Error::StartFailed { reason: format!("the engine process exited (exit code {})", exit_code.map_or("unknown".to_string(), |c| c.to_string())), log_tail: log_tail.clone() });
-                    app.log(&handle, "error", "engines", format!("The engine exited unexpectedly (exit code {exit_code:?}). Last log lines:\n{log_tail}"));
                     let msg = if u.coded.code == Code::StartFailed { Coded::new(Code::EngineCrashed).with("exit_code", exit_code.map_or("?".to_string(), |c| c.to_string())) } else { u.coded.clone() };
-                    super::notify::send_coded(&app, &handle, "error", "model_stopped", &msg);
-                    set_instance(&app, &handle, |i| {
+                    {
+                        let mut i = app.instance.lock().unwrap();
+                        if i.owner != Owner::Ui || i.state != "running" || i.instance_id != status.id {
+                            continue;
+                        }
                         i.state = "error";
-                        i.message = Some(msg);
+                        i.message = Some(msg.clone());
                         i.pid = 0;
-                    });
+                    }
+                    app.log(&handle, "error", "engines", format!("The engine exited unexpectedly (exit code {exit_code:?}). Last log lines:\n{log_tail}"));
+                    super::notify::send_coded(&app, &handle, "error", "model_stopped", &msg);
+                    app.emit_instance(&handle);
                 }
                 Ok(EngineEvent::Ready { status }) => app.log(&handle, "info", "engines", format!("Engine event: {} is ready (port {})", status.id, status.port)),
                 Ok(EngineEvent::Stopped { status }) => app.log(&handle, "info", "engines", format!("Engine event: {} stopped", status.id)),

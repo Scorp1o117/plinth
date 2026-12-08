@@ -82,11 +82,25 @@ pub fn spawn_pump(
     });
 }
 
-/// Who may write the page's instance: a page nobody owns or one the monitor owns, and a load the monitor showed as
-/// `starting`/`external` before the origin was known. What the UI's own start, stop, switch or crash handler put there is
-/// never written over.
+/// Who may receive a provisional transition from a metrics event.
 fn may_write(g: &Instance) -> bool {
     matches!(g.owner, Owner::None | Owner::Monitor { .. }) || (g.state == "starting" && g.origin == "external")
+}
+
+/// A new Host publication supersedes a finished UI error or a UI run the Host has since replaced. UI starts and stops
+/// in progress keep ownership. Seeing the same running instance again also leaves its UI state alone.
+fn may_take_over(page: &Instance, run: &RunInfo) -> bool {
+    match page.owner {
+        Owner::None => true,
+        // The watch must finish a running takeover before a successor can replace it. A Ready event for the next
+        // model can arrive first and would otherwise skip the old generation's crash and exit code.
+        Owner::Monitor { generation } => page.state == "error" && run.generation > generation,
+        Owner::Ui => match page.state {
+            "error" => page.instance_id != run.instance,
+            "running" => !page.instance_id.is_empty() && page.instance_id != run.instance,
+            _ => false,
+        },
+    }
 }
 
 /// What must still hold for the monitor to write the page's instance. The check and the write happen in one critical
@@ -100,6 +114,9 @@ enum CommitFor {
     /// End the instance the monitor took over for this generation: the page must still be that instance, and the Host
     /// must no longer serve that generation.
     End { generation: u64 },
+    /// An external stop of a UI-started model: the Idle event must name the displayed engine, and that engine must
+    /// no longer be published. The watch alone handles the end of a monitor-owned model.
+    UiStopped { instance: String },
     /// A transition the metrics events alone decide: the page must still be the instance it was decided from, and the
     /// event must name that instance (I2).
     From { state: &'static str, origin: &'static str, instance: String },
@@ -109,18 +126,17 @@ enum CommitFor {
 /// Returns whether it wrote; the caller logs and emits then, never between the check and the write.
 fn commit_if(page: &std::sync::Mutex<Instance>, published: &tokio::sync::watch::Receiver<Published>, for_: CommitFor, build: Instance) -> bool {
     let mut g = page.lock().unwrap();
-    if !may_write(&g) {
-        return false;
-    }
     let now = published.borrow();
     let ok = match &for_ {
-        CommitFor::Takeover { generation, instance } => now.run.as_ref().is_some_and(|r| r.generation == *generation && r.instance == *instance),
+        CommitFor::Takeover { generation, instance } => now.run.as_ref().is_some_and(|r| r.generation == *generation && r.instance == *instance && may_take_over(&g, r)),
         CommitFor::End { generation } => {
-            matches!(g.owner, Owner::Monitor { generation: g_gen } if g_gen == *generation) && now.run.as_ref().is_none_or(|r| r.generation != *generation)
+            g.state == "running" && matches!(g.owner, Owner::Monitor { generation: g_gen } if g_gen == *generation) && now.run.as_ref().is_none_or(|r| r.generation != *generation)
         }
+        CommitFor::UiStopped { instance } => g.owner == Owner::Ui && g.state == "running" && !instance.is_empty()
+            && g.instance_id == *instance && now.run.as_ref().is_none_or(|r| r.instance != *instance),
         // A stopped page has no instance id yet (the load is about to be shown); every other transition must name the
         // instance the page shows, so a late event of an older engine cannot act on the newer one.
-        CommitFor::From { state, origin, instance } => g.state == *state && g.origin == *origin && (g.instance_id.is_empty() || g.instance_id == *instance),
+        CommitFor::From { state, origin, instance } => may_write(&g) && g.state == *state && g.origin == *origin && (g.instance_id.is_empty() || g.instance_id == *instance),
     };
     if !ok {
         return false;
@@ -218,7 +234,7 @@ async fn take_over(w: &impl PublishedWorld, run: &RunInfo, st: &metrics::ModelSt
     if st.instance.as_deref() != Some(run.instance.as_str()) {
         return;
     }
-    if !may_write(&w.instance()) {
+    if !may_take_over(&w.instance(), run) {
         return;
     }
     let i = w.build_instance(run, st).await;
@@ -234,7 +250,7 @@ async fn take_over(w: &impl PublishedWorld, run: &RunInfo, st: &metrics::ModelSt
 async fn publish_sync(w: &impl PublishedWorld) {
     let p = w.watch().borrow().clone();
     let cur = w.instance();
-    if let Owner::Monitor { generation } = cur.owner {
+    if let ("running", Owner::Monitor { generation }) = (cur.state, cur.owner) {
         let gone = match &p.run {
             Some(r) => r.generation != generation,
             None => p.generation != 0,
@@ -289,8 +305,8 @@ async fn instance_sync(w: &impl PublishedWorld, st: &metrics::ModelStatus) {
                 w.emit();
             }
         }
-        (ModelState::Idle, "running", _) => {
-            if w.commit(CommitFor::From { state: "running", origin: page.origin, instance: id }, Instance::stopped()) {
+        (ModelState::Idle, "running", _) if page.owner == Owner::Ui => {
+            if w.commit(CommitFor::UiStopped { instance: id }, Instance::stopped()) {
                 w.emit();
             }
         }
@@ -300,7 +316,7 @@ async fn instance_sync(w: &impl PublishedWorld, st: &metrics::ModelStatus) {
                 w.emit();
             }
         }
-        (ModelState::Ready | ModelState::Generating, "stopped", _) | (ModelState::Ready | ModelState::Generating, "starting", "external") => {
+        (ModelState::Ready | ModelState::Generating, _, _) => {
             if let Some(run) = p.run {
                 take_over(w, &run, st).await;
             }
@@ -971,6 +987,53 @@ mod tests {
         assert_eq!(w.page().owner, Owner::Ui);
     }
 
+    #[tokio::test]
+    async fn a_ui_crash_yields_to_a_different_published_instance() {
+        for from_metrics in [false, true] {
+            let w = FakeWorld::new();
+            w.set(Instance { state: "error", owner: Owner::Ui, ..observed(7) });
+            w.serve(auto_run());
+            publish_sync(&*w).await;
+            assert_eq!(w.page().state, "error", "the failed instance must not be shown as running again");
+
+            let next = serving(8).run.unwrap();
+            w.set_status(ready_for(&next.instance));
+            w.serve(next);
+            if from_metrics {
+                instance_sync(&*w, &ready_for("engine-8")).await;
+            } else {
+                publish_sync(&*w).await;
+            }
+            assert_eq!(w.page().state, "running");
+            assert_eq!(w.page().owner, Owner::Monitor { generation: 8 });
+            assert_eq!(w.page().instance_id, "engine-8");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_host_can_stop_or_replace_a_ui_started_instance() {
+        let w = FakeWorld::new();
+        w.set(Instance { owner: Owner::Ui, origin: "manual", ..observed(7) });
+        w.serve(auto_run());
+        instance_sync(&*w, &idle_for("engine-7")).await;
+        assert_eq!(w.page().owner, Owner::Ui, "Idle cannot clear a model still being served");
+
+        w.end(7, Ended::Stopped);
+        instance_sync(&*w, &idle_for("engine-6")).await;
+        assert_eq!(w.page().owner, Owner::Ui, "Idle must name the displayed instance");
+        instance_sync(&*w, &idle_for("engine-7")).await;
+        assert_eq!(w.page().state, "stopped");
+        assert_eq!(w.page().owner, Owner::None);
+
+        w.set(Instance { owner: Owner::Ui, origin: "manual", ..observed(7) });
+        w.serve(serving(8).run.unwrap());
+        w.set_status(ready_for("engine-8"));
+        publish_sync(&*w).await;
+        instance_sync(&*w, &idle_for("engine-7")).await;
+        assert_eq!(w.page().owner, Owner::Monitor { generation: 8 });
+        assert_eq!(w.page().instance_id, "engine-8");
+    }
+
     /// Ordering 3: N's crash and N+1's publish are both sent before the monitor reads. The newest value keeps the crash
     /// in `last_end` (I3), so the monitor ends N with the crash and its exit code, then takes over N+1.
     #[tokio::test]
@@ -983,6 +1046,8 @@ mod tests {
         // what the watch holds after `Crashed(7)` then `publish(8)`: the newer value, with the older end kept
         w.set_status(ready_for("engine-8"));
         w.serve_keeping_last(next, (7, Ended::Crashed { exit_code: Some(3) }));
+        instance_sync(&*w, &ready_for("engine-8")).await;
+        assert_eq!(w.page().owner, Owner::Monitor { generation: 7 }, "Ready must leave the old takeover for the watch to finish");
         w.pause_the_memory_read();
         let w2 = w.clone();
         let task = tokio::spawn(async move { publish_sync(&*w2).await });
