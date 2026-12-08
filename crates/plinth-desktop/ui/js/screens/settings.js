@@ -7,9 +7,12 @@ import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
 import { t, th, ta, lz, raw, msgText, getLang } from '../i18n.js';
 import { engUpdCard, engUpdActions, paintEngUpd } from '../engupd.js';
 import { updateAddressField } from '../updatesrc.js';
+import { notesView, releaseUrl } from '../updatenotes.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '' };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', notesOpen: false };
+// the update card shows this many lines of the release notes before it offers to expand them
+const NOTES_MAX = 8;
 
 const sw = (key, label, on, note = '') => `<label class="switch"><input type="checkbox" data-s="${key}" ${on ? 'checked' : ''}><span class="track"></span><span>${label}${note ? `<span class="hint"> ${note}</span>` : ''}</span></label>`;
 
@@ -45,11 +48,16 @@ function updateCard() {
   const pct = Math.min(1, u.pct || 0);
   const src = updateAddressField(s.update_endpoint, u, t('settings.update_address_placeholder'));
   const status = u.version && ['available', 'downloading', 'ready', 'installing'].includes(st) ? th('settings.new_version', { version: u.version }) : esc(UPD[st] || st);
+  // What changed in the new version: the manifest notes when they say something, else the ones kept with the package.
+  const nv = notesView(u, T.notesOpen, NOTES_MAX);
+  const rel = releaseUrl(u);
   return `<section class="card" id="sec-update" aria-labelledby="h-upd">
     <header><h2 class="t-card" id="h-upd">${t('settings.updates')}</h2><span class="badge mist">${t('settings.current')} ${esc(u.current || s.version || '')}</span></header>
-    <div class="notice" id="upd-state" data-state="${esc(st)}">${ico(st === 'error' ? 'warning' : st === 'available' || st === 'ready' ? 'download' : 'info')}<div class="grow"><p class="t-item">${status}</p>${u.message ? `<p class="t-meta">${esc(msgText(u.message))}</p>` : ''}${u.notes ? `<p class="t-meta">${esc(u.notes)}</p>` : ''}</div></div>
+    <div class="notice" id="upd-state" data-state="${esc(st)}">${ico(st === 'error' ? 'warning' : st === 'available' || st === 'ready' ? 'download' : 'info')}<div class="grow"><p class="t-item">${status}</p>${u.message ? `<p class="t-meta">${esc(msgText(u.message))}</p>` : ''}</div></div>
+    ${nv.text ? `<div class="upd-notes" id="upd-notes"><p class="lbl">${t('settings.whats_new')}</p><p class="t-meta">${esc(nv.text)}</p>${nv.total > NOTES_MAX ? `<button class="btn btn-ghost sm" data-action="upd-notes-more" aria-expanded="${nv.open}">${ico('chevron-down', true)}${nv.open ? t('settings.show_less_notes') : t('settings.show_more_notes')}</button>` : ''}</div>` : ''}
     ${st === 'downloading' ? `<div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('settings.update_download_progress')}"><i></i></div>` : ''}
     ${u.pending ? `<p class="t-meta">${ico('check', true)}${th('settings.the_downloaded_update_installs_on', { version: u.pending.version })}</p>` : ''}
+    ${rel ? `<div class="chips"><button class="btn btn-ghost sm" data-action="upd-release-notes" data-url="${esc(rel)}">${ico('external', true)}${t('settings.view_release_notes')}</button></div>` : ''}
     ${u.key_configured === false ? `<div class="notice">${ico('warning')}<span>${t('settings.this_build_doesnt_contain_the')}</span></div>` : ''}
     <div class="field"><span class="lbl">${t('settings.update_mode')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.update_mode')}">${[['auto', t('settings.download_automatically_install_on_next')], ['remind', t('settings.notify_only')]].map(([k, l]) => `<label><input type="radio" name="update_mode" value="${k}" ${(s.update_mode || 'auto') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
     <div class="field"><label for="s-upd-ep">${t('settings.update_address')} <span class="hint">${t('settings.every_update_package_must_pass')}</span></label><input class="input mono" id="s-upd-ep" data-s="update_endpoint" value="${esc(src.value)}" placeholder="${esc(src.placeholder)}" spellcheck="false" autocomplete="off">${src.fromBuild ? `<span class="hint">${t('settings.update_address_from_build')}</span>` : ''}</div>
@@ -417,12 +425,14 @@ async function patch(p, msg = lz('settings.settings_saved')) {
 export const actions = {
   ...engUpdActions,
   async 'upd-check'(b) {
-    T.checking = true; render();
+    T.checking = true; T.notesOpen = false; render();
     try { S.update = await api.updateCheck(true); } catch (e) { S.update = { ...S.update, state: 'error', message: e.message }; }
     T.checking = false; render();
   },
   async 'upd-install'(b) { try { await api.updateDownload(true); } catch (e) { bad(b, e.message); } },
   async 'upd-later'(b) { try { await api.updateDownload(false); S.update = await api.updateStatus(); render(); } catch (e) { bad(b, e.message); } },
+  'upd-notes-more'() { T.notesOpen = !T.notesOpen; render(); },
+  async 'upd-release-notes'(b) { try { await api.openUrl(b.dataset.url); } catch (e) { bad(b, e.message || String(e)); } },
   async 'upd-install-pending'(b) { try { await api.updateCheck(true); await api.updateDownload(true); } catch (e) { bad(b, e.message); } },
   'tok-toggle'(b) {
     T.tokShow = !T.tokShow;

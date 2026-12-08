@@ -87,6 +87,18 @@ describe('make-latest-json.mjs', () => {
     assert.equal(r.json.notes, 'test notes');
     assert.match(r.out, /INFO\s+version given with --version/);
   });
+  test('multi-line --notes are written as they are: JSON-escaped in the file, line breaks kept when read back', () => {
+    // The build script passes docs/release-notes-<version>.md here: English first, then Chinese, with blank lines and lists.
+    const notes = 'Plinth 0.1.1: what changed\n\n- Border import works across drives.\n- Strata reads pictures on NVIDIA.\n\n中文说明\n\n- 跨盘导入可以用了\n- Strata 在 NVIDIA 上可以看图';
+    const s = scenario({ fileVersion: '0.1.1', confVersion: '0.1.1' });
+    const r = run(s, ['--notes', notes]);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(r.json.notes, notes);
+    const raw = readFileSync(s.out, 'utf8');
+    assert.equal(raw.split('\n').filter((l) => l.includes('Plinth 0.1.1: what changed')).length, 1, 'one escaped line in the file');
+    assert.match(raw, /\\n\\n/);
+    assert.equal(JSON.parse(raw).notes, notes);
+  });
   test('without --version the version must equal the conf version (a build with no override)', () => {
     const s = scenario({ fileVersion: '0.1.0-rc.4', confVersion: '0.1.0' });
     const r = run(s);
