@@ -640,6 +640,11 @@ mod tests {
         let side: ImportSidecar = serde_json::from_slice(&fs::read(rep.model_dir.join(IMPORT_SIDECAR)).unwrap()).unwrap();
         assert_eq!(side.referenced.len(), 1);
         assert!(side.referenced[0].absolute.ends_with("m.gguf"));
+        // The sidecar records the canonical folder plus the file's relative path (the `\\?\` prefix dropped), not the
+        // spelling the caller used: a folder reached through its short 8.3 name (RUNNER~1 on a runner) or a junction is
+        // stored as the long path every process can open again.
+        let recorded = strip_verbatim(fs::canonicalize(&src).unwrap()).join("m.gguf");
+        assert_eq!(side.referenced[0].absolute, recorded, "the import records the canonical path, not the short name");
         assert_eq!(fs::read(src.join("m.gguf")).unwrap(), b"weights");
         Variant::load(&rep.manifest_path).unwrap();
 
@@ -651,7 +656,10 @@ mod tests {
         let files = folder_files(&rep.model_dir);
         let weights: Vec<&FolderFile> = files.iter().filter(|f| f.path == "m.gguf").collect();
         assert_eq!(weights.len(), 1, "one file is not in the folder at all: {files:?}");
-        assert_eq!(weights[0].absolute, src.join("m.gguf"));
+        // The same recorded path, and it is the file the user picked: a plain equality with the caller's spelling is
+        // what CI caught, where the temp folder is reached through its short 8.3 name and the sidecar holds the long one.
+        assert_eq!(weights[0].absolute, recorded, "folder_files hands back the recorded path");
+        assert!(same_file::is_same_file(&weights[0].absolute, src.join("m.gguf")).unwrap(), "and it is the file the user picked");
         assert_eq!(weights[0].size, 7);
 
         // A source the user moved or deleted is not listed: nothing is offered that cannot be read.
