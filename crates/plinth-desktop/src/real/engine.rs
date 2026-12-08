@@ -247,6 +247,13 @@ fn tuning_from(preset: &Value) -> Tuning {
         Some(Value::String(s)) if s == "off" => t.flash_attn = Some(false),
         _ => {}
     }
+    // the projector's own choice (`--no-mmproj-offload`): on, off, or nothing at all (Plinth's rule), never a number
+    match preset.get("projector_on_cpu") {
+        Some(Value::Bool(b)) => t.projector_on_cpu = Some(*b),
+        Some(Value::String(s)) if s == "on" => t.projector_on_cpu = Some(true),
+        Some(Value::String(s)) if s == "off" => t.projector_on_cpu = Some(false),
+        _ => {}
+    }
     let n = |k: &str| preset.get(k).and_then(|v| v.as_u64()).and_then(|x| u32::try_from(x).ok()).filter(|x| *x > 0);
     t.batch = n("batch");
     t.threads = n("threads");
@@ -572,8 +579,13 @@ mod tests {
             (o.tuning.vram_reserve_mib, o.tuning.conversation_cache_mib, o.tuning.pool_workers, o.tuning.prefill, o.tuning.ram_keep_gib),
             (Some(0), Some(4096), Some(0), Some(512), Some(3))
         );
+        // the projector's own choice is a switch of its own: on, off, or nothing at all (never "off because it is empty")
+        let (_, o) = preset_from(&json!({"projector_on_cpu": "on"}));
+        assert_eq!(o.tuning.projector_on_cpu, Some(true));
+        let (_, o) = preset_from(&json!({"projector_on_cpu": "off"}));
+        assert_eq!(o.tuning.projector_on_cpu, Some(false));
         // empty or null is no setting, never a zero
-        let (_, o) = preset_from(&json!({"threads": "", "batch": null, "kv": "", "fa": ""}));
+        let (_, o) = preset_from(&json!({"threads": "", "batch": null, "kv": "", "fa": "", "projector_on_cpu": ""}));
         assert_eq!(o.tuning, Tuning::default());
     }
 }
