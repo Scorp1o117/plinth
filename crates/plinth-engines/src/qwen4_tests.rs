@@ -1198,6 +1198,14 @@ mod native_tokenizer {
 // replaced after the approval is `plan_input_changed` at prepare and at the host's start, even though the tokenizer is untouched.
 mod native_pack_approval {
     use super::*;
+
+    #[test]
+    fn only_the_pinned_pack_has_a_family_name_of_plinths_own() {
+        let pinned = crate::qwen4::NATIVE_PACK;
+        assert_eq!(crate::qwen4::native_family_name_of(pinned.name, pinned.size), Some("qwen4-35b-a3b-compact"));
+        assert_eq!(crate::qwen4::native_family_name_of(pinned.name, pinned.size + 1), None, "same name, other size");
+        assert_eq!(crate::qwen4::native_family_name_of("Qwen4-35B-A3B-Compact.strata", pinned.size), None, "same size, other name");
+    }
     use crate::adapter::ProgressEvent;
     use crate::gateway::{Gateway, GatewayConfig};
     use crate::host::EngineHost;
@@ -1264,9 +1272,17 @@ mod native_pack_approval {
     /// Makes the engine of `fx`'s Strata build say `vision=1`, the way a probe of it would: a valid `plinth-caps.json` beside its
     /// `engine.json` (the exe of these fixtures is a stub that does not run, so no probe can be made here).
     fn engine_says_vision(fx: &Fx, version: &str) {
-        use crate::caps::record::{self, ControlRecord, Key, Now, Observation, Record};
+        engine_and_control_say(fx, version, crate::caps::Tri::Yes);
+    }
+
+    /// [`engine_says_vision`], and the build's control has been asked about the pack too: `kept` is its answer (it keeps `--vision`, or it
+    /// drops it). A Yes also names the pack the way the control reads it, as the real test does.
+    fn engine_and_control_say(fx: &Fx, version: &str, kept: crate::caps::Tri) {
+        use crate::caps::record::{self, ControlRecord, Key, ModelRecord, Now, Observation, Record};
         use crate::caps::{Cap, Evidence, Tri};
         let build = crate::engine_build::installed_builds(&fx.lib, EngineId::Strata).into_iter().next().unwrap();
+        // every engine folder Plinth recognises has the package's own manifest; the control is shown this file
+        std::fs::write(build.root.join("engine-component.json"), format!(r#"{{"version":"{version}","files":[]}}"#)).unwrap();
         let now = Now::of(&build, &mut Vec::new()).unwrap();
         let key = Key { exe_sha256: "ab".repeat(32), exe_size: now.exe_size, exe_mtime_ns: now.exe_mtime_ns, control_digest: None };
         let control = ControlRecord { state: "ran".into(), python: Some("3.12".into()), error: None, files: Vec::new() };
@@ -1277,6 +1293,31 @@ mod native_pack_approval {
             evidence: Evidence::EngineSaid { probe: "strata-q4-lite.exe --features".into(), line: format!("features vision=1 mtp=1 loop=1 parallel=1 serve=1 version={version}") },
             at: "2026-12-08T00:00:00.000Z".into(),
         });
+        let pack = fx.model.first();
+        let meta = std::fs::metadata(pack).unwrap();
+        let (size, mtime_ns) = (meta.len(), record::mtime_ns(&meta));
+        let mut raw = std::collections::BTreeMap::new();
+        if kept == Tri::Yes {
+            raw.insert(crate::caps::probe::FAMILY_NAME_KEY.to_string(), "qwen4-35b-a3b-compact".to_string());
+        }
+        let output = if kept == Tri::Yes { "--vision kept (model_name qwen4-35b-a3b-compact)" } else { "--vision dropped (model_name m)" };
+        let at = "2026-12-08T00:00:00.000Z".to_string();
+        let model = ModelRecord {
+            file: pack.file_name().unwrap().to_string_lossy().into_owned(),
+            size,
+            mtime_ns,
+            asked: false,
+            why: Some("the stub exe does not run".into()),
+            observations: vec![Observation {
+                cap: Cap::NativeVisionKeptByControl,
+                state: kept,
+                evidence: Evidence::ControlSaid { function: "serve.qwen4_kind.extra_args".into(), input: "model_name, args --model <pack> --vision <file>".into(), output: output.into() },
+                at: at.clone(),
+            }],
+            raw,
+            at,
+        };
+        rec.models.insert(crate::caps::probe::model_id(&fx.lib, pack, size, mtime_ns), model);
         record::write(&build.root, &rec).unwrap();
     }
     /// Pictures on a native pack: the plan's sentence, and the `--vision <absolute path>` line the engine reads. No GPU, no real
@@ -1327,7 +1368,8 @@ mod native_pack_approval {
         assert_eq!(args.iter().filter(|a| *a == "--vision").count(), 1, "{args:?}");
         // the native route has no reader program and no "vision" section: the engine reads the shard
         assert!(cfg.get("vision").is_none(), "{cfg}");
-        assert_eq!(cfg["model_name"], "m", "the native route needs no family build name: {cfg}");
+        assert_eq!(cfg["model_name"], "qwen4-35b-a3b-compact", "the control reads the pack by its own build name when pictures are on: {cfg}");
+        assert_eq!(cfg["aliases"], serde_json::json!(["m"]), "{cfg}");
         assert!(
             new.strata
                 .launch_notes(&prepared, &crate::hardware::HardwareFacts::default())
@@ -1335,6 +1377,30 @@ mod native_pack_approval {
                 .any(|n| n.contains("Images are on") && n.contains(crate::qwen4::NATIVE_VISION.file_name())),
             "the report says the engine reads it"
         );
+
+        // the control server is shown the engine: its own component folder is a folder of Plinth's, with the build's manifest in the layout
+        // it scans, and nothing else (the exe stays the one in the run config)
+        let spec = new.strata.launch_spec(&prepared, &new.strata.presets().remove(0), &crate::hardware::HardwareFacts::default());
+        let view = std::path::PathBuf::from(&spec.env["STRATA_COMPONENTS_DIR"]);
+        assert!(view.starts_with(new.lib.root().join("derived").join("strata-components")), "{view:?}");
+        let manifest = view.join("shapes").join("q4_lite").join("engine").join("0.1.77").join("engine-component.json");
+        assert!(manifest.is_file(), "{manifest:?}");
+        assert!(!std::fs::read_dir(manifest.parent().unwrap()).unwrap().any(|e| e.unwrap().file_name() != "engine-component.json"), "nothing but the manifest");
+        assert_eq!(cfg["exe"], prepared.build.server_exe.to_string_lossy().as_ref(), "the run config's exe is still the build's own");
+
+        // the engine says yes and the control says no: off, with the control named, no flag, no folder, no family name
+        let dropped = fixture_with("0.1.77");
+        engine_and_control_say(&dropped, "0.1.77", crate::caps::Tri::No);
+        let companion_d = dropped.model.first().parent().unwrap().join(crate::qwen4::NATIVE_VISION.file_name());
+        std::fs::write(&companion_d, b"a picture shard").unwrap();
+        let plan = dropped.strata.plan(&dropped.model, &LaunchOptions::default()).unwrap();
+        let sentence = plan.steps.iter().find(|s| s.starts_with("Images are off:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(sentence.contains("the engine reads pictures, but this build's control server drops --vision for this pack"), "{sentence}");
+        let (cfg_d, prepared_d) = run_config_of(&dropped);
+        assert!(!args_of(&cfg_d).iter().any(|a| a == "--vision") && cfg_d["model_name"] == "m" && cfg_d.get("aliases").is_none(), "{cfg_d}");
+        let spec_d = dropped.strata.launch_spec(&prepared_d, &dropped.strata.presets().remove(0), &crate::hardware::HardwareFacts::default());
+        assert!(!spec_d.env.contains_key("STRATA_COMPONENTS_DIR"), "text only: the control keeps its defaults");
+        assert!(!dropped.lib.root().join("derived").join("strata-components").exists());
 
         // the file removed between the plan and the prepare: the start still prepares, and it is text-only (the picture file is a
         // companion, not part of the pack's approved identity, so losing it never refuses a start - the pack is complete without it)

@@ -252,7 +252,7 @@ pub fn can_be_asked_about(engine: EngineId, model: &Path) -> bool {
 
 /// The id a model's facts are kept under: `sha256:<hex>` when Plinth already knows the file's digest (it never reads a model of many
 /// gigabytes for this), else `file:<size>:<mtime_ns>` which names the file as it is now.
-fn model_id(lib: &Library, model: &Path, size: u64, mtime_ns: u64) -> String {
+pub fn model_id(lib: &Library, model: &Path, size: u64, mtime_ns: u64) -> String {
     match crate::model_digest::known(lib, model) {
         Some(d) => format!("sha256:{d}"),
         None => format!("file:{size}:{mtime_ns}"),
@@ -281,10 +281,23 @@ pub fn ask_model(lib: &Library, build: &InstalledBuild, rec: &mut Record, model:
     let file = model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let exe = build.server_exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let probe = format!("{exe} --info <model file> --kv");
-    let entry = match ask_engine(build, model, runner) {
+    let mut entry = match ask_engine(build, model, runner) {
         Info::Answered { line, pairs } => ModelRecord { file, size, mtime_ns: mtime, asked: true, why: None, observations: info_observations(&pairs, &probe, &line, &at), raw: pairs, at },
         Info::CannotBeAsked(why) => ModelRecord { file, size, mtime_ns: mtime, asked: false, why: Some(why), observations: Vec::new(), raw: BTreeMap::new(), at },
     };
+    // the control's answer about this pack (does it keep `--vision`?) is a fact of the pack and the build together, kept beside the engine's
+    if let Some(answer) = native_kept_cached(lib, build, model, size, mtime, runner) {
+        match answer {
+            Ok(rep) => {
+                entry.observations.push(Observation { cap: Cap::NativeVisionKeptByControl, state: rep.state, evidence: rep.evidence.clone(), at: entry.at.clone() });
+                if let Some((name, source)) = &rep.family {
+                    entry.raw.insert(FAMILY_NAME_KEY.to_string(), name.clone());
+                    entry.raw.insert(FAMILY_SOURCE_KEY.to_string(), source.clone());
+                }
+            }
+            Err(why) => notes.push(format!("the control could not be asked about this pack: {why}")),
+        }
+    }
     rec.models.insert(id.clone(), entry);
     Some((id, true))
 }
@@ -459,6 +472,108 @@ pub fn parse_selftest(stdout: &str) -> Option<ControlReport> {
     }
     let imported = v.get("imported").and_then(|i| i.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default();
     Some(ControlReport { python: v.get("python").and_then(|p| p.as_str()).unwrap_or("").to_string(), imported, facts })
+}
+
+// ---- the control's answer about one native pack ----------------------------------------------------------------------------
+
+/// The script that asks the control whether it keeps `--vision <file>` for one pack (see its header).
+pub const CONTROL_NATIVE_PY: &str = include_str!("control_native.py");
+
+const NATIVE_MARKER: &str = "PLINTH_CAPS_NATIVE=";
+
+/// The words under which a model's record keeps the control's own name for the pack and where that name came from.
+pub const FAMILY_NAME_KEY: &str = "control_family_model_name";
+pub const FAMILY_SOURCE_KEY: &str = "control_family_source";
+
+/// What the native-route test says: the answer, the control's evidence for it, and the name it found for the pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeReport {
+    pub state: Tri,
+    pub evidence: Evidence,
+    /// The model name the control reads as this pack's build, and where that name came from.
+    pub family: Option<(String, String)>,
+}
+
+/// Runs [`CONTROL_NATIVE_PY`] with the build's own Python on the control folder for `pack`: `python -B -c <script> <control_dir> <json>`.
+/// Nothing is written into the control folder; the script may make (and remove) one scratch folder in the system's temp folder.
+pub fn control_native_selftest(build: &InstalledBuild, lib: &Library, pack: &Path, runner: &Runner) -> Result<NativeReport, String> {
+    let (python, control_dir) = control_of(build).ok_or_else(|| "this build has no Python and control folder to ask".to_string())?;
+    let vision = pack.parent().unwrap_or_else(|| Path::new("")).join(crate::qwen4::NATIVE_VISION.file_name());
+    let request = serde_json::json!({
+        "pack": pack,
+        "vision": vision,
+        "exe": build.server_exe,
+        "lib_dirs": lib_dirs(build),
+        "alias": "plinth-caps-alias",
+        "candidate": crate::qwen4::native_family_model_name(pack),
+        "components": crate::strata::components::view_dir(lib, build),
+        "manifest": crate::strata::components::manifest_of(build),
+    });
+    let mut cmd = Command::new(&python);
+    cmd.arg("-B")
+        .arg("-c")
+        .arg(CONTROL_NATIVE_PY)
+        .arg(&control_dir)
+        .arg(request.to_string())
+        .current_dir(&control_dir)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env_remove("PYTHONPATH");
+    let ran = run(&mut cmd, runner.timeout)?;
+    parse_native(&ran.stdout).ok_or_else(|| {
+        let said = ran.stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(200).collect::<String>();
+        format!("the script gave no answer (exit {}){}", ran.code.map_or("none".to_string(), |c| c.to_string()), if said.is_empty() { String::new() } else { format!(": {said}") })
+    })
+}
+
+/// Reads the native-route test's answer line.
+pub fn parse_native(stdout: &str) -> Option<NativeReport> {
+    let json = stdout.lines().rev().find_map(|l| l.strip_prefix(NATIVE_MARKER))?;
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let state = match v.get("state").and_then(|s| s.as_str()) {
+        Some("yes") => Tri::Yes,
+        Some("no") => Tri::No,
+        _ => Tri::Unknown,
+    };
+    let text = |k: &str| v.get(k).and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let family = v.get("family").filter(|f| f.is_object()).and_then(|f| Some((f.get("name")?.as_str()?.to_string(), f.get("source")?.as_str()?.to_string())));
+    Some(NativeReport { state, evidence: Evidence::ControlSaid { function: text("function"), input: text("input"), output: text("output") }, family })
+}
+
+fn native_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String, NativeReport>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, NativeReport>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
+
+/// The native-route test for one pack, run once per process for the same exe, control, pack and view (a plan is computed often, and the
+/// start that follows it asks the same question). `None` when the build has no Python and control folder or the engine is not asked about
+/// this file; `Some(Err)` is a test that did not run. Nothing is written.
+pub fn native_kept_cached(lib: &Library, build: &InstalledBuild, pack: &Path, size: u64, mtime_ns: u64, runner: &Runner) -> Option<Result<NativeReport, String>> {
+    if !can_be_asked_about(build.build.engine, pack) {
+        return None;
+    }
+    let (python, control_dir) = control_of(build)?;
+    let exe = std::fs::metadata(&build.server_exe).ok();
+    let key = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}",
+        python.display(),
+        control_dir.display(),
+        pack.display(),
+        size,
+        mtime_ns,
+        exe.as_ref().map_or(0, |m| m.len()),
+        exe.as_ref().map_or(0, super::record::mtime_ns),
+        crate::strata::components::view_dir(lib, build).display()
+    );
+    if let Some(r) = native_seen().lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return Some(Ok(r));
+    }
+    let r = control_native_selftest(build, lib, pack, runner);
+    if let (Ok(rep), Ok(mut m)) = (&r, native_seen().lock()) {
+        m.insert(key, rep.clone());
+    }
+    Some(r)
 }
 
 // ---- one fresh record ---------------------------------------------------------------------------------------------------------

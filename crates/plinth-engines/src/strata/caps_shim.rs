@@ -35,6 +35,21 @@ pub fn native_vision(lib: &Library, build: &InstalledBuild) -> Fact {
     caps::fact_of(lib, build, Cap::NativeVision, Mode::Preview)
 }
 
+/// Does this build's **control server** keep `--vision <file>` for this pack, and which model name makes it so? The engine reading
+/// pictures ([`native_vision`]) is only half of it: control 0.1.77 (`serve/qwen4_kind.py::extra_args`) removes `--vision` from a `.strata`
+/// start unless the run config's `model_name` is one of its builds (`qwen4-35b-a3b-compact`) and the control sees an engine that reads
+/// pictures in its own component folder ([`crate::strata::components`]). Plinth asks the control's own code, on the run config and
+/// arguments it will write, and keeps the answer per pack in the record ([`Cap::NativeVisionKeptByControl`]).
+///
+/// The model name comes from the control (`build_of_file` of the pack), else from Plinth's own knowledge of the one pack it has pinned
+/// ([`crate::qwen4::native_family_model_name`]) once the control has read it as one of its builds. A pack the control does not know and
+/// Plinth has no name for keeps the alias as `model_name`, the control drops `--vision`, and the answer is No.
+///
+/// Read in [`Mode::Preview`]: a plan writes nothing; the record is written by the start ([`caps::ensure_recorded`]).
+pub fn native_pack(lib: &Library, build: &InstalledBuild, pack: &std::path::Path) -> caps::PackCaps {
+    caps::pack_caps(lib, build, pack, Mode::Preview)
+}
+
 /// Must the **GGUF route** tell the control server the family build name (`model_name`) for it to keep a bare `--vision`?
 ///
 /// Yes for every engine Plinth pins. `serve/qwen4_kind.py:224-227` drops the flag when

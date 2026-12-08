@@ -553,6 +553,7 @@ impl EngineAdapter for PolyStrataAdapter {
             tokenizer: prepared.artifacts["tokenizer"].clone(),
             model_name: alias.clone(),
             family_model_name: None,
+            components_dir: None,
             vision: section,
             arch: "qwen4exp",
             lib_dirs: vec![prepared.build.bin_dir.clone()],

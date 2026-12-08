@@ -64,6 +64,9 @@ def quiet(fn, *args, **kwargs):
 
 kind, kind_err = load("serve.qwen4_kind")
 family, family_err = load("strata_control.qwen4_family")
+# the two modules the native-route test (control_native.py) also asks, imported here only so the record's digest covers them (their answers are not used)
+load("strata_control.shape_engine")
+load("strata_control.engine_component")
 
 
 def need(module, err, name):

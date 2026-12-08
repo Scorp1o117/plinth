@@ -569,6 +569,21 @@ pub fn gguf_family_model_name(model: &ModelFiles) -> Option<&'static str> {
     BUILDS.iter().find(|(tag, _)| name.contains(tag)).map(|(_, key)| *key)
 }
 
+/// The name the control server knows a native pack by (`strata_control/qwen4_family.build_of_model_name`), when Plinth knows which of the
+/// control's builds the pack is and the control's own `build_of_file` cannot say (it knows `Qwen4-35B-A3B-Compact.strata`, not SC117's
+/// `Qwen4-35B-A3B-Compact-abliterated.strata`). Only the pinned Compact pack of [`NATIVE_PACK`] (its name and its exact size) gets one;
+/// any other `.strata` file gets none, and the caps self-test asks the control first and uses this only as a candidate it then checks.
+pub fn native_family_model_name(pack: &Path) -> Option<&'static str> {
+    let name = pack.file_name()?.to_str()?;
+    let size = std::fs::metadata(pack).ok()?.len();
+    native_family_name_of(name, size)
+}
+
+/// The rule of [`native_family_model_name`] on a file name and size: only the pinned pack (this name and this size) has a name here.
+pub fn native_family_name_of(name: &str, size: u64) -> Option<&'static str> {
+    (name == NATIVE_PACK.name && size == NATIVE_PACK.size).then_some("qwen4-35b-a3b-compact")
+}
+
 /// [`model_support`] for a GGUF file set: the content warnings join the others, and the "verified" line is written only when the
 /// content was shown to have the published hashes. Files that have the verified sizes but no digest yet get a sentence that says
 /// so instead; the label is never a claim Plinth has not checked.

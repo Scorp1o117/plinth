@@ -146,6 +146,11 @@ pub const VISION_READER: &str = "vision_reader";
 /// The native pack route's picture file (`Qwen4-35B-A3B-Vision.strata`), pinned by the prepare and named on the command line as
 /// `--vision <file>` ([`crate::vision::VisionDecision::InEngine`]).
 pub const VISION_PACK: &str = "vision_pack";
+/// What a native start that reads pictures keeps besides the picture file: the component folder the control server is pointed at
+/// ([`ControlConfig::components_dir`]) and the model name it reads the pack by ([`ControlConfig::family_model_name`], kept as a path so it
+/// travels with the other artifacts).
+pub const CONTROL_COMPONENTS: &str = "control_components";
+pub const CONTROL_FAMILY_NAME: &str = "control_family_model_name";
 
 /// Holds a prepare to the pictures its plan was approved with. `pinned` is the plan's own projector when it pinned one, and
 /// `fatal` says whether a run config whose `"vision"` section names a file the control server cannot open ends the whole start
@@ -204,7 +209,11 @@ pub struct ControlConfig {
     /// The control server's own name for the file, when writing it matters: it derives the build from the run config's
     /// `model_name` and drops `--vision` for a name it does not know, so Strata's GGUF route writes the family key here
     /// (`qwen4-35b-a3b-ud-q4_k_xl`) and Plinth's alias into `"aliases"`.
-    pub family_model_name: Option<&'static str>,
+    pub family_model_name: Option<String>,
+    /// The folder the control server is told is its own component folder (`STRATA_COMPONENTS_DIR`, in the child's environment only): a
+    /// folder Plinth made for this build, holding the build's own manifest, so the control sees the engine Plinth starts
+    /// ([`crate::strata::components`]). `None` leaves the control to its default, which for a Plinth library is no engine at all.
+    pub components_dir: Option<PathBuf>,
     /// The picture reader, when this start reads images (Strata's GGUF route, PolyStrata).
     pub vision: Option<VisionSection>,
     /// `qwen4exp_q4_lite` for Strata (both routes), `qwen4exp` for PolyStrata.
@@ -242,7 +251,7 @@ pub fn run_config_json(c: &ControlConfig, port: u16) -> String {
     if c.mtp_flag {
         cfg["mtp"] = json!(false);
     }
-    if let Some(family) = c.family_model_name {
+    if let Some(family) = &c.family_model_name {
         // the server reads the build from this name and keeps `--vision` only for a build it knows
         cfg["model_name"] = json!(family);
         cfg["aliases"] = json!([c.model_name]);
@@ -279,11 +288,17 @@ pub fn control_spec(engine: EngineId, env: &PyEnv, c: &ControlConfig, port: u16,
             "--offline".into(),
             "--no-api-key".into(),
         ],
-        env: BTreeMap::from([
-            ("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string()),
-            ("PYTHONNOUSERSITE".to_string(), "1".to_string()),
-            ("PYTHONUTF8".to_string(), "1".to_string()),
-        ]),
+        env: {
+            let mut env = BTreeMap::from([
+                ("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string()),
+                ("PYTHONNOUSERSITE".to_string(), "1".to_string()),
+                ("PYTHONUTF8".to_string(), "1".to_string()),
+            ]);
+            if let Some(dir) = &c.components_dir {
+                env.insert("STRATA_COMPONENTS_DIR".to_string(), p(dir));
+            }
+            env
+        },
         cwd: PathBuf::from(RUN_DIR),
         endpoint: Endpoint { port, health_path: "/health".into(), alias },
         files: vec![SpecFile { name: "strata-run.json".into(), contents: run_config_json(c, port) }],
@@ -456,6 +471,7 @@ mod tests {
             tokenizer: PathBuf::from(r"D:\t"),
             model_name: "m".into(),
             family_model_name: None,
+            components_dir: None,
             vision: None,
             arch: "qwen4exp_q4_lite",
             lib_dirs: vec![PathBuf::from(r"D:\e")],
@@ -494,7 +510,8 @@ mod tests {
             args: vec!["--pack".into(), "p".into(), "--vision".into()],
             tokenizer: PathBuf::from(r"D:\t"),
             model_name: "my alias".into(),
-            family_model_name: Some("qwen4-35b-a3b-ud-q4_k_xl"),
+            family_model_name: Some("qwen4-35b-a3b-ud-q4_k_xl".into()),
+            components_dir: None,
             vision: Some(VisionSection::cpu(PathBuf::from(r"D:\e\strata-vision.exe"), PathBuf::from(r"D:\m\mmproj-F16.gguf"), PathBuf::from(r"D:\lib\trunk40.gguf"), 8)),
             arch: "qwen4exp_q4_lite",
             lib_dirs: vec![PathBuf::from(r"D:\e")],
@@ -536,6 +553,7 @@ mod tests {
             tokenizer: PathBuf::from("t"),
             model_name: "m".into(),
             family_model_name: None,
+            components_dir: None,
             vision: None,
             arch: "qwen4exp",
             lib_dirs: vec![],

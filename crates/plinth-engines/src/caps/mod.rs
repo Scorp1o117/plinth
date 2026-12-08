@@ -46,6 +46,10 @@ use record::{Observation, Record};
 pub enum Cap {
     /// `strata-q4-lite --vision <Vision.strata>` reads pictures (the native route). Unknown => off.
     NativeVision,
+    /// The native route's control keeps `--vision <file>` for this pack: it names the pack as one of its `.strata` builds (the run config's
+    /// `model_name`) and sees an engine that reads pictures in the component folder Plinth gives it (`strata::components`). Asked per pack, from
+    /// the control's own code (`serve.qwen4_kind.extra_args`). Unknown => off: Plinth does not claim pictures a control may drop.
+    NativeVisionKeptByControl,
     /// The control drops `--vision` unless the run config's `model_name` is the family key of the build (the GGUF route). Unknown => write
     /// the family key (and the alias in `aliases`), which is harmless where it does not matter.
     GgufVisionNeedsFamilyName,
@@ -78,8 +82,9 @@ pub struct UnknownPolicy {
 }
 
 impl Cap {
-    pub const ALL: [Cap; 8] = [
+    pub const ALL: [Cap; 9] = [
         Cap::NativeVision,
+        Cap::NativeVisionKeptByControl,
         Cap::GgufVisionNeedsFamilyName,
         Cap::BareVisionLast,
         Cap::VisionSectionFatal,
@@ -93,6 +98,7 @@ impl Cap {
     pub fn key(self) -> &'static str {
         match self {
             Cap::NativeVision => "native_vision",
+            Cap::NativeVisionKeptByControl => "native_vision_kept_by_control",
             Cap::GgufVisionNeedsFamilyName => "gguf_vision_needs_family_name",
             Cap::BareVisionLast => "bare_vision_last",
             Cap::VisionSectionFatal => "vision_section_fatal",
@@ -107,6 +113,7 @@ impl Cap {
     pub fn label(self) -> &'static str {
         match self {
             Cap::NativeVision => "reads pictures on the native route",
+            Cap::NativeVisionKeptByControl => "native route: the control keeps --vision for this pack",
             Cap::GgufVisionNeedsFamilyName => "keeps --vision only for the family model name (GGUF route)",
             Cap::BareVisionLast => "drops the word after --vision (GGUF route)",
             Cap::VisionSectionFatal => "GGUF route: ends the start when the picture reader's files are missing",
@@ -124,6 +131,11 @@ impl Cap {
                 assume: false,
                 reason: "Plinth cannot tell whether this engine reads pictures (it does not answer the question and no measurement of this exact build is known), \
                          so pictures stay off.",
+            },
+            Cap::NativeVisionKeptByControl => UnknownPolicy {
+                assume: false,
+                reason: "Plinth could not ask this build's control whether it keeps --vision for this pack (it has no Python and control folder to ask, or the question did not run), \
+                         so pictures stay off instead of a start that quietly drops them.",
             },
             Cap::GgufVisionNeedsFamilyName => UnknownPolicy {
                 assume: true,
@@ -381,7 +393,7 @@ pub fn resolve(lib: &Library, build: &InstalledBuild, model: Option<&Path>, mode
     let exe_sha256 = rec.key.exe_sha256.clone();
     // What a model's `--info` answered "yes" to is also a fact about the build (it reads pictures); a "no" is about that model only.
     let mut build_obs = rec.observations.clone();
-    build_obs.extend(rec.models.values().flat_map(|m| m.observations.iter().filter(|o| o.state == Tri::Yes).cloned()));
+    build_obs.extend(rec.models.values().flat_map(|m| m.observations.iter().filter(|o| o.state == Tri::Yes && o.cap == Cap::NativeVision).cloned()));
     let mut build_level = decide(&build_obs, rec.raw.clone(), Some((table, &exe_sha256, rec.key.control_digest.as_deref())));
     for (cap, evidence) in declared_of(build) {
         if let Some(f) = build_level.facts.get_mut(&cap) {
@@ -442,6 +454,74 @@ pub fn fact_with(lib: &Library, build: &InstalledBuild, cap: Cap, mode: Mode, ta
         }
     }
     fact
+}
+
+/// What one build's control does with one native pack, for a plan and for the start that follows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackCaps {
+    /// [`Cap::NativeVisionKeptByControl`] for this build and this pack.
+    pub kept: Fact,
+    /// The model name to write into the run config so the control reads the pack as one of its builds (the alias then goes in `aliases`);
+    /// `None` when the control does not know the pack and Plinth has no name for it.
+    pub family_model_name: Option<String>,
+}
+
+/// [`pack_caps_with`] with the real programs.
+pub fn pack_caps(lib: &Library, build: &InstalledBuild, pack: &Path, mode: Mode) -> PackCaps {
+    pack_caps_with(lib, build, pack, mode, &probe::Runner::real())
+}
+
+/// Does `build`'s control keep `--vision` for `pack`, and under which model name? A valid record that holds the answer for this file
+/// gives it (reading is cheap). [`Mode::Record`] asks and writes the record, like [`ensure_recorded`]. [`Mode::Preview`] with no recorded
+/// answer asks the control this one question in memory, once per process, and writes nothing (the Python test may use a scratch folder
+/// in the system's temp folder and removes it).
+pub fn pack_caps_with(lib: &Library, build: &InstalledBuild, pack: &Path, mode: Mode, runner: &probe::Runner) -> PackCaps {
+    let unknown = |why: &str| PackCaps {
+        kept: Fact {
+            state: Tri::Unknown,
+            evidence: Evidence::ControlSaid { function: "serve.qwen4_kind.extra_args".into(), input: "a native pack".into(), output: why.to_string() },
+            at: None,
+            declared: Vec::new(),
+        },
+        family_model_name: None,
+    };
+    let from_obs = |o: &Observation, raw: &BTreeMap<String, String>| PackCaps {
+        kept: Fact { state: o.state, evidence: o.evidence.clone(), at: Some(o.at.clone()), declared: Vec::new() },
+        family_model_name: raw.get(probe::FAMILY_NAME_KEY).cloned(),
+    };
+    if !probe::can_be_asked_about(build.build.engine, pack) || record::control_of(build).is_none() {
+        return unknown("this build has no Python and control folder to ask, or this is not a native pack");
+    }
+    if mode == Mode::Record {
+        let caps = of_with_model(lib, build, pack, Mode::Record);
+        let model = caps.focus.as_ref().and_then(|id| caps.models.get(id));
+        return match model.and_then(|m| m.level.facts.get(&Cap::NativeVisionKeptByControl).map(|f| (f.clone(), m.level.raw.get(probe::FAMILY_NAME_KEY).cloned()))) {
+            Some((kept, family_model_name)) => PackCaps { kept, family_model_name },
+            None => unknown(&caps.notes.last().cloned().unwrap_or_else(|| "the question did not run".into())),
+        };
+    }
+    let Ok(meta) = std::fs::metadata(pack) else { return unknown("the pack cannot be read") };
+    let (size, mtime) = (meta.len(), record::mtime_ns(&meta));
+    let mut notes = Vec::new();
+    if let Some(now) = record::Now::of(build, &mut notes) {
+        if let Some(rec) = record::read_valid(build, &now, &mut notes) {
+            // under the digest when Plinth knew it then, or under the file's size and time: the digest may have been found since
+            let ids = [probe::model_id(lib, pack, size, mtime), format!("file:{size}:{mtime}")];
+            if let Some(m) = ids.iter().find_map(|id| rec.models.get(id)).filter(|m| m.size == size && m.mtime_ns == mtime) {
+                if let Some(o) = m.observations.iter().find(|o| o.cap == Cap::NativeVisionKeptByControl) {
+                    return from_obs(o, &m.raw);
+                }
+            }
+        }
+    }
+    match probe::native_kept_cached(lib, build, pack, size, mtime, runner) {
+        Some(Ok(rep)) => PackCaps {
+            kept: Fact { state: rep.state, evidence: rep.evidence, at: Some(crate::library::utc_iso(std::time::SystemTime::now())), declared: Vec::new() },
+            family_model_name: rep.family.map(|(name, _)| name),
+        },
+        Some(Err(why)) => unknown(&why),
+        None => unknown("this build has no Python and control folder to ask, or this is not a native pack"),
+    }
 }
 
 /// Applies the precedence to every capability: the best deciding observation wins (the engine over the control, the newer of two of the

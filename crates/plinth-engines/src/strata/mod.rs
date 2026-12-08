@@ -16,6 +16,7 @@ use plinth_core::hash::sha256_file;
 use serde_json::Value;
 
 pub mod caps_shim;
+pub mod components;
 
 use crate::adapter::{EngineAdapter, Progress};
 use crate::control::{self, ControlConfig, PyEnv};
@@ -479,11 +480,12 @@ pub(crate) fn vision_decision(lib: &Library, build: &InstalledBuild, model: &Mod
 /// words rather than "not supported". A missing picture file is not a reason to invent a download (it comes with the model, from
 /// the model's repository): the plan names the file, where it comes from, and leaves pictures off.
 pub(crate) fn native_vision_decision(lib: &Library, build: &InstalledBuild, model: &ModelFiles) -> crate::vision::VisionDecision {
-    native_vision_decision_of(&caps_shim::native_vision(lib, build), build, model)
+    native_vision_decision_of(&caps_shim::native_vision(lib, build), &|| caps_shim::native_pack(lib, build, model.first()).kept, build, model)
 }
 
-/// [`native_vision_decision`] for a fact already read: what the decision does with a yes, a no and an unknown.
-pub(crate) fn native_vision_decision_of(fact: &crate::caps::Fact, build: &InstalledBuild, model: &ModelFiles) -> crate::vision::VisionDecision {
+/// [`native_vision_decision`] for facts already read: what the decision does with a yes, a no and an unknown from the engine, and then
+/// from the control (`kept` is asked only when everything before it says pictures are on, because it runs the control's code).
+pub(crate) fn native_vision_decision_of(fact: &crate::caps::Fact, kept: &dyn Fn() -> crate::caps::Fact, build: &InstalledBuild, model: &ModelFiles) -> crate::vision::VisionDecision {
     use crate::hardware::GpuVendor;
     let version = build.build.version.clone();
     if fact.state != crate::caps::Tri::Yes {
@@ -512,7 +514,21 @@ pub(crate) fn native_vision_decision_of(fact: &crate::caps::Fact, build: &Instal
         }
     }
     match qwen4::native_vision(model) {
-        Some(file) => crate::vision::VisionDecision::InEngine { file: absolute(&file), engine: version, evidence: why },
+        Some(file) => {
+            // the engine reads pictures; whether this build's control passes `--vision` on for this pack is the control's own answer
+            let control = kept();
+            if control.state != crate::caps::Tri::Yes {
+                let said = crate::caps::sentence_of(crate::caps::Cap::NativeVisionKeptByControl, &control);
+                let (head, rest) = match control.state {
+                    crate::caps::Tri::No => ("the engine reads pictures, but this build's control server drops --vision for this pack", said.strip_prefix("no: ").unwrap_or(&said)),
+                    _ => ("the engine reads pictures, but it is not known that this build's control server keeps --vision for this pack", said.strip_prefix("not known: ").unwrap_or(&said)),
+                };
+                return crate::vision::VisionDecision::Off(format!("{head}: {}", rest.trim_end_matches('.')));
+            }
+            let kept_why = crate::caps::sentence_of(crate::caps::Cap::NativeVisionKeptByControl, &control);
+            let kept_why = kept_why.strip_prefix("yes: ").unwrap_or(&kept_why);
+            crate::vision::VisionDecision::InEngine { file: absolute(&file), engine: version, evidence: format!("{why}; and {kept_why}") }
+        }
         None => crate::vision::VisionDecision::Off(format!(
             "{} is needed for pictures and is not next to the pack. It comes with the model, from the model's repository ({} {}), so there is nothing for Plinth to download here; put it beside the pack to read pictures",
             qwen4::NATIVE_VISION.file_name(),
@@ -913,6 +929,15 @@ impl EngineAdapter for StrataAdapter {
             _ => None,
         };
         control::check_vision_at_prepare(pinned, caps_shim::vision_section_fatal(&plan.build.build), &decision, &mut artifacts)?;
+        // a start that reads pictures on the native route also shows the control server the engine it starts, and names the pack the way the
+        // control reads it: without both the control removes `--vision` (see `caps_shim::native_pack`)
+        if artifacts.contains_key(control::VISION_PACK) {
+            let pack = caps_shim::native_pack(&self.library, &plan.build, plan.model.first());
+            artifacts.insert(control::CONTROL_COMPONENTS.to_string(), components::ensure_view(&self.library, &plan.build)?);
+            if let Some(name) = pack.family_model_name {
+                artifacts.insert(control::CONTROL_FAMILY_NAME.to_string(), PathBuf::from(name));
+            }
+        }
         let port = free_port().map_err(|e| Error::Io { path: PathBuf::from("127.0.0.1"), source: e })?;
         Ok(Prepared { engine: EngineId::Strata, model: plan.model.clone(), options: plan.options.clone(), build: plan.build.clone(), port, fingerprint, artifacts })
     }
@@ -938,7 +963,9 @@ impl EngineAdapter for StrataAdapter {
                 args: native_args(&prepared.model.shards[0], &ple_of(prepared), ctx, device, &t, vision_file.as_deref()),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
-                family_model_name: None,
+                // with pictures on, the control reads the pack by its own build name (the alias goes in `aliases`) and sees the engine
+                family_model_name: vision_file.as_ref().and(prepared.artifacts.get(control::CONTROL_FAMILY_NAME)).map(|n| n.to_string_lossy().into_owned()),
+                components_dir: vision_file.as_ref().and(prepared.artifacts.get(control::CONTROL_COMPONENTS)).cloned(),
                 vision: None,
                 arch: "qwen4exp_q4_lite",
                 lib_dirs: vec![engine_dir],
@@ -957,7 +984,8 @@ impl EngineAdapter for StrataAdapter {
                 args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device, &t, vision_flag),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
-                family_model_name: section.as_ref().and(qwen4::gguf_family_model_name(&prepared.model)),
+                family_model_name: section.as_ref().and(qwen4::gguf_family_model_name(&prepared.model)).map(String::from),
+                components_dir: None,
                 vision: section,
                 arch: "qwen4exp_q4_lite",
                 lib_dirs: vec![engine_dir],
@@ -1224,6 +1252,60 @@ mod tests {
         Fact { state: Tri::Unknown, evidence: Evidence::None, at: None, declared: Vec::new() }
     }
 
+    /// What the control's own code can answer about a pack: it keeps `--vision`, it drops it, or it could not be asked.
+    fn control_said(state: Tri, output: &str) -> Fact {
+        let evidence = Evidence::ControlSaid { function: "serve.qwen4_kind.extra_args".into(), input: "model_name qwen4-35b-a3b-compact, args --model <pack> --vision <file>".into(), output: output.into() };
+        Fact { state, evidence, at: Some("2026-12-08T00:00:00.000Z".into()), declared: Vec::new() }
+    }
+
+    fn kept_yes() -> Fact {
+        control_said(Tri::Yes, "--vision kept (model_name qwen4-35b-a3b-compact, the control sees engine 0.1.77)")
+    }
+
+    fn kept_no() -> Fact {
+        control_said(Tri::No, "--vision dropped (model_name Qwen4-Mine, the control sees engine none)")
+    }
+
+    #[test]
+    fn pictures_are_on_only_when_the_engine_reads_them_and_the_control_keeps_the_flag_and_each_side_is_named_when_it_says_no() {
+        let t = tempfile::tempdir().unwrap();
+        let m = native_pack_set(&t.path().join("model"));
+        let companion = m.first().parent().unwrap().join(qwen4::NATIVE_VISION.file_name());
+        std::fs::write(&companion, b"picture shard").unwrap();
+        let build = native_build("0.1.77", Backend::Cuda13);
+
+        // both say yes: on, and the sentence has both answers
+        let on = native_vision_decision_of(&said_yes(), &|| kept_yes(), &build, &m);
+        assert!(on.is_on(), "{on:?}");
+        let s = on.sentence();
+        assert!(s.contains("the engine said it") && s.contains("the control's own code said it") && s.contains("--vision kept"), "{s}");
+
+        // the control says no (it does not know the pack, or sees no engine): off, and it is the control that is named
+        let dropped = native_vision_decision_of(&said_yes(), &|| kept_no(), &build, &m);
+        assert!(!dropped.is_on() && dropped.projector().is_none(), "{dropped:?}");
+        let s = dropped.sentence();
+        assert!(s.contains("the engine reads pictures, but this build's control server drops --vision for this pack") && s.contains("--vision dropped"), "{s}");
+
+        // the control could not be asked: off, said as not known, and never a refusal
+        let unknown = native_vision_decision_of(&said_yes(), &|| control_said(Tri::Unknown, "the script gave no answer (exit 1)"), &build, &m);
+        assert!(!unknown.is_on(), "{unknown:?}");
+        let s = unknown.sentence();
+        assert!(s.contains("the engine reads pictures, but it is not known that this build's control server keeps --vision for this pack") && s.contains("pictures stay off"), "{s}");
+        let mut artifacts = std::collections::BTreeMap::new();
+        control::check_vision_at_prepare(None, false, &unknown, &mut artifacts).expect("an unknown is not a refusal");
+        assert!(artifacts.is_empty());
+
+        // the engine saying no or not knowing is the engine's sentence, and the control is not even asked
+        for engine in [measured_no(), not_known()] {
+            let off = native_vision_decision_of(&engine, &|| panic!("the control is asked only when the engine says yes"), &build, &m);
+            assert!(!off.is_on() && off.sentence().contains("this route's engine"), "{}", off.sentence());
+        }
+        // and with no picture file there is nothing to ask the control about
+        std::fs::remove_file(&companion).unwrap();
+        let none = native_vision_decision_of(&said_yes(), &|| panic!("no file, no question"), &build, &m);
+        assert!(!none.is_on() && none.sentence().contains("is needed for pictures"), "{}", none.sentence());
+    }
+
     #[test]
     fn pictures_on_a_native_pack_need_the_engine_to_say_so_and_an_nvidia_card_and_the_version_decides_nothing() {
         use crate::vision::VisionDecision;
@@ -1233,7 +1315,7 @@ mod tests {
         std::fs::write(&companion, b"picture shard").unwrap();
 
         // a measured no for that exact exe: off, with the measurement as the reason and no version in it
-        let old = native_vision_decision_of(&measured_no(), &native_build("0.1.74", Backend::Cuda13), &m);
+        let old = native_vision_decision_of(&measured_no(), &|| kept_yes(), &native_build("0.1.74", Backend::Cuda13), &m);
         assert!(!old.is_on() && old.projector().is_none(), "{old:?}");
         let s = old.sentence();
         assert!(s.contains("does not read pictures") && s.contains("verified on this exact build") && s.contains("accepts --vision and reads nothing"), "{s}");
@@ -1241,7 +1323,7 @@ mod tests {
 
         // the engine said vision=1: on, on a build with any name, and the engine's own words are the reason
         for version in ["0.1.77", "0.1.74", "0.1.99"] {
-            let on = native_vision_decision_of(&said_yes(), &native_build(version, Backend::Cuda13), &m);
+            let on = native_vision_decision_of(&said_yes(), &|| kept_yes(), &native_build(version, Backend::Cuda13), &m);
             assert_eq!(on, VisionDecision::InEngine { file: companion.clone(), engine: version.into(), evidence: on_evidence(&on) }, "{version}");
             assert!(on.is_on() && on.reader().is_none(), "no separate reader program: {on:?}");
             let s = on.sentence();
@@ -1249,7 +1331,7 @@ mod tests {
         }
 
         // nobody knows: off, and it says it is not known (not that the engine ignores the flag)
-        let unknown = native_vision_decision_of(&not_known(), &native_build("0.1.77", Backend::Cuda13), &m);
+        let unknown = native_vision_decision_of(&not_known(), &|| kept_yes(), &native_build("0.1.77", Backend::Cuda13), &m);
         assert!(!unknown.is_on() && unknown.projector().is_none(), "{unknown:?}");
         let s = unknown.sentence();
         assert!(s.contains("it is not known that this route's engine reads pictures") && s.contains("Plinth cannot tell whether this engine reads pictures"), "{s}");
@@ -1260,7 +1342,7 @@ mod tests {
         assert!(artifacts.is_empty());
 
         // the same engine on an AMD card: off, and upstream's own reason in its own words
-        let amd = native_vision_decision_of(&said_yes(), &native_build("0.1.76", Backend::HipRdna3), &m);
+        let amd = native_vision_decision_of(&said_yes(), &|| kept_yes(), &native_build("0.1.76", Backend::HipRdna3), &m);
         let s = amd.sentence();
         assert!(!amd.is_on() && amd.projector().is_none(), "{amd:?}");
         assert!(
@@ -1270,7 +1352,7 @@ mod tests {
             "upstream's reason, not \"not supported\": {s}"
         );
         // an Intel Arc build is not NVIDIA either
-        assert!(!native_vision_decision_of(&said_yes(), &native_build("0.1.77", Backend::Sycl), &m).is_on());
+        assert!(!native_vision_decision_of(&said_yes(), &|| kept_yes(), &native_build("0.1.77", Backend::Sycl), &m).is_on());
     }
 
     fn on_evidence(d: &crate::vision::VisionDecision) -> String {
@@ -1285,7 +1367,7 @@ mod tests {
         let m = native_pack_set(&t.path().join("model"));
         let build = native_build("0.1.77", Backend::Cuda13);
         // nothing beside the pack: the plan names the file and the repository it comes from, and it does not promise a download
-        let off = native_vision_decision_of(&said_yes(), &build, &m);
+        let off = native_vision_decision_of(&said_yes(), &|| kept_yes(), &build, &m);
         assert!(!off.is_on());
         let s = off.sentence();
         assert!(s.contains(qwen4::NATIVE_VISION.file_name()) && s.contains("is needed for pictures"), "{s}");
