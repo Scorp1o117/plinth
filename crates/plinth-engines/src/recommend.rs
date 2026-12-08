@@ -1,20 +1,30 @@
 //! Which engine Plinth recommends for a model on this PC, and in what order.
 //!
 //! One function every place that chooses an engine uses: `plinth run` without `--engine`, `plinth models fit`, the gateway's
-//! auto-load, the desktop's model cards, its prepare screen and Studio. The rule is the owner's:
+//! auto-load, the desktop's model cards, its prepare screen and Studio. The order is a table of the card's class (see
+//! [`HwClass`]) and of the model's family (see [`crate::families`]), and each entry carries the reason it is there, for this
+//! card, in [`EngineChoice::reason`]:
 //!
-//! * **RTX 50** (an NVIDIA card that reports compute capability 12.x): Basalt, PolyStrata, Strata, llama.cpp.
-//! * **Any other NVIDIA card**: PolyStrata, Strata, llama.cpp.
-//! * **No NVIDIA card**: llama.cpp.
+//! * **Blackwell** (compute capability 12.x, the RTX 50 family and RTX PRO Blackwell), plain GGUF: PolyStrata, Strata, Basalt
+//!   (which converts the file into its own pack first, the slower path it documents), llama.cpp. Basalt's own `.basalt` pack:
+//!   Basalt alone.
+//! * **Ada and Ampere**: PolyStrata, Strata, llama.cpp. **Turing**: Strata, PolyStrata, llama.cpp.
+//! * **Pascal and Volta** (and any card whose driver is older than CUDA 13's floor): Strata through its CUDA 12 package,
+//!   PolyStrata listed with the reason it has no package for the card, llama.cpp.
+//! * **AMD**: RDNA 3, RDNA 4 and the integrated parts are Strata then PolyStrata; RDNA 2 leads with llama.cpp and RDNA 1 with
+//!   PolyStrata.
+//! * **Intel Arc**: Strata through its SYCL package, llama.cpp. An integrated Intel GPU, and a PC without one of these cards:
+//!   llama.cpp alone.
 //!
 //! llama.cpp is always the last fallback, and the only choice when nothing above can run the model here. A compute
-//! capability that cannot be read is not an RTX 50.
+//! capability that cannot be read is not Blackwell, and a card whose family does not resolve keeps the engines listed with the
+//! reason instead of dropping them.
 //!
-//! An entry is kept only while the engine can run the model on this PC: the engine's own [`probe_model`] answer (its hard
-//! requirements — an NVIDIA card, video memory, a driver, a compute capability — and the file format it reads) and the
-//! architecture its kernels were built for. A model outside an engine's verified set is a *warning* (the entry stays, with
-//! the warning in [`EngineChoice::support`]); a model an engine has no route for at all is left out. The caller's explicit
-//! choice always wins: this order decides the default and how the choices are listed, never a choice already made.
+//! An entry is kept only while the engine can run the model on this PC: the engine's own [`probe_model`] answer (what its
+//! Windows package needs — a card class, a driver, the file format) and the model family its kernels were built for
+//! ([`crate::families::reads`]). A model outside an engine's verified set is a *warning* (the entry stays, with the warning in
+//! [`EngineChoice::support`]); a model an engine has no route for at all is left out. The caller's explicit choice always wins:
+//! this order decides the default and how the choices are listed, never a choice already made.
 //!
 //! [`probe_model`]: crate::adapter::EngineAdapter::probe_model
 

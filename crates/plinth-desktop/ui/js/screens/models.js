@@ -246,7 +246,8 @@ async function useModel(repo, file, then = 'prepare') {
   const f = c.files.find((x) => x.name === file) || (quant && c.files.find((x) => x.quant === quant)) || c.files[c.recommended];
   if (f.verdict.level === 'unsupported') return false;
   // An engine already chosen for this exact file is remembered and wins; otherwise the card's recommended default (the shared order:
-  // on an RTX 50 Basalt first, llama.cpp last). `verdict.engine` only names the engine the numbers came from.
+  // the card class and the model family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp
+  // is last). `verdict.engine` only names the engine the numbers came from.
   const remembered = S.current && S.current.repo === repo && S.current.file === f.name ? S.current.engine : null;
   await setCurrent({ repo, file: f.name, engine: remembered || c.engine_default || f.verdict.engine || c.engines[0] || 'llama_cpp' });
   toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant) }), 'success');

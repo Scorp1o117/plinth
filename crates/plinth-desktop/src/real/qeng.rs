@@ -891,9 +891,36 @@ mod tests {
         // a file set of the right architecture that is not the verified one stays listed, with the warning
         let q4 = ModelFiles { facts: plinth_engines::gguf::GgufFacts { architecture: Some(plinth_engines::qwen4::ARCH.into()), ..Default::default() }, ..other.clone() };
         let ids: Vec<&str> = engines_for(&app, t.path(), &q4, &hw).iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids, ["basalt", "polystrata", "strata", "llama_cpp"], "the verified family on an RTX 50: best first, llama.cpp last");
+        // A plain GGUF of the verified family on an RTX 50: PolyStrata reads the files in place, Strata converts it once, Basalt
+        // converts it into its own pack (the slower path it documents), llama.cpp is last.
+        assert_eq!(ids, ["polystrata", "strata", "basalt", "llama_cpp"], "a plain GGUF on an RTX 50: PolyStrata first, llama.cpp last");
         let warnings: Vec<String> = engines_for(&app, t.path(), &q4, &hw).iter().flat_map(|(_, s)| s.warnings.clone()).collect();
         assert!(warnings.iter().any(|w| w.contains("Only verified with Qwen4-35B-A3B")), "another quantization warns instead of disappearing: {warnings:?}");
+        // Basalt's own native pack is the one model only Basalt reads: for that shape the card's order is Basalt alone, and the support
+        // comes from the adapter's own probe (the card class), which is what the card and the prepare screen list. The published pack
+        // (34 GB) is not on this PC, so the shape is what is asked about here, not a file.
+        let pack_order = |hw: &HardwareFacts| -> Vec<EngineId> {
+            let shape = plinth_engines::recommend::ModelShape { basalt_pack: true, ..Default::default() };
+            let answer = |id: EngineId| match make(&app, t.path(), id) { Ok(a) => a.probe_support(hw), Err(e) => panic!("an adapter for {}: {}", id.as_str(), e.plain()) };
+            plinth_engines::recommend::engine_order(hw, &shape, &answer).into_iter().map(|c| c.engine).collect()
+        };
+        assert_eq!(pack_order(&hw), [EngineId::Basalt], "a native .basalt pack is Basalt's alone");
+        // on a card without the Blackwell kernels there is no reader at all: Basalt's own probe refuses it (the build has no kernels for
+        // the card) and llama.cpp cannot read a .basalt file, so the card lists no engine for the pack. The reason the adapter gives is
+        // the one the engine row shows wherever Basalt is listed.
+        let ada = plinth_engines::GpuFacts { compute_capability: Some((8, 9)), ..hw.gpus[0].clone() };
+        let hw_ada = HardwareFacts { gpus: vec![ada], ..hw.clone() };
+        let refused = match make(&app, t.path(), EngineId::Basalt) { Ok(a) => a.probe_support(&hw_ada), Err(e) => panic!("a Basalt adapter: {}", e.plain()) };
+        assert_eq!(refused.level, SupportLevel::Unsupported, "{:?}", refused.reasons);
+        assert!(refused.reasons.iter().any(|r| r.contains("compiled only for RTX 50-series cards")), "{:?}", refused.reasons);
+        assert!(pack_order(&hw_ada).is_empty(), "a card the pack cannot run on lists no engine for it");
+        // a .basalt file that is not the published pack is named as such instead of being read as one (the adapter's own reason)
+        std::fs::write(t.path().join("other.basalt"), b"basalt pack").unwrap();
+        let other_pack = ModelFiles { name: "other".into(), shards: vec![t.path().join("other.basalt")], total_bytes: 11, facts: Default::default(), companions: vec![] };
+        let basalt = match make(&app, t.path(), EngineId::Basalt) { Ok(a) => a, Err(e) => panic!("a Basalt adapter: {}", e.plain()) };
+        let s = basalt.probe_model(&other_pack, &hw);
+        assert_eq!(s.level, SupportLevel::Unsupported);
+        assert!(s.reasons.join(" ").contains("another .basalt file"), "{:?}", s.reasons);
     }
 
     #[test]

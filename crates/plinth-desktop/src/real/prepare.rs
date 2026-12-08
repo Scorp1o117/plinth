@@ -99,8 +99,9 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, 
     if verdict["level"] == "unsupported" {
         return Err(err(Code::PlanUnsupported, &[]));
     }
-    // The engine: the one asked for, else the card's recommended default ([`plinth_engines::recommend`]: on an RTX 50 Basalt first, llama.cpp
-    // last). A choice already made for this model is passed in by the screen and wins here.
+    // The engine: the one asked for, else the card's recommended default ([`plinth_engines::recommend`]: the card class and the
+    // model family decide, and llama.cpp is the last entry). A choice already made for this model is passed in by the screen and
+    // wins here.
     let asked = req.engine.as_deref().filter(|e| !e.is_empty()).map(str::to_string);
     let engine = asked.or_else(|| card["engine_default"].as_str().map(str::to_string)).unwrap_or_else(|| "llama_cpp".to_string());
     if let Some(id) = qeng::engine_id(&engine).filter(|i| qeng::Q4.contains(i)) {

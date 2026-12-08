@@ -169,8 +169,9 @@ fn summary_line(params_b: f64, moe: bool, quant: &str, size_bytes: u64, level: &
 }
 
 /// The engines that can run a model with this architecture on this PC, best first ([`plinth_engines::recommend`]): the PC side comes
-/// from the adapters' own `probe_support` (an NVIDIA card, video memory, the driver, the compute capability), the model side from the
-/// architecture the header declared. The card only shows the choices; the plan screen and the Studio use the same order.
+/// from the adapters' own `probe_support` (the card class, the driver, the package it has), the model side from the architecture the
+/// header declared and from whether the file is a native pack. The card only shows the choices; the plan screen and the Studio use the
+/// same order.
 pub fn engine_order(app: &Arc<App>, root: &std::path::Path, facts: &HardwareFacts, shape: &ModelShape) -> Vec<EngineChoice> {
     let of = |id: EngineId| match id {
         // llama.cpp reads any GGUF; whether it knows the architecture is the verdict's business (it is only listed while it is not unsupported)

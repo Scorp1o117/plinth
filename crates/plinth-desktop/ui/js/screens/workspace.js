@@ -41,7 +41,8 @@ function engineRows() {
     const e = S.engines.find((x) => x.id === id);
     if (!e) return '';
     const sel = cur.engine === id;
-    // Why this engine is here, and whether it is the last fallback (the shared order in plinth-engines: RTX 50 -> Basalt first).
+    // Why this engine is here, and whether it is the last fallback (the shared order in plinth-engines: the card class and the model
+    // family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp is last).
     const o = (c.engine_order || []).find((x) => x.engine === id);
     const ramLow = e.ram?.ok === false;
     const unsup = e.support?.level === 'unsupported' || ramLow;
