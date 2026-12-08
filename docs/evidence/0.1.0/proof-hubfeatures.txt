@@ -1,103 +1,103 @@
-tool: proof-hubfeatures.mjs; exe: C:\Users\<user>\AppData\Local\Programs\Plinth\plinth-desktop.exe; github token: from gh (not printed)
-[0.5s] free RAM 12.73 GB, no cargo build running
-[3.9s] PASS  library has the three models  -- Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf | unsloth/granite-4.0-h-350m-GGUF/main/granite-4.0-h-350m-Q4_K_M.gguf | demo/vision-demo-GGUF/main/vision-demo-Q4_K_M.gguf
-[3.9s] PASS  the 銆?scan catches a planted sentence-final 銆? -- 杩欐槸涓€鍙ユ祴璇曘€?12
-[3.9s] PASS  hub_call reaches the management API (GET /models)  -- status 200
-[3.9s] PASS  load is not on the allow-list (hub_call refuses it)  -- {"status":-1,"body":"Error: page.evaluate: {\"code\":\"hub_route_not_allowed\",\"params\":{}}"}
-[3.9s] --- 1. saved launch profiles
-[17.4s] PASS  create from the current options: two profiles saved with their context  -- [["鐭璇?,2048],["闀垮璇?,4096]]
-[17.4s] PASS  profiles are listed in the UI
-[17.9s] PASS  empty name: inline error  -- 缁欓厤缃捣涓悕瀛?[18.5s] PASS  duplicate name: inline error  -- 宸茬粡鏈変竴涓繖涓悕瀛楃殑閰嶇疆浜嗭紝鎹竴涓?[18.9s] PASS  save bar cuts nothing in hub-profile-error (light)  -- []
-[19.4s] PASS  save bar cuts nothing in hub-profile-error (dark)  -- []
-[20.7s] PASS  set default profile  -- 鐭璇?[22.6s] PASS  rename a profile  -- ["鐭璇?,"闀垮璇?8k"]
-[24.3s] PASS  save bar cuts nothing in hub-profiles (light)  -- []
-[24.8s] PASS  save bar cuts nothing in hub-profiles (dark)  -- []
-[24.9s] PASS  row audit: tuning with profiles
-[24.9s] PASS  no sentence-final 銆?in the rendered text: tuning with profiles
-[28.8s] PASS  launch with a profile: runs with its context  -- ctx 2048, origin manual, profile 鐭璇?[28.8s] PASS  manual start is shown as manual (no auto-load badge)
-[28.8s] --- 3. speed test
-[31.4s] PASS  row audit: workspace running with speed-test row
-[31.4s] PASS  no sentence-final 銆?in the rendered text: workspace running with speed-test row
-[62.6s] PASS  speed test shows a progress bar with a step text
-[64.1s] PASS  speed test finished and is stored with engine, build and options  -- {"n":1,"s":{"decode_tps":506.5290396688018,"prefill_tps":21717.880062901106,"ttft_ms":24.3916},"build":{"backend":"cuda12","commit":"b9fcf77a4","version":"b12971"},"ctx":2048}
-[64.1s] PASS  result shows prefill, decode and first-token time  -- 娴嬮€?璇绘彁绀猴紙棰勫～锛?21718 tok/s 鐢熸垚锛堣В鐮侊級 507 tok/s 绗竴涓瓧鍑烘潵 24 姣 Qwen3-0.6B-Q8_0 路 llama.cpp 路 b12971 路 cuda12 路 骞宠　 路 涓婁笅鏂?2048 路 瑙嗚鍏抽棴
-[68.0s] PASS  speed test can be cancelled  -- running false, last status cancelled
-[70.5s] PASS  row audit: monitor live with speed-test button
-[70.5s] PASS  no sentence-final 銆?in the rendered text: monitor live with speed-test button
-[70.5s] --- 6. live speed (and 8. cancelled / error rows)
-[76.8s] alias Qwen3-0.6B-Q8_0 -> Qwen3-0.6B-Q8_0
-[80.4s] PASS  workspace strip shows the live decode speed while a request runs  -- 姝ｅ湪鐢熸垚 路 瀹炴椂閫熷害 | 490 tok/s | live_decode_tps 489.95297135528006
-[82.7s] PASS  monitor speed card shows the live decode speed  -- 377 tok/s  路 瀹炴椂
-[103.2s] refused request -> 400
-[104.7s] PASS  history has a cancelled and an error request  -- cancelled 1, error 1, summary cancelled 1, errors 1
-[107.0s] PASS  history rows: sand cancelled pill and rose error pill  -- 400 璇锋眰鏈夐棶棰?| 宸插彇娑?路 瀹㈡埛绔腑鏂?[107.0s] PASS  summary strip counts cancelled and errors  -- 璇锋眰 2 1 涓嚭閿欙紝1 涓凡鍙栨秷 鏉ヨ嚜鍏朵粬璁惧 0 杈撳叆 token 11 杈撳嚭 token 4.5K 骞冲潎鐢熸垚閫熷害 鈥?骞冲潎棣栧瓧寤惰繜 64 姣
-[108.0s] PASS  row audit: monitor history
-[108.0s] PASS  no sentence-final 銆?in the rendered text: monitor history
-[108.0s] --- 3b. second speed test with other options, side by side
-[118.0s] PASS  two finished speed tests with different options on the same model  -- 4096, 2048
-[120.5s] PASS  speed-test records list with a side-by-side comparison  -- compare blocks 1
-[121.6s] PASS  row audit: monitor history with speed-test records
-[121.6s] PASS  no sentence-final 銆?in the rendered text: monitor history with speed-test records
-[121.6s] --- 7. remote on and off, same model process
-[124.7s] PASS  remote-on confirm says the running model is not stopped  -- 璁╁眬鍩熺綉閲岀殑鍏朵粬璁惧浣跨敤杩欏彴鐢佃剳锛?鎵撳紑浠ュ悗锛岃繛鍦ㄥ悓涓€涓矾鐢卞櫒锛堝悓涓€涓?Wi-Fi 鎴栫綉绾匡級涓婄殑鍏朵粬璁惧锛屽彧瑕佺煡閬撹繖鍙扮數鑴戠殑鍦板潃鍜岃闂瘑閽ワ紝灏辫兘浣跨敤杩欏彴鐢佃剳涓婄殑妯″瀷銆傝亰澶╂椂鐢ㄧ殑鏄綘鐨勬樉鍗″拰鍐呭瓨锛屼綘鑷繁鐨勪娇鐢ㄥ彲鑳戒細鍙樻參 娌℃湁瀵嗛挜鐨勮姹備細琚嫆缁濓紝Plinth 鐜板湪灏变細鐢熸垚涓€鎶?鏁版嵁鍦ㄥ眬鍩熺綉閲屼笉鍔犲瘑锛屽悓涓€涓綉缁滈噷鐨勪汉鏈夊姙娉曠湅
-[124.7s] PASS  remote-on confirm: no sentence-final 銆?in the dialog
-[127.9s] PASS  remote on: the model process is the same and still running  -- pid 18824 -> 18824, running
-[128.0s] PASS  remote on: the same gateway answers a request with the key (no restart)  -- status 200
-[128.1s] PASS  remote on: reachable on the LAN address  -- 192.168.x.x: 200
-[129.3s] PASS  remote on: the "other devices may trigger auto-load" switch appears
-[131.4s] PASS  row audit: settings with remote on
-[131.4s] PASS  no sentence-final 銆?in the rendered text: settings with remote on
-[132.0s] PASS  remote-off confirm says the running model is not stopped  -- 鍏抽棴灞€鍩熺綉璁块棶锛?鍏抽棴鍚庡叾浠栬澶囬┈涓婅繛涓嶄笂锛屽彧鏈夎繖鍙扮數鑴戣兘鐢ㄧ粺涓€鎺ュ彛銆傛鍦ㄨ繍琛岀殑妯″瀷涓嶄細琚仠姝?瀵嗛挜浼氱暀鐫€锛屼笅娆℃墦寮€杩樻槸鍚屼竴鎶?涓嶅叧 鍏抽棴
-[132.0s] PASS  remote-off confirm: no sentence-final 銆?in the dialog
-[134.8s] PASS  remote off: still the same process, still running  -- pid 18824
-[136.8s] PASS  remote off: the LAN address no longer answers  -- status 000
-[137.0s] PASS  remote off: this PC still works without a key  -- status 200
-[139.2s] --- 2. auto-load
-[142.1s] PASS  idle unload is off by default  -- {"allow_remote":false,"idle_unload_minutes":0,"schema":1,"timeout_secs":120}
-[143.9s] PASS  姣忎釜宸蹭笅杞界殑妯″瀷鏂囦欢鏈夆€滄ā鍨嬭缃€? -- 7 blocks
-[145.7s] PASS  per-model switch: 鍏佽鑷姩鍔犺浇 saved  -- allow
-[146.7s] request for a model that may not auto-load -> 503 {"error":{"code":"no_model_running","message":"No model is running yet. Start one in Plinth, then try again.","params":{},"type":"no_model_r
-[146.7s] PASS  a model without the switch is not auto-loaded  -- status 503
-[152.0s] auto-load request -> 200 after 1.3 s
-[154.5s] PASS  request to a stopped model with the switch loads it and is answered  -- status 200, 3.8 s
-[154.5s] PASS  the UI knows it was an auto-load (origin auto)  -- auto
-[156.0s] PASS  workspace shows the 鑷姩鍔犺浇 badge  -- 鑷姩鍔犺浇
-[158.6s] PASS  monitor shows the 鑷姩鍔犺浇 badge  -- 鑷姩鍔犺浇
-[163.7s] request for another allowed model while one runs -> 409 {"error":{"code":"another_model_running","message":"granite-4.0-h-350m-Q4_K_M is running. Plinth does not unload a model to make room for another; stop it first
-[163.7s] PASS  an auto-load never unloads the running model (409 another_model_running, granite still runs)  -- status 409 {"error":{"code":"another_model_running","message":"granite-4.0-h-350m-Q4_K_M is running.
-[164.9s] PASS  row audit: settings with the auto-load card
-[164.9s] PASS  no sentence-final 銆?in the rendered text: settings with the auto-load card
-[166.7s] PASS  settings: timeout and idle-unload minutes saved  -- {"allow_remote":false,"idle_unload_minutes":15,"schema":1,"timeout_secs":90}
-[171.5s] --- 4/5. vision and memory estimate
-[173.3s] PASS  a model with an mmproj in its folder shows the 瑙嗚 badge  -- 1 badge(s)
-[174.8s] PASS  vision setting offers 鑷姩 / 閫夋嫨鏂囦欢 / 鍏抽棴  -- 鑷姩锛氱敤鍚屼竴涓枃浠跺す閲岀殑 | mmproj-F16.gguf锛?6 MB锛?| 鍏抽棴锛氬彧褰撴枃瀛楁ā鍨嬬敤
-[175.7s] PASS  vision off saved  -- off
-[176.6s] PASS  vision auto picks the file in the same folder  -- folder
-[182.8s] PASS  memory estimate lists the projector (mmproj)  -- 鏄惧瓨棰勪及 鏀惧緱涓?妯″瀷鏉冮噸 0.22 GB 瀵硅瘽缂撳瓨 1.00 GB 鍏朵粬 0.90 GB 瑙嗚鎶曞奖锛坢mproj锛?0.16 GB 鍚堣绾?2.28 GB锛堜及绠楋級锛屾樉鍗″叡 15.9 GB 寮曟搸鑷繁鐨勫垽鏂細鏀惧緱涓嬶細绾﹂渶 0.67 GB 鏄惧瓨鍜?0.46 GB 鍐呭瓨锛屽叏閮ㄦ斁鍦ㄦ樉鍗′笂锛堜及绠楋級 璇︽儏
-[183.2s] PASS  save bar cuts nothing in hub-estimate-extras (light)  -- []
-[183.7s] PASS  save bar cuts nothing in hub-estimate-extras (dark)  -- []
-[183.8s] PASS  row audit: tuning for the vision demo model
-[183.8s] PASS  no sentence-final 銆?in the rendered text: tuning for the vision demo model
-[183.8s] PASS  fit verdict is in Chinese (鏀惧緱涓?/ 鏀句笉涓?with the numbers), no English sentence  -- 寮曟搸鑷繁鐨勫垽鏂細鏀惧緱涓嬶細绾﹂渶 0.67 GB 鏄惧瓨鍜?0.46 GB 鍐呭瓨锛屽叏閮ㄦ斁鍦ㄦ樉鍗′笂锛堜及绠楋級
-[183.8s] PASS  the engine's English text is behind a closed 璇︽儏 toggle  -- 璇︽儏 | open false | Fits: about 0.7 GB of video memory and 0.5 GB of RAM.The estimate is calibrated
-[184.6s] PASS  save bar cuts nothing in hub-estimate-details (light)  -- []
-[185.1s] PASS  save bar cuts nothing in hub-estimate-details (dark)  -- []
-[186.5s] PASS  save bar at 1280x800 (light): opaque, nothing under or cut at the end of the page  -- {"partial":[],"under":[],"bar":[697,766],"style":"rgb(238, 239, 239)"}
-[187.0s] PASS  save bar at 1280x800 (dark): opaque, nothing under or cut at the end of the page  -- {"partial":[],"under":[],"bar":[697,766],"style":"rgb(17, 18, 19)"}
-[187.9s] PASS  save bar at 1280x720 (light): opaque, nothing under or cut at the end of the page  -- {"partial":[],"under":[],"bar":[617,686],"style":"rgb(238, 239, 239)"}
-[188.5s] PASS  save bar at 1280x720 (dark): opaque, nothing under or cut at the end of the page  -- {"partial":[],"under":[],"bar":[617,686],"style":"rgb(17, 18, 19)"}
-[189.1s] PASS  fit report carries the mmproj extra  -- [["mmproj",159383552]]
-[189.1s] --- 6b. loading progress (a tiny model loads in about a second, so each picture is taken the moment the bar is there)
-[191.9s] PASS  loading bar visible in hub-loading-workspace (light)
-[197.1s] PASS  loading bar visible in hub-loading-workspace (dark)
-[202.3s] PASS  loading bar visible in hub-loading-monitor (light)
-[207.4s] PASS  loading bar visible in hub-loading-monitor (dark)
-[207.4s] PASS  loading reports a progress number with its source  -- samples 135, with progress 90, sources estimate, stages ,starting, first {"s":"starting","st":"loading","p":0,"src":"estimate","stage":"starting"}
-[207.4s] PASS  an estimate is labelled as an estimate in the UI text
-[207.4s] --- feedback page
-[209.0s] PASS  feedback eyebrow follows the tab  -- HELP 路 FEEDBACK
-[209.0s] PASS  no stray trailing dot on the 鍏朵粬鍏ュ彛 subtitles  -- 鎯宠 Plinth 澶氬仛涓€浠朵簨 路 https://github.com/Scorp1o117/plinth/issues/new?template=feature.yml | 鐢ㄦ硶闂銆佹兂娉曘€佺粡楠屼氦娴?路 https://github.com/Scorp1o117/plinth/discussions | 鍏充簬妯″瀷鏈韩鐨勯棶棰樺拰鍙嶉 路 https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/discussions | 鐪嬬湅鍒汉閬囧埌杩囩殑 路 https://github.com/Scorp1o117/plinth/issues
-[211.0s] PASS  help tab eyebrow says Help 路 Glossary
-[211.0s] PASS  no console errors
-[214.4s] 90/90 checks passed
-PROOF EXIT 0 after 215 s (4 min 35 s)
+=== node crates/plinth-desktop/tools/proof-hubfeatures.mjs; exe: C:\Users\<user>\AppData\Local\Programs\Plinth\plinth-desktop.exe; github token: from gh (not printed)  (2026-12-08T15:52:27.4299240+08:00)
+[0.6s] free RAM 12.35 GB, no cargo build running
+[4.2s] PASS  library has the three models  -- Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf | unsloth/granite-4.0-h-350m-GGUF/main/granite-4.0-h-350m-Q4_K_M.gguf | demo/vision-demo-GGUF/main/vision-demo-Q4_K_M.gguf
+[4.2s] PASS  the 銆?scan catches a planted sentence-final 銆? -- 杩欐槸涓€鍙ユ祴璇曘€?12
+[4.2s] PASS  hub_call reaches the management API (GET /models)  -- status 200
+[4.2s] PASS  load is not on the allow-list (hub_call refuses it)  -- {"status":-1,"body":"Error: page.evaluate: {\"code\":\"hub_route_not_allowed\",\"params\":{}}"}
+[4.2s] --- 1. saved launch profiles
+[14.1s] PASS  create from the current options: two profiles saved with their context  -- [["鐭璇?,2048],["闀垮璇?,4096]]
+[14.1s] PASS  profiles are listed in the UI
+[14.7s] PASS  empty name: inline error  -- 缁欓厤缃捣涓悕瀛?[15.2s] PASS  duplicate name: inline error  -- 宸茬粡鏈変竴涓繖涓悕瀛楃殑閰嶇疆浜嗭紝鎹竴涓?[15.7s] PASS  save bar cuts nothing in hub-profile-error (light)  -- []
+[16.2s] PASS  save bar cuts nothing in hub-profile-error (dark)  -- []
+[17.4s] PASS  set default profile  -- 鐭璇?[19.4s] PASS  rename a profile  -- ["鐭璇?,"闀垮璇?8k"]
+[21.0s] PASS  save bar cuts nothing in hub-profiles (light)  -- []
+[21.6s] PASS  save bar cuts nothing in hub-profiles (dark)  -- []
+[21.6s] PASS  row audit: tuning with profiles
+[21.6s] PASS  no sentence-final 銆?in the rendered text: tuning with profiles
+[66.8s] PASS  launch with a profile: runs with its context  -- ctx 2048, origin manual, profile 鐭璇?[66.8s] PASS  manual start is shown as manual (no auto-load badge)
+[66.8s] --- 3. speed test
+[69.4s] PASS  row audit: workspace running with speed-test row
+[69.4s] PASS  no sentence-final 銆?in the rendered text: workspace running with speed-test row
+[100.6s] PASS  speed test shows a progress bar with a step text
+[102.1s] PASS  speed test finished and is stored with engine, build and options  -- {"n":1,"s":{"decode_tps":502.1608733645174,"prefill_tps":17012.91783193501,"ttft_ms":30.74},"build":{"backend":"cuda13","commit":"b9fcf77a4","version":"b12971"},"ctx":2048}
+[102.1s] PASS  result shows prefill, decode and first-token time  -- 娴嬮€?璇绘彁绀猴紙棰勫～锛?17013 tok/s 鐢熸垚锛堣В鐮侊級 502 tok/s 绗竴涓瓧鍑烘潵 31 姣 Qwen3-0.6B-Q8_0 路 llama.cpp 路 b12971 路 cuda13 路 骞宠　 路 涓婁笅鏂?2048 路 瑙嗚鍏抽棴
+[106.2s] PASS  speed test can be cancelled  -- running false, last status cancelled
+[108.7s] PASS  row audit: monitor live with speed-test button
+[108.7s] PASS  no sentence-final 銆?in the rendered text: monitor live with speed-test button
+[108.7s] --- 6. live speed (and 8. cancelled / error rows)
+[114.9s] alias Qwen3-0.6B-Q8_0 -> Qwen3-0.6B-Q8_0
+[118.3s] PASS  workspace strip shows the live decode speed while a request runs  -- 姝ｅ湪鐢熸垚 路 瀹炴椂閫熷害 | 508 tok/s | live_decode_tps 508.0545229244114
+[120.5s] PASS  monitor speed card shows the live decode speed  -- 488 tok/s  路 瀹炴椂
+[141.3s] refused request -> 400
+[142.8s] PASS  history has a cancelled and an error request  -- cancelled 1, error 1, summary cancelled 1, errors 1
+[145.0s] PASS  history rows: sand cancelled pill and rose error pill  -- 400 璇锋眰鏈夐棶棰?| 宸插彇娑?路 瀹㈡埛绔腑鏂?[145.0s] PASS  summary strip counts cancelled and errors  -- 璇锋眰 2 1 涓嚭閿欙紝1 涓凡鍙栨秷 鏉ヨ嚜鍏朵粬璁惧 0 杈撳叆 token 11 杈撳嚭 token 4.0K 骞冲潎鐢熸垚閫熷害 鈥?骞冲潎棣栧瓧寤惰繜 23 姣
+[146.1s] PASS  row audit: monitor history
+[146.1s] PASS  no sentence-final 銆?in the rendered text: monitor history
+[146.1s] --- 3b. second speed test with other options, side by side
+[156.5s] PASS  two finished speed tests with different options on the same model  -- 4096, 2048
+[159.0s] PASS  speed-test records list with a side-by-side comparison  -- compare blocks 1
+[160.1s] PASS  row audit: monitor history with speed-test records
+[160.1s] PASS  no sentence-final 銆?in the rendered text: monitor history with speed-test records
+[160.1s] --- 7. remote on and off, same model process
+[163.2s] PASS  remote-on confirm says the running model is not stopped  -- 璁╁眬鍩熺綉閲岀殑鍏朵粬璁惧浣跨敤杩欏彴鐢佃剳锛?鎵撳紑浠ュ悗锛岃繛鍦ㄥ悓涓€涓矾鐢卞櫒锛堝悓涓€涓?Wi-Fi 鎴栫綉绾匡級涓婄殑鍏朵粬璁惧锛屽彧瑕佺煡閬撹繖鍙扮數鑴戠殑鍦板潃鍜岃闂瘑閽ワ紝灏辫兘浣跨敤杩欏彴鐢佃剳涓婄殑妯″瀷銆傝亰澶╂椂鐢ㄧ殑鏄綘鐨勬樉鍗″拰鍐呭瓨锛屼綘鑷繁鐨勪娇鐢ㄥ彲鑳戒細鍙樻參 娌℃湁瀵嗛挜鐨勮姹備細琚嫆缁濓紝Plinth 鐜板湪灏变細鐢熸垚涓€鎶?鏁版嵁鍦ㄥ眬鍩熺綉閲屼笉鍔犲瘑锛屽悓涓€涓綉缁滈噷鐨勪汉鏈夊姙娉曠湅
+[163.2s] PASS  remote-on confirm: no sentence-final 銆?in the dialog
+[166.4s] PASS  remote on: the model process is the same and still running  -- pid 34072 -> 34072, running
+[166.5s] PASS  remote on: the same gateway answers a request with the key (no restart)  -- status 200
+[166.6s] PASS  remote on: reachable on the LAN address  -- 192.168.x.x: 200
+[167.8s] PASS  remote on: the "other devices may trigger auto-load" switch appears
+[169.9s] PASS  row audit: settings with remote on
+[169.9s] PASS  no sentence-final 銆?in the rendered text: settings with remote on
+[170.5s] PASS  remote-off confirm says the running model is not stopped  -- 鍏抽棴灞€鍩熺綉璁块棶锛?鍏抽棴鍚庡叾浠栬澶囬┈涓婅繛涓嶄笂锛屽彧鏈夎繖鍙扮數鑴戣兘鐢ㄧ粺涓€鎺ュ彛銆傛鍦ㄨ繍琛岀殑妯″瀷涓嶄細琚仠姝?瀵嗛挜浼氱暀鐫€锛屼笅娆℃墦寮€杩樻槸鍚屼竴鎶?涓嶅叧 鍏抽棴
+[170.5s] PASS  remote-off confirm: no sentence-final 銆?in the dialog
+[173.3s] PASS  remote off: still the same process, still running  -- pid 34072
+[175.3s] PASS  remote off: the LAN address no longer answers  -- status 000
+[175.6s] PASS  remote off: this PC still works without a key  -- status 200
+[177.8s] --- 2. auto-load
+[180.7s] PASS  idle unload is off by default  -- {"allow_remote":false,"idle_unload_minutes":0,"schema":1,"timeout_secs":120}
+[182.5s] PASS  姣忎釜宸蹭笅杞界殑妯″瀷鏂囦欢鏈夆€滄ā鍨嬭缃€? -- 7 blocks
+[184.3s] PASS  per-model switch: 鍏佽鑷姩鍔犺浇 saved  -- allow
+[185.3s] request for a model that may not auto-load -> 503 {"error":{"code":"no_model_running","message":"No model is running yet. Start one in Plinth, then try again.","params":{},"type":"no_model_r
+[185.3s] PASS  a model without the switch is not auto-loaded  -- status 503
+[190.6s] auto-load request -> 200 after 1.2 s
+[193.1s] PASS  request to a stopped model with the switch loads it and is answered  -- status 200, 3.7 s
+[193.1s] PASS  the UI knows it was an auto-load (origin auto)  -- auto
+[194.6s] PASS  workspace shows the 鑷姩鍔犺浇 badge  -- 鑷姩鍔犺浇
+[197.2s] PASS  monitor shows the 鑷姩鍔犺浇 badge  -- 鑷姩鍔犺浇
+[202.2s] request for another allowed model while one runs -> 409 {"error":{"code":"another_model_running","message":"granite-4.0-h-350m-Q4_K_M is running. Plinth does not unload a model to make room for another; stop it first
+[202.2s] PASS  an auto-load never unloads the running model (409 another_model_running, granite still runs)  -- status 409 {"error":{"code":"another_model_running","message":"granite-4.0-h-350m-Q4_K_M is running.
+[203.4s] PASS  row audit: settings with the auto-load card
+[203.4s] PASS  no sentence-final 銆?in the rendered text: settings with the auto-load card
+[205.3s] PASS  settings: timeout and idle-unload minutes saved  -- {"allow_remote":false,"idle_unload_minutes":15,"schema":1,"timeout_secs":90}
+[210.0s] --- 4/5. vision and memory estimate
+[211.8s] PASS  a model with an mmproj in its folder shows the 瑙嗚 badge  -- 1 badge(s)
+[213.4s] PASS  vision setting offers 鑷姩 / 閫夋嫨鏂囦欢 / 鍏抽棴  -- 鑷姩锛氱敤鍚屼竴涓枃浠跺す閲岀殑 | mmproj-F16.gguf锛?6 MB锛?| 鍏抽棴锛氬彧褰撴枃瀛楁ā鍨嬬敤
+[214.3s] PASS  vision off saved  -- off
+[215.2s] PASS  vision auto picks the file in the same folder  -- folder
+[221.3s] PASS  memory estimate lists the projector (mmproj)  -- 鏄惧瓨棰勪及 鏀惧緱涓?妯″瀷鏉冮噸 0.22 GB 瀵硅瘽缂撳瓨 1.00 GB 鍏朵粬 0.90 GB 瑙嗚鎶曞奖锛坢mproj锛?0.16 GB 鍚堣绾?2.28 GB锛堜及绠楋級锛屾樉鍗″叡 15.9 GB 寮曟搸鑷繁鐨勫垽鏂細鏀惧緱涓嬶細绾﹂渶 0.67 GB 鏄惧瓨鍜?0.46 GB 鍐呭瓨锛屽叏閮ㄦ斁鍦ㄦ樉鍗′笂锛堜及绠楋級 璇︽儏
+[221.8s] PASS  save bar cuts nothing in hub-estimate-extras (light)  -- []
+[222.3s] PASS  save bar cuts nothing in hub-estimate-extras (dark)  -- []
+[222.3s] PASS  row audit: tuning for the vision demo model
+[222.3s] PASS  no sentence-final 銆?in the rendered text: tuning for the vision demo model
+[222.3s] PASS  fit verdict is in Chinese (鏀惧緱涓?/ 鏀句笉涓?with the numbers), no English sentence  -- 寮曟搸鑷繁鐨勫垽鏂細鏀惧緱涓嬶細绾﹂渶 0.67 GB 鏄惧瓨鍜?0.46 GB 鍐呭瓨锛屽叏閮ㄦ斁鍦ㄦ樉鍗′笂锛堜及绠楋級
+[222.3s] PASS  the engine's English text is behind a closed 璇︽儏 toggle  -- 璇︽儏 | open false | Fits: about 0.7 GB of video memory and 0.5 GB of RAM.The estimate is calibrated
+[223.2s] PASS  save bar cuts nothing in hub-estimate-details (light)  -- []
+[223.7s] PASS  save bar cuts nothing in hub-estimate-details (dark)  -- []
+[225.1s] PASS  save bar at 1280x800 (light): opaque, nothing under or cut at the end of the page  -- {"partial":[],"under":[],"bar":[697,766],"style":"rgb(238, 239, 239)"}
+[225.6s] PASS  save bar at 1280x800 (dark): opaque, nothing under or cut at the end of the page  -- {"partial":[],"under":[],"bar":[697,766],"style":"rgb(17, 18, 19)"}
+[226.5s] PASS  save bar at 1280x720 (light): opaque, nothing under or cut at the end of the page  -- {"partial":[],"under":[],"bar":[617,686],"style":"rgb(238, 239, 239)"}
+[227.1s] PASS  save bar at 1280x720 (dark): opaque, nothing under or cut at the end of the page  -- {"partial":[],"under":[],"bar":[617,686],"style":"rgb(17, 18, 19)"}
+[227.7s] PASS  fit report carries the mmproj extra  -- [["mmproj",159383552]]
+[227.7s] --- 6b. loading progress (a tiny model loads in about a second, so each picture is taken the moment the bar is there)
+[230.3s] PASS  loading bar visible in hub-loading-workspace (light)
+[235.2s] PASS  loading bar visible in hub-loading-workspace (dark)
+[240.2s] PASS  loading bar visible in hub-loading-monitor (light)
+[245.1s] PASS  loading bar visible in hub-loading-monitor (dark)
+[245.1s] PASS  loading reports a progress number with its source  -- samples 113, with progress 66, sources estimate, stages ,starting, first {"s":"starting","st":"loading","p":0,"src":"estimate","stage":"starting"}
+[245.1s] PASS  an estimate is labelled as an estimate in the UI text
+[245.1s] --- feedback page
+[246.6s] PASS  feedback eyebrow follows the tab  -- HELP 路 FEEDBACK
+[246.6s] PASS  no stray trailing dot on the 鍏朵粬鍏ュ彛 subtitles  -- Plinth 鑳藉仛浠€涔堛€佷笅杞藉拰鏇存柊璇存槑 路 https://plinth.sc117.org/ | 鎯宠 Plinth 澶氬仛涓€浠朵簨 路 https://github.com/Scorp1o117/plinth/issues/new?template=feature.yml | 鐢ㄦ硶闂銆佹兂娉曘€佺粡楠屼氦娴?路 https://github.com/Scorp1o117/plinth/discussions | 鍏充簬妯″瀷鏈韩鐨勯棶棰樺拰鍙嶉 路 https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/discussions
+[248.6s] PASS  help tab eyebrow says Help 路 Glossary
+[248.6s] PASS  no console errors
+[251.9s] 90/90 checks passed
+=== exit 0 after 252 s

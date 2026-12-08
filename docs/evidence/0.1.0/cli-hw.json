@@ -14,22 +14,22 @@
       "name": "NVIDIA GeForce RTX 5070 Ti",
       "source": "nvidia_smi",
       "vendor": "nvidia",
-      "vram_free_mib": 10686,
+      "vram_free_mib": 10639,
       "vram_total_mib": 16303
     },
     {
       "compute_capability": null,
-      "driver_version": "32.0.21030.2001",
-      "integrated": true,
-      "name": "AMD Radeon(TM) Graphics",
+      "driver_version": "16.52.55.31",
+      "integrated": false,
+      "name": "JZFSDisplayDriver Device",
       "source": "registry",
-      "vendor": "amd",
+      "vendor": "other",
       "vram_free_mib": null,
-      "vram_total_mib": 512
+      "vram_total_mib": null
     }
   ],
   "memory": {
-    "free_bytes": 11771416576,
+    "free_bytes": 11424698368,
     "total_bytes": 33929129984
   },
   "notes": [
@@ -59,7 +59,7 @@
       "level": "ok"
     },
     {
-      "detail": "display class registry key added 1 adapter(s) (name, driver, 64-bit VRAM size; no free VRAM)",
+      "detail": "display device driver keys added 1 present adapter(s) (name, driver, 64-bit VRAM size; no free VRAM)",
       "field": "gpus.registry",
       "level": "degraded"
     },
@@ -80,7 +80,7 @@
     "name": "Windows 11 Home China",
     "version": "10.0.26300.9974"
   },
-  "probe_ms": 892,
+  "probe_ms": 868,
   "schema": 1,
   "summary": {
     "cpu": {
@@ -96,7 +96,7 @@
       "params": {
         "cc": "12.0",
         "class": "high_end",
-        "free": 11205083136,
+        "free": 11155800064,
         "name": "NVIDIA GeForce RTX 5070 Ti",
         "vram": 17094934528
       }
@@ -113,7 +113,7 @@
     "memory": {
       "code": "hw_memory",
       "params": {
-        "free": 11771416576,
+        "free": 11424698368,
         "total": 33929129984
       }
     },
@@ -121,7 +121,7 @@
       {
         "code": "hw_drive",
         "params": {
-          "free": 253719564288,
+          "free": 256374927360,
           "media": "nvme",
           "mount": "C",
           "total": 511059161088
@@ -130,7 +130,7 @@
       {
         "code": "hw_drive",
         "params": {
-          "free": 1505050099712,
+          "free": 1482720370688,
           "media": "nvme",
           "mount": "D",
           "total": 2048180350976
@@ -159,7 +159,7 @@
       "disk_model": "SAMSUNG MZVLB512HBJQ-000L7",
       "filesystem": "NTFS",
       "fixed": true,
-      "free_bytes": 253719564288,
+      "free_bytes": 256374927360,
       "label": null,
       "media_type": "nvme",
       "mount": "C:\\",
@@ -169,7 +169,7 @@
       "disk_model": "WD PC SN740 SDDPTQE-2T00",
       "filesystem": "NTFS",
       "fixed": true,
-      "free_bytes": 1505050099712,
+      "free_bytes": 1482720370688,
       "label": "SN740 2T",
       "media_type": "nvme",
       "mount": "<D>\\",

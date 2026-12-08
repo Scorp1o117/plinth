@@ -1,14 +1,12 @@
 ﻿driving setup.exe /D=<work>\tmp\install-0.1.0\app
 page 1: title [Plinth 安装] buttons [1:下一步(N) > | 2:取消(C)] checkboxes []
 press [下一步(N) >]
-page 2: title [Plinth 安装] buttons [3:< 上一步(P) | 1:下一步(N) > | 2:取消(C)] checkboxes [添加/重新安装组件=1 | 卸载 Plinth=0]
+page 2: title [Plinth 安装 ] buttons [3:< 上一步(P) | 1:下一步(N) > | 2:取消(C)] checkboxes [浏览(B)...=0 | 安装目录=0]
 press [下一步(N) >]
-page 3: title [Plinth 安装 ] buttons [3:< 上一步(P) | 1:下一步(N) > | 2:取消(C)] checkboxes [浏览(B)...=0 | 安装目录=0]
+page 3: title [Plinth 安装 ] buttons [3:< 上一步(P)(off) | 1:下一步(N) > | 2:取消(C)(off)] checkboxes [显示详情(D)=0]
 press [下一步(N) >]
-page 4: title [Plinth 安装 ] buttons [3:< 上一步(P)(off) | 1:下一步(N) > | 2:取消(C)(off)] checkboxes [显示详情(D)=0]
-press [下一步(N) >]
-page 5: title [Plinth 安装 ] buttons [3:< 上一步(P)(off) | 1:完成(F) | 2:取消(C)(off)] checkboxes [运行 Plinth(R)=1 | 创建桌面快捷方式=1]
+page 4: title [Plinth 安装 ] buttons [3:< 上一步(P)(off) | 1:完成(F) | 2:取消(C)(off)] checkboxes [运行 Plinth(R)=1 | 创建桌面快捷方式=1]
 clicked check box [运行 Plinth(R)] -> 0
-page 6: title [Plinth 安装 ] buttons [3:< 上一步(P)(off) | 1:完成(F) | 2:取消(C)(off)] checkboxes [运行 Plinth(R)=0 | 创建桌面快捷方式=1]
+page 5: title [Plinth 安装 ] buttons [3:< 上一步(P)(off) | 1:完成(F) | 2:取消(C)(off)] checkboxes [运行 Plinth(R)=0 | 创建桌面快捷方式=1]
 press [完成(F)]
-finished, 6 pages
+finished, 5 pages

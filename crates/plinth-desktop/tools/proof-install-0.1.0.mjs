@@ -4,8 +4,9 @@
 //   2. run the INSTALLED app with an empty profile and an empty library, and walk the whole first-run tutorial: hardware,
 //      import the Qwen3-0.6B file that is already on disk (a hard link, nothing downloaded), library location, prepare and start
 //      (the llama.cpp build already on disk is linked, not downloaded), chat in the app, chat through 127.0.0.1:17870;
-//   3. switch the language; 4. the engine cards: the Qwen4 card puts Basalt first on this RTX 50 PC, and Basalt shows 0.7.1 with the
-//      saved pack that needs a conversion, without starting an update or a conversion;
+//   3. switch the language; 4. the engine cards: the Qwen4 card puts PolyStrata first on this RTX 50 PC (Strata, then Basalt with its
+//      converted-pack warning), and Basalt shows 0.7.1 with the saved pack that needs a conversion, without starting an update or a
+//      conversion; the install's uninstall entry carries the website, and Help > Feedback lists it;
 //   5. token + silent update + uninstall GUI + reinstall GUI, settings, credential and PATH survive or are taken back.
 // Screenshots: screenshots/install-0.1.0/. Output: install-0.1.0-proof.txt there. The owner's installed 0.1.0 stays in place: this
 // proof installs into a throw-away folder, and the real install is put back (setup /S) after it.
@@ -103,6 +104,9 @@ check('installed: plinth.exe (the command line) is in the install folder next to
 check('installed: program, uninstaller and licenses are in the install folder', ['plinth-desktop.exe', 'uninstall.exe', 'licenses\\THIRD-PARTY-NOTICES.txt', 'licenses\\LICENSE.txt'].every((f) => files.includes(f)), files.slice(0, 8).join(', '));
 const reg = ps(`Get-ItemProperty ${uninstKey} | Select DisplayName,Publisher,DisplayVersion | ConvertTo-Json -Compress`);
 check('installed: Windows lists Plinth 0.1.0 by SC117 (per-user entry)', /"DisplayName":"Plinth"/.test(reg) && /"Publisher":"SC117"/.test(reg) && /"DisplayVersion":"0.1.0"/.test(reg), reg);
+// The bundle homepage reaches the uninstall entry (installer.nsi writes it): Apps & features shows the website as the help link.
+const urls = ps(`$k = Get-ItemProperty ${uninstKey}; [pscustomobject]@{ about = $k.URLInfoAbout; update = $k.URLUpdateInfo; help = $k.HelpLink } | ConvertTo-Json -Compress`);
+check('installed: the uninstall entry carries the website (URLInfoAbout, URLUpdateInfo and HelpLink)', /"about":"https:\/\/plinth\.sc117\.org\/"/.test(urls) && /"help":"https:\/\/plinth\.sc117\.org\/"/.test(urls) && /"update":"https:\/\/plinth\.sc117\.org\/"/.test(urls), urls);
 check('installed: Start menu shortcut and desktop shortcut exist', existsSync(startLnk) && existsSync(desktopLnk));
 check('installed: the setup is not Authenticode-signed (SmartScreen will warn), as the release notes say', ps(`(Get-AuthenticodeSignature '${win(setup)}').Status`) === 'NotSigned');
 
@@ -228,6 +232,19 @@ try {
   check('language: switching to English changes the whole window without a restart', st.ui_language === 'en' && st.ui_language_effective === 'en' && /Settings/.test(enText) && /Workspace|Models/.test(enText) && !/[\u4e00-\u9fff]/.test(enText.replace(/中文|简体中文/g, '')), `ui_language ${st.ui_language}, effective ${st.ui_language_effective}`);
   await page.evaluate(() => { document.getElementById('main').scrollTop = 0; });
   await shot('13-settings-en');
+  // ---- Help > Feedback: the Website row (the site is its own address; the button goes through the app's open-URL command)
+  await page.evaluate(() => { location.hash = '#/help/feedback'; });
+  await page.waitForTimeout(1500);
+  const fb = await page.evaluate(() => {
+    const b = document.querySelector('[data-link="website"]');
+    const li = b && b.closest('li');
+    return b ? { url: b.dataset.url, action: b.dataset.action, text: li ? li.innerText.replace(/\s+/g, ' ') : '', disabled: b.getAttribute('aria-disabled') } : null;
+  });
+  const finfo = await inv('feedback_info');
+  check('Help > Feedback: the Website row is there, points at https://plinth.sc117.org/ and uses the app open-URL action', !!fb && fb.url === 'https://plinth.sc117.org/' && fb.action === 'fb-open' && /Website/.test(fb.text || '') && fb.disabled === null && finfo?.links?.website === 'https://plinth.sc117.org/', JSON.stringify({ row: fb, backend: finfo?.links?.website }));
+  await shot('13d-feedback-website');
+  await page.evaluate(() => { location.hash = '#/settings'; });
+  await page.waitForTimeout(1200);
   // ---- the "plinth on the command line" card in Settings, and its PATH switch (user PATH only)
   await page.waitForSelector('[data-cli="path"]', { timeout: 15000 });
   const card = await page.evaluate(() => { const c = document.querySelector('#sec-cli'); return { text: c.innerText.replace(/\s+/g, ' '), checked: document.querySelector('[data-cli="path"]').checked }; });
@@ -276,8 +293,9 @@ await sleep(2000);
   check('CLI: with the app closed, status --json exits 3 and says running false', sx.code === 3 && sxj?.running === false, `exit ${sx.code}`);
 }
 
-// ---- 4. the engine cards: the shared order on this RTX 50 PC puts Basalt first (the Qwen4 card), and the Basalt update card shows
-// v0.6.2 installed against v0.7.1, with the state of the library's converted files (rc3 saw needs_conversion_requant with a v0.6.2
+// ---- 4. the engine cards: the shared order on this RTX 50 PC puts PolyStrata first for a plain Qwen4 GGUF (Strata, then Basalt with
+// its converted-pack warning, llama.cpp last), and the Basalt update card shows v0.6.2 installed against v0.7.1, with the state of
+// the library's converted files (rc3 saw needs_conversion_requant with a v0.6.2
 // pack; that pack is gone, so the same production code reports nothing_prepared here; either way nothing may be converted or updated).
 // Only the checks run: no update, conversion or download. The prepared folders are junctions to engines-test-library-prep
 // (Basalt v0.6.2), listed before and after.
@@ -330,13 +348,14 @@ try {
   const zh = await runCheck('zh-CN', '16-engine-card-zh');
   check('engine card (Chinese): the same state, worded in Chinese', ['needs_conversion_requant', 'nothing_prepared'].includes(zh.derived) && /[\u4e00-\u9fff]/.test(zh.derivedText), zh.derivedText.slice(0, 120));
   check('engine card: the check only looked: no Basalt update or conversion started', (await inv2('engine_update_status')).busy === false && (await inv2('instance_status')).instance.state !== 'running');
-  // The shared order is the one the model cards show: on this RTX 50 PC a Qwen4 card names Basalt first and llama.cpp as the fallback.
+  // The shared order is the one the model cards show: on this RTX 50 PC a Qwen4 card names PolyStrata first (the file is read in place),
+  // then Strata, then Basalt with the converted-pack warning, and llama.cpp as the fallback.
   let order = null;
   try {
     const [qc] = await inv2('hub_search', { req: { query: 'SC117/Qwen4-35B-A3B-abliterated-UD-GGUF', sort: 'trending' } });
     order = qc && { repo: qc.repo, engine_default: qc.engine_default, engines: qc.engines, order: (qc.engine_order || []).map((o) => ({ engine: o.engine, fallback: o.fallback, reason: o.reason })) };
   } catch (e) { check('engine order: the Qwen4 card was read', false, String(e).slice(0, 200)); }
-  check('engine order (RTX 50): the Qwen4 card names Basalt first and as its default, then PolyStrata, Strata, llama.cpp last', !!order && order.engine_default === 'basalt' && order.engines?.[0] === 'basalt' && (order.order || []).map((o) => o.engine).join(',') === 'basalt,polystrata,strata,llama_cpp' && order.order[0]?.reason?.code === 'engine_choice_basalt' && order.order.at(-1)?.fallback === true, JSON.stringify((order?.order || []).map((o) => o.engine)));
+  check('engine order (RTX 50): the Qwen4 card names PolyStrata first and as its default, then Strata, Basalt, llama.cpp last', !!order && order.engine_default === 'polystrata' && order.engines?.[0] === 'polystrata' && (order.order || []).map((o) => o.engine).join(',') === 'polystrata,strata,basalt,llama_cpp' && order.order[0]?.reason?.code === 'engine_choice_polystrata' && order.order[2]?.reason?.code === 'engine_choice_basalt_converted' && order.order.at(-1)?.fallback === true, JSON.stringify((order?.order || []).map((o) => [o.engine, o.reason?.code])));
   if (order) saveEv('engine-order.json', JSON.stringify(order, null, 2));
   if (order) {
     // the cards the person sees: the Qwen4 model card, then the Studio's engine cards for it, which list the shared order with reasons
@@ -353,8 +372,8 @@ try {
     await p2.evaluate(() => { location.hash = '#/workspace'; });
     await p2.waitForTimeout(3000);
     const rows = await p2.evaluate(() => [...document.querySelectorAll('.engine-list [data-action="select-engine"]')].map((b) => ({ eng: b.dataset.eng, text: b.innerText.replace(/\s+/g, ' ') })));
-    check('engine cards (Studio): the Qwen4 engine cards list Basalt first, then PolyStrata, Strata, with llama.cpp last', rows.map((r) => r.eng).join(',') === 'basalt,polystrata,strata,llama_cpp', JSON.stringify(rows.map((r) => r.eng)));
-    check('engine cards (Studio): the Basalt card says RTX 50 and is the one selected', /RTX 50/i.test(rows[0]?.text || '') || /Basalt/i.test(rows[0]?.text || ''), (rows[0]?.text || '').slice(0, 200));
+    check('engine cards (Studio): the Qwen4 engine cards list PolyStrata first, then Strata, Basalt, with llama.cpp last', rows.map((r) => r.eng).join(',') === 'polystrata,strata,basalt,llama_cpp', JSON.stringify(rows.map((r) => r.eng)));
+    check('engine cards (Studio): the PolyStrata card is the selected first one, and the Basalt card is still listed with the converted-pack warning', /PolyStrata/i.test(rows[0]?.text || '') && /convert|converted|pack/i.test(rows[2]?.text || ''), `${(rows[0]?.text || '').slice(0, 120)} | ${(rows[2]?.text || '').slice(0, 160)}`);
     await p2.locator('.engine-list').screenshot({ path: `${shots}/010-18-studio-engine-cards.png` });
   }
 } catch (e) { check('engine card proof ran to the end', false, String(e).slice(0, 300)); try { await app2.page.screenshot({ path: `${shots}/010-engine-failed.png` }); } catch { /* ignore */ } }

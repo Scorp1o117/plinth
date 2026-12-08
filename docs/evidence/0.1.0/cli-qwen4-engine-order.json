@@ -1,0 +1,139 @@
+{
+  "bat": null,
+  "command_line": null,
+  "derived": {
+    "already_written_bytes": 0,
+    "dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\derived\\polystrata\\tokenizer-0634ec31b07faf76",
+    "fingerprint": "0634ec31b07faf76aabd625efa401f7f3e72629a2f2158098fd110c83cda077c",
+    "free_bytes": 1481200779264,
+    "needs_bytes": 134217728,
+    "needs_exact": false,
+    "state": "missing",
+    "steps": [
+      "Read D:\\Workspace\\plinth\\models\\SC117\\Qwen4-35B-A3B-abliterated-UD-GGUF\\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf (24.7 GB) once to compute its SHA-256, so Plinth knows exactly which file this is before it converts anything. The result is remembered while the file's size and time stay the same.",
+      "Read D:\\Workspace\\plinth\\models\\SC117\\Qwen4-35B-A3B-abliterated-UD-GGUF\\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf (11.5 GB) once to compute its SHA-256, so Plinth knows exactly which file this is before it converts anything. The result is remembered while the file's size and time stay the same.",
+      "Extract the tokenizer from the first GGUF file (strata_tokenizer.py)"
+    ]
+  },
+  "dry_run": true,
+  "engine": "polystrata",
+  "engine_default": "polystrata",
+  "engine_explicit": false,
+  "engine_order": [
+    {
+      "engine": "polystrata",
+      "fallback": false,
+      "level": "works",
+      "name": "PolyStrata",
+      "reason": {
+        "code": "engine_choice_polystrata",
+        "params": {}
+      },
+      "recommended": true,
+      "tier": "blackwell",
+      "warnings": []
+    },
+    {
+      "engine": "strata",
+      "fallback": false,
+      "level": "works",
+      "name": "Strata",
+      "reason": {
+        "code": "engine_choice_strata",
+        "params": {}
+      },
+      "recommended": false,
+      "tier": "blackwell",
+      "warnings": []
+    },
+    {
+      "engine": "basalt",
+      "fallback": false,
+      "level": "limited",
+      "name": "Basalt",
+      "reason": {
+        "code": "engine_choice_basalt_converted",
+        "params": {}
+      },
+      "recommended": false,
+      "tier": "blackwell",
+      "warnings": []
+    },
+    {
+      "engine": "llama_cpp",
+      "fallback": true,
+      "level": "recommended",
+      "name": "llama.cpp",
+      "reason": {
+        "code": "engine_choice_fallback",
+        "params": {}
+      },
+      "recommended": false,
+      "tier": "fallback",
+      "warnings": []
+    }
+  ],
+  "estimate": {
+    "bytes": 134217728,
+    "exact": false
+  },
+  "explain": [],
+  "files": [],
+  "hardware": {
+    "gpu_read": true,
+    "gpus": [
+      {
+        "compute_capability": [
+          12,
+          0
+        ],
+        "driver_version": "621.47",
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "vendor": "nvidia",
+        "vram_free_mib": 13546,
+        "vram_total_mib": 16303
+      }
+    ],
+    "nvml_path": "C:\\Windows\\System32\\nvml.dll",
+    "preview": true,
+    "probed_by_a_real_start": [
+      "nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version,compute_cap --format=csv,noheader,nounits"
+    ],
+    "ram_free_bytes": 14084763648,
+    "ram_total_bytes": 33929129984,
+    "started_a_program": false,
+    "unknown": []
+  },
+  "import": null,
+  "inputs": {
+    "hashed": false,
+    "id": "3a34aa9bb1272a9a33f797017f80610722ed593e5302048c5e651109bb80da71"
+  },
+  "library_used": {
+    "path": "D:\\Workspace\\plinth\\tmp\\build3\\lib",
+    "source": "flag"
+  },
+  "model": {
+    "architecture": "qwen4exp",
+    "bytes": 36239364384,
+    "id": null,
+    "moe": true,
+    "name": "Qwen4-35B-A3B-abliterated-UD-Q4_K_XL",
+    "parts": 2,
+    "path": "D:\\Workspace\\plinth\\models\\SC117\\Qwen4-35B-A3B-abliterated-UD-GGUF\\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf"
+  },
+  "not_ready": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\derived\\polystrata\\tokenizer-0634ec31b07faf76 files still have to be made (about 0.1 GB, an estimate); a preview converts nothing. Run `plinth engine prepare` (it asks for a write cap), then start",
+  "notes": [],
+  "notices": [],
+  "preset": "balanced",
+  "ready": false,
+  "schema": 1,
+  "steps": [
+    "Read the GGUF files where they are stored; nothing is copied or moved.",
+    "Extract the tokenizer (about 14 MB, a few seconds) with the PolyStrata tokenizer converter into the library; your model files are only read.",
+    "Start PolyStrata 0.1.66 through the PolyStrata control server."
+  ],
+  "warnings": [],
+  "would_probe": [],
+  "writes_nothing": true
+}

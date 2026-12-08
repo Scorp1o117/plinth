@@ -1,0 +1,242 @@
+{
+  "engines": [
+    {
+      "derived": null,
+      "found": [
+        {
+          "backend": "cuda12",
+          "commit": null,
+          "components": {},
+          "engine": "llama_cpp",
+          "origin": "already in the Plinth library",
+          "root": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\llama_cpp\\b12971-cuda12",
+          "server_exe": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\llama_cpp\\b12971-cuda12\\llama-server.exe",
+          "size_bytes": 1450674748,
+          "version": "b12971"
+        }
+      ],
+      "id": "llama_cpp",
+      "installed": [
+        {
+          "bin_dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\llama_cpp\\b12971-cuda12",
+          "build": {
+            "backend": "cuda12",
+            "engine": "llama_cpp",
+            "version": "b12971"
+          },
+          "commit": "b9fcf77a4",
+          "components": {},
+          "mode": "hardlinked",
+          "root": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\llama_cpp\\b12971-cuda12",
+          "server_exe": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\llama_cpp\\b12971-cuda12\\llama-server.exe"
+        }
+      ],
+      "presets": [
+        {
+          "id": "balanced",
+          "label": "Balanced",
+          "summary": "A good everyday setting: a moderate conversation length and as much of the model as fits on your graphics card."
+        },
+        {
+          "id": "long_context",
+          "label": "Long context",
+          "summary": "Remembers much longer conversations and documents. Uses more memory, so less of the model fits on the graphics card."
+        },
+        {
+          "id": "low_vram",
+          "label": "Low video memory",
+          "summary": "Keeps video memory use small (about 6 GB) so games and other programs keep working. Slower, because more of the model stays in RAM."
+        }
+      ],
+      "recommended_build": {
+        "backend": "cuda13",
+        "engine": "llama_cpp",
+        "version": "b12971"
+      },
+      "support": {
+        "level": "recommended",
+        "reasons": [
+          "NVIDIA GeForce RTX 5070 Ti (compute capability 12.0) with driver 621.47 runs the CUDA 13 build.",
+          "llama.cpp runs most GGUF models. Pinned release: b12971."
+        ],
+        "warnings": []
+      }
+    },
+    {
+      "derived": "GGUF-derived files: missing (needs adopting or converting) (D:\\Workspace\\plinth\\tmp\\build3\\lib\\derived\\strata\\gguf-4829a3e8057536a0)",
+      "found": [],
+      "id": "strata",
+      "installed": [
+        {
+          "bin_dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\strata\\0.1.74-cuda13",
+          "build": {
+            "backend": "cuda13",
+            "engine": "strata",
+            "version": "0.1.74"
+          },
+          "commit": "4b13772d7b0a",
+          "components": {
+            "control_dir": "D:\\Workspace\\plinth\\engines-test-library-prep\\components\\strata-control-0.1.74.1",
+            "gguf_exe": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\strata\\0.1.74-cuda13\\strata.exe",
+            "python": "D:\\Workspace\\plinth\\engines-test-library-prep\\components\\strata-control-0.1.74.1\\python\\python.exe",
+            "release_json": "D:\\Workspace\\plinth\\engines-test-library-prep\\components\\strata-control-0.1.74.1\\BUNDLE.json"
+          },
+          "mode": "hardlinked",
+          "root": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\strata\\0.1.74-cuda13",
+          "server_exe": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\strata\\0.1.74-cuda13\\strata-q4-lite.exe"
+        }
+      ],
+      "presets": [
+        {
+          "id": "balanced",
+          "label": "Verified settings",
+          "summary": "The settings the engine was proven with on a 16 GB graphics card: a conversation length of about 1,500 tokens."
+        },
+        {
+          "id": "low_vram",
+          "label": "Shorter conversation",
+          "summary": "Same settings with a conversation length of 1,024 tokens, which needs a little less video memory."
+        }
+      ],
+      "recommended_build": {
+        "backend": "cuda13",
+        "engine": "strata",
+        "version": "0.1.74"
+      },
+      "support": {
+        "level": "works",
+        "reasons": [
+          "Strata has only been verified with one model: Qwen4-35B-A3B from SC117 (the Compact pack or the UD-Q4_K_XL GGUF files), on an NVIDIA RTX 5070 Ti with 16 GB video memory and 32 GB RAM. Any other model is tried as well; Plinth warns first and the engine decides.",
+          "Routes: the native Strata pack, or GGUF files converted by the Strata tools. The verified settings use about 14 GB of video memory and keep the rest of the model in RAM.",
+          "NVIDIA GeForce RTX 5070 Ti is NVIDIA CUDA 13, and Strata ships that Windows package.",
+          "NVIDIA driver 621.47 is new enough (needs 580.0 or later)."
+        ],
+        "warnings": []
+      }
+    },
+    {
+      "derived": "tokenizer folder: missing (needs adopting or converting) (D:\\Workspace\\plinth\\tmp\\build3\\lib\\derived\\polystrata\\tokenizer-8a58fdaf1adcfcb3)",
+      "found": [],
+      "id": "polystrata",
+      "installed": [
+        {
+          "bin_dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\polystrata\\0.1.66-cuda13",
+          "build": {
+            "backend": "cuda13",
+            "engine": "polystrata",
+            "version": "0.1.66"
+          },
+          "commit": "da0e075dee237a14",
+          "components": {
+            "control_dir": "D:\\Workspace\\plinth\\engines-test-library-prep\\components\\polystrata-control-df2c3ff3\\PolyStrata-df2c3ff3002cd8af4c914c7fe4ee21379a5210d3\\terminal",
+            "python": "D:\\Workspace\\plinth\\engines-test-library-prep\\components\\strata-control-0.1.74.1\\python\\python.exe"
+          },
+          "mode": "hardlinked",
+          "root": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\polystrata\\0.1.66-cuda13",
+          "server_exe": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\polystrata\\0.1.66-cuda13\\strata-poly.exe"
+        }
+      ],
+      "presets": [
+        {
+          "id": "balanced",
+          "label": "Verified settings",
+          "summary": "The settings the engine was proven with on a 16 GB graphics card: a conversation length of about 1,500 tokens."
+        },
+        {
+          "id": "low_vram",
+          "label": "Shorter conversation",
+          "summary": "Same settings with a conversation length of 1,024 tokens, which needs a little less video memory."
+        }
+      ],
+      "recommended_build": {
+        "backend": "cuda13",
+        "engine": "polystrata",
+        "version": "0.1.66"
+      },
+      "support": {
+        "level": "works",
+        "reasons": [
+          "PolyStrata has only been verified with one model: Qwen4-35B-A3B from SC117 (the UD-Q4_K_XL GGUF files, read directly), on an NVIDIA RTX 5070 Ti with 16 GB video memory and 32 GB RAM. Any other model is tried as well; Plinth warns first and the engine decides.",
+          "The verified run used about 12 GB of video memory and 30 GB of RAM (it keeps the expert weights in RAM).",
+          "NVIDIA GeForce RTX 5070 Ti is NVIDIA CUDA 13, and PolyStrata ships that Windows package.",
+          "NVIDIA driver 621.47 is new enough (needs 580.0 or later)."
+        ],
+        "warnings": []
+      }
+    },
+    {
+      "derived": ".basalt pack: missing (needs adopting or converting) (D:\\Workspace\\plinth\\tmp\\build3\\lib\\derived\\basalt\\pack-fc60b74cf019c6e9)",
+      "found": [],
+      "id": "basalt",
+      "installed": [
+        {
+          "bin_dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\basalt\\v0.6.2-cuda13\\src/bin",
+          "build": {
+            "backend": "cuda13",
+            "engine": "basalt",
+            "version": "v0.6.2"
+          },
+          "commit": "5772b8e84038064f86d54643faea5e9a91197cc3",
+          "components": {
+            "converter_dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\basalt\\v0.6.2-cuda13\\converter",
+            "python": "D:\\Workspace\\plinth\\engines-test-library-prep\\components\\strata-control-0.1.74.1\\python\\python.exe",
+            "runtime_dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\basalt\\v0.6.2-cuda13\\runtime"
+          },
+          "mode": "hardlinked",
+          "root": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\basalt\\v0.6.2-cuda13",
+          "server_exe": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\basalt\\v0.6.2-cuda13\\src/bin/basalt.exe"
+        }
+      ],
+      "presets": [
+        {
+          "id": "balanced",
+          "label": "Verified settings",
+          "summary": "The settings Basalt was proven with: a conversation length of 2,048 tokens."
+        },
+        {
+          "id": "low_vram",
+          "label": "Shorter conversation",
+          "summary": "Same settings with a conversation length of 1,024 tokens."
+        }
+      ],
+      "recommended_build": {
+        "backend": "cuda13",
+        "engine": "basalt",
+        "version": "v0.7.1"
+      },
+      "support": {
+        "level": "limited",
+        "reasons": [
+          "Basalt has only been verified with one model: Qwen4-35B-A3B from SC117 (the UD-Q4_K_XL GGUF files converted to a .basalt pack), on an NVIDIA RTX 5070 Ti with 16 GB video memory and 32 GB RAM. Any other model is tried as well; Plinth warns first and the engine decides.",
+          "The official release v0.7.1 loaded this model here from a pack of its own, which Plinth converts with steps of its own (the trunk adapter, the re-encoding of the down-expert tensors its MoE kernels do not read, and the MTP drafter); it refuses the pack v0.6.2 made. The build v0.6.2 (commit 5772b8e8) is the one the first checks used and stays installed.",
+          "The build was compiled only for RTX 50-series cards.",
+          "NVIDIA GeForce RTX 5070 Ti is NVIDIA CUDA 13, and Basalt ships that Windows package.",
+          "NVIDIA driver 621.47 is new enough (needs 580.0 or later)."
+        ],
+        "warnings": []
+      }
+    }
+  ],
+  "hardware": {
+    "gpus": [
+      {
+        "compute_capability": [
+          12,
+          0
+        ],
+        "driver_version": "621.47",
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "vendor": "nvidia",
+        "vram_free_mib": 13554,
+        "vram_total_mib": 16303
+      }
+    ],
+    "ram_free_bytes": 14092283904,
+    "ram_total_bytes": 33929129984
+  },
+  "library_used": {
+    "path": "D:\\Workspace\\plinth\\tmp\\build3\\lib",
+    "source": "flag"
+  },
+  "schema": 1
+}

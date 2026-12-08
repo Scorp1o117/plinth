@@ -1,19 +1,30 @@
-# Build record: Plinth 0.1.0 (final, built from `main` at `103f1b4`)
+# Build record: Plinth 0.1.0 (final, built from `main` at `bda4133`)
 
-The setup the 0.1.0 release ships, built from `main` at `103f1b4` with the updater key from `<work>\secrets`. Nothing was pushed, tagged, published or uploaded; the setup, the `.sig` and `latest.json` are kept in `<work>\release\0.1.0\` and are not in git. This is the second build of the same version: the first one (from `31affcf`) had two UI defects found by the hub-feature proof, and its setup is kept next to this one as `<work>\release\0.1.0\old-31affcf\`. What changed between the two builds is in "What changed since the first build" below.
+The setup the 0.1.0 release ships, built from `main` at `bda4133` with the updater key from `<work>\secrets`. Nothing was pushed, tagged, published or uploaded; the setup, the `.sig` and `latest.json` are kept in `<work>\release\0.1.0\` and are not in git. This is the third build of the same version: the first one (from `31affcf`) had two UI defects, the second (from `103f1b4`) fixed them, and both setups are kept next to this one as `<work>\release\0.1.0\old-31affcf\` and `old-103f1b4\`. What changed between the second and this build is in "What changed since the 103f1b4 build" below.
 
 ## Source
 
 | | |
 |---|---|
-| Branch | `Scorp1o117/release-0.1.0-build-2`, from `main` at `103f1b4981d5e9ad4827258c31b12580be632752` ("Evidence: the four proofs rerun on the merged motion", 2026-12-08 12:22:08 +08:00; the commit adds only proof logs and screenshots on top of the merged motion `a2cff8e`, so the code is `a2cff8e`) |
+| Branch | `Scorp1o117/release-0.1.0-build-3`, from `main` at `bda4133` ("Keep engine packages aligned with the detected GPU", GPT酱's round-24 fixes) plus `9c96626` ("Engines: keep Strata listed on an Intel Arc without a package", the one fix before this build) |
 | Working tree at build time | clean; `scripts/release-build.ps1` rewrites two files under `crates/plinth-desktop/gen/schemas/` (line endings only) and restores them, and the version was already 0.1.0, so `-Version 0.1.0` changed no source file; `git status` was clean again after the build |
-| Workspace tests | 1149 passed, 0 failed, 8 ignored on `a2cff8e` (the same code; `<work>\tmp\fulltest-r25.log`, 12:07 to 12:09 on 2026-12-08) |
-| Dev-build proofs at this source | `proof-hubfeatures` 90/90, `proof-motion` 35/35, `proof-monitor` 53/53, `proof-token` 25/25 (`103f1b4`) |
-| GPT酱's review | passed through round 23 on `main` (rounds 20 to 22 rebuilt the monitor's takeover, round 23 is her own fix on `5127d21`); no P1 or P2 is left |
+| Engine tests at this source | `cargo test -p plinth-engines`: **685 passed, 0 failed, 5 ignored** (lib, 13 suites, doc tests) on `9c96626` |
+| GPT酱's review | round 24 found 2 P1 and 2 P2, and she fixed them herself in `bda4133` (install and update pick the package matching the GPU, a Strata update keeps its backend, Windows GPU detection reads connected devices only, unknown cards lead with llama.cpp Vulkan, GGUF families only Basalt covers lead with llama.cpp); nothing is left open |
 | Toolchain | rustc 1.100.1 (20ddd0171 2026-11-25), cargo 1.100.1, node v24.22.1, npm 11.19.1, PowerShell 7.6.10, Windows 10.0.26300; `CARGO_BUILD_JOBS=4` |
-| `check-i18n` | ok, 1973 keys in both languages, 1267 used by name, 17 key prefixes, no CJK literal in 26 files |
-| `check-evidence` / `git diff --check` | ok, 171 files clean / clean |
+| `check-i18n` | ok, 1981 keys in both languages, 1269 used by name, 17 key prefixes, no CJK literal in 26 files |
+| `check-evidence` / `git diff --check` | ok, 172 files clean / clean |
+
+## The one code fix before the build (9c96626)
+
+`recommend::seats()` dropped every engine but llama.cpp on an Intel Arc that is not BMG-G31 (a B580, say), so Strata disappeared from the list instead of saying why, against the owner's rule that an engine is never hidden. The row is now llama.cpp and then Strata with `engine_choice_no_package` ("Strata has no Windows package for this card"), the same shape Pascal/Volta and the cards no specialist compiled for already had; the module text says so, and `recommend.rs` and `tests/engine_order.rs` expect `[llama_cpp, strata]` for a B580 plus the no-package reason code. Nothing else changed in this commit.
+
+## What changed since the `103f1b4` build
+
+- **`b85d44e`, Gemini酱's pre-release findings and the live site**: the verified Qwen4 file set accepts both UD-Q4_K_XL shard-1 digests (before and after the 2026-12-07 MTP re-upload) everywhere it was pinned; the release texts were corrected (remote access, v0.7.1, three steps, the old-MTP upgrade, the licence statement, the RTX 5070 Ti card); `docs/third-party-licenses.md`; `bundle.homepage` (the website reaches the installer's `URLInfoAbout`/`HelpLink`), a Website row in Help > Feedback, and the site in the README and the release notes.
+- **`027e170`, engine ranking and installs by card class and model family**: a hardware class (`hwclass.rs`: NVIDIA generation, AMD gfx family, Intel Arc or integrated, CPU) and a family table (`families.rs`: which engines document which `general.architecture`) decide the order instead of three fixed rows checked against nothing. On Blackwell a plain GGUF is **PolyStrata, Strata, Basalt (converted pack), llama.cpp**, and a native `.basalt` pack is **Basalt** alone. The invented VRAM floors are gone (memory is `fit`'s question); installs carry the packages each project really ships (Strata CUDA 13/12, HIP, SYCL; PolyStrata five HIP packages; pinned sizes and digests), and llama.cpp never sends an RTX 50 the CUDA 12.4 zip.
+- **`6571560`**: the desktop card, engine order, tests, fixtures and text follow the new ranking.
+- **`bda4133`, round 24**: the four fixes named in the table above, and Basalt runs on Plinth's own CUDA 13 runtime.
+- **`9c96626`**: the Intel Arc row above.
 
 ## Build
 
@@ -22,81 +33,59 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/release-build.ps1 -Version
   -SecretsDir <work>\secrets -Notes 'Plinth 0.1.0'
 ```
 
-Exit 0, **353 s** (354 s wall). Log: `docs/evidence/0.1.0/build-0.1.0.log` (scrubbed; 491 `Compiling` lines). The script builds `plinth-cli` → copies `target\release\plinth.exe` to `target\cli-stage\` → `tauri build --bundles nsis --config tauri.release.json` → `make-latest-json.mjs` with the public-key check. Every crate was rebuilt from scratch in this worktree (no `target\` before the run, so the 353 s are a cold build, not the warm one the first build measured). Free RAM before the build was 14.1 GB and no cargo, rustc, engine or converter process of another task was running (gate check in `<work>\tmp\gate.ps1`, `PLINTH_MAX_NEW_BYTES=5000000000`).
+Exit 0, **275 s** as the build reports it. Log: `docs/evidence/0.1.0/build-0.1.0.log` (scrubbed; 491 `Compiling` lines; the first line names this branch and `9c96626`). The script builds `plinth-cli` → copies `target\release\plinth.exe` to `target\cli-stage\` → `tauri build --bundles nsis --config tauri.release.json` → `make-latest-json.mjs` with the public-key check. The `target\` folder was warm from the previous build but the engines, CLI and desktop crates all recompiled. The build gate was open before it started (no cargo, rustc, engine or converter process of another task was running; `<work>\tmp\gate.ps1`), and `PLINTH_MAX_NEW_BYTES=5000000000`.
 
 ## Artifact
 
 | | |
 |---|---|
 | File | `Plinth_0.1.0_x64-setup.exe` (copy: `<work>\release\0.1.0\`) |
-| Size | **16,176,650 bytes** (15.43 MiB); the first build from `31affcf`: 16,148,497 bytes (+28,153 for rounds 20 to 23, the two proof fixes and the motion work); rc4: 15,324,569 |
-| SHA-256 | **`d0655b138f5c544461ab401a198a53a2bc326834d9223b182d38fb9f05e38604`** |
-| Updater signature | `Plinth_0.1.0_x64-setup.exe.sig`, 436 bytes, key id `C2D89A694B2AB48B`, trusted comment `timestamp:1796704629 file:Plinth_0.1.0_x64-setup.exe version:0.1.0` (copy: `docs/evidence/0.1.0/`) |
+| Size | **16,214,002 bytes** (15.46 MiB); the `103f1b4` build: 16,176,650 (+37,352 for the engine ranking, round 24, the Intel seat and the site); the `31affcf` build: 16,148,497 |
+| SHA-256 | **`b57768081691a0419dbd8595df877a7f8fdae912f8479969e92d910f85d02fda`** |
+| Updater signature | `Plinth_0.1.0_x64-setup.exe.sig`, 436 bytes, key id `C2D89A694B2AB48B`, trusted comment `timestamp:1796715640 file:Plinth_0.1.0_x64-setup.exe version:0.1.0` (copy: `docs/evidence/0.1.0/`) |
 | Authenticode | not signed (SmartScreen will warn) |
-| Manifest | `latest.json`, 705 bytes, version 0.1.0, `pub_date` 2026-12-08T04:37:09Z, URL `https://github.com/Scorp1o117/plinth/releases/download/v0.1.0/Plinth_0.1.0_x64-setup.exe` (copy: `docs/evidence/0.1.0/latest.json`) |
-| Installed files | `plinth-desktop.exe` 38,606,336 bytes, `plinth.exe` 19,933,184 bytes, `uninstall.exe` 189,452 bytes, `licenses\` (4 files) |
+| Manifest | `latest.json`, 705 bytes, version 0.1.0, `pub_date` 2026-12-08T07:40:40Z, URL `https://github.com/Scorp1o117/plinth/releases/download/v0.1.0/Plinth_0.1.0_x64-setup.exe` (copy: `docs/evidence/0.1.0/latest.json`) |
+| Installed files | `plinth-desktop.exe` 38,647,808 bytes, `plinth.exe` 19,971,072 bytes, `uninstall.exe` 189,452 bytes, `licenses\` (4 files) |
 | Built with | `TAURI_SIGNING_PRIVATE_KEY` and its password read from the key files in `<work>\secrets`; neither the key nor the password is printed, logged or in git |
 
-`latest.json` was generated and checked by `make-latest-json.mjs` during the build, then checked again with `tools/verify-updater-sig.mjs`: the signature and the trusted comment verify against the public key in `tauri.conf.json`, a flipped byte is rejected, and the signature embedded in `latest.json` is byte-identical to the `.sig`. The run printed:
+`latest.json` was generated and checked by `make-latest-json.mjs` during the build (its own run printed every PASS line in the log), then checked again with `tools/verify-updater-sig.mjs`: the signature and the trusted comment verify against the public key in `tauri.conf.json`, a flipped byte is rejected, and the signature embedded in `latest.json` is byte-identical to the `.sig` (`docs/evidence/0.1.0/latest-json-check.txt`).
 
-```
-public key id (tauri.conf.json): C2D89A694B2AB48B
-signature key id:                C2D89A694B2AB48B
-file signature verifies:          true
-trusted comment signature verifies: true
-one flipped byte is rejected:     true
-```
+## Install check on this PC (over the installed 0.1.0 from `103f1b4`, real profile)
 
-## Install check on this PC (over the installed 0.1.0 from `31affcf`, real profile)
+Silent `Plinth_0.1.0_x64-setup.exe /S` (exit 0, 1 s, the same path the app's updater uses). `%APPDATA%\Plinth` was not touched: its 116 files have the same paths, sizes, write times and SHA-256 before and after (snapshot hash `2b0e8326bca7398f…`), and it still holds no `settings.json` and no `desktop-ui.json` (the GUI has never run against the owner's profile). The Credential Manager entries `Plinth/secret/local_management_token` (43 bytes, sha256 `42a7df5099b2…`, written 2026-12-07T13:39:47+08:00) and `Plinth/secret/remote_revoke` (2 bytes, `5f9c4ab08cac…`, written 2026-12-08T07:14:27+08:00) kept their fingerprints, sizes and write times; the user PATH kept its 13 entries; the shortcuts and the install folder are the ones they were.
 
-Silent `Plinth_0.1.0_x64-setup.exe /S` (exit 0, 1 s, the same path the app's updater uses). `%APPDATA%\Plinth` was not touched: its 116 files have the same paths, sizes, write times and SHA-256 before and after (snapshot hash `2b0e8326bca7398f…`), and it still holds no `settings.json` and no `desktop-ui.json` (this PC has never run the GUI against the owner's profile). The Credential Manager entries `Plinth/secret/local_management_token` (43 bytes, sha256 `42a7df5099b2…`, written 2026-12-07T13:39:47+08:00) and `Plinth/secret/remote_revoke` (2 bytes, `5f9c4ab08cac…`, written 2026-12-08T07:14:27+08:00) kept their fingerprints, sizes and write times; the user PATH kept its 13 entries. Only the three program files changed, to the sizes above. Details: `docs/evidence/0.1.0/install-check.txt`.
-
-The install also put the Windows entry, the two shortcuts and `HKCU\Software\SC117\Plinth` back to `%LOCALAPPDATA%\Programs\Plinth`. They were still pointing at the throw-away folder the first build's installer proof ended in (`<work>\tmp\release-0.1.0\proof\install-0.1.0\app`), so that "installed 0.1.0" was first installed back into the per-user folder (same silent command) and then the new setup installed over it, which is the transition the evidence lists.
+Only three of the 21 compared lines differ: the two executables (to the sizes above) and the uninstall entry, which gained the website (`URLInfoAbout`, `URLUpdateInfo` and `HelpLink` are `https://plinth.sc117.org/` now; they were empty in the `103f1b4` build's entry). The uninstaller is rewritten with the same bytes and the same hash. Details: `docs/evidence/0.1.0/install-check.txt`.
 
 ## Proofs on the installed build
 
-All proofs ran against `%LOCALAPPDATA%\Programs\Plinth\plinth-desktop.exe` (the installed build from `103f1b4`), each with its own throw-away profile and library under `<work>\tmp\` — never the owner's profile or library, and never `<work>\models`, `<D>\Models` or the prototype folder. `PLINTH_MAX_NEW_BYTES=5000000000` for all of them, and the gate was checked before each one. `PLINTH_EXE` points the proof tools at the installed program; `proof-motion` and the others attach to it over the WebView2 debug port, the same way they attach to a dev build.
+The proofs ran against `%LOCALAPPDATA%\Programs\Plinth\plinth-desktop.exe` (this build), each with a throw-away profile and library under `<work>\tmp\` — never the owner's profile or library, and never `<work>\models` or `<D>\Models`. `PLINTH_MAX_NEW_BYTES=5000000000`, and the gate was checked before each one. Per the owner's rule only what changed since `103f1b4` was rerun.
 
 | Proof | Result | Time | Evidence |
 |---|---|---|---|
-| `tools/proof-install-0.1.0.mjs` | **72 of 72** | 304 s | `docs/evidence/0.1.0/install-proof.txt`, `screenshots/install-0.1.0/` (incl. `010-15/16` Basalt card, `010-17` Qwen4 card, `010-18` Studio engine cards) |
-| `tools/proof-token.mjs` | **25 of 25** | 18 s | `docs/evidence/0.1.0/proof-token.txt`, `screenshots/0.1.0/token/` |
-| `tools/proof-monitor.mjs` | **51 of 51** | 126 s | `docs/evidence/0.1.0/proof-monitor.txt`, `screenshots/0.1.0/monitor/` (46 pictures) |
-| `tools/proof-hubfeatures.mjs` | **90 of 90** | 215 s | `docs/evidence/0.1.0/proof-hubfeatures.txt`, `screenshots/0.1.0/hubfeatures/` |
-| `tools/proof-motion.mjs` | **35 of 35** | 172 s | `docs/evidence/0.1.0/proof-motion.txt`, `docs/evidence/0.1.0/motion-report.json`, `screenshots/0.1.0/motion/` (26 sheets) |
+| `tools/proof-install-0.1.0.mjs` | **74 of 74** | 208 s | `docs/evidence/0.1.0/install-proof.txt`, `screenshots/install-0.1.0/` |
+| `tools/proof-hubfeatures.mjs` | **90 of 90** | 252 s | `docs/evidence/0.1.0/proof-hubfeatures.txt`, `screenshots/0.1.0/hubfeatures/` |
+| `tools/proof-token.mjs` | not rerun | — | unchanged since `103f1b4`; `docs/evidence/0.1.0/proof-token.txt` is the `103f1b4` run |
+| `tools/proof-monitor.mjs` | not rerun | — | unchanged since `103f1b4`; `docs/evidence/0.1.0/proof-monitor.txt` and `screenshots/0.1.0/monitor/` are the `103f1b4` run |
+| `tools/proof-motion.mjs` | not rerun | — | unchanged since `103f1b4`; `docs/evidence/0.1.0/proof-motion.txt` and `screenshots/0.1.0/motion/` are the `103f1b4` run |
 
-- **Install proof** (`proof-install-0.1.0.mjs`, the rc4 walk plus the 0.1.0 steps): the setup's own GUI, the first-run tutorial (Qwen3-0.6B imported from disk by hard link, llama.cpp build linked, chat in the app and through `127.0.0.1:17870`), language switch, token, the CLI from the installed folder (`--help`, `hw --json`, `status --json` seeing the app's gateway, `status --json` exit 3 with the app closed, `stop` refused with the `--model-only` hint, `stop --model-only` unloading the app's model, `serve` unable to take the app's port, `models list` using the app's library and saying so), the Settings "Command line" card and the PATH switch (off → on → off byte for byte, kept over a silent `/UPDATE`, removed by the uninstaller), the GUI uninstall (program, shortcuts, Windows entry, PATH entry; settings, library and Credential Manager entry stay) and the GUI reinstall (settings, language, token and library back; tutorial does not open again). The chat is the "one chat with a small model": `用一句话介绍你自己` answered in the app, and `Reply with the single word: pong` answered `pong` over `127.0.0.1:17870`.
-- **Engine card on this RTX 50 PC** (`010-15/16`): Basalt shows **Installed v0.6.2 · Latest v0.7.1** (Plinth's pinned checksum) and the library's converted-file state. rc3 showed `needs conversion (requantize)` for the v0.6.2 pack in `engines-test-library-prep\derived\basalt`; that ~38 GB pack was removed after rc3, so the same code reports `nothing_prepared` here ("Nothing was converted for the installed build, so nothing can stop working"). Both are correct states; the requantize figures (Q6_K → Q8_0, 24 tensors, 45.2 GB, about 10 min) stay covered by the engine tests and the rc3 proof. Nothing was updated or converted: no converter, python or Basalt process appeared and the prepared folders (paths, sizes, write times) were unchanged.
-- **Engine order** (`010-17/18`, `docs/evidence/0.1.0/engine-order.json`): the Qwen4 card's shared order is `basalt, polystrata, strata, llama_cpp` with `engine_default: basalt` and the reason `engine_choice_basalt` ("RTX 50: Basalt's NVFP4 kernels are built for this card"), llama.cpp last as the fallback; the Studio engine cards list the same order in the same reason words, Basalt first and selected.
-- **GitHub and the engine card:** the recorded run passed the owner's own `GITHUB_TOKEN` in the proof process (the token from `gh`, never printed, never written to any file) so the card could read the pinned release without GitHub's unauthenticated limit; the app sends a token only to `api.github.com`.
-- **Monitor proof**: 51 checks rather than the 53 of the dev-build run, because the two firewall-confirm checks only run when the port has no firewall rule yet and this PC already has one for the installed program (the proof says so: "firewall rule already exists or not checkable; the button is not shown: true"). 51 of 51 passed, including the sample-rate budget with the motion number tweens counted apart (`21 mutation batches, 30 value-tween batches in 20 s`), the minimised-window pause, remote access on and off without a restart, the history table and the CSV export.
-- **Hub-feature proof**: 90 of 90, including the four auto-load-origin checks and the six save-bar checks that failed on the first build (see below).
-- **Motion proof**: 35 of 35 against the installed program: 12 interactions in both themes at 0.1× playback (rail indicator, screen switch, button press, switch, dialog open/close, toast, accordion, progress retarget, model badge, monitor update) plus the website hero, a section reveal and the reduced-motion paths. It attached to the installed release build over the WebView2 debug port without changes. The contact sheets are in `screenshots/0.1.0/motion/`; `screenshots/motion/` and `site/screenshots/motion/` keep the sheets committed with the motion change (`103f1b4`), which come from the same code.
-
-## The two defects of the first build are fixed
-
-`tools/proof-hubfeatures.mjs` passed 78 of 90 on the first build (`31affcf`) and passes **90 of 90** here:
-
-1. **Auto-load origin (4 checks)**: after a request auto-loads a model, the workspace and monitor now show `origin: auto` and the "自动加载" badge, and a second request for another allowed model gets its 409 without leaving the first model stuck in `starting`/external. Fixed by `bb4a5c3`: the Host announces the model it publishes (a publish watch), so the monitor no longer has to ask `Host::running()` at the one moment it may still be empty. The proof: "the UI knows it was an auto-load (origin auto)", "workspace shows the 自动加载 badge", "monitor shows the 自动加载 badge".
-2. **Tuning page save bar (6 checks, two window sizes, two themes)**: the last row, "同时处理的请求数", is no longer cut by the save bar. The same commit stops a closed `details` from laying its content out under the save bar. The proof: `partial: []` and `under: []` at 1280×800 and 1280×720 in both themes.
-
-## What changed since the first build (`31affcf` → `103f1b4`)
-
-- **The two proof defects above** (`be31aba` / `bb4a5c3`).
-- **The monitor's takeover, rebuilt in review rounds 20 to 22** (`241b1a5`, `4e072e7`, `22a8ff9`): every monitor write is one check-and-set under the page lock; a model the monitor took over ends with its Host publish generation, and a sync paused in the memory read never overwrites a newer UI state; the takeover rests on three invariants (page owner, engine instance id on the metrics events, the last end reason kept in the publish), and a start or stop begun during the memory read wins.
-- **Round 23** (`9143e92`): a finished UI error, or a UI run that ended outside the Host, is reconciled with the Host's current publish instead of leaving the page on a stale state.
-- **Motion, in the app and on the site** (`ecc3d7e`, `a2cff8e`): one motion-token scale in `design/tokens/tokens.json` (five durations from 90 ms to 640 ms, decelerate/accelerate/on-screen easings, three sampled springs, distances, a stagger); `js/motion.js` with FLIP for the rail indicator and keyed lists, screen entrances from the side of travel, the segmented-control pill, dialogs that leave the way they came in, gravity toasts, a monotone number tween and a badge crossfade; the site's hero entrance, section reveal and button press. `docs/motion-audit.md`, `scripts/check-motion.mjs` and `tools/proof-motion.mjs` came with it. Nothing in the engine, download or conversion paths changed.
-- **The evidence commit** `103f1b4` (proof logs and screenshots only).
-
-## The owner's profile and Credential Manager
-
-Nothing on this PC's real profile was written by this build: `%APPDATA%\Plinth` is byte for byte what it was (116 files, no settings files), the two real Credential Manager entries are unchanged (fingerprint, size, write time), the user PATH is unchanged, and the proofs only used throw-away profiles and libraries under `<work>\tmp\`. The install proof's GUI uninstall/reinstall ran in its own folder with a `Plinth/test-010-install` credential prefix, which it deleted again, and its PATH switch returned the user PATH to the exact value and registry type it had.
+- **Install proof** (`proof-install-0.1.0.mjs`, the rc4 walk plus the 0.1.0 steps, now 74 checks): the setup's own GUI, the first-run tutorial (Qwen3-0.6B imported from disk by hard link, llama.cpp build linked, chat in the app and through `127.0.0.1:17870`), language switch, token, the CLI from the installed folder, the Settings "Command line" card and PATH switch, the GUI uninstall and reinstall. Two checks are new in this build:
+  - **the uninstall entry carries the website**: `URLInfoAbout`, `URLUpdateInfo` and `HelpLink` are `https://plinth.sc117.org/` in the throw-away install's Windows entry (read from the registry, the GUI was not started for this);
+  - **Help > Feedback lists the Website**: the row is rendered with `data-link="website"`, its button is `data-action="fb-open"` (the app's `open_url` path, no new permission) with `data-url="https://plinth.sc117.org/"`, and the backend's `feedback_info.links.website` is the same address (the page was read from the DOM, no browser was opened).
+- **The engine order in the install proof was updated** from the `103f1b4` expectation to the new ranking: the Qwen4 card's shared order is now `polystrata, strata, basalt, llama_cpp` with `engine_default: polystrata`, the first reason `engine_choice_polystrata`, Basalt's reason `engine_choice_basalt_converted`, and llama.cpp last as the fallback; the Studio engine cards must list the same order, with the PolyStrata card first and the Basalt card still listed with its converted-pack text ("It converts the model once into a pack of about 37 GB, and only after you agree"). That is the only expectation in the install proof that changed shape; the rest are as they were.
+- **Engine card on this RTX 50 PC** (`010-15/16`): Basalt shows **Installed v0.6.2 · Latest v0.7.1** (Plinth's pinned checksum) and `nothing_prepared` for the library's converted files, as on the `103f1b4` build; nothing was updated or converted, and no converter, python or Basalt process appeared.
+- **Hub-feature proof, unchanged**: `proof-hubfeatures.mjs` encodes no engine-order expectation (it starts every model with an explicit `engine: 'llama_cpp'` and reads the estimate, history and monitor text), so there was nothing in it to update to the new order; it passed 90 of 90 on the installed build without a single change. The order is covered by the install proof's three checks above and by the CLI below instead.
+- **CLI on the installed build** (throw-away profile and library, the four builds of the test libraries linked into that library):
+  - `plinth engine list --json` lists llama.cpp b12971, Strata 0.1.74, PolyStrata 0.1.66 and Basalt v0.6.2 with Basalt v0.7.1 recommended (`docs/evidence/0.1.0/cli-engines.json`);
+  - `plinth run --dry-run --json` on the real UD-Q4_K_XL pair (`qwen4exp`, 36.2 GB, 2 parts) prints `engine_default: polystrata` and `engine_order` = PolyStrata (`engine_choice_polystrata`, recommended), Strata (`engine_choice_strata`), Basalt (`engine_choice_basalt_converted`, level *limited*), llama.cpp (`engine_choice_fallback`, fallback); it is a preview, so `not_ready` names PolyStrata's tokenizer folder (about 0.1 GB) that a start would make first (`docs/evidence/0.1.0/cli-qwen4-engine-order.json`).
+  - The same preview for the small model refuses with "no llama.cpp build available": the only llama.cpp build on this PC is the CUDA 12.4 test build (b12971-cuda12), and the new ranking does not offer a CUDA 12.4 build to an RTX 50 (ggml has no `sm_120` below CUDA 12.8). That is the intended rule, not a regression; the app started that build for the tutorial because the tutorial links it explicitly, and the chat worked.
+- **One chat with a small model**: Qwen3-0.6B on llama.cpp — the engine the order picks for it (the family table has no specialist for `qwen3`, so llama.cpp alone) — answered in the app's tutorial chat and again through `127.0.0.1:17870/v1/chat/completions` with `pong` (both in `install-proof.txt`).
 
 ## What is not covered
 
 - No Authenticode signature; SmartScreen warns.
 - The setup is not published; `latest.json` points at a tag and asset that do not exist yet. The repository `Scorp1o117/plinth` is still not created.
-- The real self-update from an older installed version was proven earlier on rc.4 → rc.5 (a test release); this final setup was not itself delivered through the updater.
-- One PC, zh-CN Windows, one RTX 5070 Ti 16 GB (RTX 50 series) card; the installer's English pages were not driven on an English Windows.
-- The two firewall-confirm checks of the monitor proof did not run because this PC already has a firewall rule for the port (covered earlier by the rc3 and dev-build runs).
-- The monitor proof's 51, not 53, is that same conditional, not a skipped failure: every check the run reached passed.
+- The real self-update from an older installed version was proven earlier on rc.4 → rc.5 (a test release); this setup was not itself delivered through the updater.
+- One PC, zh-CN Windows, one RTX 5070 Ti 16 GB card; the installer's English pages were not driven on an English Windows.
+- The token, monitor and motion proofs were not rerun (nothing in those areas changed since `103f1b4`); their evidence here is that build's run.
+- The AMD, Intel, Pascal and unknown-card rows of the new ranking are covered by the engine tests and the desktop test, not by a run on such a card: this PC has an RTX 5070 Ti.
+- One wording is still wrong and is fixed in the next build, not this one: `msg.engine_note_polystrata` in the app says PolyStrata "needs about 12 GB of free RAM to start", while the code treats the 12 GB as a note and never refuses (the release notes, the site and `msg.ram_floor` were corrected in `b85d44e`; this engine-note string was missed). The text is embedded in the installer, so it was left for a rebuild rather than changed after the build.

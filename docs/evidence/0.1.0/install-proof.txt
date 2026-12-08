@@ -1,10 +1,11 @@
 PASS  before: the test profile and the test library are empty
-PASS  before: the throw-away install folder is empty again (the owner's own install is put back with setup /S after the proof)  {"DisplayVersion":"0.1.0"}
-PASS  setup GUI: driven through its pages with UI Automation, finished by itself  exit 0, 6 pages
+PASS  before: the throw-away install folder is empty again (the owner's own install is put back with setup /S after the proof)  no entry while this proof runs
+PASS  setup GUI: driven through its pages with UI Automation, finished by itself  exit 0, 5 pages
 PASS  setup GUI: the "run Plinth" box on the finish page was cleared, the desktop-shortcut box left on  clicked check box [运行 Plinth(R)] -> 0
-PASS  installed: plinth.exe (the command line) is in the install folder next to the app, and is a real program  19933184 bytes
+PASS  installed: plinth.exe (the command line) is in the install folder next to the app, and is a real program  19971072 bytes
 PASS  installed: program, uninstaller and licenses are in the install folder  licenses, licenses\LICENSE.txt, licenses\NOTICE.txt, licenses\THIRD-PARTY-NOTICES.txt, plinth-desktop.exe, plinth.exe, uninstall.exe
 PASS  installed: Windows lists Plinth 0.1.0 by SC117 (per-user entry)  {"DisplayName":"Plinth","Publisher":"SC117","DisplayVersion":"0.1.0"}
+PASS  installed: the uninstall entry carries the website (URLInfoAbout, URLUpdateInfo and HelpLink)  {"about":"https://plinth.sc117.org/","update":"https://plinth.sc117.org/","help":"https://plinth.sc117.org/"}
 PASS  installed: Start menu shortcut and desktop shortcut exist
 PASS  installed: the setup is not Authenticode-signed (SmartScreen will warn), as the release notes say
 PASS  the profile folder has no settings.json before the first start
@@ -16,13 +17,13 @@ PASS  import: it is a hard link of the file on disk (same file, no new bytes)  6
 PASS  location: the library stays in the test folder  <work>\tmp\install-0.1.0\lib
 PASS  prepare: llama.cpp is in the new library from the build already on disk (nothing downloaded)  b12971-cuda13
 PASS  start: the model runs on the installed app  running Qwen3-0.6B-Q8_0.gguf
-PASS  chat in the app: the model answered  你 用一句话介绍你自己 || main 好的，我现在需要处理用户的问题，用一句话介绍自己。首先，我要理解用户的需求。用户可能希望有一个简洁明了的自我介绍，用于某种场合，比如求职、社交或者自我介绍。可能用户不太清楚我的具体功能，或者想快速了解我的能力。 接下来，我要考虑如何用一句话既全面又准确地表达自己。我需要涵盖主要特点，比如我的角色、能力、技术栈，以及是否有特定的用途。同时，要确保语言简洁，避免
+PASS  chat in the app: the model answered  你 用一句话介绍你自己 || main 好的，用户让我用一句话介绍自己。首先，我需要确定用户的需求是什么。可能他们希望快速了解我的功能或特点，或者只是测试我的回应能力。接下来，我得考虑用户可能的深层需求，比如是否在寻找帮助，或者只是测试我的反应。 然后，我要确保这句话既简洁又全面。应该涵盖我的主要功能和特点，比如快速回答问题、提供帮助、处理多种需求等。同时，避免使用复杂的术语，保持口语化，让回答自
 PASS  chat through 127.0.0.1:17870 works (OpenAI-style request from outside the app)  HTTP 200, reply "pong"
 PASS  the gateway lists the model at /v1/models  ["Qwen3-0.6B-Q8_0"]
 PASS  CLI (installed plinth.exe): --help exits 0 and lists the commands  exit 0, 56 lines
 PASS  CLI: hw --json exits 0 and prints JSON about this PC  cpu,cuda_driver_version,gpus,memory,notes,os
-PASS  CLI: status --json (no --url) sees the gateway of the desktop app: running true, port 17870, model ready  exit 0, {"running":true,"url":"http://127.0.0.1:17870","model":"ready","pid":40912}
-PASS  CLI: the pid in status is the desktop app (one gateway, run by the app)  40912
+PASS  CLI: status --json (no --url) sees the gateway of the desktop app: running true, port 17870, model ready  exit 0, {"running":true,"url":"http://127.0.0.1:17870","model":"ready","pid":40540}
+PASS  CLI: the pid in status is the desktop app (one gateway, run by the app)  40540
 PASS  CLI: "plinth stop" does not close the desktop app: it is refused, with the --model-only hint  exit 1, {"error":{"code":"stop_failed","message":"the gateway at http://127.0.0.1:17870 belongs to the Plinth desktop app, which the command line does not close. Use `p
 PASS  CLI: the app and its model are still running after the refused stop
 PASS  CLI: "plinth serve" with no flags aims at the app's own gateway address (127.0.0.1:17870) and cannot take it while the app runs (the address is taken), and the app is not disturbed  exit 1, {"error":{"code":"gateway_failed","message":"gateway: cannot listen on 127.0.0.1:17870: 通常每个套接字地址(协议/网络地址/端口)只允许使用一次。 (os error 10048) (is another program using this port?)","params":{"detail":"cannot
@@ -32,7 +33,8 @@ PASS  Settings card data: cli_info gives the installed plinth.exe path and says 
 PASS  PATH switch is off after a fresh install: the user PATH is exactly as before the proof, and nothing is recorded
 PASS  tutorial: finished, the workspace opens and the tutorial does not come back  {"choices":{"model":{"engine":"llama_cpp","file":"Qwen3-0.6B-Q8_0.gguf","repo":"local/main"}},"done":true,"skipped":false,"step":0}
 PASS  language: switching to English changes the whole window without a restart  ui_language en, effective en
-PASS  Settings (English): the command-line card shows where plinth.exe is, a copy button and the PATH switch, switch off  Command line plinth.exe is installed next to this app. Scripts and AI agents use it to run models with the same settings and the same model library as the app. Program <work>\tmp\install-0.1.0\app\pli
+PASS  Help > Feedback: the Website row is there, points at https://plinth.sc117.org/ and uses the app open-URL action  {"row":{"url":"https://plinth.sc117.org/","action":"fb-open","text":"Website What Plinth does, the download and the update notes · https://plinth.sc117.org/ Open","disabled":null},"backend":"https://plinth.sc117.org/"}
+PASS  Settings (English): the command-line card shows where plinth.exe is, a copy button and the PATH switch, switch off  Command line plinth.exe is installed next to this app. Scripts and AI agents use it to run models with the same settings and the same model library as the app. Program <work>\tmp\install-
 PASS  PATH switch ON: the install folder is added to the user PATH only (HKCU), the old entries are kept, the registry type is kept  kind String, 13 -> 14 entries
 PASS  PATH switch ON: Plinth records that it added the entry (so the uninstaller can take it back)
 PASS  PATH switch ON: a new shell finds "plinth.exe" by name now
@@ -48,9 +50,9 @@ PASS  engine card (English): the converted files and what an update would mean a
 PASS  engine card (backend answer): installed v0.6.2, latest v0.7.1, the converted-file state of the library, and the update offered  {"installed":"v0.6.2","latest":"v0.7.1","trust":"pinned","status":"nothing_prepared","bytes":null,"minutes":null,"can_update":true}
 PASS  engine card (Chinese): the same state, worded in Chinese  已安装的版本还没有转换过任何文件，所以不会有文件失效
 PASS  engine card: the check only looked: no Basalt update or conversion started
-PASS  engine order (RTX 50): the Qwen4 card names Basalt first and as its default, then PolyStrata, Strata, llama.cpp last  ["basalt","polystrata","strata","llama_cpp"]
-PASS  engine cards (Studio): the Qwen4 engine cards list Basalt first, then PolyStrata, Strata, with llama.cpp last  ["basalt","polystrata","strata","llama_cpp"]
-PASS  engine cards (Studio): the Basalt card says RTX 50 and is the one selected  Basalt Specialist engine. It converts the model once into a pack of about 37 GB, and only after you agree. Verified with Qwen4-35B-A3B only. RTX 50: Basalt's NVFP4 kernels are built for this card. Run
+PASS  engine order (RTX 50): the Qwen4 card names PolyStrata first and as its default, then Strata, Basalt, llama.cpp last  [["polystrata","engine_choice_polystrata"],["strata","engine_choice_strata"],["basalt","engine_choice_basalt_converted"],["llama_cpp","engine_choice_fallback"]]
+PASS  engine cards (Studio): the Qwen4 engine cards list PolyStrata first, then Strata, Basalt, with llama.cpp last  ["polystrata","strata","basalt","llama_cpp"]
+PASS  engine cards (Studio): the PolyStrata card is the selected first one, and the Basalt card is still listed with the converted-pack warning  PolyStrata Specialist engine. It reads the GGUF file directly, needs about 12 GB of free RAM to start, and only needs th | Basalt Specialist engine. It converts the model once into a pack of about 37 GB, and only after you agree. Verified with Qwen4-35B-A3B only. Basalt: converts th
 PASS  engine card: the prepared Basalt folders (engines, derived) are unchanged after the check
 PASS  engine card: no converter, python or basalt process was started  0 before, 0 after
 PASS  before uninstall: token saved (token_set true) in the credential entry, language en, library folder set  token_set true, credential entry true, en
@@ -71,4 +73,4 @@ PASS  after reinstall: the first-run tutorial does not open again
 PASS  after reinstall: the library still lists the model
 PASS  clean-up: the throw-away credential entry is deleted again
 
-72/72 checks passed
+74/74 checks passed
