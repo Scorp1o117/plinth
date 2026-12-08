@@ -379,9 +379,10 @@ mod tests {
         assert_eq!(listed[0]["files"][0]["name"], "Qwen3-0.6B-Q4_K_M.gguf");
         assert_eq!(listed[0]["files"][0]["size_bytes"], 4096);
 
-        // The model is the file in the source folder; nothing was copied into the library.
+        // The model is the file in the source folder; nothing was copied into the library. The import records the
+        // canonical path, so compare the file, not the spelling a temp folder may be reached through (short 8.3 name).
         let found = find_model_path(&library, "local/Qwen3-0.6B-Q4_K_M", "Qwen3-0.6B-Q4_K_M.gguf").unwrap();
-        assert_eq!(found, src.join("Qwen3-0.6B-Q4_K_M.gguf"));
+        assert_eq!(std::fs::canonicalize(&found).unwrap(), std::fs::canonicalize(src.join("Qwen3-0.6B-Q4_K_M.gguf")).unwrap());
         assert_eq!(found, find_model_path(&library, "local/Qwen3-0.6B-Q4_K_M", "").unwrap(), "picked by name alone too");
         assert_eq!(import_with_file(&library, "Qwen3-0.6B-Q4_K_M.gguf").as_deref(), Some("local/Qwen3-0.6B-Q4_K_M"));
         assert_eq!(matching_import(&library, &[("Qwen3-0.6B-Q4_K_M.gguf".to_string(), 4096, None)]).as_deref(), Some("local/Qwen3-0.6B-Q4_K_M"));
