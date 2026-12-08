@@ -165,7 +165,10 @@ pub fn import_build(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &
         sink.event(ProgressEvent { task: task.clone(), done_bytes: i as u64 + 1, total_bytes: Some(total), message: None });
     }
     write_engine_json(&dest, meta, InstallMode::Hardlinked, false)?;
-    installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: meta.build.engine.label().into() })
+    let built = installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: meta.build.engine.label().into() })?;
+    // what the imported build can do, found out and recorded in the library's copy of the folder (a failure here never fails the import)
+    let _ = crate::caps::record_build(lib, &built);
+    Ok(built)
 }
 
 /// Writes `engine.json` into `dir` (which must already hold the build files). Used by the

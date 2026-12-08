@@ -315,6 +315,8 @@ impl Updater {
         if cancelled() {
             return Err(UpdateError::Cancelled);
         }
+        // What the new build can do, recorded beside the start-up test, before the switch (a failure here never fails the update).
+        let _ = crate::caps::record_build(&self.lib, &build);
         // Start-up test, from the new folder.
         let model = opts
             .smoke_model

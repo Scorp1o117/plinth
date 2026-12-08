@@ -1,0 +1,960 @@
+//! The capability core (`plinth_engines::caps`) against a stand-in engine (`examples/fake_strata.rs`, built by `cargo test`) and a small
+//! control tree written into a temporary folder. The control self-test needs a real Python (`PLINTH_TEST_PYTHON`, else `python` or `py` on
+//! the PATH; with none those tests say so and pass). No model is read, no engine is started, nothing leaves the machine.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+use plinth_engines::caps::probe::{self, Runner, StartupKind};
+use plinth_engines::caps::record::{self, RECORD_FILE};
+use plinth_engines::caps::verified::{Entry, Table};
+use plinth_engines::caps::{self, Cap, Evidence, Mode, Tri};
+use plinth_engines::{engine_build, EngineId, InstalledBuild, Library};
+
+fn example(name: &str) -> PathBuf {
+    let me = std::env::current_exe().unwrap();
+    for a in me.ancestors().skip(1) {
+        let p = a.join("examples").join(name);
+        if p.is_file() {
+            return p;
+        }
+    }
+    panic!("{name} was not found above {}: run `cargo test -p plinth-engines` (it builds the examples)", me.display());
+}
+
+fn python() -> Option<PathBuf> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(p) = std::env::var("PLINTH_TEST_PYTHON") {
+        candidates.push(p);
+    }
+    candidates.extend(["python".to_string(), "py".to_string()]);
+    plinth_runtime::dialogs::no_system_error_dialogs();
+    candidates.into_iter().find(|c| Command::new(c).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)).map(PathBuf::from)
+}
+
+/// A library with one Strata build whose `strata-q4-lite.exe` is the stand-in, and a model file next to it.
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    lib: Library,
+    dir: PathBuf,
+    exe: PathBuf,
+    model: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with_components(serde_json::json!({}))
+    }
+
+    fn with_components(components: serde_json::Value) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::new(tmp.path().join("lib"));
+        let dir = lib.root().join("engines").join("strata").join("0.1.77-cuda13");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("strata-q4-lite.exe");
+        std::fs::copy(example("fake_strata.exe"), &exe).unwrap();
+        std::fs::write(
+            dir.join("engine.json"),
+            serde_json::json!({
+                "engine": "strata", "version": "0.1.77", "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-q4-lite.exe",
+                "bin_dir": "", "components": components, "imported_from": null, "created_at": "2026-12-08T00:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let model = tmp.path().join("models").join("Qwen4-Test.strata");
+        std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+        Self { _tmp: tmp, lib, dir, exe, model }
+    }
+
+    fn says(&self, first_line: &str) {
+        std::fs::write(&self.model, format!("{first_line}\nthe rest of a model file is never read\n")).unwrap();
+    }
+
+    fn build(&self) -> InstalledBuild {
+        engine_build::installed_from(&self.dir).expect("the fixture build")
+    }
+
+    /// How many times the stand-in was started by `--info <model>`.
+    fn info_calls(&self) -> usize {
+        let mut p = self.model.clone().into_os_string();
+        p.push(".calls");
+        std::fs::read_to_string(PathBuf::from(p)).map(|t| t.lines().count()).unwrap_or(0)
+    }
+
+    /// What the stand-in answers to `--features` (a `features ...` line, `old`, `silent` or `hang`); without this it exits 1.
+    fn features(&self, answer: &str) {
+        std::fs::write(self.exe.with_file_name("fake_strata.features"), format!("{answer}\n")).unwrap();
+    }
+
+    /// How many times the stand-in was started with `--features`.
+    fn features_calls(&self) -> usize {
+        std::fs::read_to_string(self.exe.with_file_name("fake_strata.calls")).map(|t| t.lines().filter(|l| *l == "features").count()).unwrap_or(0)
+    }
+
+    fn record_path(&self) -> PathBuf {
+        self.dir.join(RECORD_FILE)
+    }
+
+    fn record(&self) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(self.record_path()).unwrap()).unwrap()
+    }
+}
+
+fn quick() -> Runner {
+    Runner { timeout: Duration::from_secs(20) }
+}
+
+fn run(f: &Fixture, model: Option<&Path>, mode: Mode, table: &Table) -> caps::Caps {
+    caps::resolve(&f.lib, &f.build(), model, mode, table, &quick())
+}
+
+/// Every file and folder under `dir` with its size and modification time: what a call left behind.
+fn tree(dir: &Path) -> BTreeMap<String, String> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                out.insert(format!("{rel}/"), String::new());
+                walk(base, &p, out);
+            } else {
+                out.insert(rel, format!("{} bytes, modified {:?}", m.len(), m.modified().ok()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+const IMAGES_ON: &str = "arch=qwen4exp_q4_lite images=1 mtp=1 serve=1 batch_slots=4";
+const IMAGES_OFF: &str = "arch=qwen4exp_q4_lite images=0 mtp=1 serve=1 batch_slots=4";
+
+// ---- what the engine says -------------------------------------------------------------------------------------------------------
+
+#[test]
+fn an_engine_that_says_images_1_reads_pictures_and_the_evidence_is_its_own_line() {
+    let f = Fixture::new();
+    f.says(IMAGES_ON);
+    let c = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
+    let fact = c.get(Cap::NativeVision);
+    assert_eq!(fact.state, Tri::Yes, "{fact:?}");
+    match &fact.evidence {
+        Evidence::EngineSaid { probe, line } => {
+            assert!(probe.contains("--info") && probe.contains("--kv"), "{probe}");
+            assert_eq!(line, IMAGES_ON);
+        }
+        other => panic!("the engine said it, but the evidence is {other:?}"),
+    }
+    assert!(c.enabled(Cap::NativeVision));
+    // the other words the engine said are kept as they were, per model
+    let model = c.models.values().next().expect("the model is in the answer");
+    assert!(model.asked);
+    assert_eq!(model.level.raw.get("mtp").map(String::as_str), Some("1"));
+    assert_eq!(model.level.raw.get("serve").map(String::as_str), Some("1"));
+    assert_eq!(model.level.raw.get("batch_slots").map(String::as_str), Some("4"));
+    // what the engine answered "yes" to is a fact about the build too
+    assert_eq!(c.build.facts[&Cap::NativeVision].state, Tri::Yes);
+    assert!(c.recorded && f.record_path().is_file());
+}
+
+#[test]
+fn images_0_is_a_no_for_that_model_and_says_nothing_about_the_build() {
+    let f = Fixture::new();
+    f.says(IMAGES_OFF);
+    let c = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::No);
+    assert!(matches!(c.get(Cap::NativeVision).evidence, Evidence::EngineSaid { .. }));
+    assert!(!c.enabled(Cap::NativeVision));
+    assert_eq!(c.build.facts[&Cap::NativeVision].state, Tri::Unknown, "a model without a picture file does not say what the engine cannot do");
+}
+
+#[test]
+fn an_engine_that_cannot_be_asked_and_is_not_in_the_table_is_unknown_and_off_with_the_sentence() {
+    let f = Fixture::new();
+    f.says("old"); // exits 2: `strata-q4-lite: unknown option <path>`
+    let c = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
+    let fact = c.get(Cap::NativeVision);
+    assert_eq!(fact.state, Tri::Unknown, "a failed question is not a no: {fact:?}");
+    assert_eq!(fact.evidence, Evidence::None);
+    assert!(!c.enabled(Cap::NativeVision), "unknown means off for pictures");
+    let policy = Cap::NativeVision.unknown_policy();
+    assert!(!policy.assume && policy.reason.len() > 40);
+    assert!(c.sentence(Cap::NativeVision).contains(policy.reason), "{}", c.sentence(Cap::NativeVision));
+    let model = c.models.values().next().unwrap();
+    assert!(!model.asked && model.why.as_deref().unwrap_or("").contains("unknown option"), "{model:?}");
+    // an exit 0 with no arch= line, and an answer that never comes, are cannot-be-asked too
+    for (first, why) in [("silent", "no arch= line"), ("hang", "did not answer")] {
+        let f = Fixture::new();
+        f.says(first);
+        let c = caps::resolve(&f.lib, &f.build(), Some(&f.model), Mode::Preview, &Table::default(), &Runner { timeout: Duration::from_millis(1500) });
+        assert_eq!(c.get(Cap::NativeVision).state, Tri::Unknown);
+        assert!(c.models.values().next().unwrap().why.as_deref().unwrap_or("").contains(why), "{first}: {:?}", c.models);
+    }
+}
+
+#[test]
+fn the_same_engine_added_to_the_table_is_no_with_the_proof_as_evidence() {
+    let f = Fixture::new();
+    f.says("old");
+    let sha = plinth_engines::download::sha256_file(&f.exe).unwrap();
+    let table = Table::new(vec![Entry {
+        exe_sha256: sha.clone(),
+        control_digest: None,
+        cap: Cap::NativeVision,
+        state: Tri::No,
+        note: "the stand-in".into(),
+        proof: "accepts --vision and reads nothing (measured by the test)".into(),
+    }]);
+    let c = run(&f, Some(&f.model), Mode::Record, &table);
+    let fact = c.get(Cap::NativeVision);
+    assert_eq!(fact.state, Tri::No);
+    match fact.evidence {
+        Evidence::Verified { exe_sha256, proof, .. } => {
+            assert_eq!(exe_sha256, sha);
+            assert!(proof.contains("reads nothing"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!c.enabled(Cap::NativeVision));
+    // the table is looked up live: another exe is not in it
+    let other = Fixture::new();
+    other.says("old");
+    std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&other.exe).unwrap(), b"x").unwrap();
+    assert_eq!(run(&other, Some(&other.model), Mode::Preview, &table).get(Cap::NativeVision).state, Tri::Unknown);
+}
+
+#[test]
+fn what_the_engine_said_beats_the_table_and_a_declaration_never_decides() {
+    let f = Fixture::new();
+    f.says(IMAGES_ON);
+    let sha = plinth_engines::download::sha256_file(&f.exe).unwrap();
+    let table = Table::new(vec![Entry { exe_sha256: sha, control_digest: None, cap: Cap::NativeVision, state: Tri::No, note: "n".into(), proof: "p".into() }]);
+    let c = run(&f, Some(&f.model), Mode::Preview, &table);
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Yes, "engine said > verified");
+    assert!(matches!(c.get(Cap::NativeVision).evidence, Evidence::EngineSaid { .. }));
+
+    // BUILD.json says "vision": "gpu-cuda13" and nothing else is known: still unknown, with the declaration shown beside it
+    let f = Fixture::new();
+    std::fs::write(f.dir.join("BUILD.json"), r#"{ "version": "0.1.77", "vision": "gpu-cuda13" }"#).unwrap();
+    let c = run(&f, None, Mode::Preview, &Table::default());
+    let fact = c.get(Cap::NativeVision);
+    assert_eq!(fact.state, Tri::Unknown, "a declaration is not evidence: {fact:?}");
+    assert_eq!(fact.evidence, Evidence::None);
+    assert!(!c.enabled(Cap::NativeVision));
+    assert!(
+        fact.declared.iter().any(|d| matches!(d, Evidence::Declared { file, key, value } if file == "BUILD.json" && key == "vision" && value.starts_with("gpu-cuda13"))),
+        "{fact:?}"
+    );
+    assert!(c.sentence(Cap::NativeVision).contains("BUILD.json says vision"));
+}
+
+const FEATURES_077: &str = "features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1 version=0.1.77";
+
+fn verified_no_for(f: &Fixture) -> Table {
+    let sha = plinth_engines::download::sha256_file(&f.exe).unwrap();
+    Table::new(vec![Entry { exe_sha256: sha, control_digest: None, cap: Cap::NativeVision, state: Tri::No, note: "the stand-in".into(), proof: "measured by the test".into() }])
+}
+
+#[test]
+fn what_features_says_beats_a_verified_no_for_the_same_exe_and_the_version_decides_nothing() {
+    let f = Fixture::new();
+    f.features(FEATURES_077);
+    let table = verified_no_for(&f);
+    // no model file at all: `--features` is a question about the build
+    let c = run(&f, None, Mode::Record, &table);
+    let fact = c.get(Cap::NativeVision);
+    assert_eq!(fact.state, Tri::Yes, "engine said > verified: {fact:?}");
+    match &fact.evidence {
+        Evidence::EngineSaid { probe, line } => {
+            assert!(probe.ends_with("--features"), "{probe}");
+            assert_eq!(line, FEATURES_077, "the line as the engine printed it, which carries its own version for the person reading");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(c.sentence(Cap::NativeVision).contains("version=0.1.77"));
+    for cap in [Cap::Mtp, Cap::Parallel, Cap::Serve] {
+        assert_eq!(c.get(cap).state, Tri::Yes, "{cap:?}");
+        assert!(matches!(c.get(cap).evidence, Evidence::EngineSaid { .. }), "{cap:?}");
+        assert!(c.enabled(cap));
+    }
+    // the rest is kept raw, and it is a fact of the build: nothing under `models`
+    for (k, v) in [("loop", "1"), ("dflash2", "1"), ("version", "0.1.77"), ("vision", "1")] {
+        assert_eq!(c.build.raw.get(k).map(String::as_str), Some(v), "{k}");
+    }
+    assert!(c.models.is_empty());
+    let r = f.record();
+    assert_eq!(r["features"]["asked"], true);
+    assert_eq!(r["raw"]["version"], "0.1.77");
+    assert!(r["models"].as_object().unwrap().is_empty());
+    assert!(r["observations"].as_array().unwrap().iter().any(|o| o["cap"] == "native_vision" && o["state"] == "yes" && o["evidence"]["kind"] == "engine_said"));
+
+    // the version is never read to decide: the same words with another version, and with a "lower" one, decide the same
+    for (line, state) in [("features vision=1 version=0.0.1", Tri::Yes), ("features vision=1 version=9.9.9", Tri::Yes), ("features vision=0 version=9.9.9", Tri::No)] {
+        let g = Fixture::new();
+        g.features(line);
+        assert_eq!(run(&g, None, Mode::Preview, &Table::default()).get(Cap::NativeVision).state, state, "{line}");
+    }
+}
+
+#[test]
+fn features_vision_0_is_a_no_the_engine_said_itself() {
+    let f = Fixture::new();
+    f.features("features vision=0 mtp=0 loop=1 parallel=0 serve=1 version=0.1.80");
+    let c = run(&f, None, Mode::Preview, &Table::default());
+    let fact = c.get(Cap::NativeVision);
+    assert_eq!(fact.state, Tri::No);
+    assert!(matches!(fact.evidence, Evidence::EngineSaid { .. }));
+    assert!(!c.enabled(Cap::NativeVision) && !c.enabled(Cap::Mtp) && c.enabled(Cap::Serve));
+    // a word the line does not carry stays unknown, and unknown follows the policy
+    let g = Fixture::new();
+    g.features("features vision=1 version=0.1.77");
+    let c = run(&g, None, Mode::Preview, &Table::default());
+    assert_eq!(c.get(Cap::Mtp).state, Tri::Unknown);
+    assert!(!c.enabled(Cap::Mtp));
+}
+
+#[test]
+fn an_engine_that_does_not_know_features_is_unknown_and_never_no_and_the_table_still_answers() {
+    for answer in ["old", "silent", "hang"] {
+        let f = Fixture::new();
+        f.features(answer);
+        let runner = Runner { timeout: Duration::from_millis(1500) };
+        let c = caps::resolve(&f.lib, &f.build(), None, Mode::Preview, &Table::default(), &runner);
+        for cap in [Cap::NativeVision, Cap::Mtp, Cap::Parallel, Cap::Serve] {
+            assert_eq!(c.get(cap).state, Tri::Unknown, "{answer} {cap:?}");
+            assert_eq!(c.get(cap).evidence, Evidence::None, "{answer}: nothing the engine said");
+        }
+        assert!(!c.enabled(Cap::NativeVision));
+        assert!(c.notes.iter().any(|n| n.contains("--features")), "{answer}: {:?}", c.notes);
+        // and the measured table still decides for this exe
+        assert_eq!(caps::resolve(&f.lib, &f.build(), None, Mode::Preview, &verified_no_for(&f), &runner).get(Cap::NativeVision).state, Tri::No, "{answer}");
+    }
+    // an exit 2 "unknown option" is recorded as such, with the reason
+    let f = Fixture::new();
+    f.features("old");
+    caps::of(&f.lib, &f.build(), Mode::Record);
+    let r = f.record();
+    assert_eq!(r["features"]["asked"], false);
+    assert!(r["features"]["why"].as_str().unwrap().contains("unknown option --features"), "{r}");
+    // no sidecar at all: the stand-in exits 1 for a question it does not know
+    let g = Fixture::new();
+    assert_eq!(run(&g, None, Mode::Preview, &Table::default()).get(Cap::NativeVision).state, Tri::Unknown);
+}
+
+#[test]
+fn features_is_asked_once_per_build_and_before_info_and_both_answers_are_kept() {
+    let f = Fixture::new();
+    f.features("features vision=0 mtp=1 loop=1 parallel=1 serve=1 version=0.1.77");
+    f.says(IMAGES_ON);
+    let first = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
+    assert_eq!((f.features_calls(), f.info_calls()), (1, 1));
+    // the build said vision=0 for itself and the model said images=1: both are in the record, each where it belongs
+    let r = f.record();
+    assert!(r["observations"].as_array().unwrap().iter().any(|o| o["cap"] == "native_vision" && o["state"] == "no"), "{r}");
+    let model = r["models"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(model["observations"][0]["state"], "yes");
+    assert_eq!(model["raw"]["images"], "1");
+    assert!(model["raw"].get("loop").is_none(), "the build's words are not copied under the model");
+    assert_eq!(first.get(Cap::Mtp).state, Tri::Yes);
+    // a valid record answers without starting the exe again, with or without a model
+    caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Preview);
+    caps::of(&f.lib, &f.build(), Mode::Preview);
+    assert_eq!(f.features_calls(), 1, "a valid record is read, `--features` is not asked again");
+    // records made under the earlier rules are ignored and ask again
+    let mut r = f.record();
+    r["rules"] = serde_json::json!(1);
+    r.as_object_mut().unwrap().remove("features");
+    std::fs::write(f.record_path(), r.to_string()).unwrap();
+    let c = caps::of(&f.lib, &f.build(), Mode::Record);
+    assert!(!c.from_record && f.features_calls() == 2, "{:?}", c.notes);
+    assert_eq!(f.record()["rules"], record::RULES);
+    assert!(record::RULES >= 2);
+}
+
+#[test]
+fn only_a_strata_build_is_asked_features() {
+    let f = Fixture::new();
+    f.features(FEATURES_077);
+    // the same exe as a PolyStrata build: not asked, nothing recorded about it
+    let poly = f.lib.root().join("engines").join("polystrata").join("0.1.66-cuda13");
+    std::fs::create_dir_all(&poly).unwrap();
+    std::fs::copy(&f.exe, poly.join("strata-poly.exe")).unwrap();
+    std::fs::copy(f.exe.with_file_name("fake_strata.features"), poly.join("fake_strata.features")).unwrap();
+    std::fs::write(
+        poly.join("engine.json"),
+        serde_json::json!({
+            "engine": "polystrata", "version": "0.1.66", "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-poly.exe",
+            "bin_dir": "", "components": {}, "imported_from": null, "created_at": "2026-12-08T00:00:00.000Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let build = engine_build::installed_from(&poly).expect("the polystrata build");
+    let c = caps::of(&f.lib, &build, Mode::Record);
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Unknown);
+    assert_eq!(f.features_calls(), 0);
+    assert!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(poly.join(RECORD_FILE)).unwrap()).unwrap()["features"].is_null());
+}
+#[test]
+fn a_start_up_line_with_images_0_never_says_no_even_after_an_engine_said_yes() {
+    // the 0.1.77 native engine prints images=0 when it was started without --vision and images=1 with it
+    const WITHOUT: &str = "[strata] arch=qwen4exp_q4_lite images=0 mtp=1 serve=1 batch_slots=4";
+    const WITH: &str = "[strata] arch=qwen4exp_q4_lite images=1 mtp=1 serve=1 batch_slots=4";
+    let f = Fixture::new();
+    let c = caps::record_startup(&f.lib, &f.build(), &[WITHOUT.to_string()]).unwrap();
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Unknown, "pictures were not asked for: that is not a no");
+    assert!(f.record()["observations"].as_array().unwrap().iter().all(|o| o["cap"] != "native_vision"), "nothing is recorded as a statement about pictures");
+    assert_eq!(c.build.raw["images"], "0", "it is kept as the engine said it");
+    // with the picture file the same engine says yes, and a later start without it does not take that back
+    let c = caps::record_startup(&f.lib, &f.build(), &[WITH.to_string()]).unwrap();
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Yes);
+    let c = caps::record_startup(&f.lib, &f.build(), &[WITHOUT.to_string()]).unwrap();
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Yes, "images=0 never sets No: {:?}", c.get(Cap::NativeVision));
+    // and the same for a decision made over a verified No: only a yes can change it
+    let g = Fixture::new();
+    let c = caps::resolve(&g.lib, &g.build(), None, Mode::Preview, &verified_no_for(&g), &Runner { timeout: Duration::from_secs(5) });
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::No);
+    caps::record_startup(&g.lib, &g.build(), &[WITHOUT.to_string()]).unwrap();
+    let c = caps::resolve(&g.lib, &g.build(), None, Mode::Preview, &verified_no_for(&g), &Runner { timeout: Duration::from_secs(5) });
+    assert!(matches!(c.get(Cap::NativeVision).evidence, Evidence::Verified { .. }), "{:?}", c.get(Cap::NativeVision));
+}
+
+#[test]
+fn a_native_start_with_a_missing_vision_file_says_so_and_that_is_the_only_evidence_for_it() {
+    const LINE: &str = "[vision] pictures are off: Failed to open .strata file: D:\\models\\Vision.strata (os error 2)";
+    let parsed = probe::parse_startup([LINE, "[vision] pictures are off: you did not give --vision"]);
+    assert_eq!(parsed.len(), 1, "only the line that says it could not open the file: {parsed:#?}");
+    assert_eq!(parsed[0].kind, StartupKind::VisionFileMissing);
+    let f = Fixture::new();
+    // unknown until an engine says it, and unknown means "check the file before the start" (assume false)
+    let c = caps::of(&f.lib, &f.build(), Mode::Preview);
+    assert_eq!(c.get(Cap::NativeVisionMissingFileDegrades).state, Tri::Unknown);
+    assert!(!c.enabled(Cap::NativeVisionMissingFileDegrades));
+    assert!(c.sentence(Cap::NativeVisionMissingFileDegrades).contains("checks that the file is there"));
+    let c = caps::record_startup(&f.lib, &f.build(), &[LINE.to_string()]).expect("the line states a fact");
+    let fact = c.get(Cap::NativeVisionMissingFileDegrades);
+    assert_eq!(fact.state, Tri::Yes);
+    assert!(matches!(&fact.evidence, Evidence::EngineSaid { probe, line } if probe == "start-up line" && line.starts_with("pictures are off: Failed to open")), "{fact:?}");
+    assert!(c.enabled(Cap::NativeVisionMissingFileDegrades));
+    // it is about the native route: it says nothing about pictures being readable, nor about the GGUF route's control
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Unknown);
+    assert_eq!(c.get(Cap::VisionSectionFatal).state, Tri::Unknown);
+    // a valid record keeps it
+    assert_eq!(caps::of(&f.lib, &f.build(), Mode::Preview).get(Cap::NativeVisionMissingFileDegrades).state, Tri::Yes);
+    // the GGUF route's fact is named for its route
+    assert!(Cap::VisionSectionFatal.label().starts_with("GGUF route"));
+    assert!(Cap::VisionSectionFatal.unknown_policy().reason.contains("GGUF route"));
+    assert!(Cap::NativeVisionMissingFileDegrades.label().starts_with("native route"));
+}
+#[test]
+fn the_real_0_1_77_start_up_log_lines_are_read() {
+    // verbatim from the engine (the samples of a 0.1.77 native `--serve`, without, with, and with a missing --vision file)
+    const NO_VISION: &str = "INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=Qwen4-35B-A3B-Compact-abliterated.strata layers=40 vocab=248320 chunk=512 session_reuse=1 tier=A vram_ranks=256 host_ranks=0 spec=off images=0 loop=0 vram_experts=10240 host_experts=0 embed_host=1";
+    const WITH_VISION: &str = "INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=Qwen4-35B-A3B-Compact-abliterated.strata layers=40 vocab=248320 chunk=512 session_reuse=1 tier=A vram_ranks=256 host_ranks=0 spec=off images=1 loop=0 vram_experts=10240 host_experts=0 embed_host=1";
+    const MISSING: &str = "[vision] pictures are off: Failed to open .strata file: D:\\none\\Qwen4-35B-A3B-Vision.strata";
+    let f = probe::parse_startup(["READY 2048 stop", MISSING, NO_VISION, "model Qwen4-35B-A3B-Compact tier compact format strata_v1.2 geometry q4_lite, 894 trunk tensors"]);
+    assert_eq!(f.len(), 2, "{f:#?}");
+    assert_eq!(f[0].kind, StartupKind::VisionFileMissing);
+    assert_eq!(f[1].kind, StartupKind::Info);
+    assert_eq!((f[1].pairs["images"].as_str(), f[1].pairs["arch"].as_str()), ("0", "qwen4exp_q4_lite"));
+    assert!(!f[1].pairs.contains_key("model") && !f[1].pairs.contains_key("engine"), "what program and which model are not facts of the build");
+    // started with the picture file: a yes. Started without it, or with a missing one: nothing decided, and the missing file is its own fact
+    let a = Fixture::new();
+    assert_eq!(caps::record_startup(&a.lib, &a.build(), &[WITH_VISION.to_string()]).unwrap().get(Cap::NativeVision).state, Tri::Yes);
+    let b = Fixture::new();
+    let c = caps::record_startup(&b.lib, &b.build(), &[MISSING.to_string(), NO_VISION.to_string()]).unwrap();
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Unknown);
+    assert_eq!(c.get(Cap::NativeVisionMissingFileDegrades).state, Tri::Yes);
+    let d = Fixture::new();
+    let c = caps::record_startup(&d.lib, &d.build(), &[NO_VISION.to_string()]).unwrap();
+    assert_eq!((c.get(Cap::NativeVision).state, c.get(Cap::NativeVisionMissingFileDegrades).state), (Tri::Unknown, Tri::Unknown));
+}
+#[test]
+fn the_unknown_policy_of_every_capability_says_what_plinth_does() {
+    for cap in Cap::ALL {
+        let p = cap.unknown_policy();
+        assert!(p.reason.len() > 30 && p.reason.ends_with('.'), "{cap:?}: {}", p.reason);
+        assert!(!cap.key().is_empty() && !cap.label().is_empty());
+    }
+    assert!(!Cap::NativeVision.unknown_policy().assume, "pictures are off while nobody knows");
+    // the quirk capabilities are harmless to apply either way, so unknown means "apply"
+    for cap in [Cap::GgufVisionNeedsFamilyName, Cap::BareVisionLast, Cap::VisionSectionFatal] {
+        assert!(cap.unknown_policy().assume, "{cap:?}");
+    }
+}
+
+// ---- the record --------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_valid_record_is_read_without_running_the_exe_and_a_stale_key_probes_again() {
+    let f = Fixture::new();
+    f.says(IMAGES_ON);
+    let first = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
+    assert!(!first.from_record && first.recorded);
+    assert_eq!(f.info_calls(), 1);
+
+    // the record is valid: same answer, the exe is not run, in both modes and with or without the model
+    for mode in [Mode::Record, Mode::Preview] {
+        let again = caps::of_with_model(&f.lib, &f.build(), &f.model, mode);
+        assert!(again.from_record, "{:?}", again.notes);
+        assert_eq!(again.get(Cap::NativeVision), first.get(Cap::NativeVision));
+    }
+    assert!(caps::of(&f.lib, &f.build(), Mode::Preview).from_record);
+    assert_eq!(f.info_calls(), 1, "a valid record answers without starting the exe");
+
+    // the shape of the record
+    let r = f.record();
+    assert_eq!(r["schema"], 1);
+    assert_eq!(r["rules"], record::RULES);
+    for k in ["exe_sha256", "exe_size", "exe_mtime_ns", "control_digest"] {
+        assert!(r["key"].get(k).is_some(), "key.{k}: {r}");
+    }
+    assert_eq!(r["key"]["exe_sha256"].as_str().unwrap().len(), 64);
+    let model = r["models"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(model["observations"][0]["cap"], "native_vision");
+    assert_eq!(model["observations"][0]["evidence"]["kind"], "engine_said");
+    assert!(model["observations"][0]["at"].as_str().unwrap().ends_with('Z'));
+
+    // 1. the exe's size changed
+    let mut exe = std::fs::OpenOptions::new().append(true).open(&f.exe).unwrap();
+    std::io::Write::write_all(&mut exe, b"\0").unwrap();
+    drop(exe);
+    let c = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
+    assert!(!c.from_record && f.info_calls() == 2, "a changed exe is probed again: {:?}", c.notes);
+    assert!(c.notes.iter().any(|n| n.contains("size changed")), "{:?}", c.notes);
+
+    // 2. only its modification time changed
+    let when = SystemTime::now() - Duration::from_secs(3600);
+    std::fs::OpenOptions::new().write(true).open(&f.exe).unwrap().set_modified(when).unwrap();
+    let c = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
+    assert!(!c.from_record && f.info_calls() == 3, "{:?}", c.notes);
+    assert!(c.notes.iter().any(|n| n.contains("modification time")), "{:?}", c.notes);
+    assert!(caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record).from_record);
+    assert_eq!(f.info_calls(), 3);
+
+    // 3. the rules were bumped since the record was made: an older number is ignored
+    let mut r = f.record();
+    r["rules"] = serde_json::json!(record::RULES - 1);
+    std::fs::write(f.record_path(), r.to_string()).unwrap();
+    let c = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
+    assert!(!c.from_record && f.info_calls() == 4, "{:?}", c.notes);
+    assert!(c.notes.iter().any(|n| n.contains("rules")), "{:?}", c.notes);
+    assert_eq!(f.record()["rules"], record::RULES, "and the record is made again under the rules of now");
+
+    // 4. a model file that changed is asked about again; one that did not is not
+    f.says(IMAGES_OFF);
+    std::fs::OpenOptions::new().write(true).open(&f.model).unwrap().set_modified(SystemTime::now() - Duration::from_secs(7200)).unwrap();
+    let c = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
+    assert!(c.from_record && f.info_calls() == 5, "the exe is the same, the file is not");
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::No);
+
+    // a record that is not JSON, or has another schema, is not used and not trusted
+    std::fs::write(f.record_path(), b"{ not json").unwrap();
+    assert!(!caps::of(&f.lib, &f.build(), Mode::Preview).from_record);
+}
+
+#[test]
+fn a_preview_probes_in_memory_and_writes_nothing_in_the_build_or_the_library() {
+    let f = Fixture::new();
+    f.says(IMAGES_ON);
+    std::fs::write(f.dir.join("BUILD.json"), "{}").unwrap();
+    let before = (tree(f.lib.root()), tree(f.model.parent().unwrap()));
+    let c = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Preview);
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Yes, "the probes ran");
+    assert!(!c.recorded && !c.from_record);
+    assert!(!f.record_path().exists(), "no plinth-caps.json after a preview");
+    // `.calls` is the stand-in's own count beside the model; everything else must be as it was
+    let strip = |mut t: BTreeMap<String, String>| {
+        t.retain(|k, _| !k.ends_with(".calls"));
+        t
+    };
+    assert_eq!((tree(f.lib.root()), strip(tree(f.model.parent().unwrap()))), (before.0, strip(before.1)));
+    assert!(!std::fs::read_dir(&f.dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("plinth-caps")));
+    // and without a model
+    let _ = caps::of(&f.lib, &f.build(), Mode::Preview);
+    assert!(!f.record_path().exists());
+    // a Preview that finds a valid record reads it and still writes nothing
+    caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
+    let kept = std::fs::read(f.record_path()).unwrap();
+    let c = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Preview);
+    assert!(c.from_record && c.recorded);
+    assert_eq!(std::fs::read(f.record_path()).unwrap(), kept);
+}
+
+#[test]
+fn a_preview_leaves_the_app_data_folder_as_it_was() {
+    // `PLINTH_DATA_DIR` is where the app-data folder (`%APPDATA%\Plinth`) is for this process. Only this test sets it and it is set to a
+    // temporary folder, so a write anywhere under it would show; the owner's real folder is never named.
+    let f = Fixture::new();
+    f.says(IMAGES_ON);
+    let data = f._tmp.path().join("app-data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::env::set_var("PLINTH_DATA_DIR", &data);
+    let before = tree(&data);
+    let c = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Preview);
+    let _ = caps::of(&f.lib, &f.build(), Mode::Preview);
+    std::env::remove_var("PLINTH_DATA_DIR");
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Yes, "the probes ran");
+    assert_eq!(tree(&data), before, "a preview wrote under the app-data folder");
+    assert!(before.is_empty(), "nothing was there to begin with");
+}
+#[test]
+fn writing_the_record_does_not_make_a_verified_build_fail_its_check() {
+    let f = Fixture::new();
+    f.says(IMAGES_ON);
+    let upstream = plinth_engines::build_manifest::Upstream::new("owner/repo", "v1", vec![], plinth_engines::update::ChecksumTrust::Pinned);
+    plinth_engines::build_manifest::write(&f.dir, EngineId::Strata, "0.1.77", upstream).unwrap();
+    plinth_engines::build_manifest::verify(&f.dir).expect("the build verifies before");
+    let c = caps::of_with_model(&f.lib, &f.build(), &f.model, Mode::Record);
+    assert!(c.recorded && f.record_path().is_file());
+    plinth_engines::build_manifest::verify(&f.dir).expect("and still verifies with plinth-caps.json beside it");
+    // the manifest does not list the record, nor the file it is written through
+    let m = match plinth_engines::build_manifest::read(&f.dir) {
+        plinth_engines::build_manifest::ManifestState::Present(m) => m,
+        other => panic!("{other:?}"),
+    };
+    assert!(m.files.iter().all(|x| !x.path.contains("plinth-caps")), "{:?}", m.files);
+    assert!(record::is_record_name(RECORD_FILE) && record::is_record_name("plinth-caps.json.123.456.tmp"));
+    assert!(!record::is_record_name("plinth-caps.json.bak") && !record::is_record_name("engine.json"));
+    // any other added file is still caught
+    std::fs::write(f.dir.join("extra.txt"), b"x").unwrap();
+    assert!(plinth_engines::build_manifest::verify(&f.dir).is_err());
+}
+
+#[test]
+fn a_downloaded_build_takes_the_exe_sha_from_its_manifest_and_an_imported_one_is_hashed_once() {
+    let f = Fixture::new();
+    let upstream = plinth_engines::build_manifest::Upstream::new("owner/repo", "v1", vec![], plinth_engines::update::ChecksumTrust::Pinned);
+    plinth_engines::build_manifest::write(&f.dir, EngineId::Strata, "0.1.77", upstream).unwrap();
+    // the manifest's word is taken: a recognisable value that the file itself would never hash to shows no hashing took place
+    let path = f.dir.join(plinth_engines::build_manifest::MANIFEST_FILE);
+    let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for file in m["files"].as_array_mut().unwrap() {
+        if file["path"] == "strata-q4-lite.exe" {
+            file["sha256"] = serde_json::json!("ab".repeat(32));
+        }
+    }
+    std::fs::write(&path, m.to_string()).unwrap();
+    let c = caps::of(&f.lib, &f.build(), Mode::Preview);
+    assert_eq!(c.exe_sha256, "ab".repeat(32), "the manifest says it, so the exe is not hashed again");
+
+    // no manifest: hashed, and the record keeps it (valid again without a second hash: the key is size and time)
+    let g = Fixture::new();
+    let real = plinth_engines::download::sha256_file(&g.exe).unwrap();
+    let c = caps::of(&g.lib, &g.build(), Mode::Record);
+    assert_eq!(c.exe_sha256, real);
+    assert_eq!(g.record()["key"]["exe_sha256"], real.as_str());
+}
+
+#[test]
+fn an_import_records_the_build_in_the_library_and_leaves_the_source_alone() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("proto");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::copy(example("fake_strata.exe"), src.join("strata-q4-lite.exe")).unwrap();
+    let before = tree(&src);
+    let lib = Library::new(t.path().join("lib"));
+    let meta = engine_build::BuildMeta {
+        build: plinth_engines::BuildRef { engine: EngineId::Strata, version: "0.1.77".into(), backend: plinth_engines::Backend::Cuda13 },
+        commit: None,
+        server_exe_rel: PathBuf::from("strata-q4-lite.exe"),
+        linked_components: vec![],
+        external_components: vec![],
+        library_components: vec![],
+        imported_from: src.clone(),
+    };
+    let items = [engine_build::LinkItem { from: src.clone(), to: PathBuf::from(".") }];
+    let b = engine_build::import_build(&lib, &meta, &items, &plinth_engines::NoProgress).unwrap();
+    assert!(b.root.join(RECORD_FILE).is_file(), "an import writes the record");
+    assert_eq!(tree(&src), before, "nothing is written where the build came from");
+    let c = caps::of(&lib, &b, Mode::Preview);
+    assert!(c.from_record && c.recorded);
+    assert_eq!(c.exe_sha256, plinth_engines::download::sha256_file(&src.join("strata-q4-lite.exe")).unwrap());
+}
+
+// ---- the start-up line ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn the_startup_parser_reads_a_strata_facts_line_a_features_line_and_basalts_weights_line() {
+    let lines = [
+        "loading the model (the first start takes a minute or two) ...",
+        "[strata] starting the engine: reading the model's weights ...",
+        "[strata] arch=qwen4exp_q4_lite images=1 mtp=1 serve=1 batch_slots=4",
+        "features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1 version=0.1.77",
+        "[server] weights  loaded, ctx=4096 images=off",
+        "ready: http://127.0.0.1:61521/v1  (OpenAI: /v1/chat/completions, context 1536 tokens)",
+        "weights loaded, ctx=2048 images=off",
+    ];
+    let f = probe::parse_startup(lines.iter().copied());
+    assert_eq!(f.len(), 4, "{f:#?}");
+    assert_eq!(f[0].kind, StartupKind::Info);
+    assert_eq!(f[0].line, "arch=qwen4exp_q4_lite images=1 mtp=1 serve=1 batch_slots=4");
+    assert_eq!(f[0].pairs["images"], "1");
+    assert_eq!(f[0].pairs["batch_slots"], "4");
+    assert_eq!(f[1].kind, StartupKind::Features);
+    assert_eq!(f[1].pairs["vision"], "1");
+    assert_eq!(f[2].kind, StartupKind::BasaltWeights);
+    assert_eq!((f[2].pairs["ctx"].as_str(), f[2].pairs["images"].as_str()), ("4096", "off"));
+    assert_eq!(f[3].pairs["ctx"], "2048");
+    assert!(probe::parse_startup(["nothing here", "[x] ready: http://127.0.0.1:1/v1", "a=b but not a facts line"]).is_empty());
+    // upstream's parse_info: the first line that starts with arch=, words with no = skipped, a failure has none
+    let (line, pairs) = probe::parse_info("noise\narch=q images=1 junk mtp=0\narch=other images=0").unwrap();
+    assert_eq!((line.as_str(), pairs["images"].as_str(), pairs["mtp"].as_str(), pairs.contains_key("junk")), ("arch=q images=1 junk mtp=0", "1", "0", false));
+    assert!(probe::parse_info("images=1 but no arch").is_none());
+}
+
+#[test]
+fn a_start_up_line_the_engine_printed_is_recorded_as_what_the_engine_said() {
+    let f = Fixture::new();
+    // a start with no record yet: the record is made first, then the line is added to it
+    let c = caps::record_startup(&f.lib, &f.build(), &["noise".to_string(), format!("[strata] {IMAGES_ON}")]).expect("the line states facts");
+    let fact = c.get(Cap::NativeVision);
+    assert_eq!(fact.state, Tri::Yes);
+    assert!(matches!(&fact.evidence, Evidence::EngineSaid { probe, line } if probe == "start-up line" && line == IMAGES_ON), "{fact:?}");
+    assert_eq!(c.build.raw["mtp"], "1");
+    assert_eq!(f.record()["raw"]["batch_slots"], "4");
+    // a line with images=0 says what that start did, not what the engine cannot do: it is kept raw and decides nothing
+    let g = Fixture::new();
+    let c = caps::record_startup(&g.lib, &g.build(), &[IMAGES_OFF.to_string()]).unwrap();
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Unknown);
+    assert_eq!(c.build.raw["images"], "0");
+    // Basalt's line is kept raw and decides nothing in this phase
+    let h = Fixture::new();
+    let c = caps::record_startup(&h.lib, &h.build(), &["[server] weights  loaded, ctx=4096 images=off".to_string()]).unwrap();
+    assert_eq!((c.build.raw["images"].as_str(), c.build.raw["ctx"].as_str()), ("off", "4096"));
+    assert!(Cap::ALL.iter().all(|cap| c.get(*cap).state == Tri::Unknown), "Basalt's line decides nothing yet");
+    // nothing stated, nothing written
+    let k = Fixture::new();
+    assert!(caps::record_startup(&k.lib, &k.build(), &["ready".to_string()]).is_none());
+    assert!(!k.record_path().exists());
+    // the supervisor hands the head of the engine's log to the parser
+    let run = tempfile::tempdir().unwrap();
+    std::fs::write(run.path().join("stdout.log"), format!("loading ...\n{IMAGES_ON}\n")).unwrap();
+    std::fs::write(run.path().join("stderr.log"), "weights loaded, ctx=2048 images=off\n").unwrap();
+    let lines = plinth_engines::supervisor::startup_lines(run.path());
+    assert_eq!(probe::parse_startup(lines.iter().map(String::as_str)).len(), 2);
+    assert!(plinth_engines::supervisor::startup_lines(&run.path().join("nope")).is_empty());
+}
+
+#[test]
+fn what_the_engine_said_at_start_up_beats_what_the_table_measured_and_a_newer_line_replaces_an_older_one() {
+    let f = Fixture::new();
+    let sha = plinth_engines::download::sha256_file(&f.exe).unwrap();
+    let table = Table::new(vec![Entry { exe_sha256: sha, control_digest: None, cap: Cap::NativeVision, state: Tri::No, note: "n".into(), proof: "p".into() }]);
+    assert_eq!(run(&f, None, Mode::Preview, &table).get(Cap::NativeVision).state, Tri::No);
+    caps::record_startup(&f.lib, &f.build(), &[IMAGES_ON.to_string()]).unwrap();
+    assert_eq!(run(&f, None, Mode::Preview, &table).get(Cap::NativeVision).state, Tri::Yes);
+    caps::record_startup(&f.lib, &f.build(), &["features vision=0 mtp=1 parallel=0 serve=1".to_string()]).unwrap();
+    let c = run(&f, None, Mode::Preview, &table);
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::No, "the newer line of the same kind wins");
+    assert_eq!((c.get(Cap::Mtp).state, c.get(Cap::Parallel).state, c.get(Cap::Serve).state), (Tri::Yes, Tri::No, Tri::Yes));
+    assert_eq!(f.record()["observations"].as_array().unwrap().iter().filter(|o| o["cap"] == "native_vision").count(), 1);
+}
+
+// ---- the verified table --------------------------------------------------------------------------------------------------------
+
+#[test]
+fn the_built_in_table_holds_the_measured_pinned_build_and_no_version_strings() {
+    let t = Table::builtin();
+    assert_eq!(t.entries().len(), 1, "only what was measured");
+    let e = &t.entries()[0];
+    assert_eq!((e.cap, e.state), (Cap::NativeVision, Tri::No));
+    assert_eq!(e.exe_sha256, "50aa17af940a5825db019c0718a259eeee3c03649ffbf3e780f7177034dea03f");
+    assert!(e.proof.contains("accepts --vision and reads nothing") && e.proof.contains("PR #12"), "{}", e.proof);
+    for e in t.entries() {
+        for text in [&e.note, &e.proof] {
+            let digits: Vec<char> = text.chars().collect();
+            let dotted = digits.windows(3).any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit());
+            assert!(!dotted, "a version string in the table: {text}");
+        }
+    }
+    assert!(t.find(Cap::NativeVision, &e.exe_sha256.to_uppercase(), None).is_some());
+    assert!(t.find(Cap::NativeVision, "00", None).is_none() && t.find(Cap::Mtp, &e.exe_sha256, None).is_none() && t.find(Cap::NativeVision, "", None).is_none());
+    // an entry about the control's code applies only to that code
+    let control = Table::new(vec![Entry { exe_sha256: "aa".into(), control_digest: Some("cc".into()), cap: Cap::BareVisionLast, state: Tri::No, note: String::new(), proof: String::new() }]);
+    assert!(control.find(Cap::BareVisionLast, "aa", Some("cc")).is_some());
+    assert!(control.find(Cap::BareVisionLast, "aa", Some("dd")).is_none() && control.find(Cap::BareVisionLast, "aa", None).is_none());
+}
+
+// ---- the control's own code ---------------------------------------------------------------------------------------------------
+
+const FAMILY_PY: &str = r#"
+TAG = "fake-family-"
+GGUF_BUILDS = ("Q4",)
+def build_of_model_name(name):
+    return "Q4" if str(name or "").lower() == TAG + "q4" else None
+"#;
+
+/// The control before it learned to read a vision section: the flag stays only for the family's own name, and the filter eats the token
+/// after `--vision`.
+const OLD_KIND_PY: &str = r#"
+from strata_control import qwen4_family
+def _without(args, flags):
+    out, i = [], 0
+    while i < len(args):
+        if args[i] in flags:
+            i += 2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+def extra_args(cfg, base_args, exe=None, *, announce=True):
+    args = list(base_args)
+    if "--vision" in args and qwen4_family.build_of_model_name(cfg.get("model_name")) is None:
+        args = _without(args, ("--vision",))
+    return args
+"#;
+
+/// The control after: a usable vision section keeps the flag whatever the name, a missing picture file is left out with the flag, and the
+/// filter drops only the flags it is given.
+const NEW_KIND_PY: &str = r#"
+import os
+def _without(args, flags):
+    return [a for a in args if a not in flags]
+def mmproj_gone(cfg):
+    section = cfg.get("vision")
+    return isinstance(section, dict) and bool(section.get("mmproj")) and not os.path.isfile(section["mmproj"])
+def extra_args(cfg, base_args, exe=None, *, announce=True):
+    args = list(base_args)
+    if mmproj_gone(cfg):
+        args = _without(args, ("--vision",))
+    return args
+"#;
+
+/// A control that refuses a vision section whose picture file is missing.
+const REFUSING_KIND_PY: &str = r#"
+import os
+def _without(args, flags):
+    return [a for a in args if a not in flags]
+def mmproj_gone(cfg):
+    section = cfg.get("vision")
+    return isinstance(section, dict) and not os.path.isfile(section["mmproj"])
+def extra_args(cfg, base_args, exe=None, *, announce=True):
+    if mmproj_gone(cfg):
+        raise SystemExit("the picture file is gone")
+    return list(base_args)
+"#;
+
+fn control_tree(root: &Path, kind: Option<&str>) -> PathBuf {
+    let dir = root.join("control");
+    std::fs::create_dir_all(dir.join("serve")).unwrap();
+    std::fs::create_dir_all(dir.join("strata_control")).unwrap();
+    std::fs::write(dir.join("serve").join("__init__.py"), "").unwrap();
+    std::fs::write(dir.join("strata_control").join("__init__.py"), "").unwrap();
+    std::fs::write(dir.join("strata_control").join("qwen4_family.py"), FAMILY_PY).unwrap();
+    std::fs::write(dir.join("strata_control").join("not_imported.py"), "# nothing imports this").unwrap();
+    if let Some(k) = kind {
+        std::fs::write(dir.join("serve").join("qwen4_kind.py"), k).unwrap();
+    }
+    dir
+}
+
+/// A fixture whose build has `py` as its Python and a control folder (inside the fixture's own temporary folder) with `kind` as
+/// `serve/qwen4_kind.py`.
+fn with_control(py: &Path, kind: Option<&str>) -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    let ctl = control_tree(f._tmp.path(), kind);
+    let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(f.dir.join("engine.json")).unwrap()).unwrap();
+    raw["components"] = serde_json::json!({ "python": py.to_string_lossy(), "control_dir": ctl.to_string_lossy() });
+    std::fs::write(f.dir.join("engine.json"), raw.to_string()).unwrap();
+    (f, ctl)
+}
+
+fn states(c: &caps::Caps) -> [Tri; 3] {
+    [c.get(Cap::GgufVisionNeedsFamilyName).state, c.get(Cap::BareVisionLast).state, c.get(Cap::VisionSectionFatal).state]
+}
+
+#[test]
+fn the_control_self_test_reads_both_behaviours_of_each_fact_from_the_controls_own_code() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    // the old control: the name matters, the filter eats the word, and no function says what a missing picture file does
+    let (f, ctl) = with_control(&py, Some(OLD_KIND_PY));
+    let before = tree(&ctl);
+    let c = caps::of(&f.lib, &f.build(), Mode::Record);
+    assert_eq!(states(&c), [Tri::Yes, Tri::Yes, Tri::Unknown], "{:?}", c.notes);
+    match c.get(Cap::GgufVisionNeedsFamilyName).evidence {
+        Evidence::ControlSaid { function, input, output } => {
+            assert_eq!(function, "serve.qwen4_kind.extra_args");
+            assert!(input.contains("fake-family-q4") && input.contains("plinth-caps-alias"), "{input}");
+            assert!(output.contains("kept for the family key: true") && output.contains("kept for the alias: false"), "{output}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let fatal = c.get(Cap::VisionSectionFatal);
+    assert!(matches!(&fatal.evidence, Evidence::ControlSaid { output, .. } if output.contains("mmproj_gone")), "an unknown that says what was tried: {fatal:?}");
+    assert!(c.enabled(Cap::VisionSectionFatal), "unknown is applied the careful way");
+    assert_eq!(tree(&ctl), before, "the control folder is as it was: no bytecode, no file");
+    // the record names the files the answer depends on, and the digest covers exactly those
+    let r = f.record();
+    let files: Vec<&str> = r["control"]["files"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert_eq!(files, ["serve/__init__.py", "serve/qwen4_kind.py", "strata_control/__init__.py", "strata_control/qwen4_family.py"]);
+    assert_eq!(r["control"]["state"], "ran");
+    assert_eq!(r["key"]["control_digest"].as_str().unwrap().len(), 64);
+
+    // a file the self-test did not import changes: the record holds; one it imported changes: the record is stale
+    let again = caps::of(&f.lib, &f.build(), Mode::Preview);
+    assert!(again.from_record);
+    std::fs::write(ctl.join("strata_control").join("not_imported.py"), "# changed").unwrap();
+    assert!(caps::of(&f.lib, &f.build(), Mode::Preview).from_record, "a file nothing imported does not matter");
+    std::fs::write(ctl.join("serve").join("qwen4_kind.py"), NEW_KIND_PY).unwrap();
+    let c = caps::of(&f.lib, &f.build(), Mode::Record);
+    assert!(!c.from_record && c.notes.iter().any(|n| n.contains("control file")), "{:?}", c.notes);
+    // and the new control says the other thing for each fact
+    assert_eq!(states(&c), [Tri::No, Tri::No, Tri::No], "{:?}", c.notes);
+
+    // a control that keeps the flag for the alias says the name does not matter (this tree keeps it either way: it is not a fact)
+    let (f, _) = with_control(&py, Some(&NEW_KIND_PY.replace("    if mmproj_gone(cfg):\n        args = _without(args, (\"--vision\",))\n", "")));
+    let c = caps::of(&f.lib, &f.build(), Mode::Preview);
+    assert_eq!(c.get(Cap::GgufVisionNeedsFamilyName).state, Tri::No, "{:?}", c.get(Cap::GgufVisionNeedsFamilyName));
+    assert_eq!(c.get(Cap::VisionSectionFatal).state, Tri::Unknown, "it keeps --vision for a missing file: not a statement");
+
+    // a control that refuses a missing picture file
+    let (f, _) = with_control(&py, Some(REFUSING_KIND_PY));
+    let c = caps::of(&f.lib, &f.build(), Mode::Preview);
+    assert_eq!(c.get(Cap::VisionSectionFatal).state, Tri::Yes, "{:?}", c.get(Cap::VisionSectionFatal));
+}
+
+#[test]
+fn a_control_with_a_module_missing_is_unknown_for_every_fact_and_not_an_error() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let (f, _) = with_control(&py, None); // no serve/qwen4_kind.py
+    let c = caps::of(&f.lib, &f.build(), Mode::Record);
+    assert_eq!(states(&c), [Tri::Unknown; 3]);
+    for cap in [Cap::GgufVisionNeedsFamilyName, Cap::BareVisionLast, Cap::VisionSectionFatal] {
+        assert!(matches!(&c.get(cap).evidence, Evidence::ControlSaid { output, .. } if output.contains("serve.qwen4_kind could not be imported")), "{cap:?}: {:?}", c.get(cap));
+    }
+    assert_eq!(f.record()["control"]["state"], "ran", "the self-test ran; the tree had nothing to say");
+    // a control folder without the other module, and one that is not Python at all
+    let (g, ctl) = with_control(&py, Some(OLD_KIND_PY));
+    std::fs::remove_file(ctl.join("strata_control").join("qwen4_family.py")).unwrap();
+    assert_eq!(states(&caps::of(&g.lib, &g.build(), Mode::Preview)), [Tri::Unknown; 3]);
+    // a build with no Python or no control folder: nothing is run, the self-test is "not available", and the facts are unknown
+    let h = Fixture::new();
+    let c = caps::of(&h.lib, &h.build(), Mode::Record);
+    assert_eq!(states(&c), [Tri::Unknown; 3]);
+    assert_eq!(h.record()["control"]["state"], "not_available");
+    assert!(h.record()["key"]["control_digest"].is_null());
+}
+
+#[test]
+fn the_control_self_test_that_cannot_run_is_a_note_and_not_a_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctl = control_tree(tmp.path(), Some(OLD_KIND_PY));
+    let not_python = tmp.path().join("python.exe");
+    std::fs::copy(example("fake_strata.exe"), &not_python).unwrap(); // a program that is not a Python: it exits 1
+    let f = Fixture::with_components(serde_json::json!({ "python": not_python.to_string_lossy(), "control_dir": ctl.to_string_lossy() }));
+    let c = caps::of(&f.lib, &f.build(), Mode::Record);
+    assert_eq!(states(&c), [Tri::Unknown; 3]);
+    assert!(c.notes.iter().any(|n| n.contains("control self-test did not run")), "{:?}", c.notes);
+    assert_eq!(f.record()["control"]["state"], "failed");
+    // it is not tried again at every start: the record holds until the control or the exe changes
+    assert!(caps::of(&f.lib, &f.build(), Mode::Preview).from_record);
+    assert!(probe::parse_selftest("no marker here").is_none());
+    assert!(probe::control_selftest(Path::new("no-such-python.exe"), &ctl, &quick()).is_err());
+}

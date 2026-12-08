@@ -92,7 +92,8 @@ pub struct BuildManifest {
     pub created_at: String,
 }
 
-/// Every regular file below `dir` except the manifest itself. A link or another kind of entry is an error: a build folder holds
+/// Every regular file below `dir` except the manifest itself and the capability record (`plinth-caps.json`, which Plinth writes after the
+/// manifest and which is no part of what was installed). A link or another kind of entry is an error: a build folder holds
 /// plain files.
 fn list_files(dir: &Path) -> std::result::Result<Vec<(String, std::path::PathBuf)>, String> {
     fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, std::path::PathBuf)>) -> std::result::Result<(), String> {
@@ -105,7 +106,7 @@ fn list_files(dir: &Path) -> std::result::Result<Vec<(String, std::path::PathBuf
                 walk(base, &path, out)?;
             } else if ty.is_file() {
                 let rel = path.strip_prefix(base).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
-                if rel != MANIFEST_FILE {
+                if rel != MANIFEST_FILE && !crate::caps::record::is_record_name(&rel) {
                     out.push((rel, path));
                 }
             } else {

@@ -778,6 +778,20 @@ fn write_run_files(run_dir: &Path, spec: &LaunchSpec) -> Result<()> {
     std::fs::write(run_dir.join("launch.bat"), spec.to_bat()).at(run_dir.join("launch.bat"))
 }
 
+/// The first lines an engine printed (stdout, then stderr): where it says what it is and what it reads. At most 256 KiB of each log are
+/// read. The caps parser ([`crate::caps::probe::parse_startup`]) picks the facts out of them.
+pub fn startup_lines(run_dir: &Path) -> Vec<String> {
+    use std::io::Read;
+    let mut lines = Vec::new();
+    for name in ["stdout.log", "stderr.log"] {
+        let Ok(f) = std::fs::File::open(run_dir.join(name)) else { continue };
+        let mut buf = Vec::new();
+        let _ = f.take(256 * 1024).read_to_end(&mut buf);
+        lines.extend(String::from_utf8_lossy(&buf).lines().map(str::to_string));
+    }
+    lines
+}
+
 /// Last `n` lines of stderr then stdout (llama.cpp logs to stderr), read from the end of the files.
 pub fn log_tail(run_dir: &Path, n: usize) -> String {
     let mut out = String::new();

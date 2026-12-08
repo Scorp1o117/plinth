@@ -845,6 +845,8 @@ impl Updater {
             cleanup(&staging);
             return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The new build could not be recorded: {e}.")).into());
         }
+        // what the new build can do, found out and recorded beside the start-up test, before the switch (a failure here never fails the update)
+        let _ = crate::caps::record_build(&self.lib, &staged);
         if cancelled() {
             cleanup(&staging);
             return Err(UpdateOtherError::Cancelled);

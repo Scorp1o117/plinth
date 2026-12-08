@@ -7,8 +7,9 @@
 #     pull request for reasons unrelated to the change. A formatting pass belongs in its own
 #     pull request, not in a CI file.
 #   - No clippy, no `--workspace`, no desktop/Tauri build, no installer and no release job. The
-#     desktop crate pulls in ~500 crates and a Tauri build needs more than a unit test does;
-#     the 40-minute budget is for the three library crates only.
+#     desktop crate pulls in ~500 crates and a Tauri build needs more than a unit test does.
+#     It is `cargo check`ed (type-checked, not built or run) in its own step, because main once
+#     stopped compiling it (the sha2 0.11 bump) and nothing here noticed.
 #   - `--lib` is the filter: it runs the unit tests inside the library targets and leaves out
 #     the integration tests and the proof scripts that start engines, download models or bind
 #     ports. Those are run by hand (see CONTRIBUTING.md), not on a shared runner.
@@ -60,3 +61,8 @@ jobs:
         env:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-runtime -p plinth-engines -p plinth-cli --lib
+
+      # A check, not a build: it makes sure the desktop crate still compiles against the library
+      # crates (a dependency bump or an API change in them can break it without breaking their tests).
+      - name: Check that plinth-desktop compiles
+        run: cargo check -p plinth-desktop
