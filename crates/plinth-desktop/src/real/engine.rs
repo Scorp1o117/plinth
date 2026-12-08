@@ -204,6 +204,9 @@ pub(super) fn proc_mem_mb(pid: u32) -> u32 {
 fn set_instance(app: &Arc<App>, handle: &AppHandle, f: impl FnOnce(&mut Instance)) {
     {
         let mut g = app.instance.lock().unwrap();
+        // The UI's own start, stop or crash takes the instance back from the monitor: only the instance the monitor wrote
+        // itself may be ended by the Host's publish going away (see `monitor::sync_published`).
+        g.taken_over = None;
         f(&mut g);
     }
     app.emit_instance(handle);
