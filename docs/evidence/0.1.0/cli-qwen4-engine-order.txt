@@ -3,15 +3,15 @@
   "command_line": null,
   "derived": {
     "already_written_bytes": 0,
-    "dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\derived\\polystrata\\tokenizer-0634ec31b07faf76",
+    "dir": "<work>\\tmp\\build4\\lib\\derived\\polystrata\\tokenizer-0634ec31b07faf76",
     "fingerprint": "0634ec31b07faf76aabd625efa401f7f3e72629a2f2158098fd110c83cda077c",
-    "free_bytes": 1481200779264,
+    "free_bytes": 1490626121728,
     "needs_bytes": 134217728,
     "needs_exact": false,
     "state": "missing",
     "steps": [
-      "Read D:\\Workspace\\plinth\\models\\SC117\\Qwen4-35B-A3B-abliterated-UD-GGUF\\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf (24.7 GB) once to compute its SHA-256, so Plinth knows exactly which file this is before it converts anything. The result is remembered while the file's size and time stay the same.",
-      "Read D:\\Workspace\\plinth\\models\\SC117\\Qwen4-35B-A3B-abliterated-UD-GGUF\\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf (11.5 GB) once to compute its SHA-256, so Plinth knows exactly which file this is before it converts anything. The result is remembered while the file's size and time stay the same.",
+      "Read <work>\\models\\SC117\\Qwen4-35B-A3B-abliterated-UD-GGUF\\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf (24.7 GB) once to compute its SHA-256, so Plinth knows exactly which file this is before it converts anything. The result is remembered while the file's size and time stay the same.",
+      "Read <work>\\models\\SC117\\Qwen4-35B-A3B-abliterated-UD-GGUF\\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf (11.5 GB) once to compute its SHA-256, so Plinth knows exactly which file this is before it converts anything. The result is remembered while the file's size and time stay the same.",
       "Extract the tokenizer from the first GGUF file (strata_tokenizer.py)"
     ]
   },
@@ -90,7 +90,7 @@
         "driver_version": "621.47",
         "name": "NVIDIA GeForce RTX 5070 Ti",
         "vendor": "nvidia",
-        "vram_free_mib": 13546,
+        "vram_free_mib": 13447,
         "vram_total_mib": 16303
       }
     ],
@@ -99,7 +99,7 @@
     "probed_by_a_real_start": [
       "nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version,compute_cap --format=csv,noheader,nounits"
     ],
-    "ram_free_bytes": 14084763648,
+    "ram_free_bytes": 16607117312,
     "ram_total_bytes": 33929129984,
     "started_a_program": false,
     "unknown": []
@@ -110,7 +110,7 @@
     "id": "3a34aa9bb1272a9a33f797017f80610722ed593e5302048c5e651109bb80da71"
   },
   "library_used": {
-    "path": "D:\\Workspace\\plinth\\tmp\\build3\\lib",
+    "path": "<work>\\tmp\\build4\\lib",
     "source": "flag"
   },
   "model": {
@@ -120,9 +120,9 @@
     "moe": true,
     "name": "Qwen4-35B-A3B-abliterated-UD-Q4_K_XL",
     "parts": 2,
-    "path": "D:\\Workspace\\plinth\\models\\SC117\\Qwen4-35B-A3B-abliterated-UD-GGUF\\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf"
+    "path": "<work>\\models\\SC117\\Qwen4-35B-A3B-abliterated-UD-GGUF\\Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf"
   },
-  "not_ready": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\derived\\polystrata\\tokenizer-0634ec31b07faf76 files still have to be made (about 0.1 GB, an estimate); a preview converts nothing. Run `plinth engine prepare` (it asks for a write cap), then start",
+  "not_ready": "<work>\\tmp\\build4\\lib\\derived\\polystrata\\tokenizer-0634ec31b07faf76 files still have to be made (about 0.1 GB, an estimate); a preview converts nothing. Run `plinth engine prepare` (it asks for a write cap), then start",
   "notes": [],
   "notices": [],
   "preset": "balanced",

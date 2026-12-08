@@ -1,0 +1,97 @@
+{"event":"note","message":"warning: llama.cpp b12971 (CUDA 12.4) has no kernels for this Blackwell card, so the driver compiles the PTX it ships for the card on the first load. It runs, but that first load is slower and Blackwell's own kernels are missing. The CUDA 13 or Vulkan build is the better one.","schema":1}
+{
+  "bat": "@echo off\r\nrem Plinth launch: llama.cpp on port 58246\r\ncd /d <work>\\tmp\\build4\\lib\r\nD:\\Workspace\\plinth\\tmp\\build4\\lib\\engines\\llama_cpp\\b12971-cuda12\\llama-server.exe -m <work>\\metrics-test-library\\models\\Qwen\\Qwen3-0.6B-GGUF\\main\\Qwen3-0.6B-Q8_0.gguf --host 127.0.0.1 --port 58246 --alias Qwen3-0.6B-Q8_0 -c 32768 -np 1 -b 512 -ub 256 -ngl 99 --no-webui\r\n",
+  "command_line": "<work>\\tmp\\build4\\lib\\engines\\llama_cpp\\b12971-cuda12\\llama-server.exe -m <work>\\metrics-test-library\\models\\Qwen\\Qwen3-0.6B-GGUF\\main\\Qwen3-0.6B-Q8_0.gguf --host 127.0.0.1 --port 58246 --alias Qwen3-0.6B-Q8_0 -c 32768 -np 1 -b 512 -ub 256 -ngl 99 --no-webui",
+  "derived": null,
+  "dry_run": true,
+  "engine": "llama_cpp",
+  "engine_default": "llama_cpp",
+  "engine_explicit": false,
+  "engine_order": [
+    {
+      "engine": "llama_cpp",
+      "fallback": true,
+      "level": "recommended",
+      "name": "llama.cpp",
+      "reason": {
+        "code": "engine_choice_fallback",
+        "params": {}
+      },
+      "recommended": true,
+      "tier": "fallback",
+      "warnings": []
+    }
+  ],
+  "estimate": null,
+  "explain": [
+    "Preset \"Balanced\": remembers up to 32768 tokens of conversation (context).",
+    "The graphics card holds 99 layers.",
+    "Tokens are processed 512 at a time (batch 512, micro-batch 256).",
+    "The context is 32768 tokens: the most that fits in video memory and RAM with this model (it was trained for 40960)."
+  ],
+  "files": [],
+  "hardware": {
+    "gpu_read": true,
+    "gpus": [
+      {
+        "compute_capability": [
+          12,
+          0
+        ],
+        "driver_version": "621.47",
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "vendor": "nvidia",
+        "vram_free_mib": 13447,
+        "vram_total_mib": 16303
+      }
+    ],
+    "nvml_path": "C:\\Windows\\System32\\nvml.dll",
+    "preview": true,
+    "probed_by_a_real_start": [
+      "nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version,compute_cap --format=csv,noheader,nounits"
+    ],
+    "ram_free_bytes": 16605388800,
+    "ram_total_bytes": 33929129984,
+    "started_a_program": false,
+    "unknown": []
+  },
+  "import": null,
+  "inputs": null,
+  "library_used": {
+    "path": "<work>\\tmp\\build4\\lib",
+    "source": "flag"
+  },
+  "model": {
+    "architecture": "qwen3",
+    "bytes": 639446688,
+    "id": null,
+    "moe": false,
+    "name": "Qwen3-0.6B-Q8_0",
+    "parts": 1,
+    "path": "<work>\\metrics-test-library\\models\\Qwen\\Qwen3-0.6B-GGUF\\main\\Qwen3-0.6B-Q8_0.gguf"
+  },
+  "not_ready": null,
+  "notes": [],
+  "notices": [
+    {
+      "code": "engine_build_ptx_jit",
+      "params": {
+        "version": "b12971"
+      }
+    }
+  ],
+  "preset": "balanced",
+  "ready": true,
+  "schema": 1,
+  "steps": [
+    "Use the model file where it is stored; nothing is copied or moved.",
+    "Start llama.cpp b12971 (NVIDIA CUDA 12)."
+  ],
+  "warnings": [
+    "llama.cpp b12971 (CUDA 12.4) has no kernels for this Blackwell card, so the driver compiles the PTX it ships for the card on the first load. It runs, but that first load is slower and Blackwell's own kernels are missing. The CUDA 13 or Vulkan build is the better one."
+  ],
+  "would_probe": [
+    "a real start lists the graphics devices of this CUDA build (`<work>\\tmp\\build4\\lib\\engines\\llama_cpp\\b12971-cuda12\\llama-server.exe --list-devices`, a few seconds) to find which of them is the 1 card Plinth read, and then starts it with `--device CUDA<n>` and CUDA_DEVICE_ORDER=PCI_BUS_ID when they match; this preview runs nothing and shows the command line without a chosen device"
+  ],
+  "writes_nothing": true
+}

@@ -1,0 +1,58 @@
+jobs: 4; branch: Scorp1o117/release-0.1.0-build-3; head: 4b5794396341e1e1a9d9ee93954178a586265a18; clean: True
+plinth: Rust at <workspace>\toolchains\rust, MSVC 14.44.35207, SDK 10.0.28000.0
+   Compiling plinth-core v0.1.0 (<work>\release-2\crates\plinth-core)
+   Compiling plinth-runtime v0.1.0 (<work>\release-2\crates\plinth-runtime)
+   Compiling plinth-hub v0.1.0 (<work>\release-2\crates\plinth-hub)
+   Compiling plinth-engines v0.1.0 (<work>\release-2\crates\plinth-engines)
+   Compiling plinth-cli v0.1.0 (<work>\release-2\crates\plinth-cli)
+    Finished `release` profile [optimized] target(s) in 49.50s
+        Info Looking up installed tauri packages to check mismatched versions...
+   Compiling plinth-core v0.1.0 (<work>\release-2\crates\plinth-core)
+   Compiling plinth-desktop v0.1.0 (<work>\release-2\crates\plinth-desktop)
+   Compiling plinth-hub v0.1.0 (<work>\release-2\crates\plinth-hub)
+   Compiling plinth-runtime v0.1.0 (<work>\release-2\crates\plinth-runtime)
+   Compiling plinth-engines v0.1.0 (<work>\release-2\crates\plinth-engines)
+warning: unused imports: `Backend`, `BuildRef`, and `self`
+  --> crates\plinth-desktop\src\real\qeng.rs:21:18
+   |
+21 |     polystrata::{self, PolyStrataAdapter},
+   |                  ^^^^
+22 |     strata::{self, StrataAdapter},
+23 |     Backend, BuildRef, EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPl...
+   |     ^^^^^^^  ^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `plinth-desktop` (lib) generated 1 warning (run `cargo fix --lib -p plinth-desktop` to apply 1 suggestion)
+    Finished `release` profile [optimized] target(s) in 2m 03s
+       Built application at: <work>\release-2\target\release\plinth-desktop.exe
+        Info Patching <work>\release-2\target\release\plinth-desktop.exe with bundle type information: nsis
+        Info Target: x64
+     Running makensis to produce <work>\release-2\target\release\bundle\nsis\Plinth_0.1.0_x64-setup.exe
+    Finished 1 bundle at:
+        <work>\release-2\target\release\bundle\nsis\Plinth_0.1.0_x64-setup.exe (15.48 MiB)
+
+    Finished 1 updater signature at:
+        <work>\release-2\target\release\bundle\nsis\Plinth_0.1.0_x64-setup.exe.sig
+
+PASS  manifest address it is served from  -- https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json
+PASS  version is a plain semver (0.1.0-rc.5 is below 0.1.0)  -- 0.1.0
+PASS  version equals the one in the installer file name  -- Plinth_0.1.0_x64-setup.exe -> 0.1.0
+INFO  version given with --version: 0.1.0; tauri.conf.json in the checkout says 0.1.0 (the build used a temporary override, so they may differ)
+PASS  pub_date is an RFC 3339 time  -- 2026-12-08T08:34:53Z
+PASS  windows-x86_64 entry has a signature and an https url
+PASS  url is the release asset of tag v0.1.0  -- https://github.com/Scorp1o117/plinth/releases/download/v0.1.0/Plinth_0.1.0_x64-setup.exe
+PASS  manifest signature is the .sig file, byte for byte
+PASS  signature taken from latest.json verifies against the public key in tauri.conf.json (file, trusted comment, tamper test)
+      public key id (tauri.conf.json): C2D89A694B2AB48B
+      signature key id:                C2D89A694B2AB48B
+      trusted comment: timestamp:1796718893	file:Plinth_0.1.0_x64-setup.exe	version:0.1.0
+      file signature verifies:          true
+      trusted comment signature verifies: true
+      one flipped byte is rejected:     true
+PASS  trusted comment in the .sig names this file  -- Plinth_0.1.0_x64-setup.exe
+PASS  trusted comment in the .sig names this version  -- 0.1.0
+PASS  latest.json on disk is the manifest that was checked
+setup size 16237038 bytes; wrote <work>\release-2\target\release\bundle\nsis\latest.json
+Plinth_0.1.0_x64-setup.exe  16,237,038 bytes  SHA-256 192353304eef5807f9be1cdad77059c6e5ada8fc8d738f08e65176bce4a006b7  (189 s)
+BUILD EXIT 0 after 190 s (3 min 10 s)

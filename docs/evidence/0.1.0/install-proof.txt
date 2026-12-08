@@ -2,7 +2,7 @@ PASS  before: the test profile and the test library are empty
 PASS  before: the throw-away install folder is empty again (the owner's own install is put back with setup /S after the proof)  no entry while this proof runs
 PASS  setup GUI: driven through its pages with UI Automation, finished by itself  exit 0, 5 pages
 PASS  setup GUI: the "run Plinth" box on the finish page was cleared, the desktop-shortcut box left on  clicked check box [运行 Plinth(R)] -> 0
-PASS  installed: plinth.exe (the command line) is in the install folder next to the app, and is a real program  19971072 bytes
+PASS  installed: plinth.exe (the command line) is in the install folder next to the app, and is a real program  20051968 bytes
 PASS  installed: program, uninstaller and licenses are in the install folder  licenses, licenses\LICENSE.txt, licenses\NOTICE.txt, licenses\THIRD-PARTY-NOTICES.txt, plinth-desktop.exe, plinth.exe, uninstall.exe
 PASS  installed: Windows lists Plinth 0.1.0 by SC117 (per-user entry)  {"DisplayName":"Plinth","Publisher":"SC117","DisplayVersion":"0.1.0"}
 PASS  installed: the uninstall entry carries the website (URLInfoAbout, URLUpdateInfo and HelpLink)  {"about":"https://plinth.sc117.org/","update":"https://plinth.sc117.org/","help":"https://plinth.sc117.org/"}
@@ -17,13 +17,13 @@ PASS  import: it is a hard link of the file on disk (same file, no new bytes)  6
 PASS  location: the library stays in the test folder  <work>\tmp\install-0.1.0\lib
 PASS  prepare: llama.cpp is in the new library from the build already on disk (nothing downloaded)  b12971-cuda13
 PASS  start: the model runs on the installed app  running Qwen3-0.6B-Q8_0.gguf
-PASS  chat in the app: the model answered  你 用一句话介绍你自己 || main 好的，用户让我用一句话介绍自己。首先，我需要确定用户的需求是什么。可能他们希望快速了解我的功能或特点，或者只是测试我的回应能力。接下来，我得考虑用户可能的深层需求，比如是否在寻找帮助，或者只是测试我的反应。 然后，我要确保这句话既简洁又全面。应该涵盖我的主要功能和特点，比如快速回答问题、提供帮助、处理多种需求等。同时，避免使用复杂的术语，保持口语化，让回答自
+PASS  chat in the app: the model answered  你 用一句话介绍你自己 || main 好的，用户让我用一句话介绍自己。首先，我需要确定用户的具体需求。他们可能是在面试、求职，或者只是想了解我的能力。用户可能没有明确说明，但通常这类问题需要简洁且有吸引力的回应。 接下来，我得考虑如何用一句话涵盖主要点。可能需要包括我的技能、经验、性格特点，以及一些优势。同时，要保持语言简洁，避免冗长。 然后，我需要检查有没有遗漏的关键信息。比如，是否提到了技术
 PASS  chat through 127.0.0.1:17870 works (OpenAI-style request from outside the app)  HTTP 200, reply "pong"
 PASS  the gateway lists the model at /v1/models  ["Qwen3-0.6B-Q8_0"]
 PASS  CLI (installed plinth.exe): --help exits 0 and lists the commands  exit 0, 56 lines
 PASS  CLI: hw --json exits 0 and prints JSON about this PC  cpu,cuda_driver_version,gpus,memory,notes,os
-PASS  CLI: status --json (no --url) sees the gateway of the desktop app: running true, port 17870, model ready  exit 0, {"running":true,"url":"http://127.0.0.1:17870","model":"ready","pid":40540}
-PASS  CLI: the pid in status is the desktop app (one gateway, run by the app)  40540
+PASS  CLI: status --json (no --url) sees the gateway of the desktop app: running true, port 17870, model ready  exit 0, {"running":true,"url":"http://127.0.0.1:17870","model":"ready","pid":42824}
+PASS  CLI: the pid in status is the desktop app (one gateway, run by the app)  42824
 PASS  CLI: "plinth stop" does not close the desktop app: it is refused, with the --model-only hint  exit 1, {"error":{"code":"stop_failed","message":"the gateway at http://127.0.0.1:17870 belongs to the Plinth desktop app, which the command line does not close. Use `p
 PASS  CLI: the app and its model are still running after the refused stop
 PASS  CLI: "plinth serve" with no flags aims at the app's own gateway address (127.0.0.1:17870) and cannot take it while the app runs (the address is taken), and the app is not disturbed  exit 1, {"error":{"code":"gateway_failed","message":"gateway: cannot listen on 127.0.0.1:17870: 通常每个套接字地址(协议/网络地址/端口)只允许使用一次。 (os error 10048) (is another program using this port?)","params":{"detail":"cannot
@@ -52,7 +52,7 @@ PASS  engine card (Chinese): the same state, worded in Chinese  已安装的版�
 PASS  engine card: the check only looked: no Basalt update or conversion started
 PASS  engine order (RTX 50): the Qwen4 card names PolyStrata first and as its default, then Strata, Basalt, llama.cpp last  [["polystrata","engine_choice_polystrata"],["strata","engine_choice_strata"],["basalt","engine_choice_basalt_converted"],["llama_cpp","engine_choice_fallback"]]
 PASS  engine cards (Studio): the Qwen4 engine cards list PolyStrata first, then Strata, Basalt, with llama.cpp last  ["polystrata","strata","basalt","llama_cpp"]
-PASS  engine cards (Studio): the PolyStrata card is the selected first one, and the Basalt card is still listed with the converted-pack warning  PolyStrata Specialist engine. It reads the GGUF file directly, needs about 12 GB of free RAM to start, and only needs th | Basalt Specialist engine. It converts the model once into a pack of about 37 GB, and only after you agree. Verified with Qwen4-35B-A3B only. Basalt: converts th
+PASS  engine cards (Studio): the PolyStrata card is the selected first one, and the Basalt card is still listed with the converted-pack warning  PolyStrata Specialist engine. It reads the GGUF file directly and only converts the tokenizer. About 12 GB of free RAM i | Basalt Specialist engine. It converts the model once into a pack of about 37 GB, and only after you agree. Verified with Qwen4-35B-A3B only. Basalt: converts th
 PASS  engine card: the prepared Basalt folders (engines, derived) are unchanged after the check
 PASS  engine card: no converter, python or basalt process was started  0 before, 0 after
 PASS  before uninstall: token saved (token_set true) in the credential entry, language en, library folder set  token_set true, credential entry true, en

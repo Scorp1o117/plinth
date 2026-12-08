@@ -9,8 +9,8 @@
           "components": {},
           "engine": "llama_cpp",
           "origin": "already in the Plinth library",
-          "root": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\llama_cpp\\b12971-cuda12",
-          "server_exe": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\llama_cpp\\b12971-cuda12\\llama-server.exe",
+          "root": "<work>\\tmp\\build4\\lib\\engines\\llama_cpp\\b12971-cuda12",
+          "server_exe": "<work>\\tmp\\build4\\lib\\engines\\llama_cpp\\b12971-cuda12\\llama-server.exe",
           "size_bytes": 1450674748,
           "version": "b12971"
         }
@@ -18,7 +18,7 @@
       "id": "llama_cpp",
       "installed": [
         {
-          "bin_dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\llama_cpp\\b12971-cuda12",
+          "bin_dir": "<work>\\tmp\\build4\\lib\\engines\\llama_cpp\\b12971-cuda12",
           "build": {
             "backend": "cuda12",
             "engine": "llama_cpp",
@@ -27,8 +27,8 @@
           "commit": "b9fcf77a4",
           "components": {},
           "mode": "hardlinked",
-          "root": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\llama_cpp\\b12971-cuda12",
-          "server_exe": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\llama_cpp\\b12971-cuda12\\llama-server.exe"
+          "root": "<work>\\tmp\\build4\\lib\\engines\\llama_cpp\\b12971-cuda12",
+          "server_exe": "<work>\\tmp\\build4\\lib\\engines\\llama_cpp\\b12971-cuda12\\llama-server.exe"
         }
       ],
       "presets": [
@@ -63,12 +63,12 @@
       }
     },
     {
-      "derived": "GGUF-derived files: missing (needs adopting or converting) (D:\\Workspace\\plinth\\tmp\\build3\\lib\\derived\\strata\\gguf-4829a3e8057536a0)",
+      "derived": "GGUF-derived files: missing (needs adopting or converting) (<work>\\tmp\\build4\\lib\\derived\\strata\\gguf-4829a3e8057536a0)",
       "found": [],
       "id": "strata",
       "installed": [
         {
-          "bin_dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\strata\\0.1.74-cuda13",
+          "bin_dir": "<work>\\tmp\\build4\\lib\\engines\\strata\\0.1.74-cuda13",
           "build": {
             "backend": "cuda13",
             "engine": "strata",
@@ -76,14 +76,14 @@
           },
           "commit": "4b13772d7b0a",
           "components": {
-            "control_dir": "D:\\Workspace\\plinth\\engines-test-library-prep\\components\\strata-control-0.1.74.1",
-            "gguf_exe": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\strata\\0.1.74-cuda13\\strata.exe",
-            "python": "D:\\Workspace\\plinth\\engines-test-library-prep\\components\\strata-control-0.1.74.1\\python\\python.exe",
-            "release_json": "D:\\Workspace\\plinth\\engines-test-library-prep\\components\\strata-control-0.1.74.1\\BUNDLE.json"
+            "control_dir": "<work>\\engines-test-library-prep\\components\\strata-control-0.1.74.1",
+            "gguf_exe": "<work>\\tmp\\build4\\lib\\engines\\strata\\0.1.74-cuda13\\strata.exe",
+            "python": "<work>\\engines-test-library-prep\\components\\strata-control-0.1.74.1\\python\\python.exe",
+            "release_json": "<work>\\engines-test-library-prep\\components\\strata-control-0.1.74.1\\BUNDLE.json"
           },
           "mode": "hardlinked",
-          "root": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\strata\\0.1.74-cuda13",
-          "server_exe": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\strata\\0.1.74-cuda13\\strata-q4-lite.exe"
+          "root": "<work>\\tmp\\build4\\lib\\engines\\strata\\0.1.74-cuda13",
+          "server_exe": "<work>\\tmp\\build4\\lib\\engines\\strata\\0.1.74-cuda13\\strata-q4-lite.exe"
         }
       ],
       "presets": [
@@ -115,12 +115,12 @@
       }
     },
     {
-      "derived": "tokenizer folder: missing (needs adopting or converting) (D:\\Workspace\\plinth\\tmp\\build3\\lib\\derived\\polystrata\\tokenizer-8a58fdaf1adcfcb3)",
+      "derived": "tokenizer folder: missing (needs adopting or converting) (<work>\\tmp\\build4\\lib\\derived\\polystrata\\tokenizer-8a58fdaf1adcfcb3)",
       "found": [],
       "id": "polystrata",
       "installed": [
         {
-          "bin_dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\polystrata\\0.1.66-cuda13",
+          "bin_dir": "<work>\\tmp\\build4\\lib\\engines\\polystrata\\0.1.66-cuda13",
           "build": {
             "backend": "cuda13",
             "engine": "polystrata",
@@ -128,12 +128,12 @@
           },
           "commit": "da0e075dee237a14",
           "components": {
-            "control_dir": "D:\\Workspace\\plinth\\engines-test-library-prep\\components\\polystrata-control-df2c3ff3\\PolyStrata-df2c3ff3002cd8af4c914c7fe4ee21379a5210d3\\terminal",
-            "python": "D:\\Workspace\\plinth\\engines-test-library-prep\\components\\strata-control-0.1.74.1\\python\\python.exe"
+            "control_dir": "<work>\\engines-test-library-prep\\components\\polystrata-control-df2c3ff3\\PolyStrata-df2c3ff3002cd8af4c914c7fe4ee21379a5210d3\\terminal",
+            "python": "<work>\\engines-test-library-prep\\components\\strata-control-0.1.74.1\\python\\python.exe"
           },
           "mode": "hardlinked",
-          "root": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\polystrata\\0.1.66-cuda13",
-          "server_exe": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\polystrata\\0.1.66-cuda13\\strata-poly.exe"
+          "root": "<work>\\tmp\\build4\\lib\\engines\\polystrata\\0.1.66-cuda13",
+          "server_exe": "<work>\\tmp\\build4\\lib\\engines\\polystrata\\0.1.66-cuda13\\strata-poly.exe"
         }
       ],
       "presets": [
@@ -165,12 +165,12 @@
       }
     },
     {
-      "derived": ".basalt pack: missing (needs adopting or converting) (D:\\Workspace\\plinth\\tmp\\build3\\lib\\derived\\basalt\\pack-fc60b74cf019c6e9)",
+      "derived": ".basalt pack: missing (needs adopting or converting) (<work>\\tmp\\build4\\lib\\derived\\basalt\\pack-fc60b74cf019c6e9)",
       "found": [],
       "id": "basalt",
       "installed": [
         {
-          "bin_dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\basalt\\v0.6.2-cuda13\\src/bin",
+          "bin_dir": "<work>\\tmp\\build4\\lib\\engines\\basalt\\v0.6.2-cuda13\\src/bin",
           "build": {
             "backend": "cuda13",
             "engine": "basalt",
@@ -178,13 +178,13 @@
           },
           "commit": "5772b8e84038064f86d54643faea5e9a91197cc3",
           "components": {
-            "converter_dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\basalt\\v0.6.2-cuda13\\converter",
-            "python": "D:\\Workspace\\plinth\\engines-test-library-prep\\components\\strata-control-0.1.74.1\\python\\python.exe",
-            "runtime_dir": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\basalt\\v0.6.2-cuda13\\runtime"
+            "converter_dir": "<work>\\tmp\\build4\\lib\\engines\\basalt\\v0.6.2-cuda13\\converter",
+            "python": "<work>\\engines-test-library-prep\\components\\strata-control-0.1.74.1\\python\\python.exe",
+            "runtime_dir": "<work>\\tmp\\build4\\lib\\engines\\basalt\\v0.6.2-cuda13\\runtime"
           },
           "mode": "hardlinked",
-          "root": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\basalt\\v0.6.2-cuda13",
-          "server_exe": "D:\\Workspace\\plinth\\tmp\\build3\\lib\\engines\\basalt\\v0.6.2-cuda13\\src/bin/basalt.exe"
+          "root": "<work>\\tmp\\build4\\lib\\engines\\basalt\\v0.6.2-cuda13",
+          "server_exe": "<work>\\tmp\\build4\\lib\\engines\\basalt\\v0.6.2-cuda13\\src/bin/basalt.exe"
         }
       ],
       "presets": [
@@ -227,15 +227,15 @@
         "driver_version": "621.47",
         "name": "NVIDIA GeForce RTX 5070 Ti",
         "vendor": "nvidia",
-        "vram_free_mib": 13554,
+        "vram_free_mib": 13448,
         "vram_total_mib": 16303
       }
     ],
-    "ram_free_bytes": 14092283904,
+    "ram_free_bytes": 16623935488,
     "ram_total_bytes": 33929129984
   },
   "library_used": {
-    "path": "D:\\Workspace\\plinth\\tmp\\build3\\lib",
+    "path": "<work>\\tmp\\build4\\lib",
     "source": "flag"
   },
   "schema": 1
