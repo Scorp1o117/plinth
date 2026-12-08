@@ -106,11 +106,14 @@ pub struct ImportReq {
     path: String,
     #[serde(default)]
     confirm: bool,
+    /// The candidates to import (their ids from the scan); empty imports every one of them.
+    #[serde(default)]
+    only: Vec<String>,
 }
 
 #[tauri::command]
 pub async fn library_import_folder(handle: AppHandle, app: A<'_>, req: ImportReq) -> R<Value> {
-    library::import_folder(app.inner(), &handle, req.path, req.confirm).await
+    library::import_folder(app.inner(), &handle, req.path, req.confirm, req.only).await
 }
 
 #[tauri::command]

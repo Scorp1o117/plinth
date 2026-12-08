@@ -637,7 +637,7 @@ pub async fn import_models(app: &std::sync::Arc<super::state::App>, h: &tauri::A
     }
     let (mut ok, mut failed) = (0u32, 0u32);
     for folder in &pending {
-        let r = super::library::import_folder(app, h, folder.clone(), true).await.map(|_| ());
+        let r = super::library::import_folder(app, h, folder.clone(), true, vec![]).await.map(|_| ());
         match &r {
             Ok(()) => ok += 1,
             Err(e) => {

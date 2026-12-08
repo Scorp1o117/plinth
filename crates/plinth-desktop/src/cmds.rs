@@ -106,6 +106,8 @@ pub struct ImportReq {
     path: String,
     #[serde(default)]
     confirm: bool,
+    #[serde(default)]
+    only: Vec<String>,
 }
 
 fn scan(dir: &Path, depth: u32, out: &mut Vec<(String, u64)>) {
@@ -153,6 +155,10 @@ pub fn library_import_folder(m: M<'_>, req: ImportReq) -> R<Value> {
     }
     Ok(json!({
         "path": req.path, "added": req.confirm, "total_gb": total, "same_volume": same_volume, "guess_repo": guess,
+        // The demo backend has one model per folder, shaped like the real scan (issue #39).
+        "candidates": [{ "id": format!("local/{}", p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()), "rel": "", "folder": p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), "format": "gguf", "family": "", "file_count": files.len(), "bytes": files.iter().map(|f| f.1).sum::<u64>(), "size_gb": total }],
+        "selected": if req.only.is_empty() { json!([format!("local/{}", p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())]) } else { json!(req.only) },
+        "imported": [],
         "files": files.iter().map(|f| json!({ "name": f.0, "size_gb": f.1 as f64 / 1e9 })).collect::<Vec<_>>(),
         "note": if same_volume { mj(Code::LibNoteSameDisk) } else { mj(Code::LibNoteOtherDisk) }
     }))

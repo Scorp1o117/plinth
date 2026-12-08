@@ -27,6 +27,11 @@ pub enum Error {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    /// The folder to import holds more files than the scan looks at: it is not a model folder, and the person is told
+    /// which folder it was instead of waiting for a walk that would never end.
+    #[error("{path} holds more than {files} files: choose the folder of one model" )]
+    ImportTooBig { path: PathBuf, files: usize },
+
     /// A refusal with the sentence the person should read (a model in use, a path that kept changing).
     #[error("{0}")]
     Unsupported(String),
@@ -101,6 +106,7 @@ impl plinth_core::msg::HasCode for Error {
             Error::Core(c) => c.coded(),
             Error::Json { path, source } => Coded::new(C::JsonUnreadable).path("path", path).with("detail", source.to_string()),
             Error::InvalidRequest(m) => Coded::new(C::InvalidRequest).with("detail", m.clone()),
+            Error::ImportTooBig { path, files } => Coded::new(C::ImportTooBig).path("path", path).with("files", *files),
             Error::Unsupported(m) => Coded::new(C::Unsupported).with("detail", m.clone()),
             Error::Settings(m) => Coded::new(C::SettingsInvalid).with("detail", m.clone()),
             Error::RemoteRevokeUnwritten(_) => Coded::new(C::RemoteRevokeUnwritten),

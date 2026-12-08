@@ -254,3 +254,19 @@ export function confirmDialog({ title, body, ok = lz('common.confirm'), cancel =
 /** Tool-tip free number formats for the monitor (tabular figures come from CSS). */
 export const fmtMs = (ms) => (ms == null ? '—' : ms < 1000 ? t('common.ms', { ms: Math.round(ms) }) : ms < 60000 ? `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} ${t('common.s_2')}` : t('common.min_s', { ms: Math.floor(ms / 60000), ms2: Math.round((ms % 60000) / 1000) }));
 export const fmtTps = (v) => (v == null ? '—' : v >= 100 ? v.toFixed(0) : v.toFixed(1));
+/* ---------- import candidates (issue #39) ---------- */
+
+/** The models a scanned folder holds, one row each: its manifest id, file count, size and format or family. Every row
+ *  carries its tick (`data-imp` = the candidate id); the screen keeps the selection and sends it with the import. */
+export function candidateRows(cands, selected) {
+  return cands.map((c) => {
+    const kind = c.family ? `${t(`models.kind_${c.format}`)} · ${c.family}` : t(`models.kind_${c.format}`);
+    return `<li class="imp-cand"><label class="check"><input type="checkbox" data-imp="${esc(c.id)}"${selected.includes(c.id) ? ' checked' : ''}>
+      <span class="grow"><span class="t-item mono">${esc(c.id)}</span><span class="t-meta">${th('models.candidate_meta', { files: raw(c.file_count), size: raw(fmtGb(c.size_gb)), kind })}</span></span></label></li>`;
+  }).join('');
+}
+
+/** Select all or none, with the ticks animating on the checkboxes that are already on screen (no redraw). */
+export function setCandidateTicks(root, selected) {
+  $$('.imp-cands input[data-imp]', root).forEach((i) => { i.checked = selected.includes(i.dataset.imp); });
+}

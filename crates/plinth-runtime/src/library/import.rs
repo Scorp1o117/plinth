@@ -1,0 +1,806 @@
+//! "I already have model files": what a folder holds, and importing the models the person picked.
+//!
+//! A folder is scanned by the **nearest folder that holds weights**: each folder that directly contains model
+//! weights (GGUF shards, safetensors with their config, `.strata` or `.basalt` packs) is one candidate model, with
+//! the files those formats need beside them (the other shards, the vision projector, the tokenizer and config
+//! files). Importing a parent folder therefore lists the models in it instead of turning the whole folder into one
+//! manifest (issue #39).
+//!
+//! A folder that holds weights directly is one model, exactly as it always was, and keeps its manifest id
+//! `local/<folder name>`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use plinth_core::cas::{Cas, CopyPolicy, ImportOptions, Placement};
+use plinth_core::hash::sha256_file;
+use plinth_core::msg::{Code, Coded};
+use plinth_core::manifest::{ManifestFile, Variant, VariantTag, MANIFEST_SCHEMA};
+use plinth_core::Error as CoreError;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    guess_quant, guess_role, rel_to_string, strip_verbatim, ImportPlacement, ImportSidecar, ImportedFile, ImportReport, Library,
+    ReferencedFile, IMPORT_SIDECAR, MANIFEST_FILE,
+};
+use crate::digests;
+use crate::error::{Error, IoContext, Result};
+use crate::progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
+use crate::util::link_count;
+
+impl Library {
+    /// Import a model folder the user already has.
+    ///
+    /// Each file is hashed once and hardlinked into the store (same volume). A file on another volume is hashed in
+    /// place and only referenced. The source folder is never moved, renamed or written; its only change is a higher
+    /// hardlink count on the files that were linked. Afterwards `models/local/<folder>/imported/` holds
+    /// `plinth.manifest.json` (plinth-core [`Variant`]) and hardlinks of the store blobs under their original paths.
+    ///
+    /// This is the one-model call: the folder is imported whole, under the name it has always had. A parent folder
+    /// that holds several models is imported one candidate at a time, after [`scan_import`] listed them and the
+    /// person (or `--only`/`--all`) picked some: [`Library::import_selected`].
+    pub fn import_folder(&self, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
+        let _guard = self.lock_store();
+        let cas = self.open_cas()?;
+        self.import_inner(cas, src, sink)
+    }
+
+    /// Like [`Library::import_folder`] with a caller-supplied store handle (tests use it to force the cross-volume
+    /// path).
+    pub fn import_folder_with(&self, cas: Cas, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
+        let _guard = self.lock_store();
+        self.import_inner(cas, src, sink)
+    }
+
+    /// The models a folder holds, without importing anything: one candidate per nearest folder that holds weights.
+    /// Read-only; nothing in the folder is touched.
+    pub fn import_scan(&self, src: &Path) -> Result<ImportScan> {
+        let src = self.import_source(src)?;
+        scan_import(&src)
+    }
+
+    /// Import the candidates a scan listed, each as its own manifest `local/<its folder name>` (the id the scan
+    /// assigned, disambiguated when two folders share a name). Files are hardlinked (or referenced in place on
+    /// another volume) with the same rules as [`Library::import_folder`].
+    ///
+    /// `keys` are candidate ids, folder names or relative paths, as [`ImportScan::candidates`] lists them. A key
+    /// that names no candidate refuses the whole import, so a typo never imports something else.
+    pub fn import_selected(&self, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
+        let _guard = self.lock_store();
+        let cas = self.open_cas()?;
+        self.import_selected_inner(cas, src, keys, sink)
+    }
+
+    /// [`Library::import_selected`] with a caller-supplied store handle (tests).
+    pub fn import_selected_with(&self, cas: Cas, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
+        let _guard = self.lock_store();
+        self.import_selected_inner(cas, src, keys, sink)
+    }
+
+    /// The canonical folder to import, refused when it is the library itself.
+    fn import_source(&self, src: &Path) -> Result<PathBuf> {
+        let src = strip_verbatim(fs::canonicalize(src).at(src)?);
+        if !src.is_dir() {
+            return Err(Error::InvalidRequest(format!("{} is not a folder", src.display())));
+        }
+        let lib_root = strip_verbatim(fs::canonicalize(&self.root).at(&self.root)?);
+        if src.starts_with(&lib_root) {
+            return Err(Error::InvalidRequest("the folder to import is inside the library itself".into()));
+        }
+        Ok(src)
+    }
+
+    fn import_inner(&self, mut cas: Cas, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
+        let src = self.import_source(src)?;
+        let target = whole_folder_target(&src)?;
+        self.import_one(&mut cas, &target, sink)
+    }
+
+    fn import_selected_inner(&self, mut cas: Cas, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
+        let src = self.import_source(src)?;
+        let scan = scan_import(&src)?;
+        let picked = scan.pick(keys)?;
+        let mut out = Vec::with_capacity(picked.len());
+        for c in picked {
+            out.push(self.import_one(&mut cas, &c.target(&src), sink)?);
+        }
+        Ok(out)
+    }
+
+    /// One model: hash, link and record the files of `target`.
+    fn import_one(&self, cas: &mut Cas, target: &ImportTarget, sink: &dyn ProgressSink) -> Result<ImportReport> {
+        let started = Instant::now();
+        let model_dir = self.model_dir("local", &target.repo, "imported")?;
+        fs::create_dir_all(&model_dir).at(&model_dir)?;
+        let total_bytes: u64 = target
+            .files
+            .iter()
+            .map(|r| fs::metadata(target.dir.join(r)).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        let task_id = format!("import:{}", target.id);
+        let mut done_bytes = 0u64;
+        let mut files = Vec::new();
+
+        for (i, rel) in target.files.iter().enumerate() {
+            let abs = target.dir.join(rel);
+            let rel_str = rel.clone();
+            let size = fs::metadata(&abs).at(&abs)?.len();
+            let emit = |state: TaskState, done: u64, msg: Option<Coded>| {
+                sink.emit(&TaskProgress {
+                    task_id: task_id.clone(),
+                    kind: TaskKind::Import,
+                    state,
+                    label: format!("{rel_str} ({}/{})", i + 1, target.files.len()),
+                    bytes_done: done,
+                    bytes_total: total_bytes,
+                    rate_bps: 0,
+                    eta_secs: None,
+                    endpoint: None,
+                    message: msg,
+                });
+            };
+            emit(TaskState::Verifying, done_bytes, Some(Coded::new(Code::ImportHashing).with("file", rel_str.clone())));
+
+            let opts = ImportOptions {
+                copy: CopyPolicy::forbid(),
+                expect_sha256: None,
+                manifest: Some(target.id.clone()),
+            };
+            // the version of the file that is hashed: its size and modification time before the bytes are read
+            let hashed_version = digests::stat(&abs);
+            let file = match cas.import(&abs, &opts) {
+                Ok(o) => {
+                    let dest = model_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    let mat = cas.materialize(&o.hash, &dest, CopyPolicy::forbid())?;
+                    // Plinth has just hashed this file: the digest is recorded for that version of it (and for the link under
+                    // `models/`, which is the same file when it was hardlinked). A file that changed meanwhile records nothing.
+                    if let Some(at) = hashed_version {
+                        let _ = digests::record_at(&self.root, &abs, &o.hash, digests::Origin::Import, at);
+                        if o.placement == Placement::Hardlinked {
+                            let _ = digests::record_at(&self.root, &dest, &o.hash, digests::Origin::Import, at);
+                        }
+                    }
+                    ImportedFile {
+                        path: rel_str.clone(),
+                        size: o.size,
+                        sha256: o.hash,
+                        role: guess_role(&rel_str),
+                        placement: match o.placement {
+                            Placement::AlreadyPresent => ImportPlacement::AlreadyInStore,
+                            _ => ImportPlacement::Hardlinked,
+                        },
+                        source_link_count: link_count(&abs),
+                        store_blob: Some(o.blob),
+                        materialized: Some(mat.dest),
+                        note: None,
+                    }
+                }
+                Err(CoreError::LinkFailed { reason, .. }) => {
+                    let (hash, n) = sha256_file(&abs)?;
+                    if let Some(at) = hashed_version {
+                        let _ = digests::record_at(&self.root, &abs, &hash, digests::Origin::Import, at);
+                    }
+                    ImportedFile {
+                        path: rel_str.clone(),
+                        size: n,
+                        sha256: hash,
+                        role: guess_role(&rel_str),
+                        placement: ImportPlacement::ReferencedInPlace,
+                        source_link_count: link_count(&abs),
+                        store_blob: None,
+                        materialized: None,
+                        note: Some(Coded::new(Code::ImportNoHardlink).with("reason", reason)),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
+            done_bytes += size;
+            // The screen says what happened to this file: a file of another volume is not linked, and saying so is the
+            // difference between "still importing" and "nothing happens any more".
+            emit(TaskState::Verifying, done_bytes, file.note.clone());
+            files.push(file);
+        }
+
+        let rels: Vec<PathBuf> = target.files.iter().map(PathBuf::from).collect();
+        let variant = Variant {
+            schema: MANIFEST_SCHEMA,
+            id: target.id.clone(),
+            family: target.folder.to_lowercase(),
+            variant: VariantTag::Custom,
+            name: guess_quant(&target.folder, &rels).unwrap_or_else(|| target.folder.clone()),
+            engines: vec![],
+            files: files
+                .iter()
+                .map(|f| ManifestFile { path: f.path.clone(), role: f.role, size: f.size, sha256: f.sha256.clone(), shared: false })
+                .collect(),
+        };
+        let manifest_path = model_dir.join(MANIFEST_FILE);
+        variant.save(&manifest_path)?;
+
+        let referenced: Vec<&ImportedFile> = files.iter().filter(|f| f.placement == ImportPlacement::ReferencedInPlace).collect();
+        let sidecar_path = model_dir.join(IMPORT_SIDECAR);
+        let sidecar = ImportSidecar {
+            schema: 1,
+            source_folder: target.dir.clone(),
+            imported_unix: now_unix(),
+            referenced: referenced
+                .iter()
+                .map(|f| ReferencedFile {
+                    path: f.path.clone(),
+                    absolute: target.dir.join(f.path.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                    size: f.size,
+                    sha256: f.sha256.clone(),
+                })
+                .collect(),
+        };
+        let data = serde_json::to_vec_pretty(&sidecar).map_err(|source| Error::Json { path: sidecar_path.clone(), source })?;
+        fs::write(&sidecar_path, data).at(&sidecar_path)?;
+
+        sink.emit(&TaskProgress {
+            task_id,
+            kind: TaskKind::Import,
+            state: TaskState::Done,
+            label: target.id.clone(),
+            bytes_done: total_bytes,
+            bytes_total: total_bytes,
+            rate_bps: 0,
+            eta_secs: None,
+            endpoint: None,
+            message: Some(Coded::new(Code::ImportDone).with("count", files.len())),
+        });
+
+        let bytes_linked = files.iter().filter(|f| f.placement != ImportPlacement::ReferencedInPlace).map(|f| f.size).sum();
+        let bytes_referenced = files.iter().filter(|f| f.placement == ImportPlacement::ReferencedInPlace).map(|f| f.size).sum();
+        Ok(ImportReport {
+            source: target.dir.clone(),
+            model_dir,
+            manifest_path,
+            manifest_id: target.id.clone(),
+            bytes_total: total_bytes,
+            bytes_linked,
+            bytes_referenced,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            files,
+        })
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// One model to import: the folder whose files they are, the id its manifest gets, and its files (relative paths
+/// with forward slashes, sorted).
+#[derive(Debug, Clone, PartialEq)]
+struct ImportTarget {
+    dir: PathBuf,
+    /// The manifest's repo segment: the folder's own name, or a disambiguated one.
+    repo: String,
+    id: String,
+    files: Vec<String>,
+    /// The folder's own name, for the manifest's family and display name.
+    folder: String,
+}
+
+/// The single target [`Library::import_folder`] imports: the folder itself when it holds weights (its manifest id
+/// does not change), else every file below it under its own name, as it always did.
+fn whole_folder_target(src: &Path) -> Result<ImportTarget> {
+    let scan = scan_import(src)?;
+    let folder = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::InvalidRequest("folder has no usable name".into()))?
+        .to_string();
+    if let Some(c) = scan.candidates.iter().find(|c| c.rel.is_empty()) {
+        return Ok(c.target(src));
+    }
+    let mut rels = Vec::new();
+    let mut seen = 0usize;
+    collect_files_capped(src, src, &mut rels, &mut seen, SCAN_MAX_FILES)?;
+    rels.sort();
+    if rels.is_empty() {
+        return Err(Error::InvalidRequest(format!("{} contains no files", src.display())));
+    }
+    Ok(ImportTarget { dir: src.to_path_buf(), repo: folder.clone(), id: format!("local/{folder}"), files: rels, folder })
+}
+
+/// How deep the import scan walks and how many files it looks at before it gives up. A model folder holds a
+/// handful of files; a folder this large is the wrong one ("all my downloads"), and scanning it would only make
+/// the screen wait.
+pub const SCAN_MAX_DEPTH: u32 = 8;
+pub const SCAN_MAX_FILES: usize = 20_000;
+
+/// The format of a model's weights, from the files in its folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFormat {
+    Gguf,
+    Safetensors,
+    Strata,
+    Basalt,
+}
+
+impl ModelFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ModelFormat::Gguf => "gguf",
+            ModelFormat::Safetensors => "safetensors",
+            ModelFormat::Strata => "strata",
+            ModelFormat::Basalt => "basalt",
+        }
+    }
+
+    /// The format a file's name gives, when it is a weight file at all.
+    pub fn of(name: &str) -> Option<ModelFormat> {
+        let n = name.to_ascii_lowercase();
+        if n.ends_with(".basalt") {
+            Some(ModelFormat::Basalt)
+        } else if n.ends_with(".strata") {
+            Some(ModelFormat::Strata)
+        } else if n.ends_with(".safetensors") {
+            Some(ModelFormat::Safetensors)
+        } else if n.ends_with(".gguf") && !is_projector_file(&n) {
+            Some(ModelFormat::Gguf)
+        } else {
+            None
+        }
+    }
+}
+
+/// One model a folder holds: the nearest folder that holds weights, with the files that go with them (the split
+/// shards, the projector, the tokenizer and config files beside them).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportCandidate {
+    /// The folder, relative to the scanned folder, forward slashes. Empty for the scanned folder itself.
+    pub rel: String,
+    /// The folder's own name, and with it the manifest's repo segment unless it was disambiguated.
+    pub folder: String,
+    /// The manifest id this candidate imports as: `local/<folder>`, disambiguated (see [`assign_ids`]).
+    pub id: String,
+    /// The weights' format.
+    pub format: ModelFormat,
+    /// The family or quantisation the file names give (`Q4_K_M`, `BF16` ...), empty when they say nothing.
+    pub family: String,
+    /// The files that belong to it, relative to its folder, forward slashes, sorted.
+    pub files: Vec<String>,
+    pub file_count: usize,
+    pub bytes: u64,
+}
+
+impl ImportCandidate {
+    /// The import this candidate names, for the folder the scan was made from.
+    fn target(&self, root: &Path) -> ImportTarget {
+        ImportTarget {
+            dir: root.join(self.rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            repo: self.id.strip_prefix("local/").unwrap_or(&self.folder).to_string(),
+            id: self.id.clone(),
+            files: self.files.clone(),
+            folder: self.folder.clone(),
+        }
+    }
+
+    /// Whether `needle` names this candidate: its id (`local/Qwen3 8B`), its folder name, or its path below the
+    /// scanned folder. Case-insensitive, as Windows paths are.
+    pub fn matches(&self, needle: &str) -> bool {
+        let n = needle.trim().trim_end_matches(['/', '\\']);
+        let l = n.replace('\\', "/").to_ascii_lowercase();
+        !l.is_empty()
+            && (self.id.to_ascii_lowercase() == l || self.rel.to_ascii_lowercase() == l || self.folder.to_ascii_lowercase() == l)
+    }
+}
+
+/// What [`scan_import`] found: the models a folder holds, each one a candidate to import.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportScan {
+    pub candidates: Vec<ImportCandidate>,
+    /// How many files the walk looked at (the cap is [`SCAN_MAX_FILES`]).
+    pub files_scanned: usize,
+    /// A folder below the depth cap ([`SCAN_MAX_DEPTH`]) was not looked into: the list may miss models.
+    pub depth_limited: bool,
+}
+
+impl ImportScan {
+    /// The candidates `keys` name, in the scan's order. A key that names none is refused, so a typo never imports a
+    /// folder the person did not mean.
+    pub fn pick<'a>(&'a self, keys: &[String]) -> Result<Vec<&'a ImportCandidate>> {
+        let mut out: Vec<&ImportCandidate> = Vec::new();
+        for k in keys {
+            match self.candidates.iter().find(|c| c.matches(k)) {
+                Some(c) if !out.contains(&c) => out.push(c),
+                Some(_) => {}
+                None => {
+                    let have: Vec<&str> = self.candidates.iter().map(|c| c.id.as_str()).collect();
+                    return Err(Error::InvalidRequest(format!("no model {k:?} in this folder; it holds {}", have.join(", "))));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The ids every candidate gets, in the scan's order (the default selection of a screen).
+    pub fn ids(&self) -> Vec<String> {
+        self.candidates.iter().map(|c| c.id.clone()).collect()
+    }
+}
+
+/// A file name is a vision projector, which goes with the weights of its folder and is never a model of its own.
+pub fn is_projector_file(name: &str) -> bool {
+    let n = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
+    n.ends_with(".gguf") && n.contains("mmproj")
+}
+
+/// Whether a file is model weights on its own: a GGUF (a split shard included) that is not a projector, a
+/// safetensors file, or a `.strata`/`.basalt` pack.
+pub fn is_weight_file(name: &str) -> bool {
+    ModelFormat::of(name).is_some()
+}
+
+/// `name-00002-of-00005.gguf` -> (index, count, "name"): the shards of one split GGUF model.
+pub fn shard_of(file_name: &str) -> Option<(u32, u32, &str)> {
+    let stem = file_name.strip_suffix(".gguf").or_else(|| file_name.strip_suffix(".GGUF"))?;
+    let (rest, count) = stem.rsplit_once("-of-")?;
+    let (base, idx) = rest.rsplit_once('-')?;
+    (idx.len() == 5 && count.len() == 5).then_some(())?;
+    Some((idx.parse().ok()?, count.parse().ok()?, base))
+}
+
+/// The models a folder holds, grouped by the nearest folder that holds weights. Read-only.
+///
+/// A folder that holds weights directly is one model, and everything below it belongs to it (the split shards, the
+/// projector, the tokenizer and config files), so a model is never split into pieces. A folder that holds none is
+/// looked into. Symlinks are not followed, and the walk stops at [`SCAN_MAX_DEPTH`] levels and [`SCAN_MAX_FILES`] files.
+pub fn scan_import(src: &Path) -> Result<ImportScan> {
+    scan_import_limits(src, SCAN_MAX_FILES)
+}
+
+/// `scan_import` with the file cap a test can reach (the shipped cap is `SCAN_MAX_FILES`).
+fn scan_import_limits(src: &Path, max_files: usize) -> Result<ImportScan> {
+    let mut st = Scan { candidates: vec![], files: 0, depth_limited: false, max_files };
+    walk_models(src, src, "", 0, &mut st)?;
+    let mut candidates: Vec<ImportCandidate> = st.candidates;
+    assign_ids(&mut candidates);
+    candidates.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(ImportScan { candidates, files_scanned: st.files, depth_limited: st.depth_limited })
+}
+
+struct Scan {
+    candidates: Vec<ImportCandidate>,
+    files: usize,
+    depth_limited: bool,
+    max_files: usize,
+}
+
+fn too_big(path: &Path, files: usize) -> Error {
+    Error::ImportTooBig { path: path.to_path_buf(), files }
+}
+
+/// The names directly in `dir` (files and folders apart), without following symlinks.
+fn list_dir(dir: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for e in fs::read_dir(dir).at(dir)? {
+        let e = e.at(dir)?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        match e.file_type().at(e.path())? {
+            t if t.is_dir() => dirs.push(name),
+            t if t.is_file() => files.push(name),
+            _ => {}
+        }
+    }
+    Ok((files, dirs))
+}
+
+/// Whether the files directly in one folder make it a model: weights, or safetensors beside their config.
+fn holds_weights(files: &[String]) -> bool {
+    let mut config = false;
+    let mut safetensors = false;
+    for f in files {
+        let n = f.to_ascii_lowercase();
+        if n == "config.json" || n.ends_with(".safetensors.index.json") {
+            config = true;
+        } else if n.ends_with(".safetensors") {
+            safetensors = true;
+        } else if is_weight_file(f) {
+            return true;
+        }
+    }
+    // A lone `.safetensors` can be anything (a LoRA adapter, one file of a set kept elsewhere): it is a model of its
+    // own only beside its config. A parent folder's weights must never be cut up by an adapter folder below it.
+    safetensors && config
+}
+
+fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, st: &mut Scan) -> Result<()> {
+    let (files, mut dirs) = list_dir(dir)?;
+    if holds_weights(&files) {
+        let mut all = Vec::new();
+        collect_files_capped(dir, dir, &mut all, &mut st.files, st.max_files)?;
+        all.sort();
+        let folder = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(rel).to_string());
+        let bytes = all.iter().map(|f| fs::metadata(dir.join(f)).map(|m| m.len()).unwrap_or(0)).sum();
+        let format = all.iter().find_map(|f| ModelFormat::of(f)).unwrap_or(ModelFormat::Gguf);
+        let family = guess_quant(&folder, &all.iter().map(PathBuf::from).collect::<Vec<_>>()).unwrap_or_default();
+        st.candidates.push(ImportCandidate {
+            rel: rel.to_string(),
+            folder,
+            id: String::new(), // assigned once every candidate is known
+            format,
+            family,
+            file_count: all.len(),
+            bytes,
+            files: all,
+        });
+        return Ok(());
+    }
+    st.files += files.len();
+    if st.files > st.max_files {
+        return Err(too_big(root, st.max_files));
+    }
+    if depth >= SCAN_MAX_DEPTH {
+        if !dirs.is_empty() {
+            st.depth_limited = true;
+        }
+        return Ok(());
+    }
+    dirs.sort();
+    for d in dirs {
+        // `.git` and `.cache` are not models, and neither is anything else hidden.
+        if d.starts_with('.') {
+            continue;
+        }
+        walk_models(root, &dir.join(&d), &join_rel(rel, &d), depth + 1, st)?;
+    }
+    Ok(())
+}
+
+fn join_rel(base: &str, name: &str) -> String {
+    if base.is_empty() {
+        name.to_string()
+    } else {
+        format!("{base}/{name}")
+    }
+}
+
+/// Give every candidate its manifest id: `local/<folder name>`, and where two folders share a name, the parent
+/// folder's name in front (`local/one-Model`, `local/two-Model`) so the two stay apart. A name that is still taken
+/// gets `-2`, `-3`.
+fn assign_ids(candidates: &mut [ImportCandidate]) {
+    use std::collections::HashMap;
+    candidates.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let mut shared: HashMap<String, usize> = HashMap::new();
+    for c in candidates.iter() {
+        *shared.entry(c.folder.to_lowercase()).or_insert(0) += 1;
+    }
+    let mut taken: HashMap<String, ()> = HashMap::new();
+    // The names that are unique first, so a shared name can never take one of them away.
+    for c in candidates.iter_mut().filter(|c| shared[&c.folder.to_lowercase()] == 1) {
+        let base = format!("local/{}", c.folder);
+        taken.insert(base.to_lowercase(), ());
+        c.id = base;
+    }
+    for c in candidates.iter_mut().filter(|c| shared[&c.folder.to_lowercase()] > 1) {
+        let parent = c.rel.rsplit_once('/').map(|(p, _)| p.rsplit('/').next().unwrap_or(p)).unwrap_or("").to_string();
+        let base = if parent.is_empty() { c.folder.clone() } else { format!("{parent}-{}", c.folder) };
+        let mut id = format!("local/{base}");
+        let mut n = 1usize;
+        while taken.contains_key(&id.to_lowercase()) {
+            n += 1;
+            id = format!("local/{base}-{n}");
+        }
+        taken.insert(id.to_lowercase(), ());
+        c.id = id;
+    }
+}
+
+/// Every regular file below `dir`, relative to `base`, forward slashes. Symlinks and `.git`/`.cache` are skipped, and
+/// the walk gives up (with a clear error) once more than [`SCAN_MAX_FILES`] files have been counted.
+pub(crate) fn collect_files_capped(base: &Path, dir: &Path, out: &mut Vec<String>, seen: &mut usize, max_files: usize) -> Result<()> {
+    for entry in fs::read_dir(dir).at(dir)? {
+        let entry = entry.at(dir)?;
+        let ft = entry.file_type().at(entry.path())?;
+        let name = entry.file_name();
+        if ft.is_dir() {
+            if name == ".git" || name == ".cache" {
+                continue;
+            }
+            collect_files_capped(base, &entry.path(), out, seen, max_files)?;
+        } else if ft.is_file() {
+            let p = entry.path();
+            let rel = p.strip_prefix(base).expect("entry is below base");
+            out.push(rel_to_string(rel));
+            *seen += 1;
+            if *seen > max_files {
+                return Err(too_big(base, max_files));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(p: &Path, bytes: &[u8]) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, bytes).unwrap();
+    }
+
+    fn ids(scan: &ImportScan) -> Vec<&str> {
+        scan.candidates.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    fn named<'a>(scan: &'a ImportScan, id: &str) -> &'a ImportCandidate {
+        scan.candidates.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("no {id} in {scan:?}"))
+    }
+
+    /// A folder that holds weights directly is one model, exactly as before: its id does not change, and the files
+    /// below it (a subfolder included) stay with it.
+    #[test]
+    fn a_folder_that_holds_weights_is_one_candidate_and_keeps_its_name() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Qwen3-8B-Q4_K_M");
+        write(&src.join("Qwen3-8B-Q4_K_M.gguf"), &[1u8; 1000]);
+        write(&src.join("tokenizer.json"), b"{}");
+        write(&src.join("sub/extra.txt"), b"x");
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/Qwen3-8B-Q4_K_M"]);
+        let c = &scan.candidates[0];
+        assert_eq!(c.rel, "");
+        assert_eq!(c.file_count, 3);
+        assert_eq!(c.bytes, 1003);
+        assert_eq!(c.format, ModelFormat::Gguf);
+        assert_eq!(c.family, "Q4_K_M");
+        assert_eq!(c.files, ["Qwen3-8B-Q4_K_M.gguf", "sub/extra.txt", "tokenizer.json"]);
+        // the whole-folder import is that one candidate, so the manifest id is the one it always had
+        let t = whole_folder_target(&src).unwrap();
+        assert_eq!(t.id, "local/Qwen3-8B-Q4_K_M");
+        assert_eq!(t.files.len(), 3);
+    }
+
+    /// A parent folder splits into one candidate per nearest folder that holds weights, at any depth.
+    #[test]
+    fn nested_folders_become_one_candidate_each() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("models");
+        write(&src.join("A/model.gguf"), &[0u8; 10]);
+        write(&src.join("A/tokenizer.json"), b"{}");
+        write(&src.join("B/deep/model.gguf"), &[0u8; 20]);
+        write(&src.join("readme.md"), b"hi");
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/A", "local/deep"]);
+        assert_eq!(named(&scan, "local/A").rel, "A");
+        let deep = named(&scan, "local/deep");
+        assert_eq!(deep.rel, "B/deep");
+        assert_eq!(deep.folder, "deep");
+        assert_eq!(deep.files, ["model.gguf"]);
+        assert_eq!(deep.bytes, 20);
+    }
+
+    /// The split shards and the projector of one model stay with it, and a projector is never a model of its own.
+    #[test]
+    fn split_shards_and_projectors_stay_with_their_model() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("models");
+        write(&src.join("Big/big-00001-of-00002.gguf"), &[0u8; 100]);
+        write(&src.join("Big/big-00002-of-00002.gguf"), &[0u8; 50]);
+        write(&src.join("Big/mmproj-big-F16.gguf"), &[0u8; 5]);
+        write(&src.join("OnlyProjector/mmproj-x.gguf"), &[0u8; 3]);
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/Big"], "one shard set is one candidate, and a projector alone is none");
+        let c = named(&scan, "local/Big");
+        assert_eq!(c.file_count, 3);
+        assert_eq!(c.bytes, 155);
+        assert_eq!(c.files, ["big-00001-of-00002.gguf", "big-00002-of-00002.gguf", "mmproj-big-F16.gguf"]);
+        assert_eq!(shard_of("big-00001-of-00002.gguf"), Some((1, 2, "big")));
+    }
+
+    /// Two folders with the same name stay apart: the parent's name goes in front, in the same way every time.
+    #[test]
+    fn two_candidates_with_the_same_name_get_apart() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("models");
+        write(&src.join("one/Model/m.gguf"), &[0u8; 1]);
+        write(&src.join("two/Model/m.gguf"), &[0u8; 2]);
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/one-Model", "local/two-Model"]);
+        // the same folder scanned again gives the same ids
+        assert_eq!(ids(&scan_import(&src).unwrap()), ids(&scan));
+        // and a key names its candidate by id, folder name or relative path
+        assert!(scan.candidates[0].matches("local/one-Model"));
+        assert!(scan.candidates[0].matches("one/Model"));
+        assert!(scan.candidates[0].matches(r"ONE\MODEL"));
+        assert_eq!(scan.pick(&["two/Model".to_string()]).unwrap()[0].id, "local/two-Model");
+        assert!(scan.pick(&["nope".to_string()]).is_err(), "a typo imports nothing");
+    }
+
+    /// A folder with a lone safetensors file is not a model of its own (an adapter, or part of a set kept
+    /// elsewhere); beside its config it is.
+    #[test]
+    fn safetensors_count_beside_their_config() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("models");
+        write(&src.join("Base/model-00001-of-00002.safetensors"), &[0u8; 4]);
+        write(&src.join("Base/model-00002-of-00002.safetensors"), &[0u8; 4]);
+        write(&src.join("Base/config.json"), b"{}");
+        write(&src.join("Adapters/adapter_model.safetensors"), &[0u8; 8]);
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/Base"]);
+        assert_eq!(named(&scan, "local/Base").format, ModelFormat::Safetensors);
+    }
+
+    /// The walk stops at the file cap with an error that names the folder and the cap, instead of walking forever.
+    #[test]
+    fn the_scan_stops_at_the_file_cap() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("huge");
+        for i in 0..6 {
+            write(&src.join(format!("f{i}.bin")), b"x");
+        }
+        let e = scan_import_limits(&src, 3).unwrap_err();
+        match e {
+            Error::ImportTooBig { files, .. } => assert_eq!(files, 3),
+            other => panic!("{other}"),
+        }
+        assert_eq!(scan_import_limits(&src, 10).unwrap().files_scanned, 6);
+    }
+
+    /// A `.basalt` pack is a model of its own and is recognised as such.
+    #[test]
+    fn a_basalt_pack_is_recognised() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("models");
+        write(&src.join("Packed/qwen4.basalt"), &[0u8; 7]);
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/Packed"]);
+        assert_eq!(named(&scan, "local/Packed").format, ModelFormat::Basalt);
+    }
+}
+
+/// Importing a chosen model from a folder on another volume, with a linker that never links: its files are hashed
+/// and referenced in place, the folder keeps them, and the manifest is the one the scan named.
+#[cfg(test)]
+mod cross_volume_tests {
+    use super::*;
+    use crate::progress::CollectSink;
+
+    struct NoLinks;
+    impl plinth_core::cas::Linker for NoLinks {
+        fn hard_link(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+        }
+    }
+
+    fn write(p: &Path, bytes: &[u8]) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_chosen_model_on_another_volume_is_referenced_in_place_and_the_other_is_untouched() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("elsewhere").join("models");
+        write(&src.join("Keep/keep-Q4_K_M.gguf"), b"weights of the kept model");
+        write(&src.join("Skip/skip-Q4_K_M.gguf"), b"weights of the other model");
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(NoLinks)).unwrap();
+        let sink = CollectSink::default();
+        let reports = lib.import_selected_with(cas, &src, &["local/Keep".to_string()], &sink).unwrap();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let rep = &reports[0];
+        assert_eq!(rep.manifest_id, "local/Keep");
+        assert_eq!(rep.source, strip_verbatim(fs::canonicalize(&src).unwrap()).join("Keep"));
+        assert!(rep.files.iter().all(|f| f.placement == ImportPlacement::ReferencedInPlace), "{:?}", rep.files);
+        // the sidecar names the file where the user keeps it, and only this model was imported
+        let side: ImportSidecar = serde_json::from_slice(&fs::read(rep.model_dir.join(IMPORT_SIDECAR)).unwrap()).unwrap();
+        assert_eq!(side.source_folder, strip_verbatim(fs::canonicalize(&src.join("Keep")).unwrap()));
+        assert_eq!(side.referenced.len(), 1);
+        assert!(side.referenced[0].absolute.ends_with("keep-Q4_K_M.gguf"));
+        assert!(!d.path().join("lib").join("models/local/Skip").exists());
+        assert_eq!(fs::read(src.join("Keep/keep-Q4_K_M.gguf")).unwrap(), b"weights of the kept model");
+    }
+}

@@ -9,23 +9,22 @@
 //! <library>/downloads/        .part + .part.json, and quarantine/
 //! ```
 
+mod import;
+pub use import::{is_projector_file, is_weight_file, scan_import, shard_of, ImportCandidate, ImportScan, ModelFormat, SCAN_MAX_DEPTH, SCAN_MAX_FILES};
+
 use std::{collections::{HashMap, HashSet}, fs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Instant;
 
-use plinth_core::cas::{Cas, CopyPolicy, ImportOptions, Placement};
-use plinth_core::hash::sha256_file;
-use plinth_core::msg::{Code, Coded};
-use plinth_core::manifest::{ManifestFile, Role, Variant, VariantTag, MANIFEST_SCHEMA};
-use plinth_core::Error as CoreError;
+use plinth_core::cas::{Cas, CopyPolicy};
+use plinth_core::msg::Coded;
+use plinth_core::manifest::{Role, Variant};
+
 use serde::{Deserialize, Serialize};
 
-use crate::digests;
 use crate::error::{Error, IoContext, Result};
 use crate::hardware::HardwareProfile;
-use crate::progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
-use crate::util::link_count;
 
 pub const MANIFEST_FILE: &str = "plinth.manifest.json";
 
@@ -215,205 +214,6 @@ impl Library {
         Some(PathBuf::from(format!("{}Plinth", best.mount)))
     }
 
-    // ---------------------------------------------------------------- import
-
-    /// Import a model folder the user already has.
-    ///
-    /// Each file is hashed once and hardlinked into the store (same volume). A file on another
-    /// volume is hashed in place and only referenced. The source folder is never moved, renamed
-    /// or written; its only change is a higher hardlink count on the files that were linked.
-    /// Afterwards `models/local/<folder>/imported/` holds `plinth.manifest.json` (plinth-core
-    /// [`Variant`]) and hardlinks of the store blobs under their original relative paths.
-    pub fn import_folder(&self, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
-        let _guard = self.lock_store();
-        let cas = self.open_cas()?;
-        self.import_inner(cas, src, sink)
-    }
-
-    /// Like [`Library::import_folder`] with a caller-supplied store handle (tests use it to force
-    /// the cross-volume path).
-    pub fn import_folder_with(&self, cas: Cas, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
-        let _guard = self.lock_store();
-        self.import_inner(cas, src, sink)
-    }
-
-    fn import_inner(&self, mut cas: Cas, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
-        let started = Instant::now();
-        let src = strip_verbatim(fs::canonicalize(src).at(src)?);
-        if !src.is_dir() {
-            return Err(Error::InvalidRequest(format!("{} is not a folder", src.display())));
-        }
-        let lib_root = strip_verbatim(fs::canonicalize(&self.root).at(&self.root)?);
-        if src.starts_with(&lib_root) {
-            return Err(Error::InvalidRequest("the folder to import is inside the library itself".into()));
-        }
-        let folder_name = src
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| Error::InvalidRequest("folder has no usable name".into()))?
-            .to_string();
-
-        let mut rels = Vec::new();
-        collect_files(&src, &src, &mut rels)?;
-        rels.sort();
-        if rels.is_empty() {
-            return Err(Error::InvalidRequest(format!("{} contains no files", src.display())));
-        }
-
-        let manifest_id = format!("local/{folder_name}");
-        let model_dir = self.model_dir("local", &folder_name, "imported")?;
-        fs::create_dir_all(&model_dir).at(&model_dir)?;
-        let total_bytes: u64 = rels
-            .iter()
-            .map(|r| fs::metadata(src.join(r)).map(|m| m.len()).unwrap_or(0))
-            .sum();
-        let task_id = format!("import:{manifest_id}");
-        let mut done_bytes = 0u64;
-        let mut files = Vec::new();
-
-        for (i, rel) in rels.iter().enumerate() {
-            let abs = src.join(rel);
-            let rel_str = rel_to_string(rel);
-            let size = fs::metadata(&abs).at(&abs)?.len();
-            let emit = |state: TaskState, done: u64, msg: Option<Coded>| {
-                sink.emit(&TaskProgress {
-                    task_id: task_id.clone(),
-                    kind: TaskKind::Import,
-                    state,
-                    label: format!("{rel_str} ({}/{})", i + 1, rels.len()),
-                    bytes_done: done,
-                    bytes_total: total_bytes,
-                    rate_bps: 0,
-                    eta_secs: None,
-                    endpoint: None,
-                    message: msg,
-                });
-            };
-            emit(TaskState::Verifying, done_bytes, Some(Coded::new(Code::ImportHashing).with("file", rel_str.clone())));
-
-            let opts = ImportOptions {
-                copy: CopyPolicy::forbid(),
-                expect_sha256: None,
-                manifest: Some(manifest_id.clone()),
-            };
-            // the version of the file that is hashed: its size and modification time before the bytes are read
-            let hashed_version = digests::stat(&abs);
-            let file = match cas.import(&abs, &opts) {
-                Ok(o) => {
-                    let dest = model_dir.join(rel);
-                    let mat = cas.materialize(&o.hash, &dest, CopyPolicy::forbid())?;
-                    // Plinth has just hashed this file: the digest is recorded for that version of it (and for the link under
-                    // `models/`, which is the same file when it was hardlinked). A file that changed meanwhile records nothing.
-                    if let Some(at) = hashed_version {
-                        let _ = digests::record_at(&self.root, &abs, &o.hash, digests::Origin::Import, at);
-                        if o.placement == Placement::Hardlinked {
-                            let _ = digests::record_at(&self.root, &dest, &o.hash, digests::Origin::Import, at);
-                        }
-                    }
-                    ImportedFile {
-                        path: rel_str.clone(),
-                        size: o.size,
-                        sha256: o.hash,
-                        role: guess_role(&rel_str),
-                        placement: match o.placement {
-                            Placement::AlreadyPresent => ImportPlacement::AlreadyInStore,
-                            _ => ImportPlacement::Hardlinked,
-                        },
-                        source_link_count: link_count(&abs),
-                        store_blob: Some(o.blob),
-                        materialized: Some(mat.dest),
-                        note: None,
-                    }
-                }
-                Err(CoreError::LinkFailed { reason, .. }) => {
-                    let (hash, n) = sha256_file(&abs)?;
-                    if let Some(at) = hashed_version {
-                        let _ = digests::record_at(&self.root, &abs, &hash, digests::Origin::Import, at);
-                    }
-                    ImportedFile {
-                        path: rel_str.clone(),
-                        size: n,
-                        sha256: hash,
-                        role: guess_role(&rel_str),
-                        placement: ImportPlacement::ReferencedInPlace,
-                        source_link_count: link_count(&abs),
-                        store_blob: None,
-                        materialized: None,
-                        note: Some(Coded::new(Code::ImportNoHardlink).with("reason", reason)),
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            };
-            done_bytes += size;
-            // The screen says what happened to this file: a file of another volume is not linked, and saying so is the
-            // difference between "still importing" and "nothing happens any more".
-            emit(TaskState::Verifying, done_bytes, file.note.clone());
-            files.push(file);
-        }
-
-        let variant = Variant {
-            schema: MANIFEST_SCHEMA,
-            id: manifest_id.clone(),
-            family: folder_name.to_lowercase(),
-            variant: VariantTag::Custom,
-            name: guess_quant(&folder_name, &rels).unwrap_or_else(|| folder_name.clone()),
-            engines: vec![],
-            files: files
-                .iter()
-                .map(|f| ManifestFile {
-                    path: f.path.clone(),
-                    role: f.role,
-                    size: f.size,
-                    sha256: f.sha256.clone(),
-                    shared: false,
-                })
-                .collect(),
-        };
-        let manifest_path = model_dir.join(MANIFEST_FILE);
-        variant.save(&manifest_path)?;
-
-        let referenced: Vec<&ImportedFile> =
-            files.iter().filter(|f| f.placement == ImportPlacement::ReferencedInPlace).collect();
-        let sidecar_path = model_dir.join(IMPORT_SIDECAR);
-        let sidecar = ImportSidecar {
-            schema: 1,
-            source_folder: src.clone(),
-            imported_unix: now_unix(),
-            referenced: referenced
-                .iter()
-                .map(|f| ReferencedFile { path: f.path.clone(), absolute: src.join(&f.path), size: f.size, sha256: f.sha256.clone() })
-                .collect(),
-        };
-        let data = serde_json::to_vec_pretty(&sidecar).map_err(|source| Error::Json { path: sidecar_path.clone(), source })?;
-        fs::write(&sidecar_path, data).at(&sidecar_path)?;
-
-        sink.emit(&TaskProgress {
-            task_id,
-            kind: TaskKind::Import,
-            state: TaskState::Done,
-            label: manifest_id.clone(),
-            bytes_done: total_bytes,
-            bytes_total: total_bytes,
-            rate_bps: 0,
-            eta_secs: None,
-            endpoint: None,
-            message: Some(Coded::new(Code::ImportDone).with("count", files.len())),
-        });
-
-        let bytes_linked = files.iter().filter(|f| f.placement != ImportPlacement::ReferencedInPlace).map(|f| f.size).sum();
-        let bytes_referenced = files.iter().filter(|f| f.placement == ImportPlacement::ReferencedInPlace).map(|f| f.size).sum();
-        Ok(ImportReport {
-            source: src,
-            model_dir,
-            manifest_path,
-            manifest_id,
-            bytes_total: total_bytes,
-            bytes_linked,
-            bytes_referenced,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            files,
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -531,12 +331,6 @@ pub fn folder_files(model_dir: &Path) -> Vec<FolderFile> {
     out
 }
 
-fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 /// `canonicalize` returns `\\?\D:\...` on Windows; drop the prefix for display and for stored paths.
 fn strip_verbatim(p: PathBuf) -> PathBuf {
@@ -549,25 +343,6 @@ fn strip_verbatim(p: PathBuf) -> PathBuf {
 
 fn rel_to_string(rel: &Path) -> String {
     rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
-}
-
-/// All regular files below `dir`, relative to `base`. Symlinks and `.git`/`.cache` are skipped.
-fn collect_files(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(dir).at(dir)? {
-        let entry = entry.at(dir)?;
-        let ft = entry.file_type().at(entry.path())?;
-        let name = entry.file_name();
-        if ft.is_dir() {
-            if name == ".git" || name == ".cache" {
-                continue;
-            }
-            collect_files(base, &entry.path(), out)?;
-        } else if ft.is_file() {
-            let p = entry.path();
-            out.push(p.strip_prefix(base).expect("entry is below base").to_path_buf());
-        }
-    }
-    Ok(())
 }
 
 pub fn guess_role(rel: &str) -> Role {
@@ -614,6 +389,9 @@ fn is_quant_token(u: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use plinth_core::manifest::Variant;
+    use plinth_core::msg::Code;
+    use crate::progress::TaskState;
     use super::*;
     use crate::progress::CollectSink;
 

@@ -1,5 +1,5 @@
 // First-run tutorial. Eight steps, skippable, resumable (step saved in settings), keyboard accessible (it is a modal <dialog>).
-import { $, $$, esc, ico, toast, bad, go, fmtGb, gb, hint, verdictBadge, errorBlock, importBar, applyVars, copyButton, later, closeDlg, ENGINE_NAME, authorLabel, quantLabel, mediaLabel } from './util.js';
+import { $, $$, esc, ico, toast, bad, go, fmtGb, gb, hint, verdictBadge, errorBlock, importBar, applyVars, copyButton, later, closeDlg, ENGINE_NAME, authorLabel, quantLabel, mediaLabel, candidateRows, setCandidateTicks } from './util.js';
 import { slideView } from './motion.js';
 import { S, setCurrent, card, live, refresh, running } from './store.js';
 import { api } from './api.js';
@@ -100,7 +100,7 @@ function sModel() {
     <div class="stack-sm"><p class="t-item">${t('onb.search_for_another_model')}</p><div class="input-row"><input class="input" id="onb-q" placeholder="${ta('onb.a_name_or_a_huggingface')}" aria-label="${ta('common.search_models')}" autocomplete="off"><button class="btn btn-outline" data-action="onb-search">${ico('search', true)}${t('common.search')}</button></div>
       ${sr?.error ? errorBlock({ what: t('onb.nothing_found'), why: sr.error, next: [] }) : ''}${sr?.list ? `<div class="pick-list" role="radiogroup" aria-label="${ta('onb.search_results')}">${sr.list.slice(0, 3).map((c) => pickCard(c)).join('')}</div>` : ''}</div>
     <div class="stack-sm"><p class="t-item">${t('common.i_already_have_model_files')}</p><div class="input-row"><input class="input mono" id="onb-path" placeholder="${ta('common.d_models_some_model')}" value="${esc(O.imp?.path || '')}" aria-label="${ta('onb.model_folder')}" autocomplete="off"><button class="btn btn-outline" data-action="onb-folder">${ico('folder', true)}${t('onb.choose')}</button></div>
-      ${O.imp?.error ? errorBlock({ what: t('common.this_folder_cant_be_used'), why: O.imp.error, next: [] }) : ''}${O.imp?.files ? `<div class="notice">${ico('success')}<span>${th('onb.found_other', { files: raw(O.imp.files.length), total_gb: raw(fmtGb(O.imp.total_gb)), note: msgText(O.imp.note) })}${O.imp.guess_repo ? '' : t('onb.plinth_couldnt_tell_which_model')}</span></div>${O.imp.guess_repo || O.imp.local_repo ? `<button class="btn btn-outline sm" data-action="onb-import-use">${ico('start', true)}${t('common.use_it')}</button>` : ''}` : ''}<div id="onb-imp">${importBar(S.importing)}</div></div>
+      ${O.imp?.error ? errorBlock({ what: t('common.this_folder_cant_be_used'), why: O.imp.error, next: [] }) : ''}${O.imp?.candidates?.length ? `<div class="stack-sm"><p class="t-item">${O.imp.candidates.length === 1 ? t('models.one_model_in_this_folder') : th('models.models_in_this_folder', { n: raw(O.imp.candidates.length) })}</p><ul class="items imp-cands">${candidateRows(O.imp.candidates, O.imp.selected || [])}</ul>${O.imp.depth_limited ? `<p class="t-meta">${t('models.scan_depth_limited')}</p>` : ''}</div>${O.imp.candidates.length > 1 ? `<button class="btn btn-ghost sm" data-action="onb-imp-toggle" data-mode="none">${ico('check', true)}${t('models.select_none')}</button>` : ''}${(O.imp.selected || []).length ? `<button class="btn btn-outline sm" data-action="onb-import-use">${ico('start', true)}${t('common.use_it')}</button>` : ''}` : ''}<div id="onb-imp">${importBar(S.importing)}</div></div>
   </div>`;
 }
 function sLocation() {
@@ -232,14 +232,26 @@ export const actions = {
     render(); $('#onb-q').value = q;
   },
   async 'onb-folder'() { const p = await api.pickFolder(); if (p) { O.imp = { path: p }; await scanImp(); } },
+  // Every model a folder holds starts ticked; this flips the whole list, with the boxes ticking in place.
+  'onb-imp-toggle'(b) {
+    if (!O.imp?.candidates) return;
+    const all = O.imp.candidates.map((c) => c.id);
+    O.imp.selected = b.dataset.mode === 'all' ? all : [];
+    setCandidateTicks(dlg(), O.imp.selected);
+    const none = !O.imp.selected.length;
+    b.dataset.mode = none ? 'all' : 'none';
+    b.innerHTML = `${ico(none ? 'plus' : 'check', true)}${none ? t('models.select_all') : t('models.select_none')}`;
+    const use = dlg().querySelector('[data-action="onb-import-use"]');
+    if (use) use.setAttribute('aria-disabled', String(none));
+  },
   async 'onb-import-use'() {
     if (S.importing) return;
     S.importing = { pct: 0, message: null }; update('import');
-    try { await api.importFolder(O.imp.path, true); } catch (e) { S.importing = null; update('import'); O.imp = { path: O.imp.path, error: e.message }; return render(); }
+    try { await api.importFolder(O.imp.path, true, O.imp.selected || []); } catch (e) { S.importing = null; update('import'); O.imp = { path: O.imp.path, error: e.message }; return render(); }
     S.importing = null;
     // The import can finish and still leave nothing to choose (its files vanished, the library went away): the step shows
     // that instead of waiting for a model that will never appear.
-    try { await refresh(['library']); await pickRepo(O.imp.local_repo || O.imp.guess_repo); } catch (e) { O.imp = { path: O.imp.path, error: e.message }; return render(); }
+    try { await refresh(['library']); await pickRepo(O.imp.repo || O.imp.candidates?.[0]?.id || O.imp.local_repo || O.imp.guess_repo); } catch (e) { O.imp = { path: O.imp.path, error: e.message }; return render(); }
   },
   async 'onb-loc'(b) { O.loc = b.dataset.path; S.settings = await api.setSettings({ library_root: O.loc }); render(); $(`[data-path="${CSS.escape(O.loc)}"]`)?.focus(); },
   async 'onb-run'(b) {
@@ -257,8 +269,21 @@ export const actions = {
 };
 
 async function scanImp() {
-  try { O.imp = { ...(await api.importFolder(O.imp.path, false)), path: O.imp.path }; } catch (e) { O.imp = { path: O.imp.path, error: e.message }; }
+  try { const r = await api.importFolder(O.imp.path, false); O.imp = { ...r, path: O.imp.path, selected: (r.candidates || []).map((c) => c.id) }; } catch (e) { O.imp = { path: O.imp.path, error: e.message }; }
   render();
+}
+
+/** The ticks of the tutorial's import step (`#onb-imp`): the screen keeps which candidates will be imported. */
+export function onChange(e) {
+  const box = e.target;
+  if (!box?.dataset?.imp || !O.imp?.candidates) return;
+  const has = O.imp.selected.includes(box.dataset.imp);
+  if (box.checked && !has) O.imp.selected.push(box.dataset.imp);
+  if (!box.checked && has) O.imp.selected = O.imp.selected.filter((x) => x !== box.dataset.imp);
+  const all = O.imp.selected.length === O.imp.candidates.length;
+  const toggle = dlg().querySelector('[data-action="onb-imp-toggle"]');
+  if (toggle) { toggle.dataset.mode = all ? 'none' : 'all'; toggle.innerHTML = `${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}`; }
+  dlg().querySelector('[data-action="onb-import-use"]')?.setAttribute('aria-disabled', String(!O.imp.selected.length));
 }
 
 export function onKey(e) {

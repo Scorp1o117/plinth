@@ -309,6 +309,69 @@ fn library_import_of_a_missing_folder_is_exit_3() {
     assert_eq!(o.error()["error"]["code"], "io_error");
 }
 
+/// A parent folder is listed as the models it holds (issue #39), and only the chosen ones are imported, each as its
+/// own manifest `local/<folder name>`. Nothing is imported before a choice is made.
+#[test]
+fn library_import_lists_the_models_of_a_parent_folder_and_imports_only_the_chosen_ones() {
+    let d = scratch("import-many");
+    let root = d.join("models");
+    for (p, n) in [("A/a-Q4_K_M.gguf", 100usize), ("A/tokenizer.json", 2), ("B/b-Q4_K_M.gguf", 200)] {
+        let f = root.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, vec![0u8; n]).unwrap();
+    }
+    let lib = d.join("lib");
+
+    // No flag and more than one model: the list, nothing imported, exit 0.
+    let o = with_lib(&lib, &["library", "import", s(&root)]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    has_keys(&v, &["schema", "folder", "candidates", "imported"]);
+    let ids: Vec<&str> = v["candidates"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["local/A", "local/B"], "{v}");
+    has_keys(&v["candidates"][0], &["id", "rel", "folder", "format", "family", "file_count", "bytes"]);
+    assert_eq!(v["candidates"][0]["file_count"], 2, "the tokenizer stays with its weights: {v}");
+    assert_eq!(v["candidates"][0]["family"], "Q4_K_M", "{v}");
+    assert_eq!(v["imported"].as_array().map(Vec::len), Some(0), "nothing is imported without a choice: {v}");
+    assert!(!lib.join("models").read_dir().is_ok_and(|mut d| d.next().is_some()), "the library holds no model yet");
+
+    // One model picked by name.
+    let o = with_lib(&lib, &["library", "import", s(&root), "--only", "B"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    let imported: Vec<&str> = v["imported"].as_array().unwrap().iter().map(|r| r["manifest_id"].as_str().unwrap()).collect();
+    assert_eq!(imported, ["local/B"], "{v}");
+    assert!(lib.join("models/local/B/imported/plinth.manifest.json").is_file(), "the manifest is there");
+    assert!(!lib.join("models/local/A").exists(), "the model that was not picked is not imported");
+
+    // The rest with --all (already imported files are found again, not copied).
+    let o = with_lib(&lib, &["library", "import", s(&root), "--all"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(lib.join("models/local/A/imported/plinth.manifest.json").is_file());
+    assert!(lib.join("models/local/B/imported/plinth.manifest.json").is_file());
+
+    // --all with --only, and a name that matches nothing, are usage errors.
+    let o = with_lib(&lib, &["library", "import", s(&root), "--all", "--only", "A"]);
+    assert_eq!(o.code, 64, "{}", o.stderr);
+    let o = with_lib(&lib, &["library", "import", s(&root), "--only", "nope"]);
+    assert_eq!(o.code, 64, "{}", o.stderr);
+}
+
+/// A folder that holds weights itself is one model and keeps its manifest id, as it always was.
+#[test]
+fn library_import_of_one_model_folder_keeps_its_id() {
+    let d = scratch("import-one");
+    let root = d.join("Qwen3-8B-Q4_K_M");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("Qwen3-8B-Q4_K_M.gguf"), vec![0u8; 64]).unwrap();
+    let lib = d.join("lib");
+    let o = with_lib(&lib, &["library", "import", s(&root)]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    assert_eq!(v["manifest_id"], "local/Qwen3-8B-Q4_K_M", "{v}");
+    assert!(lib.join("models/local/Qwen3-8B-Q4_K_M/imported/plinth.manifest.json").is_file());
+}
+
 #[test]
 fn download_to_an_endpoint_that_does_not_answer_is_an_error_object() {
     let d = scratch("download");

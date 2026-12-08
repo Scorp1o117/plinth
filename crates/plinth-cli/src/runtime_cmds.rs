@@ -54,8 +54,18 @@ pub struct DownloadArgs {
 #[derive(Subcommand)]
 pub enum LibraryCommand {
     /// Hash and hardlink an existing model folder into the library (the folder is never modified).
+    ///
+    /// A folder that holds several models (each subfolder with its own weights) is listed first: pass --all to import
+    /// every one of them, or --only <name> (repeatable) to pick some. A folder that holds weights itself is imported
+    /// as one model, as before.
     Import {
         folder: PathBuf,
+        /// Import every model the folder holds.
+        #[arg(long)]
+        all: bool,
+        /// Import only this model (its id, folder name or path below the folder; repeatable).
+        #[arg(long = "only", value_name = "NAME")]
+        only: Vec<String>,
         /// Library root. Also read from PLINTH_LIBRARY; default: the library the Plinth app uses.
         #[arg(long, env = "PLINTH_LIBRARY")]
         library: Option<PathBuf>,
@@ -280,53 +290,145 @@ async fn download_dry_run(args: &DownloadArgs, cfg: &DownloaderConfig) -> CliRes
 
 pub fn library(cmd: LibraryCommand) -> CliResult {
     match cmd {
-        LibraryCommand::Import { folder, library } => {
+        LibraryCommand::Import { folder, all, only, library } => {
+            if all && !only.is_empty() {
+                return Err(out::usage("--all imports every model of the folder, --only picks some: pass one or the other"));
+            }
             let library = crate::defaults::library(&library)?;
             let lib = Library::open(&library)?;
-            let sink = FnSink(|p: &TaskProgress| {
-                if out::json() {
-                    if p.state == TaskState::Done {
-                        out::event_err("note", json!({ "message": p.message.as_ref().map(|m| m.english()).unwrap_or_default() }));
-                    } else if let Some(m) = &p.message {
-                        out::event_err("progress", json!({ "bytes_done": p.bytes_done, "bytes_total": p.bytes_total, "message": m.english() }));
-                    }
-                } else if p.state == TaskState::Done {
-                    eprintln!("[done] {}", p.message.as_ref().map(|m| m.english()).unwrap_or_default());
-                } else if let Some(m) = &p.message {
-                    eprintln!("[{}/{} B] {m}", p.bytes_done, p.bytes_total);
+            let scan = lib.import_scan(&folder)?;
+            if scan.candidates.is_empty() {
+                // No weights anywhere in the folder: the one-model call says what it always said about it.
+                return import_whole_folder(&lib, &folder);
+            }
+            let keys: Vec<String> = if all {
+                scan.ids()
+            } else if !only.is_empty() {
+                // A name that matches nothing is a usage error, before anything is imported.
+                if let Err(e) = scan.pick(&only) {
+                    return Err(out::usage(e.to_string()));
                 }
-            });
-            let r = lib.import_folder(&folder, &sink)?;
-            if out::json() {
-                out::print_json(serde_json::to_value(&r)?)?;
+                only
+            } else if scan.candidates.len() == 1 {
+                scan.ids()
+            } else {
+                // Several models and no choice: list them, import nothing.
+                print_candidates(&folder, &scan);
                 return Ok(exit::OK);
-            }
-            println!("imported {}  ->  {}", r.source.display(), r.model_dir.display());
-            for f in &r.files {
-                let how = match f.placement {
-                    ImportPlacement::Hardlinked => "hardlinked",
-                    ImportPlacement::AlreadyInStore => "already-in-store",
-                    ImportPlacement::ReferencedInPlace => "REFERENCED-IN-PLACE",
-                };
-                println!(
-                    "  {how:<18} {:>14} B  {}  sha256 {}  links={}",
-                    f.size,
-                    f.path,
-                    f.sha256,
-                    f.source_link_count.map(|n| n.to_string()).unwrap_or("?".into())
-                );
-                if let Some(n) = &f.note {
-                    println!("    {n}");
-                }
-            }
-            println!("manifest      {}", r.manifest_path.display());
-            println!("bytes total   {}", r.bytes_total);
-            println!("bytes linked  {}  (no copy)", r.bytes_linked);
-            println!("bytes in place {}", r.bytes_referenced);
-            println!("elapsed       {:.1} s", r.elapsed_ms as f64 / 1000.0);
-            Ok(exit::OK)
+            };
+            import_candidates(&lib, &folder, &scan, &keys)
         }
     }
+}
+
+fn print_candidates(folder: &PathBuf, scan: &plinth_runtime::ImportScan) {
+    if out::json() {
+        let mut v = serde_json::to_value(scan).unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("folder".into(), json!(folder.display().to_string()));
+            o.insert("imported".into(), json!([]));
+        }
+        let _ = out::print_json(v);
+        return;
+    }
+    println!("{} holds {} models (nothing was imported yet):", folder.display(), scan.candidates.len());
+    for c in &scan.candidates {
+        let family = if c.family.is_empty() { String::new() } else { format!(" · {}", c.family) };
+        println!("  {:<40} {:>4} files  {:>9.2} GB  {}{family}", c.id, c.file_count, c.bytes as f64 / 1e9, c.format.as_str());
+    }
+    println!("Import every one:  plinth library import {} --all", quoted(folder));
+    println!("Import some:        plinth library import {} --only <name> [--only <name> ...]", quoted(folder));
+}
+
+fn quoted(p: &PathBuf) -> String {
+    let s = p.display().to_string();
+    if s.contains(' ') {
+        format!("\"{s}\"")
+    } else {
+        s
+    }
+}
+
+fn import_progress() -> impl plinth_runtime::ProgressSink {
+    FnSink(|p: &TaskProgress| {
+        if out::json() {
+            if p.state == TaskState::Done {
+                out::event_err("note", json!({ "message": p.message.as_ref().map(|m| m.english()).unwrap_or_default() }));
+            } else if let Some(m) = &p.message {
+                out::event_err("progress", json!({ "bytes_done": p.bytes_done, "bytes_total": p.bytes_total, "message": m.english() }));
+            }
+        } else if p.state == TaskState::Done {
+            eprintln!("[done] {}", p.message.as_ref().map(|m| m.english()).unwrap_or_default());
+        } else if let Some(m) = &p.message {
+            eprintln!("[{}/{} B] {m}", p.bytes_done, p.bytes_total);
+        }
+    })
+}
+
+fn import_whole_folder(lib: &Library, folder: &PathBuf) -> CliResult {
+    let sink = import_progress();
+    let r = lib.import_folder(folder, &sink)?;
+    if out::json() {
+        out::print_json(serde_json::to_value(&r)?)?;
+        return Ok(exit::OK);
+    }
+    print_report(&r, true);
+    Ok(exit::OK)
+}
+
+fn import_candidates(lib: &Library, folder: &PathBuf, scan: &plinth_runtime::ImportScan, keys: &[String]) -> CliResult {
+    let sink = import_progress();
+    let reports = lib.import_selected(folder, keys, &sink)?;
+    if out::json() {
+        // One model from one folder: the report itself, as this command has always printed it.
+        if scan.candidates.len() == 1 && reports.len() == 1 {
+            out::print_json(serde_json::to_value(&reports[0])?)?;
+            return Ok(exit::OK);
+        }
+        let mut v = serde_json::to_value(scan).unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("folder".into(), json!(folder.display().to_string()));
+            o.insert("imported".into(), serde_json::to_value(&reports)?);
+        }
+        out::print_json(v)?;
+        return Ok(exit::OK);
+    }
+    let single = reports.len() == 1;
+    for r in &reports {
+        print_report(r, single);
+    }
+    if !single {
+        println!("imported {} models into {}", reports.len(), lib.root().display());
+    }
+    Ok(exit::OK)
+}
+
+fn print_report(r: &plinth_runtime::ImportReport, verbose: bool) {
+    println!("imported {}  ->  {}", r.source.display(), r.model_dir.display());
+    if verbose {
+        for f in &r.files {
+            let how = match f.placement {
+                ImportPlacement::Hardlinked => "hardlinked",
+                ImportPlacement::AlreadyInStore => "already-in-store",
+                ImportPlacement::ReferencedInPlace => "REFERENCED-IN-PLACE",
+            };
+            println!(
+                "  {how:<18} {:>14} B  {}  sha256 {}  links={}",
+                f.size,
+                f.path,
+                f.sha256,
+                f.source_link_count.map(|n| n.to_string()).unwrap_or("?".into())
+            );
+            if let Some(n) = &f.note {
+                println!("    {n}");
+            }
+        }
+    }
+    println!("manifest      {}", r.manifest_path.display());
+    println!("bytes total   {}", r.bytes_total);
+    println!("bytes linked  {}  (no copy)", r.bytes_linked);
+    println!("bytes in place {}", r.bytes_referenced);
+    println!("elapsed       {:.1} s", r.elapsed_ms as f64 / 1000.0);
 }
 
 fn en(c: &Option<plinth_core::msg::Coded>) -> String {

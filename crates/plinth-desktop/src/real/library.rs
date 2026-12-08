@@ -230,47 +230,71 @@ fn guess_from_path(p: &Path) -> Option<String> {
     Some(format!("{owner}/{name}"))
 }
 
-pub async fn import_folder(app: &Arc<App>, handle: &AppHandle, path: String, confirm: bool) -> Result<Value, String> {
+/// What a folder holds, before anything is imported: one entry per nearest folder that holds weights (issue #39).
+/// Every candidate starts ticked; the screen sends the ones the person kept in `only`.
+fn candidates_json(candidates: &[plinth_runtime::ImportCandidate]) -> Vec<Value> {
+    candidates
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id, "rel": c.rel, "folder": c.folder, "format": c.format.as_str(), "family": c.family,
+                "file_count": c.file_count, "bytes": c.bytes, "size_gb": gb(c.bytes),
+            })
+        })
+        .collect()
+}
+
+/// Import a folder the user already has. `confirm = false` scans only; `only` names the candidates to import (their
+/// ids, as the scan returned them), and an empty `only` imports every candidate — every one starts ticked.
+pub async fn import_folder(app: &Arc<App>, handle: &AppHandle, path: String, confirm: bool, only: Vec<String>) -> Result<Value, String> {
     let src = PathBuf::from(&path);
     if !src.is_dir() {
         return Err(errors::err(Code::LibFolderMissing, &[("path", json!(path))]));
     }
     let src2 = src.clone();
-    let mut files = tokio::task::spawn_blocking(move || {
-        let mut v = vec![];
-        walk(&src2, &src2, &mut v, 0);
-        v.retain(|f| is_weights(&f.0));
-        v.sort();
-        v
-    })
-    .await
-    .unwrap_or_default();
-    if files.is_empty() {
+    let scan = tokio::task::spawn_blocking(move || plinth_runtime::scan_import(&src2))
+        .await
+        .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
+        .map_err(|e| {
+            let u = errors::from_runtime(&e);
+            app.log(handle, "warn", "library", format!("The folder {path} could not be scanned: {}", u.english()));
+            u.plain()
+        })?;
+    if scan.candidates.is_empty() {
         return Err(errors::err(Code::LibNoWeights, &[]));
     }
     let root = app.library_root().await;
-    let total = files.iter().map(|f| f.1).sum::<u64>();
+    let total: u64 = scan.candidates.iter().map(|c| c.bytes).sum();
     let same = same_volume(&src, &root);
-    // A guess is only worth showing when the Hub knows it (quick lookup, a few seconds at most).
+    // A guess is only worth showing for one model, when the Hub knows it (quick lookup, a few seconds at most).
     let mut guess: Option<String> = None;
-    if let Some(g) = guess_from_path(&src) {
-        if let Ok(c) = app.hub_client() {
-            if let Ok(Ok(_)) = tokio::time::timeout(std::time::Duration::from_secs(6), c.model_info(&g, "main")).await {
-                guess = Some(g);
+    if scan.candidates.len() == 1 {
+        if let Some(g) = guess_from_path(&src) {
+            if let Ok(c) = app.hub_client() {
+                if let Ok(Ok(_)) = tokio::time::timeout(std::time::Duration::from_secs(6), c.model_info(&g, "main")).await {
+                    guess = Some(g);
+                }
             }
         }
     }
+    let first = &scan.candidates[0];
     let mut result = json!({
-        "path": path, "local_repo": format!("local/{}", src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), "added": false, "total_gb": gb(total), "same_volume": same, "guess_repo": guess,
-        "files": files.iter().map(|f| json!({ "name": f.0, "size_gb": gb(f.1) })).collect::<Vec<_>>(),
+        "path": path, "local_repo": first.id, "added": false, "total_gb": gb(total), "same_volume": same, "guess_repo": guess,
+        "candidates": candidates_json(&scan.candidates),
+        "files_scanned": scan.files_scanned,
+        "depth_limited": scan.depth_limited,
+        // the files of the first model, for a screen that only shows one
+        "files": first.files.iter().map(|f| { let p = src.join(first.rel.replace('/', std::path::MAIN_SEPARATOR_STR)).join(f.replace('/', std::path::MAIN_SEPARATOR_STR)); json!({ "name": f, "size_gb": gb(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)) }) }).collect::<Vec<_>>(),
         "note": Coded::new(if same { Code::LibNoteSameDisk } else { Code::LibNoteOtherDisk }).to_json(),
     });
     if !confirm {
         return Ok(result);
     }
-    files.clear();
+    // The ticked models; every one is imported when the screen did not say (the default is all of them).
+    let keys: Vec<String> = if only.is_empty() { scan.ids() } else { only };
+    scan.pick(&keys).map_err(|e| errors::from_runtime(&e).plain())?;
     let lib = Library::open(&root).map_err(|e| errors::from_runtime(&e).plain())?;
-    // Adopt the library as the active one so the imported model is found afterwards.
+    // Adopt the library as the active one so the imported models are found afterwards.
     {
         if app.settings().active_library.as_deref() != Some(root.as_path()) {
             let r = root.clone();
@@ -278,11 +302,16 @@ pub async fn import_folder(app: &Arc<App>, handle: &AppHandle, path: String, con
         }
     }
     let h = handle.clone();
-    let folder = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    app.log(handle, "info", "library", format!("Importing {path} ({:.1} GB, hard links on the same disk: {same})", gb(total)));
+    app.log(
+        handle,
+        "info",
+        "library",
+        format!("Importing {} of the {} models in {path} ({:.1} GB, hard links on the same disk: {same})", keys.len(), scan.candidates.len(), gb(total)),
+    );
     let started = std::time::Instant::now();
     let src3 = src.clone();
-    let rep = tokio::task::spawn_blocking(move || {
+    let keys2 = keys.clone();
+    let reports = tokio::task::spawn_blocking(move || {
         let sink = FnSink(move |p: &TaskProgress| {
             let pct = if p.bytes_total > 0 { p.bytes_done as f64 / p.bytes_total as f64 } else { 0.0 };
             let state = match p.state {
@@ -295,7 +324,7 @@ pub async fn import_folder(app: &Arc<App>, handle: &AppHandle, path: String, con
                 json!({ "task_id": p.task_id, "kind": "import", "step": "import", "state": state, "pct": pct, "bytes_done": p.bytes_done, "bytes_total": p.bytes_total, "message": p.message.as_ref().map(|m| m.to_json()), "file": p.label }),
             );
         });
-        lib.import_folder(&src3, &sink)
+        lib.import_selected(&src3, &keys2, &sink)
     })
     .await
     .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
@@ -304,23 +333,30 @@ pub async fn import_folder(app: &Arc<App>, handle: &AppHandle, path: String, con
         app.log(handle, "error", "library", format!("Import failed: {}", u.english()));
         u.plain()
     })?;
-    let linked = rep.bytes_linked;
-    let referenced = rep.bytes_referenced;
+    let linked: u64 = reports.iter().map(|r| r.bytes_linked).sum();
+    let referenced: u64 = reports.iter().map(|r| r.bytes_referenced).sum();
+    let hard: usize = reports.iter().flat_map(|r| r.files.iter()).filter(|f| f.placement == ImportPlacement::Hardlinked).count();
+    let files: usize = reports.iter().map(|r| r.files.len()).sum();
     app.log(
         handle,
         "info",
         "library",
-        format!("Import done: {} files, {:.1} GB hard-linked, {:.1} GB referenced in place, {:.1} s", rep.files.len(), gb(linked), gb(referenced), started.elapsed().as_secs_f64()),
+        format!("Import done: {} models, {files} files, {:.1} GB hard-linked, {:.1} GB referenced in place, {:.1} s", reports.len(), gb(linked), gb(referenced), started.elapsed().as_secs_f64()),
     );
-    let hard = rep.files.iter().filter(|f| f.placement == ImportPlacement::Hardlinked).count();
     result["added"] = json!(true);
-    result["repo"] = json!(format!("local/{folder}"));
+    result["repo"] = json!(reports.first().map(|r| r.manifest_id.clone()).unwrap_or_else(|| first.id.clone()));
+    result["imported"] = json!(reports
+        .iter()
+        .map(|r| json!({
+            "id": r.manifest_id, "repo": r.manifest_id, "source": r.source, "path": r.model_dir, "files": r.files.len(),
+            "bytes_total": r.bytes_total, "bytes_linked": r.bytes_linked, "bytes_referenced": r.bytes_referenced,
+        }))
+        .collect::<Vec<_>>());
     result["linked_gb"] = json!(gb(linked));
     result["referenced_gb"] = json!(gb(referenced));
     result["note"] = Coded::new(Code::LibNoteImported).with("hard", hard).to_json();
     Ok(result)
 }
-
 /// A card for something that only exists on this PC (`local/<folder>`): a rough verdict from file size and hardware.
 pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     let root = app.library_root().await;
@@ -519,6 +555,28 @@ mod tests {
         // the file the card names is the one prepare resolves, so the pack is what Basalt is planned and started with
         let file = card["files"][0]["name"].as_str().unwrap();
         assert_eq!(find_model_path(&library, "local/Qwen3 8B", file), Some(rev.join("qwen4-35b-a3b.basalt")));
+    }
+
+    /// The import preview of a parent folder: one entry per model it holds, with its own manifest id, file count, size
+    /// and format (issue #39). A folder that holds weights is one model, as it always was.
+    #[test]
+    fn the_import_preview_lists_every_model_a_folder_holds() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("models");
+        write(&root.join("Qwen3-8B-Q4_K_M/Qwen3-8B-Q4_K_M.gguf"), &[0u8; 100]);
+        write(&root.join("Qwen3-8B-Q4_K_M/tokenizer.json"), b"{}");
+        write(&root.join("deep/Packed/qwen4.basalt"), &[0u8; 40]);
+        let scan = plinth_runtime::scan_import(&root).unwrap();
+        let v = candidates_json(&scan.candidates);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert_eq!(v[0]["id"], "local/Qwen3-8B-Q4_K_M", "{v:?}");
+        assert_eq!(v[0]["file_count"], 2);
+        assert_eq!(v[0]["bytes"], 102);
+        assert_eq!(v[0]["format"], "gguf");
+        assert_eq!(v[0]["family"], "Q4_K_M");
+        assert_eq!(v[1]["id"], "local/Packed");
+        assert_eq!(v[1]["format"], "basalt");
+        assert_eq!(v[1]["file_count"], 1);
     }
 
     /// The stall of issue #4: onboarding asks for the card of the folder it just imported, and the import of another
