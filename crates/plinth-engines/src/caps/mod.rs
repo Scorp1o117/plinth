@@ -52,9 +52,14 @@ pub enum Cap {
     /// The control's argument filter eats the token after `--vision` when it does not start with `--`. Unknown => put `--vision` bare and
     /// last, which is harmless where it does not matter.
     BareVisionLast,
-    /// A run config's `vision` section whose files are missing ends the whole start (no text-only fallback). Unknown => check the files
-    /// before the start and say so, which is the stricter choice.
+    /// The GGUF route's control: a run config's `vision` section whose files are missing ends the whole start (no text-only fallback).
+    /// This is about that control's run config only; the native route is [`Cap::NativeVisionMissingFileDegrades`]. Unknown => check the
+    /// files before the start and say so, which is the stricter choice.
     VisionSectionFatal,
+    /// The native route: `--vision <file>` naming a file that is missing or unreadable is one line (`[vision] pictures are off: Failed to
+    /// open .strata file: ...`) and the model starts text-only. Known only from that start-up line. Unknown => check the file before the
+    /// start and say so.
+    NativeVisionMissingFileDegrades,
     /// The engine takes the MTP draft layer (Strata `mtp=1`; for Basalt the drafter step, in a later phase). Unknown => off.
     Mtp,
     /// The engine serves several requests at once (`parallel`). Unknown => off.
@@ -73,7 +78,16 @@ pub struct UnknownPolicy {
 }
 
 impl Cap {
-    pub const ALL: [Cap; 7] = [Cap::NativeVision, Cap::GgufVisionNeedsFamilyName, Cap::BareVisionLast, Cap::VisionSectionFatal, Cap::Mtp, Cap::Parallel, Cap::Serve];
+    pub const ALL: [Cap; 8] = [
+        Cap::NativeVision,
+        Cap::GgufVisionNeedsFamilyName,
+        Cap::BareVisionLast,
+        Cap::VisionSectionFatal,
+        Cap::NativeVisionMissingFileDegrades,
+        Cap::Mtp,
+        Cap::Parallel,
+        Cap::Serve,
+    ];
 
     /// The word the record and `--json` use.
     pub fn key(self) -> &'static str {
@@ -82,6 +96,7 @@ impl Cap {
             Cap::GgufVisionNeedsFamilyName => "gguf_vision_needs_family_name",
             Cap::BareVisionLast => "bare_vision_last",
             Cap::VisionSectionFatal => "vision_section_fatal",
+            Cap::NativeVisionMissingFileDegrades => "native_vision_missing_file_degrades",
             Cap::Mtp => "mtp",
             Cap::Parallel => "parallel",
             Cap::Serve => "serve",
@@ -94,7 +109,8 @@ impl Cap {
             Cap::NativeVision => "reads pictures on the native route",
             Cap::GgufVisionNeedsFamilyName => "keeps --vision only for the family model name (GGUF route)",
             Cap::BareVisionLast => "drops the word after --vision (GGUF route)",
-            Cap::VisionSectionFatal => "ends the start when the picture reader's files are missing",
+            Cap::VisionSectionFatal => "GGUF route: ends the start when the picture reader's files are missing",
+            Cap::NativeVisionMissingFileDegrades => "native route: starts text-only when the --vision file is missing",
             Cap::Mtp => "takes the MTP draft layer",
             Cap::Parallel => "serves requests in parallel",
             Cap::Serve => "has its own serve mode",
@@ -119,8 +135,13 @@ impl Cap {
             },
             Cap::VisionSectionFatal => UnknownPolicy {
                 assume: true,
-                reason: "Plinth could not tell whether this control carries on without a missing picture file, so it checks the files before the start and says so, \
-                         instead of letting the start fail.",
+                reason: "Plinth could not tell whether the GGUF route's control carries on without a missing picture file, so it checks the files before the start \
+                         and says so, instead of letting the start fail.",
+            },
+            Cap::NativeVisionMissingFileDegrades => UnknownPolicy {
+                assume: false,
+                reason: "Plinth has not seen this native engine start with a missing --vision file, so it checks that the file is there before the start and says so, \
+                         instead of relying on a text-only start.",
             },
             Cap::Mtp => UnknownPolicy { assume: false, reason: "Plinth does not know whether this engine takes the MTP draft layer, so it does not ask for it." },
             Cap::Parallel => UnknownPolicy { assume: false, reason: "Plinth does not know whether this engine serves requests in parallel, so it runs one at a time." },

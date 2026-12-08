@@ -29,7 +29,7 @@ pub const RECORD_FILE: &str = "plinth-caps.json";
 const SCHEMA: u32 = 1;
 /// Bumped when a probe, a parser or the control self-test script changes what it asks or how it reads the answer. A record with an
 /// older number is ignored and the probes run again.
-pub const RULES: u32 = 2;
+pub const RULES: u32 = 3;
 
 /// Is `rel` (a path inside a build folder, with `/`) the record or the temporary file it is written through? The manifest does not list
 /// either.

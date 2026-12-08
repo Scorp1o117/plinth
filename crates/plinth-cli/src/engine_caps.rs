@@ -79,7 +79,7 @@ fn enabled(cap: Cap, f: &Fact) -> bool {
 
 fn fact_json(cap: Cap, f: &Fact) -> Value {
     json!({
-        "state": f.state, "enabled": enabled(cap, f), "evidence": f.evidence, "sentence": caps::sentence_of(cap, f), "at": f.at,
+        "label": cap.label(), "state": f.state, "enabled": enabled(cap, f), "evidence": f.evidence, "sentence": caps::sentence_of(cap, f), "at": f.at,
         "declared": f.declared,
     })
 }
@@ -112,7 +112,7 @@ fn build_text(b: &InstalledBuild, c: &Caps) -> String {
             Tri::Unknown => format!("unknown (Plinth treats it as {})", if cap.unknown_policy().assume { "on" } else { "off" }),
             t => t.word().to_string(),
         };
-        s.push_str(&format!("  {:<30} {}\n      {}\n", cap.key(), word, caps::sentence_of(cap, &f)));
+        s.push_str(&format!("  {:<35} {}\n      {}\n      {}\n", cap.key(), word, cap.label(), caps::sentence_of(cap, &f)));
     }
     for (k, v) in &c.build.raw {
         s.push_str(&format!("  said {k}={v}\n"));

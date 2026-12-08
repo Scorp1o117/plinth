@@ -118,6 +118,10 @@ fn caps_asks_the_build_in_memory_and_writes_no_record_and_nothing_else() {
         assert_eq!(b["facts"]["bare_vision_last"]["state"], "unknown", "{v}");
         assert_eq!(b["facts"]["bare_vision_last"]["enabled"], true, "unknown follows the policy of the capability: {v}");
         assert_eq!(b["models"].as_object().unwrap().len(), 1, "{v}");
+        assert!(b["facts"]["vision_section_fatal"]["label"].as_str().unwrap().starts_with("GGUF route"), "{v}");
+        assert!(b["facts"]["native_vision_missing_file_degrades"]["label"].as_str().unwrap().starts_with("native route"), "{v}");
+        assert_eq!(b["facts"]["native_vision_missing_file_degrades"]["state"], "unknown", "{v}");
+        assert_eq!(b["facts"]["native_vision_missing_file_degrades"]["enabled"], false, "{v}");
         assert_eq!(before, tree(&r), "`{word} caps` changed files on disk");
     }
     assert!(!lib.join("engines").join("strata").join("0.1.77-cuda13").join("plinth-caps.json").exists());

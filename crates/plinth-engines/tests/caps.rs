@@ -402,6 +402,80 @@ fn only_a_strata_build_is_asked_features() {
     assert!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(poly.join(RECORD_FILE)).unwrap()).unwrap()["features"].is_null());
 }
 #[test]
+fn a_start_up_line_with_images_0_never_says_no_even_after_an_engine_said_yes() {
+    // the 0.1.77 native engine prints images=0 when it was started without --vision and images=1 with it
+    const WITHOUT: &str = "[strata] arch=qwen4exp_q4_lite images=0 mtp=1 serve=1 batch_slots=4";
+    const WITH: &str = "[strata] arch=qwen4exp_q4_lite images=1 mtp=1 serve=1 batch_slots=4";
+    let f = Fixture::new();
+    let c = caps::record_startup(&f.lib, &f.build(), &[WITHOUT.to_string()]).unwrap();
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Unknown, "pictures were not asked for: that is not a no");
+    assert!(f.record()["observations"].as_array().unwrap().iter().all(|o| o["cap"] != "native_vision"), "nothing is recorded as a statement about pictures");
+    assert_eq!(c.build.raw["images"], "0", "it is kept as the engine said it");
+    // with the picture file the same engine says yes, and a later start without it does not take that back
+    let c = caps::record_startup(&f.lib, &f.build(), &[WITH.to_string()]).unwrap();
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Yes);
+    let c = caps::record_startup(&f.lib, &f.build(), &[WITHOUT.to_string()]).unwrap();
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Yes, "images=0 never sets No: {:?}", c.get(Cap::NativeVision));
+    // and the same for a decision made over a verified No: only a yes can change it
+    let g = Fixture::new();
+    let c = caps::resolve(&g.lib, &g.build(), None, Mode::Preview, &verified_no_for(&g), &Runner { timeout: Duration::from_secs(5) });
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::No);
+    caps::record_startup(&g.lib, &g.build(), &[WITHOUT.to_string()]).unwrap();
+    let c = caps::resolve(&g.lib, &g.build(), None, Mode::Preview, &verified_no_for(&g), &Runner { timeout: Duration::from_secs(5) });
+    assert!(matches!(c.get(Cap::NativeVision).evidence, Evidence::Verified { .. }), "{:?}", c.get(Cap::NativeVision));
+}
+
+#[test]
+fn a_native_start_with_a_missing_vision_file_says_so_and_that_is_the_only_evidence_for_it() {
+    const LINE: &str = "[vision] pictures are off: Failed to open .strata file: D:\\models\\Vision.strata (os error 2)";
+    let parsed = probe::parse_startup([LINE, "[vision] pictures are off: you did not give --vision"]);
+    assert_eq!(parsed.len(), 1, "only the line that says it could not open the file: {parsed:#?}");
+    assert_eq!(parsed[0].kind, StartupKind::VisionFileMissing);
+    let f = Fixture::new();
+    // unknown until an engine says it, and unknown means "check the file before the start" (assume false)
+    let c = caps::of(&f.lib, &f.build(), Mode::Preview);
+    assert_eq!(c.get(Cap::NativeVisionMissingFileDegrades).state, Tri::Unknown);
+    assert!(!c.enabled(Cap::NativeVisionMissingFileDegrades));
+    assert!(c.sentence(Cap::NativeVisionMissingFileDegrades).contains("checks that the file is there"));
+    let c = caps::record_startup(&f.lib, &f.build(), &[LINE.to_string()]).expect("the line states a fact");
+    let fact = c.get(Cap::NativeVisionMissingFileDegrades);
+    assert_eq!(fact.state, Tri::Yes);
+    assert!(matches!(&fact.evidence, Evidence::EngineSaid { probe, line } if probe == "start-up line" && line.starts_with("pictures are off: Failed to open")), "{fact:?}");
+    assert!(c.enabled(Cap::NativeVisionMissingFileDegrades));
+    // it is about the native route: it says nothing about pictures being readable, nor about the GGUF route's control
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Unknown);
+    assert_eq!(c.get(Cap::VisionSectionFatal).state, Tri::Unknown);
+    // a valid record keeps it
+    assert_eq!(caps::of(&f.lib, &f.build(), Mode::Preview).get(Cap::NativeVisionMissingFileDegrades).state, Tri::Yes);
+    // the GGUF route's fact is named for its route
+    assert!(Cap::VisionSectionFatal.label().starts_with("GGUF route"));
+    assert!(Cap::VisionSectionFatal.unknown_policy().reason.contains("GGUF route"));
+    assert!(Cap::NativeVisionMissingFileDegrades.label().starts_with("native route"));
+}
+#[test]
+fn the_real_0_1_77_start_up_log_lines_are_read() {
+    // verbatim from the engine (the samples of a 0.1.77 native `--serve`, without, with, and with a missing --vision file)
+    const NO_VISION: &str = "INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=Qwen4-35B-A3B-Compact-abliterated.strata layers=40 vocab=248320 chunk=512 session_reuse=1 tier=A vram_ranks=256 host_ranks=0 spec=off images=0 loop=0 vram_experts=10240 host_experts=0 embed_host=1";
+    const WITH_VISION: &str = "INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=Qwen4-35B-A3B-Compact-abliterated.strata layers=40 vocab=248320 chunk=512 session_reuse=1 tier=A vram_ranks=256 host_ranks=0 spec=off images=1 loop=0 vram_experts=10240 host_experts=0 embed_host=1";
+    const MISSING: &str = "[vision] pictures are off: Failed to open .strata file: D:\\none\\Qwen4-35B-A3B-Vision.strata";
+    let f = probe::parse_startup(["READY 2048 stop", MISSING, NO_VISION, "model Qwen4-35B-A3B-Compact tier compact format strata_v1.2 geometry q4_lite, 894 trunk tensors"]);
+    assert_eq!(f.len(), 2, "{f:#?}");
+    assert_eq!(f[0].kind, StartupKind::VisionFileMissing);
+    assert_eq!(f[1].kind, StartupKind::Info);
+    assert_eq!((f[1].pairs["images"].as_str(), f[1].pairs["arch"].as_str()), ("0", "qwen4exp_q4_lite"));
+    assert!(!f[1].pairs.contains_key("model") && !f[1].pairs.contains_key("engine"), "what program and which model are not facts of the build");
+    // started with the picture file: a yes. Started without it, or with a missing one: nothing decided, and the missing file is its own fact
+    let a = Fixture::new();
+    assert_eq!(caps::record_startup(&a.lib, &a.build(), &[WITH_VISION.to_string()]).unwrap().get(Cap::NativeVision).state, Tri::Yes);
+    let b = Fixture::new();
+    let c = caps::record_startup(&b.lib, &b.build(), &[MISSING.to_string(), NO_VISION.to_string()]).unwrap();
+    assert_eq!(c.get(Cap::NativeVision).state, Tri::Unknown);
+    assert_eq!(c.get(Cap::NativeVisionMissingFileDegrades).state, Tri::Yes);
+    let d = Fixture::new();
+    let c = caps::record_startup(&d.lib, &d.build(), &[NO_VISION.to_string()]).unwrap();
+    assert_eq!((c.get(Cap::NativeVision).state, c.get(Cap::NativeVisionMissingFileDegrades).state), (Tri::Unknown, Tri::Unknown));
+}
+#[test]
 fn the_unknown_policy_of_every_capability_says_what_plinth_does() {
     for cap in Cap::ALL {
         let p = cap.unknown_policy();

@@ -243,12 +243,16 @@ pub fn ask_model(lib: &Library, build: &InstalledBuild, rec: &mut Record, model:
 /// Which kind of line an engine printed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupKind {
-    /// Strata's `arch=... images=1 mtp=1 serve=1 batch_slots=...`, the same form `--info <file> --kv` prints.
+    /// Strata's `arch=... images=1 mtp=1 serve=1 batch_slots=...`, the same form `--info <file> --kv` prints, or the 0.1.77 log line
+    /// `INFO engine=strata-q4-lite-serve-0 arch=... images=1 loop=0 ...`.
     Info,
     /// Strata's `features vision=1 mtp=1 loop=1 parallel=1 serve=1 ...`, what `--features` prints.
     Features,
     /// Basalt's `weights loaded, ctx=4096 images=off`.
     BasaltWeights,
+    /// The native Strata engine when `--vision <file>` names a file it cannot open: `[vision] pictures are off: Failed to open .strata file: ...`
+    /// and the model starts text-only. It has no `key=value` words.
+    VisionFileMissing,
 }
 
 /// The facts one start-up line states.
@@ -273,17 +277,26 @@ pub fn parse_startup<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<Startu
             }
         }
         let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let kind = if line.starts_with("arch=") {
+        // the 0.1.77 engine prints its facts as a log line: `INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=... images=0 ...`
+        let log_form = line.starts_with("INFO ") && line.contains(" arch=") && line.contains(" images=");
+        let kind = if line.starts_with("arch=") || log_form {
             StartupKind::Info
         } else if line.starts_with("features ") {
             StartupKind::Features
         } else if line.starts_with("weights loaded,") {
             StartupKind::BasaltWeights
+        } else if line.starts_with("pictures are off:") && line.contains("Failed to open") {
+            StartupKind::VisionFileMissing
         } else {
             continue;
         };
-        let pairs = pairs_of(&line);
-        if !pairs.is_empty() {
+        let mut pairs = pairs_of(&line);
+        if log_form {
+            // which program printed it and which model it loaded are not facts of the build
+            pairs.remove("engine");
+            pairs.remove("model");
+        }
+        if !pairs.is_empty() || kind == StartupKind::VisionFileMissing {
             out.push(StartupFacts { kind, line, pairs });
         }
     }
@@ -307,6 +320,13 @@ pub fn startup_observations(engine: EngineId, facts: &StartupFacts, at: &str) ->
         }
         StartupKind::Features => out.extend(features_observations(&facts.pairs, "start-up line", &facts.line, at)),
         StartupKind::BasaltWeights => {}
+        // the engine was given a picture file it could not open and went on without it: that is what it does, whatever else it says
+        StartupKind::VisionFileMissing => out.push(Observation {
+            cap: Cap::NativeVisionMissingFileDegrades,
+            state: Tri::Yes,
+            evidence: Evidence::EngineSaid { probe: "start-up line".into(), line: facts.line.clone() },
+            at: at.to_string(),
+        }),
     }
     out
 }
