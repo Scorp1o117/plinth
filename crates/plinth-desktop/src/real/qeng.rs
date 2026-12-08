@@ -1460,7 +1460,7 @@ mod old_rule_pack_tests {
         resolve_model_for_approval(&root, &m, &plinth_engines::NoProgress).unwrap_or_else(|u| panic!("{}", u.plain()));
         let a = BasaltAdapter::new(lib.clone());
         let b = a.installed().into_iter().next().expect("the build is in the library");
-        let (dir, _) = a.pack_status_for(&b, &m).unwrap_or_else(|e| panic!("{e}"));
+        let (dir, _) = a.pack_status_for(&b, &m, None).unwrap_or_else(|e| panic!("{e}"));
         std::fs::create_dir_all(&dir).unwrap();
         let pack = dir.join(PACK_NAME);
         let mut head = b"BASALTMF".to_vec();
@@ -1468,7 +1468,7 @@ mod old_rule_pack_tests {
         head.extend([0u8; 52]);
         std::fs::write(&pack, &head).unwrap();
         // the stamp of a build that did not know the verify rule: its files are there, and its checks have to run again
-        plinth_core::fingerprint::write_stamp(&dir, &a.pack_inputs_for(&b, &m).unwrap_or_else(|e| panic!("{e}")), &[pack]).unwrap();
+        plinth_core::fingerprint::write_stamp(&dir, &a.pack_inputs_for(&b, &m, None).unwrap_or_else(|e| panic!("{e}")), &[pack]).unwrap();
         assert!(!basalt::pack_verified(&dir), "a stamp without the rule is not a pack the current checks accepted");
         (root, model)
     }
@@ -1484,7 +1484,7 @@ mod old_rule_pack_tests {
         let a = BasaltAdapter::new(lib);
         let b = a.installed().into_iter().next().expect("the build");
         let m = model_files(model_path).unwrap_or_else(|u| panic!("{}", u.plain()));
-        let dir = a.pack_status_for(&b, &m).unwrap_or_else(|e| panic!("{e}")).0;
+        let dir = a.pack_status_for(&b, &m, None).unwrap_or_else(|e| panic!("{e}")).0;
         let pack = dir.join(PACK_NAME);
         (std::fs::read(&pack).unwrap(), std::fs::metadata(&pack).unwrap().modified().unwrap())
     }
@@ -1516,7 +1516,7 @@ mod old_rule_pack_tests {
             let a = BasaltAdapter::new(lib);
             let b = a.installed().into_iter().next().expect("the build");
             let m = model_files(&model).unwrap_or_else(|u| panic!("{}", u.plain()));
-            let dir = a.pack_status_for(&b, &m).unwrap_or_else(|e| panic!("{e}")).0;
+            let dir = a.pack_status_for(&b, &m, None).unwrap_or_else(|e| panic!("{e}")).0;
             assert!(basalt::pack_verified(&dir), "{mode}: the stamp names the rule in force");
             assert_eq!(pack_body(&root, &model), before, "{mode}: the pack's bytes and modification time are unchanged");
             // the start check both modes need passes now, and the plan has nothing left to do

@@ -367,7 +367,13 @@ family build - so Plinth writes `qwen4-35b-a3b-ud-q4_k_xl` there and its own ali
 given no image argument at all. A projector that is gone when the start is carried out refuses the start instead of a quiet
 text-only one (control 0.1.74.1 ends the whole start when the `vision` section names a file it cannot open). `Plan.steps`
 says for every start whether images are on (the reader runs on the CPU, no video memory) or why they are off. A Basalt pack is
-still converted without the vision tower (`--no-vision`), and its plan says so. Draft model and MTP
+another matter: the engine reads pictures from the pack's own `vision/mmproj` section, so the projector is a *converter* input
+(`convert.py --mmproj <file>` instead of `--no-vision`) and its content is part of the pack's identity (the `vision:projector`
+source, so a pack converted with the tower is another pack: about the projector's size bigger, and a pack converted before is
+converted again); the run config's model entry then carries `"vision": "dynamic"` (the engine's own encoder, no sidecar program)
+and without a projector no `vision` key is written at all. The projector has to be in the library already - Plinth does not
+download `mmproj-BF16.gguf` yet, so a Basalt user adds the file next to the GGUF files or chooses it as the model's projector.
+Draft model and MTP
 (`LaunchOptions.draft_model`, `.mtp`) become `-md`, `-ngld 99`, `--spec-type draft-simple|draft-mtp`. The flags were
 checked to parse with llama-server b12971; they were not run with a real draft model.
 
@@ -675,7 +681,7 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
 | Strata GGUF | `qwen4_split_gguf.py`, `iq_pack.py --compat-bf16`, `make_profile.py --no-base` | `trunk40.gguf`, `pack/`, `expert-profile.bin` | 24.9 GB |
 | Strata native pack (`.strata`) | `strata_tokenizer.py` (job `native-tokenizer`) | `tokenizer/tokenizer.json` | about 3x the tokenizer files read + 16 MiB (an upper bound) |
 | PolyStrata | `strata_tokenizer.py` | `tokenizer/tokenizer/` | 14 MB |
-| Basalt | `convert.py ... --no-vision --no-draft --compat-bf16`, `convert.py --verify`, `verify_split.py` | `*.basalt` pack | 36.9 GB |
+| Basalt | `convert.py ... --mmproj <projector>` (else `--no-vision`) `--no-draft --compat-bf16`, `convert.py --verify`, `verify_split.py` | `*.basalt` pack | 36.9 GB, plus the projector's own size when the tower is converted in |
 
 * Output goes to `<library>/derived/<engine>/<kind>-<fingerprint[..16]>/` with the `plinth-core`
   stamp written last. This is the layout adoption already uses, so adopted and converted files land
