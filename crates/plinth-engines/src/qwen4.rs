@@ -108,7 +108,7 @@ pub const NATIVE_TOKENIZER: [Pinned; 4] = [
 ];
 
 /// The picture file of a native pack: `Qwen4-35B-A3B-Vision.strata`, a **companion** of the pack — it comes from the same
-/// repository, it is read by the engine itself (engine 0.1.75 and newer, `--vision <file>`, see
+/// repository, it is read by the engine itself (an engine that says `vision=1`, `--vision <file>`; verified on 0.1.77, see
 /// [`crate::strata::caps_shim::native_vision`]), and the pack runs without it. It is not one of [`NATIVE_TOKENIZER`]: nothing hashes
 /// it into the pack's identity and nothing converts it, so a model with pictures off is the same model.
 ///

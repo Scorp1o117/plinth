@@ -161,10 +161,61 @@ pub fn ask_features(build: &InstalledBuild, runner: &Runner) -> Features {
     }
 }
 
+/// Does `--features` answer `cap`? (The capabilities the engine states about itself, which need no model file and no Python.)
+pub fn answered_by_features(cap: Cap) -> bool {
+    FEATURE_CAPS.iter().any(|(_, c)| *c == cap)
+}
+
+/// What one process has already found out about one exe, so a plan that is computed often does not start the engine each time. The key is
+/// the exe's path, size and modification time: a changed exe is another key. Only the exe's own answers are kept, never anything that
+/// depends on a model, and nothing is written anywhere.
+#[derive(Debug, Clone, Default)]
+struct Seen {
+    features: Option<Features>,
+    sha256: Option<String>,
+}
+
+fn seen() -> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, u64, u64), Seen>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(PathBuf, u64, u64), Seen>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
+
+/// `--features` of `build` for a plan that has no record: asked once per process and exe (path, size, modification time), then remembered.
+pub fn features_cached(build: &InstalledBuild, now: &Now, runner: &Runner) -> Features {
+    let key = (build.server_exe.clone(), now.exe_size, now.exe_mtime_ns);
+    if let Some(f) = seen().lock().ok().and_then(|m| m.get(&key).and_then(|s| s.features.clone())) {
+        return f;
+    }
+    let f = ask_features(build, runner);
+    if let Ok(mut m) = seen().lock() {
+        m.entry(key).or_default().features = Some(f.clone());
+    }
+    f
+}
+
+/// The exe's SHA-256 for a plan that has no record: the manifest's, else the file hashed once per process and exe (the table of measured
+/// builds is keyed by it, and it is only needed when the engine did not answer for itself).
+pub fn sha256_cached(build: &InstalledBuild, now: &Now, notes: &mut Vec<String>) -> String {
+    if let Some(s) = &now.manifest_sha256 {
+        return s.clone();
+    }
+    let key = (build.server_exe.clone(), now.exe_size, now.exe_mtime_ns);
+    if let Some(s) = seen().lock().ok().and_then(|m| m.get(&key).and_then(|s| s.sha256.clone())) {
+        return s;
+    }
+    let s = now.sha256(build, notes);
+    if !s.is_empty() {
+        if let Ok(mut m) = seen().lock() {
+            m.entry(key).or_default().sha256 = Some(s.clone());
+        }
+    }
+    s
+}
+
 /// What a `features` answer states: `vision`, `mtp`, `parallel` and `serve` are yes when 1 and no when 0. The line (which also carries
 /// the engine's own `version=`) is the evidence text; no version is ever read from it to decide anything. The other words (`loop`,
 /// `dflash2`, `version`) are kept raw by the caller.
-fn features_observations(pairs: &BTreeMap<String, String>, probe: &str, line: &str, at: &str) -> Vec<Observation> {
+pub(super) fn features_observations(pairs: &BTreeMap<String, String>, probe: &str, line: &str, at: &str) -> Vec<Observation> {
     FEATURE_CAPS
         .iter()
         .filter_map(|(key, cap)| {

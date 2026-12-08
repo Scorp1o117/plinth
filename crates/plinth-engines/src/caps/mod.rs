@@ -123,7 +123,7 @@ impl Cap {
             Cap::NativeVision => UnknownPolicy {
                 assume: false,
                 reason: "Plinth cannot tell whether this engine reads pictures (it does not answer the question and no measurement of this exact build is known), \
-                         so pictures stay off. You can ask for them anyway for one model; the engine decides whether it runs.",
+                         so pictures stay off.",
             },
             Cap::GgufVisionNeedsFamilyName => UnknownPolicy {
                 assume: true,
@@ -399,6 +399,49 @@ pub fn resolve(lib: &Library, build: &InstalledBuild, model: Option<&Path>, mode
         })
         .collect();
     Caps { engine: build.build.engine, exe_sha256, build: build_level, models, focus, from_record, recorded, notes }
+}
+
+/// One capability of `build`, for a plan: what a plan asks is a single fact, and it is asked often (a preview, `--dry-run`, every start).
+///
+/// * A valid `plinth-caps.json` answers (reading it is cheap).
+/// * [`Mode::Record`] with none probes the whole build and writes the record, like [`of`].
+/// * [`Mode::Preview`] with none probes only what `cap` needs, in memory and once per process and exe: for a capability the engine states
+///   about itself (`NativeVision`, `Mtp`, `Parallel`, `Serve`) that is `--features` alone, with no Python self-test, and the exe is hashed
+///   (once) only when the engine did not answer and Plinth's table of measured builds has to be asked. Nothing is written anywhere.
+///   Any other capability falls back to the full probe set in memory.
+pub fn fact_of(lib: &Library, build: &InstalledBuild, cap: Cap, mode: Mode) -> Fact {
+    fact_with(lib, build, cap, mode, &verified::Table::builtin(), &probe::Runner::real())
+}
+
+/// [`fact_of`] with the table and the way programs are run given, for tests.
+pub fn fact_with(lib: &Library, build: &InstalledBuild, cap: Cap, mode: Mode, table: &verified::Table, runner: &probe::Runner) -> Fact {
+    let full = || resolve(lib, build, None, mode, table, runner).get(cap);
+    if mode == Mode::Record || build.build.engine != EngineId::Strata || !probe::answered_by_features(cap) {
+        return full();
+    }
+    let mut notes = Vec::new();
+    let Some(now) = record::Now::of(build, &mut notes) else { return Fact::unknown() };
+    if record::read_valid(build, &now, &mut notes).is_some() {
+        return full();
+    }
+    let at = crate::library::utc_iso(std::time::SystemTime::now());
+    let exe = build.server_exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (observations, raw) = match probe::features_cached(build, &now, runner) {
+        probe::Features::Answered { line, pairs } => (probe::features_observations(&pairs, &format!("{exe} --features"), &line, &at), pairs),
+        probe::Features::CannotBeAsked(_) => (Vec::new(), BTreeMap::new()),
+    };
+    // what the engine said decides; only when it said nothing about `cap` is the exe hashed and the table asked
+    let mut fact = decide(&observations, raw.clone(), None).facts.remove(&cap).unwrap_or_else(Fact::unknown);
+    if fact.state == Tri::Unknown {
+        let sha = probe::sha256_cached(build, &now, &mut notes);
+        fact = decide(&observations, raw, Some((table, &sha, None))).facts.remove(&cap).unwrap_or_else(Fact::unknown);
+    }
+    for (c, evidence) in declared_of(build) {
+        if c == cap {
+            fact.declared.push(evidence);
+        }
+    }
+    fact
 }
 
 /// Applies the precedence to every capability: the best deciding observation wins (the engine over the control, the newer of two of the

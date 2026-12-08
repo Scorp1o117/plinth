@@ -48,17 +48,26 @@ impl Fixture {
         Self::with_components(serde_json::json!({}))
     }
 
+    /// A build that carries `version` in its name and its `engine.json`, and nothing else that says what it can do.
+    fn versioned(version: &str) -> Self {
+        Self::with_version(version, serde_json::json!({}))
+    }
+
     fn with_components(components: serde_json::Value) -> Self {
+        Self::with_version("0.1.77", components)
+    }
+
+    fn with_version(version: &str, components: serde_json::Value) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::new(tmp.path().join("lib"));
-        let dir = lib.root().join("engines").join("strata").join("0.1.77-cuda13");
+        let dir = lib.root().join("engines").join("strata").join(format!("{version}-cuda13"));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("strata-q4-lite.exe");
         std::fs::copy(example("fake_strata.exe"), &exe).unwrap();
         std::fs::write(
             dir.join("engine.json"),
             serde_json::json!({
-                "engine": "strata", "version": "0.1.77", "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-q4-lite.exe",
+                "engine": "strata", "version": version, "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-q4-lite.exe",
                 "bin_dir": "", "components": components, "imported_from": null, "created_at": "2026-12-08T00:00:00.000Z"
             })
             .to_string(),
@@ -474,6 +483,95 @@ fn the_real_0_1_77_start_up_log_lines_are_read() {
     let d = Fixture::new();
     let c = caps::record_startup(&d.lib, &d.build(), &[NO_VISION.to_string()]).unwrap();
     assert_eq!((c.get(Cap::NativeVision).state, c.get(Cap::NativeVisionMissingFileDegrades).state), (Tri::Unknown, Tri::Unknown));
+}
+// ---- the Strata shim and the cost of asking for a plan --------------------------------------------------------------------------
+
+use plinth_engines::strata::caps_shim;
+
+#[test]
+fn the_engines_word_decides_pictures_and_the_version_in_its_name_does_not() {
+    // an imported build named 0.1.74 whose exe says vision=1 reads pictures: the name is not consulted
+    let old_name = Fixture::versioned("0.1.74");
+    old_name.features("features vision=1 mtp=1 loop=1 parallel=1 serve=1 version=0.1.74");
+    let fact = caps_shim::native_vision(&old_name.lib, &old_name.build());
+    assert_eq!(fact.state, Tri::Yes, "{fact:?}");
+    assert!(matches!(fact.evidence, Evidence::EngineSaid { .. }));
+    assert_eq!(old_name.build().build.version, "0.1.74");
+
+    // a build named 0.1.99 that cannot be asked and is nobody's measured build: unknown, which is off, and the sentence says so
+    let new_name = Fixture::versioned("0.1.99");
+    new_name.features("old");
+    let fact = caps_shim::native_vision(&new_name.lib, &new_name.build());
+    assert_eq!(fact.state, Tri::Unknown, "{fact:?}");
+    let sentence = caps::sentence_of(Cap::NativeVision, &fact);
+    assert!(sentence.starts_with("not known:") && sentence.contains("Plinth cannot tell whether this engine reads pictures"), "{sentence}");
+    assert!(!sentence.contains("0.1.99"), "{sentence}");
+
+    // an engine that says vision=0 is a no whatever it is called
+    let no = Fixture::versioned("0.1.99");
+    no.features("features vision=0 mtp=1 version=0.1.99");
+    assert_eq!(caps_shim::native_vision(&no.lib, &no.build()).state, Tri::No);
+
+    // the decision's own words, from the real fact, on a plan
+    let table = verified_no_for(&old_name);
+    let beaten = caps::fact_with(&old_name.lib, &old_name.build(), Cap::NativeVision, Mode::Preview, &table, &Runner { timeout: Duration::from_secs(5) });
+    assert_eq!(beaten.state, Tri::Yes, "what the engine says beats the table for the same exe");
+}
+
+#[test]
+fn a_plan_with_no_record_asks_only_features_once_and_writes_nothing() {
+    let f = Fixture::new();
+    f.features(FEATURES_077);
+    let runner = Runner { timeout: Duration::from_secs(5) };
+    let before = tree(f.lib.root());
+    let first = caps::fact_with(&f.lib, &f.build(), Cap::NativeVision, Mode::Preview, &Table::default(), &runner);
+    assert_eq!(first.state, Tri::Yes);
+    assert_eq!(f.features_calls(), 1, "only the one question the plan needs");
+    // the second plan of this process is answered from memory
+    let second = caps::fact_with(&f.lib, &f.build(), Cap::NativeVision, Mode::Preview, &Table::default(), &runner);
+    assert_eq!(second.state, Tri::Yes);
+    assert_eq!(f.features_calls(), 1, "not asked again");
+    // and so is every other capability the engine states about itself
+    assert_eq!(caps::fact_with(&f.lib, &f.build(), Cap::Serve, Mode::Preview, &Table::default(), &runner).state, Tri::Yes);
+    assert_eq!(f.features_calls(), 1);
+    // nothing was written: no record, no file in the library, the build folder is as it was apart from the stand-in's own counter
+    assert!(!f.record_path().exists());
+    let strip = |mut t: BTreeMap<String, String>| {
+        t.retain(|k, _| !k.ends_with(".calls"));
+        t
+    };
+    assert_eq!(strip(tree(f.lib.root())), strip(before));
+
+    // a changed exe is another key: it is asked again
+    let mut exe = std::fs::OpenOptions::new().append(true).open(&f.exe).unwrap();
+    std::io::Write::write_all(&mut exe, b"\0").unwrap();
+    drop(exe);
+    caps::fact_with(&f.lib, &f.build(), Cap::NativeVision, Mode::Preview, &Table::default(), &runner);
+    assert_eq!(f.features_calls(), 2);
+
+    // with a valid record the plan reads it and does not start the engine at all
+    let g = Fixture::new();
+    g.features(FEATURES_077);
+    caps::of(&g.lib, &g.build(), Mode::Record);
+    let asked = g.features_calls();
+    assert_eq!(caps::fact_with(&g.lib, &g.build(), Cap::NativeVision, Mode::Preview, &Table::default(), &runner).state, Tri::Yes);
+    assert_eq!(g.features_calls(), asked, "a valid record answers");
+}
+
+#[test]
+fn a_plan_that_cannot_ask_the_engine_hashes_the_exe_for_the_table_and_only_then() {
+    let f = Fixture::new();
+    f.features("old");
+    let table = verified_no_for(&f);
+    let runner = Runner { timeout: Duration::from_secs(5) };
+    let fact = caps::fact_with(&f.lib, &f.build(), Cap::NativeVision, Mode::Preview, &table, &runner);
+    assert_eq!(fact.state, Tri::No, "the table answers for the exe the engine did not answer for");
+    assert!(matches!(fact.evidence, Evidence::Verified { .. }));
+    assert!(!f.record_path().exists());
+    // a capability the engine cannot state about itself (a control quirk) is not answered by `--features`: the whole probe set runs in memory
+    let c = caps::fact_with(&f.lib, &f.build(), Cap::BareVisionLast, Mode::Preview, &table, &runner);
+    assert_eq!(c.state, Tri::Unknown, "this build has no control to ask");
+    assert!(!f.record_path().exists());
 }
 #[test]
 fn the_unknown_policy_of_every_capability_says_what_plinth_does() {

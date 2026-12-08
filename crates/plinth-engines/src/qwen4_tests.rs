@@ -1261,30 +1261,62 @@ mod native_pack_approval {
         (serde_json::from_str(&file.contents).unwrap(), prepared)
     }
 
+    /// Makes the engine of `fx`'s Strata build say `vision=1`, the way a probe of it would: a valid `plinth-caps.json` beside its
+    /// `engine.json` (the exe of these fixtures is a stub that does not run, so no probe can be made here).
+    fn engine_says_vision(fx: &Fx, version: &str) {
+        use crate::caps::record::{self, ControlRecord, Key, Now, Observation, Record};
+        use crate::caps::{Cap, Evidence, Tri};
+        let build = crate::engine_build::installed_builds(&fx.lib, EngineId::Strata).into_iter().next().unwrap();
+        let now = Now::of(&build, &mut Vec::new()).unwrap();
+        let key = Key { exe_sha256: "ab".repeat(32), exe_size: now.exe_size, exe_mtime_ns: now.exe_mtime_ns, control_digest: None };
+        let control = ControlRecord { state: "ran".into(), python: Some("3.12".into()), error: None, files: Vec::new() };
+        let mut rec = Record::new(key, control);
+        rec.observations.push(Observation {
+            cap: Cap::NativeVision,
+            state: Tri::Yes,
+            evidence: Evidence::EngineSaid { probe: "strata-q4-lite.exe --features".into(), line: format!("features vision=1 mtp=1 loop=1 parallel=1 serve=1 version={version}") },
+            at: "2026-12-08T00:00:00.000Z".into(),
+        });
+        record::write(&build.root, &rec).unwrap();
+    }
     /// Pictures on a native pack: the plan's sentence, and the `--vision <absolute path>` line the engine reads. No GPU, no real
     /// pack, and the picture file itself is a few bytes here: what is under test is who writes what, not the shard.
     #[test]
     fn the_picture_file_of_a_native_pack_reaches_the_argument_line_only_with_an_engine_that_reads_it() {
         let args_of = |cfg: &serde_json::Value| -> Vec<String> { cfg["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect() };
 
-        // engine 0.1.74 (what Plinth pinned before this): today's sentence, and no flag even with the file beside the pack
+        // a build nobody can ask (its exe here is a stub that does not run) and that is not in Plinth's table of measured builds:
+        // pictures are off whatever its version, the plan says it is not known, and no flag is written even with the file beside the pack
         let old = fixture_with("0.1.74");
         let companion = old.model.first().parent().unwrap().join(crate::qwen4::NATIVE_VISION.file_name());
         std::fs::write(&companion, b"a picture shard").unwrap();
         let plan = old.strata.plan(&old.model, &LaunchOptions::default()).unwrap();
         let sentence = plan.steps.iter().find(|s| s.starts_with("Images are off:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
-        assert!(sentence.contains("0.1.74") && sentence.contains("accepts --vision and ignores it"), "{sentence}");
+        assert!(sentence.contains("it is not known that this route's engine reads pictures") && sentence.contains("Plinth cannot tell whether this engine reads pictures"), "{sentence}");
+        assert!(!sentence.contains("0.1.74") && !sentence.contains("ignores it"), "the version is not the reason: {sentence}");
         let (cfg, _) = run_config_of(&old);
         assert!(!args_of(&cfg).iter().any(|a| a == "--vision"), "{:?}", args_of(&cfg));
+        // unknown never refuses the start: the prepare above went through
+        // a build of ANY name whose engine said vision=1 reads pictures: here a build named 0.1.74 with a record that says so
+        let named_old = fixture_with("0.1.74");
+        engine_says_vision(&named_old, "0.1.74");
+        let companion = named_old.model.first().parent().unwrap().join(crate::qwen4::NATIVE_VISION.file_name());
+        std::fs::write(&companion, b"a picture shard").unwrap();
+        let plan = named_old.strata.plan(&named_old.model, &LaunchOptions::default()).unwrap();
+        let sentence = plan.steps.iter().find(|s| s.starts_with("Images are on:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(sentence.contains("the engine said it") && sentence.contains("--features: features vision=1"), "{sentence}");
+        let (cfg, _) = run_config_of(&named_old);
+        assert!(args_of(&cfg).iter().any(|a| a == "--vision"), "the version does not matter, the engine's word does: {:?}", args_of(&cfg));
 
-        // engine 0.1.77 on a CUDA build: the plan says the engine reads it itself, and the run config names the absolute path
+        // an engine that said vision=1 on a CUDA build: the plan says the engine reads it itself, and the run config names the absolute path
         let new = fixture_with("0.1.77");
+        engine_says_vision(&new, "0.1.77");
         let companion = new.model.first().parent().unwrap().join(crate::qwen4::NATIVE_VISION.file_name());
         std::fs::write(&companion, b"a picture shard").unwrap();
         let plan = new.strata.plan(&new.model, &LaunchOptions::default()).unwrap();
         let sentence = plan.steps.iter().find(|s| s.starts_with("Images are on:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
         assert!(
-            sentence.contains("engine 0.1.77") && sentence.contains("reads the pack's picture file") && sentence.contains(crate::qwen4::NATIVE_VISION.file_name()),
+            sentence.contains("engine 0.1.77") && sentence.contains("reads the pack's picture file") && sentence.contains("the engine said it") && sentence.contains(crate::qwen4::NATIVE_VISION.file_name()),
             "{sentence}"
         );
         let (cfg, prepared) = run_config_of(&new);
