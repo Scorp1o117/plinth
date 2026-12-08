@@ -2,7 +2,7 @@
   "app": {
     "screen-switch-light": {
       "frames": 12,
-      "animations": 22,
+      "animations": 21,
       "sheet": "screen-switch-light.png"
     },
     "rail-indicator-light": {
