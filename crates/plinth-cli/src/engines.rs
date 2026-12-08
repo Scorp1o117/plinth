@@ -182,6 +182,9 @@ pub enum EngineCommand {
         #[arg(long)]
         skip_output_hash: bool,
     },
+    /// Show what each installed engine build can do and what says so (the engine, its control, or a measurement of that exact build).
+    /// Read-only: it writes no record and nothing else; a build without a valid record is asked in memory.
+    Caps(crate::engine_caps::CapsArgs),
     /// Download and install an engine: llama.cpp (the build for this PC, or --backend), or Strata,
     /// PolyStrata and the Basalt parts (Python, converter, CUDA libraries) from their pinned downloads.
     Install {
@@ -424,6 +427,7 @@ pub(crate) const DOWNLOAD_RESERVE: u64 = 512 << 20;
 pub fn engine(cmd: EngineCommand) -> Res<u8> {
     match cmd {
         EngineCommand::List { lib } => list(lib),
+        EngineCommand::Caps(args) => crate::engine_caps::run(args),
         EngineCommand::Import { lib, engine, dir } => {
             let id: EngineId = parse_word(&engine)?;
             let ad = lib.adapter_for(id)?;
@@ -446,6 +450,8 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
                     continue; // already in the library
                 }
                 let b = a.import(&f, &progress())?;
+                // Strata, PolyStrata and Basalt records are written inside the import; llama.cpp's is written here.
+                plinth_engines::caps::record_build(&ad.library(), &b);
                 if out::json() {
                     rows.push(json!({
                         "engine": id.as_str(), "version": f.version, "backend": f.backend, "root": b.root, "mode": b.mode, "components": b.components,
@@ -471,7 +477,8 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
                 o => return Err(out::usage(format!("unknown kind {o:?}; expected strata-gguf, polystrata or basalt"))),
             };
             let t = Instant::now();
-            let r = match lib.adapter_for(id)? {
+            let ad = lib.adapter_for(id)?;
+            let r = match ad.clone() {
                 Adapter::Strata(a) => a.adopt_gguf(&ready_json, verify, &progress()),
                 Adapter::Poly(a) => a.adopt_tokenizer(&ready_json, verify, &progress()),
                 Adapter::Basalt(a) => a.adopt_pack(&ready_json, verify, &progress()),
@@ -479,6 +486,10 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
             };
             match r {
                 Ok(rep) => {
+                    // An adopted build is a trusted one: its record is written now (a valid record is left as it is).
+                    for b in ad.dynamic().installed() {
+                        plinth_engines::caps::record_build(&ad.library(), &b);
+                    }
                     if out::json() {
                         out::print_json(json!({
                             "kind": kind, "adopted": true, "already_present": rep.already_present, "files": rep.files, "bytes": rep.bytes,

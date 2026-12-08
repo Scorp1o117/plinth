@@ -628,6 +628,13 @@ impl EngineHost {
             notes.push(n);
         }
 
+        // What this build can do is written down once per build (and, for a native pack, once per model): a build with no valid record gets
+        // one now, before anything is stopped. It only reads and writes `plinth-caps.json` in the build's folder and runs the build's own
+        // `--info`; whatever it cannot find out stays unknown, and an unknown never stops a start.
+        {
+            let (build, model_file) = (plan.build.clone(), model.shards.first().cloned());
+            let _ = blocking(|| crate::caps::ensure_recorded(&self.library, &build, model_file.as_deref()));
+        }
         self.gateway.set_backend(None);
         self.end_running(Ended::Replaced);
         // A stop that did not confirm the old engine's job empty must not be followed by a start: its processes may still hold the
@@ -708,6 +715,11 @@ impl EngineHost {
             }
         }
         let status = started.ok_or_else(|| crate::error::Error::StartFailed { reason: "the engine was not started".into(), log_tail: String::new() })?;
+        // What the engine said about itself when it started (a facts line in its log) is the best evidence there is: record it.
+        {
+            let lines = crate::supervisor::startup_lines(&status.run_dir);
+            let _ = blocking(|| crate::caps::record_startup(&self.library, &plan.build, &lines));
+        }
         // From here on the start can fail or be dropped after the supervisor said ready: warm-up, the native API probe and publishing.
         // The guard stops the instance if that happens, so an engine nobody published never keeps running with the model's locks.
         let mut start_guard = StartStop::new(&self.supervisor, status.id.clone());

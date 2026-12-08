@@ -22,6 +22,7 @@ pub mod adapter;
 pub mod basalt;
 pub mod bpdelta;
 pub mod build_manifest;
+pub mod caps;
 pub mod control;
 pub mod convert;
 pub mod derived;

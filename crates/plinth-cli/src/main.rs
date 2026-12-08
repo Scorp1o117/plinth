@@ -3,6 +3,7 @@
 //! `docs/cli-for-agents.md`.
 
 mod defaults;
+mod engine_caps;
 mod engine_update;
 mod engines;
 mod hub;
@@ -67,7 +68,8 @@ enum Command {
         #[command(subcommand)]
         command: StampCommand,
     },
-    /// Inference engines: list, import, install, update and prepare builds.
+    /// Inference engines: list, import, install, update and prepare builds, and what each build can do.
+    #[command(alias = "engines")]
     Engine {
         #[command(subcommand)]
         command: engines::EngineCommand,

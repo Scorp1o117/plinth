@@ -563,6 +563,10 @@ fn install_engine_files(
         // what the pinned checksums made, recorded before anything in the folder is run: an update that meets this build again
         // checks its files against it before it reuses it
         crate::build_manifest::write(&staging, engine, &meta.build.version, upstream.clone())?;
+        // what the build can do, found out and recorded now that its files are all there and checked (a failure here never fails the install)
+        if let Some(staged) = engine_build::installed_from(&staging) {
+            let _ = crate::caps::record_build(ctx.lib, &staged);
+        }
         let dest = parent.join(&dir_name);
         if dest.exists() {
             std::fs::remove_dir_all(&dest).at(&dest)?;

@@ -131,8 +131,9 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `status` | the gateway's status plus `running`, `url` | nothing | no | exit 3 when nothing answers |
 | `stop [--model-only]` | `{stopped,mode,url,waited_ms}` | nothing | waits up to `--wait-secs` (60) | exit 3 when nothing answers |
 | `engine list` (before) | `{engines:[...],hardware}` | nothing | no | |
-| `engine import` | `{imported:[...]}` | hardlinks of a build into the library | no | exit 3 when no build is found |
-| `engine adopt KIND` | `{adopted,files,bytes,dir,fingerprint,...}` | hardlinks + a stamp | hashes big files | exit 2 when it cannot confirm |
+| `engine caps [--engine E] [--model FILE]` (also `engines caps`) | `{builds:[...]}` | nothing | no | what each installed build can do and what says so; reads `plinth-caps.json` when it is valid, else asks the build in memory and writes no record; exit 3 when `--engine` names an engine with no build |
+| `engine import` | `{imported:[...]}` | hardlinks of a build into the library, and its `plinth-caps.json` (a few KB) | no | exit 3 when no build is found |
+| `engine adopt KIND` | `{adopted,files,bytes,dir,fingerprint,...}` | hardlinks + a stamp, and the `plinth-caps.json` of the engine's builds that have none | hashes big files | exit 2 when it cannot confirm |
 | `engine install` | `{engine,installed,...}` | **downloads** a build: llama.cpp 0.2 to 0.7 GB; Strata/PolyStrata/Basalt parts, GBs | yes | `--dry-run`, guards |
 | `engine check-updates` (before) | `{engines:[...]}` | a small cache file | no | asks GitHub, cached 24 h |
 | `engine update E` (before) | the update report | **downloads** a new build beside the old (0.2 to 0.7 GB), smoke test, switch | yes | `--dry-run`; exit 6 failed, 4 busy |
@@ -251,6 +252,7 @@ The fields below are the ones to rely on; more may be added, none will be rename
 - `hw`: `os`, `cpu`, `memory`, `gpus[]`, `volumes[]`, `notes[]`, `summary`, `probe_ms`, `cuda_driver_version`.
 - `net`: `addresses[]`, `urls[]`, `firewall`.
 - `engine list`: `engines[]` (`id`, `installed[]`, `found[]`, `presets[]`, `derived`), `hardware`.
+- `engine caps`: `builds[]`, one per installed build: `engine`, `version`, `backend`, `root`, `exe`, `exe_sha256`, `from_record` (read from `plinth-caps.json`), `recorded` (`true` when `plinth-caps.json` holds exactly this answer; this command never writes it), `facts` (by capability: `native_vision`, `gguf_vision_needs_family_name`, `bare_vision_last`, `vision_section_fatal`, `mtp`, `parallel`, `serve`; each `{state: yes|no|unknown, enabled, evidence{kind: engine_said|control_said|verified|none, ...}, sentence, at, declared[]}`; `enabled` is what Plinth does, which for `unknown` is the capability's own policy and never a refusal), `raw` (the `key=value` words the engine said), `models` (by content id, with `--model`: `file`, `asked`, `why`, `level`), `notes[]`. Precedence is what the engine said, then what the control's own code said, then Plinth's table of measured builds (keyed by the exe's SHA-256); a `BUILD.json` or `engine-component.json` line is shown under `declared` and never decides. A version string never decides anything. The exit code is 0 whatever the facts are.
 - `engine install --dry-run`: `dry_run`, `engine`, `version`, `backend`, `assets[]` (`file`, `bytes`, `sha256`, `url`),
 - `engine get-pack --dry-run`: `engine`, `dry_run`, `writes_nothing`, `ok`, `plan` (`route` `full` or `patch`, `repo`, `file`, `size_bytes`, `download_bytes`, `write_bytes`, `sha256`, `patch{file,bytes,sha256,chunks}`, `speed`, `requires`), `guards`.
   `download_bytes`, `would_write_bytes`, `guards`, `ok`.
