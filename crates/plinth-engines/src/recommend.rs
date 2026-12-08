@@ -13,8 +13,9 @@
 //!   PolyStrata listed with the reason it has no package for the card, llama.cpp.
 //! * **AMD**: RDNA 3, RDNA 4 and the integrated parts are Strata then PolyStrata; RDNA 2 leads with llama.cpp and RDNA 1 with
 //!   PolyStrata.
-//! * **Intel Arc**: Strata through its SYCL package, llama.cpp. An integrated Intel GPU, and a PC without one of these cards:
-//!   llama.cpp alone.
+//! * **Intel Arc**: on a BMG-G31 card Strata through its SYCL package, llama.cpp; an Arc the package does not cover lists
+//!   llama.cpp and then Strata with the reason it has no package for the card. An integrated Intel GPU, and a PC without one of
+//!   these cards: llama.cpp alone.
 //!
 //! llama.cpp is always the last fallback, and the only choice when nothing above can run the model here. A compute
 //! capability that cannot be read is not Blackwell, and a card whose family does not resolve keeps the engines listed with the
@@ -273,12 +274,17 @@ fn seats(hw: &HardwareFacts, shape: &ModelShape) -> Vec<Seat> {
             no_package(EngineId::Strata, Tier::Amd),
             no_package(EngineId::Polystrata, Tier::Amd),
         ],
-        // Intel Arc: Strata's SYCL package is the only specialist build for it (the Windows one is not documented as run).
+        // Intel Arc: Strata's SYCL package is the only specialist build for it (the Windows one is not documented as run), and it
+        // covers BMG-G31 alone. An Arc the package does not cover keeps Strata in the list with the reason rather than dropping it.
         HwClass::Intel(IntelKind::ArcG31) => vec![
             seat(EngineId::Strata, Tier::Intel, Code::EngineChoiceStrataIntel),
             seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
         ],
-        HwClass::Intel(IntelKind::Arc | IntelKind::Integrated) | HwClass::Cpu => vec![seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback)],
+        HwClass::Intel(IntelKind::Arc) => vec![
+            seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+            no_package(EngineId::Strata, Tier::Intel),
+        ],
+        HwClass::Intel(IntelKind::Integrated) | HwClass::Cpu => vec![seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback)],
     }
 }
 
@@ -422,7 +428,7 @@ mod tests {
             ("amd + glm5 (Basalt only, and Basalt needs Blackwell)", || amd("AMD Radeon RX 9070 XT"), || gguf("glm5-next"), &["llama_cpp"]),
             // --- Intel and the processor alone ---
             ("intel G31 + qwen4", || intel("Intel Arc Pro B70 Graphics"), || gguf("qwen4exp"), &["strata", "llama_cpp"]),
-            ("intel B580 + qwen4", || intel("Intel Arc B580 Graphics"), || gguf("qwen4exp"), &["llama_cpp"]),
+            ("intel B580 + qwen4", || intel("Intel Arc B580 Graphics"), || gguf("qwen4exp"), &["llama_cpp", "strata"]),
             ("intel integrated + qwen4", || intel("Intel(R) UHD Graphics 770"), || gguf("qwen4exp"), &["llama_cpp"]),
             ("no card + qwen4", HardwareFacts::default, || gguf("qwen4exp"), &["llama_cpp"]),
         ];
@@ -445,6 +451,8 @@ mod tests {
         assert_eq!(codes(&rtx5070ti(), &basalt_pack()), [Code::EngineChoiceBasalt]);
         assert_eq!(codes(&amd("AMD Radeon RX 9070 XT"), &gguf("qwen4exp")), [Code::EngineChoiceStrataAmd, Code::EngineChoicePolystrataAmd, Code::EngineChoiceFallback]);
         assert_eq!(codes(&intel("Intel Arc Pro B70 Graphics"), &gguf("qwen4exp")), [Code::EngineChoiceStrataIntel, Code::EngineChoiceFallback]);
+        // an Arc the SYCL package does not cover lists Strata with its reason instead of hiding it
+        assert_eq!(codes(&intel("Intel Arc B580 Graphics"), &gguf("qwen4exp")), [Code::EngineChoiceFallback, Code::EngineChoiceNoPackage]);
         assert_eq!(codes(&nv("Tesla P40", Some((6, 1))), &gguf("qwen4exp")), [Code::EngineChoiceStrataCuda12, Code::EngineChoiceNoPackage, Code::EngineChoiceFallback]);
         // the no-package row names the engine it is about
         let o = engine_order(&nv("Tesla P40", Some((6, 1))), &gguf("qwen4exp"), &all_work);

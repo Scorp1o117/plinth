@@ -104,7 +104,8 @@ fn an_intel_arc_gets_strata_then_llama_cpp() {
     let (_t, m) = model("m", "qwen4exp");
     assert_eq!(order(&hw, &m), ["strata", "llama_cpp"]);
     let hw = facts(gpu("Intel Arc B580 Graphics", GpuVendor::Intel, 12_288, None));
-    assert_eq!(order(&hw, &m), ["llama_cpp"]);
+    // Strata's SYCL package covers BMG-G31 alone; another Arc keeps it listed with the reason instead of hiding it
+    assert_eq!(order(&hw, &m), ["llama_cpp", "strata"]);
     // an integrated Intel GPU has no specialist package at all
     let hw = facts(gpu("Intel(R) UHD Graphics 770", GpuVendor::Intel, 4_096, None));
     assert_eq!(order(&hw, &m), ["llama_cpp"]);
