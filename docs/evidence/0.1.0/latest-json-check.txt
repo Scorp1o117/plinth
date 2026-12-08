@@ -1,0 +1,11 @@
+Checked with tools/verify-updater-sig.mjs against the public key in tauri.conf.json (setup and .sig from <work>\release\0.1.0\):
+
+public key id (tauri.conf.json): C2D89A694B2AB48B
+signature key id:                C2D89A694B2AB48B
+trusted comment: timestamp:1796704629	file:Plinth_0.1.0_x64-setup.exe	version:0.1.0
+file signature verifies:          true
+trusted comment signature verifies: true
+one flipped byte is rejected:     true
+
+The signature inside latest.json is byte-identical to the .sig file: yes
+pub_date 2026-12-08T04:37:09Z, URL https://github.com/Scorp1o117/plinth/releases/download/v0.1.0/Plinth_0.1.0_x64-setup.exe

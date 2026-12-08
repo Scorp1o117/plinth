@@ -1,0 +1,38 @@
+tool: proof-motion.mjs; exe: C:\Users\<user>\AppData\Local\Programs\Plinth\plinth-desktop.exe; github token: from gh (not printed)
+[7.7s] PASS  screen-switch (light) caught motion  -- 12 frames, 21 animation(s) in flight
+[12.6s] PASS  rail-indicator (light) caught motion  -- 10 frames, 21 animation(s) in flight
+[21.3s] PASS  button-press (light) caught motion  -- 10 frames, 4 animation(s) in flight
+[27.9s] PASS  switch (light) caught motion  -- 10 frames, 4 animation(s) in flight
+[34.4s] PASS  dialog-open (light) caught motion  -- 12 frames, 4 animation(s) in flight
+[35.6s] PASS  dialog-close (light) caught motion  -- 10 frames, 3 animation(s) in flight
+[43.2s] PASS  toast (light) caught motion  -- 26 frames, 3 animation(s) in flight
+[49.1s] PASS  accordion (light) caught motion  -- 12 frames, 4 animation(s) in flight
+[56.6s] PASS  progress-retarget (light) caught motion  -- 10 frames, 2 animation(s) in flight
+[56.6s] PASS  progress-retarget (light) moved between frames  -- 9 distinct value(s)
+[63.2s] PASS  segmented-glide (light) caught motion  -- 12 frames, 6 animation(s) in flight
+[72.2s] PASS  model-badge (light) caught motion  -- 8 frames, 17 animation(s) in flight
+[76.0s] PASS  monitor-update (light) caught motion  -- 16 frames, 1 animation(s) in flight
+[76.0s] PASS  monitor-update (light) moved between frames  -- 2 distinct value(s)
+[81.9s] PASS  screen-switch (dark) caught motion  -- 12 frames, 1 animation(s) in flight
+[86.9s] PASS  rail-indicator (dark) caught motion  -- 10 frames, 22 animation(s) in flight
+[95.5s] PASS  button-press (dark) caught motion  -- 10 frames, 3 animation(s) in flight
+[102.1s] PASS  switch (dark) caught motion  -- 10 frames, 6 animation(s) in flight
+[108.5s] PASS  dialog-open (dark) caught motion  -- 12 frames, 5 animation(s) in flight
+[109.8s] PASS  dialog-close (dark) caught motion  -- 10 frames, 4 animation(s) in flight
+[117.4s] PASS  toast (dark) caught motion  -- 26 frames, 3 animation(s) in flight
+[123.3s] PASS  accordion (dark) caught motion  -- 12 frames, 4 animation(s) in flight
+[130.8s] PASS  progress-retarget (dark) caught motion  -- 10 frames, 2 animation(s) in flight
+[130.8s] PASS  progress-retarget (dark) moved between frames  -- 9 distinct value(s)
+[137.4s] PASS  segmented-glide (dark) caught motion  -- 12 frames, 6 animation(s) in flight
+[146.4s] PASS  model-badge (dark) caught motion  -- 8 frames, 17 animation(s) in flight
+[149.6s] PASS  monitor-update (dark) caught motion  -- 16 frames, 1 animation(s) in flight
+[149.6s] PASS  monitor-update (dark) moved between frames  -- 14 distinct value(s)
+[154.9s] PASS  website hero (light) caught motion  -- 12 frames, 17 animation(s)
+[156.4s] PASS  website section reveal (light) caught motion  -- 10 frames, 15 animation(s)
+[157.2s] PASS  website reduced motion: the hero is shown without an entrance  -- {"ready":false,"slabOpacity":"1","heroOpacity":"1","transition":"0s"}
+[159.4s] PASS  website hero (dark) caught motion  -- 12 frames, 17 animation(s)
+[160.9s] PASS  website section reveal (dark) caught motion  -- 10 frames, 15 animation(s)
+[161.7s] PASS  website reduced motion: the hero is shown without an entrance  -- {"ready":false,"slabOpacity":"1","heroOpacity":"1","transition":"0s"}
+[166.3s] PASS  app reduced motion: distances and springs collapse, nothing is motion-only  -- {"reduce":true,"shift":"0px","spring":"cubic-bezier(0.2, 0, 0, 1)","pressScale":"1"}
+[171.6s] 35/35 checks passed; sheets in screenshots/motion and site/screenshots/motion
+PROOF EXIT 0 after 172 s (3 min 52 s)

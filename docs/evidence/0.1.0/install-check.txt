@@ -1,0 +1,69 @@
+Install check: the 0.1.0 setup built from main 103f1b4 over the installed 0.1.0 (owner's PC, real profile, real Credential Manager)
+========================================================================================================================
+
+Run: Plinth_0.1.0_x64-setup.exe /S /D=<install dir> with Start-Process -Wait (the same silent path the app's updater uses), 2026-12-08 12:40 local.
+Exit code 0, 1 s.
+
+Before (installed 0.1.0 from main 31affcf)
+  registry  DisplayVersion: 0.1.0   InstallLocation: "C:\Users\<user>\AppData\Local\Programs\Plinth"
+  registry  UninstallString: "C:\Users\<user>\AppData\Local\Programs\Plinth\uninstall.exe"
+  file      plinth-desktop.exe: 38,481,920 bytes  FileVersion 0.1.0  ProductVersion 0.1.0  sha256 842c32fcda66b878...
+  file      plinth.exe: 19,881,472 bytes  FileVersion   ProductVersion   sha256 d25905a99e85a343...
+  file      uninstall.exe: 189,444 bytes  FileVersion 0.1.0  ProductVersion 0.1.0  sha256 a3e4fc8b7a9f5ebf...
+  licenses  3 file(s): LICENSE.txt, NOTICE.txt, THIRD-PARTY-NOTICES.txt
+  cli       plinth.exe --version -> plinth 0.1.0
+  profile   files: 116
+  profile   snapshot: 2b0e8326bca7398f5bb07e6cfc0c506922d11a0a65175a30a9f60b8c85927765
+  profile   settings.json: absent
+  profile   desktop-ui.json: absent
+  cred      Plinth/secret/local_management_token  size 43  sha256 42a7df5099b20700  written 2026-12-07T13:39:47.3322274+08:00  persist session
+  cred      Plinth/secret/remote_revoke  size 2  sha256 5f9c4ab08cac7457  written 2026-12-08T07:14:27.8259895+08:00  persist session
+  cred      Plinth/secret/hf_token  not present (error 1168)
+  cred      Plinth/secret/remote_management_key  not present (error 1168)
+  cred      Plinth/secret/remote_access_key  not present (error 1168)
+  userpath  13 entries; hash 7bf5b51b026909df...
+  sc117     C:\Users\<user>\AppData\Local\Programs\Plinth
+  shortcut  Plinth.lnk: C:\Users\<user>\AppData\Local\Programs\Plinth\plinth-desktop.exe
+  shortcut  Plinth.lnk: C:\Users\<user>\AppData\Local\Programs\Plinth\plinth-desktop.exe
+
+After
+  registry  DisplayVersion: 0.1.0   InstallLocation: "C:\Users\<user>\AppData\Local\Programs\Plinth"
+  registry  UninstallString: "C:\Users\<user>\AppData\Local\Programs\Plinth\uninstall.exe"
+  file      plinth-desktop.exe: 38,606,336 bytes  FileVersion 0.1.0  ProductVersion 0.1.0  sha256 eff2d0bb9521183b...
+  file      plinth.exe: 19,933,184 bytes  FileVersion   ProductVersion   sha256 b2884c79d5baf4c7...
+  file      uninstall.exe: 189,452 bytes  FileVersion 0.1.0  ProductVersion 0.1.0  sha256 ac28cb4a5c2ef3bf...
+  licenses  3 file(s): LICENSE.txt, NOTICE.txt, THIRD-PARTY-NOTICES.txt
+  cli       plinth.exe --version -> plinth 0.1.0
+  profile   files: 116
+  profile   snapshot: 2b0e8326bca7398f5bb07e6cfc0c506922d11a0a65175a30a9f60b8c85927765
+  profile   settings.json: absent
+  profile   desktop-ui.json: absent
+  cred      Plinth/secret/local_management_token  size 43  sha256 42a7df5099b20700  written 2026-12-07T13:39:47.3322274+08:00  persist session
+  cred      Plinth/secret/remote_revoke  size 2  sha256 5f9c4ab08cac7457  written 2026-12-08T07:14:27.8259895+08:00  persist session
+  cred      Plinth/secret/hf_token  not present (error 1168)
+  cred      Plinth/secret/remote_management_key  not present (error 1168)
+  cred      Plinth/secret/remote_access_key  not present (error 1168)
+  userpath  13 entries; hash 7bf5b51b026909df...
+  sc117     C:\Users\<user>\AppData\Local\Programs\Plinth
+  shortcut  Plinth.lnk: C:\Users\<user>\AppData\Local\Programs\Plinth\plinth-desktop.exe
+  shortcut  Plinth.lnk: C:\Users\<user>\AppData\Local\Programs\Plinth\plinth-desktop.exe
+
+Lines that differ between before and after: 3 of 20
+
+What the install changed (before -> after)
+  - file      plinth-desktop.exe: 38,481,920 bytes  FileVersion 0.1.0  ProductVersion 0.1.0  sha256 842c32fcda66b878...
+  + file      plinth-desktop.exe: 38,606,336 bytes  FileVersion 0.1.0  ProductVersion 0.1.0  sha256 eff2d0bb9521183b...
+  - file      plinth.exe: 19,881,472 bytes  FileVersion   ProductVersion   sha256 d25905a99e85a343...
+  + file      plinth.exe: 19,933,184 bytes  FileVersion   ProductVersion   sha256 b2884c79d5baf4c7...
+  - file      uninstall.exe: 189,444 bytes  FileVersion 0.1.0  ProductVersion 0.1.0  sha256 a3e4fc8b7a9f5ebf...
+  + file      uninstall.exe: 189,452 bytes  FileVersion 0.1.0  ProductVersion 0.1.0  sha256 ac28cb4a5c2ef3bf...
+
+Of those, the lines that must not change (profile files, Credential Manager entries, user PATH, shortcuts, install folder, the Windows entry's folder): 0 changed
+
+State found before this install (recorded at 12:25 local, read from HKCU and the file's VersionInfo; the GUI was never started)
+  The Windows entry and both shortcuts still pointed at the throw-away install folder the previous installer proof left behind
+  (a folder under <work>\tmp\release-0.1.0\proof\). The per-user folder %LOCALAPPDATA%\Programs\Plinth still held the 31affcf build
+  (plinth-desktop.exe 38,481,920 bytes, sha256 842c32fcda66b878...), which is the build the "Before" list above describes: it was
+  installed back into the per-user folder with the same silent command before the measured install, so that the measured install
+  goes over the installed 0.1.0 in its real place. The measured install (the setup with /D) is what rewrote the Windows entry,
+  the two shortcuts and HKCU\Software\SC117\Plinth to %LOCALAPPDATA%\Programs\Plinth.

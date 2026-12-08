@@ -1,0 +1,10 @@
+{
+  "allow_remote": false,
+  "idle_unload_minutes": 0,
+  "library_used": {
+    "path": "<work>\\tmp\\install-0.1.0\\lib",
+    "source": "settings"
+  },
+  "schema": 1,
+  "timeout_secs": 120
+}

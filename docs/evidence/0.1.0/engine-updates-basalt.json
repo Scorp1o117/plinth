@@ -1,0 +1,32 @@
+{
+  "blocked": null,
+  "can_update": true,
+  "checked_at": "2026-12-08T04:45:04.398Z",
+  "derived": {
+    "conversion_bytes": null,
+    "conversion_minutes": null,
+    "status": "nothing_prepared",
+    "what": "pack"
+  },
+  "download_bytes": 123720753,
+  "fixed_upstream": 1,
+  "from_cache": "cache",
+  "id": "basalt",
+  "installed": true,
+  "installed_backend": "cuda13",
+  "installed_release": null,
+  "installed_version": "v0.6.2",
+  "label": "Basalt",
+  "latest_release": null,
+  "latest_version": "v0.7.1",
+  "model_list_older": false,
+  "notes_url": "https://github.com/jesdga95/basalt/releases/tag/v0.7.1",
+  "other_gpus": true,
+  "previous": null,
+  "problem": null,
+  "published_at": "2026-12-06T23:45:26Z",
+  "sha256_published": true,
+  "support": "automatic",
+  "trust": "pinned",
+  "update_available": true
+}
