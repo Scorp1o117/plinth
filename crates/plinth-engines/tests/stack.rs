@@ -838,7 +838,7 @@ async fn dropping_the_host_start_during_the_native_probe_stops_the_engine_withou
 
 /// The window that lost the auto-load origin in the app: the metrics service reports `Ready` while the Host is still at
 /// its native-API probe, so `running()` (and with it the origin) is only known when the Host publishes. The host must say
-/// so on `running_watch`, and with the origin it was started with.
+/// so on `running_watch`, with the origin it was started with.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_host_announces_the_published_model_with_its_origin_after_the_native_probe() {
     let t = tempfile::tempdir().unwrap();
@@ -846,7 +846,7 @@ async fn the_host_announces_the_published_model_with_its_origin_after_the_native
     let h = Arc::new(h);
     let model = own_model(t.path());
     let mut watch = h.running_watch();
-    assert!(watch.borrow().is_none(), "a fresh host announced a model");
+    assert!(watch.borrow().run.is_none(), "a fresh host announced a model");
     let gate = h.gate("switch.probing");
     let h2 = h.clone();
     let model2 = model.clone();
@@ -877,23 +877,69 @@ async fn the_host_announces_the_published_model_with_its_origin_after_the_native
     }
     assert!(ready, "the metrics service never reported the engine ready");
     assert!(h.running().is_none(), "the model was published before the native-API probe");
-    assert!(watch.borrow().is_none(), "the watch announced a model that was not published");
+    assert!(watch.borrow().run.is_none(), "the watch announced a model that was not published");
     gate.open();
-    // the switch cleared the model once at its start (a `None` change), so wait for the model itself, not for the first change
     let announced = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             watch.changed().await.expect("the running watch closed");
-            if watch.borrow().is_some() {
-                break watch.borrow_and_update().as_ref().cloned().expect("just checked");
+            if watch.borrow().run.is_some() {
+                break watch.borrow_and_update().clone();
             }
         }
     })
     .await
     .expect("the host never announced the published model");
-    assert_eq!(announced.origin, plinth_engines::host::LoadOrigin::Auto);
-    assert_eq!(announced.alias, h.running().expect("the host published no model").alias);
+    let run = announced.run.expect("a watch change without a model");
+    assert!(announced.ended.is_none());
+    assert_eq!(run.origin, plinth_engines::host::LoadOrigin::Auto);
+    assert_eq!(run.alias, h.running().expect("the host published no model").alias);
     assert!(h.running().is_some_and(|r| r.origin == plinth_engines::host::LoadOrigin::Auto));
     task.await.unwrap().unwrap();
+}
+
+/// A crash is not a stop: the value that clears the publish says `Crashed`, for the generation served, with the exit code
+/// the supervisor saw — before the metrics service is told anything, so the app can end a takeover from the watch alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_travels_with_the_cleared_publish_and_its_exit_code() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, _base) = host(t.path(), local_cfg()).await;
+    let h = Arc::new(h);
+    let model = own_model(t.path());
+    let mut watch = h.running_watch();
+    let mut a = FakeAdapter::new(&h.library, "crash-after-publish");
+    // the engine is ready at once and exits (code 3) well after the Host published it
+    a.exit_after_ms = Some(1500);
+    let h2 = h.clone();
+    let model2 = model.clone();
+    let task = tokio::spawn(async move {
+        h2.switch_to(Arc::new(a), &model2, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress).await
+    });
+    let run = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            watch.changed().await.expect("the running watch closed");
+            if let Some(run) = watch.borrow_and_update().clone().run {
+                break run;
+            }
+        }
+    })
+    .await
+    .expect("the model was never published");
+    let generation = run.generation;
+    task.await.unwrap().unwrap();
+    let cleared = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            watch.changed().await.expect("the running watch closed");
+            let v = watch.borrow_and_update().clone();
+            if v.run.is_none() && v.ended.is_some() {
+                break v;
+            }
+        }
+    })
+    .await
+    .expect("the crash never reached the watch");
+    assert_eq!(cleared.generation, generation);
+    assert_eq!(cleared.ended, Some(plinth_engines::host::Ended::Crashed { exit_code: Some(3) }));
+    assert!(h.running().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

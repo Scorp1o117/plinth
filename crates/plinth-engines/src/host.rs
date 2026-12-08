@@ -75,12 +75,12 @@ pub struct EngineHost {
     last_switch: std::sync::Mutex<Option<Restart>>,
     /// The model that is loaded now, cleared when it stops or crashes.
     running: Arc<std::sync::Mutex<Option<RunInfo>>>,
-    /// Tells the app's monitor when the model is published (and with which origin) or cleared. The metrics service can
-    /// report `Ready` before [`running`](Self::running) is set, because the native-API probe and the publish come after
-    /// it; this is where a caller that watched the metrics events learns the origin afterwards.
-    running_tx: tokio::sync::watch::Sender<Option<RunInfo>>,
+    /// Tells the app's monitor when the model is published (and with which origin) and why a published generation ended.
+    /// The metrics service can report `Ready` before [`running`](Self::running) is set, because the native-API probe and
+    /// the publish come after it; this is where a caller that watched the metrics events learns the origin afterwards.
+    running_tx: tokio::sync::watch::Sender<Published>,
     /// Keeps the watch channel open before anyone subscribes (`watch::Sender::send` fails when no receiver is left).
-    _running_keep: tokio::sync::watch::Receiver<Option<RunInfo>>,
+    _running_keep: tokio::sync::watch::Receiver<Published>,
     /// Serializes everything that starts, switches or stops the instance (and an engine update that stops it).
     /// One operation at a time: a stop cannot land in the middle of a start, and two starts cannot stop each other's
     /// half-started instance. Held across the whole operation, including the wait for the model to become ready.
@@ -179,6 +179,30 @@ pub struct RunInfo {
     pub generation: u64,
 }
 
+/// Why a published model stopped being served, sent with the generation it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// The engine process exited on its own; `exit_code` is what the supervisor saw, when it saw one.
+    Crashed { exit_code: Option<i32> },
+    /// It was stopped on request (a person, the management API, the idle timer).
+    Stopped,
+    /// Another model was started in its place.
+    Replaced,
+}
+
+/// What [`EngineHost::running_watch`] carries: the model the host serves now (its generation, origin and options), or the
+/// end of the generation that was served last, with the reason. A generation ends before a newer one is published, so a
+/// reader that only sees the newest value can still tell that an older instance it showed is gone — and why.
+#[derive(Debug, Clone)]
+pub struct Published {
+    /// The generation this value is about (the one served, or the one that ended).
+    pub generation: u64,
+    /// The model being served, while this value says one is.
+    pub run: Option<RunInfo>,
+    /// Why `generation` stopped being served, once it has.
+    pub ended: Option<Ended>,
+}
+
 /// Counts the instances that became ready in this process, whichever host made them: [`RunInfo::generation`] says which one a
 /// caller looked at. It is shared by every host so that a host built again (the gateway moved) never hands out a number an
 /// earlier host gave to another instance.
@@ -249,14 +273,15 @@ impl EngineHost {
         gateway.set_metrics(Some(metrics.clone()));
         let m = metrics.clone();
         let running: Arc<std::sync::Mutex<Option<RunInfo>>> = Arc::new(std::sync::Mutex::new(None));
-        let (running_tx, running_keep) = tokio::sync::watch::channel(None);
+        let (running_tx, running_keep) = tokio::sync::watch::channel(Published { generation: 0, run: None, ended: None });
         let running_ev = running.clone();
         let running_tx_ev = running_tx.clone();
-        let clear_running = move |port: u16| {
+        // Clears the published model and says why its generation ended, in the same value the watch sends.
+        let clear_running = move |port: u16, why: Ended| {
             let mut r = running_ev.lock().unwrap();
             if r.as_ref().is_some_and(|i| i.port == port) {
-                *r = None;
-                let _ = running_tx_ev.send(None);
+                let info = r.take().expect("just checked");
+                let _ = running_tx_ev.send(Published { generation: info.generation, run: None, ended: Some(why) });
             }
         };
         tokio::spawn(async move {
@@ -266,15 +291,17 @@ impl EngineHost {
                     EngineEvent::Ready { .. } => m.engine_ready(),
                     EngineEvent::Crashed { status } => {
                         backend.clear_if_port(status.port);
-                        clear_running(status.port);
                         let code = match &status.state {
                             crate::supervisor::InstanceState::Crashed { exit_code, .. } => *exit_code,
                             _ => None,
                         };
+                        // The reason travels with the cleared publish, before the metrics service gets the error: the app
+                        // must not take a crash for an ordinary stop when it reads the publish first.
+                        clear_running(status.port, Ended::Crashed { exit_code: code });
                         m.engine_error(format!("the engine exited (exit code {})", code.map_or("unknown".to_string(), |c| c.to_string())));
                     }
                     EngineEvent::Stopped { status } => {
-                        clear_running(status.port);
+                        clear_running(status.port, Ended::Stopped);
                         m.engine_stopped()
                     }
                 }
@@ -349,23 +376,27 @@ impl EngineHost {
         self.running.lock().unwrap().clone()
     }
 
-    /// Receives `Some` with the model's [`RunInfo`] when the host publishes it, and `None` when it stops or crashes.
-    /// The metrics service can report `Ready` before the publish (the native-API probe comes first), so a caller that
-    /// follows the metrics events must not read the origin once and give up: this changes when the publish happens.
-    pub fn running_watch(&self) -> tokio::sync::watch::Receiver<Option<RunInfo>> {
+    /// Receives [`Published`] when the host publishes a model, and when the model of a generation ends — with the reason,
+    /// in the same value that clears it. The metrics service can report `Ready` before the publish (the native-API probe
+    /// comes first), so a caller that follows the metrics events must not read the origin once and give up: this changes
+    /// when the publish happens and carries what the metrics service cannot say (the origin, and why a crash ended it).
+    pub fn running_watch(&self) -> tokio::sync::watch::Receiver<Published> {
         self.running_tx.subscribe()
     }
 
     /// Records the model the host serves now and tells the watchers of [`running_watch`](Self::running_watch).
     fn publish_running(&self, info: RunInfo) {
         *self.running.lock().unwrap() = Some(info.clone());
-        let _ = self.running_tx.send(Some(info));
+        let _ = self.running_tx.send(Published { generation: info.generation, run: Some(info), ended: None });
     }
 
-    /// Clears the published model (a switch replaces it, a stop or a shutdown ends it) and tells the watchers.
-    fn unpublish_running(&self) {
-        *self.running.lock().unwrap() = None;
-        let _ = self.running_tx.send(None);
+    /// Clears the published model and tells the watchers why its generation ended. A stop or a replacement ends the
+    /// generation; a crash is ended by the supervisor's crash event (see [`EngineHost::with_metrics`]).
+    fn end_running(&self, why: Ended) {
+        let mut r = self.running.lock().unwrap();
+        if let Some(info) = r.take() {
+            let _ = self.running_tx.send(Published { generation: info.generation, run: None, ended: Some(why) });
+        }
     }
 
     /// Engine events (started, ready, crashed, stopped) as they happen.
@@ -569,7 +600,7 @@ impl EngineHost {
         }
 
         self.gateway.set_backend(None);
-        self.unpublish_running();
+        self.end_running(Ended::Replaced);
         // A stop that did not confirm the old engine's job empty must not be followed by a start: its processes may still hold the
         // model. `NotRunning` is the one news that is fine (there was nothing to stop).
         match self.supervisor.stop().await {
@@ -924,7 +955,7 @@ impl EngineHost {
 
     async fn stop_locked(&self) -> Result<InstanceStatus> {
         self.gateway.set_backend(None);
-        self.unpublish_running();
+        self.end_running(Ended::Stopped);
         self.supervisor.stop().await
     }
 
