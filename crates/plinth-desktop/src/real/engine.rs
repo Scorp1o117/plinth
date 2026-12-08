@@ -67,11 +67,13 @@ pub fn build_info(app: &App, root: &Path, facts: &HardwareFacts) -> BuildInfo {
     let a = adapter(app, root);
     let want = a.recommend_build(facts);
     let priority = |backend| (want.as_ref().is_some_and(|b| b.backend == backend), Backend::rank(backend));
-    let compatible = |backend| plinth_engines::install::compatible_package(EngineId::LlamaCpp, facts, backend);
-    if let Some(b) = a.installed().into_iter().filter(|b| compatible(b.build.backend)).max_by_key(|b| priority(b.build.backend)) {
+    // A build the person already has is used even when the catalog would not install it for this card (the CUDA 12.4 build on an
+    // RTX 50 runs through the driver's JIT; the plan warns), so the app never replaces a working build or refuses the start for it.
+    let usable = |backend| plinth_engines::install::usable_build(EngineId::LlamaCpp, facts, backend);
+    if let Some(b) = a.installed().into_iter().filter(|b| usable(b.build.backend)).max_by_key(|b| priority(b.build.backend)) {
         return BuildInfo { installed: true, found_existing: None, label: format!("llama.cpp {} · {}", b.build.version, b.build.backend.label()), size_mb: 0 };
     }
-    if let Some(f) = a.discover_existing().into_iter().filter(|f| compatible(f.backend)).max_by_key(|f| (priority(f.backend), f.version == lcat::RELEASE)) {
+    if let Some(f) = a.discover_existing().into_iter().filter(|f| usable(f.backend)).max_by_key(|f| (priority(f.backend), f.version == lcat::RELEASE)) {
         return BuildInfo { installed: false, found_existing: Some(f.root.to_string_lossy().into_owned()), label: format!("llama.cpp {} · {}", f.version, f.backend.label()), size_mb: 0 };
     }
     match want {
@@ -101,12 +103,13 @@ pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_pr
         let sink = Fwd(on_progress);
         let want = a.recommend_build(&facts);
         let priority = |backend| (want.as_ref().is_some_and(|b| b.backend == backend), Backend::rank(backend));
-        let compatible = |backend| plinth_engines::install::compatible_package(EngineId::LlamaCpp, &facts, backend);
-        if let Some(b) = a.installed().into_iter().filter(|b| compatible(b.build.backend)).max_by_key(|b| priority(b.build.backend)) {
+        // The same rule as `build_info`: a build that is already here and runs (also through the JIT) is used, not replaced.
+        let usable = |backend| plinth_engines::install::usable_build(EngineId::LlamaCpp, &facts, backend);
+        if let Some(b) = a.installed().into_iter().filter(|b| usable(b.build.backend)).max_by_key(|b| priority(b.build.backend)) {
             return Ok((b, "installed"));
         }
         let found = a.discover_existing();
-        if let Some(f) = found.into_iter().filter(|f| compatible(f.backend)).max_by_key(|f| (priority(f.backend), f.version == lcat::RELEASE)) {
+        if let Some(f) = found.into_iter().filter(|f| usable(f.backend)).max_by_key(|f| (priority(f.backend), f.version == lcat::RELEASE)) {
             app2.log(&h2, "info", "engines", format!("Found llama.cpp {} on this computer ({}). Hard-linking it instead of downloading", f.version, f.root.display()));
             return a.import(&f, &sink).map(|b| (b, "linked"));
         }

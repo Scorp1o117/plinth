@@ -44,17 +44,18 @@ function engineRows() {
     // Why this engine is here, and whether it is the last fallback (the shared order in plinth-engines: the card class and the model
     // family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp is last).
     const o = (c.engine_order || []).find((x) => x.engine === id);
-    const ramLow = e.ram?.ok === false;
-    const unsup = e.support?.level === 'unsupported' || ramLow;
+    // The free-RAM figure is a label, never a refusal (audit row 22): the row stays usable, the note is shown and the engine decides.
+    const unsup = e.support?.level === 'unsupported';
     const ramNote = e.ram ? th('studio.needs_about_gb_of_free', { need_gb: raw(e.ram.need_gb.toFixed(0)), GB: raw(e.ram.free_gb == null ? t('common.unknown') : `${e.ram.free_gb.toFixed(1)} GB`) }) : '';
-    const why = ramLow ? t('studio.not_enough_free_memory_close') : unsup ? (e.support.reasons?.[0] || t('studio.this_pc_cant_run_it')) : '';
+    const ramWarn = e.ram_note ? ` · ${msgText(e.ram_note)}` : '';
+    const why = unsup ? (e.support.reasons?.[0] || t('studio.this_pc_cant_run_it')) : '';
     // A GGUF on Basalt is converted first and runs slower than a native pack; a native .basalt pack is read as it is, no notice.
     const gguf = id === 'basalt' && /\.gguf$/i.test(cur.file || '');
     const compat = gguf ? msgText({ code: 'basalt_gguf_compat' }) : '';
     const native = gguf ? msgText(nativePackMessage(e.native_pack)) : '';
     return `<button class="row${sel ? ' sel' : ''}" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${lock || unsup ? 'aria-disabled="true"' : ''}>
       <span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span>
-      <span class="grow"><span class="t-item">${esc(e.name)}</span><span class="t-meta">${esc(msgText(e.note))}${ramNote}${why ? th('studio.cant_be_used_now', { why }) : ''}</span>
+      <span class="grow"><span class="t-item">${esc(e.name)}</span><span class="t-meta">${esc(msgText(e.note))}${ramNote}${esc(ramWarn)}${why ? th('studio.cant_be_used_now', { why }) : ''}</span>
       ${o ? `<span class="t-meta">${esc(msgText(o.reason))}</span>` : ''}
       ${compat ? `<span class="t-meta">${esc(compat)} ${esc(native)}</span>` : ''}</span>
       <span class="tail">${o?.fallback ? `<span class="badge mist">${t('studio.engine_fallback')}</span>` : ''}<span class="badge ${e.installed ? 'sage' : 'mist'}">${ico(e.installed ? 'check' : 'download', true)}${e.installed ? t('studio.installed') : t('studio.not_installed_mb', { size_mb: e.size_mb })}</span></span>

@@ -126,7 +126,7 @@ export function planHtml(plan) {
   ${noticesHtml(plan)}
   ${plan.q4?.warnings?.length ? `<div class="notice">${ico('warning')}<span>${esc(msgText(plan.q4.warnings[0]))}</span></div>` : ''}
   ${plan.confirm?.required ? `<div class="notice">${ico('lock')}<span>${t('prepare.this_step_is_large_youll')}</span></div>` : ''}
-  ${plan.problems.length ? `<div class="notice">${ico('warning')}<div class="grow"><p class="t-item">${esc(msgText(plan.problems[0]))}</p>${plan.q4?.ram?.ok === false ? `<div class="chips"><button class="btn btn-primary sm" data-action="prep-recheck">${t('prepare.i_closed_some_programs_check')}</button></div>` : `<div class="chips"><button class="btn btn-primary sm" data-action="prep-focus-loc">${t('prepare.change_location')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models">${t('prepare.choose_smaller_file')}</button></div>`}</div></div>` : ''}`;
+  ${plan.problems.length ? `<div class="notice">${ico('warning')}<div class="grow"><p class="t-item">${esc(msgText(plan.problems[0]))}</p><div class="chips"><button class="btn btn-primary sm" data-action="prep-focus-loc">${t('prepare.change_location')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models">${t('prepare.choose_smaller_file')}</button></div></div></div>` : ''}`;
 }
 
 export function volumeOptions(sel) {
@@ -213,7 +213,7 @@ export async function render() {
       ${P.err ? errorBlock({ what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }) : ''}
     </section>
     <section class="card" aria-labelledby="h-prev">
-      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t('prepare.ready_to_start') : plan.q4?.ram?.ok === false ? t('prepare.not_enough_memory') : t('prepare.not_enough_space')}</span>` : ''}</header>
+      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t('prepare.ready_to_start') : t('prepare.not_enough_space')}</span>` : ''}</header>
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
       ${nativePackBlock(plan)}
       ${S.planRead ? planReadBlock(S.planRead) : ''}
@@ -241,7 +241,6 @@ export const actions = {
   async 'prep-pause'() { const d = S.run.steps.download; await api.downloadPause(S.run.task_id, d.state !== 'paused'); },
   async 'prep-cancel'() { await api.downloadCancel(S.run.task_id); },
   'prep-focus-loc'() { $('#loc')?.focus(); },
-  async 'prep-recheck'() { await ensurePlan(true); render(); },
   async 'prep-use-native'() {
     const np = P.plan?.q4?.native_pack;
     if (!np?.model_repo || !np?.model_file) return;

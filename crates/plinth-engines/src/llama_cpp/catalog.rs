@@ -92,6 +92,28 @@ pub(crate) fn compatible_cuda(backend: Backend, hw: &HardwareFacts) -> bool {
     arch && gpu.driver_at_least(min.0, min.1) == Some(true)
 }
 
+/// True when a CUDA 12.4 build runs on this card only through the driver's JIT of the PTX the archive ships: it has no
+/// sm_120 code (ggml adds `120a-real` only from CUDA 12.8), but its compute_90 PTX is forward compatible, so the driver
+/// compiles it for the card at the first load. It runs — slower on that first load and without Blackwell's own kernels —
+/// which is why [`choose`] never picks it. Plinth only uses such a build when the person already has it installed or
+/// linked, and says so ([`ptx_jit_warning`]).
+///
+/// The driver has to be one the CUDA 12.4 runtime supports (551.78 or newer): an older driver cannot start it at all,
+/// and then there is nothing to warn about.
+pub fn runs_through_ptx_jit(backend: Backend, hw: &HardwareFacts) -> bool {
+    if backend != Backend::Cuda12 {
+        return false;
+    }
+    let Some(gpu) = hw.primary_gpu().filter(|g| g.vendor == GpuVendor::Nvidia) else { return false };
+    matches!(gpu.compute_capability, Some((10, 3) | (12, 0 | 1))) && gpu.driver_at_least(CUDA12_MIN_DRIVER.0, CUDA12_MIN_DRIVER.1) == Some(true)
+}
+
+/// The coded warning for a build that runs only through the JIT (see [`runs_through_ptx_jit`]); `None` when it runs with
+/// kernels of its own. `version` names the build, as the card does.
+pub fn ptx_jit_warning(version: &str, backend: Backend, hw: &HardwareFacts) -> Option<plinth_core::msg::Coded> {
+    runs_through_ptx_jit(backend, hw).then(|| plinth_core::msg::Coded::new(plinth_core::msg::Code::EngineBuildPtxJit).with("version", version))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
     pub backend: Backend,
@@ -104,7 +126,9 @@ pub struct Choice {
 /// Picks the build for this PC.
 ///
 /// * **Blackwell (compute capability 12.x)** and a driver of 580 or newer: CUDA 13, the only Windows build with sm_120
-///   code. With an older driver: **Vulkan**, never the CUDA 12.4 zip, which cannot run on the card.
+///   code. With an older driver: **Vulkan**. The catalog never picks the CUDA 12.4 zip for such a card, because it has no
+///   code for it (a person who already has that build still runs it, through the driver's JIT, see
+///   [`runs_through_ptx_jit`]).
 /// * **Turing to Ada**: CUDA 13 on a suitable driver (R620 for PTX-only targets, R580 for native code), else CUDA 12,
 ///   else Vulkan.
 /// * **Pascal and Volta** (6.x, 7.0): CUDA 12 only — CUDA 13 dropped them.
@@ -137,7 +161,8 @@ pub fn choose(hw: &HardwareFacts) -> Choice {
         degraded: false,
     };
     match cc {
-        // Blackwell: sm_120 code exists only in the CUDA 13 build.
+        // Blackwell: sm_120 code exists only in the CUDA 13 build, so the catalog never picks the CUDA 12.4 zip here; a
+        // person who already has it still runs it through the driver's JIT of its PTX (see `runs_through_ptx_jit`).
         Some(cc @ ((10, 3) | (12, 0 | 1))) => {
             if compatible_cuda(Backend::Cuda13, hw) {
                 return cuda13();
@@ -234,13 +259,30 @@ mod tests {
 
     #[test]
     fn blackwell_with_an_old_driver_takes_vulkan_and_never_cuda_12() {
-        // the CUDA 12.4 zip has no sm_120 code (ggml adds `120a-real` only from CUDA 12.8), so it is not offered here
+        // the CUDA 12.4 zip has no sm_120 code (ggml adds `120a-real` only from CUDA 12.8), so the catalog does not offer it here
         let c = choose(&nv(Some((12, 0)), Some("575.10")));
         assert_eq!(c.backend, Backend::Vulkan);
         assert!(c.degraded);
         assert!(c.reasons.iter().any(|r| r.contains("580") && r.contains("no code for this card")), "{:?}", c.reasons);
         // a driver of 580 is enough for CUDA 13 under minor version compatibility
         assert_eq!(choose(&nv(Some((12, 0)), Some("580.00"))).backend, Backend::Cuda13);
+    }
+
+    #[test]
+    fn an_installed_cuda12_build_runs_on_blackwell_through_ptx_jit_but_is_never_picked() {
+        let hw = nv(Some((12, 0)), Some("621.40"));
+        assert!(runs_through_ptx_jit(Backend::Cuda12, &hw), "the 12.4 zip's PTX is JIT-compiled for sm_120");
+        assert_eq!(choose(&hw).backend, Backend::Cuda13, "the catalog still picks CUDA 13, never the 12.4 zip");
+        assert!(ptx_jit_warning("b12971", Backend::Cuda12, &hw).is_some());
+        assert!(ptx_jit_warning("b12971", Backend::Cuda13, &hw).is_none());
+        // cards the 12.4 zip has kernels for need no JIT; the CUDA 13 build is never the one that runs this way
+        assert!(!runs_through_ptx_jit(Backend::Cuda12, &nv(Some((8, 9)), Some("560.94"))));
+        assert!(!runs_through_ptx_jit(Backend::Cuda13, &hw));
+        // a driver the 12.4 runtime does not support cannot start it at all
+        assert!(!runs_through_ptx_jit(Backend::Cuda12, &nv(Some((12, 0)), Some("470.1"))));
+        let mut amd = hw.clone();
+        amd.gpus[0].vendor = GpuVendor::Amd;
+        assert!(!runs_through_ptx_jit(Backend::Cuda12, &amd));
     }
 
     #[test]

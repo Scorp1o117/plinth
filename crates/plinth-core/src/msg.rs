@@ -260,6 +260,9 @@ codes! {
     EngineNoteStrata = "engine_note_strata" [] Text;
     EngineNotePolystrata = "engine_note_polystrata" [] Text;
     EngineNoteBasalt = "engine_note_basalt" [] Text;
+    // A llama.cpp build the person already has that the catalog would not pick for this card (the CUDA 12.4 build on a
+    // Blackwell card runs only through the driver's JIT of its PTX): the start says so and goes on.
+    EngineBuildPtxJit = "engine_build_ptx_jit" ["version"] Text;
     // Why an engine is in the recommendation order (see plinth_engines::recommend), and the retry a failed start offers.
     // One code per (engine, card class): the row has to say why it is there *on this PC*, not in general.
     EngineChoiceBasalt = "engine_choice_basalt" [] Text;

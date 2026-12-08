@@ -292,6 +292,19 @@ pub fn compatible_package(engine: EngineId, hw: &HardwareFacts, backend: Backend
     }
 }
 
+/// Whether a build the person already has can be used on this card, even when the catalog would not install it: the same rule
+/// as [`compatible_package`], plus a CUDA 12.4 llama.cpp build on a Blackwell card, which runs through the driver's JIT of its
+/// PTX (slower on the first load, without Blackwell's own kernels — see
+/// [`crate::llama_cpp::catalog::runs_through_ptx_jit`]). The start says so
+/// ([`crate::llama_cpp::catalog::ptx_jit_warning`]) and nothing refuses it. Installing and updating still follow
+/// [`compatible_package`]: Plinth never downloads that build for such a card by itself.
+pub fn usable_build(engine: EngineId, hw: &HardwareFacts, backend: Backend) -> bool {
+    match engine {
+        EngineId::LlamaCpp => compatible_package(engine, hw, backend) || crate::llama_cpp::catalog::runs_through_ptx_jit(backend, hw),
+        _ => compatible_package(engine, hw, backend),
+    }
+}
+
 /// Everything an installer needs.
 pub struct Ctx<'a> {
     pub lib: &'a Library,
@@ -759,6 +772,27 @@ mod tests {
         assert!(b.items.iter().any(|i| i.name == "engine" && i.assets == vec![assets::BASALT_RELEASE]));
         assert_eq!(b.items.iter().map(|i| i.name.as_str()).last(), Some("engine"));
         assert!(plan_install(&lib, EngineId::LlamaCpp).is_err());
+    }
+
+    /// The CUDA 12.4 build is never installed for a Blackwell card, but a build the person already has is used there through the
+    /// driver's JIT instead of being refused (and the start warns).
+    #[test]
+    fn an_existing_build_is_usable_even_when_the_catalog_would_not_install_it() {
+        let blackwell = HardwareFacts {
+            gpus: vec![crate::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) }],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+        };
+        assert!(!compatible_package(EngineId::LlamaCpp, &blackwell, Backend::Cuda12), "the catalog never installs it for this card");
+        assert!(usable_build(EngineId::LlamaCpp, &blackwell, Backend::Cuda12), "but the build the person has runs through the JIT");
+        assert!(usable_build(EngineId::LlamaCpp, &blackwell, Backend::Cuda13));
+        assert!(!usable_build(EngineId::LlamaCpp, &blackwell, Backend::HipRdna3), "another engine's package is not a llama.cpp build");
+        // on a card the 12.4 zip has kernels for, compatible and usable agree
+        let mut ada = blackwell.clone();
+        ada.gpus[0].compute_capability = Some((8, 9));
+        assert!(compatible_package(EngineId::LlamaCpp, &ada, Backend::Cuda12) && usable_build(EngineId::LlamaCpp, &ada, Backend::Cuda12));
+        // the JIT route is llama.cpp's: another engine follows its own package rule
+        assert!(!usable_build(EngineId::Basalt, &blackwell, Backend::Cuda12), "the JIT route is llama.cpp's; Basalt keeps its own package rule");
     }
 
     #[test]

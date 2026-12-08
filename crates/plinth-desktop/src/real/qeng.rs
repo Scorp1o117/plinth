@@ -209,12 +209,14 @@ pub fn resolve_model_for_approval(root: &Path, model: &ModelFiles, sink: &dyn pl
 
 fn installed_for(a: &dyn EngineAdapter, facts: &HardwareFacts) -> Vec<InstalledBuild> {
     let wanted = a.recommend_build(facts);
-    a.installed().into_iter().filter(|b| wanted.is_none() || install::compatible_package(a.id(), facts, b.build.backend)).collect()
+    // A build that runs here is listed even when the catalog would install another one: the CUDA 12.4 build on an RTX 50 runs
+    // through the driver's JIT, so it is not hidden from the person who has it (the plan says so).
+    a.installed().into_iter().filter(|b| wanted.is_none() || install::usable_build(a.id(), facts, b.build.backend)).collect()
 }
 
 fn existing_builds(a: &dyn EngineAdapter, root: &Path, facts: &HardwareFacts) -> Vec<FoundBuild> {
     let wanted = a.recommend_build(facts);
-    a.discover_existing().into_iter().filter(|f| !f.root.starts_with(root) && (wanted.is_none() || install::compatible_package(a.id(), facts, f.backend))).collect()
+    a.discover_existing().into_iter().filter(|f| !f.root.starts_with(root) && (wanted.is_none() || install::usable_build(a.id(), facts, f.backend))).collect()
 }
 
 /// Threshold for PolyStrata's RAM advisory. The 11.5 GB PLE table can page from disk when RAM is scarce.

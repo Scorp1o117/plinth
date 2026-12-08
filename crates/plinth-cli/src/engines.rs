@@ -1306,7 +1306,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     let mut would_import = None;
     // A GGUF on Basalt is converted first and runs slower than a native pack. The user sees it before anything starts, also when the
     // converted pack is already there and reused; it blocks nothing.
-    let notices: Vec<Coded> = if engine == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
+    let mut notices: Vec<Coded> = if engine == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
     for n in &notices {
         out::note(format!("warning: {n}"));
     }
@@ -1316,18 +1316,48 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         plinth_engines::install::compatible_package(engine, &hw, backend)
             || (engine == EngineId::LlamaCpp && hw.primary_gpu().is_none() && backend.is_cuda())
     };
+    // A build the person already has is used even when it is not the one the catalog would install: the CUDA 12.4 build on an RTX 50
+    // runs through the driver's JIT of its PTX, and the start warns (see `ptx_jit_warning`) instead of refusing. Installing stays strict.
+    let usable = |backend| {
+        plinth_engines::install::usable_build(engine, &hw, backend)
+            || (engine == EngineId::LlamaCpp && hw.primary_gpu().is_none() && backend.is_cuda())
+    };
     let needs_build = installed.is_empty()
-        || (args.build.is_none() && wanted.is_some() && !installed.iter().any(|b| compatible(b.build.backend)));
+        || (args.build.is_none() && wanted.is_some() && !installed.iter().any(|b| usable(b.build.backend)));
+    // The build this start will use, from the library alone: the named one, else the best one that runs here (the recommended
+    // backend first). A warning about a build that only runs through the JIT comes from it, before anything is imported.
+    let will_use = match args.build.as_deref() {
+        Some(v) => {
+            let want = v.trim().trim_start_matches(['v', 'V']);
+            installed.iter().find(|b| b.build.version.trim_start_matches('v') == want).cloned()
+        }
+        None => installed.iter().filter(|b| usable(b.build.backend))
+            .max_by_key(|b| (compatible(b.build.backend), wanted.as_ref().is_some_and(|w| w.backend == b.build.backend), b.build.backend.rank()))
+            .cloned(),
+    };
+    let mut jit_warning = |version: &str, backend: Backend| {
+        let Some(w) = plinth_engines::llama_cpp::catalog::ptx_jit_warning(version, backend, &hw) else { return };
+        out::note(format!("warning: {w}"));
+        warnings.push(w.english());
+        notices.push(w);
+    };
+    if let Some(b) = &will_use {
+        jit_warning(&b.build.version, b.build.backend);
+    }
     if needs_build {
         // A preview runs nothing: the build a start would import is listed by its path and what is on disk (no `--version` probe of an
         // external build). A real start and an import may run it.
         let found = if args.print_only { adapter.discover_existing_readonly() } else { adapter.discover_existing() };
-        let best = found.into_iter().filter(|f| wanted.is_none() || compatible(f.backend))
-            .max_by_key(|f| (wanted.as_ref().is_some_and(|b| b.backend == f.backend), f.backend.rank()));
+        let best = found.into_iter().filter(|f| wanted.is_none() || usable(f.backend))
+            .max_by_key(|f| (compatible(f.backend), wanted.as_ref().is_some_and(|b| b.backend == f.backend), f.backend.rank()));
         match best {
             // a preview writes nothing: it names the build a start would import and imports none
-            Some(f) if args.print_only => would_import = Some(f),
+            Some(f) if args.print_only => {
+                jit_warning(&f.version, f.backend);
+                would_import = Some(f);
+            }
             Some(f) => {
+                jit_warning(&f.version, f.backend);
                 out::note(format!("No build in the library yet; importing {} {} from {} (hardlink, nothing is copied).", f.version, f.backend.label(), f.root.display()));
                 adapter.import(&f, &progress())?;
             }
