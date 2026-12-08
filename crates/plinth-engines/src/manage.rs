@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use plinth_runtime::library::{folder_files, import_sidecar, FolderFile};
+
 use crate::adapter::{EngineAdapter, NoProgress};
 use crate::error::Error;
 use crate::hardware::HardwareFacts;
@@ -159,58 +161,88 @@ fn shard_of(file_name: &str) -> Option<(u32, u32, &str)> {
     Some((idx.parse().ok()?, count.parse().ok()?, base))
 }
 
-fn collect(dir: &Path, root: &Path, depth: u32, out: &mut Vec<LibraryModel>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let entries: Vec<_> = rd.flatten().collect();
-    for e in &entries {
-        let Ok(ft) = e.file_type() else { continue };
-        let name = e.file_name().to_string_lossy().into_owned();
-        if ft.is_dir() {
-            if depth < 8 && !name.starts_with('.') {
-                collect(&e.path(), root, depth + 1, out);
-            }
-            continue;
-        }
-        let lower = name.to_ascii_lowercase();
-        if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || lower.contains("mmproj") {
-            continue;
-        }
-        let (shards, size) = match shard_of(&name) {
-            Some((1, count, base)) => {
-                let sum: u64 = entries
-                    .iter()
-                    .filter(|o| shard_of(&o.file_name().to_string_lossy()).is_some_and(|(_, c, b)| c == count && b == base))
-                    .filter_map(|o| o.metadata().ok())
-                    .map(|m| m.len())
-                    .sum();
-                (count, sum)
-            }
-            Some(_) => continue, // a later part of a split model
-            None => (1, e.metadata().map(|m| m.len()).unwrap_or(0)),
-        };
-        let Ok(rel) = e.path().strip_prefix(root).map(|p| p.to_path_buf()) else { continue };
-        let id = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
-        let name = name.trim_end_matches(".gguf").trim_end_matches(".GGUF").to_string();
-        let name = match shard_of(&format!("{name}.gguf")) {
-            Some((_, _, base)) => base.to_string(),
-            None => name,
-        };
-        out.push(LibraryModel {
-            id,
-            api_name: name.clone(),
-            name,
-            size_bytes: size,
-            shards,
-            vision: false,
-            mmproj: None,
-            mmproj_source: crate::vision::VisionSource::None,
-            auto_load: Default::default(),
-            profiles: vec![],
-            default_profile: None,
-            settings_error: None,
-            loaded: false,
-        });
+/// The path below `<library>/models` an id is, joined with `/`: the separator the ids and the API use.
+fn join_id(folder: &str, path: &str) -> String {
+    if folder.is_empty() {
+        path.to_string()
+    } else {
+        format!("{folder}/{path}")
     }
+}
+
+/// Walks the folders below `<library>/models`, handing each one its files: the links in the folder itself and, for a
+/// model folder with an import sidecar, the files the import referenced in place (their bytes stay on the volume the
+/// user keeps them on). This is the only reader of a model folder's files: [`plinth_runtime::library::folder_files`]
+/// decides what a folder holds, the same way the desktop does, and a file whose source is gone is already left out.
+///
+/// `f` gets the folder's id (its path below `models/`, `/` separators, empty for `models` itself) and every file it
+/// lists, each `path` relative to the folder. Nothing below a model folder is walked again: its files are all in that
+/// one list, wherever their bytes are kept.
+fn walk_folders(dir: &Path, id: &str, depth: u32, f: &mut impl FnMut(&str, &[FolderFile])) {
+    let files = folder_files(dir);
+    // A folder with a sidecar is one model folder, so the files the import listed under it belong to it as they are.
+    let model_folder = import_sidecar(dir).is_some();
+    f(id, &files);
+    if model_folder || depth >= 8 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        walk_folders(&e.path(), &join_id(id, &name), depth + 1, f);
+    }
+}
+
+/// Every model file below `<library>/models` (first part of split models only, `mmproj` files left out): the files in
+/// each folder, and the files an import from another volume referenced in place, under the id of the folder that lists
+/// them. A source the user moved or deleted is not a model any more and is not listed.
+fn collect(root: &Path, out: &mut Vec<LibraryModel>) {
+    walk_folders(root, "", 0, &mut |id, files| {
+        // the files of this folder itself; a file of a subfolder is listed under that subfolder's own id
+        let here: Vec<&FolderFile> = files.iter().filter(|f| !f.path.contains('/')).collect();
+        for file in here.iter().copied() {
+            let name = file.path.as_str();
+            let lower = name.to_ascii_lowercase();
+            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || lower.contains("mmproj") {
+                continue;
+            }
+            let (shards, size) = match shard_of(name) {
+                Some((1, count, base)) => {
+                    let sum: u64 = here
+                        .iter()
+                        .filter(|o| shard_of(&o.path).is_some_and(|(_, c, b)| c == count && b == base))
+                        .map(|o| o.size)
+                        .sum();
+                    (count, sum)
+                }
+                Some(_) => continue, // a later part of a split model
+                None => (1, file.size),
+            };
+            let name = name.trim_end_matches(".gguf").trim_end_matches(".GGUF").to_string();
+            let name = match shard_of(&format!("{name}.gguf")) {
+                Some((_, _, base)) => base.to_string(),
+                None => name,
+            };
+            out.push(LibraryModel {
+                id: join_id(id, &file.path),
+                api_name: name.clone(),
+                name,
+                size_bytes: size,
+                shards,
+                vision: false,
+                mmproj: None,
+                mmproj_source: crate::vision::VisionSource::None,
+                auto_load: Default::default(),
+                profiles: vec![],
+                default_profile: None,
+                settings_error: None,
+                loaded: false,
+            });
+        }
+    });
 }
 
 /// Fills the saved settings and the vision decision of every listed model.
@@ -222,9 +254,14 @@ fn enrich(lib: &Library, models: &mut [LibraryModel]) {
     let mut folders: std::collections::HashMap<PathBuf, std::collections::BTreeMap<String, Result<ModelMeta, String>>> = Default::default();
     let id_of = |p: &Path| p.strip_prefix(&root).ok().map(|r| r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"));
     for m in models.iter_mut() {
-        let path = root.join(m.id.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let (Some(dir), Some(file)) = (path.parent(), path.file_name().map(|n| n.to_string_lossy().into_owned())) else { continue };
-        let entries = folders.entry(dir.to_path_buf()).or_insert_with(|| read_dir_entries(dir));
+        // The settings of a model are saved in its own folder, and the model's bytes are where the folder lists them: an
+        // import from another volume leaves the weights where the user keeps them.
+        let (dir, rel) = model_folder(lib, &m.id);
+        let file = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+        // the file where it is: one the library holds, or one the folder referenced on the other volume
+        let listed = dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let path = if listed.is_file() { listed } else { resolve_model(lib, &m.id).unwrap_or(listed) };
+        let entries = folders.entry(dir).or_insert_with_key(|dir| read_dir_entries(dir));
         let mut meta = ModelMeta::default();
         match entries.get(&file) {
             Some(Ok(x)) => meta = x.clone(),
@@ -261,11 +298,11 @@ fn enrich(lib: &Library, models: &mut [LibraryModel]) {
 }
 
 /// Every GGUF model below `<library>/models` (first part of split models only, no `mmproj` files), with the saved
-/// settings and the vision projector each one gets.
+/// settings and the vision projector each one gets. A model imported from another volume is listed like any other: its
+/// folder records where the bytes are kept (see [`plinth_runtime::library::folder_files`]).
 pub fn list_library_models(lib: &Library) -> Vec<LibraryModel> {
-    let root = lib.root().join("models");
     let mut out = Vec::new();
-    collect(&root, &root, 0, &mut out);
+    collect(&lib.root().join("models"), &mut out);
     out.sort_by(|a, b| a.id.cmp(&b.id));
     enrich(lib, &mut out);
     out
@@ -273,45 +310,92 @@ pub fn list_library_models(lib: &Library) -> Vec<LibraryModel> {
 
 /// Every vision projector (`mmproj*.gguf`) below `<library>/models`, as ids, for choosing one as an override.
 pub fn list_projectors(lib: &Library) -> Vec<String> {
-    fn walk(dir: &Path, root: &Path, depth: u32, out: &mut Vec<String>) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let Ok(ft) = e.file_type() else { continue };
-            let name = e.file_name().to_string_lossy().into_owned();
-            if ft.is_dir() {
-                if depth < 8 && !name.starts_with('.') {
-                    walk(&e.path(), root, depth + 1, out);
-                }
-            } else if crate::vision::is_mmproj_file(&name) {
-                if let Ok(rel) = e.path().strip_prefix(root) {
-                    out.push(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"));
-                }
+    let mut out = Vec::new();
+    walk_folders(&lib.root().join("models"), "", 0, &mut |id, files| {
+        for file in files.iter().filter(|f| !f.path.contains('/')) {
+            if crate::vision::is_mmproj_file(&file.path) {
+                out.push(join_id(id, &file.path));
             }
         }
-    }
-    let root = lib.root().join("models");
-    let mut out = Vec::new();
-    walk(&root, &root, 0, &mut out);
+    });
     out.sort();
     out
 }
 
-/// The file behind a model id. Ids with `..`, a drive letter or a leading slash are refused, and the
-/// result must really lie below `<library>/models` (links are followed before the check).
-pub fn resolve_model(lib: &Library, id: &str) -> Result<PathBuf, ManageError> {
-    let bad = || ManageError::new(400, Code::InvalidModel, "the model id must be a path inside the library's models folder, as listed by GET /plinth/v1/models");
-    if id.is_empty() || id.contains("..") || id.contains(':') || id.starts_with(['/', '\\']) || id.contains('\0') {
-        return Err(bad());
-    }
+/// The folder a model id's file belongs to, and the file's path inside it: the deepest folder below
+/// `<library>/models` that the id names and that exists. An import from another volume names folders that only exist
+/// on the other volume, so they are stepped over and the model folder that lists the file is the one that remains.
+///
+/// The settings of a model are saved here, so they stay with the model's folder even when its bytes are elsewhere.
+pub(crate) fn model_folder(lib: &Library, id: &str) -> (PathBuf, String) {
     let root = lib.root().join("models");
-    let path = root.join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
-    let (Ok(p), Ok(r)) = (path.canonicalize(), root.canonicalize()) else {
-        return Err(ManageError::new(404, Code::ModelNotFound, format!("no model {id:?} in the library")).with("id", id));
-    };
-    if !p.starts_with(&r) || !p.is_file() || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt")) {
-        return Err(ManageError::new(404, Code::ModelNotFound, format!("no model {id:?} in the library")).with("id", id));
+    let parts: Vec<&str> = id.split('/').filter(|s| !s.is_empty()).collect();
+    for k in (0..=parts.len()).rev() {
+        let dir = parts[..k].iter().fold(root.clone(), |p, s| p.join(s));
+        if dir.is_dir() {
+            return (dir, parts[k..].join("/"));
+        }
     }
-    Ok(path)
+    (root, id.to_string())
+}
+
+/// Refuses an id that could name a path outside `<library>/models`.
+fn check_id(id: &str) -> Result<(), ManageError> {
+    let bad = ManageError::new(400, Code::InvalidModel, "the model id must be a path inside the library's models folder, as listed by GET /plinth/v1/models");
+    if id.is_empty() || id.contains("..") || id.contains(':') || id.starts_with(['/', '\\']) || id.contains('\0') {
+        return Err(bad);
+    }
+    Ok(())
+}
+
+fn is_model_name(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt"))
+}
+
+/// The id a file has in the library: its path below `<library>/models` when it is there, else the id of the model
+/// folder that lists it — an import from another volume keeps its bytes where the user keeps them.
+pub fn model_id_of_file(lib: &Library, file: &Path) -> Option<String> {
+    let root = lib.root().join("models");
+    let target = file.canonicalize().ok()?;
+    if let Ok(models) = root.canonicalize() {
+        if let Ok(rel) = target.strip_prefix(&models) {
+            return Some(rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"));
+        }
+    }
+    let mut found = None;
+    walk_folders(&root, "", 0, &mut |id, files| {
+        if found.is_some() {
+            return;
+        }
+        if let Some(f) = files.iter().find(|f| f.absolute.canonicalize().is_ok_and(|p| p == target)) {
+            found = Some(join_id(id, &f.path));
+        }
+    });
+    found
+}
+
+/// The file behind a model id, where its bytes are: the link in the model folder, or the source file an import from
+/// another volume referenced in place. Ids with `..`, a drive letter or a leading slash are refused, and a file that is
+/// really in the folder must lie below `<library>/models` (links are followed before the check).
+pub fn resolve_model(lib: &Library, id: &str) -> Result<PathBuf, ManageError> {
+    check_id(id)?;
+    let root = lib.root().join("models");
+    let (folder, rel) = model_folder(lib, id);
+    let path = folder.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    // A file that is really in the folder, as it stands; a link must not carry the models folder anywhere else.
+    if is_model_name(&rel) {
+        if let (Ok(p), Ok(r)) = (path.canonicalize(), root.canonicalize()) {
+            if p.starts_with(&r) && p.is_file() {
+                return Ok(path);
+            }
+        }
+    }
+    // Else a file the import referenced in place: the model folder lists it, its bytes stayed on the other volume.
+    folder_files(&folder)
+        .into_iter()
+        .find(|f| f.path == rel && is_model_name(&f.path))
+        .map(|f| f.absolute)
+        .ok_or_else(|| ManageError::new(404, Code::ModelNotFound, format!("no model {id:?} in the library")).with("id", id))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -467,7 +551,10 @@ impl Inner {
         let mut out = (*list).clone();
         if let Some(r) = running {
             for m in out.iter_mut() {
-                m.loaded = same_file(&self.library.root().join("models").join(m.id.replace('/', std::path::MAIN_SEPARATOR_STR)), &r.model_path);
+                // the file where it is kept, not only where the folder would put it: an import from another volume is running
+                // from the volume the user keeps it on
+                let listed = self.library.root().join("models").join(m.id.replace('/', std::path::MAIN_SEPARATOR_STR));
+                m.loaded = same_file(&listed, &r.model_path) || resolve_model(&self.library, &m.id).is_ok_and(|p| same_file(&p, &r.model_path));
             }
         }
         Arc::new(out)
@@ -677,5 +764,75 @@ mod tests {
         assert_eq!(shard_of("big-00001-of-00002.gguf"), Some((1, 2, "big")));
         assert_eq!(shard_of("a-Q4_K_M.gguf"), None);
         assert_eq!(shard_of("x-1-of-2.gguf"), None);
+    }
+
+    /// A model folder the way an import from another volume leaves it: no weight file at all, the manifest and the sidecar
+    /// in the folder, and the files where the user keeps them (`plinth_runtime::library::folder_files` reads it this way).
+    fn imported_in_place(d: &tempfile::TempDir, repo: &str, files: &[(&str, usize)]) -> std::path::PathBuf {
+        let source = d.path().join("elsewhere").join(repo);
+        std::fs::create_dir_all(&source).unwrap();
+        let referenced = files
+            .iter()
+            .map(|(path, size)| {
+                std::fs::write(source.join(path), vec![0u8; *size]).unwrap();
+                plinth_runtime::library::ReferencedFile { path: (*path).into(), absolute: source.join(path), size: *size as u64, sha256: "0".repeat(64) }
+            })
+            .collect();
+        let dir = d.path().join("models").join("local").join(repo).join("imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = plinth_runtime::library::ImportSidecar { schema: 1, source_folder: source, imported_unix: 0, referenced };
+        std::fs::write(dir.join(plinth_runtime::library::IMPORT_SIDECAR), serde_json::to_vec_pretty(&sidecar).unwrap()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_model_imported_from_another_volume_is_listed_and_resolved_where_it_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::new(d.path());
+        let dir = imported_in_place(&d, "keep", &[("keep-Q4_K_M.gguf", 700), ("mmproj-keep.gguf", 5)]);
+        // the folder holds no link to the weights: only the sidecar says where they are
+        assert!(!dir.join("keep-Q4_K_M.gguf").exists());
+
+        // listed under the id of its folder, with the bytes it has, like every other model
+        let l = list_library_models(&lib);
+        let ids: Vec<(&str, u64, u32)> = l.iter().map(|m| (m.id.as_str(), m.size_bytes, m.shards)).collect();
+        assert_eq!(ids, [("local/keep/imported/keep-Q4_K_M.gguf", 700, 1)]);
+        assert_eq!(l[0].name, "keep-Q4_K_M");
+
+        // resolved to the file where it actually is, as the desktop does
+        assert_eq!(resolve_model(&lib, "local/keep/imported/keep-Q4_K_M.gguf").unwrap(), d.path().join("elsewhere/keep/keep-Q4_K_M.gguf"));
+        // and the file a run names gets the id the listing gives the model
+        assert_eq!(model_id_of_file(&lib, &d.path().join("elsewhere/keep/keep-Q4_K_M.gguf")).as_deref(), Some("local/keep/imported/keep-Q4_K_M.gguf"));
+
+        // the projector the import left beside the weights is offered as an override (it is not a model of its own)
+        assert_eq!(list_projectors(&lib), ["local/keep/imported/mmproj-keep.gguf"]);
+        assert!(l[0].vision, "a projector sits beside the weights");
+    }
+
+    #[test]
+    fn the_parts_of_a_split_model_kept_on_another_volume_are_listed_once_and_summed() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::new(d.path());
+        imported_in_place(&d, "split", &[("big-00001-of-00002.gguf", 1000), ("big-00002-of-00002.gguf", 500)]);
+        let l = list_library_models(&lib);
+        let ids: Vec<(&str, u64, u32)> = l.iter().map(|m| (m.id.as_str(), m.size_bytes, m.shards)).collect();
+        assert_eq!(ids, [("local/split/imported/big-00001-of-00002.gguf", 1500, 2)]);
+        assert_eq!(l[0].name, "big");
+        // a later part is not a model of its own, and cannot be loaded as one
+        assert!(resolve_model(&lib, "local/split/imported/big-00002-of-00002.gguf").is_ok(), "a part of a model is a file, resolved like the first one");
+    }
+
+    #[test]
+    fn a_source_moved_away_takes_the_model_out_of_the_listing() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::new(d.path());
+        imported_in_place(&d, "gone", &[("gone.gguf", 10)]);
+        assert_eq!(list_library_models(&lib).len(), 1, "the source is there");
+        // the user moved the folder their model is kept in: nothing is offered that cannot be read
+        std::fs::remove_file(d.path().join("elsewhere/gone/gone.gguf")).unwrap();
+        assert!(list_library_models(&lib).is_empty());
+        assert!(list_projectors(&lib).is_empty());
+        assert_eq!(resolve_model(&lib, "local/gone/imported/gone.gguf").unwrap_err().status, 404);
+        assert_eq!(resolve_model(&lib, "local/gone/imported/gone.gguf").unwrap_err().code, "model_not_found");
     }
 }
