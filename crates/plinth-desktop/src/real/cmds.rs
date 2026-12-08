@@ -35,8 +35,9 @@ pub struct SearchReq {
 pub async fn hub_search(app: A<'_>, req: SearchReq) -> R<Vec<Value>> {
     let app = app.inner().clone();
     let q = req.query.trim().to_string();
-    if let Some(local) = q.strip_prefix("local/") {
-        return Ok(vec![local_card(&app, &format!("local/{local}")).await?]);
+    // `local/<folder>` is a folder of this PC, and its name may hold a space: it never goes to the Hub.
+    if let Some(repo) = library::local_repo(&q) {
+        return Ok(vec![local_card(&app, &repo).await?]);
     }
     match hubmap::search(&app, &q, &req.sort).await {
         Ok(v) => Ok(v),

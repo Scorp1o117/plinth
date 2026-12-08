@@ -439,7 +439,7 @@ codes! {
     LocalVerdictSmooth = "local_verdict_smooth" [] Text;
     LocalVerdictSlow = "local_verdict_slow" [] Text;
     LocalVerdictInsufficient = "local_verdict_insufficient" [] Text;
-    LocalVerdictStrata = "local_verdict_strata" [] Text;
+    LocalVerdictNative = "local_verdict_native" ["engine"] Text;
     LocalEngineNote = "local_engine_note" [] Text;
     LocalEngineVerified = "local_engine_verified" [] Text;
     LocalSummary = "local_summary" [] Text;

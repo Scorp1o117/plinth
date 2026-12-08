@@ -343,10 +343,12 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
         out.truncate(24);
         return Ok(out);
     }
+    // A folder of this PC (`local/<folder>`, the id the import returns) is read from the library before anything is parsed as a Hub
+    // id: the folder part is a real folder name, so it may hold a space ("Qwen3 8B"), which `parse_repo` refuses as a Hub id.
+    if let Some(repo) = super::library::local_repo(q) {
+        return super::library::local_card(app, &repo).await.map(|c| vec![c]);
+    }
     if let Some(repo) = parse_repo(q) {
-        if repo.starts_with("local/") {
-            return super::library::local_card(app, &repo).await.map(|c| vec![c]);
-        }
         let (rep, _) = probe_cached(app, &repo).await?;
         return card_from_probe(app, &root, &rep, &hw, &facts).map(|c| vec![c]);
     }
@@ -504,6 +506,22 @@ mod tests {
         assert_eq!(parse_repo("Qwen/Qwen2.5-0.5B-Instruct-GGUF").as_deref(), Some("Qwen/Qwen2.5-0.5B-Instruct-GGUF"));
         assert_eq!(parse_repo("https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/main").as_deref(), Some("Qwen/Qwen2.5-0.5B-Instruct-GGUF"));
         assert_eq!(parse_repo("qwen small model"), None);
+    }
+
+    #[test]
+    fn a_local_folder_name_with_a_space_stays_local() {
+        // The id the import returns is `local/<folder>`, and a folder name may hold a space: it is read as this PC's model, before
+        // any Hub parsing, so it never reaches the Hub (issue #39).
+        assert_eq!(super::super::library::local_repo("local/Qwen3 8B").as_deref(), Some("local/Qwen3 8B"));
+        assert_eq!(super::super::library::local_repo("  local/Qwen3 8B/ ").as_deref(), Some("local/Qwen3 8B"));
+        assert_eq!(parse_repo("local/Qwen3 8B"), None, "a Hub id holds no space, which is why the local route has to come first");
+        // a query that names only this PC is not a Hub id, and a Hub id is not one of this PC's models
+        assert_eq!(super::super::library::local_repo("Qwen/Qwen3-8B-GGUF"), None);
+        assert_eq!(super::super::library::local_repo("qwen small model"), None);
+        assert_eq!(super::super::library::local_repo("local/"), None);
+        // Hub ids and links still parse as they did
+        assert_eq!(parse_repo("Qwen/Qwen3-8B-GGUF").as_deref(), Some("Qwen/Qwen3-8B-GGUF"));
+        assert_eq!(parse_repo("https://huggingface.co/Qwen/Qwen3-8B-GGUF/tree/main").as_deref(), Some("Qwen/Qwen3-8B-GGUF"));
     }
 
     #[test]
