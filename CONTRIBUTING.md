@@ -15,6 +15,7 @@ without review.
   local MSVC and SDK and keeps cargo and rustup out of the system folders. It is not part of the
   repository — it expects a toolchain that already exists on the machine — so a normal Rust and
   Build Tools install needs none of it.
+- **If `cargo` is not on your PATH, use the wrapper:** `scripts\cargo.cmd` (with `scripts\cargo.ps1` behind it) does the same setup as `scripts\msvc-env.ps1` and forwards every argument, so `scripts\cargo.cmd test -p plinth-runtime --lib` works from cmd, PowerShell, bash or an agent's shell without dot-sourcing anything. It is the same cargo, one command longer.
 - **Node.js only for the UI checks** and the proof scripts under `crates/plinth-desktop`. No
   `npm install`, no bundler, no front-end framework: the interface is plain HTML, CSS and ES
   modules in `crates/plinth-desktop/ui`.
