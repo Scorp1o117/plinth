@@ -7,7 +7,9 @@ $s = Get-Content "$d\installer.nsi" -Raw -Encoding UTF8
 $str = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\installer\strings.nsh'))
 $lines = $str -split "`r?`n" | ? { $_ -notmatch 'LANG_SIMPCHINESE' }
 [IO.File]::WriteAllText("$d\strings-en.nsh", ($lines -join "`r`n"), (New-Object Text.UTF8Encoding($true)))
-$s = $s.Replace('!insertmacro MUI_LANGUAGE "SimpChinese"' + "`r`n" + 'LangString choowHowToInstall 0 ""', '')
+# PLINTH: the `choowHowToInstall` line is gone from the template (the "already installed" page is our own), so the
+# SimpChinese language line is removed on its own, whichever line follows it.
+$s = [regex]::Replace($s, '!insertmacro MUI_LANGUAGE "SimpChinese"\r?\n', '')
 $s = [regex]::Replace($s, '!include "[^"]*SimpChinese\.nsh"', '')
 $s = [regex]::Replace($s, '!include "\$\{TAURIDIR\}\\installer\\strings\.nsh"', "!include `"$d\strings-en.nsh`"")
 $s = $s.Replace('!define OUTFILE "nsis-output.exe"', "!define OUTFILE `"$Out`"")

@@ -5,6 +5,9 @@
 ;   4. extra strings (installer\strings.nsh),
 ;   5. the shortcuts carry the AppUserModelID of the app, so Windows names a notification after Plinth and groups the
 ;      window with it. The value is ${BUNDLEID}, which tauri-bundler fills from `identifier` in tauri.conf.json.
+;   6. the "already installed" page is our own copy (installer\reinstall.nsh) of tauri's `pages\reinstall.nsh`: an
+;      existing installation is updated or repaired in place, which keeps models, settings and engines, and a newer
+;      installation is never replaced without the user asking for it (issue #36).
 Target {{installer_target}}
 Unicode {{unicode}}
 ManifestDPIAware true
@@ -251,9 +254,11 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !endif
 
-; 4. Custom page to ask user if he wants to reinstall/uninstall
-;    only if a previous installation was detected
-!include "pages\reinstall.nsh"
+; 4. Custom page to ask the user how to update/reinstall
+;    only if a previous installation was detected.
+;    PLINTH: our own copy, so that the page says what the setup really does: an update or repair in place that keeps
+;    models, settings and engines (see installer\reinstall.nsh)
+!include "${TAURIDIR}\installer\reinstall.nsh"
 Page custom PageReinstall PageLeaveReinstall
 
 ; 5. Choose install directory page
@@ -307,15 +312,10 @@ FunctionEnd
 !insertmacro MUI_UNPAGE_INSTFILES
 
 ;Languages
-; PageReinstall reads the misspelled `choowHowToInstall` as a fallback, and makensis warns
-; about a language string that is read but never set, so default it to an empty string for
-; every language. This runs before the language files are included, so a custom language
-; file that only defines the old spelling overrides the default and the fallback shows its
-; text. `0` as the language id means the language inserted right above.
-; TODO: remove the `choowHowToInstall` fallback in a future major version
+; PLINTH: the "already installed" page is installer\reinstall.nsh; it reads neither of tauri's
+; `chooseHowToInstall` / `choowHowToInstall` strings, so the empty `choowHowToInstall` default for every language is gone.
 {{#each languages}}
 !insertmacro MUI_LANGUAGE "{{this}}"
-LangString choowHowToInstall 0 ""
 {{/each}}
 !insertmacro MUI_RESERVEFILE_LANGDLL
 {{#each language_files}}
@@ -377,9 +377,16 @@ Function .onInit
     !insertmacro MULTIUSER_INIT
   !endif
 
-  ; Abort downgrades if they are disabled, in the modes that skip the reinstall page choice:
-  ; silent, passive and update
-  !if "${ALLOWDOWNGRADES}" == "false"
+  ; PLINTH: a non-interactive run never replaces a NEWER installation, whatever `allowDowngrades` says
+  ; (tauri's default is true, and tauri's check ran only when it was false). This check has to live here and
+  ; not in `PageLeaveReinstall`: a silent run shows no page and answers no question, so a `/S` setup would
+  ; otherwise install over a newer Plinth without asking (NSIS runs no page choice in silent mode).
+  ; Silent (`/S`), passive (`/P`) and the in-app updater (`/P /UPDATE`) all stop here with a line on the
+  ; console and exit code 1; nothing has been installed or changed at this point.
+  ;
+  ; Refusing an older setup in `/UPDATE` mode is correct: the in-app updater only ever downloads and runs a
+  ; NEWER version (tauri-plugin-updater passes `/UPDATE` with the update it chose), so a setup that would go
+  ; backwards is not an update, and stopping is what keeps an accidental downgrade impossible.
   ${If} ${Silent}
   ${OrIf} $PassiveMode = 1
   ${OrIf} $UpdateMode = 1
@@ -390,19 +397,20 @@ Function .onInit
     ${Else}
       ReadRegStr $ExistingVersion SHCTX "${UNINSTKEY}" "DisplayVersion"
     ${EndIf}
-    nsis_tauri_utils::SemverCompare "${VERSION}" $ExistingVersion
-    Pop $VersionCompareResult
-    ; If downgrading
-    ${If} $VersionCompareResult = -1
-      ${If} ${Silent}
-        !insertmacro WriteErrorToConsole "$(silentDowngrades)"
-      ${Else}
-        MessageBox MB_ICONSTOP "$(silentDowngrades)"
+    ; An installation whose registry has no version is not a known downgrade: it is treated like an upgrade,
+    ; as the reinstall page and the in-place install do.
+    ${If} $ExistingVersion != ""
+      nsis_tauri_utils::SemverCompare "${VERSION}" $ExistingVersion
+      Pop $VersionCompareResult
+      ${If} $VersionCompareResult = -1
+        ; `$(plinthDowngradeCancelled)` names both versions (see installer\strings.nsh)
+        StrCpy $PlinthInstalledVersion "$ExistingVersion"
+        !insertmacro WriteErrorToConsole "$(plinthDowngradeCancelled)$\n"
+        SetErrorLevel 1
+        Quit
       ${EndIf}
-      Abort
     ${EndIf}
   ${EndIf}
-  !endif
 FunctionEnd
 
 ; Sections run in the order they are declared,

@@ -8,12 +8,23 @@
 //      converted-pack warning), and Basalt shows 0.7.1 with the saved pack that needs a conversion, without starting an update or a
 //      conversion; the install's uninstall entry carries the website, and Help > Feedback lists it;
 //   5. token + silent update + uninstall GUI + reinstall GUI, settings, credential and PATH survive or are taken back.
-// Screenshots: screenshots/install-0.1.0/. Output: install-0.1.0-proof.txt there. The owner's installed 0.1.0 stays in place: this
-// proof installs into a throw-away folder, and the real install is put back (setup /S) after it.
+// Screenshots: screenshots/install-0.1.0/. Output: install-0.1.0-proof.txt there.
+//
+// This proof installs the setup FOR REAL, and the setup's uninstall entry, its install folder and its shortcuts are per
+// user rather than per `/D=` folder. It therefore REFUSES TO START when Plinth is already installed for this user
+// (tools/installed-guard.mjs: the uninstall entry, the recorded install location, the install folder or a shortcut):
+// a run would replace that installation, and this script keeps no snapshot of the registry values, the shortcuts or
+// the program folder to put it back (issue #36). Run it in Windows Sandbox or a clean VM.
+// What a run leaves behind: the throw-away installation itself (its folder under <work>\tmp, its uninstall entry in
+// HKCU and its two shortcuts now point at that folder), and the user PATH is restored to what it was. The only thing
+// removed on the way out is the proof's own throw-away Credential Manager entries (`Plinth/test-010-install/...`), on
+// every exit path: the normal end, a failed check, a thrown error and Ctrl+C (tools/cred-clean.mjs).
 // Usage: node tools/proof-install-0.1.0.mjs      (env: PLINTH_WORK, PLINTH_PLAYWRIGHT_FROM, PLINTH_PROOF_DIR)
 // <work> is PLINTH_WORK (see tools/workdir.mjs). Everything lives under <work>\tmp. <work>\models and the prototype folder are not touched; the model and
 // the engine are only read (hard-linked into the test library from metrics-test-library).
 import './clean-logs.mjs';
+import { refuseWhenPlinthInstalled } from './installed-guard.mjs';
+import { PROOF_CRED_PREFIX, armProofCredentialCleanup, listProofCredentials } from './cred-clean.mjs';
 import { scrub } from './scrub.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -22,6 +33,8 @@ import { fileURLToPath } from 'node:url';
 import { WORK } from './workdir.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+// Nothing was installed yet: stop before the setup can replace an installation this script cannot restore.
+refuseWhenPlinthInstalled('proof-install-0.1.0');
 const root = path.join(here, '../../..');
 const shots = path.join(here, '../screenshots/install-0.1.0');
 mkdirSync(shots, { recursive: true });
@@ -37,8 +50,9 @@ const srcEngines = `${WORK}/metrics-test-library/engines`;
 for (const [what, p] of [['the test model folder', srcModelDir], ['the test engine folder', srcEngines]]) {
   if (!existsSync(p)) { console.error(`proof-install-0.1.0: ${what} is missing: ${p}\nSet PLINTH_WORK to the folder that holds metrics-test-library (and, for scratch output, tmp). It is ${process.env.PLINTH_WORK ? 'set to ' + process.env.PLINTH_WORK : 'not set, so the folder above this checkout was used'}.`); process.exit(2); }
 }
-const CRED = 'Plinth/test-010-install'; // a throw-away Credential Manager prefix: the owner's real entries are never touched
-const credNames = ['hf_token', 'remote_access_key', 'remote_management_key', 'remote_revoke'];
+const CRED = PROOF_CRED_PREFIX; // a throw-away Credential Manager prefix: the owner's real entries are never touched
+// Every entry this proof creates under CRED is deleted on the way out, whichever way that is (exit, error, Ctrl+C).
+const cleanupCredentials = armProofCredentialCleanup(CRED, { name: 'proof-install-0.1.0' });
 const results = [];
 const check = (name, ok, detail = '') => { results.push({ name, ok, detail }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  -- ' + detail : ''}`); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -77,7 +91,8 @@ const drive = (args) => {
 };
 const logOf = (prefix) => (existsSync(`${shots}/${prefix}-gui-log.txt`) ? readFileSync(`${shots}/${prefix}-gui-log.txt`, 'utf8').replace(/^\uFEFF/, '') : '');
 
-credNames.forEach((n) => { try { execFileSync('cmdkey', [`/delete:${CRED}/secret/${n}`], { stdio: 'ignore' }); } catch { /* none */ } });
+// Leftovers from an earlier run under this prefix are removed first (the walk that left local_management_token behind, issue #36).
+cleanupCredentials({ quiet: true });
 // ---- clean start (the setup is the one that was just built)
 if (!existsSync(setup)) { mkdirSync(base, { recursive: true }); }
 spawnSync('powershell', ['-NoProfile', '-Command', `Copy-Item '${win(path.join(root, 'target/release/bundle/nsis/Plinth_0.1.0_x64-setup.exe'))}' '${win(setup)}' -Force`]);
@@ -433,7 +448,9 @@ try {
 } catch (e) { check('after reinstall checks ran', false, String(e).slice(0, 300)); }
 await app4.close(true);
 await sleep(1500);
-credNames.forEach((n) => { try { ps(`cmdkey /delete:${CRED}/secret/${n}`); } catch { /* not there */ } });
+cleanupCredentials();
+const leftCreds = listProofCredentials(CRED);
+check('clean-up: no credential under the throw-away prefix is left', leftCreds.length === 0, leftCreds.join(', '));
 check('clean-up: the throw-away credential entry is deleted again', !credLine());
 restorePath(pathBefore);
 const failed = results.filter((x) => !x.ok);
