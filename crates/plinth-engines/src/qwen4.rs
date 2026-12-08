@@ -36,21 +36,23 @@ impl Pinned {
     }
 }
 
-/// SC117/Qwen4-35B-A3B-abliterated-UD-GGUF, revision e37cb4dda0a1, tier UD-Q4_K_XL. Shard 1's name, size and digest are the MTP
-/// tier table's ([`crate::mtp::UD_Q4_K_XL`], which also holds the digest of the same file before the 2026-12-07 re-upload):
-/// [`accepted_hashes`] accepts both, and the two tables cannot disagree.
+/// SC117/Qwen4-35B-A3B-abliterated-UD-GGUF, revision e37cb4dda0a1, tier UD-Q4_K_XL: the file set the three engines were measured with.
+/// Both shards are the MTP tier table's ([`crate::mtp::UD_Q4_K_XL`], which also holds the digest of shard 1 before the 2026-12-07
+/// re-upload): [`accepted_hashes`] accepts both, and the two tables cannot disagree, because shard 2 is read from that entry
+/// ([`UD_Q4_K_XL_SHARD2`]) instead of being written down a second time. The rest of the pinned tiers are not described here at all: their
+/// identity is their parts' content in [`crate::mtp::TIERS`], read by [`sc117_tier`] and [`is_sc117_set`].
 pub const GGUF_SHARDS: [Pinned; 2] = [
     Pinned {
         name: crate::mtp::UD_Q4_K_XL.file,
         size: crate::mtp::UD_Q4_K_XL.size,
         sha256: crate::mtp::UD_Q4_K_XL.new_sha256,
     },
-    Pinned {
-        name: "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf",
-        size: 11_520_258_240,
-        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
-    },
+    Pinned { name: UD_Q4_K_XL_SHARD2.file, size: UD_Q4_K_XL_SHARD2.size, sha256: UD_Q4_K_XL_SHARD2.sha256 },
 ];
+
+/// Shard 2 of the measured set, taken from the tier table ([`crate::mtp::part2_of`]): the file's path, size and SHA-256 are written once,
+/// in [`crate::mtp::UD_Q4_K_XL`], and a tier that stopped naming a shard 2 would fail to build instead of pinning a stale number.
+const UD_Q4_K_XL_SHARD2: crate::mtp::Part = crate::mtp::part2_of(crate::mtp::UD_Q4_K_XL);
 
 /// The SHA-256 values accepted as shard `i` of the verified set. Shard 1 has two: the file before and after the official MTP
 /// re-upload of 2026-12-07 (only `mtp.*` and `blk.40.*` changed, see [`crate::mtp`]). Both are the verified SC117 file, whose
@@ -170,6 +172,10 @@ pub enum SetState {
 }
 
 /// [`SetState`] of these files, from digests Plinth already has (nothing is read from the model files).
+///
+/// This answers "is this the file set the three engines were measured with" - the `UD-Q4_K_XL` set, whose exact conversion sizes and
+/// reference figures `write_estimate` uses - and nothing broader. Whether a file set is SC117's abliterated release in **any** of the
+/// pinned tiers is [`is_sc117_set`], which reads the MTP table.
 pub fn set_state(lib: &Library, model: &ModelFiles) -> SetState {
     if !is_pinned_set(model) {
         return SetState::Other;
@@ -191,6 +197,60 @@ pub fn set_state(lib: &Library, model: &ModelFiles) -> SetState {
 
 fn mib(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
+/// The tier of Plinth's MTP table ([`crate::mtp::TIERS`]) whose shard 1 these bytes are, and which version of it: [`crate::mtp::State::Old`]
+/// before the official 2026-12-07 MTP re-upload, [`crate::mtp::State::UpToDate`] after it. The content is the identity, so the digest is
+/// compared with the pinned `old_sha256` / `new_sha256` of every tier ([`crate::mtp::by_digest`]) and the first part's size must be that
+/// tier's (the same size before and after the update; a cheap prefilter, never the proof). Reads no file contents, and no name: a copy of
+/// the same bytes under another name is the same file. `None` when the first part's content is not a pinned shard.
+pub fn sc117_tier(lib: &Library, model: &ModelFiles) -> Option<(&'static crate::mtp::Pinned, crate::mtp::State)> {
+    let first = model.shards.first()?;
+    let size = std::fs::metadata(first).ok()?.len();
+    let digest = model_digest::known(lib, first)?;
+    let (tier, state) = crate::mtp::by_digest(&digest)?;
+    (tier.size == size).then_some((tier, state))
+}
+
+/// How many parts the split a tier's shard 1 belongs to has (`…-00001-of-00002.gguf` -> 2).
+fn parts_of(tier: &crate::mtp::Pinned) -> usize {
+    tier.file
+        .rsplit_once("-of-")
+        .and_then(|(_, tail)| tail.split('.').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1)
+}
+
+/// The published part `i` (0-based) of a tier's file set beyond shard 1: only shard 2 is pinned, and only for the tiers whose repository
+/// publishes it ([`crate::mtp::Pinned::shard2`]); the MTP table itself pins shard 1 of every tier.
+fn pinned_part(tier: &crate::mtp::Pinned, i: usize) -> Option<crate::mtp::Part> {
+    if i == 1 {
+        tier.shard2
+    } else {
+        None
+    }
+}
+
+/// `true` when this file set is SC117's abliterated Qwen4-35B-A3B GGUF release, in **any** of the pinned tiers, proven by content: its
+/// first part's SHA-256 is a tier's `old_sha256` or `new_sha256` ([`sc117_tier`], the one table the MTP patch flow reads too), the set has
+/// as many parts as that tier's split, and every part the tier pins a digest for is the published file. Part 1 is the part the MTP
+/// re-upload changed, so it is the part that names the tier; 9 of the 11 tiers also pin shard 2 ([`crate::mtp::Pinned::shard2`]), so for
+/// them the whole file set is a content proof. The 2 GSQ tiers publish shard 1 only, so their second part is required to be the same
+/// split and nothing more (see [`crate::mtp::TIERS`] for why: the repository holds no part 2, and its README's sentence about the Unsloth
+/// 11.52 GB file is a sentence about another repository's file). Sizes alone, another content or another model are `false`. Reads no file
+/// contents.
+pub fn is_sc117_set(lib: &Library, model: &ModelFiles) -> bool {
+    let Some((tier, _)) = sc117_tier(lib, model) else { return false };
+    if model.shards.len() != parts_of(tier) {
+        return false;
+    }
+    model.shards.iter().enumerate().skip(1).all(|(i, p)| match pinned_part(tier, i) {
+        // no published part: the split's shape is all there is to check (the two GSQ tiers)
+        None => true,
+        Some(pin) => {
+            std::fs::metadata(p).map(|m| m.len()).ok() == Some(pin.size) && model_digest::known(lib, p).is_some_and(|sha| sha.eq_ignore_ascii_case(pin.sha256))
+        }
+    })
 }
 
 /// A stable 64-hex preview identity for a model file whose content has not been hashed: its path, size and modification time.
