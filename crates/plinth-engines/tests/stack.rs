@@ -836,6 +836,66 @@ async fn dropping_the_host_start_during_the_native_probe_stops_the_engine_withou
     assert!(h.running().is_none());
 }
 
+/// The window that lost the auto-load origin in the app: the metrics service reports `Ready` while the Host is still at
+/// its native-API probe, so `running()` (and with it the origin) is only known when the Host publishes. The host must say
+/// so on `running_watch`, and with the origin it was started with.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_announces_the_published_model_with_its_origin_after_the_native_probe() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, _base) = host(t.path(), local_cfg()).await;
+    let h = Arc::new(h);
+    let model = own_model(t.path());
+    let mut watch = h.running_watch();
+    assert!(watch.borrow().is_none(), "a fresh host announced a model");
+    let gate = h.gate("switch.probing");
+    let h2 = h.clone();
+    let model2 = model.clone();
+    let task = tokio::spawn(async move {
+        h2.switch_to_with(
+            Arc::new(FakeAdapter::new(&h2.library, "announce")),
+            &model2,
+            &LaunchOptions::default(),
+            PresetId::Balanced,
+            &HardwareFacts::default(),
+            &fast(),
+            &NoProgress,
+            plinth_engines::host::LoadOrigin::Auto,
+            None,
+        )
+        .await
+    });
+    gate.reached().await;
+    // the engine is up and the metrics service has reported it ready; this is exactly where the app's monitor used to read
+    // the origin once and find nothing
+    let mut ready = false;
+    for _ in 0..300 {
+        if h.metrics.model_status().state == plinth_engines::metrics::ModelState::Ready {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ready, "the metrics service never reported the engine ready");
+    assert!(h.running().is_none(), "the model was published before the native-API probe");
+    assert!(watch.borrow().is_none(), "the watch announced a model that was not published");
+    gate.open();
+    // the switch cleared the model once at its start (a `None` change), so wait for the model itself, not for the first change
+    let announced = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            watch.changed().await.expect("the running watch closed");
+            if watch.borrow().is_some() {
+                break watch.borrow_and_update().as_ref().cloned().expect("just checked");
+            }
+        }
+    })
+    .await
+    .expect("the host never announced the published model");
+    assert_eq!(announced.origin, plinth_engines::host::LoadOrigin::Auto);
+    assert_eq!(announced.alias, h.running().expect("the host published no model").alias);
+    assert!(h.running().is_some_and(|r| r.origin == plinth_engines::host::LoadOrigin::Auto));
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_that_cannot_be_queried_keeps_the_locks_and_says_so_until_it_answers_again() {
     let t = tempfile::tempdir().unwrap();
