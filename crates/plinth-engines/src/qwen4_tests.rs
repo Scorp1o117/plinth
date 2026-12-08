@@ -81,8 +81,7 @@ pub(crate) struct Sets {
     pub unhashed: ModelFiles,
 }
 
-pub(crate) fn pinned_size_sets(root: &Path, lib: &Library) -> Sets {
-    // verified: the published hashes, on record as a download leaves them (the digest of this version of each file)
+pub(crate) fn pinned_size_sets(root: &Path, lib: &Library) -> Sets {    // verified: the published hashes, on record as a download leaves them (the digest of this version of each file)
     let vfiles = pinned_size_files(&root.join("verified"), "v");
     for (f, pin) in vfiles.iter().zip(GGUF_SHARDS.iter()) {
         model_digest::record(lib, f, pin.sha256, Origin::Download).unwrap();
@@ -94,6 +93,17 @@ pub(crate) fn pinned_size_sets(root: &Path, lib: &Library) -> Sets {
     }
     let ufiles = pinned_size_files(&root.join("unhashed"), "u");
     Sets { verified: model_of(vfiles), other: model_of(ofiles), unhashed: model_of(ufiles) }
+}
+
+/// A model of the verified sizes whose shard 1 has the digest the file had before the official MTP re-upload of 2026-12-07,
+/// as a download from before that day leaves it.
+fn pre_mtp_model(root: &Path, lib: &Library) -> ModelFiles {
+    let files = pinned_size_files(&root.join("pre-mtp"), "p");
+    for (i, f) in files.iter().enumerate() {
+        let sha = if i == 0 { qwen4::accepted_hashes(0)[1] } else { GGUF_SHARDS[i].sha256 };
+        model_digest::record(lib, f, sha, Origin::Download).unwrap();
+    }
+    model_of(files)
 }
 
 fn install(lib: &Library, scratch: &Path, engine: EngineId, version: &str, exe: &str, tools: &[&str]) -> InstalledBuild {
@@ -164,6 +174,66 @@ fn the_verified_set_is_recognized_by_content_and_nothing_else_by_size() {
     assert!(!said(&s.unhashed).reasons.join(" ").contains("This is the verified"), "no claim before the content is checked");
     assert!(said(&s.unhashed).reasons.join(" ").contains("has not been checked yet"));
     assert!(!said(&s.other).warnings.is_empty() && !said(&s.other).reasons.join(" ").contains("This is the verified"));
+}
+
+#[test]
+fn both_accepted_digests_of_shard_1_are_the_verified_file() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let s = pinned_size_sets(t.path(), &lib);
+    let old = pre_mtp_model(t.path(), &lib);
+    for m in [&s.verified, &old] {
+        assert_eq!(qwen4::set_state(&lib, m), SetState::Verified, "the file before and the file after the MTP re-upload are both the published one");
+        assert!(qwen4::content_warnings(&lib, "Strata", m).is_empty(), "neither is 'another file'");
+        assert!(crate::basalt::native_pack::selected_is_sc117(&lib, m), "the native pack offer says it is the same model for both");
+    }
+    // each variant is named by the digest its own file has: one model, two file versions for a conversion's identity
+    let ids = |m: &ModelFiles| qwen4::content_ids(&lib, m);
+    assert_eq!(ids(&s.verified)[0], qwen4::accepted_hashes(0)[0]);
+    assert_eq!(ids(&old)[0], qwen4::accepted_hashes(0)[1]);
+    assert_eq!(ids(&s.verified)[1], ids(&old)[1], "shard 2 has one digest");
+    assert_ne!(qwen4::input_identity(&lib, &s.verified).id, qwen4::input_identity(&lib, &old).id);
+    // the conversion check compares each file with the digest it has, not with one fixed digest
+    let pins = |m: &ModelFiles| qwen4::conversion_files(&lib, m).into_iter().map(|(_, _, p)| p.map(|p| p.sha256.to_string())).collect::<Vec<_>>();
+    assert_eq!(pins(&s.verified)[0].as_deref(), Some(qwen4::accepted_hashes(0)[0]));
+    assert_eq!(pins(&old)[0].as_deref(), Some(qwen4::accepted_hashes(0)[1]));
+}
+
+#[test]
+fn an_mtp_upgrade_keeps_the_verified_model_recognised() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let m = pre_mtp_model(t.path(), &lib);
+    assert_eq!(qwen4::set_state(&lib, &m), SetState::Verified);
+    let before = qwen4::content_ids(&lib, &m);
+    // the upgrade replaces shard 1 with the patched file and records its digest for that version of the file
+    model_digest::record(&lib, &m.shards[0], qwen4::accepted_hashes(0)[0], Origin::Download).unwrap();
+    assert_eq!(qwen4::set_state(&lib, &m), SetState::Verified, "the shard the upgrade wrote is the verified file too");
+    assert!(qwen4::content_warnings(&lib, "PolyStrata", &m).is_empty());
+    assert!(crate::basalt::native_pack::selected_is_sc117(&lib, &m));
+    let after = qwen4::content_ids(&lib, &m);
+    assert_eq!(after[0], qwen4::accepted_hashes(0)[0], "the identity names the file that is there now");
+    assert_ne!(before[0], after[0], "a different file gets a different identity, so no derived folder is shared between them");
+}
+
+#[test]
+fn the_file_table_and_the_mtp_table_name_the_same_shard_1() {
+    let tier = crate::mtp::tier("UD-Q4_K_XL").expect("the UD-Q4_K_XL tier is in the MTP table");
+    assert_eq!(crate::mtp::UD_Q4_K_XL.new_sha256, tier.new_sha256);
+    assert_eq!(qwen4::GGUF_SHARDS[0].name, tier.file);
+    assert_eq!(qwen4::GGUF_SHARDS[0].size, tier.size);
+    assert_eq!(qwen4::GGUF_SHARDS[0].sha256, tier.new_sha256, "the table of files names the current digest");
+    assert_eq!(qwen4::accepted_hashes(0), [tier.new_sha256, tier.old_sha256]);
+    assert_eq!(qwen4::accepted_hashes(1), [qwen4::GGUF_SHARDS[1].sha256]);
+    assert!(qwen4::accepted_hashes(2).is_empty());
+    assert_eq!(qwen4::accepted_hash(0, &tier.old_sha256.to_ascii_uppercase()), Some(tier.old_sha256));
+    assert_eq!(qwen4::accepted_hash(0, "00"), None);
+    // the model-less identities of a pack exist for both variants
+    let variants = qwen4::gguf_source_variants();
+    assert_eq!(variants.len(), 2);
+    assert_eq!(variants[0][0].sha256, tier.new_sha256);
+    assert_eq!(variants[1][0].sha256, tier.old_sha256);
+    assert_eq!(variants[0][1].sha256, variants[1][1].sha256);
 }
 
 #[test]

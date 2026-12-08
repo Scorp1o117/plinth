@@ -97,6 +97,6 @@ Nothing on this PC's real profile was written by this build: `%APPDATA%\Plinth` 
 - No Authenticode signature; SmartScreen warns.
 - The setup is not published; `latest.json` points at a tag and asset that do not exist yet. The repository `Scorp1o117/plinth` is still not created.
 - The real self-update from an older installed version was proven earlier on rc.4 → rc.5 (a test release); this final setup was not itself delivered through the updater.
-- One PC, zh-CN Windows, one RTX 5090-class card; the installer's English pages were not driven on an English Windows.
+- One PC, zh-CN Windows, one RTX 5070 Ti 16 GB (RTX 50 series) card; the installer's English pages were not driven on an English Windows.
 - The two firewall-confirm checks of the monitor proof did not run because this PC already has a firewall rule for the port (covered earlier by the rc3 and dev-build runs).
 - The monitor proof's 51, not 53, is that same conditional, not a skipped failure: every check the run reached passed.

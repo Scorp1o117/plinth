@@ -35,12 +35,14 @@ impl Pinned {
     }
 }
 
-/// SC117/Qwen4-35B-A3B-abliterated-UD-GGUF, revision e37cb4dda0a1, tier UD-Q4_K_XL.
+/// SC117/Qwen4-35B-A3B-abliterated-UD-GGUF, revision e37cb4dda0a1, tier UD-Q4_K_XL. Shard 1's name, size and digest are the MTP
+/// tier table's ([`crate::mtp::UD_Q4_K_XL`], which also holds the digest of the same file before the 2026-12-07 re-upload):
+/// [`accepted_hashes`] accepts both, and the two tables cannot disagree.
 pub const GGUF_SHARDS: [Pinned; 2] = [
     Pinned {
-        name: "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf",
-        size: 24_719_106_144,
-        sha256: "aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511",
+        name: crate::mtp::UD_Q4_K_XL.file,
+        size: crate::mtp::UD_Q4_K_XL.size,
+        sha256: crate::mtp::UD_Q4_K_XL.new_sha256,
     },
     Pinned {
         name: "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf",
@@ -48,6 +50,24 @@ pub const GGUF_SHARDS: [Pinned; 2] = [
         sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
     },
 ];
+
+/// The SHA-256 values accepted as shard `i` of the verified set. Shard 1 has two: the file before and after the official MTP
+/// re-upload of 2026-12-07 (only `mtp.*` and `blk.40.*` changed, see [`crate::mtp`]). Both are the verified SC117 file, whose
+/// trunk (L0-L39) is byte-identical, so a fresh download and a shard Plinth itself upgraded with `mtp-upgrade` are the same
+/// model. The values are the tier table's, so the two tables cannot drift.
+pub fn accepted_hashes(i: usize) -> &'static [&'static str] {
+    const SHARD_2: [&str; 1] = [GGUF_SHARDS[1].sha256];
+    match i {
+        0 => &[crate::mtp::UD_Q4_K_XL.new_sha256, crate::mtp::UD_Q4_K_XL.old_sha256],
+        1 => &SHARD_2,
+        _ => &[],
+    }
+}
+
+/// The accepted hash of shard `i` that `sha` names, as the `'static` value of the table (`None` for another file).
+pub fn accepted_hash(i: usize, sha: &str) -> Option<&'static str> {
+    accepted_hashes(i).iter().copied().find(|a| a.eq_ignore_ascii_case(sha))
+}
 
 /// SC117/Qwen4-35B-A3B-abliterated-Strata, revision 351f55eaa072: Compact pack, PLE Q4 table and
 /// the four tokenizer files the Strata control server converts.
@@ -109,12 +129,22 @@ pub fn scope_sentence(engine: &str, what: &str) -> String {
     )
 }
 
-/// Source entries for a stamp: the two UD-Q4_K_XL shards, by their pinned hashes.
+/// Source entries for a stamp: the two UD-Q4_K_XL shards, by their pinned hashes. Shard 1 is the current digest; a caller that
+/// must accept either variant of it (a pack made before or after the 2026-12-07 MTP re-upload) uses [`gguf_source_variants`].
 pub fn gguf_sources() -> Vec<SourceInput> {
     GGUF_SHARDS
         .iter()
         .enumerate()
         .map(|(i, p)| SourceInput::new(format!("weights:shard-{}", i + 1), p.sha256))
+        .collect()
+}
+
+/// One shard identity list per accepted variant of the verified file set: only shard 1 differs, by its digest. Same model, same
+/// sizes, so a pack stamped under either is a pack of the verified files and both are looked for.
+pub fn gguf_source_variants() -> Vec<Vec<SourceInput>> {
+    accepted_hashes(0)
+        .iter()
+        .map(|sha| vec![SourceInput::new("weights:shard-1", *sha), SourceInput::new("weights:shard-2", GGUF_SHARDS[1].sha256)])
         .collect()
 }
 
@@ -144,9 +174,9 @@ pub fn set_state(lib: &Library, model: &ModelFiles) -> SetState {
         return SetState::Other;
     }
     let mut unknown = false;
-    for (p, pin) in model.shards.iter().zip(GGUF_SHARDS.iter()) {
+    for (i, p) in model.shards.iter().enumerate() {
         match model_digest::known(lib, p) {
-            Some(sha) if sha == pin.sha256 => {}
+            Some(sha) if accepted_hash(i, &sha).is_some() => {}
             Some(_) => return SetState::Other,
             None => unknown = true,
         }
@@ -179,9 +209,9 @@ pub fn file_identity(p: &Path) -> String {
 /// Prefix of the role of a model file whose content digest is not known yet (a preview identity).
 pub const UNHASHED: &str = "unhashed:";
 
-/// Role, identity and whether it is a content digest, for each part: `weights:shard-N` with the published hash when the content
-/// is the verified set, `content:shard-N` with the file's own SHA-256 for any other file whose digest is known, and
-/// `unhashed:shard-N` with the preview identity when it is not.
+/// Role, identity and whether it is a content digest, for each part: `weights:shard-N` with the accepted published hash the
+/// content has (one of [`accepted_hashes`]; shard 1 has two) for the verified set, `content:shard-N` with the file's own SHA-256
+/// for any other file whose digest is known, and `unhashed:shard-N` with the preview identity when it is not.
 fn shard_identities(lib: &Library, model: &ModelFiles) -> Vec<(String, String, bool)> {
     let verified = set_state(lib, model) == SetState::Verified;
     model
@@ -190,10 +220,12 @@ fn shard_identities(lib: &Library, model: &ModelFiles) -> Vec<(String, String, b
         .enumerate()
         .map(|(i, p)| {
             let n = i + 1;
-            if verified {
-                return (format!("weights:shard-{n}"), GGUF_SHARDS[i].sha256.to_string(), true);
-            }
             match model_digest::known(lib, p) {
+                Some(sha) if verified => (
+                    format!("weights:shard-{n}"),
+                    accepted_hash(i, &sha).unwrap_or(GGUF_SHARDS[i].sha256).to_string(),
+                    true,
+                ),
                 Some(sha) => (format!("content:shard-{n}"), sha, true),
                 None => (format!("{UNHASHED}shard-{n}"), file_identity(p), false),
             }
@@ -216,7 +248,15 @@ pub fn conversion_files(lib: &Library, model: &ModelFiles) -> Vec<(String, std::
         .into_iter()
         .zip(model.shards.iter())
         .enumerate()
-        .map(|(i, ((role, _, _), p))| (role, p.clone(), verified.then(|| GGUF_SHARDS[i])))
+        .map(|(i, ((role, _, _), p))| {
+            // the published file the content has: shard 1 may be either accepted digest, and the check compares with the one the
+            // file is, so a file upgraded to the new MTP weights is not refused for the old digest
+            let pin = verified.then(|| Pinned {
+                sha256: model_digest::known(lib, p).and_then(|s| accepted_hash(i, &s)).unwrap_or(GGUF_SHARDS[i].sha256),
+                ..GGUF_SHARDS[i]
+            });
+            (role, p.clone(), pin)
+        })
         .collect()
 }
 

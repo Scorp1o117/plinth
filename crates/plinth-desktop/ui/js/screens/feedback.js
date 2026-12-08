@@ -55,7 +55,7 @@ function issueCard() {
 
 function linksCard() {
   const l = F.info?.links || {};
-  const rows = [['feature', t('feedback.feature_request'), t('feedback.ask_for_one_more_thing')], ['discussions', t('feedback.discussions'), t('feedback.questions_about_usage_ideas_and')], ['hf_discussions', t('feedback.model_discussion_page_hugging_face'), t('feedback.questions_and_feedback_about_the')], ['issues', t('feedback.existing_issues'), t('feedback.see_what_others_ran_into')]];
+  const rows = [['website', t('feedback.website'), t('feedback.the_project_site_with_the_latest')], ['feature', t('feedback.feature_request'), t('feedback.ask_for_one_more_thing')], ['discussions', t('feedback.discussions'), t('feedback.questions_about_usage_ideas_and')], ['hf_discussions', t('feedback.model_discussion_page_hugging_face'), t('feedback.questions_and_feedback_about_the')], ['issues', t('feedback.existing_issues'), t('feedback.see_what_others_ran_into')]];
   return `<section class="card" aria-labelledby="h-links">
     <header><h2 class="t-card" id="h-links">${t('feedback.other_places')}</h2></header>
     <ul class="items">${rows.map(([k, ttl, n]) => `<li>${ico('external', true)}<span class="grow"><span class="t-item">${ttl}</span><span class="t-meta">${n}${l[k] ? ` · <span class="mono">${esc(l[k])}</span>` : ''}</span></span><button class="btn btn-outline sm" data-action="fb-open" data-url="${esc(l[k] || '')}" data-link="${k}" ${l[k] ? '' : 'aria-disabled="true"'}>${t('feedback.open')}</button></li>`).join('')}</ul>

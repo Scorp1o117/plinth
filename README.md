@@ -5,6 +5,8 @@ whether a Hugging Face model will run on it (without downloading the whole model
 inference engine, and gives every other app one fixed local address: `http://127.0.0.1:17870/v1` (OpenAI-compatible, and
 Anthropic Messages for tools such as Claude Code).
 
+**Website: <https://plinth.sc117.org/>** — what Plinth does, the download and the update notes.
+
 **Status: 0.1.0, not released yet.** There is no installer to download from this repository so far. The code is here so you can
 read it, build it and report problems.
 
@@ -80,8 +82,10 @@ Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 
 Plinth 是一个只支持 **Windows x64** 的本地大模型工具（桌面应用加命令行）：检测你的硬件，不用先下载整个模型就能判断 Hugging Face
 上的模型能不能跑，下载文件，启动推理引擎，并给所有软件一个固定的本地地址 `http://127.0.0.1:17870/v1`（兼容 OpenAI，也兼容 Anthropic Messages）。
 
+**主页：<https://plinth.sc117.org/>**——介绍、下载和更新说明。
+
 - **状态：0.1.0，尚未发布。** 这个仓库目前没有安装包可下载。
-- 推理引擎按需下载，不随安装包分发。llama.cpp 是主要引擎；Strata、PolyStrata、Basalt 和它一样直接列出、可以直接启动，但只用 Qwen4-35B-A3B 在一台 NVIDIA 电脑上验证过，其他模型会先给出警告，由引擎决定能不能跑。Basalt 要先把模型转换一次（约 37 GB，你确认后才会开始）；PolyStrata 启动需要约 12 GB 空闲内存。
+- 推理引擎按需下载，不随安装包分发。llama.cpp 是主要引擎；Strata、PolyStrata、Basalt 和它一样直接列出、可以直接启动，但只用 Qwen4-35B-A3B 在一台 NVIDIA 电脑上验证过，其他模型会先给出警告，由引擎决定能不能跑。Basalt 要先把模型转换一次（约 37 GB，你确认后才会开始）；PolyStrata 映射约 11.5 GB 的逐层表，空闲内存少于验证时的约 12 GB 时从磁盘分页，Plinth 只提示不拦启动。
 - 界面支持简体中文和英文。远程访问默认关闭。
 - 构建见上面的 Build。命令行契约见 [docs/cli-for-agents.md](docs/cli-for-agents.md)。
 - 许可证：Apache-2.0。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要开公开 issue。

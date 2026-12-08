@@ -223,6 +223,11 @@ pub struct VerifiedEntry {
     pub revision: String,
     pub file: String,
     pub sha256: String,
+    /// The digest of the same file after the official MTP re-upload of 2026-12-07 (only `mtp.*` / `blk.40.*` changed; the trunk
+    /// L0-L39 is byte-identical, see `plinth-engines`' `mtp`). It is the same verified file, so a download of the current file is
+    /// not treated as another model.
+    #[serde(default)]
+    pub also_sha256: Option<String>,
     pub experimental: bool,
     pub evidence: String,
 }
@@ -246,9 +251,26 @@ pub fn verified() -> &'static Verified {
     })
 }
 
+/// Which of an entry's two digests a file has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedMatch {
+    /// The digest the engine ran end to end.
+    Exact,
+    /// The same file after the 2026-12-07 MTP re-upload: the trunk is the one that ran, only `blk.40` (MTP) differs.
+    MtpUpdated,
+}
+
 impl Verified {
-    pub fn lookup(&self, engine: EngineId, sha256: &str) -> Option<&VerifiedEntry> {
-        self.entries.iter().find(|e| e.engine == engine && e.sha256.eq_ignore_ascii_case(sha256))
+    pub fn lookup(&self, engine: EngineId, sha256: &str) -> Option<(&VerifiedEntry, VerifiedMatch)> {
+        self.entries.iter().find_map(|e| {
+            if e.engine != engine {
+                return None;
+            }
+            if e.sha256.eq_ignore_ascii_case(sha256) {
+                return Some((e, VerifiedMatch::Exact));
+            }
+            e.also_sha256.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(sha256)).then_some((e, VerifiedMatch::MtpUpdated))
+        })
     }
 }
 
@@ -350,9 +372,13 @@ pub fn judge_llama_cpp(arch: &str, plan: Option<&Plan>, file_sha256: Option<&str
             );
         }
     }
-    let verified = file_sha256.and_then(|s| verified().lookup(EngineId::LlamaCpp, s)).is_some();
-    if verified {
-        reasons.push("This exact file was run end to end with llama.cpp b12971 on an RTX 5070 Ti 16 GB (chat, streaming, restart).".into());
+    let hit = file_sha256.and_then(|s| verified().lookup(EngineId::LlamaCpp, s));
+    let verified = hit.is_some();
+    if let Some((_, m)) = hit {
+        reasons.push(match m {
+            VerifiedMatch::Exact => "This exact file was run end to end with llama.cpp b12971 on an RTX 5070 Ti 16 GB (chat, streaming, restart).".into(),
+            VerifiedMatch::MtpUpdated => "This is the same file that was run end to end with llama.cpp b12971 on an RTX 5070 Ti 16 GB (chat, streaming, restart), re-uploaded on 2026-12-07 with new MTP weights: the trunk layers llama.cpp runs are byte-identical, only the optional draft block (blk.40) changed.".into(),
+        });
     }
     let verdict = match plan {
         Some(p) => {
@@ -373,9 +399,9 @@ pub fn judge_qwen_engines(engine: EngineId, arch: &str, file_sha256: Option<&str
         verified,
         experimental,
         reasons,
-        engine_build: entry.map(|e| e.build.clone()),
+        engine_build: entry.map(|(e, _)| e.build.clone()),
     };
-    let Some(e) = entry else {
+    let Some((e, matched)) = entry else {
         let why = format!(
             "{} has only been verified with the Qwen4-35B-A3B files from SC117, on one NVIDIA PC. This file ('{arch}') is not one of them; Plinth offers the engine anyway and the engine decides.",
             engine.label()
@@ -386,11 +412,14 @@ pub fn judge_qwen_engines(engine: EngineId, arch: &str, file_sha256: Option<&str
         let why = format!("{} needs an NVIDIA GPU with CUDA.", engine.label());
         return mk(Verdict::Unsupported { cause: Cause::Hardware, reason: why.clone() }, true, false, vec![why]);
     }
-    let mut reasons = vec![format!(
-        "Verified: {} ran this exact file. Evidence: {}.",
-        engine.label(),
-        e.evidence
-    )];
+    let mut reasons = vec![match matched {
+        VerifiedMatch::Exact => format!("Verified: {} ran this exact file. Evidence: {}.", engine.label(), e.evidence),
+        VerifiedMatch::MtpUpdated => format!(
+            "Verified: {} ran this file's trunk (layers 0 to 39) end to end. The file itself was re-uploaded on 2026-12-07 with new MTP weights, so only its draft block (blk.40) differs from the one in that run. Evidence: {}.",
+            engine.label(),
+            e.evidence
+        ),
+    }];
     reasons.push(verified().hardware_note.clone());
     mk(Verdict::Runnable, true, false, reasons)
 }
@@ -505,6 +534,27 @@ mod tests {
         assert_eq!(r.engine_build.as_deref(), Some("llama.cpp b12971"));
         let r = judge_llama_cpp("qwen4exp", None, Some("aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511"));
         assert!(r.verified);
+        assert!(r.reasons.join(" ").contains("This exact file"));
+        // the same file after the 2026-12-07 MTP re-upload: verified too, and the reason says what differs
+        let r = judge_llama_cpp("qwen4exp", None, Some("a61b69570bf33ed81ba1b6c43e634df5c3c89bcb9ac954b3b2c5f81b2060eb7d"));
+        assert!(r.verified);
+        assert!(r.reasons.join(" ").contains("re-uploaded on 2026-12-07") && r.reasons.join(" ").contains("byte-identical"));
+    }
+
+    #[test]
+    fn a_verified_entry_names_the_digest_it_matches() {
+        let exact = "aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511";
+        let updated = "a61b69570bf33ed81ba1b6c43e634df5c3c89bcb9ac954b3b2c5f81b2060eb7d";
+        for e in [EngineId::LlamaCpp, EngineId::Strata, EngineId::PolyStrata, EngineId::Basalt] {
+            assert_eq!(verified().lookup(e, exact).map(|(_, m)| m), Some(VerifiedMatch::Exact), "{e:?}");
+            assert_eq!(verified().lookup(e, &updated.to_ascii_uppercase()).map(|(_, m)| m), Some(VerifiedMatch::MtpUpdated), "{e:?}");
+            assert!(verified().lookup(e, "00").is_none(), "{e:?}");
+        }
+        // the native pack has one digest only
+        let pack = "38360e9a979b538e88f13b9225b635a2db817d5f8a2db7a6fbdb3d6922cb4e3b";
+        assert_eq!(verified().lookup(EngineId::Strata, pack).map(|(_, m)| m), Some(VerifiedMatch::Exact));
+        let entry = verified().entries.iter().find(|e| e.sha256 == pack).expect("the native pack entry");
+        assert!(entry.also_sha256.is_none(), "the MTP alias belongs to the GGUF shard entries, not to the native pack");
     }
 
     #[test]
@@ -512,11 +562,17 @@ mod tests {
         let mut hw = Hardware::new(16.0, 32.0);
         hw.compute_capability = Some((12, 0));
         let sha = "aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511";
+        let updated = "a61b69570bf33ed81ba1b6c43e634df5c3c89bcb9ac954b3b2c5f81b2060eb7d";
         for e in [EngineId::Strata, EngineId::PolyStrata, EngineId::Basalt] {
-            let r = judge_qwen_engines(e, "qwen4exp", Some(sha), &hw);
-            assert_eq!(r.verdict, Verdict::Runnable, "{e:?}");
-            assert!(r.verified);
-            assert!(!r.experimental, "no engine is experimental any more");
+            // the digest the engine ran, and the same file after the 2026-12-07 MTP re-upload, are both the verified file
+            for s in [sha, updated] {
+                let r = judge_qwen_engines(e, "qwen4exp", Some(s), &hw);
+                assert_eq!(r.verdict, Verdict::Runnable, "{e:?}");
+                assert!(r.verified, "{e:?}");
+                assert!(!r.experimental, "no engine is experimental any more");
+            }
+            let r = judge_qwen_engines(e, "qwen4exp", Some(updated), &hw);
+            assert!(r.reasons.join(" ").contains("re-uploaded on 2026-12-07"), "{:?}", r.reasons);
             let other = judge_qwen_engines(e, "qwen4exp", Some("00"), &hw);
             assert_eq!(other.verdict, Verdict::Runnable, "another file set is offered, not refused");
             assert!(!other.verified);

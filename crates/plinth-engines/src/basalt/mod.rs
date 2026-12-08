@@ -697,11 +697,17 @@ impl BasaltAdapter {
     }
 
     fn pack_inputs_with(&self, build: &InstalledBuild, code: &CodeDigests, model: Option<&ModelFiles>) -> Result<Inputs> {
-        let conv = build.components.get("converter_dir").ok_or_else(|| Error::Unsupported("The Basalt build records no converter folder.".into()))?;
-        let mut sources = match model {
+        let shards = match model {
             Some(m) => qwen4::conversion_sources(&self.library, m),
             None => qwen4::gguf_sources(),
         };
+        self.pack_inputs_from(build, code, shards, model)
+    }
+
+    /// [`pack_inputs_with`] with the shard identities given. A model-less lookup asks once per accepted variant of the verified file
+    /// set ([`qwen4::gguf_source_variants`]: shard 1 has two digests); everything else in the identity is the same.
+    fn pack_inputs_from(&self, build: &InstalledBuild, code: &CodeDigests, mut sources: Vec<SourceInput>, model: Option<&ModelFiles>) -> Result<Inputs> {
+        let conv = build.components.get("converter_dir").ok_or_else(|| Error::Unsupported("The Basalt build records no converter folder.".into()))?;
         // the converter of v0.6.2 makes the pack that v0.7.0 refuses; a v0.7.0 build with it gets no conversion
         if !has_parallel_key(&build.build.version) && sha256_file(&conv.join("convert.py")).is_ok_and(|(s, _)| s == V062_CONVERT_PY_SHA256) {
             return Err(Error::Unsupported(format!(
@@ -751,7 +757,21 @@ impl BasaltAdapter {
     }
 
     pub fn pack_status(&self, build: &InstalledBuild) -> Result<(PathBuf, Status)> {
-        derived::lookup(&self.library, EngineId::Basalt, KIND, &self.pack_inputs(build)?)
+        // shard 1 has two accepted digests (before and after the 2026-12-07 MTP re-upload), and a pack made from either one is this
+        // build's pack: look for both, a usable one first.
+        let mut best: Option<(PathBuf, Status)> = None;
+        for shards in qwen4::gguf_source_variants() {
+            let inputs = self.pack_inputs_from(build, &CodeDigests::current(), shards, None)?;
+            let (dir, st) = derived::lookup(&self.library, EngineId::Basalt, KIND, &inputs)?;
+            if st.usable() {
+                return Ok((dir, st));
+            }
+            let better = best.as_ref().is_none_or(|(_, b)| matches!(b, Status::Missing) && !matches!(st, Status::Missing));
+            if better {
+                best = Some((dir, st));
+            }
+        }
+        Ok(best.expect("the verified file set has at least one accepted shard 1 digest"))
     }
 
     /// The same for one model. The old rule that hid a pinned pack from a build that refuses its layer count is gone:
@@ -799,7 +819,7 @@ impl BasaltAdapter {
             Some(b) => b,
             None => self.pick_build(&LaunchOptions::default())?,
         };
-        let expected = self.pack_inputs(&build)?;
+        let mut expected = self.pack_inputs(&build)?;
         if ready.str_at("/identity/route") != Some("basalt") {
             return Err(Error::Unsupported(format!("{} is not a Basalt record.", ready_json.display())));
         }
@@ -807,6 +827,16 @@ impl BasaltAdapter {
         let mut sources = Vec::new();
         for (i, rec) in recorded_sources.iter().enumerate() {
             sources.push(SourceInput::new(format!("weights:shard-{}", i + 1), rec.get("sha256").and_then(Value::as_str).unwrap_or("")));
+        }
+        // A pack may have been made before or after the 2026-12-07 MTP re-upload of shard 1; both digests are the verified file (see
+        // [`qwen4::accepted_hashes`]). The pack's identity carries the one it was made from, so the expected identity takes the
+        // record's accepted digest; the per-shard confirmation below still checks the bytes.
+        for (i, rec) in recorded_sources.iter().enumerate() {
+            let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("");
+            let Some(accepted) = qwen4::accepted_hash(i, sha) else { continue };
+            if let Some(s) = expected.sources.iter_mut().find(|s| s.role == format!("weights:shard-{}", i + 1)) {
+                s.sha256 = accepted.to_string();
+            }
         }
         if let Some(c) = ready.get("/identity/converter").and_then(Value::as_object) {
             for (k, v) in c {
@@ -827,7 +857,7 @@ impl BasaltAdapter {
         for (i, pin) in GGUF_SHARDS.iter().enumerate() {
             let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
             let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
-            let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin, rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
+            let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin.size, qwen4::accepted_hashes(i), rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
             // a digest Plinth computed here is remembered for this version of the file; one only read from a record is not
             if let Some(at) = c.hashed_at {
                 model_digest::record_at(&self.library, &path, &c.sha256, model_digest::Origin::Import, at)?;
@@ -2264,6 +2294,64 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         // the record is read against v0.6.2's identity; the refusal is about the missing pack inputs, not about the version
         let e = ad.adopt_pack(&ready, false, &crate::adapter::NoProgress).unwrap_err().to_string();
         assert!(!e.contains("engine/control version"), "{e}");
+    }
+
+    #[test]
+    fn a_pack_stamped_under_either_shard_1_digest_is_found_without_a_model() {
+        let t = tempfile::tempdir().unwrap();
+        let (lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let b = build_of(&ad, "v0.6.2");
+        let (canonical, _) = ad.pack_status(&b).unwrap();
+        assert!(ad.pack_status(&b).unwrap().1.usable(), "the pack of the current digest is found");
+        std::fs::remove_dir_all(&canonical).unwrap();
+        // a pack made from shard 1 before the 2026-12-07 MTP re-upload has its own identity; it is this build's pack too
+        let old_inputs = ad.pack_inputs_from(&b, &CodeDigests::current(), qwen4::gguf_source_variants()[1].clone(), None).unwrap();
+        let dir = derived::derived_dir(&lib, EngineId::Basalt, KIND, &old_inputs).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack = dir.join(PACK_NAME);
+        std::fs::write(&pack, b"pack").unwrap();
+        plinth_core::fingerprint::write_stamp(&dir, &old_inputs, &[pack]).unwrap();
+        let (found, st) = ad.pack_status(&b).unwrap();
+        assert!(st.usable() && found == dir, "{}", found.display());
+    }
+
+    #[test]
+    fn an_adopted_record_may_name_either_shard_1_digest() {
+        let t = tempfile::tempdir().unwrap();
+        let (_lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let b = build_of(&ad, "v0.6.2");
+        let expected = ad.pack_inputs(&b).unwrap();
+        let conv: serde_json::Map<String, Value> = expected
+            .sources
+            .iter()
+            .filter(|s| s.role.starts_with("converter:"))
+            .map(|s| (s.role.trim_start_matches("converter:").to_string(), json!(s.sha256)))
+            .collect();
+        let new_sha = qwen4::accepted_hashes(0)[0];
+        let old_sha = qwen4::accepted_hashes(0)[1];
+        let stranger = "00".repeat(32);
+        for (tag, sha) in [("old", old_sha), ("new", new_sha), ("stranger", stranger.as_str())] {
+            let mut sources: Vec<Value> = expected
+                .sources
+                .iter()
+                .filter(|s| s.role.starts_with("weights:"))
+                .map(|s| json!({ "role": s.role, "sha256": s.sha256, "path": "x" }))
+                .collect();
+            sources[0]["sha256"] = json!(sha);
+            let ready = t.path().join(format!("ready-{tag}.json"));
+            std::fs::write(
+                &ready,
+                json!({ "identity": { "route": "basalt", "engine": { "version": "v0.6.2", "source": "x 5772b8e84038064f86d54643faea5e9a91197cc3" }, "flags": expected.prep_flags.clone(), "sources": sources, "converter": conv } })
+                    .to_string(),
+            )
+            .unwrap();
+            let e = ad.adopt_pack(&ready, false, &crate::adapter::NoProgress).unwrap_err().to_string();
+            if tag == "stranger" {
+                assert!(e.contains("different identity"), "{tag}: {e}");
+            } else {
+                assert!(!e.contains("different identity"), "{tag}: {e}");
+            }
+        }
     }
 
     #[test]

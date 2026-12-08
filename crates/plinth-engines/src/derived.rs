@@ -20,7 +20,6 @@ use serde_json::Value;
 use crate::adapter::{Progress, ProgressEvent};
 use crate::error::{Error, IoContext, Result};
 use crate::library::{utc_iso, Library};
-use crate::qwen4::Pinned;
 use crate::types::EngineId;
 
 /// The prototype's `ready.json` of one derived artifact.
@@ -143,47 +142,48 @@ pub struct Confirmation {
     pub hashed_at: Option<(u64, i64)>,
 }
 
-/// Confirms that `path` is the pinned published file.
+/// Confirms that `path` is the published file whose `size` and `accepted` digests are given: one file can have more than one
+/// accepted digest (shard 1 of UD-Q4_K_XL before and after the 2026-12-07 MTP re-upload), and any of them is that file.
 ///
 /// The recorded hash (from the prototype's `ready.json`) is accepted when: the size equals the
-/// pin, the recorded hash equals the pinned hash, and the record was written after the file was
+/// published size, the recorded hash is one of the accepted ones, and the record was written after the file was
 /// last modified (so the record describes this file's current bytes). In every other case the
-/// file is hashed again. A hash that differs from the pin is an error: the file is not the one the
-/// artifact was built from, and nothing is stamped.
-pub fn confirm_source(role: &str, path: &Path, pin: &Pinned, recorded_sha: Option<&str>, ready: &Ready, sink: &dyn Progress) -> Result<Confirmation> {
-    let size = std::fs::metadata(path).at(path)?.len();
-    if size != pin.size {
+/// file is hashed again. A hash that is none of them is an error: the file is not the one the
+/// artifact was built from, and nothing is stamped. The returned digest is the one the file has.
+pub fn confirm_source(role: &str, path: &Path, size: u64, accepted: &[&str], recorded_sha: Option<&str>, ready: &Ready, sink: &dyn Progress) -> Result<Confirmation> {
+    let have = std::fs::metadata(path).at(path)?.len();
+    if have != size {
         return Err(Error::Unsupported(format!(
-            "{role}: {} is {size} bytes, the published file is {} bytes; identity not confirmed, nothing stamped.",
-            path.display(),
-            pin.size
+            "{role}: {} is {have} bytes, the published file is {size} bytes; identity not confirmed, nothing stamped.",
+            path.display()
         )));
     }
+    let known = |sha: &str| accepted.iter().copied().find(|a| a.eq_ignore_ascii_case(sha));
     let covered = match (recorded_sha, ready.prepared_ms, mtime_ms(path)) {
-        (Some(r), Some(prepared), Some(modified)) => r == pin.sha256 && prepared >= modified,
+        (Some(r), Some(prepared), Some(modified)) => known(r).is_some() && prepared >= modified,
         _ => false,
     };
-    if covered {
+    if let (true, Some(r)) = (covered, recorded_sha) {
         return Ok(Confirmation {
             role: role.into(),
-            sha256: pin.sha256.into(),
+            sha256: known(r).unwrap_or(r).into(),
             how: "size matches the published file; the recorded hash equals the published hash and the record is newer than the file".into(),
             hashed_at: None,
         });
     }
     let why = match recorded_sha {
         None => "no hash recorded".to_string(),
-        Some(r) if r != pin.sha256 => format!("recorded hash {r} differs from the published one"),
+        Some(r) if known(r).is_none() => format!("recorded hash {r} differs from the published one"),
         Some(_) => "the file was modified after the record was written".into(),
     };
-    sink.event(ProgressEvent { task: format!("hash {role}"), done_bytes: 0, total_bytes: Some(size), message: Some(why.clone()) });
+    sink.event(ProgressEvent { task: format!("hash {role}"), done_bytes: 0, total_bytes: Some(have), message: Some(why.clone()) });
     let before = crate::model_digest::stat(path);
     let (sha, _) = sha256_file(path).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", path.display())))?;
-    if sha != pin.sha256 {
+    if known(&sha).is_none() {
         return Err(Error::Unsupported(format!(
             "{role}: {} hashes to {sha}, the published file has {}; identity not confirmed, nothing stamped.",
             path.display(),
-            pin.sha256
+            accepted.join(" or ")
         )));
     }
     Ok(Confirmation { role: role.into(), sha256: sha, how: format!("re-hashed ({why}); equals the published hash"), hashed_at: before })
@@ -435,16 +435,35 @@ mod tests {
         let f = t.path().join("shard.gguf");
         std::fs::write(&f, b"hello").unwrap();
         let sha = plinth_core::hash::sha256_bytes(b"hello");
-        let pin = Pinned { name: "shard.gguf", size: 5, sha256: Box::leak(sha.clone().into_boxed_str()) };
+        let accepted = [sha.as_str()];
         let mut ready = Ready { path: t.path().join("ready.json"), json: Value::Null, prepared_ms: Some(mtime_ms(&f).unwrap() + 1000) };
-        let c = confirm_source("weights:s", &f, &pin, Some(&sha), &ready, &NoProgress).unwrap();
+        let c = confirm_source("weights:s", &f, 5, &accepted, Some(&sha), &ready, &NoProgress).unwrap();
         assert!(c.how.contains("record is newer"), "{}", c.how);
         // record older than the file: hashed again, same answer
         ready.prepared_ms = Some(mtime_ms(&f).unwrap() - 1000);
-        let c = confirm_source("weights:s", &f, &pin, Some(&sha), &ready, &NoProgress).unwrap();
+        let c = confirm_source("weights:s", &f, 5, &accepted, Some(&sha), &ready, &NoProgress).unwrap();
         assert!(c.how.contains("re-hashed") && c.how.contains("modified after"), "{}", c.how);
         // a file with the pinned size but other bytes fails
         std::fs::write(&f, b"HELLO").unwrap();
-        assert!(confirm_source("weights:s", &f, &pin, None, &ready, &NoProgress).unwrap_err().to_string().contains("not confirmed"));
+        assert!(confirm_source("weights:s", &f, 5, &accepted, None, &ready, &NoProgress).unwrap_err().to_string().contains("not confirmed"));
+    }
+
+    #[test]
+    fn one_file_can_have_more_than_one_accepted_digest() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("shard1.gguf");
+        std::fs::write(&f, b"hello").unwrap();
+        let sha = plinth_core::hash::sha256_bytes(b"hello");
+        let other = "00".repeat(32);
+        let accepted = [other.as_str(), sha.as_str()];
+        let ready = Ready { path: t.path().join("ready.json"), json: Value::Null, prepared_ms: Some(mtime_ms(&f).unwrap() + 1000) };
+        // the record names the second accepted digest: trusted, and the digest the file has is returned
+        let c = confirm_source("weights:s", &f, 5, &accepted, Some(&sha), &ready, &NoProgress).unwrap();
+        assert_eq!(c.sha256, sha);
+        // a recorded digest that is none of them is not trusted: the file is hashed and accepted
+        let stranger = "11".repeat(32);
+        let c = confirm_source("weights:s", &f, 5, &accepted, Some(&stranger), &ready, &NoProgress).unwrap();
+        assert!(c.how.contains("re-hashed"), "{}", c.how);
+        assert_eq!(c.sha256, sha);
     }
 }

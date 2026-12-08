@@ -62,7 +62,8 @@ with the new tag and commit the new `llama-archs.json`; nothing else in the crat
 Strata, PolyStrata and Basalt are verified for the files in `data/verified.json`. A file outside that set is reported
 `Runnable` but not verified, with a warning in `reasons`; Plinth offers the engine and the engine decides:
 
-* `UD-Q4_K_XL` first shard of `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` (SHA-256 `aeb7f031...cf511`): llama.cpp, Strata, PolyStrata, Basalt.
+* `UD-Q4_K_XL` first shard of `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` (SHA-256 `aeb7f031...cf511`, and after the 2026-12-07 MTP
+  re-upload `a61b6957...eb7d` as `also_sha256`; only the MTP block changed): llama.cpp, Strata, PolyStrata, Basalt.
 * The Compact `.strata` pack of `SC117/Qwen4-35B-A3B-abliterated-Strata` (SHA-256 `38360e9a...b4e3b`): Strata.
 
 All runs were on one machine (Windows, RTX 5070 Ti 16 GB, compute capability 12.0). Any other file or architecture gets

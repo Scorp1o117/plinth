@@ -16,7 +16,7 @@ closes the review's remaining gaps: engine update in the desktop, the top-50 sna
 | # | Criterion | Review judgement | Now (rc3; rc2 text kept) |
 |---|---|---|---|
 | 1 | Installer, empty profile, onboarding | Partial pass | **Covered by the rc3 proof on the final setup (SHA-256 `b447a0fb...fa4df`), 45 of 45 checks** (rc2: 29 of 29, below): setup and uninstaller GUI driven, full tutorial on the installed app, uninstall and reinstall keep settings and the credential entry. Earlier text: the NSIS GUI driven through its pages, then the full tutorial on the installed app with an empty profile and library (Qwen3-0.6B imported from disk), chat through 127.0.0.1:17870, language switch, GUI uninstall. No Authenticode signature, so SmartScreen warns |
-| 2 | Qwen4-35B-A3B on llama.cpp, Strata, PolyStrata and Basalt | Evidence at engine level | Unchanged. All three are listed and startable (owner decision below); PolyStrata has no desktop run at the 12 GB free-RAM floor. Said so in the release notes |
+| 2 | Qwen4-35B-A3B on llama.cpp, Strata, PolyStrata and Basalt | Evidence at engine level | Unchanged. All three are listed and startable (owner decision below); PolyStrata has no desktop run with the about 12 GB of free RAM the verified run had. Said so in the release notes |
 | 3 | Compatibility verdict and VRAM estimate for the top 50 | Partial (19 of 89 repositories had no result) | **Covered.** Snapshot of 2026-12-06: 91 repositories, 68 entries, 23 failure or skip records with a reason, 0 without a result |
 | 4 | One real small download through the whole chain | Historical evidence | Unchanged. Not rerun after the token fix (see "Still proven at engine level only") |
 | 5 | Fixed API on 127.0.0.1:17870 | Default path met | Unchanged. rc2 chats through that address on the installed app |
@@ -356,7 +356,7 @@ Token-weighted over the three short prompts the first time: on 70.8 and off 72.3
 
 ## Still proven at engine level only
 
-1. **PolyStrata desktop run** at the 12 GB free-RAM floor. The engine runs were done; the desktop start was refused by a 6 GB test check once and never repeated.
+1. **PolyStrata desktop run** with about 12 GB of free RAM, as in the verified run. The engine runs were done; the desktop start was refused by a 6 GB test check once and never repeated.
 2. **Real Hugging Face token download.** The token handling is covered by tests with a made-up token and by the token field proof; no download with a real token was run after the fix.
 3. **Update, then a failed restart, on a real engine.** The automatic rollback is proven with the fake llama-server in `crates/plinth-engines/tests/update.rs` and in the desktop proof above. It was not run with a real llama.cpp build.
 4. **Draft model and MTP.** The estimator counts their weights and the start path has unit tests; they were never run with a real draft model in llama.cpp. On Basalt v0.7.1 the MTP drafter made from our file ran for real (RC5.5).
@@ -367,7 +367,7 @@ Token-weighted over the three short prompts the first time: on 70.8 and off 72.3
 - No Authenticode signature: SmartScreen warns.
 - The repository `Scorp1o117/plinth` is configured but not created: update checks, Star, Report issue and the discussion links point at it and find nothing until the owner creates and publishes it. There is no GitHub OAuth client id; Star only opens the repository page (the sign-in code stays behind `PLINTH_GITHUB_CLIENT_ID`).
 - Download speed limit unsupported. Loading progress, non-live speed and VRAM figures are estimates and say so.
-- Four crates in the notices have no license file in their package (`alloc-stdlib`, `selectors`, `webview2-com`, `webview2-com-sys`); their SPDX id is given. This needs a check before publishing.
+- Four crates in the notices have no license file in their package (`alloc-stdlib`, `selectors`, `webview2-com`, `webview2-com-sys`); their SPDX id is given. Checked before publishing: each published package indeed carries no license file, and the full texts for all three licenses (BSD-3-Clause, MPL-2.0, MIT) are in the notices through other crates that ship them. The check is in [third-party-licenses.md](third-party-licenses.md).
 - Old developer profiles may keep the earlier default repository address in their settings.
 - Chinese copy was written by the worker and has not been read by a native editor.
 

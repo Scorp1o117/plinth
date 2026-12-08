@@ -299,7 +299,7 @@ impl StrataAdapter {
         for (i, pin) in GGUF_SHARDS.iter().enumerate() {
             let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
             let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
-            let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin, rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
+            let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin.size, qwen4::accepted_hashes(i), rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
             // a digest Plinth computed here is remembered for this version of the file; one only read from a record is not
             if let Some(at) = c.hashed_at {
                 model_digest::record_at(&self.library, &path, &c.sha256, model_digest::Origin::Import, at)?;

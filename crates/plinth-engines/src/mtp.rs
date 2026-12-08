@@ -1,4 +1,4 @@
-//! New MTP weights for an SF117 GGUF shard 1 (limits audit item 112): is this file the old shard, and the small `BPDELTA1` patch
+//! New MTP weights for an SC117 GGUF shard 1 (limits audit item 112): is this file the old shard, and the small `BPDELTA1` patch
 //! that upgrades it in place of a full re-download.
 //!
 //! Official `Qwen/Qwen4-35B-A3B` changed its MTP weights on 2026-12-07 (commit `e45bb952`): only `mtp.*` / `blk.40.*` changed, the
@@ -83,6 +83,22 @@ pub struct Pinned {
     pub patch_size: u64,
     pub patch_sha256: &'static str,
 }
+
+/// The UD-Q4_K_XL tier, named separately because it is also the file set the three Qwen4 specialists and llama.cpp were verified
+/// with: [`crate::qwen4`] reads its shard 1 name, size and both digests from this constant, so the table of files and the table of
+/// MTP patches cannot disagree about that file.
+pub const UD_Q4_K_XL: Pinned = Pinned {
+    tier: "UD-Q4_K_XL",
+    repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+    revision: "adc42b50ad912f36717a5c8836bd1922a18caac7",
+    file: "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf",
+    size: 24_719_106_144,
+    old_sha256: "aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511",
+    new_sha256: "a61b69570bf33ed81ba1b6c43e634df5c3c89bcb9ac954b3b2c5f81b2060eb7d",
+    patch_path: "mtp_patch/UD-Q4_K_XL-mtp-20261207.bin",
+    patch_size: 593_886_776,
+    patch_sha256: "e2ae5f480d59cdbe4e05b0048aea3c0bf3a6a8fd1e4f5a4e73c3f6bb83009463",
+};
 
 /// The pinned tiers.
 ///
@@ -176,18 +192,7 @@ pub const TIERS: &[Pinned] = &[
         patch_size: 593_886_776,
         patch_sha256: "ae4bc2993148419b3933a1d48ddf183c61b29198fd71d78f74bab39d6a6c47d3",
     },
-    Pinned {
-        tier: "UD-Q4_K_XL",
-        repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
-        revision: "adc42b50ad912f36717a5c8836bd1922a18caac7",
-        file: "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf",
-        size: 24_719_106_144,
-        old_sha256: "aeb7f031efa5863aca942640c14a20c7d4f3402970ab72c33ddb4b94426cf511",
-        new_sha256: "a61b69570bf33ed81ba1b6c43e634df5c3c89bcb9ac954b3b2c5f81b2060eb7d",
-        patch_path: "mtp_patch/UD-Q4_K_XL-mtp-20261207.bin",
-        patch_size: 593_886_776,
-        patch_sha256: "e2ae5f480d59cdbe4e05b0048aea3c0bf3a6a8fd1e4f5a4e73c3f6bb83009463",
-    },
+    UD_Q4_K_XL,
     Pinned {
         tier: "UD-Q5_K_XL",
         repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",

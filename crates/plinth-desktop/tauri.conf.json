@@ -40,6 +40,7 @@
     "createUpdaterArtifacts": true,
     "publisher": "SC117",
     "copyright": "Copyright 2026 SC117",
+    "homepage": "https://plinth.sc117.org/",
     "category": "Utility",
     "shortDescription": "Plinth: one-click local inference workspace",
     "longDescription": "Plinth finds your hardware, recommends a model, downloads and checks it, starts a local engine and gives every app one fixed local API address.",

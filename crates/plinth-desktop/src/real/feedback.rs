@@ -143,6 +143,9 @@ pub fn reveal(h: &AppHandle, path: &str) -> Result<(), String> {
 
 // ---- Info and links -------------------------------------------------------------------------------------------------
 
+/// The project's website. It is its own address, not a repository path: the site is live while the repository may not be.
+pub const SITE_URL: &str = "https://plinth.sc117.org/";
+
 /// The addresses the Help page offers. Without a repository the GitHub ones are empty strings (nothing to open).
 pub fn links(app: &App) -> Value {
     let web = web_base(app);
@@ -151,6 +154,7 @@ pub fn links(app: &App) -> Value {
     let hf_discussions = format!("https://huggingface.co/{hf}/discussions");
     match repo(app) {
         Some(repo) => json!({
+            "website": SITE_URL,
             "repo": format!("{web}/{repo}"),
             "bug": format!("{web}/{repo}/issues/new?template=bug.yml"),
             "feature": format!("{web}/{repo}/issues/new?template=feature.yml"),
@@ -158,7 +162,7 @@ pub fn links(app: &App) -> Value {
             "discussions": format!("{web}/{repo}/discussions"),
             "hf_discussions": hf_discussions,
         }),
-        None => json!({ "repo": "", "bug": "", "feature": "", "issues": "", "discussions": "", "hf_discussions": hf_discussions }),
+        None => json!({ "website": SITE_URL, "repo": "", "bug": "", "feature": "", "issues": "", "discussions": "", "hf_discussions": hf_discussions }),
     }
 }
 
