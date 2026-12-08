@@ -362,11 +362,18 @@ override it.
 `Some(File)` = override, `Some(Off)` = vision off). llama.cpp gets `--mmproj <file>`. Strata's GGUF route and PolyStrata hand
 the file to `strata-vision.exe` through the run config's `"vision"` section (`exe`, `mmproj`, `model`, `gpu: false`,
 `max_tokens: 300`, `threads`, all of them read by the control server's reader); `strata.exe` is then also given a bare
-`--vision` as its last argument, because the control server drops that flag unless the run config's `model_name` is the
-family build - so Plinth writes `qwen4-35b-a3b-ud-q4_k_xl` there and its own alias in `aliases` - while `strata-poly.exe` is
-given no image argument at all. A projector that is gone when the start is carried out refuses the start instead of a quiet
-text-only one (control 0.1.74.1 ends the whole start when the `vision` section names a file it cannot open). `Plan.steps`
-says for every start whether images are on (the reader runs on the CPU, no video memory) or why they are off. A Basalt pack is
+`--vision` as its last argument, because the control server drops that flag unless the run config has a usable section and the
+engine's own `--info --kv` line says `images=1` - so Plinth writes the family build (`qwen4-35b-a3b-ud-q4_k_xl`) as
+`model_name` and its own alias in `aliases` - while `strata-poly.exe` is given no image argument at all. A projector that is
+gone when the start is carried out refuses the start instead of a quiet text-only one (control 0.1.74.1 ends the whole start
+when the `vision` section names a file it cannot open). **Strata's native pack route** (engine 0.1.75 and newer, NVIDIA) needs
+none of that: the engine opens the pack's own picture file itself, `Qwen4-35B-A3B-Vision.strata`, and Plinth passes
+`--vision <its absolute path>` (`strata::native_args`). 0.1.74 accepts `--vision` and ignores it, so the plan keeps its old
+sentence there; on an AMD card the plan says why pictures stay off (upstream measured the reader pushing experts off an RX 7900
+XT); with the file missing the plan names it and the model's repository and starts without pictures - Plinth downloads no
+model files beside the model. Which engine does which is one table, `strata::caps_shim`, one function per capability, so no
+adapter compares a version itself. `Plan.steps` says for every start whether images are on (the reader runs on the CPU, no
+video memory) or why they are off. A Basalt pack is
 still converted without the vision tower (`--no-vision`), and its plan says so. Draft model and MTP
 (`LaunchOptions.draft_model`, `.mtp`) become `-md`, `-ngld 99`, `--spec-type draft-simple|draft-mtp`. The flags were
 checked to parse with llama-server b12971; they were not run with a real draft model.
@@ -732,7 +739,7 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
 * Events: `ProgressEvent` with the step label, the percentage and the tool's own last line.
 
 The stamp's inputs include the converter files and the control version. A Plinth-installed Strata
-Control (0.1.74.1, `make_profile.py` pinned) has other tool hashes than the prototype's 0.2.28, so
+Control (0.1.77, `make_profile.py` pinned) has other tool hashes than the prototype's 0.2.28, so
 the Strata folder has another fingerprint than an adopted one and is converted again. PolyStrata and
 Basalt fingerprints equal the adopted ones.
 
@@ -760,7 +767,7 @@ build `rollback` would return to.
 | Engine | Source | Update |
 |---|---|---|
 | llama.cpp | `ggml-org/llama.cpp` releases. `releases/latest` is a stable release (`v1.1.1`) whose only file is a pointer; its notes say `Nightly build: bNNNN` and that build's release carries the Windows zips. `--to` takes `bNNNN`, `NNNN` or a release tag. The files are those for the installed build's backend (CPU, Vulkan, CUDA 12/13 plus its runtime zip). | automatic |
-| Strata | `Niko1221/Strata` latest release, compared with the release the pin comes from (`v0.2.26`, from the URL in `assets.rs`) | check only |
+| Strata | `Niko1221/Strata` latest release, compared with the release the pin comes from (`v0.2.29`, from the URL in `assets.rs`) | check only |
 | PolyStrata | `simplexai-labs/PolyStrata` latest release, compared with `v0.2.20-poly.10-hotfix` | check only |
 | Basalt | `jesdga95/basalt` latest release, shown for information | manual import only |
 

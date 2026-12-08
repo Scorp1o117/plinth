@@ -103,8 +103,10 @@ pub fn tool_shas(control_dir: &Path, names: &[&str]) -> Result<Vec<(String, Stri
 /// the CPU (`"gpu": False`); `exe`, `mmproj` and `model` are read without a default by the control server
 /// (`Vision.reader_args`), and the optional `gpu`, `threads`, `max_tokens`, `min_tokens` become the reader's own arguments.
 ///
-/// A section whose files are not there ends the whole start on control 0.1.74.1 (there is no text-only fallback), so Plinth
-/// writes one only when both programs exist, at the plan, at the prepare and again at the launch.
+/// A section whose files are not there ends the whole start on control 0.1.74.1 and older (there is no text-only fallback), and
+/// Plinth refuses such a start itself whatever the control server would do
+/// ([`crate::strata::caps_shim::vision_section_fatal`] is the one place that answer lives), so it writes one only when both
+/// programs exist, at the plan, at the prepare and again at the launch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisionSection {
     /// `strata-vision.exe`, beside the engine's own executable.
@@ -137,16 +139,23 @@ impl VisionSection {
     }
 }
 
-/// The artifacts a start that reads pictures keeps: the projector and the reader program (`strata-vision.exe`).
+/// The artifacts a start that reads pictures keeps: the projector and the reader program (`strata-vision.exe`), or, for an engine
+/// that opens the file itself, the pack's picture file.
 pub const VISION_PROJECTOR: &str = "mmproj";
 pub const VISION_READER: &str = "vision_reader";
+/// The native pack route's picture file (`Qwen4-35B-A3B-Vision.strata`), pinned by the prepare and named on the command line as
+/// `--vision <file>` ([`crate::vision::VisionDecision::InEngine`]).
+pub const VISION_PACK: &str = "vision_pack";
 
-/// Holds a prepare to the pictures its plan was approved with. `pinned` is the plan's own projector when it pinned one: a file that
-/// cannot be used now refuses the start instead of quietly running text only (a run config whose vision section names a file the
-/// control server cannot open ends the start, and pictures are what the person approved). On success the two files are added to
-/// `artifacts` under [`VISION_PROJECTOR`] and [`VISION_READER`].
+/// Holds a prepare to the pictures its plan was approved with. `pinned` is the plan's own projector when it pinned one, and
+/// `fatal` says whether a run config whose `"vision"` section names a file the control server cannot open ends the whole start
+/// ([`crate::strata::caps_shim::vision_section_fatal`], so this file never compares an engine version): then a projector or reader
+/// that cannot be used now refuses the start instead of quietly running text only. On success the two files are added to
+/// `artifacts` under [`VISION_PROJECTOR`] and [`VISION_READER`]; an engine that opens the picture file itself pins it under
+/// [`VISION_PACK`] instead, since neither a reader nor a section exists there.
 pub fn check_vision_at_prepare(
     pinned: Option<&Path>,
+    fatal: bool,
     decision: &crate::vision::VisionDecision,
     artifacts: &mut BTreeMap<String, PathBuf>,
 ) -> Result<()> {
@@ -165,7 +174,17 @@ pub fn check_vision_at_prepare(
     };
     match decision {
         crate::vision::VisionDecision::On { projector, reader } => on(projector.clone(), reader.clone()),
-        crate::vision::VisionDecision::Off(why) => match pinned {
+        crate::vision::VisionDecision::InEngine { file, .. } => {
+            if !file.is_file() {
+                return Err(Error::Unsupported(format!(
+                    "The pack's picture file {} was there when the plan was made and is gone now. The start is refused instead of running text only, because you approved a start with pictures; put the file back next to the pack, or plan again with pictures off.",
+                    file.display()
+                )));
+            }
+            artifacts.insert(VISION_PACK.to_string(), file.clone());
+            Ok(())
+        }
+        crate::vision::VisionDecision::Off(why) => match pinned.filter(|_| fatal) {
             Some(file) => Err(Error::Unsupported(format!(
                 "The vision projector {} was there when the plan was made and cannot be used now ({why}). The start is refused instead of running text only: a run config whose vision section names a file the control server cannot open ends the start, and you approved a start with pictures.",
                 file.display()

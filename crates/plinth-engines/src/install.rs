@@ -49,7 +49,7 @@ pub enum Component {
 impl Component {
     pub fn id(self) -> &'static str {
         match self {
-            Component::StrataControl => "strata-control-0.1.74.1",
+            Component::StrataControl => "strata-control-0.1.77",
             Component::PolyControl => "polystrata-control-df2c3ff3",
             Component::PolyCuda => "cuda-13.0.96-cublas-13.1.0.3",
             Component::BasaltSource => "basalt-source-5772b8e8",
@@ -744,7 +744,7 @@ mod tests {
         // a PC installs exactly one of them.
         let engines: Vec<&Asset> = s.items.iter().filter(|i| i.name == "engine").flat_map(|i| i.assets.iter()).collect();
         assert_eq!(engines.len(), assets::STRATA_PACKAGES.len(), "every variant is offered");
-        assert_eq!(s.download_bytes(), 63_424_306 + 6_610 + assets::STRATA_ENGINE_CUDA13.size);
+        assert_eq!(s.download_bytes(), 63_651_130 + 6_610 + assets::STRATA_ENGINE_CUDA13.size);
         // the plan for a card asks only about that card's package
         let rdna3 = HardwareFacts {
             gpus: vec![crate::GpuFacts { name: "AMD Radeon RX 7900 XTX".into(), vendor: crate::GpuVendor::Amd, vram_total_mib: 24_576, vram_free_mib: None, compute_capability: None, driver_version: None }],

@@ -107,6 +107,38 @@ pub const NATIVE_TOKENIZER: [Pinned; 4] = [
     },
 ];
 
+/// The picture file of a native pack: `Qwen4-35B-A3B-Vision.strata`, a **companion** of the pack — it comes from the same
+/// repository, it is read by the engine itself (engine 0.1.75 and newer, `--vision <file>`, see
+/// [`crate::strata::caps_shim::native_vision`]), and the pack runs without it. It is not one of [`NATIVE_TOKENIZER`]: nothing hashes
+/// it into the pack's identity and nothing converts it, so a model with pictures off is the same model.
+///
+/// Size and SHA-256 are the file's own: Strata's table for it (`strata_control/qwen4_family.py`, `FILES["Qwen4-35B-A3B-Vision.strata"]`,
+/// control 0.1.77: 893,190,144 B) and the Hugging Face file at [`NATIVE_VISION_REVISION`].
+pub const NATIVE_VISION: Pinned = Pinned {
+    name: "Qwen4-35B-A3B-Vision.strata",
+    size: 893_190_144,
+    sha256: "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0",
+};
+
+/// The repository the pack's companion files come from ([`NATIVE_PACK`]), and its revision: the plan names them when a companion is
+/// missing, so a person knows where the file comes from (Plinth downloads nothing beside the model).
+pub const NATIVE_VISION_REPO: &str = "SC117/Qwen4-35B-A3B-abliterated-Strata";
+pub const NATIVE_VISION_REVISION: &str = "351f55eaa07218d7d43b9d68cfcc56e3bd1b7af8";
+
+/// The picture file of a native pack, when it is there: beside the pack (`<pack folder>/Qwen4-35B-A3B-Vision.strata`, where Strata's
+/// own setup puts it — `strata_control/pictures.py::_fetch_strata_vision` tries "the model's own folder" first), or among the files
+/// the model was given as companions. `None` is a complete pack without pictures, never a refusal: the engine reads no pictures
+/// without the file, and Plinth does not invent a download for a companion (it is not in a repository Plinth owns a pin for).
+pub fn native_vision(model: &ModelFiles) -> Option<std::path::PathBuf> {
+    let name = NATIVE_VISION.file_name();
+    if let Some(p) = model.companions.iter().find(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some(name)) {
+        return Some(p.clone());
+    }
+    let dir = model.first().parent()?;
+    let beside = dir.join(name);
+    beside.is_file().then_some(beside)
+}
+
 /// What the headers of the pinned GGUF files say (read from the files of SC117): 41 blocks (40 layers and one next-token layer) and a
 /// full-attention interval of 4. A stamp names these files by hash, so the answer to "can this Basalt build run them" can be given
 /// without a path; the plan reads the real header of the file it is given as well.
@@ -520,8 +552,9 @@ pub fn gguf_warnings(engine: &str, model: &ModelFiles) -> Vec<String> {
 /// The Qwen4 build this file set is, in the control server's own words, or `None` when its name does not say.
 ///
 /// The control server derives the build from the run config's `model_name` (`strata_control/qwen4_family.build_of_model_name`),
-/// and `serve/qwen4_kind.py` strips `--vision` - printing "this engine does not read images yet" - for any name that is not the
-/// family key of a build. Plinth writes this value as `model_name` and its alias into `aliases`.
+/// and `serve/qwen4_kind.py` drops `--vision` for a name it cannot place unless the run config has a usable `"vision"` section (see
+/// [`crate::strata::caps_shim::gguf_vision_needs_family_name`]). Plinth writes this value as `model_name` and its alias into
+/// `aliases`.
 ///
 /// The quant is part of the file's own name (`Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf`), and the control server
 /// knows three of them, the Unsloth builds. A file whose name names none of them gets no guess: its pictures stay off, with the
@@ -564,7 +597,7 @@ pub const PLE_TENSOR: &str = "per_layer_token_embd.weight";
 
 /// The GGUF file that holds the PLE table of a GGUF model: what the Strata GGUF route passes as `--ple-gguf`.
 ///
-/// What the pinned engine says (`strata.exe --help`, 0.1.74): `--ple-gguf PATH` is the n-gram/PLE shard, "the model's shard that
+/// What the pinned engine says (`strata.exe --help`, 0.1.77): `--ple-gguf PATH` is the n-gram/PLE shard, "the model's shard that
 /// holds per_layer_token_embd.weight", and without it the first layer's PLE is silently skipped, which changes every number. It
 /// takes a GGUF file by tensor name, not a second part by number, so a single file that holds the tensor is passed as it is, and
 /// of a multi-part set the part whose header lists the tensor is passed (the second part of the verified set). The converted

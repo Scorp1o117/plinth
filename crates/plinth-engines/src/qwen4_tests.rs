@@ -1214,11 +1214,16 @@ mod native_pack_approval {
     /// A library with a Strata build and a native pack (its PLE table and four tokenizer files next to it), and the tokenizer
     /// already converted and stamped so that `prepare` has nothing to run (this module needs no Python).
     fn fixture() -> Fx {
+        fixture_with("0.1.74")
+    }
+
+    /// [`fixture`] with a Strata build of `version` (the engine record a plan is made against).
+    fn fixture_with(version: &str) -> Fx {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let scratch = t.path().join("scratch");
         std::fs::create_dir_all(&scratch).unwrap();
-        let build = strata_build(&lib, &scratch);
+        let build = install(&lib, &scratch, EngineId::Strata, version, "strata-q4-lite.exe", &crate::strata::GGUF_TOOLS);
         let dir = t.path().join("model");
         std::fs::create_dir_all(dir.join("tokenizer")).unwrap();
         let pack = dir.join("m.strata");
@@ -1244,6 +1249,70 @@ mod native_pack_approval {
         resolved.input_identity.as_ref().unwrap().hashed.then_some(()).expect("the approval is of content");
         resolved.write_cap = Some(1 << 30);
         resolved
+    }
+
+    /// The run config of the launch this fixture's approved plan prepares: what the control server would read, and the prepared
+    /// start the report is written from.
+    fn run_config_of(fx: &Fx) -> (serde_json::Value, crate::types::Prepared) {
+        let prepared = fx.strata.prepare(&approve(fx), &NoProgress).unwrap();
+        let preset = fx.strata.presets().remove(0);
+        let spec = fx.strata.launch_spec(&prepared, &preset, &crate::hardware::HardwareFacts::default());
+        let file = spec.files.iter().find(|f| f.name == "strata-run.json").expect("the run config is in the launch");
+        (serde_json::from_str(&file.contents).unwrap(), prepared)
+    }
+
+    /// Pictures on a native pack: the plan's sentence, and the `--vision <absolute path>` line the engine reads. No GPU, no real
+    /// pack, and the picture file itself is a few bytes here: what is under test is who writes what, not the shard.
+    #[test]
+    fn the_picture_file_of_a_native_pack_reaches_the_argument_line_only_with_an_engine_that_reads_it() {
+        let args_of = |cfg: &serde_json::Value| -> Vec<String> { cfg["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect() };
+
+        // engine 0.1.74 (what Plinth pinned before this): today's sentence, and no flag even with the file beside the pack
+        let old = fixture_with("0.1.74");
+        let companion = old.model.first().parent().unwrap().join(crate::qwen4::NATIVE_VISION.file_name());
+        std::fs::write(&companion, b"a picture shard").unwrap();
+        let plan = old.strata.plan(&old.model, &LaunchOptions::default()).unwrap();
+        let sentence = plan.steps.iter().find(|s| s.starts_with("Images are off:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(sentence.contains("0.1.74") && sentence.contains("accepts --vision and ignores it"), "{sentence}");
+        let (cfg, _) = run_config_of(&old);
+        assert!(!args_of(&cfg).iter().any(|a| a == "--vision"), "{:?}", args_of(&cfg));
+
+        // engine 0.1.77 on a CUDA build: the plan says the engine reads it itself, and the run config names the absolute path
+        let new = fixture_with("0.1.77");
+        let companion = new.model.first().parent().unwrap().join(crate::qwen4::NATIVE_VISION.file_name());
+        std::fs::write(&companion, b"a picture shard").unwrap();
+        let plan = new.strata.plan(&new.model, &LaunchOptions::default()).unwrap();
+        let sentence = plan.steps.iter().find(|s| s.starts_with("Images are on:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(
+            sentence.contains("engine 0.1.77") && sentence.contains("reads the pack's picture file") && sentence.contains(crate::qwen4::NATIVE_VISION.file_name()),
+            "{sentence}"
+        );
+        let (cfg, prepared) = run_config_of(&new);
+        let args = args_of(&cfg);
+        let at = args.iter().position(|a| a == "--vision").unwrap_or_else(|| panic!("no --vision in {args:?}"));
+        assert_eq!(args[at + 1], companion.to_string_lossy(), "the engine is given the file itself, not a bare switch: {args:?}");
+        assert!(std::path::Path::new(&args[at + 1]).is_absolute(), "{args:?}");
+        assert_eq!(args.iter().filter(|a| *a == "--vision").count(), 1, "{args:?}");
+        // the native route has no reader program and no "vision" section: the engine reads the shard
+        assert!(cfg.get("vision").is_none(), "{cfg}");
+        assert_eq!(cfg["model_name"], "m", "the native route needs no family build name: {cfg}");
+        assert!(
+            new.strata
+                .launch_notes(&prepared, &crate::hardware::HardwareFacts::default())
+                .iter()
+                .any(|n| n.contains("Images are on") && n.contains(crate::qwen4::NATIVE_VISION.file_name())),
+            "the report says the engine reads it"
+        );
+
+        // the file removed between the plan and the prepare: the start still prepares, and it is text-only (the picture file is a
+        // companion, not part of the pack's approved identity, so losing it never refuses a start - the pack is complete without it)
+        std::fs::remove_file(&companion).unwrap();
+        let prepared = new.strata.prepare(&approve(&new), &NoProgress).unwrap();
+        assert!(!prepared.artifacts.contains_key(crate::control::VISION_PACK), "nothing to pin, so no picture file is named");
+        let spec = new.strata.launch_spec(&prepared, &new.strata.presets().remove(0), &crate::hardware::HardwareFacts::default());
+        let file = spec.files.iter().find(|f| f.name == "strata-run.json").unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+        assert!(!args_of(&cfg).iter().any(|a| a == "--vision"), "{:?}", args_of(&cfg));
     }
 
     /// Replaces the pack or the PLE table, leaving the four tokenizer files as they were.
