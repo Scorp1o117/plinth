@@ -390,6 +390,9 @@ function advancedCard() {
   </section>`;
 }
 
+/* The page is two columns that each pack their own cards (desktop.css: .settings-cols). In one flat grid every row was as
+   tall as its tallest card, so a short card carried a hole under its content and the right column ended early; the engine
+   updates card still carries `span-all` for the grid it used to sit in, which has no effect inside a column. */
 export function render() {
   el().innerHTML = `
   <div class="page-head">
@@ -397,7 +400,11 @@ export function render() {
     <p class="t-meta">${t('settings.updates_startup_network_disk_cleanup')}</p>
   </div>
   ${legacyBanner()}
-  <div class="grid g-2">${updateCard()}${startupCard()}${cliCard()}${engUpdCard()}${engineCard()}${cacheCard()}${diagCard()}${networkCard()}<div class="stack">${autoLoadCard()}${snippetCard()}</div>${advancedCard().replace('<section class="card"', '<section class="card span-all"')}</div>`;
+  <div class="grid g-2 settings-cols">
+    <div class="stack" id="settings-col-a">${updateCard()}${cliCard()}${snippetCard()}${engUpdCard()}${engineCard()}${cacheCard()}</div>
+    <div class="stack" id="settings-col-b">${startupCard()}${networkCard()}${autoLoadCard()}${diagCard()}</div>
+    ${advancedCard().replace('<section class="card"', '<section class="card span-all"')}
+  </div>`;
   applyVars(el());
   if (!H.auto && !H.autoAsked) { H.autoAsked = true; loadAuto(); }
   if (S.remote?.enabled && T.fw === undefined) loadFw();

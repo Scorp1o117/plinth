@@ -198,6 +198,17 @@ details:not([open]) > :not(summary) { display: none; }
    validation jump) stops above the bar instead of behind it. Same height as the bar, from the tokens the bar is built with. */
 main { scroll-padding-bottom: calc(var(--layout-control-h) + 2 * var(--space-12) + var(--layout-hairline)); }
 .legacy { border-color: var(--color-ink); }
+/* ---- settings: two columns, each packing its own cards ----
+   The page was one flat grid, so every row was as tall as its tallest card and the short ones filled the difference: the
+   108px command-line card sat alone in a row with an empty half beside it, the 177px cache card was drawn at 448px beside
+   the engine card, the 266px diagnostics card at 1234px beside the network card, and at the bottom the right column ended
+   634px above the left one. Each column is a stack of its own now (updates, command line, chat-app settings, engines and
+   cache; start-up and tray, network, auto-load, diagnostics), so a card keeps the height its own content needs and the two
+   columns are balanced by which cards they hold, not by stretching. The last card of each column takes the room left over
+   (`.grid > .stack > .card:last-child`), so both columns end on the same line, and the advanced card keeps the full width
+   under both. Below 1100px there is not enough room for two readable columns and they become one. */
+.settings-cols > .stack { min-width: 0; }
+@media (max-width: 1100px) { .settings-cols { grid-template-columns: minmax(0, 1fr); } }
 .cache-list .mono { overflow-wrap: anywhere; }
 #update-chip { text-decoration: none; }
 
