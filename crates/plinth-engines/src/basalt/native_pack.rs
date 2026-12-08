@@ -202,8 +202,9 @@ pub fn installed_model(lib: &Library) -> Option<PathBuf> {
 
 /// Whether the GGUF the user selected is proven by content to be the SC117 abliterated file set the native pack holds: its first part's
 /// SHA-256 is the pinned shard of one of the eleven tiers of [`crate::mtp::TIERS`] (before or after the official MTP re-upload), it has the
-/// sizes of that tier's split, and every part Plinth pins a digest for is the published file (see [`crate::qwen4::is_sc117_set`]). Only
-/// then may an offer say it is the same model in another format; sizes alone, another content or another model are not that proof.
+/// sizes of that tier's split, and every part the tier pins is the published file - shard 2 by content for the 9 UD tiers, and the split's
+/// shape only for the 2 GSQ tiers, which publish shard 1 only (see [`crate::qwen4::is_sc117_set`]). Only then may an offer say it is the
+/// same model in another format; sizes alone, another content or another model are not that proof.
 pub fn selected_is_sc117(lib: &Library, model: &ModelFiles) -> bool {
     crate::qwen4::is_sc117_set(lib, model)
 }

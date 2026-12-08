@@ -69,6 +69,8 @@ fn fx() -> Fx {
         size: src.len() as u64,
         old_sha256: leak(sha(&src)),
         new_sha256: leak(sha(&dst)),
+        // the fixture is a one-part split of its own: there is no published shard 2 for it
+        shard2: None,
         patch_path: "mtp_patch/UD-Q4_K_XL-mtp-20261207.bin",
         patch_size: patch.len() as u64,
         patch_sha256: leak(sha(&patch)),
@@ -183,6 +185,11 @@ fn the_pinned_table_is_well_formed() {
         assert!(t.patch_size < t.size, "{}: the patch is smaller than the shard it upgrades", t.tier);
         assert!(t.patch_path.starts_with("mtp_patch/"), "{}: patches live under mtp_patch/", t.tier);
         assert!(t.file.ends_with("-00001-of-00002.gguf"), "{}: the tier's shard 1 of a two-part split", t.tier);
+        if let Some(p2) = t.shard2 {
+            assert_eq!(p2.file, t.file.replace("-00001-of-", "-00002-of-"), "{}: shard 2 is the next part of the same file name", t.tier);
+            assert!(is_hex(p2.sha256) && p2.size > 0, "{}: shard 2 has a real size and a 64 lower-case hex SHA-256", t.tier);
+            assert!(p2.sha256 != t.old_sha256 && p2.sha256 != t.new_sha256, "{}: shard 2 is another file than shard 1", t.tier);
+        }
         assert!(t.repo.starts_with("SC117/Qwen4-35B-A3B-abliterated-"), "{}: the pinned repositories", t.tier);
         let name = std::path::Path::new(t.file).file_name().and_then(|n| n.to_str()).unwrap_or(t.file).to_ascii_lowercase();
         assert!(!names.contains(&name), "{}: every tier's shard 1 file name is unique", t.file);
@@ -247,6 +254,40 @@ fn the_recorded_digest_decides_between_old_new_and_not_ours() {
     std::fs::write(&other, &f.src).unwrap();
     let c = check_in(f.tiers, &f.lib, &other).unwrap();
     assert_eq!((c.state, c.tier.is_none(), c.candidate.is_none()), (State::NotOurs, true, true));
+}
+
+#[test]
+fn every_ud_tier_pins_its_second_part_and_the_gsq_tiers_do_not() {
+    // The owner's check of the two repositories at the pinned revisions (tree API and SHA256SUMS.txt, where lfs.oid is the SHA-256 of the
+    // bytes): shard 2 of every UD tier, its size and digest. Six tiers share one 11.52 GB file; Q5, Q6 and Q8 have their own.
+    let expected: &[(&str, u64, &str)] = &[
+        ("UD-IQ2_XS", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+        ("UD-IQ4_XS", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+        ("UD-Q2_K_XL", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+        ("UD-Q3_K_XL", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+        ("UD-Q4_K_M", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+        ("UD-Q4_K_XL", 11_520_258_240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+        ("UD-Q5_K_XL", 15_360_344_256, "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"),
+        ("UD-Q6_K_XL", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
+        ("UD-Q8_K_XL", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
+    ];
+    for (label, size, sha) in expected {
+        let t = tier(label).unwrap_or_else(|| panic!("{label} is a pinned tier"));
+        let p2 = t.shard2.unwrap_or_else(|| panic!("{label} publishes shard 2"));
+        assert_eq!((p2.size, p2.sha256), (*size, *sha), "{label}: the published second part");
+        assert_eq!(p2.file, t.file.replace("-00001-of-", "-00002-of-"), "{label}: same folder and prefix, the second part number");
+    }
+    // every UD tier is in that list and no other tier pins a second part; the GSQ repository publishes shard 1 only (its README's sentence
+    // about the Unsloth 11.52 GB file is about another repository's file, never verified byte for byte)
+    let ud: Vec<&str> = TIERS.iter().filter(|t| t.repo.ends_with("-UD-GGUF")).map(|t| t.tier).collect();
+    assert_eq!(ud.len(), 9, "9 tiers of the UD repository");
+    for label in &ud {
+        assert!(expected.iter().any(|(l, _, _)| l == label), "{label} is missing from the published list");
+    }
+    for label in ["IQ2_S", "IQ3_XXS"] {
+        assert!(tier(label).unwrap().shard2.is_none(), "{label}: the GSQ repository publishes no shard 2");
+    }
+    assert_eq!(TIERS.iter().filter(|t| t.shard2.is_some()).count(), 9, "shard 2 is pinned for the 9 UD tiers and no others");
 }
 
 #[test]

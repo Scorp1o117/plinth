@@ -220,8 +220,8 @@ fn an_mtp_upgrade_keeps_the_verified_model_recognised() {
 fn the_sc117_proof_is_by_content_for_every_pinned_tier_not_only_the_measured_one() {
     let t = tempfile::tempdir().unwrap();
     let lib = Library::new(t.path().join("lib"));
-    // one UD tier and one GSQ tier: part 1 at the tier's size, part 2 at the published size where Plinth pins one (the measured set)
-    // and at an arbitrary size elsewhere, because the MTP table pins part 1 of every tier and the second part of the measured one only.
+    // one UD tier and one GSQ tier: part 1 at the tier's size, part 2 at the published size where the tier pins one (every UD tier does)
+    // and at an arbitrary size for a GSQ tier, which publishes shard 1 only.
     for (tag, label, part2) in [("ud", "UD-Q4_K_XL", GGUF_SHARDS[1].size), ("gsq", "IQ2_S", 1 << 20)] {
         let tier = crate::mtp::tier(label).unwrap_or_else(|| panic!("{label} is a pinned tier"));
         let dir = t.path().join(tag);
@@ -235,9 +235,10 @@ fn the_sc117_proof_is_by_content_for_every_pinned_tier_not_only_the_measured_one
         // the sizes alone are no proof: nothing is known about the content yet
         assert!(qwen4::sc117_tier(&lib, &m).is_none(), "{label}");
         assert!(!qwen4::is_sc117_set(&lib, &m), "{label}");
-        // the measured set also pins its second part; the other tiers have no published digest for it
-        if tier.new_sha256.eq_ignore_ascii_case(GGUF_SHARDS[0].sha256) {
-            model_digest::record(&lib, &p2, GGUF_SHARDS[1].sha256, Origin::Download).unwrap();
+        // a tier that pins shard 2 needs its published content too; the GSQ tiers pin shard 1 only
+        if let Some(pin) = tier.shard2 {
+            assert_eq!(pin.size, part2, "{label}: the fixture has the published second part's size");
+            model_digest::record(&lib, &p2, pin.sha256, Origin::Download).unwrap();
         }
         // the old shard's digest: SC117's abliterated file set, in this tier, before the official MTP re-upload
         model_digest::record(&lib, &p1, tier.old_sha256, Origin::Download).unwrap();
@@ -282,12 +283,66 @@ fn the_file_table_and_the_mtp_table_name_the_same_shard_1() {
     assert!(qwen4::accepted_hashes(2).is_empty());
     assert_eq!(qwen4::accepted_hash(0, &tier.old_sha256.to_ascii_uppercase()), Some(tier.old_sha256));
     assert_eq!(qwen4::accepted_hash(0, "00"), None);
+    // the two tables name the same second part, and the number is written once: GGUF_SHARDS reads it from the tier
+    let part2 = tier.shard2.expect("the measured tier publishes shard 2");
+    assert_eq!(qwen4::GGUF_SHARDS[1].name, part2.file);
+    assert_eq!(qwen4::GGUF_SHARDS[1].size, part2.size);
+    assert_eq!(qwen4::GGUF_SHARDS[1].sha256, part2.sha256, "the table of files names the published second part");
     // the model-less identities of a pack exist for both variants
     let variants = qwen4::gguf_source_variants();
     assert_eq!(variants.len(), 2);
     assert_eq!(variants[0][0].sha256, tier.new_sha256);
     assert_eq!(variants[1][0].sha256, tier.old_sha256);
     assert_eq!(variants[0][1].sha256, variants[1][1].sha256);
+}
+
+#[test]
+fn a_second_part_of_another_content_or_a_missing_one_is_not_the_sc117_set() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    // UD-Q5_K_XL publishes its own second part (15.36 GB, not the shared 11.52 GB file), so a set of it is proven end to end
+    let tier = crate::mtp::tier("UD-Q5_K_XL").expect("a pinned tier");
+    let part2 = tier.shard2.expect("UD-Q5_K_XL publishes shard 2");
+    let dir = t.path().join("q5");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p1 = dir.join("q5-00001-of-00002.gguf");
+    sparse_file(&p1, tier.size);
+    let p2 = dir.join("q5-00002-of-00002.gguf");
+    sparse_file(&p2, part2.size);
+    let mut m = model_of(vec![p1.clone(), p2.clone()]);
+    m.facts.architecture = Some(qwen4::ARCH.into());
+    model_digest::record(&lib, &p1, tier.old_sha256, Origin::Download).unwrap();
+    // shard 1 is proven, but the pinned shard 2 has no digest yet: the set is not
+    assert!(qwen4::sc117_tier(&lib, &m).is_some(), "shard 1 names the tier");
+    assert!(!qwen4::is_sc117_set(&lib, &m), "a pinned second part whose content is unknown is no proof");
+    // the published second part: the set is SC117's
+    model_digest::record(&lib, &p2, part2.sha256, Origin::Download).unwrap();
+    assert!(qwen4::is_sc117_set(&lib, &m));
+    assert!(crate::basalt::native_pack::selected_is_sc117(&lib, &m));
+    // the same size and another content in shard 2: not SC117's
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).open(&p2).unwrap();
+        f.write_all(&[0x7f]).unwrap();
+    }
+    assert_eq!(std::fs::metadata(&p2).unwrap().len(), part2.size, "the size did not change");
+    model_digest::record(&lib, &p2, &format!("{:064x}", 0xbad_u64), Origin::Import).unwrap();
+    assert!(!qwen4::is_sc117_set(&lib, &m), "another content in shard 2 is not the published file");
+    // and a set without its second part is not the two-part file set, whatever shard 1 is
+    let single = model_of(vec![p1.clone()]);
+    assert!(!qwen4::is_sc117_set(&lib, &single), "shard 1 alone is not the file set");
+    // a GSQ tier publishes shard 1 only: its set is proven by shard 1's content and the split's shape
+    let gsq = crate::mtp::tier("IQ3_XXS").expect("a pinned tier");
+    assert!(gsq.shard2.is_none());
+    let gdir = t.path().join("gsq");
+    std::fs::create_dir_all(&gdir).unwrap();
+    let g1 = gdir.join("iq3-00001-of-00002.gguf");
+    sparse_file(&g1, gsq.size);
+    let g2 = gdir.join("iq3-00002-of-00002.gguf");
+    sparse_file(&g2, 1 << 20);
+    let gm = model_of(vec![g1.clone(), g2]);
+    model_digest::record(&lib, &g1, gsq.new_sha256, Origin::Download).unwrap();
+    assert!(qwen4::is_sc117_set(&lib, &gm), "a GSQ tier is proven by its shard 1 and the split's shape");
 }
 
 #[test]
