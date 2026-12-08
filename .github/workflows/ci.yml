@@ -47,5 +47,16 @@ jobs:
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@v2
 
+      # A few tokenizer and conversion unit tests run a real Python. They look for it through
+      # PLINTH_TEST_PYTHON first, and the interpreter on a Windows runner is only reachable through
+      # the absolute path setup-python writes; a bare `python` is not a file this process can resolve.
+      - name: Set up Python for the tokenizer conversion tests
+        id: python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Unit tests of plinth-runtime, plinth-engines and plinth-cli
+        env:
+          PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-runtime -p plinth-engines -p plinth-cli --lib
