@@ -1223,8 +1223,7 @@ impl EngineAdapter for BasaltAdapter {
         if native_pack::is_model(&self.library, model) {
             let pack = model.first().to_path_buf();
             let build = self.pick_build(opts)?;
-            let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
-            warnings.extend(crate::vision::ignored_warning("Basalt", model.first(), opts.mmproj.as_ref()));
+            let warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
             let steps = vec![
                 format!(
                     "Run {} as it is (the published SHA-256 is checked; no conversion, and no GGUF file is read).",
@@ -1266,7 +1265,15 @@ impl EngineAdapter for BasaltAdapter {
         warnings.extend(model_warnings);
         warnings.extend(qwen4::content_warnings(&self.library, "Basalt", model));
         warnings.extend(other_build);
-        warnings.extend(crate::vision::ignored_warning("Basalt", model.first(), opts.mmproj.as_ref()));
+        // The pack is converted without the vision tower (`--no-vision` in `prep_flags_for`), so a projector next to these GGUF files has
+        // nothing to go into yet. That is said plainly instead of dropped in silence; it is the pack that has no tower, not the engine
+        // that cannot read pictures (Basalt reads images from the pack's own section, once one is converted with it).
+        if crate::vision::resolve(model.first(), opts.mmproj.as_ref()).is_on() {
+            warnings.push(
+                "The Basalt pack is converted without the vision tower (--no-vision), so this model runs text only on Basalt: the vision projector next to it is not used by this pack."
+                    .into(),
+            );
+        }
         let mut extra = 0;
         let mut derived_plan = None;
         // a pack stamped under an older verify rule is kept and checked again: its body is not converted again

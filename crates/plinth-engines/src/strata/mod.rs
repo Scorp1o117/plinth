@@ -381,8 +381,10 @@ pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device: usize, t: &
     a
 }
 
-/// `device` as for [`native_args`]. `t` as there.
-pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Path, ctx: u32, device: usize, t: &control::EngineTuning) -> Vec<String> {
+/// `device` as for [`native_args`]. `t` as there. `vision` appends the bare `--vision` - the flag the control server adds when the
+/// run config has a picture reader - and it is appended **last** on purpose: the control server removes it with a walker that eats
+/// the following token when it does not start with `--` (`serve/qwen4_kind.py::_without`), so nothing may follow it.
+pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Path, ctx: u32, device: usize, t: &control::EngineTuning, vision: bool) -> Vec<String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut a: Vec<String> = vec![
         "--pack".into(),
@@ -423,7 +425,33 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Pat
         ]
         .map(String::from),
     );
+    if vision {
+        // a bare flag, last (see the doc comment)
+        a.push("--vision".into());
+    }
     a
+}
+
+/// What this start does with the model's pictures, from the one pairing Plinth made ([`crate::vision::resolve`]). The GGUF route
+/// hands the projector to `strata-vision.exe` through the run config's `"vision"` section, and the control server keeps the bare
+/// `--vision` only when the run config's `model_name` is the family key of the build (else it strips the flag); engine 0.1.74's
+/// native route accepts `--vision` and ignores it.
+pub(crate) fn vision_decision(build: &InstalledBuild, model: &ModelFiles, pairing: &crate::vision::Vision) -> crate::vision::VisionDecision {
+    if qwen4::is_strata_native(model.first()) {
+        return crate::vision::VisionDecision::Off(
+            "this route's engine (0.1.74) accepts --vision and ignores it, so it reads no pictures; the GGUF route (strata.exe) reads them through strata-vision.exe".into(),
+        );
+    }
+    crate::vision::reader_decision(pairing, crate::vision::reader_exe(&build.bin_dir), qwen4::gguf_family_model_name(model), true)
+}
+
+/// The picture reader's two files, when this start reads images and both are still there. The prepare refuses a start whose
+/// projector or reader is gone (a run config that names a file the control server cannot open ends the start); this is the second
+/// look, taken in `launch_spec`, for a file removed in between.
+fn vision_files(prepared: &Prepared) -> Option<(PathBuf, PathBuf)> {
+    let projector = prepared.artifacts.get(control::VISION_PROJECTOR)?.clone();
+    let reader = prepared.artifacts.get(control::VISION_READER)?.clone();
+    (projector.is_file() && reader.is_file()).then_some((projector, reader))
 }
 
 /// What `engine-component.json` and the files of an engine folder say.
@@ -597,6 +625,12 @@ impl EngineAdapter for StrataAdapter {
         control::presets()
     }
 
+    /// Pictures reach this engine through the control server's `"vision"` section and the reader beside it (see
+    /// [`vision_decision`]); the plan states what a start does with them.
+    fn supports_vision(&self) -> bool {
+        true
+    }
+
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
         let route = if qwen4::is_strata_native(model.first()) { Route::Native } else { Route::Gguf };
         let model_warnings = match route {
@@ -616,7 +650,10 @@ impl EngineAdapter for StrataAdapter {
         if route == Route::Gguf {
             warnings.extend(qwen4::content_warnings(&self.library, "Strata", model));
         }
-        warnings.extend(crate::vision::ignored_warning("Strata", model.first(), opts.mmproj.as_ref()));
+        // the one pairing of this plan: the sentence below and the launch are built from it, and it is pinned in the plan's
+        // options so that a second resolution cannot pick another file
+        let pairing = crate::vision::resolve(model.first(), opts.mmproj.as_ref());
+        warnings.extend(pairing.warnings.iter().cloned());
         warnings.extend(other_build);
         // a tuning field this route's engine has no option for is said, never silently dropped
         if let Some(w) = opts.tuning.ignored_warning(EngineId::Strata, route == Route::Native) {
@@ -657,13 +694,26 @@ impl EngineAdapter for StrataAdapter {
             }
         }
         steps.push(format!("Start Strata engine {} through its control server.", build.build.version));
+        // what this start does with the model's pictures: the GGUF route reads them through `strata-vision.exe` (the run config's
+        // "vision" section, on the CPU), the native route has no picture path in engine 0.1.74
+        let vision = vision_decision(&build, model, &pairing);
+        steps.push(vision.sentence());
+        // the plan's projector becomes an explicit choice: the prepare and the launch use the very file this plan showed, and a
+        // file that disappeared in between is a refusal, not a silent start without pictures
+        let mut plan_options = opts.clone();
+        if route == Route::Gguf {
+            plan_options.mmproj = Some(match pairing.file.clone() {
+                Some(file) => MmprojChoice::File(file),
+                None => MmprojChoice::Off,
+            });
+        }
         // the files the plan was made for: the GGUF files by their digests, and for a native pack its pack, its PLE table and its
         // four tokenizer files by content, so that both routes are held to what the user approved
         let input_identity = Some(match route {
             Route::Gguf => qwen4::input_identity(&self.library, model),
             Route::Native => qwen4::native_input_identity(&self.library, model)?,
         });
-        Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
+        Ok(PrepPlan { engine: EngineId::Strata, model: model.clone(), options: plan_options, build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
     }
 
     fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {
@@ -767,6 +817,15 @@ impl EngineAdapter for StrataAdapter {
                 }
             }
         };
+        // pictures: the plan pinned the projector it showed (an explicit file, or "off"). If that file cannot be used now, or the
+        // reader is gone, the start is refused instead of quietly running text only (see `control::check_vision_at_prepare`).
+        let pairing = crate::vision::resolve(plan.model.first(), plan.options.mmproj.as_ref());
+        let decision = vision_decision(&plan.build, &plan.model, &pairing);
+        let pinned = match &plan.options.mmproj {
+            Some(MmprojChoice::File(p)) if !qwen4::is_strata_native(plan.model.first()) => Some(p.as_path()),
+            _ => None,
+        };
+        control::check_vision_at_prepare(pinned, &decision, &mut artifacts)?;
         let port = free_port().map_err(|e| Error::Io { path: PathBuf::from("127.0.0.1"), source: e })?;
         Ok(Prepared { engine: EngineId::Strata, model: plan.model.clone(), options: plan.options.clone(), build: plan.build.clone(), port, fingerprint, artifacts })
     }
@@ -785,6 +844,8 @@ impl EngineAdapter for StrataAdapter {
                 args: native_args(&prepared.model.shards[0], &ple_of(prepared), ctx, device, &t),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
+                family_model_name: None,
+                vision: None,
                 arch: "qwen4exp_q4_lite",
                 lib_dirs: vec![engine_dir],
                 log_name: "strata.log",
@@ -792,11 +853,16 @@ impl EngineAdapter for StrataAdapter {
             }
         } else {
             let gguf_exe = prepared.build.components.get("gguf_exe").cloned().unwrap_or_else(|| prepared.build.bin_dir.join("strata.exe"));
+            // the reader's `model` is the trunk the engine reads as its text model, as Strata's setup writes it; the section itself is
+            // dropped when either of its files is gone (see `VisionSection::of_prepared`)
+            let section = control::VisionSection::of_prepared(prepared, prepared.artifacts["trunk"].clone());
             ControlConfig {
                 exe: gguf_exe,
-                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device, &t),
+                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device, &t, section.is_some()),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
+                family_model_name: section.as_ref().and(qwen4::gguf_family_model_name(&prepared.model)),
+                vision: section,
                 arch: "qwen4exp_q4_lite",
                 lib_dirs: vec![engine_dir],
                 log_name: "strata.log",
@@ -804,6 +870,20 @@ impl EngineAdapter for StrataAdapter {
             }
         };
         control::control_spec(EngineId::Strata, &env, &cfg, prepared.port, alias)
+    }
+
+    fn launch_notes(&self, prepared: &Prepared, _hw: &HardwareFacts) -> Vec<String> {
+        if !prepared.artifacts.contains_key(control::VISION_PROJECTOR) {
+            return Vec::new();
+        }
+        match vision_files(prepared) {
+            Some((projector, reader)) => vec![format!(
+                "Images are on: {} reads the vision projector {} on the CPU, so it takes no video memory; the first picture of a conversation takes a moment longer than a text-only turn.",
+                reader.file_name().and_then(|n| n.to_str()).unwrap_or("the picture reader"),
+                projector.display()
+            )],
+            None => vec!["Images are off for this start: the vision projector or the picture reader was removed between the plan and the launch, and a run config that names a file Strata cannot open ends the whole start. Load it again to run with pictures.".into()],
+        }
     }
 }
 
@@ -860,14 +940,14 @@ mod tests {
         assert_eq!(hw.primary_gpu().map(|g| g.name.as_str()), Some("big"));
         let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, device, &verified()).join(" ");
         assert!(n.contains("--device 1 "), "{n}");
-        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, device, &verified()).join(" ");
+        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, device, &verified(), false).join(" ");
         assert!(g.contains("--gpu 1 "), "{g}");
         assert!(!n.contains("--device 0") && !g.contains("--gpu 0"));
     }
 
     #[test]
     fn gguf_arguments_are_the_verified_ones() {
-        let a = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified());
+        let a = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), false);
         let j = a.join(" ");
         assert!(j.contains("--gpu 0 --kv int8"), "{j}");
         assert!(j.starts_with("--pack pk --native t.gguf --native-dense-gguf t.gguf --ple-gguf s2.gguf --expert-profile prof.bin --expert-cache auto --spec 2 --max-context 1024"), "{j}");
@@ -885,7 +965,7 @@ mod tests {
         t.prefill = 512;
         t.conversation_cache_mib = 4096;
         t.kv = "fp16";
-        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 2048, 0, &t).join(" ");
+        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 2048, 0, &t, false).join(" ");
         for want in ["--kv fp16", "--vram-reserve-mib 512", "--ram-keep-gib 3", "--pool-workers 2", "--prefill 512", "--conversation-cache-mib 4096"] {
             assert!(j.contains(want), "{want} missing: {j}");
         }
@@ -928,5 +1008,165 @@ mod tests {
         assert!(a.recommend_build(&HardwareFacts::default()).is_none());
         assert!(a.installed().is_empty());
         assert!(a.discover_existing().is_empty());
+    }
+
+    // ---- pictures: the reader in the run config, the bare --vision, and what the plan says -----------------------------
+
+    /// A two-part Qwen4 GGUF set whose file name says which build it is (the control server keeps pictures only for a name it
+    /// knows). Tiny GGUF headers: no engine reads them.
+    fn qwen4_set(dir: &Path, tag: &str) -> ModelFiles {
+        let p1 = crate::qwen4_tests::gguf_with(dir, &format!("Qwen4-35B-A3B-{tag}-00001-of-00002.gguf"), &[], 1);
+        crate::qwen4_tests::gguf_with(dir, &format!("Qwen4-35B-A3B-{tag}-00002-of-00002.gguf"), &[qwen4::PLE_TENSOR], 1);
+        ModelFiles::from_gguf(&p1).unwrap()
+    }
+
+    fn projector_next_to(dir: &Path) -> PathBuf {
+        let p = dir.join("mmproj-F16.gguf");
+        std::fs::write(&p, crate::gguf::testutil::Builder::new().str("general.architecture", "clip").tensor("t").build()).unwrap();
+        p
+    }
+
+    /// The fake Strata build of `qwen4_tests`, with the picture reader beside its executables.
+    fn engine_with_reader(lib: &Library, scratch: &Path) -> InstalledBuild {
+        let build = crate::qwen4_tests::strata_build(lib, scratch);
+        std::fs::write(build.bin_dir.join(crate::vision::READER_EXE), b"reader").unwrap();
+        build
+    }
+
+    fn run_config(spec: &LaunchSpec) -> serde_json::Value {
+        let f = spec.files.iter().find(|f| f.name == "strata-run.json").expect("the run config is in the launch");
+        serde_json::from_str(&f.contents).unwrap()
+    }
+
+    fn args_of(cfg: &serde_json::Value) -> Vec<String> {
+        cfg["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn the_vision_flag_is_bare_last_and_not_there_without_pictures() {
+        let plain = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), false);
+        assert!(!plain.iter().any(|a| a == "--vision"), "{plain:?}");
+        let on = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), true);
+        // the whole line is the one without pictures plus the bare flag at the very end: nothing else moved, and nothing follows it
+        // (the control server's own removal of `--vision` eats the next token when it does not start with `--`)
+        assert_eq!(on, [plain.clone(), vec!["--vision".to_string()]].concat());
+        assert_eq!(on.iter().filter(|a| *a == "--vision").count(), 1, "a bare flag, never a value: {on:?}");
+        assert_eq!(on.last().map(String::as_str), Some("--vision"));
+    }
+
+    #[test]
+    fn the_plan_says_whether_pictures_are_on_and_who_reads_the_projector() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        engine_with_reader(&lib, t.path());
+        let a = StrataAdapter::new(lib.clone());
+        let dir = t.path().join("model");
+        let m = qwen4_set(&dir, "UD-Q4_K_XL");
+
+        // no projector: pictures are off, and the plan says what is missing
+        let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
+        let off = plan.steps.iter().find(|s| s.starts_with("Images are off:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(off.contains("no vision projector"), "{off}");
+        assert_eq!(plan.options.mmproj, Some(MmprojChoice::Off), "the plan pins \"no pictures\" as a decision");
+
+        // one next to the model: on, read on the CPU by the reader in the engine folder
+        let proj = projector_next_to(&dir);
+        let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
+        let on = plan.steps.iter().find(|s| s.starts_with("Images are on:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(on.contains(crate::vision::READER_EXE) && on.contains("mmproj-F16.gguf") && on.contains("CPU") && on.contains("no video memory"), "{on}");
+        assert_eq!(plan.options.mmproj, Some(MmprojChoice::File(proj.clone())), "the plan pins the file it showed");
+        // no sentence sends the user to another engine, and none says this one cannot read images
+        for s in plan.steps.iter().chain(plan.warnings.iter()) {
+            assert!(!s.contains("llama.cpp") && !s.contains("does not take image input"), "{s}");
+        }
+
+        // turned off by the person: the plan says that, not that something is missing
+        let off_plan = a.plan(&m, &LaunchOptions { mmproj: Some(MmprojChoice::Off), ..Default::default() }).unwrap();
+        assert!(off_plan.steps.iter().any(|s| s.contains("Images are off: you turned images off")), "{:?}", off_plan.steps);
+
+        // a projector whose file name does not say which build this is: the control server would strip the flag, so no pictures
+        let unknown = qwen4_set(&t.path().join("unknown"), "abliterated");
+        projector_next_to(unknown.first().parent().unwrap());
+        let plan = a.plan(&unknown, &LaunchOptions::default()).unwrap();
+        assert!(
+            plan.steps.iter().any(|s| s.starts_with("Images are off:") && s.contains("does not say which build")),
+            "{:?}",
+            plan.steps
+        );
+
+        // an engine folder with no reader: pictures are off with that reason, and the projector is still a locked input
+        let _ = projector_next_to(&dir);
+        std::fs::remove_file(engine_with_reader(&lib, t.path()).bin_dir.join(crate::vision::READER_EXE)).unwrap();
+        let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
+        assert!(plan.steps.iter().any(|s| s.contains("no strata-vision.exe")), "{:?}", plan.steps);
+    }
+
+    #[test]
+    fn the_run_config_carries_the_reader_the_family_name_and_the_alias_and_loses_it_when_a_file_is_gone() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        engine_with_reader(&lib, t.path());
+        let dir = t.path().join("model");
+        let m = qwen4_set(&dir, "UD-Q4_K_XL");
+        let projector = projector_next_to(&dir);
+        let (_plan, prepared, spec) = crate::qwen4_tests::plan_prepare_and_launch_with(&lib, t.path(), &m).unwrap();
+        let cfg = run_config(&spec);
+        // the name the control server derives the build from (without it, it silently strips --vision), and Plinth's alias
+        assert_eq!(cfg["model_name"], "qwen4-35b-a3b-ud-q4_k_xl");
+        assert_eq!(cfg["aliases"], serde_json::json!([m.name.clone()]));
+        // the reader's section: the three keys it dereferences, the CPU encoder, the image limit, and the trunk as its model
+        let v = &cfg["vision"];
+        assert!(v["exe"].as_str().unwrap().ends_with(crate::vision::READER_EXE), "{v}");
+        assert_eq!(PathBuf::from(v["mmproj"].as_str().unwrap()), projector);
+        assert!(PathBuf::from(v["model"].as_str().unwrap()).ends_with("trunk40.gguf"), "{v}");
+        assert_eq!((v["gpu"].as_bool(), v["max_tokens"].as_u64(), v["threads"].as_u64()), (Some(false), Some(300), Some(u64::from(crate::hardware::physical_cores()))));
+        // the engine's own arguments end with the bare flag, and it is the only change
+        let args = args_of(&cfg);
+        assert_eq!(args.last().map(String::as_str), Some("--vision"), "{args:?}");
+        assert_eq!(args.iter().filter(|a| *a == "--vision").count(), 1, "{args:?}");
+        // the report says pictures are on
+        let a = StrataAdapter::new(lib.clone());
+        assert!(a.launch_notes(&prepared, &HardwareFacts::default()).iter().any(|n| n.contains("Images are on") && n.contains("CPU")), "the launch notes say who reads them");
+
+        // removed between the prepare and the launch: no section, no flag, no family name, and the report says why (a run config that
+        // names a file the control server cannot open ends the whole start)
+        std::fs::remove_file(&projector).unwrap();
+        let preset = a.presets().remove(0);
+        let cfg = run_config(&a.launch_spec(&prepared, &preset, &HardwareFacts::default()));
+        assert!(cfg.get("vision").is_none(), "{cfg}");
+        assert_eq!(cfg["model_name"], m.name);
+        assert!(!args_of(&cfg).iter().any(|a| a == "--vision"));
+        assert!(a.launch_notes(&prepared, &HardwareFacts::default()).iter().any(|n| n.contains("Images are off for this start")), "the report says why");
+
+        // the same model with pictures turned off by the person: no section and no flag from the start
+        projector_next_to(&dir);
+        let off = LaunchOptions { mmproj: Some(MmprojChoice::Off), ..Default::default() };
+        let plan = a.resolve_inputs(a.plan(&m, &off).unwrap(), &crate::adapter::NoProgress).unwrap();
+        let prepared = a.prepare(&plan, &crate::adapter::NoProgress).unwrap();
+        let cfg = run_config(&a.launch_spec(&prepared, &preset, &HardwareFacts::default()));
+        assert!(cfg.get("vision").is_none() && !args_of(&cfg).iter().any(|a| a == "--vision"), "{cfg}");
+        assert_eq!(cfg["model_name"], m.name);
+    }
+
+    #[test]
+    fn a_projector_that_disappears_before_the_prepare_refuses_the_start_instead_of_running_text_only() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        engine_with_reader(&lib, t.path());
+        let dir = t.path().join("model");
+        let m = qwen4_set(&dir, "UD-Q4_K_XL");
+        let projector = projector_next_to(&dir);
+        crate::qwen4_tests::stamp_strata_gguf(&lib, t.path(), &m);
+        let a = StrataAdapter::new(lib.clone());
+        // the plan the person approves shows pictures and pins the file it showed; it is resolved (its files by content) like any plan
+        let plan = a.plan(&m, &LaunchOptions::default()).unwrap();
+        assert!(plan.steps.iter().any(|s| s.starts_with("Images are on")), "{:?}", plan.steps);
+        assert_eq!(plan.options.mmproj, Some(MmprojChoice::File(projector.clone())));
+        let plan = a.resolve_inputs(plan, &crate::adapter::NoProgress).unwrap();
+        // then the projector is gone: the start is refused and says so, instead of a text-only start nobody approved
+        std::fs::remove_file(&projector).unwrap();
+        let e = a.prepare(&plan, &crate::adapter::NoProgress).unwrap_err().to_string();
+        assert!(e.contains("was there when the plan was made") && e.contains("text only"), "{e}");
+        assert!(e.contains("mmproj-F16.gguf"), "the sentence names the file: {e}");
     }
 }

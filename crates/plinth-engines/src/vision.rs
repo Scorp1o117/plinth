@@ -9,16 +9,23 @@
 //!   fine-tunes of the same base model.
 //! * **Off** ([`MmprojChoice::Off`]): the model runs as a text model.
 //!
-//! llama.cpp takes the projector as `--mmproj <file>` (the llama.cpp adapter adds it to the command line and
-//! says so in the plan). The other engines have no vision input: they ignore a projector and the plan
-//! carries a warning ([`ignored_warning`]).
+//! What an engine does with the projector differs (see [`VisionRoute`]):
+//!
+//! * **llama.cpp** takes the file itself, `--mmproj <file>` (its adapter adds it to the command line).
+//! * **Strata's GGUF route** and **PolyStrata** never see the projector: a separate reader program
+//!   (`strata-vision.exe`, [`READER_EXE`]) owns it, and the control server writes both files into the `"vision"`
+//!   section of the run config ([`crate::control::VisionSection`]). Strata's `strata.exe` is then told only that images
+//!   are allowed (a bare `--vision`); `strata-poly.exe` is told nothing at all.
+//! * **Basalt** reads images from its own converted pack, not from a projector next to the model file.
+//!
+//! [`reader_decision`] is the one answer the plan describes and the launch carries out.
 
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::gguf;
-use crate::types::MmprojChoice;
+use crate::types::{EngineId, MmprojChoice};
 
 /// Where the projector of a launch came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -107,15 +114,105 @@ pub fn resolve(model_first: &Path, choice: Option<&MmprojChoice>) -> Vision {
     }
 }
 
-/// For an engine that cannot use a projector: a sentence for the plan when one would have been used, or
-/// when the user chose one.
-pub fn ignored_warning(engine_label: &str, model_first: &Path, choice: Option<&MmprojChoice>) -> Option<String> {
-    let has = match choice {
-        Some(MmprojChoice::Off) => false,
-        Some(MmprojChoice::File(_)) => true,
-        None => sibling_mmproj(model_first).is_some(),
+/// The program that reads a projector for the Strata-family engines. It ships next to the engine's own executables
+/// (`strata.exe`, `strata-q4-lite.exe`, `strata-poly.exe`) in both packages.
+pub const READER_EXE: &str = "strata-vision.exe";
+
+/// [`READER_EXE`] in an engine folder, or `None` when that folder has no reader. The Windows name comes first, then the
+/// bare name, so a package built elsewhere is found too.
+pub fn reader_exe(engine_dir: &Path) -> Option<PathBuf> {
+    [READER_EXE, "strata-vision"].into_iter().map(|n| engine_dir.join(n)).find(|p| p.is_file())
+}
+
+/// How an engine is given a projector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionRoute {
+    /// The engine takes the projector file itself (`--mmproj <file>`, llama.cpp).
+    EngineArgument,
+    /// A separate reader program reads the projector and hands the engine embeddings, through the run config's `"vision"`
+    /// section; the engine itself is told nothing, or only that images are allowed.
+    Reader,
+    /// The engine reads images from its own converted pack, not from a projector next to the model file.
+    Pack,
+}
+
+/// The route the engine with this id takes.
+pub fn route_of(engine: EngineId) -> VisionRoute {
+    match engine {
+        EngineId::LlamaCpp => VisionRoute::EngineArgument,
+        EngineId::Strata | EngineId::Polystrata => VisionRoute::Reader,
+        EngineId::Basalt => VisionRoute::Pack,
+    }
+}
+
+/// What one start does with the model's pictures: the decision the plan describes in a sentence and the launch carries out
+/// (the reader's files in the run config, and the engine's own argument where it has one).
+#[derive(Debug, Clone, PartialEq)]
+pub enum VisionDecision {
+    /// Images are on: `reader` reads `projector` and the engine is handed the embeddings. The reader runs on the CPU
+    /// unless the engine's section says otherwise, so it takes no video memory.
+    On { projector: PathBuf, reader: PathBuf },
+    /// Images are off, and this says why in words a person can read.
+    Off(String),
+}
+
+impl VisionDecision {
+    pub fn is_on(&self) -> bool {
+        matches!(self, VisionDecision::On { .. })
+    }
+
+    pub fn projector(&self) -> Option<&Path> {
+        match self {
+            VisionDecision::On { projector, .. } => Some(projector),
+            VisionDecision::Off(_) => None,
+        }
+    }
+
+    pub fn reader(&self) -> Option<&Path> {
+        match self {
+            VisionDecision::On { reader, .. } => Some(reader),
+            VisionDecision::Off(_) => None,
+        }
+    }
+
+    /// The plan's one line about pictures: that they are on and who reads them, or that they are off and why.
+    pub fn sentence(&self) -> String {
+        match self {
+            VisionDecision::On { projector, reader } => format!(
+                "Images are on: {} reads the vision projector {} on the CPU (no video memory) and the engine is handed the picture embeddings.",
+                file_name(reader),
+                projector.display()
+            ),
+            VisionDecision::Off(why) => format!("Images are off: {why}."),
+        }
+    }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().and_then(|n| n.to_str()).unwrap_or("the picture reader").to_string()
+}
+
+/// The decision for an engine whose route is [`VisionRoute::Reader`]: `v` is the pairing Plinth made ([`resolve`]), `reader`
+/// the reader program in the engine's folder ([`reader_exe`]), and `build_key` the family build name the control server has
+/// to be told through the run config's `model_name` (Strata's GGUF route, `needs_build_key`): with any other name it strips
+/// `--vision` and the engine never reads a picture. PolyStrata asks for no name, so it passes `None` and `false`.
+pub fn reader_decision(v: &Vision, reader: Option<PathBuf>, build_key: Option<&str>, needs_build_key: bool) -> VisionDecision {
+    let off = |why: &str| VisionDecision::Off(why.to_string());
+    let Some(projector) = v.file.clone() else {
+        // a chosen projector that is missing or unreadable leaves a warning (its `source` is no longer the override then)
+        return VisionDecision::Off(if !v.warnings.is_empty() {
+            "the vision projector you chose cannot be used".into()
+        } else if v.source == VisionSource::Off {
+            "you turned images off for this model".into()
+        } else {
+            "no vision projector (mmproj) is next to this model, so there is nothing for the picture reader to read".into()
+        });
     };
-    has.then(|| format!("{engine_label} does not take image input, so the vision projector of this model is ignored. Use llama.cpp for images."))
+    let Some(reader) = reader else { return off("the engine folder has no strata-vision.exe, the program that reads the projector") };
+    if needs_build_key && build_key.is_none() {
+        return off("the control server keeps pictures for a model name it knows (qwen4-35b-a3b-ud-q4_k_xl, -ud-iq4_xs or -ud-iq3_xxs) and silently drops image support for any other, and this file's name does not say which build it is");
+    }
+    VisionDecision::On { projector, reader }
 }
 
 #[cfg(test)]
@@ -193,13 +290,47 @@ mod tests {
     }
 
     #[test]
-    fn other_engines_ignore_the_projector_and_say_so() {
+    fn a_reader_engine_says_who_reads_the_projector_and_why_pictures_are_off() {
         let d = tempfile::tempdir().unwrap();
-        let model = gguf_file(d.path(), "m.gguf", "llama");
-        assert!(ignored_warning("Strata", &model, None).is_none());
-        gguf_file(d.path(), "mmproj-F16.gguf", "clip");
-        let w = ignored_warning("Strata", &model, None).unwrap();
-        assert!(w.contains("Strata") && w.contains("ignored"), "{w}");
-        assert!(ignored_warning("Strata", &model, Some(&MmprojChoice::Off)).is_none());
+        let model = gguf_file(d.path(), "m.gguf", "qwen4exp");
+        let reader = d.path().join(READER_EXE);
+        std::fs::write(&reader, b"exe").unwrap();
+        assert_eq!(reader_exe(d.path()), Some(reader.clone()));
+        assert_eq!(reader_exe(&d.path().join("no-engine-here")), None, "a folder with no reader says so");
+
+        // no projector: off, and the sentence says what is missing
+        let v = resolve(&model, None);
+        let off = reader_decision(&v, Some(reader.clone()), Some("qwen4-35b-a3b-ud-q4_k_xl"), true);
+        assert!(!off.is_on() && off.projector().is_none() && off.reader().is_none());
+        assert!(off.sentence().starts_with("Images are off: no vision projector"), "{}", off.sentence());
+        // the user turned it off: the sentence is about that, not about a missing file
+        let v = resolve(&model, Some(&MmprojChoice::Off));
+        assert!(reader_decision(&v, Some(reader.clone()), Some("k"), true).sentence().contains("you turned images off"));
+
+        // one next to the model: on, and the sentence names both programs and the CPU
+        let proj = gguf_file(d.path(), "mmproj-F16.gguf", "clip");
+        let v = resolve(&model, None);
+        let on = reader_decision(&v, Some(reader.clone()), Some("qwen4-35b-a3b-ud-q4_k_xl"), true);
+        assert_eq!((on.projector(), on.reader()), (Some(proj.as_path()), Some(reader.as_path())));
+        let s = on.sentence();
+        assert!(s.starts_with("Images are on:") && s.contains(READER_EXE) && s.contains("mmproj-F16.gguf") && s.contains("CPU") && s.contains("no video memory"), "{s}");
+
+        // an engine folder with no reader, and a name the control server cannot place: off, with that reason
+        assert!(reader_decision(&v, None, Some("k"), true).sentence().contains("no strata-vision.exe"));
+        assert!(reader_decision(&v, Some(reader.clone()), None, true).sentence().contains("does not say which build"));
+        // PolyStrata asks the control server for no name, so the same file is on there
+        assert!(reader_decision(&v, Some(reader), None, false).is_on());
+        // a chosen projector that is gone is off too, and the warning carries the detail
+        let v = resolve(&model, Some(&MmprojChoice::File(d.path().join("gone.gguf"))));
+        assert!(reader_decision(&v, None, Some("k"), true).sentence().contains("you chose cannot be used"));
+    }
+
+    #[test]
+    fn the_engines_that_read_a_projector_through_a_reader_program_say_so() {
+        assert_eq!(route_of(EngineId::LlamaCpp), VisionRoute::EngineArgument);
+        for engine in [EngineId::Strata, EngineId::Polystrata] {
+            assert_eq!(route_of(engine), VisionRoute::Reader, "{engine:?}");
+        }
+        assert_eq!(route_of(EngineId::Basalt), VisionRoute::Pack);
     }
 }

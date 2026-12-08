@@ -272,13 +272,24 @@ mod tests {
         std::fs::rename(&new_projector, &mmproj).unwrap();
         assert!(llama.check(&model).unwrap_err().contains("replaced"));
 
-        // Strata reads no projector: none is resolved or locked, and the setting is left as it was so the plan can say it is ignored
-        let strata = ResolvedInputs::resolve(&model, &opts, SideInputs::NONE).unwrap();
-        assert!(strata.projector().is_none());
-        assert!(!strata.lock_paths().contains(&mmproj));
-        assert_eq!(strata.options(&opts).mmproj, None);
-        assert!(vision::ignored_warning("Strata", model.first(), strata.options(&opts).mmproj.as_ref()).is_some(), "the plan still says the projector is ignored");
-        strata.check(&model).unwrap();
+        // Strata reads the projector itself, through its control server (`strata-vision.exe`, the run config's "vision" section): it
+        // is resolved, part of the lock set, and a replacement is a change the Host refuses
+        let strata = ResolvedInputs::resolve(&model, &opts, SideInputs::for_engine(EngineId::Strata)).unwrap();
+        assert_eq!(strata.projector(), Some(mmproj.as_path()));
+        assert!(strata.lock_paths().contains(&mmproj), "the resolved projector is in the lock set");
+        assert_eq!(strata.options(&opts).mmproj, Some(MmprojChoice::File(mmproj.clone())));
+        // another replacement after it was resolved is a file the estimate never saw, for Strata too
+        let newer = mmproj.with_extension("gguf.new2");
+        std::fs::write(&newer, Builder::new().str("general.architecture", "clip").tensor("u").build()).unwrap();
+        std::fs::rename(&newer, &mmproj).unwrap();
+        assert!(strata.check(&model).unwrap_err().contains("replaced"), "the estimate named the old projector");
+
+        // An engine that reads neither side input gets none resolved or locked, and its setting is left as it was
+        let none = ResolvedInputs::resolve(&model, &opts, SideInputs::NONE).unwrap();
+        assert!(none.projector().is_none());
+        assert!(!none.lock_paths().contains(&mmproj));
+        assert_eq!(none.options(&opts).mmproj, None);
+        none.check(&model).unwrap();
     }
 
     #[test]

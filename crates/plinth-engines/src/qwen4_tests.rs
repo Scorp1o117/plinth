@@ -137,7 +137,7 @@ pub(crate) fn strata_build(lib: &Library, scratch: &Path) -> InstalledBuild {
     install(lib, scratch, EngineId::Strata, "0.1.74", "strata-q4-lite.exe", &crate::strata::GGUF_TOOLS)
 }
 
-fn poly_build(lib: &Library, scratch: &Path) -> InstalledBuild {
+pub(crate) fn poly_build(lib: &Library, scratch: &Path) -> InstalledBuild {
     install(lib, scratch, EngineId::Polystrata, "0.1.66", "strata-poly.exe", &["strata_tokenizer.py"])
 }
 
@@ -214,6 +214,22 @@ fn an_mtp_upgrade_keeps_the_verified_model_recognised() {
     let after = qwen4::content_ids(&lib, &m);
     assert_eq!(after[0], qwen4::accepted_hashes(0)[0], "the identity names the file that is there now");
     assert_ne!(before[0], after[0], "a different file gets a different identity, so no derived folder is shared between them");
+}
+
+#[test]
+fn the_family_name_of_a_gguf_set_is_read_from_its_own_file_name_and_never_guessed() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("set");
+    let p1 = gguf_with(&dir, "Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf", &[], 1);
+    gguf_with(&dir, "Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf", &[], 1);
+    assert_eq!(qwen4::gguf_family_model_name(&ModelFiles::from_gguf(&p1).unwrap()), Some("qwen4-35b-a3b-ud-q4_k_xl"));
+    let iq4 = t.path().join("iq4");
+    let q1 = gguf_with(&iq4, "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", &[], 1);
+    gguf_with(&iq4, "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", &[], 1);
+    assert_eq!(qwen4::gguf_family_model_name(&ModelFiles::from_gguf(&q1).unwrap()), Some("qwen4-35b-a3b-ud-iq4_xs"));
+    // a name that does not say which build it is is no guess at all (the control server drops --vision for it)
+    let plain = gguf_with(&t.path().join("plain"), "m.gguf", &[], 1);
+    assert_eq!(qwen4::gguf_family_model_name(&ModelFiles::from_gguf(&plain).unwrap()), None);
 }
 
 #[test]
@@ -361,26 +377,36 @@ fn value_after(args: &[String], flag: &str) -> String {
 
 /// Plans a model, then "prepares" it from a derived folder stamped for it (no conversion runs) and builds the launch.
 fn plan_prepare_and_launch(lib: &Library, scratch: &Path, m: &ModelFiles) -> crate::Result<(PrepPlan, LaunchSpec)> {
+    let (plan, _prepared, spec) = plan_prepare_and_launch_with(lib, scratch, m)?;
+    Ok((plan, spec))
+}
+
+/// The derived folder a finished conversion of `m` leaves, stamped for it (no conversion runs).
+pub(crate) fn stamp_strata_gguf(lib: &Library, scratch: &Path, m: &ModelFiles) {
     let strata = StrataAdapter::new(lib.clone());
     let sb = strata_build(lib, scratch);
-    let first = strata.plan(m, &LaunchOptions::default())?;
     // the conversion's result, as a finished conversion leaves it
-    qwen4::resolve_content(lib, m, &NoProgress)?;
-    let inputs = strata.gguf_inputs_for(&sb, Some(m))?;
-    let (dir, _) = strata.gguf_status_for(&sb, m)?;
+    qwen4::resolve_content(lib, m, &NoProgress).unwrap();
+    let inputs = strata.gguf_inputs_for(&sb, Some(m)).unwrap();
+    let (dir, _) = strata.gguf_status_for(&sb, m).unwrap();
     std::fs::create_dir_all(dir.join("pack").join("tokenizer")).unwrap();
     for f in ["trunk40.gguf", "expert-profile.bin", "pack/dense.bin", "pack/tokenizer/tokenizer.json"] {
         std::fs::write(dir.join(f), b"x").unwrap();
     }
     write_stamp(&dir, &inputs, &["trunk40.gguf", "expert-profile.bin", "pack/dense.bin", "pack/tokenizer/tokenizer.json"].map(PathBuf::from)).unwrap();
+}
+
+/// The same, with the prepared result as well (a test that looks at the launch again after changing a file needs it).
+pub(crate) fn plan_prepare_and_launch_with(lib: &Library, scratch: &Path, m: &ModelFiles) -> crate::Result<(PrepPlan, Prepared, LaunchSpec)> {
+    let strata = StrataAdapter::new(lib.clone());
+    stamp_strata_gguf(lib, scratch, m);
     let plan = strata.resolve_inputs(strata.plan(m, &LaunchOptions::default())?, &NoProgress)?;
     assert!(plan.derived.is_none(), "the stamped folder is used, nothing is converted");
     assert!(plan.steps.iter().any(|s| s.contains("--ple-gguf")), "{:?}", plan.steps);
-    let _ = first;
     let prepared = strata.prepare(&plan, &NoProgress)?;
     let preset = strata.presets().remove(0);
     let spec = strata.launch_spec(&prepared, &preset, &HardwareFacts::default());
-    Ok((plan, spec))
+    Ok((plan, prepared, spec))
 }
 
 #[test]

@@ -34,10 +34,15 @@ impl Progress for NoProgress {
 /// The side inputs a launch of an engine reads besides the model's own weights: a vision projector the engine is given, and a
 /// separate draft model. Resolving them is not free - a projector is paired from the model's folder and a draft model is opened, both
 /// then locked and identity-checked for the whole run - so the Host resolves, locks and checks exactly what the engine that starts
-/// reads. A projector next to a model whose engine ignores it neither blocks that engine's start nor refuses a replacement.
+/// reads. An engine that reads neither is not blocked by them.
+///
+/// Every engine but llama.cpp reads the projector itself (llama.cpp's `--mmproj`): Strata's GGUF route and PolyStrata hand it to
+/// `strata-vision.exe` through the control server's run config, and a Basalt pack is converted from it. So the projector is a
+/// resolved, locked input for all four; only llama.cpp also reads a draft model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SideInputs {
-    /// A vision projector (llama.cpp's `--mmproj`).
+    /// A vision projector: `--mmproj` for llama.cpp, the run config's `"vision"` section for Strata and PolyStrata, a
+    /// conversion input for Basalt.
     pub projector: bool,
     /// A separate draft model (llama.cpp's `-md`).
     pub draft: bool,
@@ -47,12 +52,12 @@ impl SideInputs {
     /// Neither: the model's own files only.
     pub const NONE: SideInputs = SideInputs { projector: false, draft: false };
 
-    /// What the engine with this id reads: llama.cpp takes the vision projector and a draft model, the native engines take neither
-    /// (a projector is ignored by them and a draft model is no input of theirs).
+    /// What the engine with this id reads: llama.cpp takes the vision projector and a draft model, the other three take the
+    /// projector (each in its own way, see [`crate::vision::VisionRoute`]) and no draft model.
     pub fn for_engine(engine: EngineId) -> SideInputs {
         match engine {
             EngineId::LlamaCpp => SideInputs { projector: true, draft: true },
-            _ => SideInputs::NONE,
+            EngineId::Strata | EngineId::Polystrata | EngineId::Basalt => SideInputs { projector: true, draft: false },
         }
     }
 }
@@ -96,8 +101,8 @@ pub trait EngineAdapter: Send + Sync {
     /// Added to the ADR: the presets this engine offers.
     fn presets(&self) -> Vec<Preset>;
 
-    /// Whether this engine can take images (a vision projector). Default: no. Engines that cannot get a warning
-    /// in their plan when the model has a projector, see [`crate::vision`].
+    /// Whether this engine can take images at all. Default: no. An engine that reads a projector says so and its plan states what
+    /// this start does with the model's pictures ([`crate::vision::VisionDecision`]).
     fn supports_vision(&self) -> bool {
         false
     }
