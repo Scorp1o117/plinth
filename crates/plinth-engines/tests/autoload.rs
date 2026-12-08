@@ -1013,6 +1013,57 @@ async fn model_settings_routes_validate_and_the_listing_shows_them() {
     assert!(dir.join("plinth.model.json").is_file());
 }
 
+/// A model folder the way an import from another volume leaves it: no weight file in it at all, the manifest and the
+/// sidecar, and the bytes where the user keeps them. The file the bytes are in is returned.
+fn imported_in_place(root: &std::path::Path, id: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let (folder, name) = id.rsplit_once('/').unwrap();
+    let model_dir = root.join("lib").join("models").join(folder.replace('/', std::path::MAIN_SEPARATOR_STR));
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let source = root.join("elsewhere").join(name);
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, bytes).unwrap();
+    let sidecar = plinth_runtime::library::ImportSidecar {
+        schema: 1,
+        source_folder: root.join("elsewhere"),
+        imported_unix: 0,
+        referenced: vec![plinth_runtime::library::ReferencedFile { path: name.into(), absolute: source.clone(), size: bytes.len() as u64, sha256: "0".repeat(64) }],
+    };
+    std::fs::write(model_dir.join(plinth_runtime::library::IMPORT_SIDECAR), serde_json::to_vec_pretty(&sidecar).unwrap()).unwrap();
+    source
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_imported_from_another_volume_is_listed_and_its_settings_stay_in_its_folder() {
+    const KEEP: &str = "local/keep/imported/keep-Q4_K_M.gguf";
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    let bytes = tiny_gguf();
+    let source = imported_in_place(t.path(), KEEP, &bytes);
+
+    // GET /plinth/v1/models lists it like any other model: the id is the model folder's, the size is the file's
+    let v: Value = c.get(format!("{}/plinth/v1/models", r.base)).send().await.unwrap().json().await.unwrap();
+    let keep = v["data"].as_array().unwrap().iter().find(|m| m["id"] == KEEP).cloned().unwrap_or_else(|| panic!("not listed: {v}"));
+    assert_eq!((keep["name"].as_str(), keep["size_bytes"].as_u64(), keep["shards"].as_u64()), (Some("keep-Q4_K_M"), Some(bytes.len() as u64), Some(1)), "{keep}");
+
+    // its settings are saved in its own folder, never in the folder the user keeps the weights in
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": KEEP, "auto_load": "allow"})).await;
+    assert_eq!(s, 200, "{v}");
+    let folder = t.path().join("lib/models/local/keep/imported");
+    assert!(folder.join("plinth.model.json").is_file(), "the settings went with the model's folder");
+    assert!(!source.with_file_name("plinth.model.json").exists(), "nothing was written beside the user's weights");
+    let v: Value = c.get(format!("{}/plinth/v1/models", r.base)).send().await.unwrap().json().await.unwrap();
+    let keep = v["data"].as_array().unwrap().iter().find(|m| m["id"] == KEEP).cloned().unwrap();
+    assert_eq!(keep["auto_load"], "allow", "the listing reads the settings from the model's folder: {keep}");
+
+    // a source the user moved away is not offered any more
+    std::fs::remove_file(&source).unwrap();
+    let v: Value = c.get(format!("{}/plinth/v1/models", r.base)).send().await.unwrap().json().await.unwrap();
+    assert!(v["data"].as_array().unwrap().iter().all(|m| m["id"] != KEEP), "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": KEEP, "auto_load": "deny"})).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (404, Some("model_not_found")), "{v}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_manual_load_uses_a_saved_profile_and_the_running_model_is_described() {
     let t = tempfile::tempdir().unwrap();

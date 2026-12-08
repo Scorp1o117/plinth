@@ -245,6 +245,33 @@ fn engine_list_models_list_bench_results_autoload() {
 }
 
 #[test]
+fn a_model_imported_from_another_volume_is_listed() {
+    // The weight file never moved into the library: `plinth.import.json` in the model folder names where it is. `plinth models
+    // list` reads that folder like the app does, so the model is listed here as well.
+    let d = scratch("in-place");
+    let lib = d.join("lib");
+    let source = d.join("elsewhere").join("keep-Q4_K_M.gguf");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, vec![0u8; 700]).unwrap();
+    let folder = lib.join("models").join("local").join("keep").join("imported");
+    std::fs::create_dir_all(&folder).unwrap();
+    let sidecar = serde_json::json!({
+        "schema": 1, "source_folder": source.parent().unwrap(), "imported_unix": 0,
+        "referenced": [{ "path": "keep-Q4_K_M.gguf", "absolute": source, "size": 700, "sha256": "0".repeat(64) }],
+    });
+    std::fs::write(folder.join("plinth.import.json"), serde_json::to_vec_pretty(&sidecar).unwrap()).unwrap();
+
+    let v = with_lib(&lib, &["models", "list"]).json();
+    let rows: Vec<(String, u64)> = v["models"].as_array().unwrap().iter().map(|m| (m["id"].as_str().unwrap().to_string(), m["size_bytes"].as_u64().unwrap())).collect();
+    assert_eq!(rows, [("local/keep/imported/keep-Q4_K_M.gguf".to_string(), 700)], "{v}");
+    assert_eq!(v["models"][0]["name"], "keep-Q4_K_M");
+
+    // a source the user moved away is not a model any more
+    std::fs::remove_file(&source).unwrap();
+    assert!(with_lib(&lib, &["models", "list"]).json()["models"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn models_commands_on_an_unknown_model_are_exit_3() {
     let d = scratch("nomodel");
     for args in [

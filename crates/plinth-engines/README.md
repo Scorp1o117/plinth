@@ -549,7 +549,11 @@ sizes a plan, the CLI and the app show come from that table, never from prose. D
 only when its name and size match a tier's shard 1, and it is the old shard only when Plinth's recorded SHA-256 for that version
 of the file is the old one (the new one means up to date; anything else is not ours and is never offered a patch). A candidate
 without a valid record is read once (`hash mtp shard`, cancellable, with progress, recorded by path, size and modification
-time) - never a library-wide sweep. A start and an upgrade, recovery or same-name download replacement exclude each other through
+time) - never a library-wide sweep. The library-wide search itself (`plinth models mtp-check` without a model) reads each model
+folder through `plinth_runtime::library::folder_files`, so a model imported from another volume - its folder holds the manifest and
+`plinth.import.json`, and the shard stays on the disk the user keeps it on - is found where its bytes are, and a referenced file whose
+source is gone is skipped. That file is what a plan and an upgrade are given, so the journal, the temporary copy and the free-space
+reading are all beside those bytes, on their own volume. A start and an upgrade, recovery or same-name download replacement exclude each other through
 the per-file lock protocol of `plinth_runtime::filelock`: a lock file named after the file's identity (volume serial number and
 file index on Windows, device and inode elsewhere) in the user's local app-data folder (`%LOCALAPPDATA%\Plinth\locks` through the
 shell's known-folder API, the platform's local data folder elsewhere), so the same file through another library, another path or a
@@ -565,7 +569,9 @@ checks that the handle it writes through has the locked identity, and the safe r
 replace so the new file is protected from the moment it is created as the replacement until its digest is recorded. A download that
 finds a same-name entry with another content replaces it through the same protocol (it holds the entry's exclusive lock across the
 replace and locks the new file before the rename, refusing while an engine holds the model), so no download can switch the identity
-under a start that already holds it. Lock files are tiny and reused; nothing cleans them up. The upgrade also refuses while another program has the file
+under a start that already holds it. Lock files are tiny and reused; the first lock of a process sweeps the folder once and removes a
+lock file only after taking its exclusive lock itself, so a held lock is never deleted and a release never deletes one either (see
+`plinth-runtime`'s README, "Model file locks"). The upgrade also refuses while another program has the file
 open (a running engine keeps it open; the desktop also refuses while its own instance runs it), downloads the patch through the
 library's resumable downloader (charged to `PLINTH_MAX_NEW_BYTES`), checks the patch's SHA-256 and the `BPDELTA1` header
 against the pinned old/new hashes, and then applies it in one of two ways. **Safe** (default): the patched file is written

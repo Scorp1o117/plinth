@@ -9,5 +9,12 @@ fn main() {
     if let Some(code) = plinth_engines::native_step::maybe_run() {
         std::process::exit(code);
     }
+    // Windows names a notification, and groups its taskbar button, by the app id: claim the one the installer writes on
+    // the shortcuts, before any window exists (src/app_id.rs). Nothing to do on the other platforms.
+    let app_id = plinth_desktop_lib::app_id::claim_process_identity();
+    if app_id < 0 {
+        // Release builds have no console; in a debug build this line is the only place the failure can be seen.
+        eprintln!("plinth: Windows did not take the app id {app_id:#010x}; a notification may be named after another app");
+    }
     plinth_desktop_lib::run();
 }

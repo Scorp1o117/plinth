@@ -1635,20 +1635,27 @@ mod tests {
 
     /// A model that is exactly the verified file set: the sizes, and the published hashes on record for these versions of the files, as
     /// a download leaves them. The files hold nothing and no test reads them.
-    fn pinned_model(lib: &Library, dir: &Path) -> ModelFiles {
-        let shards: Vec<PathBuf> = GGUF_SHARDS
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let f = dir.join(format!("pinned-{i}.gguf"));
-                std::fs::File::create(&f).unwrap().set_len(p.size).unwrap();
-                f
-            })
-            .collect();
+    ///
+    /// `None` when this machine has no room for stand-ins of the pinned sizes: the two parts are 36.2 GB together, and a shared
+    /// Windows runner has less scratch than that. The caller says so and passes instead of failing on a full disk.
+    fn pinned_model(lib: &Library, dir: &Path) -> Option<ModelFiles> {
+        let mut shards: Vec<PathBuf> = Vec::new();
+        for (i, p) in GGUF_SHARDS.iter().enumerate() {
+            let f = dir.join(format!("pinned-{i}.gguf"));
+            let file = std::fs::File::create(&f).unwrap();
+            if let Err(e) = file.set_len(p.size) {
+                if e.kind() == std::io::ErrorKind::StorageFull {
+                    eprintln!("no room for a {} byte stand-in ({e}): skipped, this test needs about 40 GB of scratch", p.size);
+                    return None;
+                }
+                panic!("{}: {e}", f.display());
+            }
+            shards.push(f);
+        }
         for (f, p) in shards.iter().zip(GGUF_SHARDS.iter()) {
             crate::model_digest::record(lib, f, p.sha256, crate::model_digest::Origin::Download).unwrap();
         }
-        ModelFiles { name: "m".into(), shards, total_bytes: 0, facts: Default::default(), companions: vec![] }
+        Some(ModelFiles { name: "m".into(), shards, total_bytes: 0, facts: Default::default(), companions: vec![] })
     }
 
     #[test]
@@ -2030,14 +2037,15 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert_eq!((made.made_by.as_str(), made.converter_files, made.prep_flags.len()), ("v0.6.2", 15, 3));
         assert!(ad.pack_made_by_other(&old).is_none(), "v0.6.2 has its own pack");
         // the model is started on v0.6.2, with the reason in words; nothing is converted
-        let (b, why) = ad.pick_build_for(&LaunchOptions::default(), &pinned_model(&ad.library, t.path())).unwrap();
+        let Some(model) = pinned_model(&ad.library, t.path()) else { return };
+        let (b, why) = ad.pick_build_for(&LaunchOptions::default(), &model).unwrap();
         assert_eq!(b.build.version, "v0.6.2");
         let why = why.unwrap();
         assert!(why.contains("v0.7.0") && why.contains("made by Basalt v0.6.2") && why.contains("37 GB") && why.contains("never does that by itself"), "{why}");
         // naming the build explicitly still reaches the check at start: v0.7.0 has no pack
         let on_new = LaunchOptions { build: Some(new.build.clone()), ..LaunchOptions::default() };
-        assert_eq!(ad.pick_build_for(&on_new, &pinned_model(&ad.library, t.path())).unwrap().0.build.version, "v0.7.0");
-        assert!(!ad.pack_status(&ad.pick_build_for(&on_new, &pinned_model(&ad.library, t.path())).unwrap().0).unwrap().1.usable());
+        assert_eq!(ad.pick_build_for(&on_new, &model).unwrap().0.build.version, "v0.7.0");
+        assert!(!ad.pack_status(&ad.pick_build_for(&on_new, &model).unwrap().0).unwrap().1.usable());
     }
 
     #[test]
@@ -2481,7 +2489,8 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert!(!ad.pack_status(&other).unwrap().1.usable());
         // with no usable pack at all the plan is for the newest build (it can take the file with the adapter)
         std::fs::write(&conv, "# changed").unwrap();
-        let (b, why) = ad.pick_build_for(&LaunchOptions::default(), &pinned_model(&ad.library, t.path())).unwrap();
+        let Some(model) = pinned_model(&ad.library, t.path()) else { return };
+        let (b, why) = ad.pick_build_for(&LaunchOptions::default(), &model).unwrap();
         assert_eq!(b.build.version, "v0.7.0");
         assert!(why.is_none());
     }
