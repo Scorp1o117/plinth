@@ -141,7 +141,7 @@ if (phase === 'negative') {
   const manifestUrl = (c) => { const m = JSON.stringify({ version: '0.1.0-rc.5', notes: 'negative test', pub_date: '2026-12-07T00:00:00Z', platforms: { 'windows-x86_64': { signature: c.sig, url: assetUrl } } }); return 'https://httpbin.org/base64/' + Buffer.from(m).toString('base64').replace(/\+/g, '-').replace(/\//g, '_'); };
   const profile = `${neg}/profile`;
   mkdirSync(profile, { recursive: true });
-  const proc = startApp(`${neg}/app/plinth-desktop.exe`, 9334, { PLINTH_DATA_DIR: win(profile), WEBVIEW2_USER_DATA_FOLDER: win(`${neg}/wv`), PLINTH_CHECK_DELAY_SECS: '99999' });
+  const proc = startApp(`${neg}/app/plinth-desktop.exe`, 9334, { PLINTH_DATA_DIR: win(profile), PLINTH_LOCK_DIR: win(`${neg}/locks`), WEBVIEW2_USER_DATA_FOLDER: win(`${neg}/wv`), PLINTH_CHECK_DELAY_SECS: '99999' });
   const a = await attach(9334);
   if (!a) { proc.kill(); check('the copy started and could be attached', false); finish(); }
   const { page, browser } = a;

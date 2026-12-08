@@ -5,6 +5,7 @@
 //! release builds) and `mock` (fixtures shaped like the real crates' types, behind the cargo feature `mock-backend`,
 //! used by the UI walkthrough scripts in `tools/`).
 
+pub mod app_id;
 pub mod i18n;
 pub mod release;
 

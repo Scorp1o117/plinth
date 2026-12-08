@@ -3,6 +3,8 @@ import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, h
 import { flip } from '../motion.js';
 import { S, setCurrent, live, refresh } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, modelSettingsBlock } from '../hub.js';
+import { packInLibrary, packLine, publishedPack } from '../nativepack.js';
+import { currentPlan } from './prepare.js';
 import { api, listen } from '../api.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
@@ -20,6 +22,30 @@ async function load() {
     M.list.forEach((c) => S.cards.set(c.repo, c));
   } catch (e) { M.error = { what: t('models.no_results'), why: e.message, next: [{ label: t('models.see_recommendations'), action: 'models-reset' }] }; M.list = []; }
   M.loading = false; draw();
+}
+
+/* ---------- the native Basalt pack (no conversion, and faster than converting a GGUF) ---------- */
+// The words of the three states (js/nativepack.js decides which one a card is in) and of the two entries.
+const PACK_TEXT = { ready: 'models.native_pack_ready', same: 'models.native_pack_same', hint: 'models.native_pack_hint' };
+const PACK_LABEL = { 'pack-use': 'models.native_pack_use', 'pack-see': 'models.native_pack_see' };
+
+/** The plan the prepare screen already made for this model file, when it offered the native pack next to it. */
+function packOffer(repo, file) {
+  const plan = currentPlan();
+  if (plan?.repo !== repo) return null;
+  const np = plan.q4?.native_pack;
+  if (!np || np.selected === true) return null;
+  // a plan is of one file: another file of the same repository is not proven by it
+  const base = (n) => String(n || '').split('/').pop().toLowerCase();
+  return base(plan.file) === base(file) ? np : null;
+}
+
+/** One line on a card whose model Basalt would convert first: the pack, that nothing is converted, and what it costs. Quiet otherwise. */
+function packHtml(c) {
+  const f = c.files[c.recommended];
+  const p = packLine({ card: c, engines: S.engines, library: S.library, offer: packOffer(c.repo, f?.name) });
+  if (!p) return '';
+  return `<div class="pack-note"><span class="badge mist">${ico('download', true)}${t('models.native_pack_badge')}</span><p class="t-meta grow">${th(PACK_TEXT[p.kind], { size: p.bytes })}</p><button class="btn btn-outline sm" data-action="${p.action}" data-repo="${esc(p.repo)}">${t(PACK_LABEL[p.action])}</button></div>`;
 }
 
 /** The vision tag for a repository that has a model with a projector in the library. */
@@ -44,6 +70,7 @@ function cardHtml(c) {
       <span class="chip">${ico('download', true)}${fmtNum(c.downloads)}</span>
       ${ownVision(c.repo)}
     </div>
+    ${packHtml(c)}
     <div class="acts-row">
       <span class="t-meta">${th('models.recommended_file', { quant: quantLabel(f.quant) })}${c.files.length > 1 ? t('models.other', { files: c.files.length }) : ''}</span>
       <span class="chips"><button class="btn btn-outline sm" data-action="model-detail" data-repo="${esc(c.repo)}">${ico('info', true)}${t('models.details_and_files')}</button>
@@ -225,6 +252,7 @@ function detailHtml() {
     <div class="file-list" role="radiogroup" aria-label="${ta('models.file_version')}">${c.files.map((x) => `<button class="row${x.name === f.name ? ' sel' : ''}" role="radio" aria-checked="${x.name === f.name}" data-action="model-file" data-file="${esc(x.name)}">
       <span class="grow"><span class="t-item">${esc(quantLabel(x.quant))}${x.recommended ? t('models.recommended') : ''}</span><span class="t-meta mono">${esc(x.name)}${x.split > 1 ? t('models.other_2', { split: x.split }) : ''}</span></span>
       <span class="tail"><span class="t-item">${fmtGb(x.size_gb)}</span>${mtpChip(c, x)}${verdictBadge(x.verdict)}</span></button>`).join('')}</div>
+    ${M.sel === c.files[c.recommended].name ? packHtml(c) : ''}
     ${mtpHtml(c, f)}
     <dl class="stat-grid">
       <div class="stat"><span class="t-meta">${t('models.estimated_vram')}${v.estimate ? t('common.estimate') : ''}</span><b>${gb(v.vram_gb)} GB</b></div>
@@ -239,17 +267,19 @@ function detailHtml() {
   </div>`;
 }
 function drawDetail() { $('#dlg-model').innerHTML = detailHtml(); applyVars($('#dlg-model')); }
+const closeModelDlg = () => { const d = $('#dlg-model'); if (d.open) closeDlg(d); };
 
-async function useModel(repo, file, then = 'prepare') {
+async function useModel(repo, file, then = 'prepare', engine = null) {
   const quant = file ? S.cards.get(repo)?.files.find((x) => x.name === file)?.quant : null;
   const c = await live(repo);
   const f = c.files.find((x) => x.name === file) || (quant && c.files.find((x) => x.quant === quant)) || c.files[c.recommended];
   if (f.verdict.level === 'unsupported') return false;
   // An engine already chosen for this exact file is remembered and wins; otherwise the card's recommended default (the shared order:
   // the card class and the model family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp
-  // is last). `verdict.engine` only names the engine the numbers came from.
+  // is last). `verdict.engine` only names the engine the numbers came from. `engine` is what a caller that starts a named path asks
+  // for (the native pack's entry asks for Basalt).
   const remembered = S.current && S.current.repo === repo && S.current.file === f.name ? S.current.engine : null;
-  await setCurrent({ repo, file: f.name, engine: remembered || c.engine_default || f.verdict.engine || c.engines[0] || 'llama_cpp' });
+  await setCurrent({ repo, file: f.name, engine: engine || remembered || c.engine_default || f.verdict.engine || c.engines[0] || 'llama_cpp' });
   toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant) }), 'success');
   if (then) go(then);
   return true;
@@ -266,6 +296,21 @@ export const actions = {
     M.detail = b.dataset.repo; const c = S.cards.get(M.detail); M.sel = (S.current?.repo === M.detail ? S.current.file : null) || c.files[c.recommended].name; M.probe = null;
     drawDetail(); openDlg($('#dlg-model'));
     api.probe(M.detail).then((p) => { if (M.detail === b.dataset.repo) { M.probe = p; const d = $('#dlg-model details'); const open = d?.open; drawDetail(); if (open) $('#dlg-model details').open = true; } }).catch(() => {});
+  },
+  // The entry of the native pack: choose the pack that is already in the library, or take this model to the prepare screen with
+  // Basalt chosen, whose offer block holds the pack's size, its relation to this GGUF and the button that starts the download
+  // (`prep-get-pack`). Neither entry converts anything by itself.
+  async 'pack-use'() {
+    const p = packInLibrary(S.library, publishedPack(S.engines));
+    if (!p) { draw(); return; }          // the pack left the library since the card was drawn
+    closeModelDlg();
+    await setCurrent({ repo: p.repo, file: p.file, engine: 'basalt' });
+    go('prepare');
+  },
+  async 'pack-see'(b) {
+    const repo = b.dataset.repo, c = S.cards.get(repo), f = c?.files[c.recommended];
+    closeModelDlg();
+    if (!(await useModel(repo, f?.name || null, 'prepare', 'basalt'))) bad(b, t('models.this_model_cant_be_used'));
   },
   'model-file'(b) { M.sel = b.dataset.file; const open = $('#dlg-model details')?.open; drawDetail(); if (open) $('#dlg-model details').open = true; $(`#dlg-model [data-file="${CSS.escape(M.sel)}"]`)?.focus(); },
   async 'model-pick'(b) { if (!(await useModel(M.detail, M.sel))) return bad(b, t('models.this_model_cant_be_used')); closeDlg($('#dlg-model')); },

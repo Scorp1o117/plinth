@@ -6,7 +6,11 @@ use super::{
     state::{gb, gib, App},
 };
 use plinth_core::msg::{Code, Coded};
-use plinth_runtime::{progress::FnSink, ImportPlacement, Library, TaskProgress, TaskState};
+use plinth_runtime::{
+    library::{folder_files, FolderFile},
+    progress::FnSink,
+    ImportPlacement, Library, TaskProgress, TaskState,
+};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -49,11 +53,10 @@ pub fn matching_import(root: &Path, hub_files: &[(String, u64, Option<String>)])
     }
     for e in list(root).into_iter().filter(|e| e["source"] == "import") {
         let Some(dir) = e["path"].as_str() else { continue };
-        let mut have = vec![];
-        walk(Path::new(dir), Path::new(dir), &mut have, 0);
+        let have = folder_files(Path::new(dir));
         let ok = hub_files.iter().all(|(p, size, _)| {
             let base = p.rsplit('/').next().unwrap_or(p);
-            have.iter().any(|(n, s)| s == size && n.rsplit('/').next().unwrap_or(n).eq_ignore_ascii_case(base))
+            have.iter().any(|f| f.size == *size && f.path.rsplit('/').next().unwrap_or(&f.path).eq_ignore_ascii_case(base))
         });
         if ok {
             return e["repo"].as_str().map(String::from);
@@ -75,14 +78,13 @@ pub fn list(root: &Path) -> Vec<Value> {
             let Ok(revs) = std::fs::read_dir(r.path()) else { continue };
             for rev in revs.flatten().filter(|e| e.path().is_dir()) {
                 let revision = rev.file_name().to_string_lossy().into_owned();
-                let mut files = vec![];
-                walk(&rev.path(), &rev.path(), &mut files, 0);
-                files.sort();
-                let weights: Vec<&(String, u64)> = files.iter().filter(|f| is_weights(&f.0)).collect();
+                // A file imported from another volume is not linked into the folder: the sidecar names where it stays.
+                let files = folder_files(&rev.path());
+                let weights: Vec<&FolderFile> = files.iter().filter(|f| is_weights(&f.path)).collect();
                 if weights.is_empty() {
                     continue;
                 }
-                let size: u64 = weights.iter().map(|f| f.1).sum();
+                let size: u64 = weights.iter().map(|f| f.size).sum();
                 let import = owner == "local";
                 let added = std::fs::metadata(rev.path()).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
                 out.push(json!({
@@ -91,7 +93,7 @@ pub fn list(root: &Path) -> Vec<Value> {
                     "name": repo_name,
                     "source": if import { "import" } else { "download" },
                     "path": rev.path().to_string_lossy(),
-                    "files": weights.iter().map(|f| json!({ "name": f.0, "size_gb": gb(f.1), "size_bytes": f.1, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.0), "kind": file_kind(&f.0) })).collect::<Vec<_>>(),
+                    "files": weights.iter().map(|f| json!({ "name": f.path, "size_gb": gb(f.size), "size_bytes": f.size, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.path), "kind": file_kind(&f.path) })).collect::<Vec<_>>(),
                     "size_gb": gb(size),
                     "added_ms": added,
                 }));
@@ -110,9 +112,8 @@ pub fn import_with_file(root: &Path, file: &str) -> Option<String> {
     let base = file.rsplit('/').next().unwrap_or(file);
     for e in list(root).into_iter().filter(|e| e["source"] == "import") {
         let Some(dir) = e["path"].as_str() else { continue };
-        let mut have = vec![];
-        walk(Path::new(dir), Path::new(dir), &mut have, 0);
-        if have.iter().any(|(n, _)| n.rsplit('/').next().unwrap_or(n).eq_ignore_ascii_case(base)) {
+        let have = folder_files(Path::new(dir));
+        if have.iter().any(|f| f.path.rsplit('/').next().unwrap_or(&f.path).eq_ignore_ascii_case(base)) {
             return e["repo"].as_str().map(String::from);
         }
     }
@@ -125,19 +126,18 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
     let dir = root.join("models").join(owner).join(name);
     let mut best: Option<PathBuf> = None;
     for rev in std::fs::read_dir(&dir).ok()?.flatten().filter(|e| e.path().is_dir()) {
-        let mut files = vec![];
-        walk(&rev.path(), &rev.path(), &mut files, 0);
-        files.sort();
-        let ggufs: Vec<&(String, u64)> = files.iter().filter(|f| { let l = f.0.to_ascii_lowercase(); l.ends_with(".gguf") || l.ends_with(".strata") || l.ends_with(".basalt") }).collect();
+        // A file the import referenced in place (another volume) is not in the folder: its absolute path is the model.
+        let files = folder_files(&rev.path());
+        let ggufs: Vec<&FolderFile> = files.iter().filter(|f| { let l = f.path.to_ascii_lowercase(); l.ends_with(".gguf") || l.ends_with(".strata") || l.ends_with(".basalt") }).collect();
         let fl = file.to_ascii_lowercase();
         let pick = ggufs
             .iter()
-            .find(|f| f.0.eq_ignore_ascii_case(file) || f.0.rsplit('/').next().map(|n| n.eq_ignore_ascii_case(file)).unwrap_or(false))
-            .or_else(|| if fl.is_empty() { None } else { ggufs.iter().find(|f| f.0.to_ascii_lowercase().contains(&fl) && !f.0.to_ascii_lowercase().contains("mmproj")) })
-            .or_else(|| ggufs.iter().find(|f| { let l = f.0.to_ascii_lowercase(); l.ends_with(".strata") || l.ends_with(".basalt") }))
-            .or_else(|| ggufs.iter().find(|f| !f.0.to_ascii_lowercase().contains("mmproj") && (f.0.contains("00001-of-") || !f.0.contains("-of-"))));
+            .find(|f| f.path.eq_ignore_ascii_case(file) || f.path.rsplit('/').next().map(|n| n.eq_ignore_ascii_case(file)).unwrap_or(false))
+            .or_else(|| if fl.is_empty() { None } else { ggufs.iter().find(|f| f.path.to_ascii_lowercase().contains(&fl) && !f.path.to_ascii_lowercase().contains("mmproj")) })
+            .or_else(|| ggufs.iter().find(|f| { let l = f.path.to_ascii_lowercase(); l.ends_with(".strata") || l.ends_with(".basalt") }))
+            .or_else(|| ggufs.iter().find(|f| !f.path.to_ascii_lowercase().contains("mmproj") && (f.path.contains("00001-of-") || !f.path.contains("-of-"))));
         if let Some(p) = pick {
-            best = Some(rev.path().join(p.0.replace('/', "\\")));
+            best = Some(p.absolute.clone());
             break;
         }
     }
@@ -322,4 +322,99 @@ pub async fn local_probe(app: &Arc<App>, repo: &str) -> Result<Value, String> {
         "supported": facts.architecture.as_deref().map(|a| plinth_hub::compat::LlamaCppBuild::pinned().supports(a)).unwrap_or(false),
         "support_source": Coded::new(Code::ProbeSupportLocal).with("tag", plinth_hub::compat::LlamaCppBuild::pinned().tag.clone()),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hardlink from one volume to another fails at once with `ERROR_NOT_SAME_DEVICE` (os error 17), as it does on
+    /// Windows with the model on `X:` and the library on `D:` (the fake linker of `crates/plinth-core/tests/common`).
+    struct CrossVolume;
+
+    impl plinth_core::cas::Linker for CrossVolume {
+        fn hard_link(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+            #[cfg(windows)]
+            let code = 17;
+            #[cfg(not(windows))]
+            let code = 18;
+            Err(std::io::Error::from_raw_os_error(code))
+        }
+    }
+
+    fn write(p: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    /// A library holding `Qwen3-0.6B-Q4_K_M` imported from a folder on another volume: the store got nothing, the model
+    /// folder holds only the manifest and the sidecar, and the bytes stay in the source folder.
+    fn cross_volume_import(root: &Path) -> (PathBuf, PathBuf) {
+        let src = root.join("elsewhere").join("Qwen3-0.6B-Q4_K_M");
+        write(&src.join("Qwen3-0.6B-Q4_K_M.gguf"), &vec![7u8; 4096]);
+        write(&src.join("tokenizer.json"), b"{}");
+        let library = root.join("lib");
+        let lib = Library::open(&library).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(CrossVolume)).unwrap();
+        let rep = lib.import_folder_with(cas, &src, &plinth_runtime::progress::NullSink).unwrap();
+        assert!(
+            rep.files.iter().all(|f| f.placement == ImportPlacement::ReferencedInPlace),
+            "the fake linker fails every hardlink: {:?}",
+            rep.files
+        );
+        (library, src)
+    }
+
+    /// The stall of issue #4: onboarding asks for the card of the folder it just imported, and the import of another
+    /// volume left no link in `models/`, so the model has to be found through its sidecar.
+    #[test]
+    fn a_model_imported_from_another_volume_is_listed_and_found_where_it_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let (library, src) = cross_volume_import(d.path());
+
+        let listed = list(&library);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0]["repo"], "local/Qwen3-0.6B-Q4_K_M");
+        assert_eq!(listed[0]["source"], "import");
+        assert_eq!(listed[0]["files"][0]["name"], "Qwen3-0.6B-Q4_K_M.gguf");
+        assert_eq!(listed[0]["files"][0]["size_bytes"], 4096);
+
+        // The model is the file in the source folder; nothing was copied into the library. The import records the
+        // canonical path, so compare the file, not the spelling a temp folder may be reached through (short 8.3 name).
+        let found = find_model_path(&library, "local/Qwen3-0.6B-Q4_K_M", "Qwen3-0.6B-Q4_K_M.gguf").unwrap();
+        assert_eq!(std::fs::canonicalize(&found).unwrap(), std::fs::canonicalize(src.join("Qwen3-0.6B-Q4_K_M.gguf")).unwrap());
+        assert_eq!(found, find_model_path(&library, "local/Qwen3-0.6B-Q4_K_M", "").unwrap(), "picked by name alone too");
+        assert_eq!(import_with_file(&library, "Qwen3-0.6B-Q4_K_M.gguf").as_deref(), Some("local/Qwen3-0.6B-Q4_K_M"));
+        assert_eq!(matching_import(&library, &[("Qwen3-0.6B-Q4_K_M.gguf".to_string(), 4096, None)]).as_deref(), Some("local/Qwen3-0.6B-Q4_K_M"));
+    }
+
+    /// The file stayed where the user keeps it: when it is gone, the library says so instead of offering a model that
+    /// cannot be read (the card then fails with `lib_not_in_library`, which the screen shows).
+    #[test]
+    fn a_model_whose_source_file_is_gone_is_not_offered() {
+        let d = tempfile::tempdir().unwrap();
+        let (library, src) = cross_volume_import(d.path());
+        std::fs::remove_file(src.join("Qwen3-0.6B-Q4_K_M.gguf")).unwrap();
+        assert!(list(&library).is_empty(), "no readable weights left");
+        assert_eq!(find_model_path(&library, "local/Qwen3-0.6B-Q4_K_M", ""), None);
+        assert_eq!(import_with_file(&library, "Qwen3-0.6B-Q4_K_M.gguf"), None);
+    }
+
+    /// The same folder on the store's own volume: the import hardlinks it into the store, the model folder holds the
+    /// link, and the model is found there (nothing about that changed).
+    #[test]
+    fn a_model_imported_from_the_same_volume_is_found_inside_the_library() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("here").join("Qwen3-0.6B-Q4_K_M");
+        write(&src.join("Qwen3-0.6B-Q4_K_M.gguf"), &[7u8; 4096]);
+        let library = d.path().join("lib");
+        let lib = Library::open(&library).unwrap();
+        let rep = lib.import_folder(&src, &plinth_runtime::progress::NullSink).unwrap();
+        assert!(rep.files.iter().all(|f| f.placement == ImportPlacement::Hardlinked), "{:?}", rep.files);
+
+        assert_eq!(list(&library).len(), 1);
+        let found = find_model_path(&library, "local/Qwen3-0.6B-Q4_K_M", "Qwen3-0.6B-Q4_K_M.gguf").unwrap();
+        assert!(found.starts_with(&library), "the link in the library is used: {}", found.display());
+        assert_eq!(std::fs::read(&found).unwrap(), std::fs::read(src.join("Qwen3-0.6B-Q4_K_M.gguf")).unwrap());
+    }
 }

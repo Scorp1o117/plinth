@@ -302,9 +302,11 @@ impl ModelStore {
     }
 
     fn locate(&self, id: &str) -> Result<(PathBuf, String), ManageError> {
-        let path = resolve_model(&self.lib, id)?;
-        let dir = path.parent().map(Path::to_path_buf).ok_or_else(|| ManageError::new(400, Code::InvalidModel, "the model has no folder"))?;
-        let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // The file must be there (a source the user moved away is refused), but the settings are saved in the model's own
+        // folder: a model imported from another volume keeps its bytes on that volume, not here.
+        resolve_model(&self.lib, id)?;
+        let (dir, rel) = crate::manage::model_folder(&self.lib, id);
+        let file = rel.rsplit('/').next().unwrap_or(&rel).to_string();
         Ok((dir, file))
     }
 
