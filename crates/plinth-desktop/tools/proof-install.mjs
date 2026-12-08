@@ -6,7 +6,10 @@
 // %APPDATA%\Plinth, the model folder and the prototype folder are not touched.
 // It installs the setup for real, so it refuses to start when Plinth is already installed for this user (issue #36,
 // tools/installed-guard.mjs): run it in Windows Sandbox or a clean VM.
+// The app it starts keeps its credential under its own `Plinth/test-install` prefix, and every entry there is deleted on
+// the way out (tools/cred-clean.mjs); the shared `Plinth-fixture` prefix and the owner's `Plinth/` entries are not touched.
 import { execFileSync, spawnSync } from 'node:child_process';
+import { armProofCredentialCleanup, listProofCredentials } from './cred-clean.mjs';
 import { refuseWhenPlinthInstalled } from './installed-guard.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -24,6 +27,11 @@ const setup = path.join(root, 'target/release/bundle/nsis/Plinth_0.1.0_x64-setup
 const inst = `${base}/install-test`;
 const profile = `${base}/install-profile`;
 const lib = `${base}/install-lib`;
+// The app this proof starts would otherwise fall back to the shared `Plinth-fixture` prefix (a throw-away data dir
+// without PLINTH_CRED_TARGET does; see plinth_runtime::local_token::user_store). Give this proof its own prefix under
+// Plinth/test-* and delete everything under it on the way out, as the 0.1.0 walk does.
+const CRED = 'Plinth/test-install'; // a throw-away Credential Manager prefix: Plinth-fixture and the owner's entries are not touched
+const cleanupCredentials = armProofCredentialCleanup(CRED, { name: 'proof-install' });
 const results = [];
 const check = (name, ok, detail = '') => { results.push({ name, ok, detail }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`); };
 const ps = (c) => execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', c], { encoding: 'utf8' }).trim();
@@ -35,6 +43,7 @@ const startLnk = path.join(process.env.APPDATA, 'Microsoft/Windows/Start Menu/Pr
 const uninstKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Plinth';
 
 // ---- clean start
+cleanupCredentials({ quiet: true }); // leftovers from an earlier run under this prefix
 rmSync(inst, { recursive: true, force: true });
 rmSync(profile, { recursive: true, force: true });
 ps(`& '${here}/monitor-lib.ps1' -Lib '${lib}' -Remove | Out-Null`);
@@ -58,7 +67,7 @@ const { launch } = await import('./drive.mjs');
 mkdirSync(profile, { recursive: true });
 // a profile that points at the existing small library (the first-run tutorial itself is left to run)
 writeFileSync(`${profile}/settings.json`, JSON.stringify({ schema: 1, library_roots: [lib], active_library: lib, endpoints: ['https://hf-mirror.com', 'https://huggingface.co'], gateway_port: 17870, language: 'zh-CN', telemetry: false }));
-const app = await launch({ data: profile, port: 9271, env: { PLINTH_CHECK_DELAY_SECS: '99999', PLINTH_OPEN_LOG: `${base}/install-open.log` } });
+const app = await launch({ data: profile, port: 9271, env: { PLINTH_CHECK_DELAY_SECS: '99999', PLINTH_CRED_TARGET: CRED, PLINTH_OPEN_LOG: `${base}/install-open.log` } });
 const { page } = app;
 const inv = (c, a) => page.evaluate(([c2, a2]) => window.__TAURI_INTERNALS__.invoke(c2, a2), [c, a]);
 let fatal = null;
@@ -122,6 +131,9 @@ check('uninstall: Start menu shortcut, desktop shortcut and the Windows entry ar
 check('uninstall: user data stays (settings and UI state in the profile)', before.profile && existsSync(`${profile}/settings.json`) && existsSync(`${profile}/desktop-ui.json`));
 check('uninstall: the model library stays (the files are still there)', before.lib && existsSync(`${lib}/models/Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf`));
 ps(`& '${here}/monitor-lib.ps1' -Lib '${lib}' -Remove | Out-Null`);
+cleanupCredentials();
+const leftCreds = listProofCredentials(CRED);
+check('clean-up: no credential under the throw-away prefix is left', leftCreds.length === 0, leftCreds.join(', '));
 const failed = results.filter((x) => !x.ok);
 writeFileSync(`${shots}/install-proof.txt`, results.map((x) => `${x.ok ? 'PASS' : 'FAIL'}  ${x.name}${x.detail ? '  ' + x.detail : ''}`).join('\n') + `\n\nsizes: ${JSON.stringify(sizes)}\n${results.length - failed.length}/${results.length} checks passed\n`);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed`);

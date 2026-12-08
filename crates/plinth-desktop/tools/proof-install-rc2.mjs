@@ -14,6 +14,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { armProofCredentialCleanup, listProofCredentials } from './cred-clean.mjs';
 import { refuseWhenPlinthInstalled } from './installed-guard.mjs';
 import { WORK } from './workdir.mjs';
 
@@ -28,6 +29,10 @@ const setup = `${base}/setup.exe`;
 const inst = `${base}/app`;
 const profile = `${base}/profile`;
 const lib = `${base}/lib`;
+// The app this proof starts would otherwise fall back to the shared `Plinth-fixture` prefix (a throw-away data dir
+// without PLINTH_CRED_TARGET does; see plinth_runtime::local_token::user_store). Own prefix, deleted on the way out.
+const CRED = 'Plinth/test-rc2-install'; // a throw-away Credential Manager prefix: Plinth-fixture and the owner's entries are not touched
+const cleanupCredentials = armProofCredentialCleanup(CRED, { name: 'proof-install-rc2' });
 const srcModelDir = `${WORK}/metrics-test-library/models/Qwen/Qwen3-0.6B-GGUF/main`;
 const srcModel = `${srcModelDir}/Qwen3-0.6B-Q8_0.gguf`;
 const srcEngines = `${WORK}/metrics-test-library/engines`;
@@ -49,6 +54,7 @@ if (!existsSync(setup)) { mkdirSync(base, { recursive: true }); }
 spawnSync('powershell', ['-NoProfile', '-Command', `Copy-Item '${win(path.join(root, 'target/release/bundle/nsis/Plinth_0.1.0_x64-setup.exe'))}' '${win(setup)}' -Force`]);
 if (existsSync(`${inst}/uninstall.exe`)) spawnSync(`${inst}/uninstall.exe`, ['/S'], { stdio: 'ignore' });
 await sleep(2000);
+cleanupCredentials({ quiet: true }); // leftovers from an earlier run under this prefix
 rmSync(inst, { recursive: true, force: true });
 rmSync(profile, { recursive: true, force: true });
 rmSync(lib, { recursive: true, force: true });
@@ -75,7 +81,7 @@ process.env.PLINTH_EXE = `${inst}/plinth-desktop.exe`;
 const { launch } = await import('./drive.mjs');
 mkdirSync(profile, { recursive: true });
 check('the profile folder has no settings.json before the first start', !existsSync(`${profile}/settings.json`));
-const app = await launch({ data: profile, port: 9281, env: { PLINTH_CHECK_DELAY_SECS: '99999', PLINTH_ENGINE_SCAN: win(srcEngines), PLINTH_OPEN_LOG: `${base}/open.log` } });
+const app = await launch({ data: profile, port: 9281, env: { PLINTH_CHECK_DELAY_SECS: '99999', PLINTH_ENGINE_SCAN: win(srcEngines), PLINTH_CRED_TARGET: CRED, PLINTH_OPEN_LOG: `${base}/open.log` } });
 const { page } = app;
 const inv = (c, a) => page.evaluate(([c2, a2]) => window.__TAURI_INTERNALS__.invoke(c2, a2), [c, a]);
 const shot = (n) => page.screenshot({ path: `${shots}/rc2-${n}.png` });
@@ -180,6 +186,9 @@ check('uninstall: the program files are gone', !existsSync(`${inst}/plinth-deskt
 check('uninstall: Start menu shortcut, desktop shortcut and the Windows entry are gone', !existsSync(startLnk) && !existsSync(desktopLnk) && ps(`Test-Path ${uninstKey}`) === 'False');
 check('uninstall: user data stays (settings in the profile)', before.profile && existsSync(`${profile}/settings.json`));
 check('uninstall: the model library stays, and the original model file on disk is untouched', readdirSync(lib, { recursive: true }).map(String).some((f) => /\.gguf$/i.test(f)) && before.model && existsSync(srcModel));
+cleanupCredentials();
+const leftCreds = listProofCredentials(CRED);
+check('clean-up: no credential under the throw-away prefix is left', leftCreds.length === 0, leftCreds.join(', '));
 const failed = results.filter((x) => !x.ok);
 writeFileSync(`${shots}/install-rc2-proof.txt`, results.map((x) => `${x.ok ? 'PASS' : 'FAIL'}  ${x.name}${x.detail ? '  ' + x.detail : ''}`).join('\n') + `\n\n${results.length - failed.length}/${results.length} checks passed\n`);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
