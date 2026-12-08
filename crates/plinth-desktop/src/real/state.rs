@@ -41,8 +41,8 @@ pub struct LogLine {
     pub text: String,
 }
 
-/// Who put the page's instance there. Only the monitor's own values may be replaced by the monitor; what the UI's own
-/// start, stop, switch or crash handler wrote stays until the UI changes it again.
+/// Who put the page's instance there. The monitor protects UI operations in progress, and reconciles a finished UI
+/// error or an externally ended UI run against the Host's current publication.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Owner {
     /// Nothing runs (a stopped page): anybody may write it.
