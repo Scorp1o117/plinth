@@ -2,7 +2,9 @@
 ;   1. per-user default folder %LOCALAPPDATA%\Programs\Plinth,
 ;   2. no 'delete app data' checkbox: uninstalling never touches user data, and the uninstaller says so,
 ;   3. the registry traces of the program are removed on uninstall (not on update),
-;   4. extra strings (installer\strings.nsh).
+;   4. extra strings (installer\strings.nsh),
+;   5. the shortcuts carry the AppUserModelID of the app, so Windows names a notification after Plinth and groups the
+;      window with it. The value is ${BUNDLEID}, which tauri-bundler fills from `identifier` in tauri.conf.json.
 Target {{installer_target}}
 Unicode {{unicode}}
 ManifestDPIAware true
@@ -128,6 +130,9 @@ Var VersionCompareResult
 ; `cliPathKept` in strings.nsh shows the entry)
 Var CliPathExit
 Var CliPathEntry
+
+; PLINTH: the shortcut PlinthSetShortcutAppId stamps, set just before each call (see Section Install)
+Var ShortcutForAppId
 
 ; Macros and variables only, with no instructions and no dependency on installer
 ; state, so that they stay safe to include from anywhere in a template
@@ -499,6 +504,13 @@ Section Install
   ; Create start menu shortcut
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
     Call CreateOrUpdateStartMenuShortcut
+    ; PLINTH: the shortcut the line above made (or updated) gets the app id of `identifier` in tauri.conf.json. Both
+    ; possible places are tried: the folder picked on the start menu page, and the default one for an installation whose
+    ; folder changed since.
+    StrCpy $ShortcutForAppId "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+    Call PlinthSetShortcutAppId
+    StrCpy $ShortcutForAppId "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+    Call PlinthSetShortcutAppId
   !insertmacro MUI_STARTMENU_WRITE_END
 
   ; Create desktop shortcut for silent and passive installers
@@ -507,6 +519,12 @@ Section Install
   ${OrIf} ${Silent}
     Call CreateOrUpdateDesktopShortcut
   ${EndIf}
+
+  ; PLINTH: the same for the desktop shortcut, whichever one exists: the one made just above, the one the finish page
+  ; makes after this section, or the one an earlier installation left behind. An update therefore also repairs the
+  ; shortcut of an installation made by a setup that did not write the property.
+  StrCpy $ShortcutForAppId "$DESKTOP\${PRODUCTNAME}.lnk"
+  Call PlinthSetShortcutAppId
 
   !ifmacrodef NSIS_HOOK_POSTINSTALL
     !insertmacro NSIS_HOOK_POSTINSTALL
@@ -726,6 +744,23 @@ Function RestorePreviousInstallLocation
   ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
   StrCmp $PreviousInstallDir "" +2 0
     StrCpy $INSTDIR $PreviousInstallDir
+FunctionEnd
+
+; PLINTH: puts the app's AppUserModelID on the shortcut named in $ShortcutForAppId, and does nothing when there is
+; no such shortcut (a /NS installation, or a desktop shortcut the user never asked for).
+;
+; `SetLnkAppUserModelId` is the tauri-bundler macro that does what WinShell's `SetLnkAUMI` would: it opens the .lnk as
+; an IShellLink, sets System.AppUserModel.ID on its IPropertyStore to ${BUNDLEID} and saves it, with the System plugin
+; that NSIS 3 carries. The build does not bundle WinShell, and this needs neither an extra plugin nor a registration:
+; Windows finds the id through the shortcut in the Start menu.
+;
+; The uninstaller has nothing extra to take back: the property lives inside the .lnk it deletes, and the
+; DeleteAppUserModelId macro it already calls clears the jump list and the recent destinations filed under the same id.
+Function PlinthSetShortcutAppId
+  ${IfNot} ${FileExists} "$ShortcutForAppId"
+    Return
+  ${EndIf}
+  !insertmacro SetLnkAppUserModelId "$ShortcutForAppId"
 FunctionEnd
 
 Function Skip
