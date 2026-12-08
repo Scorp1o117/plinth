@@ -1,0 +1,62 @@
+# Plinth CI: one Windows job, one cargo command.
+#
+# Why it is this small:
+#   - A pull request should not be able to break the library build or its unit tests on the
+#     platform the product ships for. That is all this file checks.
+#   - No `cargo fmt --check`. The tree is not rustfmt-clean today, so the gate would fail every
+#     pull request for reasons unrelated to the change. A formatting pass belongs in its own
+#     pull request, not in a CI file.
+#   - No clippy, no `--workspace`, no desktop/Tauri build, no installer and no release job. The
+#     desktop crate pulls in ~500 crates and a Tauri build needs more than a unit test does;
+#     the 40-minute budget is for the three library crates only.
+#   - `--lib` is the filter: it runs the unit tests inside the library targets and leaves out
+#     the integration tests and the proof scripts that start engines, download models or bind
+#     ports. Those are run by hand (see CONTRIBUTING.md), not on a shared runner.
+#   - `plinth-cli` has no `[lib]` target, so `--lib` selects nothing from it today. It stays in
+#     the list so the command does not have to change if the command line grows a library.
+#
+# This workflow is NOT a required check for `main` yet. The owner enables required status
+# checks separately, in repository settings, once this has run green on a few pull requests.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run per pull request (or branch); a new push cancels the run it supersedes.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: cargo test (lib unit tests)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable, default host toolchain)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      # A few tokenizer and conversion unit tests run a real Python. They look for it through
+      # PLINTH_TEST_PYTHON first, and the interpreter on a Windows runner is only reachable through
+      # the absolute path setup-python writes; a bare `python` is not a file this process can resolve.
+      - name: Set up Python for the tokenizer conversion tests
+        id: python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests of plinth-runtime, plinth-engines and plinth-cli
+        env:
+          PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: cargo test -p plinth-runtime -p plinth-engines -p plinth-cli --lib
