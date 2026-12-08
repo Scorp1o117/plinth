@@ -13,6 +13,13 @@ const CHECK_SVG =
   '<polyline points="20 6 9 17 4 12"/>' +
   "</svg>";
 
+/* The published 0.1.0 installer. The link, the size and the checksum live here once; the hero shows the short form
+ * in mono and copies the whole digest, so the page and the copy button cannot drift apart. */
+const INSTALLER = {
+  url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.0/Plinth_0.1.0_x64-setup.exe",
+  sha256: "192353304eef5807f9be1cdad77059c6e5ada8fc8d738f08e65176bce4a006b7"
+};
+
 const I18N = {
   zh: {
     pageTitle: "Plinth — Windows 本地大模型一站式推理平台",
@@ -26,9 +33,12 @@ const I18N = {
     "nav.requirements": "系统要求",
 
     "hero.slabHeadline": "本地大模型的一站式底座",
-    "hero.ctaPrimary": "即将发布 · 查看 Releases",
-    "hero.ctaNote": "v0.1.0 正在最终独立评审中，当前 v0.1.0-rc.5 仅用于自更新测试",
-    "hero.badgeSoon": "即将发布 · v0.1.0",
+    "hero.ctaPrimary": "下载 v0.1.0（Windows x64）",
+    "hero.ctaNote": "安装包 16.2 MB · Windows 10/11 x64",
+    "hero.ctaHashLabel": "SHA-256",
+    "hero.ctaCopyHash": "复制 SHA-256",
+    "hero.ctaReleases": "查看 v0.1.0 发布页",
+    "hero.badgeReleased": "已发布 · v0.1.0",
     "hero.badgeZero": "零遥测 · 纯本地",
     "hero.title": "选好模型，交给 Plinth",
     "hero.lead": "在 Windows 上挑选任意 Hugging Face 模型，Plinth 仅读取文件头就能判断这台电脑能不能跑、推荐合适量化与推理引擎（也可自由切换与调参），随后断点续传校验下载、一键启动，并把稳定的本机接口统一交给所有聊天软件与编程 Agent",
@@ -41,6 +51,7 @@ const I18N = {
     "common.copyCmd": "复制命令",
     "toast.apiCopied": "已复制统一接口地址 http://127.0.0.1:17870/v1",
     "toast.cmdCopied": "已复制命令到剪贴板",
+    "toast.hashCopied": "已复制安装包 SHA-256",
     "toast.copyFailed": "浏览器限制自动复制，请手动选中文本复制",
 
     "workflow.title": "从挑模型到接入应用，四步走通",
@@ -142,14 +153,14 @@ const I18N = {
     "limits.l3.body": "首次运行安装包时 Windows SmartScreen 会弹出保护提示，请先对照 Releases 页面核对 SHA-256 哈希，确认一致后点击「更多信息 → 仍要运行」继续安装（应用自更新已具备独立签名保护）",
     "limits.l3.meta": "建议先核对 SHA-256",
     "limits.l4.badge": "版本与协议",
-    "limits.l4.title": "v0.1.0 评审收尾中，Apache-2.0 开源",
-    "limits.l4.body": "正式版 0.1.0 正在进行最终独立评审，尚未开放面向用户的安装包（v0.1.0-rc.5 仅为自更新流程测试包）；全部源码已在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
+    "limits.l4.title": "v0.1.0 已发布，Apache-2.0 开源",
+    "limits.l4.body": "0.1.0 已发布，安装包可以从 Releases 页直接下载（16.2 MB，SHA-256 19235330…e4a006b7）；安装包暂未购买 Windows 代码签名，自更新使用独立签名；全部源码已在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
     "limits.l4.meta": "欢迎 Star 与反馈",
 
-    "cta.badge": "v0.1.0 即将发布",
-    "cta.title": "关注 Plinth 0.1.0 发布动态，或直接参与反馈",
-    "cta.desc": "点亮仓库 Star 即可第一时间跟进正式安装包上线，遇到兼容或使用问题也欢迎在 Issues 里告诉我们",
-    "cta.releases": "Releases（即将发布）",
+    "cta.badge": "v0.1.0 已发布",
+    "cta.title": "Plinth 0.1.0 已经发布，下载安装或直接参与反馈",
+    "cta.desc": "安装包在 Releases 页可以直接下载，遇到兼容或使用问题也欢迎在 Issues 里告诉我们",
+    "cta.releases": "Releases（v0.1.0 已发布）",
     "cta.star": "GitHub Star",
     "cta.issues": "提交问题 / 建议",
 
@@ -170,9 +181,12 @@ const I18N = {
     "nav.requirements": "Requirements",
 
     "hero.slabHeadline": "one base for every local engine.",
-    "hero.ctaPrimary": "Coming soon · Releases",
-    "hero.ctaNote": "v0.1.0 is in final independent review. v0.1.0-rc.5 is an auto-update test build only.",
-    "hero.badgeSoon": "Coming soon · v0.1.0",
+    "hero.ctaPrimary": "Download v0.1.0 (Windows x64)",
+    "hero.ctaNote": "16.2 MB installer · Windows 10/11 x64",
+    "hero.ctaHashLabel": "SHA-256",
+    "hero.ctaCopyHash": "Copy SHA-256",
+    "hero.ctaReleases": "v0.1.0 release page",
+    "hero.badgeReleased": "Released · v0.1.0",
     "hero.badgeZero": "Zero Telemetry · Local",
     "hero.title": "pick a model. plinth runs it.",
     "hero.lead": "Pick any Hugging Face model on Windows. Plinth inspects file headers to judge hardware fit before downloading, recommends a quant and engine you can override anytime, verifies every byte by SHA-256, and serves one fixed local API for all your chat apps and coding agents.",
@@ -185,6 +199,7 @@ const I18N = {
     "common.copyCmd": "Copy command",
     "toast.apiCopied": "Copied http://127.0.0.1:17870/v1",
     "toast.cmdCopied": "Command copied to clipboard",
+    "toast.hashCopied": "Installer SHA-256 copied",
     "toast.copyFailed": "Clipboard blocked by browser. Copy the text manually.",
 
     "workflow.title": "from hugging face to local api.",
@@ -286,14 +301,14 @@ const I18N = {
     "limits.l3.body": "Because the 0.1.0 installer lacks an Authenticode certificate, Windows SmartScreen will show a warning on first run. Verify the SHA-256 hash on the Release page, then choose More info -> Run anyway. App self-updates carry a separate updater signature.",
     "limits.l3.meta": "Verify SHA-256 first",
     "limits.l4.badge": "STATUS & LICENSE",
-    "limits.l4.title": "v0.1.0 in final review, Apache-2.0 open source",
-    "limits.l4.body": "0.1.0 is undergoing final independent review and has no public end-user installer yet (v0.1.0-rc.5 is an internal auto-update test build). Full source is open under Apache-2.0 on GitHub.",
+    "limits.l4.title": "v0.1.0 released, Apache-2.0 open source",
+    "limits.l4.body": "0.1.0 is released: the installer (16.2 MB, SHA-256 19235330…e4a006b7) downloads straight from the release page. The installer is not code-signed, so SmartScreen warns; app updates carry a separate signature. Full source is open under Apache-2.0 on GitHub.",
     "limits.l4.meta": "Star or open an issue",
 
-    "cta.badge": "v0.1.0 coming soon",
-    "cta.title": "follow the 0.1.0 release or share feedback.",
-    "cta.desc": "Star the repository to catch the first public installer, or open an issue if you hit a hardware or model edge case.",
-    "cta.releases": "Releases (Coming soon)",
+    "cta.badge": "v0.1.0 released",
+    "cta.title": "0.1.0 is out: download it, or tell us what to fix.",
+    "cta.desc": "The installer is on the release page. Compatibility and usage problems are welcome in Issues.",
+    "cta.releases": "Releases (v0.1.0 released)",
     "cta.star": "Star on GitHub",
     "cta.issues": "Open an Issue",
 
@@ -659,6 +674,9 @@ function applyTranslations() {
     themeBtn.setAttribute("title", t("themeLabel"));
   }
 
+  const copyShaTitle = document.getElementById("copy-sha-btn");
+  if (copyShaTitle) copyShaTitle.setAttribute("title", t("hero.ctaCopyHash"));
+
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     const key = el.getAttribute("data-i18n");
     if (key) el.textContent = t(key);
@@ -883,6 +901,17 @@ function init() {
   if (copyApiBtn) {
     copyApiBtn.addEventListener("click", () => {
       copyText("http://127.0.0.1:17870/v1", copyApiBtn, "common.copy", "toast.apiCopied");
+    });
+  }
+
+  // Release download: the installer link and the full checksum behind the short one
+  const downloadBtn = document.getElementById("hero-download-btn");
+  if (downloadBtn) downloadBtn.setAttribute("href", INSTALLER.url);
+
+  const copyShaBtn = document.getElementById("copy-sha-btn");
+  if (copyShaBtn) {
+    copyShaBtn.addEventListener("click", () => {
+      copyText(INSTALLER.sha256, copyShaBtn, "hero.ctaCopyHash", "toast.hashCopied");
     });
   }
 

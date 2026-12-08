@@ -138,15 +138,27 @@
           </div>
 
           <div class="slab-cta-wrap">
-            <a class="btn btn--slab-white" href="https://github.com/Scorp1o117/plinth/releases" target="_blank" rel="noopener noreferrer">
+            <a class="btn btn--slab-white" id="hero-download-btn" href="https://github.com/Scorp1o117/plinth/releases/download/v0.1.0/Plinth_0.1.0_x64-setup.exe">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                 <polyline points="7 10 12 15 17 10" />
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
-              <span data-i18n="hero.ctaPrimary">即将发布 · 查看 Releases</span>
+              <span data-i18n="hero.ctaPrimary">下载 v0.1.0（Windows x64）</span>
             </a>
-            <p class="slab-cta-note" data-i18n="hero.ctaNote">v0.1.0 正在最终独立评审中，当前 v0.1.0-rc.5 仅用于自更新测试</p>
+            <p class="slab-cta-note" data-i18n="hero.ctaNote">安装包 16.2 MB · Windows 10/11 x64</p>
+            <div class="slab-verify">
+              <span class="slab-verify-label" data-i18n="hero.ctaHashLabel">SHA-256</span>
+              <code class="slab-verify-hash mono" id="hero-installer-sha">19235330…e4a006b7</code>
+              <button type="button" class="slab-verify-copy" id="copy-sha-btn" title="复制安装包 SHA-256">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+                <span data-i18n="hero.ctaCopyHash">复制 SHA-256</span>
+              </button>
+            </div>
+            <a class="slab-cta-link" href="https://github.com/Scorp1o117/plinth/releases/tag/v0.1.0" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaReleases">查看 v0.1.0 发布页</a>
           </div>
         </div>
 
@@ -159,7 +171,7 @@
                   <circle cx="12" cy="12" r="9" />
                   <polyline points="12 7 12 12 15 14" />
                 </svg>
-                <span data-i18n="hero.badgeSoon">即将发布 · v0.1.0</span>
+                <span data-i18n="hero.badgeReleased">已发布 · v0.1.0</span>
               </span>
               <span class="pill-badge pill-badge--mist">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -402,7 +414,7 @@
             <p class="section-eyebrow">INFERENCE ENGINES · ON DEMAND</p>
             <h2 class="section-title" data-i18n="engines.title">四套推理引擎，按需下载与一键更新</h2>
           </div>
-          <p class="section-desc" data-i18n="engines.desc">Plinth 按显卡和模型家族推荐引擎：RTX 50 上普通 GGUF 是 PolyStrata、Strata、Basalt、llama.cpp，Basalt 原生包则 Basalt 优先；RTX 30/40 优先 PolyStrata，RTX 20 优先 Strata；GTX 10 与 V100 用 Strata 的 CUDA 12 包；RX 7000/9000 和 Strix Halo 优先 Strata，RX 6000 优先 llama.cpp，RX 5000 优先 PolyStrata；Intel Arc 的 Windows SYCL 包限 Battlemage G31；没有这些显卡或模型家族没人支持时用 llama.cpp</p>
+          <p class="section-desc" data-i18n="engines.desc">Plinth 按显卡和模型家族推荐引擎：RTX 50 上普通 GGUF 是 PolyStrata、Strata、Basalt、llama.cpp，Basalt 原生包则 Basalt 优先；RTX 30/40 优先 PolyStrata，RTX 20 优先 Strata；GTX 10 与 V100 用 Strata 的 CUDA 12 包；RX 7000/9000 和 Strix Halo 优先 Strata，RX 6000 优先 llama.cpp，RX 5000 优先 PolyStrata；Intel Arc 的 Windows SYCL 包限 Battlemage G31；没有这些显卡或模型家族没人支持时用 llama.cpp。点击任意卡片查看适用范围、文件格式与真实校验状态</p>
         </div>
 
         <div class="engine-showcase">
@@ -412,7 +424,7 @@
                 <h3 class="engine-name">llama.cpp</h3>
                 <span class="pill-badge pill-badge--sage" data-i18n="engines.llama.badge">兜底引擎</span>
               </div>
-              <p class="engine-short" data-i18n="engines.llama.short">通用 GGUF 引擎，直接读取文件，覆盖绝大多数热门开源模型；任何显卡都能跑，没有显卡时用处理器；推荐顺序里的最后一项</p>
+              <p class="engine-short" data-i18n="engines.llama.short">通用 GGUF 引擎，直接读取文件，覆盖绝大多数热门开源模型；Windows 上有 CPU、Vulkan 和 CUDA 12/13 版本，任何显卡都能跑，推荐顺序里的最后一项</p>
               <span class="engine-format mono">GGUF · CUDA 12/13 · Vulkan · CPU</span>
             </button>
 
@@ -430,7 +442,7 @@
                 <h3 class="engine-name">PolyStrata</h3>
                 <span class="pill-badge pill-badge--lavender" data-i18n="engines.polystrata.badge">双分片</span>
               </div>
-              <p class="engine-short" data-i18n="engines.polystrata.short">双分片直读引擎，直接把 GGUF 读进显存；Windows 有 NVIDIA CUDA 13 和 AMD HIP（RDNA 1-4 与核显）包，8 GB 显卡实测可跑，已验证 Qwen4-35B-A3B</p>
+              <p class="engine-short" data-i18n="engines.polystrata.short">双分片直读引擎，直接把 GGUF 读进显存；Windows 有 NVIDIA CUDA 13 和 AMD HIP（RDNA 1-4 与核显）包，8 GB 显卡实测可跑，已验证 Qwen4-35B-A3B；映射 11.5 GB 的表，空闲内存紧张时从磁盘分页，Plinth 只提示不拦启动</p>
               <span class="engine-format mono">Dual-Shard Direct · CUDA · HIP</span>
             </button>
 
@@ -829,8 +841,8 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
               </div>
               <span class="pill-badge pill-badge--sage" data-i18n="limits.l4.badge">版本与协议</span>
             </div>
-            <h3 class="card-title" data-i18n="limits.l4.title">v0.1.0 评审收尾中，Apache-2.0 开源</h3>
-            <p class="card-body" data-i18n="limits.l4.body">正式版 0.1.0 正在进行最终独立评审，尚未开放面向用户的安装包（v0.1.0-rc.5 仅为自更新流程测试包）；全部源码已在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue</p>
+            <h3 class="card-title" data-i18n="limits.l4.title">v0.1.0 已发布，Apache-2.0 开源</h3>
+            <p class="card-body" data-i18n="limits.l4.body">0.1.0 已发布，安装包可以从 Releases 页直接下载（16.2 MB，SHA-256 19235330…e4a006b7）；安装包暂未购买 Windows 代码签名，自更新使用独立签名；全部源码已在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue</p>
             <div class="card-spacer"></div>
             <div class="card-footer">
               <span class="card-meta mono">Apache-2.0</span>
@@ -847,11 +859,11 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
         <div class="cta-band">
           <div class="cta-band-copy">
             <div class="hero-badges">
-              <span class="pill-badge pill-badge--sand" data-i18n="cta.badge">v0.1.0 即将发布</span>
+              <span class="pill-badge pill-badge--sand" data-i18n="cta.badge">v0.1.0 已发布</span>
               <span class="pill-badge pill-badge--sage">Apache-2.0 · Open Source</span>
             </div>
-            <h2 class="cta-band-title" data-i18n="cta.title">关注 Plinth 0.1.0 发布动态，或直接参与反馈</h2>
-            <p class="cta-band-desc" data-i18n="cta.desc">点亮仓库 Star 即可第一时间跟进正式安装包上线，遇到兼容或使用问题也欢迎在 Issues 里告诉我们</p>
+            <h2 class="cta-band-title" data-i18n="cta.title">Plinth 0.1.0 已经发布，下载安装或直接参与反馈</h2>
+            <p class="cta-band-desc" data-i18n="cta.desc">安装包在 Releases 页可以直接下载，遇到兼容或使用问题也欢迎在 Issues 里告诉我们</p>
           </div>
 
           <div class="cta-band-actions">
@@ -861,7 +873,7 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
                 <polyline points="7 10 12 15 17 10" />
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
-              <span data-i18n="cta.releases">Releases（即将发布）</span>
+              <span data-i18n="cta.releases">Releases（v0.1.0 已发布）</span>
             </a>
             <a class="btn btn--pebble" href="https://github.com/Scorp1o117/plinth" target="_blank" rel="noopener noreferrer">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
