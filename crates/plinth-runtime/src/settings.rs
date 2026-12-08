@@ -22,6 +22,41 @@ pub const DEFAULT_ENDPOINTS: [&str; 2] = ["https://hf-mirror.com", "https://hugg
 /// GitHub mirrors tried before the official address, in order (`<mirror>/<official url>`).
 pub const DEFAULT_GITHUB_MIRRORS: [&str; 1] = ["https://gh-proxy.com"];
 
+/// Clear the app's saved references to a model that is no longer in the library: the current model
+/// (`current_model`) and the first-run tutorial's model choice (`onboarding.choices.model`), both in
+/// `<data dir>/desktop-ui.json`. Only a reference whose `repo` is `repo` is cleared; nothing else in the file changes.
+/// Returns the names of what was cleared, for the person to be told.
+pub fn clear_model_references(data_dir: &Path, repo: &str) -> Result<Vec<String>> {
+    let path = data_dir.join("desktop-ui.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Vec::new()) };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else { return Ok(Vec::new()) };
+    let names = |x: &serde_json::Value| x.get("repo").and_then(serde_json::Value::as_str) == Some(repo);
+    let mut cleared = Vec::new();
+    if v.get("current_model").is_some_and(names) {
+        if let Some(o) = v.as_object_mut() {
+            o.remove("current_model");
+        }
+        cleared.push("current_model".to_string());
+    }
+    let tutorial = v.get_mut("onboarding").and_then(|o| o.get_mut("choices")).and_then(|c| c.as_object_mut()).and_then(|c| c.remove("model"));
+    if tutorial.as_ref().is_some_and(names) {
+        cleared.push("onboarding.choices.model".to_string());
+    } else if let Some(t) = tutorial {
+        // not this model: put it back exactly as it was
+        if let Some(c) = v.get_mut("onboarding").and_then(|o| o.get_mut("choices")).and_then(|c| c.as_object_mut()) {
+            c.insert("model".into(), t);
+        }
+    }
+    if cleared.is_empty() {
+        return Ok(cleared);
+    }
+    let data = serde_json::to_vec_pretty(&v).map_err(|source| Error::Json { path: path.clone(), source })?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, data).at(&tmp)?;
+    std::fs::rename(&tmp, &path).at(&path)?;
+    Ok(cleared)
+}
+
 /// The Plinth data folder, the one place the desktop app and the command line both keep `settings.json`:
 /// `PLINTH_DATA_DIR` when set, else `%APPDATA%\Plinth` (without `APPDATA`, not Windows: `$XDG_CONFIG_HOME` or `~/.config`).
 pub fn data_dir() -> Result<PathBuf> {
@@ -775,6 +810,30 @@ mod tests {
 
     /// Rows 41 and 42: the chat's reply length and thinking are settings, and leaving them empty keeps the engine's own
     /// behaviour (no `max_tokens`, thinking asked for).
+    #[test]
+    /// Removing a model keeps no reference to it in the app's saved choices, and clears nothing else.
+    #[test]
+    fn a_removed_model_is_cleared_from_the_current_model_and_the_tutorial_choice() {
+        let d = tempfile::tempdir().unwrap();
+        let ui = serde_json::json!({
+            "theme": "dark",
+            "current_model": { "repo": "local/A", "file": "a.gguf", "engine": "llama_cpp" },
+            "onboarding": { "done": true, "choices": { "model": { "repo": "local/A" } } }
+        });
+        std::fs::write(d.path().join("desktop-ui.json"), ui.to_string()).unwrap();
+        assert_eq!(clear_model_references(d.path(), "local/A").unwrap(), ["current_model", "onboarding.choices.model"]);
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(d.path().join("desktop-ui.json")).unwrap()).unwrap();
+        assert!(v.get("current_model").is_none(), "{v}");
+        assert!(v["onboarding"]["choices"].get("model").is_none(), "{v}");
+        assert_eq!(v["theme"], "dark", "the rest of the file is untouched");
+
+        // another model's reference is left alone, and a file that names none is not rewritten
+        std::fs::write(d.path().join("desktop-ui.json"), serde_json::json!({ "current_model": { "repo": "local/B" } }).to_string()).unwrap();
+        assert!(clear_model_references(d.path(), "local/A").unwrap().is_empty());
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(d.path().join("desktop-ui.json")).unwrap()).unwrap();
+        assert_eq!(v["current_model"]["repo"], "local/B");
+    }
+
     #[test]
     fn the_chat_settings_default_to_the_engine_deciding() {
         let mut s = Settings::default();

@@ -414,9 +414,101 @@ pub async fn local_probe(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     }))
 }
 
+/// The plan of removing a model (issue #39, part 3): what goes, what stays, and what the disk really gives back.
+/// Read-only; `delete_source` only changes the numbers and the source list, nothing is touched.
+pub async fn removal_plan(app: &Arc<App>, id: String, delete_source: bool) -> Result<Value, String> {
+    let root = app.library_root().await;
+    let lib = Library::open(&root).map_err(|e| errors::from_runtime(&e).plain())?;
+    let plan = tokio::task::spawn_blocking(move || lib.model_removal(&id, delete_source))
+        .await
+        .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
+        .map_err(|e| errors::from_runtime(&e).plain())?;
+    Ok(serde_json::to_value(&plan).unwrap_or(Value::Null))
+}
+
+/// Remove a model, and send the source files to the Recycle Bin when asked. The app's own saved references to the
+/// removed model (the current model and the tutorial's choice) are cleared, and the answer names what was cleared.
+pub async fn remove(app: &Arc<App>, id: String, delete_source: bool) -> Result<Value, String> {
+    let root = app.library_root().await;
+    let lib = Library::open(&root).map_err(|e| errors::from_runtime(&e).plain())?;
+    let id2 = id.clone();
+    let outcome = tokio::task::spawn_blocking(move || lib.remove_model(&id2, delete_source))
+        .await
+        .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
+        .map_err(|e| errors::from_runtime(&e).plain())?;
+    let repo = outcome.plan.id.rsplit_once('@').map(|(r, _)| r.to_string()).unwrap_or_else(|| outcome.plan.id.clone());
+    let cleared = clear_references(app, &repo);
+    let mut v = serde_json::to_value(&outcome).map_err(|e| e.to_string())?;
+    v["removed"] = json!(true);
+    v["cleared"] = json!(cleared);
+    Ok(v)
+}
+
+/// Forget a model the app still points at: the current model and the first-run tutorial's model choice. Returns the
+/// names of the references that were cleared, so the screen can say what changed.
+fn clear_references(app: &Arc<App>, repo: &str) -> Vec<String> {
+    let same = |v: &Value| v.get("repo").and_then(Value::as_str) == Some(repo);
+    let cleared = {
+        let mut ui = app.ui.lock().unwrap();
+        let mut cleared = Vec::new();
+        if ui.get("current_model").is_some_and(same) {
+            if let Some(o) = ui.as_object_mut() {
+                o.remove("current_model");
+            }
+            cleared.push("current_model".to_string());
+        }
+        let choice = ui
+            .get_mut("onboarding")
+            .and_then(|o| o.get_mut("choices"))
+            .and_then(|c| c.as_object_mut())
+            .and_then(|c| c.remove("model"));
+        if let Some(m) = choice {
+            if same(&m) {
+                cleared.push("onboarding.choices.model".to_string());
+            } else if let Some(c) = ui.get_mut("onboarding").and_then(|o| o.get_mut("choices")).and_then(|c| c.as_object_mut()) {
+                c.insert("model".into(), m);
+            }
+        }
+        cleared
+    };
+    if !cleared.is_empty() {
+        app.save_ui();
+    }
+    cleared
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Removing a model leaves no reference to it in the app's saved choices: the current model and the tutorial's
+    /// model choice are cleared and said so, and everything else in the file stays.
+    #[test]
+    fn removing_a_model_clears_the_current_model_and_the_tutorial_choice() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            &d.path().join("desktop-ui.json"),
+            json!({
+                "theme": "dark",
+                "current_model": { "repo": "local/A", "file": "a.gguf" },
+                "onboarding": { "done": true, "step": 8, "choices": { "model": { "repo": "local/A", "file": "a.gguf" } } }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let app = Arc::new(App::for_test(d.path()));
+        assert_eq!(clear_references(&app, "local/A"), ["current_model", "onboarding.choices.model"]);
+        let saved: Value = serde_json::from_slice(&std::fs::read(d.path().join("desktop-ui.json")).unwrap()).unwrap();
+        assert!(saved.get("current_model").is_none(), "{saved}");
+        assert!(saved["onboarding"]["choices"].get("model").is_none(), "{saved}");
+        assert_eq!(saved["theme"], "dark", "the rest of the file is untouched");
+        assert_eq!(saved["onboarding"]["step"], 8);
+
+        // another model's references are left alone
+        assert!(clear_references(&app, "local/B").is_empty());
+        let saved: Value = serde_json::from_slice(&std::fs::read(d.path().join("desktop-ui.json")).unwrap()).unwrap();
+        assert!(saved["onboarding"]["choices"].get("model").is_none(), "{saved}");
+    }
 
     /// A hardlink from one volume to another fails at once with `ERROR_NOT_SAME_DEVICE` (os error 17), as it does on
     /// Windows with the model on `X:` and the library on `D:` (the fake linker of `crates/plinth-core/tests/common`).

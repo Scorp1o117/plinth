@@ -309,6 +309,53 @@ fn library_import_of_a_missing_folder_is_exit_3() {
     assert_eq!(o.error()["error"]["code"], "io_error");
 }
 
+/// `library remove`: without `--yes` and no terminal it shows the plan and refuses (exit 2); with `--yes` it removes
+/// Plinth's record and leaves the user's folder alone. A model that is not there is exit 3.
+#[test]
+fn library_remove_needs_yes_and_then_removes_only_plinths_record() {
+    let d = scratch("remove");
+    let src = d.join("models").join("Remove-Q4_K_M");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("Remove-Q4_K_M.gguf"), vec![0u8; 128]).unwrap();
+    let lib = d.join("lib");
+    let o = with_lib(&lib, &["library", "import", s(&src)]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+
+    // no --yes and nothing can answer: the plan is the one object on stdout, the refusal is exit 2, nothing is removed
+    let o = with_lib(&lib, &["library", "remove", "local/Remove-Q4_K_M@imported"]);
+    assert_eq!(o.code, 2, "{}{}", o.stdout, o.stderr);
+    let v = o.json();
+    has_keys(&v, &["schema", "id", "manifest_id", "library_files", "sources", "frees_now_bytes", "frees_after_empty_bytes", "blocked"]);
+    assert_eq!(v["id"], "local/Remove-Q4_K_M@imported", "{v}");
+    assert!(v["blocked"].is_null(), "{v}");
+    assert_eq!(v["sources"].as_array().map(Vec::len), Some(1), "{v}");
+    assert!(lib.join("models/local/Remove-Q4_K_M/imported/plinth.manifest.json").is_file(), "nothing was removed");
+
+    let o = with_lib(&lib, &["library", "remove", "local/nope@imported", "--yes"]);
+    assert_eq!(o.code, 3, "{}", o.stderr);
+    assert_eq!(o.error()["error"]["code"], "model_not_found");
+
+    // with --yes: Plinth's record goes, the user's file stays, and the app's saved current model is cleared
+    let profile = d.join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("desktop-ui.json"),
+        serde_json::json!({ "theme": "dark", "current_model": { "repo": "local/Remove-Q4_K_M", "file": "Remove-Q4_K_M.gguf" } }).to_string(),
+    )
+    .unwrap();
+    let o = finish(command(&["library", "remove", "local/Remove-Q4_K_M@imported", "--yes", "--json"]).env("PLINTH_LIBRARY", &lib).env("PLINTH_DATA_DIR", &profile));
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    assert_eq!(v["removed"], true, "{v}");
+    assert_eq!(v["recycled"].as_array().map(Vec::len), Some(0), "no source deletion was asked for: {v}");
+    assert_eq!(v["cleared"], serde_json::json!(["current_model"]), "{v}");
+    assert!(!lib.join("models/local/Remove-Q4_K_M").exists(), "the model folder is gone");
+    assert!(src.join("Remove-Q4_K_M.gguf").is_file(), "the user's file is untouched");
+    let ui: Value = serde_json::from_slice(&std::fs::read(profile.join("desktop-ui.json")).unwrap()).unwrap();
+    assert!(ui.get("current_model").is_none(), "{ui}");
+    assert_eq!(ui["theme"], "dark", "{ui}");
+}
+
 #[test]
 fn download_to_an_endpoint_that_does_not_answer_is_an_error_object() {
     let d = scratch("download");

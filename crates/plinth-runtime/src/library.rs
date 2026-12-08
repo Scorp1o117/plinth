@@ -9,6 +9,10 @@
 //! <library>/downloads/        .part + .part.json, and quarantine/
 //! ```
 
+mod remove;
+
+pub use remove::{RemovalFile, RemovalOutcome, RemovalPlan};
+
 use std::{collections::{HashMap, HashSet}, fs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};

@@ -436,6 +436,8 @@ codes! {
     LibNoteSameDisk = "lib_note_same_disk" [] Text;
     LibNoteOtherDisk = "lib_note_other_disk" [] Text;
     LibNoteImported = "lib_note_imported" ["hard"] Text;
+    LibRemoveRunning = "lib_remove_running" ["path"] Text;
+    LibRecycleFailed = "lib_recycle_failed" ["path", "reason"] Text;
     LocalVerdictSmooth = "local_verdict_smooth" [] Text;
     LocalVerdictSlow = "local_verdict_slow" [] Text;
     LocalVerdictInsufficient = "local_verdict_insufficient" [] Text;

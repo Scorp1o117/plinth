@@ -113,6 +113,25 @@ pub async fn library_import_folder(handle: AppHandle, app: A<'_>, req: ImportReq
     library::import_folder(app.inner(), &handle, req.path, req.confirm).await
 }
 
+#[derive(Deserialize)]
+pub struct RemoveReq {
+    id: String,
+    #[serde(default)]
+    delete_source: bool,
+}
+
+/// What removing this model would do (read-only): the files, the sources, and the space that really comes back.
+#[tauri::command]
+pub async fn library_remove_plan(app: A<'_>, req: RemoveReq) -> R<Value> {
+    library::removal_plan(app.inner(), req.id, req.delete_source).await
+}
+
+/// Remove the model; with `delete_source` its source files go to the Recycle Bin first.
+#[tauri::command]
+pub async fn library_remove(app: A<'_>, req: RemoveReq) -> R<Value> {
+    library::remove(app.inner(), req.id, req.delete_source).await
+}
+
 #[tauri::command]
 pub async fn pick_folder(handle: AppHandle) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;

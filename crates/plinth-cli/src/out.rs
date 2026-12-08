@@ -226,7 +226,7 @@ pub fn exit_for(code: Code) -> u8 {
     use Code::*;
     match code {
         HubNotFound | BlobMissing | NoBuild | ShardMissing | NotRunning | NoModelRunning | NoBenchRunning | ModelNotFound | ProfileNotFound | MmprojNotFound | DraftNotFound => exit::MISSING,
-        AlreadyRunning | AnotherModelRunning | AnotherModelLoading | AlreadyLoading | EngineUpdateNeedsStop | EngineUpdateBusy => exit::BUSY,
+        AlreadyRunning | AnotherModelRunning | AnotherModelLoading | AlreadyLoading | EngineUpdateNeedsStop | EngineUpdateBusy | LibRemoveRunning => exit::BUSY,
         StepCancelled | DownloadCancelled => exit::CANCELLED,
         CorruptBlob | CoreHashMismatch | EngineHashMismatch | DownloadHashMismatch | DownloadSizeMismatch | BudgetExceeded | DiskFull => exit::CHECK_FAILED,
         _ => exit::ERROR,

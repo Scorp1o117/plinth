@@ -15,6 +15,7 @@ pub mod library;
 pub mod local_peer;
 pub mod local_token;
 pub mod progress;
+pub mod recycle;
 pub mod secrets;
 pub mod settings;
 pub(crate) mod util;
@@ -24,7 +25,7 @@ pub use download::{
 };
 pub use error::{Error, Result};
 pub use hardware::{GpuClass, HardwareProfile, HardwareSummary};
-pub use library::{ImportPlacement, ImportReport, Library};
+pub use library::{ImportPlacement, ImportReport, Library, RemovalFile, RemovalOutcome, RemovalPlan};
 pub use progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
 pub use settings::{EngineLimits, Settings, SettingsStore};
 pub use util::link_count;
