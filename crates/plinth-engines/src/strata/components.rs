@@ -48,7 +48,8 @@ fn version_of(manifest: &Path) -> Result<String> {
     let bytes = std::fs::read(manifest).map_err(|e| Error::Io { path: manifest.to_path_buf(), source: e })?;
     let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| Error::Unsupported(format!("{} is not valid JSON ({e})", manifest.display())))?;
     let version = v.get("version").and_then(|x| x.as_str()).unwrap_or("");
-    if version.is_empty() || !version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+')) {
+    // it becomes a folder name below the view: no separators, and not ., .. or anything else that starts with a dot
+    if version.is_empty() || version.starts_with('.') || !version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+')) {
         return Err(Error::Unsupported(format!("{} has no usable version", manifest.display())));
     }
     Ok(version.to_string())
