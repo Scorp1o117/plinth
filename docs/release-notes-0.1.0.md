@@ -10,7 +10,7 @@
 
 - 仓库地址：`https://github.com/Scorp1o117/plinth`（仓库还没有创建，发布时才会有内容）
 - 安装包：`Plinth_0.1.0_x64-setup.exe`（Windows x64，每用户安装，不需要管理员权限）
-- SHA-256：`ad2946f3e2764930576817cd71a3bc4224ab50f46161681fb2d9e7b968043d78`
+- SHA-256：`d0655b138f5c544461ab401a198a53a2bc326834d9223b182d38fb9f05e38604`
 - 校验方法：在 PowerShell 里运行 `Get-FileHash .\Plinth_0.1.0_x64-setup.exe -Algorithm SHA256`，结果应与上面一致
 
 ### 这个版本能做什么
@@ -61,7 +61,7 @@
 
 - Repository: `https://github.com/Scorp1o117/plinth` (the repository is not created yet; it has content only once it is published)
 - Installer: `Plinth_0.1.0_x64-setup.exe` (Windows x64, per-user install, no administrator rights needed)
-- SHA-256: `ad2946f3e2764930576817cd71a3bc4224ab50f46161681fb2d9e7b968043d78`
+- SHA-256: `d0655b138f5c544461ab401a198a53a2bc326834d9223b182d38fb9f05e38604`
 - To check it, run `Get-FileHash .\Plinth_0.1.0_x64-setup.exe -Algorithm SHA256` in PowerShell. The result must match the value above.
 
 ### What this version does

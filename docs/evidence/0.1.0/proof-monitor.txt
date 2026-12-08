@@ -1,0 +1,67 @@
+tool: proof-monitor.mjs; exe: C:\Users\<user>\AppData\Local\Programs\Plinth\plinth-desktop.exe; github token: from gh (not printed)
+[0.6s] free RAM 12.55 GB, no cargo build running, model Qwen3-0.6B-Q8_0.gguf
+[7.5s] PASS  metrics available with no model (host built at start because a library is set)  -- state=idle gpu=NVIDIA GeForce RTX 5070 Ti
+[7.5s] PASS  15-minute series has samples  -- 7 samples
+[10.0s] PASS  empty history says so in plain words  -- 杩欎釜鏃堕棿鑼冨洿閲屾病鏈夎姹?鎹㈡垚鏇撮暱鐨勬椂闂磋寖鍥达紝鎴栬€呴€夆€滃叏閮ㄦā鍨嬧€濈湅鐪嬨€備篃鍙互鍘烩€滃璇濃€濋〉闂畠涓€鍙?鍘诲璇?[11.9s] starting Qwen3-0.6B-Q8_0.gguf
+[16.8s] running as Qwen3-0.6B free RAM 11.24
+[19.6s] PASS  model state pill reads ready  -- state=ready
+[21.8s] PASS  slab strip is a link to the monitor page  -- href=#/monitor
+[21.9s] curl: {"choices":[{"finish_reason":"stop","index":0,"message":{"role":"assistant","content":"Hi! How can I assist you today?"}}],"created":1796705464,"model":"Qwen3-0
+[22.0s] curl: {"choices":[{"finish_reason":"stop","index":0,"message":{"role":"assistant","content":"Three common colors are blue, red and green."}}],"created":1796705464,"mo
+[22.0s] curl: {"choices":[{"finish_reason":"stop","index":0,"message":{"role":"assistant","content":"12 脳 12 = **144**."}}],"created":1796705464,"model":"Qwen3-0.6B-Q8_0","sy
+[22.5s] PASS  state pill reaches "generating" during a long request
+[24.6s] PASS  slab strip shows VRAM and speed while generating  -- 姝ｅ湪鐢熸垚 路 瀹炴椂閫熷害 鏄惧崱宸茬敤 5.3 GB 鐢熸垚 459 tok/s 鐩戞帶
+[24.6s] PASS  top status pill carries VRAM and speed while generating  -- 鏈嶅姟宸茶繛鎺?路 杩愯涓?路 Qwen3-0.6B 路 :17870 路 鏄惧崱鏄惧瓨 5.3 GB 路 459 tok/s
+[40.2s] PASS  speed numbers present after chats  -- last decode 458.3 avg 413.2 tok/s
+[40.2s] PASS  context shown  -- ctx 479/16384 (last_request)
+[43.1s] PASS  history has the requests  -- 6 rows, summary {"avg_decode_tps":413.1779378373767,"avg_prefill_tps":1116.9314912913119,"avg_ttft_ms":35,"cancelled":1,"completion_tokens":2138,"errors":0,"prompt_tokens":122,"remote":0,"requests":6}
+[43.1s] PASS  the aborted request is recorded as a client abort  -- 1 aborted
+[43.1s] PASS  table rows match history  -- 6 rows
+[44.8s] PASS  1 h filter keeps the rows
+[44.8s] PASS  model filter with no match returns no rows
+[45.7s] PASS  model filter shows only that model  -- Qwen3-0.6B-Q8_0
+[47.2s] PASS  CSV exported  -- 6 rows; header: time_utc,client,remote,model,requested_model,engine,method,path,stream,translated,prompt_tokens,completion_tokens,cached_tokens,tokens_estimated,ttft_ms,ttft_source,prefill_tps,decode_tps,speed_source,total_ms,status,error,client_aborted,result
+[84.2s] PASS  monitor page idle CPU (app + its webview processes, % of one core)  -- 3.68 % over 20 s on the monitor page, 0.45 % over 10 s on the static help page (7 processes)
+[84.2s] PASS  DOM updates at most once per sample  -- 21 mutation batches (385 records) in 20 s, one sample per second; 30 value-tween batches of the numbers and charts
+[84.2s] sampler status {"gpu_source":"nvml","history_bytes":3199,"history_dir":"<work>\\monitor-test-library\\metrics","interval_ms":1000,"overhead_busy_ms":8.3821,"overhead_busy_percent_of_one_core":0.01006218263447895,"overhead_cpu_ms":15.625,"overhead_cpu_percent_of_one_core":0.018756827485204613,"requests_recorded":6,"retention_days":30,"samples_taken":84,"uptime_ms":83303}
+[91.9s] PASS  at most one sample reaches the page while the window is minimised, and it resyncs on return  -- minimised=True; sample ts before 1796705526724, while minimised 1796705526724 (+0 ms), after restore 1796705533724
+[94.4s] PASS  remote is off by default
+[95.8s] PASS  confirm dialog explains the risk and says the running model is not stopped
+[95.8s] PASS  remote still off while the dialog is open
+[96.3s] PASS  cancel leaves remote off and the switch off
+[96.3s] PASS  a model is running before remote is switched on  -- pid 36524
+[98.4s] remote_status {"addresses":3,"bound":"0.0.0.0:17870","enabled":true,"has_access_key":true,"has_management_key":false,"host_up":true,"listen":"0.0.0.0","listening":true,"live_remote":true,"loopback_url":"http://127.0.0.1:17870/v1","management_remote":false,"port":17870,"remote_refused":false,"survives_restart":true,"urls":["http://192.168.x.x:17870/v1","http://100.x.x.x:17870/v1"]}
+[98.4s] PASS  remote on, gateway rebound to all adapters  -- bound 0.0.0.0:17870
+[98.4s] PASS  status shows live_remote (listening, not refused) and not only enabled  -- live_remote true, listening true, remote_refused false
+[98.4s] PASS  an access key was generated  -- 43 characters
+[99.8s] PASS  key is hidden by default  -- not in the visible text of the page, the guides included
+[100.2s] PASS  eye button reveals the key
+[100.2s] PASS  revealing the key also shows it in the chat-app guides
+[101.1s] PASS  the running model keeps running with the same process id after remote is switched on  -- state running, pid 36524 -> 36524
+[102.6s] LAN url http://192.168.x.x:17870/v1
+[102.8s] PASS  LAN address with the key returns 200  -- HTTP 200
+[102.8s] PASS  LAN address without the key returns 401  -- HTTP 401
+[102.8s] PASS  LAN address with a wrong key returns 401  -- HTTP 401
+[102.8s] PASS  GET /models on the LAN address with the key returns 200  -- HTTP 200
+[102.8s] PASS  management API from the LAN address is refused while remote management is off  -- HTTP 403
+[104.1s] PASS  in-app chat still works with remote on  -- Qwen3-0.6B Okay, the user just asked me to respond with the single word "ok." Le
+[104.1s] PASS  requests from the LAN address are marked as other-device  -- remote=1 of 8
+[108.5s] PASS  chat-app guides show the LAN address; the key is masked on screen and the copy buttons carry the real one  -- LAN address shown, key masked, copy has both
+[108.8s] firewall_check {"checked":true,"rule_exists":true,"port":17870,"command":"netsh advfirewall firewall add rule name=\"Plinth gateway TCP 17870\" dir=in action=allow protocol=TCP localport=17870 profile=private remoteip=localsubnet program=C:\\Users\\<user>\\AppData\\Local\\Programs\\Plinth\\plinth-desktop.exe"}
+[110.2s] firewall rule already exists or not checkable; the button is not shown: true
+[114.3s] PASS  management key differs from the access key
+[114.3s] PASS  management API with the access key is refused  -- HTTP 401
+[114.3s] PASS  management API with the management key returns 200  -- HTTP 200
+[117.2s] PASS  regenerate changes the access key and the old one stops working  -- old key HTTP 401, new key HTTP 200
+[117.2s] PASS  settings_get does not contain keys
+[117.2s] diagnostics <work>/tmp/mon-profile\diagnostics\plinth-diagnostics-20261208-045240.zip
+[117.2s] PASS  diagnostics zip contains no keys  -- files: app.log, desktop-ui.json, gateway-access.jsonl, hardware.json, launch.txt, README.txt, settings.json, summary.txt
+[117.2s] PASS  desktop-ui.json contains no keys
+[120.1s] PASS  turning remote off rebinds to loopback and clears management  -- bound 127.0.0.1:17870
+[120.1s] PASS  status after off: live_remote false, still listening on this PC  -- live_remote false, listening true
+[120.1s] PASS  the running model keeps running with the same process id after remote is switched off  -- state running, pid 36524 -> 36524
+[122.2s] PASS  LAN address refuses connections after turning off  -- result: curl failed: Command failed: curl.exe -s -m 60 -o NUL -w %{h
+--- console errors ---
+none
+[122.2s] 51/51 checks passed
+PROOF EXIT 0 after 126 s (2 min 6 s)

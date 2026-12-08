@@ -1,0 +1,44 @@
+{
+  "repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+  "engine_default": "basalt",
+  "engines": [
+    "basalt",
+    "polystrata",
+    "strata",
+    "llama_cpp"
+  ],
+  "order": [
+    {
+      "engine": "basalt",
+      "fallback": false,
+      "reason": {
+        "code": "engine_choice_basalt",
+        "params": {}
+      }
+    },
+    {
+      "engine": "polystrata",
+      "fallback": false,
+      "reason": {
+        "code": "engine_choice_polystrata",
+        "params": {}
+      }
+    },
+    {
+      "engine": "strata",
+      "fallback": false,
+      "reason": {
+        "code": "engine_choice_strata",
+        "params": {}
+      }
+    },
+    {
+      "engine": "llama_cpp",
+      "fallback": true,
+      "reason": {
+        "code": "engine_choice_fallback",
+        "params": {}
+      }
+    }
+  ]
+}
