@@ -154,8 +154,9 @@ pub enum VisionDecision {
     On { projector: PathBuf, reader: PathBuf },
     /// Images are on and the engine opens the model's own picture file itself (Strata's native pack route: `--vision
     /// <Vision.strata>`). No reader program and no run config section take part: `reader` is `None`, and nothing is written
-    /// into the run config. `engine` is the version that reads it, for the plan's sentence.
-    InEngine { file: PathBuf, engine: String },
+    /// into the run config. `engine` is the build's version, a label for the plan's sentence; `evidence` is why Plinth believes the engine
+    /// reads pictures (the build's own fact, [`crate::caps::sentence_of`]), and it is the reason, never the version.
+    InEngine { file: PathBuf, engine: String, evidence: String },
     /// Images are off, and this says why in words a person can read.
     Off(String),
 }
@@ -189,8 +190,8 @@ impl VisionDecision {
                 file_name(reader),
                 projector.display()
             ),
-            VisionDecision::InEngine { file, engine } => format!(
-                "Images are on: engine {engine} reads the pack's picture file {} itself (--vision <file>), so no separate reader program and no run config section take part.",
+            VisionDecision::InEngine { file, engine, evidence } => format!(
+                "Images are on: engine {engine} reads the pack's picture file {} itself (--vision <file>), so no separate reader program and no run config section take part. Why Plinth believes it: {evidence}.",
                 file.display()
             ),
             VisionDecision::Off(why) => format!("Images are off: {why}."),
@@ -341,7 +342,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let file = d.path().join("Qwen4-35B-A3B-Vision.strata");
         std::fs::write(&file, b"shard").unwrap();
-        let on = VisionDecision::InEngine { file: file.clone(), engine: "0.1.77".into() };
+        let on = VisionDecision::InEngine { file: file.clone(), engine: "0.1.77".into(), evidence: "the engine said it".into() };
         assert!(on.is_on(), "pictures are on");
         assert_eq!(on.projector(), Some(file.as_path()), "the file is the picture input");
         assert_eq!(on.reader(), None, "there is no separate reader program");

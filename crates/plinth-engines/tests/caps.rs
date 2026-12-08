@@ -48,17 +48,26 @@ impl Fixture {
         Self::with_components(serde_json::json!({}))
     }
 
+    /// A build that carries `version` in its name and its `engine.json`, and nothing else that says what it can do.
+    fn versioned(version: &str) -> Self {
+        Self::with_version(version, serde_json::json!({}))
+    }
+
     fn with_components(components: serde_json::Value) -> Self {
+        Self::with_version("0.1.77", components)
+    }
+
+    fn with_version(version: &str, components: serde_json::Value) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::new(tmp.path().join("lib"));
-        let dir = lib.root().join("engines").join("strata").join("0.1.77-cuda13");
+        let dir = lib.root().join("engines").join("strata").join(format!("{version}-cuda13"));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("strata-q4-lite.exe");
         std::fs::copy(example("fake_strata.exe"), &exe).unwrap();
         std::fs::write(
             dir.join("engine.json"),
             serde_json::json!({
-                "engine": "strata", "version": "0.1.77", "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-q4-lite.exe",
+                "engine": "strata", "version": version, "backend": "cuda13", "commit": null, "mode": "downloaded", "server_exe": "strata-q4-lite.exe",
                 "bin_dir": "", "components": components, "imported_from": null, "created_at": "2026-12-08T00:00:00.000Z"
             })
             .to_string(),
@@ -474,6 +483,95 @@ fn the_real_0_1_77_start_up_log_lines_are_read() {
     let d = Fixture::new();
     let c = caps::record_startup(&d.lib, &d.build(), &[NO_VISION.to_string()]).unwrap();
     assert_eq!((c.get(Cap::NativeVision).state, c.get(Cap::NativeVisionMissingFileDegrades).state), (Tri::Unknown, Tri::Unknown));
+}
+// ---- the Strata shim and the cost of asking for a plan --------------------------------------------------------------------------
+
+use plinth_engines::strata::caps_shim;
+
+#[test]
+fn the_engines_word_decides_pictures_and_the_version_in_its_name_does_not() {
+    // an imported build named 0.1.74 whose exe says vision=1 reads pictures: the name is not consulted
+    let old_name = Fixture::versioned("0.1.74");
+    old_name.features("features vision=1 mtp=1 loop=1 parallel=1 serve=1 version=0.1.74");
+    let fact = caps_shim::native_vision(&old_name.lib, &old_name.build());
+    assert_eq!(fact.state, Tri::Yes, "{fact:?}");
+    assert!(matches!(fact.evidence, Evidence::EngineSaid { .. }));
+    assert_eq!(old_name.build().build.version, "0.1.74");
+
+    // a build named 0.1.99 that cannot be asked and is nobody's measured build: unknown, which is off, and the sentence says so
+    let new_name = Fixture::versioned("0.1.99");
+    new_name.features("old");
+    let fact = caps_shim::native_vision(&new_name.lib, &new_name.build());
+    assert_eq!(fact.state, Tri::Unknown, "{fact:?}");
+    let sentence = caps::sentence_of(Cap::NativeVision, &fact);
+    assert!(sentence.starts_with("not known:") && sentence.contains("Plinth cannot tell whether this engine reads pictures"), "{sentence}");
+    assert!(!sentence.contains("0.1.99"), "{sentence}");
+
+    // an engine that says vision=0 is a no whatever it is called
+    let no = Fixture::versioned("0.1.99");
+    no.features("features vision=0 mtp=1 version=0.1.99");
+    assert_eq!(caps_shim::native_vision(&no.lib, &no.build()).state, Tri::No);
+
+    // the decision's own words, from the real fact, on a plan
+    let table = verified_no_for(&old_name);
+    let beaten = caps::fact_with(&old_name.lib, &old_name.build(), Cap::NativeVision, Mode::Preview, &table, &Runner { timeout: Duration::from_secs(5) });
+    assert_eq!(beaten.state, Tri::Yes, "what the engine says beats the table for the same exe");
+}
+
+#[test]
+fn a_plan_with_no_record_asks_only_features_once_and_writes_nothing() {
+    let f = Fixture::new();
+    f.features(FEATURES_077);
+    let runner = Runner { timeout: Duration::from_secs(5) };
+    let before = tree(f.lib.root());
+    let first = caps::fact_with(&f.lib, &f.build(), Cap::NativeVision, Mode::Preview, &Table::default(), &runner);
+    assert_eq!(first.state, Tri::Yes);
+    assert_eq!(f.features_calls(), 1, "only the one question the plan needs");
+    // the second plan of this process is answered from memory
+    let second = caps::fact_with(&f.lib, &f.build(), Cap::NativeVision, Mode::Preview, &Table::default(), &runner);
+    assert_eq!(second.state, Tri::Yes);
+    assert_eq!(f.features_calls(), 1, "not asked again");
+    // and so is every other capability the engine states about itself
+    assert_eq!(caps::fact_with(&f.lib, &f.build(), Cap::Serve, Mode::Preview, &Table::default(), &runner).state, Tri::Yes);
+    assert_eq!(f.features_calls(), 1);
+    // nothing was written: no record, no file in the library, the build folder is as it was apart from the stand-in's own counter
+    assert!(!f.record_path().exists());
+    let strip = |mut t: BTreeMap<String, String>| {
+        t.retain(|k, _| !k.ends_with(".calls"));
+        t
+    };
+    assert_eq!(strip(tree(f.lib.root())), strip(before));
+
+    // a changed exe is another key: it is asked again
+    let mut exe = std::fs::OpenOptions::new().append(true).open(&f.exe).unwrap();
+    std::io::Write::write_all(&mut exe, b"\0").unwrap();
+    drop(exe);
+    caps::fact_with(&f.lib, &f.build(), Cap::NativeVision, Mode::Preview, &Table::default(), &runner);
+    assert_eq!(f.features_calls(), 2);
+
+    // with a valid record the plan reads it and does not start the engine at all
+    let g = Fixture::new();
+    g.features(FEATURES_077);
+    caps::of(&g.lib, &g.build(), Mode::Record);
+    let asked = g.features_calls();
+    assert_eq!(caps::fact_with(&g.lib, &g.build(), Cap::NativeVision, Mode::Preview, &Table::default(), &runner).state, Tri::Yes);
+    assert_eq!(g.features_calls(), asked, "a valid record answers");
+}
+
+#[test]
+fn a_plan_that_cannot_ask_the_engine_hashes_the_exe_for_the_table_and_only_then() {
+    let f = Fixture::new();
+    f.features("old");
+    let table = verified_no_for(&f);
+    let runner = Runner { timeout: Duration::from_secs(5) };
+    let fact = caps::fact_with(&f.lib, &f.build(), Cap::NativeVision, Mode::Preview, &table, &runner);
+    assert_eq!(fact.state, Tri::No, "the table answers for the exe the engine did not answer for");
+    assert!(matches!(fact.evidence, Evidence::Verified { .. }));
+    assert!(!f.record_path().exists());
+    // a capability the engine cannot state about itself (a control quirk) is not answered by `--features`: the whole probe set runs in memory
+    let c = caps::fact_with(&f.lib, &f.build(), Cap::BareVisionLast, Mode::Preview, &table, &runner);
+    assert_eq!(c.state, Tri::Unknown, "this build has no control to ask");
+    assert!(!f.record_path().exists());
 }
 #[test]
 fn the_unknown_policy_of_every_capability_says_what_plinth_does() {
@@ -957,4 +1055,155 @@ fn the_control_self_test_that_cannot_run_is_a_note_and_not_a_failure() {
     assert!(caps::of(&f.lib, &f.build(), Mode::Preview).from_record);
     assert!(probe::parse_selftest("no marker here").is_none());
     assert!(probe::control_selftest(Path::new("no-such-python.exe"), &ctl, &quick()).is_err());
+}
+
+// ---- the native route: does the control keep `--vision` for this pack, under the name and the view Plinth gives it ----------------
+
+const NATIVE_FAMILY_PY: &str = r#"
+import os
+from strata_control import shape_engine
+TAG = "qwen4-35b-a3b-"
+BUILDS = ("Compact",)
+SHAPE = "q4_lite"
+FILES = {"qwen4-35b-a3b-compact.strata": "Compact"}
+def build_of_file(path):
+    return FILES.get(os.path.basename(str(path)).lower())
+def build_of_model_name(name):
+    n = str(name or "").lower()
+    for b in BUILDS:
+        if n == TAG + b.lower():
+            return b
+    return None
+def installed_engine_version():
+    return shape_engine.installed(SHAPE)
+def vision_ready(build):
+    v = installed_engine_version()
+    return bool(build) and bool(v) and tuple(int(x) for x in v.split(".")) >= (0, 1, 75)
+"#;
+
+const NATIVE_SHAPE_ENGINE_PY: &str = r#"
+import os, json
+from pathlib import Path
+def root(shape, components):
+    return Path(components) / "shapes" / shape
+def installed(shape, components=None):
+    components = components or os.environ.get("STRATA_COMPONENTS_DIR")
+    if not components:
+        return None
+    base = root(shape, components) / "engine"
+    if not base.is_dir():
+        return None
+    for d in sorted(base.iterdir()):
+        m = d / "engine-component.json"
+        if m.is_file():
+            return str(json.loads(m.read_text(encoding="utf-8-sig")).get("version"))
+    return None
+"#;
+
+const NATIVE_ENGINE_COMPONENT_PY: &str = r#"
+from pathlib import Path
+def engine_dir(root):
+    return Path(root) / "engine"
+"#;
+
+/// The control that drops `--vision` unless the model name is one of its builds and it sees an engine of 0.1.75 or newer.
+const NATIVE_KIND_PY: &str = r#"
+from strata_control import qwen4_family
+def extra_args(cfg, base_args, exe=None, *, announce=True):
+    args = list(base_args)
+    if "--vision" in args and not qwen4_family.vision_ready(qwen4_family.build_of_model_name(cfg.get("model_name"))):
+        i = args.index("--vision")
+        del args[i:i + 2]
+    return args
+"#;
+
+const KNOWN_PACK: &str = "Qwen4-35B-A3B-Compact.strata";
+
+/// A fixture whose build has the Python `py`, a control tree that knows the native route, and an `engine-component.json` that says
+/// `engine_version`; the pack is `pack_name` in its models folder.
+fn native_fixture(py: &Path, engine_version: &str, pack_name: &str) -> (Fixture, PathBuf, PathBuf) {
+    let (f, ctl) = with_control(py, Some(NATIVE_KIND_PY));
+    let sc = ctl.join("strata_control");
+    std::fs::write(sc.join("qwen4_family.py"), NATIVE_FAMILY_PY).unwrap();
+    std::fs::write(sc.join("shape_engine.py"), NATIVE_SHAPE_ENGINE_PY).unwrap();
+    std::fs::write(sc.join("engine_component.py"), NATIVE_ENGINE_COMPONENT_PY).unwrap();
+    std::fs::write(f.dir.join("engine-component.json"), format!(r#"{{"version":"{engine_version}","files":[]}}"#)).unwrap();
+    let pack = f.model.with_file_name(pack_name);
+    std::fs::write(&pack, b"a pack").unwrap();
+    (f, ctl, pack)
+}
+
+#[test]
+fn the_control_keeps_vision_for_the_family_name_and_the_view_and_the_answer_is_asked_in_memory() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let (f, ctl, pack) = native_fixture(&py, "0.1.77", KNOWN_PACK);
+    let (lib_before, ctl_before) = (tree(f.lib.root()), tree(&ctl));
+    let got = caps::pack_caps_with(&f.lib, &f.build(), &pack, Mode::Preview, &quick());
+    assert_eq!(got.kept.state, Tri::Yes, "{:?}", got.kept);
+    assert_eq!(got.family_model_name.as_deref(), Some("qwen4-35b-a3b-compact"));
+    match &got.kept.evidence {
+        Evidence::ControlSaid { function, output, .. } => {
+            assert_eq!(function, "serve.qwen4_kind.extra_args");
+            assert!(output.contains("--vision kept") && output.contains("the control's own build_of_file") && output.contains("engine 0.1.77"), "{output}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(tree(f.lib.root()), lib_before, "a plan writes nothing in the library (not even the components folder)");
+    assert_eq!(tree(&ctl), ctl_before, "and nothing in the control folder");
+    assert!(!plinth_engines::strata::components::view_dir(&f.lib, &f.build()).exists());
+
+    // a start records the answer for this file, with the name the control read, and a plan after it reads that
+    let rec = caps::pack_caps_with(&f.lib, &f.build(), &pack, Mode::Record, &quick());
+    assert_eq!((rec.kept.state, rec.family_model_name.as_deref()), (Tri::Yes, Some("qwen4-35b-a3b-compact")));
+    let raw = f.record().to_string();
+    assert!(raw.contains("native_vision_kept_by_control") && raw.contains("control_family_model_name") && raw.contains("the control's own build_of_file"), "{raw}");
+    let again = caps::pack_caps_with(&f.lib, &f.build(), &pack, Mode::Preview, &quick());
+    assert_eq!((again.kept.state, again.family_model_name.as_deref()), (Tri::Yes, Some("qwen4-35b-a3b-compact")));
+    assert!(again.kept.at.is_some(), "it came from the record");
+}
+
+#[test]
+fn the_control_drops_vision_when_it_sees_an_older_engine_or_does_not_know_the_pack() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    // the engine is too old for the control's picture rule
+    let (f, _, pack) = native_fixture(&py, "0.1.74", KNOWN_PACK);
+    let got = caps::pack_caps_with(&f.lib, &f.build(), &pack, Mode::Preview, &quick());
+    assert_eq!(got.kept.state, Tri::No, "{:?}", got.kept);
+    assert!(matches!(&got.kept.evidence, Evidence::ControlSaid { output, .. } if output.contains("--vision dropped") && output.contains("engine 0.1.74")), "{:?}", got.kept);
+    // a file name the control does not know and Plinth has no name for: the alias stays, so the control drops the flag
+    let (g, _, pack) = native_fixture(&py, "0.1.77", "Some-Other-Pack.strata");
+    let got = caps::pack_caps_with(&g.lib, &g.build(), &pack, Mode::Preview, &quick());
+    assert_eq!((got.kept.state, got.family_model_name), (Tri::No, None));
+    assert!(matches!(&got.kept.evidence, Evidence::ControlSaid { output, .. } if output.contains("no family name")), "{:?}", got.kept);
+    // a manifest that is not there: the control sees no engine
+    let (h, _, pack) = native_fixture(&py, "0.1.77", KNOWN_PACK);
+    std::fs::remove_file(h.dir.join("engine-component.json")).unwrap();
+    let got = caps::pack_caps_with(&h.lib, &h.build(), &pack, Mode::Preview, &quick());
+    assert_eq!(got.kept.state, Tri::No, "{:?}", got.kept);
+}
+
+#[test]
+fn a_control_that_cannot_be_asked_is_unknown_for_the_native_route_and_never_a_no() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    // no Python and no control folder
+    let h = Fixture::new();
+    let pack = h.model.with_file_name(KNOWN_PACK);
+    std::fs::write(&pack, b"a pack").unwrap();
+    let got = caps::pack_caps_with(&h.lib, &h.build(), &pack, Mode::Preview, &quick());
+    assert_eq!((got.kept.state, got.family_model_name), (Tri::Unknown, None));
+    // a Python that is not one
+    let (f, ctl, pack) = native_fixture(&py, "0.1.77", KNOWN_PACK);
+    let not_python = f._tmp.path().join("python.exe");
+    std::fs::copy(example("fake_strata.exe"), &not_python).unwrap();
+    let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(f.dir.join("engine.json")).unwrap()).unwrap();
+    raw["components"] = serde_json::json!({ "python": not_python.to_string_lossy(), "control_dir": ctl.to_string_lossy() });
+    std::fs::write(f.dir.join("engine.json"), raw.to_string()).unwrap();
+    let got = caps::pack_caps_with(&f.lib, &f.build(), &pack, Mode::Preview, &quick());
+    assert_eq!(got.kept.state, Tri::Unknown, "{:?}", got.kept);
+    // a control without the module that holds the rule
+    let (g, ctl, pack) = native_fixture(&py, "0.1.77", KNOWN_PACK);
+    std::fs::remove_file(ctl.join("serve").join("qwen4_kind.py")).unwrap();
+    let got = caps::pack_caps_with(&g.lib, &g.build(), &pack, Mode::Preview, &quick());
+    assert_eq!(got.kept.state, Tri::Unknown, "{:?}", got.kept);
+    assert!(matches!(&got.kept.evidence, Evidence::ControlSaid { output, .. } if output.contains("could not be imported")), "{:?}", got.kept);
 }
