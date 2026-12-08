@@ -10,6 +10,9 @@
 #     desktop crate pulls in ~500 crates and a Tauri build needs more than a unit test does.
 #     It is `cargo check`ed (type-checked, not built or run) in its own step, because main once
 #     stopped compiling it (the sha2 0.11 bump) and nothing here noticed.
+#   - The one installer step is a static check of its language strings (issue #36). It needs no
+#     NSIS, no desktop build and no Windows-only API: it reads the installer template's strings
+#     and fails on a placeholder that the compiled setup would show to the user.
 #   - `--lib` is the filter: it runs the unit tests inside the library targets and leaves out
 #     the integration tests and the proof scripts that start engines, download models or bind
 #     ports. Those are run by hand (see CONTRIBUTING.md), not on a shared runner.
@@ -66,3 +69,9 @@ jobs:
       # crates (a dependency bump or an API change in them can break it without breaking their tests).
       - name: Check that plinth-desktop compiles
         run: cargo check -p plinth-desktop
+
+      # Issue #36, point 3: no language string of the installer may still contain a placeholder.
+      # Without a rendered installer (nothing is built here) it reads the template's own strings;
+      # the full check against the rendered setup runs with the build (see the pull request).
+      - name: Check the installer's language strings
+        run: node crates/plinth-desktop/tools/check-installer-strings.mjs

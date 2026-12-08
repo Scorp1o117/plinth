@@ -5,6 +5,9 @@
 ;   4. extra strings (installer\strings.nsh),
 ;   5. the shortcuts carry the AppUserModelID of the app, so Windows names a notification after Plinth and groups the
 ;      window with it. The value is ${BUNDLEID}, which tauri-bundler fills from `identifier` in tauri.conf.json.
+;   6. the "already installed" page is our own copy (installer\reinstall.nsh) of tauri's `pages\reinstall.nsh`: an
+;      existing installation is updated or repaired in place, which keeps models, settings and engines, and a newer
+;      installation is never replaced without the user asking for it (issue #36).
 Target {{installer_target}}
 Unicode {{unicode}}
 ManifestDPIAware true
@@ -251,9 +254,11 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !endif
 
-; 4. Custom page to ask user if he wants to reinstall/uninstall
-;    only if a previous installation was detected
-!include "pages\reinstall.nsh"
+; 4. Custom page to ask the user how to update/reinstall
+;    only if a previous installation was detected.
+;    PLINTH: our own copy, so that the page says what the setup really does: an update or repair in place that keeps
+;    models, settings and engines (see installer\reinstall.nsh)
+!include "${TAURIDIR}\installer\reinstall.nsh"
 Page custom PageReinstall PageLeaveReinstall
 
 ; 5. Choose install directory page
@@ -307,15 +312,10 @@ FunctionEnd
 !insertmacro MUI_UNPAGE_INSTFILES
 
 ;Languages
-; PageReinstall reads the misspelled `choowHowToInstall` as a fallback, and makensis warns
-; about a language string that is read but never set, so default it to an empty string for
-; every language. This runs before the language files are included, so a custom language
-; file that only defines the old spelling overrides the default and the fallback shows its
-; text. `0` as the language id means the language inserted right above.
-; TODO: remove the `choowHowToInstall` fallback in a future major version
+; PLINTH: the "already installed" page is installer\reinstall.nsh; it reads neither of tauri's
+; `chooseHowToInstall` / `choowHowToInstall` strings, so the empty `choowHowToInstall` default for every language is gone.
 {{#each languages}}
 !insertmacro MUI_LANGUAGE "{{this}}"
-LangString choowHowToInstall 0 ""
 {{/each}}
 !insertmacro MUI_RESERVEFILE_LANGDLL
 {{#each language_files}}
