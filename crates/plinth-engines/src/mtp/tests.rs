@@ -205,20 +205,104 @@ fn a_tier_matches_by_file_name_and_size() {
 }
 
 #[test]
+fn every_tier_is_identified_by_its_content_alone() {
+    // one table, eleven tiers: the old shard's digest is `Old`, the new shard's is `UpToDate`, and every pinned digest names one tier
+    let mut seen: Vec<&str> = Vec::new();
+    for t in TIERS {
+        for (sha, want) in [(t.old_sha256, State::Old), (t.new_sha256, State::UpToDate)] {
+            let (found, state) = by_digest(sha).unwrap_or_else(|| panic!("{}: {sha} is pinned by the table but not identified", t.tier));
+            assert_eq!((found.tier, state), (t.tier, want), "{}: the content proves the tier and the version", t.tier);
+            assert!(!seen.contains(&sha), "{}: the digest {sha} is pinned by two tiers", t.tier);
+            seen.push(sha);
+            assert_eq!(t.state_of(sha), Some(want));
+        }
+        // the name and size are only the prefilter that decides whether a file is looked at
+        assert_eq!(matching(t.file, t.size).map(|p| p.tier), Some(t.tier), "{}", t.tier);
+        assert!(by_digest(&format!("{:064x}", 0)).is_none(), "a digest no tier pins identifies nothing");
+    }
+    assert_eq!(seen.len(), 22, "two pinned shards per tier");
+}
+
+#[test]
 fn the_recorded_digest_decides_between_old_new_and_not_ours() {
     let f = fx();
-    assert_eq!(check_in(f.tiers, &f.lib, &f.path).unwrap().state, State::Unknown, "no record yet");
+    // no digest yet: the name and size make it a candidate, never the tier
+    let c = check_in(f.tiers, &f.lib, &f.path).unwrap();
+    assert_eq!(c.state, State::Unknown, "no record yet");
+    assert!(c.tier.is_none(), "a name and a size are no proof");
+    assert_eq!(c.candidate.map(|p| p.tier), Some(f.tier.tier), "it is a candidate by name and size");
     record(&f, f.tier.old_sha256);
-    assert_eq!(check_in(f.tiers, &f.lib, &f.path).unwrap().state, State::Old);
+    let c = check_in(f.tiers, &f.lib, &f.path).unwrap();
+    assert_eq!((c.state, c.tier.map(|p| p.tier)), (State::Old, Some(f.tier.tier)), "the old shard's content is proven, so it is the tier");
     record(&f, f.tier.new_sha256);
-    assert_eq!(check_in(f.tiers, &f.lib, &f.path).unwrap().state, State::UpToDate);
+    let c = check_in(f.tiers, &f.lib, &f.path).unwrap();
+    assert_eq!((c.state, c.tier.map(|p| p.tier)), (State::UpToDate, Some(f.tier.tier)));
     record(&f, &"0".repeat(64));
-    assert_eq!(check_in(f.tiers, &f.lib, &f.path).unwrap().state, State::NotOurs, "a user's own file is never offered a patch");
+    let c = check_in(f.tiers, &f.lib, &f.path).unwrap();
+    assert_eq!(c.state, State::NotOurs, "a user's own file is never offered a patch");
+    assert!(c.tier.is_none(), "another content is not that tier, whatever the name and size");
+    assert_eq!(c.candidate.map(|p| p.tier), Some(f.tier.tier));
     // a file that is not a tier's shard 1 by name or size is not a candidate at all
     let other = f.path.with_file_name("something-else.gguf");
     std::fs::write(&other, &f.src).unwrap();
     let c = check_in(f.tiers, &f.lib, &other).unwrap();
-    assert_eq!((c.state, c.tier.is_none()), (State::NotOurs, true));
+    assert_eq!((c.state, c.tier.is_none(), c.candidate.is_none()), (State::NotOurs, true, true));
+}
+
+#[test]
+fn a_same_name_and_size_with_another_content_is_an_unknown_file_not_the_tier() {
+    let f = fx();
+    // the right name and size, bytes that are neither the old nor the new shard (another model's file copied into its place)
+    let mut other = f.dst.clone();
+    other[0] ^= 0x01;
+    std::fs::write(&f.path, &other).unwrap();
+    let c = check_hashed_in(f.tiers, &f.lib, &f.path, &NoProgress).unwrap();
+    assert_eq!(c.state, State::NotOurs, "the file was read, and its content is neither pinned digest");
+    assert!(c.tier.is_none(), "same name and same size must not be reported as the tier");
+    assert_eq!(c.candidate.map(|p| p.tier), Some(f.tier.tier), "it stays a candidate by name and size, nothing more");
+    assert_eq!(c.digest.as_deref(), Some(sha(&other).as_str()), "the digest is the file's own");
+    // a plan or an upgrade says it is an unknown file, names the tier whose name and size it has, and touches nothing
+    let e = plan_in(f.tiers, &f.lib, &f.path, false, Some(u64::MAX)).unwrap_err();
+    let msg = e.to_string();
+    assert!(msg.contains("neither the old nor the new shard") && msg.contains("unknown file"), "{msg}");
+    assert!(msg.contains(f.tier.tier), "the tier whose name and size it has is named: {msg}");
+    let d = FakeDownloader { body: f.patch.clone(), budget: None };
+    let e = upgrade_in(f.tiers, &f.lib, &f.path, Mode::Safe, None, &d, &NoProgress).unwrap_err();
+    assert!(e.to_string().contains("unknown file"), "{e}");
+    assert!(!patch_file(&f.lib, f.tier).exists(), "no patch was downloaded");
+    assert_eq!(std::fs::read(&f.path).unwrap(), other, "the file is untouched");
+}
+
+#[test]
+fn a_content_proof_is_required_before_a_patch_is_offered() {
+    let f = fx();
+    // name and size match, but Plinth has no digest: not "old", and the plan says how to get the proof instead of guessing
+    assert_eq!(check_in(f.tiers, &f.lib, &f.path).unwrap().state, State::Unknown);
+    let e = plan_in(f.tiers, &f.lib, &f.path, false, Some(u64::MAX)).unwrap_err();
+    assert!(e.to_string().contains("mtp-check --hash"), "{e}");
+    // read once: the content is the old shard, the tier is proven, and the plan applies
+    let c = check_hashed_in(f.tiers, &f.lib, &f.path, &NoProgress).unwrap();
+    assert_eq!((c.state, c.tier.map(|p| p.tier)), (State::Old, Some(f.tier.tier)));
+    assert_eq!(plan_in(f.tiers, &f.lib, &f.path, false, Some(u64::MAX)).unwrap().tier.tier, f.tier.tier);
+    // and once the file has the new shard's bytes, the proof says up to date and there is nothing to upgrade
+    std::fs::write(&f.path, &f.dst).unwrap();
+    let c = check_hashed_in(f.tiers, &f.lib, &f.path, &NoProgress).unwrap();
+    assert_eq!((c.state, c.tier.map(|p| p.tier)), (State::UpToDate, Some(f.tier.tier)));
+    assert!(plan_in(f.tiers, &f.lib, &f.path, false, Some(u64::MAX)).unwrap_err().to_string().contains("already has the new MTP weights"));
+}
+
+#[test]
+fn an_unknown_tier_name_is_refused_the_same_way() {
+    assert!(tier("UD-Q9_XXL").is_none());
+    assert!(tier("").is_none());
+    assert!(tier("demo-00001-of-00001.gguf").is_none(), "a file name is not a tier label");
+    assert_eq!(tier("ud-q4_k_xl").map(|p| p.tier), Some("UD-Q4_K_XL"), "a pinned label is found without case");
+    // a file of no tier's name is refused exactly as before, whatever its content is
+    let f = fx();
+    let other = f.path.with_file_name("something-else.gguf");
+    std::fs::write(&other, &f.src).unwrap();
+    let e = plan_in(f.tiers, &f.lib, &other, false, Some(u64::MAX)).unwrap_err();
+    assert!(e.to_string().contains("nothing to upgrade"), "{e}");
 }
 
 #[test]

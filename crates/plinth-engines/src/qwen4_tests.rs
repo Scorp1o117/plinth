@@ -217,6 +217,60 @@ fn an_mtp_upgrade_keeps_the_verified_model_recognised() {
 }
 
 #[test]
+fn the_sc117_proof_is_by_content_for_every_pinned_tier_not_only_the_measured_one() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    // one UD tier and one GSQ tier: part 1 at the tier's size, part 2 at the published size where Plinth pins one (the measured set)
+    // and at an arbitrary size elsewhere, because the MTP table pins part 1 of every tier and the second part of the measured one only.
+    for (tag, label, part2) in [("ud", "UD-Q4_K_XL", GGUF_SHARDS[1].size), ("gsq", "IQ2_S", 1 << 20)] {
+        let tier = crate::mtp::tier(label).unwrap_or_else(|| panic!("{label} is a pinned tier"));
+        let dir = t.path().join(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join(format!("{tag}-00001-of-00002.gguf"));
+        sparse_file(&p1, tier.size);
+        let p2 = dir.join(format!("{tag}-00002-of-00002.gguf"));
+        sparse_file(&p2, part2);
+        let mut m = model_of(vec![p1.clone(), p2.clone()]);
+        m.facts.architecture = Some(qwen4::ARCH.into());
+        // the sizes alone are no proof: nothing is known about the content yet
+        assert!(qwen4::sc117_tier(&lib, &m).is_none(), "{label}");
+        assert!(!qwen4::is_sc117_set(&lib, &m), "{label}");
+        // the measured set also pins its second part; the other tiers have no published digest for it
+        if tier.new_sha256.eq_ignore_ascii_case(GGUF_SHARDS[0].sha256) {
+            model_digest::record(&lib, &p2, GGUF_SHARDS[1].sha256, Origin::Download).unwrap();
+        }
+        // the old shard's digest: SC117's abliterated file set, in this tier, before the official MTP re-upload
+        model_digest::record(&lib, &p1, tier.old_sha256, Origin::Download).unwrap();
+        let (found, state) = qwen4::sc117_tier(&lib, &m).expect("the content names the tier");
+        assert_eq!((found.tier, state), (tier.tier, crate::mtp::State::Old), "{label}: the tier is read from the MTP table");
+        assert!(qwen4::is_sc117_set(&lib, &m), "{label}: the file set is SC117's");
+        assert!(crate::basalt::native_pack::selected_is_sc117(&lib, &m), "{label}: the native pack offer says it is the same model");
+        // the new shard's digest is the same model after the re-upload
+        model_digest::record(&lib, &p1, tier.new_sha256, Origin::Download).unwrap();
+        assert!(qwen4::is_sc117_set(&lib, &m), "{label}: the patched shard is the same model");
+        assert_eq!(qwen4::sc117_tier(&lib, &m).map(|(_, s)| s), Some(crate::mtp::State::UpToDate), "{label}");
+        // what a plan or a warning shows still names the tier the engines were measured with, for a tier that is not it
+        let w = qwen4::gguf_warnings("Basalt", &m).join(" ");
+        if label == "UD-Q4_K_XL" {
+            assert!(w.is_empty(), "the measured set needs no warning: {w}");
+        } else {
+            assert!(w.contains("UD-Q4_K_XL"), "{label}: {w}");
+        }
+        // the same name and size with another content is not that tier, and not this model
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&p1).unwrap();
+            f.write_all(&[0x7f]).unwrap();
+        }
+        assert_eq!(std::fs::metadata(&p1).unwrap().len(), tier.size, "the size did not change");
+        model_digest::record(&lib, &p1, &format!("{:064x}", 0xdead_beef_u64), Origin::Import).unwrap();
+        assert!(qwen4::sc117_tier(&lib, &m).is_none(), "{label}: same name and size, another content is no tier");
+        assert!(!qwen4::is_sc117_set(&lib, &m), "{label}");
+        assert!(!crate::basalt::native_pack::selected_is_sc117(&lib, &m), "{label}");
+    }
+}
+
+#[test]
 fn the_file_table_and_the_mtp_table_name_the_same_shard_1() {
     let tier = crate::mtp::tier("UD-Q4_K_XL").expect("the UD-Q4_K_XL tier is in the MTP table");
     assert_eq!(crate::mtp::UD_Q4_K_XL.new_sha256, tier.new_sha256);

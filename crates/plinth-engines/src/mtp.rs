@@ -23,11 +23,14 @@
 //! identity. The safe route also takes the exclusive lock of the temporary file's identity before the replace, so the new identity is
 //! protected from the moment it is created as the replacement, and holds both until the replace is done and the new digest recorded.
 //!
-//! **Detection is cheap first.** A file is a candidate only when its name and size are a pinned tier's shard 1. It is confirmed old
-//! only when Plinth's recorded SHA-256 for that very file (path, size, modification time; see [`crate::model_digest`]) is the old
-//! shard's; the new hash means up to date; any other hash means it is not ours (a user's own edit is never offered a patch). A
-//! candidate without a valid record is [`State::Unknown`] until [`check_hashed`] streams it once (cancellable, with progress, and
-//! never while an engine has it open - see [`in_use`]).
+//! **Identity is content; name and size are only a prefilter.** A file is looked at only when its name and size are a pinned tier's
+//! shard 1, and it is that tier only when Plinth's recorded SHA-256 for that very file (path, size, modification time; see
+//! [`crate::model_digest`]) is the tier's old shard ([`State::Old`]) or its new one ([`State::UpToDate`]). The same name and size
+//! with any other content is an unknown file, never "old": a user's own edit or another model's file is never offered a patch, and
+//! the sentence says so. A candidate without a valid record is [`State::Unknown`] until [`check_hashed`] streams it once
+//! (cancellable, with progress, and never while an engine has it open - see [`in_use`]). The content question alone is answered by
+//! [`by_digest`] (which pinned shard these bytes are, whatever the file is called), and [`crate::qwen4`] reads this table to prove
+//! that a file set is SC117's abliterated one for every pinned tier, not only the measured `UD-Q4_K_XL` one.
 //!
 //! **The upgrade never touches a file it cannot verify.** The patch is downloaded with the library's own resumable downloader and
 //! charged to `PLINTH_MAX_NEW_BYTES` like any other write. The safe route (default) writes the patched file to a temp file next to
@@ -82,6 +85,30 @@ pub struct Pinned {
     pub patch_path: &'static str,
     pub patch_size: u64,
     pub patch_sha256: &'static str,
+}
+
+impl Pinned {
+    /// `true` when `sha256` is this tier's shard 1 before the MTP update: the file the patch applies to.
+    pub fn is_old(&self, sha256: &str) -> bool {
+        self.old_sha256.eq_ignore_ascii_case(sha256)
+    }
+
+    /// `true` when `sha256` is this tier's shard 1 after the MTP update: the patch's output, and a fresh download.
+    pub fn is_new(&self, sha256: &str) -> bool {
+        self.new_sha256.eq_ignore_ascii_case(sha256)
+    }
+
+    /// What this content proves for this tier: [`State::Old`], [`State::UpToDate`], or `None` when the digest is neither (another
+    /// file that happens to have the same name and size).
+    pub fn state_of(&self, sha256: &str) -> Option<State> {
+        if self.is_old(sha256) {
+            Some(State::Old)
+        } else if self.is_new(sha256) {
+            Some(State::UpToDate)
+        } else {
+            None
+        }
+    }
 }
 
 /// The UD-Q4_K_XL tier, named separately because it is also the file set the three Qwen4 specialists and llama.cpp were verified
@@ -232,9 +259,18 @@ pub const TIERS: &[Pinned] = &[
 ];
 
 
-/// The tier with this shard 1 file name and size, if any (the name's last path part, compared without case; the size exactly).
+/// The tier whose shard 1 has this file name and size, if any (the name's last path part, compared without case; the size exactly).
+/// This is a **candidate**, a cheap prefilter that reads nothing and proves nothing: a same-name, same-size file with another content
+/// is not that tier. Confirm it with [`Pinned::state_of`] (or [`by_digest`]) before calling a file a tier's.
 pub fn matching(file_name: &str, size: u64) -> Option<&'static Pinned> {
     matching_in(TIERS, file_name, size)
+}
+
+/// The tier and the version of its shard these bytes are, by content alone: [`State::Old`] when `sha256` is the tier's shard before
+/// the MTP update, [`State::UpToDate`] when it is the shard after it. `None` for a digest no tier pins, whatever the file's name and
+/// size are. This is the content proof of a tier's identity; the name and size only select candidates ([`matching`]).
+pub fn by_digest(sha256: &str) -> Option<(&'static Pinned, State)> {
+    TIERS.iter().find_map(|p| p.state_of(sha256).map(|state| (p, state)))
 }
 
 fn matching_in(tiers: &'static [Pinned], file_name: &str, size: u64) -> Option<&'static Pinned> {
@@ -255,21 +291,34 @@ fn base_name(s: &str) -> &str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
-    /// Not the shard 1 of any pinned tier (by name and size): say nothing about it.
+    /// Not any pinned tier's shard 1: another name or size, or the right name and size with a content that is neither the old nor
+    /// the new shard of that tier. Nothing is said or done about such a file.
     NotOurs,
-    /// The pinned shard 1, but Plinth has no valid digest for it yet: [`check_hashed`] reads it once.
+    /// The name and size of a pinned tier's shard 1, but Plinth has no valid digest for the file yet: [`check_hashed`] reads it once.
     Unknown,
-    /// The pinned shard 1 with the new MTP weights already in it.
+    /// Content that is exactly the pinned shard 1 with the new MTP weights already in it.
     UpToDate,
-    /// The pinned shard 1 with the old MTP weights: the patch upgrades it.
+    /// Content that is exactly the pinned shard 1 with the old MTP weights: the patch upgrades it.
     Old,
+}
+
+impl State {
+    /// `true` when this state is a fact about the file's content (a pinned digest matched), not a candidate.
+    pub fn is_proven(self) -> bool {
+        matches!(self, State::Old | State::UpToDate)
+    }
 }
 
 /// The result of [`check`] / [`check_hashed`] for one file.
 #[derive(Debug, Clone)]
 pub struct Check {
     pub state: State,
+    /// The tier the file's content proves it is: `Some` only for [`State::Old`] and [`State::UpToDate`]. A file that only has a
+    /// tier's name and size is not that tier, so this is `None` for [`State::Unknown`] and [`State::NotOurs`].
     pub tier: Option<&'static Pinned>,
+    /// The tier whose shard 1 this file's name and size are (the prefilter that decides whether the file is looked at at all),
+    /// whether or not its content proves it. `None` for a file no tier names.
+    pub candidate: Option<&'static Pinned>,
     /// Plinth's digest for the file as it is now, when it has one.
     pub digest: Option<String>,
     pub size: u64,
@@ -278,11 +327,13 @@ pub struct Check {
 impl Check {
     pub fn json(&self) -> serde_json::Value {
         let tier = self.tier;
+        let candidate = self.candidate;
         serde_json::json!({
             "state": self.state,
             "digest": self.digest,
             "size_bytes": self.size,
             "tier": tier.map(|p| p.tier),
+            "candidate_tier": candidate.map(|p| p.tier),
             "repo": tier.map(|p| p.repo),
             "file": tier.map(|p| p.file),
             "patch_bytes": tier.map(|p| p.patch_size),
@@ -301,17 +352,17 @@ pub fn check(lib: &Library, path: &Path) -> Result<Check> {
 fn check_in(tiers: &'static [Pinned], lib: &Library, path: &Path) -> Result<Check> {
     let size = std::fs::metadata(path).at(path)?.len();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let Some(tier) = matching_in(tiers, &name, size) else {
-        return Ok(Check { state: State::NotOurs, tier: None, digest: None, size });
+    let Some(candidate) = matching_in(tiers, &name, size) else {
+        return Ok(Check { state: State::NotOurs, tier: None, candidate: None, digest: None, size });
     };
     let digest = model_digest::known(lib, path);
+    // The name and size made it a candidate; the digest is what says it is the tier. A candidate whose recorded content is neither of
+    // the tier's two shards is an unknown file, not "the old shard with a change".
     let state = match digest.as_deref() {
         None => State::Unknown,
-        Some(d) if d.eq_ignore_ascii_case(tier.old_sha256) => State::Old,
-        Some(d) if d.eq_ignore_ascii_case(tier.new_sha256) => State::UpToDate,
-        Some(_) => State::NotOurs,
+        Some(d) => candidate.state_of(d).unwrap_or(State::NotOurs),
     };
-    Ok(Check { state, tier: Some(tier), digest, size })
+    Ok(Check { state, tier: state.is_proven().then_some(candidate), candidate: Some(candidate), digest, size })
 }
 
 /// [`check`], and when the file is a candidate Plinth has no valid digest for, read it once (`hash mtp shard`, cancellable, with
@@ -326,16 +377,10 @@ pub(crate) fn check_hashed_in(tiers: &'static [Pinned], lib: &Library, path: &Pa
     if first.state != State::Unknown {
         return Ok(first);
     }
-    let tier = first.tier.expect("a candidate names a tier");
+    let candidate = first.candidate.expect("an unknown file has a candidate tier by name and size");
     let digest = model_digest::ensure(lib, "mtp shard", path, sink)?;
-    let state = if digest.eq_ignore_ascii_case(tier.old_sha256) {
-        State::Old
-    } else if digest.eq_ignore_ascii_case(tier.new_sha256) {
-        State::UpToDate
-    } else {
-        State::NotOurs
-    };
-    Ok(Check { state, tier: Some(tier), digest: Some(digest), size: first.size })
+    let state = candidate.state_of(&digest).unwrap_or(State::NotOurs);
+    Ok(Check { state, tier: state.is_proven().then_some(candidate), candidate: Some(candidate), digest: Some(digest), size: first.size })
 }
 
 /// How the patch is applied.
@@ -430,7 +475,7 @@ pub(crate) fn plan_in(tiers: &'static [Pinned], lib: &Library, path: &Path, pref
 
 /// [`plan`] for a check that was already made (the upgrade reuses the one it hashed for).
 pub(crate) fn plan_for(c: &Check, path: &Path, prefer_in_place: bool, free_override: Option<u64>) -> Result<Plan> {
-    let Some(tier) = c.tier else {
+    let Some(candidate) = c.candidate else {
         return Err(Error::Unsupported(format!(
             "{} is not the shard 1 of a tier Plinth knows the MTP patch for, so there is nothing to upgrade.",
             path.display()
@@ -449,12 +494,13 @@ pub(crate) fn plan_for(c: &Check, path: &Path, prefer_in_place: bool, free_overr
         }
         State::NotOurs => {
             return Err(Error::Unsupported(format!(
-                "{} has a SHA-256 that is neither the old nor the new shard of {}: it is not the file this patch applies to, and it is left alone.",
+                "{} has the name and size of the {} shard 1, but its SHA-256 is neither the old nor the new shard of it: it is an unknown file, not that tier, so the MTP patch is not offered and the file is left alone.",
                 path.display(),
-                tier.tier
+                candidate.tier
             )))
         }
     }
+    let tier = c.tier.expect("State::Old proves the tier by content");
     let dir = path.parent().unwrap_or(Path::new("."));
     let free = match free_override {
         Some(f) => f,
@@ -786,7 +832,7 @@ pub(crate) fn upgrade_in(
         return Err(Error::Unsupported(why));
     }
     let c = check_hashed_in(tiers, lib, path, sink)?;
-    let Some(tier) = c.tier else {
+    let Some(candidate) = c.candidate else {
         return Err(Error::Unsupported(format!("{} is not a shard 1 Plinth knows an MTP patch for.", path.display())));
     };
     match c.state {
@@ -795,12 +841,13 @@ pub(crate) fn upgrade_in(
         State::Unknown => return Err(Error::Unsupported(format!("Plinth could not establish the SHA-256 of {}.", path.display()))),
         State::NotOurs => {
             return Err(Error::Unsupported(format!(
-                "{} is neither the old nor the new shard of {}: it is left alone.",
+                "{} has the name and size of the {} shard 1, but its SHA-256 is neither the old nor the new shard of it: it is an unknown file, so it is left alone.",
                 path.display(),
-                tier.tier
+                candidate.tier
             )))
         }
     }
+    let tier = c.tier.expect("State::Old proves the tier by content");
     let p = plan_for(&c, path, mode == Mode::InPlace, None)?;
     if p.mode != mode {
         return Err(Error::Unsupported(format!(

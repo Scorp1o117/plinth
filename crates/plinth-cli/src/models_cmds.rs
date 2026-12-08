@@ -436,7 +436,11 @@ fn mtp_check(lib: LibraryArgs, model: Option<&str>, hash: bool) -> Res<u8> {
             ),
             "up_to_date" => println!("    already has the new MTP weights; nothing to do"),
             "unknown" => println!("    no valid SHA-256 yet: run again with --hash to read the file once ({} to read)", gb(r["size_bytes"].as_u64().unwrap_or(0))),
-            "not_ours" => println!("    not a shard of a tier Plinth has an MTP patch for (or a file the user changed): left alone"),
+            "not_ours" => match r["candidate_tier"].as_str() {
+                // the name and size of a tier's shard 1 with another content: reported as an unknown file, never as that tier
+                Some(tier) => println!("    its name and size are those of {tier}, but its SHA-256 is neither that shard's old nor its new content: it is an unknown file and is left alone"),
+                None => println!("    not a shard of a tier Plinth has an MTP patch for (or a file the user changed): left alone"),
+            },
             _ => {}
         }
     }
