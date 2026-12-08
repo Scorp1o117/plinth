@@ -6,6 +6,8 @@
 //   3. switch the language; 4. drive the uninstaller through its GUI pages and check what stays.
 // Screenshots: screenshots/install-rc4/. Output: install-rc4-proof.txt there.
 // Phases: 1 setup GUI + plinth.exe in the folder, 2 first-run tutorial and chat + the installed command line against the running app + the PATH switch, 3 language, 4 (dropped: engine card), 5 token + silent update + uninstall GUI + reinstall GUI, settings, credential and PATH survive or are taken back.
+// Obsolete (0.1.0-rc4 walk, kept for the build record): it installs for real, so it refuses to start when Plinth is
+// already installed for this user (issue #36, tools/installed-guard.mjs): run it in Windows Sandbox or a clean VM.
 // Usage: node tools/proof-install-rc4.mjs      (env: PLINTH_WORK, PLINTH_PLAYWRIGHT_FROM, PLINTH_PROOF_DIR)
 // <work> is PLINTH_WORK (see tools/workdir.mjs). Everything lives under <work>\tmp. <work>\models and the prototype folder are not touched; the model and
 // the engine are only read (hard-linked into the test library from metrics-test-library).
@@ -15,9 +17,13 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { armProofCredentialCleanup } from './cred-clean.mjs';
+import { refuseWhenPlinthInstalled } from './installed-guard.mjs';
 import { WORK } from './workdir.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+// Nothing is installed yet: stop before the setup replaces an installation this proof cannot put back.
+refuseWhenPlinthInstalled('proof-install-rc4');
 const root = path.join(here, '../../..');
 const shots = path.join(here, '../screenshots/install-rc4');
 mkdirSync(shots, { recursive: true });
@@ -34,7 +40,8 @@ for (const [what, p] of [['the test model folder', srcModelDir], ['the test engi
   if (!existsSync(p)) { console.error(`proof-install-rc4: ${what} is missing: ${p}\nSet PLINTH_WORK to the folder that holds metrics-test-library (and, for scratch output, tmp). It is ${process.env.PLINTH_WORK ? 'set to ' + process.env.PLINTH_WORK : 'not set, so the folder above this checkout was used'}.`); process.exit(2); }
 }
 const CRED = 'Plinth/test-rc4-install'; // a throw-away Credential Manager prefix: the owner's real entries are never touched
-const credNames = ['hf_token', 'remote_access_key', 'remote_management_key', 'remote_revoke'];
+// Every entry under this prefix is deleted on the way out, whichever way that is (exit, error, Ctrl+C).
+const cleanupCredentials = armProofCredentialCleanup(CRED, { name: 'proof-install-rc4' });
 const results = [];
 const check = (name, ok, detail = '') => { results.push({ name, ok, detail }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  -- ' + detail : ''}`); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -73,7 +80,7 @@ const drive = (args) => {
 };
 const logOf = (prefix) => (existsSync(`${shots}/${prefix}-gui-log.txt`) ? readFileSync(`${shots}/${prefix}-gui-log.txt`, 'utf8').replace(/^\uFEFF/, '') : '');
 
-credNames.forEach((n) => { try { execFileSync('cmdkey', [`/delete:${CRED}/secret/${n}`], { stdio: 'ignore' }); } catch { /* none */ } });
+cleanupCredentials({ quiet: true }); // leftovers from an earlier run under this prefix
 // ---- clean start (the setup is the one that was just built)
 if (!existsSync(setup)) { mkdirSync(base, { recursive: true }); }
 spawnSync('powershell', ['-NoProfile', '-Command', `Copy-Item '${win(path.join(root, 'target/release/bundle/nsis/Plinth_0.1.0_x64-setup.exe'))}' '${win(setup)}' -Force`]);
@@ -324,7 +331,7 @@ try {
 } catch (e) { check('after reinstall checks ran', false, String(e).slice(0, 300)); }
 await app4.close(true);
 await sleep(1500);
-credNames.forEach((n) => { try { ps(`cmdkey /delete:${CRED}/secret/${n}`); } catch { /* not there */ } });
+cleanupCredentials();
 check('clean-up: the throw-away credential entry is deleted again', !credLine());
 restorePath(pathBefore);
 const failed = results.filter((x) => !x.ok);

@@ -4,13 +4,18 @@
 //   node tools/proof-install.mjs        build first: tauri build --bundles nsis (see docs/release-readiness.md)
 // Everything lives under <workspace>\tmp. The model library is made of hard links (no new bytes). The real
 // %APPDATA%\Plinth, the model folder and the prototype folder are not touched.
+// It installs the setup for real, so it refuses to start when Plinth is already installed for this user (issue #36,
+// tools/installed-guard.mjs): run it in Windows Sandbox or a clean VM.
 import { execFileSync, spawnSync } from 'node:child_process';
+import { refuseWhenPlinthInstalled } from './installed-guard.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WORK } from './workdir.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+// Nothing is installed yet: stop before the setup replaces an installation this proof cannot put back.
+refuseWhenPlinthInstalled('proof-install');
 const root = path.join(here, '../../..');
 const shots = path.join(here, '../screenshots/install');
 mkdirSync(shots, { recursive: true });

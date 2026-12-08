@@ -5,6 +5,8 @@
 //      (the llama.cpp build already on disk is linked, not downloaded), chat in the app, chat through 127.0.0.1:17870;
 //   3. switch the language; 4. drive the uninstaller through its GUI pages and check what stays.
 // Screenshots: screenshots/install-rc2/. Output: install-rc2-proof.txt there.
+// Obsolete (0.1.0-rc2 walk, kept for the build record): it installs for real, so it refuses to start when Plinth is
+// already installed for this user (issue #36, tools/installed-guard.mjs): run it in Windows Sandbox or a clean VM.
 // Usage: node tools/proof-install-rc2.mjs      (env: PLINTH_PLAYWRIGHT_FROM, PLINTH_PROOF_DIR)
 // Everything lives under <workspace>\tmp. <workspace>\models and the prototype folder are not touched; the model and
 // the engine are only read (hard-linked into the test library from metrics-test-library).
@@ -12,9 +14,12 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { refuseWhenPlinthInstalled } from './installed-guard.mjs';
 import { WORK } from './workdir.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+// Nothing is installed yet: stop before the setup replaces an installation this proof cannot put back.
+refuseWhenPlinthInstalled('proof-install-rc2');
 const root = path.join(here, '../../..');
 const shots = path.join(here, '../screenshots/install-rc2');
 mkdirSync(shots, { recursive: true });
