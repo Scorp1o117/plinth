@@ -531,6 +531,7 @@ mod tests {
             origin: plinth_engines::host::LoadOrigin::Manual,
             port: 1,
             alias: model.into(),
+            instance: format!("engine-{generation}"),
             ready_ms: 0,
             generation,
         }

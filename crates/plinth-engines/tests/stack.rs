@@ -890,7 +890,7 @@ async fn the_host_announces_the_published_model_with_its_origin_after_the_native
     .await
     .expect("the host never announced the published model");
     let run = announced.run.expect("a watch change without a model");
-    assert!(announced.ended.is_none());
+    assert!(announced.last_end.is_none(), "a first publish has no end");
     assert_eq!(run.origin, plinth_engines::host::LoadOrigin::Auto);
     assert_eq!(run.alias, h.running().expect("the host published no model").alias);
     assert!(h.running().is_some_and(|r| r.origin == plinth_engines::host::LoadOrigin::Auto));
@@ -930,7 +930,7 @@ async fn a_crash_travels_with_the_cleared_publish_and_its_exit_code() {
         loop {
             watch.changed().await.expect("the running watch closed");
             let v = watch.borrow_and_update().clone();
-            if v.run.is_none() && v.ended.is_some() {
+            if v.run.is_none() && v.last_end.is_some() {
                 break v;
             }
         }
@@ -938,8 +938,70 @@ async fn a_crash_travels_with_the_cleared_publish_and_its_exit_code() {
     .await
     .expect("the crash never reached the watch");
     assert_eq!(cleared.generation, generation);
-    assert_eq!(cleared.ended, Some(plinth_engines::host::Ended::Crashed { exit_code: Some(3) }));
+    assert!(cleared.run.is_none());
+    assert_eq!(cleared.last_end, Some((generation, plinth_engines::host::Ended::Crashed { exit_code: Some(3) })));
     assert!(h.running().is_none());
+}
+
+/// I3: the end reason is not lost to a newer value. Crash generation N, then start N+1 right away: the newest value is
+/// `run: Some(N+1)` and still carries `last_end = Some((N, Crashed { exit_code: Some(3) }))`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_reason_stays_in_the_last_end_of_the_next_publish() {
+    let t = tempfile::tempdir().unwrap();
+    let (h, _base) = host(t.path(), local_cfg()).await;
+    let h = Arc::new(h);
+    let model = own_model(t.path());
+    let mut watch = h.running_watch();
+    let mut a = FakeAdapter::new(&h.library, "crash-then-next");
+    a.exit_after_ms = Some(1200);
+    let h2 = h.clone();
+    let model2 = model.clone();
+    let task = tokio::spawn(async move {
+        h2.switch_to(Arc::new(a), &model2, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress).await
+    });
+    let mut first = 0;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            watch.changed().await.expect("the running watch closed");
+            let v = watch.borrow_and_update().clone();
+            match (&v.run, &v.last_end) {
+                (Some(run), _) => first = run.generation,
+                (None, Some((gen, plinth_engines::host::Ended::Crashed { .. }))) if *gen == first => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the crash never reached the watch");
+    task.await.unwrap().unwrap();
+    assert!(h.running().is_none(), "the crashed model is still published");
+    // start the next model immediately; the crashed instance's cleanup may still be finishing, which is refused
+    let mut next = None;
+    for _ in 0..200 {
+        let h3 = h.clone();
+        let model3 = model.clone();
+        match h3.switch_to(Arc::new(FakeAdapter::new(&h3.library, "after-the-crash")), &model3, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress).await {
+            Ok(r) => {
+                next = Some(r);
+                break;
+            }
+            Err(e) if format!("{e:?}").contains("cleaned up") => tokio::time::sleep(Duration::from_millis(25)).await,
+            Err(e) => panic!("the next start failed: {e:?}"),
+        }
+    }
+    let report = next.expect("the next model never started");
+    let v = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let v = watch.borrow_and_update().clone();
+            if v.run.as_ref().is_some_and(|r| r.instance == report.status.id) {
+                break v;
+            }
+            watch.changed().await.expect("the running watch closed");
+        }
+    })
+    .await
+    .expect("the next publish never reached the watch");
+    assert_eq!(v.last_end, Some((first, plinth_engines::host::Ended::Crashed { exit_code: Some(3) })), "the crash reason was lost to the newer publish");
 }
 
 #[tokio::test(flavor = "multi_thread")]

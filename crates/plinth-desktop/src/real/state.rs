@@ -41,6 +41,18 @@ pub struct LogLine {
     pub text: String,
 }
 
+/// Who put the page's instance there. Only the monitor's own values may be replaced by the monitor; what the UI's own
+/// start, stop, switch or crash handler wrote stays until the UI changes it again.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Owner {
+    /// Nothing runs (a stopped page): anybody may write it.
+    None,
+    /// The UI (or the desktop's own crash handler) owns it.
+    Ui,
+    /// The monitor wrote it from the Host's publish of this generation.
+    Monitor { generation: u64 },
+}
+
 /// What the UI sees as "the instance" (`instance://state`).
 #[derive(Clone, Serialize)]
 pub struct Instance {
@@ -68,12 +80,13 @@ pub struct Instance {
     /// next: the UI offers one button that starts it. Nothing switches engine by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<FallbackOffer>,
-    /// The Host publish generation (`RunInfo::generation`) of a model the monitor took over from the Host's publish, if
-    /// this instance is one: the monitor ends exactly that instance when the Host no longer serves that generation (a
-    /// crash clears the publish) or serves a newer one, and leaves an instance the UI started to its own crash handler.
-    /// Not serialized: the page does not need it.
+    /// Who owns this page instance (see [`Owner`]). Not serialized: the page does not need it.
     #[serde(skip)]
-    pub taken_over: Option<u64>,
+    pub owner: Owner,
+    /// The supervisor's id of the engine this instance is about (`RunInfo::instance`, `ModelStatus::instance`), so a
+    /// late metrics event of an older instance cannot act on this one. Empty while nothing is known. Not serialized.
+    #[serde(skip)]
+    pub instance_id: String,
 }
 
 /// The engine a failed start offers next, in words the UI can show in either language.
@@ -104,7 +117,8 @@ impl Instance {
             origin: "manual",
             profile: String::new(),
             fallback: None,
-            taken_over: None,
+            owner: Owner::None,
+            instance_id: String::new(),
         }
     }
 }

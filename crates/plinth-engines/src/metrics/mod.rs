@@ -133,6 +133,8 @@ pub struct MetricsStatus {
 struct Tracker {
     base: ModelState,
     since_ms: i64,
+    /// The supervisor's id of the instance this state is about (see [`ModelStatus::instance`]).
+    instance: Option<String>,
     engine: Option<EngineId>,
     alias: Option<String>,
     pid: Option<u32>,
@@ -349,6 +351,7 @@ impl MetricsService {
             t.engine = Some(status.engine);
             t.alias = Some(status.alias.clone());
             t.pid = status.pid;
+            t.instance = Some(status.id.clone());
             t.port = Some(status.port);
             t.run_dir = Some(status.run_dir.clone());
             t.started = Some(Instant::now());
@@ -410,7 +413,10 @@ impl MetricsService {
         {
             let mut t = self.inner.tracker.lock().unwrap();
             let epoch = t.epoch + 1;
-            *t = Tracker { since_ms: now_ms(), epoch, ..Default::default() };
+            // The stopped state still names the instance it belonged to: a late `Idle` of an engine that was replaced must
+            // not clear its successor (the app checks the id), and a reader can tell the state is about that instance.
+            let instance = t.instance.clone();
+            *t = Tracker { since_ms: now_ms(), epoch, instance, ..Default::default() };
         }
         self.notify();
     }
@@ -609,6 +615,7 @@ fn model_status(i: &Inner) -> ModelStatus {
         engine: t.engine,
         alias: t.alias.clone(),
         pid: t.pid,
+        instance: t.instance.clone(),
         state_since_ms: t.since_ms,
         loading_progress,
         loading_progress_source,
