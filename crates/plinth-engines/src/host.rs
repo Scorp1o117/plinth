@@ -81,6 +81,8 @@ pub struct EngineHost {
     running_tx: tokio::sync::watch::Sender<Published>,
     /// Keeps the watch channel open before anyone subscribes (`watch::Sender::send` fails when no receiver is left).
     _running_keep: tokio::sync::watch::Receiver<Published>,
+    /// The sequence number and last end for the values sent on the watch (shared with the supervisor event pump).
+    publish: Arc<std::sync::Mutex<PublishState>>,
     /// Serializes everything that starts, switches or stops the instance (and an engine update that stops it).
     /// One operation at a time: a stop cannot land in the middle of a start, and two starts cannot stop each other's
     /// half-started instance. Held across the whole operation, including the wait for the model to become ready.
@@ -171,6 +173,9 @@ pub struct RunInfo {
     pub origin: LoadOrigin,
     pub port: u16,
     pub alias: String,
+    /// The supervisor's id of the engine process (`InstanceStatus::id`): a metrics state event names it, so a late
+    /// event of this instance cannot be taken for its successor's. It never repeats.
+    pub instance: String,
     /// When the model became ready, milliseconds since 1970 UTC.
     pub ready_ms: i64,
     /// Which instance this is: every start that becomes ready gets the next number. A caller that decides
@@ -190,17 +195,29 @@ pub enum Ended {
     Replaced,
 }
 
-/// What [`EngineHost::running_watch`] carries: the model the host serves now (its generation, origin and options), or the
-/// end of the generation that was served last, with the reason. A generation ends before a newer one is published, so a
-/// reader that only sees the newest value can still tell that an older instance it showed is gone — and why.
+/// What [`EngineHost::running_watch`] carries: the model the host serves now (its generation, origin and options), and the
+/// last end the host knows, with the generation it belongs to. A generation ends before a newer one is published, so a
+/// reader that only sees the newest value can still tell that an older instance it showed is gone — and why: `last_end`
+/// survives later publishes and is replaced only by the next end. `seq` goes up with every value, so a reader can order
+/// what it sees.
 #[derive(Debug, Clone)]
 pub struct Published {
+    /// Goes up with every value the host sends.
+    pub seq: u64,
     /// The generation this value is about (the one served, or the one that ended).
     pub generation: u64,
     /// The model being served, while this value says one is.
     pub run: Option<RunInfo>,
-    /// Why `generation` stopped being served, once it has.
-    pub ended: Option<Ended>,
+    /// The last end the host knows: the generation that ended and why. Kept when a newer generation is published, and
+    /// replaced only by the next end, so a reader that arrives after both values still learns why the older one ended.
+    pub last_end: Option<(u64, Ended)>,
+}
+
+/// What the host keeps across the values it sends: the sequence number and the last end.
+#[derive(Default)]
+struct PublishState {
+    seq: u64,
+    last_end: Option<(u64, Ended)>,
 }
 
 /// Counts the instances that became ready in this process, whichever host made them: [`RunInfo::generation`] says which one a
@@ -273,15 +290,20 @@ impl EngineHost {
         gateway.set_metrics(Some(metrics.clone()));
         let m = metrics.clone();
         let running: Arc<std::sync::Mutex<Option<RunInfo>>> = Arc::new(std::sync::Mutex::new(None));
-        let (running_tx, running_keep) = tokio::sync::watch::channel(Published { generation: 0, run: None, ended: None });
+        let (running_tx, running_keep) = tokio::sync::watch::channel(Published { seq: 0, generation: 0, run: None, last_end: None });
         let running_ev = running.clone();
         let running_tx_ev = running_tx.clone();
+        let publish = Arc::new(std::sync::Mutex::new(PublishState::default()));
+        let publish_ev = publish.clone();
         // Clears the published model and says why its generation ended, in the same value the watch sends.
         let clear_running = move |port: u16, why: Ended| {
             let mut r = running_ev.lock().unwrap();
             if r.as_ref().is_some_and(|i| i.port == port) {
                 let info = r.take().expect("just checked");
-                let _ = running_tx_ev.send(Published { generation: info.generation, run: None, ended: Some(why) });
+                let mut st = publish_ev.lock().unwrap();
+                st.seq += 1;
+                st.last_end = Some((info.generation, why));
+                let _ = running_tx_ev.send(Published { seq: st.seq, generation: info.generation, run: None, last_end: st.last_end.clone() });
             }
         };
         tokio::spawn(async move {
@@ -316,6 +338,7 @@ impl EngineHost {
             running,
             running_tx,
             _running_keep: running_keep,
+            publish,
             op: tokio::sync::Mutex::new(()),
             gates: Default::default(),
             free_ram_override: Default::default(),
@@ -376,10 +399,11 @@ impl EngineHost {
         self.running.lock().unwrap().clone()
     }
 
-    /// Receives [`Published`] when the host publishes a model, and when the model of a generation ends — with the reason,
-    /// in the same value that clears it. The metrics service can report `Ready` before the publish (the native-API probe
-    /// comes first), so a caller that follows the metrics events must not read the origin once and give up: this changes
-    /// when the publish happens and carries what the metrics service cannot say (the origin, and why a crash ended it).
+    /// Receives [`Published`] when the host publishes a model, and when the model of a generation ends — with the reason
+    /// and the generation it belongs to, in the value that clears it and in the later values (`last_end`). The metrics
+    /// service can report `Ready` before the publish (the native-API probe comes first), so a caller that follows the
+    /// metrics events must not read the origin once and give up: this changes when the publish happens and carries what
+    /// the metrics service cannot say (the origin, and why a crash ended it).
     pub fn running_watch(&self) -> tokio::sync::watch::Receiver<Published> {
         self.running_tx.subscribe()
     }
@@ -387,7 +411,9 @@ impl EngineHost {
     /// Records the model the host serves now and tells the watchers of [`running_watch`](Self::running_watch).
     fn publish_running(&self, info: RunInfo) {
         *self.running.lock().unwrap() = Some(info.clone());
-        let _ = self.running_tx.send(Published { generation: info.generation, run: Some(info), ended: None });
+        let mut st = self.publish.lock().unwrap();
+        st.seq += 1;
+        let _ = self.running_tx.send(Published { seq: st.seq, generation: info.generation, run: Some(info), last_end: st.last_end.clone() });
     }
 
     /// Clears the published model and tells the watchers why its generation ended. A stop or a replacement ends the
@@ -395,7 +421,10 @@ impl EngineHost {
     fn end_running(&self, why: Ended) {
         let mut r = self.running.lock().unwrap();
         if let Some(info) = r.take() {
-            let _ = self.running_tx.send(Published { generation: info.generation, run: None, ended: Some(why) });
+            let mut st = self.publish.lock().unwrap();
+            st.seq += 1;
+            st.last_end = Some((info.generation, why));
+            let _ = self.running_tx.send(Published { seq: st.seq, generation: info.generation, run: None, last_end: st.last_end.clone() });
         }
     }
 
@@ -715,6 +744,7 @@ impl EngineHost {
                     origin,
                     port: spec.endpoint.port,
                     alias: spec.endpoint.alias.clone(),
+                    instance: status.id.clone(),
                     ready_ms: crate::metrics::now_ms(),
                     generation: NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1,
                 });

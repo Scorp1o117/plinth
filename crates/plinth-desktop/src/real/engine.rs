@@ -6,7 +6,7 @@ use super::{
     hw::engine_facts,
     library::find_model_path,
     qeng,
-    state::{now_ms, App, FallbackOffer, Instance, Slot},
+    state::{now_ms, App, FallbackOffer, Instance, Owner, Slot},
 };
 use plinth_engines::{
     adapter::{EngineAdapter, Progress, ProgressEvent},
@@ -204,10 +204,10 @@ pub(super) fn proc_mem_mb(pid: u32) -> u32 {
 fn set_instance(app: &Arc<App>, handle: &AppHandle, f: impl FnOnce(&mut Instance)) {
     {
         let mut g = app.instance.lock().unwrap();
-        // The UI's own start, stop or crash takes the instance back from the monitor: only the instance the monitor wrote
-        // itself may be ended by the Host's publish going away (see `monitor::sync_published`).
-        g.taken_over = None;
         f(&mut g);
+        // The UI's own start, stop, switch or crash owns the page from now on: the monitor never writes over it. A
+        // stopped page is owned by nobody, so the next load (auto-load, another device) can be shown again.
+        g.owner = if g.state == "stopped" { Owner::None } else { Owner::Ui };
     }
     app.emit_instance(handle);
 }
@@ -438,6 +438,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         i.started_ms = now_ms();
         i.alias = rep.spec.endpoint.alias.clone();
         i.profile = profile_used.clone().unwrap_or_default();
+        // The engine this page shows: a metrics event of an older instance must not act on it.
+        i.instance_id = rep.status.id.clone();
         i.message = Some(Coded::new(Code::InstRunning));
     });
     let addr = app.gateway_addr.lock().unwrap().clone();

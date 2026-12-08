@@ -112,6 +112,11 @@ pub struct ModelStatus {
     /// The engine's own running averages from /metrics, when it was started with `--metrics`.
     pub engine_speed: Option<Speed>,
     pub error: Option<String>,
+    /// The supervisor's instance id of the engine process this state is about (the same id `RunInfo::instance` carries).
+    /// It names which engine a `Loading`, `Ready`, `Generating`, `Idle` or `Error` event belongs to, so a late event of an
+    /// instance that was replaced cannot act on its successor. `None` once the instance was stopped and no new one started.
+    #[serde(default)]
+    pub instance: Option<String>,
 }
 
 /// `metrics://sample`, once per interval.

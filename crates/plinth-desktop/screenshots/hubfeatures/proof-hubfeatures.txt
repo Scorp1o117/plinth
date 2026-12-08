@@ -1,4 +1,4 @@
-Hub features proof, 2026-12-08T01:47:16.516Z
+Hub features proof, 2026-12-08T02:44:57.142Z
 PASS  library has the three models  -- Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf | unsloth/granite-4.0-h-350m-GGUF/main/granite-4.0-h-350m-Q4_K_M.gguf | demo/vision-demo-GGUF/main/vision-demo-Q4_K_M.gguf
 PASS  the 。 scan catches a planted sentence-final 。  -- 这是一句测试。 12
 PASS  hub_call reaches the management API (GET /models)  -- status 200
@@ -20,16 +20,16 @@ PASS  manual start is shown as manual (no auto-load badge)
 PASS  row audit: workspace running with speed-test row
 PASS  no sentence-final 。 in the rendered text: workspace running with speed-test row
 PASS  speed test shows a progress bar with a step text
-PASS  speed test finished and is stored with engine, build and options  -- {"n":1,"s":{"decode_tps":545.5349894114665,"prefill_tps":24861.34085822711,"ttft_ms":21.6235},"build":{"backend":"cuda12","commit":"b9fcf77a4","version":"b12971"},"ctx":2048}
-PASS  result shows prefill, decode and first-token time  -- 测速 读提示（预填） 24861 tok/s 生成（解码） 546 tok/s 第一个字出来 22 毫秒 Qwen3-0.6B-Q8_0 · llama.cpp · b12971 · cuda12 · 平衡 · 上下文 2048 · 视觉关闭
+PASS  speed test finished and is stored with engine, build and options  -- {"n":1,"s":{"decode_tps":523.564526235942,"prefill_tps":23906.432748538013,"ttft_ms":22.422},"build":{"backend":"cuda12","commit":"b9fcf77a4","version":"b12971"},"ctx":2048}
+PASS  result shows prefill, decode and first-token time  -- 测速 读提示（预填） 23906 tok/s 生成（解码） 524 tok/s 第一个字出来 22 毫秒 Qwen3-0.6B-Q8_0 · llama.cpp · b12971 · cuda12 · 平衡 · 上下文 2048 · 视觉关闭
 PASS  speed test can be cancelled  -- running false, last status cancelled
 PASS  row audit: monitor live with speed-test button
 PASS  no sentence-final 。 in the rendered text: monitor live with speed-test button
-PASS  workspace strip shows the live decode speed while a request runs  -- 正在生成 · 实时速度 | 530 tok/s | live_decode_tps 530.439121756487
-PASS  monitor speed card shows the live decode speed  -- 389 tok/s  · 实时
+PASS  workspace strip shows the live decode speed while a request runs  -- 正在生成 · 实时速度 | 517 tok/s | live_decode_tps 516.5103954341622
+PASS  monitor speed card shows the live decode speed  -- 505 tok/s  · 实时
 PASS  history has a cancelled and an error request  -- cancelled 1, error 1, summary cancelled 1, errors 1
 PASS  history rows: sand cancelled pill and rose error pill  -- 400 请求有问题 | 已取消 · 客户端中断
-PASS  summary strip counts cancelled and errors  -- 请求 2 1 个出错，1 个已取消 来自其他设备 0 输入 token 11 输出 token 4.5K 平均生成速度 — 平均首字延迟 66 毫秒
+PASS  summary strip counts cancelled and errors  -- 请求 2 1 个出错，1 个已取消 来自其他设备 0 输入 token 11 输出 token 7.1K 平均生成速度 — 平均首字延迟 88 毫秒
 PASS  row audit: monitor history
 PASS  no sentence-final 。 in the rendered text: monitor history
 PASS  two finished speed tests with different options on the same model  -- 4096, 2048
@@ -38,7 +38,7 @@ PASS  row audit: monitor history with speed-test records
 PASS  no sentence-final 。 in the rendered text: monitor history with speed-test records
 PASS  remote-on confirm says the running model is not stopped  -- 让局域网里的其他设备使用这台电脑？ 打开以后，连在同一个路由器（同一个 Wi-Fi 或网线）上的其他设备，只要知道这台电脑的地址和访问密钥，就能使用这台电脑上的模型。聊天时用的是你的显卡和内存，你自己的使用可能会变慢 没有密钥的请求会被拒绝，Plinth 现在就会生成一把 数据在局域网里不加密，同一个网络里的人有办法看
 PASS  remote-on confirm: no sentence-final 。 in the dialog
-PASS  remote on: the model process is the same and still running  -- pid 3148 -> 3148, running
+PASS  remote on: the model process is the same and still running  -- pid 33176 -> 33176, running
 PASS  remote on: the same gateway answers a request with the key (no restart)  -- status 200
 PASS  remote on: reachable on the LAN address  -- 192.168.x.x: 200
 PASS  remote on: the "other devices may trigger auto-load" switch appears
@@ -46,14 +46,14 @@ PASS  row audit: settings with remote on
 PASS  no sentence-final 。 in the rendered text: settings with remote on
 PASS  remote-off confirm says the running model is not stopped  -- 关闭局域网访问？ 关闭后其他设备马上连不上，只有这台电脑能用统一接口。正在运行的模型不会被停止 密钥会留着，下次打开还是同一把 不关 关闭
 PASS  remote-off confirm: no sentence-final 。 in the dialog
-PASS  remote off: still the same process, still running  -- pid 3148
+PASS  remote off: still the same process, still running  -- pid 33176
 PASS  remote off: the LAN address no longer answers  -- status 000
 PASS  remote off: this PC still works without a key  -- status 200
 PASS  idle unload is off by default  -- {"allow_remote":false,"idle_unload_minutes":0,"schema":1,"timeout_secs":120}
 PASS  每个已下载的模型文件有“模型设置”  -- 7 blocks
 PASS  per-model switch: 允许自动加载 saved  -- allow
 PASS  a model without the switch is not auto-loaded  -- status 503
-PASS  request to a stopped model with the switch loads it and is answered  -- status 200, 3.7 s
+PASS  request to a stopped model with the switch loads it and is answered  -- status 200, 3.8 s
 PASS  the UI knows it was an auto-load (origin auto)  -- auto
 PASS  workspace shows the 自动加载 badge  -- 自动加载
 PASS  monitor shows the 自动加载 badge  -- 自动加载
@@ -83,7 +83,7 @@ PASS  loading bar visible in hub-loading-workspace (light)
 PASS  loading bar visible in hub-loading-workspace (dark)
 PASS  loading bar visible in hub-loading-monitor (light)
 PASS  loading bar visible in hub-loading-monitor (dark)
-PASS  loading reports a progress number with its source  -- samples 102, with progress 86, sources estimate, stages ,starting, first {"s":"starting","st":"loading","p":0,"src":"estimate","stage":"starting"}
+PASS  loading reports a progress number with its source  -- samples 108, with progress 92, sources estimate, stages ,starting,loading_weights, first {"s":"starting","st":"loading","p":0,"src":"estimate","stage":"starting"}
 PASS  an estimate is labelled as an estimate in the UI text
 PASS  feedback eyebrow follows the tab  -- HELP · FEEDBACK
 PASS  no stray trailing dot on the 其他入口 subtitles  -- 想要 Plinth 多做一件事 · https://github.com/Scorp1o117/plinth/issues/new?template=feature.yml | 用法问题、想法、经验交流 · https://github.com/Scorp1o117/plinth/discussions | 关于模型本身的问题和反馈 · https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/discussions | 看看别人遇到过的 · https://github.com/Scorp1o117/plinth/issues
