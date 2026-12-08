@@ -247,7 +247,9 @@ impl Library {
                 Err(e) => return Err(e.into()),
             };
             done_bytes += size;
-            emit(TaskState::Verifying, done_bytes, None);
+            // The screen says what happened to this file: a file of another volume is not linked, and saying so is the
+            // difference between "still importing" and "nothing happens any more".
+            emit(TaskState::Verifying, done_bytes, file.note.clone());
             files.push(file);
         }
 
@@ -371,6 +373,64 @@ pub struct ReferencedFile {
     pub absolute: PathBuf,
     pub size: u64,
     pub sha256: String,
+}
+
+/// One file of a model folder (`models/<owner>/<repo>/<revision>`), wherever its bytes are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderFile {
+    /// Path relative to the model folder, forward slashes (the name the manifest lists).
+    pub path: String,
+    /// Where the bytes are now: the link in the folder itself, or the source file an import referenced in place.
+    pub absolute: PathBuf,
+    pub size: u64,
+}
+
+/// The import sidecar of a model folder, if it has one.
+pub fn import_sidecar(model_dir: &Path) -> Option<ImportSidecar> {
+    let bytes = fs::read(model_dir.join(IMPORT_SIDECAR)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The files of a model folder, however the import stored them: the links in the folder itself (hardlinked into the
+/// store, or downloaded), and the files the import recorded as referenced in place. Those stayed on the volume the
+/// user keeps them on, so only [`IMPORT_SIDECAR`] names them: the folder holds the manifest and the sidecar, no link.
+///
+/// A referenced file that is gone from its source folder is left out, so a caller is only ever given files it can
+/// read now. `path` is relative to `model_dir`, forward slashes; the result is sorted by it.
+pub fn folder_files(model_dir: &Path) -> Vec<FolderFile> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<FolderFile>, depth: u32) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < 6 {
+                    walk(base, &p, out, depth + 1);
+                }
+            } else if ft.is_file() {
+                let Ok(rel) = p.strip_prefix(base) else { continue };
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push(FolderFile { path: rel_to_string(rel), absolute: p, size });
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(model_dir, model_dir, &mut out, 0);
+    if let Some(side) = import_sidecar(model_dir) {
+        for r in side.referenced {
+            if out.iter().any(|f| f.path == r.path) {
+                continue;
+            }
+            if let Ok(m) = fs::metadata(&r.absolute) {
+                if m.is_file() {
+                    out.push(FolderFile { path: r.path, absolute: r.absolute, size: m.len() });
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
 }
 
 fn now_unix() -> u64 {
@@ -569,7 +629,8 @@ mod tests {
         write(&src.join("m.gguf"), b"weights");
         let lib = Library::open(d.path().join("lib")).unwrap();
         let cas = Cas::open_with_linker(lib.store_dir(), Box::new(NoLinks)).unwrap();
-        let rep = lib.import_folder_with(cas, &src, &crate::progress::NullSink).unwrap();
+        let sink = crate::progress::CollectSink::default();
+        let rep = lib.import_folder_with(cas, &src, &sink).unwrap();
         let f = &rep.files[0];
         assert_eq!(f.placement, ImportPlacement::ReferencedInPlace);
         assert_eq!(f.sha256, plinth_core::hash::sha256_bytes(b"weights"));
@@ -581,6 +642,21 @@ mod tests {
         assert!(side.referenced[0].absolute.ends_with("m.gguf"));
         assert_eq!(fs::read(src.join("m.gguf")).unwrap(), b"weights");
         Variant::load(&rep.manifest_path).unwrap();
+
+        // The screen is told why nothing was linked, instead of going quiet after the hash.
+        let said: Vec<Code> = sink.events().iter().filter_map(|e| e.message.as_ref().map(|m| m.code)).collect();
+        assert!(said.contains(&Code::ImportNoHardlink), "{said:?}");
+
+        // The folder holds no link, so the sidecar is what says where the bytes are (a model is found and started by this).
+        let files = folder_files(&rep.model_dir);
+        let weights: Vec<&FolderFile> = files.iter().filter(|f| f.path == "m.gguf").collect();
+        assert_eq!(weights.len(), 1, "one file is not in the folder at all: {files:?}");
+        assert_eq!(weights[0].absolute, src.join("m.gguf"));
+        assert_eq!(weights[0].size, 7);
+
+        // A source the user moved or deleted is not listed: nothing is offered that cannot be read.
+        fs::remove_file(src.join("m.gguf")).unwrap();
+        assert!(folder_files(&rep.model_dir).iter().all(|f| f.path != "m.gguf"));
     }
 
     #[test]
