@@ -324,8 +324,13 @@ impl Ctx<'_> {
 }
 
 fn need_space(lib: &Library, bytes: u64, what: &str) -> Result<()> {
+    need_space_with(lib, bytes, what, &fs_available)
+}
+
+/// [`need_space`] with the reading of the free space handed in (a test must not depend on the disk).
+fn need_space_with(lib: &Library, bytes: u64, what: &str, free_of: &dyn Fn(&Path) -> std::io::Result<u64>) -> Result<()> {
     std::fs::create_dir_all(lib.root()).at(lib.root())?;
-    let free = fs4::available_space(lib.root()).map_err(|e| Error::Unsupported(format!("could not read the free space of {}: {e}", lib.root().display())))?;
+    let free = free_of(lib.root()).map_err(|e| Error::Unsupported(format!("could not read the free space of {}: {e}", lib.root().display())))?;
     if free < bytes {
         return Err(Error::Unsupported(format!(
             "Not enough free space for {what} on the drive of {}: {:.1} GB needed, {:.1} GB free.",
@@ -335,6 +340,35 @@ fn need_space(lib: &Library, bytes: u64, what: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+fn fs_available(dir: &Path) -> std::io::Result<u64> {
+    fs4::available_space(dir)
+}
+
+/// Kept free next to the files an engine archive unpacks to, so the drive does not end up exactly full while the last and
+/// largest file of a CUDA package is written.
+const UNPACK_MARGIN: u64 = 256 << 20;
+
+/// The space the unpacking of `archive` needs: what it really unpacks to, plus [`UNPACK_MARGIN`]. The gzip trailer of a
+/// `.tar.gz` carries that size; a zip keeps no total that can be read for nothing, so twice the file is assumed for it.
+fn unpack_needs(archive: &Path) -> Result<u64> {
+    let packed = std::fs::metadata(archive).at(archive)?.len();
+    let unpacked = extract::unpacked_size(archive).unwrap_or_else(|| packed.saturating_mul(2));
+    Ok(unpacked.saturating_add(UNPACK_MARGIN))
+}
+
+/// The space check the unpacking itself gets: after the download and before the first file is written. The check that runs
+/// before the download can only guess from the compressed size (`asset.size * 3`), while a CUDA package is several times
+/// bigger once unpacked; a disk that is just big enough for the download is met at the largest file of it (issue #34).
+fn check_unpack_space_with(lib: &Library, archive: &Path, what: &str, free_of: &dyn Fn(&Path) -> std::io::Result<u64>) -> Result<()> {
+    let needs = unpack_needs(archive)?;
+    let files = needs.saturating_sub(UNPACK_MARGIN);
+    need_space_with(lib, needs, &format!("unpacking {what} ({:.1} GB of files once unpacked, {} MiB kept free)", files as f64 / 1e9, UNPACK_MARGIN >> 20), free_of)
+}
+
+fn check_unpack_space(lib: &Library, archive: &Path, what: &str) -> Result<()> {
+    check_unpack_space_with(lib, archive, what, &fs_available)
 }
 
 fn fresh_dir(p: &Path) -> Result<()> {
@@ -557,6 +591,8 @@ fn install_engine_files(
     fresh_dir(&staging)?;
     let run = || -> Result<InstalledBuild> {
         let archive = ctx.fetch(asset)?;
+        // what the archive really unpacks to, now that it is here and before anything is written
+        check_unpack_space(ctx.lib, &archive, engine.label())?;
         unpack(&archive, &staging)?;
         let (meta, dir_name) = finish(&staging)?;
         engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded, true)?;
@@ -819,5 +855,71 @@ mod tests {
         assert_eq!(strip_first("basalt-5772/serve/a.py"), Some("serve/a.py"));
         assert_eq!(strip_first("basalt-5772/"), None);
         assert_eq!(strip_first("README"), None);
+    }
+
+    // ---- the space the unpacking needs (issue #34) ----
+
+    fn a_tar_gz_with(path: &Path, name: &str, bytes: usize) {
+        let gz = flate2::write::GzEncoder::new(std::fs::File::create(path).unwrap(), flate2::Compression::fast());
+        let mut b = tar::Builder::new(gz);
+        let mut h = tar::Header::new_gnu();
+        h.set_size(bytes as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, name, vec![7u8; bytes].as_slice()).unwrap();
+        b.into_inner().unwrap().finish().unwrap();
+    }
+
+    fn a_zip_with(path: &Path, name: &str, bytes: usize) {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(&vec![7u8; bytes]).unwrap();
+        w.finish().unwrap();
+    }
+
+    /// A `.tar.gz` says what it unpacks to in its gzip trailer; a zip keeps no such total, so twice its size is assumed. The
+    /// margin is always added on top, because the check that runs before the download counts the compressed size only.
+    #[test]
+    fn the_unpacking_gets_a_check_of_the_space_it_really_needs() {
+        let t = tempfile::tempdir().unwrap();
+        let four_mib = 4u64 << 20;
+        let tgz = t.path().join("strata-engine.tar.gz");
+        a_tar_gz_with(&tgz, "cublas64_12.dll", four_mib as usize);
+        let packed = std::fs::metadata(&tgz).unwrap().len();
+        let needs = unpack_needs(&tgz).unwrap();
+        assert!(needs >= four_mib + UNPACK_MARGIN, "at least the files it holds plus the margin: {needs}");
+        assert!(needs <= four_mib + UNPACK_MARGIN + (64 << 10), "and no more than tar's own headers and padding: {needs}");
+        assert!(packed < four_mib, "a compressed archive is smaller than what it unpacks to ({packed} bytes)");
+
+        let zip = t.path().join("polystrata-engine.zip");
+        a_zip_with(&zip, "strata-poly.exe", four_mib as usize);
+        let zlen = std::fs::metadata(&zip).unwrap().len();
+        assert_eq!(unpack_needs(&zip).unwrap(), zlen * 2 + UNPACK_MARGIN);
+    }
+
+    #[test]
+    fn a_drive_that_cannot_hold_the_unpacked_engine_is_refused_with_the_numbers_and_nothing_written() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let tgz = t.path().join("strata-engine.tar.gz");
+        a_tar_gz_with(&tgz, "cublas64_12.dll", 4 << 20);
+        let needs = unpack_needs(&tgz).unwrap();
+        let e = check_unpack_space_with(&lib, &tgz, "Strata", &|_| Ok(needs - 1)).unwrap_err();
+        let msg = e.to_string();
+        assert!(matches!(e, Error::Unsupported(_)), "{msg}");
+        assert!(msg.contains("Not enough free space") && msg.contains("GB needed") && msg.contains("GB free"), "{msg}");
+        assert!(msg.contains("Strata") && msg.contains("unpacked"), "the message says what the space is for: {msg}");
+        // exactly what it needs is enough, and nothing is asked of the free space of another drive than the library's
+        check_unpack_space_with(&lib, &tgz, "Strata", &|_| Ok(needs)).unwrap();
+        let asked = std::cell::RefCell::new(PathBuf::new());
+        let probe = |p: &Path| {
+            *asked.borrow_mut() = p.to_path_buf();
+            Ok(u64::MAX)
+        };
+        check_unpack_space_with(&lib, &tgz, "Strata", &probe).unwrap();
+        assert_eq!(asked.into_inner(), lib.root(), "the space of the library's drive is the one that counts");
+        // and the drive is the one the unpacking writes to: nothing has been unpacked yet
+        assert!(!lib.engines_dir(EngineId::Strata).exists());
     }
 }

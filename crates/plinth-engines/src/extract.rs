@@ -149,6 +149,38 @@ fn gzip_isize(path: &Path) -> Option<u64> {
     Some(u32::from_le_bytes(b) as u64)
 }
 
+/// What an archive takes on the disk once it is unpacked, from its own bytes: the gzip trailer's
+/// ISIZE for a `.tar.gz` (the size modulo 4 GiB, so never less than the compressed size). `None`
+/// for anything else (a zip keeps no total of its files where it can be read for nothing): the
+/// caller then falls back to a guess of its own.
+pub(crate) fn unpacked_size(archive: &Path) -> Option<u64> {
+    let mut magic = [0u8; 2];
+    File::open(archive).ok()?.read_exact(&mut magic).ok()?;
+    if magic != [0x1f, 0x8b] {
+        return None;
+    }
+    let packed = std::fs::metadata(archive).ok()?.len();
+    Some(gzip_isize(archive)?.max(packed))
+}
+
+/// `e` and every error below it in the `source()` chain. `tar` wraps the failure of a write in a
+/// `TarError` whose own `Display` is only "failed to unpack `<name>` into `<path>`": the reason the
+/// write failed (a full disk: os error 112, access denied: os error 5) stays in its `source()`, and
+/// losing it leaves a person with a log that says nothing about the disk (issue #34).
+fn with_sources(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        let t = c.to_string();
+        if !t.is_empty() && !text.contains(&t) {
+            text.push_str(": ");
+            text.push_str(&t);
+        }
+        cause = c.source();
+    }
+    text
+}
+
 /// Extracts a whole `.tar.gz` below `dest`. `budget` works as for [`extract_zip`]; the size to
 /// ask for comes from the gzip trailer (at least the compressed size, for archives of 4 GiB or more
 /// where the trailer wraps around). An entry is counted before it is written.
@@ -188,7 +220,8 @@ pub fn extract_tar_gz(archive: &Path, dest: &Path, task: &str, sink: &dyn Progre
         if let Some(t) = &tally {
             t.wrote(entry.size())?;
         }
-        entry.unpack(&out).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+        // the target path, tar's own words, and the OS error underneath them
+        entry.unpack(&out).map_err(|e| bad(format!("{}: {}", path.display(), with_sources(&e))))?;
         written += entry.size();
         tick.tick(counter.load(Ordering::Relaxed), Some(&path.to_string_lossy()))?;
     }
@@ -286,6 +319,65 @@ mod tests {
         });
         let e = extract_tar_gz(&link, &t.path().join("out2"), "t", &NoProgress, None).unwrap_err();
         assert!(e.to_string().contains("link"), "{e}");
+    }
+
+    /// Issue #34: the entry cannot be written and the message said only "failed to unpack". tar keeps
+    /// the write's own error in `source()`; both layers must be in the message, plus the target path.
+    /// The failure is made where any platform refuses it: a folder stands where the entry's file goes.
+    #[test]
+    fn a_failed_unpack_keeps_the_os_error_of_the_write() {
+        let t = tempfile::tempdir().unwrap();
+        let tgz = t.path().join("a.tar.gz");
+        make_tgz(&tgz, |b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "blocked.bin", &b"hello"[..]).unwrap();
+        });
+        let out = t.path().join("out");
+        std::fs::create_dir_all(out.join("blocked.bin")).unwrap();
+
+        // what tar says by itself, and what the write's own error underneath it says
+        let mut raw = tar::Archive::new(flate2::read::GzDecoder::new(File::open(&tgz).unwrap()));
+        let mut entry = raw.entries().unwrap().next().unwrap().unwrap();
+        let write_error = entry.unpack(out.join("blocked.bin")).unwrap_err();
+        let tar_layer = write_error.to_string();
+        // `io::Error`'s own `source()` skips tar's wrapper for the write's error, so the last link of the chain is walked to
+        let mut cause = std::error::Error::source(&write_error).expect("tar keeps the write's error");
+        let os_layer = loop {
+            match cause.source() {
+                Some(next) => cause = next,
+                None => break cause.to_string(),
+            }
+        };
+        assert!(!tar_layer.contains(&os_layer), "tar's own message says nothing about the reason the write failed: {tar_layer}");
+
+        let msg = extract_tar_gz(&tgz, &out, "t", &NoProgress, None).unwrap_err().to_string();
+        assert!(msg.contains(&tar_layer), "tar's message is kept: {msg}");
+        assert!(msg.contains(&os_layer), "the reason the write failed must be in the message: {msg}");
+        assert!(msg.contains("blocked.bin"), "the entry's path is kept: {msg}");
+        assert!(msg.starts_with("unpacking ") && msg.contains("failed: "), "the archive is still named: {msg}");
+    }
+
+    #[test]
+    fn what_an_archive_unpacks_to_is_read_from_its_gzip_trailer() {
+        let t = tempfile::tempdir().unwrap();
+        let tgz = t.path().join("a.tar.gz");
+        make_tgz(&tgz, |b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(4096);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "big.bin", &[3u8; 4096][..]).unwrap();
+        });
+        let packed = std::fs::metadata(&tgz).unwrap().len();
+        let n = unpacked_size(&tgz).expect("a gzip trailer carries the size");
+        assert!(n >= packed && n >= 4096, "{n} for a {packed} byte archive holding 4096 bytes");
+        // a zip has no trailer of that kind: the caller guesses
+        let zip = t.path().join("a.zip");
+        make_zip(&zip, &[("a.bin", &[1u8; 10])]);
+        assert_eq!(unpacked_size(&zip), None);
     }
 
     // ---- disk budget ----
