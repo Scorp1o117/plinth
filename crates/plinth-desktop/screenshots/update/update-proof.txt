@@ -4,19 +4,32 @@ PASS  nothing newer: "already the newest"  {"state":"none","message":{"code":"ap
 PASS  package changed after signing is rejected  error: [object Object]
 PASS  package signed with another key is rejected  error: [object Object]
 PASS  nothing was installed after the two rejections  
+PASS  old latest.json with placeholder notes: the version is announced, no notes block is shown  {"state":"available","notes":"Plinth 0.2.0"}
+PASS  old latest.json with placeholder notes: "View release notes" still leads to the new version  https://github.com/Scorp1o117/plinth/releases/tag/v0.2.0
 PASS  "only remind": the new version is announced, not downloaded  available 0.2.0
-PASS  "auto": downloaded, verified, kept for the next start  ready, pending {"notes":"Plinth 0.2.0 (local update test)","version":"0.2.0"}
+PASS  available: update_status carries the release page of the new version  https://github.com/Scorp1o117/plinth/releases/tag/v0.2.0
+PASS  available: the card says what changed, line by line, English first (the manifest notes)  ["新版本介绍",""]
+PASS  available: the first eight lines are shown, so the last Chinese bullet waits for "show all notes"  
+PASS  available: more than eight lines, so "show all notes" is offered  
+PASS  available: "show all notes" reveals the rest  
+PASS  available: collapsing hides the rest again  
+PASS  available: "View release notes" is visible and points at the tag page of 0.2.0  https://github.com/Scorp1o117/plinth/releases/tag/v0.2.0
+PASS  "auto": downloaded, verified, kept for the next start  ready, pending {"notes":"Update test 0.2.0: what changed\r\n\r\n- The Updates card shows these notes, line by line.\r\n- It links to the release page of this version.\r\n\r\n中文测试说明\r\n\r\n- 更新卡片会显示这些说明，保留换行。\r\n- 还会给出这一版本的发布页链接。","release_url":"https://github.com/Scorp1o117/plinth/releases/tag/v0.2.0","version":"0.2.0"}
+PASS  ready: pending carries the notes and the release page of the downloaded version  {"first":"Update test 0.2.0: what changed\r","url":"https://github.com/Scorp1o117/plinth/releases/tag/v0.2.0"}
+PASS  ready: the card still shows the notes of the downloaded version  ["新版本介绍",""]
+PASS  ready: "View release notes" is visible for the downloaded version  https://github.com/Scorp1o117/plinth/releases/tag/v0.2.0
 PASS  the installer has not run yet  
 PASS  next start: the stand-in installer ran with the updater arguments  installer started, args: /P /UPDATE /R /ARGS
 PASS  next start: the app exited to let the installer replace it  
 PASS  second start does not run the installer again and drops the package  installer log present: false, package left: false
 
 server requests:
-2026-12-07T00:09:06.441Z GET /same/latest.json
-2026-12-07T00:09:06.458Z GET /badsig/latest.json
-2026-12-07T00:09:06.461Z GET /files/plinth_0.2.0_x64-setup-tampered.exe
-2026-12-07T00:09:07.375Z GET /foreignkey/latest.json
-2026-12-07T00:09:07.377Z GET /files/plinth_0.2.0_x64-setup.exe
-2026-12-07T00:09:07.472Z GET /ok/latest.json
-2026-12-07T00:09:08.351Z GET /ok/latest.json
-2026-12-07T00:09:08.353Z GET /files/plinth_0.2.0_x64-setup.exe
+2026-12-08T22:47:53.380Z GET /same/latest.json
+2026-12-08T22:47:53.407Z GET /badsig/latest.json
+2026-12-08T22:47:53.409Z GET /files/plinth_0.2.0_x64-setup-tampered.exe
+2026-12-08T22:47:54.326Z GET /foreignkey/latest.json
+2026-12-08T22:47:54.328Z GET /files/plinth_0.2.0_x64-setup.exe
+2026-12-08T22:47:54.456Z GET /oldnotes/latest.json
+2026-12-08T22:47:55.313Z GET /ok/latest.json
+2026-12-08T22:47:57.503Z GET /ok/latest.json
+2026-12-08T22:47:57.505Z GET /files/plinth_0.2.0_x64-setup.exe

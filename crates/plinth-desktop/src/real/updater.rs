@@ -109,13 +109,28 @@ pub fn status(app: &App, h: &AppHandle) -> Value {
     s["endpoint"] = json!(endpoint(app).unwrap_or_default());
     s["source_configured"] = json!(endpoint(app).is_some());
     s["key_configured"] = json!(pubkey_configured(h));
-    s["pending"] = pending_info(app).unwrap_or(Value::Null);
+    let pending = pending_info(app);
+    s["pending"] = pending.clone().unwrap_or(Value::Null);
+    // The notes belong to the version the card shows, also while it downloads or waits for the next start: those states
+    // are set without the manifest body, so the kept record fills in.
+    if s.get("notes").and_then(Value::as_str).is_none_or(|n| n.trim().is_empty()) {
+        if let Some(notes) = pending.as_ref().and_then(|p| p["notes"].as_str()).filter(|n| !n.trim().is_empty()) {
+            s["notes"] = json!(notes);
+        }
+    }
+    // Where the full release notes of this version are: the card links to it even when the manifest notes say nothing.
+    let shown = s.get("version").and_then(Value::as_str).map(str::to_string);
+    if let Some(url) = shown.as_deref().and_then(crate::release::tag_url) {
+        s["release_url"] = json!(url);
+    }
     s
 }
 
 fn pending_info(app: &App) -> Option<Value> {
     let j: Value = serde_json::from_str(&std::fs::read_to_string(updates_dir(app).join("pending.json")).ok()?).ok()?;
-    Some(json!({ "version": j["version"], "notes": j["notes"] }))
+    let version = j["version"].as_str().unwrap_or("");
+    let release_url = crate::release::tag_url(version);
+    Some(json!({ "version": j["version"], "notes": j["notes"], "release_url": release_url }))
 }
 
 fn clear_pending(app: &App) {

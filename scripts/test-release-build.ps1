@@ -1,6 +1,7 @@
 ﻿# Tests for scripts\release-build.ps1 -DryRun (no cargo, no tauri, no build): with and without -Version, with -TestRelease, and with bad input.
-# Checks that a dry run changes nothing (hashes and git status of the version files before and after), and that the PowerShell version rule
-# gives the same answer as tools\version-lib.mjs. Run:  pwsh scripts\test-release-build.ps1 [-Show]   (-Show prints the full dry-run output)
+# Checks that a dry run changes nothing (hashes and git status of the version files before and after), that the PowerShell version rule
+# gives the same answer as tools\version-lib.mjs, and where the latest.json notes come from (-Notes, docs\release-notes-<version>.md,
+# or the placeholder with a warning). Run:  pwsh scripts\test-release-build.ps1 [-Show]   (-Show prints the full dry-run output)
 param([switch]$Show)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -23,7 +24,13 @@ if ($Show) { "----- -DryRun`n$($r.Text)`n-----" }
 Check 'no -Version: exit 0' ($r.Code -eq 0) "exit $($r.Code)"
 Check 'no -Version: no file would be changed' ($r.Text -match 'files that would be changed: none')
 Check 'no -Version: installer is Plinth_0.1.0_x64-setup.exe' ($r.Text -match 'installer:\s+Plinth_0\.1\.0_x64-setup\.exe')
-Check 'no -Version: the notes are the default' ($r.Text -match '\| Plinth 0\.1\.0')
+Check 'no -Version: the notes come from docs/release-notes-0.1.0.md (not the placeholder)' (($r.Text -match 'latest\.json notes \(docs/release-notes-0\.1\.0\.md\):') -and ($r.Text -match '\| ## English') -and ($r.Text -notmatch '\(placeholder'))
+$notesLines = $r.Text -split "`n"
+$enAt = ($notesLines | Select-String -Pattern '\| ## English$' | Select-Object -First 1).LineNumber
+$zhAt = ($notesLines | Select-String -Pattern '\| ## 中文$' | Select-Object -First 1).LineNumber
+Check 'no -Version: the release notes are English first, then Chinese' ($enAt -gt 0 -and $zhAt -gt 0 -and $enAt -lt $zhAt) "English line $enAt, Chinese line $zhAt"
+$r = Invoke-Dry @('-Notes', 'only this line')
+Check '-Notes wins over docs/release-notes-<version>.md' (($r.Text -match 'latest\.json notes \(-Notes\):') -and ($r.Text -match '\| only this line') -and ($r.Text -notmatch '\| ## English'))
 
 # 2. -Version: the three files and the final values
 $r = Invoke-Dry @('-Version', '0.1.0-rc.4')
@@ -33,6 +40,9 @@ Check '-Version: Cargo.toml, Cargo.lock and tauri.conf.json are listed' (($r.Tex
 Check '-Version: each changed line is shown as 0.1.0 -> 0.1.0-rc.4' (([regex]::Matches($r.Text, '"?version"?(?: = |: )"0\.1\.0"[,]?  ->  "?version"?(?: = |: )"0\.1\.0-rc\.4"')).Count -eq 8)
 Check '-Version: setup name, tag, asset url and update address' (($r.Text -match 'installer:\s+Plinth_0\.1\.0-rc\.4_x64-setup\.exe') -and ($r.Text -match 'git tag / release:\s+v0\.1\.0-rc\.4') -and ($r.Text -match 'releases/download/v0\.1\.0-rc\.4/Plinth_0\.1\.0-rc\.4_x64-setup\.exe') -and ($r.Text -match 'releases/latest/download/latest\.json'))
 Check '-Version without -TestRelease: no test wording, no release-notes.md' (($r.Text -notmatch 'TEST BUILD') -and ($r.Text -notmatch 'release-notes\.md') -and ($r.Text -match '\| Plinth 0\.1\.0-rc\.4'))
+Check '-Version with no notes file: placeholder notes, and the warning says the update card only names the version' (($r.Text -match 'no docs/release-notes-0\.1\.0-rc\.4\.md:') -and ($r.Text -match 'only names the version') -and ($r.Text -match 'latest\.json notes \(placeholder'))
+$r = Invoke-Dry @('-Version', '0.1.0-rc.4', '-Notes', "first line`nsecond line")
+Check '-Version with -Notes: the text wins over the file, and every line is planned as written' (($r.Text -match 'latest\.json notes \(-Notes\):') -and ($r.Text -match '\| first line') -and ($r.Text -match '\| second line') -and ($r.Text -notmatch 'no docs/release-notes'))
 
 # 3. -TestRelease
 $r = Invoke-Dry @('-Version', '0.1.0-rc.5', '-TestRelease')

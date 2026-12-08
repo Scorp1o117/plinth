@@ -1,6 +1,53 @@
 # Plinth 0.1.1 发布说明 / Release notes
 
-[中文](#中文) · [English](#english)
+[English](#english) · [中文](#中文)
+
+---
+
+## English
+
+### Download and checksum
+
+- Repository: `https://github.com/Scorp1o117/plinth`
+- Release: `https://github.com/Scorp1o117/plinth/releases/tag/v0.1.1`
+- Installer: `Plinth_0.1.1_x64-setup.exe` (Windows x64, per-user, no administrator rights), **16,615,054 bytes**
+- SHA-256: `11774356ee5a98eddef54e7c1451115a330889f68cba9560bdd32b8eb16b1736`
+- The installer is not code-signed; SmartScreen warns on first run. Check the hash above first.
+
+### What changed
+
+**Models on another disk import and run.** A model whose files stay on another volume (library on `D:`, files on `X:`) imports without hanging on "creating the hard link": the files are referenced in place and the screen says so. `plinth.exe` and `/plinth/v1/models` list such models too.
+
+**Pictures.** The Strata GGUF route and PolyStrata can hand pictures to the engine, with the vision program on the CPU rather than the GPU. A Strata native pack (Compact / Balanced / Ultra) reads pictures on NVIDIA when the engine and the control both say they can (the engine reports `vision=1` from `--features` and the control keeps `--vision`), never by version number; `Qwen4-35B-A3B-Vision.strata` has to sit next to the pack. Basalt native conversion can fold the vision tower into the pack (`--mmproj`, about 0.9 GB more) for `"vision": "dynamic"`. llama.cpp gains the three-way "keep the projector on the CPU" choice (`--no-mmproj-offload`).
+
+**MTP tiers are identified by content**, not just file name and size; the second shard of nine UD tiers now has its size and SHA-256 recorded; MTP upgrades find models imported from another disk.
+
+**Engines and interface.** Strata control and engine 0.1.77 (AMD stays 0.1.76); model cards point out the Basalt native pack; the lock folder stops growing; dialogs fit at any display scaling; notifications name Plinth instead of Windows PowerShell.
+
+### Upgrading and re-conversion
+
+- An existing Basalt native pack must be converted once more to carry the vision tower (about an hour); users who do not need pictures are unaffected.
+- Strata GGUF run configs now carry a `vision` section; unchanged when there is no projector.
+- `plinth run --dry-run` now creates a components folder too (a hard link of `engine-component.json` only, no executable).
+- Empty lock files that nobody holds are cleaned on the first lock of each process.
+- 0.1.0 → 0.1.1 upgrades through the built-in updater (silent install, separate signature).
+
+### Verified
+
+One RTX 5070 Ti 16 GB / 32 GB RAM, Windows 11 x64: installer GUI (5 pages), uninstall entry showing `Plinth / SC117 / 0.1.1`, first-run tutorial, hard-link import, prepare and start, in-app chat and `127.0.0.1:17870`, silent update, uninstall and reinstall (74/74 checks); a picture request through the native route answered HTTP 200 with "The picture is red.".
+
+### Not verified and known limits
+
+- AMD (HIP), Intel Arc and Pascal: download, checksum and unpack only; no inference was run on those cards. Native-pack pictures stay off on AMD for the upstream reason.
+- Vision memory reservations were estimated on one 5070 Ti.
+- The engine refuses "Loop draft + pictures" itself; the plan does not warn yet.
+- At 150%/200% display scaling the window can still be larger than the desktop (issue #27, planned for 0.1.2).
+- The installer's "already installed" page prints a literal `[VERSION]` on Chinese Windows (issue #36, cosmetic).
+
+### Issues
+
+- Fixed: #4, #6, #10 (first item), #20, #23, #26
+- Known: #27, #36
 
 ---
 
@@ -52,50 +99,3 @@
 
 - 修复：#4、#6、#10（第一项）、#20、#23、#26
 - 已知：#27、#36
-
----
-
-## English
-
-### Download and checksum
-
-- Repository: `https://github.com/Scorp1o117/plinth`
-- Release: `https://github.com/Scorp1o117/plinth/releases/tag/v0.1.1`
-- Installer: `Plinth_0.1.1_x64-setup.exe` (Windows x64, per-user, no administrator rights), **16,615,054 bytes**
-- SHA-256: `11774356ee5a98eddef54e7c1451115a330889f68cba9560bdd32b8eb16b1736`
-- The installer is not code-signed; SmartScreen warns on first run. Check the hash above first.
-
-### What changed
-
-**Models on another disk import and run.** A model whose files stay on another volume (library on `D:`, files on `X:`) imports without hanging on "creating the hard link": the files are referenced in place and the screen says so. `plinth.exe` and `/plinth/v1/models` list such models too.
-
-**Pictures.** The Strata GGUF route and PolyStrata can hand pictures to the engine, with the vision program on the CPU rather than the GPU. A Strata native pack (Compact / Balanced / Ultra) reads pictures on NVIDIA when the engine and the control both say they can (the engine reports `vision=1` from `--features` and the control keeps `--vision`), never by version number; `Qwen4-35B-A3B-Vision.strata` has to sit next to the pack. Basalt native conversion can fold the vision tower into the pack (`--mmproj`, about 0.9 GB more) for `"vision": "dynamic"`. llama.cpp gains the three-way "keep the projector on the CPU" choice (`--no-mmproj-offload`).
-
-**MTP tiers are identified by content**, not just file name and size; the second shard of nine UD tiers now has its size and SHA-256 recorded; MTP upgrades find models imported from another disk.
-
-**Engines and interface.** Strata control and engine 0.1.77 (AMD stays 0.1.76); model cards point out the Basalt native pack; the lock folder stops growing; dialogs fit at any display scaling; notifications name Plinth instead of Windows PowerShell.
-
-### Upgrading and re-conversion
-
-- An existing Basalt native pack must be converted once more to carry the vision tower (about an hour); users who do not need pictures are unaffected.
-- Strata GGUF run configs now carry a `vision` section; unchanged when there is no projector.
-- `plinth run --dry-run` now creates a components folder too (a hard link of `engine-component.json` only, no executable).
-- Empty lock files that nobody holds are cleaned on the first lock of each process.
-- 0.1.0 → 0.1.1 upgrades through the built-in updater (silent install, separate signature).
-
-### Verified
-
-One RTX 5070 Ti 16 GB / 32 GB RAM, Windows 11 x64: installer GUI (5 pages), uninstall entry showing `Plinth / SC117 / 0.1.1`, first-run tutorial, hard-link import, prepare and start, in-app chat and `127.0.0.1:17870`, silent update, uninstall and reinstall (74/74 checks); a picture request through the native route answered HTTP 200 with "The picture is red.".
-
-### Not verified and known limits
-
-- AMD (HIP), Intel Arc and Pascal: download, checksum and unpack only; no inference was run on those cards. Native-pack pictures stay off on AMD for the upstream reason.
-- Vision memory reservations were estimated on one 5070 Ti.
-- The engine refuses "Loop draft + pictures" itself; the plan does not warn yet.
-- At 150%/200% display scaling the window can still be larger than the desktop (issue #27, planned for 0.1.2).
-- The installer's "already installed" page prints a literal `[VERSION]` on Chinese Windows (issue #36, cosmetic).
-
-### Issues
-
-- Fixed: #4, #6, #10 (first item), #20, #23, #26
-- Known: #27, #36

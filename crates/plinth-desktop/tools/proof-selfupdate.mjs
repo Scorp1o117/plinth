@@ -259,6 +259,10 @@ if (phase === 'baseline' || phase === 'update' || phase === 'after') {
         check('"update available" with version 0.1.0-rc.5 and the test-build notes (English and Chinese)', found.state === 'available' && found.version === '0.1.0-rc.5' && /TEST BUILD 0\.1\.0-rc\.5/.test(found.notes || '') && /NOT the 0\.1\.0 release/.test(found.notes || '') && /[\u4e00-\u9fff]/.test(found.notes || ''), `state ${found.state}, notes ${JSON.stringify((found.notes || '').split(/\r?\n/)[0])}`);
         const shown = await page.locator('#upd-state').innerText();
         out(`what the Updates card says: ${JSON.stringify(shown.replace(/\s+/g, ' ').trim())}`);
+        // What changed: the test-build notes in full (English first, then Chinese), and the release page of this version.
+        const noteBlock = (await page.locator('#upd-notes').count()) ? await page.locator('#upd-notes').innerText() : '';
+        const tagUrl = 'https://github.com/Scorp1o117/plinth/releases/tag/v0.1.0-rc.5';
+        check('the card shows the notes as an introduction and links to the release page of rc.5', found.release_url === tagUrl && /TEST BUILD 0\.1\.0-rc\.5/.test(noteBlock) && /NOT the 0\.1\.0 release/.test(noteBlock) && /[\u4e00-\u9fff]/.test(noteBlock) && (await page.locator('[data-action="upd-release-notes"]').getAttribute('data-url')) === tagUrl, JSON.stringify({ release_url: found.release_url, first: noteBlock.split(/\r?\n/)[0] }));
         await shotEl(page, '#sec-update', `${MODE}-rc4-update-available`);
         check('notify mode: nothing was downloaded before the user pressed the button', !existsSync(path.join(dataDir, 'updates', 'pending.bin')));
       } else {
@@ -268,6 +272,9 @@ if (phase === 'baseline' || phase === 'update' || phase === 'after') {
         check('automatic mode: the package was downloaded and kept for the next start (state ready, pending.json names rc.5)', ready.state === 'ready' && ready.pending?.version === '0.1.0-rc.5', JSON.stringify({ state: ready.state, pending: ready.pending?.version }));
         const pn = ready.pending?.notes || '';
         check('the notes kept with the package are the test-build text (English and Chinese)', /TEST BUILD 0\.1\.0-rc\.5/.test(pn) && /NOT the 0\.1\.0 release/.test(pn) && /[\u4e00-\u9fff]/.test(pn), JSON.stringify(pn.split(/\r?\n/)[0]));
+        const readyNotes = (await page.locator('#upd-notes').count()) ? await page.locator('#upd-notes').innerText() : '';
+        const readyTag = 'https://github.com/Scorp1o117/plinth/releases/tag/v0.1.0-rc.5';
+        check('ready: the card still shows the notes of the downloaded version and its release page', ready.release_url === readyTag && ready.pending?.release_url === readyTag && /TEST BUILD 0\.1\.0-rc\.5/.test(readyNotes) && (await page.locator('[data-action="upd-release-notes"]').getAttribute('data-url')) === readyTag, JSON.stringify({ release_url: ready.release_url, pending: ready.pending?.release_url, first: readyNotes.split(/\r?\n/)[0] }));
         await sleep(500);
         await shotEl(page, '#sec-update', `${MODE}-rc4-update-ready`);
         const pendBin = path.join(dataDir, 'updates', 'pending.bin');

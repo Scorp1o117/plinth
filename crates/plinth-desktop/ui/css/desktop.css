@@ -361,3 +361,9 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 /* the native Basalt pack of a model (js/nativepack.js): one line inside the card, and the entry that starts the pack path */
 .pack-note { display: flex; gap: var(--space-8); align-items: center; flex-wrap: wrap; padding: var(--space-8) var(--space-12); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-chip); }
 .pack-note .grow { flex: 1; min-width: 0; margin: 0; }
+
+/* updates card: what changed in the new version (screens/settings.js, js/updatenotes.js) — compact, inside the card */
+.upd-notes { display: grid; gap: var(--space-8); justify-items: start; padding: var(--space-12); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-chip); }
+.upd-notes .t-meta { max-width: 100%; white-space: pre-line; overflow-wrap: anywhere; }
+.upd-notes > .btn .icon { transition: transform var(--t-fast); }
+.upd-notes > .btn[aria-expanded="true"] .icon { transform: rotate(180deg); }

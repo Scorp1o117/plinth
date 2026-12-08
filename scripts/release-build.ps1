@@ -17,13 +17,17 @@
 #                       Semver only: 0.1.0-rc.4 < 0.1.0-rc.5 < 0.1.0. No leading v, no +build, numbers up to 65535.
 # -TestRelease          Needs -Version with a pre-release part. latest.json notes and target\release\bundle\nsis\release-notes.md
 #                       say in English and Chinese that this is a test build for the self-update check, not the 0.1.0 release.
-#                       The texts are in scripts\test-release\.
+#                       The texts are in scripts\test-release\ (English first, then Chinese).
+# -Notes "text"         What latest.json carries as the new version's notes (the update card shows it). Without it the script
+#                       reads docs\release-notes-<version>.md (English first, then Chinese, like docs\release-notes-0.1.1.md).
+#                       When that file does not exist either, the notes are the placeholder "Plinth <version>" and the script
+#                       warns: the update card then only names the version. -TestRelease wins over the file.
 # -DryRun               Prints every file it would change and the final values; changes nothing, builds nothing, exits 0.
 #                       (Exits 1 with the reason when the real run would refuse to start.)
 # Without -Version nothing changes from the plain build.
 param(
   [string]$SecretsDir = '',
-  [string]$Notes = 'Plinth 0.1.0',
+  [string]$Notes = '',
   [string]$Version = '',
   [switch]$TestRelease,
   [switch]$DryRun
@@ -79,14 +83,27 @@ if (-not $repo) { $line = Select-String -Path (Join-Path $desktop 'release-confi
 $latestUrl = "https://github.com/$repo/releases/latest/download/latest.json"
 $assetUrl = "https://github.com/$repo/releases/download/$tag/$setupName"
 
-# ---- the notes
-$notesText = $Notes
-if ($override -and -not $PSBoundParameters.ContainsKey('Notes')) { $notesText = "Plinth $Version" }
+# ---- the notes: -Notes wins; else docs\release-notes-<version>.md (English first, then Chinese); else a placeholder
+$notesGiven = $PSBoundParameters.ContainsKey('Notes')
+$notesFile = Join-Path (Join-Path $root 'docs') "release-notes-$effective.md"
+$notesText = ''
+$notesSource = ''
 $releaseNotesTemplate = ''
 if ($TestRelease) {
   $testNotes = (Get-Content (Join-Path $PSScriptRoot 'test-release\updater-notes.txt') -Raw -Encoding UTF8).Replace('{{VERSION}}', $effective).Trim()
-  $notesText = if ($PSBoundParameters.ContainsKey('Notes')) { "$testNotes`n`n$Notes" } else { $testNotes }
+  $notesText = if ($notesGiven) { "$testNotes`n`n$Notes" } else { $testNotes }
+  $notesSource = '-TestRelease (scripts\test-release\updater-notes.txt)'
   $releaseNotesTemplate = Get-Content (Join-Path $PSScriptRoot 'test-release\release-notes.md') -Raw -Encoding UTF8
+} elseif ($notesGiven) {
+  $notesText = $Notes
+  $notesSource = '-Notes'
+} elseif (Test-Path $notesFile) {
+  $notesText = (Get-Content $notesFile -Raw -Encoding UTF8).Trim()
+  $notesSource = "docs/release-notes-$effective.md"
+} else {
+  $notesText = "Plinth $effective"
+  $notesSource = "placeholder, no docs/release-notes-$effective.md"
+  Write-Warning "no docs/release-notes-$effective.md: the notes in latest.json are the placeholder `"Plinth $effective`", so the app's update card only names the version. Write that file (English first, then Chinese, like docs/release-notes-0.1.1.md) or pass -Notes."
 }
 function Expand-ReleaseNotes([string]$sha) {
   $releaseNotesTemplate.Replace('{{VERSION}}', $effective).Replace('{{TAG}}', $tag).Replace('{{SETUP}}', $setupName).Replace('{{SHA256}}', $sha).Replace('{{REPO}}', "$repo")
@@ -160,7 +177,7 @@ if ($DryRun) {
   Write-Host "  installer:          $setupName"
   Write-Host "  asset url in latest.json: $assetUrl"
   Write-Host "  update address in the app: $latestUrl"
-  Write-Host "  latest.json notes:"
+  Write-Host "  latest.json notes ($notesSource):"
   foreach ($l in ($notesText -split "`n")) { Write-Host "    | $l" }
   if ($TestRelease) {
     Write-Host '  release-notes.md:'
