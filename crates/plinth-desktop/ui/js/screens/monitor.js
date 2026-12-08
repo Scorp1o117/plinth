@@ -2,6 +2,7 @@
 // Charts are drawn in SVG by js/charts.js. The page only updates when a sample arrives (once per second at most), and not at
 // all while the window is hidden: Rust sends no samples then, and `visibilitychange` in store.js asks for a fresh snapshot on return.
 import { $, esc, ico, toast, bad, go, tabBar, tabOf, hint, later, fmtMs, fmtTps, fmtNum, setVar, applyVars } from '../util.js';
+import { fadeIn, swapIn, tweenText } from '../motion.js';
 import { S, syncMonitor } from '../store.js';
 import { api } from '../api.js';
 import { H, ensureModels, ensureBench, loadResults, rowOf, idOf, visionBadge, autoBadge, benchPanel, loadInfo, liveTps, isLiveTps, engineName, buildText, optionsText, benchStats } from '../hub.js';
@@ -9,6 +10,7 @@ import { sparkHtml, sparkUpdate, barsHtml, lineHtml } from '../charts.js';
 import { t, th, ta, lz, raw, fmtTime } from '../i18n.js';
 
 const el = () => $('[data-view=monitor]');
+let lastModelState;
 const M = { tab: 'live', range: '24h', model: '', hist: null, loading: false, exporting: false, exported: null, error: null, timer: null };
 
 export const STATE = {
@@ -28,7 +30,15 @@ const stamp = (ms) => { const d = new Date(ms), p = (n) => String(n).padStart(2,
 const since = (ms) => { const s = Math.max(0, Math.round((Date.now() - ms) / 1000)); return s < 60 ? t('common.s', { s }) : s < 3600 ? t('common.min', { s: Math.floor(s / 60) }) : t('monitor.h', { s: Math.floor(s / 3600) }); };
 const mean = (a) => { const v = a.filter((x) => x != null); return v.length ? v.reduce((x, y) => x + y, 0) / v.length : null; };
 const set = (id, text) => { const e = document.getElementById(id); if (e && e.textContent !== text) e.textContent = text; };
+/* A measured number moves to its new value instead of jumping to it (js/motion.js: monotone, exact landing). */
+const setNum = (id, text) => tweenText(document.getElementById(id), text);
 const setHtml = (id, html) => { const e = document.getElementById(id); if (e && e.dataset.k !== html) { e.dataset.k = html; e.innerHTML = html; } };
+/** A small chart whose content was replaced: it fades in instead of blinking (a chart is read, so it never travels). */
+const setChart = (id, html) => {
+  const e = document.getElementById(id);
+  if (!e || e.dataset.k === html) return;
+  e.dataset.k = html; e.innerHTML = html; fadeIn(e);
+};
 
 /* ---------- page ---------- */
 export function render() {
@@ -70,6 +80,7 @@ const CARDS = [
 ];
 
 function buildLive() {
+  lastModelState = null; // the cards are new markup: their badge must be drawn again
   const spark = (k, icon, title, term) => `<section class="card mon-card" aria-labelledby="mh-${k}">
     <header><h2 class="t-card" id="mh-${k}">${title}</h2><span class="chip">${ico(icon, true)}<span id="mc-${k}-chip"></span></span></header>
     <p class="t-num mon-num tabular" id="mv-${k}">—</p>
@@ -143,7 +154,7 @@ function paint() {
 
   // model
   const st = m?.state || 'idle';
-  setHtml('m-pill', statePill(st));
+  if (st !== lastModelState) { setHtml('m-pill', statePill(st)); swapIn($('#m-pill')?.firstElementChild); lastModelState = st; }
   set('m-name', m?.alias || t('monitor.no_model_loaded'));
   const eng = { llama_cpp: 'llama.cpp', strata: 'Strata', polystrata: 'PolyStrata', basalt: t('common.basalt_engine') }[m?.engine] || '';
   const sub = st === 'idle' ? t('monitor.start_a_model_and_its')
@@ -187,7 +198,7 @@ function paint() {
   const lastR = [...recent].reverse().find((r) => r.ttft_ms != null);
   set('ms-pf', cur.prefill_tps != null ? `${fmtTps(cur.prefill_tps)} tok/s` : '—');
   set('ms-pf-a', avg.prefill_tps != null ? t('monitor.average', { prefill_tps: fmtTps(avg.prefill_tps) }) : '');
-  set('ms-dc', dcNow != null ? `${fmtTps(dcNow)} tok/s` : '—');
+  setNum('ms-dc', dcNow != null ? `${fmtTps(dcNow)} tok/s` : '—');
   set('ms-live', live ? t('monitor.live') : '');
   set('ms-dc-a', live ? t('common.generating') : avg.decode_tps != null ? t('monitor.average_2', { decode_tps: fmtTps(avg.decode_tps) }) : '');
   set('ms-tt', lastR ? fmtMs(lastR.ttft_ms) : '—');
@@ -211,12 +222,12 @@ function paint() {
   const noReq = (line) => `<p class="t-item">${t('monitor.no_requests_recorded_yet')}</p><p class="t-meta">${line}</p>`;
   const withSpeed = recent.filter((r) => r.decode_tps != null);
   setHtml('ms-cap', withSpeed.length ? t('monitor.generation_speed_of_the_last', { withSpeed: withSpeed.length }) : '');
-  setHtml('ms-chart', withSpeed.length
+  setChart('ms-chart', withSpeed.length
     ? lineHtml(withSpeed.map((r, i) => ({ v: r.decode_tps, label: nth(i, withSpeed.length), tip: `${r.decode_tps.toFixed(1)} tok/s` })), { label: t('monitor.generation_speed_of_the_last_2', { withSpeed: withSpeed.length }), xLabels: [th('monitor.ago_3', { withSpeed: raw(withSpeed.length - 1) }), t('common.latest')] })
     : noReq(t('monitor.ask_it_something_and_the')));
   const used = recent.filter((r) => (r.prompt_tokens || 0) + (r.completion_tokens || 0) > 0);
   setHtml('mx-cap', used.length ? t('monitor.context_used_by_the_last', { used: used.length }) : '');
-  setHtml('mx-chart', used.length
+  setChart('mx-chart', used.length
     ? barsHtml(used.map((r, i) => { const n = (r.prompt_tokens || 0) + (r.completion_tokens || 0); return { label: nth(i, used.length), parts: [['ok', n, t('monitor.tokens_input_output', { n: fmtNum(n), prompt_tokens: fmtNum(r.prompt_tokens || 0), completion_tokens: fmtNum(r.completion_tokens || 0) })]] }; }), { label: t('monitor.context_used_by_the_last_2', { used: used.length }), xLabels: [th('monitor.ago_4', { used: raw(used.length - 1) }), t('common.latest')] })
     : noReq(t('monitor.ask_it_something_and_the_2')));
 
@@ -224,7 +235,7 @@ function paint() {
   const ts = series.ts;
   const vt = g?.vram_total_mib ?? null;
   const fill = (k, val, note, chip, vs, opt) => {
-    set(`mv-${k}`, val); set(`mn-${k}`, note); set(`mc-${k}-chip`, chip);
+    setNum(`mv-${k}`, val); set(`mn-${k}`, note); set(`mc-${k}-chip`, chip);
     const sp = document.getElementById(`sp-${k}`);
     if (sp) sparkUpdate(sp, ts, vs, opt);
   };
@@ -236,7 +247,7 @@ function paint() {
   fill('power', g?.power_w != null ? `${Math.round(g.power_w)} W` : t('monitor.not_available'), '', 'W', series.power, { min: 0 });
   const ep = s?.engine_process, me = s?.plinth_process;
   set('me-chip', eng || t('common.engine'));
-  set('me-v', ep ? `${gib(ep.rss_bytes / 1048576)} GB` : '—');
+  setNum('me-v', ep ? `${gib(ep.rss_bytes / 1048576)} GB` : '—');
   set('me-n', ep ? `${t('monitor.memory_used_by_the_engine', { cpu_percent: ep.cpu_percent.toFixed(1) })}${ep.process_count > 1 ? t('monitor.other', { process_count: ep.process_count }) : ''}` : t('monitor.no_engine_is_running'));
   set('me-self', me ? th('monitor.plinth_itself_mb_cpu', { rss_bytes: raw((me.rss_bytes / 1048576).toFixed(0)), cpu_percent: raw(me.cpu_percent.toFixed(1)) }) : '');
   set('me-upd', s ? t('monitor.last_updated', { ts_ms: clock(s.ts_ms) }) : '');

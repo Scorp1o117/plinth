@@ -1,5 +1,6 @@
 // Shell: routing, top bar, global actions. Screens live in js/screens/*.js.
-import { $, $$, ico, toast, later, openDlg, copyButton, go, bad, autoPlainBadges, fmtTps } from './util.js';
+import { $, $$, ico, toast, later, openDlg, closeDlg, copyButton, go, bad, autoPlainBadges, fmtTps } from './util.js';
+import { slideView, glideRail, reduceMotion, syncSegs } from './motion.js';
 import { S, init, refresh, subscribe, running } from './store.js';
 import { inTauri, api } from './api.js';
 import { TERMS } from './glossary.js';
@@ -16,7 +17,7 @@ import * as settings from './screens/settings.js';
 import * as feedback from './screens/feedback.js';
 import * as onboarding from './onboarding.js';
 import * as hub from './hub.js';
-import { renderRail } from './rail.js';
+import { renderRail, RAIL } from './rail.js';
 import { TITLES, parse, hashOf } from './routes.js';
 import { t, th, lz, raw, loadCatalogs, resolve, applyStatic } from './i18n.js';
 
@@ -52,13 +53,18 @@ async function route(first) {
   if (r.moved) history.replaceState(null, '', hashOf(r));
   const name = r.panel;
   const sameView = currentView === r.view;
+  const from = RAIL.findIndex((x) => x.id === currentView), to = RAIL.findIndex((x) => x.id === r.view);
   current = name; currentView = r.view;
   $$('[data-view]').forEach((s) => { s.hidden = s.dataset.view !== name; });
   $$('[data-nav]').forEach((a) => { if (a.dataset.nav === r.view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+  // The window travels from the side of the rail the new view sits on; a tab inside the same view does not travel.
+  slideView($(`[data-view="${name}"]`), from < 0 || to < 0 || from === to ? 0 : to > from ? 1 : -1);
+  glideRail(!first);
   $('#main').scrollTop = 0;
   document.title = `${TITLES[r.view]} · Plinth`;
   await SCREENS[name].render();
   if (current !== name) return; // another route() took over while this panel was loading
+  syncSegs($(`[data-view="${name}"]`));
   // Moving to another tab of the same view keeps focus on the tab strip; moving to another view puts it on the page title.
   if (!first) $(`[data-view="${name}"] ${sameView ? `#vt-${r.view}-${r.tab}` : `#h-${name}`}`)?.focus({ preventScroll: true });
 }
@@ -102,21 +108,26 @@ function renderStatus() {
 
 /* ---------- global actions ---------- */
 export const ACTIONS = {
-  theme() { setTheme(THEMES[(THEMES.indexOf(S.settings?.theme || 'system') + 1) % 3], false); },
+  theme() {
+    const next = THEMES[(THEMES.indexOf(S.settings?.theme || 'system') + 1) % 3];
+    // The whole window changes colour at once: cross-fade the two schemes rather than cutting between them.
+    if (document.startViewTransition && !reduceMotion()) document.startViewTransition(() => setTheme(next, false));
+    else setTheme(next, false);
+  },
   async 'refresh-all'(el) {
     const i = el.querySelector('svg'); i.classList.add('spin');
     await refresh(['hw', 'instance', 'gateway', 'library', 'engines', 'settings']).catch(() => {});
     later(() => { i.classList.remove('spin'); toast(t('app.status_refreshed'), 'refresh'); }, 500);
   },
-  'dlg-close'(el) { document.getElementById(el.dataset.dlg)?.close(); },
+  'dlg-close'(el) { closeDlg(document.getElementById(el.dataset.dlg)); },
   term(el) { showTerm(el.dataset.term); },
-  'goto-help'() { $('#dlg-term').close(); go('help'); },
+  'goto-help'() { closeDlg($('#dlg-term')); go('help'); },
   copy(el) { copyButton(el, el.dataset.copy, el.dataset.done || t('common.copied')); },
   goto(el) { go(el.dataset.to); },
   'open-onboarding'() { onboarding.open(0, true); },
   'resume-onboarding'() { onboarding.open(S.settings?.onboarding?.step || 0, false); },
   'open-settings'() { go('settings'); },
-  'big-ok'() { $('#dlg-big').close('ok'); },
+  'big-ok'() { closeDlg($('#dlg-big'), 'ok'); },
   'open-logs'() { go('monitor/logs'); },
   'choose-location'() { go('prepare'); },
   'choose-file'() { go('models'); },
@@ -149,8 +160,9 @@ document.addEventListener('click', (e) => {
 document.addEventListener('input', (e) => { for (const s of Object.values(SCREENS)) s.onInput?.(e); onboarding.onInput?.(e); });
 document.addEventListener('change', (e) => { for (const s of Object.values(SCREENS)) s.onChange?.(e); onboarding.onChange?.(e); hub.onChange(e); });
 document.addEventListener('keydown', (e) => { for (const s of Object.values(SCREENS)) s.onKey?.(e); onboarding.onKey?.(e); });
-// A dialog opened with showModal() closes on backdrop click.
-document.addEventListener('click', (e) => { if (e.target instanceof HTMLDialogElement && e.target.id !== 'onb') e.target.close(); });
+// A dialog opened with showModal() closes on backdrop click; Esc (cancel) goes the same way, on the entry path.
+document.addEventListener('click', (e) => { if (e.target instanceof HTMLDialogElement && e.target.id !== 'onb') closeDlg(e.target); });
+document.addEventListener('cancel', (e) => { if (e.target instanceof HTMLDialogElement) { e.preventDefault(); closeDlg(e.target); } }, true);
 
 /* ---------- language ---------- */
 /** Words everything that is on screen again: the rail, the static text, the top bar and the panel. */

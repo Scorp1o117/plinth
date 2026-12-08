@@ -1,4 +1,6 @@
 import { TABS, TITLES, parse } from './routes.js';
+import { cancelClose, closeDlg, reduceMotion, ms, px, num, curve } from './motion.js';
+export { closeDlg };
 import { t, th, ta, lz, raw, msgText, msgParts, parseCoded, isEn, fmtNum as groupNum, fmtTime as fmtClock } from './i18n.js';
 // Small DOM helpers and formatters shared by every screen.
 export const $ = (s, r = document) => r.querySelector(s);
@@ -49,7 +51,27 @@ export function toast(msg, icon = 'success') {
   host.append(el);
   // A popover sits in the top layer, so a toast shows above an open modal dialog.
   try { if (host.matches(':popover-open')) host.hidePopover(); host.showPopover(); } catch { /* older engine: plain overlay */ }
-  later(() => { el.classList.add('out'); later(() => { el.remove(); if (!host.children.length) try { host.hidePopover(); } catch { /* ignore */ } }, 220); }, 2800);
+  dropIn(el);
+  later(() => {
+    const gone = dropOut(el);
+    gone.then(() => { el.remove(); if (!host.children.length) try { host.hidePopover(); } catch { /* ignore */ } });
+  }, 2800);
+}
+
+/* A toast falls in from above and lets gravity take it away: slow as it lands, faster as it drops away. */
+function dropIn(el) {
+  if (reduceMotion()) return el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms('--motion-short') });
+  return el.animate([
+    { opacity: 0, transform: `translateY(${-px('--motion-shift-lg')}px) scale(${num('--motion-scale-in')})` },
+    { opacity: 1, transform: 'none' },
+  ], { duration: ms('--motion-short'), easing: curve('--motion-ease-enter') });
+}
+function dropOut(el) {
+  const done = el.animate(reduceMotion()
+    ? [{ opacity: 1 }, { opacity: 0 }]
+    : [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: `translateY(${px('--motion-shift-xl')}px)` }],
+  { duration: ms('--motion-fast'), easing: curve('--motion-ease-exit'), fill: 'forwards' });
+  return done.finished.catch(() => {});
 }
 
 export function bad(el, msg) {
@@ -104,7 +126,7 @@ export function errorBlock(e, actions = {}) {
   return `<div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-item">${esc(what)}</p>${why ? `<p class="t-meta">${esc(why)}</p>` : ''}${next || report ? `<div class="chips">${next}${report}</div>` : ''}</div></div>`;
 }
 
-export function openDlg(el) { if (!el.open) el.showModal(); }
+export function openDlg(el) { if (!el.open) { cancelClose(el); el.showModal(); } }
 
 export const go = (name) => { location.hash = `#/${name}`; };
 
@@ -133,7 +155,24 @@ export function importBar(p) {
   return `<div class="imp-prog"><div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('common.import_progress')}"><i></i></div><p class="t-meta">${esc(p.message ? t('store.importing', { message: msgText(p.message) }) : t('common.importing'))}</p></div>`;
 }
 
-export function applyVars(root) { root.querySelectorAll('[data-p]').forEach((b) => b.style.setProperty('--p', b.dataset.p)); }
+/** Applies data-p="0..1" to --p on every progress bar under root (CSSOM, so a strict CSP allows it). A bar that was just
+ *  redrawn starts from where the last one was, so the fill retargets instead of restarting at zero. */
+const lastFill = new Map();
+export function applyVars(root) {
+  root.querySelectorAll('[data-p]').forEach((b) => {
+    if (!b.classList.contains('bar')) { b.style.setProperty('--p', b.dataset.p); return; }
+    const key = `${b.closest('[data-view]')?.dataset.view || ''}|${b.getAttribute('aria-label') || ''}|${b.id || ''}`;
+    const next = Number(b.dataset.p) || 0;
+    const prev = lastFill.get(key);
+    lastFill.set(key, next);
+    if (prev == null || prev === next || next < prev) { b.style.setProperty('--p', b.dataset.p); return; }
+    b.style.transition = 'none';
+    b.style.setProperty('--p', String(prev));
+    void b.offsetWidth; // commit the starting fill before the transition comes back
+    b.style.transition = '';
+    b.style.setProperty('--p', b.dataset.p);
+  });
+}
 
 /* ---------- big actions ---------- */
 /** Decimal GB with the exact byte count, the way the Hub and the disk list count (not GiB). */
@@ -205,7 +244,7 @@ export function confirmDialog({ title, body, ok = lz('common.confirm'), cancel =
   $('#dc-cancel').textContent = cancel;
   return new Promise((resolve) => {
     dlg.returnValue = '';
-    okb.onclick = () => dlg.close('ok');
+    okb.onclick = () => closeDlg(dlg, 'ok');
     dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok'), { once: true });
     openDlg(dlg);
     $('#dc-cancel').focus();

@@ -1,0 +1,166 @@
+{
+  "app": {
+    "screen-switch-light": {
+      "frames": 12,
+      "animations": 22,
+      "sheet": "screen-switch-light.png"
+    },
+    "rail-indicator-light": {
+      "frames": 10,
+      "animations": 21,
+      "sheet": "rail-indicator-light.png"
+    },
+    "button-press-light": {
+      "frames": 10,
+      "animations": 4,
+      "sheet": "button-press-light.png"
+    },
+    "switch-light": {
+      "frames": 10,
+      "animations": 4,
+      "sheet": "switch-light.png"
+    },
+    "dialog-open-light": {
+      "frames": 12,
+      "animations": 4,
+      "sheet": "dialog-open-light.png"
+    },
+    "dialog-close-light": {
+      "frames": 10,
+      "animations": 3,
+      "sheet": "dialog-close-light.png"
+    },
+    "toast-light": {
+      "frames": 26,
+      "animations": 3,
+      "sheet": "toast-light.png"
+    },
+    "accordion-light": {
+      "frames": 12,
+      "animations": 4,
+      "sheet": "accordion-light.png"
+    },
+    "progress-retarget-light": {
+      "frames": 10,
+      "animations": 2,
+      "sheet": "progress-retarget-light.png"
+    },
+    "segmented-glide-light": {
+      "frames": 12,
+      "animations": 6,
+      "sheet": "segmented-glide-light.png"
+    },
+    "model-badge-light": {
+      "frames": 8,
+      "animations": 17,
+      "sheet": "model-badge-light.png"
+    },
+    "monitor-update-light": {
+      "frames": 16,
+      "animations": 1,
+      "sheet": "monitor-update-light.png"
+    },
+    "screen-switch-dark": {
+      "frames": 12,
+      "animations": 1,
+      "sheet": "screen-switch-dark.png"
+    },
+    "rail-indicator-dark": {
+      "frames": 10,
+      "animations": 22,
+      "sheet": "rail-indicator-dark.png"
+    },
+    "button-press-dark": {
+      "frames": 10,
+      "animations": 3,
+      "sheet": "button-press-dark.png"
+    },
+    "switch-dark": {
+      "frames": 10,
+      "animations": 6,
+      "sheet": "switch-dark.png"
+    },
+    "dialog-open-dark": {
+      "frames": 12,
+      "animations": 5,
+      "sheet": "dialog-open-dark.png"
+    },
+    "dialog-close-dark": {
+      "frames": 10,
+      "animations": 4,
+      "sheet": "dialog-close-dark.png"
+    },
+    "toast-dark": {
+      "frames": 26,
+      "animations": 3,
+      "sheet": "toast-dark.png"
+    },
+    "accordion-dark": {
+      "frames": 12,
+      "animations": 4,
+      "sheet": "accordion-dark.png"
+    },
+    "progress-retarget-dark": {
+      "frames": 10,
+      "animations": 2,
+      "sheet": "progress-retarget-dark.png"
+    },
+    "segmented-glide-dark": {
+      "frames": 12,
+      "animations": 6,
+      "sheet": "segmented-glide-dark.png"
+    },
+    "model-badge-dark": {
+      "frames": 8,
+      "animations": 17,
+      "sheet": "model-badge-dark.png"
+    },
+    "monitor-update-dark": {
+      "frames": 16,
+      "animations": 1,
+      "sheet": "monitor-update-dark.png"
+    }
+  },
+  "site": {
+    "hero-light": {
+      "frames": 12,
+      "animations": 17
+    },
+    "reveal-light": {
+      "frames": 10,
+      "animations": 15
+    },
+    "hero-dark": {
+      "frames": 12,
+      "animations": 17
+    },
+    "reveal-dark": {
+      "frames": 10,
+      "animations": 15
+    }
+  },
+  "measured": {
+    "tokens": {
+      "--motion-instant": "90ms",
+      "--motion-fast": "120ms",
+      "--motion-short": "160ms",
+      "--motion-base": "200ms",
+      "--motion-medium": "240ms",
+      "--motion-slow": "350ms",
+      "--motion-long": "420ms",
+      "--motion-expressive": "640ms",
+      "--motion-ease-enter": "cubic-bezier(0.23, 1, 0.32, 1)",
+      "--motion-spring-soft": "linear(0, 0.1179, 0.3543, 0.5946, 0.7867, 0.9172, 0.9929, 1.0283, 1.0383, 1.0348, 1.026, 1.0166, 1.009, 1.0037, 1.0005, 0.999, 0.9985, 0.9986, 0.999, 0.9993, 0.9996, 0.9998, 1, 1, 1.0001, 1.0001, 1)"
+    },
+    "buttonRelease": "0.12s, 0.12s, 0.12s, 0.12s, 0.16s",
+    "railIndicator": "0.24s, 0.16s",
+    "switchKnob": "0.16s, 0.15s",
+    "progress": "0.24s"
+  },
+  "reducedMotion": {
+    "reduce": true,
+    "shift": "0px",
+    "spring": "cubic-bezier(0.2, 0, 0, 1)",
+    "pressScale": "1"
+  }
+}

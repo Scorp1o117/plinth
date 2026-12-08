@@ -4,6 +4,11 @@ import { esc } from './util.js';
 import { t, th } from './i18n.js';
 
 const W = 240, H = 56, PAD = 3;
+/** The drawn geometry of each sparkline, so the next sample can ease from it (js/motion.js style retargeting). */
+const DRAWN = new WeakMap();
+const reduced = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+const step = () => { const v = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--motion-base')); return Number.isFinite(v) ? v : 200; };
+const easeOut = (p) => 1 - (1 - p) ** 3;
 
 /** The empty sparkline: a baseline, an area and a line. `spark-update` fills the paths. */
 export const sparkHtml = (label) => `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(label)}"><path class="base" d="M0 ${H - 0.5}H${W}"/><path class="area" d=""/><path class="line" d=""/></svg>`;
@@ -23,36 +28,62 @@ function decimate(ts, vs, n) {
 
 /**
  * Draws `vs` (values at times `ts`) into a sparkline. The x axis is the last `windowMs` ending at the newest sample; the
- * y axis runs from `min` to `max` (null = the data's own range, never a flat line).
+ * y axis runs from `min` to `max` (null = the data's own range, never a flat line). A sample that arrives while the last
+ * one is still being drawn is picked up from the geometry on screen, so the line never jumps back.
  */
 export function sparkUpdate(svg, ts, vs, { min = 0, max = null, windowMs = 15 * 60 * 1000 } = {}) {
   if (!svg) return;
   const line = svg.querySelector('.line'), area = svg.querySelector('.area');
-  if (!ts.length) { line.setAttribute('d', ''); area.setAttribute('d', ''); return; }
+  const paint = (runs) => {
+    let path = '', areaPath = '';
+    for (const run of runs) {
+      if (!run.length) continue;
+      const pts = run.map(([x, y]) => `${x.toFixed(1)} ${y.toFixed(1)}`);
+      path += `M${pts.join('L')}`;
+      areaPath += `M${run[0][0].toFixed(1)} ${H}L${pts.join('L')}L${run[run.length - 1][0].toFixed(1)} ${H}Z`;
+    }
+    // a frame that would draw the same line is not written again (the geometry moves less than a pixel as it settles)
+    if (line.getAttribute('d') !== path) line.setAttribute('d', path);
+    if (area.getAttribute('d') !== areaPath) area.setAttribute('d', areaPath);
+  };
+  const state = DRAWN.get(svg) || { runs: null, raf: 0 };
+  const settle = (runs) => { if (state.raf) cancelAnimationFrame(state.raf); state.raf = 0; state.runs = runs; DRAWN.set(svg, state); paint(runs); };
+
+  const runs = [];
+  if (!ts.length) { settle([]); return; }
   const d = decimate(ts, vs, 120);
   const vals = d.vs.filter((v) => v != null);
-  if (!vals.length) { line.setAttribute('d', ''); area.setAttribute('d', ''); return; }
+  if (!vals.length) { settle([]); return; }
   let lo = min, hi = max ?? Math.max(...vals);
   if (max == null && hi - lo < 1) hi = lo + 1;
   if (hi <= lo) hi = lo + 1;
   const end = d.ts[d.ts.length - 1], t0 = end - windowMs;
   const x = (t) => Math.max(0, Math.min(W, ((t - t0) / windowMs) * W));
   const y = (v) => H - PAD - ((Math.min(Math.max(v, lo), hi) - lo) / (hi - lo)) * (H - PAD * 2);
-  let path = '', areaPath = '', run = [];
-  const flush = () => {
-    if (!run.length) return;
-    const pts = run.map(([px, py]) => `${px.toFixed(1)} ${py.toFixed(1)}`);
-    path += `M${pts.join('L')}`;
-    areaPath += `M${run[0][0].toFixed(1)} ${H}L${pts.join('L')}L${run[run.length - 1][0].toFixed(1)} ${H}Z`;
-    run = [];
-  };
+  let run = [];
   for (let i = 0; i < d.ts.length; i++) {
-    if (d.vs[i] == null) { flush(); continue; }
+    if (d.vs[i] == null) { if (run.length) runs.push(run); run = []; continue; }
     run.push([x(d.ts[i]), y(d.vs[i])]);
   }
-  flush();
-  line.setAttribute('d', path);
-  area.setAttribute('d', areaPath);
+  if (run.length) runs.push(run);
+
+  const shape = (r) => r.map((s) => s.length).join(',');
+  if (!state.runs || shape(state.runs) !== shape(runs) || reduced()) { settle(runs); return; }
+  // ease from what is on screen to the new frame: no overshoot, and the last frame is exactly the data
+  const from = state.runs, dur = step();
+  if (state.raf) cancelAnimationFrame(state.raf);
+  // The clock starts on the first frame: a requestAnimationFrame timestamp can predate the call, and a negative progress
+  // would draw the line behind its previous frame.
+  let tStart = null;
+  const tick = (now) => {
+    if (tStart == null) tStart = now;
+    const p = Math.min(1, Math.max(0, (now - tStart) / dur)), e = easeOut(p);
+    const shown = runs.map((r, ri) => r.map((pt, i) => [from[ri][i][0] + (pt[0] - from[ri][i][0]) * e, from[ri][i][1] + (pt[1] - from[ri][i][1]) * e]));
+    state.runs = shown; paint(shown);
+    if (p < 1) state.raf = requestAnimationFrame(tick); else settle(runs);
+  };
+  state.raf = requestAnimationFrame(tick);
+  DRAWN.set(svg, state);
 }
 
 const nice = (v) => {

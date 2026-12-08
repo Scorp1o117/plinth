@@ -1,5 +1,6 @@
 // Models: find any Hugging Face model, see in plain words whether this PC can run it, pick a file, import your own.
-import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, errorBlock, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, authorLabel, quantLabel } from '../util.js';
+import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, closeDlg, errorBlock, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, authorLabel, quantLabel } from '../util.js';
+import { flip } from '../motion.js';
 import { S, setCurrent, live, refresh } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, modelSettingsBlock } from '../hub.js';
 import { api, listen } from '../api.js';
@@ -83,7 +84,7 @@ function mtpHtml(c, f) {
   const task = M.mtpTask && M.mtpTask.path === path ? M.mtpTask : null;
   if (task) {
     return `<div class="mtp-notice"><p class="t-item">${esc(task.message || t('models.mtp_working'))}</p>
-      <div class="meter"><span style="width:${Math.round((task.pct || 0) * 100)}%"></span></div>
+      <div class="bar" data-p="${(task.pct || 0).toFixed(3)}" role="progressbar" aria-valuenow="${Math.round((task.pct || 0) * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('models.mtp_working')}"><i></i></div>
       <div class="acts-row"><button class="btn btn-ghost sm" data-action="mtp-cancel">${t('common.cancel')}</button></div></div>`;
   }
   if (M.mtpConfirm && M.mtpConfirm.path === path) return mtpConfirmHtml(path, s);
@@ -139,6 +140,8 @@ function draw() {
   const tabs = [['rec', t('models.recommended_for_this_pc')], ['trend', t('models.trending')], ['dl', t('models.most_downloaded')]];
   const gpu = S.hw?.gpus?.[0];
   const tierNow = M.tier ?? S.hw?.gpus?.[0]?.vram_gb ?? 16;
+  // A new search reorders the same cards: the ones that survive glide to their new slot instead of jumping.
+  flip(el(), '.mcard', 'data-repo', () => {
   el().innerHTML = `
   <div class="page-head">
     <div><p class="t-eyebrow">${t('models.hugging_face_will_it_run')}</p><h1 class="t-display" id="h-models" tabindex="-1">${t('common.models')}</h1></div>
@@ -163,6 +166,7 @@ function draw() {
     <div class="stack">${importHtml()}
       <section class="card"><header><h2 class="t-card">${t('models.how_is_the_verdict_made')}</h2></header><p class="t-meta">${t('models.runs_smoothly_will_be_slower')}${hint('verified', t('models.description'))}</p></section>
     </div></div>`;
+  });
   applyVars(el());
 }
 
@@ -234,7 +238,7 @@ function detailHtml() {
     <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-model">${t('models.not_now')}</button><button class="btn btn-primary" data-action="model-pick" ${unsupported ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('models.choose_this_and_prepare')}</button></div>
   </div>`;
 }
-function drawDetail() { $('#dlg-model').innerHTML = detailHtml(); }
+function drawDetail() { $('#dlg-model').innerHTML = detailHtml(); applyVars($('#dlg-model')); }
 
 async function useModel(repo, file, then = 'prepare') {
   const quant = file ? S.cards.get(repo)?.files.find((x) => x.name === file)?.quant : null;
@@ -263,7 +267,7 @@ export const actions = {
     api.probe(M.detail).then((p) => { if (M.detail === b.dataset.repo) { M.probe = p; const d = $('#dlg-model details'); const open = d?.open; drawDetail(); if (open) $('#dlg-model details').open = true; } }).catch(() => {});
   },
   'model-file'(b) { M.sel = b.dataset.file; const open = $('#dlg-model details')?.open; drawDetail(); if (open) $('#dlg-model details').open = true; $(`#dlg-model [data-file="${CSS.escape(M.sel)}"]`)?.focus(); },
-  async 'model-pick'(b) { if (!(await useModel(M.detail, M.sel))) return bad(b, t('models.this_model_cant_be_used')); $('#dlg-model').close(); },
+  async 'model-pick'(b) { if (!(await useModel(M.detail, M.sel))) return bad(b, t('models.this_model_cant_be_used')); closeDlg($('#dlg-model')); },
   async 'model-use'(b) { if (!(await useModel(b.dataset.repo, null))) bad(b, t('models.this_model_cant_be_used')); },
   async 'imp-pick'() { const p = await api.pickFolder(); if (p) { $('#imp-path') && ($('#imp-path').value = p); M.imp = { path: p }; await scan(); } },
   async 'imp-scan'() { M.imp = { path: $('#imp-path').value.trim() }; await scan(); },

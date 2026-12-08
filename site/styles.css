@@ -113,13 +113,35 @@
   --shadow-frame: 0 10px 28px rgba(22, 23, 24, 0.08);
   --shadow-toast: 0 10px 24px rgba(0, 0, 0, 0.18);
 
-  /* Motion */
+  /* Motion — the same values as design/tokens/tokens.json (the desktop app's vendor/tokens.css) */
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-enter: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-exit: cubic-bezier(0.55, 0, 0.85, 0.36);
+  --ease-move: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-spring: cubic-bezier(0.34, 1.35, 0.64, 1);
-  --motion-fast: 140ms;
-  --motion-base: 220ms;
-  --motion-slow: 360ms;
+  --spring-soft: linear(0, 0.1179, 0.3543, 0.5946, 0.7867, 0.9172, 0.9929, 1.0283, 1.0383, 1.0348, 1.026, 1.0166, 1.009, 1.0037, 1.0005, 0.999, 0.9985, 0.9986, 0.999, 0.9993, 0.9996, 0.9998, 1, 1, 1.0001, 1.0001, 1);
+  --spring-weight: linear(0, 0.0981, 0.312, 0.5506, 0.7602, 0.9166, 1.0164, 1.0676, 1.0834, 1.0771, 1.0599, 1.04, 1.022, 1.0083, 0.9994, 0.9947, 0.9931, 0.9934, 0.9948, 0.9965, 0.998, 0.9992, 1, 1.0004, 1.0006, 1.0006, 1.0005);
+  --spring-selection: linear(0, 0.242, 0.5859, 0.8188, 0.9383, 0.9875, 1.0028, 1.005, 1.0035, 1.0018, 1.0008, 1.0003, 1, 1, 1);
+  --motion-instant: 90ms;
+  --motion-fast: 120ms;
+  --motion-select: 150ms;
+  --motion-short: 160ms;
+  --motion-base: 200ms;
+  --motion-medium: 240ms;
+  --motion-slow: 350ms;
+  --motion-long: 420ms;
+  --motion-expressive: 640ms;
+  --shift-xs: 2px;
+  --shift-sm: 4px;
+  --shift-md: 8px;
+  --shift-lg: 14px;
+  --shift-xl: 24px;
+  --lift: -2px;
   --press-scale: 0.97;
+  --scale-in: 0.98;
+  --stagger-tight: 40ms;
+  --stagger: 60ms;
+  --stagger-loose: 90ms;
   --gradient-slab: linear-gradient(to bottom left, var(--color-slab-top), var(--color-slab-mid) 52%, var(--color-slab-low));
 }
 
@@ -161,11 +183,30 @@
 
 @media (prefers-reduced-motion: reduce) {
   :root {
-    --motion-fast: 1ms;
-    --motion-base: 1ms;
-    --motion-slow: 1ms;
+    --motion-instant: 90ms;
+    --motion-fast: 90ms;
+    --motion-select: 120ms;
+    --motion-short: 120ms;
+    --motion-base: 140ms;
+    --motion-medium: 140ms;
+    --motion-slow: 160ms;
+    --motion-long: 160ms;
+    --motion-expressive: 160ms;
+    --shift-xs: 0px;
+    --shift-sm: 0px;
+    --shift-md: 0px;
+    --shift-lg: 0px;
+    --shift-xl: 0px;
+    --lift: 0px;
     --press-scale: 1;
-    --ease-spring: linear;
+    --scale-in: 1;
+    --stagger-tight: 0ms;
+    --stagger: 0ms;
+    --stagger-loose: 0ms;
+    --ease-spring: cubic-bezier(0.2, 0, 0, 1);
+    --spring-soft: cubic-bezier(0.2, 0, 0, 1);
+    --spring-weight: cubic-bezier(0.2, 0, 0, 1);
+    --spring-selection: cubic-bezier(0.2, 0, 0, 1);
   }
 
   html {
@@ -363,7 +404,7 @@ pre,
   font-size: 13px;
   font-weight: 600;
   color: var(--color-secondary);
-  transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard);
+  transition: background-color var(--motion-fast) var(--ease-enter), color var(--motion-fast) var(--ease-enter), transform var(--motion-short) var(--spring-soft);
 }
 
 .lang-btn[aria-pressed="true"] {
@@ -373,6 +414,8 @@ pre,
 
 .lang-btn:active {
   transform: scale(var(--press-scale));
+  transition-duration: var(--motion-instant);
+  transition-timing-function: var(--ease-exit);
 }
 
 .icon-pill-btn {
@@ -389,7 +432,7 @@ pre,
   color: var(--color-ink);
   font-size: 13.5px;
   font-weight: 600;
-  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard);
+  transition: background-color var(--motion-fast) var(--ease-enter), border-color var(--motion-fast) var(--ease-enter), transform var(--motion-short) var(--spring-soft);
 }
 
 .icon-pill-btn:hover {
@@ -398,6 +441,8 @@ pre,
 
 .icon-pill-btn:active {
   transform: scale(var(--press-scale));
+  transition-duration: var(--motion-instant);
+  transition-timing-function: var(--ease-exit);
 }
 
 .icon-pill-btn--square {
@@ -488,11 +533,13 @@ pre,
   font-weight: 600;
   line-height: 1;
   white-space: nowrap;
-  transition: transform var(--motion-fast) var(--ease-standard), opacity var(--motion-fast) var(--ease-standard), background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
+  transition: transform var(--motion-short) var(--spring-soft), opacity var(--motion-fast) var(--ease-enter), background-color var(--motion-fast) var(--ease-enter), border-color var(--motion-fast) var(--ease-enter);
 }
 
 .btn:active {
   transform: scale(var(--press-scale));
+  transition-duration: var(--motion-instant);
+  transition-timing-function: var(--ease-exit);
 }
 
 .btn svg {
@@ -512,7 +559,7 @@ pre,
 
 .btn--slab-white:hover {
   background: var(--color-slab-button-hover);
-  transform: translateY(-1px);
+  transform: translateY(var(--lift));
 }
 
 .btn--slab-white:active {
@@ -527,7 +574,7 @@ pre,
 
 .btn--basalt:hover {
   background: var(--color-action-hover);
-  transform: translateY(-1px);
+  transform: translateY(var(--lift));
 }
 
 .btn--pebble {
@@ -538,7 +585,7 @@ pre,
 
 .btn--pebble:hover {
   background: var(--color-chip);
-  transform: translateY(-1px);
+  transform: translateY(var(--lift));
 }
 
 /* ==========================================================================
@@ -547,6 +594,22 @@ pre,
 .hero {
   padding-top: 32px;
   padding-bottom: 44px;
+}
+/* One authored page-load moment: the slab leads, the copy follows, the links land last. */
+@keyframes hero-rise {
+  from {
+    opacity: 0;
+    transform: translateY(var(--shift-lg));
+  }
+}
+.js-ready .hero .basalt-slab {
+  animation: hero-rise var(--motion-expressive) var(--ease-enter) both;
+}
+.js-ready .hero .hero-top {
+  animation: hero-rise var(--motion-expressive) var(--ease-enter) var(--stagger) both;
+}
+.js-ready .hero .hero-bottom {
+  animation: hero-rise var(--motion-expressive) var(--ease-enter) calc(var(--stagger) * 2) both;
 }
 
 .hero-grid {
@@ -991,7 +1054,7 @@ pre,
   color: var(--color-text);
   font-size: 13.5px;
   font-weight: 600;
-  transition: background-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard);
+  transition: background-color var(--motion-fast) var(--ease-enter), color var(--motion-fast) var(--ease-enter), border-color var(--motion-fast) var(--ease-enter), transform var(--motion-short) var(--spring-soft);
 }
 
 .seg-btn:hover {
@@ -1007,6 +1070,8 @@ pre,
 
 .seg-btn:active {
   transform: scale(var(--press-scale));
+  transition-duration: var(--motion-instant);
+  transition-timing-function: var(--ease-exit);
 }
 
 .seg-btn svg {
@@ -1051,12 +1116,14 @@ pre,
   height: 100%;
   object-fit: cover;
   object-position: top left;
-  transition: opacity var(--motion-base) var(--ease-standard);
+  transition: opacity var(--motion-base) var(--ease-enter);
 }
 
 .showcase-img.is-swapping {
   opacity: 0.25;
 }
+
+/* a panel whose content was replaced: it lands instead of blinking (app.js panelIn) */
 
 .showcase-caption-bar {
   display: flex;
@@ -1494,17 +1561,28 @@ pre,
   font-size: 13.5px;
   font-weight: 600;
   box-shadow: var(--shadow-toast);
-  transform: translate(-50%, 16px);
+  /* the resting place is above the page: it falls in, and falls away */
+  transform: translate(-50%, calc(-1 * var(--shift-lg))) scale(var(--scale-in));
+  transform-origin: center bottom;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
-  transition: opacity var(--motion-base) var(--ease-standard), transform var(--motion-base) var(--ease-spring), visibility var(--motion-base);
+  transition: opacity var(--motion-fast) var(--ease-exit), transform var(--motion-fast) var(--ease-exit), visibility var(--motion-fast);
 }
 
 .toast.is-visible {
   opacity: 1;
   visibility: visible;
-  transform: translate(-50%, 0);
+  transform: translate(-50%, 0) scale(1);
+  transition: opacity var(--motion-short) var(--ease-enter), transform var(--motion-short) var(--spring-soft), visibility var(--motion-short);
+}
+
+/* leaving: gravity takes it down, faster than it arrived */
+.toast.is-leaving {
+  opacity: 0;
+  visibility: hidden;
+  transform: translate(-50%, var(--shift-xl)) scale(1);
+  transition: opacity var(--motion-fast) var(--ease-exit), transform var(--motion-fast) var(--ease-exit), visibility var(--motion-fast);
 }
 
 .toast svg {
@@ -1513,7 +1591,7 @@ pre,
 }
 
 /* ==========================================================================
-   Subtle Scroll Reveal (Progressive enhancement)
+   Subtle Scroll Reveal (Progressive enhancement: once, and only once)
    ========================================================================== */
 .reveal {
   opacity: 1;
@@ -1522,13 +1600,13 @@ pre,
 
 .js-ready .reveal {
   opacity: 0;
-  transform: translateY(14px);
-  transition: opacity var(--motion-slow) var(--ease-standard), transform var(--motion-slow) var(--ease-standard);
+  transform: translateY(var(--shift-lg));
+  transition: opacity var(--motion-slow) var(--ease-enter), transform var(--motion-slow) var(--ease-enter);
 }
 
 .js-ready .reveal.is-in {
   opacity: 1;
-  transform: translateY(0);
+  transform: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
