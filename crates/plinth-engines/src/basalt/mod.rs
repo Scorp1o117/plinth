@@ -10,6 +10,12 @@
 //! file set is planned with a warning and the engine decides. The pack takes minutes to convert, so
 //! it can also be adopted from an earlier build and stamped ([`BasaltAdapter::adopt_pack`]); this
 //! adapter does not build Basalt from source.
+//!
+//! Pictures are a **converter** input, not a launch input: Basalt reads the vision projector from the
+//! `vision/mmproj` section of its own pack, so the projector (`mmproj-*.gguf`, see [`crate::vision::resolve`])
+//! is given to `convert.py` (`--mmproj <file>`, instead of `--no-vision`) and its content is part of the
+//! pack's identity: a pack made with the tower is another pack. At start the run config only says
+//! `"vision": "dynamic"` (the engine's own encoder, no sidecar program and no video memory at rest).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -126,11 +132,77 @@ pub const TRUNK_ADAPTER_PY: &str = include_str!("trunk_adapter.py");
 /// a conversion with it (see [`BasaltAdapter::pack_inputs`]).
 const V062_CONVERT_PY_SHA256: &str = "80dfadd92ada6087d2ae4303c5a8456e01344533a575cfbee9e32b07a9bc894c";
 
-/// The conversion settings of a build's pack. The converter of v0.7.0 has no `--no-draft`: it adds a drafter only when given a
-/// `--mtp-source`, so the plain GGUF conversion needs no flag for it.
-fn prep_flags_for(version: &str) -> Vec<String> {
-    let flags: &[&str] = if has_parallel_key(version) { &["--no-vision", "--no-draft", "--compat-bf16"] } else { &["--no-vision", "--compat-bf16"] };
+/// The converter's own flags for a pack without pictures, and the ones every pack gets. The converter of v0.7.0 has no
+/// `--no-draft`: it adds a drafter only when given a `--mtp-source`, so the plain GGUF conversion needs no flag for it.
+fn text_only_flags(version: &str) -> Vec<String> {
+    let flags: &[&str] = if has_parallel_key(version) { &["--no-draft", "--compat-bf16"] } else { &["--compat-bf16"] };
     flags.iter().map(|s| s.to_string()).collect()
+}
+
+/// What the converter is told about the model's pictures: `--mmproj <file>` when the pack is converted with the vision tower,
+/// else `--no-vision`. `convert.py` refuses a run with neither (`--mmproj is required unless --no-vision`).
+fn vision_flags(projector: Option<&Path>) -> Vec<String> {
+    match projector {
+        Some(p) => vec!["--mmproj".to_string(), p.to_string_lossy().into_owned()],
+        None => vec!["--no-vision".to_string()],
+    }
+}
+
+/// The conversion settings of a build's pack as its stamp records them: the same list [`vision_flags`] gives the converter,
+/// with the projector named by the flag only. Its content is a source of the identity ([`BasaltAdapter::pack_inputs_for`]), so a
+/// pack converted with the tower is another pack, and a projector moved to another folder (same bytes) is still the same pack.
+fn prep_flags_for(version: &str, with_vision: bool) -> Vec<String> {
+    let mut flags = vec![if with_vision { "--mmproj".to_string() } else { "--no-vision".to_string() }];
+    flags.extend(text_only_flags(version));
+    flags
+}
+
+/// The pack's size cost of the vision tower: the projector file itself (its GGUF is what the pack's `vision/mmproj` section
+/// holds; the model card's BF16 tower is about 0.9 GB). `0` when the pack is converted without pictures.
+fn tower_bytes(projector: Option<&Path>) -> u64 {
+    projector.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len())
+}
+
+/// Whether this start's pack is the one converted with the vision tower: the plan pinned the projector it showed in
+/// `LaunchOptions.mmproj` (an explicit choice, never "look again"), and the pack the start uses is the pack that identity names.
+fn vision_on(opts: &LaunchOptions) -> bool {
+    matches!(opts.mmproj, Some(MmprojChoice::File(_)))
+}
+
+/// The projector of a plan that is being carried out: the file the plan pinned, which has to be there still. A projector that was
+/// there when the plan was approved and is gone now would turn the same approval into a text-only pack, converted again for
+/// nobody, so it is a refusal.
+fn checked_projector(plan: &PrepPlan) -> Result<Option<PathBuf>> {
+    let pairing = crate::vision::resolve(plan.model.first(), plan.options.mmproj.as_ref());
+    if let Some(MmprojChoice::File(p)) = &plan.options.mmproj {
+        if pairing.file.is_none() {
+            return Err(Error::Unsupported(format!(
+                "The vision projector {} that this plan was approved for is gone ({}), so the pack would be converted without the vision tower. Put the file back and plan again. Nothing was converted.",
+                p.display(),
+                if pairing.warnings.is_empty() { "it cannot be read".to_string() } else { pairing.warnings.join(" ") }
+            )));
+        }
+    }
+    Ok(pairing.file)
+}
+
+/// The plan's one line about pictures, the way the reader engines have one ([`crate::vision::VisionDecision::sentence`]): what
+/// this pack does with them, what that costs, and that a pack made before is converted again.
+fn vision_sentence(pairing: &crate::vision::Vision) -> String {
+    match &pairing.file {
+        Some(p) => {
+            let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+            let gb = model_digest::gb(tower_bytes(Some(p)));
+            format!(
+                "Images are on: the pack is converted with the vision tower {name} ({gb}), so the pack gets about {gb} bigger, and a pack Plinth converted before is converted again (it was made without the tower), which takes about an hour. Basalt reads the tower from the pack itself (\"vision\": \"dynamic\": its own encoder, no separate program, and no video memory at rest)."
+            )
+        }
+        None => match pairing.source {
+            crate::vision::VisionSource::Off => "Images are off: you turned them off for this model, so the pack is converted without the vision tower (--no-vision) and this model runs text only on Basalt.".to_string(),
+            crate::vision::VisionSource::Override => "Images are off: the vision projector you chose cannot be used (see the warning), so the pack is converted without the vision tower (--no-vision) and this model runs text only on Basalt.".to_string(),
+            _ => "Images are off: no vision projector (mmproj) is next to this model, so the pack is converted without the vision tower (--no-vision) and this model runs text only on Basalt.".to_string(),
+        },
+    }
 }
 /// Builds from v0.7.0 on refuse a qwen4exp model whose layer count is not a whole number of groups of its full-attention interval
 /// (`the layer count is not whole groups of 4`, `src/models/qwen4exp/meta.hpp`). Older builds do not look at it.
@@ -433,7 +505,10 @@ impl BasaltAdapter {
         }
         let installed = self.installed();
         let first = installed.first().cloned().ok_or_else(|| Error::NoBuild { engine: "Basalt".into() })?;
-        let usable = |b: &InstalledBuild| match self.pack_status_for(b, model) {
+        // the pack this model is started on is the pack its own pictures choice makes (a pack with the vision tower is another
+        // pack), so the build that has one for this start is the one picked
+        let projector = crate::vision::resolve(model.first(), opts.mmproj.as_ref()).file;
+        let usable = |b: &InstalledBuild| match self.pack_status_for(b, model, projector.as_deref()) {
             Ok((dir, st)) if st.usable() => match (find_pack(&dir).and_then(|p| pack_format_version(&p)), build_format_version(b)) {
                 (Some(p), Some(r)) => p == r,
                 _ => false,
@@ -469,9 +544,9 @@ impl BasaltAdapter {
         }
     }
 
-    /// The conversion that makes the `.basalt` pack from the two GGUF shards (about 37 GB):
-    /// convert, verify the tensors against the GGUF, then check the four split tensors by hash.
-    pub fn pack_job(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Job> {
+    /// The conversion that makes the `.basalt` pack from the two GGUF shards (about 37 GB, plus the vision tower when
+    /// `projector` is given): convert, verify the tensors against the GGUF, then check the four split tensors by hash.
+    pub fn pack_job(&self, build: &InstalledBuild, model: &ModelFiles, projector: Option<&Path>) -> Result<Job> {
         // A file outside the verified set is converted as it is: a step that cannot be planned for it is left out
         // with a warning (see `pack_decisions`), and the engine decides at start whether it can run the pack.
         let (adapter, rq, mtp_plan, _) = pack_decisions(&build.build.version, model)?;
@@ -523,7 +598,9 @@ impl BasaltAdapter {
             native: None,
         };
         let mut convert_args: Vec<String> = vec![convert_py.clone(), "--gguf".into(), shard1.clone(), "--out".into(), pack.clone()];
-        convert_args.extend(prep_flags_for(&build.build.version));
+        // the pictures first: `--mmproj` takes the file right after it, or `--no-vision` leaves the tower out of the pack
+        convert_args.extend(vision_flags(projector));
+        convert_args.extend(text_only_flags(&build.build.version));
         convert_args.extend(["--name".to_string(), PACK_ALIAS.into(), "--workers".into(), "4".into()]);
         if mtp_on {
             // the drafter: the BF16 tensors of the layer Plinth wrote from the file, and the draft vocabulary of the Basalt source
@@ -533,7 +610,7 @@ impl BasaltAdapter {
         let src_total: u64 = rq.tensors.iter().map(|t| t.src_bytes).sum();
         // the verified file set has the measured pack size; any other file gets the upper bound of its own tensors
         let base = crate::write_estimate::basalt_pack_bytes(&self.library, model);
-        let pack_bytes = base.bytes + rq.side_bytes.saturating_sub(src_total) + if mtp_on { MTP_SECTIONS_BYTES } else { 0 };
+        let pack_bytes = base.bytes + rq.side_bytes.saturating_sub(src_total) + if mtp_on { MTP_SECTIONS_BYTES } else { 0 } + tower_bytes(projector);
         // The split check is given every part of the model and the verifier's printed report (the verify step leaves it next to its
         // marker, see `convert::output_of`), and the list of split tensors of the model's own parts as Plinth's reader sees them.
         let mut split_args: Vec<String> = vec!["{work}/steps/verify_split.py".into(), pack.clone()];
@@ -680,10 +757,18 @@ impl BasaltAdapter {
         Ok(Job {
             engine: EngineId::Basalt,
             kind: KIND,
-            inputs: self.pack_inputs_for(build, model)?,
+            inputs: self.pack_inputs_for(build, model, projector)?,
             steps,
             required: vec![PACK_NAME],
-            sources: qwen4::conversion_files(&self.library, model),
+            sources: {
+                // the model files, and the projector the tower is made of: `convert::verify_sources` compares each with the
+                // identity its role carries, so a projector replaced after the plan is a refusal, not a pack of other pictures
+                let mut sources = qwen4::conversion_files(&self.library, model);
+                if let Some(p) = projector {
+                    sources.push(("vision:projector".to_string(), p.to_path_buf(), None));
+                }
+                sources
+            },
             write_exact: base.exact,
             verify: Some(convert::VerifyRule { id: verify_rule_id(), body: vec!["convert"] }),
         })
@@ -694,27 +779,31 @@ impl BasaltAdapter {
     /// refuses the pack v0.6.2 made), so the identity names the build's own version and a pack made by another version is not
     /// this build's pack.
     pub fn pack_inputs(&self, build: &InstalledBuild) -> Result<Inputs> {
-        self.pack_inputs_with(build, &CodeDigests::current(), None)
+        self.pack_inputs_with(build, &CodeDigests::current(), None, None)
     }
 
     /// The same identity for one model: the verified file set keeps its published hashes and its exact step list, so
     /// packs in existing libraries stay valid; any other file is named by its own size and modification time and the
     /// steps are the ones this build's conversion actually applies to it.
-    pub fn pack_inputs_for(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Inputs> {
-        self.pack_inputs_with(build, &CodeDigests::current(), Some(model))
+    ///
+    /// `projector` is the vision projector the pack is converted with ([`crate::vision::resolve`] on the plan's own choice).
+    /// `None` is the text-only pack: every pack Plinth made before pictures went into the converter is one, and a pack converted
+    /// with the tower is found only through the identity that names it.
+    pub fn pack_inputs_for(&self, build: &InstalledBuild, model: &ModelFiles, projector: Option<&Path>) -> Result<Inputs> {
+        self.pack_inputs_with(build, &CodeDigests::current(), Some(model), projector)
     }
 
-    fn pack_inputs_with(&self, build: &InstalledBuild, code: &CodeDigests, model: Option<&ModelFiles>) -> Result<Inputs> {
+    fn pack_inputs_with(&self, build: &InstalledBuild, code: &CodeDigests, model: Option<&ModelFiles>, projector: Option<&Path>) -> Result<Inputs> {
         let shards = match model {
             Some(m) => qwen4::conversion_sources(&self.library, m),
             None => qwen4::gguf_sources(),
         };
-        self.pack_inputs_from(build, code, shards, model)
+        self.pack_inputs_from(build, code, shards, model, projector)
     }
 
     /// [`pack_inputs_with`] with the shard identities given. A model-less lookup asks once per accepted variant of the verified file
     /// set ([`qwen4::gguf_source_variants`]: shard 1 has two digests); everything else in the identity is the same.
-    fn pack_inputs_from(&self, build: &InstalledBuild, code: &CodeDigests, mut sources: Vec<SourceInput>, model: Option<&ModelFiles>) -> Result<Inputs> {
+    fn pack_inputs_from(&self, build: &InstalledBuild, code: &CodeDigests, mut sources: Vec<SourceInput>, model: Option<&ModelFiles>, projector: Option<&Path>) -> Result<Inputs> {
         let conv = build.components.get("converter_dir").ok_or_else(|| Error::Unsupported("The Basalt build records no converter folder.".into()))?;
         // the converter of v0.6.2 makes the pack that v0.7.0 refuses; a v0.7.0 build with it gets no conversion
         if !has_parallel_key(&build.build.version) && sha256_file(&conv.join("convert.py")).is_ok_and(|(s, _)| s == V062_CONVERT_PY_SHA256) {
@@ -761,7 +850,16 @@ impl BasaltAdapter {
         if mtp_on {
             sources.push(SourceInput::new("converter:plinth-mtp", plinth_core::hash::sha256_bytes(mtp::identity_text_with(&code.mtp).as_bytes())));
         }
-        Ok(Inputs { engine_id: "basalt".into(), engine_version: Self::pack_engine_version(build), format_version: 1, prep_flags: prep_flags_for(&build.build.version), sources })
+        // and the vision projector, by the content its tower is made of: a pack converted with a tower is another pack. A projector
+        // nobody has hashed yet gets a preview identity that finds nothing, so the plan says "to be converted" until
+        // `resolve_inputs` has read it once (the way the model files are named, see `qwen4::conversion_sources`).
+        if let Some(p) = projector {
+            sources.push(match model_digest::known(&self.library, p) {
+                Some(sha) => SourceInput::new("vision:projector", sha),
+                None => SourceInput::new(format!("{}projector", qwen4::UNHASHED), qwen4::file_identity(p)),
+            });
+        }
+        Ok(Inputs { engine_id: "basalt".into(), engine_version: Self::pack_engine_version(build), format_version: 1, prep_flags: prep_flags_for(&build.build.version, projector.is_some()), sources })
     }
 
     pub fn pack_status(&self, build: &InstalledBuild) -> Result<(PathBuf, Status)> {
@@ -769,7 +867,7 @@ impl BasaltAdapter {
         // build's pack: look for both, a usable one first.
         let mut best: Option<(PathBuf, Status)> = None;
         for shards in qwen4::gguf_source_variants() {
-            let inputs = self.pack_inputs_from(build, &CodeDigests::current(), shards, None)?;
+            let inputs = self.pack_inputs_from(build, &CodeDigests::current(), shards, None, None)?;
             let (dir, st) = derived::lookup(&self.library, EngineId::Basalt, KIND, &inputs)?;
             if st.usable() {
                 return Ok((dir, st));
@@ -783,9 +881,10 @@ impl BasaltAdapter {
     }
 
     /// The same for one model. The old rule that hid a pinned pack from a build that refuses its layer count is gone:
-    /// the pack is offered and the engine decides at start.
-    pub fn pack_status_for(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<(PathBuf, Status)> {
-        derived::lookup(&self.library, EngineId::Basalt, KIND, &self.pack_inputs_for(build, model)?)
+    /// the pack is offered and the engine decides at start. `projector` is the plan's own projector choice, as for
+    /// [`BasaltAdapter::pack_inputs_for`]: the pack with the vision tower and the text-only pack are two different packs.
+    pub fn pack_status_for(&self, build: &InstalledBuild, model: &ModelFiles, projector: Option<&Path>) -> Result<(PathBuf, Status)> {
+        derived::lookup(&self.library, EngineId::Basalt, KIND, &self.pack_inputs_for(build, model, projector)?)
     }
 
     /// Every stamped pack in the library and what its stamp says made it (version, settings, converter files). Packs whose
@@ -1044,13 +1143,20 @@ pub fn has_parallel_key(version: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) fn config_json(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: f64) -> String {
-    config_json_for(pack, alias, ctx, port, budget_gib, true)
+    config_json_for(pack, alias, ctx, port, budget_gib, true, false)
 }
 
-pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: f64, with_parallel: bool) -> String {
+/// The run config. `vision` puts `"vision": "dynamic"` in the model entry: the pack holds the vision tower (it was converted
+/// with the projector) and the engine encodes pictures itself, inside the engine, on the main card, with no sidecar program.
+/// Without it the key is left out, and Basalt's own default (`off`) applies: a pack converted without the tower has no pictures
+/// to read, and the engine would refuse an image request anyway.
+pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: f64, with_parallel: bool, vision: bool) -> String {
     let mut model = json!({ "model": pack.to_string_lossy(), "alias": alias, "gpu": "0", "kv": "fp16" });
     if with_parallel {
         model["parallel"] = json!(1);
+    }
+    if vision {
+        model["vision"] = json!("dynamic");
     }
     serde_json::to_string_pretty(&json!({
         "version": 2,
@@ -1216,6 +1322,12 @@ impl EngineAdapter for BasaltAdapter {
         ]
     }
 
+    /// Pictures reach Basalt through the converted pack's own `vision/mmproj` section (the projector is a converter input, see
+    /// [`BasaltAdapter::pack_inputs_for`]); the plan states what the pack does with them and what it costs.
+    fn supports_vision(&self) -> bool {
+        true
+    }
+
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
         // The native NVFP4 pack is a model of its own: only the model whose only file is that published `.basalt` pack is planned as
         // it is. A GGUF, whatever its name or architecture, is never replaced by it, and a `.basalt` that is not the published one is
@@ -1223,7 +1335,7 @@ impl EngineAdapter for BasaltAdapter {
         if native_pack::is_model(&self.library, model) {
             let pack = model.first().to_path_buf();
             let build = self.pick_build(opts)?;
-            let warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
+            let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
             let steps = vec![
                 format!(
                     "Run {} as it is (the published SHA-256 is checked; no conversion, and no GGUF file is read).",
@@ -1231,10 +1343,20 @@ impl EngineAdapter for BasaltAdapter {
                 ),
                 format!("Start Basalt {} with a generated basalt_config.json.", build.build.version),
             ];
+            // the published pack is used as it is: Plinth does not convert it, so it cannot put a tower in it, and Plinth says nothing
+            // about its `vision` key (the engine's own default, `off`, applies)
+            let mut plan_options = opts.clone();
+            if vision_on(opts) {
+                warnings.push(format!(
+                    "The published pack is used as it is: Plinth does not convert it, so the vision projector you chose is not used for it ({} has whatever pictures its publisher converted in).",
+                    native_pack::MODEL_NAME
+                ));
+            }
+            plan_options.mmproj = Some(MmprojChoice::Off);
             return Ok(PrepPlan {
                 engine: EngineId::Basalt,
                 model: model.clone(),
-                options: opts.clone(),
+                options: plan_options,
                 build,
                 steps,
                 extra_disk_bytes: 0,
@@ -1254,25 +1376,39 @@ impl EngineAdapter for BasaltAdapter {
             )));
         }
         qwen4::require_gguf("Basalt", model).map_err(|why| Error::Unsupported(why))?;
+        // the one projector pairing of this plan (the same the build is picked with): the sentence below, the pack's identity and
+        // the conversion are all built from it, and it is pinned in the plan's options so that a second resolution cannot pick
+        // another file
+        let pairing = crate::vision::resolve(model.first(), opts.mmproj.as_ref());
+        let projector = pairing.file.clone();
         let (build, other_build) = self.pick_build_for(opts, model)?;
         let input_identity = Some(qwen4::input_identity(&self.library, model));
         // A GGUF is always its own conversion on Basalt. The native pack is offered as a separate model on the prepare page and in
         // the notice (see `native_pack::offer`); it is never planned, prepared or started in place of this file.
         let (adapter, rq, mtp_plan, model_warnings) = pack_decisions(&build.build.version, model)?;
-        let (dir, st) = self.pack_status_for(&build, model)?;
+        let (dir, st) = self.pack_status_for(&build, model, projector.as_deref())?;
         let mut steps = vec!["Basalt reads the converted pack; the GGUF files are not needed while it runs.".to_string()];
         let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
         warnings.extend(model_warnings);
         warnings.extend(qwen4::content_warnings(&self.library, "Basalt", model));
         warnings.extend(other_build);
-        // The pack is converted without the vision tower (`--no-vision` in `prep_flags_for`), so a projector next to these GGUF files has
-        // nothing to go into yet. That is said plainly instead of dropped in silence; it is the pack that has no tower, not the engine
-        // that cannot read pictures (Basalt reads images from the pack's own section, once one is converted with it).
-        if crate::vision::resolve(model.first(), opts.mmproj.as_ref()).is_on() {
-            warnings.push(
-                "The Basalt pack is converted without the vision tower (--no-vision), so this model runs text only on Basalt: the vision projector next to it is not used by this pack."
-                    .into(),
-            );
+        // pictures: the tower is a *converter* input (the pack's own `vision/mmproj` section), so the plan says what the pack becomes
+        // and what it costs - after the steps that make it, the way the Strata plans end with their picture sentence.
+        // `--no-vision` is what every pack made before this was converted with, and an existing pack stays the pack it is:
+        // turning pictures on converts again.
+        warnings.extend(pairing.warnings.iter().cloned());
+        // a projector that is there but not used is said plainly instead of dropped in silence: the pack has no tower, the engine
+        // itself reads pictures fine from a pack that has one
+        if !pairing.is_on() {
+            if let Some(found) = crate::vision::sibling_mmproj(model.first()).or_else(|| match &opts.mmproj {
+                Some(MmprojChoice::File(p)) => Some(p.clone()),
+                _ => None,
+            }) {
+                warnings.push(format!(
+                    "The Basalt pack is converted without the vision tower (--no-vision), so this model runs text only on Basalt: the vision projector {} is not used by this pack.",
+                    found.file_name().map_or_else(|| found.display().to_string(), |n| n.to_string_lossy().into_owned())
+                ));
+            }
         }
         let mut extra = 0;
         let mut derived_plan = None;
@@ -1281,7 +1417,7 @@ impl EngineAdapter for BasaltAdapter {
         if st.usable() && !reverify {
             steps.push(format!("Use the converted pack in {} (stamp checked).", dir.display()));
         } else {
-            let d = convert::plan(&self.library, &self.pack_job(&build, model)?)?;
+            let d = convert::plan(&self.library, &self.pack_job(&build, model, projector.as_deref())?)?;
             steps.push(if reverify {
                 format!("The converted pack in {} was checked under an older rule. Plinth keeps it and runs the checks again over every part of the model (the pack is not converted again); it is used only when they pass.", dir.display())
             } else if requant_for_pinned(&build.build.version) {
@@ -1343,11 +1479,24 @@ impl EngineAdapter for BasaltAdapter {
             extra = d.needs_bytes;
             derived_plan = Some(d);
         }
+        steps.push(vision_sentence(&pairing));
         steps.push(format!("Start Basalt {} with a generated basalt_config.json.", build.build.version));
-        Ok(PrepPlan { engine: EngineId::Basalt, model: model.clone(), options: opts.clone(), build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
+        // the projector is an explicit choice from here on: prepare converts with the very file this plan showed, and a file that
+        // disappeared in between is a refusal, not a pack that quietly has no tower
+        let mut plan_options = opts.clone();
+        plan_options.mmproj = Some(match projector {
+            Some(file) => MmprojChoice::File(file),
+            None => MmprojChoice::Off,
+        });
+        Ok(PrepPlan { engine: EngineId::Basalt, model: model.clone(), options: plan_options, build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
     }
 
     fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {
+        // the projector is a converter input like the model files: its content is part of the pack's identity, so it is read once
+        // (900 MB at worst) before the plan is carried out. A plan made before that has a preview identity, which finds no pack.
+        if let Some(p) = checked_projector(&plan)? {
+            model_digest::ensure(&self.library, "the vision projector", &p, sink)?;
+        }
         qwen4::resolve_plan(&self.library, plan, |m, o| self.plan(m, o), sink)
     }
 
@@ -1367,11 +1516,12 @@ impl EngineAdapter for BasaltAdapter {
             }
             return native_prepared(plan, pack, &sha);
         }
-        let (dir, st) = self.pack_status_for(&plan.build, &plan.model)?;
+        let projector = checked_projector(plan)?;
+        let (dir, st) = self.pack_status_for(&plan.build, &plan.model, projector.as_deref())?;
         // a pack that is not there is converted; a pack that was checked under an older rule is kept and its checks run again. Either
         // way the pack is used only when the checks of the rule in force passed (`prepared_readonly` says so).
         if matches!(st, Status::Missing) || (st.usable() && !pack_verified(&dir)) {
-            convert::run_capped(&self.library, &self.pack_job(&plan.build, &plan.model)?, sink, plan.write_cap)?;
+            convert::run_capped(&self.library, &self.pack_job(&plan.build, &plan.model, projector.as_deref())?, sink, plan.write_cap)?;
         }
         self.prepared_readonly(plan)
     }
@@ -1390,7 +1540,7 @@ impl EngineAdapter for BasaltAdapter {
             }
             return native_prepared(plan, pack, native_pack::SHA256);
         }
-        let (dir, st) = self.pack_status_for(&plan.build, &plan.model)?;
+        let (dir, st) = self.pack_status_for(&plan.build, &plan.model, checked_projector(plan)?.as_deref())?;
         let fingerprint = match st {
             Status::Fresh { fingerprint } => fingerprint,
             Status::Missing => {
@@ -1474,7 +1624,7 @@ impl BasaltAdapter {
             env: BTreeMap::from([("PATH".to_string(), path)]),
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: alias.clone() },
-            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version)) }],
+            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version), vision_on(&prepared.options)) }],
         }
     }
 }
@@ -1519,10 +1669,27 @@ mod tests {
 
     #[test]
     fn the_converter_flags_follow_the_build_version() {
-        assert_eq!(prep_flags_for("v0.6.2"), ["--no-vision", "--no-draft", "--compat-bf16"]);
+        assert_eq!(prep_flags_for("v0.6.2", false), ["--no-vision", "--no-draft", "--compat-bf16"]);
         // the converter of v0.7.0 has no --no-draft (a drafter needs --mtp-source), so asking for it would be refused
-        assert_eq!(prep_flags_for("v0.7.0"), ["--no-vision", "--compat-bf16"]);
-        assert_eq!(prep_flags_for("v0.7.1"), ["--no-vision", "--compat-bf16"]);
+        assert_eq!(prep_flags_for("v0.7.0", false), ["--no-vision", "--compat-bf16"]);
+        assert_eq!(prep_flags_for("v0.7.1", false), ["--no-vision", "--compat-bf16"]);
+    }
+
+    #[test]
+    fn the_conversion_asks_for_the_vision_tower_only_when_there_is_a_projector() {
+        // the one flag that decides the pack's `vision/mmproj` section replaces `--no-vision` in place, so the stamp's difference
+        // from an existing pack is exactly that flag
+        assert_eq!(prep_flags_for("v0.6.2", true), ["--mmproj", "--no-draft", "--compat-bf16"]);
+        assert_eq!(prep_flags_for("v0.7.0", true), ["--mmproj", "--compat-bf16"]);
+        assert_eq!(prep_flags_for("v0.7.1", true), ["--mmproj", "--compat-bf16"]);
+        assert_ne!(prep_flags_for("v0.7.1", true), prep_flags_for("v0.7.1", false));
+        // the stamp records the flag, not the path: a projector that moved to another folder with the same bytes is the same pack
+        // (its content is a source of the identity, see `a_pack_converted_with_the_tower_is_another_pack`)
+        assert!(prep_flags_for("v0.7.1", true).iter().all(|f| !f.contains("mmproj-")));
+        // the converter itself gets the file, right after the flag (the next token would be read as its value otherwise)
+        let proj = Path::new(r"D:\p\mmproj-BF16.gguf");
+        assert_eq!(vision_flags(Some(proj)), ["--mmproj", r"D:\p\mmproj-BF16.gguf"]);
+        assert_eq!(vision_flags(None), ["--no-vision"]);
     }
 
     #[test]
@@ -1687,12 +1854,31 @@ Connection: close
     fn builds_from_v0_7_0_get_a_config_without_the_removed_parallel_key() {
         assert!(has_parallel_key("v0.6.2") && !has_parallel_key("v0.7.0") && !has_parallel_key("v0.7.1"));
         let pack = Path::new("D:/p.basalt");
-        let old: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, 20.0, true)).unwrap();
-        let new: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, 20.0, false)).unwrap();
+        let old: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, 20.0, true, false)).unwrap();
+        let new: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, 20.0, false, false)).unwrap();
         assert_eq!(old["models"][0]["parallel"], 1);
         assert!(new["models"][0].get("parallel").is_none());
         assert_eq!(new["version"], 2);
         assert_eq!(new["models"][0]["alias"], "m");
+    }
+
+    #[test]
+    fn the_config_asks_for_the_engines_own_encoder_only_when_the_pack_has_the_tower() {
+        let pack = Path::new(r"D:\p\m.basalt");
+        // the pack was converted with the projector: Basalt encodes pictures inside the engine, on the main card, and reads the
+        // tower from the pack's own section. `dynamic` needs no sidecar program and no second file in the config.
+        let on: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, 20.0, true, true)).unwrap();
+        assert_eq!(on["models"][0]["vision"], "dynamic");
+        assert!(on.get("vision").is_none() && on["engine"].get("vision").is_none() && on["server"].get("vision").is_none(), "{on}");
+        // a pack converted without the tower says nothing about pictures: Basalt's own default (`off`) applies
+        let off: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, 20.0, true, false)).unwrap();
+        assert!(off["models"][0].get("vision").is_none(), "{off}");
+        assert_eq!(off["models"][0]["kv"], "fp16");
+        // what the launch reads is the plan's pinned choice, never the folder again (a projector added after the plan does not
+        // turn a text-only pack into a picture-capable one)
+        assert!(!vision_on(&LaunchOptions::default()));
+        assert!(!vision_on(&LaunchOptions { mmproj: Some(MmprojChoice::Off), ..LaunchOptions::default() }));
+        assert!(vision_on(&LaunchOptions { mmproj: Some(MmprojChoice::File(PathBuf::from(r"D:\p\mmproj-F16.gguf"))), ..LaunchOptions::default() }));
     }
 
     /// A library with Basalt v0.6.2 and v0.7.0 (both write pack format 2) and a stamped pack made by v0.6.2, the shape of the real one.
@@ -1778,7 +1964,7 @@ Connection: close
         b.build.version = "v0.7.1".into();
         let digests = |requant: &str, mtp: &str, gguf: &str| CodeDigests { requant: requant.into(), mtp: mtp.into(), gguf: gguf.into() };
         // a pack made while the code digests were A, M and G
-        let made_with = ad.pack_inputs_with(&b, &digests("A", "M", "G"), None).unwrap();
+        let made_with = ad.pack_inputs_with(&b, &digests("A", "M", "G"), None, None).unwrap();
         let dir = derived::derived_dir(&lib, EngineId::Basalt, KIND, &made_with).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let pack = dir.join(PACK_NAME);
@@ -1787,7 +1973,7 @@ Connection: close
         head.extend_from_slice(&[0u8; 52]);
         std::fs::write(&pack, head).unwrap();
         plinth_core::fingerprint::write_stamp(&dir, &made_with, &[pack]).unwrap();
-        let fresh = |d: &CodeDigests| derived::lookup(&lib, EngineId::Basalt, KIND, &ad.pack_inputs_with(&b, d, None).unwrap()).unwrap().1.usable();
+        let fresh = |d: &CodeDigests| derived::lookup(&lib, EngineId::Basalt, KIND, &ad.pack_inputs_with(&b, d, None, None).unwrap()).unwrap().1.usable();
         assert!(fresh(&digests("A", "M", "G")), "the same code finds its pack");
         assert!(!fresh(&digests("B", "M", "G")), "a changed requantize step makes the pack stale");
         assert!(!fresh(&digests("A", "N", "G")), "a changed drafter step makes the pack stale");
@@ -1802,13 +1988,13 @@ Connection: close
         assert!(crate::gguf::identity_text_with(crate::gguf::code_digest()).contains(crate::gguf::code_digest()));
         // the GGUF reader is one source of the identity, named next to the two steps, and the running code is in it
         let source_of = |d: &CodeDigests| {
-            let inputs = ad.pack_inputs_with(&b, d, None).unwrap();
+            let inputs = ad.pack_inputs_with(&b, d, None, None).unwrap();
             let s = inputs.sources.iter().find(|s| s.role == "converter:plinth-gguf").unwrap_or_else(|| panic!("the GGUF reader is a source: {inputs:?}"));
             s.sha256.clone()
         };
         assert_eq!(source_of(&digests("A", "M", "G")), plinth_core::hash::sha256_bytes(crate::gguf::identity_text_with("G").as_bytes()));
         assert_ne!(source_of(&digests("A", "M", "G")), source_of(&digests("A", "M", "H")));
-        assert_eq!(ad.pack_inputs(&b).unwrap().fingerprint().unwrap(), ad.pack_inputs_with(&b, &CodeDigests::current(), None).unwrap().fingerprint().unwrap());
+        assert_eq!(ad.pack_inputs(&b).unwrap().fingerprint().unwrap(), ad.pack_inputs_with(&b, &CodeDigests::current(), None, None).unwrap().fingerprint().unwrap());
         // the digest of source text ignores line endings and the tests that follow the code
         assert_eq!(source_digest("a
 b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
@@ -1861,16 +2047,16 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         let b = build_of(&ad, "v0.7.0");
         let s = crate::qwen4_tests::pinned_size_sets(t.path(), &lib);
         // a pack stamped for the verified set (the published hashes, shown by the download record)
-        let iv = ad.pack_inputs_for(&b, &s.verified).unwrap();
+        let iv = ad.pack_inputs_for(&b, &s.verified, None).unwrap();
         assert_eq!(iv.fingerprint().unwrap(), ad.pack_inputs(&b).unwrap().fingerprint().unwrap(), "stamps written before this stay valid");
-        let (dir_v, _) = ad.pack_status_for(&b, &s.verified).unwrap();
+        let (dir_v, _) = ad.pack_status_for(&b, &s.verified, None).unwrap();
         std::fs::create_dir_all(&dir_v).unwrap();
         std::fs::write(dir_v.join(PACK_NAME), b"pack").unwrap();
         plinth_core::fingerprint::write_stamp(&dir_v, &iv, &[PathBuf::from(PACK_NAME)]).unwrap();
-        assert!(ad.pack_status_for(&b, &s.verified).unwrap().1.usable());
+        assert!(ad.pack_status_for(&b, &s.verified, None).unwrap().1.usable());
         // another file of the same sizes, and one nobody has hashed: neither finds that pack
         for (name, m) in [("another content", &s.other), ("content not looked at", &s.unhashed)] {
-            let (dir, st) = ad.pack_status_for(&b, m).unwrap();
+            let (dir, st) = ad.pack_status_for(&b, m, None).unwrap();
             assert!(!st.usable(), "Basalt reused the pack of the verified set for {name}");
             assert_ne!(dir, dir_v, "{name}");
         }
@@ -2088,7 +2274,7 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         let second = part("m-2.gguf", &["blk.5.ssm_beta_alpha.weight", "blk.6.hc_ffn_down_inject.weight", "blk.6.attn_k.weight"]);
         let mut m = ModelFiles::from_gguf(&first).unwrap();
         m.shards.push(second.clone());
-        let job = ad.pack_job(&b71, &m).unwrap();
+        let job = ad.pack_job(&b71, &m, None).unwrap();
         let split = job.steps.iter().find(|s| s.name == "split-check").unwrap();
         let verify = job.steps.iter().find(|s| s.name == "verify").unwrap();
         // every part is an argument of the script, not only the first
@@ -2113,7 +2299,7 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         b71.build.version = "v0.7.1".into();
         b71.components.insert("python".into(), t.path().join("python.exe"));
         let m = fake_pinned_gguf_with(t.path(), true);
-        let job = ad.pack_job(&b71, &m).unwrap();
+        let job = ad.pack_job(&b71, &m, None).unwrap();
         let names: Vec<&str> = job.steps.iter().map(|s| s.name).collect();
         assert_eq!(names, ["requant", "mtp", "convert", "verify", "split-check", "mtp-clean", "requant-clean"]);
         // the heavy steps run in the helper process (inside the job), only the file cleanups stay in this one
@@ -2148,7 +2334,7 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         let plain = fake_pinned_gguf(t.path());
         let w = pack_decisions(&b71.build.version, &plain).unwrap().3.join(" ");
         assert!(w.contains("cannot make the MTP drafter") && w.contains("blk.40"), "{w}");
-        let jp = ad.pack_job(&b71, &plain).unwrap();
+        let jp = ad.pack_job(&b71, &plain, None).unwrap();
         assert!(!jp.steps.iter().any(|s| s.name == "mtp"), "{:?}", jp.steps.iter().map(|s| s.name).collect::<Vec<_>>());
     }
 
@@ -2212,7 +2398,7 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         old.components.insert("python".into(), python.clone());
         new.components.insert("python".into(), python);
         let m41 = fake_pinned_gguf(t.path());
-        let job = ad.pack_job(&new, &m41).unwrap();
+        let job = ad.pack_job(&new, &m41, None).unwrap();
         let env = |name: &str| job.steps.iter().find(|s| s.name == name).unwrap().env.clone();
         let script = |name: &str| job.steps.iter().find(|s| s.name == name).unwrap().script.map(|(n, _)| n);
         for step in ["convert", "verify"] {
@@ -2240,7 +2426,7 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         // the adapter is part of the identity
         assert!(job.inputs.sources.iter().any(|s| s.role == "converter:plinth-trunk-adapter.py"));
         // v0.6.2 makes its pack as before: no adapter, no extra source
-        let job62 = ad.pack_job(&old, &m41).unwrap();
+        let job62 = ad.pack_job(&old, &m41, None).unwrap();
         assert!(job62.steps.iter().all(|s| !s.env.iter().any(|(k, _)| k == "PLINTH_TRUNK_ADAPTER" || k == "PYTHONPATH" || k == "PLINTH_REQUIRE_WHOLE_GROUPS" || k == "PLINTH_REQUANT_MAP" || k == "PLINTH_COVERED_Q6K_PAIRS")));
         assert_eq!(job62.steps.iter().map(|s| s.name).collect::<Vec<_>>(), ["convert", "verify", "split-check"]);
         assert!(!job62.inputs.sources.iter().any(|s| s.role == "converter:plinth-requant"));
@@ -2249,12 +2435,12 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         // a file with the pinned layers but other expert types gets its own identity, not the pinned one
         let mut m41_other = fake_qwen4exp_gguf(t.path(), 41, Some(4), Some(1), "qwen4exp");
         m41_other.shards.push(m41_other.shards[0].clone());
-        let other_job = ad.pack_job(&new, &m41_other).expect("a file outside the verified set is converted as it is");
+        let other_job = ad.pack_job(&new, &m41_other, None).expect("a file outside the verified set is converted as it is");
         assert_ne!(other_job.inputs.fingerprint().unwrap(), job.inputs.fingerprint().unwrap());
         // a file with another layer count likewise
         let mut m40 = fake_qwen4exp_gguf(t.path(), 40, Some(4), Some(0), "qwen4exp");
         m40.shards.push(m40.shards[0].clone());
-        let job40 = ad.pack_job(&new, &m40).expect("the layer count is a warning, not a refusal");
+        let job40 = ad.pack_job(&new, &m40, None).expect("the layer count is a warning, not a refusal");
         assert_ne!(job40.inputs.fingerprint().unwrap(), job.inputs.fingerprint().unwrap());
     }
 
@@ -2269,7 +2455,7 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert!(w.contains("42 layers") && w.contains("the engine decides at start"), "{w}");
         // the job is still offered (this fake library has no Python, so it may stop at that instead)
         for b in [&old, &new] {
-            if let Err(e) = ad.pack_job(b, &m42) {
+            if let Err(e) = ad.pack_job(b, &m42, None) {
                 assert_ne!(plinth_core::msg::HasCode::coded(&e).code, plinth_core::msg::Code::BasaltLayersNotGroups, "{e}");
             }
         }
@@ -2320,7 +2506,7 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert!(ad.pack_status(&b).unwrap().1.usable(), "the pack of the current digest is found");
         std::fs::remove_dir_all(&canonical).unwrap();
         // a pack made from shard 1 before the 2026-12-07 MTP re-upload has its own identity; it is this build's pack too
-        let old_inputs = ad.pack_inputs_from(&b, &CodeDigests::current(), qwen4::gguf_source_variants()[1].clone(), None).unwrap();
+        let old_inputs = ad.pack_inputs_from(&b, &CodeDigests::current(), qwen4::gguf_source_variants()[1].clone(), None, None).unwrap();
         let dir = derived::derived_dir(&lib, EngineId::Basalt, KIND, &old_inputs).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let pack = dir.join(PACK_NAME);
@@ -2384,7 +2570,7 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         let mut b = build_of(&ad, "v0.7.0");
         b.components.insert("python".into(), t.path().join("python.exe"));
         let s = crate::qwen4_tests::pinned_size_sets(t.path(), &lib);
-        let job = ad.pack_job(&b, &s.verified).unwrap();
+        let job = ad.pack_job(&b, &s.verified, None).unwrap();
         let rule = job.verify.as_ref().expect("the pack job carries the rule its checks are accepted by");
         assert_eq!(rule.id, verify_rule_id());
         assert_eq!(rule.body, ["convert"], "the conversion is the body that an older pack keeps; every checking step runs again");
@@ -2407,13 +2593,13 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         std::fs::write(&ej, v.to_string()).unwrap();
         let b = build_of(&ad, "v0.7.0");
         let s = crate::qwen4_tests::pinned_size_sets(t.path(), &lib);
-        let iv = ad.pack_inputs_for(&b, &s.verified).unwrap();
-        let (dir, _) = ad.pack_status_for(&b, &s.verified).unwrap();
+        let iv = ad.pack_inputs_for(&b, &s.verified, None).unwrap();
+        let (dir, _) = ad.pack_status_for(&b, &s.verified, None).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(PACK_NAME), b"pack").unwrap();
         // a stamp from before the rule existed
         plinth_core::fingerprint::write_stamp(&dir, &iv, &[PathBuf::from(PACK_NAME)]).unwrap();
-        assert!(ad.pack_status_for(&b, &s.verified).unwrap().1.usable() && !pack_verified(&dir));
+        assert!(ad.pack_status_for(&b, &s.verified, None).unwrap().1.usable() && !pack_verified(&dir));
         let opts = LaunchOptions { build: Some(b.build.clone()), ..LaunchOptions::default() };
         let mut m = s.verified.clone();
         m.facts.architecture = Some("qwen4exp".into());
@@ -2434,5 +2620,122 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         plinth_core::fingerprint::write_stamp_with(&dir, &iv, &[PathBuf::from(PACK_NAME)], std::collections::BTreeMap::from([(convert::VERIFY_RULE_KEY.to_string(), "basalt-verify-1+000000000000".to_string())])).unwrap();
         assert!(!pack_verified(&dir));
         assert!(ad.plan(&m, &opts).unwrap().derived.is_some());
+    }
+
+    /// A projector file the pairing accepts (a GGUF whose header reads): a `clip` architecture, and `bytes` long (the file is
+    /// extended with zeros, which no reader of the header looks at).
+    fn projector_file(dir: &Path, name: &str, bytes: u64) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, crate::gguf::testutil::Builder::new().str("general.architecture", "clip").tensor("t").build()).unwrap();
+        if bytes > 0 {
+            std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(bytes).unwrap();
+        }
+        p
+    }
+
+    #[test]
+    fn a_pack_converted_with_the_tower_is_another_pack() {
+        let t = tempfile::tempdir().unwrap();
+        let (lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let b = build_of(&ad, "v0.7.0");
+        let s = crate::qwen4_tests::pinned_size_sets(t.path(), &lib);
+        let models = t.path().join("models");
+        let proj = projector_file(&models, "mmproj-BF16.gguf", 0);
+        let role = |i: &Inputs| i.sources.last().unwrap().role.clone();
+        // the text-only pack is the pack every existing library has: its identity is what it always was
+        let plain = ad.pack_inputs_for(&b, &s.verified, None).unwrap();
+        assert_eq!(plain.prep_flags, ["--no-vision", "--compat-bf16"]);
+        assert!(plain.sources.iter().all(|s| !s.role.contains("projector")), "a text-only pack names no projector: {:?}", plain.sources);
+        // the projector is a converter input named by its content. Nobody has hashed it yet: a preview identity finds no pack, so the
+        // plan says "to be converted" until `resolve_inputs` has read it once (the way an unhashed model file is named)
+        let unhashed = ad.pack_inputs_for(&b, &s.verified, Some(&proj)).unwrap();
+        assert_eq!(unhashed.prep_flags, ["--mmproj", "--compat-bf16"]);
+        assert_eq!(role(&unhashed), "unhashed:projector");
+        assert_eq!(ad.pack_status_for(&b, &s.verified, Some(&proj)).unwrap().1, Status::Missing);
+        model_digest::ensure(&lib, "the vision projector", &proj, &crate::adapter::NoProgress).unwrap();
+        let vision = ad.pack_inputs_for(&b, &s.verified, Some(&proj)).unwrap();
+        assert_eq!(role(&vision), "vision:projector");
+        assert_eq!(vision.sources.last().unwrap().sha256, model_digest::known(&lib, &proj).unwrap());
+        // a pack made with a tower is a different pack: another identity, another folder, another prep flag
+        assert_ne!(vision.fingerprint().unwrap(), plain.fingerprint().unwrap());
+        let (d_plain, _) = ad.pack_status_for(&b, &s.verified, None).unwrap();
+        let (d_vision, _) = ad.pack_status_for(&b, &s.verified, Some(&proj)).unwrap();
+        assert_ne!(d_plain, d_vision);
+        // the same bytes in another folder are the same pack (the path is nowhere in the identity)
+        let moved = projector_file(&t.path().join("elsewhere"), "mmproj-BF16.gguf", 0);
+        model_digest::record(&lib, &moved, &model_digest::known(&lib, &proj).unwrap(), model_digest::Origin::Import).unwrap();
+        assert_eq!(ad.pack_inputs_for(&b, &s.verified, Some(&moved)).unwrap().fingerprint().unwrap(), vision.fingerprint().unwrap());
+        // a pack stamped for the vision identity is found by it, and the text-only identity does not find it
+        std::fs::create_dir_all(&d_vision).unwrap();
+        std::fs::write(d_vision.join(PACK_NAME), b"pack").unwrap();
+        plinth_core::fingerprint::write_stamp(&d_vision, &vision, &[PathBuf::from(PACK_NAME)]).unwrap();
+        assert!(ad.pack_status_for(&b, &s.verified, Some(&proj)).unwrap().1.usable());
+        assert!(!ad.pack_status_for(&b, &s.verified, None).unwrap().1.usable());
+    }
+
+    #[test]
+    fn the_conversion_puts_the_tower_in_the_pack_and_only_then() {
+        let t = tempfile::tempdir().unwrap();
+        let (lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let mut b = build_of(&ad, "v0.7.0");
+        b.components.insert("python".into(), t.path().join("python.exe"));
+        let s = crate::qwen4_tests::pinned_size_sets(t.path(), &lib);
+        let proj = projector_file(&t.path().join("models"), "mmproj-BF16.gguf", 902_800_000);
+        let convert_args = |job: &Job| job.steps.iter().find(|s| s.name == "convert").unwrap().args.clone();
+        let est = |job: &Job| job.steps.iter().find(|s| s.name == "convert").unwrap().est_bytes;
+        let plain = ad.pack_job(&b, &s.verified, None).unwrap();
+        let with = ad.pack_job(&b, &s.verified, Some(&proj)).unwrap();
+        // the file is given to convert.py right after the flag, and `--no-vision` is not there at all
+        let args = convert_args(&with);
+        let i = args.iter().position(|a| a == "--mmproj").unwrap_or_else(|| panic!("the converter is given the projector: {args:?}"));
+        assert_eq!(args[i + 1], proj.to_string_lossy());
+        assert!(!args.iter().any(|a| a == "--no-vision"), "{args:?}");
+        // its content is a source the checks compare, and it is in the pack's identity
+        assert!(with.sources.iter().any(|(role, p, pin)| role == "vision:projector" && p == &proj && pin.is_none()), "{:?}", with.sources);
+        assert!(with.inputs.sources.iter().any(|s| s.role.ends_with("projector")), "{:?}", with.inputs);
+        // the pack gets about the projector's size bigger (the tower is stored as the clip GGUF the projector is)
+        assert_eq!(est(&with), est(&plain) + 902_800_000);
+        // without a projector the converter is told to leave the tower out, and the job names no projector
+        let args = convert_args(&plain);
+        assert!(args.iter().any(|a| a == "--no-vision") && !args.iter().any(|a| a == "--mmproj"), "{args:?}");
+        assert!(!plain.sources.iter().any(|(role, _, _)| role == "vision:projector"));
+        assert!(plain.inputs.sources.iter().all(|s| !s.role.contains("projector")));
+    }
+
+    #[test]
+    fn the_plan_says_what_the_pack_does_with_pictures_and_what_it_costs() {
+        let t = tempfile::tempdir().unwrap();
+        let (lib, ad) = library_with_a_pack_made_by_v0_6_2(t.path());
+        let models = t.path().join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let m = fake_pinned_gguf(&models);
+        // the files are read once, as the plan page does before it shows the approval
+        qwen4::resolve_content(&lib, &m, &crate::adapter::NoProgress).unwrap();
+        let opts = LaunchOptions::default();
+        // nothing next to the model: the pack is converted without the tower, and the sentence says which flag did that
+        let plan = ad.plan(&m, &opts).unwrap();
+        let line = plan.steps.iter().find(|s| s.contains("Images are off")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(line.contains("no vision projector") && line.contains("converted without the vision tower") && line.contains("--no-vision"), "{line}");
+        assert_eq!(plan.options.mmproj, Some(MmprojChoice::Off), "the plan pins \"no pictures\" as a decision");
+        // a projector that is there and not used is said plainly instead of dropped in silence
+        let proj = projector_file(&models, "mmproj-BF16.gguf", 902_800_000);
+        let off = LaunchOptions { mmproj: Some(MmprojChoice::Off), ..opts.clone() };
+        let plan = ad.plan(&m, &off).unwrap();
+        assert!(plan.steps.iter().any(|s| s.contains("you turned them off")), "{:?}", plan.steps);
+        let w = plan.warnings.iter().find(|w| w.contains("converted without the vision tower")).unwrap_or_else(|| panic!("{:?}", plan.warnings));
+        assert!(w.contains("mmproj-BF16.gguf") && w.contains("text only on Basalt"), "{w}");
+        // with it: converted with the tower, the engine reads it from the pack (`dynamic`, no sidecar), the pack grows by the
+        // projector's size, and an existing pack has to be converted again
+        let plan = ad.plan(&m, &opts).unwrap();
+        let line = plan.steps.iter().find(|s| s.contains("Images are on")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(line.contains("mmproj-BF16.gguf") && line.contains("0.9 GB") && line.contains("dynamic") && line.contains("converted again"), "{line}");
+        assert!(!line.contains("sidecar") && line.contains("no separate program"), "{line}");
+        assert_eq!(plan.options.mmproj, Some(MmprojChoice::File(proj.clone())), "the plan pins the file it showed");
+        assert!(plan.warnings.iter().all(|w| !w.contains("converted without the vision tower")), "{:?}", plan.warnings);
+        // a plan pins one file, and prepare refuses a start whose projector is gone instead of converting a text-only pack
+        std::fs::remove_file(&proj).unwrap();
+        let e = ad.prepare(&plan, &crate::adapter::NoProgress).unwrap_err().to_string();
+        assert!(e.contains("mmproj-BF16.gguf") && e.contains("plan again") && e.contains("Nothing was converted"), "{e}");
     }
 }
