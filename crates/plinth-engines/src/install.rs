@@ -22,6 +22,7 @@ use crate::assets::{self, Asset};
 use crate::download::{DownloadRequest, Downloader};
 use crate::engine_build::{self, BuildMeta};
 use crate::error::{Error, IoContext, Result};
+use crate::hardware::HardwareFacts;
 use crate::extract;
 use crate::library::{utc_iso, Library};
 use crate::types::*;
@@ -169,10 +170,27 @@ pub struct InstallPlan {
 }
 
 impl InstallPlan {
+    /// The bytes a download would add. An engine's packages are alternatives — one per card family, and a PC installs
+    /// exactly one — so only the first of them is counted; adding them all would report 2.5 GB for a 181 MB download.
     pub fn download_bytes(&self) -> u64 {
-        self.items.iter().filter(|i| !i.present).flat_map(|i| i.assets.iter()).map(|a| a.size).sum()
+        let mut counted_engine = false;
+        self.items
+            .iter()
+            .filter(|i| !i.present)
+            .filter(|i| {
+                if i.name != "engine" {
+                    return true;
+                }
+                let first = !counted_engine;
+                counted_engine = true;
+                first
+            })
+            .flat_map(|i| i.assets.iter())
+            .map(|a| a.size)
+            .sum()
     }
 
+    /// Every file of every item that is not there yet (the checks a `--dry-run` or an update makes).
     pub fn all_assets(&self) -> Vec<Asset> {
         self.items.iter().flat_map(|i| i.assets.iter().copied()).collect()
     }
@@ -187,35 +205,82 @@ pub const BASALT_EXE_NOTE: &str = "Basalt itself comes from the official release
 pub fn plan_install(lib: &Library, engine: EngineId) -> Result<InstallPlan> {
     let comp = |c: Component| PlanItem { name: c.short().into(), label: c.label().into(), assets: c.assets(), present: component_ready(lib, c) };
     let built = !engine_build::installed_builds(lib, engine).is_empty();
-    let (items, note) = match engine {
+    // One engine item per Windows package. A PC installs the one its card needs (`Gate::package`), and the first is the
+    // one `download_bytes` counts; the rest are listed so a person can see what exists for another card.
+    let packages = |list: &[assets::Package]| -> Vec<PlanItem> {
+        list.iter()
+            .map(|p| PlanItem {
+                name: "engine".into(),
+                label: format!("{} engine, {} package ({})", engine.label(), p.backend.label(), p.asset.name),
+                assets: vec![p.asset],
+                present: built,
+            })
+            .collect()
+    };
+    let (mut items, note) = match engine {
         EngineId::Strata => (
-            vec![
-                comp(Component::StrataControl),
-                PlanItem { name: "engine".into(), label: "Strata engine for NVIDIA CUDA 13 (strata-q4-lite.exe, strata.exe)".into(), assets: vec![assets::STRATA_ENGINE_CUDA13], present: built },
-            ],
-            Some("The CUDA 12 build of Strata is pinned but not offered: the adapter is verified with CUDA 13 only.".to_string()),
+            vec![comp(Component::StrataControl)],
+            Some(
+                "Strata ships one engine package per card family: CUDA 13 for Turing and newer, CUDA 12 for Pascal and Volta (and any card on a \
+                 driver older than 580), HIP for RDNA 2, 3 and 4, and SYCL for Intel Arc. Plinth installs the one this PC's card needs."
+                    .to_string(),
+            ),
         ),
-        EngineId::Polystrata => (
-            vec![
-                comp(Component::StrataControl),
-                comp(Component::PolyControl),
-                comp(Component::PolyCuda),
-                PlanItem { name: "engine".into(), label: "PolyStrata engine (strata-poly.exe)".into(), assets: vec![assets::POLY_ENGINE], present: built },
-            ],
-            None,
-        ),
+        EngineId::Polystrata => (vec![comp(Component::StrataControl), comp(Component::PolyControl)], None),
         EngineId::Basalt => (
-            vec![
-                comp(Component::StrataControl),
-                comp(Component::BasaltConverter071),
-                comp(Component::BasaltCuda),
-                PlanItem { name: "engine".into(), label: "Basalt engine v0.7.1 (basalt.exe, serve, tools)".into(), assets: vec![assets::BASALT_RELEASE], present: built },
-            ],
+            vec![comp(Component::StrataControl), comp(Component::BasaltConverter071), comp(Component::BasaltCuda)],
             Some(BASALT_EXE_NOTE.to_string()),
         ),
         EngineId::LlamaCpp => return Err(Error::Unsupported("llama.cpp is installed by its own adapter (`plinth engine install --engine llama_cpp`).".into())),
     };
+    let extra = match engine {
+        EngineId::Strata => packages(assets::STRATA_PACKAGES),
+        EngineId::Polystrata => {
+            // The CUDA package needs NVIDIA's three runtime DLLs next to the executable; a HIP package carries its own
+            // ROCm runtime and fetches nothing.
+            let mut v = vec![comp(Component::PolyCuda)];
+            v.extend(packages(assets::POLY_PACKAGES));
+            v
+        }
+        _ => packages(&[assets::Package { backend: Backend::Cuda13, version: assets::BASALT_RELEASE_VERSION, asset: assets::BASALT_RELEASE }]),
+    };
+    items.extend(extra);
+    // The package for this PC is the one to run; the others are alternatives. A caller that has the hardware facts asks
+    // [`plan_install_for`] and gets only that one.
     Ok(InstallPlan { engine, items, note })
+}
+
+/// [`plan_install`] narrowed to the package this PC's card needs, when the engine has one.
+///
+/// Used by the screens and the CLI, which know the hardware: an Intel Arc PC is told about the SYCL package alone, and
+/// a card with no package at all gets the reasons from the adapter's probe instead of a plan.
+pub fn plan_install_for(lib: &Library, engine: EngineId, hw: &HardwareFacts) -> Result<InstallPlan> {
+    let mut plan = plan_install(lib, engine)?;
+    let wanted = match engine {
+        EngineId::Strata | EngineId::Polystrata => crate::hwclass::needed(hw).backend(),
+        _ => None,
+    };
+    if let Some(b) = wanted {
+        let mut kept_first = false;
+        plan.items.retain(|i| {
+            if i.name != "engine" {
+                return true;
+            }
+            // The engine items carry exactly one asset each; keep the one whose backend the card needs.
+            let want = match engine {
+                EngineId::Strata => assets::strata_package(b),
+                EngineId::Polystrata => assets::poly_package(b),
+                _ => None,
+            };
+            let is_wanted = want.is_some_and(|p| i.assets.iter().any(|a| a.name == p.asset.name));
+            if is_wanted && !kept_first {
+                kept_first = true;
+                return true;
+            }
+            false
+        });
+    }
+    Ok(plan)
 }
 
 /// Everything an installer needs.
@@ -491,14 +556,19 @@ fn install_engine_files(
     r
 }
 
-/// Installs Strata: control bundle (Python, server, tools) plus the CUDA 13 engine folder.
-pub fn install_strata(ctx: &Ctx<'_>) -> Result<InstalledBuild> {
+/// Installs Strata: control bundle (Python, server, tools) plus the engine folder for one card family.
+///
+/// `backend` picks the pinned package ([`assets::strata_package`]); the adapter refuses a variant its gate does not
+/// offer, so only a package that can run on this PC reaches here.
+pub fn install_strata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild> {
+    let pkg = assets::strata_package(backend)
+        .ok_or_else(|| Error::Unsupported(format!("Strata ships no Windows {} package.", backend.label())))?;
     let ctl = install_component(ctx, Component::StrataControl)?;
     install_engine_files(
         ctx,
         EngineId::Strata,
-        &assets::STRATA_ENGINE_CUDA13,
-        pinned_upstream(crate::update::STRATA_REPO, &[assets::STRATA_ENGINE_CUDA13, assets::STRATA_CONTROL, assets::STRATA_MAKE_PROFILE]),
+        &pkg.asset,
+        pinned_upstream(crate::update::STRATA_REPO, &[pkg.asset, assets::STRATA_CONTROL, assets::STRATA_MAKE_PROFILE]),
         &|archive, staging| extract::extract_tar_gz(archive, staging, "unpack strata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ()),
         &|staging| {
             let info = crate::strata::detect_engine(staging).ok_or_else(|| {
@@ -506,7 +576,7 @@ pub fn install_strata(ctx: &Ctx<'_>) -> Result<InstalledBuild> {
             })?;
             let rel = |p: &Path| rel_to_lib(ctx.lib, p);
             let meta = BuildMeta {
-                build: BuildRef { engine: EngineId::Strata, version: info.version, backend: Backend::Cuda13 },
+                build: BuildRef { engine: EngineId::Strata, version: info.version, backend },
                 commit: info.commit,
                 server_exe_rel: PathBuf::from("strata-q4-lite.exe"),
                 linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
@@ -524,29 +594,39 @@ pub fn install_strata(ctx: &Ctx<'_>) -> Result<InstalledBuild> {
     )
 }
 
-/// Installs PolyStrata: Python and tools from the Strata bundle, the PolyStrata control source,
-/// CUDA 13.0 DLLs (hardlinked next to the executable) and the engine zip.
-pub fn install_polystrata(ctx: &Ctx<'_>) -> Result<InstalledBuild> {
+/// Installs PolyStrata: Python and tools from the Strata bundle, the PolyStrata control source, and the engine package
+/// for one card family.
+///
+/// The CUDA package needs NVIDIA's CUDA 13 DLLs hardlinked next to `strata-poly.exe`; a HIP package carries its own
+/// ROCm runtime in `rocm/` (named by its `BUILD.json` `lib_dirs`) and fetches nothing from NVIDIA.
+pub fn install_polystrata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild> {
+    let pkg = assets::poly_package(backend)
+        .ok_or_else(|| Error::Unsupported(format!("PolyStrata ships no Windows {} package.", backend.label())))?;
     let ctl = install_component(ctx, Component::StrataControl)?;
     install_component(ctx, Component::PolyControl)?;
-    let cuda = install_component(ctx, Component::PolyCuda)?;
+    let cuda = backend.is_cuda().then(|| install_component(ctx, Component::PolyCuda)).transpose()?;
     let control = poly_control_dir(ctx.lib).ok_or_else(|| Error::Unsupported("The PolyStrata control source is not usable.".into()))?;
     install_engine_files(
         ctx,
         EngineId::Polystrata,
-        &assets::POLY_ENGINE,
-        pinned_upstream(crate::update::POLYSTRATA_REPO, &[assets::POLY_ENGINE]),
+        &pkg.asset,
+        pinned_upstream(crate::update::POLYSTRATA_REPO, &[pkg.asset]),
         &|archive, staging| extract::extract_zip(archive, staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ()),
         &|staging| {
-            for d in ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"] {
-                link_or_copy(&cuda.join(d), &staging.join(d))?;
+            if let Some(cuda) = &cuda {
+                for d in crate::polystrata::CUDA_DLLS {
+                    link_or_copy(&cuda.join(d), &staging.join(d))?;
+                }
             }
-            let info = crate::polystrata::detect_engine(staging).ok_or_else(|| {
-                Error::Unsupported("The downloaded PolyStrata engine is not the verified build (size, SHA-256 of strata-poly.exe or BUILD.json differ); it was not installed.".into())
+            let info = crate::polystrata::detect_engine(staging, backend).ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "The downloaded PolyStrata {} engine is not the pinned build (strata-poly.exe size or SHA-256, BUILD.json, or the runtime files differ); it was not installed.",
+                    backend.label()
+                ))
             })?;
             let rel = |p: &Path| rel_to_lib(ctx.lib, p);
             let meta = BuildMeta {
-                build: BuildRef { engine: EngineId::Polystrata, version: info.version, backend: Backend::Cuda13 },
+                build: BuildRef { engine: EngineId::Polystrata, version: info.version, backend },
                 commit: info.src,
                 server_exe_rel: PathBuf::from("strata-poly.exe"),
                 linked_components: vec![],
@@ -633,11 +713,24 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path());
         let s = plan_install(&lib, EngineId::Strata).unwrap();
-        assert_eq!(s.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["strata-control", "engine"]);
+        assert_eq!(s.items[0].name, "strata-control");
         assert!(s.items.iter().all(|i| !i.present));
-        assert_eq!(s.download_bytes(), 63_424_306 + 6_610 + 590_268_886);
+        // one engine item per Windows package, and only the first (the CUDA 13 build) is counted in the download figure:
+        // a PC installs exactly one of them.
+        let engines: Vec<&Asset> = s.items.iter().filter(|i| i.name == "engine").flat_map(|i| i.assets.iter()).collect();
+        assert_eq!(engines.len(), assets::STRATA_PACKAGES.len(), "every variant is offered");
+        assert_eq!(s.download_bytes(), 63_424_306 + 6_610 + assets::STRATA_ENGINE_CUDA13.size);
+        // the plan for a card asks only about that card's package
+        let rdna3 = HardwareFacts {
+            gpus: vec![crate::GpuFacts { name: "AMD Radeon RX 7900 XTX".into(), vendor: crate::GpuVendor::Amd, vram_total_mib: 24_576, vram_free_mib: None, compute_capability: None, driver_version: None }],
+            ram_total_bytes: 64 << 30,
+            ram_free_bytes: None,
+        };
+        let narrow = plan_install_for(&lib, EngineId::Strata, &rdna3).unwrap();
+        let chosen: Vec<&Asset> = narrow.items.iter().filter(|i| i.name == "engine").flat_map(|i| i.assets.iter()).collect();
+        assert_eq!(chosen, vec![&assets::STRATA_ENGINE_HIP_RDNA3]);
         let p = plan_install(&lib, EngineId::Polystrata).unwrap();
-        assert_eq!(p.items.len(), 4);
+        assert_eq!(p.items.iter().filter(|i| i.name == "engine").flat_map(|i| i.assets.iter()).count(), assets::POLY_PACKAGES.len());
         assert!(p.note.is_none());
         let b = plan_install(&lib, EngineId::Basalt).unwrap();
         assert!(b.note.unwrap().contains("official release v0.7.1"));

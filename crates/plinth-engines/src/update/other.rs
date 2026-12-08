@@ -192,9 +192,9 @@ fn name_of(url: &str) -> String {
 
 fn other_gpus_note(engine: EngineId) -> Option<String> {
     match engine {
-        EngineId::Strata => Some("This PC gets the CUDA 13 engine. Older NVIDIA drivers (below 580.65) get the CUDA 12 package, AMD Radeon cards the HIP packages (RX 6000, 7000 and 9000 families) and Intel cards the SYCL package; Plinth shows those but installs the CUDA 13 one only, the one it has verified.".into()),
-        EngineId::Polystrata => Some("This PC gets the CUDA 13 engine. AMD Radeon cards have HIP packages (RDNA 1 to 4) in the same release; Plinth installs the CUDA 13 one only.".into()),
-        EngineId::Basalt => Some("Basalt needs an NVIDIA card with CUDA 13 (RTX 50 series for Qwen4-35B-A3B); the release has no build for other cards on Windows.".into()),
+        EngineId::Strata => Some("An update replaces the package this PC runs: CUDA 13 for Turing and newer, CUDA 12 for Pascal and Volta (and any card on a driver older than 580), HIP for RDNA 2, 3 and 4, and SYCL for Intel Arc. A package for another card family is installed with `plinth engine install`.".into()),
+        EngineId::Polystrata => Some("An update replaces the package this PC runs: CUDA 13 for an NVIDIA card, or the HIP package for this Radeon's family (RDNA 1 to 4, or the integrated one).".into()),
+        EngineId::Basalt => Some("Basalt needs an NVIDIA Blackwell card (RTX 50 series for Qwen4-35B-A3B); the release has no build for other cards on Windows.".into()),
         EngineId::LlamaCpp => None,
     }
 }
@@ -202,11 +202,16 @@ fn other_gpus_note(engine: EngineId) -> Option<String> {
 impl Updater {
     // ---- sources -----------------------------------------------------------------------------
 
-    /// The build the latest release offers for this PC.
-    pub fn resolve_target(&self, engine: EngineId, force: bool) -> Result<EngineTarget> {
+    /// The build the latest release offers for this PC, in the package the installed build uses.
+    ///
+    /// `current` is the build being updated: an update replaces the package that build runs (a HIP package with a HIP
+    /// package, CUDA 12 with CUDA 12), never another family's, so a PC cannot end up with the wrong one becoming active.
+    /// Without an installed build the question is "what could be installed", and the CUDA 13 package is the answer.
+    pub fn resolve_target(&self, engine: EngineId, current: Option<&InstalledBuild>, force: bool) -> Result<EngineTarget> {
+        let backend = current.map(|b| b.build.backend).unwrap_or(Backend::Cuda13);
         match engine {
-            EngineId::Strata => self.strata_target(force),
-            EngineId::Polystrata => self.poly_target(force),
+            EngineId::Strata => self.strata_target(force, backend),
+            EngineId::Polystrata => self.poly_target(force, backend),
             EngineId::Basalt => self.basalt_target(force),
             EngineId::LlamaCpp => Err(Error::Unsupported("llama.cpp is resolved by its own lookup.".into())),
         }
@@ -244,7 +249,7 @@ impl Updater {
         Ok(text)
     }
 
-    fn strata_target(&self, force: bool) -> Result<EngineTarget> {
+    fn strata_target(&self, force: bool, backend: Backend) -> Result<EngineTarget> {
         let (rel, f) = self.gh.release_latest(STRATA_REPO, force)?;
         let feed_asset = rel
             .assets
@@ -252,12 +257,12 @@ impl Updater {
             .find(|a| a.name == "strata-feed.json")
             .ok_or_else(|| Error::Unsupported(format!("The Strata release {} has no update feed, so Plinth cannot tell which engine it carries.", rel.tag_name)))?;
         let feed_text = self.strata_feed(feed_asset)?;
-        self.strata_from(&rel, &f, &feed_text)
+        self.strata_from(&rel, &f, &feed_text, backend)
     }
 
     /// The Strata engine package a release carries, read from its feed. The feed text has already been matched to the digest
-    /// GitHub publishes for it.
-    fn strata_from(&self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str) -> Result<EngineTarget> {
+    /// GitHub publishes for it. `backend` picks the platform entry the installed build uses (see [`Self::resolve_target`]).
+    fn strata_from(&self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str, backend: Backend) -> Result<EngineTarget> {
         let official = f.via == self.gh.api;
         let feed: Value = serde_json::from_str(feed_text).map_err(|e| Error::Unsupported(format!("The Strata feed could not be read: {e}")))?;
         let find = |what: &str, pkgs: Option<&Vec<Value>>, want: &dyn Fn(&Value) -> bool| -> Result<Value> {
@@ -268,7 +273,7 @@ impl Updater {
         let engine_pkg = find(
             "Qwen4 engine package",
             feed.pointer("/shape_engines/packages").and_then(Value::as_array),
-            &|p| p["shape"] == "q4_lite" && p["platform"] == "windows-x86_64" && p["variant"] == "cuda13",
+            &|p| p["shape"] == "q4_lite" && p["platform"] == "windows-x86_64" && crate::update::asset_matches_backend(EngineId::Strata, backend, &name_of(p["url"].as_str().unwrap_or(""))),
         )?;
         let control_pkg = find("control package", feed.pointer("/control/packages").and_then(Value::as_array), &|p| p["platform"] == "windows-x86_64")?;
         // The feed is covered by the digest the API gives it, so its checksums are as good as the API's.
@@ -318,14 +323,14 @@ impl Updater {
         })
     }
 
-    fn poly_target(&self, force: bool) -> Result<EngineTarget> {
+    fn poly_target(&self, force: bool, backend: Backend) -> Result<EngineTarget> {
         let (rel, f) = self.gh.release_latest(POLYSTRATA_REPO, force)?;
         let official = f.via == self.gh.api;
         let a = rel
             .assets
             .iter()
-            .find(|a| engine_asset_matches(EngineId::Polystrata, &a.name))
-            .ok_or_else(|| Error::Unsupported(format!("The PolyStrata release {} has no Windows CUDA 13 engine package.", rel.tag_name)))?;
+            .find(|a| crate::update::asset_matches_backend(EngineId::Polystrata, backend, &a.name))
+            .ok_or_else(|| Error::Unsupported(format!("The PolyStrata release {} has no Windows {} engine package.", rel.tag_name, backend.label())))?;
         Ok(EngineTarget {
             engine: EngineId::Polystrata,
             version: rel.tag_name.clone(),
@@ -334,7 +339,7 @@ impl Updater {
             published_at: rel.published_at.clone(),
             notes: rel.body.clone(),
             files: vec![self.file_from_asset(&rel, a, POLYSTRATA_REPO, official)],
-            backend: Backend::Cuda13,
+            backend,
             other_gpus: other_gpus_note(EngineId::Polystrata),
             metadata_via: f.via.clone(),
             origin: f.origin,
@@ -448,7 +453,7 @@ impl Updater {
         info.installed_backend = current.map(|b| b.build.backend);
         info.installed_release = current.and_then(release_of);
         info.previous_build = active::read(&self.lib, engine).and_then(|p| p.previous);
-        match self.resolve_target(engine, force) {
+        match self.resolve_target(engine, current, force) {
             Ok(t) => {
                 info.latest_version = Some(t.version.clone());
                 info.latest_release = (t.release_tag != t.version).then(|| t.release_tag.clone());
@@ -568,7 +573,7 @@ impl Updater {
         let current = installed.first().cloned().ok_or(Error::NoBuild { engine: engine.label().into() })?;
         let from = current.build.version.clone();
         step(sink, "lookup", "asking GitHub for the release");
-        let mut target = match self.resolve_target(engine, opts.force_refresh) {
+        let mut target = match self.resolve_target(engine, Some(&current), opts.force_refresh) {
             Ok(t) => t,
             Err(e) => return Ok(self.failed_other(&current, None, OFail::new("lookup", Coded::new(Code::UpdateLookupFailed).with("detail", plain_error(&e)), format!("Could not find the new build: {}", plain_error(&e))), t0, None)),
         };
@@ -968,7 +973,7 @@ impl Updater {
         }
         let rel = |p: &Path| p.strip_prefix(self.lib.root()).map(Path::to_path_buf).unwrap_or_else(|_| p.to_path_buf());
         let meta = BuildMeta {
-            build: BuildRef { engine: EngineId::Strata, version: info.version, backend: Backend::Cuda13 },
+            build: BuildRef { engine: EngineId::Strata, version: info.version, backend: t.backend },
             commit: info.commit,
             server_exe_rel: PathBuf::from("strata-q4-lite.exe"),
             linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
@@ -1004,24 +1009,44 @@ impl Updater {
         if !staging.join("strata-poly.exe").is_file() {
             return Err(OFail::new("unpack", Coded::new(Code::UpdateNoServer).with("file", "strata-poly.exe"), "The download does not contain strata-poly.exe."));
         }
-        if !build.get("cuda").and_then(Value::as_str).is_some_and(|c| c.starts_with("13")) {
-            return Err(Self::unpack_error(name, "it is not a CUDA 13 build"));
+        if t.backend.is_cuda() {
+            if !build.get("cuda").and_then(Value::as_str).is_some_and(|c| c.starts_with("13")) {
+                return Err(Self::unpack_error(name, "it is not a CUDA 13 build"));
+            }
+        } else {
+            // A HIP package names its backend and the card family its kernels were compiled for; the executable is
+            // checked against the pin for that family after unpacking, in `detect_engine`.
+            let family = build.get("family").and_then(Value::as_str).unwrap_or("");
+            let want = match t.backend {
+                Backend::HipRdna1 => "rdna1",
+                Backend::HipRdna2 => "rdna2",
+                Backend::HipRdna3 => "rdna3",
+                Backend::HipRdna4 => "rdna4",
+                Backend::HipIgpu => "igpu",
+                _ => "",
+            };
+            if build.get("backend").and_then(Value::as_str) != Some("hip") || family != want {
+                return Err(Self::unpack_error(name, "it is not the HIP package for this card's family"));
+            }
         }
         let version = build.get("version").and_then(Value::as_str).unwrap_or("").to_string();
         let src = build.get("src").and_then(Value::as_str).map(str::to_string);
         if version.is_empty() {
             return Err(Self::unpack_error(name, "BUILD.json has no version"));
         }
-        // the CUDA libraries the old build runs with (checked when it was installed or imported), by hard link
-        let cuda_from: PathBuf = if poly_dlls_in(&current.root) { current.root.clone() } else if let Some(c) = ready_poly_cuda(&self.lib) { c } else {
-            return Err(OFail::new(
-                "unpack",
-                Coded::new(Code::UpdateUnpackFailed).with("name", name.clone()).with("detail", "the CUDA libraries are missing".to_string()),
-                "The installed PolyStrata build has no CUDA 13 libraries to reuse, and the new package does not carry them. Install PolyStrata again with `plinth engine install` first.",
-            ));
-        };
-        for d in POLY_CUDA_DLLS {
-            link_or_copy(&cuda_from.join(d), &staging.join(d)).map_err(|e| Self::unpack_error(d, e))?;
+        // A CUDA package carries no CUDA libraries: they are the old build's (checked when it was installed or imported),
+        // by hard link. A HIP package carries its own ROCm runtime in `rocm/`, so there is nothing to reuse.
+        if t.backend.is_cuda() {
+            let cuda_from: PathBuf = if poly_dlls_in(&current.root) { current.root.clone() } else if let Some(c) = ready_poly_cuda(&self.lib) { c } else {
+                return Err(OFail::new(
+                    "unpack",
+                    Coded::new(Code::UpdateUnpackFailed).with("name", name.clone()).with("detail", "the CUDA libraries are missing".to_string()),
+                    "The installed PolyStrata build has no CUDA 13 libraries to reuse, and the new package does not carry them. Install PolyStrata again with `plinth engine install` first.",
+                ));
+            };
+            for d in POLY_CUDA_DLLS {
+                link_or_copy(&cuda_from.join(d), &staging.join(d)).map_err(|e| Self::unpack_error(d, e))?;
+            }
         }
         let label = match &src {
             Some(s) if !s.is_empty() => format!("{version}+{}", &s[..s.len().min(8)]),
@@ -1029,7 +1054,7 @@ impl Updater {
         };
         let (library_components, external_components) = self.carry_components(current, &["python", "control_dir"]);
         let meta = BuildMeta {
-            build: BuildRef { engine: EngineId::Polystrata, version: label, backend: Backend::Cuda13 },
+            build: BuildRef { engine: EngineId::Polystrata, version: label, backend: t.backend },
             commit: src,
             server_exe_rel: PathBuf::from("strata-poly.exe"),
             linked_components: vec![],
@@ -1668,7 +1693,7 @@ mod tests {
     #[test]
     fn the_strata_engine_is_the_q4_lite_cuda13_package_of_the_feed_with_the_checksums_of_the_api() {
         let (_t, u) = strata_updater();
-        let t = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text()).unwrap();
+        let t = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap();
         assert_eq!((t.version.as_str(), t.release_tag.as_str()), ("0.1.75.1", "v0.2.28"));
         let names: Vec<&str> = t.files.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", "strata-control-0.1.75.2-windows-x86_64.zip", assets::STRATA_MAKE_PROFILE.name]);
@@ -1677,14 +1702,14 @@ mod tests {
         assert_eq!(t.checksum_trust(), ChecksumTrust::GithubOfficial);
         assert_eq!(t.download_bytes(), 613_451_733 + 63_516_583, "the pinned tool script is too small to count");
         // a feed read through a mirror is only as good as the mirror
-        let m = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched("https://mirror.example/https://api.github.com"), &strata_feed_text()).unwrap();
+        let m = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched("https://mirror.example/https://api.github.com"), &strata_feed_text(), Backend::Cuda13).unwrap();
         assert_eq!(m.checksum_trust(), ChecksumTrust::MirrorOnly);
     }
 
     #[test]
     fn a_release_that_only_changes_the_app_is_no_engine_update_and_a_newer_package_is() {
         let (_t, u) = strata_updater();
-        let t = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text()).unwrap();
+        let t = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap();
         // the engine package inside the release is 0.1.75.1: the installed 0.1.75.1 has nothing to update, whatever the tag
         assert!(!u.offered_is_newer(&installed(EngineId::Strata, "0.1.75.1"), &t));
         assert!(!u.offered_is_newer(&installed(EngineId::Strata, "0.1.76"), &t));
@@ -1694,11 +1719,11 @@ mod tests {
     #[test]
     fn a_feed_that_disagrees_with_github_about_a_file_offers_nothing() {
         let (_t, u) = strata_updater();
-        let e = u.strata_from(&strata_release("v0.2.28", &"bb".repeat(32)), &fetched(github::DEFAULT_API), &strata_feed_text()).unwrap_err();
+        let e = u.strata_from(&strata_release("v0.2.28", &"bb".repeat(32)), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap_err();
         assert!(e.to_string().contains("disagree"), "{e}");
         // a feed without the Qwen4 package for this PC
         let no_q4 = strata_feed_text().replace("q4_lite", "q4_other");
-        let e = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &no_q4).unwrap_err();
+        let e = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &no_q4, Backend::Cuda13).unwrap_err();
         assert!(e.to_string().contains("no Qwen4 engine package"), "{e}");
     }
 
@@ -1720,9 +1745,10 @@ mod tests {
             note: None,
             repo: POLYSTRATA_REPO,
         };
-        // the build installed from the pinned asset has no update record: its release is that of the pin
-        assert!(u.offered_is_newer(&installed(EngineId::Polystrata, "0.1.66"), &poly("v0.2.20-poly.11")));
-        assert!(!u.offered_is_newer(&installed(EngineId::Polystrata, "0.1.66"), &poly("v0.2.20-poly.10-hotfix")));
+        // the build installed from the pinned asset has no update record: its release is that of the pin (poly.12), so
+        // only a newer release is an update
+        assert!(u.offered_is_newer(&installed(EngineId::Polystrata, "0.1.66"), &poly("v0.2.20-poly.13")));
+        assert!(!u.offered_is_newer(&installed(EngineId::Polystrata, "0.1.66"), &poly("v0.2.20-poly.12")));
         let basalt = |tag: &str| EngineTarget { engine: EngineId::Basalt, ..poly(tag) };
         assert!(u.offered_is_newer(&installed(EngineId::Basalt, "v0.6.2"), &basalt("v0.7.0")));
         assert!(!u.offered_is_newer(&installed(EngineId::Basalt, "v0.7.0"), &basalt("v0.7.0")));

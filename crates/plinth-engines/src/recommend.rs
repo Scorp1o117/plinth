@@ -21,6 +21,7 @@
 use plinth_core::msg::{Code, Coded};
 
 use crate::hardware::{GpuVendor, HardwareFacts};
+use crate::hwclass::{AmdFamily, HwClass, IntelKind, NvidiaGen};
 use crate::qwen4;
 use crate::types::{EngineId, ModelFiles, Support, SupportLevel};
 
@@ -53,10 +54,16 @@ impl ModelShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tier {
-    /// An engine that needs the RTX 50's own instructions.
-    Rtx50,
-    /// An engine that runs on this PC's (non-RTX-50) NVIDIA card.
+    /// An engine that needs the Blackwell (sm_120/sm_121) kernels only Basalt has.
+    Blackwell,
+    /// An engine that runs on this PC's NVIDIA card through its default CUDA package.
     Nvidia,
+    /// An engine that needs the CUDA 12 package: Pascal and Volta, or any card on a driver older than 580.
+    Cuda12,
+    /// An engine that runs on this PC's AMD Radeon through a HIP package.
+    Amd,
+    /// An engine that runs on this PC's Intel Arc through the SYCL package.
+    Intel,
     /// llama.cpp, the last fallback: any graphics card, or the processor alone.
     Fallback,
 }
@@ -79,13 +86,18 @@ impl EngineChoice {
     }
 }
 
-/// True when [`HardwareFacts::primary_gpu`] is an NVIDIA card reporting compute capability 12.x (Blackwell, the RTX 50
-/// family). A card whose compute capability could not be read is not an RTX 50.
-pub fn is_rtx50(hw: &HardwareFacts) -> bool {
+/// True when [`HardwareFacts::primary_gpu`] is an NVIDIA Blackwell card (compute capability 12.x: the RTX 50 family,
+/// RTX PRO Blackwell, the DGX Spark's sm_121). A card whose compute capability could not be read is not one.
+pub fn is_blackwell(hw: &HardwareFacts) -> bool {
     hw.primary_gpu()
         .filter(|g| g.vendor == GpuVendor::Nvidia)
         .and_then(|g| g.compute_capability)
         .is_some_and(|(major, _)| major == 12)
+}
+
+/// The name this used to have, when "RTX 50" was the whole of Basalt's reach. Kept for callers that still say it.
+pub fn is_rtx50(hw: &HardwareFacts) -> bool {
+    is_blackwell(hw)
 }
 
 /// The engines Plinth offers for this model on this PC, best first, llama.cpp last.
@@ -94,12 +106,12 @@ pub fn is_rtx50(hw: &HardwareFacts) -> bool {
 /// PC. An engine whose answer is [`SupportLevel::Unsupported`] is not in the list; an engine that would only warn stays,
 /// with the warning.
 pub fn engine_order(hw: &HardwareFacts, shape: &ModelShape, support: &dyn Fn(EngineId) -> Support) -> Vec<EngineChoice> {
-    seats(hw)
-        .iter()
-        .filter(|(engine, _)| reads(*engine, shape))
-        .filter_map(|(engine, tier)| {
-            let s = support(*engine);
-            (s.level != SupportLevel::Unsupported).then(|| EngineChoice { engine: *engine, tier: *tier, reason: reason(*engine), level: s.level, support: s })
+    seats(hw, shape)
+        .into_iter()
+        .filter(|s| reads(s.engine, shape))
+        .filter_map(|s| {
+            let answer = support(s.engine);
+            (answer.level != SupportLevel::Unsupported).then(|| EngineChoice { engine: s.engine, tier: s.tier, reason: s.reason, level: answer.level, support: answer })
         })
         .collect()
 }
@@ -159,41 +171,123 @@ pub fn first_ready<'a>(order: &'a [EngineChoice], ready: impl Fn(EngineId) -> bo
     order.iter().find(|c| ready(c.engine))
 }
 
-/// The seats of the rule on this PC, best first, llama.cpp last.
-fn seats(hw: &HardwareFacts) -> &'static [(EngineId, Tier)] {
-    if is_rtx50(hw) {
-        &[
-            (EngineId::Basalt, Tier::Rtx50),
-            (EngineId::Polystrata, Tier::Rtx50),
-            (EngineId::Strata, Tier::Rtx50),
-            (EngineId::LlamaCpp, Tier::Fallback),
-        ]
-    } else if hw.gpus.iter().any(|g| g.vendor == GpuVendor::Nvidia) {
-        &[(EngineId::Polystrata, Tier::Nvidia), (EngineId::Strata, Tier::Nvidia), (EngineId::LlamaCpp, Tier::Fallback)]
-    } else {
-        &[(EngineId::LlamaCpp, Tier::Fallback)]
+/// The seats of the rule on this PC, best first, llama.cpp last, each with the reason it is there.
+///
+/// The order is a function of the card class ([`HwClass`]), never of the model: which engine can read the file is
+/// [`reads`]'s question, and a family only one specialist lists therefore puts that specialist first by itself (GLM 5.3
+/// Flash and DeepSeek V4.1 Flash on Windows: Basalt only).
+///
+/// Two rules shape the list:
+///
+/// * an engine is in it only where its binaries have kernels for the card (Basalt on Blackwell alone);
+/// * an engine with no Windows package for the card stays in it, with a plain reason, rather than disappearing
+///   ([`Code::EngineChoiceNoPackage`]) — the person may have that package already.
+fn seats(hw: &HardwareFacts, shape: &ModelShape) -> Vec<Seat> {
+    let seat = |engine: EngineId, tier: Tier, code: Code| Seat { engine, tier, reason: Coded::new(code) };
+    let no_package = |engine: EngineId, tier: Tier| Seat { engine, tier, reason: Coded::new(Code::EngineChoiceNoPackage).with("engine", engine.label().to_string()) };
+    // A native Basalt pack has one reader, and it is the only thing the order can offer (llama.cpp cannot read it).
+    if shape.basalt_pack {
+        return vec![seat(EngineId::Basalt, Tier::Blackwell, Code::EngineChoiceBasalt)];
+    }
+    match HwClass::of(hw) {
+        // Blackwell: PolyStrata reads a plain GGUF in place with MTP and DFlash2, Strata converts it, and Basalt converts
+        // it into its own pack (which Basalt's own documentation calls the slower path). A native `.basalt` pack took the
+        // branch above and is first there.
+        HwClass::Nvidia(NvidiaGen::Blackwell) => vec![
+            seat(EngineId::Polystrata, Tier::Blackwell, Code::EngineChoicePolystrata),
+            seat(EngineId::Strata, Tier::Blackwell, Code::EngineChoiceStrata),
+            seat(EngineId::Basalt, Tier::Blackwell, Code::EngineChoiceBasaltConverted),
+            seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+        ],
+        HwClass::Nvidia(NvidiaGen::Ada) | HwClass::Nvidia(NvidiaGen::Ampere) => vec![
+            seat(EngineId::Polystrata, Tier::Nvidia, Code::EngineChoicePolystrata),
+            seat(EngineId::Strata, Tier::Nvidia, Code::EngineChoiceStrata),
+            seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+        ],
+        // Turing: Strata lists the RTX 20 family as supported and ships sm_75 in both CUDA packages; PolyStrata documents
+        // the same cards with a slower prompt read there.
+        HwClass::Nvidia(NvidiaGen::Turing) => vec![
+            seat(EngineId::Strata, Tier::Nvidia, Code::EngineChoiceStrata),
+            seat(EngineId::Polystrata, Tier::Nvidia, Code::EngineChoicePolystrata),
+            seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+        ],
+        // Pascal and Volta: the CUDA 12 package, which only Strata ships on Windows.
+        HwClass::Nvidia(NvidiaGen::PascalVolta) => vec![
+            seat(EngineId::Strata, Tier::Cuda12, Code::EngineChoiceStrataCuda12),
+            no_package(EngineId::Polystrata, Tier::Cuda12),
+            seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+        ],
+        // A card none of the three compiled for (Hopper, a data-centre part).
+        HwClass::Nvidia(NvidiaGen::Other) => vec![
+            no_package(EngineId::Strata, Tier::Nvidia),
+            no_package(EngineId::Polystrata, Tier::Nvidia),
+            seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+        ],
+        // A capability nobody could read: the engines stay listed; their own probes say what they can and cannot confirm.
+        HwClass::Nvidia(NvidiaGen::Unknown) => vec![
+            seat(EngineId::Polystrata, Tier::Nvidia, Code::EngineChoicePolystrata),
+            seat(EngineId::Strata, Tier::Nvidia, Code::EngineChoiceStrata),
+            seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+        ],
+        // AMD: Strata's HIP packages are maintainer-tested on RDNA 3 and 4; PolyStrata's cover RDNA 1 to 4 and the
+        // integrated parts. RDNA 2 has a package from each and no validated run, so llama.cpp's Vulkan build is offered
+        // first there. RDNA 1 has a PolyStrata package only.
+        HwClass::Amd(AmdFamily::Rdna3) | HwClass::Amd(AmdFamily::Rdna4) | HwClass::Amd(AmdFamily::Igpu) => vec![
+            seat(EngineId::Strata, Tier::Amd, Code::EngineChoiceStrataAmd),
+            seat(EngineId::Polystrata, Tier::Amd, Code::EngineChoicePolystrataAmd),
+            seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+        ],
+        HwClass::Amd(AmdFamily::Rdna2) => vec![
+            seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+            seat(EngineId::Strata, Tier::Amd, Code::EngineChoiceStrataAmd),
+            seat(EngineId::Polystrata, Tier::Amd, Code::EngineChoicePolystrataAmd),
+        ],
+        HwClass::Amd(AmdFamily::Rdna1) => vec![
+            seat(EngineId::Polystrata, Tier::Amd, Code::EngineChoicePolystrataAmd),
+            seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+            no_package(EngineId::Strata, Tier::Amd),
+        ],
+        // A Radeon whose family the name does not give: neither HIP package can be chosen with confidence, so llama.cpp
+        // leads and both are listed with the reason their own probe gives.
+        HwClass::Amd(AmdFamily::Unknown) => vec![
+            seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+            no_package(EngineId::Strata, Tier::Amd),
+            no_package(EngineId::Polystrata, Tier::Amd),
+        ],
+        // Intel Arc: Strata's SYCL package is the only specialist build for it (the Windows one is not documented as run).
+        HwClass::Intel(IntelKind::Arc) => vec![
+            seat(EngineId::Strata, Tier::Intel, Code::EngineChoiceStrataIntel),
+            seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
+        ],
+        HwClass::Intel(IntelKind::Integrated) | HwClass::Cpu => vec![seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback)],
     }
 }
 
-/// Whether the engine has a route for this model at all (format and the architecture its kernels were built for). This is
-/// the support the engine really has, not the file set it was verified on: another quant of the same architecture stays
-/// in the list as a warning.
+/// One entry of [`seats`] before the adapters are asked.
+#[derive(Debug, Clone)]
+struct Seat {
+    engine: EngineId,
+    tier: Tier,
+    reason: Coded,
+}
+
+/// Whether the engine has a route for this model at all: the file format it reads, and a model family its Windows
+/// package documents ([`crate::families`], the whole answer, not a chain of `if`s here).
+///
+/// This is support the engine really has, not the file set it was verified on: another quantization of the same
+/// architecture stays in the list as a warning.
 fn reads(engine: EngineId, shape: &ModelShape) -> bool {
+    let arch = shape.architecture.as_deref().unwrap_or("");
     match engine {
+        // The general GGUF engine; it cannot read either native pack.
         EngineId::LlamaCpp => !shape.native_pack && !shape.basalt_pack,
-        EngineId::Strata => shape.native_pack || shape.qwen4(),
-        EngineId::Polystrata => shape.qwen4(),
-        EngineId::Basalt => shape.basalt_pack || shape.qwen4(),
+        // Strata reads its own `.strata` pack and the families its engine packages were built for.
+        EngineId::Strata => shape.native_pack || (!shape.basalt_pack && crate::families::reads(engine, arch)),
+        // PolyStrata reads the GGUF files in place; it has no pack route in Plinth.
+        EngineId::Polystrata => !shape.native_pack && !shape.basalt_pack && crate::families::reads(engine, arch),
+        // Basalt reads its own `.basalt` pack, and a GGUF of a family its build was compiled for (convert once).
+        EngineId::Basalt => shape.basalt_pack || (!shape.native_pack && crate::families::reads(engine, arch)),
     }
-}
-
-fn reason(engine: EngineId) -> Coded {
-    Coded::new(match engine {
-        EngineId::Basalt => Code::EngineChoiceBasalt,
-        EngineId::Polystrata => Code::EngineChoicePolystrata,
-        EngineId::Strata => Code::EngineChoiceStrata,
-        EngineId::LlamaCpp => Code::EngineChoiceFallback,
-    })
 }
 
 #[cfg(test)]
@@ -203,7 +297,7 @@ mod tests {
     use crate::hardware::GpuFacts;
     use std::path::PathBuf;
 
-    /// An RTX 5070 Ti as the preview and a real start read it.
+    /// An RTX 5070 Ti as a real start reads it.
     fn rtx5070ti() -> HardwareFacts {
         HardwareFacts {
             gpus: vec![GpuFacts {
@@ -219,216 +313,215 @@ mod tests {
         }
     }
 
-    fn with_gpu(mut hw: HardwareFacts, g: GpuFacts) -> HardwareFacts {
-        hw.gpus = vec![g];
-        hw
+    fn nv(name: &str, cc: Option<(u32, u32)>) -> HardwareFacts {
+        HardwareFacts {
+            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: 24_563, vram_free_mib: None, compute_capability: cc, driver_version: Some("621.47".into()) }],
+            ram_total_bytes: 64 << 30,
+            ram_free_bytes: None,
+        }
     }
 
-    fn rtx4090() -> HardwareFacts {
-        with_gpu(
-            rtx5070ti(),
-            GpuFacts {
-                name: "NVIDIA GeForce RTX 4090".into(),
-                vendor: GpuVendor::Nvidia,
-                vram_total_mib: 24_563,
-                vram_free_mib: Some(22_000),
-                compute_capability: Some((8, 9)),
-                driver_version: Some("621.47".into()),
-            },
-        )
+    fn amd(name: &str) -> HardwareFacts {
+        HardwareFacts {
+            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: 16_384, vram_free_mib: None, compute_capability: None, driver_version: None }],
+            ram_total_bytes: 64 << 30,
+            ram_free_bytes: None,
+        }
     }
 
-    fn radeon() -> HardwareFacts {
-        with_gpu(
-            rtx5070ti(),
-            GpuFacts {
-                name: "AMD Radeon RX 7900 XTX".into(),
-                vendor: GpuVendor::Amd,
-                vram_total_mib: 24_576,
-                vram_free_mib: Some(20_000),
-                compute_capability: None,
-                driver_version: None,
-            },
-        )
+    fn intel(name: &str) -> HardwareFacts {
+        HardwareFacts {
+            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Intel, vram_total_mib: 12_288, vram_free_mib: None, compute_capability: None, driver_version: None }],
+            ram_total_bytes: 64 << 30,
+            ram_free_bytes: None,
+        }
     }
 
-    fn qwen4_gguf() -> ModelShape {
-        ModelShape { architecture: Some(qwen4::ARCH.into()), native_pack: false, basalt_pack: false }
+    fn gguf(arch: &str) -> ModelShape {
+        ModelShape { architecture: Some(arch.into()), native_pack: false, basalt_pack: false }
     }
 
-    fn native_pack() -> ModelShape {
-        ModelShape { architecture: Some(qwen4::ARCH.into()), native_pack: true, basalt_pack: false }
-    }
-
-    fn generic_gguf() -> ModelShape {
-        ModelShape { architecture: Some("llama".into()), native_pack: false, basalt_pack: false }
+    fn strata_pack() -> ModelShape {
+        ModelShape { architecture: Some("qwen4exp".into()), native_pack: true, basalt_pack: false }
     }
 
     fn basalt_pack() -> ModelShape {
-        ModelShape { architecture: Some(qwen4::ARCH.into()), native_pack: false, basalt_pack: true }
+        ModelShape { architecture: Some("qwen4exp".into()), native_pack: false, basalt_pack: true }
     }
 
-    /// What the real adapters answer, without a library: the three Qwen4 engines only on an RTX 50 for the verified
-    /// model, llama.cpp everywhere (its own level differs by backend, never Unsupported).
-    fn support_on<'a>(hw: &'a HardwareFacts, shape: &'a ModelShape) -> impl Fn(EngineId) -> Support + 'a {
-        move |id| match id {
-            EngineId::LlamaCpp => Support { level: SupportLevel::Recommended, reasons: vec!["llama.cpp runs most GGUF models.".into()], warnings: Vec::new() },
-            _ => {
-                let has_card = hw.gpus.iter().any(|g| g.vendor == GpuVendor::Nvidia);
-                let cc_ok = hw.primary_gpu().and_then(|g| g.compute_capability).is_some_and(|(m, _)| m == 12);
-                let needs_rtx = id == EngineId::Basalt;
-                if !has_card || (needs_rtx && !cc_ok) || (!shape.qwen4() && !shape.native_pack && !shape.basalt_pack) {
-                    Support { level: SupportLevel::Unsupported, reasons: vec![format!("{} cannot run this.", id.label())], warnings: Vec::new() }
-                } else {
-                    Support { level: SupportLevel::Works, reasons: vec![format!("{} can run this.", id.label())], warnings: Vec::new() }
-                }
-            }
-        }
+    /// Every adapter says it can run the model: the order then shows exactly the seats and the family table, which is what
+    /// these tests are about. The adapters' own refusals are tested with them (`qwen4`, `strata`, `polystrata`, `basalt`).
+    fn all_work(_: EngineId) -> Support {
+        Support { level: SupportLevel::Works, reasons: vec!["can run".into()], warnings: Vec::new() }
     }
 
     fn ids(order: &[EngineChoice]) -> Vec<&'static str> {
         order.iter().map(|c| c.engine.as_str()).collect()
     }
 
-    #[test]
-    fn an_rtx50_takes_basalt_polystrata_strata_then_llama_cpp() {
-        let hw = rtx5070ti();
-        let shape = qwen4_gguf();
-        let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
-        assert_eq!(ids(&order), ["basalt", "polystrata", "strata", "llama_cpp"]);
-        assert!(order[..3].iter().all(|c| c.tier == Tier::Rtx50));
-        assert!(order[3].fallback(), "llama.cpp is the fallback");
-        assert_eq!(order[0].reason.code, Code::EngineChoiceBasalt);
-        assert_eq!(order[3].reason.code, Code::EngineChoiceFallback);
-        assert_eq!(recommended(&hw, &shape, &support_on(&hw, &shape)).map(|c| c.engine), Some(EngineId::Basalt));
+    fn order(hw: &HardwareFacts, shape: &ModelShape) -> Vec<&'static str> {
+        ids(&engine_order(hw, shape, &all_work))
     }
 
+    /// The whole matrix the owner asked for: card class × model family → the order. One line per case, so a change to a
+    /// seat or a family row shows up as a changed line.
     #[test]
-    fn another_nvidia_card_takes_polystrata_strata_then_llama_cpp() {
-        let hw = rtx4090();
-        let shape = qwen4_gguf();
-        let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
-        assert_eq!(ids(&order), ["polystrata", "strata", "llama_cpp"]);
-        assert!(order[..2].iter().all(|c| c.tier == Tier::Nvidia));
-    }
-
-    #[test]
-    fn no_nvidia_card_takes_llama_cpp_only() {
-        let hw = radeon();
-        let shape = qwen4_gguf();
-        let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
-        assert_eq!(ids(&order), ["llama_cpp"]);
-        assert!(order[0].fallback());
-    }
-
-    #[test]
-    fn an_unknown_compute_capability_is_not_an_rtx50() {
-        let mut g = rtx5070ti().gpus.remove(0);
-        g.compute_capability = None;
-        let hw = with_gpu(rtx5070ti(), g);
-        assert!(!is_rtx50(&hw), "a capability nobody could read is not 12.x");
-        let shape = qwen4_gguf();
-        // with the real gates Basalt is refused for it, and the order starts at PolyStrata
-        let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
-        assert_eq!(ids(&order), ["polystrata", "strata", "llama_cpp"]);
-    }
-
-    #[test]
-    fn a_generic_gguf_is_llama_cpp_only_on_any_card() {
-        for hw in [rtx5070ti(), rtx4090(), radeon()] {
-            let shape = generic_gguf();
-            let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
-            assert_eq!(ids(&order), ["llama_cpp"], "{}", hw.primary_gpu().map_or("no card".into(), |g| g.name.clone()));
+    fn the_order_per_card_and_model_family() {
+        let cases: &[(&str, fn() -> HardwareFacts, fn() -> ModelShape, &[&str])] = &[
+            // --- NVIDIA Blackwell (RTX 50, RTX PRO Blackwell) ---
+            ("blackwell + qwen4", rtx5070ti, || gguf("qwen4exp"), &["polystrata", "strata", "basalt", "llama_cpp"]),
+            ("blackwell + qwen3.8-flash-next (same arch)", rtx5070ti, || gguf("qwen4exp"), &["polystrata", "strata", "basalt", "llama_cpp"]),
+            ("blackwell + qwen3.6", rtx5070ti, || gguf("qwen35moe"), &["polystrata", "strata", "basalt", "llama_cpp"]),
+            ("blackwell + gemma4", rtx5070ti, || gguf("gemma4"), &["polystrata", "basalt", "llama_cpp"]),
+            ("blackwell + glm5 (Basalt only on Windows)", rtx5070ti, || gguf("glm5-next"), &["basalt", "llama_cpp"]),
+            ("blackwell + deepseek41", rtx5070ti, || gguf("deepseek41"), &["basalt", "llama_cpp"]),
+            ("blackwell + qwen3.8-27b", rtx5070ti, || gguf("qwen35"), &["basalt", "llama_cpp"]),
+            ("blackwell + lfm2.5", rtx5070ti, || gguf("lfm2moe"), &["polystrata", "llama_cpp"]),
+            ("blackwell + a plain llama GGUF", rtx5070ti, || gguf("llama"), &["llama_cpp"]),
+            ("blackwell + a native Basalt pack", rtx5070ti, basalt_pack, &["basalt"]),
+            ("blackwell + a native Strata pack", rtx5070ti, strata_pack, &["strata"]),
+            // --- NVIDIA Ada and Ampere: no Basalt, PolyStrata first ---
+            ("ada + qwen4", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), || gguf("qwen4exp"), &["polystrata", "strata", "llama_cpp"]),
+            ("ampere + qwen4", || nv("NVIDIA GeForce RTX 3080", Some((8, 6))), || gguf("qwen4exp"), &["polystrata", "strata", "llama_cpp"]),
+            ("ampere + gemma4", || nv("NVIDIA GeForce RTX 3080", Some((8, 6))), || gguf("gemma4"), &["polystrata", "llama_cpp"]),
+            ("ada + glm5", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), || gguf("glm5-next"), &["llama_cpp"]),
+            ("ada + a native Basalt pack (only Basalt reads it)", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), basalt_pack, &["basalt"]),
+            // --- Turing: Strata is the documented one ---
+            ("turing + qwen4", || nv("NVIDIA GeForce RTX 2080 Ti", Some((7, 5))), || gguf("qwen4exp"), &["strata", "polystrata", "llama_cpp"]),
+            // --- Pascal and Volta: PolyStrata has no Windows CUDA 12 package, and is still listed ---
+            ("pascal + qwen4", || nv("Tesla P40", Some((6, 1))), || gguf("qwen4exp"), &["strata", "polystrata", "llama_cpp"]),
+            ("volta + qwen4", || nv("Tesla V100", Some((7, 0))), || gguf("qwen4exp"), &["strata", "polystrata", "llama_cpp"]),
+            // --- a card none of the three compiled for ---
+            ("hopper + anything", || nv("NVIDIA H100", Some((9, 0))), || gguf("qwen4exp"), &["strata", "polystrata", "llama_cpp"]),
+            // --- AMD ---
+            ("rdna4 + qwen4", || amd("AMD Radeon RX 9070 XT"), || gguf("qwen4exp"), &["strata", "polystrata", "llama_cpp"]),
+            ("rdna3 + qwen4", || amd("AMD Radeon RX 7900 XTX"), || gguf("qwen4exp"), &["strata", "polystrata", "llama_cpp"]),
+            ("rdna2 + qwen4 (neither has a validated run)", || amd("AMD Radeon RX 6800 XT"), || gguf("qwen4exp"), &["llama_cpp", "strata", "polystrata"]),
+            ("rdna1 + qwen4 (PolyStrata only)", || amd("AMD Radeon RX 5700 XT"), || gguf("qwen4exp"), &["polystrata", "llama_cpp", "strata"]),
+            ("strix halo + qwen3.6", || amd("AMD Radeon(TM) 890M Graphics"), || gguf("qwen35moe"), &["strata", "polystrata", "llama_cpp"]),
+            ("an AMD card whose family is unknown", || amd("AMD Radeon Pro V520"), || gguf("qwen4exp"), &["llama_cpp", "strata", "polystrata"]),
+            ("amd + glm5 (Basalt only, and Basalt needs Blackwell)", || amd("AMD Radeon RX 9070 XT"), || gguf("glm5-next"), &["llama_cpp"]),
+            // --- Intel and the processor alone ---
+            ("intel arc + qwen4", || intel("Intel(R) Arc(TM) B580 Graphics"), || gguf("qwen4exp"), &["strata", "llama_cpp"]),
+            ("intel integrated + qwen4", || intel("Intel(R) UHD Graphics 770"), || gguf("qwen4exp"), &["llama_cpp"]),
+            ("no card + qwen4", HardwareFacts::default, || gguf("qwen4exp"), &["llama_cpp"]),
+        ];
+        for (what, hw, shape, want) in cases {
+            assert_eq!(order(&hw(), &shape()), *want, "{what}");
         }
     }
 
+    /// Every entry says why it is there, and the reason changes with the card: the same engine on two PCs is two rows with
+    /// two sentences, which is what the CLI's JSON and the UI read.
     #[test]
-    fn a_native_pack_is_strata_only() {
-        for hw in [rtx5070ti(), rtx4090()] {
-            let shape = native_pack();
-            let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
-            assert_eq!(ids(&order), ["strata"], "llama.cpp cannot read a .strata pack");
-        }
+    fn every_entry_carries_the_reason_for_this_card() {
+        let codes = |hw: &HardwareFacts, shape: &ModelShape| -> Vec<Code> {
+            engine_order(hw, shape, &all_work).iter().map(|c| c.reason.code).collect()
+        };
+        assert_eq!(
+            codes(&rtx5070ti(), &gguf("qwen4exp")),
+            [Code::EngineChoicePolystrata, Code::EngineChoiceStrata, Code::EngineChoiceBasaltConverted, Code::EngineChoiceFallback]
+        );
+        assert_eq!(codes(&rtx5070ti(), &basalt_pack()), [Code::EngineChoiceBasalt]);
+        assert_eq!(codes(&amd("AMD Radeon RX 9070 XT"), &gguf("qwen4exp")), [Code::EngineChoiceStrataAmd, Code::EngineChoicePolystrataAmd, Code::EngineChoiceFallback]);
+        assert_eq!(codes(&intel("Intel(R) Arc(TM) B580 Graphics"), &gguf("qwen4exp")), [Code::EngineChoiceStrataIntel, Code::EngineChoiceFallback]);
+        assert_eq!(codes(&nv("Tesla P40", Some((6, 1))), &gguf("qwen4exp")), [Code::EngineChoiceStrataCuda12, Code::EngineChoiceNoPackage, Code::EngineChoiceFallback]);
+        // the no-package row names the engine it is about
+        let o = engine_order(&nv("Tesla P40", Some((6, 1))), &gguf("qwen4exp"), &all_work);
+        assert_eq!(o[1].reason.params.get("engine").and_then(|v| v.as_str()), Some("PolyStrata"));
     }
 
     #[test]
-    fn a_native_basalt_pack_is_basalt_only_and_only_on_an_rtx50() {
-        let hw = rtx5070ti();
-        let shape = basalt_pack();
-        let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
-        assert_eq!(ids(&order), ["basalt"], "only Basalt reads a .basalt pack, and only on an RTX 50");
-        assert!(order[0].tier == Tier::Rtx50);
-        for hw in [rtx4090(), radeon()] {
-            let shape = basalt_pack();
-            let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
-            assert!(order.is_empty(), "no engine on this PC can read the native Basalt pack: {:?}", ids(&order));
-        }
-        // the shape reads the file, not the name: architecture qwen4exp with a .basalt first file is the pack, not a GGUF
-        let model = ModelFiles { name: "m".into(), shards: vec![PathBuf::from(r"D:\m\p.basalt")], total_bytes: 1, facts: GgufFacts { architecture: Some(qwen4::ARCH.into()), ..Default::default() }, companions: vec![] };
-        let shape = ModelShape::of(&model);
-        assert!(shape.basalt_pack && !shape.qwen4() && !shape.native_pack);
-        assert!(reads(EngineId::Basalt, &shape));
-        for id in [EngineId::LlamaCpp, EngineId::Strata, EngineId::Polystrata] {
-            assert!(!reads(id, &shape), "{} must not take a .basalt pack", id.as_str());
+    fn a_native_basalt_pack_is_basalt_first_and_only_on_blackwell() {
+        let order = engine_order(&rtx5070ti(), &basalt_pack(), &all_work);
+        assert_eq!(ids(&order), ["basalt"], "only Basalt reads a .basalt pack, and only on Blackwell");
+        assert_eq!(order[0].tier, Tier::Blackwell);
+        // on a card without Blackwell kernels Basalt's own answer removes the entry, and nothing else can read the pack
+        let real = |id: EngineId| -> Support {
+            if id == EngineId::Basalt {
+                Support { level: SupportLevel::Unsupported, reasons: vec!["Blackwell only".into()], warnings: Vec::new() }
+            } else {
+                all_work(id)
+            }
+        };
+        assert!(engine_order(&nv("NVIDIA GeForce RTX 4090", Some((8, 9))), &basalt_pack(), &real).is_empty());
+    }
+
+    #[test]
+    fn a_native_strata_pack_is_strata_only() {
+        for hw in [rtx5070ti(), nv("NVIDIA GeForce RTX 4090", Some((8, 9))), amd("AMD Radeon RX 9070 XT")] {
+            assert_eq!(order(&hw, &strata_pack()), ["strata"], "{}", hw.primary_gpu().map_or("no card".into(), |g| g.name.clone()));
         }
     }
 
     #[test]
     fn an_unsupported_engine_is_left_out_and_the_rest_keeps_its_order() {
         let hw = rtx5070ti();
-        let shape = qwen4_gguf();
+        let shape = gguf("qwen4exp");
         let support = |id: EngineId| match id {
-            EngineId::Polystrata => Support { level: SupportLevel::Unsupported, reasons: vec!["needs 30 GB of RAM".into()], warnings: Vec::new() },
-            other => support_on(&hw, &shape)(other),
+            EngineId::Polystrata => Support { level: SupportLevel::Unsupported, reasons: vec!["no package".into()], warnings: Vec::new() },
+            other => all_work(other),
         };
-        let order = engine_order(&hw, &shape, &support);
-        assert_eq!(ids(&order), ["basalt", "strata", "llama_cpp"]);
+        assert_eq!(ids(&engine_order(&hw, &shape, &support)), ["strata", "basalt", "llama_cpp"]);
     }
 
     #[test]
     fn a_warning_keeps_the_entry() {
         let hw = rtx5070ti();
-        let shape = qwen4_gguf();
+        let shape = gguf("qwen4exp");
         let support = |id: EngineId| {
-            let mut s = support_on(&hw, &shape)(id);
+            let mut s = all_work(id);
             if id == EngineId::Basalt {
-                s.warnings.push("Only verified with Qwen4-35B-A3B: these files are another quantization.".into());
+                s.warnings.push("A pack converted from a GGUF is slower than Basalt's own pack.".into());
             }
             s
         };
         let order = engine_order(&hw, &shape, &support);
-        assert_eq!(order[0].engine, EngineId::Basalt, "a warning does not remove an engine");
-        assert_eq!(order[0].support.warnings.len(), 1);
+        assert_eq!(order[2].engine, EngineId::Basalt, "a warning does not remove an engine");
+        assert_eq!(order[2].support.warnings.len(), 1);
     }
 
     #[test]
     fn the_offer_after_a_failed_start_is_the_next_entry() {
         let hw = rtx5070ti();
-        let shape = qwen4_gguf();
-        let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
-        assert_eq!(next_after(&order, EngineId::Basalt).map(|c| c.engine), Some(EngineId::Polystrata));
-        assert_eq!(next_after(&order, EngineId::Strata).map(|c| c.engine), Some(EngineId::LlamaCpp));
+        let shape = gguf("qwen4exp");
+        let order = engine_order(&hw, &shape, &all_work);
+        assert_eq!(next_after(&order, EngineId::Polystrata).map(|c| c.engine), Some(EngineId::Strata));
+        assert_eq!(next_after(&order, EngineId::Strata).map(|c| c.engine), Some(EngineId::Basalt));
+        assert_eq!(next_after(&order, EngineId::Basalt).map(|c| c.engine), Some(EngineId::LlamaCpp));
         assert_eq!(next_after(&order, EngineId::LlamaCpp).map(|c| c.engine), None, "llama.cpp is the last offer");
-        assert_eq!(next_after(&order, EngineId::Strata).map(|c| c.fallback()), Some(true));
+        assert_eq!(next_after(&order, EngineId::Strata).map(|c| c.fallback()), Some(false));
     }
 
     #[test]
     fn a_start_that_may_not_convert_skips_an_engine_that_would() {
         let hw = rtx5070ti();
-        let shape = qwen4_gguf();
-        let order = engine_order(&hw, &shape, &support_on(&hw, &shape));
+        let shape = gguf("qwen4exp");
+        let order = engine_order(&hw, &shape, &all_work);
         let ready = |id: EngineId| id == EngineId::LlamaCpp;
         assert_eq!(first_ready(&order, ready).map(|c| c.engine), Some(EngineId::LlamaCpp));
         assert_eq!(first_ready(&order, |_| false).map(|c| c.engine), None);
-        assert_eq!(first_ready(&order, |_| true).map(|c| c.engine), Some(EngineId::Basalt));
+        assert_eq!(first_ready(&order, |_| true).map(|c| c.engine), Some(EngineId::Polystrata));
     }
 
     #[test]
     fn the_order_reads_the_model_file_set_it_is_given() {
-        // ModelShape::of reads the same two facts the order uses
-        let gguf = ModelFiles { name: "m".into(), shards: vec![PathBuf::from("m.gguf")], total_bytes: 0, facts: GgufFacts { architecture: Some(qwen4::ARCH.into()), ..Default::default() }, companions: vec![] };
-        assert_eq!(ModelShape::of(&gguf), qwen4_gguf());
-        let pack = ModelFiles { shards: vec![PathBuf::from("m.strata")], facts: GgufFacts { architecture: Some(qwen4::ARCH.into()), ..Default::default() }, ..gguf.clone() };
-        assert_eq!(ModelShape::of(&pack), native_pack());
+        let gguf = ModelFiles { name: "m".into(), shards: vec![PathBuf::from("m.gguf")], total_bytes: 0, facts: GgufFacts { architecture: Some("qwen4exp".into()), ..Default::default() }, companions: vec![] };
+        assert_eq!(ModelShape::of(&gguf), super::tests::gguf("qwen4exp"));
+        let pack = ModelFiles { shards: vec![PathBuf::from("m.strata")], ..gguf.clone() };
+        assert_eq!(ModelShape::of(&pack), strata_pack());
+        // a .basalt pack is recognised by its extension, not by its architecture
+        let b = ModelFiles { shards: vec![PathBuf::from(r"D:\m\p.basalt")], ..gguf.clone() };
+        assert!(ModelShape::of(&b).basalt_pack && !ModelShape::of(&b).qwen4());
+    }
+
+    #[test]
+    fn an_unknown_compute_capability_is_not_blackwell() {
+        let mut g = rtx5070ti().gpus.remove(0);
+        g.compute_capability = None;
+        let hw = HardwareFacts { gpus: vec![g], ..rtx5070ti() };
+        assert!(!is_blackwell(&hw), "a capability nobody could read is not 12.x");
+        assert_eq!(HwClass::of(&hw), HwClass::Nvidia(NvidiaGen::Unknown));
+        assert_eq!(order(&hw, &gguf("qwen4exp")), ["polystrata", "strata", "llama_cpp"]);
     }
 }

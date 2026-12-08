@@ -10,10 +10,11 @@ use std::path::Path;
 
 use plinth_core::fingerprint::SourceInput;
 
-use crate::hardware::{GpuVendor, HardwareFacts};
+use crate::hardware::HardwareFacts;
+use crate::hwclass::{self, AmdFamily, HwClass, IntelKind, Needed, NvidiaGen};
 use crate::library::Library;
 use crate::model_digest;
-use crate::types::{InputIdentity, ModelFiles, PrepPlan, Support, SupportLevel};
+use crate::types::{Backend, InputIdentity, ModelFiles, PrepPlan, Support, SupportLevel};
 
 pub const MODEL: &str = "Qwen4-35B-A3B";
 
@@ -590,93 +591,167 @@ pub fn native_model(pack: &Path) -> crate::Result<ModelFiles> {
     })
 }
 
-/// What the NVIDIA-only engines need from the PC.
+/// What a specialist engine needs from the PC: the Windows packages it ships, and the cards its binaries have kernels
+/// for.
+///
+/// The gate used to be a hard memory floor plus "an NVIDIA card". Neither is true of the projects any more: Basalt has
+/// no minimum video memory it states (it keeps experts in RAM), and Strata and PolyStrata ship Windows packages for
+/// AMD cards and — Strata — for Intel Arc. What a binary physically cannot do is a refusal; everything else is a
+/// reason. Video memory and RAM are `fit`'s business ([`crate::fit`]), from the real file sizes, not a number Plinth
+/// made up.
 pub struct Gate {
     pub engine: &'static str,
-    /// Minimum video memory in MiB (what the verified run needed).
-    pub min_vram_mib: u64,
-    /// Minimum NVIDIA driver major version (the CUDA runtime the build ships needs it).
-    pub min_driver: u32,
-    /// Required compute capability major version, when the build was compiled for one family only.
-    pub cc_major: Option<u32>,
-    /// Minimum system RAM in bytes, if the engine keeps big tables there.
-    pub min_ram_bytes: u64,
+    /// Every Windows package this engine ships. The pair is the variant and, for a CUDA one, the minimum NVIDIA driver
+    /// it starts on as (major, minor) — the package's own `min_driver` where the project publishes one, NVIDIA's
+    /// CUDA minor-version-compatibility table otherwise.
+    pub packages: &'static [(Backend, Option<(u32, u32)>)],
+    /// The cards the binaries have kernels for, when that is narrower than the packages (Basalt: Blackwell only).
+    /// Empty means every card the packages cover.
+    pub cards: &'static [HwClass],
+    /// Those cards in words, for the refusal.
+    pub cards_label: &'static str,
 }
 
 impl Gate {
-    /// `Works` when everything fits; `Unsupported` with the reasons otherwise.
+    /// The variant this PC would install, when the engine has a Windows package for its card.
+    pub fn package(&self, hw: &HardwareFacts) -> Option<Backend> {
+        let preferred = hwclass::needed(hw).backend()?;
+        let mut candidates = vec![preferred];
+        if preferred == Backend::Cuda13 && self.packages.iter().any(|(p, _)| *p == Backend::Cuda12) {
+            candidates.push(Backend::Cuda12);
+        }
+        candidates.into_iter().find(|b| {
+            self.packages.iter().find(|(p, _)| p == b).is_some_and(|(_, min)| match min {
+                Some((major, minor)) => hw.primary_gpu().and_then(|g| g.driver_at_least(*major, *minor)) != Some(false),
+                None => true,
+            })
+        })
+    }
+
+    /// `Works` or `Limited` with the reasons; `Unsupported` only where the binary cannot run.
     pub fn check(&self, hw: &HardwareFacts) -> (SupportLevel, Vec<String>) {
-        let (level, why, _) = self.evaluate(hw, false);
+        let (level, why, _) = self.evaluate(hw);
         (level, why)
     }
 
-    /// Like [`Gate::check`], but a video-memory or RAM shortfall is a warning and the engine stays
-    /// offered: the engine decides at start, and Plinth only says what it knows. No NVIDIA card, an
-    /// old driver, or the wrong compute capability stay `Unsupported`, because the build cannot run.
+    /// [`Gate::check`] with the warnings as well. Kept as a separate name because callers that used the advisory form
+    /// did so to keep an engine offered on a short memory figure; there is no such figure any more, and both forms
+    /// answer the same.
     pub fn check_advisory(&self, hw: &HardwareFacts) -> (SupportLevel, Vec<String>, Vec<String>) {
-        self.evaluate(hw, true)
+        self.evaluate(hw)
     }
 
-    fn evaluate(&self, hw: &HardwareFacts, advisory: bool) -> (SupportLevel, Vec<String>, Vec<String>) {
+    fn evaluate(&self, hw: &HardwareFacts) -> (SupportLevel, Vec<String>, Vec<String>) {
         let mut why = Vec::new();
         let mut warnings = Vec::new();
-        let Some(gpu) = hw.gpus.iter().filter(|g| g.vendor == GpuVendor::Nvidia).max_by_key(|g| g.vram_total_mib) else {
-            why.push(format!("{} needs an NVIDIA graphics card; none was found.", self.engine));
+        let class = HwClass::of(hw);
+        let card = hw.primary_gpu().map(|g| g.name.clone()).unwrap_or_else(|| "no graphics card".into());
+
+        // 1. The card the binaries were built for, when that is narrower than the packages.
+        if !self.cards.is_empty() && !self.cards.contains(&class) {
+            why.push(format!(
+                "{} ships kernels only for {}; {} is {}.",
+                self.engine,
+                self.cards_label,
+                card,
+                class_label(class)
+            ));
             return (SupportLevel::Unsupported, why, warnings);
-        };
-        let mut ok = true;
-        if gpu.vram_total_mib < self.min_vram_mib {
-            let line = format!(
-                "{} needs about {} MiB of video memory (the verified run used that much); {} has {} MiB.",
-                self.engine, self.min_vram_mib, gpu.name, gpu.vram_total_mib
-            );
-            if advisory {
-                warnings.push(format!("{line} It may not fit; the engine decides when it starts."));
-            } else {
-                ok = false;
-                why.push(line);
-            }
-        } else {
-            why.push(format!("{} has {} MiB of video memory (needs {}).", gpu.name, gpu.vram_total_mib, self.min_vram_mib));
         }
-        match gpu.driver_major() {
-            Some(d) if d >= self.min_driver => why.push(format!("NVIDIA driver {} is new enough (needs {} or later).", gpu.driver_version.as_deref().unwrap_or("?"), self.min_driver)),
-            Some(d) => {
-                ok = false;
-                why.push(format!("The NVIDIA driver is {d}.x; the CUDA 13 runtime of {} needs {} or later. Update the driver.", self.engine, self.min_driver));
+
+        // 2. Which package this card needs, and whether this engine ships one.
+        match class.needed() {
+            Needed::Impossible(why_not) => {
+                why.push(format!("{} cannot run on this PC: {why_not}.", self.engine));
+                return (SupportLevel::Unsupported, why, warnings);
             }
-            None => {
-                ok = false;
-                why.push("The NVIDIA driver version could not be read, so CUDA 13 support cannot be confirmed.".into());
+            Needed::Unknown(dunno) => {
+                why.push(format!("{} is listed, but Plinth cannot pick its package: {dunno}.", self.engine));
+                warnings.push("Choose this engine only if you know which AMD package your card needs.".into());
+                return (SupportLevel::Limited, why, warnings);
             }
-        }
-        if let Some(major) = self.cc_major {
-            match gpu.compute_capability {
-                Some((m, _)) if m == major => why.push(format!("The graphics card is compute capability {major}.x, which this build was compiled for.")),
-                other => {
-                    ok = false;
+            Needed::One(preferred) => {
+                // The package this card needs first, then the CUDA 12 one as the fallback for an NVIDIA card whose driver is
+                // too old for CUDA 13 (Pascal and Volta already need CUDA 12, so only a CUDA 13 card is retried).
+                let mut candidates = vec![preferred];
+                if preferred == Backend::Cuda13 && self.packages.iter().any(|(p, _)| *p == Backend::Cuda12) {
+                    candidates.push(Backend::Cuda12);
+                }
+                let shipped: Vec<(Backend, Option<(u32, u32)>)> =
+                    candidates.iter().filter_map(|b| self.packages.iter().find(|(p, _)| p == b).copied()).collect();
+                if shipped.is_empty() {
+                    let have: Vec<&str> = self.packages.iter().map(|(p, _)| p.label()).collect();
                     why.push(format!(
-                        "This build was compiled only for compute capability {major}.x (RTX 50-series); this card is {}.",
-                        other.map_or("unknown".to_string(), |c| format!("{}.{}", c.0, c.1))
+                        "{} ships no Windows package for {} ({}); its packages are {}.",
+                        self.engine,
+                        card,
+                        class_label(class),
+                        have.join(", ")
                     ));
+                    warnings.push(format!("llama.cpp's Vulkan build runs on this card; choose {} only if you have its package yourself.", self.engine));
+                    return (SupportLevel::Limited, why, warnings);
+                }
+                // The first shipped package whose driver floor the card meets wins; if none meets it, the first one is named
+                // with what it needs, because that build cannot start.
+                let driver_ok = |min: Option<(u32, u32)>| -> Option<bool> {
+                    let (major, minor) = min?;
+                    hw.primary_gpu().and_then(|g| g.driver_at_least(major, minor))
+                };
+                let chosen = shipped.iter().find(|(_, min)| driver_ok(*min) != Some(false)).copied().unwrap_or(shipped[0]);
+                let (b, min_driver) = chosen;
+                why.push(format!("{} is {}, and {} ships that Windows package.", card, b.label(), self.engine));
+                if let Some((major, minor)) = min_driver {
+                    let have = hw.primary_gpu().and_then(|g| g.driver_version.clone());
+                    match driver_ok(Some((major, minor))) {
+                        Some(true) => why.push(format!("NVIDIA driver {} is new enough (needs {major}.{minor} or later).", have.unwrap_or_default())),
+                        Some(false) => {
+                            why.push(format!(
+                                "The NVIDIA driver is {}; the CUDA runtime of {} needs {major}.{minor} or later. Update the driver.",
+                                have.unwrap_or_default(),
+                                self.engine
+                            ));
+                            return (SupportLevel::Unsupported, why, warnings);
+                        }
+                        None => {
+                            why.push("The NVIDIA driver version could not be read, so this CUDA package cannot be confirmed.".into());
+                            return (SupportLevel::Unsupported, why, warnings);
+                        }
+                    }
                 }
             }
         }
-        if self.min_ram_bytes > 0 && hw.ram_total_bytes > 0 && hw.ram_total_bytes < self.min_ram_bytes {
-            let line = format!(
-                "{} keeps a large table in RAM and was verified with at least {:.0} GB; this PC has {:.1} GB.",
-                self.engine,
-                self.min_ram_bytes as f64 / 1e9,
-                hw.ram_total_bytes as f64 / 1e9
-            );
-            if advisory {
-                warnings.push(format!("{line} It pages from disk when RAM runs short."));
-            } else {
-                ok = false;
-                why.push(line);
+        (SupportLevel::Works, why, warnings)
+    }
+}
+
+/// A card class in words a person can match to their PC.
+fn class_label(class: HwClass) -> String {
+    match class {
+        HwClass::Nvidia(g) => format!(
+            "an NVIDIA card of compute capability {}",
+            match g {
+                NvidiaGen::Blackwell => "12.x (Blackwell)",
+                NvidiaGen::Ada => "8.9 (Ada)",
+                NvidiaGen::Ampere => "8.x (Ampere)",
+                NvidiaGen::Turing => "7.5 (Turing)",
+                NvidiaGen::PascalVolta => "6.x/7.0 (Pascal or Volta)",
+                NvidiaGen::Other => "another generation",
+                NvidiaGen::Unknown => "a generation the driver did not report",
             }
-        }
-        (if ok { SupportLevel::Works } else { SupportLevel::Unsupported }, why, warnings)
+        ),
+        HwClass::Amd(f) => format!("an AMD Radeon ({})", match f {
+            AmdFamily::Rdna1 => "RDNA 1",
+            AmdFamily::Rdna2 => "RDNA 2",
+            AmdFamily::Rdna3 => "RDNA 3",
+            AmdFamily::Rdna4 => "RDNA 4",
+            AmdFamily::Igpu => "integrated",
+            AmdFamily::Unknown => "family unknown",
+        }),
+        HwClass::Intel(k) => match k {
+            IntelKind::Arc => "an Intel Arc card".to_string(),
+            IntelKind::Integrated => "an integrated Intel GPU".to_string(),
+        },
+        HwClass::Cpu => "no graphics card".to_string(),
     }
 }
 
@@ -700,7 +775,7 @@ pub fn model_support(mut base: Support, warnings: Vec<String>) -> Support {
 mod tests {
     use super::*;
     use crate::gguf::GgufFacts;
-    use crate::hardware::GpuFacts;
+    use crate::hardware::{GpuFacts, GpuVendor};
     use std::path::PathBuf;
 
     fn model(arch: &str, shards: Vec<PathBuf>) -> ModelFiles {
@@ -755,54 +830,137 @@ mod tests {
         assert!(e.contains("tokenizer/") && e.contains("is missing"), "{e}");
     }
 
+    fn nv(name: &str, vram: u64, cc: (u32, u32), drv: &str) -> HardwareFacts {
+        HardwareFacts {
+            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: vram, vram_free_mib: None, compute_capability: Some(cc), driver_version: Some(drv.into()) }],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+        }
+    }
+
+    fn amd(name: &str) -> HardwareFacts {
+        HardwareFacts {
+            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: 16_384, vram_free_mib: None, compute_capability: None, driver_version: None }],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+        }
+    }
+
+    const STRATA: Gate = Gate {
+        engine: "Strata",
+        packages: &[
+            (Backend::Cuda13, Some((580, 0))),
+            (Backend::Cuda12, Some((576, 2))),
+            (Backend::HipRdna2, None),
+            (Backend::HipRdna3, None),
+            (Backend::HipRdna4, None),
+            (Backend::Sycl, None),
+        ],
+        cards: &[],
+        cards_label: "",
+    };
+
+    const POLY: Gate = Gate {
+        engine: "PolyStrata",
+        packages: &[
+            (Backend::Cuda13, Some((580, 0))),
+            (Backend::HipRdna1, None),
+            (Backend::HipRdna2, None),
+            (Backend::HipRdna3, None),
+            (Backend::HipRdna4, None),
+            (Backend::HipIgpu, None),
+        ],
+        cards: &[],
+        cards_label: "",
+    };
+
+    const BASALT: Gate = Gate {
+        engine: "Basalt",
+        packages: &[(Backend::Cuda13, Some((580, 0)))],
+        cards: &[HwClass::Nvidia(NvidiaGen::Blackwell)],
+        cards_label: "NVIDIA Blackwell cards",
+    };
+
     #[test]
-    fn gate_explains_each_failure() {
-        let gate = Gate { engine: "Basalt", min_vram_mib: 15_000, min_driver: 580, cc_major: Some(12), min_ram_bytes: 0 };
-        let gpu = |name: &str, vram, cc, drv: &str| GpuFacts {
-            name: name.into(),
-            vendor: GpuVendor::Nvidia,
-            vram_total_mib: vram,
-            vram_free_mib: None,
-            compute_capability: Some(cc),
-            driver_version: Some(drv.into()),
-        };
-        let hw = |g| HardwareFacts { gpus: vec![g], ram_total_bytes: 32 << 30, ram_free_bytes: None };
-        assert_eq!(gate.check(&hw(gpu("RTX 5070 Ti", 16303, (12, 0), "621.40"))).0, SupportLevel::Works);
-        let (l, why) = gate.check(&hw(gpu("RTX 4090", 24564, (8, 9), "621.40")));
-        assert_eq!(l, SupportLevel::Unsupported);
-        assert!(why.join(" ").contains("compute capability 12.x"), "{why:?}");
-        let (l, why) = gate.check(&hw(gpu("RTX 5070", 12288, (12, 0), "550.10")));
-        assert_eq!(l, SupportLevel::Unsupported);
-        let w = why.join(" ");
-        assert!(w.contains("video memory") && w.contains("driver"), "{w}");
-        assert_eq!(gate.check(&HardwareFacts::default()).0, SupportLevel::Unsupported);
+    fn the_package_this_card_needs_is_the_one_offered() {
+        let cases = [
+            ("RTX 5070 Ti", (12, 0), "621.40", Some(Backend::Cuda13)),
+            ("RTX 4090", (8, 9), "590.10", Some(Backend::Cuda13)),
+            ("RTX 3080", (8, 6), "576.02", Some(Backend::Cuda12)),
+            ("RTX 2080 Ti", (7, 5), "580.88", Some(Backend::Cuda13)),
+            ("Tesla V100", (7, 0), "580.88", Some(Backend::Cuda12)),
+            ("Tesla P40", (6, 1), "576.02", Some(Backend::Cuda12)),
+        ];
+        for (name, cc, drv, want) in cases {
+            assert_eq!(STRATA.package(&nv(name, 16_303, cc, drv)), want, "{name}");
+            assert_eq!(STRATA.check(&nv(name, 16_303, cc, drv)).0, SupportLevel::Works, "{name}");
+        }
+        // PolyStrata ships no CUDA 12 package: a Pascal card is listed, with the reason, and not refused as "cannot run"
+        assert_eq!(POLY.package(&nv("Tesla P40", 24_576, (6, 1), "576.02")), None);
+        let (level, why, warn) = POLY.check_advisory(&nv("Tesla P40", 24_576, (6, 1), "576.02"));
+        assert_eq!(level, SupportLevel::Limited, "{why:?}");
+        assert!(why.join(" ").contains("no Windows package"), "{why:?}");
+        assert!(!warn.is_empty());
     }
 
     #[test]
-    fn a_memory_shortfall_is_a_warning_in_the_advisory_gate_and_the_verified_numbers_stay_worded() {
-        // audit rows 6 and 7: a 16 GB PC with an 8 GB card is not refused for a figure the verified run happened to have;
-        // the reasons keep the verified numbers and the engine decides at start
-        let gate = Gate { engine: "PolyStrata", min_vram_mib: 12_000, min_driver: 580, cc_major: None, min_ram_bytes: 30_000_000_000 };
-        let gpu = |vram, drv: &str| GpuFacts {
-            name: "RTX 4070".into(),
-            vendor: GpuVendor::Nvidia,
-            vram_total_mib: vram,
-            vram_free_mib: None,
-            compute_capability: Some((12, 0)),
-            driver_version: Some(drv.into()),
+    fn a_cuda_package_needs_its_own_driver() {
+        // CUDA 13 needs 580; 575 is refused with the exact sentence, not offered a package it cannot start
+        assert_eq!(STRATA.check(&nv("RTX 5070 Ti", 16_303, (12, 0), "575.10")).0, SupportLevel::Unsupported);
+        assert_eq!(STRATA.check(&nv("RTX 5070 Ti", 16_303, (12, 0), "580.00")).0, SupportLevel::Works);
+        // a driver nobody could read is not confirmed either
+        let no_driver = HardwareFacts {
+            gpus: vec![GpuFacts { name: "RTX 4090".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 24_563, vram_free_mib: None, compute_capability: Some((8, 9)), driver_version: None }],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
         };
-        let hw = |g: GpuFacts| HardwareFacts { gpus: vec![g], ram_total_bytes: 16 << 30, ram_free_bytes: None };
-        let (level, reasons, warnings) = gate.check_advisory(&hw(gpu(8192, "621.40")));
-        assert_eq!(level, SupportLevel::Works, "a shortfall is not a refusal any more: {reasons:?}");
-        let w = warnings.join(" ");
-        assert!(w.contains("12000") && w.contains("engine decides"), "{warnings:?}");
-        assert!(w.contains("30 GB") && w.contains("pages from disk"), "{warnings:?}");
-        // a driver that is too old stays a refusal: that build cannot run
-        assert_eq!(gate.check_advisory(&hw(gpu(8192, "550.10"))).0, SupportLevel::Unsupported);
-        // and no NVIDIA card at all, too
-        assert_eq!(gate.check_advisory(&HardwareFacts::default()).0, SupportLevel::Unsupported);
-        // Basalt keeps the strict gate it had: its VRAM figure and compute capability are unchanged (audit rows 8, 9)
-        let basalt = Gate { engine: "Basalt", min_vram_mib: 15_000, min_driver: 580, cc_major: Some(12), min_ram_bytes: 0 };
-        assert_eq!(basalt.check(&hw(gpu(8192, "621.40"))).0, SupportLevel::Unsupported);
+        assert_eq!(STRATA.check(&no_driver).0, SupportLevel::Unsupported);
+        // the CUDA 12 floor is 576.02, and 576.00 is not 576.02
+        assert_eq!(STRATA.check(&nv("Tesla P40", 24_576, (6, 1), "576.00")).0, SupportLevel::Unsupported);
+        assert_eq!(STRATA.check(&nv("Tesla P40", 24_576, (6, 1), "576.02")).0, SupportLevel::Works);
+    }
+
+    #[test]
+    fn only_what_has_no_kernel_is_refused() {
+        assert_eq!(BASALT.check(&nv("RTX 5070 Ti", 16_303, (12, 0), "621.40")).0, SupportLevel::Works);
+        // an Ada card has no Blackwell kernel: refused, with the card class named
+        let (level, why) = BASALT.check(&nv("RTX 4090", 24_563, (8, 9), "621.40"));
+        assert_eq!(level, SupportLevel::Unsupported);
+        assert!(why.join(" ").contains("Blackwell"), "{why:?}");
+        assert_eq!(BASALT.check(&amd("AMD Radeon RX 9070 XT")).0, SupportLevel::Unsupported);
+        assert_eq!(BASALT.check(&HardwareFacts::default()).0, SupportLevel::Unsupported);
+        // video memory is never a refusal: an 8 GB Blackwell card is offered, and the sizes are `fit`'s question
+        assert_eq!(BASALT.check(&nv("RTX 5060", 8_187, (12, 0), "621.40")).0, SupportLevel::Works);
+        assert_eq!(STRATA.check(&nv("RTX 5070 Ti", 8_187, (12, 0), "621.40")).0, SupportLevel::Works);
+    }
+
+    #[test]
+    fn an_amd_card_gets_the_hip_package_of_its_family() {
+        assert_eq!(STRATA.package(&amd("AMD Radeon RX 9070 XT")), Some(Backend::HipRdna4));
+        assert_eq!(STRATA.package(&amd("AMD Radeon RX 7900 XTX")), Some(Backend::HipRdna3));
+        assert_eq!(POLY.package(&amd("AMD Radeon RX 6800 XT")), Some(Backend::HipRdna2));
+        assert_eq!(POLY.package(&amd("AMD Radeon RX 5700 XT")), Some(Backend::HipRdna1));
+        assert_eq!(POLY.package(&amd("AMD Radeon(TM) 780M Graphics")), Some(Backend::HipIgpu));
+        // Strata ships no RDNA 1 package: listed with the reason, not hidden and not refused as impossible
+        assert_eq!(STRATA.package(&amd("AMD Radeon RX 5700 XT")), None);
+        assert_eq!(STRATA.check(&amd("AMD Radeon RX 5700 XT")).0, SupportLevel::Limited);
+        // a Radeon whose family the name does not give: the reason says so
+        let (level, why, _) = STRATA.check_advisory(&amd("AMD Radeon Pro V520"));
+        assert_eq!(level, SupportLevel::Limited);
+        assert!(why.join(" ").contains("cannot tell which gfx family"), "{why:?}");
+    }
+
+    #[test]
+    fn an_intel_arc_gets_the_sycl_package_and_nothing_runs_on_the_processor() {
+        let arc = HardwareFacts {
+            gpus: vec![GpuFacts { name: "Intel(R) Arc(TM) B580 Graphics".into(), vendor: GpuVendor::Intel, vram_total_mib: 12_288, vram_free_mib: None, compute_capability: None, driver_version: None }],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+        };
+        assert_eq!(STRATA.package(&arc), Some(Backend::Sycl));
+        assert_eq!(STRATA.check(&arc).0, SupportLevel::Works);
+        assert_eq!(POLY.package(&arc), None);
+        assert_eq!(POLY.check(&arc).0, SupportLevel::Limited);
+        assert_eq!(STRATA.check(&HardwareFacts::default()).0, SupportLevel::Unsupported);
     }
 }

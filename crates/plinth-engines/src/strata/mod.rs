@@ -33,7 +33,21 @@ use crate::types::*;
 /// Wording of the scope sentence in `probe_support`.
 const WHAT: &str = "the Compact pack or the UD-Q4_K_XL GGUF files";
 
-const GATE: Gate = Gate { engine: "Strata", min_vram_mib: 12_000, min_driver: 580, cc_major: None, min_ram_bytes: 0 };
+const GATE: Gate = Gate {
+    engine: "Strata",
+    // Every Windows package Strata v0.2.28 ships for the q4_lite (Qwen4) shape. The driver floors are the feed's own
+    // `min_driver` values; the HIP and SYCL packages need a driver, not a CUDA version.
+    packages: &[
+        (Backend::Cuda13, Some((580, 0))),
+        (Backend::Cuda12, Some((576, 2))),
+        (Backend::HipRdna2, None),
+        (Backend::HipRdna3, None),
+        (Backend::HipRdna4, None),
+        (Backend::Sycl, None),
+    ],
+    cards: &[],
+    cards_label: "",
+};
 
 /// The converter and tools whose hashes are part of the identity of the GGUF-derived files.
 pub const GGUF_TOOLS: [&str; 4] = ["qwen4_split_gguf.py", "iq_pack.py", "strata_tokenizer.py", "make_profile.py"];
@@ -515,14 +529,19 @@ impl EngineAdapter for StrataAdapter {
     }
 
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
-        (GATE.check_advisory(hw).0 != SupportLevel::Unsupported).then(|| BuildRef { engine: EngineId::Strata, version: ENGINE_VERSION.into(), backend: Backend::Cuda13 })
+        let backend = GATE.package(hw)?;
+        Some(BuildRef { engine: EngineId::Strata, version: crate::assets::strata_engine_version(backend)?.into(), backend })
     }
 
     fn install(&self, version: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {
-        if version.backend != Backend::Cuda13 {
-            return Err(Error::Unsupported("Plinth installs the CUDA 13 build of Strata only; the adapter is verified with CUDA 13.".into()));
+        if !GATE.packages.iter().any(|(b, _)| *b == version.backend) {
+            return Err(Error::Unsupported(format!(
+                "Plinth installs Strata's Windows {} package only; it ships {}.",
+                version.backend.label(),
+                GATE.packages.iter().map(|(b, _)| b.label()).collect::<Vec<_>>().join(", ")
+            )));
         }
-        install::with_ctx(&self.library, &self.downloader, sink, install::install_strata)
+        install::with_ctx(&self.library, &self.downloader, sink, |ctx| install::install_strata(ctx, version.backend))
     }
 
     fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {

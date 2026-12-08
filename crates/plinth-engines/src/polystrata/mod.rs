@@ -33,14 +33,48 @@ const WHAT: &str = "the UD-Q4_K_XL GGUF files, read directly";
 /// The gate is informational for the memory figures: a shortfall is a warning, never `Unsupported`, because the free-memory
 /// check at start and the engine itself decide whether the model runs (audit rows 6 and 7). The driver is still a refusal
 /// (`check_advisory`), and the verified run's numbers stay in the reasons.
-const GATE: Gate = Gate { engine: "PolyStrata", min_vram_mib: 12_000, min_driver: 580, cc_major: None, min_ram_bytes: 0 };
+const GATE: Gate = Gate {
+    engine: "PolyStrata",
+    // PolyStrata v0.2.20-poly.12 ships a Windows CUDA 13 package and five HIP packages (RDNA 1 to 4 and an integrated
+    // one) — but no CUDA 12 package, so Pascal and Volta are listed without one (see `Gate::evaluate`).
+    packages: &[
+        (Backend::Cuda13, Some((580, 0))),
+        (Backend::HipRdna1, None),
+        (Backend::HipRdna2, None),
+        (Backend::HipRdna3, None),
+        (Backend::HipRdna4, None),
+        (Backend::HipIgpu, None),
+    ],
+    cards: &[],
+    cards_label: "",
+};
 
-/// The `strata-poly.exe` that was verified (build 0.1.66, CUDA 13.0).
-pub const EXE_SIZE: u64 = 152_366_592;
-pub const EXE_SHA256: &str = "a34fe569261104953f0cee7d0a4089158156cd1bbbbe056f49539fd8bcdb64df";
-const CUDA_DLLS: [&str; 3] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
+/// One `strata-poly.exe` as the release ships it: the variant, its size, its SHA-256 and the `family` its `BUILD.json`
+/// names (`None` for the CUDA package, which names `cuda: "13.0"` instead).
+///
+/// Measured here from the v0.2.20-poly.12 Windows archives themselves, whose own SHA-256 was checked against the
+/// release notes before unpacking. The five HIP packages carry a different executable each: the kernels are compiled
+/// per `gfx` family, and the exe is the part that differs.
+struct ExePin {
+    backend: Backend,
+    size: u64,
+    sha256: &'static str,
+    family: Option<&'static str>,
+}
+
+const EXE_PINS: &[ExePin] = &[
+    ExePin { backend: Backend::Cuda13, size: 158_774_784, sha256: "9aed3c19c5b73eeabc1943f3353740200a90fc6ea2aa4d06eff483fbeb8277d7", family: None },
+    ExePin { backend: Backend::HipRdna1, size: 48_585_216, sha256: "3cfae76e35d5aa04be9b3c835e7b9166406fda90eba0991c36c4179b62d6b5e0", family: Some("rdna1") },
+    ExePin { backend: Backend::HipRdna2, size: 63_106_048, sha256: "fcf57bde94ae512d31d1d2d0c2a8a39272143d0175f8e6f995cd3d148807f00a", family: Some("rdna2") },
+    ExePin { backend: Backend::HipRdna3, size: 88_735_232, sha256: "d33244395b40ef30f1ade5fbd482aa7fc375e988a016ba0c35d0586b1c63601e", family: Some("rdna3") },
+    ExePin { backend: Backend::HipRdna4, size: 49_134_080, sha256: "4a9cb231aea7e01061d1e480dea50d1c01fcf5ada28b01465d94fb5f199c8188", family: Some("rdna4") },
+    ExePin { backend: Backend::HipIgpu, size: 47_533_056, sha256: "1765d41ba95fad45ecb792db9456543bb5801aacb121b5ec326f3cfd2ff27e9e", family: Some("igpu") },
+];
+
+/// The CUDA 13 runtime DLLs the CUDA package needs beside its executable (it ships none of its own).
+pub(crate) const CUDA_DLLS: [&str; 3] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
 const KIND: &str = "tokenizer";
-/// `version` in the `BUILD.json` of the pinned engine zip.
+/// `version` in the `BUILD.json` of the pinned engine zips.
 pub const ENGINE_VERSION: &str = "0.1.66";
 
 pub struct PolyStrataAdapter {
@@ -56,23 +90,42 @@ pub(crate) struct EngineFolder {
     pub(crate) src: Option<String>,
 }
 
-pub(crate) fn detect_engine(dir: &Path) -> Option<EngineFolder> {
+pub(crate) fn detect_engine(dir: &Path, backend: Backend) -> Option<EngineFolder> {
+    let pin = EXE_PINS.iter().find(|p| p.backend == backend)?;
     let exe = dir.join("strata-poly.exe");
-    if std::fs::metadata(&exe).ok()?.len() != EXE_SIZE {
+    if std::fs::metadata(&exe).ok()?.len() != pin.size {
         return None;
     }
     let build: Value = serde_json::from_slice(&std::fs::read(dir.join("BUILD.json")).ok()?).ok()?;
-    if !build.get("cuda")?.as_str()?.starts_with("13") {
-        return None;
-    }
-    if !CUDA_DLLS.iter().all(|d| dir.join(d).is_file()) {
-        return None;
+    match pin.family {
+        // A HIP package: its BUILD.json names the backend and the card family the kernels were compiled for, and the
+        // zip carries its own ROCm runtime, so no NVIDIA DLL is expected next to the executable.
+        Some(family) => {
+            if build.get("backend")?.as_str()? != "hip" || build.get("family")?.as_str()? != family {
+                return None;
+            }
+        }
+        // The CUDA package: CUDA 13, and the three runtime DLLs installed next to it (the archive ships none).
+        None => {
+            if !build.get("cuda")?.as_str()?.starts_with("13") {
+                return None;
+            }
+            if !CUDA_DLLS.iter().all(|d| dir.join(d).is_file()) {
+                return None;
+            }
+        }
     }
     let (sha, _) = sha256_file(&exe).ok()?;
-    if sha != EXE_SHA256 {
+    if sha != pin.sha256 {
         return None;
     }
     Some(EngineFolder { version: build.get("version")?.as_str()?.to_string(), src: build.get("src").and_then(Value::as_str).map(str::to_string) })
+}
+
+/// The variant of an engine folder found on this PC, from the executable's own pin: folders are scanned without knowing
+/// which package they are, and the size and SHA-256 of `strata-poly.exe` say which one.
+pub(crate) fn detect_engine_any(dir: &Path) -> Option<(EngineFolder, Backend)> {
+    EXE_PINS.iter().find_map(|p| detect_engine(dir, p.backend).map(|e| (e, p.backend)))
 }
 
 /// A PolyStrata control folder: `serve/server.py` that names `strata-poly`, plus the tools.
@@ -293,7 +346,7 @@ impl EngineAdapter for PolyStrataAdapter {
                 if out.iter().any(|f| f.root == dir) {
                     continue;
                 }
-                let Some(info) = detect_engine(dir) else { continue };
+                let Some((info, backend)) = detect_engine_any(dir) else { continue };
                 let mut components = BTreeMap::new();
                 if let Some(py) = control::discover_python(root, self.python.as_deref()) {
                     components.insert("python".into(), py);
@@ -304,7 +357,7 @@ impl EngineAdapter for PolyStrataAdapter {
                 out.push(FoundBuild {
                     engine: EngineId::Polystrata,
                     version: info.version,
-                    backend: Backend::Cuda13,
+                    backend,
                     root: dir.to_path_buf(),
                     server_exe: exe.clone(),
                     commit: info.src,
@@ -323,14 +376,19 @@ impl EngineAdapter for PolyStrataAdapter {
     }
 
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
-        (GATE.check_advisory(hw).0 != SupportLevel::Unsupported).then(|| BuildRef { engine: EngineId::Polystrata, version: ENGINE_VERSION.into(), backend: Backend::Cuda13 })
+        let backend = GATE.package(hw)?;
+        Some(BuildRef { engine: EngineId::Polystrata, version: crate::assets::poly_engine_version(backend)?.into(), backend })
     }
 
     fn install(&self, version: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {
-        if version.backend != Backend::Cuda13 {
-            return Err(Error::Unsupported("PolyStrata is installed for CUDA 13 only.".into()));
+        if !GATE.packages.iter().any(|(b, _)| *b == version.backend) {
+            return Err(Error::Unsupported(format!(
+                "Plinth installs PolyStrata's Windows {} package only; it ships {}.",
+                version.backend.label(),
+                GATE.packages.iter().map(|(b, _)| b.label()).collect::<Vec<_>>().join(", ")
+            )));
         }
-        install::with_ctx(&self.library, &self.downloader, sink, install::install_polystrata)
+        install::with_ctx(&self.library, &self.downloader, sink, |ctx| install::install_polystrata(ctx, version.backend))
     }
 
     fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {

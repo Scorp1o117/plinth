@@ -1944,9 +1944,9 @@ mod tests {
 
     fn rtx50_order() -> Vec<EngineChoice> {
         vec![
-            choice(EngineId::Basalt, Tier::Rtx50, Code::EngineChoiceBasalt),
-            choice(EngineId::Polystrata, Tier::Rtx50, Code::EngineChoicePolystrata),
-            choice(EngineId::Strata, Tier::Rtx50, Code::EngineChoiceStrata),
+            choice(EngineId::Polystrata, Tier::Blackwell, Code::EngineChoicePolystrata),
+            choice(EngineId::Strata, Tier::Blackwell, Code::EngineChoiceStrata),
+            choice(EngineId::Basalt, Tier::Blackwell, Code::EngineChoiceBasaltConverted),
             choice(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
         ]
     }
@@ -1954,9 +1954,9 @@ mod tests {
     #[test]
     fn a_failed_start_names_the_next_engine_and_offers_it_never_starts_it() {
         // the note only names the next engine and the command: nothing here starts anything
-        let note = next_engine_note(&rtx50_order(), EngineId::Basalt);
-        assert!(note.contains("The start with Basalt failed."), "{note}");
-        assert!(note.contains("PolyStrata") && note.contains("--engine polystrata"), "{note}");
+        let note = next_engine_note(&rtx50_order(), EngineId::Polystrata);
+        assert!(note.contains("The start with PolyStrata failed."), "{note}");
+        assert!(note.contains("Strata") && note.contains("--engine strata"), "{note}");
         // llama.cpp is the last offer: after it there is nothing to offer
         let last = next_engine_note(&rtx50_order(), EngineId::LlamaCpp);
         assert!(last.contains("last engine in the order") && !last.contains("--engine"), "{last}");
@@ -1969,15 +1969,16 @@ mod tests {
         let j = order_json(&rtx50_order(), None);
         let a = j.as_array().expect("an array");
         assert_eq!(a.len(), 4);
-        assert_eq!((a[0]["engine"].as_str(), a[0]["recommended"].as_bool(), a[0]["fallback"].as_bool()), (Some("basalt"), Some(true), Some(false)));
+        assert_eq!((a[0]["engine"].as_str(), a[0]["recommended"].as_bool(), a[0]["fallback"].as_bool()), (Some("polystrata"), Some(true), Some(false)));
         assert_eq!((a[3]["engine"].as_str(), a[3]["fallback"].as_bool(), a[3]["recommended"].as_bool()), (Some("llama_cpp"), Some(true), Some(false)));
-        assert_eq!(a[0]["reason"]["code"].as_str(), Some("engine_choice_basalt"));
+        assert_eq!(a[0]["reason"]["code"].as_str(), Some("engine_choice_polystrata"));
+        assert_eq!(a[2]["reason"]["code"].as_str(), Some("engine_choice_basalt_converted"), "the row says a converted pack is the slower path");
         assert!(a.iter().all(|e| e["needs_preparation"].is_null()), "without a plan nothing claims it would convert");
         let j = order_json(&rtx50_order(), Some(&|id: EngineId| id != EngineId::LlamaCpp));
         assert_eq!((j[0]["needs_preparation"].as_bool(), j[3]["needs_preparation"].as_bool()), (Some(true), Some(false)));
-        // the line a person reads names each engine, its reason, and llama.cpp as the fallback
+        // the line a person reads names each engine in order, and llama.cpp as the fallback
         let line = order_line(&rtx50_order(), None);
-        assert!(line.contains("Basalt (RTX 50") && line.contains("llama.cpp (Fallback") && line.contains("the fallback"), "{line}");
+        assert!(line.starts_with("PolyStrata (") && line.contains("Strata (") && line.contains("Basalt (") && line.contains("llama.cpp (") && line.contains("the fallback"), "{line}");
     }
 
     #[test]

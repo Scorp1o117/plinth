@@ -40,6 +40,17 @@ impl GpuFacts {
             .parse()
             .ok()
     }
+
+    /// Is the driver at least `major.minor`? `None` when the version could not be read or parsed. CUDA packages state
+    /// their floor with both parts (Strata's Windows CUDA 12 floor is `576.02`, Windows CUDA 12.9 GA's own number), and
+    /// 576.00 and 576.02 are different answers, so the comparison is on the pair and never on the major alone.
+    pub fn driver_at_least(&self, major: u32, minor: u32) -> Option<bool> {
+        let text = self.driver_version.as_deref()?;
+        let mut parts = text.trim().split('.');
+        let have_major: u32 = parts.next()?.parse().ok()?;
+        let have_minor: u32 = parts.next().and_then(|m| m.trim().parse().ok()).unwrap_or(0);
+        Some((have_major, have_minor) >= (major, minor))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -87,7 +98,7 @@ impl HardwareFacts {
     /// Every field degrades on its own; nothing here can fail.
     pub fn probe_basic() -> Self {
         Self {
-            gpus: probe_nvidia_smi(),
+            gpus: probe_all_adapters(),
             ram_total_bytes: ram::total_and_free().0,
             ram_free_bytes: Some(ram::total_and_free().1).filter(|v| *v > 0),
         }
@@ -100,9 +111,12 @@ impl HardwareFacts {
     /// together with the probe a real start would run; the facts it does hold are the real ones, so a preview on a PC whose driver
     /// answers NVML shows the command line a real start would use.
     pub fn probe_without_processes() -> PreviewProbe {
+        let listed = crate::hwclass::probe_display_adapters();
         match nvml_gpus() {
-            Some((gpus, path)) => preview_probe(Some(gpus), Some(path)),
-            None => preview_probe(None, None),
+            // NVML is the authority for NVIDIA cards (it also answers the compute capability); the adapters Windows
+            // lists fill in the AMD and Intel ones, which NVML never reports.
+            Some((gpus, path)) => preview_probe(Some(merge_listed(gpus, listed)), Some(path)),
+            None => preview_probe(Some(listed).filter(|v: &Vec<GpuFacts>| !v.is_empty()), None),
         }
     }
 }
@@ -115,8 +129,8 @@ pub const NVIDIA_SMI_QUERY: &str = "nvidia-smi --query-gpu=name,memory.total,mem
 pub struct PreviewProbe {
     /// The facts known without starting a program.
     pub facts: HardwareFacts,
-    /// Whether the graphics cards came from NVML (a library in this process): `false` when this PC's NVIDIA driver did not answer, so
-    /// the card facts are unknown rather than absent.
+    /// Whether any adapter was read: true when NVML answered for an NVIDIA card, or when Windows lists a card. `false`
+    /// means the card facts are unknown rather than absent.
     pub gpu_read: bool,
     /// The facts a preview left out, in words, and what a real start reads them with: empty when nothing is missing.
     pub unknown: Vec<String>,
@@ -163,23 +177,48 @@ fn nvml_gpus() -> Option<(Vec<GpuFacts>, PathBuf)> {
 /// without a card; nothing here starts a program.
 fn preview_probe(gpus: Option<Vec<GpuFacts>>, nvml_path: Option<PathBuf>) -> PreviewProbe {
     let (total, free) = ram::total_and_free();
-    let (gpus, gpu_read, unknown) = match gpus {
-        Some(cards) => (cards, true, Vec::new()),
+    let gpu_read = gpus.is_some();
+    let (gpus, unknown) = match gpus {
+        Some(cards) => (cards, Vec::new()),
         None => (
             Vec::new(),
-            false,
             vec![format!(
-                "the graphics card: its name, its video memory and how much of it is free, the driver version and the compute capability. This PC's NVIDIA driver did not answer NVML, and a preview starts no program. A real start reads them with `{NVIDIA_SMI_QUERY}`, so the command line shown here is the one for a start that finds no card: a real start that finds one may put part of the model on it"
+                "the graphics card: its name, its video memory and how much of it is free, the driver version and the compute capability. This PC's NVIDIA driver did not answer NVML and Windows lists no display adapter, and a preview starts no program. A real start reads them with `{NVIDIA_SMI_QUERY}`, so the command line shown here is the one for a start that finds no card: a real start that finds one may put part of the model on it"
             )],
         ),
     };
-    debug_assert_eq!(gpu_read, nvml_path.is_some(), "the path is reported exactly when the card was read");
     PreviewProbe {
         facts: HardwareFacts { gpus, ram_total_bytes: total, ram_free_bytes: Some(free).filter(|v| *v > 0) },
         gpu_read,
         unknown,
         nvml_path,
     }
+}
+
+/// Every adapter this PC has: `nvidia-smi`'s answer for NVIDIA cards (the compute capability and driver version are the
+/// driver's own), then the adapters Windows lists for AMD and Intel, which `nvidia-smi` never reports.
+///
+/// `nvidia-smi` stays the authority for NVIDIA: when it answered, an NVIDIA adapter the registry also lists is not added
+/// a second time (its figure would carry no compute capability).
+fn probe_all_adapters() -> Vec<GpuFacts> {
+    merge_listed(probe_nvidia_smi(), crate::hwclass::probe_display_adapters())
+}
+
+/// `primary` first (already read), then every `listed` adapter that is not one of them: no NVIDIA card when
+/// `primary` answered, and no adapter of the same vendor and name.
+fn merge_listed(primary: Vec<GpuFacts>, listed: Vec<GpuFacts>) -> Vec<GpuFacts> {
+    let nvidia_read = primary.iter().any(|g| g.vendor == GpuVendor::Nvidia);
+    let mut out = primary;
+    for g in listed {
+        if g.vendor == GpuVendor::Nvidia && nvidia_read {
+            continue;
+        }
+        if out.iter().any(|x| x.vendor == g.vendor && x.name.eq_ignore_ascii_case(&g.name)) {
+            continue;
+        }
+        out.push(g);
+    }
+    out
 }
 
 fn probe_nvidia_smi() -> Vec<GpuFacts> {

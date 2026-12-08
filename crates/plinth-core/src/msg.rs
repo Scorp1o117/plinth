@@ -261,9 +261,16 @@ codes! {
     EngineNotePolystrata = "engine_note_polystrata" [] Text;
     EngineNoteBasalt = "engine_note_basalt" [] Text;
     // Why an engine is in the recommendation order (see plinth_engines::recommend), and the retry a failed start offers.
+    // One code per (engine, card class): the row has to say why it is there *on this PC*, not in general.
     EngineChoiceBasalt = "engine_choice_basalt" [] Text;
+    EngineChoiceBasaltConverted = "engine_choice_basalt_converted" [] Text;
     EngineChoicePolystrata = "engine_choice_polystrata" [] Text;
+    EngineChoicePolystrataAmd = "engine_choice_polystrata_amd" [] Text;
     EngineChoiceStrata = "engine_choice_strata" [] Text;
+    EngineChoiceStrataAmd = "engine_choice_strata_amd" [] Text;
+    EngineChoiceStrataCuda12 = "engine_choice_strata_cuda12" [] Text;
+    EngineChoiceStrataIntel = "engine_choice_strata_intel" [] Text;
+    EngineChoiceNoPackage = "engine_choice_no_package" ["engine"] Text;
     EngineChoiceFallback = "engine_choice_fallback" [] Text;
     EngineTryNextOffer = "engine_try_next_offer" ["engine"] Text;
     QengStepInstallLink = "qeng_step_install_link" ["engine"] Text;

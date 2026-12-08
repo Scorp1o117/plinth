@@ -98,6 +98,11 @@ pub fn bind_llama_build(backend: Backend, server_exe: &Path, hw: &HardwareFacts)
         Backend::Vulkan => GpuBinding::Unmappable(
             "A Vulkan build of llama.cpp numbers its devices in its own order and may also see cards Plinth does not read, so Plinth cannot tell which one is the card whose free video memory it read.".into(),
         ),
+        // A HIP or SYCL package is not a llama.cpp build; nothing bundles one with llama.cpp, so this is unreachable from
+        // the adapter and is answered the way an unmappable backend is rather than by panicking.
+        Backend::HipRdna1 | Backend::HipRdna2 | Backend::HipRdna3 | Backend::HipRdna4 | Backend::HipIgpu | Backend::Sycl => {
+            GpuBinding::Unmappable(format!("A {} build is not one this binding knows how to list.", backend.label()))
+        }
     }
 }
 

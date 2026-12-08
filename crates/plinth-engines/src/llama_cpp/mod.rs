@@ -111,6 +111,8 @@ impl EngineAdapter for LlamaCppAdapter {
             Backend::Cuda12 | Backend::Cuda13 => SupportLevel::Recommended,
             Backend::Vulkan => SupportLevel::Works,
             Backend::Cpu => SupportLevel::Limited,
+            // Never chosen by `catalog::choose`; a build with one of these backends is not a llama.cpp one.
+            Backend::HipRdna1 | Backend::HipRdna2 | Backend::HipRdna3 | Backend::HipRdna4 | Backend::HipIgpu | Backend::Sycl => SupportLevel::Limited,
         };
         let mut reasons = c.reasons;
         reasons.push(format!("llama.cpp runs most GGUF models. Pinned release: {}.", catalog::RELEASE));

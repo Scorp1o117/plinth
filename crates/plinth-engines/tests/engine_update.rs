@@ -298,13 +298,13 @@ fn publish_poly(fake: &Fake, tag: &str, src: &str) {
 #[test]
 fn polystrata_checks_updates_tests_the_new_build_and_goes_back_and_forth() {
     let (_t, lib, fake) = setup();
-    publish_poly(&fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    publish_poly(&fake, "v0.2.20-poly.13", "2b4f42c548a8bd87");
     let u = fake.updater(&lib);
 
     let i = u.check(EngineId::Polystrata, true);
     assert_eq!(i.support, UpdateSupport::Automatic);
     assert!(i.update_available, "{i:?}");
-    assert_eq!(i.latest_version.as_deref(), Some("v0.2.20-poly.11"));
+    assert_eq!(i.latest_version.as_deref(), Some("v0.2.20-poly.13"));
     assert_eq!(i.checksum_trust, Some(ChecksumTrust::GithubOfficial));
     assert!(i.sha256_published && i.other_gpus.is_some());
     assert_eq!(fake.dl_hits(), 0, "a check downloads nothing");
@@ -315,14 +315,14 @@ fn polystrata_checks_updates_tests_the_new_build_and_goes_back_and_forth() {
     assert_eq!(rep.to.as_deref(), Some("0.1.66+2b4f42c5"));
     assert_eq!(rep.checksum_trust, Some(ChecksumTrust::GithubOfficial));
     assert!(rep.smoke.as_ref().unwrap().passed);
-    assert!(rep.message.contains("v0.2.20-poly.11"), "{}", rep.message);
+    assert!(rep.message.contains("v0.2.20-poly.13"), "{}", rep.message);
     assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5");
     assert_eq!(dirs(&lib, EngineId::Polystrata), ["0.1.66+2b4f42c5-cuda13", "0.1.66-cuda13"]);
     // the CUDA libraries are the old build's, linked; the old build is untouched; the update is on record
     let new = lib.build_dir(EngineId::Polystrata, "0.1.66+2b4f42c5-cuda13");
     assert_eq!(std::fs::read_to_string(new.join("cudart64_13.dll")).unwrap(), "old cudart64_13.dll");
     assert!(lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13").join("strata-poly.exe").is_file());
-    assert_eq!(read_record(&new).unwrap().release_tag, "v0.2.20-poly.11");
+    assert_eq!(read_record(&new).unwrap().release_tag, "v0.2.20-poly.13");
     // the tokenizer files of PolyStrata are small and made again by themselves
     assert_eq!(rep.derived.as_ref().unwrap().status, CompatStatus::NothingPrepared);
 
@@ -346,7 +346,7 @@ fn polystrata_checks_updates_tests_the_new_build_and_goes_back_and_forth() {
 #[test]
 fn a_new_build_that_fails_its_start_up_test_is_not_used_and_leaves_no_folder() {
     let (_t, lib, fake) = setup();
-    publish_poly(&fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    publish_poly(&fake, "v0.2.20-poly.13", "2b4f42c548a8bd87");
     let u = fake.updater(&lib);
     let rep = u.update(EngineId::Polystrata, &UpdateOptions { test_fail_smoke: true, ..Default::default() }, &NoProgress).unwrap();
     assert_eq!(rep.outcome, UpdateOutcome::Failed);
@@ -362,7 +362,7 @@ fn a_new_build_that_fails_its_start_up_test_is_not_used_and_leaves_no_folder() {
 #[test]
 fn a_package_without_a_published_checksum_or_with_damaged_bytes_is_never_installed() {
     let (_t, lib, fake) = setup();
-    publish_poly(&fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    publish_poly(&fake, "v0.2.20-poly.13", "2b4f42c548a8bd87");
     let u = fake.updater(&lib);
     fake.st.lock().unwrap().omit_digest = true;
     let rep = u.update(EngineId::Polystrata, &UpdateOptions { force_refresh: true, ..Default::default() }, &NoProgress).unwrap();
@@ -384,7 +384,7 @@ fn a_package_without_a_published_checksum_or_with_damaged_bytes_is_never_install
 #[test]
 fn a_running_engine_is_not_updated_and_a_big_download_is_refused() {
     let (_t, lib, fake) = setup();
-    publish_poly(&fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    publish_poly(&fake, "v0.2.20-poly.13", "2b4f42c548a8bd87");
     let u = fake.updater(&lib);
     let e = u.update(EngineId::Polystrata, &UpdateOptions { engine_running: true, ..Default::default() }, &NoProgress).unwrap_err();
     assert!(matches!(e, Error::AlreadyRunning { .. }), "{e}");
@@ -556,7 +556,7 @@ const POLY_NEW_DIR: &str = "0.1.66+2b4f42c5-cuda13";
 
 /// PolyStrata updated, then gone back: the new build is in the library, not active. Returns its folder.
 fn poly_updated_and_back(lib: &Library, fake: &Fake) -> (Updater, PathBuf) {
-    publish_poly(fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    publish_poly(fake, "v0.2.20-poly.13", "2b4f42c548a8bd87");
     let u = fake.updater(lib);
     let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
@@ -590,7 +590,7 @@ fn a_build_that_is_not_as_its_manifest_says_is_not_reused_and_the_release_is_ins
         // the folder is the verified one again, and the folder that was put aside is gone
         assert!(plinth_engines::build_manifest::verify(&new).is_ok(), "{what}");
         assert!(!new.join("extra.dll").exists(), "{what}");
-        assert_eq!(std::fs::read_to_string(new.join("version.txt")).unwrap(), "v0.2.20-poly.11", "{what}");
+        assert_eq!(std::fs::read_to_string(new.join("version.txt")).unwrap(), "v0.2.20-poly.13", "{what}");
         assert_eq!(dirs(&lib, EngineId::Polystrata), [POLY_NEW_DIR, "0.1.66-cuda13"], "{what}");
         assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5", "{what}");
     }
@@ -706,7 +706,7 @@ fn a_rollback_refuses_a_missing_manifest_on_a_record_that_says_one_was_written()
 #[test]
 fn a_rollback_to_a_build_installed_before_manifests_existed_is_the_one_legacy_path() {
     let (_t, lib, fake) = setup();
-    publish_poly(&fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    publish_poly(&fake, "v0.2.20-poly.13", "2b4f42c548a8bd87");
     let u = fake.updater(&lib);
     let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
@@ -727,7 +727,7 @@ fn a_rollback_to_a_build_installed_before_manifests_existed_is_the_one_legacy_pa
 /// An update with the stand-in PolyStrata release, after which a rollback goes to the old build; its install record is then
 /// rewritten to `created_at` in the shape a build from before the manifest field has (no `manifest`).
 fn poly_update_then_rewrite_old_record(lib: &Library, fake: &Fake, created_at: &str) -> Updater {
-    publish_poly(fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    publish_poly(fake, "v0.2.20-poly.13", "2b4f42c548a8bd87");
     let u = fake.updater(lib);
     let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
@@ -773,7 +773,7 @@ fn a_rollback_refuses_a_record_that_says_a_manifest_was_written_whatever_its_tim
     use plinth_core::msg::Code;
     // the field is decided first: an old, valid time does not make a record that claims a manifest an old install
     let (_t, lib, fake) = setup();
-    publish_poly(&fake, "v0.2.20-poly.11", "2b4f42c548a8bd87");
+    publish_poly(&fake, "v0.2.20-poly.13", "2b4f42c548a8bd87");
     let u = fake.updater(&lib);
     u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
     let old = lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13");

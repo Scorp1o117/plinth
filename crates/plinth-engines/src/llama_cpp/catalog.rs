@@ -62,12 +62,19 @@ pub fn assets(backend: Backend) -> &'static [Asset] {
         Backend::Cuda13 => &[CUDA13_BIN, CUDA13_RT],
         Backend::Vulkan => &[VULKAN_BIN],
         Backend::Cpu => &[CPU_BIN],
+        // A HIP or SYCL package belongs to Strata, PolyStrata or Basalt, never to llama.cpp: its own Windows builds are
+        // CPU, Vulkan and CUDA only (the Windows ROCm zip is unusable upstream, issue #33039).
+        Backend::HipRdna1 | Backend::HipRdna2 | Backend::HipRdna3 | Backend::HipRdna4 | Backend::HipIgpu | Backend::Sycl => &[],
     }
 }
 
-/// Minimum NVIDIA driver major version for each CUDA build (from the prototype's manifest).
-const CUDA12_MIN_DRIVER: u32 = 551;
-const CUDA13_MIN_DRIVER: u32 = 610;
+/// Minimum NVIDIA driver for each build, from NVIDIA's CUDA Toolkit release notes (Table 3, "CUDA Toolkit and Minimum
+/// Required Driver Version for CUDA Minor Version Compatibility"): CUDA 13.x runs on a driver of 580 or newer, CUDA 12.x
+/// on 525 or newer, and the CUDA 12.4 build (12.4 Update 1) on 551.78 or newer on Windows. The old figures here were 551
+/// and 610; 610 made every RTX 50 on a 580-to-609 driver fall back to the CUDA 12.4 zip, which has no sm_120 code at all
+/// (ggml adds `120a-real` only from CUDA 12.8, `ggml/src/ggml-cuda/CMakeLists.txt`).
+const CUDA12_MIN_DRIVER: (u32, u32) = (551, 78);
+const CUDA13_MIN_DRIVER: (u32, u32) = (580, 0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
@@ -80,10 +87,14 @@ pub struct Choice {
 
 /// Picks the build for this PC.
 ///
-/// * NVIDIA with compute capability 12.0 or newer (Blackwell) and driver >= 610: CUDA 13.
-/// * NVIDIA with driver >= 551 and compute capability 5.0 or newer: CUDA 12.
-/// * Any other GPU, or an NVIDIA card whose driver is too old for CUDA: Vulkan.
-/// * No GPU: CPU.
+/// * **Blackwell (compute capability 12.x)** and a driver of 580 or newer: CUDA 13, the only Windows build with sm_120
+///   code. With an older driver: **Vulkan**, never the CUDA 12.4 zip, which cannot run on the card.
+/// * **Turing to Ada** (7.5 to 8.9): CUDA 13 on a driver of 580 or newer (it carries sm_75/sm_80/sm_86/sm_89), else CUDA
+///   12, else Vulkan.
+/// * **Pascal and Volta** (6.x, 7.0): CUDA 12 only — CUDA 13 dropped them.
+/// * **Any other graphics card** (AMD, Intel, an unknown part): Vulkan. The Windows ROCm zip is broken upstream (it
+///   ships without rocBLAS/hipBLASLt, issue #33039) and the SYCL zip carries no oneAPI runtime, so neither is offered.
+/// * **No graphics card**: CPU.
 pub fn choose(hw: &HardwareFacts) -> Choice {
     let Some(gpu) = hw.primary_gpu() else {
         return Choice {
@@ -95,39 +106,84 @@ pub fn choose(hw: &HardwareFacts) -> Choice {
     if gpu.vendor != GpuVendor::Nvidia {
         return Choice {
             backend: Backend::Vulkan,
-            reasons: vec![format!("{} is not an NVIDIA card, so the Vulkan build is used.", gpu.name)],
+            reasons: vec![format!(
+                "{} is not an NVIDIA card, so the Vulkan build is used (the Windows ROCm build is not usable and Plinth does not install it).",
+                gpu.name
+            )],
             degraded: false,
         };
     }
-    let (cc, drv) = (gpu.compute_capability, gpu.driver_major());
-    match (cc, drv) {
-        (Some(cc), Some(drv)) if cc >= (12, 0) && drv >= CUDA13_MIN_DRIVER => Choice {
-            backend: Backend::Cuda13,
-            reasons: vec![format!(
-                "{} is a newest-generation NVIDIA card (compute capability {}.{}) and the driver {} supports CUDA 13, which matches it natively.",
-                gpu.name, cc.0, cc.1, gpu.driver_version.clone().unwrap_or_default()
-            )],
-            degraded: false,
-        },
-        (Some(cc), Some(drv)) if cc >= (5, 0) && drv >= CUDA12_MIN_DRIVER => {
-            let mut reasons = vec![format!(
-                "{} (compute capability {}.{}) with driver {} runs the CUDA 12 build.",
-                gpu.name, cc.0, cc.1, gpu.driver_version.clone().unwrap_or_default()
-            )];
-            if cc >= (12, 0) {
-                reasons.push(format!(
-                    "Updating the NVIDIA driver to version {CUDA13_MIN_DRIVER} or newer would allow the CUDA 13 build that matches this card natively."
-                ));
+    let (cc, drv) = (gpu.compute_capability, gpu.driver_version.clone().unwrap_or_default());
+    let at_least = |d: (u32, u32)| gpu.driver_at_least(d.0, d.1).unwrap_or(false);
+    let cuda13 = || Choice {
+        backend: Backend::Cuda13,
+        reasons: vec![format!("{} (compute capability {}.{}) with driver {drv} runs the CUDA 13 build.", gpu.name, cc.map_or(0, |c| c.0), cc.map_or(0, |c| c.1))],
+        degraded: false,
+    };
+    match cc {
+        // Blackwell: sm_120 code exists only in the CUDA 13 build.
+        Some(cc) if cc >= (12, 0) => {
+            if at_least(CUDA13_MIN_DRIVER) {
+                return cuda13();
             }
-            Choice { backend: Backend::Cuda12, reasons, degraded: false }
+            Choice {
+                backend: Backend::Vulkan,
+                reasons: vec![
+                    format!(
+                        "{} is a Blackwell card (compute capability {}.{}) and the driver is {drv}. The CUDA 13 build needs driver {}.{}. or newer, and the CUDA 12 build has no code for this card, so the Vulkan build is used.",
+                        gpu.name, cc.0, cc.1, CUDA13_MIN_DRIVER.0, CUDA13_MIN_DRIVER.1
+                    ),
+                    format!("Updating the NVIDIA driver to version {} or newer would allow the CUDA 13 build, which is faster.", CUDA13_MIN_DRIVER.0),
+                ],
+                degraded: true,
+            }
+        }
+        // Turing through Ada: both CUDA builds carry code for these cards; CUDA 13 is the newer one.
+        Some(cc) if cc >= (7, 5) => {
+            if at_least(CUDA13_MIN_DRIVER) {
+                return cuda13();
+            }
+            if at_least(CUDA12_MIN_DRIVER) {
+                return Choice {
+                    backend: Backend::Cuda12,
+                    reasons: vec![
+                        format!("{} (compute capability {}.{}) with driver {drv} runs the CUDA 12 build.", gpu.name, cc.0, cc.1),
+                        format!("Updating the NVIDIA driver to version {} or newer would allow the CUDA 13 build.", CUDA13_MIN_DRIVER.0),
+                    ],
+                    degraded: false,
+                };
+            }
+            Choice {
+                backend: Backend::Vulkan,
+                reasons: vec![
+                    format!(
+                        "{} is an NVIDIA card, but the driver is {drv}. The CUDA builds need driver {}.{}. or newer, so the Vulkan build is used.",
+                        gpu.name, CUDA12_MIN_DRIVER.0, CUDA12_MIN_DRIVER.1
+                    ),
+                    "Updating the NVIDIA driver usually makes the model run faster.".into(),
+                ],
+                degraded: true,
+            }
+        }
+        // Pascal and Volta: CUDA 13 cannot compile for them, so the CUDA 12 build is the only one with kernels.
+        Some(cc) if cc >= (5, 0) => {
+            if at_least(CUDA12_MIN_DRIVER) {
+                return Choice {
+                    backend: Backend::Cuda12,
+                    reasons: vec![format!("{} (compute capability {}.{}) is an older NVIDIA card, and the CUDA 12 build is the one with kernels for it.", gpu.name, cc.0, cc.1)],
+                    degraded: false,
+                };
+            }
+            Choice {
+                backend: Backend::Vulkan,
+                reasons: vec![format!("{} (compute capability {}.{}) has driver {drv}; the CUDA 12 build needs {}.{}. or newer, so the Vulkan build is used.", gpu.name, cc.0, cc.1, CUDA12_MIN_DRIVER.0, CUDA12_MIN_DRIVER.1)],
+                degraded: true,
+            }
         }
         _ => Choice {
             backend: Backend::Vulkan,
             reasons: vec![
-                format!(
-                    "{} is an NVIDIA card, but its driver or compute capability could not be confirmed for CUDA (needs driver {CUDA12_MIN_DRIVER} or newer), so the Vulkan build is used.",
-                    gpu.name
-                ),
+                format!("{} is an NVIDIA card, but its compute capability or driver could not be read, so the Vulkan build is used.", gpu.name),
                 "Updating the NVIDIA driver usually makes the model run faster.".into(),
             ],
             degraded: true,
@@ -161,10 +217,14 @@ mod tests {
     }
 
     #[test]
-    fn blackwell_old_driver_falls_back_to_cuda12_with_hint() {
+    fn blackwell_with_an_old_driver_takes_vulkan_and_never_cuda_12() {
+        // the CUDA 12.4 zip has no sm_120 code (ggml adds `120a-real` only from CUDA 12.8), so it is not offered here
         let c = choose(&nv(Some((12, 0)), Some("575.10")));
-        assert_eq!(c.backend, Backend::Cuda12);
-        assert!(c.reasons.iter().any(|r| r.contains("610")));
+        assert_eq!(c.backend, Backend::Vulkan);
+        assert!(c.degraded);
+        assert!(c.reasons.iter().any(|r| r.contains("580") && r.contains("no code for this card")), "{:?}", c.reasons);
+        // a driver of 580 is enough for CUDA 13 under minor version compatibility
+        assert_eq!(choose(&nv(Some((12, 0)), Some("580.00"))).backend, Backend::Cuda13);
     }
 
     #[test]

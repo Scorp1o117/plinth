@@ -12,11 +12,15 @@ read it, build it and report problems.
 
 - **Windows x64 only.** There is no macOS or Linux build.
 - **Engines are downloaded on demand, never bundled.** llama.cpp is the main engine. Strata, PolyStrata and Basalt are
-  listed and can be started like it; they are only verified with one model family (Qwen4-35B-A3B from SC117, on one NVIDIA PC,
-  RTX 5070 Ti 16 GB), so another model is offered with a warning and the engine decides. Basalt converts the model once (about
-  37 GB, only after you agree); PolyStrata maps an 11.5 GB table into RAM and pages it from disk when RAM is short, so that is a
-  warning rather than a gate. Memory, context length and the engines' own options are worked out from this PC, and Plinth warns
-  where a model is tight instead of refusing to start it.
+  listed and can be started like it, each with the Windows package for this PC's card: CUDA 13, CUDA 12 for Pascal and Volta and
+  any card on a driver older than 580, AMD HIP for RDNA 1 to 4 and the integrated parts, and Intel Arc SYCL. In Plinth the three
+  specialists are only verified with one model family (Qwen4-35B-A3B from SC117, on one NVIDIA PC, RTX 5070 Ti 16 GB); the AMD,
+  Intel and CUDA 12 packages were downloaded, checked and unpacked here but not run on their cards, and the UI says so. Another
+  model is offered with a warning and the engine decides. On an RTX 50 a plain GGUF starts with PolyStrata, which reads the files
+  in place; Basalt comes first only for its own native pack, and converting a GGUF into one (about 37 GB, only after you agree) is
+  the slower path Basalt itself describes. PolyStrata maps an 11.5 GB table into RAM and pages it from disk when RAM is short, so
+  that is a warning rather than a gate. Memory, context length and the engines' own options are worked out from this PC, and
+  Plinth warns where a model is tight instead of refusing to start it.
 - The interface is in English and Simplified Chinese.
 - The installer will not be code-signed in 0.1.0 (Windows SmartScreen will warn). App updates are signed with a separate key.
 - Remote access is off by default. When you turn it on it is plain HTTP for a trusted local network.
@@ -85,7 +89,7 @@ Plinth 是一个只支持 **Windows x64** 的本地大模型工具（桌面应�
 **主页：<https://plinth.sc117.org/>**——介绍、下载和更新说明。
 
 - **状态：0.1.0，尚未发布。** 这个仓库目前没有安装包可下载。
-- 推理引擎按需下载，不随安装包分发。llama.cpp 是主要引擎；Strata、PolyStrata、Basalt 和它一样直接列出、可以直接启动，但只用 Qwen4-35B-A3B 在一台 NVIDIA 电脑上验证过，其他模型会先给出警告，由引擎决定能不能跑。Basalt 要先把模型转换一次（约 37 GB，你确认后才会开始）；PolyStrata 映射约 11.5 GB 的逐层表，空闲内存少于验证时的约 12 GB 时从磁盘分页，Plinth 只提示不拦启动。
+- 推理引擎按需下载，不随安装包分发。llama.cpp 是主要引擎；Strata、PolyStrata、Basalt 和它一样直接列出、可以直接启动，各自下载这张显卡对应的 Windows 包：CUDA 13、Pascal 和 Volta（以及驱动低于 580）用的 CUDA 12、RDNA 1-4 和核显的 AMD HIP，以及 Intel Arc 的 SYCL。三套专用引擎在 Plinth 里只用 Qwen4-35B-A3B 在一台 NVIDIA 电脑上真跑过；AMD、Intel 和 CUDA 12 的包只做到下载、校验和解压，没有在对应显卡上跑过，界面会照实说明。其他模型会先给出警告，由引擎决定能不能跑。RTX 50 上普通 GGUF 由 PolyStrata 领跑（直接读文件），只有 Basalt 原生包才让它排第一；把 GGUF 转成原生包（约 37 GB，你确认后才会开始）是 Basalt 自己说的更慢的那条路。PolyStrata 映射约 11.5 GB 的逐层表，空闲内存少于验证时的约 12 GB 时从磁盘分页，Plinth 只提示不拦启动。
 - 界面支持简体中文和英文。远程访问默认关闭。
 - 构建见上面的 Build。命令行契约见 [docs/cli-for-agents.md](docs/cli-for-agents.md)。
 - 许可证：Apache-2.0。安全问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要开公开 issue。

@@ -68,6 +68,18 @@ pub enum Backend {
     Vulkan,
     Cuda12,
     Cuda13,
+    /// AMD Radeon on HIP, the RDNA 1 family (`gfx101x`). PolyStrata ships this package; Strata does not.
+    HipRdna1,
+    /// AMD Radeon on HIP, the RDNA 2 family (`gfx103x`): RX 6000.
+    HipRdna2,
+    /// AMD Radeon on HIP, the RDNA 3 family (`gfx11xx`): RX 7000, the 780M and Ryzen AI Max (Strix Halo).
+    HipRdna3,
+    /// AMD Radeon on HIP, the RDNA 4 family (`gfx120x`): RX 9000 and the Radeon AI PRO R9700.
+    HipRdna4,
+    /// AMD integrated Radeon on HIP: PolyStrata's `hip-igpu` package for cards without a family package.
+    HipIgpu,
+    /// Intel Arc on SYCL (oneAPI).
+    Sycl,
 }
 
 impl Backend {
@@ -77,6 +89,12 @@ impl Backend {
             Backend::Vulkan => "vulkan",
             Backend::Cuda12 => "cuda12",
             Backend::Cuda13 => "cuda13",
+            Backend::HipRdna1 => "hip_rdna1",
+            Backend::HipRdna2 => "hip_rdna2",
+            Backend::HipRdna3 => "hip_rdna3",
+            Backend::HipRdna4 => "hip_rdna4",
+            Backend::HipIgpu => "hip_igpu",
+            Backend::Sycl => "sycl",
         }
     }
     /// Plain-language name for the UI.
@@ -86,15 +104,52 @@ impl Backend {
             Backend::Vulkan => "Vulkan graphics card",
             Backend::Cuda12 => "NVIDIA CUDA 12",
             Backend::Cuda13 => "NVIDIA CUDA 13",
+            Backend::HipRdna1 => "AMD Radeon (RDNA 1, HIP)",
+            Backend::HipRdna2 => "AMD Radeon (RDNA 2, HIP)",
+            Backend::HipRdna3 => "AMD Radeon (RDNA 3, HIP)",
+            Backend::HipRdna4 => "AMD Radeon (RDNA 4, HIP)",
+            Backend::HipIgpu => "AMD integrated Radeon (HIP)",
+            Backend::Sycl => "Intel Arc (SYCL)",
         }
+    }
+    /// The AMD HIP backend of a `gfx` target, when that target's family has a package.
+    pub fn hip_of_gfx(gfx: &str) -> Option<Backend> {
+        let g = gfx.trim().to_ascii_lowercase();
+        let n = g.strip_prefix("gfx")?;
+        match n.get(..3)? {
+            // gfx101x: Navi 10/12/14
+            "101" => Some(Backend::HipRdna1),
+            // gfx103x: Navi 21/22/23/24
+            "103" => Some(Backend::HipRdna2),
+            // gfx110x / gfx115x: Navi 31/32/33, the 780M/890M iGPUs and Strix Halo
+            "110" | "115" => Some(Backend::HipRdna3),
+            // gfx120x: Navi 48/44
+            "120" => Some(Backend::HipRdna4),
+            _ => None,
+        }
+    }
+    /// A HIP backend (AMD) rather than CUDA, Vulkan, SYCL or CPU.
+    pub fn is_hip(self) -> bool {
+        matches!(self, Backend::HipRdna1 | Backend::HipRdna2 | Backend::HipRdna3 | Backend::HipRdna4 | Backend::HipIgpu)
+    }
+    /// A CUDA backend (NVIDIA).
+    pub fn is_cuda(self) -> bool {
+        matches!(self, Backend::Cuda12 | Backend::Cuda13)
     }
     /// Higher is preferred when several installed builds could serve the same model.
     pub fn rank(self) -> u8 {
         match self {
             Backend::Cpu => 0,
             Backend::Vulkan => 1,
-            Backend::Cuda12 => 2,
-            Backend::Cuda13 => 3,
+            // A HIP, SYCL or CUDA package is picked by the card, never by rank; the numbers only keep the order stable.
+            Backend::Sycl => 2,
+            Backend::HipRdna1 => 2,
+            Backend::HipIgpu => 2,
+            Backend::HipRdna2 => 3,
+            Backend::HipRdna3 => 4,
+            Backend::HipRdna4 => 5,
+            Backend::Cuda12 => 6,
+            Backend::Cuda13 => 7,
         }
     }
 }

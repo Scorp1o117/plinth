@@ -13,6 +13,7 @@ use plinth_runtime::download::remote::{head_url, HeadInfo, HttpConfig};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
+use crate::types::Backend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Asset {
@@ -52,13 +53,82 @@ pub const STRATA_ENGINE_CUDA13: Asset = Asset {
     sha256: "11ed1b77d2142d684bb708d76c8168f39290473fb99845c8091d799025c708dd",
 };
 
-/// Pinned by the prototype but not offered: the adapters are verified for CUDA 13 only.
+/// The CUDA 12 package: Pascal and Volta (CUDA 13 cannot compile for them) and any NVIDIA card on a driver older
+/// than 580. Its own `min_driver` in the feed is Windows 576.02, which is CUDA 12.9 GA's Windows number.
 pub const STRATA_ENGINE_CUDA12: Asset = Asset {
-    name: "strata-q4-lite-0.1.74-windows-x86_64-cuda-cuda12.tar.gz",
-    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.26/strata-q4-lite-0.1.74-windows-x86_64-cuda-cuda12.tar.gz",
-    size: 966_723_948,
-    sha256: "2954fdefa51d8473efe011391f5784147ef52bafd04277edc76fc4d4c38e7d96",
+    name: "strata-q4-lite-0.1.76-windows-x86_64-cuda-cuda12.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-windows-x86_64-cuda-cuda12.tar.gz",
+    size: 1_165_001_700,
+    sha256: "cdd7487d4014db30dadb293c032f44cb799b68dc24bb291eb9ef36ca233569d7",
 };
+
+/// The Windows packages of Strata's `q4_lite` shape (the Qwen4 engine), one per card family. Names, sizes and SHA-256
+/// are the ones the signed `strata-feed.json` of release v0.2.28 publishes for each platform/backend/variant; the SYCL
+/// package was published in v0.2.27 and is the one the feed still points at for Windows Intel.
+///
+/// The CUDA 13 package is the build Plinth has verified; the others have been downloaded and checked here but not run
+/// on their cards (this PC has an RTX 5070 Ti). Their `engine-component.json` is checked after unpacking exactly as the
+/// CUDA 13 one is.
+pub const STRATA_ENGINE_HIP_RDNA2: Asset = Asset {
+    name: "strata-q4-lite-0.1.76-windows-x86_64-hip-rdna2.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-windows-x86_64-hip-rdna2.tar.gz",
+    size: 181_377_425,
+    sha256: "d9cc8a357dc4edc3b6dc9d64b4cf82947990cad6e2b888da1bb60c8f7e4bb205",
+};
+
+pub const STRATA_ENGINE_HIP_RDNA3: Asset = Asset {
+    name: "strata-q4-lite-0.1.76-windows-x86_64-hip-rdna3.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-windows-x86_64-hip-rdna3.tar.gz",
+    size: 246_494_233,
+    sha256: "404c3519b62cfdbc825f2e385821ae15d0f2375828128fcd136689c6bac1eef8",
+};
+
+/// Strata calls the RDNA 4 package `rx9070`: gfx1200 and gfx1201, the RX 9000 cards and the Radeon AI PRO R9700.
+pub const STRATA_ENGINE_HIP_RDNA4: Asset = Asset {
+    name: "strata-q4-lite-0.1.76-windows-x86_64-hip-rx9070.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-windows-x86_64-hip-rx9070.tar.gz",
+    size: 549_324_822,
+    sha256: "5adab7e4dbaf178cff8f01e267ba5bc23df090d2719b02a80941081e711dd214",
+};
+
+/// Intel Arc on SYCL. Strata's capability table calls the Windows Intel package "package present, untested": Plinth
+/// offers it, says so, and the engine decides.
+pub const STRATA_ENGINE_SYCL: Asset = Asset {
+    name: "strata-q4-lite-0.1.74-windows-x86_64-sycl.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.27/strata-q4-lite-0.1.74-windows-x86_64-sycl.tar.gz",
+    size: 49_155_529,
+    sha256: "b823e518d0bb9fc8d43ddf9e453036146b7aa3ef18205f92ab420661237b563a",
+};
+
+/// One Windows package of an engine: the variant, the engine version inside the archive, and the pinned file.
+#[derive(Debug, Clone, Copy)]
+pub struct Package {
+    pub backend: Backend,
+    /// The engine version the archive carries (`engine-component.json` for Strata, `BUILD.json` for PolyStrata). The
+    /// installed folder is named from the archive's own answer; this is what a recommendation asks for.
+    pub version: &'static str,
+    pub asset: Asset,
+}
+
+/// Every Windows package Plinth installs for Strata, one per card family. [`crate::strata`]'s gate lists the same set;
+/// a package here that the gate does not offer is never installed, and the gate never offers one that is not here.
+pub const STRATA_PACKAGES: &[Package] = &[
+    Package { backend: Backend::Cuda13, version: "0.1.74", asset: STRATA_ENGINE_CUDA13 },
+    Package { backend: Backend::Cuda12, version: "0.1.76", asset: STRATA_ENGINE_CUDA12 },
+    Package { backend: Backend::HipRdna2, version: "0.1.76", asset: STRATA_ENGINE_HIP_RDNA2 },
+    Package { backend: Backend::HipRdna3, version: "0.1.76", asset: STRATA_ENGINE_HIP_RDNA3 },
+    Package { backend: Backend::HipRdna4, version: "0.1.76", asset: STRATA_ENGINE_HIP_RDNA4 },
+    Package { backend: Backend::Sycl, version: "0.1.74", asset: STRATA_ENGINE_SYCL },
+];
+
+pub fn strata_package(backend: Backend) -> Option<Package> {
+    STRATA_PACKAGES.iter().copied().find(|p| p.backend == backend)
+}
+
+/// The version a recommendation of this variant asks for.
+pub fn strata_engine_version(backend: Backend) -> Option<&'static str> {
+    strata_package(backend).map(|p| p.version)
+}
 
 /// Embedded CPython 3.12 with numpy, plus the control server and the conversion tools.
 pub const STRATA_CONTROL: Asset = Asset {
@@ -79,19 +149,75 @@ pub const STRATA_MAKE_PROFILE: Asset = Asset {
 // ---- PolyStrata ----------------------------------------------------------------------------
 
 pub const POLY_ENGINE: Asset = Asset {
-    name: "strata-poly-windows-x64-ba2ae79b8a871167.zip",
-    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.10-hotfix/strata-poly-windows-x64-ba2ae79b8a871167.zip",
-    size: 90_080_488,
-    sha256: "b06e211d0471cafe0e1afe3cb228fbc7453e6a2e0810b843b15eb290cc530297",
+    name: "strata-poly-windows-x64-7c16e2d38bef8f3b.zip",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-windows-x64-7c16e2d38bef8f3b.zip",
+    size: 91_904_813,
+    sha256: "6d48242b2ca251f280530652bbd434c41aba64530e72db07faa653bbf57d762c",
 };
 
-pub const POLY_CONTROL_COMMIT: &str = "df2c3ff3002cd8af4c914c7fe4ee21379a5210d3";
+/// The Windows HIP packages of PolyStrata v0.2.20-poly.12: RDNA 1 to 4 and an integrated one. Every archive is under
+/// 1 GB, and each carries its own `rocm/bin` runtime (see `BUILD.json`'s `lib_dirs`), which the adapter puts on the
+/// engine's `PATH`. Their `strata-poly.exe` differs per family (the kernels are compiled per `gfx` target), so each
+/// one's size and SHA-256 is pinned in [`crate::polystrata`].
+pub const POLY_ENGINE_HIP_RDNA1: Asset = Asset {
+    name: "strata-poly-windows-x64-hip-rdna1-12b1aa6eb62bc3af.zip",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-windows-x64-hip-rdna1-12b1aa6eb62bc3af.zip",
+    size: 137_588_182,
+    sha256: "cb9c41b99e6fc11bbbb416d70cdd9429c36fb13a3378694f28aefe4bd25d02a3",
+};
+pub const POLY_ENGINE_HIP_RDNA2: Asset = Asset {
+    name: "strata-poly-windows-x64-hip-rdna2-12b1aa6eb62bc3af.zip",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-windows-x64-hip-rdna2-12b1aa6eb62bc3af.zip",
+    size: 162_158_944,
+    sha256: "c5d6e7feb6fab02b01083e11cdee4c2bb72ab44a012971a5ad0d37e166119991",
+};
+pub const POLY_ENGINE_HIP_RDNA3: Asset = Asset {
+    name: "strata-poly-windows-x64-hip-rdna3-12b1aa6eb62bc3af.zip",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-windows-x64-hip-rdna3-12b1aa6eb62bc3af.zip",
+    size: 208_324_215,
+    sha256: "497b698610183b48891c6c87dcd83b11496c27346ece475fc66cd9c0d80b76d9",
+};
+pub const POLY_ENGINE_HIP_RDNA4: Asset = Asset {
+    name: "strata-poly-windows-x64-hip-rdna4-12b1aa6eb62bc3af.zip",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-windows-x64-hip-rdna4-12b1aa6eb62bc3af.zip",
+    size: 532_068_874,
+    sha256: "b944ba33efc596f85d66f82255d37f38bb9d676ce5c05b5fec065d3164faea40",
+};
+pub const POLY_ENGINE_HIP_IGPU: Asset = Asset {
+    name: "strata-poly-windows-x64-hip-igpu-12b1aa6eb62bc3af.zip",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-windows-x64-hip-igpu-12b1aa6eb62bc3af.zip",
+    size: 152_978_509,
+    sha256: "4559f5274793ae042a860bffa7ce9161c6496b096e0f66b2a43ddd9a9b8523e1",
+};
 
+/// Every Windows package Plinth installs for PolyStrata.
+pub const POLY_PACKAGES: &[Package] = &[
+    Package { backend: Backend::Cuda13, version: "0.1.66", asset: POLY_ENGINE },
+    Package { backend: Backend::HipRdna1, version: "0.1.66", asset: POLY_ENGINE_HIP_RDNA1 },
+    Package { backend: Backend::HipRdna2, version: "0.1.66", asset: POLY_ENGINE_HIP_RDNA2 },
+    Package { backend: Backend::HipRdna3, version: "0.1.66", asset: POLY_ENGINE_HIP_RDNA3 },
+    Package { backend: Backend::HipRdna4, version: "0.1.66", asset: POLY_ENGINE_HIP_RDNA4 },
+    Package { backend: Backend::HipIgpu, version: "0.1.66", asset: POLY_ENGINE_HIP_IGPU },
+];
+
+pub fn poly_package(backend: Backend) -> Option<Package> {
+    POLY_PACKAGES.iter().copied().find(|p| p.backend == backend)
+}
+
+pub fn poly_engine_version(backend: Backend) -> Option<&'static str> {
+    poly_package(backend).map(|p| p.version)
+}
+
+pub const POLY_CONTROL_COMMIT: &str = "461eeedf3863208539302fe731624cfc2dbfd16e";
+
+/// The PolyStrata source of the release the engine pin comes from (`v0.2.20-poly.12`): the control server, the
+/// tokenizer and the tools that drive `strata-poly.exe`. The engine and the control package are bumped together,
+/// because the release notes of `poly.12` describe the server and the engine as one pair.
 pub const POLY_CONTROL: Asset = Asset {
-    name: "polystrata-control-df2c3ff3002cd8af4c914c7fe4ee21379a5210d3.zip",
-    url: "https://codeload.github.com/simplexai-labs/PolyStrata/zip/df2c3ff3002cd8af4c914c7fe4ee21379a5210d3",
-    size: 56_898_792,
-    sha256: "7fb0e6456423e7871c3d1b37f581f9f66f1d7898579db35cc043151408ebf750",
+    name: "polystrata-control-461eeedf3863208539302fe731624cfc2dbfd16e.zip",
+    url: "https://codeload.github.com/simplexai-labs/PolyStrata/zip/461eeedf3863208539302fe731624cfc2dbfd16e",
+    size: 58_791_425,
+    sha256: "832538d8f8a5716c7d7e37bcc245e351c135cce98b5b186f78bede6712a12d52",
 };
 
 /// CUDA 13.0 runtime pieces PolyStrata's engine needs next to its executable.

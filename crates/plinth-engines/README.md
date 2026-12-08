@@ -14,18 +14,27 @@ screen and Studio):
 
 | this PC | order |
 | --- | --- |
-| an RTX 50 (NVIDIA compute capability 12.x) | Basalt, PolyStrata, Strata, llama.cpp |
-| any other NVIDIA card | PolyStrata, Strata, llama.cpp |
-| no NVIDIA card | llama.cpp |
+| an RTX 50 (NVIDIA compute capability 12.x) | PolyStrata, Strata, Basalt, llama.cpp for a GGUF; Basalt alone for its native pack |
+| an RTX 40 or 30 (Ada, Ampere) | PolyStrata, Strata, llama.cpp |
+| an RTX 20 (Turing) | Strata, PolyStrata, llama.cpp |
+| a GTX 10 or V100 (Pascal, Volta) | Strata (its CUDA 12 package), PolyStrata (listed, no CUDA 12 package), llama.cpp |
+| an AMD Radeon (RDNA 3, RDNA 4, integrated) | Strata, PolyStrata, llama.cpp |
+| an AMD Radeon of RDNA 2 | llama.cpp, Strata, PolyStrata |
+| an AMD Radeon of RDNA 1 | PolyStrata, llama.cpp, Strata (listed, no package) |
+| an Intel Arc | Strata (SYCL), llama.cpp |
+| an integrated Intel GPU, or no card | llama.cpp |
 
-llama.cpp is always the last fallback, and the only choice when nothing above can run the model here.
-A compute capability that could not be read is not an RTX 50. An entry stays only while the engine can
-run the model: its own `probe_model` (an NVIDIA card, video memory, a driver, a compute capability, the
-file format) and the architecture its kernels were built for (`qwen4exp`, or a `.strata` pack for
-Strata). A file set outside an engine's *verified* set stays listed with a warning — the limits audit's
-warnings are not turned back into removals. The first entry is the default; a choice the person made
-(the desktop's per-model selection, a CLI `--engine`, a saved profile) always wins and is remembered.
-A start that fails before the model is ready offers the next entry (`recommend::next_after`) and never
+The order is a function of the card class (`src/hwclass.rs`) and of which engines document the model's family
+(`src/families.rs`, as data): a family only one specialist lists puts that specialist first by itself. llama.cpp
+is always the last fallback, and the only choice when nothing above can run the model here. A compute capability
+that could not be read is not Blackwell: the engines stay listed, and their own probes say what they cannot
+confirm. An entry stays only while the engine can run the model: its own `probe_model` (the card class, a driver,
+the file format) and the model family its Windows package documents (`.strata` and `.basalt` packs, and the
+architectures in `families.rs`, such as `qwen4exp`). A file set outside an engine's *verified* set stays listed
+with a warning — the limits audit's warnings are not turned back into removals.
+The first entry is the default; a choice the person made (the desktop's per-model selection, a CLI
+`--engine`, a saved profile) always wins and is remembered. A start that fails before the model is ready
+offers the next entry (`recommend::next_after`) and never
 switches by itself. The gateway's auto-load, which may not convert, takes the first entry that can
 start right now (`recommend::startable_now`), so llama.cpp serves a request until a better engine's
 files are prepared.
@@ -37,8 +46,10 @@ src/types.rs        EngineId, Support, FoundBuild, BuildRef, InstalledBuild, Mod
 src/hardware.rs     HardwareFacts: the few hardware fields the adapters read (see Deviations)
 src/gguf.rs         GGUF header reader (architecture, layers, experts, tensor sizes); header only
 src/llama_cpp/      adapter, pinned release assets and hardware choice (catalog.rs), find/import/install (builds.rs)
-src/qwen4.rs        the pinned Qwen4-35B-A3B files (names, sizes, SHA-256), hardware gates, plain-language refusals
-src/recommend.rs    the order engines are recommended in on this PC (RTX 50 -> Basalt ... llama.cpp last)
+src/qwen4.rs        the pinned Qwen4-35B-A3B files (names, sizes, SHA-256), the engine gate (packages, cards, driver), plain-language refusals
+src/hwclass.rs      the card classes the order is decided on: NVIDIA generation, AMD gfx family, Intel Arc, and which package each needs
+src/families.rs     which engines document which model family, as data
+src/recommend.rs    the order engines are recommended in on this PC (card class x model family -> ... llama.cpp last)
 src/fit.rs          before a start: does the plan fit the free video memory and RAM now
 src/engine_build.rs multi-part engine builds (hardlinked tree + `engine.json` with components)
 src/derived.rs      derived-artifact folders with a `plinth-core` stamp; adoption of an earlier build's files

@@ -1,6 +1,9 @@
-//! The order Plinth recommends engines in, with the engines' own adapters answering (no fakes): on an RTX 50 Basalt first, llama.cpp
-//! last; on another NVIDIA card PolyStrata first; on a PC without an NVIDIA card llama.cpp alone. Nothing is installed, downloaded or
-//! started: `probe_model` reads headers and the library's records only.
+//! The order Plinth recommends engines in, with the engines' own adapters answering (no fakes).
+//!
+//! On this PC's card class (an RTX 5070 Ti) a Qwen4 GGUF starts with PolyStrata, which reads the files in place; llama.cpp
+//! is last. The AMD, Intel and Pascal rows are driven through the same `HardwareFacts` the real probe produces, with the
+//! name and vendor Windows reports for those cards. Nothing is installed, downloaded or started: `probe_model` reads
+//! headers and the library's records only.
 
 use std::sync::Arc;
 
@@ -49,39 +52,71 @@ fn model(name: &str, arch: &str) -> (tempfile::TempDir, ModelFiles) {
 }
 
 #[test]
-fn an_rtx50_takes_basalt_polystrata_strata_then_llama_cpp() {
+fn an_rtx50_takes_polystrata_strata_basalt_then_llama_cpp_for_a_gguf() {
     let hw = facts(gpu("NVIDIA GeForce RTX 5070 Ti", GpuVendor::Nvidia, 16_303, Some((12, 0))));
     let (_t, m) = model("m", "qwen4exp");
-    assert_eq!(order(&hw, &m), ["basalt", "polystrata", "strata", "llama_cpp"]);
-    assert!(recommend::is_rtx50(&hw));
+    assert_eq!(order(&hw, &m), ["polystrata", "strata", "basalt", "llama_cpp"]);
+    assert!(recommend::is_blackwell(&hw));
 }
 
 #[test]
 fn an_rtx40_takes_polystrata_strata_then_llama_cpp() {
     let hw = facts(gpu("NVIDIA GeForce RTX 4090", GpuVendor::Nvidia, 24_563, Some((8, 9))));
     let (_t, m) = model("m", "qwen4exp");
-    // Basalt's gate refuses a card that is not compute capability 12.x: it is not a choice at all here.
-    let order = order(&hw, &m);
-    assert_eq!(order, ["polystrata", "strata", "llama_cpp"], "no Basalt on an 8.9 card");
-    assert!(!recommend::is_rtx50(&hw));
+    // Basalt has no kernel for an 8.9 card: it is not a choice at all here.
+    assert_eq!(order(&hw, &m), ["polystrata", "strata", "llama_cpp"], "no Basalt on an 8.9 card");
+    assert!(!recommend::is_blackwell(&hw));
 }
 
 #[test]
-fn a_pc_without_an_nvidia_card_takes_llama_cpp_only() {
+fn an_rtx20_takes_strata_then_polystrata_and_llama_cpp() {
+    let hw = facts(gpu("NVIDIA GeForce RTX 2080 Ti", GpuVendor::Nvidia, 11_264, Some((7, 5))));
+    let (_t, m) = model("m", "qwen4exp");
+    assert_eq!(order(&hw, &m), ["strata", "polystrata", "llama_cpp"]);
+}
+
+/// Pascal: Strata ships the CUDA 12 package these cards need; PolyStrata ships no CUDA 12 package on Windows and is still
+/// listed (its own probe says so) rather than hidden.
+#[test]
+fn a_pascal_card_lists_strata_first_and_still_lists_polystrata() {
+    let hw = facts(gpu("Tesla P40", GpuVendor::Nvidia, 24_576, Some((6, 1))));
+    let (_t, m) = model("m", "qwen4exp");
+    assert_eq!(order(&hw, &m), ["strata", "polystrata", "llama_cpp"]);
+}
+
+#[test]
+fn an_amd_card_gets_the_two_hip_engines() {
+    // RDNA 3: Strata's HIP package is the maintainer-tested one, PolyStrata ships one too.
     let hw = facts(gpu("AMD Radeon RX 7900 XTX", GpuVendor::Amd, 24_576, None));
     let (_t, m) = model("m", "qwen4exp");
-    assert_eq!(order(&hw, &m), ["llama_cpp"]);
-    assert!(!recommend::is_rtx50(&hw));
+    assert_eq!(order(&hw, &m), ["strata", "polystrata", "llama_cpp"]);
+    // RDNA 2: neither has a validated run, so llama.cpp's Vulkan build leads.
+    let hw = facts(gpu("AMD Radeon RX 6800 XT", GpuVendor::Amd, 16_384, None));
+    assert_eq!(order(&hw, &m), ["llama_cpp", "strata", "polystrata"]);
+    // RDNA 1: only PolyStrata ships a Windows package for it.
+    let hw = facts(gpu("AMD Radeon RX 5700 XT", GpuVendor::Amd, 8_192, None));
+    assert_eq!(order(&hw, &m), ["polystrata", "llama_cpp", "strata"]);
 }
 
 #[test]
-fn an_unknown_compute_capability_is_not_an_rtx50() {
+fn an_intel_arc_gets_strata_then_llama_cpp() {
+    let hw = facts(gpu("Intel(R) Arc(TM) B580 Graphics", GpuVendor::Intel, 12_288, None));
+    let (_t, m) = model("m", "qwen4exp");
+    assert_eq!(order(&hw, &m), ["strata", "llama_cpp"]);
+    // an integrated Intel GPU has no specialist package at all
+    let hw = facts(gpu("Intel(R) UHD Graphics 770", GpuVendor::Intel, 4_096, None));
+    assert_eq!(order(&hw, &m), ["llama_cpp"]);
+}
+
+#[test]
+fn an_unknown_compute_capability_is_not_blackwell() {
     let hw = facts(gpu("NVIDIA GeForce RTX 5070 Ti", GpuVendor::Nvidia, 16_303, None));
     let (_t, m) = model("m", "qwen4exp");
-    assert!(!recommend::is_rtx50(&hw), "a capability nobody read is not 12.x");
-    // and Basalt's own gate cannot confirm 12.x either, so the order starts at PolyStrata
+    assert!(!recommend::is_blackwell(&hw), "a capability nobody read is not 12.x");
+    // and Basalt's own gate cannot confirm Blackwell either, so the order starts at PolyStrata and neither specialist is
+    // refused for a capability nobody read
     let order = order(&hw, &m);
-    assert_eq!(order.first().copied(), Some("polystrata"), "{order:?}");
+    assert_eq!(order, ["polystrata", "strata", "llama_cpp"], "{order:?}");
     assert!(!order.contains(&"basalt"));
 }
 
@@ -92,9 +127,10 @@ fn a_generic_gguf_is_llama_cpp_only_on_any_card() {
         gpu("NVIDIA GeForce RTX 5070 Ti", GpuVendor::Nvidia, 16_303, Some((12, 0))),
         gpu("NVIDIA GeForce RTX 4090", GpuVendor::Nvidia, 24_563, Some((8, 9))),
         gpu("AMD Radeon RX 7900 XTX", GpuVendor::Amd, 24_576, None),
+        gpu("Intel(R) Arc(TM) B580 Graphics", GpuVendor::Intel, 12_288, None),
     ] {
         let hw = facts(g);
-        assert_eq!(order(&hw, &m), ["llama_cpp"], "the three specialists were built for qwen4exp");
+        assert_eq!(order(&hw, &m), ["llama_cpp"], "no specialist lists this family");
     }
 }
 
@@ -140,10 +176,11 @@ fn warnings_stay_and_refusals_leave() {
         }
     };
     let order = recommend::engine_order_with(&hw, &m, &of);
-    let basalt: &Support = &order[0].support;
-    assert_eq!(order[0].engine, EngineId::Basalt);
+    // PolyStrata leads on Blackwell for a GGUF, and the file set is a warning on every specialist that reads it
+    assert_eq!(order[0].engine, EngineId::Polystrata);
+    let basalt: &Support = &order.iter().find(|c| c.engine == EngineId::Basalt).expect("Basalt is listed for a Qwen4 GGUF").support;
     assert!(basalt.warnings.iter().any(|w| w.contains("Only verified with Qwen4-35B-A3B")), "another file set warns: {:?}", basalt.warnings);
-    // the same model on a card without CUDA: the three are refused (no NVIDIA card), so only llama.cpp is left
+    // and the same model on an AMD card keeps both HIP engines
     let amd = facts(gpu("AMD Radeon RX 7900 XTX", GpuVendor::Amd, 24_576, None));
-    assert_eq!(recommend::engine_order_with(&amd, &m, &of).iter().map(|c| c.engine.as_str()).collect::<Vec<_>>(), ["llama_cpp"]);
+    assert_eq!(recommend::engine_order_with(&amd, &m, &of).iter().map(|c| c.engine.as_str()).collect::<Vec<_>>(), ["strata", "polystrata", "llama_cpp"]);
 }

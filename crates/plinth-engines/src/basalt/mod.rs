@@ -27,6 +27,7 @@ use crate::derived::{self, AdoptReport, OutFile, Ready};
 use crate::engine_build::{self, BuildMeta, LinkItem};
 use crate::error::{Error, Result};
 use crate::hardware::HardwareFacts;
+use crate::hwclass::{HwClass, NvidiaGen};
 use crate::library::Library;
 use crate::model_digest;
 use crate::native_step;
@@ -40,7 +41,14 @@ use crate::supervisor::free_port;
 use crate::types::*;
 
 const WHAT: &str = "the UD-Q4_K_XL GGUF files converted to a .basalt pack";
-const GATE: Gate = Gate { engine: "Basalt", min_vram_mib: 15_000, min_driver: 580, cc_major: Some(12), min_ram_bytes: 0 };
+const GATE: Gate = Gate {
+    engine: "Basalt",
+    // The official v0.7.1 Windows archive is one CUDA 13 build, and `docs/platforms.md` says the main card is always
+    // sm_120 (sm_121 on Arm64); every other path and architecture is Blackwell-only.
+    packages: &[(Backend::Cuda13, Some((580, 0)))],
+    cards: &[HwClass::Nvidia(NvidiaGen::Blackwell)],
+    cards_label: "NVIDIA Blackwell cards (compute capability 12.x: RTX 50, RTX PRO Blackwell, DGX Spark)",
+};
 
 pub const VERSION: &str = "v0.6.2";
 pub const COMMIT: &str = "5772b8e84038064f86d54643faea5e9a91197cc3";

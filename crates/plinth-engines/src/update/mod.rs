@@ -617,6 +617,44 @@ fn engine_asset_matches(engine: EngineId, name: &str) -> bool {
     }
 }
 
+/// Does `name` name the Windows package of `backend` for this engine? The variants a release carries differ only in this
+/// suffix (`-cuda-cuda12`, `-cuda-cuda13`, `-hip-rdna2`, `-hip-rdna3`, `-hip-rx9070`, `-sycl` for Strata;
+/// `-hip-rdna1` … `-hip-igpu` for PolyStrata), so the name is the whole answer and nothing is guessed from the order.
+pub fn asset_matches_backend(engine: EngineId, backend: Backend, name: &str) -> bool {
+    let strata = match backend {
+        Backend::Cuda13 => "-cuda-cuda13.tar.gz",
+        Backend::Cuda12 => "-cuda-cuda12.tar.gz",
+        Backend::HipRdna2 => "-hip-rdna2.tar.gz",
+        Backend::HipRdna3 => "-hip-rdna3.tar.gz",
+        Backend::HipRdna4 => "-hip-rx9070.tar.gz",
+        Backend::Sycl => "-sycl.tar.gz",
+        _ => return false,
+    };
+    let poly = match backend {
+        Backend::Cuda13 => "strata-poly-windows-x64-",
+        Backend::HipRdna1 => "-hip-rdna1-",
+        Backend::HipRdna2 => "-hip-rdna2-",
+        Backend::HipRdna3 => "-hip-rdna3-",
+        Backend::HipRdna4 => "-hip-rdna4-",
+        Backend::HipIgpu => "-hip-igpu-",
+        _ => return false,
+    };
+    match engine {
+        EngineId::Strata => name.starts_with("strata-q4-lite-") && name.contains("-windows-x86_64") && name.ends_with(strata),
+        EngineId::Polystrata => {
+            if !(name.starts_with("strata-poly-windows-x64-") && name.ends_with(".zip")) {
+                return false;
+            }
+            if backend == Backend::Cuda13 {
+                !name.contains("-hip-")
+            } else {
+                name.contains(poly)
+            }
+        }
+        _ => false,
+    }
+}
+
 /// `12971` -> `b12971`; anything else is used as given.
 pub fn normalize_tag(t: &str) -> String {
     let t = t.trim();
@@ -654,6 +692,8 @@ fn pick_assets(rel: &github::GhRelease, tag: &str, backend: Backend, web: &str, 
         Backend::Vulkan => what == "vulkan",
         Backend::Cuda12 => what.starts_with("cuda-12."),
         Backend::Cuda13 => what.starts_with("cuda-13."),
+        // A HIP or SYCL package is never a llama.cpp release file.
+        Backend::HipRdna1 | Backend::HipRdna2 | Backend::HipRdna3 | Backend::HipRdna4 | Backend::HipIgpu | Backend::Sycl => false,
     };
     let mut main: Option<(&github::GhAsset, String)> = None;
     for a in &rel.assets {
