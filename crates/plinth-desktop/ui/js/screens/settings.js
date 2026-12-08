@@ -1,5 +1,5 @@
 // Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
-import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, importBar, applyVars, bytesExact, later, confirmDialog, driveLetter } from '../util.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, bytesExact, later, confirmDialog, driveLetter } from '../util.js';
 import { S, refresh, notify, refreshRemote } from '../store.js';
 import { api } from '../api.js';
 import { GUIDES, URL_, KEY_, remoteGuide, maskKeys } from '../onboarding.js';
@@ -496,7 +496,7 @@ export const actions = {
     });
   },
   async 'cache-clean-ok'(b) {
-    document.getElementById('dlg-info')?.close();
+    closeDlg(document.getElementById('dlg-info'));
     T.cleaning = true;
     try { T.cleaned = await api.cacheClean(true); T.scan = await api.cacheScan(); await refresh(['library', 'settings']); toast(t('settings.cleaned_up')); } catch (e) { toast(e.message, 'error'); }
     T.cleaning = false; render();

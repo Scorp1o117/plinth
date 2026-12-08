@@ -5,6 +5,7 @@ import { legacyBanner } from './settings.js';
 import { engUpdNote } from '../engupd.js';
 import { api } from '../api.js';
 import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, loadInfo, liveTps, isLiveTps, fitNow, defaultProfileFor, extraRows, optionsText, engineName, buildText } from '../hub.js';
+import { flip, tweenText } from '../motion.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=workspace]');
@@ -137,7 +138,7 @@ export function updateStrip() {
   if (!a || document.hidden) return;
   const n = stripNumbers();
   if (a.dataset.g !== String(n.generating)) a.dataset.g = String(n.generating);
-  setText('sl-label', n.label); setText('sl-vram', n.vram); setText('sl-tps', n.tps);
+  setText('sl-label', n.label); tweenText(document.getElementById('sl-vram'), n.vram); tweenText(document.getElementById('sl-tps'), n.tps);
   const bar = document.getElementById('sl-load-bar');
   if (bar) {
     const li = loadInfo(S.mon.model?.state === 'loading' ? S.mon.model : null);
@@ -205,6 +206,7 @@ export function render() {
   if (S.gateway && !S.gateway.listening) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
   if (verdict?.level === 'slow' && cur && !on) attention.push({ what: t('studio.this_combination_will_be_slower'), why: msgText(verdict.reason), next: [{ label: t('studio.see_smaller_versions'), action: 'choose-file' }] });
   if (cur && !haveFiles(cur) && !on) attention.push({ what: t('studio.the_model_file_isnt_downloaded'), why: t('studio.click_prepare_and_start_and'), next: [{ label: t('common.go_to_prepare'), action: 'choose-location' }] });
+  flip(el(), '.engine-list .row', 'data-eng', () => {
   el().innerHTML = `
   ${legacyBanner()}${hfNotices()}
   <div class="page-head">
@@ -273,6 +275,7 @@ export function render() {
       <div id="alerts">${attention.length ? attention.map((a) => `<div class="alert-row">${errorBlock(a)}</div>`).join('') : `<p class="t-meta">${ico('success', true)} ${t('studio.all_good')}</p>`}</div>
     </section>
   </div>`;
+  });
   applyVars(el());
   if (lastHead !== h.title) { const box = $('#slab-title'); box.classList.add('swap'); lastHead = h.title; }
   if (lastState && lastState !== h.state) { const em = $('#slab .emblem'); em.classList.add('bump'); }

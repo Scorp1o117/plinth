@@ -168,11 +168,25 @@ try {
   await go('help'); await page.waitForTimeout(1500);
   const base0 = await cpuOver(10000);
   await go('monitor'); await go('monitor/live'); await page.waitForTimeout(1500);
-  await page.evaluate(() => { window.__muts = 0; window.__batches = 0; new MutationObserver((m) => { window.__batches++; window.__muts += m.length; }).observe(document.querySelector('[data-view=monitor]'), { subtree: true, childList: true, attributes: true, characterData: true }); });
+  await page.evaluate(() => {
+    window.__muts = 0; window.__batches = 0; window.__numBatches = 0;
+    // A KPI number that moved is drawn frame by frame (js/motion.js tweenText, monotone, landing exact): those
+    // characterData batches are the animation itself, not a rebuild, and are counted apart below.
+    new MutationObserver((m) => {
+      const anim = (r) => {
+        const t = r.target;
+        const el = t.nodeType === 3 ? t.parentElement : t;
+        if (el?.closest?.('.mon-num')) return true; // a KPI number drawn frame by frame as it moves to its value
+        return r.type === 'attributes' && r.attributeName === 'd' && !!el?.closest?.('.spark, .chart'); // a chart eased to its next frame
+      };
+      if (m.every(anim)) { window.__numBatches++; return; }
+      window.__batches++; window.__muts += m.length;
+    }).observe(document.querySelector('[data-view=monitor]'), { subtree: true, childList: true, attributes: true, characterData: true });
+  });
   const mon = await cpuOver(20000);
-  const muts = await page.evaluate(() => ({ batches: window.__batches, muts: window.__muts }));
+  const muts = await page.evaluate(() => ({ batches: window.__batches, muts: window.__muts, numbers: window.__numBatches }));
   check('monitor page idle CPU (app + its webview processes, % of one core)', mon.pct < 6, `${mon.pct.toFixed(2)} % over ${mon.secs.toFixed(0)} s on the monitor page, ${base0.pct.toFixed(2)} % over ${base0.secs.toFixed(0)} s on the static help page (${mon.n} processes)`);
-  check('DOM updates at most once per sample', muts.batches <= 26, `${muts.batches} mutation batches (${muts.muts} records) in ${mon.secs.toFixed(0)} s, one sample per second`);
+  check('DOM updates at most once per sample', muts.batches <= 26, `${muts.batches} mutation batches (${muts.muts} records) in ${mon.secs.toFixed(0)} s, one sample per second; ${muts.numbers} value-tween batches of the numbers and charts`);
   say('sampler status', JSON.stringify((await inv('metrics_snapshot')).status));
   // paused while minimised
   try {

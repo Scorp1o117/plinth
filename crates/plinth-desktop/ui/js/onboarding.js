@@ -1,5 +1,6 @@
 // First-run tutorial. Eight steps, skippable, resumable (step saved in settings), keyboard accessible (it is a modal <dialog>).
-import { $, $$, esc, ico, toast, bad, go, fmtGb, gb, hint, verdictBadge, errorBlock, importBar, applyVars, copyButton, later, ENGINE_NAME, authorLabel, quantLabel, mediaLabel } from './util.js';
+import { $, $$, esc, ico, toast, bad, go, fmtGb, gb, hint, verdictBadge, errorBlock, importBar, applyVars, copyButton, later, closeDlg, ENGINE_NAME, authorLabel, quantLabel, mediaLabel } from './util.js';
+import { slideView } from './motion.js';
 import { S, setCurrent, card, live, refresh, running } from './store.js';
 import { api } from './api.js';
 import { stagesHtml, runBlock, stepNotes, start, volumeOptions } from './screens/prepare.js';
@@ -177,12 +178,17 @@ function canNext() {
 /** Re-draws the dialog after a language change. */
 export function relang() { if (dlg().open) render(); }
 
+let shownStep = null;
 export function render() {
   const last = O.step === NAMES.length - 1;
+  const dir = shownStep == null || shownStep === O.step ? 0 : O.step > shownStep ? 1 : -1;
   dlg().innerHTML = `<div class="onb-in">
     <header class="onb-head"><div class="onb-brand">${ico('studio')}<span class="t-meta">${th('onb.step_of', { step: raw(O.step + 1), NAMES: raw(NAMES.length), step2: raw(NAMES[O.step]) })}</span></div>${dots()}<button class="btn btn-ghost sm" data-action="onb-skip">${t('onb.later')}</button></header>
     <div class="onb-body" id="onb-body">${BODY[O.step]()}</div>
     <footer class="onb-foot"><button class="btn btn-ghost" data-action="onb-back" ${O.step === 0 ? 'aria-disabled="true"' : ''}>${t('onb.back')}</button><button class="btn btn-primary" id="onb-next" data-action="${last ? 'onb-finish' : 'onb-next'}" ${canNext() ? '' : 'aria-disabled="true"'}>${last ? t('onb.done_open_plinth') : O.step === 0 ? t('onb.start') : t('onb.next')}</button></footer></div>`;
+  // The step body follows the direction of travel; the dots and the buttons stay put.
+  slideView($('#onb-body'), dir);
+  shownStep = O.step;
   applyVars(dlg());
   $('#onb-t')?.focus({ preventScroll: true });
 }
@@ -213,8 +219,8 @@ async function pickRepo(repo) {
 export const actions = {
   'onb-next'(b) { if (!canNext()) return bad(b, O.step === 2 ? t('common.pick_a_model_first') : O.step === 4 ? t('onb.wait_for_preparation_to_finish') : O.step === 5 ? t('onb.the_model_isnt_running_yet_2') : t('onb.this_step_isnt_finished_yet')); goStep(O.step + 1); },
   'onb-back'() { if (O.step > 0) goStep(O.step - 1); },
-  'onb-skip'() { dlg().close(); toast(t('onb.the_tutorial_is_paused_you'), 'info'); },
-  async 'onb-finish'() { await save({ done: true, skipped: false, step: 0 }); dlg().close(); go('workspace'); toast(t('onb.welcome_to_plinth')); },
+  'onb-skip'() { closeDlg(dlg()); toast(t('onb.the_tutorial_is_paused_you'), 'info'); },
+  async 'onb-finish'() { await save({ done: true, skipped: false, step: 0 }); closeDlg(dlg()); go('workspace'); toast(t('onb.welcome_to_plinth')); },
   'onb-pick'(b) { pickRepo(b.dataset.repo); },
   async 'onb-search'() {
     const q = $('#onb-q').value.trim(); if (!q) return bad($('#onb-q'));

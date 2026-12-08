@@ -556,6 +556,32 @@ const state = {
 
 let toastTimer = null;
 
+/* Motion tokens are read from CSS, so the site has one motion scale (same values as the app). */
+function motionMs(name) {
+  const raw = getComputedStyle(document.documentElement).getPropertyValue(name);
+  const v = parseFloat(raw);
+  return Number.isFinite(v) ? v : 0;
+}
+
+function motionEase(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+const reducedMotion = () => !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+/* A panel whose content was swapped lands instead of blinking; a rapid second swap moves on from where it is. */
+function panelIn(el) {
+  if (!el || !el.animate || reducedMotion()) return;
+  el._motion?.cancel();
+  el._motion = el.animate(
+    [
+      { opacity: 0.4, transform: `translateY(${parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--shift-sm")) || 0}px)` },
+      { opacity: 1, transform: "none" }
+    ],
+    { duration: motionMs("--motion-short"), easing: motionEase("--ease-enter") }
+  );
+}
+
 function t(key) {
   return (I18N[state.lang] && I18N[state.lang][key]) || I18N.zh[key] || key;
 }
@@ -565,10 +591,14 @@ function showToast(message) {
   const msg = document.getElementById("toast-msg");
   if (!toast || !msg) return;
   msg.textContent = message;
+  toast.classList.remove("is-leaving");
   toast.classList.add("is-visible");
   window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
+    // gravity takes it away: it leaves downward, faster than it landed
     toast.classList.remove("is-visible");
+    toast.classList.add("is-leaving");
+    window.setTimeout(() => toast.classList.remove("is-leaving"), motionMs("--motion-fast"));
   }, 2400);
 }
 
@@ -705,12 +735,15 @@ function renderGallery(animate) {
       }
     }
   }
+  if (animate) panelIn(panel);
 }
 
 function renderEngine() {
   const item = ENGINE_DATA[state.engine] || ENGINE_DATA.llama;
   const copy = item[state.lang] || item.zh;
   const panel = document.getElementById("engine-detail-panel");
+  const changed = state.engine !== renderEngine.shown;
+  renderEngine.shown = state.engine;
 
   document.querySelectorAll("[data-engine]").forEach((btn) => {
     const selected = btn.getAttribute("data-engine") === state.engine;
@@ -737,12 +770,15 @@ function renderEngine() {
   if (scopeEl) scopeEl.textContent = copy.scope;
   if (updateEl) updateEl.textContent = copy.update;
   if (statusEl) statusEl.textContent = copy.status;
+  if (changed) panelIn(panel);
 }
 
 function renderCli() {
   const item = CLI_DATA[state.cli] || CLI_DATA.probe;
   const copy = item[state.lang] || item.zh;
   const panel = document.getElementById("cli-panel");
+  const changed = state.cli !== renderCli.shown;
+  renderCli.shown = state.cli;
 
   document.querySelectorAll("[data-cli]").forEach((btn) => {
     const selected = btn.getAttribute("data-cli") === state.cli;
@@ -766,6 +802,7 @@ function renderCli() {
   if (outCode) outCode.textContent = item.out;
   if (outNote) outNote.textContent = copy.outNote;
   if (exitBadge) exitBadge.textContent = item.exitCode;
+  if (changed) panelIn(panel);
 }
 
 function wireTabKeyboard(containerId, selector, onSelect) {

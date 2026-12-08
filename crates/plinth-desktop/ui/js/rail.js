@@ -1,4 +1,5 @@
 import { lz } from './i18n.js';
+import { glideRail } from './motion.js';
 // The navigation rail. One list: a view's id, its icon (a symbol in design/icons) and its label. The pages inside a view are tabs (js/routes.js).
 // `foot: true` puts an entry in the group pinned to the bottom. Every id here is a view in js/routes.js (TITLES).
 // Icons are checked by design/mockups/tools/check-icons.mjs, but only literal names: keep them literal here.
@@ -19,4 +20,6 @@ export function renderRail() {
   rail.querySelectorAll('.rail-item, .rail-foot').forEach((n) => n.remove());
   rail.insertAdjacentHTML('beforeend', RAIL.filter((e) => !e.foot).map(item).join(''));
   rail.insertAdjacentHTML('beforeend', `<div class="rail-foot">${RAIL.filter((e) => e.foot).map(item).join('')}</div>`);
+  // the painted rail gets its selection indicator back where the current page is
+  glideRail(false);
 }

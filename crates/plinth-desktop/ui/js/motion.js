@@ -1,0 +1,238 @@
+// Motion: the parts CSS cannot do alone. Durations, easings and distances are read from the tokens in
+// vendor/tokens.css (generated from design/tokens/tokens.json) — no component writes its own timing here.
+// Everything is retargetable: a second trigger moves the element from where it is now, never from the start.
+const $ = (s, r = document) => r.querySelector(s);
+
+/** The user asked for less movement: helpers change state without travel, the CSS keeps short fades. */
+export const reduceMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+/** A token value (read at call time, so a token change is picked up on the next call). */
+const tok = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+/** Milliseconds from a duration token. */
+export const ms = (name) => parseFloat(tok(name)) || 0;
+/** Pixels from a distance token. */
+export const px = (name) => parseFloat(tok(name)) || 0;
+/** A number from a token (scale, opacity). */
+export const num = (name) => parseFloat(tok(name)) || 0;
+/** A raw token value (an easing or a curve), for a style that needs it as a string. */
+export const curve = (name) => tok(name);
+
+// Nothing is left filled in: a finished entrance rests on the element's own style, so nothing lingers in
+// document.getAnimations() for a proof that waits for the motion to settle.
+const WAAPI = {};
+
+/* ---------- entrance, once ---------- */
+// Every element that gets the `enter` class animates once. The set remembers what was on screen, so a re-rendered
+// list (a filter change, a state change) does not replay the entrance of what was already there.
+const seen = new WeakSet();
+export function enterOnce(root, selector = '.msg, .ll, .log p') {
+  if (!root) return;
+  for (const el of root.querySelectorAll(selector)) {
+    if (seen.has(el)) continue;
+    seen.add(el);
+    el.classList.add('enter');
+    el.addEventListener('animationend', () => el.classList.remove('enter'), { once: true });
+  }
+}
+
+/* ---------- FLIP for keyed lists ---------- */
+/**
+ * Runs `mutate` (which replaces a list's markup) and makes the surviving rows travel from where they were to where they
+ * are now. Rows that arrive are faded in; rows that left are gone (a filter is a destination, not a journey). The path
+ * bows instead of running straight: x leads, then y catches up, so a reorder reads as a swoop rather than a slide.
+ */
+export function flip(root, selector, keyAttr, mutate) {
+  const before = new Map();
+  if (root && !reduceMotion()) {
+    for (const el of root.querySelectorAll(selector)) {
+      const k = el.getAttribute(keyAttr);
+      if (k) before.set(k, el.getBoundingClientRect());
+    }
+  }
+  mutate();
+  if (!root || !before.size || reduceMotion()) return;
+  const enter = curve('--motion-ease-enter'), move = curve('--motion-ease-move'), dur = ms('--motion-base');
+  for (const el of root.querySelectorAll(selector)) {
+    const k = el.getAttribute(keyAttr);
+    if (!k) continue;
+    const b = before.get(k), a = el.getBoundingClientRect();
+    if (!b) {
+      el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms('--motion-short'), easing: enter });
+      continue;
+    }
+    const dx = b.left - a.left, dy = b.top - a.top;
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+    if (Math.abs(dx) > 600 || Math.abs(dy) > 600) continue; // a different place on the page, not a reorder
+    el.animate([
+      { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+      { transform: `translate3d(${dx * 0.34}px, ${dy * 0.72}px, 0)`, offset: 0.55 },
+      { transform: 'none' },
+    ], { duration: dur, easing: move });
+  }
+}
+
+/* ---------- screens ---------- */
+let viewAnim = null;
+/** The incoming view enters from the side of travel (rail order). One axis: a slide that also moves vertically would
+ *  read as a straight diagonal, so the window itself only slides sideways. */
+export function slideView(el, dir) {
+  if (!el) return;
+  viewAnim?.cancel(); viewAnim = null;
+  if (!dir || reduceMotion()) return;
+  const x = (dir > 0 ? 1 : -1) * px('--motion-shift-lg');
+  viewAnim = el.animate([
+    { opacity: 0, transform: `translate3d(${x}px, 0, 0)` },
+    { opacity: 1, transform: 'none' },
+  ], { duration: ms('--motion-base'), easing: curve('--motion-ease-enter'), ...WAAPI });
+}
+
+/* ---------- the rail ---------- */
+/** The selection indicator glides between rail items (FLIP: measured, never animated through `top`). */
+export function glideRail(animate = true) {
+  const rail = $('.rail');
+  if (!rail) return;
+  let ind = rail.querySelector(':scope > .rail-ind');
+  if (!ind) { ind = document.createElement('span'); ind.className = 'rail-ind'; ind.setAttribute('aria-hidden', 'true'); rail.append(ind); }
+  const cur = rail.querySelector('.rail-item[aria-current="page"]');
+  if (!cur) { ind.dataset.on = 'false'; return; }
+  const r = rail.getBoundingClientRect(), b = cur.getBoundingClientRect();
+  const h = b.height;
+  ind.style.height = `${h}px`;
+  if (!animate || reduceMotion()) {
+    const was = ind.style.transition;
+    ind.style.transition = 'none';
+    ind.style.transform = `translate3d(0, ${b.top - r.top + rail.scrollTop}px, 0)`;
+    void ind.offsetWidth; // commit the jump before transitions come back
+    ind.style.transition = was;
+  } else ind.style.transform = `translate3d(0, ${b.top - r.top + rail.scrollTop}px, 0)`;
+  ind.dataset.on = 'true';
+}
+
+/* ---------- segmented controls ---------- */
+/** One pill behind the labels; it glides to the chosen one instead of a background appearing under it. */
+function syncSeg(seg) {
+  if (!seg) return;
+  let pill = seg.querySelector(':scope > .seg-pill');
+  if (!pill) {
+    pill = document.createElement('i'); // an <i>, not a <span>: .seg span is the label's own look
+    pill.className = 'seg-pill';
+    pill.setAttribute('aria-hidden', 'true');
+    seg.prepend(pill);
+  }
+  const input = seg.querySelector('input:checked');
+  const label = input?.closest('label');
+  const box = seg.getBoundingClientRect();
+  if (!label || !box.width) { pill.dataset.on = 'false'; return; }
+  const lb = label.getBoundingClientRect();
+  const full = seg.clientWidth;
+  pill.style.width = `${full}px`;
+  pill.style.transform = `translate3d(${lb.left - box.left}px, ${lb.top - box.top}px, 0) scale(${lb.width / full}, ${lb.height / Math.max(1, seg.clientHeight)})`;
+  pill.dataset.on = 'true';
+}
+export const syncSegs = (root = document) => root.querySelectorAll?.('.seg').forEach(syncSeg);
+
+/* A panel re-renders its markup (innerHTML): the first segmented control that appears gets its pill here, and the pill
+   is kept in place while the labels move (resize, language, wrapped rows). */
+let segQueued = false;
+const queueSegs = () => {
+  if (segQueued) return;
+  segQueued = true;
+  requestAnimationFrame(() => { segQueued = false; syncSegs(); });
+};
+if (typeof MutationObserver === 'function') {
+  new MutationObserver((list) => {
+    for (const m of list) {
+      for (const n of m.addedNodes) if (n.nodeType === 1 && !n.classList?.contains('seg-pill')) { queueSegs(); return; }
+    }
+  }).observe(document.documentElement, { childList: true, subtree: true });
+}
+window.addEventListener('resize', queueSegs, { passive: true });
+document.addEventListener('change', (e) => { if (e.target.closest?.('.seg')) queueSegs(); }, true);
+
+/* ---------- dialogs ---------- */
+const closing = new WeakMap();
+/** A surface that covers most of the window travels down; a small one settles in place. */
+const moving = (el) => el.getBoundingClientRect().height > window.innerHeight * 0.8;
+/** Closes a dialog on the path it opened from; the state change still happens at once, only the surface travels. */
+export function closeDlg(el, value) {
+  if (!el || !el.open) { if (el?.close) el.close(value); return; }
+  const running = closing.get(el);
+  if (running) { running.cancel(); closing.delete(el); }
+  if (reduceMotion()) { el.close(value); return; }
+  // the exit continues from wherever the dialog is right now (it may still be arriving)
+  const cs = getComputedStyle(el);
+  const move = moving(el) ? `translateY(${px('--motion-shift-lg')}px)` : `scale(${num('--motion-scale-in')}) translateY(${px('--motion-shift-sm')}px)`;
+  const anim = el.animate([
+    { opacity: cs.opacity, transform: cs.transform === 'none' ? 'none' : cs.transform },
+    { opacity: 0, transform: move },
+  ], { duration: ms('--motion-fast'), easing: curve('--motion-ease-exit'), fill: 'forwards' });
+  closing.set(el, anim);
+  anim.finished.then(() => { closing.delete(el); if (el.open) el.close(value); }).catch(() => {});
+}
+/** A dialog that is opening again must not be closed by the animation of the last dismissal. */
+export function cancelClose(el) {
+  const a = closing.get(el);
+  if (!a) return;
+  a.cancel();
+  closing.delete(el);
+}
+
+/* ---------- numbers ---------- */
+const tweens = new WeakMap();
+const NUM = /^(\D*?)(-?\d[\d.,]*?)(\D*)$/;
+/** Splits "3.42 GB" into prefix, number and suffix; null when the text holds no number. */
+function parts(text) {
+  const m = NUM.exec(String(text ?? ''));
+  if (!m) return null;
+  const raw = m[2].replace(/,/g, '');
+  const v = Number(raw);
+  if (!Number.isFinite(v)) return null;
+  const dec = raw.includes('.') ? raw.split('.')[1].length : 0;
+  return { pre: m[1], post: m[3], v, dec };
+}
+/**
+ * Moves a number from what is on screen to the new value, monotonically (a value channel never overshoots) and ending
+ * exactly on the new text. Unchanged text, different units or a non-number change at once.
+ */
+export function tweenText(el, next) {
+  if (!el) return;
+  next = String(next);
+  if (el.dataset.mv === next) return;
+  el.dataset.mv = next;
+  if (el.textContent === next) return;
+  const run = tweens.get(el);
+  if (run) { cancelAnimationFrame(run); tweens.delete(el); }
+  const a = parts(el.textContent), b = parts(next);
+  if (reduceMotion() || !a || !b || a.pre !== b.pre || a.post !== b.post) { el.textContent = next; return; }
+  const from = a.v, dur = ms('--motion-slow');
+  // The clock starts on the first frame: a requestAnimationFrame timestamp can be earlier than the moment the tween was
+  // asked for, and a negative progress would throw the value the wrong way (a number must only move toward its target).
+  let t0 = null;
+  const tick = (now) => {
+    if (t0 == null) t0 = now;
+    const p = Math.min(1, Math.max(0, (now - t0) / dur));
+    const e = 1 - (1 - p) ** 3; // ease-out on the way to the value, never past it
+    if (p >= 1) { el.textContent = next; tweens.delete(el); return; }
+    const shown = `${b.pre}${(from + (b.v - from) * e).toFixed(b.dec)}${b.post}`;
+    if (shown !== el.textContent) el.textContent = shown; // a frame that would draw the same text is not written
+    tweens.set(el, requestAnimationFrame(tick));
+  };
+  tweens.set(el, requestAnimationFrame(tick));
+}
+
+/* ---------- swaps ---------- */
+/** A surface whose content was replaced: it lands (opacity only — a chart is read, so it does not travel). */
+export function fadeIn(el) {
+  if (!el || reduceMotion()) return;
+  el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms('--motion-fast'), easing: curve('--motion-ease-enter'), ...WAAPI });
+}
+
+/** A value or a badge the app replaced: it lands instead of blinking into place. */
+export function swapIn(el, from = null) {
+  if (!el || reduceMotion()) return;
+  const y = from === 'above' ? -px('--motion-shift-xs') : px('--motion-shift-xs');
+  el.animate([
+    { opacity: 0, transform: `translateY(${y}px)` },
+    { opacity: 1, transform: 'none' },
+  ], { duration: ms('--motion-short'), easing: curve('--motion-ease-enter'), ...WAAPI });
+}

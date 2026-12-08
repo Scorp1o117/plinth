@@ -13,7 +13,8 @@ export function msgHtml(m) {
   // The model's thinking streams before its answer (the event carries it as `thinking`, see store.js); it is shown as
   // plain text before the answer, quiet, and never mixed into what the conversation sends back.
   const think = m.thinking ? `<p class="think">${esc(m.thinking)}</p>` : '';
-  return `<div class="msg ${m.role}${m.done === false ? ' live' : ''}"><span class="who">${m.role === 'user' ? t('chat.you') : esc(S.instance.name || t('common.models'))}</span>${think}<p>${esc(m.content) || (m.done === false ? '<span class="caret"></span>' : '')}${m.done === false && m.content ? '<span class="caret"></span>' : ''}${m.cancelled ? t('chat.stopped') : ''}</p></div>`;
+  // _new is set once, when the message is pushed: the bubble rises as it arrives, and a streamed patch never re-enters.
+  return `<div class="msg ${m.role}${m.done === false ? ' live' : ''}${m._new ? ' enter' : ''}"><span class="who">${m.role === 'user' ? t('chat.you') : esc(S.instance.name || t('common.models'))}</span>${think}<p>${esc(m.content) || (m.done === false ? '<span class="caret"></span>' : '')}${m.done === false && m.content ? '<span class="caret"></span>' : ''}${m.cancelled ? t('chat.stopped') : ''}</p></div>`;
 }
 
 export function statsHtml() {
@@ -29,8 +30,8 @@ export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats'
   if (!text.trim() || c.busy) return;
   if (!running()) return false;
   c.error = null;
-  c.messages.push({ role: 'user', content: text, done: true });
-  c.messages.push({ role: 'assistant', content: '', thinking: '', done: false });
+  c.messages.push({ role: 'user', content: text, done: true, _new: true });
+  c.messages.push({ role: 'assistant', content: '', thinking: '', done: false, _new: true });
   c.busy = true;
   c.id = await api.chat(c.messages.filter((m) => m.content || m.role === 'user').map(({ role, content }) => ({ role, content })));
   c.stats = null;
@@ -57,6 +58,8 @@ export function render() {
       ${c.busy ? `<button class="btn btn-outline" id="chat-send" data-action="chat-stop">${ico('stop', true)}${t('common.stop')}</button>` : `<button class="btn btn-primary" id="chat-send" data-action="chat-send" ${on ? '' : 'aria-disabled="true"'}>${ico('send', true)}${t('common.send')}</button>`}</div>
   </section>`;
   const l = $('#chat-list'); if (l) l.scrollTop = l.scrollHeight;
+  // every message was on screen at that point: only a message pushed later rises in
+  for (const m of c.messages) delete m._new;
 }
 
 export function update(what) {
