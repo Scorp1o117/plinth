@@ -526,7 +526,7 @@ impl EngineAdapter for PolyStrataAdapter {
             _ => None,
         };
         let mut artifacts = BTreeMap::from([("tokenizer".to_string(), tok)]);
-        control::check_vision_at_prepare(pinned, &decision, &mut artifacts)?;
+        control::check_vision_at_prepare(pinned, crate::strata::caps_shim::vision_section_fatal(&plan.build.build), &decision, &mut artifacts)?;
         let port = free_port().map_err(|e| Error::Io { path: PathBuf::from("127.0.0.1"), source: e })?;
         Ok(Prepared {
             engine: EngineId::Polystrata,

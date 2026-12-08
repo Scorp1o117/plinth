@@ -15,6 +15,8 @@ use plinth_core::fingerprint::{Inputs, SourceInput, Status};
 use plinth_core::hash::sha256_file;
 use serde_json::Value;
 
+pub mod caps_shim;
+
 use crate::adapter::{EngineAdapter, Progress};
 use crate::control::{self, ControlConfig, PyEnv};
 use crate::convert::{self, Accept, Job, Step};
@@ -35,8 +37,9 @@ const WHAT: &str = "the Compact pack or the UD-Q4_K_XL GGUF files";
 
 pub(crate) const GATE: Gate = Gate {
     engine: "Strata",
-    // Every Windows package Strata v0.2.28 ships for the q4_lite (Qwen4) shape. The driver floors are the feed's own
-    // `min_driver` values; the HIP and SYCL packages need a driver, not a CUDA version.
+    // Every Windows package Strata v0.2.29 ships for the q4_lite (Qwen4) shape, plus the HIP packages v0.2.28 still serves and
+    // the Intel one v0.2.27 serves: v0.2.29 ships no HIP and no SYCL package, so those stay where they were. The driver floors are
+    // the feed's own `min_driver` values; the HIP and SYCL packages need a driver, not a CUDA version.
     packages: &[
         (Backend::Cuda13, Some((580, 0))),
         (Backend::Cuda12, Some((576, 2))),
@@ -53,7 +56,7 @@ pub(crate) const GATE: Gate = Gate {
 pub const GGUF_TOOLS: [&str; 4] = ["qwen4_split_gguf.py", "iq_pack.py", "strata_tokenizer.py", "make_profile.py"];
 
 /// Version of the engine folder in the pinned download (the build is recorded with the folder's own `engine-component.json` version).
-pub const ENGINE_VERSION: &str = "0.1.74";
+pub const ENGINE_VERSION: &str = "0.1.77";
 const GGUF_KIND: &str = "gguf";
 const TOKENIZER_KIND: &str = "native-tokenizer";
 
@@ -374,16 +377,33 @@ impl StrataAdapter {
 }
 /// `device` is the card number the engine is told to use: [`HardwareFacts::launch_gpu_index`], the same card the memory
 /// estimate reads. `t` holds the person's tuning, each value from `settings.json`/the model profile or from Plinth's default.
-pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device: usize, t: &control::EngineTuning) -> Vec<String> {
+/// `vision` is the pack's own picture file, passed as `--vision <absolute path>`; the engine reads it itself, and never a bare
+/// `--vision` (on `strata-q4-lite` a flag with no file only prints "note: --vision (no file) is accepted and ignored").
+pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device: usize, t: &control::EngineTuning, vision: Option<&Path>) -> Vec<String> {
     let mut a: Vec<String> = ["--model".to_string(), pack.to_string_lossy().into_owned(), "--ple-gguf".into(), ple.to_string_lossy().into_owned(), "--max-ctx".into(), ctx.to_string()].into();
     a.extend(["--device".to_string(), device.to_string()]);
     a.extend(["--kv", t.kv, "--vram-reserve", &t.vram_reserve_mib.to_string()].map(String::from));
+    if let Some(file) = vision {
+        // a value, not a switch: the engine opens the shard itself, so the control server keeps the pair as it is
+        a.extend(["--vision".to_string(), absolute(file).to_string_lossy().into_owned()]);
+    }
     a
+}
+
+/// `p` as an absolute path: the engine is started with `cwd` set to the engine's own folder, so a relative picture path would be
+/// resolved somewhere else than where Plinth looked.
+fn absolute(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
+    }
 }
 
 /// `device` as for [`native_args`]. `t` as there. `vision` appends the bare `--vision` - the flag the control server adds when the
 /// run config has a picture reader - and it is appended **last** on purpose: the control server removes it with a walker that eats
-/// the following token when it does not start with `--` (`serve/qwen4_kind.py::_without`), so nothing may follow it.
+/// the following token when it does not start with `--` (`serve/qwen4_kind.py::_without`), so nothing may follow it. That is what
+/// [`caps_shim::bare_vision_last`] says for every engine Plinth pins.
 pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Path, ctx: u32, device: usize, t: &control::EngineTuning, vision: bool) -> Vec<String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut a: Vec<String> = vec![
@@ -434,15 +454,61 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Pat
 
 /// What this start does with the model's pictures, from the one pairing Plinth made ([`crate::vision::resolve`]). The GGUF route
 /// hands the projector to `strata-vision.exe` through the run config's `"vision"` section, and the control server keeps the bare
-/// `--vision` only when the run config's `model_name` is the family key of the build (else it strips the flag); engine 0.1.74's
-/// native route accepts `--vision` and ignores it.
+/// `--vision` only for a build it can place (the family name Plinth writes) or a usable section, and only while the engine says it
+/// reads pictures ([`caps_shim::gguf_vision_needs_family_name`]). The native route is [`native_vision_decision`]'s: its engine
+/// opens the pack's picture file itself.
 pub(crate) fn vision_decision(build: &InstalledBuild, model: &ModelFiles, pairing: &crate::vision::Vision) -> crate::vision::VisionDecision {
     if qwen4::is_strata_native(model.first()) {
-        return crate::vision::VisionDecision::Off(
-            "this route's engine (0.1.74) accepts --vision and ignores it, so it reads no pictures; the GGUF route (strata.exe) reads them through strata-vision.exe".into(),
-        );
+        return native_vision_decision(build, model);
     }
-    crate::vision::reader_decision(pairing, crate::vision::reader_exe(&build.bin_dir), qwen4::gguf_family_model_name(model), true)
+    crate::vision::reader_decision(
+        pairing,
+        crate::vision::reader_exe(&build.bin_dir),
+        qwen4::gguf_family_model_name(model),
+        caps_shim::gguf_vision_needs_family_name(&build.build),
+    )
+}
+
+/// What this start does with the model's pictures on the **native pack route**. The engine reads the pack's own picture file
+/// (`Qwen4-35B-A3B-Vision.strata`, a companion of the pack) when it is named with `--vision <file>`, so there is no reader program
+/// and nothing in the run config. Engine 0.1.75 and newer do that ([`caps_shim::native_vision`]); an older one keeps pictures off
+/// because it accepts the flag and ignores it.
+///
+/// NVIDIA only: upstream keeps the reader off on an AMD card because it was measured failing there, which the plan says in those
+/// words rather than "not supported". A missing picture file is not a reason to invent a download (it comes with the model, from
+/// the model's repository): the plan names the file, where it comes from, and leaves pictures off.
+pub(crate) fn native_vision_decision(build: &InstalledBuild, model: &ModelFiles) -> crate::vision::VisionDecision {
+    use crate::hardware::GpuVendor;
+    let version = build.build.version.clone();
+    if !caps_shim::native_vision(&build.build) {
+        return crate::vision::VisionDecision::Off(format!(
+            "this route's engine ({version}) accepts --vision and ignores it, so it reads no pictures; the GGUF route (strata.exe) reads them through strata-vision.exe"
+        ));
+    }
+    match build.build.backend.gpu_vendor() {
+        Some(GpuVendor::Nvidia) => {}
+        Some(GpuVendor::Amd) => {
+            return crate::vision::VisionDecision::Off(
+                "strata-q4-lite reads pictures itself, but not on this AMD card: upstream measured the picture reader pushing experts off an RX 7900 XT (Ultra decode 70 -> 23 tokens per second), so the engine is started without them"
+                    .to_string(),
+            )
+        }
+        _ => {
+            return crate::vision::VisionDecision::Off(format!(
+                "engine {version} reads pictures itself on an NVIDIA card only, so this {} build is started without them",
+                build.build.backend.as_str()
+            ))
+        }
+    }
+    match qwen4::native_vision(model) {
+        Some(file) => crate::vision::VisionDecision::InEngine { file: absolute(&file), engine: version },
+        None => crate::vision::VisionDecision::Off(format!(
+            "{} is needed for pictures and is not next to the pack. It comes with the model, from the model's repository ({} {}), so there is nothing for Plinth to download here; put it beside the pack to read pictures",
+            qwen4::NATIVE_VISION.file_name(),
+            qwen4::NATIVE_VISION_REPO,
+            qwen4::NATIVE_VISION_REVISION
+        )),
+    }
 }
 
 /// The picture reader's two files, when this start reads images and both are still there. The prepare refuses a start whose
@@ -625,8 +691,9 @@ impl EngineAdapter for StrataAdapter {
         control::presets()
     }
 
-    /// Pictures reach this engine through the control server's `"vision"` section and the reader beside it (see
-    /// [`vision_decision`]); the plan states what a start does with them.
+    /// Pictures reach this engine two ways: the GGUF route through the control server's `"vision"` section and the reader beside it,
+    /// the native pack through the engine itself (`--vision <Vision.strata>`, engine 0.1.75 and newer); the plan states what a start
+    /// does with them ([`vision_decision`]).
     fn supports_vision(&self) -> bool {
         true
     }
@@ -651,8 +718,12 @@ impl EngineAdapter for StrataAdapter {
             warnings.extend(qwen4::content_warnings(&self.library, "Strata", model));
         }
         // the one pairing of this plan: the sentence below and the launch are built from it, and it is pinned in the plan's
-        // options so that a second resolution cannot pick another file
-        let pairing = crate::vision::resolve(model.first(), opts.mmproj.as_ref());
+        // options so that a second resolution cannot pick another file. A native pack has no projector to pair: its picture file
+        // is the pack's own companion and needs no reader program.
+        let pairing = match route {
+            Route::Gguf => crate::vision::resolve(model.first(), opts.mmproj.as_ref()),
+            Route::Native => crate::vision::Vision { file: None, source: crate::vision::VisionSource::None, warnings: Vec::new() },
+        };
         warnings.extend(pairing.warnings.iter().cloned());
         warnings.extend(other_build);
         // a tuning field this route's engine has no option for is said, never silently dropped
@@ -695,7 +766,7 @@ impl EngineAdapter for StrataAdapter {
         }
         steps.push(format!("Start Strata engine {} through its control server.", build.build.version));
         // what this start does with the model's pictures: the GGUF route reads them through `strata-vision.exe` (the run config's
-        // "vision" section, on the CPU), the native route has no picture path in engine 0.1.74
+        // "vision" section, on the CPU), the native route's engine reads the pack's picture file itself (engine 0.1.75+, NVIDIA)
         let vision = vision_decision(&build, model, &pairing);
         steps.push(vision.sentence());
         // the plan's projector becomes an explicit choice: the prepare and the launch use the very file this plan showed, and a
@@ -817,15 +888,20 @@ impl EngineAdapter for StrataAdapter {
                 }
             }
         };
-        // pictures: the plan pinned the projector it showed (an explicit file, or "off"). If that file cannot be used now, or the
-        // reader is gone, the start is refused instead of quietly running text only (see `control::check_vision_at_prepare`).
-        let pairing = crate::vision::resolve(plan.model.first(), plan.options.mmproj.as_ref());
+        // pictures: the plan pinned the projector it showed (an explicit file, or "off"), or, on the native route, the pack's own
+        // picture file. If that file cannot be used now, or the reader is gone, the start is refused instead of quietly running text
+        // only (see `control::check_vision_at_prepare`); whether a run config's section would end the start is the engine's answer
+        // (`caps_shim::vision_section_fatal`), never a comparison here.
+        let pairing = match qwen4::is_strata_native(plan.model.first()) {
+            true => crate::vision::Vision { file: None, source: crate::vision::VisionSource::None, warnings: Vec::new() },
+            false => crate::vision::resolve(plan.model.first(), plan.options.mmproj.as_ref()),
+        };
         let decision = vision_decision(&plan.build, &plan.model, &pairing);
         let pinned = match &plan.options.mmproj {
             Some(MmprojChoice::File(p)) if !qwen4::is_strata_native(plan.model.first()) => Some(p.as_path()),
             _ => None,
         };
-        control::check_vision_at_prepare(pinned, &decision, &mut artifacts)?;
+        control::check_vision_at_prepare(pinned, caps_shim::vision_section_fatal(&plan.build.build), &decision, &mut artifacts)?;
         let port = free_port().map_err(|e| Error::Io { path: PathBuf::from("127.0.0.1"), source: e })?;
         Ok(Prepared { engine: EngineId::Strata, model: plan.model.clone(), options: plan.options.clone(), build: plan.build.clone(), port, fingerprint, artifacts })
     }
@@ -838,10 +914,17 @@ impl EngineAdapter for StrataAdapter {
         let ctx = control::engine_context(preset.id, &prepared.options, &prepared.model, hw, &t);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
         let engine_dir = prepared.build.bin_dir.clone();
-        let cfg = if qwen4::is_strata_native(prepared.model.first()) {
+        let native = qwen4::is_strata_native(prepared.model.first());
+        // the pack's picture file the prepare pinned, and only while it is still a file: one removed in between is said in the launch
+        // notes rather than named on a command line the engine cannot open
+        let vision_file = match native {
+            true => prepared.artifacts.get(control::VISION_PACK).filter(|p| p.is_file()).cloned(),
+            false => None,
+        };
+        let cfg = if native {
             ControlConfig {
                 exe: prepared.build.server_exe.clone(),
-                args: native_args(&prepared.model.shards[0], &ple_of(prepared), ctx, device, &t),
+                args: native_args(&prepared.model.shards[0], &ple_of(prepared), ctx, device, &t, vision_file.as_deref()),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 family_model_name: None,
@@ -856,9 +939,11 @@ impl EngineAdapter for StrataAdapter {
             // the reader's `model` is the trunk the engine reads as its text model, as Strata's setup writes it; the section itself is
             // dropped when either of its files is gone (see `VisionSection::of_prepared`)
             let section = control::VisionSection::of_prepared(prepared, prepared.artifacts["trunk"].clone());
+            // the bare switch, and only where the engine takes it as one (caps_shim::bare_vision_last)
+            let vision_flag = section.is_some() && caps_shim::bare_vision_last(&prepared.build.build);
             ControlConfig {
                 exe: gguf_exe,
-                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device, &t, section.is_some()),
+                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device, &t, vision_flag),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 family_model_name: section.as_ref().and(qwen4::gguf_family_model_name(&prepared.model)),
@@ -873,6 +958,20 @@ impl EngineAdapter for StrataAdapter {
     }
 
     fn launch_notes(&self, prepared: &Prepared, _hw: &HardwareFacts) -> Vec<String> {
+        if let Some(pack) = prepared.artifacts.get(control::VISION_PACK) {
+            return if pack.is_file() {
+                vec![format!(
+                    "Images are on: engine {} reads the pack's picture file {} itself (--vision <file>), so no separate reader program runs and Plinth keeps no video memory for one.",
+                    prepared.build.build.version,
+                    pack.display()
+                )]
+            } else {
+                vec![format!(
+                    "Images are off for this start: the pack's picture file {} was removed between the plan and the launch, so the engine is started without it. Put it back beside the pack to read pictures again.",
+                    pack.display()
+                )]
+            };
+        }
         if !prepared.artifacts.contains_key(control::VISION_PROJECTOR) {
             return Vec::new();
         }
@@ -915,7 +1014,7 @@ mod tests {
 
     #[test]
     fn native_arguments_are_the_verified_ones() {
-        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified());
+        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), None);
         assert_eq!(&a[..6], ["--model", "p.strata", "--ple-gguf", "ple.gguf", "--max-ctx", "1536"]);
         assert!(a.join(" ").ends_with("--device 0 --kv int8 --vram-reserve 1536"));
     }
@@ -925,7 +1024,7 @@ mod tests {
         let mut t = verified();
         t.vram_reserve_mib = 512;
         t.kv = "q4_0";
-        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &t).join(" ");
+        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &t, None).join(" ");
         assert!(a.ends_with("--kv q4_0 --vram-reserve 512"), "{a}");
     }
 
@@ -938,7 +1037,7 @@ mod tests {
         let device = hw.launch_gpu_index().unwrap();
         assert_eq!(hw.gpus[device].name, "big");
         assert_eq!(hw.primary_gpu().map(|g| g.name.as_str()), Some("big"));
-        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, device, &verified()).join(" ");
+        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, device, &verified(), None).join(" ");
         assert!(n.contains("--device 1 "), "{n}");
         let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, device, &verified(), false).join(" ");
         assert!(g.contains("--gpu 1 "), "{g}");
@@ -1052,6 +1151,110 @@ mod tests {
         assert_eq!(on, [plain.clone(), vec!["--vision".to_string()]].concat());
         assert_eq!(on.iter().filter(|a| *a == "--vision").count(), 1, "a bare flag, never a value: {on:?}");
         assert_eq!(on.last().map(String::as_str), Some("--vision"));
+    }
+
+    // ---- pictures on the native pack route: the engine opens the pack's own picture file ----------------------------------
+
+    fn native_build(version: &str, backend: Backend) -> InstalledBuild {
+        InstalledBuild {
+            build: BuildRef { engine: EngineId::Strata, version: version.into(), backend },
+            root: PathBuf::from("e"),
+            bin_dir: PathBuf::from("e"),
+            server_exe: PathBuf::from("e/strata-q4-lite.exe"),
+            mode: InstallMode::Downloaded,
+            commit: None,
+            components: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// A native pack's file set: the pack, its PLE table (which `native_model` reads) and the four tokenizer files.
+    fn native_pack_set(dir: &Path) -> ModelFiles {
+        std::fs::create_dir_all(dir.join("tokenizer")).unwrap();
+        let pack = dir.join("Qwen4-35B-A3B-Compact-abliterated.strata");
+        std::fs::write(&pack, b"pack").unwrap();
+        crate::qwen4_tests::gguf(&dir, qwen4::NATIVE_PLE.file_name(), true, 1);
+        for p in qwen4::NATIVE_TOKENIZER.iter() {
+            std::fs::write(dir.join("tokenizer").join(p.file_name()), format!("{} template", p.file_name())).unwrap();
+        }
+        crate::strata::native_model(&pack).unwrap()
+    }
+
+    #[test]
+    fn the_native_route_names_the_pack_s_picture_file_as_a_value_and_never_a_bare_flag() {
+        let plain = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), None);
+        assert!(!plain.iter().any(|a| a == "--vision"), "{plain:?}");
+        // the engine reads the file itself, so the flag takes the path (a bare `--vision` on strata-q4-lite only prints "note:
+        // --vision (no file) is accepted and ignored") and it is not required to be last: a value follows it
+        let file = Path::new("D:/m/Qwen4-35B-A3B-Vision.strata");
+        let on = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), Some(file));
+        assert_eq!(on.len(), plain.len() + 2, "one flag and one value: {on:?}");
+        assert_eq!(&on[on.len() - 2..], ["--vision", file.to_string_lossy().as_ref()]);
+        assert_eq!(on.iter().filter(|a| *a == "--vision").count(), 1, "{on:?}");
+        // an absolute path whatever it was given, because the engine is started in its own folder
+        assert!(Path::new(on.last().unwrap()).is_absolute(), "{on:?}");
+        let relative = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), Some(Path::new("Vision.strata")));
+        assert!(Path::new(relative.last().unwrap()).is_absolute(), "{relative:?}");
+    }
+
+    #[test]
+    fn pictures_on_a_native_pack_need_engine_0_1_75_and_an_nvidia_card() {
+        use crate::vision::VisionDecision;
+        let t = tempfile::tempdir().unwrap();
+        let m = native_pack_set(&t.path().join("model"));
+        let companion = m.first().parent().unwrap().join(qwen4::NATIVE_VISION.file_name());
+        std::fs::write(&companion, b"picture shard").unwrap();
+
+        // 0.1.74, the engine of the issue: it accepts --vision and ignores it, and the plan keeps the old sentence
+        let old = native_vision_decision(&native_build("0.1.74", Backend::Cuda13), &m);
+        assert!(!old.is_on() && old.projector().is_none(), "{old:?}");
+        let s = old.sentence();
+        assert!(s.contains("0.1.74") && s.contains("accepts --vision and ignores it"), "{s}");
+
+        // 0.1.77 on an NVIDIA card: the engine opens the file itself, and that is all the launch needs
+        let on = native_vision_decision(&native_build("0.1.77", Backend::Cuda13), &m);
+        assert_eq!(on, VisionDecision::InEngine { file: companion.clone(), engine: "0.1.77".into() });
+        assert!(on.is_on() && on.reader().is_none(), "no separate reader program: {on:?}");
+        assert!(on.sentence().contains("engine 0.1.77") && on.sentence().contains("reads the pack's picture file"), "{}", on.sentence());
+
+        // the same engine build on an AMD card: off, and upstream's own reason in its own words
+        let amd = native_vision_decision(&native_build("0.1.76", Backend::HipRdna3), &m);
+        let s = amd.sentence();
+        assert!(!amd.is_on() && amd.projector().is_none(), "{amd:?}");
+        assert!(
+            s.contains("the picture reader pushing experts off an RX 7900 XT")
+                && s.contains("23 tokens per second")
+                && !s.contains("not supported"),
+            "upstream's reason, not \"not supported\": {s}"
+        );
+        // an Intel Arc build is not NVIDIA either
+        assert!(!native_vision_decision(&native_build("0.1.77", Backend::Sycl), &m).is_on());
+    }
+
+    #[test]
+    fn a_missing_picture_file_is_named_with_where_it_comes_from_and_pictures_stay_off() {
+        let t = tempfile::tempdir().unwrap();
+        let m = native_pack_set(&t.path().join("model"));
+        let build = native_build("0.1.77", Backend::Cuda13);
+        // nothing beside the pack: the plan names the file and the repository it comes from, and it does not promise a download
+        let off = native_vision_decision(&build, &m);
+        assert!(!off.is_on());
+        let s = off.sentence();
+        assert!(s.contains(qwen4::NATIVE_VISION.file_name()) && s.contains("is needed for pictures"), "{s}");
+        assert!(s.contains(qwen4::NATIVE_VISION_REPO) && s.contains(qwen4::NATIVE_VISION_REVISION), "where it comes from: {s}");
+        assert!(s.contains("there is nothing for Plinth to download here"), "{s}");
+        assert!(!s.contains("http") && !s.contains("download it"), "no invented download: {s}");
+        // the pack is complete without it: the same start carries no --vision at all
+        assert_eq!(
+            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, 0, &verified(), off.projector()),
+            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, 0, &verified(), None),
+            "pictures off is the argument line without the flag"
+        );
+        // and the engine's own size and digest are pinned, so the file a person puts there is known
+        assert_eq!(qwen4::NATIVE_VISION.size, 893_190_144);
+        assert_eq!(qwen4::NATIVE_VISION.sha256, "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0");
+        // a file with another name does not count as the companion
+        std::fs::write(m.first().parent().unwrap().join("Vision.strata"), b"other").unwrap();
+        assert!(qwen4::native_vision(&m).is_none(), "the shard's own name is what the engine reads");
     }
 
     #[test]

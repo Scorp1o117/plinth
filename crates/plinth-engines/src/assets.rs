@@ -47,24 +47,26 @@ impl Asset {
 
 /// The Strata engine folder (strata-q4-lite.exe, strata.exe, CUDA 13 DLLs). Flat tar.gz.
 pub const STRATA_ENGINE_CUDA13: Asset = Asset {
-    name: "strata-q4-lite-0.1.74-windows-x86_64-cuda-cuda13.tar.gz",
-    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.26/strata-q4-lite-0.1.74-windows-x86_64-cuda-cuda13.tar.gz",
-    size: 590_268_886,
-    sha256: "11ed1b77d2142d684bb708d76c8168f39290473fb99845c8091d799025c708dd",
+    name: "strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda13.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda13.tar.gz",
+    size: 694_765_674,
+    sha256: "01fadbf3d2e33d00c9a1be936c80a99563525a59e82b1d6fd6141341fc52b808",
 };
 
 /// The CUDA 12 package: Pascal and Volta (CUDA 13 cannot compile for them) and any NVIDIA card on a driver older
 /// than 580. Its own `min_driver` in the feed is Windows 576.02, which is CUDA 12.9 GA's Windows number.
 pub const STRATA_ENGINE_CUDA12: Asset = Asset {
-    name: "strata-q4-lite-0.1.76-windows-x86_64-cuda-cuda12.tar.gz",
-    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-windows-x86_64-cuda-cuda12.tar.gz",
-    size: 1_165_001_700,
-    sha256: "cdd7487d4014db30dadb293c032f44cb799b68dc24bb291eb9ef36ca233569d7",
+    name: "strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda12.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda12.tar.gz",
+    size: 1_165_028_368,
+    sha256: "7960a610a567d6cc3c3c14e5ca88edac75b2de9f51f4d9be1f95165d7638db8a",
 };
 
 /// The Windows packages of Strata's `q4_lite` shape (the Qwen4 engine), one per card family. Names, sizes and SHA-256
-/// are the ones the signed `strata-feed.json` of release v0.2.28 publishes for each platform/backend/variant; the SYCL
-/// package was published in v0.2.27 and is the one the feed still points at for Windows Intel.
+/// are the ones the signed `strata-feed.json` of release v0.2.29 publishes for each platform/backend/variant; the CUDA 12
+/// package too. v0.2.29 ships no HIP and no SYCL package: the AMD engines stay at v0.2.28's 0.1.76 (the picture reader is
+/// off on an AMD card there too, by upstream's own rule: it pushed experts off an RX 7900 XT), and the SYCL package is the
+/// one v0.2.27 published, which the feed still points at for Windows Intel.
 ///
 /// The CUDA 13 package is the build Plinth has verified; the others have been downloaded and checked here but not run
 /// on their cards (this PC has an RTX 5070 Ti). Their `engine-component.json` is checked after unpacking exactly as the
@@ -113,8 +115,8 @@ pub struct Package {
 /// Every Windows package Plinth installs for Strata, one per card family. [`crate::strata`]'s gate lists the same set;
 /// a package here that the gate does not offer is never installed, and the gate never offers one that is not here.
 pub const STRATA_PACKAGES: &[Package] = &[
-    Package { backend: Backend::Cuda13, version: "0.1.74", asset: STRATA_ENGINE_CUDA13 },
-    Package { backend: Backend::Cuda12, version: "0.1.76", asset: STRATA_ENGINE_CUDA12 },
+    Package { backend: Backend::Cuda13, version: "0.1.77", asset: STRATA_ENGINE_CUDA13 },
+    Package { backend: Backend::Cuda12, version: "0.1.77", asset: STRATA_ENGINE_CUDA12 },
     Package { backend: Backend::HipRdna2, version: "0.1.76", asset: STRATA_ENGINE_HIP_RDNA2 },
     Package { backend: Backend::HipRdna3, version: "0.1.76", asset: STRATA_ENGINE_HIP_RDNA3 },
     Package { backend: Backend::HipRdna4, version: "0.1.76", asset: STRATA_ENGINE_HIP_RDNA4 },
@@ -132,10 +134,10 @@ pub fn strata_engine_version(backend: Backend) -> Option<&'static str> {
 
 /// Embedded CPython 3.12 with numpy, plus the control server and the conversion tools.
 pub const STRATA_CONTROL: Asset = Asset {
-    name: "strata-control-0.1.74.1-windows-x86_64.zip",
-    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.26/strata-control-0.1.74.1-windows-x86_64.zip",
-    size: 63_424_306,
-    sha256: "ffc4848e65bacccc64487d9a1e0db330e5406edf2dfc8371828b916585f8cc68",
+    name: "strata-control-0.1.77-windows-x86_64.zip",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-control-0.1.77-windows-x86_64.zip",
+    size: 63_651_130,
+    sha256: "3326137c8e8a575a9fba5e82ba214d36337b2c662e208d807297f619120aab12",
 };
 
 /// The one tool the control bundle lacks; pinned to a Strata commit.

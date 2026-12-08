@@ -152,26 +152,32 @@ pub enum VisionDecision {
     /// Images are on: `reader` reads `projector` and the engine is handed the embeddings. The reader runs on the CPU
     /// unless the engine's section says otherwise, so it takes no video memory.
     On { projector: PathBuf, reader: PathBuf },
+    /// Images are on and the engine opens the model's own picture file itself (Strata's native pack route: `--vision
+    /// <Vision.strata>`). No reader program and no run config section take part: `reader` is `None`, and nothing is written
+    /// into the run config. `engine` is the version that reads it, for the plan's sentence.
+    InEngine { file: PathBuf, engine: String },
     /// Images are off, and this says why in words a person can read.
     Off(String),
 }
 
 impl VisionDecision {
     pub fn is_on(&self) -> bool {
-        matches!(self, VisionDecision::On { .. })
+        matches!(self, VisionDecision::On { .. } | VisionDecision::InEngine { .. })
     }
 
     pub fn projector(&self) -> Option<&Path> {
         match self {
             VisionDecision::On { projector, .. } => Some(projector),
+            VisionDecision::InEngine { file, .. } => Some(file),
             VisionDecision::Off(_) => None,
         }
     }
 
+    /// The separate reader program, when this route has one: `None` for an engine that opens the picture file itself.
     pub fn reader(&self) -> Option<&Path> {
         match self {
             VisionDecision::On { reader, .. } => Some(reader),
-            VisionDecision::Off(_) => None,
+            VisionDecision::InEngine { .. } | VisionDecision::Off(_) => None,
         }
     }
 
@@ -182,6 +188,10 @@ impl VisionDecision {
                 "Images are on: {} reads the vision projector {} on the CPU (no video memory) and the engine is handed the picture embeddings.",
                 file_name(reader),
                 projector.display()
+            ),
+            VisionDecision::InEngine { file, engine } => format!(
+                "Images are on: engine {engine} reads the pack's picture file {} itself (--vision <file>), so no separate reader program and no run config section take part.",
+                file.display()
             ),
             VisionDecision::Off(why) => format!("Images are off: {why}."),
         }
@@ -194,8 +204,9 @@ fn file_name(p: &Path) -> String {
 
 /// The decision for an engine whose route is [`VisionRoute::Reader`]: `v` is the pairing Plinth made ([`resolve`]), `reader`
 /// the reader program in the engine's folder ([`reader_exe`]), and `build_key` the family build name the control server has
-/// to be told through the run config's `model_name` (Strata's GGUF route, `needs_build_key`): with any other name it strips
-/// `--vision` and the engine never reads a picture. PolyStrata asks for no name, so it passes `None` and `false`.
+/// to be told through the run config's `model_name` when `needs_build_key` says it keeps `--vision` no other way (Strata's GGUF
+/// route: the flag is dropped for a name it cannot place; PolyStrata asks for no name, so it passes `None` and `false`). Which
+/// engines need it is [`crate::strata::caps_shim::gguf_vision_needs_family_name`]'s answer, never a comparison here.
 pub fn reader_decision(v: &Vision, reader: Option<PathBuf>, build_key: Option<&str>, needs_build_key: bool) -> VisionDecision {
     let off = |why: &str| VisionDecision::Off(why.to_string());
     let Some(projector) = v.file.clone() else {
@@ -318,11 +329,25 @@ mod tests {
         // an engine folder with no reader, and a name the control server cannot place: off, with that reason
         assert!(reader_decision(&v, None, Some("k"), true).sentence().contains("no strata-vision.exe"));
         assert!(reader_decision(&v, Some(reader.clone()), None, true).sentence().contains("does not say which build"));
-        // PolyStrata asks the control server for no name, so the same file is on there
+        // an engine that does not need the name (PolyStrata) is on with the same file
         assert!(reader_decision(&v, Some(reader), None, false).is_on());
         // a chosen projector that is gone is off too, and the warning carries the detail
         let v = resolve(&model, Some(&MmprojChoice::File(d.path().join("gone.gguf"))));
         assert!(reader_decision(&v, None, Some("k"), true).sentence().contains("you chose cannot be used"));
+    }
+
+    #[test]
+    fn an_engine_that_opens_the_picture_file_itself_needs_no_reader_and_no_section() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("Qwen4-35B-A3B-Vision.strata");
+        std::fs::write(&file, b"shard").unwrap();
+        let on = VisionDecision::InEngine { file: file.clone(), engine: "0.1.77".into() };
+        assert!(on.is_on(), "pictures are on");
+        assert_eq!(on.projector(), Some(file.as_path()), "the file is the picture input");
+        assert_eq!(on.reader(), None, "there is no separate reader program");
+        let s = on.sentence();
+        assert!(s.starts_with("Images are on:") && s.contains("0.1.77") && s.contains("Qwen4-35B-A3B-Vision.strata") && s.contains("--vision"), "{s}");
+        assert!(s.contains("no separate reader program") && s.contains("no run config section"), "{s}");
     }
 
     #[test]
