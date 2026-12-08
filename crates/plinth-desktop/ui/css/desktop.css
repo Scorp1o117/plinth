@@ -341,3 +341,7 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 /* the MTP update notice on a model's file row (screens/models.js): inside the card, never a modal or a toast */
 .mtp-notice { display: grid; gap: var(--space-8); margin-top: var(--space-8); padding: var(--space-12); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-chip); }
 .mtp-notice .acts-row { display: flex; flex-wrap: wrap; gap: var(--space-8); }
+
+/* the native Basalt pack of a model (js/nativepack.js): one line inside the card, and the entry that starts the pack path */
+.pack-note { display: flex; gap: var(--space-8); align-items: center; flex-wrap: wrap; padding: var(--space-8) var(--space-12); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-chip); }
+.pack-note .grow { flex: 1; min-width: 0; margin: 0; }
