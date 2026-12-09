@@ -303,7 +303,11 @@ struct ImportTarget {
 }
 
 /// The single target [`Library::import_folder`] imports: the folder itself when it holds weights (its manifest id
-/// does not change), else every file below it under its own name, as it always did.
+/// does not change) — its files stop at the next model below it (issue #71), so importing the folder cannot
+/// claim another model's bytes under a nested path. A folder that holds a collection of models and no weights of
+/// its own is refused here: this one-model call would collapse the collection into one library entry, so the
+/// caller lists the candidates to pick from instead ([`Library::import_scan`], [`Library::import_selected`]).
+/// Only a folder with no weights anywhere falls back to every file below it under its own name, as it always did.
 fn whole_folder_target(src: &Path) -> Result<ImportTarget> {
     let scan = scan_import(src)?;
     let folder = src
@@ -313,6 +317,15 @@ fn whole_folder_target(src: &Path) -> Result<ImportTarget> {
         .to_string();
     if let Some(c) = scan.candidates.iter().find(|c| c.rel.is_empty()) {
         return Ok(c.target(src));
+    }
+    if !scan.candidates.is_empty() {
+        let have: Vec<&str> = scan.candidates.iter().map(|c| c.id.as_str()).collect();
+        return Err(Error::InvalidRequest(format!(
+            "{} holds {} models ({}) and no model of its own; import them one by one instead of as one folder",
+            src.display(),
+            scan.candidates.len(),
+            have.join(", ")
+        )));
     }
     let mut rels = Vec::new();
     let mut seen = 0usize;
@@ -476,9 +489,13 @@ pub fn shard_of(file_name: &str) -> Option<(u32, u32, &str)> {
 
 /// The models a folder holds, grouped by the nearest folder that holds weights. Read-only.
 ///
-/// A folder that holds weights directly is one model, and everything below it belongs to it (the split shards, the
-/// projector, the tokenizer and config files), so a model is never split into pieces. A folder that holds none is
-/// looked into. Symlinks are not followed, and the walk stops at [`SCAN_MAX_DEPTH`] levels and [`SCAN_MAX_FILES`] files.
+/// A folder that holds weights directly is one model: the files in it and in the folders below it that hold no
+/// weights of their own (the split shards, the projector, the tokenizer and config files) belong to it, so a
+/// model is never split into pieces. A folder below it that holds weights is the next model, and its files are
+/// its own (issue #71): an ancestor candidate never also claims a descendant model's files, and a collection
+/// root that happens to hold a stray weight file is a candidate of its own beside the models it holds. A folder
+/// that holds no weights is looked into. Symlinks are not followed, and the walk stops at [`SCAN_MAX_DEPTH`]
+/// levels and [`SCAN_MAX_FILES`] files.
 pub fn scan_import(src: &Path) -> Result<ImportScan> {
     scan_import_limits(src, SCAN_MAX_FILES)
 }
@@ -574,9 +591,11 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
         parent
     };
     if let Some(index) = owner {
+        // This model's files, and only this model's: a child folder that holds weights owns the files below it
+        // (issue #71), so they are not claimed here as well. Plain support folders below stay with this model.
         let candidate = &mut st.candidates[index];
         let base = root.join(&candidate.rel);
-        for f in files {
+        for f in &files {
             let path = dir.join(f);
             let relative = path.strip_prefix(&base).expect("a model owns files below its folder");
             candidate.files.push(rel_to_string(relative));
@@ -584,9 +603,29 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
         }
     }
     for child in dirs {
-        walk_models(root, &dir.join(&child), &join_rel(rel, &child), depth + 1, owner, st)?;
+        let child_dir = dir.join(&child);
+        let child_rel = join_rel(rel, &child);
+        // Whether the child folder starts the next model is decided in its own walk; what must stop here is this
+        // model's claim on its subtree. A weights-holding child replaces the owner there, so the ancestor never
+        // claims the descendant model's files as well (issue #71); a plain folder passes the claim on, so one
+        // model's support files stay with it.
+        let child_owner = if holds_weights(&list_dir_names(&child_dir)?) { None } else { owner };
+        walk_models(root, &child_dir, &child_rel, depth + 1, child_owner, st)?;
     }
     Ok(())
+}
+
+/// The file names directly in `dir`, without following symlinks (the look-ahead [`walk_models`] needs).
+fn list_dir_names(dir: &Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    for e in fs::read_dir(dir).at(dir)? {
+        let e = e.at(dir)?;
+        if e.file_type().at(e.path())?.is_file() {
+            files.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 fn join_rel(base: &str, name: &str) -> String {
@@ -744,6 +783,61 @@ mod tests {
         write(&a.join(MANIFEST_FILE), b"user's existing file");
         assert!(lib.import_folder(&a, &sink).is_err());
         assert_eq!(fs::read(a.join(MANIFEST_FILE)).unwrap(), b"user's existing file");
+    }
+
+    /// The reported layout of issue #71: a `models` collection whose children are model folders, one holding a
+    /// native `.basalt` pack one level down under a folder that also holds its GGUF and tokenizer. Each model is
+    /// its own candidate, and no candidate claims another model's files: the ancestor's file list stops at the
+    /// pack folder, whose plain neighbour files are its wrapper's, not the pack's.
+    #[test]
+    fn a_models_collection_with_a_pack_one_level_down_splits_into_its_models() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("models");
+        write(&src.join("Qwen4-35B-A3B-abliterated-Basalt/Qwen4-35B-A3B-Q4_K_M.gguf"), &[0u8; 100]);
+        write(&src.join("Qwen4-35B-A3B-abliterated-Basalt/tokenizer.json"), b"{}");
+        write(&src.join("Qwen4-35B-A3B-abliterated-Basalt/NVFP4/Qwen4-35B-A3B-abliterated-NVFP4.basalt"), &[0u8; 500]);
+        write(&src.join("Qwen4-35B-A3B-abliterated-Basalt/NVFP4/notes.txt"), b"pack notes");
+        write(&src.join("Llama-3.2-3B-Q8_0/llama-3.2-3b-q8_0.gguf"), &[0u8; 200]);
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/Llama-3.2-3B-Q8_0", "local/Qwen4-35B-A3B-abliterated-Basalt", "local/NVFP4"], "{scan:?}");
+        let gguf = named(&scan, "local/Qwen4-35B-A3B-abliterated-Basalt");
+        assert_eq!(gguf.format, ModelFormat::Gguf);
+        assert_eq!(gguf.files, ["Qwen4-35B-A3B-Q4_K_M.gguf", "tokenizer.json"], "the GGUF model does not claim the pack below it");
+        assert_eq!(gguf.bytes, 102);
+        let pack = named(&scan, "local/NVFP4");
+        assert_eq!(pack.format, ModelFormat::Basalt);
+        assert_eq!(pack.rel, "Qwen4-35B-A3B-abliterated-Basalt/NVFP4");
+        assert_eq!(pack.files, ["Qwen4-35B-A3B-abliterated-NVFP4.basalt", "notes.txt"]);
+        assert_eq!(pack.bytes, 510);
+        assert_eq!(named(&scan, "local/Llama-3.2-3B-Q8_0").files, ["llama-3.2-3b-q8_0.gguf"]);
+        // no file is claimed twice: every byte of the collection is counted once across the candidates
+        let total: u64 = scan.candidates.iter().map(|c| c.bytes).sum();
+        assert_eq!(total, 812, "{scan:?}");
+        // the one-model call refuses the collection instead of collapsing it into one entry (issue #71)
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let err = lib.import_folder(&src, &crate::progress::NullSink).unwrap_err();
+        assert!(err.to_string().contains("one by one"), "{err}");
+        assert!(err.to_string().contains("local/NVFP4"), "{err}");
+    }
+
+    /// A collection root that happens to hold a stray weight file is a candidate of its own beside the models it
+    /// holds (issue #71): the stray does not swallow the children, and the children are not claimed by the root.
+    #[test]
+    fn a_collection_root_with_a_stray_weight_does_not_swallow_its_models() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("models");
+        write(&src.join("stray.gguf"), &[0u8; 10]);
+        write(&src.join("ModelA/a-Q4_K_M.gguf"), &[0u8; 20]);
+        write(&src.join("ModelB/packed/b.basalt"), &[0u8; 30]);
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/models", "local/ModelA", "local/packed"], "{scan:?}");
+        assert_eq!(named(&scan, "local/models").files, ["stray.gguf"], "the root model is only the stray file");
+        assert_eq!(named(&scan, "local/ModelA").files, ["a-Q4_K_M.gguf"]);
+        assert_eq!(named(&scan, "local/packed").files, ["b.basalt"]);
+        // importing the root folder whole imports only the root's own model, never the children inside it
+        let t = whole_folder_target(&src).unwrap();
+        assert_eq!(t.id, "local/models");
+        assert_eq!(t.files, ["stray.gguf"]);
     }
 
     /// The split shards and the projector of one model stay with it, and a projector is never a model of its own.
