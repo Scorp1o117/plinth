@@ -5,6 +5,7 @@ import { api } from '../api.js';
 import { pick } from './models.js';
 import { hfNotices } from './workspace.js';
 import { ensureModels, rowOf, visionBadge, multimodalBadge, modelSettingsBlock } from '../hub.js';
+import { libraryFamilyIcon } from '../modelfamily.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=assets]');
@@ -26,7 +27,7 @@ export function render() {
   <div class="grid g-7-5">
     <section class="card" aria-labelledby="h-lib">
       <header><h2 class="t-card" id="h-lib">${t('assets.model_library')}</h2><span class="badge mist">${t('assets.other', { library: S.library.length, total: fmtGb(total) })}</span><button class="btn btn-ghost sm" data-action="hf-check">${ico('refresh', true)}${t('assets.check_for_new_model_versions')}</button></header>
-      ${S.library.length ? `<ul class="items lib-list">${S.library.map((l) => `<li><span class="thumb th-sand">${ico('assets')}</span>
+      ${S.library.length ? `<ul class="items lib-list">${S.library.map((l) => `<li><span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}</span>
         <span class="grow"><span class="t-item">${esc(l.name)}</span><span class="t-meta mono">${esc(l.path)}</span>
         <span class="t-meta">${l.files.map((f) => `${esc(f.name)} · ${fmtGb(f.size_gb)} · ${f.hash_state === 'ok' ? t('assets.fingerprint_verified') : t('assets.fingerprint_pending')}${f.kind === 'mmproj' ? t('assets.vision_projector_file') : ''}`).join('<br>')}</span>
         ${l.files.filter((f) => f.kind !== 'mmproj').map((f) => { const row = rowOf(f.id); return `<span class="file-tags">${l.files.length > 1 ? `<span class="t-meta mono">${esc(f.name)}</span>` : ''}${multimodalBadge(row?.multimodal, null)}${visionBadge(row)}${row?.auto_load === 'allow' ? `<span class="badge mist plain">${ico('bolt', true)}${t('common.allow_auto_load')}</span>` : ''}</span>${modelSettingsBlock(f.id)}`; }).join('')}</span>

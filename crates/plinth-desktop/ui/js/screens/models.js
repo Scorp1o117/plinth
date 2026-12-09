@@ -4,6 +4,7 @@ import { flip } from '../motion.js';
 import { S, librarySelection, setCurrent, live, refresh } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, multimodalBadge, modelSettingsBlock } from '../hub.js';
 import { packInLibrary, packLine, publishedPack } from '../nativepack.js';
+import { cardFamilyIcon } from '../modelfamily.js';
 import { currentPlan } from './prepare.js';
 import { api, listen } from '../api.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
@@ -67,7 +68,7 @@ function cardHtml(c) {
   const eng = v.engine || c.engines[0];
   return `<article class="mcard${cur ? ' sel' : ''}" data-repo="${esc(c.repo)}">
     ${c._role ? `<p class="t-eyebrow">${esc(t('starter.role.' + c._role))}</p>` : ''}
-    <header><div class="grow"><h3 class="t-card">${esc(c.name)}</h3><p class="t-meta">${esc(authorLabel(c))}${c.params_b > 0 ? ` · ${c.params_b}B ${hint('params', '?')}` : ''}${f.native_engine ? '' : ` · ${esc(t('task.' + (c.multimodal?.label === 'vision_without_projector' ? 'vision_without_projector' : c.task)))}${c.moe ? t('models.mixture_of_experts') : ''}`}</p></div>${verdictBadge(v)}</header>
+    <header><span class="fam-card">${cardFamilyIcon(c)}</span><div class="grow"><h3 class="t-card">${esc(c.name)}</h3><p class="t-meta">${esc(authorLabel(c))}${c.params_b > 0 ? ` · ${c.params_b}B ${hint('params', '?')}` : ''}${f.native_engine ? '' : ` · ${esc(t('task.' + (c.multimodal?.label === 'vision_without_projector' ? 'vision_without_projector' : c.task)))}${c.moe ? t('models.mixture_of_experts') : ''}`}</p></div>${verdictBadge(v)}</header>
     <p class="t-meta">${f.native_engine ? esc(msgText(v.reason)) : esc(msgText(c.summary))}</p>
     <div class="chips">
       ${eng ? `<span class="badge ${ENGINE_KIND[eng] || 'mist'}">${esc(ENGINE_NAME[eng] || eng)}</span>` : ''}
@@ -264,7 +265,7 @@ function detailHtml() {
   const f = c.files.find((x) => x.name === M.sel) || c.files[c.recommended], v = f.verdict, p = M.probe;
   const unsupported = v.level === 'unsupported';
   return `<div class="in">
-    <header class="dm-head"><div class="grow"><p class="t-eyebrow">${esc(c.repo)}</p><h2 class="t-section" id="dm-t">${esc(c.name)}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-model" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    <header class="dm-head"><span class="fam-card">${cardFamilyIcon(c, false)}</span><div class="grow"><p class="t-eyebrow">${esc(c.repo)}</p><h2 class="t-section" id="dm-t">${esc(c.name)}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-model" aria-label="${ta('common.close')}">${ico('close')}</button></header>
     <div class="verdict-box" data-level="${v.level}">${verdictBadge(v)}<p class="t-item">${esc(msgText(v.reason))}</p></div>
     <h3 class="t-card">${t('models.pick_a_file')} ${hint('quant', t('models.what_is_quantization'))}</h3>
     <div class="file-list" role="radiogroup" aria-label="${ta('models.file_version')}">${c.files.map((x) => `<button class="row${x.name === f.name ? ' sel' : ''}" role="radio" aria-checked="${x.name === f.name}" data-action="model-file" data-file="${esc(x.name)}">
