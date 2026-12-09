@@ -163,7 +163,7 @@ mod tests {
     use super::*;
 
     fn start_failed(tail: &str) -> UiErr {
-        from_engines(&plinth_engines::Error::StartFailed { reason: "exited".into(), log_tail: tail.into() })
+        from_engines(&plinth_engines::Error::StartFailed { reason: "exited".into(), log_tail: tail.into(), run_dir: None })
     }
 
     #[test]
@@ -176,6 +176,26 @@ mod tests {
     #[test]
     fn unknown_architecture_is_named() {
         assert_eq!(start_failed("llama_model_load: error loading model: unknown model architecture: 'foo'").coded.code, Code::StartUnknownArch);
+    }
+
+    #[test]
+    fn a_start_failure_surfaces_the_engines_error_line_and_run_folder() {
+        // the owner's 16 GB Basalt run: the engine's log line and its run folder, not only HTTP 503
+        let run = "D:\\Plinth\\runs\\20261209-224040-basalt";
+        let e = plinth_engines::Error::StartFailed {
+            reason: "the engine refused its first request (HTTP 503)".into(),
+            log_tail: "[stderr.log]
+error: --resident-budget-gib 3.1 too high: 9.0 GiB free, 7.6 GiB reserve, file cache and the driver's page tracking; max 1.3
+".into(),
+            run_dir: Some(std::path::PathBuf::from(run)),
+        };
+        let u = from_engines(&e);
+        assert_eq!(u.coded.code, Code::StartFailed);
+        assert_eq!(u.coded.params["engine_error"].as_str(), Some("error: --resident-budget-gib 3.1 too high: 9.0 GiB free, 7.6 GiB reserve, file cache and the driver's page tracking; max 1.3"));
+        assert_eq!(u.coded.params["run_dir"].as_str(), Some(run));
+        assert!(u.coded.missing().is_empty(), "missing {:?}", u.coded.missing());
+        assert!(u.english().contains("--resident-budget-gib 3.1 too high"), "{}", u.english());
+        assert!(u.json()["next"].as_array().unwrap().iter().any(|n| n["action"] == "open_logs"), "{}", u.json());
     }
 
     #[test]

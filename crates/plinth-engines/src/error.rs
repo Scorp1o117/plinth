@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use plinth_core::msg::{Code, Coded};
 
@@ -54,7 +54,7 @@ pub enum Error {
     AlreadyRunning { id: String },
 
     #[error("the engine did not start: {reason}\n--- last log lines ---\n{log_tail}")]
-    StartFailed { reason: String, log_tail: String },
+    StartFailed { reason: String, log_tail: String, run_dir: Option<PathBuf> },
 
     #[error("cancelled")]
     Cancelled,
@@ -112,11 +112,67 @@ pub fn is_old_pack_refusal(text: &str) -> bool {
     text.to_lowercase().contains("layer count is not whole groups of 4")
 }
 
+/// The last line an engine itself called an error (`error: ...`, `basalt: error: ...`, `[error] ...`), trimmed.
+/// A start failure that only carries the generic line (an HTTP status, `the engine did not become ready`, ...)
+/// hides the line the engine actually wrote before it exited; the owner of the 16 GB Basalt run
+/// (`error: --resident-budget-gib 3.1 too high: 9.0 GiB free, 7.6 GiB reserve, ...; max 1.3`) saw only
+/// "the engine refused its first request (HTTP 503)". Lines inside the ``[stderr.log]``/``[stdout.log]``
+/// section headers [`crate::supervisor::log_tail`] writes are skipped, as are blank lines.
+pub fn last_engine_error_line(log_tail: &str) -> Option<String> {
+    log_tail.lines().rev().find_map(|l| {
+        let t = l.trim();
+        if t.is_empty() || (t.starts_with('[') && t.ends_with(']')) {
+            return None;
+        }
+        let low = t.to_lowercase();
+        // `error:` at the start, or after a `word:`/`word ` prefix the engine puts in front of it
+        // (`basalt: error:`, `basalt generate: error:`, `2026-.. error:`). `terrorist:`/`errors:`
+        // style words must not match, so only a word boundary before `error` counts.
+        let at = low.find("error:")?;
+        let before_ok = at == 0 || low[..at].ends_with(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        if before_ok {
+            // keep the engine's own casing and the whole line: it is evidence, not a translation
+            Some(t.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// The last line worth showing a person from an engine log: its own `error:` line when it wrote one,
+/// else the last meaningful line. Section headers (`[stderr.log]`) are Plinth's own, not the engine's.
+pub fn last_engine_line(log_tail: &str) -> Option<String> {
+    last_engine_error_line(log_tail).or_else(|| {
+        log_tail.lines().rev().find(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('[')
+        }).map(|l| l.trim().to_string())
+    })
+}
+
+/// Enriches a failed start with the run folder and, when the log tail has none yet, the engine's own
+/// last lines: the folder is where `stdout.log`/`stderr.log` (and `basalt_config.json`) of this
+/// attempt live, which is the first thing a person is asked to send back. A tail that already holds
+/// log lines is left as it is.
+pub fn enrich_start_failure(mut e: Error, run_dir: &Path, log_tail: &str) -> Error {
+    if let Error::StartFailed { log_tail: tail, run_dir: slot, .. } = &mut e {
+        if tail.trim().is_empty() && !log_tail.trim().is_empty() {
+            *tail = log_tail.to_string();
+        }
+        if slot.is_none() {
+            *slot = Some(run_dir.to_path_buf());
+        }
+    }
+    e
+}
+
 /// What a failed start was, from the engine's last log lines. The text matches are llama.cpp's own words.
-/// Returns the code and the last meaningful log line (a `[...]` line is Plinth's own).
+/// Returns the code and the last meaningful log line (a `[...]` line is Plinth's own); an `error:` line the
+/// engine wrote wins over whatever came after it, because trailing chatter (a shutdown notice, a retry
+/// hint) must not bury the cause.
 pub fn classify_start_failure(log_tail: &str) -> (Code, String) {
     let low = log_tail.to_lowercase();
-    let last = log_tail.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with('[')).unwrap_or("").trim().to_string();
+    let last = last_engine_line(log_tail).unwrap_or_default();
     let code = if low.contains("out of memory") || low.contains("cudamalloc failed") || low.contains("failed to allocate") || low.contains("insufficient memory") {
         Code::StartOutOfMemory
     } else if low.contains("address already in use") || low.contains("only one usage of each socket") || (low.contains("bind") && low.contains("failed")) {
@@ -146,15 +202,37 @@ impl plinth_core::msg::HasCode for Error {
             }
             Error::Archive { archive, reason } => Coded::new(Code::ArchiveUnreadable).path("archive", archive).with("reason", reason.clone()),
             Error::AlreadyRunning { id } => Coded::new(Code::AlreadyRunning).with("id", id.clone()),
-            Error::StartFailed { reason, log_tail } => {
+            Error::StartFailed { reason, log_tail, run_dir } => {
                 if is_old_pack_refusal(reason) || is_old_pack_refusal(log_tail) {
                     return Coded::new(Code::StartPackTooOld);
                 }
                 let (code, last) = classify_start_failure(log_tail);
-                match code {
-                    Code::StartFailed => Coded::new(code).with("reason", reason.clone()).with("detail", last),
-                    c => Coded::new(c).with("detail", last),
+                // The engine's own error line is the cause, not Plinth's generic one: when the log has
+                // one, it leads, and the generic reason ("refused its first request (HTTP 503)") follows
+                // it, so neither is lost. The run folder names the log the line came from.
+                // `engine_error`/`run_dir` are declared on the code so the catalogs may read them;
+                // they are always present (empty when the engine wrote no error line / no run
+                // folder is known), and the templates' `none` branch is what an empty value picks.
+                // `detail` on the non-StartFailed codes is not declared there, so they carry
+                // `engine_error`/`run_dir` only when they name something: those codes' templates
+                // do not read them, and an undeclared parameter would be a lie about the shape.
+                let mut c = match code {
+                    Code::StartFailed => Coded::new(code).with("reason", reason.clone()).with("detail", last.clone()),
+                    c => Coded::new(c).with("detail", last.clone()),
+                };
+                if code == Code::StartFailed {
+                    let engine_error = last_engine_error_line(log_tail).filter(|line| !reason.contains(line.as_str())).unwrap_or_default();
+                    c.params.insert("engine_error".into(), serde_json::Value::String(engine_error));
+                    c.params.insert("run_dir".into(), serde_json::Value::String(run_dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()));
+                } else {
+                    if let Some(line) = last_engine_error_line(log_tail) {
+                        c.params.insert("engine_error".to_string(), serde_json::Value::String(line));
+                    }
+                    if let Some(dir) = run_dir {
+                        c.params.insert("run_dir".to_string(), serde_json::Value::String(dir.to_string_lossy().into_owned()));
+                    }
                 }
+                c
             }
             Error::Cancelled => Coded::new(Code::StepCancelled),
             Error::NotRunning => Coded::new(Code::NotRunning),
@@ -192,7 +270,7 @@ mod code_tests {
     use plinth_core::msg::HasCode;
 
     fn start_failed(tail: &str) -> Coded {
-        Error::StartFailed { reason: "exited".into(), log_tail: tail.into() }.coded()
+        Error::StartFailed { reason: "exited".into(), log_tail: tail.into(), run_dir: None }.coded()
     }
 
     #[test]
@@ -201,6 +279,7 @@ mod code_tests {
         let first = Error::StartFailed {
             reason: r#"the engine refused its first request (HTTP 503): {"error": {"type": "server_error", "message": "D:\\p\\a.basalt: the layer count is not whole groups of 4; the next request restarts it"}}"#.into(),
             log_tail: String::new(),
+            run_dir: None,
         }
         .coded();
         assert_eq!(first.code, Code::StartPackTooOld);
@@ -238,10 +317,10 @@ mod code_tests {
             Error::Unsupported(s()),
             Error::Download { url: s(), reason: s() },
             Error::HashMismatch { path: p.clone(), expected: s(), actual: s() },
-            Error::Archive { archive: p, reason: s() },
+            Error::Archive { archive: p.clone(), reason: s() },
             Error::AlreadyRunning { id: s() },
-            Error::StartFailed { reason: s(), log_tail: s() },
-            Error::StartFailed { reason: s(), log_tail: "out of memory".into() },
+            Error::StartFailed { reason: s(), log_tail: s(), run_dir: None },
+            Error::StartFailed { reason: s(), log_tail: "out of memory".into(), run_dir: Some(p.clone()) },
             Error::Cancelled,
             Error::NotRunning,
             Error::Gateway(s()),
@@ -251,7 +330,63 @@ mod code_tests {
         for e in &all {
             let c = e.coded();
             assert!(c.missing().is_empty(), "{e}: missing {:?}", c.missing());
-            assert_eq!(c.params.len(), c.code.params().len(), "{e}");
+            // evidence params beyond a code's declaration (`engine_error`/`run_dir` on the
+            // classified codes, whose templates do not read them) are the only extras allowed
+            let extra = c.params.keys().filter(|k| !c.code.params().contains(&k.as_str())).collect::<Vec<_>>();
+            assert!(extra.iter().all(|k| **k == "run_dir" || **k == "engine_error"), "{e}: unexpected extra params {extra:?}");
+            assert_eq!(c.params.len(), c.code.params().len() + extra.len(), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_engines_own_error_line_is_found_in_its_log_tail() {
+        // the owner's 16 GB run: the engine wrote this line to its log and exited; the HTTP 503 Plinth
+        // showed named none of it
+        let tail = "[stderr.log]\nbasalt generate: expert cache auto: 8.25 GiB free -> 3200 slots\nerror: --resident-budget-gib 3.1 too high: 9.0 GiB free, 7.6 GiB reserve, file cache and the driver's page tracking; max 1.3\n[stdout.log]\n";
+        assert_eq!(last_engine_error_line(tail).as_deref(), Some("error: --resident-budget-gib 3.1 too high: 9.0 GiB free, 7.6 GiB reserve, file cache and the driver's page tracking; max 1.3"));
+        // a prefix is kept whole, and only the last such line
+        assert_eq!(last_engine_error_line("basalt: error: first\nnoise\nbasalt generate: error: second").as_deref(), Some("basalt generate: error: second"));
+        // no error line: nothing is invented
+        assert_eq!(last_engine_error_line("loading model\nready"), None);
+        assert_eq!(last_engine_error_line(""), None);
+    }
+
+    #[test]
+    fn a_start_failure_carries_the_engines_error_line_and_its_run_folder() {
+        let run = PathBuf::from(r"D:\Plinth\runs\20261209-224040-basalt");
+        let e = Error::StartFailed {
+            reason: "the engine refused its first request (HTTP 503): server_error".into(),
+            log_tail: "[stderr.log]\nerror: --resident-budget-gib 3.1 too high: 9.0 GiB free, 7.6 GiB reserve, file cache and the driver's page tracking; max 1.3\n".into(),
+            run_dir: Some(run.clone()),
+        };
+        let c = e.coded();
+        assert_eq!(c.code, Code::StartFailed);
+        assert_eq!(c.params["engine_error"], "error: --resident-budget-gib 3.1 too high: 9.0 GiB free, 7.6 GiB reserve, file cache and the driver's page tracking; max 1.3");
+        assert_eq!(c.params["run_dir"], run.to_string_lossy().to_string());
+        assert!(c.params["reason"].as_str().unwrap().contains("503"), "the generic reason is kept below the engine's: {c:?}");
+        // and it reaches the English sentence a log reader sees
+        assert!(c.english().contains("--resident-budget-gib 3.1 too high"), "{}", c.english());
+        assert!(e.to_string().contains("--resident-budget-gib 3.1 too high"), "{e}");
+    }
+
+    #[test]
+    fn enrich_fills_an_empty_log_tail_and_the_run_folder_once() {
+        let dir = PathBuf::from("D:\\runs\\x");
+        let e = Error::StartFailed { reason: "the engine refused its first request (HTTP 503)".into(), log_tail: String::new(), run_dir: None };
+        let e = enrich_start_failure(e, &dir, "[stderr.log]\nerror: nope\n");
+        match &e {
+            Error::StartFailed { log_tail, run_dir, .. } => {
+                assert_eq!(log_tail, "[stderr.log]\nerror: nope\n");
+                assert_eq!(run_dir.as_deref(), Some(dir.as_path()));
+            }
+            other => panic!("{other:?}"),
+        }
+        // a tail already carrying the engine's lines is never overwritten
+        let e = Error::StartFailed { reason: "r".into(), log_tail: "already here".into(), run_dir: None };
+        let e = enrich_start_failure(e, &dir, "error: other");
+        match &e {
+            Error::StartFailed { log_tail, .. } => assert_eq!(log_tail, "already here"),
+            other => panic!("{other:?}"),
         }
     }
 }

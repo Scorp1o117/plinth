@@ -552,8 +552,15 @@ pub fn spawn_event_pump(app: Arc<App>, handle: AppHandle, mut rx: tokio::sync::b
             match rx.recv().await {
                 Ok(EngineEvent::Crashed { status }) => {
                     let InstanceState::Crashed { exit_code, log_tail } = &status.state else { continue };
-                    let u = errors::from_engines(&plinth_engines::Error::StartFailed { reason: format!("the engine process exited (exit code {})", exit_code.map_or("unknown".to_string(), |c| c.to_string())), log_tail: log_tail.clone() });
-                    let msg = if u.coded.code == Code::StartFailed { Coded::new(Code::EngineCrashed).with("exit_code", exit_code.map_or("?".to_string(), |c| c.to_string())) } else { u.coded.clone() };
+                    let u = errors::from_engines(&plinth_engines::Error::StartFailed { reason: format!("the engine process exited (exit code {})", exit_code.map_or("unknown".to_string(), |c| c.to_string())), log_tail: log_tail.clone(), run_dir: Some(status.run_dir.clone()) });
+                    let msg = if u.coded.code == Code::StartFailed {
+                        // an engine that exited on its own: its last `error:` line and run folder
+                        // ride along when it wrote one, instead of only the exit code
+                        let engine_error = u.coded.params.get("engine_error").cloned().unwrap_or_else(|| serde_json::Value::String(String::new()));
+                        let run_dir = u.coded.params.get("run_dir").cloned().unwrap_or_else(|| serde_json::Value::String(String::new()));
+                        let c = Coded::new(Code::EngineCrashed).with("exit_code", exit_code.map_or("?".to_string(), |c| c.to_string())).with("engine_error", engine_error).with("run_dir", run_dir);
+                        c
+                    } else { u.coded.clone() };
                     {
                         let mut i = app.instance.lock().unwrap();
                         if i.owner != Owner::Ui || i.state != "running" || i.instance_id != status.id {

@@ -151,12 +151,17 @@ fn commit_if(page: &std::sync::Mutex<Instance>, published: &tokio::sync::watch::
 /// a replacement leaves a page nobody owns.
 fn ended_instance(cur: &Instance, generation: u64, why: &Ended) -> Instance {
     match why {
-        Ended::Crashed { exit_code } => {
+        Ended::Crashed { exit_code, detail, run_dir } => {
             let mut i = cur.clone();
             i.state = "error";
             i.owner = Owner::Monitor { generation };
             i.pid = 0;
-            i.message = Some(Coded::new(Code::EngineCrashed).with("exit_code", exit_code.map_or("?".to_string(), |c| c.to_string())));
+            i.message = Some(
+                Coded::new(Code::EngineCrashed)
+                    .with("exit_code", exit_code.map_or("?".to_string(), |c| c.to_string()))
+                    .with("engine_error", detail.clone().unwrap_or_default())
+                    .with("run_dir", run_dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()),
+            );
             i
         }
         Ended::Stopped | Ended::Replaced => Instance::stopped(),
@@ -217,7 +222,10 @@ impl PublishedWorld for AppWorld<'_> {
 
     fn log_ended(&self, i: &Instance, why: &Ended) {
         let detail = match why {
-            Ended::Crashed { exit_code } => format!("the engine exited (exit code {})", exit_code.map_or("unknown".to_string(), |c| c.to_string())),
+            Ended::Crashed { exit_code, detail, .. } => match detail {
+                Some(d) => format!("the engine exited (exit code {}): {d}", exit_code.map_or("unknown".to_string(), |c| c.to_string())),
+                None => format!("the engine exited (exit code {})", exit_code.map_or("unknown".to_string(), |c| c.to_string())),
+            },
             Ended::Stopped => "it was stopped".to_string(),
             Ended::Replaced => "another model replaced it".to_string(),
         };
@@ -772,7 +780,7 @@ mod tests {
 
         fn log_ended(&self, i: &Instance, why: &Ended) {
             let detail = match why {
-                Ended::Crashed { exit_code } => format!("exit code {}", exit_code.map_or("unknown".to_string(), |c| c.to_string())),
+                Ended::Crashed { exit_code, .. } => format!("exit code {}", exit_code.map_or("unknown".to_string(), |c| c.to_string())),
                 Ended::Stopped => "stopped".to_string(),
                 Ended::Replaced => "replaced".to_string(),
             };
@@ -823,7 +831,7 @@ mod tests {
         w.serve(auto_run());
         publish_sync(&*w).await;
         w.set_status(ready()); // the metrics service has not seen the crash
-        w.end(7, Ended::Crashed { exit_code: Some(3) });
+        w.end(7, Ended::Crashed { exit_code: Some(3), detail: None, run_dir: None });
         publish_sync(&*w).await;
         let i = w.page();
         assert_eq!(i.state, "error", "the crash was taken for a stop");
@@ -963,7 +971,7 @@ mod tests {
         // the crash the monitor ended: error, still its own
         w.serve(auto_run());
         publish_sync(&*w).await;
-        w.end(7, Ended::Crashed { exit_code: Some(1) });
+        w.end(7, Ended::Crashed { exit_code: Some(1), detail: None, run_dir: None });
         publish_sync(&*w).await;
         assert_eq!(w.page().state, "error");
         // N+1: an auto-load (or the management API) publishes it
@@ -1045,7 +1053,7 @@ mod tests {
         next.instance = "engine-8".into();
         // what the watch holds after `Crashed(7)` then `publish(8)`: the newer value, with the older end kept
         w.set_status(ready_for("engine-8"));
-        w.serve_keeping_last(next, (7, Ended::Crashed { exit_code: Some(3) }));
+        w.serve_keeping_last(next, (7, Ended::Crashed { exit_code: Some(3), detail: None, run_dir: None }));
         instance_sync(&*w, &ready_for("engine-8")).await;
         assert_eq!(w.page().owner, Owner::Monitor { generation: 7 }, "Ready must leave the old takeover for the watch to finish");
         w.pause_the_memory_read();

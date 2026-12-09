@@ -1073,61 +1073,39 @@ impl BasaltAdapter {
     }
 }
 
-/// RAM the verified setting keeps for the model's experts (`--resident-budget-gib`).
-pub const VERIFIED_BUDGET_GIB: f64 = 4.0;
-/// What Basalt keeps free for Windows, the file cache and the graphics driver's page tracking
-/// before it will hold any experts in RAM. The engine says "6.7 GiB reserve" and "6.4 GiB reserve"
-/// on the 32 GB test PC (resident_load.cpp: reserve + file-cache floor + pinned-page tracking).
-const ENGINE_RESERVE_GIB: f64 = 6.8;
-/// Extra room left so a few hundred MB of other programs starting do not tip the start into a refusal.
-const SAFETY_GIB: f64 = 1.0;
-/// Smallest value worth asking for; below it the engine reads every expert from disk anyway.
-const MIN_BUDGET_GIB: f64 = 0.25;
-/// Used when the free RAM cannot be read.
-const UNKNOWN_RAM_BUDGET_GIB: f64 = 2.0;
+/// The RAM copy of the experts is the engine's call, not Plinth's: a launch sends no
+/// `--resident-budget-gib` at all, and Basalt sizes the resident set itself from the RAM it
+/// actually sees once its session and its (auto) expert cache are up.
+///
+/// (That is the change this constant's removal records: Plinth used to guess the value from the
+/// free RAM it sampled before launch -- `clamp(free - 7.8 GiB, 0.25, 4.0)`, the "verified" 4.0
+/// with a tenth-rounded fallback. On the owner's RTX 5070 Ti (16 GB) run
+/// `20261209-224040-basalt` it sampled 11.0 GiB free, wrote `"resident-budget-gib": 3.2`, and the
+/// engine -- after bringing the session up with an 8.25 GiB auto expert cache -- then saw only
+/// 9.0 GiB free against a 7.6 GiB reserve and refused: `error: --resident-budget-gib 3.1 too
+/// high: 9.0 GiB free, 7.6 GiB reserve, file cache and the driver's page tracking; max 1.3`.
+/// The engine's free-RAM view at that moment is lower than any pre-launch sample (its own slots
+/// and cache are already committed), so no subtraction Plinth makes beforehand can stay below
+/// the engine's line. The engine running with no resident budget at all is the measured-good
+/// configuration: `docs/evidence/basalt-official-vs-ours/README.md` ran both packs with
+/// "Basalt made its own RAM and expert plan (no resident budget)" and logged
+/// `warning: the whole complement does not fit in RAM (...); the hottest 6.07 GiB are kept in
+/// RAM` -- it degrades by keeping fewer experts, never by refusing to start.)
+///
+/// `resident-experts: false` + `mmap-experts: true` + `expert-cache: auto` stay exactly as
+/// before; only the guessed budget key goes away. If a build ever refuses a start over a
+/// budget anyway (a stale save, a hand-edited config), [`crate::basalt::is_budget_refusal`]
+/// recognizes it and the retry launches again with the key omitted (see `retry_launch`).
 
-/// The `--resident-budget-gib` Plinth asks for, and a sentence when it is below the verified 4.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ResidentBudget {
-    pub gib: f64,
-    pub note: Option<String>,
-}
-
-/// The RAM copy of the experts, from the RAM that is free now: free RAM minus the engine's reserve
-/// and a safety margin, at most the verified 4 GiB, rounded down to 0.1 GiB. The engine refuses a
-/// value that leaves less than its floor; this keeps Plinth below that line instead of failing.
-pub fn resident_budget(free_ram_bytes: Option<u64>) -> ResidentBudget {
-    let Some(free) = free_ram_bytes else {
-        return ResidentBudget {
-            gib: UNKNOWN_RAM_BUDGET_GIB,
-            note: Some(format!("Plinth could not read how much RAM is free, so Basalt keeps only {UNKNOWN_RAM_BUDGET_GIB:.1} GB of the model in RAM and reads the rest from disk.")),
-        };
-    };
-    let free_gib = free as f64 / 1_073_741_824.0;
-    let raw = free_gib - ENGINE_RESERVE_GIB - SAFETY_GIB;
-    let gib = floor_tenth(raw.min(VERIFIED_BUDGET_GIB));
-    if raw >= VERIFIED_BUDGET_GIB {
-        return ResidentBudget { gib: VERIFIED_BUDGET_GIB, note: None };
-    }
-    if raw < MIN_BUDGET_GIB {
-        return ResidentBudget {
-            gib: MIN_BUDGET_GIB,
-            note: Some(format!(
-                "Only {free_gib:.1} GB of RAM is free, which is too little for Basalt: it keeps about {ENGINE_RESERVE_GIB:.1} GB free for Windows and its file cache, so almost none of the model can stay in RAM and answers will be slow, or Basalt may refuse to start. Close other programs (browsers use a lot) and try again."
-            )),
-        };
-    }
-    ResidentBudget {
-        gib,
-        note: Some(format!(
-            "Only {free_gib:.1} GB of RAM is free, so Basalt keeps {gib:.1} GB of the model in RAM instead of the usual {VERIFIED_BUDGET_GIB:.0} GB and reads the rest from disk. Answers can be slower; close other programs for more speed."
-        )),
-    }
-}
-
-/// Rounds down to 0.1 (with a little slack so 3.2 does not become 3.1 through float error).
-fn floor_tenth(x: f64) -> f64 {
-    ((x * 10.0) + 1e-6).floor() / 10.0
+/// Whether a failure is the engine refusing a resident budget it was given
+/// (`--resident-budget-gib 3.1 too high: ...; max 1.3`), wherever the words arrived: in its
+/// refusal body, in its log, or in the `error:` line Plinth now surfaces. The retry drops the
+/// budget entirely rather than echoing the engine's `max` back, because that `max` is computed
+/// against the free RAM of a session that has already exited: the restarted engine allows a
+/// different (usually higher) value, and a value 0.1 below the old refusal is still a guess
+/// that a busy machine can tip over again.
+pub fn is_budget_refusal(failure: &str) -> bool {
+    failure.contains("--resident-budget-gib") && failure.contains("too high")
 }
 
 /// Basalt's server answers `/health` before the engine behind it has loaded the model, and a refused
@@ -1135,7 +1113,7 @@ fn floor_tenth(x: f64) -> f64 {
 /// request restarts it"). One one-token request makes that visible at start-up.
 fn warm_up_request(port: u16, alias: &str, timeout: std::time::Duration) -> Result<()> {
     use std::io::{Read, Write};
-    let fail = |reason: String| Error::StartFailed { reason, log_tail: String::new() };
+    let fail = |reason: String| Error::StartFailed { reason, log_tail: String::new(), run_dir: None };
     let body = json!({ "model": alias, "messages": [{ "role": "user", "content": "Hi" }], "max_tokens": 1, "stream": false }).to_string();
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| fail(format!("could not reach the engine: {e}")))?;
     let _ = s.set_read_timeout(Some(timeout));
@@ -1231,14 +1209,14 @@ pub fn has_parallel_key(version: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) fn config_json(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: f64) -> String {
-    config_json_for(pack, alias, ctx, port, budget_gib, true, false)
+    config_json_for(pack, alias, ctx, port, Some(budget_gib), true, false)
 }
 
 /// The run config. `vision` puts `"vision": "dynamic"` in the model entry: the pack holds the vision tower (it was converted
 /// with the projector) and the engine encodes pictures itself, inside the engine, on the main card, with no sidecar program.
 /// Without it the key is left out, and Basalt's own default (`off`) applies: a pack converted without the tower has no pictures
 /// to read, and the engine would refuse an image request anyway.
-pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: f64, with_parallel: bool, vision: bool) -> String {
+pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: Option<f64>, with_parallel: bool, vision: bool) -> String {
     let mut model = json!({ "model": pack.to_string_lossy(), "alias": alias, "gpu": "0", "kv": "fp16" });
     if with_parallel {
         model["parallel"] = json!(1);
@@ -1246,10 +1224,17 @@ pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, bud
     if vision {
         model["vision"] = json!("dynamic");
     }
+    // `resident-budget-gib` is only written when a value is given (`Some`): a launch gives
+    // none, so the key is absent and the engine sizes the resident set itself (see above).
+    // Omitting beats sending 0 or a guess: the engine's own default is the measured path.
+    let mut engine = json!({ "max-context": ctx, "resident-experts": false, "mmap-experts": true, "expert-cache": "auto" });
+    if let Some(b) = budget_gib {
+        engine["resident-budget-gib"] = json!(b);
+    }
     serde_json::to_string_pretty(&json!({
         "version": 2,
         "models": [model],
-        "engine": { "max-context": ctx, "resident-experts": false, "mmap-experts": true, "resident-budget-gib": budget_gib, "expert-cache": "auto" },
+        "engine": engine,
         "server": { "host": "127.0.0.1", "port": port },
     }))
     .expect("json")
@@ -1698,8 +1683,10 @@ impl EngineAdapter for BasaltAdapter {
         })
     }
 
-    fn launch_notes(&self, _prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
-        resident_budget(hw.ram_free_bytes).note.into_iter().collect()
+    fn launch_notes(&self, _prepared: &Prepared, _hw: &HardwareFacts) -> Vec<String> {
+        // No guessed budget means no budget note: the engine sizes the resident set itself and
+        // says what it kept in its own log (`the hottest N GiB are kept in RAM`).
+        Vec::new()
     }
 
     fn warm_up(&self, spec: &LaunchSpec, timeout: std::time::Duration) -> Result<()> {
@@ -1707,15 +1694,20 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn retry_launch(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, failure: &str) -> Option<(LaunchSpec, String)> {
-        // The engine names the largest value it accepts when it refuses ours; take 0.1 GB less.
-        let max = engine_max_budget(failure)?;
-        let again = floor_tenth((max - 0.1).max(MIN_BUDGET_GIB));
-        let spec = self.spec_with_budget(prepared, preset, hw, again);
-        Some((spec, format!("Basalt refused to start with the RAM setting Plinth chose and said it can hold at most {max:.1} GB of the model in RAM now, so Plinth started it again with {again:.1} GB. The rest is read from disk, so answers can be slower.")))
+        // A launch sends no budget, so this only fires when a refusal names one anyway (a stale
+        // or hand-written value, or an older build's message in the log): drop the key entirely
+        // and let the engine size the resident set. Echoing its `max` back (the old retry) is
+        // still a guess made against a dead session's free RAM.
+        if !is_budget_refusal(failure) {
+            return None;
+        }
+        let spec = self.spec_with_budget(prepared, preset, hw, None);
+        let max = engine_max_budget(failure).map(|m| format!(" (it allows at most {m:.1} GB right now)"));
+        Some((spec, format!("Basalt refused to start over the resident RAM budget{}; Plinth started it again without one, so Basalt chooses how much of the model stays in RAM itself. The rest is read from disk, so answers can be slower.", max.unwrap_or_default())))
     }
 
     fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
-        self.spec_with_budget(prepared, preset, hw, resident_budget(hw.ram_free_bytes).gib)
+        self.spec_with_budget(prepared, preset, hw, None)
     }
 }
 
@@ -1849,7 +1841,7 @@ impl BasaltAdapter {
 }
 
 impl BasaltAdapter {
-    fn spec_with_budget(&self, prepared: &Prepared, preset: &Preset, _hw: &HardwareFacts, budget_gib: f64) -> LaunchSpec {
+    fn spec_with_budget(&self, prepared: &Prepared, preset: &Preset, _hw: &HardwareFacts, budget_gib: Option<f64>) -> LaunchSpec {
         let ctx = control::context_for(preset.id, &prepared.options, 2048);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
         // Python's folder (the service imports from it) and the CUDA runtime go in front of the
@@ -1931,8 +1923,53 @@ mod tests {
         assert_eq!(v["engine"]["max-context"], 2048);
         assert_eq!(v["engine"]["mmap-experts"], true);
         assert_eq!(v["engine"]["resident-experts"], false);
-        assert_eq!(v["engine"]["resident-budget-gib"].as_f64(), Some(4.0));
         assert_eq!(v["server"]["port"], 4000);
+    }
+
+    #[test]
+    fn a_launch_sends_no_resident_budget_the_engine_cannot_honour() {
+        // The owner's RTX 5070 Ti (16 GB) run `20261209-224040-basalt`, balanced preset:
+        // Plinth sampled the free RAM before launch, wrote `"resident-budget-gib": 3.2`, and
+        // the engine -- session up, 8.25 GiB auto expert cache committed -- saw 9.0 GiB free
+        // against a 7.6 GiB reserve and refused it (`max 1.3`). Whatever free RAM is sampled
+        // before launch, the launch now sends no budget at all, at every preset, so there is
+        // nothing for the engine's own accounting to refuse.
+        let t = tempfile::tempdir().unwrap();
+        let a = BasaltAdapter::new(Library::new(t.path()));
+        let mut build = InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: VERSION.into(), backend: Backend::Cuda13 },
+            root: t.path().into(),
+            bin_dir: t.path().into(),
+            server_exe: t.path().join("basalt.exe"),
+            mode: InstallMode::Hardlinked,
+            commit: None,
+            components: Default::default(),
+        };
+        build.components.insert("python".into(), PathBuf::from(r"D:\py\python.exe"));
+        let model = ModelFiles { name: "m".into(), shards: vec![PathBuf::from("m.gguf")], total_bytes: 1, facts: Default::default(), companions: vec![] };
+        let prepared = Prepared {
+            engine: EngineId::Basalt,
+            model,
+            options: Default::default(),
+            build,
+            port: 4001,
+            fingerprint: "f".into(),
+            artifacts: BTreeMap::from([("pack".to_string(), PathBuf::from(r"D:\p\m.basalt"))]),
+        };
+        for preset in a.presets() {
+            for free in [Some(6 * GIB), Some((11.0 * GIB as f64).round() as u64), Some(14 * GIB), Some(32 * GIB), None] {
+                let hw = HardwareFacts { ram_free_bytes: free, ..Default::default() };
+                let spec = a.launch_spec(&prepared, &preset, &hw);
+                let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+                assert_eq!(v["engine"]["resident-experts"], false, "{preset:?} {free:?}");
+                assert_eq!(v["engine"]["mmap-experts"], true, "{preset:?} {free:?}");
+                assert_eq!(v["engine"]["expert-cache"], "auto", "{preset:?} {free:?}");
+                assert!(v["engine"].get("resident-budget-gib").is_none(), "a budget was sent ({preset:?}, free {free:?}): {}", spec.files[0].contents);
+                assert!(!spec.files[0].contents.contains("resident-budget-gib"), "{}", spec.files[0].contents);
+            }
+        }
+        // and no launch note claims a budget Plinth no longer chooses
+        assert!(a.launch_notes(&prepared, &HardwareFacts { ram_free_bytes: Some(11 * GIB), ..Default::default() }).is_empty());
     }
 
     const GIB: u64 = 1_073_741_824;
@@ -1962,34 +1999,6 @@ mod tests {
         assert_eq!(vision_flags(None), ["--no-vision"]);
     }
 
-    #[test]
-    fn plenty_of_ram_keeps_the_verified_budget_without_a_remark() {
-        let b = resident_budget(Some(14 * GIB));
-        assert_eq!(b, ResidentBudget { gib: 4.0, note: None });
-        assert_eq!(resident_budget(Some(11_900_000_000 + 4 * GIB)).note, None);
-    }
-
-    #[test]
-    fn less_free_ram_lowers_the_budget_in_steps_of_a_tenth_and_says_so() {
-        // 10.4 GiB free (the PC of the report): 10.4 - 6.8 - 1.0 = 2.6
-        let b = resident_budget(Some((10.4 * GIB as f64).round() as u64));
-        assert!((b.gib - 2.6).abs() < 1e-9, "{b:?}");
-        let n = b.note.unwrap();
-        assert!(n.contains("10.4 GB") && n.contains("2.6 GB") && n.contains("reads the rest from disk"), "{n}");
-        // never above what the engine would accept for the same RAM: it said max 3.9 at 10.4 free
-        assert!(b.gib <= 3.9);
-    }
-
-    #[test]
-    fn too_little_ram_gets_the_floor_and_a_plain_warning() {
-        let b = resident_budget(Some(6 * GIB));
-        assert_eq!(b.gib, 0.25);
-        let n = b.note.unwrap();
-        assert!(n.contains("too little") && n.contains("Close other programs"), "{n}");
-        let unknown = resident_budget(None);
-        assert_eq!(unknown.gib, 2.0);
-        assert!(unknown.note.unwrap().contains("could not read"));
-    }
 
     fn answer_once(reply: &'static str) -> u16 {
         use std::io::{Read, Write};
@@ -2031,7 +2040,7 @@ Connection: close
     }
 
     #[test]
-    fn a_refused_start_is_retried_with_the_engines_maximum_less_a_tenth() {
+    fn a_refused_start_is_retried_without_a_budget() {
         let t = tempfile::tempdir().unwrap();
         let a = BasaltAdapter::new(Library::new(t.path()));
         let mut build = InstalledBuild {
@@ -2057,10 +2066,15 @@ Connection: close
         let preset = a.presets().remove(0);
         let hw = HardwareFacts { ram_free_bytes: Some(14 * GIB), ..Default::default() };
         let first = a.launch_spec(&prepared, &preset, &hw);
-        assert!(first.files[0].contents.contains("\"resident-budget-gib\": 4.0"), "{}", first.files[0].contents);
-        let (second, why) = a.retry_launch(&prepared, &preset, &hw, "x: --resident-budget-gib 4.0 too high: 10.1 GiB free; max 3.3").unwrap();
-        assert!(second.files[0].contents.contains("\"resident-budget-gib\": 3.2"), "{}", second.files[0].contents);
-        assert!(why.contains("3.3 GB") && why.contains("3.2 GB"), "{why}");
+        assert!(!first.files[0].contents.contains("resident-budget-gib"), "{}", first.files[0].contents);
+        // the owner's exact refusal: the retry sends no budget the engine could refuse again,
+        // instead of echoing its (stale-session) maximum back minus a tenth
+        let refused = "error: --resident-budget-gib 3.1 too high: 9.0 GiB free, 7.6 GiB reserve, file cache and the driver's page tracking; max 1.3";
+        assert!(is_budget_refusal(refused));
+        let (second, why) = a.retry_launch(&prepared, &preset, &hw, refused).unwrap();
+        assert!(!second.files[0].contents.contains("resident-budget-gib"), "{}", second.files[0].contents);
+        assert!(why.contains("1.3 GB") && why.contains("without one"), "{why}");
+        assert!(!is_budget_refusal("crashed: out of memory"));
         assert!(a.retry_launch(&prepared, &preset, &hw, "crashed").is_none());
     }
 
@@ -2124,8 +2138,8 @@ Connection: close
     fn builds_from_v0_7_0_get_a_config_without_the_removed_parallel_key() {
         assert!(has_parallel_key("v0.6.2") && !has_parallel_key("v0.7.0") && !has_parallel_key("v0.7.1"));
         let pack = Path::new("D:/p.basalt");
-        let old: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, 20.0, true, false)).unwrap();
-        let new: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, 20.0, false, false)).unwrap();
+        let old: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false)).unwrap();
+        let new: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), false, false)).unwrap();
         assert_eq!(old["models"][0]["parallel"], 1);
         assert!(new["models"][0].get("parallel").is_none());
         assert_eq!(new["version"], 2);
@@ -2137,11 +2151,11 @@ Connection: close
         let pack = Path::new(r"D:\p\m.basalt");
         // the pack was converted with the projector: Basalt encodes pictures inside the engine, on the main card, and reads the
         // tower from the pack's own section. `dynamic` needs no sidecar program and no second file in the config.
-        let on: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, 20.0, true, true)).unwrap();
+        let on: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, true)).unwrap();
         assert_eq!(on["models"][0]["vision"], "dynamic");
         assert!(on.get("vision").is_none() && on["engine"].get("vision").is_none() && on["server"].get("vision").is_none(), "{on}");
         // a pack converted without the tower says nothing about pictures: Basalt's own default (`off`) applies
-        let off: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, 20.0, true, false)).unwrap();
+        let off: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false)).unwrap();
         assert!(off["models"][0].get("vision").is_none(), "{off}");
         assert_eq!(off["models"][0]["kv"], "fp16");
         // what the launch reads is the plan's pinned choice, never the folder again (a projector added after the plan does not

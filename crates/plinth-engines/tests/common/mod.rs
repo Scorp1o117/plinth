@@ -132,12 +132,23 @@ fn sse(parts: Vec<(u64, String)>) -> Response {
     r
 }
 
+/// The line the owner's RTX 5070 Ti Basalt run wrote to its log before exiting (run
+/// `20261209-224040-basalt`). The fake engine prints it to stderr and exits when asked for its
+/// first chat completion, like the real one did on the warm-up request.
+pub const REFUSED_BUDGET_LINE: &str = "error: --resident-budget-gib 3.1 too high: 9.0 GiB free, 7.6 GiB reserve, file cache and the driver's page tracking; max 1.3";
+
 async fn fake_handler(req: Request, name: &str, messages: bool, started: std::time::Instant, load_ms: u64) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap_or_default();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
     let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+    if path == "/v1/chat/completions" && method.as_str() == "POST" && env_or("PLINTH_FAKE_EXIT_ON_FIRST_CHAT", "0") == "1" {
+        // the engine behind /health has not loaded the model: on the first completion it writes
+        // its own refusal to stderr and the process exits, so the warm-up request is its last one
+        eprintln!("{REFUSED_BUDGET_LINE}");
+        std::process::exit(3);
+    }
     if path == "/v1/messages" && env_or("PLINTH_FAKE_EXIT_ON_PROBE", "0") == "1" {
         // the host's native API probe: the engine dies exactly while it is being asked (the crash the host must notice before it
         // publishes the instance)
@@ -285,6 +296,10 @@ pub struct FakeAdapter {
     pub last_shards: std::sync::Mutex<Vec<PathBuf>>,
     /// Exits (code 3) when the host probes the native API, so the instance crashes during that probe.
     pub exit_on_probe: bool,
+    /// Print [`REFUSED_BUDGET_LINE`] to stderr and exit (code 3) on the first chat completion:
+    /// a Basalt-shaped engine that answers /health, then refuses its first request over a
+    /// resident budget and exits, like the owner's 16 GB run.
+    pub exit_on_first_chat: bool,
     /// When set, the plan's input identity is content `fake-content-<n>`; `retry_launch` bumps it once, as a maintenance job that
     /// replaced the model between the first attempt and the retry would.
     pub retry_input_change: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
@@ -316,6 +331,7 @@ impl FakeAdapter {
             journal_on_first_failure: false,
             last_shards: std::sync::Mutex::new(Vec::new()),
             exit_on_probe: false,
+            exit_on_first_chat: false,
             retry_input_change: None,
             warm_ups: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -416,8 +432,38 @@ impl EngineAdapter for FakeAdapter {
         Ok(plan)
     }
 
-    fn warm_up(&self, _spec: &LaunchSpec, _timeout: std::time::Duration) -> Result<()> {
+    fn warm_up(&self, spec: &LaunchSpec, timeout: std::time::Duration) -> Result<()> {
         let n = self.warm_ups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.exit_on_first_chat {
+            // Basalt-shaped: /health answered, but the model behind it refuses the first
+            // completion. Send the one-token request for real (the process prints its
+            // `error:` line and exits mid-answer) and carry the status it gave, exactly as
+            // `basalt::warm_up_request` does.
+            use std::io::{Read, Write};
+            let fail = |reason: String| Error::StartFailed { reason, log_tail: String::new(), run_dir: None };
+            let body = serde_json::json!({ "model": spec.endpoint.alias, "messages": [{ "role": "user", "content": "Hi" }], "max_tokens": 1, "stream": false }).to_string();
+            let mut sock = std::net::TcpStream::connect(("127.0.0.1", spec.endpoint.port)).map_err(|e| fail(format!("could not reach the engine: {e}")))?;
+            let _ = sock.set_read_timeout(Some(timeout));
+            let req = format!("POST /v1/chat/completions HTTP/1.1
+Host: 127.0.0.1:{}
+Content-Type: application/json
+Connection: close
+Content-Length: {}
+
+{}", spec.endpoint.port, body.len(), body);
+            sock.write_all(req.as_bytes()).map_err(|e| fail(format!("could not send the first request: {e}")))?;
+            let mut raw = Vec::new();
+            let _ = sock.read_to_end(&mut raw);
+            let text = String::from_utf8_lossy(&raw);
+            let status: u16 = text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+            if (200..300).contains(&status) {
+                return Ok(());
+            }
+            let why = text.split("
+
+").nth(1).unwrap_or("").trim();
+            return Err(fail(format!("the engine refused its first request (HTTP {status}): {}", why.chars().take(600).collect::<String>())));
+        }
         if self.fail_first_warm_up && n == 0 {
             if self.journal_on_first_failure {
                 // a cross-process maintenance job that also made the first attempt fail left its journal behind, after the first
@@ -426,7 +472,7 @@ impl EngineAdapter for FakeAdapter {
                     let _ = std::fs::write(plinth_engines::mtp::journal_path(shard), b"MTPJRNL2");
                 }
             }
-            return Err(Error::StartFailed { reason: "the fake engine fails its first warm-up for the retry test".into(), log_tail: "fake: first warm-up failed".into() });
+            return Err(Error::StartFailed { reason: "the fake engine fails its first warm-up for the retry test".into(), log_tail: "fake: first warm-up failed".into(), run_dir: None });
         }
         Ok(())
     }
@@ -481,6 +527,9 @@ impl EngineAdapter for FakeAdapter {
         }
         if self.exit_on_probe {
             env.insert("PLINTH_FAKE_EXIT_ON_PROBE".into(), "1".into());
+        }
+        if self.exit_on_first_chat {
+            env.insert("PLINTH_FAKE_EXIT_ON_FIRST_CHAT".into(), "1".into());
         }
         LaunchSpec {
             engine: self.id(),

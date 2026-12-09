@@ -327,6 +327,7 @@ impl Supervisor {
             let child = cmd.spawn().map_err(|e| Error::StartFailed {
                 reason: format!("could not start {}: {e}", spec.command.display()),
                 log_tail: String::new(),
+                run_dir: Some(run_dir.clone()),
             })?;
             let status = InstanceStatus {
                 id: run_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -373,6 +374,7 @@ impl Supervisor {
                 return Err(Error::StartFailed {
                     reason: "the engine's cleanup task stopped before the process could be put into its job".into(),
                     log_tail: log_tail(&started.run_dir, 40),
+                    run_dir: Some(started.run_dir.clone()),
                 });
             }
         };
@@ -396,6 +398,7 @@ impl Supervisor {
                     return Err(Error::StartFailed {
                         reason: "the instance was stopped while starting".into(),
                         log_tail: log_tail(&started.run_dir, 40),
+                        run_dir: Some(started.run_dir.clone()),
                     });
                 };
                 match &inst.status.state {
@@ -408,7 +411,7 @@ impl Supervisor {
                         // The instance stays: its cleanup task may still be taking the job down, and the state must stay visible
                         // until the model's locks are really gone (the next start checks `cleanup_finished`).
                         guard.disarm();
-                        return Err(Error::StartFailed { reason, log_tail: tail });
+                        return Err(Error::StartFailed { reason, log_tail: tail, run_dir: Some(started.run_dir.clone()) });
                     }
                     InstanceState::CleanupStuck { active, .. } => {
                         guard.disarm();
@@ -418,6 +421,7 @@ impl Supervisor {
                                 active.map_or("some".to_string(), |n| n.to_string())
                             ),
                             log_tail: log_tail(&started.run_dir, 40),
+                            run_dir: Some(started.run_dir.clone()),
                         });
                     }
                     _ => {}
@@ -446,6 +450,7 @@ impl Supervisor {
                 return Err(Error::StartFailed {
                     reason: format!("the engine did not become ready within {} seconds", opts.ready_timeout.as_secs()),
                     log_tail: tail,
+                    run_dir: Some(started.run_dir.clone()),
                 });
             }
             tokio::time::sleep(opts.poll_interval).await;
