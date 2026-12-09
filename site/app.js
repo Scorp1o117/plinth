@@ -13,11 +13,11 @@ const CHECK_SVG =
   '<polyline points="20 6 9 17 4 12"/>' +
   "</svg>";
 
-/* The published 0.1.1 installer. The link, the size and the checksum live here once; the hero shows the short form
+/* The published 0.1.2 installer. The link, the size and the checksum live here once; the hero shows the short form
  * in mono and copies the whole digest, so the page and the copy button cannot drift apart. */
 const INSTALLER = {
-  url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.1/Plinth_0.1.1_x64-setup.exe",
-  sha256: "11774356ee5a98eddef54e7c1451115a330889f68cba9560bdd32b8eb16b1736"
+  url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.2/Plinth_0.1.2_x64-setup.exe",
+  sha256: "1192c540e381c540b0fecebdbf6e7b8a7ac2cda7a8402f961926850e494212b0"
 };
 
 const I18N = {
@@ -33,12 +33,12 @@ const I18N = {
     "nav.requirements": "系统要求",
 
     "hero.slabHeadline": "本地大模型的一站式底座",
-    "hero.ctaPrimary": "下载 v0.1.1（Windows x64）",
-    "hero.ctaNote": "安装包 16.6 MB · Windows 10/11 x64",
+    "hero.ctaPrimary": "下载 v0.1.2（Windows x64）",
+    "hero.ctaNote": "安装包 16.7 MB · Windows 10/11 x64",
     "hero.ctaHashLabel": "SHA-256",
     "hero.ctaCopyHash": "复制 SHA-256",
-    "hero.ctaReleases": "查看 v0.1.1 发布页",
-    "hero.badgeReleased": "已发布 · v0.1.1",
+    "hero.ctaReleases": "查看 v0.1.2 发布页",
+    "hero.badgeReleased": "已发布 · v0.1.2",
     "hero.badgeZero": "零遥测 · 纯本地",
     "hero.title": "选好模型，交给 Plinth",
     "hero.lead": "在 Windows 上挑选任意 Hugging Face 模型，Plinth 仅读取文件头就能判断这台电脑能不能跑、推荐合适量化与推理引擎（也可自由切换与调参），随后断点续传校验下载、一键启动，并把稳定的本机接口统一交给所有聊天软件与编程 Agent",
@@ -149,24 +149,24 @@ const I18N = {
     "limits.l2.body": "三套引擎在 Plinth 里只在一台 RTX 5070 Ti 16 GB 机器上真跑过 Qwen4-35B-A3B；AMD、Intel 和 CUDA 12 的安装包只做到下载、校验和解压，没有在对应显卡上跑过，界面会照实说明；其他模型也可尝试，启动前会提示仅验证过 Qwen4-35B-A3B，能否运行由引擎决定，失败直接展示引擎报错；手动启动没有固定内存或显存下限，网关自动加载仍按可用内存与显存估算；转换会检查磁盘空间，Basalt 首次约 37 GB 转换需用户明确同意后才开始",
     "limits.l2.meta": "其他模型可尝试 · 透传引擎报错",
     "limits.l3.badge": "SmartScreen 提示",
-    "limits.l3.title": "0.1.1 安装包暂未购买 Windows 代码签名",
+    "limits.l3.title": "0.1.2 安装包暂未购买 Windows 代码签名",
     "limits.l3.body": "首次运行安装包时 Windows SmartScreen 会弹出保护提示，请先对照 Releases 页面核对 SHA-256 哈希，确认一致后点击「更多信息 → 仍要运行」继续安装（应用自更新已具备独立签名保护）",
     "limits.l3.meta": "建议先核对 SHA-256",
     "limits.l4.badge": "版本与协议",
-    "limits.l4.title": "v0.1.1 已发布，Apache-2.0 开源",
-    "limits.l4.body": "0.1.1 已发布，安装包可以从 Releases 页直接下载（16.6 MB，SHA-256 11774356…16b1736）；安装包暂未购买 Windows 代码签名，自更新使用独立签名；全部源码已在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
+    "limits.l4.title": "v0.1.2 已发布，Apache-2.0 开源",
+    "limits.l4.body": "0.1.2 已发布，安装包可以从 Releases 页直接下载（16.7 MB，SHA-256 1192c540…94212b0）；安装包暂未购买 Windows 代码签名，自更新使用独立签名；只出 Windows x64，AMD（HIP）、Intel、Pascal（CUDA 12）的引擎包只验证了下载、校验、解压，没在对应真卡上跑过，端到端推理仍只在一台 RTX 5070 Ti 桌面上测过；拒绝覆盖较新安装是从 0.1.2 才有的，更早的安装包仍会覆盖；英文安装页是在强制英文的编译变体上验的，不是真的英文 Windows。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
     "limits.l4.meta": "欢迎 Star 与反馈",
 
-    "cta.badge": "v0.1.1 已发布",
-    "cta.title": "Plinth 0.1.1 已经发布，下载安装或直接参与反馈",
+    "cta.badge": "v0.1.2 已发布",
+    "cta.title": "Plinth 0.1.2 已经发布，下载安装或直接参与反馈",
     "cta.desc": "安装包在 Releases 页可以直接下载，遇到兼容或使用问题也欢迎在 Issues 里告诉我们",
-    "cta.releases": "Releases（v0.1.1 已发布）",
+    "cta.releases": "Releases（v0.1.2 已发布）",
     "cta.star": "GitHub Star",
     "cta.issues": "提交问题 / 建议",
 
     "footer.meta": "Apache-2.0 开源协议 · Resource Han Rounded（SIL OFL 1.1）· 纯静态零遥测",
     "footer.issues": "问题反馈",
-    "footer.notes": "0.1.1 发布说明",
+    "footer.notes": "0.1.2 发布说明",
     "footer.cli": "Agent CLI 文档"
   },
   en: {
@@ -181,12 +181,12 @@ const I18N = {
     "nav.requirements": "Requirements",
 
     "hero.slabHeadline": "one base for every local engine.",
-    "hero.ctaPrimary": "Download v0.1.1 (Windows x64)",
-    "hero.ctaNote": "16.6 MB installer · Windows 10/11 x64",
+    "hero.ctaPrimary": "Download v0.1.2 (Windows x64)",
+    "hero.ctaNote": "16.7 MB installer · Windows 10/11 x64",
     "hero.ctaHashLabel": "SHA-256",
     "hero.ctaCopyHash": "Copy SHA-256",
-    "hero.ctaReleases": "v0.1.1 release page",
-    "hero.badgeReleased": "Released · v0.1.1",
+    "hero.ctaReleases": "v0.1.2 release page",
+    "hero.badgeReleased": "Released · v0.1.2",
     "hero.badgeZero": "Zero Telemetry · Local",
     "hero.title": "pick a model. plinth runs it.",
     "hero.lead": "Pick any Hugging Face model on Windows. Plinth inspects file headers to judge hardware fit before downloading, recommends a quant and engine you can override anytime, verifies every byte by SHA-256, and serves one fixed local API for all your chat apps and coding agents.",
@@ -287,7 +287,7 @@ const I18N = {
     "cli.c5": "Ships with skills/plinth-cli",
 
     "limits.title": "requirements & honest notes.",
-    "limits.desc": "Clear boundaries up front so you know exactly what 0.1.1 supports today.",
+    "limits.desc": "Clear boundaries up front so you know exactly what 0.1.2 supports today.",
     "limits.l1.badge": "PLATFORM",
     "limits.l1.title": "Windows x64 only, NVIDIA CUDA recommended",
     "limits.l1.body": "Currently supports Windows 10 and 11 x64 only (no macOS or Linux build). Per-user NSIS installation requires no administrator rights. An NVIDIA CUDA GPU is recommended.",
@@ -297,24 +297,24 @@ const I18N = {
     "limits.l2.body": "In Plinth the three engines were really run on Qwen4-35B-A3B only, on one RTX 5070 Ti 16 GB PC; the AMD, Intel and CUDA 12 packages were downloaded, checked and unpacked here but not run on their cards, and the UI says so. Other models can also be tried: Plinth warns before launch, lets the engine decide, and surfaces its own error on failure. Manual starts have no fixed RAM or VRAM floor. Gateway auto-load still checks available memory against the estimate. Conversion checks disk space, and Basalt's ~37 GB first conversion waits for explicit consent.",
     "limits.l2.meta": "Other models allowed · Engine decides",
     "limits.l3.badge": "SMARTSCREEN",
-    "limits.l3.title": "0.1.1 installer is not code-signed yet",
-    "limits.l3.body": "Because the 0.1.1 installer lacks an Authenticode certificate, Windows SmartScreen will show a warning on first run. Verify the SHA-256 hash on the Release page, then choose More info -> Run anyway. App self-updates carry a separate updater signature.",
+    "limits.l3.title": "0.1.2 installer is not code-signed yet",
+    "limits.l3.body": "Because the 0.1.2 installer lacks an Authenticode certificate, Windows SmartScreen will show a warning on first run. Verify the SHA-256 hash on the Release page, then choose More info -> Run anyway. App self-updates carry a separate updater signature.",
     "limits.l3.meta": "Verify SHA-256 first",
     "limits.l4.badge": "STATUS & LICENSE",
-    "limits.l4.title": "v0.1.1 released, Apache-2.0 open source",
-    "limits.l4.body": "0.1.1 is released: the installer (16.6 MB, SHA-256 11774356…16b1736) downloads straight from the release page. The installer is not code-signed, so SmartScreen warns; app updates carry a separate signature. Full source is open under Apache-2.0 on GitHub.",
+    "limits.l4.title": "v0.1.2 released, Apache-2.0 open source",
+    "limits.l4.body": "0.1.2 is released: the installer (16.7 MB, SHA-256 1192c540…94212b0) downloads straight from the release page. The installer is not code-signed, so SmartScreen warns; app updates carry a separate signature. Windows x64 only: the AMD (HIP), Intel and Pascal (CUDA 12) engine packs were downloaded, checked and unpacked, not run on the matching cards, and end-to-end inference is still measured on one RTX 5070 Ti desktop. Refusing to replace a newer install starts at 0.1.2, so earlier setups still overwrite; the English installer pages were checked on a compiled variant forced to English, not on an English Windows. Full source is open under Apache-2.0 on GitHub.",
     "limits.l4.meta": "Star or open an issue",
 
-    "cta.badge": "v0.1.1 released",
-    "cta.title": "0.1.1 is out: download it, or tell us what to fix.",
+    "cta.badge": "v0.1.2 released",
+    "cta.title": "0.1.2 is out: download it, or tell us what to fix.",
     "cta.desc": "The installer is on the release page. Compatibility and usage problems are welcome in Issues.",
-    "cta.releases": "Releases (v0.1.1 released)",
+    "cta.releases": "Releases (v0.1.2 released)",
     "cta.star": "Star on GitHub",
     "cta.issues": "Open an Issue",
 
     "footer.meta": "Apache-2.0 License · Resource Han Rounded (SIL OFL 1.1) · Pure static, zero telemetry",
     "footer.issues": "Issues",
-    "footer.notes": "0.1.1 Release Notes",
+    "footer.notes": "0.1.2 Release Notes",
     "footer.cli": "Agent CLI Docs"
   }
 };
