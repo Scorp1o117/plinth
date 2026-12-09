@@ -1403,8 +1403,13 @@ mod tests {
         let (list, added) = add_engine_scan_dir(&data, &a).unwrap();
         assert!(added);
         assert_eq!(list, vec![a.clone()]);
-        // the same folder, spelled with a trailing separator and a different case: not added again
+        // the same folder, spelled with a trailing separator: not added again. On Windows the different case is
+        // also the same folder (the filesystem is case-insensitive) and canonicalize resolves it; on Unix the
+        // upper-case spelling names a different (missing) folder, so only the trailing separator is collapsed.
+        #[cfg(windows)]
         let spelled = PathBuf::from(format!("{}\\", a.display().to_string().to_uppercase()));
+        #[cfg(not(windows))]
+        let spelled = PathBuf::from(format!("{}/", a.display()));
         let (list, added) = add_engine_scan_dir(&data, &spelled).unwrap();
         assert!(!added, "the same folder that is already listed is not added twice");
         assert_eq!(list.len(), 1);
