@@ -80,7 +80,12 @@ fn parse_link(q: &str) -> Option<HubLink> {
     Some(HubLink { repo, revision, file: None, directory: None })
 }
 
-pub fn parse_repo(q: &str) -> Option<String> { parse_link(q).map(|link| link.repo) }
+/// A repo-level query can use a local card when the Hub is unavailable. A file, folder or
+/// non-default revision names a particular target and must keep that identity or return its error.
+pub fn local_fallback_repo(q: &str) -> Option<String> {
+    let link = parse_link(q)?;
+    (link.file.is_none() && link.directory.is_none() && link.revision == "main").then_some(link.repo)
+}
 
 /// The tier name (`tier.<name>` in the catalogs) and its VRAM in GB.
 pub fn tier_label(vram_gb: f64) -> (&'static str, f64) {
@@ -541,7 +546,8 @@ pub async fn compat(app: &Arc<App>, repo: &str, file: Option<&str>) -> Result<Va
     let cards = search(app, repo, "").await?;
     let c = cards.into_iter().next().ok_or_else(|| errors::from_hub(&HubError::NotFound { what: repo.into() }))?;
     let files = c["files"].as_array().cloned().unwrap_or_default();
-    let f = file.and_then(|n| files.iter().find(|f| f["name"] == n || f["variant_id"] == n)).or_else(|| files.get(c["recommended"].as_u64().unwrap_or(0) as usize));
+    let exact = file.and_then(|n| files.iter().find(|f| f["name"] == n || f["variant_id"] == n));
+    let f = if file.is_some_and(|n| native_hub::engine(n).is_some()) { exact } else { exact.or_else(|| files.get(c["recommended"].as_u64().unwrap_or(0) as usize)) };
     let _ = hw;
     f.map(|f| f["verdict"].clone()).ok_or_else(|| errors::coded_string(&Coded::new(Code::FileNotFound).with("file", file.unwrap_or(""))))
 }
@@ -572,9 +578,12 @@ mod tests {
 
     #[test]
     fn repo_ids_and_links_are_recognised() {
-        assert_eq!(parse_repo("Qwen/Qwen2.5-0.5B-Instruct-GGUF").as_deref(), Some("Qwen/Qwen2.5-0.5B-Instruct-GGUF"));
-        assert_eq!(parse_repo("https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/main").as_deref(), Some("Qwen/Qwen2.5-0.5B-Instruct-GGUF"));
-        assert_eq!(parse_repo("qwen small model"), None);
+        assert_eq!(local_fallback_repo("Qwen/Qwen2.5-0.5B-Instruct-GGUF").as_deref(), Some("Qwen/Qwen2.5-0.5B-Instruct-GGUF"));
+        assert_eq!(local_fallback_repo("https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/main").as_deref(), Some("Qwen/Qwen2.5-0.5B-Instruct-GGUF"));
+        assert_eq!(local_fallback_repo("qwen small model"), None);
+        assert_eq!(local_fallback_repo("https://huggingface.co/a/b/blob/main/sub/pack.strata"), None);
+        assert_eq!(local_fallback_repo("https://huggingface.co/a/b/tree/main/sub"), None);
+        assert_eq!(local_fallback_repo("https://huggingface.co/a/b/tree/v1"), None);
     }
 
     #[test]
@@ -583,14 +592,14 @@ mod tests {
         // any Hub parsing, so it never reaches the Hub (issue #39).
         assert_eq!(super::super::library::local_repo("local/Qwen3 8B").as_deref(), Some("local/Qwen3 8B"));
         assert_eq!(super::super::library::local_repo("  local/Qwen3 8B/ ").as_deref(), Some("local/Qwen3 8B"));
-        assert_eq!(parse_repo("local/Qwen3 8B"), None, "a Hub id holds no space, which is why the local route has to come first");
+        assert_eq!(local_fallback_repo("local/Qwen3 8B"), None, "a Hub id holds no space, which is why the local route has to come first");
         // a query that names only this PC is not a Hub id, and a Hub id is not one of this PC's models
         assert_eq!(super::super::library::local_repo("Qwen/Qwen3-8B-GGUF"), None);
         assert_eq!(super::super::library::local_repo("qwen small model"), None);
         assert_eq!(super::super::library::local_repo("local/"), None);
         // Hub ids and links still parse as they did
-        assert_eq!(parse_repo("Qwen/Qwen3-8B-GGUF").as_deref(), Some("Qwen/Qwen3-8B-GGUF"));
-        assert_eq!(parse_repo("https://huggingface.co/Qwen/Qwen3-8B-GGUF/tree/main").as_deref(), Some("Qwen/Qwen3-8B-GGUF"));
+        assert_eq!(local_fallback_repo("Qwen/Qwen3-8B-GGUF").as_deref(), Some("Qwen/Qwen3-8B-GGUF"));
+        assert_eq!(local_fallback_repo("https://huggingface.co/Qwen/Qwen3-8B-GGUF/tree/main").as_deref(), Some("Qwen/Qwen3-8B-GGUF"));
     }
 
     #[test]

@@ -43,7 +43,7 @@ pub async fn hub_search(app: A<'_>, req: SearchReq) -> R<Vec<Value>> {
         Ok(v) => Ok(v),
         Err(e) => {
             // Offline or Hub down: a repo that is already in the library can still be shown from its files.
-            if let Some(repo) = hubmap::parse_repo(&q) {
+            if let Some(repo) = hubmap::local_fallback_repo(&q) {
                 if let Ok(c) = local_card(&app, &repo).await {
                     return Ok(vec![c]);
                 }
