@@ -201,9 +201,10 @@ mod win {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let close = stat.rfind(')')?;
         let rest: Vec<&str> = stat[close + 2..].split_whitespace().collect();
-        // rest[0]=state, rest[1]=ppid, rest[2]=pgrp, rest[12]=utime, rest[13]=stime (clock ticks)
-        let utime: u64 = rest.get(12).and_then(|s| s.parse().ok())?;
-        let stime: u64 = rest.get(13).and_then(|s| s.parse().ok())?;
+        // Fields after the parenthesised comm: state(3) ppid(4) pgrp(5) session(6) tty_nr(7) tpgid(8)
+        // flags(9) minflt(10) cminflt(11) majflt(12) cmajflt(13) utime(14) stime(15) — so rest[11]/rest[12].
+        let utime: u64 = rest.get(11).and_then(|s| s.parse().ok())?;
+        let stime: u64 = rest.get(12).and_then(|s| s.parse().ok())?;
         let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
         let resident_pages: u64 = statm.split_whitespace().nth(1).and_then(|s| s.parse().ok())?;
         let page = page_size();
