@@ -145,6 +145,13 @@ async fn set_settings(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Valu
         Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| bad("mmproj must be {\"mode\": \"auto\"}, {\"mode\": \"none\"} or {\"mode\": \"file\", \"file\": \"<id>\"}"))?),
         None => None,
     };
+    // the chosen PLE table file (issue #62): a model id, or null to clear it back to the model's shard
+    let ple_gguf: Option<Option<String>> = match b.get("ple_gguf") {
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => Some(Some(s.clone())),
+        Some(_) => return Err(bad("ple_gguf must be a model id or null")),
+        None => None,
+    };
     // present and null means "no default profile"
     let default_profile: Option<Option<String>> = match b.get("default_profile") {
         Some(Value::Null) => Some(None),
@@ -152,8 +159,8 @@ async fn set_settings(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Valu
         Some(_) => return Err(bad("default_profile must be a profile name or null")),
         None => None,
     };
-    if policy.is_none() && mmproj.is_none() && default_profile.is_none() {
-        return Err(bad("nothing to change: send auto_load, mmproj or default_profile"));
+    if policy.is_none() && mmproj.is_none() && ple_gguf.is_none() && default_profile.is_none() {
+        return Err(bad("nothing to change: send auto_load, mmproj, ple_gguf or default_profile"));
     }
     let id2 = id.clone();
     let meta = blocking_store(me, move |s| {
@@ -164,6 +171,9 @@ async fn set_settings(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Valu
         }
         if let Some(m) = mmproj {
             last = s.set_mmproj(&id2, m)?;
+        }
+        if let Some(f) = &ple_gguf {
+            last = s.set_ple_gguf(&id2, f.as_deref())?;
         }
         if let Some(d) = default_profile {
             last = s.set_default_profile(&id2, d.as_deref())?;

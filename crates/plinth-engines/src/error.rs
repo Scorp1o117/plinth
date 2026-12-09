@@ -25,9 +25,11 @@ pub enum Error {
 
     #[error(
         "this model is split into {expected} files but {missing} cannot be found next to the \
-         first one; put every part in the same folder with its original name"
+         first one; put every part in the same folder — or, when a download tool renamed a part \
+         (for example {missing} saved as a copy with -2, (1) or copy at the end), rename it back to \
+         its original name"
     )]
-    ShardMissing { expected: u32, missing: String },
+    ShardMissing { expected: u32, missing: String, renamed: String },
 
     #[error("no usable {engine} build is installed; install one first or point Plinth at an existing build")]
     NoBuild { engine: String },
@@ -135,7 +137,7 @@ impl plinth_core::msg::HasCode for Error {
             Error::Io { path, source } => plinth_core::msg::io_coded(path, source),
             Error::Json { path, source } => Coded::new(Code::JsonUnreadable).path("path", path).with("detail", source.to_string()),
             Error::NotGguf { path, reason } => Coded::new(Code::NotGguf).path("path", path).with("reason", reason.clone()),
-            Error::ShardMissing { expected, missing } => Coded::new(Code::ShardMissing).with("expected", *expected).with("missing", missing.clone()),
+            Error::ShardMissing { expected, missing, renamed } => Coded::new(Code::ShardMissing).with("expected", *expected).with("missing", missing.clone()).with("renamed", renamed.clone()),
             Error::NoBuild { engine } => Coded::new(Code::NoBuild).with("engine", engine.clone()),
             Error::Unsupported(m) => Coded::new(Code::Unsupported).with("detail", m.clone()),
             Error::Download { url, reason } => Coded::new(Code::EngineDownloadFailed).with("url", url.clone()).with("reason", reason.clone()),
@@ -231,7 +233,7 @@ mod code_tests {
             Error::Io { path: p.clone(), source: std::io::Error::other("x") },
             Error::Json { path: p.clone(), source: serde_json::from_str::<u8>("x").unwrap_err() },
             Error::NotGguf { path: p.clone(), reason: s() },
-            Error::ShardMissing { expected: 2, missing: s() },
+            Error::ShardMissing { expected: 2, missing: s(), renamed: String::new() },
             Error::NoBuild { engine: s() },
             Error::Unsupported(s()),
             Error::Download { url: s(), reason: s() },

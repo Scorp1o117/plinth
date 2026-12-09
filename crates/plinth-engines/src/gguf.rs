@@ -33,6 +33,9 @@ pub fn identity_text_with(code: &str) -> String {
 pub struct GgufFacts {
     pub version: u32,
     pub architecture: Option<String>,
+    /// `general.type`: `model` for a model, `adapter` for a LoRA adapter (issue #81). Absent in most
+    /// model files, which are models by having no type at all.
+    pub general_type: Option<String>,
     pub name: Option<String>,
     pub block_count: Option<u64>,
     /// `<arch>.full_attention_interval`: every this many layers one is a full-attention layer (qwen4exp: 4).
@@ -231,6 +234,7 @@ pub fn read_facts(path: &Path) -> Result<GgufFacts> {
         let wanted = matches!(
             key.as_str(),
             "general.architecture"
+                | "general.type"
                 | "general.name"
                 | "general.file_type"
                 | "split.count"
@@ -261,6 +265,7 @@ pub fn read_facts(path: &Path) -> Result<GgufFacts> {
         }
         match (key.as_str(), suffix, v) {
             ("general.architecture", _, Value::Str(s)) => facts.architecture = Some(s),
+            ("general.type", _, Value::Str(s)) => facts.general_type = Some(s),
             ("general.name", _, Value::Str(s)) => facts.name = Some(s),
             ("general.file_type", _, Value::Uint(n)) => facts.file_type = Some(n),
             ("general.alignment", _, Value::Uint(n)) => alignment = n.max(1),
@@ -312,6 +317,16 @@ pub fn read_facts(path: &Path) -> Result<GgufFacts> {
         }
     }
     Ok(facts)
+}
+
+/// Whether `path` is a GGUF file whose header lists the tensor named exactly `tensor`.
+///
+/// Reads only the header (metadata and tensor names), like [`read_facts`]. A file that is not a
+/// GGUF, or whose header cannot be read, is `false` (not an error): the caller words what that
+/// means for the file it picked (see `crate::qwen4::validate_ple_file`).
+pub fn has_tensor(path: &Path, tensor: &str) -> bool {
+    let Ok(table) = read_tensor_table(path) else { return false };
+    table.tensors.iter().any(|t| t.name == tensor)
 }
 
 /// One tensor of a GGUF file: where its bytes are and what type they are.

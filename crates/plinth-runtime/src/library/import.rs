@@ -123,6 +123,17 @@ impl Library {
         if target.files.iter().any(|p| p.eq_ignore_ascii_case(MANIFEST_FILE) || p.eq_ignore_ascii_case(IMPORT_SIDECAR)) {
             return Err(Error::InvalidRequest(format!("{} contains a file name reserved for Plinth's import records", target.dir.display())));
         }
+        // A LoRA adapter is not a model (issue #81): its header says `general.type=adapter` (the
+        // 66 MB P3-LoRA-r2-F16.gguf beside a model). Refuse it here, naming what it is, instead of
+        // importing it as a model that only fails later inside an engine.
+        for rel in &target.files {
+            if rel.to_ascii_lowercase().ends_with(".gguf") && !is_projector_file(rel) {
+                let abs = target.dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if crate::gguf_peek::is_adapter(&abs) {
+                    return Err(Error::AdapterFile { path: abs.file_name().map(|n| n.to_string_lossy().into_owned()).map(PathBuf::from).unwrap_or(abs) });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -479,12 +490,13 @@ pub fn is_weight_file(name: &str) -> bool {
 }
 
 /// `name-00002-of-00005.gguf` -> (index, count, "name"): the shards of one split GGUF model.
+///
+/// One parser for every crate (`plinth_core::shard::parse_shard_name`), downloader suffixes
+/// included: a renamed copy (`...-00002-of-00002-2.gguf`, issue #81) is still that part.
 pub fn shard_of(file_name: &str) -> Option<(u32, u32, &str)> {
-    let stem = file_name.strip_suffix(".gguf").or_else(|| file_name.strip_suffix(".GGUF"))?;
-    let (rest, count) = stem.rsplit_once("-of-")?;
-    let (base, idx) = rest.rsplit_once('-')?;
-    (idx.len() == 5 && count.len() == 5).then_some(())?;
-    Some((idx.parse().ok()?, count.parse().ok()?, base))
+    let parsed = plinth_core::shard::parse_shard_name(file_name)?;
+    // the base is the head of the given name (the parser keeps it verbatim)
+    Some((parsed.index, parsed.total, &file_name[..parsed.base.len()]))
 }
 
 /// The models a folder holds, grouped by the nearest folder that holds weights. Read-only.
@@ -856,6 +868,10 @@ mod tests {
         assert_eq!(c.bytes, 155);
         assert_eq!(c.files, ["big-00001-of-00002.gguf", "big-00002-of-00002.gguf", "mmproj-big-F16.gguf"]);
         assert_eq!(shard_of("big-00001-of-00002.gguf"), Some((1, 2, "big")));
+        // a downloader-renamed copy is still that part (issue #81)
+        assert_eq!(shard_of("big-00002-of-00002-2.gguf"), Some((2, 2, "big")));
+        assert_eq!(shard_of("big-00002-of-00002 (1).gguf"), Some((2, 2, "big")));
+        assert_eq!(shard_of("big-00002-of-00002 copy.gguf"), Some((2, 2, "big")));
     }
 
     /// Two folders with the same name stay apart: the parent's name goes in front, in the same way every time.
@@ -907,6 +923,51 @@ mod tests {
             other => panic!("{other}"),
         }
         assert_eq!(scan_import_limits(&src, 10).unwrap().files_scanned, 6);
+    }
+
+    /// A folder whose only weight file is a LoRA adapter is refused as an adapter, not imported as a
+    /// model (issue #81): the header's `general.type=adapter` names it before anything is hashed.
+    #[test]
+    fn an_adapter_only_folder_is_refused_as_an_adapter() {
+        fn gguf(kv: &[(&str, &str)]) -> Vec<u8> {
+            fn s(out: &mut Vec<u8>, v: &str) {
+                out.extend((v.len() as u64).to_le_bytes());
+                out.extend(v.as_bytes());
+            }
+            let mut out = b"GGUF".to_vec();
+            out.extend(3u32.to_le_bytes());
+            out.extend(1u64.to_le_bytes());
+            out.extend((kv.len() as u64).to_le_bytes());
+            for (k, v) in kv {
+                s(&mut out, k);
+                out.extend(8u32.to_le_bytes());
+                s(&mut out, v);
+            }
+            s(&mut out, "blk.0.w");
+            out.extend(2u32.to_le_bytes());
+            out.extend(4u64.to_le_bytes());
+            out.extend(4u64.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend(0u64.to_le_bytes());
+            out
+        }
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let src = d.path().join("P3");
+        write(&src.join("P3-LoRA-r2-F16.gguf"), &gguf(&[("general.architecture", "llama"), ("general.type", "adapter")]));
+        let e = lib.import_folder(&src, &crate::progress::NullSink).unwrap_err();
+        assert!(matches!(e, Error::AdapterFile { .. }), "{e:?}");
+        let text = e.to_string();
+        assert!(text.contains("LoRA adapter") && text.contains("not a model"), "{text}");
+        use plinth_core::msg::HasCode;
+        assert_eq!(e.coded().code, plinth_core::msg::Code::AdapterFile);
+        assert!(e.coded().missing().is_empty());
+        // nothing was imported
+        assert!(!d.path().join("library/models/local/P3").exists());
+        // the same file as a model (no type) imports as before
+        let plain = d.path().join("Plain");
+        write(&plain.join("plain.gguf"), &gguf(&[("general.architecture", "llama"), ("general.type", "model")]));
+        assert!(lib.import_folder(&plain, &crate::progress::NullSink).is_ok());
     }
 
     /// A `.basalt` pack is a model of its own and is recognised as such.

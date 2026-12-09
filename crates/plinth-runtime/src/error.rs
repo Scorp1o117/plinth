@@ -36,6 +36,11 @@ pub enum Error {
     #[error("{0}")]
     Unsupported(String),
 
+    /// The file the person chose to import is a LoRA adapter (`general.type=adapter`), not a model
+    /// (issue #81): importing it as a model would only fail later, inside an engine.
+    #[error("{path} is a LoRA adapter, not a model: it holds only the small trained deltas that go on top of a base model, so no engine can run it on its own")]
+    AdapterFile { path: PathBuf },
+
     /// No model folder in the library has this id.
     #[error("no model {0:?} in the library")]
     ModelNotFound(String),
@@ -120,6 +125,7 @@ impl plinth_core::msg::HasCode for Error {
             Error::InvalidRequest(m) => Coded::new(C::InvalidRequest).with("detail", m.clone()),
             Error::ImportTooBig { path, files } => Coded::new(C::ImportTooBig).path("path", path).with("files", *files),
             Error::Unsupported(m) => Coded::new(C::Unsupported).with("detail", m.clone()),
+            Error::AdapterFile { path } => Coded::new(C::AdapterFile).path("path", path),
             Error::ModelNotFound(m) => Coded::new(C::ModelNotFound).with("id", m.clone()),
             Error::ModelInUse(p) => Coded::new(C::LibRemoveRunning).with("path", p.clone()),
             Error::RecycleFailed { path, reason } => Coded::new(C::LibRecycleFailed).path("path", path).with("reason", reason.clone()),
@@ -173,6 +179,7 @@ mod code_tests {
             (Error::Io { path: p.clone(), source: denied }, C::PermissionDenied),
             (Error::Json { path: p.clone(), source: serde_json::from_str::<u8>("x").unwrap_err() }, C::JsonUnreadable),
             (Error::InvalidRequest(s()), C::InvalidRequest),
+            (Error::AdapterFile { path: p.clone() }, C::AdapterFile),
             (Error::Settings(s()), C::SettingsInvalid),
             (Error::RemoteRevokeUnwritten(s()), C::RemoteRevokeUnwritten),
             (Error::InsufficientSpace { dir: p.clone(), needed: 2, available: 1 }, C::DiskSpaceLow),

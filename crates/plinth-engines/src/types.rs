@@ -290,24 +290,59 @@ impl ModelFiles {
         }
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
         let dir = path.parent().unwrap_or(Path::new("."));
-        let (stem, shards) = match split_name(&file_name) {
-            Some((stem, _no, count)) => {
+        let (stem, shards) = match plinth_core::shard::parse_shard_name(&file_name) {
+            Some(parsed) => {
+                let count = parsed.total;
                 let mut v = Vec::new();
                 for i in 1..=count {
-                    let p = dir.join(format!("{stem}-{i:05}-of-{count:05}.gguf"));
-                    if !p.is_file() {
-                        return Err(Error::ShardMissing {
-                            expected: count,
-                            missing: p.file_name().unwrap().to_string_lossy().into_owned(),
-                        });
+                    let plain = dir.join(format!("{}-{i:05}-of-{count:05}.gguf", parsed.base));
+                    if plain.is_file() {
+                        v.push(plain);
+                        continue;
                     }
-                    v.push(p);
+                    // A downloader renamed this part (`...-00002-of-00002-2.gguf`): the part is there
+                    // under another name, and the model is still whole. It is paired by its core, and
+                    // the rename is named in the failure when no copy of the part can be paired at all.
+                    match renamed_shard_in(dir, &parsed.base, i, count) {
+                        Some(p) => v.push(p),
+                        None => {
+                            // A renamed copy of this very part standing next to the model says which
+                            // file it is and what to call it (issue #81): plainly a downloader rename,
+                            // never a missing PLE or a missing part.
+                            let renamed = dir
+                                .read_dir()
+                                .ok()
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .filter_map(|e| {
+                                    let p = e.path();
+                                    let name = p.file_name()?.to_str()?.to_string();
+                                    plinth_core::shard::looks_like_renamed_shard(&name, &parsed.base, i, count).then_some(name)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return Err(Error::ShardMissing {
+                                expected: count,
+                                missing: plain.file_name().unwrap().to_string_lossy().into_owned(),
+                                renamed,
+                            });
+                        }
+                    }
                 }
-                (stem, v)
+                (parsed.base, v)
             }
             None => (file_name.trim_end_matches(".gguf").to_string(), vec![path.to_path_buf()]),
         };
         let mut facts = gguf::read_facts(&shards[0])?;
+        // A LoRA adapter is not a model: its header says so (`general.type=adapter`), and an engine
+        // given it fails deep inside its own loader. Name it here, where every caller opens the file.
+        if facts.general_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("adapter")) {
+            return Err(Error::NotGguf {
+                path: shards[0].clone(),
+                reason: "this is a LoRA adapter, not a model: it holds only the small trained deltas that go on top of a base model, so no engine can run it on its own. Use the base model it was trained for (and, where the engine supports it, load this file onto that model as an adapter)".into(),
+            });
+        }
         let mut total = 0u64;
         for (i, s) in shards.iter().enumerate() {
             total += std::fs::metadata(s).at(s)?.len();
@@ -339,15 +374,53 @@ impl ModelFiles {
     }
 }
 
-/// `name-00001-of-00002.gguf` -> (`name`, 1, 2)
-fn split_name(file: &str) -> Option<(String, u32, u32)> {
-    let base = file.strip_suffix(".gguf")?;
-    let (rest, count) = base.rsplit_once("-of-")?;
-    let (stem, no) = rest.rsplit_once('-')?;
-    if no.len() != 5 || count.len() != 5 {
-        return None;
+/// The file in `dir` that is part `index` of the split `base`/`total` under a downloader-renamed
+/// name (`...-00002-of-00002-2.gguf`), when exactly the plain name is missing. The plain name wins
+/// whenever it exists; a second copy under a renamed name next to it is ignored.
+fn renamed_shard_in(dir: &Path, base: &str, index: u32, total: u32) -> Option<PathBuf> {
+    let mut found: Option<PathBuf> = None;
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        if plinth_core::shard::looks_like_renamed_shard(name, base, index, total) {
+            if found.is_some() {
+                return None; // two renamed copies and no plain one: which is the part is not known
+            }
+            found = Some(p);
+        }
     }
-    Some((stem.to_string(), no.parse().ok()?, count.parse().ok()?))
+    found
+}
+
+/// Every file in `dir` that looks like a downloader-renamed part of the split `base`/`total` still
+/// missing from `have` (the part numbers the plain names cover): what [`ShardMissing`] names when a
+/// part is absent, so the person is told to rename it back instead of hunting a PLE that is there
+/// under another name (issue #81).
+pub fn renamed_shards_in(dir: &Path, base: &str, total: u32, have: &[u32]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(parsed) = plinth_core::shard::parse_shard_name(name) else { continue };
+        if parsed.renamed && parsed.base == base && parsed.total == total && !have.contains(&parsed.index) {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `name-00001-of-00002.gguf` -> (`name`, 1, 2), downloader suffixes included: kept for the tests
+/// that read a name without opening the folder (see [`plinth_core::shard::parse_shard_name`]).
+fn split_name(file: &str) -> Option<(String, u32, u32)> {
+    plinth_core::shard::parse_shard_name(file).map(|s| (s.base, s.index, s.total))
 }
 
 /// What the user can change per run. Everything is optional; presets fill the gaps.
@@ -379,6 +452,13 @@ pub struct LaunchOptions {
     /// so the plan that was approved is the plan that runs. Never saved with a model's launch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_cpu: bool,
+    /// The per-layer token table (PLE) Strata reads with `--ple-gguf`, when the person chose the file
+    /// themselves (issue #62): a GGUF that holds `per_layer_token_embd.weight` but is not one of the
+    /// model's shards (a standalone PLE table next to a single-file model, or a shard kept in another
+    /// folder). Unset: the shard that holds the tensor, as always. Validated where it is used (see
+    /// [`crate::qwen4::validate_ple_file`]): a file without the tensor is refused, never passed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_gguf: Option<PathBuf>,
     /// Extra engine arguments the person added (issue #74): one element per argument, appended after everything Plinth
     /// itself passes, never through a shell. Validated per engine before anything starts (see [`extra_args`]); an engine with
     /// no argument line of its own (Basalt, which reads a generated config file) takes none and refuses them.
@@ -1165,6 +1245,9 @@ mod tests {
         let (stem, no, n) = split_name("Qwen-UD-Q4_K_XL-00002-of-00003.gguf").unwrap();
         assert_eq!((stem.as_str(), no, n), ("Qwen-UD-Q4_K_XL", 2, 3));
         assert!(split_name("plain.gguf").is_none());
+        // a downloader suffix after the core still names the part (issue #81)
+        let (stem, no, n) = split_name("Qwen-UD-Q4_K_XL-00002-of-00003-2.gguf").unwrap();
+        assert_eq!((stem.as_str(), no, n), ("Qwen-UD-Q4_K_XL", 2, 3));
     }
 
     #[test]
@@ -1191,6 +1274,57 @@ mod tests {
         assert!(bat.contains("cd /d D:\\lib\r\n"));
         assert!(bat.contains("set \"FOO=50%%\""));
         assert!(bat.contains(r#"D:\lib\llama-server.exe -m "D:\my models\a.gguf""#));
+    }
+
+    #[test]
+    fn downloader_suffixes_pair_and_a_missing_part_names_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Builder::new().str("general.architecture", "llama").tensor("blk.0.w").build();
+        let b = Builder::new().str("general.architecture", "llama").tensor("per_layer_token_embd.weight").build();
+        std::fs::write(dir.path().join("m-00001-of-00002.gguf"), &a).unwrap();
+        // issue #81: IDM saved shard 2 as ...-00002-of-00002-2.gguf — the model is still whole
+        std::fs::write(dir.path().join("m-00002-of-00002-2.gguf"), &b).unwrap();
+        let m = ModelFiles::from_gguf(&dir.path().join("m-00001-of-00002.gguf")).unwrap();
+        assert_eq!(m.shards.len(), 2);
+        assert!(m.shards[1].ends_with("m-00002-of-00002-2.gguf"), "{:?}", m.shards);
+        assert!(m.facts.has_per_layer_token_embd);
+        // every suffix shape pairs the same way
+        let mut shard2 = m.shards[1].clone();
+        for suffix in [" (1)", " copy", "-00002-of-00002"] {
+            std::fs::remove_file(&shard2).unwrap();
+            let name = format!("m-00002-of-00002{suffix}.gguf");
+            std::fs::write(dir.path().join(&name), &b).unwrap();
+            shard2 = dir.path().join(&name);
+            let m = ModelFiles::from_gguf(&shard2).unwrap_or_else(|e| panic!("{suffix}: opening by the renamed copy: {e}"));
+            assert!(m.shards[1].ends_with(&name), "{suffix}: {:?}", m.shards);
+            assert!(m.first().ends_with("m-00001-of-00002.gguf"), "{suffix}: shard 1 is the entry point");
+        }
+        // no copy at all: the missing part is named, and the message says a renamed copy may be the reason
+        std::fs::remove_file(dir.path().join("m-00002-of-00002-00002-of-00002.gguf")).unwrap();
+        let e = ModelFiles::from_gguf(&dir.path().join("m-00001-of-00002.gguf")).unwrap_err();
+        assert!(matches!(e, Error::ShardMissing { .. }), "{e}");
+        assert!(e.to_string().contains("renamed"), "{e}");
+        // a renamed copy of another part does not stand in for this one
+        std::fs::write(dir.path().join("m-00001-of-00002-2.gguf"), &b).unwrap();
+        assert!(matches!(ModelFiles::from_gguf(&dir.path().join("m-00001-of-00002.gguf")), Err(Error::ShardMissing { .. })));
+    }
+
+    #[test]
+    fn a_lora_adapter_is_named_as_an_adapter_not_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        // issue #81: the 66 MB P3-LoRA-r2-F16.gguf — general.type=adapter, no model layers
+        let a = Builder::new().str("general.architecture", "llama").str("general.type", "adapter").tensor("blk.0.attn_q.weight").build();
+        std::fs::write(dir.path().join("P3-LoRA-r2-F16.gguf"), &a).unwrap();
+        let e = ModelFiles::from_gguf(&dir.path().join("P3-LoRA-r2-F16.gguf")).unwrap_err();
+        let text = e.to_string();
+        assert!(text.contains("LoRA adapter") && text.contains("not a model"), "{text}");
+        assert!(matches!(e, Error::NotGguf { .. }), "{e:?}");
+        // the header fact itself, for every caller that reads headers without opening a model
+        assert_eq!(crate::gguf::read_facts(&dir.path().join("P3-LoRA-r2-F16.gguf")).unwrap().general_type.as_deref(), Some("adapter"));
+        // a model file (no general.type, or type=model) still opens
+        let b = Builder::new().str("general.architecture", "llama").str("general.type", "model").tensor("blk.0.w").build();
+        std::fs::write(dir.path().join("atelier.gguf"), &b).unwrap();
+        assert!(ModelFiles::from_gguf(&dir.path().join("atelier.gguf")).is_ok());
     }
 
     #[test]

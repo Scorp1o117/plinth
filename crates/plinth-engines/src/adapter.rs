@@ -46,18 +46,23 @@ pub struct SideInputs {
     pub projector: bool,
     /// A separate draft model (llama.cpp's `-md`).
     pub draft: bool,
+    /// A PLE table the person chose themselves (`--ple-gguf`, issue #62): read by Strata's GGUF route
+    /// when the model's own shards hold none. Only a chosen file is a side input; a shard that holds
+    /// the tensor is already one of the model's files.
+    pub ple: bool,
 }
 
 impl SideInputs {
     /// Neither: the model's own files only.
-    pub const NONE: SideInputs = SideInputs { projector: false, draft: false };
+    pub const NONE: SideInputs = SideInputs { projector: false, draft: false, ple: false };
 
     /// What the engine with this id reads: llama.cpp takes the vision projector and a draft model, the other three take the
     /// projector (each in its own way, see [`crate::vision::VisionRoute`]) and no draft model.
     pub fn for_engine(engine: EngineId) -> SideInputs {
         match engine {
-            EngineId::LlamaCpp => SideInputs { projector: true, draft: true },
-            EngineId::Strata | EngineId::Polystrata | EngineId::Basalt => SideInputs { projector: true, draft: false },
+            EngineId::LlamaCpp => SideInputs { projector: true, draft: true, ple: false },
+            EngineId::Strata => SideInputs { projector: true, draft: false, ple: true },
+            EngineId::Polystrata | EngineId::Basalt => SideInputs { projector: true, draft: false, ple: false },
         }
     }
 }

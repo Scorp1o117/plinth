@@ -85,7 +85,8 @@ codes! {
     HubIo = "hub_io" ["detail"] Text;
     // ---- plinth-engines: engines, models, the start of a model, the gateway, fit checks, updates
     NotGguf = "not_gguf" ["path", "reason"] WhatWhy;
-    ShardMissing = "shard_missing" ["expected", "missing"] WhatWhy;
+    ShardMissing = "shard_missing" ["expected", "missing", "renamed"] WhatWhy;
+    AdapterFile = "adapter_file" ["path"] WhatWhy;
     NoBuild = "no_build" ["engine"] WhatWhy;
     Unsupported = "unsupported" ["detail"] WhatWhy;
     EngineDownloadFailed = "engine_download_failed" ["url", "reason"] WhatWhy;
@@ -104,7 +105,7 @@ codes! {
     BasaltGgufCompat = "basalt_gguf_compat" [] Text;
     BasaltNativePackSoon = "basalt_native_pack_soon" [] Text;
     BasaltNativePackLink = "basalt_native_pack_link" ["repo", "file", "size", "sha256"] Text;
-    StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file"] WhatWhy;
+    StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file", "renamed"] WhatWhy;
     PlanInputChanged = "plan_input_changed" ["model"] WhatWhy;
     PlanInputsUnresolved = "plan_inputs_unresolved" ["model"] WhatWhy;
     ConvertMemoryLimitUnavailable = "convert_memory_limit_unavailable" ["detail"] WhatWhy;
