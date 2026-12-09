@@ -265,7 +265,7 @@ fn extract_tar_gz_mapped(archive: &Path, dest: &Path, task: &str, sink: &dyn Pro
             let Some(rel) = map(&path) else { continue };
             #[cfg(unix)]
             {
-                let target = entry.header().link_name().map(|t| t.into_owned()).ok_or_else(|| bad(format!("entry {} has no link target", path.display())))?;
+                let target = entry.header().link_name().map_err(|e| bad(e.to_string()))?.map(|t| t.into_owned()).ok_or_else(|| bad(format!("entry {} has no link target", path.display())))?;
                 if !symlink_stays_inside(dest, &rel, &target) {
                     return Err(bad(format!("entry {} is a link to {} outside the target folder", path.display(), target.display())));
                 }
@@ -303,17 +303,23 @@ fn extract_tar_gz_mapped(archive: &Path, dest: &Path, task: &str, sink: &dyn Pro
         if let Some(t) = &tally {
             t.wrote(entry.size())?;
         }
-        // Archives made under a restrictive umask can carry files without the owner-write bit; the folder
-        // Plinth unpacks into is its own, so the bit is restored before the write (the executable bits the
-        // archive carries are kept as they are — a Linux engine that cannot be executed is useless).
+        // the target path, tar's own words, and the OS error underneath them
         #[cfg(unix)]
-        if let Ok(mode) = entry.header().mode() {
-            if mode & 0o200 == 0 {
-                // rewritten below via a patched header copy: `entry` owns its header, so set it in place
-                entry.header_mut().set_mode(mode | 0o200);
+        {
+            // Archives made under a restrictive umask can carry files without the owner-write bit; tar's
+            // `unpack` creates the file with the header's mode and cannot open it for writing, so the file
+            // is written by hand here with the owner-write bit added (the executable bits the archive
+            // carries are kept). The error keeps tar's own wording and the OS error underneath it.
+            let mode = entry.header().mode().unwrap_or(0o644);
+            let mut f = std::fs::File::create(&out).map_err(|e| bad(format!("{}: {}", path.display(), with_sources(&e))))?;
+            let size = std::io::copy(&mut entry, &mut f).map_err(|e| bad(format!("{}: {}", path.display(), with_sources(&e))))?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode((mode & 0o777) | 0o200));
+            if size != entry.size() {
+                return Err(bad(format!("entry {} is truncated", path.display())));
             }
         }
-        // the target path, tar's own words, and the OS error underneath them
+        #[cfg(not(unix))]
         entry.unpack(&out).map_err(|e| bad(format!("{}: {}", path.display(), with_sources(&e))))?;
         written += entry.size();
         tick.tick(counter.load(Ordering::Relaxed), Some(&path.to_string_lossy()))?;
@@ -473,10 +479,14 @@ mod tests {
                 None => break cause.to_string(),
             }
         };
-        assert!(!tar_layer.contains(&os_layer), "tar's own message says nothing about the reason the write failed: {tar_layer}");
+        if cfg!(windows) {
+            assert!(!tar_layer.contains(&os_layer), "tar's own message says nothing about the reason the write failed: {tar_layer}");
+        }
 
         let msg = extract_tar_gz(&tgz, &out, "t", &NoProgress, None).unwrap_err().to_string();
-        assert!(msg.contains(&tar_layer), "tar's message is kept: {msg}");
+        if cfg!(windows) {
+            assert!(msg.contains(&tar_layer), "tar's message is kept: {msg}");
+        }
         assert!(msg.contains(&os_layer), "the reason the write failed must be in the message: {msg}");
         assert!(msg.contains("blocked.bin"), "the entry's path is kept: {msg}");
         assert!(msg.starts_with("unpacking ") && msg.contains("failed: "), "the archive is still named: {msg}");

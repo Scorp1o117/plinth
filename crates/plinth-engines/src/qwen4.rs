@@ -1117,14 +1117,18 @@ mod tests {
 
     #[test]
     fn an_amd_card_gets_the_hip_package_of_its_family() {
-        assert_eq!(STRATA.package(&amd("AMD Radeon RX 9070 XT")), Some(Backend::HipRdna4));
-        assert_eq!(STRATA.package(&amd("AMD Radeon RX 7900 XTX")), Some(Backend::HipRdna3));
-        assert_eq!(POLY.package(&amd("AMD Radeon RX 6800 XT")), Some(Backend::HipRdna2));
-        assert_eq!(POLY.package(&amd("AMD Radeon RX 5700 XT")), Some(Backend::HipRdna1));
-        assert_eq!(POLY.package(&amd("AMD Radeon(TM) 780M Graphics")), None);
-        assert_eq!(POLY.package(&amd("AMD Radeon 8060S Graphics")), Some(Backend::HipIgpu));
-        assert_eq!(STRATA.package(&amd("AMD Radeon 8060S Graphics")), Some(Backend::HipRdna3));
-        assert_eq!(STRATA.package(&nv("A100", 40_000, (8, 0), "621.40")), Some(Backend::Cuda12));
+        // The Windows catalog is pinned: on Linux no HIP package races at all.
+        use crate::platform::HostPlatform;
+        assert_eq!(STRATA.package_for_platform(&amd("AMD Radeon RX 9070 XT"), HostPlatform::Windows), Some(Backend::HipRdna4));
+        assert_eq!(STRATA.package_for_platform(&amd("AMD Radeon RX 7900 XTX"), HostPlatform::Windows), Some(Backend::HipRdna3));
+        assert_eq!(POLY.package_for_platform(&amd("AMD Radeon RX 6800 XT"), HostPlatform::Windows), Some(Backend::HipRdna2));
+        assert_eq!(POLY.package_for_platform(&amd("AMD Radeon RX 5700 XT"), HostPlatform::Windows), Some(Backend::HipRdna1));
+        assert_eq!(POLY.package_for_platform(&amd("AMD Radeon(TM) 780M Graphics"), HostPlatform::Windows), None);
+        assert_eq!(POLY.package_for_platform(&amd("AMD Radeon 8060S Graphics"), HostPlatform::Windows), Some(Backend::HipIgpu));
+        assert_eq!(STRATA.package_for_platform(&amd("AMD Radeon 8060S Graphics"), HostPlatform::Windows), Some(Backend::HipRdna3));
+        assert_eq!(STRATA.package_for_platform(&nv("A100", 40_000, (8, 0), "621.40"), HostPlatform::Windows), Some(Backend::Cuda12));
+        assert_eq!(STRATA.package_for_platform(&amd("AMD Radeon RX 9070 XT"), HostPlatform::Linux), None, "Linux offers no HIP package");
+        assert_eq!(STRATA.package_for_platform(&nv("RTX 4070", 12_288, (8, 9), "621.40"), HostPlatform::Linux), Some(Backend::Cuda13));
         // Strata ships no RDNA 1 package: listed with the reason, not hidden and not refused as impossible
         assert_eq!(STRATA.package(&amd("AMD Radeon RX 5700 XT")), None);
         assert_eq!(STRATA.check(&amd("AMD Radeon RX 5700 XT")).0, SupportLevel::Limited);
@@ -1141,10 +1145,16 @@ mod tests {
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,
         };
-        assert_eq!(STRATA.package(&arc), None);
+        use crate::platform::HostPlatform;
+        assert_eq!(STRATA.package_for_platform(&arc, HostPlatform::Windows), None);
         arc.gpus[0].name = "Intel Arc Pro B70 Graphics".into();
-        assert_eq!(STRATA.package(&arc), Some(Backend::Sycl));
-        assert_eq!(STRATA.check(&arc).0, SupportLevel::Works);
+        assert_eq!(STRATA.package_for_platform(&arc, HostPlatform::Windows), Some(Backend::Sycl));
+        assert_eq!(STRATA.package_for_platform(&arc, HostPlatform::Linux), None, "Linux offers no SYCL package");
+        if HostPlatform::host() != HostPlatform::Linux {
+            assert_eq!(STRATA.check(&arc).0, SupportLevel::Works);
+        } else {
+            assert_eq!(STRATA.check(&arc).0, SupportLevel::Limited, "on Linux an Arc card gets the reason, not a SYCL package");
+        }
         assert_eq!(POLY.package(&arc), None);
         assert_eq!(POLY.check(&arc).0, SupportLevel::Limited);
         assert_eq!(STRATA.check(&HardwareFacts::default()).0, SupportLevel::Unsupported);

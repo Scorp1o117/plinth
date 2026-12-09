@@ -386,7 +386,7 @@ pub fn compatible_package(engine: EngineId, hw: &HardwareFacts, backend: Backend
 /// [`compatible_package`]: Plinth never downloads that build for such a card by itself.
 pub fn usable_build(engine: EngineId, hw: &HardwareFacts, backend: Backend) -> bool {
     match engine {
-        EngineId::LlamaCpp => compatible_package(engine, hw, backend) || crate::llama_cpp::catalog::runs_through_ptx_jit(backend, hw),
+        EngineId::LlamaCpp => matches!(backend, Backend::Cpu | Backend::Vulkan) || crate::llama_cpp::catalog::compatible_cuda(backend, hw) || crate::llama_cpp::catalog::runs_through_ptx_jit(backend, hw),
         _ => compatible_package(engine, hw, backend),
     }
 }
@@ -978,8 +978,14 @@ mod tests {
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,
         };
-        assert!(!compatible_package(EngineId::LlamaCpp, &blackwell, Backend::Cuda12), "the catalog never installs it for this card");
-        assert!(usable_build(EngineId::LlamaCpp, &blackwell, Backend::Cuda12), "but the build the person has runs through the JIT");
+        if HostPlatform::host() == HostPlatform::Linux {
+            // On Linux the CUDA 12 archive is 12.8 with sm_120 code: it is the catalog's own pick there.
+            assert!(compatible_package(EngineId::LlamaCpp, &blackwell, Backend::Cuda12));
+            assert!(usable_build(EngineId::LlamaCpp, &blackwell, Backend::Cuda12));
+        } else {
+            assert!(!compatible_package(EngineId::LlamaCpp, &blackwell, Backend::Cuda12), "the catalog never installs it for this card");
+            assert!(usable_build(EngineId::LlamaCpp, &blackwell, Backend::Cuda12), "but the build the person has runs through the JIT");
+        }
         assert!(usable_build(EngineId::LlamaCpp, &blackwell, Backend::Cuda13));
         assert!(!usable_build(EngineId::LlamaCpp, &blackwell, Backend::HipRdna3), "another engine's package is not a llama.cpp build");
         // on a card the 12.4 zip has kernels for, compatible and usable agree

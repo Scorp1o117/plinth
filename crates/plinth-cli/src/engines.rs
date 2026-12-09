@@ -777,7 +777,7 @@ fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<Str
     let plan = if needs_engine { install::plan_install_for(&library, id, &hw)? } else { install::plan_install(&library, id)? };
     if needs_engine && !plan.items.iter().any(|i| i.name == "engine") {
         let support = lib.adapter_for(id)?.dynamic().probe_support(&hw);
-        return Err(format!("No compatible Windows package for {}. {}", id.label(), support.reasons.join(" ")).into());
+        return Err(format!("No compatible {} package for {}. {}", plinth_engines::platform::HostPlatform::host().word(), id.label(), support.reasons.join(" ")).into());
     }
     let items: Vec<_> = match only.as_deref() {
         None | Some("engine") => plan.items.iter().collect(),
@@ -883,7 +883,7 @@ fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<Str
         }
         _ if needs_engine => {
             let a = lib.adapter_for(id)?.dynamic();
-            let want = a.recommend_build(&hw).ok_or_else(|| format!("No compatible Windows package for {}", id.label()))?;
+            let want = a.recommend_build(&hw).ok_or_else(|| format!("No compatible {} package for {}", plinth_engines::platform::HostPlatform::host().word(), id.label()))?;
             let b = match a.installed().into_iter().find(|b| b.build == want) {
                 Some(b) => b,
                 None => a.install(&want, &p)?,

@@ -1461,8 +1461,11 @@ mod tests {
         let mut j2 = j.clone();
         j2.sources[0].2.as_mut().unwrap().sha256 = "ff";
         assert!(verify_sources(&lib, &j2, &NoProgress).is_err(), "the cache only answers for the pinned hash it recorded");
-        // ...and a changed file is hashed again and caught
+        // ...and a changed file is hashed again and caught (the mtime is moved explicitly: a rewrite
+        // inside one filesystem timestamp tick would otherwise still match the cache)
         std::fs::write(&f, b"abd").unwrap();
+        let later = std::fs::metadata(&f).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+        File::options().write(true).open(&f).unwrap().set_modified(later).unwrap();
         assert!(verify_sources(&lib, &j, &NoProgress).unwrap_err().to_string().contains("damaged"));
     }
 

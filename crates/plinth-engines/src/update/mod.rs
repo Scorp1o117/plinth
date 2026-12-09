@@ -964,9 +964,16 @@ mod tests {
         assert_eq!(normalize_tag("12971"), "b12971");
         assert_eq!(normalize_tag("v1.1.1"), "v1.1.1");
         assert_eq!(release_of_url(assets::STRATA_ENGINE_CUDA13.url).as_deref(), Some("v0.2.29"));
-        assert!(engine_asset_matches(EngineId::Strata, "strata-q4-lite-0.1.75-windows-x86_64-cuda-cuda13.tar.gz"));
-        assert!(!engine_asset_matches(EngineId::Strata, "strata-q4-lite-0.1.75-windows-x86_64-cuda-cuda12.tar.gz"));
-        assert!(engine_asset_matches(EngineId::Polystrata, "strata-poly-windows-x64-2b4f42c548a8bd87.zip"));
-        assert!(!engine_asset_matches(EngineId::Polystrata, "strata-poly-windows-x64-hip-rdna3-e46c.zip"));
+        if crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux {
+            assert!(engine_asset_matches(EngineId::Strata, "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz"));
+            assert!(!engine_asset_matches(EngineId::Strata, "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz"));
+            assert!(engine_asset_matches(EngineId::Polystrata, "strata-poly-linux-x64-cuda13-7c16e2d38bef8f3b.tar.gz"));
+            assert!(!engine_asset_matches(EngineId::Polystrata, "strata-poly-linux-x64-hip-rdna3-12b1aa6eb62bc3af.tar.gz"));
+        } else {
+            assert!(engine_asset_matches(EngineId::Strata, "strata-q4-lite-0.1.75-windows-x86_64-cuda-cuda13.tar.gz"));
+            assert!(!engine_asset_matches(EngineId::Strata, "strata-q4-lite-0.1.75-windows-x86_64-cuda-cuda12.tar.gz"));
+            assert!(engine_asset_matches(EngineId::Polystrata, "strata-poly-windows-x64-2b4f42c548a8bd87.zip"));
+            assert!(!engine_asset_matches(EngineId::Polystrata, "strata-poly-windows-x64-hip-rdna3-e46c.zip"));
+        }
     }
 }

@@ -504,7 +504,7 @@ mod tests {
         .resolve(Path::new(r"D:\lib\runs\r1"));
         let v: serde_json::Value = serde_json::from_str(&spec.files[0].contents).unwrap();
         assert_eq!(v["cwd"], r"D:\lib\runs\r1");
-        assert_eq!(v["log"], r"D:\lib\runs\r1\strata.log");
+        assert_eq!(v["log"], format!("D:\\lib\\runs\\r1{}strata.log", run_sep()));
     }
 
     #[test]

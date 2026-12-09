@@ -1636,17 +1636,40 @@ mod tests {
         }
     }
 
+    /// The feed fixture, shaped for this platform (on Windows the windows-x86_64 entries, on
+    /// Linux the linux-x86_64 ones — `strata_from` reads this platform's entries).
     fn strata_feed_text() -> String {
-        let pkg = |shape: &str, variant: &str, name: &str, size: u64, sha: &str| serde_json::json!({ "shape": shape, "platform": "windows-x86_64", "variant": variant, "version": "0.1.75.1", "url": format!("releases/download/x/{name}"), "size": size, "sha256": sha });
+        let plat = if crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux { "linux-x86_64" } else { "windows-x86_64" };
+        let ctl_ext = if plat == "linux-x86_64" { "tar.gz" } else { "zip" };
+        let pkg = |shape: &str, variant: &str, name: &str, size: u64, sha: &str| serde_json::json!({ "shape": shape, "platform": plat, "variant": variant, "version": "0.1.75.1", "url": format!("releases/download/x/{name}"), "size": size, "sha256": sha });
         serde_json::json!({
             "shape_engines": { "packages": [
-                pkg("q8_full", "cuda13", "strata-q8-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", 5, &"aa".repeat(32)),
-                pkg("q4_lite", "cuda12", "strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda12.tar.gz", 1_029_183_555, &"ee".repeat(32)),
-                pkg("q4_lite", "cuda13", "strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", 613_451_733, ENGINE_SHA),
+                pkg("q8_full", "cuda13", &format!("strata-q8-0.1.75.1-{plat}-cuda-cuda13.tar.gz"), 5, &"aa".repeat(32)),
+                pkg("q4_lite", "cuda12", &format!("strata-q4-lite-0.1.75.1-{plat}-cuda-cuda12.tar.gz"), 1_029_183_555, &"ee".repeat(32)),
+                pkg("q4_lite", "cuda13", &format!("strata-q4-lite-0.1.75.1-{plat}-cuda-cuda13.tar.gz"), 613_451_733, ENGINE_SHA),
             ] },
-            "control": { "packages": [ { "platform": "windows-x86_64", "version": "0.1.75.2", "url": "releases/download/x/strata-control-0.1.75.2-windows-x86_64.zip", "size": 63_516_583, "sha256": CONTROL_SHA } ] },
+            "control": { "packages": [ { "platform": plat, "version": "0.1.75.2", "url": format!("releases/download/x/strata-control-0.1.75.2-{plat}.{ctl_ext}"), "size": 63_516_583, "sha256": CONTROL_SHA } ] },
         })
         .to_string()
+    }
+
+    fn strata_release_for(tag: &str, engine_sha: &str) -> github::GhRelease {
+        let plat = if crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux { "linux-x86_64" } else { "windows-x86_64" };
+        let ctl_ext = if plat == "linux-x86_64" { "tar.gz" } else { "zip" };
+        let a = |name: &str, size: u64, sha: &str| github::GhAsset { name: name.into(), size, digest: Some(format!("sha256:{sha}")), browser_download_url: format!("https://github.com/Niko1221/Strata/releases/download/{tag}/{name}") };
+        github::GhRelease {
+            tag_name: tag.into(),
+            name: None,
+            html_url: format!("https://github.com/Niko1221/Strata/releases/tag/{tag}"),
+            published_at: None,
+            body: Some("The notes still say engine 0.1.74.".into()),
+            prerelease: false,
+            assets: vec![
+                a(&format!("strata-q4-lite-0.1.75.1-{plat}-cuda-cuda13.tar.gz"), 613_451_733, engine_sha),
+                a(&format!("strata-q4-lite-0.1.75.1-{plat}-cuda-cuda12.tar.gz"), 1_029_183_555, &"ee".repeat(32)),
+                a(&format!("strata-control-0.1.75.2-{plat}.{ctl_ext}"), 63_516_583, CONTROL_SHA),
+            ],
+        }
     }
 
     fn fetched(via: &str) -> github::Fetched {
@@ -1669,56 +1692,66 @@ mod tests {
     #[test]
     fn the_strata_engine_is_the_q4_lite_cuda13_package_of_the_feed_with_the_checksums_of_the_api() {
         let (_t, u) = strata_updater();
-        let t = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap();
+        let t = u.strata_from(&strata_release_for("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap();
         assert_eq!((t.version.as_str(), t.release_tag.as_str()), ("0.1.75.1", "v0.2.28"));
         let names: Vec<&str> = t.files.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", "strata-control-0.1.75.2-windows-x86_64.zip", assets::STRATA_MAKE_PROFILE.name]);
+        let plat = if crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux { "linux" } else { "windows" };
+        assert_eq!(names[0], format!("strata-q4-lite-0.1.75.1-{plat}-x86_64-cuda-cuda13.tar.gz").as_str());
+        assert!(names[1].starts_with(&format!("strata-control-0.1.75.2-{plat}")) && names[2] == assets::STRATA_MAKE_PROFILE.name, "{names:?}");
         assert_eq!(t.files[0].sha256.as_deref(), Some(ENGINE_SHA));
         assert_eq!((t.files[0].trust, t.files[1].trust, t.files[2].trust), (ChecksumTrust::GithubOfficial, ChecksumTrust::GithubOfficial, ChecksumTrust::Pinned));
         assert_eq!(t.checksum_trust(), ChecksumTrust::GithubOfficial);
         assert_eq!(t.download_bytes(), 613_451_733 + 63_516_583, "the pinned tool script is too small to count");
         // a feed read through a mirror is only as good as the mirror
-        let m = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched("https://mirror.example/https://api.github.com"), &strata_feed_text(), Backend::Cuda13).unwrap();
+        let m = u.strata_from(&strata_release_for("v0.2.28", ENGINE_SHA), &fetched("https://mirror.example/https://api.github.com"), &strata_feed_text(), Backend::Cuda13).unwrap();
         assert_eq!(m.checksum_trust(), ChecksumTrust::MirrorOnly);
     }
 
     #[test]
     fn strata_updates_keep_the_installed_backend() {
         let (_t, u) = strata_updater();
-        let release = strata_release("v0.2.28", ENGINE_SHA);
+        let release = strata_release_for("v0.2.28", ENGINE_SHA);
         let meta = fetched(github::DEFAULT_API);
         let t = u.strata_from(&release, &meta, &strata_feed_text(), Backend::Cuda12).unwrap();
         assert_eq!(t.backend, Backend::Cuda12);
         assert!(t.files[0].name.ends_with("-cuda-cuda12.tar.gz"));
 
-        let mut feed: Value = serde_json::from_str(&strata_feed_text()).unwrap();
-        let p = assets::STRATA_ENGINE_SYCL;
-        feed["shape_engines"]["packages"].as_array_mut().unwrap().push(serde_json::json!({
-            "shape": "q4_lite", "platform": "windows-x86_64", "version": "0.1.74", "url": p.url, "size": p.size, "sha256": p.sha256
-        }));
-        let t = u.strata_from(&release, &meta, &feed.to_string(), Backend::Sycl).unwrap();
-        assert_eq!(t.backend, Backend::Sycl);
-        assert_eq!(t.files[0].trust, ChecksumTrust::Pinned);
-        assert_eq!(t.files[0].url, p.url);
+        if crate::platform::HostPlatform::host() != crate::platform::HostPlatform::Linux {
+            let mut feed: Value = serde_json::from_str(&strata_feed_text()).unwrap();
+            let p = assets::STRATA_ENGINE_SYCL;
+            feed["shape_engines"]["packages"].as_array_mut().unwrap().push(serde_json::json!({
+                "shape": "q4_lite", "platform": "windows-x86_64", "version": "0.1.74", "url": p.url, "size": p.size, "sha256": p.sha256
+            }));
+            let t = u.strata_from(&release, &meta, &feed.to_string(), Backend::Sycl).unwrap();
+            assert_eq!(t.backend, Backend::Sycl);
+            assert_eq!(t.files[0].trust, ChecksumTrust::Pinned);
+            assert_eq!(t.files[0].url, p.url);
+        }
     }
 
     #[test]
     fn update_archive_names_match_each_engines_own_backend_list() {
-        use crate::update::asset_matches_backend;
+        use crate::platform::HostPlatform;
+        use crate::update::asset_matches_backend_for;
         for p in assets::POLY_PACKAGES {
-            assert!(asset_matches_backend(EngineId::Polystrata, p.backend, p.asset.name), "{:?}", p.backend);
-            assert!(!asset_matches_backend(EngineId::Strata, p.backend, p.asset.name));
+            assert!(asset_matches_backend_for(EngineId::Polystrata, p.backend, p.asset.name, HostPlatform::Windows), "{:?}", p.backend);
+            assert!(!asset_matches_backend_for(EngineId::Strata, p.backend, p.asset.name, HostPlatform::Windows));
         }
         for p in assets::STRATA_PACKAGES {
-            assert!(asset_matches_backend(EngineId::Strata, p.backend, p.asset.name), "{:?}", p.backend);
-            assert!(!asset_matches_backend(EngineId::Polystrata, p.backend, p.asset.name));
+            assert!(asset_matches_backend_for(EngineId::Strata, p.backend, p.asset.name, HostPlatform::Windows), "{:?}", p.backend);
+            assert!(!asset_matches_backend_for(EngineId::Polystrata, p.backend, p.asset.name, HostPlatform::Windows));
         }
+        // The Linux names answer on Linux and never on Windows.
+        assert!(asset_matches_backend_for(EngineId::Strata, Backend::Cuda13, assets::STRATA_ENGINE_LINUX_CUDA13.name, HostPlatform::Linux));
+        assert!(!asset_matches_backend_for(EngineId::Strata, Backend::Cuda13, assets::STRATA_ENGINE_LINUX_CUDA13.name, HostPlatform::Windows));
+        assert!(asset_matches_backend_for(EngineId::Polystrata, Backend::Cuda13, assets::POLY_ENGINE_LINUX.name, HostPlatform::Linux));
+        assert!(!asset_matches_backend_for(EngineId::Polystrata, Backend::Cuda13, assets::POLY_ENGINE_LINUX.name, HostPlatform::Windows));
     }
 
     #[test]
     fn a_release_that_only_changes_the_app_is_no_engine_update_and_a_newer_package_is() {
         let (_t, u) = strata_updater();
-        let t = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap();
+        let t = u.strata_from(&strata_release_for("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap();
         // the engine package inside the release is 0.1.75.1: the installed 0.1.75.1 has nothing to update, whatever the tag
         assert!(!u.offered_is_newer(&installed(EngineId::Strata, "0.1.75.1"), &t));
         assert!(!u.offered_is_newer(&installed(EngineId::Strata, "0.1.76"), &t));
@@ -1728,11 +1761,11 @@ mod tests {
     #[test]
     fn a_feed_that_disagrees_with_github_about_a_file_offers_nothing() {
         let (_t, u) = strata_updater();
-        let e = u.strata_from(&strata_release("v0.2.28", &"bb".repeat(32)), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap_err();
+        let e = u.strata_from(&strata_release_for("v0.2.28", &"bb".repeat(32)), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap_err();
         assert!(e.to_string().contains("disagree"), "{e}");
         // a feed without the Qwen4 package for this PC
         let no_q4 = strata_feed_text().replace("q4_lite", "q4_other");
-        let e = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &no_q4, Backend::Cuda13).unwrap_err();
+        let e = u.strata_from(&strata_release_for("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &no_q4, Backend::Cuda13).unwrap_err();
         assert!(e.to_string().contains("no Qwen4 engine package"), "{e}");
     }
 
