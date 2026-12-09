@@ -211,6 +211,15 @@ pub struct FoundBuild {
     /// runtime, converter). See [`InstalledBuild::components`].
     #[serde(default)]
     pub components: BTreeMap<String, PathBuf>,
+    /// How the folder was recognised, in one line a person can check: a receipt Plinth verified, or the executable's
+    /// published SHA-256 / `basalt --version` answer (issue #61). A download Plinth checks itself is never recognised by
+    /// this route. Absent in scans from before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognition: Option<String>,
+    /// What `import` still needs that the scan did not find (a Python interpreter, a control folder, a converter), in
+    /// words. Empty when the build can be imported as found. Shown instead of silently hiding a build Plinth cannot use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
 }
 
 /// A build Plinth can install: engine version plus the variant picked for the hardware.

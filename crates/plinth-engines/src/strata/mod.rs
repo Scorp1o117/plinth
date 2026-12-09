@@ -552,6 +552,10 @@ pub(crate) struct EngineFolder {
     pub(crate) version: String,
     pub(crate) commit: Option<String>,
     pub(crate) backend: Backend,
+    /// The executable the folder's own manifest (or layout) names as the engine entrypoint.
+    pub(crate) exe: String,
+    /// How the folder was recognised, in one checkable line (issue #61).
+    pub(crate) recognition: String,
 }
 
 fn component_backend(comp: &Value, build: &Value) -> Option<Backend> {
@@ -593,6 +597,103 @@ pub(crate) fn detect_engine(dir: &Path) -> Option<EngineFolder> {
         version: comp.get("version")?.as_str()?.to_string(),
         commit: build.get("commit").and_then(Value::as_str).map(str::to_string),
         backend: component_backend(&comp, &build)?,
+        exe: "strata-q4-lite.exe".into(),
+        recognition: "strata-q4-lite: engine-component.json receipt (size and SHA-256 of both executables match the folder's own manifest)".into(),
+    })
+}
+
+/// Whether one file of an upstream manifest is present with exactly the size and SHA-256 the manifest lists.
+fn upstream_file_ok(dir: &Path, files: &[Value], name: &str) -> bool {
+    let Some(want) = files.iter().find(|f| f.get("path").and_then(Value::as_str) == Some(name)) else { return false };
+    let Some(size) = want.get("bytes").and_then(Value::as_u64) else { return false };
+    let p = dir.join(name);
+    if std::fs::metadata(&p).map(|m| m.len()).ok() != Some(size) {
+        return false;
+    }
+    plinth_core::hash::sha256_file(&p).map(|(sha, _)| Some(sha.as_str()) == want.get("sha256").and_then(Value::as_str)).unwrap_or(false)
+}
+
+/// Recognises an upstream Strata folder (issue #61): the generic `strata-engine` package (for example 0.1.56), whose
+/// `engine-component.json` is the release's own signed manifest (`schema_version` 2, `id` `strata-engine`) and whose
+/// `entrypoint` is `strata.exe` — the GGUF-route engine Plinth starts. Its files carry their own sizes and SHA-256 in
+/// that manifest, and every one of them is checked here exactly as the q4-lite receipt is checked. The hub route above
+/// ([`detect_engine`]) is unchanged: a build Plinth downloads itself is still held to the pinned package. Plinth never
+/// verifies the manifest's ed25519 signature (it has no key for it), so the record says only what was checked: the
+/// folder's own manifest matches its files.
+///
+/// Upstream has, at times, shipped the same shape without a manifest at all; that route is [`detect_engine_bare`].
+pub(crate) fn detect_engine_upstream(dir: &Path) -> Option<EngineFolder> {
+    let comp: Value = serde_json::from_slice(&std::fs::read(dir.join("engine-component.json")).ok()?).ok()?;
+    if comp.get("schema_version").and_then(Value::as_u64) != Some(2) || comp.get("id").and_then(Value::as_str) != Some("strata-engine") {
+        return None;
+    }
+    let exe = comp.get("entrypoint").and_then(Value::as_str)?.to_string();
+    if exe != "strata.exe" || !dir.join(&exe).is_file() {
+        return None;
+    }
+    let files = comp.get("files")?.as_array()?;
+    if !files.iter().all(|f| f.get("path").and_then(Value::as_str).is_some_and(|p| dir.join(p).is_file())) {
+        return None;
+    }
+    if !files.iter().filter_map(|f| f.get("path").and_then(Value::as_str)).all(|p| upstream_file_ok(dir, files, p)) {
+        return None;
+    }
+    let build: Value = std::fs::read(dir.join("BUILD.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    Some(EngineFolder {
+        version: comp.get("version")?.as_str()?.to_string(),
+        commit: build.get("commit").and_then(Value::as_str).map(str::to_string),
+        backend: component_backend(&comp, &build)?,
+        exe,
+        recognition: "strata-engine (upstream): the folder's own signed engine-component.json lists every file, and each file's size and SHA-256 match it".into(),
+    })
+}
+
+/// Recognises a bare upstream Strata folder with no `engine-component.json` (issue #61): `strata.exe` beside the reader
+/// and the CUDA runtime DLLs its `BUILD.json` was built for. Identity rests on the version `BUILD.json` reports, the
+/// entrypoint the folder's layout names, and the presence of the files that shape needs next to it — nothing is hashed
+/// against a pin, because there is no manifest to hash against. The record says so, so a reader can weigh it.
+///
+/// The backend comes from `BUILD.json` (`cuda` + `cuda` version, or `vision` / `archs`), never guessed from a DLL name:
+/// a folder whose BUILD.json names no recognised backend is not recognised.
+pub(crate) fn detect_engine_bare(dir: &Path) -> Option<EngineFolder> {
+    if !dir.join("strata.exe").is_file() || !dir.join(crate::vision::READER_EXE).is_file() {
+        return None;
+    }
+    let build: Value = serde_json::from_slice(&std::fs::read(dir.join("BUILD.json")).ok()?).ok()?;
+    let version = build.get("version")?.as_str()?.to_string();
+    if version.is_empty() {
+        return None;
+    }
+    // The CUDA runtime this build was compiled for must sit beside the exe, or the engine cannot start.
+    let cuda = build.get("cuda").and_then(Value::as_str).unwrap_or("");
+    let major = cuda.split('.').next().and_then(|s| s.parse::<u32>().ok());
+    match major {
+        Some(12) if dir.join("cudart64_12.dll").is_file() => {}
+        Some(13) if dir.join("cudart64_13.dll").is_file() => {}
+        _ => return None,
+    }
+    let archs: Vec<String> = build.get("archs").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let backend = match (build.get("backend").and_then(Value::as_str), build.get("vision").and_then(Value::as_str)) {
+        (Some("cuda"), _) => match major {
+            Some(12) => Backend::Cuda12,
+            Some(13) => Backend::Cuda13,
+            _ => return None,
+        },
+        (_, Some(v)) if v.starts_with("gpu-cuda") => match v.rsplit("cuda").next().and_then(|s| s.parse::<u32>().ok()).or(major) {
+            Some(12) => Backend::Cuda12,
+            Some(13) => Backend::Cuda13,
+            _ => return None,
+        },
+        (Some("hip"), _) => archs.iter().find_map(|a| Backend::hip_of_gfx(a))?,
+        _ => return None,
+    };
+    let _ = &archs;
+    Some(EngineFolder {
+        commit: build.get("commit").and_then(Value::as_str).map(str::to_string),
+        version,
+        backend,
+        exe: "strata.exe".into(),
+        recognition: "strata-engine (upstream, no manifest): strata.exe sits beside its reader and the CUDA runtime BUILD.json names (version 0.1.56-style layout); no manifest hashes were available to check".into(),
     })
 }
 
@@ -630,33 +731,84 @@ impl EngineAdapter for StrataAdapter {
     fn discover_existing(&self) -> Vec<FoundBuild> {
         let mut out: Vec<FoundBuild> = Vec::new();
         for (root, origin) in &self.scan_dirs {
+            let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
             for exe in engine_build::find_files(root, "strata-q4-lite.exe", 4) {
                 let Some(dir) = exe.parent() else { continue };
+                candidates.push((dir.to_path_buf(), exe));
+            }
+            for exe in engine_build::find_files(root, "strata.exe", 4) {
+                let Some(dir) = exe.parent() else { continue };
+                if candidates.iter().any(|(d, _)| d == dir) {
+                    continue;
+                }
+                candidates.push((dir.to_path_buf(), exe));
+            }
+            for (dir, exe) in candidates {
                 if out.iter().any(|f| f.root == dir) {
                     continue;
                 }
-                let Some(info) = detect_engine(dir) else { continue };
+                let info = detect_engine(&dir).or_else(|| detect_engine_upstream(&dir)).or_else(|| detect_engine_bare(&dir));
+                let Some(info) = info else { continue };
+                let server_exe = exe.clone();
                 let mut components = std::collections::BTreeMap::new();
-                components.insert("gguf_exe".to_string(), dir.join("strata.exe"));
-                if let Some(py) = control::discover_python(root, self.python.as_deref()) {
-                    components.insert("python".into(), py);
+                if info.exe == "strata-q4-lite.exe" {
+                    components.insert("gguf_exe".to_string(), dir.join("strata.exe"));
                 }
-                if let Some(ctl) = control::discover_strata_control(root, self.control.as_deref()) {
+                // An upstream folder carries its control bundle beside the engine or in <scan>/Strata: look in the
+                // engine folder first, then the scan root, before giving up (recorded in `missing`, never silent).
+                let control_root = [dir.clone(), dir.parent().map(Path::to_path_buf).unwrap_or_else(|| root.clone()), root.clone()];
+                let mut ctl_found: Option<PathBuf> = None;
+                for cr in &control_root {
+                    if let Some(ctl) = control::discover_strata_control(cr, self.control.as_deref()) {
+                        ctl_found = Some(ctl);
+                        break;
+                    }
+                }
+                if let Some(ctl) = ctl_found {
                     if let Some(rel) = control::find_release_json(&ctl) {
                         components.insert("release_json".into(), rel);
                     }
                     components.insert("control_dir".into(), ctl);
+                }
+                let py_root = control_root.iter().find(|cr| control::discover_python(cr, self.python.as_deref()).is_some()).cloned().unwrap_or_else(|| root.clone());
+                if let Some(py) = control::discover_python(&py_root, self.python.as_deref()) {
+                    components.insert("python".into(), py);
+                } else if let Some(py) = control::discover_python(root, self.python.as_deref()) {
+                    components.insert("python".into(), py);
+                }
+                // A control bundle Plinth installed itself is a complete fallback: its Python and release.json are
+                // recorded where they live in the library, so the build can be imported even when the person's own
+                // control bundle is elsewhere. (The Python control server the upstream folder names is still preferred
+                // when found above.)
+                if !components.contains_key("python") {
+                    if let Some(sc) = crate::install::strata_control(&self.library) {
+                        components.insert("python".into(), sc.python);
+                    }
+                }
+                if !components.contains_key("control_dir") {
+                    if let Some(sc) = crate::install::strata_control(&self.library) {
+                        components.insert("control_dir".into(), sc.dir.clone());
+                        components.entry("release_json".to_string()).or_insert(sc.release_json);
+                    }
+                }
+                let mut missing: Vec<String> = Vec::new();
+                for (k, what) in [("python", "Python interpreter (--python)"), ("control_dir", "control server folder (--control, the Strata terminal folder with serve/server.py)"), ("release_json", "release.json of the control folder (docs/data/release.json or BUNDLE.json)")] {
+                    if !components.contains_key(k) {
+                        missing.push(what.to_string());
+                    }
                 }
                 out.push(FoundBuild {
                     engine: EngineId::Strata,
                     version: info.version,
                     backend: info.backend,
                     root: dir.to_path_buf(),
-                    server_exe: exe.clone(),
+                    server_exe,
                     commit: info.commit,
                     origin: origin.clone(),
-                    size_bytes: engine_build::tree_size(dir),
+                    size_bytes: engine_build::tree_size(&dir),
                     components,
+                    recognition: Some(info.recognition),
+                    missing,
                 });
             }
         }
@@ -698,11 +850,12 @@ impl EngineAdapter for StrataAdapter {
                 )));
             }
         }
+        let exe_name = found.server_exe.file_name().and_then(|n| n.to_str()).unwrap_or("strata-q4-lite.exe").to_string();
         let meta = BuildMeta {
             build: BuildRef { engine: EngineId::Strata, version: found.version.clone(), backend: found.backend },
             commit: found.commit.clone(),
-            server_exe_rel: PathBuf::from("strata-q4-lite.exe"),
-            linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
+            server_exe_rel: PathBuf::from(&exe_name),
+            linked_components: if exe_name == "strata-q4-lite.exe" { vec![("gguf_exe".into(), PathBuf::from("strata.exe"))] } else { Vec::new() },
             external_components: ["python", "control_dir", "release_json"].iter().map(|k| (k.to_string(), found.components[*k].clone())).collect(),
             library_components: vec![],
             imported_from: found.root.clone(),
@@ -973,7 +1126,13 @@ impl EngineAdapter for StrataAdapter {
                 mtp_flag: false,
             }
         } else {
-            let gguf_exe = prepared.build.components.get("gguf_exe").cloned().unwrap_or_else(|| prepared.build.bin_dir.join("strata.exe"));
+            // An upstream `strata-engine` build has no q4-lite exe: `strata.exe` is both the recorded server exe and the
+            // GGUF-route engine (issue #61). The component is preferred when present so an imported q4-lite build keeps
+            // its recorded shape.
+            let gguf_exe = prepared.build.components.get("gguf_exe").cloned().unwrap_or_else(|| {
+                let named = prepared.build.bin_dir.join("strata.exe");
+                if named.is_file() { named } else { prepared.build.server_exe.clone() }
+            });
             // the reader's `model` is the trunk the engine reads as its text model, as Strata's setup writes it; the section itself is
             // dropped when either of its files is gone (see `VisionSection::of_prepared`)
             let section = control::VisionSection::of_prepared(prepared, prepared.artifacts["trunk"].clone());
@@ -1146,6 +1305,106 @@ mod tests {
         assert!(a.recommend_build(&HardwareFacts::default()).is_none());
         assert!(a.installed().is_empty());
         assert!(a.discover_existing().is_empty());
+    }
+
+    /// Writes `name` with `bytes` under `dir` and returns its (size, sha256) for a fixture manifest.
+    fn fixture_file(dir: &Path, name: &str, bytes: &[u8]) -> (u64, String) {
+        std::fs::write(dir.join(name), bytes).unwrap();
+        (bytes.len() as u64, plinth_core::hash::sha256_bytes(bytes))
+    }
+
+    fn upstream_manifest(files: &[(&str, u64, &str)]) -> String {
+        let entries: Vec<String> = files.iter().map(|(p, size, sha)| format!(r#"{{"path":"{p}","sha256":"{sha}","bytes":{size}}}"#)).collect();
+        format!(r#"{{"schema_version":2,"id":"strata-engine","name":"strata-engine","version":"0.1.56","platform":"windows-x86_64","backend":"cuda","archs":["sm_60","sm_75","sm_89"],"entrypoint":"strata.exe","variant":"cuda12","files":[{}],"signature":{{"alg":"ed25519","key_id":"5d1bc23abbeffd0d","value":"AAAA"}}}}"#, entries.join(","))
+    }
+
+    /// A fixture upstream package (0.1.56 shape): strata.exe + BUILD.json + signature-less files the manifest lists.
+    fn upstream_folder(scan: &Path) -> PathBuf {
+        let dir = scan.join("strata-engine-0.1.56");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (s1, h1) = fixture_file(&dir, "strata.exe", b"strata-exe-0.1.56");
+        let (s2, h2) = fixture_file(&dir, "strata-vision.exe", b"vision");
+        let (s3, h3) = fixture_file(&dir, "strata_kq.dll", b"kq");
+        let build = br#"{"version":"0.1.56","commit":"06698c674673","archs":[60,75,89],"cuda":"12.9","vision":"gpu-cuda12"}"#;
+        let (s4, h4) = fixture_file(&dir, "BUILD.json", build);
+        std::fs::write(dir.join("engine-component.json"), upstream_manifest(&[("strata.exe", s1, &h1), ("BUILD.json", s4, &h4), ("strata-vision.exe", s2, &h2), ("strata_kq.dll", s3, &h3)])).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_upstream_strata_engine_folder_is_found_and_importable() {
+        let t = tempfile::tempdir().unwrap();
+        let scan = t.path().join("scan");
+        std::fs::create_dir_all(&scan).unwrap();
+        let dir = upstream_folder(&scan);
+        // its control bundle beside it: terminal/ with serve/server.py + tools, docs/data/release.json, and a venv python
+        let ctl = scan.join("Strata").join("terminal");
+        std::fs::create_dir_all(ctl.join("serve")).unwrap();
+        std::fs::create_dir_all(ctl.join("tools")).unwrap();
+        std::fs::write(ctl.join("serve/server.py"), b"x").unwrap();
+        std::fs::write(ctl.join("tools/strata_tokenizer.py"), b"x").unwrap();
+        let rel_dir = scan.join("Strata").join("docs").join("data");
+        std::fs::create_dir_all(&rel_dir).unwrap();
+        std::fs::write(rel_dir.join("release.json"), br#"{"product_version":"0.1.56","control_version":"0.1.56"}"#).unwrap();
+        let py = scan.join("venv").join("Scripts").join("python.exe");
+        std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+        std::fs::write(&py, b"py").unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let a = StrataAdapter::new(lib.clone()).with_scan_dir(&scan, "a folder you added");
+        let found = a.discover_existing();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let f = &found[0];
+        assert_eq!(f.version, "0.1.56");
+        assert_eq!(f.backend, Backend::Cuda12);
+        assert_eq!(f.root, dir);
+        assert!(f.server_exe.ends_with("strata.exe"));
+        assert!(f.recognition.as_deref().is_some_and(|r| r.contains("strata-engine (upstream)")), "{:?}", f.recognition);
+        assert!(f.missing.is_empty(), "{:?}", f.missing);
+        assert!(f.components.contains_key("control_dir") && f.components.contains_key("python"));
+        // the hub receipt check still refuses it (this folder is not a q4-lite package) ...
+        assert!(detect_engine(&dir).is_none());
+        // ... and the upstream detector accepts it by its own manifest
+        let info = detect_engine_upstream(&dir).unwrap();
+        assert_eq!((info.version.as_str(), info.backend), ("0.1.56", Backend::Cuda12));
+        // import records strata.exe as the server exe, with no gguf component
+        let b = a.import(f, &crate::adapter::NoProgress).unwrap();
+        assert!(b.server_exe.ends_with("strata.exe"));
+        assert!(!b.components.contains_key("gguf_exe"));
+        assert_eq!(b.build.version, "0.1.56");
+    }
+
+    #[test]
+    fn a_tampered_upstream_manifest_file_is_not_recognised() {
+        let t = tempfile::tempdir().unwrap();
+        let scan = t.path().join("scan");
+        std::fs::create_dir_all(&scan).unwrap();
+        let dir = upstream_folder(&scan);
+        std::fs::write(dir.join("strata.exe"), b"tampered").unwrap();
+        assert!(detect_engine_upstream(&dir).is_none());
+        let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&scan, "a folder you added");
+        assert!(a.discover_existing().is_empty());
+    }
+
+    #[test]
+    fn a_bare_upstream_folder_without_a_manifest_is_found_and_says_what_is_missing() {
+        let t = tempfile::tempdir().unwrap();
+        let scan = t.path().join("scan");
+        let dir = scan.join("engine");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("strata.exe"), b"exe").unwrap();
+        std::fs::write(dir.join(crate::vision::READER_EXE), b"reader").unwrap();
+        std::fs::write(dir.join("cudart64_12.dll"), b"dll").unwrap();
+        std::fs::write(dir.join("BUILD.json"), br#"{"version":"0.1.56","cuda":"12.9","vision":"gpu-cuda12","archs":[60,75,89]}"#).unwrap();
+        let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&scan, "a folder you added");
+        let found = a.discover_existing();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let f = &found[0];
+        assert_eq!((f.version.as_str(), f.backend), ("0.1.56", Backend::Cuda12));
+        assert!(f.recognition.as_deref().is_some_and(|r| r.contains("no manifest")), "{:?}", f.recognition);
+        // no control bundle in the fixture: the build is listed with the parts import still needs, not hidden
+        assert!(!f.missing.is_empty() && f.missing.iter().any(|m| m.contains("control")));
+        let e = a.import(f, &crate::adapter::NoProgress).unwrap_err().to_string();
+        assert!(e.contains("was found, but not its"), "{e}");
     }
 
     // ---- pictures: the reader in the run config, the bare --vision, and what the plan says -----------------------------
