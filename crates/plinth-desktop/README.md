@@ -39,6 +39,7 @@ The UI is embedded at build time: rebuild after editing `ui/`.
 | --- | --- |
 | Runtime settings (library roots, active library, endpoints, proxy, token, gateway port, conversion memory ceilings, engine ready timeout) | `<data dir>\settings.json`, owned by `plinth-runtime` |
 | Desktop-only preferences (theme, tutorial progress, current model, saved parameter sets) | `<data dir>\desktop-ui.json` |
+| The window size the person left, to come back at | `<data dir>\desktop-window.json` |
 | Refreshed model catalog | `<data dir>\catalog.json` (the committed `plinth-hub/data/catalog.json` is compiled in for offline starters) |
 | Models, engines, downloads, store | the active library (`Library` layout of `plinth-runtime`) |
 
@@ -49,6 +50,28 @@ throw-away folder. `PLINTH_ENGINE_SCAN` (folders separated by `;`) lists places 
 lives; the engine step hardlinks a matching build from there (read-only) instead of downloading one.
 
 The scripts in `tools/` keep scratch output, test libraries and prepared engine or model folders under one work folder, `PLINTH_WORK` (default: the folder that holds this checkout; see `tools/workdir.mjs`). Output goes to `<work>/tmp` unless `PLINTH_PROOF_DIR` says otherwise.
+
+### Window size
+
+Sizes in `tauri.conf.json` are logical (CSS) pixels, and Windows display scaling multiplies them, so a fixed `1280x800`
+window with a `1024x700` minimum is both larger than the desktop on a 1080p screen at 150% and unable to be dragged small
+enough at 200% (issue #27). The sizes in the config are therefore only a conservative fallback for the case where the
+platform names no monitor; the real ones come from the monitor's work area, in `setup`, before the window is shown:
+
+- **First start**: 90% of the work area (minus the title bar and frame), clamped to 720x400 (the smallest layout that fits a
+  1366x768 laptop at 150%, whose work area is 910x464) and to 1600x1000. It is centred in the work area, or maximized if that
+  is how it was left.
+- **Minimum**: 720x400, or the whole usable work area when the screen is smaller than that, so the window can always be
+  dragged to see the bottom of a dialog. Set with `set_min_size` at every start, so a scaling change never leaves a minimum
+  taller than the screen.
+- **Remembered**: the inner size the person left, in `<data dir>\desktop-window.json`, clamped on the next start to the work
+  area in front of it and to the minimum. A new scaling or a smaller screen shrinks it instead of putting it off the screen. A
+  maximized window remembers the flag and the size it had unmaximized, never the work area it reports while maximized.
+
+The rules are in `src/window_fit.rs` (no display, unit-tested: 1080p at 150%/200%, 1366x768 at 150%, 4K at 100%, a work area
+smaller than the minimum, a remembered size from a bigger screen); `src/real/window.rs` reads the monitor and writes the file.
+`tools/proof-window.mjs` runs the real app and checks the same promises against the monitor it starts on, at whatever
+scaling the PC has: run it on a 150% and a 200% screen for the real check.
 
 ## Routes and tabs
 
@@ -162,6 +185,7 @@ cargo test --workspace
 | `check-routes.mjs` | mock | The seven rail entries, every old address (#/tuning, #/assets, #/logs, #/feedback) landing on its tab with the right rail entry, title and selected tab, Back after a redirect, tab clicks and focus, the in-app links to 已下载 and 日志, and a scan for text that points at a removed page. Prints PASS or FAIL per check, exits 1 on any failure. |
 | `shoot-layout.mjs` | mock | Every screen in light and dark at 1280x800 (one shot per screenful), the rail at 1280x720, 1280x800 and 1600x900, and an audit that lists every row of cards whose bottoms do not line up. Output in `screenshots/layout/`. |
 | `shoot-monitor-layout.mjs` | real | The same audit and shots for the monitor (live and history) and the workspace with Qwen3-0.6B running. Refuses below 8 GB free RAM or while cargo runs. |
+| `proof-window.mjs` | real | The window against the monitor it starts on (issue #27): the first size is the 90% share of the work area inside the minimum and the maximum, a restart comes back at the remembered size, a remembered size from a bigger screen (4000x3000) comes back as the largest that fits, one under the minimum comes back at the minimum, and maximized is remembered as a flag without overwriting the size to come back at. 12 checks, one app start per case, throw-away data dir. Needs a debug build with `--features custom-protocol`; run it again on a 150% and a 200% screen for the real check. |
 | `proof-misc.mjs` | real | Earlier-Plinth notice and by-reference import (fixture folder, files stay byte-identical), cache cleanup with confirm, start with Windows (test Run key), tray, notification, proxy settings. |
 | `walk.mjs`, `tour.mjs`, `gateway-check.mjs`, `kbd-check.mjs` | mock | Build with `--features "custom-protocol mock-backend"` first. |
 | `make-tray.mjs` | - | Regenerates the two tray PNGs from the tokens. |

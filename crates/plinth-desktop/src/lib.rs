@@ -8,6 +8,7 @@
 pub mod app_id;
 pub mod i18n;
 pub mod release;
+pub mod window_fit;
 
 #[cfg(feature = "mock-backend")]
 mod catalog;

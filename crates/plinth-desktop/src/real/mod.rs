@@ -30,6 +30,7 @@ mod settings;
 mod state;
 mod updater;
 mod urlcheck;
+mod window;
 
 use state::{App, Slot};
 use std::{
@@ -134,6 +135,10 @@ fn secrets_log_lines(r: &plinth_runtime::settings::SecretsReport) -> Vec<(&'stat
 /// Quit: stop the engine and close the gateway, then exit. Used by the tray menu and by the quit_app command.
 pub fn quit(st: &Arc<App>, h: &tauri::AppHandle) {
     st.quitting.store(true, std::sync::atomic::Ordering::SeqCst);
+    // A quit from the tray or from the quit_app command never closes the window, so remember its size here too.
+    if let Some(w) = h.get_webview_window("main") {
+        window::remember_webview(&w, st);
+    }
     let (st, h) = (st.clone(), h.clone());
     tauri::async_runtime::spawn(async move {
         engine::shutdown(&st, &h).await;
@@ -237,6 +242,8 @@ pub fn run() {
         .on_window_event(move |w, ev| {
             if let WindowEvent::CloseRequested { api, .. } = ev {
                 api.prevent_close();
+                // The size the person leaves is the one the next start comes back at, before the window can be hidden.
+                window::remember(w, &window_state);
                 if lifecycle::close_to_tray(&window_state) {
                     let _ = w.hide();
                 } else {
@@ -248,6 +255,11 @@ pub fn run() {
             let quit_state = setup_state.clone();
             settings::apply_language_at_start(&setup_state);
             crate::build_tray(app, move |h| quit(&quit_state, h))?;
+            // The first size and the minimum come from this monitor's work area (issue #27), before the window is shown: a
+            // 1280x800 window is taller than a 1080p desktop at 150%, and its 1024x700 minimum could not be dragged down.
+            if let Some(w) = app.get_webview_window("main") {
+                window::apply_at_start(&w, &setup_state);
+            }
             // The window starts hidden (tauri.conf.json); a start by Windows at sign-in stays in the tray.
             if !lifecycle::is_autostart_launch() {
                 if let Some(w) = app.get_webview_window("main") {
