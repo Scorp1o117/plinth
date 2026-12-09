@@ -44,6 +44,8 @@ export const api = {
   library: () => call('library_list'),
   importFolder: (path, confirm = false, only = []) => call('library_import_folder', { path, confirm, only }),
   pickFolder: () => call('pick_folder'),
+  pickPleFile: () => call('pick_ple_file'),
+  setModelSettings: (model, settings) => call('model_settings_set', { model, ...settings }),
   removePlan: (id, delete_source = false) => call('library_remove_plan', { id, delete_source }),
   removeModel: (id, delete_source = false, sources = []) => call('library_remove', { id, delete_source, sources }),
   downloadStart: (repo, file, engine, library_root, confirm = false) => call('download_start', { repo, file, engine, library_root, confirm }),

@@ -337,8 +337,11 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
     let mut exact = false;
     // the identity of the model's files, whether or not an engine is installed: the approval is of the files, not of a build
     let inputs = identity_now(&lib, &model)?;
+    // The PLE table the person chose for this model (issue #62), when Strata's GGUF route would read one:
+    // the plan, the conversion and the start all use it, validated before anything is planned.
+    let ple_opts = ple_options(&lib, root, model_path, a.side_inputs());
     if !installed.is_empty() {
-        let plan: PrepPlan = a.plan_for_hardware(&model, &LaunchOptions::default(), facts).map_err(|e| errors::from_engines(&e))?;
+        let plan: PrepPlan = a.plan_for_hardware(&model, &ple_opts, facts).map_err(|e| errors::from_engines(&e))?;
         steps = plan.steps.iter().map(|s| json!(s)).collect();
         warnings.extend(plan.warnings.iter().filter(|w| !sup.warnings.contains(w)).map(|w| json!(w)));
         exact = plan.derived.as_ref().is_none_or(|d| d.state == "ready" || d.write_exact);
@@ -676,6 +679,23 @@ async fn held(root: &Path, model_path: &Path, approved: &plinth_engines::types::
 /// shows them) and holds them to the identity the user approved; then carries the plan out **when there is work to do** — the derived
 /// folder's state and its steps ([`plinth_engines::types::DerivedPlan::work_left`]), never the byte count: a Basalt pack checked under an
 /// older rule keeps its body, needs 0 new bytes and still has its checks run again. Returns whether `prepare` ran.
+/// The launch options a plan for `model_path` is made with: the PLE table file the person chose for
+/// this model (issue #62), when the engine reads one. Looked up by the model's id below the library;
+/// a model outside the library has no saved choice. An unreadable or invalid choice is left to the
+/// plan/start refusal, which names it — the plan is never made with a different file silently.
+fn ple_options(lib: &EngLibrary, root: &Path, model_path: &Path, side: plinth_engines::adapter::SideInputs) -> LaunchOptions {
+    let mut opts = LaunchOptions::default();
+    if !side.ple {
+        return opts;
+    }
+    let Some((_, _, id)) = super::hub::split_model_path(root, model_path) else { return opts };
+    let Ok(meta) = plinth_engines::modelmeta::ModelStore::new(lib).get(&id) else { return opts };
+    if let Ok(Some(p)) = plinth_engines::modelmeta::resolve_ple(lib, &meta, None, side) {
+        opts.ple_gguf = Some(p);
+    }
+    opts
+}
+
 pub(crate) fn prepare_step(
     app: &Arc<App>,
     root: &Path,
@@ -688,7 +708,7 @@ pub(crate) fn prepare_step(
 ) -> Result<bool, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let model = model_files(model_path).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-    let plan = a.plan_for_hardware(&model, &LaunchOptions::default(), facts)?;
+    let plan = a.plan_for_hardware(&model, &ple_options(&EngLibrary::new(root), root, model_path, a.side_inputs()), facts)?;
     // The files must be the ones the user approved, by content. A file Plinth holds no digest for (it changed since it was read) is
     // read once (the sink shows the file and its size), and its digest is then compared with the approved one. The plan is not used
     // before that.
