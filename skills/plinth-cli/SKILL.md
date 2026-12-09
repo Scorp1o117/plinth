@@ -26,7 +26,8 @@ alone does not close the app and says so. With no `--library` and no `PLINTH_LIB
 - On failure stdout is empty and the last stderr line is `{"schema":1,"error":{"code","params","message"}}`.
 - Exit codes: 0 ok, 1 error, 2 a check said no (does not fit, stale, a guard refuses), 3 missing, 4 busy,
   5 cancelled, 6 engine update failed, 64 usage error.
-- Nothing reads stdin or asks a question. Start `run` and `serve` in the background; end them with `plinth stop`.
+- Nothing reads stdin, except the one confirmation of `plinth library remove` (give `--yes`; without a terminal it refuses).
+  Start `run` and `serve` in the background; end them with `plinth stop`.
 - Before any big write, run the same command with `--dry-run` and read `guards.ok` and `would_write_bytes`.
   Never set or raise `PLINTH_MAX_NEW_BYTES` to get past a refusal. Only `plinth engine prepare` converts; do not run it unasked.
 

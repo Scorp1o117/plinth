@@ -4,8 +4,9 @@
 contract: what every command prints, how it fails, what it may write, and which guards it keeps.
 
 - **No MCP server.** The CLI is the interface; the gateway it starts speaks the OpenAI and Anthropic HTTP APIs.
-- **No command reads stdin.** Nothing asks a question. A command that would need confirmation is a flag instead
-  (none needs one today; the guarded commands have `--dry-run`, and the big writes refuse by themselves).
+- **One command reads stdin, and only to confirm.** `plinth library remove` asks `[y/N]` on a terminal unless `--yes`
+  is given; with no terminal it refuses (exit 2) instead of prompting. Every other command never reads stdin: a command
+  that would need confirmation has a flag instead (the guarded commands have `--dry-run`).
 - **Output is English.** Text mode is for people and has not changed. Use `--json` (or `PLINTH_JSON=1`) for machines.
 
 Short version for an agent: [`skills/plinth-cli/SKILL.md`](../skills/plinth-cli/SKILL.md).
@@ -68,7 +69,7 @@ While the app's gateway is up on that port, `plinth run` and `plinth serve` cann
 |---:|---|
 | 0 | done |
 | 1 | error: the command failed; with `--json` the reason is on stderr |
-| 2 | a check ran and said no: stale stamp, corrupt blob or hash mismatch, model does not fit, `--dry-run` guard refuses, a size/budget guard refuses, `engine adopt` could not confirm the files |
+| 2 | a check ran and said no: stale stamp, corrupt blob or hash mismatch, model does not fit, `--dry-run` guard refuses, a size/budget guard refuses, `engine adopt` could not confirm the files, a removal without `--yes` where nothing can answer |
 | 3 | missing: no stamp, no such model, file, blob or repository, no build, nothing answers at that address |
 | 4 | refused because an engine or model is running or loading |
 | 5 | cancelled (Ctrl+C or `--cancel-after`) before the work finished |
@@ -154,6 +155,7 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `bench results` (before) | `{results:[...]}` | nothing | no | |
 | `metrics live` (before) | one sample per line | nothing | until Ctrl+C or `--count N` | |
 | `metrics history` (before) | `{kind,rows:[...]}` | nothing | no | exit 3 if there is no history |
+| `library remove ID [--delete-source] [--yes]` | the plan (what goes, what stays, the space), then the outcome | the model folder (manifest, sidecar and the links Plinth made) and the store blobs no manifest references; with `--delete-source`, the manifest's own source files go to the Windows Recycle Bin | the plan is cheap; deleting is a few renames | `ID` is `<owner>/<repo>@<revision>` as the library lists it, `<owner>/<repo>/<revision>`, or a file id from that folder. A model that is loading or running is refused (exit 4, stop it first). Without `--yes` it asks on a terminal and refuses elsewhere (exit 2). `--delete-source` is off by default, lists the exact files and their total, and moves them to the Recycle Bin one at a time: a file the bin cannot take stops the removal and is named (`lib_recycle_failed`), and nothing is ever deleted for good. Only the sources the manifest records are touched, never the rest of the folder and never a file another model imports; blobs another manifest references stay. The app's saved current model and tutorial choice are cleared when they name it (`cleared` lists them) |
 | `download REPO FILE` | `{...}` events on stderr, result on stdout | **downloads** the file (size of the model) into the library store | yes | `--dry-run` asks the size and checks the guards, writes nothing |
 | `library import FOLDER [--all] [--only NAME ...]` | the scan (one entry per model the folder holds) and, with a choice, the import reports | hardlinks into the library | big folders | never copies, never modifies the folder. A folder that holds weights itself is one model, as before. A parent folder that holds several models is listed first (name, file count, size, format): import every one with `--all`, or pick with `--only <name>` (the candidate id `local/<folder>`, its folder name or its path below FOLDER; repeatable). With no flag and several models it lists them and imports nothing (exit 0); `--all` together with `--only` is a usage error (64), and so is a name that matches no candidate. A folder with more than 20,000 files is refused with `import_too_big` (exit 1) instead of being walked |
 | `quickstart REPO` | events (below) | downloads at most `--max-gb` (default 2) and a run folder | minutes | `--dry-run` probes and checks the guards |

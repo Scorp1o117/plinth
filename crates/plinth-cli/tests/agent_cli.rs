@@ -1,5 +1,6 @@
 //! What an agent or a script relies on: every command prints one JSON object with `"schema": 1` under
-//! `--json`, a failure is one JSON object on stderr, the exit codes follow one table, and nothing reads stdin.
+//! `--json`, a failure is one JSON object on stderr, the exit codes follow one table, and the only command that reads
+//! stdin is `library remove`, which asks one yes/no question and refuses without a terminal.
 //!
 //! Every test uses a private library folder under `target/tmp` (on the same drive as the repository) and
 //! never starts a model, downloads or converts anything.
@@ -108,6 +109,53 @@ fn hash_prints_files_with_size_and_sha256() {
     has_keys(f, &["path", "bytes", "sha256", "seconds"]);
     assert_eq!(f["bytes"], 5);
     assert_eq!(f["sha256"], "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+}
+
+/// `library remove`: without `--yes` and no terminal it shows the plan and refuses (exit 2); with `--yes` it removes
+/// Plinth's record and leaves the user's folder alone. A model that is not there is exit 3.
+#[test]
+fn library_remove_needs_yes_and_then_removes_only_plinths_record() {
+    let d = scratch("remove");
+    let src = d.join("models").join("Remove-Q4_K_M");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("Remove-Q4_K_M.gguf"), vec![0u8; 128]).unwrap();
+    let lib = d.join("lib");
+    let o = with_lib(&lib, &["library", "import", s(&src)]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+
+    // no --yes and nothing can answer: the plan is the one object on stdout, the refusal is exit 2, nothing is removed
+    let o = with_lib(&lib, &["library", "remove", "local/Remove-Q4_K_M@imported"]);
+    assert_eq!(o.code, 2, "{}{}", o.stdout, o.stderr);
+    let v = o.json();
+    has_keys(&v, &["schema", "id", "manifest_id", "library_files", "sources", "frees_now_bytes", "frees_after_empty_bytes", "blocked"]);
+    assert_eq!(v["id"], "local/Remove-Q4_K_M@imported", "{v}");
+    assert!(v["blocked"].is_null(), "{v}");
+    assert_eq!(v["sources"].as_array().map(Vec::len), Some(1), "{v}");
+    assert!(lib.join("models/local/Remove-Q4_K_M/imported/plinth.manifest.json").is_file(), "nothing was removed");
+
+    let o = with_lib(&lib, &["library", "remove", "local/nope@imported", "--yes"]);
+    assert_eq!(o.code, 3, "{}", o.stderr);
+    assert_eq!(o.error()["error"]["code"], "model_not_found");
+
+    // with --yes: Plinth's record goes, the user's file stays, and the app's saved current model is cleared
+    let profile = d.join("profile");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("desktop-ui.json"),
+        serde_json::json!({ "theme": "dark", "current_model": { "repo": "local/Remove-Q4_K_M", "file": "Remove-Q4_K_M.gguf" } }).to_string(),
+    )
+    .unwrap();
+    let o = finish(command(&["library", "remove", "local/Remove-Q4_K_M@imported", "--yes", "--json"]).env("PLINTH_LIBRARY", &lib).env("PLINTH_DATA_DIR", &profile));
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    assert_eq!(v["removed"], true, "{v}");
+    assert_eq!(v["recycled"].as_array().map(Vec::len), Some(0), "no source deletion was asked for: {v}");
+    assert_eq!(v["cleared"], serde_json::json!(["current_model"]), "{v}");
+    assert!(!lib.join("models/local/Remove-Q4_K_M").exists(), "the model folder is gone");
+    assert!(src.join("Remove-Q4_K_M.gguf").is_file(), "the user's file is untouched");
+    let ui: Value = serde_json::from_slice(&std::fs::read(profile.join("desktop-ui.json")).unwrap()).unwrap();
+    assert!(ui.get("current_model").is_none(), "{ui}");
+    assert_eq!(ui["theme"], "dark", "{ui}");
 }
 
 #[test]
@@ -997,13 +1045,25 @@ fn no_command_waits_for_stdin() {
 }
 
 #[test]
-fn the_sources_never_read_stdin() {
+fn only_the_removal_confirmation_reads_a_line() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut confirmations = 0;
     for e in std::fs::read_dir(&src).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
         let text = std::fs::read_to_string(e.path()).unwrap();
         for (n, l) in text.lines().enumerate() {
             let code = l.split("//").next().unwrap();
+            // asking whether there is a terminal does not read anything
+            if code.contains("stdin().is_terminal()") {
+                continue;
+            }
+            // the one question: `library remove` without --yes, which refuses when there is no terminal
+            if name == "runtime_cmds.rs" && code.contains("stdin().read_line") {
+                confirmations += 1;
+                continue;
+            }
             assert!(!code.contains("stdin()") && !code.contains("read_line"), "{}:{} reads stdin: {l}", e.path().display(), n + 1);
         }
     }
+    assert_eq!(confirmations, 1, "only the removal confirmation reads a line, and only once");
 }

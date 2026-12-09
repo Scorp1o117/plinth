@@ -164,6 +164,40 @@ pub fn library_import_folder(m: M<'_>, req: ImportReq) -> R<Value> {
     }))
 }
 
+#[derive(Deserialize)]
+pub struct RemoveReq {
+    id: String,
+    #[serde(default)]
+    delete_source: bool,
+}
+
+/// The demo backend's removal plan: the entry, with no sources outside the library (issue #39).
+#[tauri::command]
+pub fn library_remove_plan(m: M<'_>, req: RemoveReq) -> R<Value> {
+    let g = m.inner.lock().unwrap();
+    let l = g.library.iter().find(|x| x.id == req.id).ok_or_else(|| err(Code::LibNotInLibrary, &[("repo", json!(req.id))]))?;
+    let bytes = (l.size_gb * 1e9) as u64;
+    Ok(json!({
+        "id": format!("{}@main", l.repo), "manifest_id": l.repo, "model_dir": l.path,
+        "library_files": l.files.iter().map(|f| json!({ "path": format!("{}\\{}", l.path, f.name), "size": (f.size_gb * 1e9) as u64, "link_count": 1 })).collect::<Vec<_>>(),
+        "library_bytes": bytes, "blobs": [], "blob_bytes": 0,
+        "source_folder": Value::Null, "sources": [], "source_bytes": 0, "shared_sources": [],
+        "frees_now_bytes": bytes, "frees_after_empty_bytes": bytes, "blocked": Value::Null,
+    }))
+}
+
+/// The demo backend's removal: the entry leaves the list.
+#[tauri::command]
+pub fn library_remove(m: M<'_>, req: RemoveReq) -> R<Value> {
+    let mut g = m.inner.lock().unwrap();
+    let before = g.library.len();
+    g.library.retain(|x| x.id != req.id);
+    if g.library.len() == before {
+        return Err(err(Code::LibNotInLibrary, &[("repo", json!(req.id))]));
+    }
+    Ok(json!({ "removed": true, "recycled": [], "frees_now_bytes": 0, "cleared": [] }))
+}
+
 #[tauri::command]
 pub async fn pick_folder(app: AppHandle) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;

@@ -15,6 +15,7 @@ pub mod library;
 pub mod local_peer;
 pub mod local_token;
 pub mod progress;
+pub mod recycle;
 pub mod secrets;
 pub mod settings;
 pub(crate) mod util;
@@ -28,3 +29,4 @@ pub use library::{scan_import, ImportCandidate, ImportPlacement, ImportReport, I
 pub use progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
 pub use settings::{EngineLimits, Settings, SettingsStore};
 pub use util::link_count;
+pub use library::{RemovalFile, RemovalOutcome, RemovalPlan};

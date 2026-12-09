@@ -70,6 +70,25 @@ pub enum LibraryCommand {
         #[arg(long, env = "PLINTH_LIBRARY")]
         library: Option<PathBuf>,
     },
+    /// Remove a model from the library: its manifest and the links Plinth made for it (the user's own files stay).
+    ///
+    /// A model that is loading or running is refused: stop it first. Without --yes this asks for a confirmation in a
+    /// terminal and refuses anywhere else, so a script must pass --yes.
+    Remove {
+        /// The model: `<owner>/<repo>@<revision>` as the library lists it, `<owner>/<repo>/<revision>` or a file id
+        /// from that folder.
+        id: String,
+        /// Also send the files the model was imported from to the Recycle Bin (an import from another disk keeps its
+        /// files there). The folder's other files are never touched, and nothing is deleted for good.
+        #[arg(long)]
+        delete_source: bool,
+        /// Remove without asking. Required when no terminal can answer.
+        #[arg(long)]
+        yes: bool,
+        /// Library root. Also read from PLINTH_LIBRARY; default: the library the Plinth app uses.
+        #[arg(long, env = "PLINTH_LIBRARY")]
+        library: Option<PathBuf>,
+    },
 }
 
 pub fn hw() -> CliResult {
@@ -321,6 +340,87 @@ pub fn library(cmd: LibraryCommand) -> CliResult {
             };
             import_candidates(&lib, &folder, &scan, &keys)
         }
+        LibraryCommand::Remove { id, delete_source, yes, library } => {
+            let library = crate::defaults::library(&library)?;
+            let lib = Library::open(&library)?;
+            let plan = lib.model_removal(&id, delete_source)?;
+            // A removal that stops here still prints its plan: the only object on stdout.
+            if plan.blocked.is_some() {
+                if out::json() {
+                    out::print_json(serde_json::to_value(&plan)?)?;
+                } else {
+                    print_removal_plan(&plan, delete_source);
+                }
+                let c = plan.blocked.clone().expect("blocked");
+                return Err(Box::new(out::CliError::new(c, format!("{} is in use: stop the model first, then remove it", plan.model_dir.display()))));
+            }
+            if !yes {
+                use std::io::IsTerminal;
+                if !std::io::stdin().is_terminal() {
+                    if out::json() {
+                        out::print_json(serde_json::to_value(&plan)?)?;
+                    } else {
+                        print_removal_plan(&plan, delete_source);
+                    }
+                    return Err(out::check_failed("nothing can answer a confirmation here: pass --yes to remove the model (the plan above is what it would remove)"));
+                }
+                if out::json() {
+                    // the plan goes to stderr as one line, so stdout stays the single result object
+                    out::event_err("plan", serde_json::to_value(&plan)?);
+                } else {
+                    print_removal_plan(&plan, delete_source);
+                    eprint!("Remove this model{}? [y/N] ", if delete_source { " and send its source files to the Recycle Bin" } else { "" });
+                }
+                let confirm = || -> std::io::Result<bool> {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+                    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+                };
+                let confirmed = confirm()? && (!delete_source || plan.sources.is_empty() || {
+                    eprint!("Send the listed source files to the Windows Recycle Bin? [y/N] ");
+                    confirm()?
+                });
+                if !confirmed {
+                    if out::json() {
+                        out::print_json(json!({ "removed": false, "cancelled": true, "plan": serde_json::to_value(&plan)? }))?;
+                    } else {
+                        println!("nothing was removed");
+                    }
+                    return Ok(exit::CANCELLED);
+                }
+            }
+            let outcome = lib.remove_model_confirmed(&plan.id, delete_source, &plan.sources)?;
+            let cleared = match plinth_runtime::settings::data_dir()
+                .and_then(|d| plinth_runtime::settings::clear_model_references(&d, &outcome.plan.id))
+            {
+                Ok(cleared) => cleared,
+                Err(e) => {
+                    let warning = format!("the model was removed, but its saved choices could not be updated: {e}");
+                    if out::json() {
+                        out::event_err("warning", json!({ "message": warning }));
+                    } else {
+                        eprintln!("{warning}");
+                    }
+                    Vec::new()
+                }
+            };
+            if out::json() {
+                let mut v = serde_json::to_value(&outcome)?;
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("removed".into(), json!(true));
+                    o.insert("cleared".into(), json!(cleared));
+                }
+                out::print_json(v)?;
+                return Ok(exit::OK);
+            }
+            println!("removed {}  ->  {}", plan.id, plan.model_dir.display());
+            println!("recycled      {} files", outcome.recycled.len());
+            println!("space freed   {} bytes", outcome.frees_now_bytes);
+            if !cleared.is_empty() {
+                println!("cleared       {} (it named this model)", cleared.join(", "));
+            }
+            Ok(exit::OK)
+        }
     }
 }
 
@@ -436,4 +536,24 @@ fn print_report(r: &plinth_runtime::ImportReport, verbose: bool) {
 
 fn en(c: &Option<plinth_core::msg::Coded>) -> String {
     c.as_ref().map(|c| c.english()).unwrap_or_default()
+}
+
+fn print_removal_plan(plan: &plinth_runtime::RemovalPlan, delete_source: bool) {
+    println!("model         {}", plan.id);
+    println!("in Plinth     {} files, {} bytes ({})", plan.library_files.len(), plan.library_bytes, plan.model_dir.display());
+    println!("store blobs   {} blobs, {} bytes (only those no other model uses)", plan.blobs.len(), plan.blob_bytes);
+    match &plan.source_folder {
+        Some(f) => println!("sources       {} files, {} bytes in {} (the user's own files)", plan.sources.len(), plan.source_bytes, f.display()),
+        None => println!("sources       none outside the library"),
+    }
+    if !plan.shared_sources.is_empty() {
+        println!("shared        {} source files another model imports too: never deleted", plan.shared_sources.len());
+    }
+    println!("frees now     {} bytes", plan.frees_now_bytes);
+    if delete_source {
+        println!("after the bin {} bytes (once the Recycle Bin is emptied)", plan.frees_after_empty_bytes);
+    }
+    for s in &plan.sources {
+        println!("  recycle     {:>14} B  {}", s.size, s.path.display());
+    }
 }

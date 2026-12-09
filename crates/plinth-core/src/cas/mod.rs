@@ -553,6 +553,36 @@ impl Cas {
         Ok(report)
     }
 
+    /// Delete the named blobs when no manifest references them any more, and nothing else: a blob another manifest
+    /// still references stays, and a hash that is not in the index is left alone. Returns how many blobs and bytes left
+    /// the disk.
+    pub fn delete_unreferenced<'a>(&mut self, hashes: impl IntoIterator<Item = &'a str>) -> Result<(usize, u64)> {
+        let mut deleted = 0usize;
+        let mut bytes = 0u64;
+        let mut saved = false;
+        for hash in hashes {
+            let Some(entry) = self.index.blobs.get(hash) else { continue };
+            if !entry.manifests.is_empty() {
+                continue;
+            }
+            let size = entry.size;
+            let path = self.blob_path(hash)?;
+            self.remove_inside_root(&path)?;
+            if let Some(parent) = path.parent() {
+                // Only succeeds when the two-hex directory is empty.
+                let _ = fs::remove_dir(parent);
+            }
+            self.index.blobs.remove(hash);
+            deleted += 1;
+            bytes += size;
+            saved = true;
+        }
+        if saved {
+            self.save()?;
+        }
+        Ok((deleted, bytes))
+    }
+
     /// The only delete in this crate. Refuses anything that is not lexically inside the root.
     fn remove_inside_root(&self, path: &Path) -> Result<()> {
         let escapes = path.components().any(|c| matches!(c, Component::ParentDir));

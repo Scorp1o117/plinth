@@ -112,6 +112,9 @@ fn check_segment(what: &str, s: &str) -> Result<()> {
     Ok(())
 }
 
+mod remove;
+pub use remove::{RemovalFile, RemovalOutcome, RemovalPlan};
+
 impl Library {
     /// Open (and create the directory skeleton of) a library root.
     pub fn open(root: impl Into<PathBuf>) -> Result<Library> {

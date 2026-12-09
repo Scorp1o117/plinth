@@ -171,6 +171,8 @@ pub fn run() {
             cmds::catalog_refresh,
             cmds::library_list,
             cmds::library_import_folder,
+            cmds::library_remove_plan,
+            cmds::library_remove,
             cmds::pick_folder,
             cmds::download_start,
             cmds::download_pause,

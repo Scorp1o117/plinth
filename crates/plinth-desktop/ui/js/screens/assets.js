@@ -1,13 +1,16 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
-import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel } from '../util.js';
+import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock } from '../util.js';
 import { S, setCurrent, card } from '../store.js';
 import { api } from '../api.js';
 import { pick } from './models.js';
 import { hfNotices } from './workspace.js';
 import { ensureModels, rowOf, visionBadge, modelSettingsBlock } from '../hub.js';
-import { t, th, ta, raw } from '../i18n.js';
+import { t, th, ta, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=assets]');
+
+/** The removal dialog: the plan of the model picked last, the source checkbox and its second confirmation. */
+const RM = { plan: null, id: null, source: false, second: false, busy: false, error: null };
 
 export function render() {
   ensureModels();
@@ -27,7 +30,7 @@ export function render() {
         <span class="grow"><span class="t-item">${esc(l.name)}</span><span class="t-meta mono">${esc(l.path)}</span>
         <span class="t-meta">${l.files.map((f) => `${esc(f.name)} · ${fmtGb(f.size_gb)} · ${f.hash_state === 'ok' ? t('assets.fingerprint_verified') : t('assets.fingerprint_pending')}${f.kind === 'mmproj' ? t('assets.vision_projector_file') : ''}`).join('<br>')}</span>
         ${l.files.filter((f) => f.kind !== 'mmproj').map((f) => { const row = rowOf(f.id); return `<span class="file-tags">${l.files.length > 1 ? `<span class="t-meta mono">${esc(f.name)}</span>` : ''}${visionBadge(row)}${row?.auto_load === 'allow' ? `<span class="badge mist plain">${ico('bolt', true)}${t('common.allow_auto_load')}</span>` : ''}</span>${modelSettingsBlock(f.id)}`; }).join('')}</span>
-        <span class="tail"><span class="badge mist">${l.source === 'import' ? t('assets.import_in_place') : t('common.downloaded')}</span><button class="btn btn-outline sm" data-action="asset-use" data-id="${esc(l.id)}">${ico('start', true)}${t('common.use_it')}</button></span></li>`).join('')}</ul>`
+        <span class="tail"><span class="badge mist">${l.source === 'import' ? t('assets.import_in_place') : t('common.downloaded')}</span><button class="btn btn-outline sm" data-action="asset-use" data-id="${esc(l.id)}">${ico('start', true)}${t('common.use_it')}</button><button class="btn btn-ghost sm" data-action="asset-remove" data-id="${esc(l.id)}" aria-label="${ta('assets.remove_model')}">${ico('minus', true)}${t('common.remove')}</button></span></li>`).join('')}</ul>`
       : `<div class="empty"><p class="t-item">${t('assets.the_library_is_empty')}</p><p class="t-meta">${t('assets.download_one_on_the_models')}</p><div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="models">${ico('discover', true)}${t('common.choose_a_model')}</button></div></div>`}
     </section>
     <div class="stack">
@@ -48,6 +51,66 @@ export function render() {
 
 export function update(what) { if (what === 'refresh' || what === 'current' || what === 'hub') render(); }
 
+const gbs = (n) => (n > 0 && n < 1_000_000 ? t('assets.under_1_mb') : fmtGb((n || 0) / 1e9));
+
+/** The removal dialog's body: what goes, what stays, the space that really comes back, and the source choice. */
+function removeHtml() {
+  const p = RM.plan;
+  if (!p) return '';
+  const stuck = !!p.blocked;
+  const sources = p.sources || [];
+  const second = RM.source && sources.length > 0;
+  return `<div class="in">
+    <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(p.id)}</p><h2 class="t-section" id="dr-t">${t('assets.remove_model')}</h2></div><button class="icon-btn" data-action="rm-cancel" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    <div class="stack-sm">
+      <ul class="items">
+        <li>${ico('assets', true)}<span class="grow"><span class="t-item">${t('assets.remove_record')}</span><span class="t-meta">${th('assets.remove_record_detail', { files: raw((p.library_files || []).length), size: raw(gbs(p.library_bytes)) })}</span></span></li>
+        <li>${ico('dedup', true)}<span class="grow"><span class="t-item">${t('assets.remove_blobs')}</span><span class="t-meta">${(p.blobs || []).length ? th('assets.remove_blobs_detail', { blobs: raw(p.blobs.length), size: raw(gbs(p.blob_bytes)) }) : t('assets.remove_blobs_none')}</span></span></li>
+        ${p.source_folder ? `<li>${ico('folder', true)}<span class="grow"><span class="t-item">${t('assets.remove_sources')}</span><span class="t-meta">${sources.length ? th('assets.remove_sources_detail', { files: raw(sources.length), size: raw(gbs(p.source_bytes)), folder: p.source_folder }) : t('assets.remove_sources_none')}</span></span></li>` : ''}
+        ${(p.shared_sources || []).length ? `<li>${ico('lock', true)}<span class="grow"><span class="t-item">${t('assets.remove_shared')}</span><span class="t-meta">${th('assets.remove_shared_detail', { files: raw(p.shared_sources.length) })}</span></span></li>` : ''}
+      </ul>
+      <div class="verdict-box" data-level="${stuck ? 'insufficient' : 'smooth'}">${ico(stuck ? 'warning' : 'disk')}<p class="t-item grow">${stuck ? esc(t('assets.remove_running')) : (p.frees_now_bytes ? th('assets.space_now', { size: raw(gbs(p.frees_now_bytes)) }) : t('assets.space_none'))}</p></div>
+      <p class="t-meta">${t('assets.space_hardlink_note')}</p>
+      ${sources.length ? `<label class="switch"><input type="checkbox" id="rm-source" ${RM.source ? 'checked' : ''}><span class="track"></span><span>${t('assets.remove_source_switch')}<span class="hint"> ${t('assets.remove_source_switch_hint')}</span></span></label>` : ''}
+      ${second ? `<div class="stack-sm">
+        <p class="t-item">${th('assets.remove_source_list', { files: raw(sources.length), size: raw(gbs(p.source_bytes)) })}</p>
+        ${RM.second ? `<div class="notice caution"><span class="grow"><b>${t('assets.remove_source_second')}</b><span class="t-meta">${th('assets.remove_source_second_detail', { files: raw(sources.length), size: raw(gbs(p.source_bytes)) })}</span></span></div>` : ''}
+        <ul class="items">${sources.map((s) => `<li>${ico('link', true)}<span class="grow"><span class="t-item mono">${esc(s.path)}</span></span><span class="t-meta">${gbs(s.size)}</span></li>`).join('')}</ul>
+        <p class="t-meta">${th('assets.space_after_bin', { size: raw(gbs(p.frees_after_empty_bytes)) })}</p>
+      </div>` : ''}
+      ${RM.error ? errorBlock({ what: t('assets.remove_failed'), why: RM.error, next: [] }) : ''}
+    </div>
+    <div class="foot"><button class="btn btn-ghost" data-action="rm-cancel" ${RM.busy ? 'disabled' : ''}>${t('common.cancel')}</button>
+      <button class="btn ${RM.source ? 'btn-danger' : 'btn-primary'}" data-action="rm-confirm" ${stuck || RM.busy ? 'aria-disabled="true"' : ''}>${RM.source ? (RM.second ? t('assets.remove_do') : t('assets.remove_next')) : t('common.remove')}</button></div>
+  </div>`;
+}
+
+function drawRemove() {
+  const dlg = $('#dlg-remove');
+  if (!dlg || !RM.plan) return;
+  dlg.innerHTML = removeHtml();
+  applyVars(dlg);
+  openDlg(dlg);
+}
+
+async function loadPlan() {
+  const { id, source } = RM;
+  RM.plan = null;
+  RM.error = null;
+  const dlg = $('#dlg-remove');
+  dlg.querySelector('[data-action="rm-confirm"]')?.setAttribute('disabled', '');
+  try {
+    const plan = await api.removePlan(id, source);
+    if (RM.id !== id || RM.source !== source) return;
+    RM.plan = plan;
+    drawRemove();
+  } catch (e) {
+    if (RM.id !== id || RM.source !== source) return;
+    closeDlg(dlg);
+    toast(e.message, 'error');
+  }
+}
+
 export const actions = {
   async 'hf-check'(b) {
     try { await api.hfCheck(); S.settings = await api.settings(); render(); toast((S.settings.hf_updates || []).length ? t('assets.some_models_have_been_updated') : t('assets.all_downloaded_models_are_up')); } catch (e) { toast(e.message, 'error'); }
@@ -67,4 +130,35 @@ export const actions = {
       await pick(l.repo, w?.name, 'workspace');
     } catch { toast(t('assets.plinth_couldnt_tell_which_model'), 'info'); go('models'); }
   },
+  'asset-remove'(b) {
+    RM.id = b.dataset.id; RM.source = false; RM.second = false; RM.busy = false; RM.error = null;
+    loadPlan();
+  },
+  'rm-cancel'() { closeDlg($('#dlg-remove')); },
+  async 'rm-confirm'(b) {
+    if (RM.busy || !RM.plan || RM.plan.blocked) return;
+    // The source deletion asks once more, with the list on screen: the first press only takes it to that step.
+    if (RM.source && !RM.second) { RM.second = true; drawRemove(); $('#dlg-remove .notice.caution')?.scrollIntoView({ block: 'nearest' }); return; }
+    RM.busy = true; RM.error = null; drawRemove();
+    try {
+      const r = await api.removeModel(RM.plan.id, RM.source, RM.source ? RM.plan.sources : []);
+      closeDlg($('#dlg-remove'));
+      if ((r.cleared || []).includes('current_model')) S.current = null;
+      await import('../store.js').then((m) => m.refresh(['library', 'settings', 'current']));
+      const cleared = (r.cleared || []).map((k) => t(k === 'current_model' ? 'assets.ref_current_model' : 'assets.ref_tutorial_choice'));
+      const name = r.plan.id;
+      toast(r.recycled.length ? t('assets.removed_and_recycled', { name, files: r.recycled.length }) : t('assets.removed', { name }));
+      if (cleared.length) toast(t('assets.cleared_references', { what: cleared.join(t('sep.list')) }), 'info');
+    } catch (e) {
+      RM.busy = false; RM.error = e.message; drawRemove();
+    }
+  },
 };
+
+/** The source checkbox of the removal dialog: its own state, then the plan is asked again for the new numbers. */
+export function onChange(e) {
+  if (e.target?.id !== 'rm-source') return;
+  RM.source = e.target.checked;
+  RM.second = false;
+  loadPlan();
+}
