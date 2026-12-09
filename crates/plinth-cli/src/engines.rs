@@ -324,6 +324,11 @@ pub struct RunArgs {
     /// CPU threads (llama.cpp -t, PolyStrata --threads). Omitted is every physical core.
     #[arg(long)]
     threads: Option<u32>,
+    /// One extra engine argument, appended after everything Plinth passes (repeatable; quotes group one argument that
+    /// contains spaces). No shell: one argv element each. What the engine does not take (the model, --port, Basalt's
+    /// config-file start) is refused before anything starts. Saved profiles and the app's Parameters field carry the same list.
+    #[arg(long = "extra-arg", value_name = "ARG")]
+    extra_arg: Vec<String>,
     /// Use this installed build (for example v0.7.0) instead of the one Plinth would pick.
     #[arg(long)]
     build: Option<String>,
@@ -1476,6 +1481,13 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         },
     };
     let ad = args.lib.adapter_for(engine)?;
+    // The extra arguments are split and checked for the chosen engine now, before any build is imported or plan made:
+    // a preview (`--dry-run`) and a real start refuse the same list in the same words, and neither silently drops one.
+    let mut extra_args: Vec<String> = Vec::new();
+    for raw in &args.extra_arg {
+        extra_args.extend(plinth_engines::split_extra_args(raw).map_err(|e| out::usage(format!("--extra-arg {raw:?}: {e}")))?);
+    }
+    plinth_engines::check_extra_args_for(engine, plinth_engines::qwen4::is_strata_native(model.first()), &extra_args).map_err(|e| out::usage(e))?;
     let adapter = ad.dynamic();    // Say plainly, before anything is imported or started, what this engine was verified with. A model outside that
     // set is a warning, not a refusal: the engine decides. Only a file the engine cannot be given at all stops here.
     let mut warnings: Vec<String> = Vec::new();
@@ -1570,6 +1582,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         gpu_layers: args.gpu_layers,
         n_cpu_moe: args.n_cpu_moe,
         tuning,
+        extra_args,
         // a preview of an engine that is not installed names the build a start would import; nothing is imported, so no build is named
         build: if would_import.is_some() { None } else { named_build(&adapter.installed(), engine, args.build.as_deref())? },
         ..Default::default()
@@ -2230,6 +2243,7 @@ mod tests {
             flash_attn: None,
             batch_size: None,
             threads: None,
+            extra_arg: Vec::new(),
             build: None,
             print_only: true,
             smoke: false,
@@ -2257,5 +2271,58 @@ mod tests {
         assert!(err.contains("Basalt"), "{err}");
         assert!(err.contains("another .basalt file") || err.to_ascii_lowercase().contains("basalt build"), "{err}");
         assert!(!err.contains("llama.cpp"), "a .basalt is not planned as a llama.cpp model: {err}");
+    }
+
+    /// A minimal GGUF the model reader accepts (the header `ModelFiles::open` reads, nothing more).
+    fn tiny_gguf() -> Vec<u8> {
+        fn kv_str(out: &mut Vec<u8>, k: &str, v: &str) { out.extend((k.len() as u64).to_le_bytes()); out.extend(k.as_bytes()); out.extend(8u32.to_le_bytes()); out.extend((v.len() as u64).to_le_bytes()); out.extend(v.as_bytes()); }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes()); // tensor count
+        out.extend(1u64.to_le_bytes()); // kv count
+        kv_str(&mut out, "general.architecture", "llama");
+        out.resize(out.len().div_ceil(32) * 32, 0);
+        out.extend(vec![0u8; 64]);
+        out
+    }
+
+    #[test]
+    fn extra_arguments_are_checked_for_the_chosen_engine_before_any_build_is_imported() {
+        // an argument the engine does not take is a usage error naming it, in a preview and a real start alike
+        for print_only in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let p = d.path().join("m.gguf");
+            std::fs::write(&p, tiny_gguf()).unwrap();
+            let mut args = run_args(p, Some("llama_cpp"), d.path());
+            args.print_only = print_only;
+            args.extra_arg = vec!["--port 9999".into()];
+            let err = match prepare_run(&args) {
+                Ok(_) => panic!("--port as an extra argument has to be refused"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("--port") && err.contains("refused"), "preview={print_only}: {err}");
+        }
+        // Basalt takes none at all (it is started with a generated config file)
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("m.gguf");
+        std::fs::write(&p, tiny_gguf()).unwrap();
+        let mut args = run_args(p, Some("basalt"), d.path());
+        args.extra_arg = vec!["--temp 0.7".into()];
+        let err = match prepare_run(&args) {
+            Ok(_) => panic!("an extra argument for Basalt has to be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("Basalt") && err.contains("config file"), "{err}");
+        // a broken quote is a usage error that names the value, not a silently different split
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("m.gguf");
+        std::fs::write(&p, tiny_gguf()).unwrap();
+        let mut args = run_args(p, Some("llama_cpp"), d.path());
+        args.extra_arg = vec!["--prompt \"abc".into()];
+        let err = match prepare_run(&args) {
+            Ok(_) => panic!("an unterminated quote has to be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("never closed"), "{err}");
     }
 }
