@@ -1890,7 +1890,7 @@
   "tuning.the_part_kept_in_memory": "The part kept in memory is computed by the CPU. Usually set this to your number of physical cores.",
   "tuning.the_part_that_doesnt_fit": ". The part that doesn't fit goes to memory, which is slower",
   "tuning.there_is_no_default_profile": "There is no default profile now",
-  "tuning.this_is_the_exact_command": "This is the exact command Plinth will run. You can copy it and use it yourself.",
+  "tuning.this_is_the_exact_command": "This is the exact command Plinth will run. You can copy it and use it yourself. Your extra arguments are at the end.",
   "tuning.this_models_files_arent_in": "This model's files aren't in the model library yet. Once they are, you can save several launch profiles here. For now the options are saved on the model file and used on the next start.",
   "tuning.tokens": "tokens",
   "tuning.unsaved_changes": "Unsaved changes",
@@ -2070,5 +2070,15 @@
   "prepare.vision_fetching": "Downloading the projector…",
   "prepare.vision_fetch_done": "Projector downloaded — images work now.",
   "prepare.vision_fetch_failed": "Could not download the projector.",
-  "prepare.vision_fetch_later": "Not now"
+  "prepare.vision_fetch_later": "Not now",
+  "tuning.extra_args": "Extra engine arguments",
+  "tuning.extra_args_hint": "One argument at a time, without a shell: for example --temp 0.7 -n 512. Quotes keep one argument with spaces together. These are added after everything Plinth passes, and saved with this model's parameters and its profiles. The model, loopback address and Plinth's own options stay Plinth's: an argument Plinth already passes (such as --port) is refused, and Basalt, which reads a generated config file, takes none. Clear the field to remove them all",
+  "tuning.extra_args_placeholder": "For example: --temp 0.7 -n 512",
+  "extra.unterminated_quote": "An opening quote is never closed; add the closing quote or remove it",
+  "extra.too_many": "At most 64 extra arguments are allowed, and {n} were given",
+  "extra.too_long": "The argument \"{arg}\" is too long; at most 512 characters are allowed",
+  "extra.empty": "One extra argument is empty; remove it (one element per argument)",
+  "extra.control": "The argument \"{arg}\" contains a control character (tab, newline or similar), which cannot be one argv element",
+  "extra.shell": "The argument \"{arg}\" contains \"{ch}\", a shell character: extra arguments are passed as argv, never through a shell, so drop it",
+  "hub.extra_args_count": "{n} extra arguments"
 }

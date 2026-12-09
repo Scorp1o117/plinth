@@ -344,9 +344,10 @@ export function optionsText(o = {}, preset) {
   if (g.batch) p.push(t('hub.batch_size_tokens', { batch: g.batch }));
   if (g.threads) p.push(t('hub.threads_count', { threads: g.threads }));
   if (g.parallel > 1) p.push(t('hub.parallel_slots', { parallel: g.parallel }));
+  if ((o.extra_args || []).length) p.push(t('hub.extra_args_count', { n: o.extra_args.length }));
   return p.join(' · ') || t('common.recommended');
 }
-export const profileText = (p) => optionsText({ context: p.context, gpu_layers: p.gpu_layers, n_cpu_moe: p.n_cpu_moe, draft_model: p.draft_model, mtp: p.mtp, embedding: p.embedding, tuning: p.tuning }, p.preset);
+export const profileText = (p) => optionsText({ context: p.context, gpu_layers: p.gpu_layers, n_cpu_moe: p.n_cpu_moe, draft_model: p.draft_model, mtp: p.mtp, embedding: p.embedding, tuning: p.tuning, extra_args: p.extra_args }, p.preset);
 
 /** The vision tag of a model that has a projector. Colour: mist (information about what the model can do). Sage is for a ready state and lavender for beta (design/brand/BRAND.md), so neither fits a capability. */
 export const visionBadge = (row) => (row?.vision ? `<span class="badge mist plain" title="${esc(row.mmproj || '')}">${ico('eye', true)}${t('hub.vision')}</span>` : '');

@@ -1,6 +1,7 @@
 // Parameters: launch options for the current model and engine, in plain words, with the command line shown.
 import { $, esc, ico, toast, bad, go, tabBar, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
+import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { S, cardOf, fileOf, setCurrent, notify } from '../store.js';
 import { H, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, idOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
 import { api } from '../api.js';
@@ -13,7 +14,7 @@ const KV_BYTES = { f16: 2, q8_0: 1.0625, q4_0: 0.5625 };
 // Every tuning value the person did not choose is '' : an empty value is "Plinth's default", worked out for this PC and this
 // engine at launch. The four controls used to show fixed numbers from the audit (f16, Flash Attention on, batch 512, 8
 // threads) that were saved and never passed; now they are passed, and the empty option keeps Plinth's own choice (row 84).
-const defaults = (c, f) => ({ ctx: f.verdict.ctx, ngl: f.verdict.gpu_layers ?? 99, cpu_moe: !!f.verdict.cpu_moe, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '' });
+const defaults = (c, f) => ({ ctx: f.verdict.ctx, ngl: f.verdict.gpu_layers ?? 99, cpu_moe: !!f.verdict.cpu_moe, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', extra_args: [] });
 
 // Which of the four controls each engine really has (plinth-engines' Tuning::supported): a control an engine has no option for
 // is shown disabled with the reason, never as a switch that does nothing.
@@ -62,6 +63,8 @@ export function argv() {
   if (llama && sup.projector_on_cpu && v.projector_on_cpu === 'on') a.push('--no-mmproj-offload');
   if (sup.threads && v.threads) a.push(llama ? '-t' : '--threads', v.threads);
   a.push('--host', '127.0.0.1', '--port', llama ? 18081 : 18082);
+  // the person's own extra arguments, last and verbatim (one argv element each; the backend checks them again at the start)
+  for (const x of v.extra_args || []) a.push(/^[^\s"]+$/.test(String(x)) ? String(x) : `"${String(x).replace(/"/g, '\\"')}"`);
   return a.join(' ');
 }
 
@@ -135,6 +138,7 @@ function profileFromOptions(name) {
   else if (v.ngl < 99) p.gpu_layers = Math.min(v.ngl, L || v.ngl);
   const t = tuningOf(v);
   if (Object.keys(t).length) p.tuning = t;
+  if ((v.extra_args || []).length) p.extra_args = [...v.extra_args];
   return p;
 }
 
@@ -219,6 +223,7 @@ export async function render() {
         ${param('threads', t('tuning.cpu_threads'), whyOr('threads', t('tuning.the_part_kept_in_memory')), `<input class="input" id="p-threads" type="number" min="0" max="64" value="${esc(v.threads)}" placeholder="${ta('tuning.all_physical_cores')}" data-p="threads" ${d}${off('threads')}>`)}
       </div>
       ${engineOpts.length ? `<details class="more" id="engine-opts"><summary class="t-meta">${t('tuning.engine_options')}</summary><p class="t-meta">${t('tuning.engine_options_hint')}</p><div class="param-grid">${engineOpts.join('')}</div></details>` : ''}
+      <div class="param" data-k="extra_args"><div class="lbl"><label for="p-extra_args">${t('tuning.extra_args')}</label></div><input class="input" id="p-extra_args" data-p="extra_args" value="${esc(formatExtraArgs(v.extra_args))}" placeholder="${ta('tuning.extra_args_placeholder')}" autocomplete="off" spellcheck="false" ${d}><p class="why">${t('tuning.extra_args_hint')}</p><p class="why" id="extra-err" role="alert" hidden></p></div>
     </section>
     <div class="stack">
       <section class="card" aria-labelledby="h-est">
@@ -305,9 +310,16 @@ export const actions = {
   },
   async 'tune-reset'() { const c = cardOf(S.current.repo); T.vals = defaults(c, fileOf(c, S.current.file)); render(); toast(t('tuning.restored_recommended_values'), 'reset'); },
   async 'tune-copy'(b) { copyButton(b, argv()); },
-  async 'tune-save'(b) { await save(); toast(t('tuning.parameters_saved')); render(); },
+  // The extra arguments are judged where they were typed (js/extraargs.js, the same rules the backend enforces at the
+  // start): a refusal is said here and nothing is saved or started, never silently dropped. `tune-start` judges again,
+  // because the field may have been left with text that parses differently than it reads.
+  async 'tune-save'(b) {
+    if (!extraOk(b)) return;
+    await save(); toast(t('tuning.parameters_saved')); render();
+  },
   // A tuning control the engine has no option for is disabled, and the reason is in its `why` line; nothing to do here.
   async 'tune-start'(b) {
+    if (!extraOk(b)) return;
     await save();
     try { await api.start(S.current.repo, S.current.file, S.current.engine, T.vals); go('workspace'); } catch (e) { bad(b, e.message); }
   },
@@ -321,6 +333,7 @@ export function onInput(e) {
   // The typed context reaches the slider at once, but the page is not redrawn while the field has focus: a rebuild would
   // clamp "2" on the way to "262144". A number both controls can show is applied here; anything else waits for the
   // commit on change (onChange below).
+  if (box.id === 'p-extra_args') { onExtra(box); return; }
   if (box.id === 'ctx-num') {
     const n = ctxClamp(box.value, ctxCeiling());
     if (n == null || String(n) !== box.value.trim()) return;
@@ -346,7 +359,9 @@ export function onInput(e) {
 // Garbage and emptiness leave the number as it was, so the field always ends on a value the start command would use.
 export function onChange(e) {
   const box = e.target;
-  if (!box || box.id !== 'ctx-num' || !T.vals || !el().contains(box)) return;
+  if (!box || !T.vals || !el().contains(box)) return;
+  if (box.id === 'p-extra_args') { onExtra(box, true); return; }
+  if (box.id !== 'ctx-num') return;
   const next = ctxCommit(box.value, ctxCeiling(), T.vals.ctx);
   T.vals.ctx = next;
   setCtx(next);
@@ -357,5 +372,43 @@ export function onChange(e) {
 // can be dragged or typed past a redraw. 120 ms is the shortest pause that does not redraw between two keystrokes.
 function refresh() {
   clearTimeout(onInput.t); onInput.t = setTimeout(() => { const y = $('#main').scrollTop, id = document.activeElement?.id; render().then(() => { $('#main').scrollTop = y; if (id) $('#' + id)?.focus(); }); }, 120);
+}
+
+/* The extra-arguments field (issue #74): the typed text is parsed as it is left, shown in the command preview, and
+ * kept in the values the save sends. A refusal is said in the field and keeps the last good list, so Save and Start
+ * can never send a list the backend would refuse whole. Empty text is the empty list (reset-to-default). */
+function extraMsg(r) {
+  const p = { n: r.n, arg: r.arg, ch: r.ch };
+  return t(r.error, p);
+}
+function showExtraErr(msg) {
+  const e = $('#extra-err');
+  if (!e) return;
+  e.hidden = !msg;
+  if (msg) e.textContent = msg;
+}
+function onExtra(box, commit = false) {
+  const r = parseExtraArgs(box.value);
+  if (r.error) {
+    showExtraErr(extraMsg(r));
+    if (commit) box.value = formatExtraArgs(T.vals.extra_args);
+    return;
+  }
+  showExtraErr('');
+  T.vals.extra_args = r.args;
+  if (commit) box.value = box.value.trim() ? box.value : formatExtraArgs(r.args);
+  refresh();
+}
+/** True when the field's text parses; otherwise says why in the field and shakes the button. */
+function extraOk(btn) {
+  const box = $('#p-extra_args');
+  if (!box) return true;
+  const r = parseExtraArgs(box.value);
+  if (!r.error) { showExtraErr(''); T.vals.extra_args = r.args; return true; }
+  showExtraErr(extraMsg(r));
+  box.value = formatExtraArgs(T.vals.extra_args);
+  if (btn) bad(btn);
+  box.focus();
+  return false;
 }
 
