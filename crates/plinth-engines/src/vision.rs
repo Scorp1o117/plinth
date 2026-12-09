@@ -56,10 +56,11 @@ impl Vision {
     }
 }
 
-/// `mmproj-F16.gguf`, `Model-mmproj-f16.gguf`: a `.gguf` whose name has `mmproj` in it.
+/// `mmproj-F16.gguf`, `Model-mmproj-f16.gguf`, `...-vision-f16.gguf`: a `.gguf` whose name is one of the
+/// spellings [`plinth_core::projector::is_projector`] reads (the same rule the repository listing uses, so a
+/// projector the app offers to fetch is the one it pairs here).
 pub fn is_mmproj_file(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.ends_with(".gguf") && n.contains("mmproj")
+    plinth_core::projector::is_projector(name)
 }
 
 fn preference(name: &str) -> u8 {
@@ -77,6 +78,11 @@ fn preference(name: &str) -> u8 {
 }
 
 /// The projector in the same folder as `model_first`, if any. Never looks anywhere else.
+///
+/// The candidates are the files whose name says `mmproj` (in any spelling) and, since a projector can be
+/// named after the vision tower instead (`...-vision-f16.gguf`), a file that proves it with its own header:
+/// a weights file of a vision model carries that name too, and pairing it would hand llama.cpp the weights
+/// as `--mmproj`.
 pub fn sibling_mmproj(model_first: &Path) -> Option<PathBuf> {
     let dir = model_first.parent()?;
     let mut found: Vec<(u8, String, PathBuf)> = std::fs::read_dir(dir)
@@ -89,7 +95,15 @@ pub fn sibling_mmproj(model_first: &Path) -> Option<PathBuf> {
         })
         .collect();
     found.sort();
-    found.into_iter().next().map(|(_, _, p)| p)
+    found.into_iter().map(|(_, _, p)| p).find(|p| {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        plinth_core::projector::is_named_mmproj(name) || is_projector_header(p)
+    })
+}
+
+/// `general.architecture` of a projector file, llama.cpp's `clip`. Read from the header only.
+fn is_projector_header(p: &Path) -> bool {
+    gguf::read_facts(p).ok().and_then(|f| f.architecture).is_some_and(|a| a.eq_ignore_ascii_case("clip"))
 }
 
 /// Decides the projector for a launch of `model_first` with the user's choice (`None` = automatic).
@@ -179,15 +193,24 @@ impl MultimodalState {
         self.understands_images && !self.turned_off && self.kind == VisionKind::Projector && !self.projector_present
     }
 
-    /// Whether the missing projector can be fetched from the model's repository (the warning's offer).
+    /// Whether the missing projector is one the model's repository ships: the card's "not downloaded yet"
+    /// case, which has something to offer (fetch it) instead of claiming the repository has none.
     pub fn projector_can_be_fetched(&self) -> bool {
         self.projector_missing() && self.projector_fetchable
     }
 
-    /// The plain label of the state: "text + images", "text only", or the missing-projector warning.
+    /// The plain label of the state: "text + images", "text only", or one of the two missing-projector
+    /// cases: `vision_projector_available` when the repository ships the projector and it is only not here yet
+    /// ([`MultimodalState::projector_can_be_fetched`]), `vision_without_projector` when the repository has none
+    /// at all. The screen words the two differently (js/visionstate.js mirrors this), so it never claims a file
+    /// is missing that the repository publishes.
     pub fn label(&self) -> &'static str {
         if self.projector_missing() {
-            "vision_without_projector"
+            if self.projector_fetchable {
+                "vision_projector_available"
+            } else {
+                "vision_without_projector"
+            }
         } else if self.understands_images {
             "text_vision"
         } else {
@@ -233,10 +256,10 @@ pub fn multimodal_state(model_first: &Path, choice: Option<&MmprojChoice>) -> Mu
 
 /// The multimodal state of a model from what its repository declares. Two facts, kept apart on purpose:
 /// whether the repository ships a projector at all (`repository_has_projector`, the fetchable fact the
-/// prepare screen's offer reads) and whether this model's files are local already (`files_local`, which
-/// makes the projector present). A vision model whose repository ships no projector understands images
-/// on paper and has neither (its warning carries no fetch offer); one whose files are local but whose
-/// projector was not downloaded warns and offers.
+/// card and the prepare screen's offer read) and whether this model's files are local already (`files_local`,
+/// which makes the projector present). The two answers a card can give are therefore different: a repository
+/// that ships no projector understands images on paper and has nothing to fetch, while one that ships a
+/// projector the user has not downloaded yet can offer it ([`MultimodalState::label`] words them apart).
 pub fn multimodal_state_declared(pipeline_tag: Option<&str>, repository_has_projector: bool, files_local: bool) -> MultimodalState {
     MultimodalState {
         understands_images: pipeline_tag == Some("image-text-to-text") || repository_has_projector,
@@ -352,11 +375,15 @@ mod tests {
 
     #[test]
     fn names() {
-        for n in ["mmproj-F16.gguf", "Model-mmproj-f16.GGUF", "MMPROJ-model.gguf"] {
+        for n in ["mmproj-F16.gguf", "Model-mmproj-f16.GGUF", "MMPROJ-model.gguf", "mm_proj-F16.gguf", "mm-proj-F16.gguf", "Qwen2.5-VL-7B-vision-projector.gguf", "Qwen3.8-27B-Uncensored-vision-f16.gguf"] {
             assert!(is_mmproj_file(n), "{n}");
         }
-        for n in ["model-Q4_K_M.gguf", "mmproj.txt", "mmproj-F16.gguf.part"] {
+        for n in ["model-Q4_K_M.gguf", "mmproj.txt", "mmproj-F16.gguf.part", "Granite-Vision-3.3-2B-BE-F16.gguf", "qwen4-35b-a3b-Vision-Q4_K_XL.gguf"] {
             assert!(!is_mmproj_file(n), "{n}");
+        }
+        // the rule is the repository listing's: a projector offered for download is paired here as well
+        for n in ["mmproj-BF16.gguf", "model-vision-f16.gguf"] {
+            assert_eq!(is_mmproj_file(n), plinth_core::projector::is_projector(n), "{n}");
         }
     }
 
@@ -414,19 +441,30 @@ mod tests {
     }
 
     /// What a repository declares: an image-to-text pipeline, or a projector shipped in the repository.
+    /// The three answers a card can show are different words: a projector that is here, one the
+    /// repository ships but the user has not downloaded, and one the repository does not have at all.
     #[test]
     fn what_a_repository_declares_is_the_not_yet_downloaded_state() {
         // a vision model whose repository ships no projector: understands images, nothing to fetch
         let by_tag = multimodal_state_declared(Some("image-text-to-text"), false, true);
         assert!(by_tag.understands_images && !by_tag.projector_present && by_tag.projector_missing() && !by_tag.projector_can_be_fetched(), "{by_tag:?}");
+        assert_eq!(by_tag.label(), "vision_without_projector", "the repository has none, so this is the warning case");
         // a repository that ships a projector whose files are not local yet: fetchable, not present
         let fetchable = multimodal_state_declared(Some("image-text-to-text"), true, false);
         assert!(fetchable.understands_images && !fetchable.projector_present && fetchable.projector_can_be_fetched(), "{fetchable:?}");
+        assert_eq!(fetchable.label(), "vision_projector_available", "the repository ships one: the card says so instead of 缺投影文件");
         // the same repository with its files local: present, no warning
         let local = multimodal_state_declared(Some("image-text-to-text"), true, true);
         assert!(local.understands_images && local.projector_present && !local.projector_missing(), "{local:?}");
+        assert_eq!(local.label(), "text_vision");
         let text = multimodal_state_declared(Some("text-generation"), false, true);
         assert!(!text.understands_images, "{text:?}");
+        // the three repositories of the report: the catalog says "this repository ships a projector", and the
+        // card must not read that as "no projector file"
+        for pipeline in [None, Some("image-text-to-text")] {
+            let state = multimodal_state_declared(pipeline, true, false);
+            assert_eq!(state.label(), "vision_projector_available", "{pipeline:?}");
+        }
     }
 
     #[test]
@@ -454,6 +492,25 @@ mod tests {
         assert!(sibling_mmproj(&model).unwrap().ends_with("mmproj-BF16.gguf"));
         gguf_file(d.path(), "mmproj-F16.gguf", "clip");
         assert!(sibling_mmproj(&model).unwrap().ends_with("mmproj-F16.gguf"));
+    }
+
+    /// A projector named after the vision tower is used when its own header says it is one; the weights
+    /// of a vision model carry the same kind of name and are never paired as a projector.
+    #[test]
+    fn a_projector_named_after_the_vision_tower_is_proved_by_its_header() {
+        let d = tempfile::tempdir().unwrap();
+        let model = gguf_file(d.path(), "Qwen3.8-27B-Uncensored-Q4_K_M.gguf", "qwen35");
+        // weights that say "vision" are not a projector, and the next candidate is used instead
+        let weights = gguf_file(d.path(), "Qwen3.8-27B-Uncensored-vision-f16.gguf", "qwen35");
+        assert_eq!(sibling_mmproj(&model), None, "{weights:?}");
+        assert_eq!(resolve(&model, None).source, VisionSource::None);
+        gguf_file(d.path(), "mmproj-Q8_0.gguf", "clip");
+        assert!(sibling_mmproj(&model).unwrap().ends_with("mmproj-Q8_0.gguf"), "the mmproj name needs no proof");
+        std::fs::remove_file(d.path().join("mmproj-Q8_0.gguf")).unwrap();
+        // the projector of that repository is the same name with the projector's own architecture
+        std::fs::write(&weights, Builder::new().str("general.architecture", "clip").tensor("t").build()).unwrap();
+        assert_eq!(sibling_mmproj(&model), Some(weights.clone()));
+        assert_eq!(resolve(&model, None).source, VisionSource::Folder);
     }
 
     #[test]

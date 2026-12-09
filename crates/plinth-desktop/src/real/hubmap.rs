@@ -189,16 +189,28 @@ fn task_label(pipeline: Option<&str>, multimodal: bool) -> &'static str {
 }
 
 /// The multimodal state a card shows (issue #73), from the same facts the launch uses: whether the model
-/// understands images and whether its local files hold a projector. `files_local` says whether this model's
-/// files are on this PC already (a card from a live probe or the catalog snapshot knows; the prepare page
-/// refines it once the plan has looked at the disk). A native pack file answers from its extension and
-/// never warns about a projector.
+/// understands images, whether its repository ships a projector (`repository_has_projector`, from the
+/// repository's whole file list), and whether this model's files are on this PC already (`files_local`).
+///
+/// A card is not a plan: it is drawn from a probe or from the catalog snapshot, neither of which looks at
+/// this PC's disk, so `files_local` is false and the state words the two remaining answers apart — the
+/// repository ships a projector the download will bring (`vision_projector_available`) or the repository has
+/// none (`vision_without_projector`). The prepare page refines the same state once its plan knows
+/// which of these files are here. A native pack file answers from its extension and never warns about a
+/// projector.
 fn multimodal_json(pipeline: Option<&str>, repository_has_projector: bool, files_local: bool, native_pack: bool) -> Value {
     if native_pack {
         let state = plinth_engines::vision::MultimodalState { understands_images: true, turned_off: false, projector_present: false, projector_fetchable: false, kind: plinth_engines::vision::VisionKind::NativePack, projector: None };
         return serde_json::to_value(&state).unwrap_or(Value::Null);
     }
     serde_json::to_value(&plinth_engines::vision::multimodal_state_declared(pipeline, repository_has_projector, files_local)).unwrap_or(Value::Null)
+}
+
+/// The name of the projector this repository ships: the first file of its first `mmproj` group,
+/// from the repository's whole file list and never from the recommended variant (a projector belongs to no
+/// quantisation). Empty when the repository has none, which is the only case that may warn about one.
+fn projector_file(rep: &ProbeReport) -> String {
+    rep.mmproj.first().and_then(|g| g.files.first()).map(|f| f.path.clone()).unwrap_or_default()
 }
 
 fn summary_line(params_b: f64, moe: bool, quant: &str, size_bytes: u64, level: &str) -> Value {
@@ -317,8 +329,10 @@ pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport
         "task": task_label(rep.info.pipeline_tag.as_deref(), model.is_some_and(|m| m.multimodal_projector)),
         "multimodal": multimodal_json(rep.info.pipeline_tag.as_deref(), model.is_some_and(|m| m.multimodal_projector), false, files[rec]["native_engine"].as_str().is_some()),
         // The projector this repository ships (issue #73): the prepare plan carries it beside the weights when
-        // the chosen files do not, so the fetch offer goes through the existing download path.
-        "projector_file": rep.mmproj.first().and_then(|g| g.files.first()).map(|f| f.path.clone()).unwrap_or_default(),
+        // the chosen files do not, so the fetch offer goes through the existing download path. Read from the
+        // repository's whole file list (`rep.mmproj`, the `mmproj` groups of the probe), never from the
+        // recommended variant only: a projector is not part of any quantisation.
+        "projector_file": projector_file(rep),
         "projector_bytes": rep.mmproj.first().and_then(|g| g.files.first()).map(|f| f.size).unwrap_or(0),
         "projector_sha256": rep.mmproj.first().and_then(|g| g.files.first()).and_then(|f| f.sha256.clone()),
         "summary": summary_line(params_b, moe, &quant, sizes[rec], verdict_v["level"].as_str().unwrap_or("")),
@@ -367,6 +381,9 @@ pub fn card_from_entry(app: &Arc<App>, root: &std::path::Path, e: &CatalogEntry,
         "repo": e.repo, "name": card_name(&e.repo), "author": e.repo.split('/').next().unwrap_or(""),
         "params_b": params_b, "arch": e.architecture, "task": task_label(e.pipeline_tag.as_deref(), e.multimodal),
         "multimodal": multimodal_json(e.pipeline_tag.as_deref(), e.multimodal, false, false),
+        // The repository's projector, when the catalog knows it ships one: the file's name and hash are only
+        // known after a probe, which the prepare plan makes before it downloads anything.
+        "projector_file": "", "projector_bytes": 0, "projector_sha256": Value::Null,
         "summary": summary_line(params_b, moe, files[best]["quant"].as_str().unwrap_or(""), e.variants.get(best).map(|v| v.bytes).unwrap_or(0), verdict_v["level"].as_str().unwrap_or("")),
         "downloads": e.downloads, "likes": e.likes, "verified": false,
         "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
@@ -655,5 +672,31 @@ mod tests {
     fn the_bundled_catalog_parses_and_has_entries() {
         let cat = plinth_hub::catalog::Catalog::from_json(BUNDLED_CATALOG).expect("bundled catalog.json");
         assert!(!cat.entries.is_empty());
+    }
+
+    /// The card's three answers about a projector. `projector_present` is about this PC's files,
+    /// and a card never has them, so the two cases a repository can be in must not read the same: a repository
+    /// that ships `mmproj-*.gguf` is `vision_projector_available` (the download brings it); only a repository
+    /// without one is `vision_without_projector`.
+    #[test]
+    fn a_card_words_a_projector_the_repository_ships_apart_from_one_it_does_not() {
+        use plinth_engines::vision::multimodal_state_declared;
+        // unsloth/Qwen3.8-27B-GGUF, unsloth/gemma-4-26B-A4B-it-GGUF and davidondrej/Qwen4-35B-A3B-Cloudroom-GGUF:
+        // the catalog (and the probe) says the repository ships a projector, and its files are not here yet.
+        for pipeline in [Some("image-text-to-text"), None] {
+            let state = multimodal_json(pipeline, true, false, false);
+            assert_eq!(state["understands_images"], json!(true), "{state}");
+            assert_eq!(state["projector_present"], json!(false), "{state}");
+            assert_eq!(state["projector_fetchable"], json!(true), "{state}");
+            assert_eq!(multimodal_state_declared(pipeline, true, false).label(), "vision_projector_available");
+        }
+        // a repository with no projector at all is the only case that may warn
+        let none = multimodal_json(Some("image-text-to-text"), false, false, false);
+        assert_eq!(none["projector_fetchable"], json!(false), "{none}");
+        assert_eq!(multimodal_state_declared(Some("image-text-to-text"), false, false).label(), "vision_without_projector");
+        // a native pack answers from its extension and never mentions a projector
+        let pack = multimodal_json(None, false, false, true);
+        assert_eq!(pack["kind"], json!("native_pack"), "{pack}");
+        assert_eq!(pack["projector_fetchable"], json!(false), "{pack}");
     }
 }

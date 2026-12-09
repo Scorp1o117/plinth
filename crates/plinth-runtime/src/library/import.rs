@@ -478,9 +478,9 @@ impl ImportScan {
 }
 
 /// A file name is a vision projector, which goes with the weights of its folder and is never a model of its own.
+/// The spellings are [`plinth_core::projector::is_projector`]'s, the same rule the repository listing reads.
 pub fn is_projector_file(name: &str) -> bool {
-    let n = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
-    n.ends_with(".gguf") && n.contains("mmproj")
+    plinth_core::projector::is_projector(name)
 }
 
 /// Whether a file is model weights on its own: a GGUF (a split shard included) that is not a projector, a

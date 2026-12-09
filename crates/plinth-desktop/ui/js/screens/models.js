@@ -3,6 +3,7 @@ import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, h
 import { flip } from '../motion.js';
 import { S, librarySelection, setCurrent, live, refresh, realFileName } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, multimodalBadge, modelSettingsBlock } from '../hub.js';
+import { projectorNote } from '../visionstate.js';
 import { packInLibrary, packLine, publishedPack } from '../nativepack.js';
 import { cardFamilyIcon } from '../modelfamily.js';
 import { currentPlan } from './prepare.js';
@@ -49,17 +50,36 @@ function packHtml(c) {
   return `<div class="pack-note"><span class="badge mist">${ico('download', true)}${t('models.native_pack_badge')}</span><p class="t-meta grow">${th(PACK_TEXT[p.kind], { size: p.bytes })}</p><button class="btn btn-outline sm" data-action="${p.action}" data-repo="${esc(p.repo)}">${t(PACK_LABEL[p.action])}</button></div>`;
 }
 
-/** The multimodal state of a repository (issue #73): 图文 when it understands images, 仅文本 otherwise,
- *  and the missing-projector warning for a vision model whose local files hold no mmproj. A native pack
- *  never warns. Falls back to the card's task label when no state was computed. */
-function ownVision(repo) {
+/** The library row of a repository that carries a multimodal state, if its files are on this PC. */
+function libraryRow(repo) {
   const l = S.library.find((x) => x.repo === repo);
-  const row = l?.files.map((f) => rowOf(f.id)).find((r) => r?.multimodal);
-  const card = S.cards.get(repo);
-  if (row) return multimodalBadge(row.multimodal, null);
-  if (card?.multimodal) return multimodalBadge(card.multimodal, card.task);
-  const visionRow = l?.files.map((f) => rowOf(f.id)).find((r) => r?.vision);
-  return visionBadge(visionRow);
+  return l?.files.map((f) => rowOf(f.id)).find((r) => r?.multimodal);
+}
+
+/** The multimodal state of a card with what this PC has folded in: the card knows the repository (whether it
+ *  ships a projector and which file), a library row knows which files are here. So a model downloaded without
+ *  its projector still says the repository has one, and a downloaded projector clears the note. */
+function cardVision(c) {
+  const m = libraryRow(c.repo)?.multimodal;
+  return m ? { ...c.multimodal, projector_present: m.projector_present, turned_off: m.turned_off } : c.multimodal;
+}
+
+/** The multimodal state of a repository (issue #73): 图文 when it understands images, 仅文本 otherwise, a badge
+ *  for a projector the repository ships and the download will bring, and the missing-projector warning
+ *  only when the repository has none. A native pack never warns. Without a state at all, an older library row's
+ *  plain vision tag stands. */
+function ownVision(c) {
+  const state = cardVision(c);
+  if (state) return multimodalBadge(state, c.task);
+  return visionBadge(libraryRow(c.repo));
+}
+
+/** The line about the repository's projector on a card and in its file picker: its name and size when the
+ *  card knows them, or that the repository ships one. Nothing when the projector is here already, the engine reads
+ *  pictures itself, or there is none (the badge warns then). */
+function projectorLine(c) {
+  const n = projectorNote({ ...c, multimodal: cardVision(c) }, fmtGb);
+  return n ? `<p class="t-meta">${ico('download', true)}${th(n.key, n.params)}</p>` : '';
 }
 
 function cardHtml(c) {
@@ -68,14 +88,15 @@ function cardHtml(c) {
   const eng = v.engine || c.engines[0];
   return `<article class="mcard${cur ? ' sel' : ''}" data-repo="${esc(c.repo)}">
     ${c._role ? `<p class="t-eyebrow">${esc(t('starter.role.' + c._role))}</p>` : ''}
-    <header><span class="fam-card">${cardFamilyIcon(c)}</span><div class="grow"><h3 class="t-card">${esc(c.name)}</h3><p class="t-meta">${esc(authorLabel(c))}${c.params_b > 0 ? ` · ${c.params_b}B ${hint('params', '?')}` : ''}${f.native_engine ? '' : ` · ${esc(t('task.' + (c.multimodal?.label === 'vision_without_projector' ? 'vision_without_projector' : c.task)))}${c.moe ? t('models.mixture_of_experts') : ''}`}</p></div>${verdictBadge(v)}</header>
+    <header><span class="fam-card">${cardFamilyIcon(c)}</span><div class="grow"><h3 class="t-card">${esc(c.name)}</h3><p class="t-meta">${esc(authorLabel(c))}${c.params_b > 0 ? ` · ${c.params_b}B ${hint('params', '?')}` : ''}${f.native_engine ? '' : ` · ${esc(t('task.' + c.task))}${c.moe ? t('models.mixture_of_experts') : ''}`}</p></div>${verdictBadge(v)}</header>
     <p class="t-meta">${f.native_engine ? esc(msgText(v.reason)) : esc(msgText(c.summary))}</p>
+    ${projectorLine(c)}
     <div class="chips">
       ${eng ? `<span class="badge ${ENGINE_KIND[eng] || 'mist'}">${esc(ENGINE_NAME[eng] || eng)}</span>` : ''}
       <span class="chip line">${c.verified ? `${ico('verify', true)}${t('common.verified')}` : `${ico('flask', true)}${t('common.not_verified')}`}</span>
       ${v.level !== 'unsupported' ? `${f.native_engine ? '' : `<span class="chip">${ico('gpu', true)}${t('models.vram_gb', { vram_gb: gb(v.vram_gb) })}${v.estimate ? t('common.estimate') : ''}</span>`}<span class="chip">${ico('disk', true)}${t('models.disk', { size_gb: fmtGb(f.size_gb) })}</span>` : ''}
       <span class="chip">${ico('download', true)}${fmtNum(c.downloads)}</span>
-      ${ownVision(c.repo)}
+      ${ownVision(c)}
     </div>
     ${f.native_engine ? '' : packHtml(c)}
     <div class="acts-row">
@@ -286,6 +307,7 @@ function detailHtml() {
       <span class="grow"><span class="t-item">${esc(quantLabel(x.quant))}${x.recommended ? t('models.recommended') : ''}</span><span class="t-meta mono">${esc(x.name)}${x.split > 1 ? t('models.other_2', { split: x.split }) : ''}</span></span>
       <span class="tail"><span class="t-item">${fmtGb(x.size_gb)}</span>${mtpChip(c, x)}${verdictBadge(x.verdict)}</span></button>`).join('')}</div>
     ${M.sel === rec.name ? packHtml(c) : ''}
+    ${projectorLine(c)}
     ${mtpHtml(c, f)}
     <dl class="stat-grid">
       ${f.native_engine ? '' : `<div class="stat"><span class="t-meta">${t('models.estimated_vram')}${v.estimate ? t('common.estimate') : ''}</span><b>${gb(v.vram_gb)} GB</b></div>
