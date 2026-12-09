@@ -161,7 +161,7 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
     let dir = root.join("models").join(owner).join(name);
     let mut best: Option<PathBuf> = None;
     let mut revisions: Vec<_> = std::fs::read_dir(&dir).ok()?.flatten().filter(|e| e.path().is_dir()).collect();
-    // A historical download can have the same relative name as the ordinary main selection.
+    // Keep ordinary Hub selections on main when several unpinned revisions have the same name.
     revisions.sort_by_key(|rev| rev.file_name() != "main");
     for rev in revisions {
         let rev_dir = rev.path();
@@ -172,19 +172,23 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
             continue;
         }
         // A file the import referenced in place (another volume) is not in the folder: its absolute path is the model.
-        let files = folder_files(&rev.path());
-        let ggufs: Vec<&FolderFile> = files.iter().filter(|f| { let l = f.path.to_ascii_lowercase(); l.ends_with(".gguf") || l.ends_with(".strata") || l.ends_with(".basalt") }).collect();
+        let files = folder_files(&rev_dir);
+        let pinned = rev_dir.file_name().and_then(|name| name.to_str()).is_some_and(plinth_hub::probe::is_commit);
+        let candidates: Vec<&FolderFile> = files.iter().filter(|f| {
+            // A commit-tagged GGUF is available only through the exact resolver, including when the file name is omitted.
+            pack_engine(&f.path).is_some() || (!pinned && f.path.to_ascii_lowercase().ends_with(".gguf"))
+        }).collect();
         let fl = file.to_ascii_lowercase();
         let exact_pack = pack_engine(file).is_some();
-        let pick = ggufs
+        let pick = candidates
             .iter()
             .find(|f| !f.path.to_ascii_lowercase().contains("mmproj") && (f.path.eq_ignore_ascii_case(file) || (!file.contains('/') && f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(file)))))
-            .or_else(|| if fl.is_empty() || exact_pack { None } else { ggufs.iter().find(|f| pack_engine(&f.path).is_none() && f.path.to_ascii_lowercase().contains(&fl) && !f.path.to_ascii_lowercase().contains("mmproj")) });
+            .or_else(|| if fl.is_empty() || exact_pack { None } else { candidates.iter().find(|f| pack_engine(&f.path).is_none() && f.path.to_ascii_lowercase().contains(&fl) && !f.path.to_ascii_lowercase().contains("mmproj")) });
         if let Some(p) = pick {
             return Some(p.absolute.clone());
         }
         if best.is_none() && !exact_pack {
-            best = ggufs.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !f.path.to_ascii_lowercase().contains("mmproj") && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).map(|f| f.absolute.clone());
+            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !f.path.to_ascii_lowercase().contains("mmproj") && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).map(|f| f.absolute.clone());
         }
     }
     best

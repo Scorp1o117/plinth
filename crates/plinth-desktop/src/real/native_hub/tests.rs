@@ -279,17 +279,27 @@ async fn historical_gguf_link_downloads_and_resolves_the_selected_commit() {
 
     let lib = Library::open(t.path()).unwrap();
     let dl = Downloader::new(lib, DownloaderConfig { endpoints: vec![url], space_reserve_bytes: 0, ..Default::default() }, Arc::new(NullSink)).unwrap();
-    let mut paths = Vec::new();
-    for (variant, revision) in [(ordinary, ordinary_revision), (historic, pinned_revision)] {
-        let first = &variant.files[0];
-        let outcome = dl.download(download_request(repo, &revision, &first.path, first.size, first.sha256.clone())).await.unwrap();
-        paths.push(outcome.materialized);
+    let first = &historic.files[0];
+    let historic_path = dl.download(download_request(repo, &pinned_revision, &first.path, first.size, first.sha256.clone())).await.unwrap().materialized;
+    // A historical-only cache must not satisfy an unpinned launch, even through the name and default fallbacks.
+    for selection in [file, "Q4_0", "missing.gguf", ""] {
+        assert!(library::find_model_path(t.path(), repo, selection).is_none(), "historical-only lookup for {selection:?}");
     }
+    assert_eq!(library::find_pinned_model_path(t.path(), repo, OLD_REV, file), Some(historic_path.clone()));
+    assert!(library::list(t.path()).iter().any(|row| row["revision"] == OLD_REV && row["files"][0]["name"] == file));
+
+    let first = &ordinary.files[0];
+    let main_path = dl.download(download_request(repo, &ordinary_revision, &first.path, first.size, first.sha256.clone())).await.unwrap().materialized;
     let pinned = library::find_pinned_model_path(t.path(), repo, OLD_REV, file).unwrap();
-    assert_eq!(pinned, paths[1]);
+    assert_eq!(pinned, historic_path);
     assert_eq!(std::fs::read(&pinned).unwrap(), payload(file, &fixture_files()[file], true).as_ref());
-    assert_eq!(library::find_model_path(t.path(), repo, file), Some(paths[0].clone()));
+    let unpinned = library::find_model_path(t.path(), repo, file).unwrap();
+    assert_eq!(unpinned, main_path);
+    assert_eq!(std::fs::read(&unpinned).unwrap(), fixture_files()[file]);
     assert!(library::find_pinned_model_path(t.path(), repo, REV, file).is_none());
     assert_eq!(qeng::model_files(&pinned).map_err(|e| e.english()).unwrap().first(), pinned);
-    assert!(library::list(t.path()).iter().any(|row| row["revision"] == OLD_REV && row["files"][0]["name"] == file));
+
+    std::fs::remove_file(&main_path).unwrap();
+    assert!(library::find_model_path(t.path(), repo, file).is_none(), "a missing main file cannot resolve to history");
+    assert_eq!(library::find_pinned_model_path(t.path(), repo, OLD_REV, file), Some(pinned));
 }

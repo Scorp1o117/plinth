@@ -40,6 +40,7 @@ test('choosing a GGUF from a pinned card keeps the commit for its download and l
   globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' });
   const { S, selectedCard, librarySelection } = await import('../ui/js/store.js');
   const { pick } = await import('../ui/js/screens/models.js');
+  const { actions: assets } = await import('../ui/js/screens/assets.js');
   const { api } = await import('../ui/js/api.js');
   const repo = 'test/mixed';
   const file = 'folder/weights.gguf';
@@ -55,13 +56,22 @@ test('choosing a GGUF from a pinned card keeps the commit for its download and l
   assert.equal(librarySelection(selected), undefined);
   assert.equal(selectedCard(selected).files[0].native_engine, undefined);
   await api.plan(repo, file, selected.engine, 'fixture', S.current.revision);
-  S.library.push({ repo, files: [{ name: file }], revision });
+  const id = `${repo}@${revision}`;
+  S.library = [{ id, repo, files: [{ name: file }], revision }];
   assert.equal(librarySelection(selected).revision, revision);
-  assert.equal(librarySelection({ repo, file }).revision, undefined);
+  assert.equal(librarySelection({ repo, file }), undefined);
+  // Reopen the downloaded row without a live card or saved current selection.
+  S.cards.clear();
+  S.current = null;
+  globalThis.location = { hash: '' };
+  await assets['asset-use']({ dataset: { id } });
+  assert.deepEqual(S.current, selected);
+  assert.equal(location.hash, '#/workspace');
   await api.start(repo, file, selected.engine, null, null, S.current.revision);
   assert.deepEqual(calls, [
     ['settings_set', { patch: { current_model: selected } }],
     ['prepare_plan', { ...selected, library_root: 'fixture' }],
+    ['settings_set', { patch: { current_model: selected } }],
     ['instance_start', { ...selected, preset: null, profile: null }],
   ]);
 });
