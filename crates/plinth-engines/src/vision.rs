@@ -136,6 +136,118 @@ pub enum VisionRoute {
     Pack,
 }
 
+/// The model files' vision route, from the file itself: a native `.strata`/`.basalt` pack reads pictures
+/// through the engine (its own picture companion, or the tower converted into the pack, see [`VisionRoute`]),
+/// GGUF weights need a projector beside them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionKind {
+    /// GGUF weights: pictures need an `mmproj-*.gguf` (this folder's or the user's chosen one).
+    Projector,
+    /// A native pack: pictures come from the engine itself, and a missing `mmproj` is never a problem.
+    NativePack,
+}
+
+/// What a model can do with pictures, from the facts a launch uses: whether the metadata says the model
+/// understands images, whether a projector is there for it, and whether the engine supplies vision itself.
+///
+/// This is the one answer the model card, the library row and the prepare page show (issue #73), so the label
+/// on screen and the launch agree: `vision` is the capability, `projector_missing` is the warning case.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MultimodalState {
+    /// The model's metadata says it understands images (a GGUF header declaration, a vision architecture, or
+    /// a Hub pipeline tag), or it is a native pack the engine reads pictures through.
+    pub understands_images: bool,
+    /// The user turned vision off for this model: it runs text-only on purpose, so no warning fires.
+    pub turned_off: bool,
+    /// The local files hold a projector for this model (`mmproj-*.gguf` beside it, or the user's chosen one).
+    pub projector_present: bool,
+    /// The repository this model comes from ships a projector, so it can be fetched (a Hub model whose repo
+    /// lists no `mmproj` has nothing to fetch; its vision is simply not available as a separate file).
+    pub projector_fetchable: bool,
+    /// How this model's pictures reach the engine.
+    pub kind: VisionKind,
+    /// The projector file the launch would use, when there is one.
+    pub projector: Option<PathBuf>,
+}
+
+impl MultimodalState {
+    /// Whether images silently fail today: a vision model on GGUF weights whose files hold no projector.
+    /// A native pack never warns (its engine supplies vision), and neither does a model the user turned
+    /// vision off for — that choice makes it text-only on purpose.
+    pub fn projector_missing(&self) -> bool {
+        self.understands_images && !self.turned_off && self.kind == VisionKind::Projector && !self.projector_present
+    }
+
+    /// Whether the missing projector can be fetched from the model's repository (the warning's offer).
+    pub fn projector_can_be_fetched(&self) -> bool {
+        self.projector_missing() && self.projector_fetchable
+    }
+
+    /// The plain label of the state: "text + images", "text only", or the missing-projector warning.
+    pub fn label(&self) -> &'static str {
+        if self.projector_missing() {
+            "vision_without_projector"
+        } else if self.understands_images {
+            "text_vision"
+        } else {
+            "text"
+        }
+    }
+}
+
+/// GGUF architectures that read pictures with a projector beside them. The list is llama.cpp's own vision
+/// architectures (the pinned build's `llama-archs.json` in `plinth-hub`, minus the projector's own `clip`):
+/// a model of one of these architectures is a vision model even when its header says nothing about it.
+const VISION_ARCHITECTURES: &[&str] = &[
+    "chatglm", "cogvlm", "gemma3", "gemma3n", "glm4", "glm4moe", "hunyuan_vl", "llama4", "minicpm", "minicpm3",
+    "minicpm5_moe", "mistral3", "qwen2vl", "qwen3vl", "qwen3vlmoe",
+];
+
+/// Whether a GGUF architecture is a vision architecture (one that reads pictures through a projector).
+pub fn is_vision_architecture(architecture: &str) -> bool {
+    VISION_ARCHITECTURES.iter().any(|a| a.eq_ignore_ascii_case(architecture))
+}
+
+/// The multimodal state of the model file at `model_first`, for a launch with the user's choice (`None` =
+/// automatic, the sibling projector). The same pairing [`resolve`] makes for the launch, plus the capability
+/// the header and the file name declare; a native pack answers from its extension, never from a projector.
+pub fn multimodal_state(model_first: &Path, choice: Option<&MmprojChoice>) -> MultimodalState {
+    let name = model_first.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if name.ends_with(".strata") || name.ends_with(".basalt") {
+        return MultimodalState { understands_images: true, turned_off: false, projector_present: false, projector_fetchable: false, kind: VisionKind::NativePack, projector: None };
+    }
+    let declared = gguf::read_facts(model_first).map(|f| {
+        f.declares_vision || f.architecture.as_deref().is_some_and(is_vision_architecture)
+    }).unwrap_or(false);
+    let pairing = resolve(model_first, choice);
+    MultimodalState {
+        understands_images: declared || pairing.file.is_some(),
+        turned_off: pairing.source == VisionSource::Off,
+        projector_present: pairing.file.is_some(),
+        projector_fetchable: false,
+        kind: VisionKind::Projector,
+        projector: pairing.file,
+    }
+}
+
+/// The multimodal state of a model from what its repository declares. Two facts, kept apart on purpose:
+/// whether the repository ships a projector at all (`repository_has_projector`, the fetchable fact the
+/// prepare screen's offer reads) and whether this model's files are local already (`files_local`, which
+/// makes the projector present). A vision model whose repository ships no projector understands images
+/// on paper and has neither (its warning carries no fetch offer); one whose files are local but whose
+/// projector was not downloaded warns and offers.
+pub fn multimodal_state_declared(pipeline_tag: Option<&str>, repository_has_projector: bool, files_local: bool) -> MultimodalState {
+    MultimodalState {
+        understands_images: pipeline_tag == Some("image-text-to-text") || repository_has_projector,
+        turned_off: false,
+        projector_present: files_local && repository_has_projector,
+        projector_fetchable: repository_has_projector,
+        kind: VisionKind::Projector,
+        projector: None,
+    }
+}
+
 /// The route the engine with this id takes.
 pub fn route_of(engine: EngineId) -> VisionRoute {
     match engine {
@@ -246,6 +358,75 @@ mod tests {
         for n in ["model-Q4_K_M.gguf", "mmproj.txt", "mmproj-F16.gguf.part"] {
             assert!(!is_mmproj_file(n), "{n}");
         }
+    }
+
+    /// A GGUF whose header declares vision (a `<arch>.vision.*` key) is a vision model, and with no projector
+    /// beside it the state warns — the case the card must show instead of silently running text-only (#73).
+    #[test]
+    fn a_vision_model_without_a_projector_warns() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("vision-Q4_K_M.gguf");
+        std::fs::write(&p, Builder::new().str("general.architecture", "qwen3").u32("qwen3.vision.block_count", 12).tensor("t").build()).unwrap();
+        let state = multimodal_state(&p, None);
+        assert!(state.understands_images, "{state:?}");
+        assert!(!state.projector_present && state.projector.is_none());
+        assert_eq!(state.kind, VisionKind::Projector);
+        assert!(state.projector_missing(), "{state:?}");
+        assert_eq!(state.label(), "vision_without_projector");
+        // the projector beside it clears the warning
+        gguf_file(d.path(), "mmproj-F16.gguf", "clip");
+        let state = multimodal_state(&p, None);
+        assert!(state.understands_images && state.projector_present && !state.projector_missing(), "{state:?}");
+        assert_eq!(state.label(), "text_vision");
+        // turning vision off is a choice, not a missing file: no warning
+        let state = multimodal_state(&p, Some(&MmprojChoice::Off));
+        assert!(!state.projector_present && !state.projector_missing(), "{state:?}");
+    }
+
+    /// A vision architecture needs no header declaration, and a plain text architecture never warns.
+    #[test]
+    fn a_vision_architecture_warns_without_a_projector_and_a_text_one_does_not() {
+        let d = tempfile::tempdir().unwrap();
+        let vl = gguf_file(d.path(), "vl.gguf", "qwen3vl");
+        let state = multimodal_state(&vl, None);
+        assert!(state.understands_images && state.projector_missing(), "{state:?}");
+        let text = gguf_file(d.path(), "text.gguf", "llama");
+        let state = multimodal_state(&text, None);
+        assert!(!state.understands_images && !state.projector_missing(), "{state:?}");
+        assert_eq!(state.label(), "text");
+        assert!(is_vision_architecture("Qwen3VL") && !is_vision_architecture("llama"));
+    }
+
+    /// A native pack gets vision from the engine itself: it understands images, and a missing `mmproj` is
+    /// never a warning for it (issue #73).
+    #[test]
+    fn a_native_pack_never_warns_about_a_missing_projector() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["Qwen4-35B-A3B-Vision.strata", "qwen4.basalt"] {
+            let p = d.path().join(name);
+            std::fs::write(&p, b"pack").unwrap();
+            let state = multimodal_state(&p, None);
+            assert!(state.understands_images, "{name}: {state:?}");
+            assert_eq!(state.kind, VisionKind::NativePack);
+            assert!(!state.projector_missing(), "{name}: {state:?}");
+            assert_eq!(state.label(), "text_vision");
+        }
+    }
+
+    /// What a repository declares: an image-to-text pipeline, or a projector shipped in the repository.
+    #[test]
+    fn what_a_repository_declares_is_the_not_yet_downloaded_state() {
+        // a vision model whose repository ships no projector: understands images, nothing to fetch
+        let by_tag = multimodal_state_declared(Some("image-text-to-text"), false, true);
+        assert!(by_tag.understands_images && !by_tag.projector_present && by_tag.projector_missing() && !by_tag.projector_can_be_fetched(), "{by_tag:?}");
+        // a repository that ships a projector whose files are not local yet: fetchable, not present
+        let fetchable = multimodal_state_declared(Some("image-text-to-text"), true, false);
+        assert!(fetchable.understands_images && !fetchable.projector_present && fetchable.projector_can_be_fetched(), "{fetchable:?}");
+        // the same repository with its files local: present, no warning
+        let local = multimodal_state_declared(Some("image-text-to-text"), true, true);
+        assert!(local.understands_images && local.projector_present && !local.projector_missing(), "{local:?}");
+        let text = multimodal_state_declared(Some("text-generation"), false, true);
+        assert!(!text.understands_images, "{text:?}");
     }
 
     #[test]

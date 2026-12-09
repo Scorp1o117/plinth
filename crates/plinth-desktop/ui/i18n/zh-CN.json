@@ -2056,5 +2056,19 @@
   "models.select_all": "全选",
   "models.select_none": "全不选",
   "models.candidate_meta": "{files} 个文件 · {size} · {kind}",
-  "models.scan_depth_limited": "文件夹的层级比扫描能看的更深，下面还有一些文件夹没有查看"
+  "models.scan_depth_limited": "文件夹的层级比扫描能看的更深，下面还有一些文件夹没有查看",
+  "task.text_only": "仅文本",
+  "task.vision_without_projector": "看图模型 · 缺投影文件",
+  "hub.vision_state_vision": "能看图片{state}",
+  "hub.vision_state_projector_present": "投影文件已在",
+  "hub.vision_state_projector_missing": "旁边没有投影文件（mmproj），图片会被忽略",
+  "hub.vision_state_native_pack": "原生包，引擎自己看图",
+  "hub.vision_state_text_only": "仅文本",
+  "hub.vision_state_off": "已关看图（你关的）",
+  "prepare.vision_missing_offer": "这个模型能看图片，但投影文件（mmproj）不在这些文件里，图片会被忽略。",
+  "prepare.vision_fetch": "下载投影文件",
+  "prepare.vision_fetching": "正在下载投影文件…",
+  "prepare.vision_fetch_done": "投影文件已下载，图片能用了",
+  "prepare.vision_fetch_failed": "投影文件下载失败",
+  "prepare.vision_fetch_later": "先不"
 }

@@ -188,6 +188,19 @@ fn task_label(pipeline: Option<&str>, multimodal: bool) -> &'static str {
     }
 }
 
+/// The multimodal state a card shows (issue #73), from the same facts the launch uses: whether the model
+/// understands images and whether its local files hold a projector. `files_local` says whether this model's
+/// files are on this PC already (a card from a live probe or the catalog snapshot knows; the prepare page
+/// refines it once the plan has looked at the disk). A native pack file answers from its extension and
+/// never warns about a projector.
+fn multimodal_json(pipeline: Option<&str>, repository_has_projector: bool, files_local: bool, native_pack: bool) -> Value {
+    if native_pack {
+        let state = plinth_engines::vision::MultimodalState { understands_images: true, turned_off: false, projector_present: false, projector_fetchable: false, kind: plinth_engines::vision::VisionKind::NativePack, projector: None };
+        return serde_json::to_value(&state).unwrap_or(Value::Null);
+    }
+    serde_json::to_value(&plinth_engines::vision::multimodal_state_declared(pipeline, repository_has_projector, files_local)).unwrap_or(Value::Null)
+}
+
 fn summary_line(params_b: f64, moe: bool, quant: &str, size_bytes: u64, level: &str) -> Value {
     Coded::new(Code::ModelSummary)
         .with("params", if params_b > 0.0 { format!("{:.1}B", params_b) } else { String::new() })
@@ -302,6 +315,12 @@ pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport
         "repo": rep.repo, "name": name, "author": rep.repo.split('/').next().unwrap_or(""),
         "params_b": params_b, "arch": model.map(|m| m.architecture.as_str()).unwrap_or(""),
         "task": task_label(rep.info.pipeline_tag.as_deref(), model.is_some_and(|m| m.multimodal_projector)),
+        "multimodal": multimodal_json(rep.info.pipeline_tag.as_deref(), model.is_some_and(|m| m.multimodal_projector), false, files[rec]["native_engine"].as_str().is_some()),
+        // The projector this repository ships (issue #73): the prepare plan carries it beside the weights when
+        // the chosen files do not, so the fetch offer goes through the existing download path.
+        "projector_file": rep.mmproj.first().and_then(|g| g.files.first()).map(|f| f.path.clone()).unwrap_or_default(),
+        "projector_bytes": rep.mmproj.first().and_then(|g| g.files.first()).map(|f| f.size).unwrap_or(0),
+        "projector_sha256": rep.mmproj.first().and_then(|g| g.files.first()).and_then(|f| f.sha256.clone()),
         "summary": summary_line(params_b, moe, &quant, sizes[rec], verdict_v["level"].as_str().unwrap_or("")),
         "downloads": rep.info.downloads.unwrap_or(0), "likes": rep.info.likes.unwrap_or(0),
         "verified": verified, "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
@@ -347,6 +366,7 @@ pub fn card_from_entry(app: &Arc<App>, root: &std::path::Path, e: &CatalogEntry,
     json!({
         "repo": e.repo, "name": card_name(&e.repo), "author": e.repo.split('/').next().unwrap_or(""),
         "params_b": params_b, "arch": e.architecture, "task": task_label(e.pipeline_tag.as_deref(), e.multimodal),
+        "multimodal": multimodal_json(e.pipeline_tag.as_deref(), e.multimodal, false, false),
         "summary": summary_line(params_b, moe, files[best]["quant"].as_str().unwrap_or(""), e.variants.get(best).map(|v| v.bytes).unwrap_or(0), verdict_v["level"].as_str().unwrap_or("")),
         "downloads": e.downloads, "likes": e.likes, "verified": false,
         "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),

@@ -60,6 +60,11 @@ pub struct GgufFacts {
     pub ple_bytes: u64,
     /// Bytes of the mixture-of-experts weight tensors (*_exps*).
     pub expert_bytes: u64,
+    /// `general.?` metadata the header carries about being able to see: `<arch>.vision.*` or
+    /// `*.image.*` keys, or a `clip.*` key of a projector file, whose whole job is turning pictures
+    /// into tokens. What a text model carries is none of these; what a vision model carries is at
+    /// least one, and [`crate::vision::multimodal_state`] reads the answer from here.
+    pub declares_vision: bool,
 }
 
 impl GgufFacts {
@@ -247,7 +252,13 @@ pub fn read_facts(path: &Path) -> Result<GgufFacts> {
                     | "attention.key_length"
             )
         );
+        // A vision declaration is a key of the architecture's own `vision`/`image` family, or of a
+        // projector's `clip` family; it is read for its presence only, after the value is skipped.
+        let declares_vision = matches!(key.rsplit('.').nth(1), Some("vision" | "image" | "clip"));
         let v = read_value(&mut r, t, wanted)?;
+        if declares_vision {
+            facts.declares_vision = true;
+        }
         match (key.as_str(), suffix, v) {
             ("general.architecture", _, Value::Str(s)) => facts.architecture = Some(s),
             ("general.name", _, Value::Str(s)) => facts.name = Some(s),
