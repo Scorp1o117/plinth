@@ -609,6 +609,20 @@ fn a_partial_that_could_not_be_deleted_keeps_its_bytes_and_its_record() {
 }
 
 #[test]
+fn the_native_pack_carries_the_pinned_models_trained_length() {
+    // Issue #72: a `.basalt` pack has no GGUF header, so its facts state the pinned model's trained length (the
+    // `qwen4exp.context_length` of SC117's GGUF files) explicitly; the parameters screen reads `ctx_train` from these
+    // facts and must not fall back to the unknown-length ceiling for the pack.
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join(FILE);
+    std::fs::write(&p, b"pack").unwrap();
+    let m = model_files(&p).unwrap();
+    assert_eq!(m.facts.context_length, Some(crate::qwen4::PINNED_CONTEXT_LENGTH));
+    assert_eq!(m.facts.context_length, Some(262144), "the pinned GGUF header's trained length");
+    assert_eq!(m.facts.architecture.as_deref(), Some("qwen4exp"));
+}
+
+#[test]
 fn the_hash_of_a_file_is_the_same_read_only_and_recorded() {
     let t = tempfile::tempdir().unwrap();
     let lib = Library::new(t.path().join("lib"));

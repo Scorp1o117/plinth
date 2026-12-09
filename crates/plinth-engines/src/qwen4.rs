@@ -156,6 +156,10 @@ pub const PINNED_BLOCK_COUNT: u64 = 41;
 pub const PINNED_ATTENTION_INTERVAL: u64 = 4;
 /// `qwen4exp.nextn_predict_layers` of the pinned files: the last block (blk.40) is the next-token (MTP) block, not part of the trunk.
 pub const PINNED_NEXTN_LAYERS: u64 = 1;
+/// `qwen4exp.context_length` of the pinned files: the length the model was trained for, read from the GGUF header of
+/// SC117's files (and the value the hub catalog snapshot records for them). A native `.basalt` pack has no GGUF header,
+/// so the pack's own facts carry this pinned value instead of leaving the length unknown (issue #72).
+pub const PINNED_CONTEXT_LENGTH: u64 = 262144;
 /// The routed-expert tensor types of the pinned files, read from their headers: (first layer, last layer, gate, up, down) as ggml
 /// type ids (12 Q4_K, 13 Q5_K, 14 Q6_K). Layer 40 is the next-token block.
 pub const PINNED_EXPERT_TYPES: [(u64, u64, u32, u32, u32); 4] = [(0, 15, 12, 12, 13), (16, 23, 12, 12, 14), (24, 39, 13, 13, 14), (40, 40, 13, 13, 13)];

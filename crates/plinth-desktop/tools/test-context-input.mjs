@@ -106,3 +106,17 @@ test('a context saved in a launch profile survives save and load', () => {
   // a profile saved with a value between two steps opens on a step
   assert.equal(ctxClamp(JSON.parse(JSON.stringify({ context: 5000 })).context, 32768), 5120);
 });
+
+test('issue #72: a native Basalt pack carries its trained length, so the ceiling is not the unknown fallback', () => {
+  // The pack has no GGUF header; the backend states the pinned model's trained length in the probe facts
+  // (`ctx_train`, from `PINNED_CONTEXT_LENGTH` = the pinned GGUF's `qwen4exp.context_length`). The ceiling decision
+  // is then the model's own length, and an exact typed value at that length is reachable.
+  const nativePackProbe = { ctx_train: 262144 };
+  assert.equal(ctxMax(nativePackProbe), 262144);
+  assert.equal(ctxClamp('262144', ctxMax(nativePackProbe)), 262144);
+  assert.equal(ctxCommit('262144', ctxMax(nativePackProbe), 8192), 262144);
+  assert.equal(ctxClamp(999999, ctxMax(nativePackProbe)), 262144, 'above the trained length still clamps to it');
+  // the GGUF path is unchanged: a header that says nothing still falls back, and a saved larger value is kept
+  assert.equal(ctxMax({ ctx_train: 0 }), CTX_MAX_UNKNOWN);
+  assert.equal(ctxMax(null, 131072), 131072);
+});

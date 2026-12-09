@@ -1,5 +1,5 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
-import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, confirmBig, ENGINE_NAME, quantLabel, mediaLabel, driveLetter } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, ENGINE_NAME, quantLabel, mediaLabel, driveLetter } from '../util.js';
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify } from '../store.js';
 import { api } from '../api.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
@@ -48,14 +48,14 @@ export function runBlock(run, ctl = true) {
   }
   if (dl.state && dl.state !== 'todo' && dl.bytes_total) {
     const pct = Math.min(1, dl.pct || 0);
-    html += `<div class="bar${dl.state === 'paused' ? ' paused' : ''}" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('prepare.download_progress')}"><i></i></div>
-    <div class="split t-meta"><span>${fmtGb(dl.bytes_done / 1e9)} / ${fmtGb(dl.bytes_total / 1e9)}${dl.state === 'running' && dl.rate_bps ? t('prepare.left', { rate_bps: fmtRate(dl.rate_bps), eta_s: fmtEta(dl.eta_s) }) : dl.state === 'paused' ? t('prepare.paused') : ''}</span><span>${t('common.source')} ${esc(dl.endpoint || 'hf-mirror.com')}${dl.switched ? t('prepare.switched_to_the_official_source') : ''} ${hint('mirror', '?')}</span></div>`;
+    html += `<div class="bar${dl.state === 'paused' ? ' paused' : ''}" id="prep-dl-bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('prepare.download_progress')}"><i></i></div>
+    <div class="split t-meta"><span id="prep-dl-text">${fmtGb(dl.bytes_done / 1e9)} / ${fmtGb(dl.bytes_total / 1e9)}${dl.state === 'running' && dl.rate_bps ? t('prepare.left', { rate_bps: fmtRate(dl.rate_bps), eta_s: fmtEta(dl.eta_s) }) : dl.state === 'paused' ? t('prepare.paused') : ''}</span><span>${t('common.source')} ${esc(dl.endpoint || 'hf-mirror.com')}${dl.switched ? t('prepare.switched_to_the_official_source') : ''} ${hint('mirror', '?')}</span></div>`;
   }
   const cv = run.steps.convert;
   if (cv.state === 'running' && cv.bytes_total) {
     const pct = Math.min(1, cv.pct || 0);
-    html += `<div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('prepare.conversion_progress')}"><i></i></div>
-    <div class="split t-meta"><span>${t('prepare.processed', { e9: fmtGb(cv.bytes_done / 1e9), e92: fmtGb(cv.bytes_total / 1e9) })}</span><span>${esc(cv.file || '')}</span></div>`;
+    html += `<div class="bar" id="prep-cv-bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('prepare.conversion_progress')}"><i></i></div>
+    <div class="split t-meta"><span id="prep-cv-text">${t('prepare.processed', { e9: fmtGb(cv.bytes_done / 1e9), e92: fmtGb(cv.bytes_total / 1e9) })}</span><span>${esc(cv.file || '')}</span></div>`;
   }
   if (ctl && !run.finished && !run.error && !run.cancelled) {
     html += `<div class="chips">${dl.state === 'running' || dl.state === 'paused' ? `<button class="btn btn-outline sm" data-action="prep-pause">${ico(dl.state === 'paused' ? 'resume' : 'pause', true)}${dl.state === 'paused' ? t('common.resume') : t('prepare.pause')}</button>` : ''}<button class="btn btn-ghost sm" data-action="prep-cancel">${t('prepare.cancel_keep_whats_downloaded')}</button></div>`;
@@ -73,8 +73,8 @@ function planReadBlock(r) {
   if (!r) return '';
   const pct = Math.min(1, r.pct || 0);
   return `<div class="notice">${ico('loader').replace('class="icon', 'class="icon spin')}<span>${th('prepare.reading_model_files', { file: r.file || '', part: raw(r.part || 1), parts: raw(r.parts || 1) })}</span></div>
-  <div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('prepare.reading_progress')}"><i></i></div>
-  <div class="split t-meta"><span>${t('prepare.reading_bytes', { done: fmtGb((r.bytes_done || 0) / 1e9), total: fmtGb((r.bytes_total || 0) / 1e9) })}</span><span>${esc(r.file || '')}</span></div>`;
+  <div class="bar" id="prep-read-bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('prepare.reading_progress')}"><i></i></div>
+  <div class="split t-meta"><span id="prep-read-text">${t('prepare.reading_bytes', { done: fmtGb((r.bytes_done || 0) / 1e9), total: fmtGb((r.bytes_total || 0) / 1e9) })}</span><span>${esc(r.file || '')}</span></div>`;
 }
 
 /** Coded notices of the plan (a GGUF on Basalt is a compatibility route): shown with the engine choice and on the approval card. */
@@ -227,13 +227,47 @@ export async function render() {
   applyVars(el());
 }
 
+/**
+ * Moves the bars of a running prepare (or the plan read) in place and returns true when every bar the run needs is
+ * already on the page, so the caller can skip the full re-render (issue #70). A step that just started, paused or
+ * finished changes the page's shape (bar, buttons, notices), so the caller redraws once for it.
+ */
+export function patchRun(root, run, planRead) {
+  const r = root || el();
+  if (!r) return false;
+  let ok = true;
+  const dl = run?.steps?.download, cv = run?.steps?.convert;
+  if (dl && dl.state && dl.state !== 'todo' && dl.bytes_total) {
+    const bar = r.querySelector('#prep-dl-bar');
+    if (!patchBar(bar, dl.pct)) ok = false;
+    else patchText(r.querySelector('#prep-dl-text'), `${fmtGb((dl.bytes_done || 0) / 1e9)} / ${fmtGb(dl.bytes_total / 1e9)}${dl.state === 'running' && dl.rate_bps ? t('prepare.left', { rate_bps: fmtRate(dl.rate_bps), eta_s: fmtEta(dl.eta_s) }) : dl.state === 'paused' ? t('prepare.paused') : ''}`);
+  } else if (r.querySelector('#prep-dl-bar')) ok = false;
+  if (cv && cv.state === 'running' && cv.bytes_total) {
+    if (!patchBar(r.querySelector('#prep-cv-bar'), cv.pct)) ok = false;
+    else patchText(r.querySelector('#prep-cv-text'), t('prepare.processed', { e9: fmtGb((cv.bytes_done || 0) / 1e9), e92: fmtGb(cv.bytes_total / 1e9) }));
+  } else if (r.querySelector('#prep-cv-bar')) ok = false;
+  const pr = planRead ?? S.planRead;
+  if (pr) {
+    if (!patchBar(r.querySelector('#prep-read-bar'), pr.pct)) ok = false;
+    else patchText(r.querySelector('#prep-read-text'), t('prepare.reading_bytes', { done: fmtGb((pr.bytes_done || 0) / 1e9), total: fmtGb((pr.bytes_total || 0) / 1e9) }));
+  } else if (r.querySelector('#prep-read-bar')) ok = false;
+  return ok;
+}
+
 export function update(what) {
   if (what === 'run') {
     // the native pack task is not the prepare run: once it finished, the plan is made again and shows the pack ready
     if (S.run?.finished && S.run.mode === 'pack_only') P.key = '';
+    // A tick that only moves a bar stays in place (issue #70); a step change redraws the page once.
+    const run = S.run, busy = run && !run.finished && !run.error && !run.cancelled;
+    if (busy && patchRun(el(), run, S.planRead)) return;
     const sy = $('#main').scrollTop; render().then(() => { $('#main').scrollTop = sy; });
   }
-  else if (what === 'plan' || what === 'current' || what === 'refresh') render();
+  else if (what === 'plan') {
+    if (S.planRead && patchRun(el(), S.run, S.planRead)) return;
+    render();
+  }
+  else if (what === 'current' || what === 'refresh') render();
 }
 
 export const actions = {

@@ -1,6 +1,6 @@
 // Engine updates (Settings card and the note in the workspace engine list).
 // The backend sends codes and fields only (engupd.rs); every sentence is worded here from the catalogs.
-import { esc, ico, toast, bad, fmtGb, confirmDialog, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON } from './util.js';
+import { esc, ico, toast, bad, fmtGb, confirmDialog, patchBar, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON } from './util.js';
 import { S } from './store.js';
 import { api } from './api.js';
 import { t, th, ta, raw, msgText, fmtDateTime } from './i18n.js';
@@ -69,7 +69,7 @@ function progress() {
   const stage = p?.stage ? t(`engupd.stage.${p.stage}`) : t('engupd.stage.lookup');
   const pct = p?.stage === 'download' && p.pct != null ? Math.min(1, p.pct) : 0;
   return `<div class="notice" id="engupd-progress" data-engine="${esc(busyEngine() || '')}" data-stage="${esc(p?.stage || '')}">${ico('loader').replace('class="icon', 'class="icon spin')}<div class="grow"><p class="t-item">${esc(t('engupd.running', { engine: engName(busyEngine()), stage }))}</p>
-    ${p?.stage === 'download' ? `<div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('engupd.stage.download')}"><i></i></div>` : ''}</div>
+    ${p?.stage === 'download' ? `<div class="bar" id="engupd-bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('engupd.stage.download')}"><i></i></div>` : ''}</div>
     <button class="btn btn-ghost sm" data-action="engupd-cancel">${t('engupd.action.cancel')}</button></div>`;
 }
 
@@ -141,10 +141,16 @@ export function engUpdNote() {
   return `<p class="t-meta" id="ws-engupd-note">${ico('download', true)}${esc(t('engupd.ws.note', { version: e.latest_version }))} <button class="btn btn-ghost sm" data-action="engupd-go-settings">${t('engupd.ws.go')}</button></p>`;
 }
 
-/** Repaint just this card (progress arrives many times a second). */
+/** Repaint just this card (progress arrives many times a second). A progress tick that only moves the bar (issue #70)
+ *  patches it in place; anything else (stage, result, error) repaints the card once. */
 export function paintEngUpd() {
   const s = document.getElementById('sec-engupd');
   if (!s) return false;
+  const p = S.engUpdRun?.progress;
+  if (busy() && p?.stage === 'download' && p.pct != null) {
+    const bar = document.getElementById('engupd-bar');
+    if (bar && patchBar(bar, p.pct)) return true;
+  }
   const top = document.getElementById('main')?.scrollTop;
   s.outerHTML = engUpdCard();
   document.querySelectorAll('#sec-engupd [data-p]').forEach((b) => b.style.setProperty('--p', b.dataset.p));

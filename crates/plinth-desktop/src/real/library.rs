@@ -437,7 +437,16 @@ pub async fn local_probe(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     let root = app.library_root().await;
     let path = find_model_path(&root, repo, "").ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
     let p2 = path.clone();
-    let facts = tokio::task::spawn_blocking(move || plinth_engines::gguf::read_facts(&p2)).await.map_err(|e| e.to_string())?.map_err(|e| errors::from_engines(&e).plain())?;
+    // A native pack has no GGUF header to read: its facts come from `ModelFiles::open`, which states the pinned
+    // model's trained length for the published Basalt pack (issue #72), so the parameters screen does not cap the
+    // slider at the unknown-length fallback. A GGUF keeps its own header reading.
+    let facts = tokio::task::spawn_blocking(move || -> Result<plinth_engines::gguf::GgufFacts, String> {
+        if plinth_engines::EngineId::for_native_pack(&p2).is_some() {
+            Ok(super::qeng::model_files(&p2).map_err(|e| e.plain())?.facts)
+        } else {
+            plinth_engines::gguf::read_facts(&p2).map_err(|e| errors::from_engines(&e).plain())
+        }
+    }).await.map_err(|e| e.to_string())??;
     Ok(json!({
         "repo": repo, "revision": "imported", "endpoint": "local", "took_ms": 0,
         "files": [{ "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), "size_bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0), "lfs_sha256_prefix": "" }],

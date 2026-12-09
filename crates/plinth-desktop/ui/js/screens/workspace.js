@@ -1,10 +1,10 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
-import { $, esc, ico, toast, bad, go, tabBar, fmtGb, gb, ringHtml, legendHtml, verdictBadge, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, confirmBig, fmtTps, setVar } from '../util.js';
+import { $, esc, ico, toast, bad, go, tabBar, fmtGb, gb, ringHtml, legendHtml, verdictBadge, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, fmtTps, setVar } from '../util.js';
 import { S, selectedCard, librarySelection, fileOf, setCurrent, running, notify, refresh } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { engUpdNote } from '../engupd.js';
 import { api } from '../api.js';
-import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, loadInfo, liveTps, isLiveTps, fitNow, defaultProfileFor, extraRows, optionsText, engineName, buildText } from '../hub.js';
+import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, fitNow, defaultProfileFor, extraRows, optionsText, engineName, buildText } from '../hub.js';
 import { flip, tweenText } from '../motion.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
 
@@ -99,7 +99,7 @@ function engineInstallPanel(c) {
   const row = (e) => {
     const busy = et && et.engine === e.id && et.state === 'running';
     const pct = et?.pct || 0;
-    return `<li>${ico('download', true)}<span class="grow"><span class="t-item">${th('studio.install_2', { name: e.name })}</span><span class="t-meta">${busy ? esc(msgText(et.message) || t('studio.installing')) : esc(parts(e))}</span>${busy ? `<div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('studio.install_progress')}"><i></i></div>` : ''}</span>${busy ? `<button class="btn btn-ghost sm" data-action="eng-cancel">${t('studio.cancel')}</button>` : `<button class="btn btn-outline sm" data-action="eng-install" data-eng="${e.id}" ${et && et.state === 'running' ? 'aria-disabled="true"' : ''}>${t('studio.install')}</button>`}</li>`;
+    return `<li>${ico('download', true)}<span class="grow"><span class="t-item">${th('studio.install_2', { name: e.name })}</span><span class="t-meta">${busy ? `<span id="eng-msg-${e.id}">${esc(msgText(et.message) || t('studio.installing'))}</span>` : esc(parts(e))}</span>${busy ? `<div class="bar" id="eng-bar-${e.id}" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('studio.install_progress')}"><i></i></div>` : ''}</span>${busy ? `<button class="btn btn-ghost sm" data-action="eng-cancel">${t('studio.cancel')}</button>` : `<button class="btn btn-outline sm" data-action="eng-install" data-eng="${e.id}" ${et && et.state === 'running' ? 'aria-disabled="true"' : ''}>${t('studio.install')}</button>`}</li>`;
   };
   const err = et?.error ? `<div class="alert-row">${errorBlock({ ...et.error, step: 'engine-install' })}</div>` : '';
   return `<ul class="items eng-install" id="eng-install">${todo.map(row).join('')}</ul>${err}`;
@@ -174,8 +174,23 @@ export function updateStrip() {
 
 /** Anything else that changed: the speed-test panel patches itself, other notices redraw the page. */
 export function update(what) {
+  if (what === 'engine') {
+    // An install tick only moves its bar and message (issue #70); a start/finish changes the panel's shape and redraws.
+    const et = S.engineTask;
+    if (et?.state === 'running') {
+      const bar = document.getElementById(`eng-bar-${et.engine}`);
+      if (bar && patchBar(bar, et.pct)) {
+        patchText(document.getElementById(`eng-msg-${et.engine}`), msgText(et.message) || t('studio.installing'));
+        return;
+      }
+    }
+    render();
+    return;
+  }
   if (what === 'bench') {
     const p = document.getElementById('ws-bench');
+    // A running benchmark's tick moves only its bar (issue #70); a start/finish redraws the panel once.
+    if (p && patchBench(document, 'ws-bench')) return;
     if (p) { p.outerHTML = benchPanel('ws-bench'); applyVars(el()); }
     return;
   }
