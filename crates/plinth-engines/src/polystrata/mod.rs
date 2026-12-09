@@ -73,6 +73,18 @@ const EXE_PINS: &[ExePin] = &[
 
 /// The CUDA 13 runtime DLLs the CUDA package needs beside its executable (it ships none of its own).
 pub(crate) const CUDA_DLLS: [&str; 3] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
+
+/// The CUDA 13 runtime `.so`s the Linux CUDA package needs beside its executable.
+pub(crate) const CUDA_SOS: [&str; 3] = ["libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13"];
+
+/// The runtime files a CUDA PolyStrata folder must hold beside its executable on this platform.
+pub(crate) fn cuda_predecessor_files() -> Vec<&'static str> {
+    if cfg!(target_os = "linux") { CUDA_SOS.to_vec() } else { CUDA_DLLS.to_vec() }
+}
+
+/// The pinned Linux CUDA 13 `strata-poly` (165,215,792 bytes, measured from the
+/// `v0.2.20-poly.12` Linux tarball whose own SHA-256 matches the pin in [`crate::assets`]).
+const EXE_PIN_LINUX_CUDA13: ExePin = ExePin { backend: Backend::Cuda13, size: 165_215_792, sha256: "7b3a875b31d3c631a28d60da2fe24614ffe1bd3caf7e0ab80fd67d0dd2802005", family: None };
 const KIND: &str = "tokenizer";
 /// `version` in the `BUILD.json` of the pinned engine zips.
 pub const ENGINE_VERSION: &str = "0.1.66";
@@ -91,8 +103,13 @@ pub(crate) struct EngineFolder {
 }
 
 pub(crate) fn detect_engine(dir: &Path, backend: Backend) -> Option<EngineFolder> {
-    let pin = EXE_PINS.iter().find(|p| p.backend == backend)?;
-    let exe = dir.join("strata-poly.exe");
+    let exe = [dir.join("strata-poly.exe"), dir.join("strata-poly")].into_iter().find(|p| p.is_file())?;
+    let linux = exe.file_name().is_some_and(|n| n == "strata-poly");
+    let pin = if linux {
+        (backend == Backend::Cuda13).then_some(&EXE_PIN_LINUX_CUDA13)?
+    } else {
+        EXE_PINS.iter().find(|p| p.backend == backend)?
+    };
     if std::fs::metadata(&exe).ok()?.len() != pin.size {
         return None;
     }
@@ -105,12 +122,13 @@ pub(crate) fn detect_engine(dir: &Path, backend: Backend) -> Option<EngineFolder
                 return None;
             }
         }
-        // The CUDA package: CUDA 13, and the three runtime DLLs installed next to it (the archive ships none).
+        // The CUDA package: CUDA 13, and the three runtime libraries installed next to it (the archive ships none).
         None => {
             if !build.get("cuda")?.as_str()?.starts_with("13") {
                 return None;
             }
-            if !CUDA_DLLS.iter().all(|d| dir.join(d).is_file()) {
+            let libs: &[&str] = if linux { &CUDA_SOS } else { &CUDA_DLLS };
+            if !libs.iter().all(|d| dir.join(d).is_file()) {
                 return None;
             }
         }
@@ -123,8 +141,11 @@ pub(crate) fn detect_engine(dir: &Path, backend: Backend) -> Option<EngineFolder
 }
 
 /// The variant of an engine folder found on this PC, from the executable's own pin: folders are scanned without knowing
-/// which package they are, and the size and SHA-256 of `strata-poly.exe` say which one.
+/// which package they are, and the size and SHA-256 of `strata-poly` say which one.
 pub(crate) fn detect_engine_any(dir: &Path) -> Option<(EngineFolder, Backend)> {
+    if dir.join("strata-poly").is_file() {
+        return detect_engine(dir, Backend::Cuda13).map(|e| (e, Backend::Cuda13));
+    }
     EXE_PINS.iter().find_map(|p| detect_engine(dir, p.backend).map(|e| (e, p.backend)))
 }
 
@@ -357,7 +378,9 @@ impl EngineAdapter for PolyStrataAdapter {
     fn discover_existing(&self) -> Vec<FoundBuild> {
         let mut out: Vec<FoundBuild> = Vec::new();
         for (root, origin) in &self.scan_dirs {
-            for exe in engine_build::find_files(root, "strata-poly.exe", 5) {
+            let mut exes = engine_build::find_files(root, "strata-poly.exe", 5);
+            exes.extend(engine_build::find_files(root, "strata-poly", 5));
+            for exe in exes {
                 let Some(dir) = exe.parent() else { continue };
                 if out.iter().any(|f| f.root == dir) {
                     continue;
@@ -394,16 +417,17 @@ impl EngineAdapter for PolyStrataAdapter {
     }
 
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
-        let backend = GATE.package(hw)?;
+        let backend = GATE.package_for_platform(hw, crate::platform::HostPlatform::host())?;
         Some(BuildRef { engine: EngineId::Polystrata, version: crate::assets::poly_engine_version(backend)?.into(), backend })
     }
 
     fn install(&self, version: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {
-        if !GATE.packages.iter().any(|(b, _)| *b == version.backend) {
+        let platform = crate::platform::HostPlatform::host();
+        if !GATE.packages.iter().any(|(b, _)| *b == version.backend) || crate::assets::poly_package_for(version.backend, platform).is_none() {
             return Err(Error::Unsupported(format!(
-                "Plinth installs PolyStrata's Windows {} package only; it ships {}.",
-                version.backend.label(),
-                GATE.packages.iter().map(|(b, _)| b.label()).collect::<Vec<_>>().join(", ")
+                "Plinth installs PolyStrata's {} {} package only.",
+                platform.word(),
+                version.backend.label()
             )));
         }
         install::with_ctx(&self.library, &self.downloader, sink, |ctx| install::install_polystrata(ctx, version.backend))
@@ -421,7 +445,7 @@ impl EngineAdapter for PolyStrataAdapter {
         let meta = BuildMeta {
             build: BuildRef { engine: EngineId::Polystrata, version: found.version.clone(), backend: found.backend },
             commit: found.commit.clone(),
-            server_exe_rel: PathBuf::from("strata-poly.exe"),
+            server_exe_rel: PathBuf::from(crate::platform::exe_spelling(found.server_exe.file_name().and_then(|n| n.to_str()).unwrap_or("strata-poly"))),
             linked_components: vec![],
             external_components: ["python", "control_dir"].iter().map(|k| (k.to_string(), found.components[*k].clone())).collect(),
             library_components: vec![],

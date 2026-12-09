@@ -53,6 +53,7 @@ pub mod mtp;
 pub mod modelmeta;
 pub mod net;
 pub mod nvml;
+pub mod platform;
 pub mod polystrata;
 pub mod qwen4;
 #[cfg(test)]

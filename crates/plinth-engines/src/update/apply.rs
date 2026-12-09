@@ -293,19 +293,21 @@ impl Updater {
                 }
                 downloaded += size;
                 step(sink, "unpack", a.name.clone());
-                if let Err(e) = builds::unzip(&zip_path, &staging, budget.as_ref()) {
+                if let Err(e) = builds::unpack_asset(&zip_path, &staging, budget.as_ref(), sink) {
                     let _ = std::fs::remove_file(&zip_path);
                     return Err(Fail::new("unpack", Coded::new(Code::UpdateUnpackFailed).with("name", a.name.clone()).with("detail", e.to_string()), format!("The file {} could not be unpacked: {e}.", a.name)).into());
                 }
             }
-            if !staging.join(builds::SERVER_EXE).is_file() {
-                return Err(Fail::new("unpack", Coded::new(Code::UpdateNoServer).with("file", builds::SERVER_EXE), format!("The download does not contain {}.", builds::SERVER_EXE)).into());
+            let exe_name = builds::server_exe_name();
+            if !staging.join(&exe_name).is_file() {
+                return Err(Fail::new("unpack", Coded::new(Code::UpdateNoServer).with("file", exe_name.as_str()), format!("The download does not contain {exe_name}.")).into());
             }
+            crate::platform::make_executable(&staging.join(&exe_name));
             InstalledBuild {
                 build: to_ref.clone(),
                 root: staging.clone(),
                 bin_dir: staging.clone(),
-                server_exe: staging.join(builds::SERVER_EXE),
+                server_exe: staging.join(&exe_name),
                 mode: InstallMode::Downloaded,
                 commit: None,
                 components: Default::default(),

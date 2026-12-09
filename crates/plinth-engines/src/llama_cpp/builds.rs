@@ -13,9 +13,30 @@ use crate::adapter::{Progress, ProgressEvent};
 use crate::download::{DownloadRequest, Downloader};
 use crate::error::{Error, IoContext, Result};
 use crate::library::{utc_iso, Library};
+use crate::platform::{self, HostPlatform};
 use crate::types::*;
 
+/// The server executable's file name on this platform (`llama-server.exe` on Windows,
+/// `llama-server` on Linux). Kept as a constant for the Windows spelling in messages; new code
+/// goes through [`server_exe_name`].
 pub const SERVER_EXE: &str = "llama-server.exe";
+
+/// The server executable's file name on this platform.
+pub fn server_exe_name() -> String {
+    platform::exe_file("llama-server")
+}
+
+/// The server executable's file name in `dir`, whichever spelling is there (a build folder found
+/// on disk may carry either), or this platform's spelling when neither is.
+pub fn server_exe_in(dir: &Path) -> PathBuf {
+    for name in ["llama-server.exe", "llama-server"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            return p;
+        }
+    }
+    dir.join(server_exe_name())
+}
 const ENGINE_JSON: &str = "engine.json";
 
 /// What `<build dir>/engine.json` records.
@@ -75,13 +96,15 @@ fn backend_of(dir: &Path) -> Backend {
             .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().contains(needle)))
             .unwrap_or(false)
     };
-    if has("ggml-cuda.dll") {
-        if any_with("64_13.dll") {
+    // Windows DLLs and Linux shared objects name the same libraries differently (`ggml-cuda.dll` /
+    // `libggml-cuda.so`, `cudart64_13.dll` / `libcudart.so.13`): either spelling identifies the build.
+    if has("ggml-cuda.dll") || has("libggml-cuda.so") {
+        if any_with("64_13.dll") || has("libcudart.so.13") || has("libggml-cuda.so.13") {
             Backend::Cuda13
         } else {
             Backend::Cuda12
         }
-    } else if has("ggml-vulkan.dll") {
+    } else if has("ggml-vulkan.dll") || has("libggml-vulkan.so") {
         Backend::Vulkan
     } else {
         Backend::Cpu
@@ -89,16 +112,30 @@ fn backend_of(dir: &Path) -> Backend {
 }
 
 /// Runs `llama-server --version` with a timeout and returns (build number, commit).
+///
+/// On Linux the loader must find the build's own libraries: they sit beside the executable, so
+/// the executable's folder goes on `LD_LIBRARY_PATH` (and the cwd stays the temp folder, never the
+/// build folder, so a `--version` probe writes nothing into it).
 pub(crate) fn read_version(exe: &Path) -> Option<(String, Option<String>)> {
     plinth_runtime::dialogs::no_system_error_dialogs();
-    let mut child = Command::new(exe)
-        .arg("--version")
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version")
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    if !cfg!(windows) {
+        if let Some(dir) = exe.parent() {
+            let mut dirs = vec![dir.to_path_buf()];
+            if let Some(have) = std::env::var_os("LD_LIBRARY_PATH") {
+                dirs.extend(std::env::split_paths(&have));
+            }
+            if let Ok(v) = std::env::join_paths(dirs) {
+                cmd.env("LD_LIBRARY_PATH", v);
+            }
+        }
+    }
+    let mut child = cmd.spawn().ok()?;
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -143,7 +180,7 @@ pub(crate) fn dir_size(dir: &Path) -> u64 {
 
 /// Looks at one folder. Read-only apart from running `llama-server --version`.
 pub fn detect(dir: &Path, origin: &str) -> Option<FoundBuild> {
-    let exe = dir.join(SERVER_EXE);
+    let exe = server_exe_in(dir);
     if !exe.is_file() {
         return None;
     }
@@ -184,7 +221,7 @@ fn version_from_disk(dir: &Path) -> Option<String> {
 /// Looks at one folder from what is on disk alone: the executable's name, the receipt or the release-style folder name for the
 /// version, the runtime DLLs for the backend. It runs nothing.
 pub fn detect_static(dir: &Path, origin: &str) -> Option<FoundBuild> {
-    let exe = dir.join(SERVER_EXE);
+    let exe = server_exe_in(dir);
     if !exe.is_file() {
         return None;
     }
@@ -243,10 +280,10 @@ fn scan_with(dirs: &[(PathBuf, String)], detect: impl Fn(&Path, &str) -> Option<
     out
 }
 
-/// Folders on `PATH` that hold a `llama-server.exe`.
+/// Folders on `PATH` that hold a `llama-server` (`.exe` on Windows).
 pub fn path_dirs() -> Vec<PathBuf> {
     std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).filter(|d| d.join(SERVER_EXE).is_file()).collect())
+        .map(|p| std::env::split_paths(&p).filter(|d| server_exe_in(d).is_file()).collect())
         .unwrap_or_default()
 }
 
@@ -261,7 +298,7 @@ pub(crate) fn installed_from(dir: &Path) -> Option<InstalledBuild> {
         (InstallMode::Referenced, Some(ext)) => ext.clone(),
         _ => dir.to_path_buf(),
     };
-    let server_exe = bin_dir.join(SERVER_EXE);
+    let server_exe = server_exe_in(&bin_dir);
     server_exe.is_file().then(|| InstalledBuild {
         build: BuildRef { engine: j.engine, version: j.version, backend: j.backend },
         root: dir.to_path_buf(),
@@ -386,15 +423,16 @@ pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, sink: &dyn 
             sink,
         )?;
         sink.event(ProgressEvent { task: format!("unpack {}", a.file), done_bytes: 0, total_bytes: None, message: None });
-        if let Err(e) = unzip(&zip_path, &staging, budget.as_ref()) {
+        if let Err(e) = unpack_asset(&zip_path, &staging, budget.as_ref(), sink) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e);
         }
     }
-    if !staging.join(SERVER_EXE).is_file() {
-        return Err(Error::Archive { archive: staging, reason: format!("no {SERVER_EXE} in the downloaded files") });
+    if !server_exe_in(&staging).is_file() {
+        return Err(Error::Archive { archive: staging, reason: format!("no {} in the downloaded files", server_exe_name()) });
     }
-    let commit = read_version(&staging.join(SERVER_EXE)).and_then(|(_, c)| c);
+    platform::make_executable(&server_exe_in(&staging));
+    let commit = read_version(&server_exe_in(&staging)).and_then(|(_, c)| c);
     write_json(
         &staging.join(ENGINE_JSON),
         &EngineJson {
@@ -508,6 +546,17 @@ pub(crate) fn check_reusable(dir: &Path, release: &str, assets: &[(String, u64, 
         return Err(format!("its files are not the ones that were installed ({changed} differs, is missing or was added)."));
     }
     Ok(())
+}
+
+/// Unpacks one pinned llama.cpp archive into `dest`: a zip (Windows, flat) or a tar.gz (Linux,
+/// nested under one top folder — stripped, so the build folder holds the binaries directly, the
+/// same shape both platforms' `engine.json` describes).
+pub(crate) fn unpack_asset(archive: &Path, dest: &Path, budget: Option<&plinth_runtime::budget::Budget>, sink: &dyn Progress) -> Result<()> {
+    if archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz")) {
+        crate::extract::extract_tar_gz_flat(archive, dest, &format!("unpack {}", archive.file_name().unwrap_or_default().to_string_lossy()), sink, budget).map(|_| ())
+    } else {
+        unzip(archive, dest, budget)
+    }
 }
 
 /// Unpacks a zip. With a `budget` (`PLINTH_MAX_NEW_BYTES`) the unpacked size is asked for first,

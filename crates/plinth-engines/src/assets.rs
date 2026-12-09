@@ -13,6 +13,7 @@ use plinth_runtime::download::remote::{head_url, HeadInfo, HttpConfig};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
+use crate::platform::HostPlatform;
 use crate::types::Backend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -124,13 +125,57 @@ pub const STRATA_PACKAGES: &[Package] = &[
 ];
 
 pub fn strata_package(backend: Backend) -> Option<Package> {
-    STRATA_PACKAGES.iter().copied().find(|p| p.backend == backend)
+    strata_package_for(backend, HostPlatform::host())
 }
 
-/// The version a recommendation of this variant asks for.
-pub fn strata_engine_version(backend: Backend) -> Option<&'static str> {
-    strata_package(backend).map(|p| p.version)
+/// [`strata_package`] for one platform. Linux offers the CUDA x86_64 packages only (the same
+/// pinned 0.1.77 of v0.2.29): the feed's Linux HIP packages are other releases' shapes and the
+/// SYCL `port` package is 0.1.78, so neither is guessed at here.
+pub fn strata_package_for(backend: Backend, platform: HostPlatform) -> Option<Package> {
+    match platform {
+        HostPlatform::Linux => match backend {
+            Backend::Cuda13 => Some(Package { backend, version: "0.1.77", asset: STRATA_ENGINE_LINUX_CUDA13 }),
+            Backend::Cuda12 => Some(Package { backend, version: "0.1.77", asset: STRATA_ENGINE_LINUX_CUDA12 }),
+            _ => None,
+        },
+        _ => STRATA_PACKAGES.iter().copied().find(|p| p.backend == backend),
+    }
 }
+
+/// The version a recommendation of this variant asks for, on this platform.
+pub fn strata_engine_version(backend: Backend) -> Option<&'static str> {
+    strata_engine_version_for(backend, HostPlatform::host())
+}
+
+pub fn strata_engine_version_for(backend: Backend, platform: HostPlatform) -> Option<&'static str> {
+    strata_package_for(backend, platform).map(|p| p.version)
+}
+
+/// The Linux CUDA 13 package of the same release: extensionless executables (`strata-q4-lite`,
+/// `strata`, `strata-vision`) and the CUDA 13 `.so`s beside them, flat tar.gz. Its feed
+/// `min_driver` for linux-x86_64 is 580.65 (the Windows package's is 580 in Plinth's gate).
+pub const STRATA_ENGINE_LINUX_CUDA13: Asset = Asset {
+    name: "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz",
+    size: 717_974_995,
+    sha256: "d158125045a892f4e403f633b00c272c32ff5de99dbc5c36f4581b9a098c7c41",
+};
+
+/// The Linux CUDA 12 package (feed `min_driver` 575.51 for linux-x86_64).
+pub const STRATA_ENGINE_LINUX_CUDA12: Asset = Asset {
+    name: "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz",
+    size: 1_192_429_244,
+    sha256: "e6e77574c29c99a69d4c3997058c7fbc15a4db94b6bdb4de3403d03264f9104c",
+};
+
+/// The Linux control bundle (embedded CPython 3.12 and the tools; `python/bin/python`).
+pub const STRATA_CONTROL_LINUX: Asset = Asset {
+    name: "strata-control-0.1.77-linux-x86_64.tar.gz",
+    url: "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-control-0.1.77-linux-x86_64.tar.gz",
+    size: 96_666_553,
+    sha256: "211d41214fe31399e2e84acf320ce56c974bf5eb5c000853a5e55165f6c9bc82",
+};
 
 /// Embedded CPython 3.12 with numpy, plus the control server and the conversion tools.
 pub const STRATA_CONTROL: Asset = Asset {
@@ -203,12 +248,39 @@ pub const POLY_PACKAGES: &[Package] = &[
 ];
 
 pub fn poly_package(backend: Backend) -> Option<Package> {
-    POLY_PACKAGES.iter().copied().find(|p| p.backend == backend)
+    poly_package_for(backend, HostPlatform::host())
+}
+
+/// [`poly_package`] for one platform. Linux offers the CUDA 13 x64 package only (the same pinned
+/// `0.1.66` of `v0.2.20-poly.12`): the Linux HIP tarballs are not offered.
+pub fn poly_package_for(backend: Backend, platform: HostPlatform) -> Option<Package> {
+    match platform {
+        HostPlatform::Linux => match backend {
+            Backend::Cuda13 => Some(Package { backend, version: "0.1.66", asset: POLY_ENGINE_LINUX }),
+            _ => None,
+        },
+        _ => POLY_PACKAGES.iter().copied().find(|p| p.backend == backend),
+    }
 }
 
 pub fn poly_engine_version(backend: Backend) -> Option<&'static str> {
-    poly_package(backend).map(|p| p.version)
+    poly_engine_version_for(backend, HostPlatform::host())
 }
+
+pub fn poly_engine_version_for(backend: Backend, platform: HostPlatform) -> Option<&'static str> {
+    poly_package_for(backend, platform).map(|p| p.version)
+}
+
+/// The Linux CUDA 13 package of the same release: flat tar.gz holding `strata-poly`,
+/// `strata-vision` and `BUILD.json` (`platform: linux-x64`). It ships no CUDA libraries — its
+/// `strata-poly` needs `libcublas.so.13`/`libcudart.so.13` beside it (Plinth installs the CUDA
+/// 13 libraries component next to it, as on Windows).
+pub const POLY_ENGINE_LINUX: Asset = Asset {
+    name: "strata-poly-linux-x64-cuda13-7c16e2d38bef8f3b.tar.gz",
+    url: "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.12/strata-poly-linux-x64-cuda13-7c16e2d38bef8f3b.tar.gz",
+    size: 92_154_259,
+    sha256: "ab51d2677c1d518257a7ab624649d1370028f5e951fb27f3da0eebd3a3189e74",
+};
 
 pub const POLY_CONTROL_COMMIT: &str = "461eeedf3863208539302fe731624cfc2dbfd16e";
 
@@ -289,6 +361,27 @@ pub const BASALT_RELEASE: Asset = Asset {
     sha256: "bc39b60e2929ca274f693b7c7a76e988698a052a37c36f90765d9bac1aebe65c",
 };
 
+/// The Linux x64 archive of the same release (nested under `basalt-v0.7.1-linux-x64/`):
+/// `bin/basalt` and friends, the serve tree, the tools and the data, without CUDA libraries —
+/// its `bin/basalt` needs `libcudart.so.13`/`libcublas.so.13`/`libcublasLt.so.13`, which Plinth
+/// installs as a component and puts on the loader path at start.
+pub const BASALT_RELEASE_LINUX: Asset = Asset {
+    name: "basalt-v0.7.1-linux-x64.tar.gz",
+    url: "https://github.com/jesdga95/basalt/releases/download/v0.7.1/basalt-v0.7.1-linux-x64.tar.gz",
+    size: 116_262_205,
+    sha256: "fe705db232cc5c79ca892654d883a2350acd5d9d451d6326186e9e8f57dbb332",
+};
+
+/// The official Basalt release archive for this platform.
+pub fn basalt_release_asset() -> Asset {
+    if HostPlatform::host() == HostPlatform::Linux { BASALT_RELEASE_LINUX } else { BASALT_RELEASE }
+}
+
+/// The executable name inside the Basalt release archive on this platform.
+pub fn basalt_exe_name() -> &'static str {
+    if HostPlatform::host() == HostPlatform::Linux { "basalt" } else { "basalt.exe" }
+}
+
 /// Pin of the `basalt.exe` that loads the Qwen4 model (v0.6.2, locally compiled from
 /// [`BASALT_SOURCE_COMMIT`]). No download exists for it; see `BasaltAdapter::install`.
 pub const BASALT_EXE_SIZE: u64 = 207_360_512;
@@ -351,6 +444,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn linux_packages_are_the_cuda_variants_of_the_same_pins() {
+        // Strata: same 0.1.77 engine, linux-x86_64 names.
+        let s13 = strata_package_for(Backend::Cuda13, HostPlatform::Linux).unwrap();
+        assert_eq!(s13.version, "0.1.77");
+        assert_eq!(s13.asset.name, "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz");
+        assert_eq!(strata_package_for(Backend::Cuda12, HostPlatform::Linux).unwrap().asset, STRATA_ENGINE_LINUX_CUDA12);
+        // No Linux HIP/SYCL guesswork: neither Strata's other-release Linux HIP nor the 0.1.78 SYCL port is offered.
+        for b in [Backend::HipRdna1, Backend::HipRdna2, Backend::HipRdna3, Backend::HipRdna4, Backend::HipIgpu, Backend::Sycl, Backend::Cpu, Backend::Vulkan] {
+            assert!(strata_package_for(b, HostPlatform::Linux).is_none(), "{b:?}");
+        }
+        // PolyStrata: same 0.1.66, linux-x64 CUDA 13 only.
+        let p = poly_package_for(Backend::Cuda13, HostPlatform::Linux).unwrap();
+        assert_eq!(p.version, "0.1.66");
+        assert_eq!(p.asset, POLY_ENGINE_LINUX);
+        for b in [Backend::HipRdna1, Backend::HipRdna2, Backend::HipRdna3, Backend::HipRdna4, Backend::HipIgpu, Backend::Cuda12] {
+            assert!(poly_package_for(b, HostPlatform::Linux).is_none(), "{b:?}");
+        }
+        // The Windows catalogs are untouched by the platform split.
+        assert_eq!(strata_package_for(Backend::Cuda13, HostPlatform::Windows).unwrap().asset, STRATA_ENGINE_CUDA13);
+        assert_eq!(poly_package_for(Backend::HipRdna3, HostPlatform::Windows).unwrap().asset, POLY_ENGINE_HIP_RDNA3);
+        assert_eq!(basalt_release_asset().name.contains("linux").eq(&cfg!(target_os = "linux")), true);
+    }
+
+    #[test]
     fn github_files_get_a_mirror_first_and_others_do_not() {
         let u = STRATA_CONTROL.urls_with(true);
         assert_eq!(u.len(), 2);
@@ -367,14 +484,19 @@ mod tests {
         for a in [
             STRATA_ENGINE_CUDA13,
             STRATA_ENGINE_CUDA12,
+            STRATA_ENGINE_LINUX_CUDA13,
+            STRATA_ENGINE_LINUX_CUDA12,
             STRATA_CONTROL,
+            STRATA_CONTROL_LINUX,
             STRATA_MAKE_PROFILE,
             POLY_ENGINE,
+            POLY_ENGINE_LINUX,
             POLY_CONTROL,
             CUDART_13_0,
             CUBLAS_13_1,
             BASALT_SOURCE,
             BASALT_SOURCE_071,
+            BASALT_RELEASE_LINUX,
             CUDART_13_2,
             CUBLAS_13_3,
         ] {

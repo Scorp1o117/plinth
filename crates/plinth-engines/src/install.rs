@@ -25,6 +25,7 @@ use crate::error::{Error, IoContext, Result};
 use crate::hardware::HardwareFacts;
 use crate::extract;
 use crate::library::{utc_iso, Library};
+use crate::platform::{self, HostPlatform};
 use crate::types::*;
 
 const RECEIPT: &str = "component.json";
@@ -38,22 +39,33 @@ pub enum Component {
     PolyControl,
     /// CUDA 13.0 runtime DLLs for PolyStrata.
     PolyCuda,
+    /// The Linux CUDA 13 runtime libraries (`libcudart.so.13` etc.), from the pinned llama.cpp
+    /// cudart tarball of b12971: NVIDIA's redist archives carry no 13.0.96/13.1 Linux builds, and
+    /// the llama.cpp runtime is the same libraries Plinth already pins for its own CUDA builds.
+    PolyCudaLinux,
     /// Basalt serve tree and converter (source at commit 5772b8e8).
     BasaltSource,
     /// CUDA 13.2 runtime DLLs for Basalt.
     BasaltCuda,
+    /// The Linux CUDA 13 libraries for Basalt (same pinned source as [`Component::PolyCudaLinux`]).
+    BasaltCudaLinux,
     /// The official Basalt v0.7.1 converter (tools/convert and the tools it imports), flattened into one folder.
     BasaltConverter071,
+    /// The Linux Strata control bundle (embedded CPython, `python/bin/python`).
+    StrataControlLinux,
 }
 
 impl Component {
     pub fn id(self) -> &'static str {
         match self {
             Component::StrataControl => "strata-control-0.1.77",
+            Component::StrataControlLinux => "strata-control-0.1.77-linux",
             Component::PolyControl => "polystrata-control-df2c3ff3",
             Component::PolyCuda => "cuda-13.0.96-cublas-13.1.0.3",
+            Component::PolyCudaLinux => "cuda-13-linux",
             Component::BasaltSource => "basalt-source-5772b8e8",
             Component::BasaltCuda => "cuda-13.2.51-cublas-13.3.0.5",
+            Component::BasaltCudaLinux => "cuda-13-linux-basalt",
             Component::BasaltConverter071 => "basalt-converter-v0.7.1",
         }
     }
@@ -62,10 +74,13 @@ impl Component {
     pub fn short(self) -> &'static str {
         match self {
             Component::StrataControl => "strata-control",
+            Component::StrataControlLinux => "strata-control-linux",
             Component::PolyControl => "polystrata-control",
             Component::PolyCuda => "polystrata-cuda",
+            Component::PolyCudaLinux => "polystrata-cuda-linux",
             Component::BasaltSource => "basalt-source",
             Component::BasaltCuda => "basalt-cuda",
+            Component::BasaltCudaLinux => "basalt-cuda-linux",
             Component::BasaltConverter071 => "basalt-converter-071",
         }
     }
@@ -73,10 +88,13 @@ impl Component {
     pub fn label(self) -> &'static str {
         match self {
             Component::StrataControl => "Python 3.12 with the Strata control server and conversion tools",
+            Component::StrataControlLinux => "Python 3.12 with the Strata control server and conversion tools (Linux)",
             Component::PolyControl => "PolyStrata control server (source)",
             Component::PolyCuda => "NVIDIA CUDA 13.0 runtime libraries for PolyStrata",
+            Component::PolyCudaLinux => "NVIDIA CUDA 13 runtime libraries for PolyStrata (Linux)",
             Component::BasaltSource => "Basalt serve tree and converter (source)",
             Component::BasaltCuda => "NVIDIA CUDA 13.2 runtime libraries for Basalt",
+            Component::BasaltCudaLinux => "NVIDIA CUDA 13 runtime libraries for Basalt (Linux)",
             Component::BasaltConverter071 => "Basalt v0.7.1 converter (source)",
         }
     }
@@ -84,8 +102,10 @@ impl Component {
     pub fn assets(self) -> Vec<Asset> {
         match self {
             Component::StrataControl => vec![assets::STRATA_CONTROL, assets::STRATA_MAKE_PROFILE],
+            Component::StrataControlLinux => vec![assets::STRATA_CONTROL_LINUX, assets::STRATA_MAKE_PROFILE],
             Component::PolyControl => vec![assets::POLY_CONTROL],
             Component::PolyCuda => vec![assets::CUDART_13_0, assets::CUBLAS_13_1],
+            Component::PolyCudaLinux | Component::BasaltCudaLinux => vec![linux_cuda_asset()],
             Component::BasaltSource => vec![assets::BASALT_SOURCE],
             Component::BasaltCuda => vec![assets::CUDART_13_2, assets::CUBLAS_13_3],
             Component::BasaltConverter071 => vec![assets::BASALT_SOURCE_071],
@@ -93,9 +113,51 @@ impl Component {
     }
 
     pub fn parse(s: &str) -> Option<Component> {
-        [Component::StrataControl, Component::PolyControl, Component::PolyCuda, Component::BasaltSource, Component::BasaltCuda, Component::BasaltConverter071]
-            .into_iter()
-            .find(|c| c.short() == s.to_ascii_lowercase())
+        [
+            Component::StrataControl,
+            Component::StrataControlLinux,
+            Component::PolyControl,
+            Component::PolyCuda,
+            Component::PolyCudaLinux,
+            Component::BasaltSource,
+            Component::BasaltCuda,
+            Component::BasaltCudaLinux,
+            Component::BasaltConverter071,
+        ]
+        .into_iter()
+        .find(|c| c.short() == s.to_ascii_lowercase())
+    }
+}
+
+/// The pinned Linux CUDA 13 runtime tarball (llama.cpp b12971's `cudart-…-ubuntu-cuda-13.5`),
+/// as one of the shared `assets::Asset` pins of the catalog.
+fn linux_cuda_asset() -> Asset {
+    let a = crate::llama_cpp::catalog::assets_for(Backend::Cuda13, HostPlatform::Linux)[1];
+    Asset { name: a.file, url: Box::leak(a.url().into_boxed_str()), size: a.size, sha256: a.sha256 }
+}
+
+/// The control-bundle component for this platform.
+pub fn strata_control_component() -> Component {
+    if HostPlatform::host() == HostPlatform::Linux { Component::StrataControlLinux } else { Component::StrataControl }
+}
+
+/// PolyStrata's CUDA-libraries component for this platform.
+pub fn poly_cuda_component() -> Component {
+    if HostPlatform::host() == HostPlatform::Linux { Component::PolyCudaLinux } else { Component::PolyCuda }
+}
+
+/// Basalt's CUDA-libraries component for this platform.
+pub fn basalt_cuda_component() -> Component {
+    if HostPlatform::host() == HostPlatform::Linux { Component::BasaltCudaLinux } else { Component::BasaltCuda }
+}
+
+/// The interpreter inside an installed control bundle: `python/python.exe` on Windows,
+/// `python/bin/python` on Linux.
+pub fn control_python(dir: &Path) -> PathBuf {
+    if HostPlatform::host() == HostPlatform::Linux {
+        dir.join("python").join("bin").join("python")
+    } else {
+        dir.join("python").join("python.exe")
     }
 }
 
@@ -119,9 +181,10 @@ pub struct StrataControlPaths {
 }
 
 pub fn strata_control(lib: &Library) -> Option<StrataControlPaths> {
-    component_ready(lib, Component::StrataControl).then(|| {
-        let dir = component_dir(lib, Component::StrataControl);
-        StrataControlPaths { python: dir.join("python").join("python.exe"), release_json: dir.join("BUNDLE.json"), dir }
+    let c = strata_control_component();
+    component_ready(lib, c).then(|| {
+        let dir = component_dir(lib, c);
+        StrataControlPaths { python: control_python(&dir), release_json: dir.join("BUNDLE.json"), dir }
     })
 }
 
@@ -148,7 +211,7 @@ pub fn basalt_converter_for(lib: &Library, version: &str) -> Option<PathBuf> {
 }
 
 pub fn basalt_runtime_dir(lib: &Library) -> Option<PathBuf> {
-    component_ready(lib, Component::BasaltCuda).then(|| component_dir(lib, Component::BasaltCuda))
+    component_ready(lib, basalt_cuda_component()).then(|| component_dir(lib, basalt_cuda_component()))
 }
 
 /// What an install does, as data.
@@ -203,6 +266,29 @@ pub const BASALT_EXE_NOTE: &str = "Basalt itself comes from the official release
     Verified with Qwen4-35B-A3B from SC117 on one NVIDIA PC only.";
 
 pub fn plan_install(lib: &Library, engine: EngineId) -> Result<InstallPlan> {
+    plan_install_for_platform(lib, engine, HostPlatform::host())
+}
+
+/// The Strata packages of one platform (the CUDA pair on Linux, the full Windows set there).
+fn strata_packages_for(platform: HostPlatform) -> &'static [assets::Package] {
+    match platform {
+        HostPlatform::Linux => &[
+            assets::Package { backend: Backend::Cuda13, version: "0.1.77", asset: assets::STRATA_ENGINE_LINUX_CUDA13 },
+            assets::Package { backend: Backend::Cuda12, version: "0.1.77", asset: assets::STRATA_ENGINE_LINUX_CUDA12 },
+        ],
+        _ => assets::STRATA_PACKAGES,
+    }
+}
+
+/// The PolyStrata packages of one platform (CUDA 13 only on Linux).
+fn poly_packages_for(platform: HostPlatform) -> &'static [assets::Package] {
+    match platform {
+        HostPlatform::Linux => &[assets::Package { backend: Backend::Cuda13, version: "0.1.66", asset: assets::POLY_ENGINE_LINUX }],
+        _ => assets::POLY_PACKAGES,
+    }
+}
+
+fn plan_install_for_platform(lib: &Library, engine: EngineId, platform: HostPlatform) -> Result<InstallPlan> {
     let comp = |c: Component| PlanItem { name: c.short().into(), label: c.label().into(), assets: c.assets(), present: component_ready(lib, c) };
     let installed = engine_build::installed_builds(lib, engine);
     // One engine item per Windows package. A PC installs the one its card needs (`Gate::package`), and the first is the
@@ -219,30 +305,30 @@ pub fn plan_install(lib: &Library, engine: EngineId) -> Result<InstallPlan> {
     };
     let (mut items, note) = match engine {
         EngineId::Strata => (
-            vec![comp(Component::StrataControl)],
+            vec![comp(strata_control_component())],
             Some(
                 "Strata ships one engine package per card family: CUDA 13 for Turing and newer, CUDA 12 for Pascal and Volta (and any card on a \
                  driver older than 580), HIP for RDNA 2, 3 and 4, and SYCL for Intel Arc. Plinth installs the one this PC's card needs."
                     .to_string(),
             ),
         ),
-        EngineId::Polystrata => (vec![comp(Component::StrataControl), comp(Component::PolyControl)], None),
+        EngineId::Polystrata => (vec![comp(strata_control_component()), comp(Component::PolyControl)], None),
         EngineId::Basalt => (
-            vec![comp(Component::StrataControl), comp(Component::BasaltConverter071), comp(Component::BasaltCuda)],
+            vec![comp(strata_control_component()), comp(Component::BasaltConverter071), comp(basalt_cuda_component())],
             Some(BASALT_EXE_NOTE.to_string()),
         ),
         EngineId::LlamaCpp => return Err(Error::Unsupported("llama.cpp is installed by its own adapter (`plinth engine install --engine llama_cpp`).".into())),
     };
     let extra = match engine {
-        EngineId::Strata => packages(assets::STRATA_PACKAGES),
+        EngineId::Strata => packages(strata_packages_for(HostPlatform::host())),
         EngineId::Polystrata => {
-            // The CUDA package needs NVIDIA's three runtime DLLs next to the executable; a HIP package carries its own
+            // The CUDA package needs NVIDIA's three runtime libraries next to the executable; a HIP package carries its own
             // ROCm runtime and fetches nothing.
-            let mut v = vec![comp(Component::PolyCuda)];
-            v.extend(packages(assets::POLY_PACKAGES));
+            let mut v = vec![comp(poly_cuda_component())];
+            v.extend(packages(poly_packages_for(HostPlatform::host())));
             v
         }
-        _ => packages(&[assets::Package { backend: Backend::Cuda13, version: assets::BASALT_RELEASE_VERSION, asset: assets::BASALT_RELEASE }]),
+        _ => packages(&[assets::Package { backend: Backend::Cuda13, version: assets::BASALT_RELEASE_VERSION, asset: assets::basalt_release_asset() }]),
     };
     items.extend(extra);
     // The package for this PC is the one to run; the others are alternatives. A caller that has the hardware facts asks
@@ -260,12 +346,12 @@ pub fn plan_install_for(lib: &Library, engine: EngineId, hw: &HardwareFacts) -> 
     let asset = match (engine, backend) {
         (EngineId::Strata, Some(b)) => assets::strata_package(b).map(|p| p.asset),
         (EngineId::Polystrata, Some(b)) => assets::poly_package(b).map(|p| p.asset),
-        (EngineId::Basalt, Some(_)) => Some(assets::BASALT_RELEASE),
+        (EngineId::Basalt, Some(_)) => Some(assets::basalt_release_asset()),
         _ => None,
     };
     plan.items.retain(|i| match i.name.as_str() {
         "engine" => asset.is_some_and(|a| i.assets.iter().any(|listed| listed.name == a.name)),
-        name if name == Component::PolyCuda.short() => backend.is_some_and(Backend::is_cuda),
+        name if name == poly_cuda_component().short() => backend.is_some_and(Backend::is_cuda),
         _ => true,
     });
     Ok(plan)
@@ -300,7 +386,7 @@ pub fn compatible_package(engine: EngineId, hw: &HardwareFacts, backend: Backend
 /// [`compatible_package`]: Plinth never downloads that build for such a card by itself.
 pub fn usable_build(engine: EngineId, hw: &HardwareFacts, backend: Backend) -> bool {
     match engine {
-        EngineId::LlamaCpp => compatible_package(engine, hw, backend) || crate::llama_cpp::catalog::runs_through_ptx_jit(backend, hw),
+        EngineId::LlamaCpp => matches!(backend, Backend::Cpu | Backend::Vulkan) || crate::llama_cpp::catalog::compatible_cuda(backend, hw) || crate::llama_cpp::catalog::runs_through_ptx_jit(backend, hw),
         _ => compatible_package(engine, hw, backend),
     }
 }
@@ -463,6 +549,26 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
             let _ = std::fs::remove_file(&prof);
             Ok(())
         }
+        Component::StrataControlLinux => {
+            let tar = ctx.fetch(&assets::STRATA_CONTROL_LINUX)?;
+            let prof = ctx.fetch(&assets::STRATA_MAKE_PROFILE)?;
+            extract::extract_tar_gz(&tar, partial, "unpack strata-control", ctx.sink, ctx.budget.as_ref())?;
+            for need in ["python/bin/python", "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py", "BUNDLE.json"] {
+                if !partial.join(need).is_file() {
+                    return Err(Error::Archive { archive: tar.clone(), reason: format!("the bundle has no {need}") });
+                }
+            }
+            // The bundled interpreter and its libraries resolve through the links the archive carries
+            // (`python/bin/python` is a small launcher next to `python3.12`/`libpython`); make the
+            // executable bits the archive intended, in case they were lost on the way.
+            platform::make_executable(&partial.join("python/bin/python"));
+            platform::make_executable(&partial.join("python/bin/python3.12"));
+            let tools = partial.join("tools");
+            std::fs::copy(&prof, tools.join("make_profile.py")).at(tools.join("make_profile.py"))?;
+            let _ = std::fs::remove_file(&tar);
+            let _ = std::fs::remove_file(&prof);
+            Ok(())
+        }
         Component::PolyControl => {
             let zip = ctx.fetch(&assets::POLY_CONTROL)?;
             extract::extract_zip(&zip, partial, &|n| Some(PathBuf::from(n)), "unpack polystrata-control", ctx.sink, ctx.budget.as_ref())?;
@@ -471,6 +577,19 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
                 return Err(Error::Archive { archive: zip, reason: "no PolyStrata terminal folder (serve/server.py and tools/strata_tokenizer.py) in the source".into() });
             }
             let _ = std::fs::remove_file(&zip);
+            Ok(())
+        }
+        Component::PolyCudaLinux | Component::BasaltCudaLinux => {
+            // One pinned tarball (llama.cpp b12971's cudart) holds the three CUDA 13 libraries under
+            // its own top folder; unpacked flat, the component folder is the libraries themselves.
+            let tar = ctx.fetch(&linux_cuda_asset())?;
+            extract::extract_tar_gz_flat(&tar, partial, "unpack cuda libraries", ctx.sink, ctx.budget.as_ref())?;
+            for d in crate::llama_cpp::catalog::LINUX_CUDA13_LIBS {
+                if !partial.join(d).is_file() {
+                    return Err(Error::Unsupported(format!("The CUDA archive did not contain {d}.")));
+                }
+            }
+            let _ = std::fs::remove_file(&tar);
             Ok(())
         }
         Component::PolyCuda | Component::BasaltCuda => {
@@ -623,14 +742,16 @@ fn install_engine_files(
 /// `backend` picks the pinned package ([`assets::strata_package`]); the adapter refuses a variant its gate does not
 /// offer, so only a package that can run on this PC reaches here.
 pub fn install_strata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild> {
-    let pkg = assets::strata_package(backend)
-        .ok_or_else(|| Error::Unsupported(format!("Strata ships no Windows {} package.", backend.label())))?;
-    let ctl = install_component(ctx, Component::StrataControl)?;
+    let platform = HostPlatform::host();
+    let pkg = assets::strata_package_for(backend, platform)
+        .ok_or_else(|| Error::Unsupported(format!("Strata ships no {} {} package.", platform.word(), backend.label())))?;
+    let ctl = install_component(ctx, strata_control_component())?;
+    let control_asset = if platform == HostPlatform::Linux { assets::STRATA_CONTROL_LINUX } else { assets::STRATA_CONTROL };
     install_engine_files(
         ctx,
         EngineId::Strata,
         &pkg.asset,
-        pinned_upstream(crate::update::STRATA_REPO, &[pkg.asset, assets::STRATA_CONTROL, assets::STRATA_MAKE_PROFILE]),
+        pinned_upstream(crate::update::STRATA_REPO, &[pkg.asset, control_asset, assets::STRATA_MAKE_PROFILE]),
         &|archive, staging| extract::extract_tar_gz(archive, staging, "unpack strata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ()),
         &|staging| {
             let info = crate::strata::detect_engine(staging).ok_or_else(|| {
@@ -639,15 +760,18 @@ pub fn install_strata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild>
             if info.backend != backend {
                 return Err(Error::Unsupported(format!("The Strata archive declares {}, but the install plan selected {}.", info.backend.label(), backend.label())));
             }
+            for exe in ["strata-q4-lite", "strata", "strata-vision"] {
+                platform::make_executable(&staging.join(exe));
+            }
             let rel = |p: &Path| rel_to_lib(ctx.lib, p);
             let meta = BuildMeta {
                 build: BuildRef { engine: EngineId::Strata, version: info.version, backend },
                 commit: info.commit,
-                server_exe_rel: PathBuf::from("strata-q4-lite.exe"),
-                linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
+                server_exe_rel: PathBuf::from(platform::exe_file("strata-q4-lite")),
+                linked_components: vec![("gguf_exe".into(), PathBuf::from(platform::exe_file("strata")))],
                 external_components: vec![],
                 library_components: vec![
-                    ("python".into(), rel(&ctl.join("python").join("python.exe"))),
+                    ("python".into(), rel(&control_python(&ctl))),
                     ("control_dir".into(), rel(&ctl)),
                     ("release_json".into(), rel(&ctl.join("BUNDLE.json"))),
                 ],
@@ -665,27 +789,36 @@ pub fn install_strata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild>
 /// The CUDA package needs NVIDIA's CUDA 13 DLLs hardlinked next to `strata-poly.exe`; a HIP package carries its own
 /// ROCm runtime in `rocm/` (named by its `BUILD.json` `lib_dirs`) and fetches nothing from NVIDIA.
 pub fn install_polystrata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild> {
-    let pkg = assets::poly_package(backend)
-        .ok_or_else(|| Error::Unsupported(format!("PolyStrata ships no Windows {} package.", backend.label())))?;
-    let ctl = install_component(ctx, Component::StrataControl)?;
+    let platform = HostPlatform::host();
+    let pkg = assets::poly_package_for(backend, platform)
+        .ok_or_else(|| Error::Unsupported(format!("PolyStrata ships no {} {} package.", platform.word(), backend.label())))?;
+    let ctl = install_component(ctx, strata_control_component())?;
     install_component(ctx, Component::PolyControl)?;
-    let cuda = backend.is_cuda().then(|| install_component(ctx, Component::PolyCuda)).transpose()?;
+    let cuda = backend.is_cuda().then(|| install_component(ctx, poly_cuda_component())).transpose()?;
     let control = poly_control_dir(ctx.lib).ok_or_else(|| Error::Unsupported("The PolyStrata control source is not usable.".into()))?;
     install_engine_files(
         ctx,
         EngineId::Polystrata,
         &pkg.asset,
         pinned_upstream(crate::update::POLYSTRATA_REPO, &[pkg.asset]),
-        &|archive, staging| extract::extract_zip(archive, staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ()),
+        &|archive, staging| {
+            if archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz")) {
+                extract::extract_tar_gz(archive, staging, "unpack polystrata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ())
+            } else {
+                extract::extract_zip(archive, staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ())
+            }
+        },
         &|staging| {
             if let Some(cuda) = &cuda {
-                for d in crate::polystrata::CUDA_DLLS {
+                for d in crate::polystrata::cuda_predecessor_files() {
                     link_or_copy(&cuda.join(d), &staging.join(d))?;
                 }
             }
+            platform::make_executable(&staging.join(platform::exe_file("strata-poly")));
+            platform::make_executable(&staging.join("strata-vision"));
             let info = crate::polystrata::detect_engine(staging, backend).ok_or_else(|| {
                 Error::Unsupported(format!(
-                    "The downloaded PolyStrata {} engine is not the pinned build (strata-poly.exe size or SHA-256, BUILD.json, or the runtime files differ); it was not installed.",
+                    "The downloaded PolyStrata {} engine is not the pinned build (strata-poly size or SHA-256, BUILD.json, or the runtime files differ); it was not installed.",
                     backend.label()
                 ))
             })?;
@@ -693,10 +826,10 @@ pub fn install_polystrata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBu
             let meta = BuildMeta {
                 build: BuildRef { engine: EngineId::Polystrata, version: info.version, backend },
                 commit: info.src,
-                server_exe_rel: PathBuf::from("strata-poly.exe"),
+                server_exe_rel: PathBuf::from(platform::exe_file("strata-poly")),
                 linked_components: vec![],
                 external_components: vec![],
-                library_components: vec![("python".into(), rel(&ctl.join("python").join("python.exe"))), ("control_dir".into(), rel(&control))],
+                library_components: vec![("python".into(), rel(&control_python(&ctl))), ("control_dir".into(), rel(&control))],
                 imported_from: PathBuf::new(),
             };
             let name = meta.build.dir_name();
@@ -709,25 +842,33 @@ pub fn install_polystrata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBu
 /// Strata bundle's Python, the converter the pack identity is made from and the CUDA 13.2 libraries hardlinked in.
 pub fn install_basalt(ctx: &Ctx<'_>) -> Result<InstalledBuild> {
     let parts = install_basalt_parts(ctx)?;
+    let platform = HostPlatform::host();
+    let release = assets::basalt_release_asset();
+    let exe_name = assets::basalt_exe_name();
     install_engine_files(
         ctx,
         EngineId::Basalt,
-        &assets::BASALT_RELEASE,
-        crate::build_manifest::Upstream::pinned(crate::update::BASALT_REPO, assets::BASALT_RELEASE_VERSION, &[assets::BASALT_RELEASE, assets::BASALT_SOURCE_071]),
+        &release,
+        crate::build_manifest::Upstream::pinned(crate::update::BASALT_REPO, assets::BASALT_RELEASE_VERSION, &[release, assets::BASALT_SOURCE_071]),
         &|archive, staging| {
-            let strip = |n: &str| -> Option<PathBuf> { n.split_once('/').map(|(_, rest)| rest).filter(|r| !r.is_empty()).map(PathBuf::from) };
-            extract::extract_zip(archive, staging, &strip, "unpack basalt", ctx.sink, ctx.budget.as_ref()).map(|_| ())
+            if platform == HostPlatform::Linux {
+                extract::extract_tar_gz_flat(archive, staging, "unpack basalt", ctx.sink, ctx.budget.as_ref()).map(|_| ())
+            } else {
+                let strip = |n: &str| -> Option<PathBuf> { n.split_once('/').map(|(_, rest)| rest).filter(|r| !r.is_empty()).map(PathBuf::from) };
+                extract::extract_zip(archive, staging, &strip, "unpack basalt", ctx.sink, ctx.budget.as_ref()).map(|_| ())
+            }
         },
         &|staging| {
-            if !staging.join("bin").join("basalt.exe").is_file() {
-                return Err(Error::Unsupported("The downloaded Basalt release does not contain bin/basalt.exe; it was not installed.".into()));
+            if !staging.join("bin").join(exe_name).is_file() {
+                return Err(Error::Unsupported(format!("The downloaded Basalt release does not contain bin/{exe_name}; it was not installed.")));
             }
+            platform::make_executable(&staging.join("bin").join(exe_name));
             crate::update::other::link_tree(&parts.runtime_dir, &staging.join("runtime")).at(staging)?;
             crate::update::other::link_tree(&parts.converter_dir, &staging.join("converter")).at(staging)?;
             let meta = BuildMeta {
                 build: BuildRef { engine: EngineId::Basalt, version: assets::BASALT_RELEASE_VERSION.into(), backend: Backend::Cuda13 },
                 commit: None,
-                server_exe_rel: PathBuf::from("bin/basalt.exe"),
+                server_exe_rel: PathBuf::from("bin").join(exe_name),
                 linked_components: vec![("runtime_dir".into(), "runtime".into()), ("converter_dir".into(), "converter".into())],
                 external_components: vec![],
                 library_components: vec![("python".into(), rel_to_lib(ctx.lib, &parts.python))],
@@ -742,10 +883,10 @@ pub fn install_basalt(ctx: &Ctx<'_>) -> Result<InstalledBuild> {
 /// Installs what Basalt needs apart from `basalt.exe`: Python, the source/converter and the CUDA
 /// libraries. Returns the folders.
 pub fn install_basalt_parts(ctx: &Ctx<'_>) -> Result<BasaltParts> {
-    let ctl = install_component(ctx, Component::StrataControl)?;
+    let ctl = install_component(ctx, strata_control_component())?;
     let src = install_component(ctx, Component::BasaltConverter071)?;
-    let cuda = install_component(ctx, Component::BasaltCuda)?;
-    Ok(BasaltParts { python: ctl.join("python").join("python.exe"), converter_dir: src.join("converter"), source_dir: src, runtime_dir: cuda })
+    let cuda = install_component(ctx, basalt_cuda_component())?;
+    Ok(BasaltParts { python: control_python(&ctl), converter_dir: src.join("converter"), source_dir: src, runtime_dir: cuda })
 }
 
 /// Runs `f` with an installer context. Uses `downloader` when given, else a [`RuntimeDownloader`]
@@ -777,6 +918,20 @@ mod tests {
     fn plan_lists_the_right_assets_per_engine() {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path());
+        if HostPlatform::host() == HostPlatform::Linux {
+            // The Linux plan: the CUDA pair of Strata 0.1.77, PolyStrata's Linux CUDA 13, Basalt's Linux archive.
+            let s = plan_install_for_platform(&lib, EngineId::Strata, HostPlatform::Linux).unwrap();
+            assert_eq!(s.items[0].name, "strata-control-linux");
+            let engines: Vec<&Asset> = s.items.iter().filter(|i| i.name == "engine").flat_map(|i| i.assets.iter()).collect();
+            assert_eq!(engines.len(), 2, "only the two CUDA packages are offered on Linux");
+            assert!(engines.contains(&&assets::STRATA_ENGINE_LINUX_CUDA13));
+            let p = plan_install_for_platform(&lib, EngineId::Polystrata, HostPlatform::Linux).unwrap();
+            assert!(p.all_assets().contains(&assets::POLY_ENGINE_LINUX));
+            assert!(!p.all_assets().contains(&assets::POLY_ENGINE));
+            let b = plan_install_for_platform(&lib, EngineId::Basalt, HostPlatform::Linux).unwrap();
+            assert!(b.items.iter().any(|i| i.name == "engine" && i.assets == vec![assets::BASALT_RELEASE_LINUX]));
+            return;
+        }
         let s = plan_install(&lib, EngineId::Strata).unwrap();
         assert_eq!(s.items[0].name, "strata-control");
         assert!(s.items.iter().all(|i| !i.present));
@@ -823,8 +978,14 @@ mod tests {
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,
         };
-        assert!(!compatible_package(EngineId::LlamaCpp, &blackwell, Backend::Cuda12), "the catalog never installs it for this card");
-        assert!(usable_build(EngineId::LlamaCpp, &blackwell, Backend::Cuda12), "but the build the person has runs through the JIT");
+        if HostPlatform::host() == HostPlatform::Linux {
+            // On Linux the CUDA 12 archive is 12.8 with sm_120 code: it is the catalog's own pick there.
+            assert!(compatible_package(EngineId::LlamaCpp, &blackwell, Backend::Cuda12));
+            assert!(usable_build(EngineId::LlamaCpp, &blackwell, Backend::Cuda12));
+        } else {
+            assert!(!compatible_package(EngineId::LlamaCpp, &blackwell, Backend::Cuda12), "the catalog never installs it for this card");
+            assert!(usable_build(EngineId::LlamaCpp, &blackwell, Backend::Cuda12), "but the build the person has runs through the JIT");
+        }
         assert!(usable_build(EngineId::LlamaCpp, &blackwell, Backend::Cuda13));
         assert!(!usable_build(EngineId::LlamaCpp, &blackwell, Backend::HipRdna3), "another engine's package is not a llama.cpp build");
         // on a card the 12.4 zip has kernels for, compatible and usable agree
@@ -848,7 +1009,17 @@ mod tests {
 
     #[test]
     fn short_names_round_trip() {
-        for c in [Component::StrataControl, Component::PolyControl, Component::PolyCuda, Component::BasaltSource, Component::BasaltCuda, Component::BasaltConverter071] {
+        for c in [
+            Component::StrataControl,
+            Component::StrataControlLinux,
+            Component::PolyControl,
+            Component::PolyCuda,
+            Component::PolyCudaLinux,
+            Component::BasaltSource,
+            Component::BasaltCuda,
+            Component::BasaltCudaLinux,
+            Component::BasaltConverter071,
+        ] {
             assert_eq!(Component::parse(c.short()), Some(c));
         }
         assert_eq!(Component::parse("nope"), None);

@@ -153,7 +153,7 @@ pub fn run(o: &SmokeOptions<'_>) -> SmokeReport {
 
     // 1. --version
     if !o.exe.is_file() {
-        return fail(rep, "version", format!("{} is missing", o.exe.display()), "The new build has no llama-server.exe.".into(), Coded::new(Code::SmokeNoServer));
+        return fail(rep, "version", format!("{} is missing", o.exe.display()), "The new build has no llama-server.".into(), Coded::new(Code::SmokeNoServer));
     }
     match read_version(o.exe) {
         None => {
@@ -194,6 +194,17 @@ pub fn run(o: &SmokeOptions<'_>) -> SmokeReport {
     let mut cmd = Command::new(o.exe);
     plinth_runtime::dialogs::no_system_error_dialogs();
     cmd.args(&args).current_dir(std::env::temp_dir()).stdin(Stdio::null()).stdout(out_f).stderr(err_f);
+    if !cfg!(windows) {
+        if let Some(dir) = o.exe.parent() {
+            let mut dirs = vec![dir.to_path_buf()];
+            if let Some(have) = std::env::var_os("LD_LIBRARY_PATH") {
+                dirs.extend(std::env::split_paths(&have));
+            }
+            if let Ok(v) = std::env::join_paths(dirs) {
+                cmd.env("LD_LIBRARY_PATH", v);
+            }
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

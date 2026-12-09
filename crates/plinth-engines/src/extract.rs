@@ -52,6 +52,39 @@ impl<'a> Ticker<'a> {
     }
 }
 
+/// Is `target` (a symlink a tar entry inside `dest` would create) still inside `dest`?
+///
+/// The entry's own folder and the target are resolved lexically (`..` climbs, `.` stays): a target that stays under
+/// `dest` — including a relative one like `libggml.so -> libggml.so.1` or `python -> python3.12` — is safe; an absolute
+/// target, or one that climbs out, is not. Lexical is enough here because every parent below `dest` is a real folder the
+/// extraction made itself, never a symlink it created (a symlinked folder entry is refused below before it can be a parent).
+pub(crate) fn symlink_stays_inside(dest: &Path, entry: &Path, target: &Path) -> bool {
+    if target.is_absolute() {
+        return false;
+    }
+    // the components of `dest` pushed through the entry's folder and the target, without leaving through `..`
+    let mut push = |p: &Path, depth: &mut usize| -> bool {
+        for c in p.components() {
+            match c {
+                Component::Normal(_) => *depth += 1,
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+                Component::ParentDir => {
+                    if *depth == 0 {
+                        return false;
+                    }
+                    *depth -= 1;
+                }
+            }
+        }
+        true
+    };
+    let mut d = dest.components().count();
+    if entry.parent().is_some_and(|p| !push(p, &mut d)) {
+        return false;
+    }
+    push(target, &mut d) && d >= dest.components().count()
+}
+
 fn safe_relative(p: &Path) -> bool {
     p.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) && p.components().next().is_some()
 }
@@ -185,6 +218,21 @@ fn with_sources(e: &(dyn std::error::Error + 'static)) -> String {
 /// Every gzip member is decoded, not only the first: the engine packages on the hub are cut into
 /// one member per 4 MiB block, and an entry's bytes run across the boundaries (issues #34, #49).
 pub fn extract_tar_gz(archive: &Path, dest: &Path, task: &str, sink: &dyn Progress, budget: Option<&Budget>) -> Result<u64> {
+    extract_tar_gz_mapped(archive, dest, task, sink, budget, &|p| Some(p.to_path_buf()))
+}
+
+/// [`extract_tar_gz`] with every entry remapped below `dest` (the unit tests' flat variant is
+/// the one llama.cpp's nested tarballs use: one top folder stripped).
+pub fn extract_tar_gz_flat(archive: &Path, dest: &Path, task: &str, sink: &dyn Progress, budget: Option<&Budget>) -> Result<u64> {
+    extract_tar_gz_mapped(archive, dest, task, sink, budget, &|p| {
+        let mut it = p.components();
+        let _ = it.next(); // the one top folder
+        let rest: PathBuf = it.collect();
+        (!rest.as_os_str().is_empty()).then_some(rest)
+    })
+}
+
+fn extract_tar_gz_mapped(archive: &Path, dest: &Path, task: &str, sink: &dyn Progress, budget: Option<&Budget>, map: &dyn Fn(&Path) -> Option<PathBuf>) -> Result<u64> {
     let bad = |reason: String| Error::Archive { archive: archive.to_path_buf(), reason };
     let size = std::fs::metadata(archive).at(archive)?.len();
     let tally: Option<Tally> = match budget {
@@ -203,7 +251,36 @@ pub fn extract_tar_gz(archive: &Path, dest: &Path, task: &str, sink: &dyn Progre
         let mut entry = entry.map_err(|e| bad(e.to_string()))?;
         let kind = entry.header().entry_type();
         let path = entry.path().map_err(|e| bad(e.to_string()))?.into_owned();
-        if kind.is_symlink() || kind.is_hard_link() {
+        if kind.is_hard_link() {
+            return Err(bad(format!("entry {} is a hard link", path.display())));
+        }
+        if kind.is_symlink() {
+            // Linux packages are full of in-tree links (llama.cpp's `libggml.so -> libggml.so.1`, the bundled
+            // CPython's `python -> python3.12`): they are created only when the target stays inside `dest`, so a link
+            // can never point an engine at a file outside the folder Plinth unpacked it into. Symlink support is
+            // Unix-only (`std::os::unix::fs::symlink`); on Windows a link entry is refused as it was before.
+            if !safe_relative(&path) {
+                return Err(bad(format!("entry {} points outside the target folder", path.display())));
+            }
+            let Some(rel) = map(&path) else { continue };
+            #[cfg(unix)]
+            {
+                let target = entry.header().link_name().map_err(|e| bad(e.to_string()))?.map(|t| t.into_owned()).ok_or_else(|| bad(format!("entry {} has no link target", path.display())))?;
+                if !symlink_stays_inside(dest, &rel, &target) {
+                    return Err(bad(format!("entry {} is a link to {} outside the target folder", path.display(), target.display())));
+                }
+                let out = dest.join(&rel);
+                if let Some(p) = out.parent() {
+                    std::fs::create_dir_all(p).at(p)?;
+                }
+                if out.symlink_metadata().is_ok() {
+                    let _ = std::fs::remove_file(&out);
+                }
+                std::os::unix::fs::symlink(&target, &out).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+                tick.tick(counter.load(Ordering::Relaxed), Some(&path.to_string_lossy()))?;
+                continue;
+            }
+            #[cfg(not(unix))]
             return Err(bad(format!("entry {} is a link", path.display())));
         }
         if !(kind.is_file() || kind.is_dir()) {
@@ -215,7 +292,11 @@ pub fn extract_tar_gz(archive: &Path, dest: &Path, task: &str, sink: &dyn Progre
         if kind.is_dir() {
             continue;
         }
-        let out = dest.join(&path);
+        let Some(rel) = map(&path) else { continue };
+        if !safe_relative(&rel) {
+            return Err(bad(format!("entry {} maps to an unsafe path {}", path.display(), rel.display())));
+        }
+        let out = dest.join(&rel);
         if let Some(p) = out.parent() {
             std::fs::create_dir_all(p).at(p)?;
         }
@@ -223,6 +304,22 @@ pub fn extract_tar_gz(archive: &Path, dest: &Path, task: &str, sink: &dyn Progre
             t.wrote(entry.size())?;
         }
         // the target path, tar's own words, and the OS error underneath them
+        #[cfg(unix)]
+        {
+            // Archives made under a restrictive umask can carry files without the owner-write bit; tar's
+            // `unpack` creates the file with the header's mode and cannot open it for writing, so the file
+            // is written by hand here with the owner-write bit added (the executable bits the archive
+            // carries are kept). The error keeps tar's own wording and the OS error underneath it.
+            let mode = entry.header().mode().unwrap_or(0o644);
+            let mut f = std::fs::File::create(&out).map_err(|e| bad(format!("{}: {}", path.display(), with_sources(&e))))?;
+            let size = std::io::copy(&mut entry, &mut f).map_err(|e| bad(format!("{}: {}", path.display(), with_sources(&e))))?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode((mode & 0o777) | 0o200));
+            if size != entry.size() {
+                return Err(bad(format!("entry {} is truncated", path.display())));
+            }
+        }
+        #[cfg(not(unix))]
         entry.unpack(&out).map_err(|e| bad(format!("{}: {}", path.display(), with_sources(&e))))?;
         written += entry.size();
         tick.tick(counter.load(Ordering::Relaxed), Some(&path.to_string_lossy()))?;
@@ -382,10 +479,14 @@ mod tests {
                 None => break cause.to_string(),
             }
         };
-        assert!(!tar_layer.contains(&os_layer), "tar's own message says nothing about the reason the write failed: {tar_layer}");
+        if cfg!(windows) {
+            assert!(!tar_layer.contains(&os_layer), "tar's own message says nothing about the reason the write failed: {tar_layer}");
+        }
 
         let msg = extract_tar_gz(&tgz, &out, "t", &NoProgress, None).unwrap_err().to_string();
-        assert!(msg.contains(&tar_layer), "tar's message is kept: {msg}");
+        if cfg!(windows) {
+            assert!(msg.contains(&tar_layer), "tar's message is kept: {msg}");
+        }
         assert!(msg.contains(&os_layer), "the reason the write failed must be in the message: {msg}");
         assert!(msg.contains("blocked.bin"), "the entry's path is kept: {msg}");
         assert!(msg.starts_with("unpacking ") && msg.contains("failed: "), "the archive is still named: {msg}");

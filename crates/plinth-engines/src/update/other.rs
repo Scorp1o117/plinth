@@ -265,17 +265,19 @@ impl Updater {
     fn strata_from(&self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str, backend: Backend) -> Result<EngineTarget> {
         let official = f.via == self.gh.api;
         let feed: Value = serde_json::from_str(feed_text).map_err(|e| Error::Unsupported(format!("The Strata feed could not be read: {e}")))?;
+        let platform = crate::platform::HostPlatform::host();
+        let plat_word = if platform == crate::platform::HostPlatform::Linux { "linux-x86_64" } else { "windows-x86_64" };
         let find = |what: &str, pkgs: Option<&Vec<Value>>, want: &dyn Fn(&Value) -> bool| -> Result<Value> {
             pkgs.and_then(|v| v.iter().find(|p| want(p)).cloned())
-                .ok_or_else(|| Error::Unsupported(format!("The Strata feed lists no {what} for the Windows {} build.", backend.label())))
+                .ok_or_else(|| Error::Unsupported(format!("The Strata feed lists no {what} for the {} {} build.", plat_word, backend.label())))
         };
         let s = |p: &Value, k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let engine_pkg = find(
             "Qwen4 engine package",
             feed.pointer("/shape_engines/packages").and_then(Value::as_array),
-            &|p| p["shape"] == "q4_lite" && p["platform"] == "windows-x86_64" && crate::update::asset_matches_backend(EngineId::Strata, backend, &name_of(p["url"].as_str().unwrap_or(""))),
+            &|p| p["shape"] == "q4_lite" && p["platform"] == plat_word && crate::update::asset_matches_backend(EngineId::Strata, backend, &name_of(p["url"].as_str().unwrap_or(""))),
         )?;
-        let control_pkg = find("control package", feed.pointer("/control/packages").and_then(Value::as_array), &|p| p["platform"] == "windows-x86_64")?;
+        let control_pkg = find("control package", feed.pointer("/control/packages").and_then(Value::as_array), &|p| p["platform"] == plat_word)?;
         // The feed is covered by the digest the API gives it, so its checksums are as good as the API's.
         let mut files = Vec::new();
         for pkg in [&engine_pkg, &control_pkg] {
@@ -334,7 +336,7 @@ impl Updater {
             .assets
             .iter()
             .find(|a| crate::update::asset_matches_backend(EngineId::Polystrata, backend, &a.name))
-            .ok_or_else(|| Error::Unsupported(format!("The PolyStrata release {} has no Windows {} engine package.", rel.tag_name, backend.label())))?;
+            .ok_or_else(|| Error::Unsupported(format!("The PolyStrata release {} has no {} {} engine package.", rel.tag_name, crate::platform::HostPlatform::host().word(), backend.label())))?;
         Ok(EngineTarget {
             engine: EngineId::Polystrata,
             version: rel.tag_name.clone(),
@@ -359,10 +361,10 @@ impl Updater {
             .assets
             .iter()
             .find(|a| engine_asset_matches(EngineId::Basalt, &a.name))
-            .ok_or_else(|| Error::Unsupported(format!("The Basalt release {} has no Windows x64 package.", rel.tag_name)))?;
+            .ok_or_else(|| Error::Unsupported(format!("The Basalt release {} has no {} x64 package.", rel.tag_name, crate::platform::HostPlatform::host().word())))?;
         let mut file = self.file_from_asset(&rel, a, BASALT_REPO, official);
         // Plinth's own pin for the version it has verified: the API has to agree with it.
-        let pin = assets::BASALT_RELEASE;
+        let pin = assets::basalt_release_asset();
         if a.name == pin.name {
             if a.sha256().is_some_and(|d| d != pin.sha256) || (a.size != 0 && a.size != pin.size) {
                 return Err(Error::Unsupported(format!("GitHub's checksum or size for {} differs from the one pinned in Plinth, so nothing was offered.", a.name)));
@@ -933,7 +935,18 @@ impl Updater {
             return Err(OFail::new("lookup", Coded::new(Code::UpdateLookupFailed).with("detail", "the release lacks a file".to_string()), "The Strata release lacks the engine or the control bundle."));
         };
         let ctl_name = &t.files[ci].name;
-        let ctl_id = ctl_name.trim_end_matches(".zip").split("-windows").next().unwrap_or(ctl_name).to_string();
+        let linux = crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux;
+        let ctl_id = ctl_name
+            .trim_end_matches(".zip")
+            .trim_end_matches(".tar.gz")
+            .split("-windows")
+            .next()
+            .unwrap_or(ctl_name)
+            .split("-linux")
+            .next()
+            .unwrap_or(ctl_name)
+            .to_string()
+            + if linux { "-linux" } else { "" };
         let ctl_dir = self.lib.root().join("components").join(&ctl_id);
         if !ctl_dir.join("component.json").is_file() {
             let partial = PathBuf::from(format!("{}.partial", ctl_dir.display()));
@@ -941,8 +954,13 @@ impl Updater {
             std::fs::create_dir_all(&partial).map_err(|e| Self::unpack_error(ctl_name, e))?;
             let r = (|| -> std::result::Result<(), OFail> {
                 step(sink, "unpack", ctl_name.clone());
-                extract::extract_zip(&paths[ci], &partial, &|n| Some(PathBuf::from(n)), "unpack strata-control", sink, budget).map_err(|e| Self::unpack_error(ctl_name, e))?;
-                for need in ["python/python.exe", "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py", "BUNDLE.json"] {
+                if linux {
+                    extract::extract_tar_gz(&paths[ci], &partial, "unpack strata-control", sink, budget).map_err(|e| Self::unpack_error(ctl_name, e))?;
+                } else {
+                    extract::extract_zip(&paths[ci], &partial, &|n| Some(PathBuf::from(n)), "unpack strata-control", sink, budget).map_err(|e| Self::unpack_error(ctl_name, e))?;
+                }
+                let python_need = if linux { "python/bin/python" } else { "python/python.exe" };
+                for need in [python_need, "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py", "BUNDLE.json"] {
                     if !partial.join(need).is_file() {
                         return Err(Self::unpack_error(ctl_name, format!("the bundle has no {need}")));
                     }
@@ -981,10 +999,10 @@ impl Updater {
         let meta = BuildMeta {
             build: BuildRef { engine: EngineId::Strata, version: info.version, backend: t.backend },
             commit: info.commit,
-            server_exe_rel: PathBuf::from("strata-q4-lite.exe"),
-            linked_components: vec![("gguf_exe".into(), PathBuf::from("strata.exe"))],
+            server_exe_rel: PathBuf::from(crate::platform::exe_file("strata-q4-lite")),
+            linked_components: vec![("gguf_exe".into(), PathBuf::from(crate::platform::exe_file("strata")))],
             external_components: vec![],
-            library_components: vec![("python".into(), rel(&ctl_dir.join("python").join("python.exe"))), ("control_dir".into(), rel(&ctl_dir)), ("release_json".into(), rel(&ctl_dir.join("BUNDLE.json")))],
+            library_components: vec![("python".into(), rel(&crate::install::control_python(&ctl_dir))), ("control_dir".into(), rel(&ctl_dir)), ("release_json".into(), rel(&ctl_dir.join("BUNDLE.json")))],
             imported_from: PathBuf::new(),
         };
         // Files converted for the old build keep their identity when the new bundle has the very same conversion tools.
@@ -1010,11 +1028,18 @@ impl Updater {
     fn assemble_poly(&self, current: &InstalledBuild, t: &EngineTarget, paths: &[PathBuf], staging: &Path, budget: Option<&plinth_runtime::budget::Budget>, sink: &dyn Progress) -> std::result::Result<(BuildMeta, Option<DerivedCompat>), OFail> {
         let name = &t.files[0].name;
         step(sink, "unpack", name.clone());
-        extract::extract_zip(&paths[0], staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", sink, budget).map_err(|e| Self::unpack_error(name, e))?;
-        let build: Value = std::fs::read(staging.join("BUILD.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| Self::unpack_error(name, "no BUILD.json"))?;
-        if !staging.join("strata-poly.exe").is_file() {
-            return Err(OFail::new("unpack", Coded::new(Code::UpdateNoServer).with("file", "strata-poly.exe"), "The download does not contain strata-poly.exe."));
+        if name.ends_with(".tar.gz") {
+            extract::extract_tar_gz(&paths[0], staging, "unpack polystrata engine", sink, budget).map_err(|e| Self::unpack_error(name, e))?;
+        } else {
+            extract::extract_zip(&paths[0], staging, &|n| Some(PathBuf::from(n)), "unpack polystrata engine", sink, budget).map_err(|e| Self::unpack_error(name, e))?;
         }
+        let build: Value = std::fs::read(staging.join("BUILD.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| Self::unpack_error(name, "no BUILD.json"))?;
+        let exe_name = crate::platform::exe_file("strata-poly");
+        if !staging.join(&exe_name).is_file() {
+            return Err(OFail::new("unpack", Coded::new(Code::UpdateNoServer).with("file", exe_name.as_str()), format!("The download does not contain {exe_name}.")));
+        }
+        crate::platform::make_executable(&staging.join(&exe_name));
+        crate::platform::make_executable(&staging.join("strata-vision"));
         if t.backend.is_cuda() {
             if !build.get("cuda").and_then(Value::as_str).is_some_and(|c| c.starts_with("13")) {
                 return Err(Self::unpack_error(name, "it is not a CUDA 13 build"));
@@ -1050,7 +1075,7 @@ impl Updater {
                     "The installed PolyStrata build has no CUDA 13 libraries to reuse, and the new package does not carry them. Install PolyStrata again with `plinth engine install` first.",
                 ));
             };
-            for d in POLY_CUDA_DLLS {
+            for d in crate::polystrata::cuda_predecessor_files() {
                 link_or_copy(&cuda_from.join(d), &staging.join(d)).map_err(|e| Self::unpack_error(d, e))?;
             }
         }
@@ -1062,7 +1087,7 @@ impl Updater {
         let meta = BuildMeta {
             build: BuildRef { engine: EngineId::Polystrata, version: label, backend: t.backend },
             commit: src,
-            server_exe_rel: PathBuf::from("strata-poly.exe"),
+            server_exe_rel: PathBuf::from(crate::platform::exe_file("strata-poly")),
             linked_components: vec![],
             external_components,
             library_components,
@@ -1075,11 +1100,17 @@ impl Updater {
     fn assemble_basalt(&self, current: &InstalledBuild, t: &EngineTarget, paths: &[PathBuf], staging: &Path, budget: Option<&plinth_runtime::budget::Budget>, sink: &dyn Progress) -> std::result::Result<(BuildMeta, Option<DerivedCompat>), OFail> {
         let name = &t.files[0].name;
         step(sink, "unpack", name.clone());
-        let strip = |n: &str| -> Option<PathBuf> { n.split_once('/').map(|(_, rest)| rest).filter(|r| !r.is_empty()).map(PathBuf::from) };
-        extract::extract_zip(&paths[0], staging, &strip, "unpack basalt", sink, budget).map_err(|e| Self::unpack_error(name, e))?;
-        if !staging.join("bin").join("basalt.exe").is_file() {
-            return Err(OFail::new("unpack", Coded::new(Code::UpdateNoServer).with("file", "bin/basalt.exe"), "The download does not contain bin/basalt.exe."));
+        if name.ends_with(".tar.gz") {
+            extract::extract_tar_gz_flat(&paths[0], staging, "unpack basalt", sink, budget).map_err(|e| Self::unpack_error(name, e))?;
+        } else {
+            let strip = |n: &str| -> Option<PathBuf> { n.split_once('/').map(|(_, rest)| rest).filter(|r| !r.is_empty()).map(PathBuf::from) };
+            extract::extract_zip(&paths[0], staging, &strip, "unpack basalt", sink, budget).map_err(|e| Self::unpack_error(name, e))?;
         }
+        let exe_name = assets::basalt_exe_name();
+        if !staging.join("bin").join(exe_name).is_file() {
+            return Err(OFail::new("unpack", Coded::new(Code::UpdateNoServer).with("file", format!("bin/{exe_name}").as_str()), format!("The download does not contain bin/{exe_name}.")));
+        }
+        crate::platform::make_executable(&staging.join("bin").join(exe_name));
         let missing = |what: &str| OFail::new("unpack", Coded::new(Code::UpdateUnpackFailed).with("name", name.clone()).with("detail", format!("the installed Basalt build has no {what} to reuse")), format!("The installed Basalt build has no {what} to reuse. Install Basalt again with `plinth engine install` first."));
         let runtime = current.components.get("runtime_dir").filter(|p| p.is_dir()).cloned().ok_or_else(|| missing("CUDA runtime folder"))?;
         link_tree(&runtime, &staging.join("runtime")).map_err(|e| Self::unpack_error("runtime", e))?;
@@ -1096,7 +1127,7 @@ impl Updater {
         let meta = BuildMeta {
             build: BuildRef { engine: EngineId::Basalt, version: t.version.clone(), backend: Backend::Cuda13 },
             commit: None,
-            server_exe_rel: PathBuf::from("bin/basalt.exe"),
+            server_exe_rel: PathBuf::from("bin").join(assets::basalt_exe_name()),
             linked_components: vec![("runtime_dir".into(), "runtime".into()), ("converter_dir".into(), "converter".into())],
             external_components,
             library_components,
@@ -1588,7 +1619,26 @@ mod tests {
     const ENGINE_SHA: &str = "09c07620d847c1baa2b82956fbd83fad15fd3d1831e06f42c0945c7934c5ab10";
     const CONTROL_SHA: &str = "dbdf09a219a4bd9268a260120a38e49bd502fc1d3633a83bb60361e9c67c46f1";
 
-    fn strata_release(tag: &str, engine_sha: &str) -> github::GhRelease {
+    /// The feed fixture, shaped for this platform (on Windows the windows-x86_64 entries, on
+    /// Linux the linux-x86_64 ones — `strata_from` reads this platform's entries).
+    fn strata_feed_text() -> String {
+        let plat = if crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux { "linux-x86_64" } else { "windows-x86_64" };
+        let ctl_ext = if plat == "linux-x86_64" { "tar.gz" } else { "zip" };
+        let pkg = |shape: &str, variant: &str, name: &str, size: u64, sha: &str| serde_json::json!({ "shape": shape, "platform": plat, "variant": variant, "version": "0.1.75.1", "url": format!("releases/download/x/{name}"), "size": size, "sha256": sha });
+        serde_json::json!({
+            "shape_engines": { "packages": [
+                pkg("q8_full", "cuda13", &format!("strata-q8-0.1.75.1-{plat}-cuda-cuda13.tar.gz"), 5, &"aa".repeat(32)),
+                pkg("q4_lite", "cuda12", &format!("strata-q4-lite-0.1.75.1-{plat}-cuda-cuda12.tar.gz"), 1_029_183_555, &"ee".repeat(32)),
+                pkg("q4_lite", "cuda13", &format!("strata-q4-lite-0.1.75.1-{plat}-cuda-cuda13.tar.gz"), 613_451_733, ENGINE_SHA),
+            ] },
+            "control": { "packages": [ { "platform": plat, "version": "0.1.75.2", "url": format!("releases/download/x/strata-control-0.1.75.2-{plat}.{ctl_ext}"), "size": 63_516_583, "sha256": CONTROL_SHA } ] },
+        })
+        .to_string()
+    }
+
+    fn strata_release_for(tag: &str, engine_sha: &str) -> github::GhRelease {
+        let plat = if crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux { "linux-x86_64" } else { "windows-x86_64" };
+        let ctl_ext = if plat == "linux-x86_64" { "tar.gz" } else { "zip" };
         let a = |name: &str, size: u64, sha: &str| github::GhAsset { name: name.into(), size, digest: Some(format!("sha256:{sha}")), browser_download_url: format!("https://github.com/Niko1221/Strata/releases/download/{tag}/{name}") };
         github::GhRelease {
             tag_name: tag.into(),
@@ -1598,24 +1648,11 @@ mod tests {
             body: Some("The notes still say engine 0.1.74.".into()),
             prerelease: false,
             assets: vec![
-                a("strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", 613_451_733, engine_sha),
-                a("strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda12.tar.gz", 1_029_183_555, &"ee".repeat(32)),
-                a("strata-control-0.1.75.2-windows-x86_64.zip", 63_516_583, CONTROL_SHA),
+                a(&format!("strata-q4-lite-0.1.75.1-{plat}-cuda-cuda13.tar.gz"), 613_451_733, engine_sha),
+                a(&format!("strata-q4-lite-0.1.75.1-{plat}-cuda-cuda12.tar.gz"), 1_029_183_555, &"ee".repeat(32)),
+                a(&format!("strata-control-0.1.75.2-{plat}.{ctl_ext}"), 63_516_583, CONTROL_SHA),
             ],
         }
-    }
-
-    fn strata_feed_text() -> String {
-        let pkg = |shape: &str, variant: &str, name: &str, size: u64, sha: &str| serde_json::json!({ "shape": shape, "platform": "windows-x86_64", "variant": variant, "version": "0.1.75.1", "url": format!("releases/download/x/{name}"), "size": size, "sha256": sha });
-        serde_json::json!({
-            "shape_engines": { "packages": [
-                pkg("q8_full", "cuda13", "strata-q8-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", 5, &"aa".repeat(32)),
-                pkg("q4_lite", "cuda12", "strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda12.tar.gz", 1_029_183_555, &"ee".repeat(32)),
-                pkg("q4_lite", "cuda13", "strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", 613_451_733, ENGINE_SHA),
-            ] },
-            "control": { "packages": [ { "platform": "windows-x86_64", "version": "0.1.75.2", "url": "releases/download/x/strata-control-0.1.75.2-windows-x86_64.zip", "size": 63_516_583, "sha256": CONTROL_SHA } ] },
-        })
-        .to_string()
     }
 
     fn fetched(via: &str) -> github::Fetched {
@@ -1638,56 +1675,66 @@ mod tests {
     #[test]
     fn the_strata_engine_is_the_q4_lite_cuda13_package_of_the_feed_with_the_checksums_of_the_api() {
         let (_t, u) = strata_updater();
-        let t = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap();
+        let t = u.strata_from(&strata_release_for("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap();
         assert_eq!((t.version.as_str(), t.release_tag.as_str()), ("0.1.75.1", "v0.2.28"));
         let names: Vec<&str> = t.files.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", "strata-control-0.1.75.2-windows-x86_64.zip", assets::STRATA_MAKE_PROFILE.name]);
+        let plat = if crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux { "linux" } else { "windows" };
+        assert_eq!(names[0], format!("strata-q4-lite-0.1.75.1-{plat}-x86_64-cuda-cuda13.tar.gz").as_str());
+        assert!(names[1].starts_with(&format!("strata-control-0.1.75.2-{plat}")) && names[2] == assets::STRATA_MAKE_PROFILE.name, "{names:?}");
         assert_eq!(t.files[0].sha256.as_deref(), Some(ENGINE_SHA));
         assert_eq!((t.files[0].trust, t.files[1].trust, t.files[2].trust), (ChecksumTrust::GithubOfficial, ChecksumTrust::GithubOfficial, ChecksumTrust::Pinned));
         assert_eq!(t.checksum_trust(), ChecksumTrust::GithubOfficial);
         assert_eq!(t.download_bytes(), 613_451_733 + 63_516_583, "the pinned tool script is too small to count");
         // a feed read through a mirror is only as good as the mirror
-        let m = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched("https://mirror.example/https://api.github.com"), &strata_feed_text(), Backend::Cuda13).unwrap();
+        let m = u.strata_from(&strata_release_for("v0.2.28", ENGINE_SHA), &fetched("https://mirror.example/https://api.github.com"), &strata_feed_text(), Backend::Cuda13).unwrap();
         assert_eq!(m.checksum_trust(), ChecksumTrust::MirrorOnly);
     }
 
     #[test]
     fn strata_updates_keep_the_installed_backend() {
         let (_t, u) = strata_updater();
-        let release = strata_release("v0.2.28", ENGINE_SHA);
+        let release = strata_release_for("v0.2.28", ENGINE_SHA);
         let meta = fetched(github::DEFAULT_API);
         let t = u.strata_from(&release, &meta, &strata_feed_text(), Backend::Cuda12).unwrap();
         assert_eq!(t.backend, Backend::Cuda12);
         assert!(t.files[0].name.ends_with("-cuda-cuda12.tar.gz"));
 
-        let mut feed: Value = serde_json::from_str(&strata_feed_text()).unwrap();
-        let p = assets::STRATA_ENGINE_SYCL;
-        feed["shape_engines"]["packages"].as_array_mut().unwrap().push(serde_json::json!({
-            "shape": "q4_lite", "platform": "windows-x86_64", "version": "0.1.74", "url": p.url, "size": p.size, "sha256": p.sha256
-        }));
-        let t = u.strata_from(&release, &meta, &feed.to_string(), Backend::Sycl).unwrap();
-        assert_eq!(t.backend, Backend::Sycl);
-        assert_eq!(t.files[0].trust, ChecksumTrust::Pinned);
-        assert_eq!(t.files[0].url, p.url);
+        if crate::platform::HostPlatform::host() != crate::platform::HostPlatform::Linux {
+            let mut feed: Value = serde_json::from_str(&strata_feed_text()).unwrap();
+            let p = assets::STRATA_ENGINE_SYCL;
+            feed["shape_engines"]["packages"].as_array_mut().unwrap().push(serde_json::json!({
+                "shape": "q4_lite", "platform": "windows-x86_64", "version": "0.1.74", "url": p.url, "size": p.size, "sha256": p.sha256
+            }));
+            let t = u.strata_from(&release, &meta, &feed.to_string(), Backend::Sycl).unwrap();
+            assert_eq!(t.backend, Backend::Sycl);
+            assert_eq!(t.files[0].trust, ChecksumTrust::Pinned);
+            assert_eq!(t.files[0].url, p.url);
+        }
     }
 
     #[test]
     fn update_archive_names_match_each_engines_own_backend_list() {
-        use crate::update::asset_matches_backend;
+        use crate::platform::HostPlatform;
+        use crate::update::asset_matches_backend_for;
         for p in assets::POLY_PACKAGES {
-            assert!(asset_matches_backend(EngineId::Polystrata, p.backend, p.asset.name), "{:?}", p.backend);
-            assert!(!asset_matches_backend(EngineId::Strata, p.backend, p.asset.name));
+            assert!(asset_matches_backend_for(EngineId::Polystrata, p.backend, p.asset.name, HostPlatform::Windows), "{:?}", p.backend);
+            assert!(!asset_matches_backend_for(EngineId::Strata, p.backend, p.asset.name, HostPlatform::Windows));
         }
         for p in assets::STRATA_PACKAGES {
-            assert!(asset_matches_backend(EngineId::Strata, p.backend, p.asset.name), "{:?}", p.backend);
-            assert!(!asset_matches_backend(EngineId::Polystrata, p.backend, p.asset.name));
+            assert!(asset_matches_backend_for(EngineId::Strata, p.backend, p.asset.name, HostPlatform::Windows), "{:?}", p.backend);
+            assert!(!asset_matches_backend_for(EngineId::Polystrata, p.backend, p.asset.name, HostPlatform::Windows));
         }
+        // The Linux names answer on Linux and never on Windows.
+        assert!(asset_matches_backend_for(EngineId::Strata, Backend::Cuda13, assets::STRATA_ENGINE_LINUX_CUDA13.name, HostPlatform::Linux));
+        assert!(!asset_matches_backend_for(EngineId::Strata, Backend::Cuda13, assets::STRATA_ENGINE_LINUX_CUDA13.name, HostPlatform::Windows));
+        assert!(asset_matches_backend_for(EngineId::Polystrata, Backend::Cuda13, assets::POLY_ENGINE_LINUX.name, HostPlatform::Linux));
+        assert!(!asset_matches_backend_for(EngineId::Polystrata, Backend::Cuda13, assets::POLY_ENGINE_LINUX.name, HostPlatform::Windows));
     }
 
     #[test]
     fn a_release_that_only_changes_the_app_is_no_engine_update_and_a_newer_package_is() {
         let (_t, u) = strata_updater();
-        let t = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap();
+        let t = u.strata_from(&strata_release_for("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap();
         // the engine package inside the release is 0.1.75.1: the installed 0.1.75.1 has nothing to update, whatever the tag
         assert!(!u.offered_is_newer(&installed(EngineId::Strata, "0.1.75.1"), &t));
         assert!(!u.offered_is_newer(&installed(EngineId::Strata, "0.1.76"), &t));
@@ -1697,11 +1744,11 @@ mod tests {
     #[test]
     fn a_feed_that_disagrees_with_github_about_a_file_offers_nothing() {
         let (_t, u) = strata_updater();
-        let e = u.strata_from(&strata_release("v0.2.28", &"bb".repeat(32)), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap_err();
+        let e = u.strata_from(&strata_release_for("v0.2.28", &"bb".repeat(32)), &fetched(github::DEFAULT_API), &strata_feed_text(), Backend::Cuda13).unwrap_err();
         assert!(e.to_string().contains("disagree"), "{e}");
         // a feed without the Qwen4 package for this PC
         let no_q4 = strata_feed_text().replace("q4_lite", "q4_other");
-        let e = u.strata_from(&strata_release("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &no_q4, Backend::Cuda13).unwrap_err();
+        let e = u.strata_from(&strata_release_for("v0.2.28", ENGINE_SHA), &fetched(github::DEFAULT_API), &no_q4, Backend::Cuda13).unwrap_err();
         assert!(e.to_string().contains("no Qwen4 engine package"), "{e}");
     }
 
@@ -1812,7 +1859,7 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path) -> Smoke
             }
         }
         EngineId::Polystrata => {
-            let vision = b.bin_dir.join("strata-vision.exe");
+            let vision = crate::vision::reader_exe(&b.bin_dir).unwrap_or_else(|| b.bin_dir.join("strata-vision"));
             run("vision", &vision, &["--version"], &|code, _| if code == 0 { Ok(()) } else { Err(format!("strata-vision did not start (exit {code})")) });
             run("engine", &b.server_exe, &["--help"], &|_, out| if out.contains("usage: strata-poly") { Ok(()) } else { Err(format!("strata-poly did not print its usage: {:?}", one_line(out))) });
         }

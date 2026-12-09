@@ -576,19 +576,22 @@ fn component_backend(comp: &Value, build: &Value) -> Option<Backend> {
 }
 
 /// Recognises the Strata engine folder: both executables present and equal to the hashes the
-/// folder's own `engine-component.json` lists.
+/// folder's own `engine-component.json` lists. Both spellings are accepted (the archive's own
+/// `path` entries name the files as shipped: `.exe` on Windows, bare on Linux).
 pub(crate) fn detect_engine(dir: &Path) -> Option<EngineFolder> {
     let comp: Value = serde_json::from_slice(&std::fs::read(dir.join("engine-component.json")).ok()?).ok()?;
     let files = comp.get("files")?.as_array()?;
-    for exe in ["strata-q4-lite.exe", "strata.exe"] {
-        let want = files.iter().find(|f| f.get("path").and_then(Value::as_str) == Some(exe))?;
-        let size = want.get("bytes")?.as_u64()?;
-        let p = dir.join(exe);
-        if std::fs::metadata(&p).ok()?.len() != size {
-            return None;
-        }
+    for stem in ["strata-q4-lite", "strata"] {
+        let found = [format!("{stem}.exe"), stem.to_string()].into_iter().find_map(|exe| -> Option<(PathBuf, String)> {
+            let want = files.iter().find(|f| f.get("path").and_then(Value::as_str) == Some(exe.as_str()))?;
+            let size = want.get("bytes")?.as_u64()?;
+            let p = dir.join(&exe);
+            let want_sha = want.get("sha256")?.as_str()?.to_string();
+            (std::fs::metadata(&p).ok()?.len() == size).then(|| (p, want_sha))
+        })?;
+        let (p, want_sha) = found;
         let (sha, _) = plinth_core::hash::sha256_file(&p).ok()?;
-        if Some(sha.as_str()) != want.get("sha256").and_then(Value::as_str) {
+        if sha != want_sha {
             return None;
         }
     }
@@ -732,11 +735,11 @@ impl EngineAdapter for StrataAdapter {
         let mut out: Vec<FoundBuild> = Vec::new();
         for (root, origin) in &self.scan_dirs {
             let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
-            for exe in engine_build::find_files(root, "strata-q4-lite.exe", 4) {
+            for exe in engine_build::find_files(root, "strata-q4-lite.exe", 4).into_iter().chain(engine_build::find_files(root, "strata-q4-lite", 4)) {
                 let Some(dir) = exe.parent() else { continue };
                 candidates.push((dir.to_path_buf(), exe));
             }
-            for exe in engine_build::find_files(root, "strata.exe", 4) {
+            for exe in engine_build::find_files(root, "strata.exe", 4).into_iter().chain(engine_build::find_files(root, "strata", 4)) {
                 let Some(dir) = exe.parent() else { continue };
                 if candidates.iter().any(|(d, _)| d == dir) {
                     continue;
@@ -751,8 +754,12 @@ impl EngineAdapter for StrataAdapter {
                 let Some(info) = info else { continue };
                 let server_exe = exe.clone();
                 let mut components = std::collections::BTreeMap::new();
-                if info.exe == "strata-q4-lite.exe" {
-                    components.insert("gguf_exe".to_string(), dir.join("strata.exe"));
+                if info.exe == "strata-q4-lite.exe" || info.exe == "strata-q4-lite" {
+                    let gguf = [dir.join("strata.exe"), dir.join("strata")].into_iter().find(|p| p.is_file()).unwrap_or_else(|| dir.join("strata"));
+                    components.insert("gguf_exe".to_string(), gguf);
+                }
+                if let Some(py) = control::discover_python(root, self.python.as_deref()) {
+                    components.insert("python".into(), py);
                 }
                 // An upstream folder carries its control bundle beside the engine or in <scan>/Strata: look in the
                 // engine folder first, then the scan root, before giving up (recorded in `missing`, never silent).
@@ -821,16 +828,17 @@ impl EngineAdapter for StrataAdapter {
     }
 
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
-        let backend = GATE.package(hw)?;
+        let backend = GATE.package_for_platform(hw, crate::platform::HostPlatform::host())?;
         Some(BuildRef { engine: EngineId::Strata, version: crate::assets::strata_engine_version(backend)?.into(), backend })
     }
 
     fn install(&self, version: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {
-        if !GATE.packages.iter().any(|(b, _)| *b == version.backend) {
+        let platform = crate::platform::HostPlatform::host();
+        if !GATE.packages.iter().any(|(b, _)| *b == version.backend) || crate::assets::strata_package_for(version.backend, platform).is_none() {
             return Err(Error::Unsupported(format!(
-                "Plinth installs Strata's Windows {} package only; it ships {}.",
-                version.backend.label(),
-                GATE.packages.iter().map(|(b, _)| b.label()).collect::<Vec<_>>().join(", ")
+                "Plinth installs Strata's {} {} package only.",
+                platform.word(),
+                version.backend.label()
             )));
         }
         install::with_ctx(&self.library, &self.downloader, sink, |ctx| install::install_strata(ctx, version.backend))
@@ -855,7 +863,11 @@ impl EngineAdapter for StrataAdapter {
             build: BuildRef { engine: EngineId::Strata, version: found.version.clone(), backend: found.backend },
             commit: found.commit.clone(),
             server_exe_rel: PathBuf::from(&exe_name),
-            linked_components: if exe_name == "strata-q4-lite.exe" { vec![("gguf_exe".into(), PathBuf::from("strata.exe"))] } else { Vec::new() },
+            linked_components: if exe_name == "strata-q4-lite.exe" || exe_name == "strata-q4-lite" {
+                vec![("gguf_exe".into(), PathBuf::from(crate::platform::exe_spelling(found.components.get("gguf_exe").and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("strata"))))]
+            } else {
+                Vec::new()
+            },
             external_components: ["python", "control_dir", "release_json"].iter().map(|k| (k.to_string(), found.components[*k].clone())).collect(),
             library_components: vec![],
             imported_from: found.root.clone(),
@@ -1126,11 +1138,11 @@ impl EngineAdapter for StrataAdapter {
                 mtp_flag: false,
             }
         } else {
-            // An upstream `strata-engine` build has no q4-lite exe: `strata.exe` is both the recorded server exe and the
+            // An upstream `strata-engine` build has no q4-lite exe: `strata` is both the recorded server exe and the
             // GGUF-route engine (issue #61). The component is preferred when present so an imported q4-lite build keeps
             // its recorded shape.
             let gguf_exe = prepared.build.components.get("gguf_exe").cloned().unwrap_or_else(|| {
-                let named = prepared.build.bin_dir.join("strata.exe");
+                let named = prepared.build.bin_dir.join(crate::platform::exe_file("strata"));
                 if named.is_file() { named } else { prepared.build.server_exe.clone() }
             });
             // the reader's `model` is the trunk the engine reads as its text model, as Strata's setup writes it; the section itself is

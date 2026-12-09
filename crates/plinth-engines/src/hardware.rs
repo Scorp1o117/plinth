@@ -189,7 +189,7 @@ fn preview_probe(gpus: Option<Vec<GpuFacts>>, nvml_path: Option<PathBuf>) -> Pre
         None => (
             Vec::new(),
             vec![format!(
-                "the graphics card: its name, its video memory and how much of it is free, the driver version and the compute capability. This PC's NVIDIA driver did not answer NVML and Windows lists no display adapter, and a preview starts no program. A real start reads them with `{NVIDIA_SMI_QUERY}`, so the command line shown here is the one for a start that finds no card: a real start that finds one may put part of the model on it"
+                "the graphics card: its name, its video memory and how much of it is free, the driver version and the compute capability. This PC's NVIDIA driver did not answer and the system lists no display adapter, and a preview starts no program. A real start reads them with `{NVIDIA_SMI_QUERY}`, so the command line shown here is the one for a start that finds no card: a real start that finds one may put part of the model on it"
             )],
         ),
     };
