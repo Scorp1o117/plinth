@@ -49,17 +49,28 @@ pub const REVISION: &str = "main";
 /// The full native pack: Track A.
 pub const FILE: &str = "Qwen4-35B-A3B-abliterated-NVFP4.basalt";
 pub const SIZE_BYTES: u64 = 34_384_266_513;
-pub const SHA256: &str = "e61ae94815946348d8fa7bbf4de98b756c5b0bd681163989bdafa1ed3782a057";
+/// The currently published pack (2026-12-08 re-upload): the download target and the "published" value every screen
+/// and plan quotes. Only the MTP section changed from [`PREVIOUS_SHA256`]; name and size are unchanged (issue #98).
+pub const SHA256: &str = "75c5399dafda59944137ffc470882b0e9fb006957697ee32deadefb84ed36edf";
+/// The previous published pack, before the 2026-12-08 MTP-only re-upload. Same file name and size, differs only in the
+/// MTP drafter, and still runs: a copy already in a library stays accepted as this model instead of forcing a 34 GB
+/// re-download (issue #98). It is never a download target; [`SHA256`] is.
+pub const PREVIOUS_SHA256: &str = "e61ae94815946348d8fa7bbf4de98b756c5b0bd681163989bdafa1ed3782a057";
+/// Every digest local identity accepts for the published pack: the current download target [`SHA256`] and the previous
+/// published version [`PREVIOUS_SHA256`]. Any other digest is another file. This is the one known set; `matches_model`,
+/// `is_model`, `install_model`, `installed_model`, `installed_with` and the plan's `ready` all decide through it (via
+/// [`is_known_sha256`] / [`Spec::accepts_sha256`]), so the set is stated once, here.
+pub const KNOWN_SHA256: [&str; 2] = [SHA256, PREVIOUS_SHA256];
 /// The patch: Track B, applied to the official base pack below. Its output is bit-identical to the full pack.
 pub const PATCH_FILE: &str = "delta/basalt-p3-delta.bin";
-pub const PATCH_SIZE_BYTES: u64 = 4_171_828_623;
-pub const PATCH_SHA256: &str = "c93b38867f1d97d5d4fcca210582694a812e437be2bf088838b292331a0691c2";
-pub const PATCH_CHUNKS: u64 = 6_694;
+pub const PATCH_SIZE_BYTES: u64 = 4_171_827_519;
+pub const PATCH_SHA256: &str = "078a0d4f92a8ce5a27e58619e7cb610040eb81e37497cf293e5c7925c02e6f81";
+pub const PATCH_CHUNKS: u64 = 6_695;
 /// The official base pack the patch applies to (`jesdga/Qwen4-35B-A3B-Basalt`).
 pub const BASE_REPO: &str = "jesdga/Qwen4-35B-A3B-Basalt";
 pub const BASE_FILE: &str = "Qwen4-35B-A3B-NVFP4.basalt";
 pub const BASE_SIZE_BYTES: u64 = 34_384_266_513;
-pub const BASE_SHA256: &str = "82d6bdee6ec49ecf56ba38c55265d698d0954070ca8089c368820c14bfdd9371";
+pub const BASE_SHA256: &str = "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0";
 
 /// What Gemini酱 measured with Basalt v0.7.1 on the test PC (RTX 5070 Ti, MTP drafter on): tokens per second of three decode
 /// runs, the 16K-token prompt read, and the resident experts.
@@ -106,6 +117,25 @@ pub const NATIVE: Spec = Spec {
     base_sha256: BASE_SHA256,
 };
 
+impl Spec {
+    /// Whether `sha` is a digest local identity accepts for this spec: for [`NATIVE`] the known set [`KNOWN_SHA256`]
+    /// (the current pack and the previous published one); for any other spec (the test stand-ins) exactly its own
+    /// `sha256`, so a small fixture decides by its one digest and nothing else. Downloads and patch output still
+    /// target `sha256` itself; this only widens what an already-present file may be.
+    pub fn accepts_sha256(&self, sha: &str) -> bool {
+        if *self == NATIVE {
+            is_known_sha256(sha)
+        } else {
+            sha == self.sha256
+        }
+    }
+}
+
+/// Whether `sha` is one of the known published pack digests ([`KNOWN_SHA256`]).
+pub fn is_known_sha256(sha: &str) -> bool {
+    KNOWN_SHA256.contains(&sha)
+}
+
 /// The native pack a notice or a card recommends: repository, file, size and SHA-256 (the shape `basalt/notice.rs` uses; when the
 /// branches are merged its `NATIVE_PACK` points at [`NATIVE_PACK`] here, one line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,8 +169,9 @@ pub fn model_entry(lib: &Library) -> PathBuf {
 }
 
 /// Whether this model is the published native pack itself, and not a GGUF that some rule might have been tempted to replace: exactly
-/// one `.basalt` shard with the published name and size, whose digest is either unknown (a preview until it is read) or the published
-/// one. Nothing about a GGUF, its name or its header makes this true.
+/// one `.basalt` shard with the published name and size, whose digest is either unknown (a preview until it is read)
+/// or one of the known published digests ([`KNOWN_SHA256`]: the current pack or the previous published one). Nothing
+/// about a GGUF, its name or its header makes this true.
 pub fn is_model(lib: &Library, model: &ModelFiles) -> bool {
     let Some(p) = model.shards.first() else { return false };
     if model.shards.len() != 1 || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
@@ -149,9 +180,10 @@ pub fn is_model(lib: &Library, model: &ModelFiles) -> bool {
     std::fs::metadata(p).is_ok_and(|m| matches_model(p.file_name().and_then(|n| n.to_str()).unwrap_or(""), m.len(), model_digest::known(lib, p).as_deref()))
 }
 
-/// The adapter's native-pack identity rule, also usable against Hub file metadata.
+/// The adapter's native-pack identity rule, also usable against Hub file metadata: the published file name and size,
+/// and a digest that is either unknown (a preview until it is read) or in the known set ([`KNOWN_SHA256`]).
 pub fn matches_model(name: &str, size: u64, sha: Option<&str>) -> bool {
-    name == FILE && size == SIZE_BYTES && sha.is_none_or(|sha| sha == SHA256)
+    name == FILE && size == SIZE_BYTES && sha.is_none_or(is_known_sha256)
 }
 
 /// The model a native pack file is, for a plan, a start and the approval: its own name, one shard (the pack) and the facts of the
@@ -186,24 +218,32 @@ pub fn install_model(lib: &Library) -> Result<PathBuf> {
     }
     if dst.exists() {
         let sha = digest(lib, &dst, true, &crate::adapter::NoProgress)?;
-        if sha != SHA256 {
+        if !is_known_sha256(&sha) {
             return Err(Error::Unsupported(format!(
-                "{} already holds another file (its SHA-256 is {sha}, not the published {SHA256}). It was not replaced; delete it to have Plinth add the native pack as a model there.",
+                "{} already holds another file (its SHA-256 is {sha}, not a known published native pack SHA-256: the published {SHA256} or the previous published {PREVIOUS_SHA256}). It was not replaced; delete it to have Plinth add the native pack as a model there.",
                 dst.display()
             )));
         }
         return Ok(dst);
     }
     std::fs::hard_link(&src, &dst).map_err(|e| Error::Io { path: dst.clone(), source: e })?;
-    model_digest::record(lib, &dst, SHA256, model_digest::Origin::Download)?;
+    // Record what the source pack actually is, by its own record when it has a known one: a previous published copy
+    // installed as a model keeps its own digest on record for the entry (its bytes were not re-downloaded). A source
+    // with no known record gets no record for the entry either — hashing it here would read the whole pack, and
+    // writing the published digest for an unread file would claim a check that never happened. `get` records the
+    // digest of what it downloaded or built before calling this, so that path always has one.
+    if let Some(src_sha) = model_digest::known(lib, &src).filter(|s| is_known_sha256(s)) {
+        model_digest::record(lib, &dst, &src_sha, model_digest::Origin::Download)?;
+    }
     Ok(dst)
 }
 
-/// The library entry, when it holds the published pack and its digest is on record for that path (the state in which the models page
-/// can choose it like any other model). Reads no file when the record is there.
+/// The library entry, when it holds a known published pack (the current [`SHA256`] or the previous
+/// [`PREVIOUS_SHA256`]) and its digest is on record for that path (the state in which the models page can choose it
+/// like any other model). Reads no file when the record is there.
 pub fn installed_model(lib: &Library) -> Option<PathBuf> {
     let p = model_entry(lib);
-    (p.is_file() && model_digest::known(lib, &p).as_deref() == Some(SHA256)).then_some(p)
+    (p.is_file() && model_digest::known(lib, &p).is_some_and(|s| is_known_sha256(&s))).then_some(p)
 }
 
 /// Whether the GGUF the user selected is proven by content to be the SC117 abliterated file set the native pack holds: its first part's
@@ -374,16 +414,17 @@ pub fn public_urls(file: &str, revision: &str, repo: &str) -> Vec<String> {
     ["https://hf-mirror.com", "https://huggingface.co"].iter().map(|base| format!("{base}/{repo}/resolve/{revision}/{file}")).collect()
 }
 
-/// The pack, when the library holds it and its digest is the published one (the record is read, not the file).
+/// The pack, when the library holds it and its digest is a known published one ([`KNOWN_SHA256`]; the record is read, not the file).
 pub fn installed(lib: &Library) -> Option<PathBuf> {
     installed_with(lib, &NATIVE)
 }
 
-/// [`installed`] for a given spec (tests use small stand-ins): the published size and the digest record of that very file.
+/// [`installed`] for a given spec (tests use small stand-ins): the published size and a digest record this spec
+/// accepts, for that very file.
 pub fn installed_with(lib: &Library, spec: &Spec) -> Option<PathBuf> {
     let p = official_dir(lib).join(spec.file);
     let size = std::fs::metadata(&p).map(|m| m.len()).ok()?;
-    (size == spec.size && model_digest::known(lib, &p).as_deref() == Some(spec.sha256)).then_some(p)
+    (size == spec.size && model_digest::known(lib, &p).is_some_and(|s| spec.accepts_sha256(&s))).then_some(p)
 }
 
 /// The official base pack, when the library holds one whose digest is the published base. The record is used when it fits; a
@@ -448,7 +489,7 @@ pub fn plan_with(spec: &Spec, lib: &Library, free: Option<u64>, record: bool, si
     if target.is_file() {
         let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
         let sha = digest(lib, &target, record, sink)?;
-        if size == spec.size && sha == spec.sha256 {
+        if size == spec.size && spec.accepts_sha256(&sha) {
             return Ok(PackPlan {
                 spec: *spec,
                 target,
