@@ -350,9 +350,13 @@ table.t td { padding: var(--space-8) var(--space-8) var(--space-8) 0; border-top
 
 /* dialog and toast */
 dialog { border: 0; padding: 0; margin: auto; border-radius: var(--radius-card); background: var(--color-pebble); color: var(--color-text); width: min(520px, calc(100vw - var(--space-34))); }
-dialog[open] { animation: dlg-in var(--motion-medium) var(--motion-ease-enter) both; }
+/* The entrance travels only: it must never carry the dialog's visibility (issue #104 — a paused or
+   dropped entrance left the dialog at opacity 0 under a shown backdrop: the grey, empty window).
+   The dialog rests visible at its natural opacity; the keyframes say just where it starts, so an
+   entrance that never runs leaves the dialog exactly where it belongs. */
+dialog[open] { animation: dlg-in var(--motion-medium) var(--motion-ease-enter); }
 dialog::backdrop { background: var(--color-scrim); }
-@keyframes dlg-in { from { opacity: 0; transform: scale(var(--motion-scale-in)) translateY(var(--motion-shift-md)); } }
+@keyframes dlg-in { from { transform: scale(var(--motion-scale-in)) translateY(var(--motion-shift-md)); } }
 /* the scrim lands with the dialog instead of appearing under it */
 @supports (transition-behavior: allow-discrete) {
   dialog::backdrop { opacity: 0; transition: opacity var(--motion-medium) var(--motion-ease-enter), display var(--motion-medium) allow-discrete, overlay var(--motion-medium) allow-discrete; }

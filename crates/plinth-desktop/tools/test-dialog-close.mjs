@@ -1,5 +1,8 @@
 // "Open help, close it, no dim layer remains" (issue #78), and the failure path that used to leave the grey backdrop:
 // a close whose animation never settles must still close, an empty dialog must never open, and Escape always closes.
+// The #104 half: a dialog reopened after a close must not keep the exit animation's end state (the old
+// `fill: forwards` held it at opacity 0 under its backdrop), and `clearDialogMotion` drops whatever an
+// entrance or a superseded exit left behind so the resting style is what shows.
 //
 // The real close/open code runs in Node against a fake dialog element (the same shape the browser gives: open,
 // showModal, close, animate). The two modules under test import each other and the i18n/routes helpers, so they are
@@ -60,8 +63,10 @@ function fakeDialog({ text = 'hello', animMode = 'resolve', failShow = false } =
     returnValue: '',
     closes: 0,
     shows: 0,
+    anims: [],
     getBoundingClientRect: () => ({ height: 120 }),
-    animate: () => fakeAnim(animMode),
+    animate: (frames, opts) => { const a = fakeAnim(animMode); a.frames = frames; a.opts = opts; a.cancelled = false; const orig = a.cancel.bind(a); a.cancel = () => { a.cancelled = true; orig(); }; d.anims.push(a); return a; },
+    getAnimations: () => d.anims.slice(),
     showModal() { if (failShow) throw new Error('already open'); d.open = true; d.shows += 1; },
     close(v) { d.open = false; d.closes += 1; if (v !== undefined) d.returnValue = v; },
   };
@@ -118,4 +123,48 @@ test('a showModal that throws leaves nothing open', () => {
   const d = fakeDialog({ text: 'terms', failShow: true });
   util.openDlg(d);
   noDimLeft(d);
+});
+
+test('the exit animation carries no fill, so a reopen cannot inherit its invisible end state (issue #104)', async () => {
+  const d = fakeDialog({ text: 'terms', animMode: 'resolve' });
+  d.showModal();
+  motion.closeDlg(d);
+  const exit = d.anims[d.anims.length - 1];
+  assert.equal(exit.opts.fill, undefined, 'a forwards fill would hold the reopened dialog at opacity 0');
+  assert.equal(exit.frames[exit.frames.length - 1].opacity, 0, 'the exit still travels to transparent');
+  await tick();
+  noDimLeft(d);
+});
+
+test('a dialog reopened after a close has its leftover animations dropped, and reopens visibly (issue #104)', async () => {
+  const d = fakeDialog({ text: 'terms', animMode: 'resolve' });
+  d.showModal();
+  motion.closeDlg(d);
+  await tick();
+  noDimLeft(d);
+  const exit = d.anims[d.anims.length - 1];
+  assert.equal(exit.cancelled, true, 'the settled exit is cancelled so its end state cannot linger');
+  // a leftover entrance-style animation, as the CSS entrance leaves behind while paused
+  const stale = fakeAnim('never');
+  let staleCancelled = false;
+  stale.cancel = () => { staleCancelled = true; };
+  d.anims.push(stale);
+  util.openDlg(d);
+  assert.equal(d.open, true, 'reopened with its content');
+  assert.equal(staleCancelled, true, 'openDlg drops the animations that could hold it invisible');
+});
+
+test('reopening an already-open dialog with fresh content keeps it open and visible (issue #104)', async () => {
+  const d = fakeDialog({ text: 'first card', animMode: 'never' });
+  d.showModal();
+  motion.closeDlg(d);            // travelling away, never settles on its own
+  d.textContent = 'second card'; // the caller refills before reopening (model-detail does)
+  util.openDlg(d);
+  assert.equal(d.open, true, 'still open with the new content');
+  assert.equal(d.textContent, 'second card');
+  fireTimers();
+  await tick();
+  assert.equal(d.open, true, 'the superseded dismissal deadline cannot close the reopen');
+  const exit = d.anims[d.anims.length - 1];
+  assert.equal(exit.cancelled, true, 'the superseded exit was cancelled');
 });

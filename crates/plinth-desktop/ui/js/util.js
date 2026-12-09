@@ -1,5 +1,5 @@
 import { TABS, TITLES, parse } from './routes.js';
-import { cancelClose, closeDlg, reduceMotion, ms, px, num, curve } from './motion.js';
+import { cancelClose, closeDlg, clearDialogMotion, reduceMotion, ms, px, num, curve } from './motion.js';
 export { closeDlg };
 import { t, th, ta, lz, raw, msgText, msgParts, parseCoded, isEn, fmtNum as groupNum, fmtTime as fmtClock } from './i18n.js';
 // Small DOM helpers and formatters shared by every screen.
@@ -163,8 +163,18 @@ export function openDlg(el) {
   // A dialog still travelling away from a close that is being superseded: cancel that dismissal first, so its
   // deadline cannot close the dialog again underneath the reopen (issue #78).
   cancelClose(el);
-  if (el.open) return;
+  if (el.open) {
+    // Already open: the caller has just refilled it, so it only needs its resting visibility back — a
+    // superseded exit or a held entrance animation may be keeping it at opacity 0 (issue #104).
+    clearDialogMotion(el);
+    if (!el.textContent.trim()) { try { el.close(); } catch { /* nothing was open */ } }
+    return;
+  }
   if (!el.textContent.trim()) { try { el.close(); } catch { /* nothing was open */ } return; }
+  // A reopen must start from the resting style: drop whatever animations a previous open or close left
+  // behind, so nothing can hold the freshly shown dialog at opacity 0 (issue #104). Cancelling a finished
+  // entrance is a no-op visually; cancelling one still running simply ends the travel early.
+  clearDialogMotion(el);
   try { el.showModal(); }
   catch {
     try { el.close(); } catch { /* nothing was open */ }
