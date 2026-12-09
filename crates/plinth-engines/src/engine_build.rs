@@ -18,6 +18,10 @@ use crate::library::{utc_iso, Library};
 use crate::types::*;
 
 const ENGINE_JSON: &str = "engine.json";
+
+pub(crate) fn is_import_metadata_file(name: &str) -> bool {
+    [ENGINE_JSON, "plinth-caps.json", "plinth-caps.json.tmp"].iter().any(|owned| name.eq_ignore_ascii_case(owned))
+}
 const ROOT_PREFIX: &str = "root:";
 /// `lib:<relative path>`: a part shared between builds that lives below the library root
 /// (`components/<id>/...`), recorded relative so a moved library still works.
@@ -144,6 +148,11 @@ pub fn import_build(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &
     for it in items {
         collect_files(&it.from, &it.to, &mut files)?;
     }
+    files.retain(|(_, rel)| {
+        let mut parts = rel.components().filter(|p| !matches!(p, std::path::Component::CurDir));
+        let Some(name) = parts.next().and_then(|p| p.as_os_str().to_str()) else { return true };
+        parts.next().is_some() || !is_import_metadata_file(name)
+    });
     let total = files.len() as u64;
     let mut made: Vec<PathBuf> = Vec::new();
     for (i, (from, to)) in files.iter().enumerate() {
@@ -177,14 +186,19 @@ pub fn import_build(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &
 /// folder the person keeps, so nothing is copied and nothing in that folder changes. The library folder holds the record
 /// (and, for a shared component, a link Plinth made itself).
 fn write_referenced(dest: &Path, meta: &BuildMeta, items: &[LinkItem]) -> Result<InstalledBuild> {
-    let server = items
-        .iter()
-        .find(|i| i.to == meta.server_exe_rel)
-        .map(|i| i.from.clone())
+    let source_path = |rel: &Path| items.iter().find_map(|it| {
+        if it.to == Path::new(".") {
+            Some(it.from.join(rel))
+        } else {
+            let remainder = rel.strip_prefix(&it.to).ok()?;
+            Some(if remainder.as_os_str().is_empty() { it.from.clone() } else { it.from.join(remainder) })
+        }
+    });
+    let server = source_path(&meta.server_exe_rel).filter(|p| p.is_file())
         .ok_or_else(|| Error::Unsupported(format!("the build in {} has no {} to record", meta.imported_from.display(), meta.server_exe_rel.display())))?;
     let mut components: BTreeMap<String, String> = BTreeMap::new();
     for (name, rel) in &meta.linked_components {
-        let from = items.iter().find(|i| &i.to == rel).map(|i| i.from.clone()).unwrap_or_else(|| meta.imported_from.join(rel));
+        let from = source_path(rel).unwrap_or_else(|| meta.imported_from.join(rel));
         components.insert(name.clone(), from.to_string_lossy().into_owned());
     }
     for (name, rel) in &meta.library_components {

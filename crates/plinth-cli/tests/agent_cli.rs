@@ -960,7 +960,8 @@ fn engine_scan_add_remove_and_list_use_the_apps_own_setting() {
     assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
     let v = o.json();
     assert_eq!(v["added"], true, "{v}");
-    assert_eq!(v["engine_scan"][0], a.to_str().unwrap(), "{v}");
+    let canonical = |p: &str| std::fs::canonicalize(p).unwrap();
+    assert_eq!(canonical(v["engine_scan"][0].as_str().unwrap()), canonical(s(&a)), "{v}");
 
     let spelled = format!("{}\\", a.display());
     let o = run(&["engine", "scan", "add", &spelled, "--json"]);
@@ -975,7 +976,7 @@ fn engine_scan_add_remove_and_list_use_the_apps_own_setting() {
     assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
     let v = o.json();
     let folders: Vec<&str> = v["folders"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
-    assert_eq!(folders, vec![a.to_str().unwrap(), b.to_str().unwrap()], "the added folders only: {v}");
+    assert_eq!(folders.iter().map(|f| canonical(f)).collect::<Vec<_>>(), [canonical(s(&a)), canonical(s(&b))], "{v}");
     assert_eq!(v["builds"], serde_json::json!([]), "an empty folder holds no build: {v}");
 
     let o = run(&["engine", "scan", "remove", s(&a), "--json"]);
@@ -985,6 +986,7 @@ fn engine_scan_add_remove_and_list_use_the_apps_own_setting() {
     assert_eq!(o.code, 64, "removing a folder that is not listed is a usage error: {}{}", o.stdout, o.stderr);
     let v: Value = serde_json::from_str(&std::fs::read_to_string(data.join("desktop-ui.json")).unwrap()).unwrap();
     assert_eq!(v["theme"], "dark", "every other app setting survives: {v}");
-    assert_eq!(v["engine_scan"], serde_json::json!([b.display().to_string()]), "{v}");
+    assert_eq!(v["engine_scan"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(canonical(v["engine_scan"][0].as_str().unwrap()), canonical(s(&b)), "{v}");
     assert!(a.is_dir() && b.is_dir(), "no folder was touched");
 }

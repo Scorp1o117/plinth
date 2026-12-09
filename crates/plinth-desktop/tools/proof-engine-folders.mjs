@@ -13,7 +13,7 @@ import { WORK } from './workdir.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '../../..');
-const shots = path.join(here, '../screenshots/engine-folders');
+const shots = process.env.PLINTH_PROOF_SHOTS || path.join(here, '../screenshots/engine-folders');
 mkdirSync(shots, { recursive: true });
 const base = `${process.env.PLINTH_PROOF_DIR || `${WORK}/tmp`}/engine-folders-proof`;
 const lib = `${base}/lib`;
@@ -24,7 +24,7 @@ const check = (name, ok, detail = '') => { results.push({ name, ok, detail }); c
 
 rmSync(base, { recursive: true, force: true });
 mkdirSync(profile, { recursive: true });
-const ex = path.join(root, 'target/debug/examples');
+const ex = process.env.PLINTH_PROOF_EXAMPLES || path.join(root, 'target/debug/examples');
 const found = `${base}/engines/llama-b9999-bin-win-cuda-x64`;
 const broken = `${base}/engines/llama-b8888-bin-win-cuda-x64`;
 for (const [dir, build, mode] of [[found, '9999', 'ok'], [broken, '8888', 'noversion']]) {
@@ -33,6 +33,9 @@ for (const [dir, build, mode] of [[found, '9999', 'ok'], [broken, '8888', 'nover
   writeFileSync(`${dir}/fake.txt`, `build=${build}\nmode=${mode}\n`);
   writeFileSync(`${dir}/README.txt`, 'a file the person keeps next to the build');
 }
+
+const sourceMetadata = 'original engine metadata';
+writeFileSync(`${found}/Engine.json`, sourceMetadata);
 
 // a tiny model so the start-up test can load one (the fake server accepts this header without reading it)
 function gguf() {
@@ -91,6 +94,7 @@ try {
   const active = JSON.parse(readFileSync(`${lib}/engines/llama_cpp/active.json`, 'utf8'));
   check('the active build is now the found one', active.active === 'b9999-cuda12' || active.active.startsWith('b9999-'), JSON.stringify(active));
   check('the build in the library is a hard link, not the source moved', existsSync(`${found}/llama-server.exe`) && existsSync(`${found}/README.txt`), '');
+  check('the engine folder metadata was not overwritten', readFileSync(`${found}/Engine.json`, 'utf8') === sourceMetadata);
   const imported = `${lib}/engines/llama_cpp/${active.active}`;
   const mode = JSON.parse(readFileSync(`${imported}/engine.json`, 'utf8')).mode;
   check('the library record says how it was brought in', mode === 'hardlinked' || mode === 'referenced', mode);
@@ -116,6 +120,7 @@ try {
   await page.waitForTimeout(500);
   const after = JSON.parse(readFileSync(`${lib}/engines/llama_cpp/active.json`, 'utf8'));
   check('a build that fails its start-up test leaves the current one active', after.active === active.active, JSON.stringify(after));
+  check('the failed build was never published', !existsSync(`${lib}/engines/llama_cpp/b8888-cuda12`));
   t = await text();
   check('zh: the failure is said in the page or a toast', (toast + t).includes('没能通过启动测试'), `${toast} | ${t.slice(0, 200)}`);
   await shot('engine-folders-failed-zh-dark');

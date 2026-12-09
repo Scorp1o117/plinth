@@ -27,22 +27,28 @@ use std::{
 use tauri::AppHandle;
 
 /// Folders where an existing llama.cpp build may already live (read-only scan; a build found there is hardlinked, never moved).
-pub fn scan_dirs(app: &App) -> Vec<PathBuf> {
+pub fn scan_dirs(app: &App, include_saved: bool) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = vec![];
     if let Some(s) = std::env::var_os("PLINTH_ENGINE_SCAN") {
         v.extend(std::env::split_paths(&s));
     }
-    if let Some(a) = app.ui.lock().unwrap().get("engine_scan").and_then(|a| a.as_array()) {
-        v.extend(a.iter().filter_map(|x| x.as_str()).map(PathBuf::from));
+    if include_saved {
+        if let Some(a) = app.ui.lock().unwrap().get("engine_scan").and_then(|a| a.as_array()) {
+            v.extend(a.iter().filter_map(|x| x.as_str()).map(PathBuf::from));
+        }
     }
     v
 }
 
 pub fn adapter(app: &App, root: &Path) -> LlamaCppAdapter {
+    scan_adapter(app, root, false)
+}
+
+fn scan_adapter(app: &App, root: &Path, include_saved: bool) -> LlamaCppAdapter {
     // RuntimeDownloader::new only stores its arguments; it cannot fail today.
     let dl = RuntimeDownloader::new(root).expect("RuntimeDownloader::new is infallible");
     let mut a = LlamaCppAdapter::new(EngLibrary::new(root), Arc::new(dl));
-    for d in scan_dirs(app) {
+    for d in scan_dirs(app, include_saved) {
         a = a.with_scan_dir(d, "a folder you specified");
     }
     a
@@ -70,7 +76,7 @@ pub fn build_info(app: &App, root: &Path, facts: &HardwareFacts) -> BuildInfo {
     // A build the person already has is used even when the catalog would not install it for this card (the CUDA 12.4 build on an
     // RTX 50 runs through the driver's JIT; the plan warns), so the app never replaces a working build or refuses the start for it.
     let usable = |backend| plinth_engines::install::usable_build(EngineId::LlamaCpp, facts, backend);
-    if let Some(b) = a.installed().into_iter().filter(|b| usable(b.build.backend)).max_by_key(|b| priority(b.build.backend)) {
+    if let Some(b) = preferred_llama(&a, root, facts) {
         return BuildInfo { installed: true, found_existing: None, label: format!("llama.cpp {} · {}", b.build.version, b.build.backend.label()), size_mb: 0 };
     }
     if let Some(f) = a.discover_existing().into_iter().filter(|f| usable(f.backend)).max_by_key(|f| (priority(f.backend), f.version == lcat::RELEASE)) {
@@ -83,6 +89,16 @@ pub fn build_info(app: &App, root: &Path, facts: &HardwareFacts) -> BuildInfo {
         }
         None => BuildInfo { installed: false, found_existing: None, label: "llama.cpp".into(), size_mb: 0 },
     }
+}
+
+fn preferred_llama(a: &LlamaCppAdapter, root: &Path, facts: &HardwareFacts) -> Option<InstalledBuild> {
+    let active = plinth_engines::active::read(&EngLibrary::new(root), EngineId::LlamaCpp);
+    let wanted = a.recommend_build(facts);
+    a.installed().into_iter().filter(|b| plinth_engines::install::usable_build(EngineId::LlamaCpp, facts, b.build.backend))
+        .max_by_key(|b| (
+            active.as_ref().is_some_and(|p| p.active == plinth_engines::active::dir_name(b)),
+            wanted.as_ref().is_some_and(|w| w.backend == b.build.backend), Backend::rank(b.build.backend),
+        ))
 }
 
 fn internal(detail: String) -> UiErr {
@@ -105,7 +121,7 @@ pub async fn ensure_build(app: &Arc<App>, handle: &AppHandle, root: &Path, on_pr
         let priority = |backend| (want.as_ref().is_some_and(|b| b.backend == backend), Backend::rank(backend));
         // The same rule as `build_info`: a build that is already here and runs (also through the JIT) is used, not replaced.
         let usable = |backend| plinth_engines::install::usable_build(EngineId::LlamaCpp, &facts, backend);
-        if let Some(b) = a.installed().into_iter().filter(|b| usable(b.build.backend)).max_by_key(|b| priority(b.build.backend)) {
+        if let Some(b) = preferred_llama(&a, &root2, &facts) {
             return Ok((b, "installed"));
         }
         let found = a.discover_existing();
@@ -549,10 +565,10 @@ pub async fn shutdown(app: &Arc<App>, handle: &AppHandle) {
 pub fn engine_list_json(app: &App, root: &Path, facts: &HardwareFacts) -> Value {
     let info = build_info(app, root, facts);
     let installed = info.installed;
-    let a = adapter(app, root);
+    let a = scan_adapter(app, root, true);
     let have = a.installed();
     let found: Vec<Value> = a.discover_existing_readonly().into_iter().filter(|f| !f.root.starts_with(root)).map(|f| {
-        let linked = have.iter().any(|b| b.build.version == f.version && b.build.backend == f.backend);
+        let linked = have.iter().any(|b| same_found_executable(b, &f));
         found_json(&f, linked)
     }).collect();
     let mut v = vec![json!({ "id": "llama_cpp", "name": "llama.cpp", "role": "general", "note": Coded::new(Code::EngineNoteLlama), "build": info.label, "linked": info.found_existing.is_some(), "size_mb": info.size_mb, "needs_convert": false, "installed": installed, "found": found, "support": { "level": "works", "reasons": [] } })];
@@ -560,6 +576,12 @@ pub fn engine_list_json(app: &App, root: &Path, facts: &HardwareFacts) -> Value 
         v.push(qeng::info(app, root, facts, id));
     }
     Value::Array(v)
+}
+
+pub(super) fn same_found_executable(build: &InstalledBuild, found: &FoundBuild) -> bool {
+    plinth_runtime::filelock::identity_of(&build.server_exe).ok()
+        .zip(plinth_runtime::filelock::identity_of(&found.server_exe).ok())
+        .is_some_and(|(installed, source)| installed == source)
 }
 
 /// One build found on this PC, as the engines page lists it next to the installed ones.
@@ -650,21 +672,38 @@ pub fn engine_scan_remove(app: &App, path: &str) -> Result<Value, String> {
     Ok(v)
 }
 
-/// A found build's start-up test passed or not, and what it is. The active pointer is written only after a pass, so a build
-/// that fails the test leaves the current one in place. A build folder this call created is removed when the test fails.
-fn switch_after_smoke(lib: &EngLibrary, id: EngineId, build: InstalledBuild, smoke: &plinth_engines::update::smoke::SmokeReport, previous: Option<String>, created: bool) -> Value {
+/// Publish a validated build and only then update the active pointer. A failure
+/// remains in the temporary library until the caller drops it.
+fn switch_after_smoke(lib: &EngLibrary, id: EngineId, build: InstalledBuild, smoke: &plinth_engines::update::smoke::SmokeReport, previous: Option<String>, staged: bool) -> Value {
     let name = plinth_engines::active::dir_name(&build);
     let now = plinth_engines::active::read(lib, id).map(|p| p.active);
-    let build_json = json!({
+    let mut build_json = json!({
         "engine": build.build.engine.as_str(), "version": build.build.version, "backend": build.build.backend.label(),
         "mode": build.mode, "dir": name, "root": build.root.display().to_string(),
         "exe": build.server_exe.display().to_string(),
     });
     if !smoke.passed {
-        if created {
-            let _ = std::fs::remove_dir_all(&build.root);
-        }
         return json!({ "ok": false, "build": build_json, "smoke": smoke, "active": now, "previous": previous, "kept": previous });
+    }
+    if staged {
+        let dest = lib.build_dir(id, &name);
+        let publish = || -> std::io::Result<()> {
+            std::fs::create_dir_all(lib.engines_dir(id))?;
+            if dest.exists() {
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "an engine build with that version and backend is already installed"));
+            }
+            std::fs::rename(&build.root, &dest)
+        };
+        if let Err(e) = publish() {
+            return json!({ "ok": false, "build": build_json, "smoke": smoke, "active": now, "error": e.to_string() });
+        }
+        build_json["root"] = json!(dest.display().to_string());
+        if let Ok(rel) = build.server_exe.strip_prefix(&build.root) {
+            build_json["exe"] = json!(dest.join(rel).display().to_string());
+        }
+    }
+    if now.as_deref() == Some(name.as_str()) {
+        return json!({ "ok": true, "build": build_json, "smoke": smoke, "active": name, "previous": previous });
     }
     let note = format!("{} {} found on this PC", id.label(), build.build.version);
     match plinth_engines::active::write(lib, id, &name, previous.as_deref(), &note) {
@@ -695,8 +734,8 @@ pub async fn use_found(app: &Arc<App>, handle: AppHandle, engine: String, root: 
 fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library: &Path, root: &str) -> Result<Value, UiErr> {
     let lib = EngLibrary::new(library);
     let a: Arc<dyn EngineAdapter> = match id {
-        EngineId::LlamaCpp => Arc::new(adapter(app, library)),
-        other => qeng::make(app, library, other)?,
+        EngineId::LlamaCpp => Arc::new(scan_adapter(app, library, true)),
+        other => qeng::make_with_scan(app, library, other, true)?,
     };
     let found = a
         .discover_existing_readonly()
@@ -706,11 +745,26 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
     let before = a.installed();
     let previous = plinth_engines::active::read(&lib, id).map(|p| p.active).or_else(|| before.first().map(plinth_engines::active::dir_name));
     let dest = lib.build_dir(id, &BuildRef { engine: id, version: found.version.clone(), backend: found.backend }.dir_name());
-    let existed = before.iter().any(|b| b.root == dest);
     app.log(handle, "info", "engines", format!("Using {} {} found at {}", id.label(), found.version, found.root.display()));
 
-    let build = a.import(&found, &Fwd(|_| {})).map_err(|e| errors::from_engines(&e))?;
-    let created = !existed || !before.iter().any(|b| b.root == build.root);
+    let mut staging = None;
+    let build = if let Some(existing) = before.into_iter().find(|b| b.root == dest) {
+        if !same_found_executable(&existing, &found) {
+            return Err(ui(Code::InvalidRequest, &[("detail", json!("another build with that version and backend is already installed"))], &[]));
+        }
+        existing
+    } else {
+        let map_io = |e: std::io::Error| internal(e.to_string());
+        std::fs::create_dir_all(library).map_err(map_io)?;
+        let tmp = tempfile::Builder::new().prefix(".engine-smoke-").tempdir_in(library).map_err(map_io)?;
+        let importer: Arc<dyn EngineAdapter> = match id {
+            EngineId::LlamaCpp => Arc::new(adapter(app, tmp.path())),
+            other => qeng::make(app, tmp.path(), other)?,
+        };
+        let build = importer.import(&found, &Fwd(|_| {})).map_err(|e| errors::from_engines(&e))?;
+        staging = Some(tmp);
+        build
+    };
     let log_dir = library.join("logs").join("found").join(plinth_engines::active::dir_name(&build));
     let smoke = if id == EngineId::LlamaCpp {
         let model = plinth_engines::update::smoke::find_tiny_model(&lib, 1_500_000_000);
@@ -725,7 +779,7 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
     } else {
         plinth_engines::update::other::start_up_test(&build, &log_dir)
     };
-    let out = switch_after_smoke(&lib, id, build, &smoke, previous, created);
+    let out = switch_after_smoke(&lib, id, build, &smoke, previous, staging.is_some());
     app.log(
         handle,
         if out["ok"] == json!(true) { "info" } else { "warn" },
@@ -777,7 +831,8 @@ mod tests {
         let current = lib.build_dir(EngineId::LlamaCpp, "b100-cuda");
         std::fs::create_dir_all(&current).unwrap();
         plinth_engines::active::write(&lib, EngineId::LlamaCpp, "b100-cuda", None, "the current build").unwrap();
-        let dest = lib.build_dir(EngineId::LlamaCpp, "b200-cuda");
+        let stage = tempfile::tempdir_in(t.path()).unwrap();
+        let dest = EngLibrary::new(stage.path()).build_dir(EngineId::LlamaCpp, "b200-cuda");
         std::fs::create_dir_all(&dest).unwrap();
         let build = InstalledBuild {
             build: BuildRef { engine: EngineId::LlamaCpp, version: "b200".into(), backend: Backend::Cuda12 },
@@ -802,12 +857,12 @@ mod tests {
         let out = switch_after_smoke(&lib, EngineId::LlamaCpp, build.clone(), &failed, Some("b100-cuda".into()), true);
         assert_eq!(out["ok"], false, "{out}");
         assert_eq!(plinth_engines::active::read(&lib, EngineId::LlamaCpp).unwrap().active, "b100-cuda");
-        assert!(!dest.exists(), "the folder this call created is removed when the test fails");
+        assert!(!lib.build_dir(EngineId::LlamaCpp, "b200-cuda").exists(), "a failed build is never published");
 
         std::fs::create_dir_all(&dest).unwrap();
         let build = InstalledBuild { root: dest.clone(), ..build };
         let passed = plinth_engines::update::smoke::SmokeReport { passed: true, failure: None, ..failed };
-        let out = switch_after_smoke(&lib, EngineId::LlamaCpp, build, &passed, Some("b100-cuda".into()), false);
+        let out = switch_after_smoke(&lib, EngineId::LlamaCpp, build, &passed, Some("b100-cuda".into()), true);
         assert_eq!(out["ok"], true, "{out}");
         let now = plinth_engines::active::read(&lib, EngineId::LlamaCpp).unwrap();
         assert_eq!(now.active, "b200-cuda");

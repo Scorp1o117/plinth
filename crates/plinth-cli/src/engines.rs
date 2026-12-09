@@ -87,12 +87,6 @@ impl LibraryArgs {
 
     fn scan_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = self.scan.clone();
-        // the folders the person added once, from the app's own setting file: the same list the desktop app searches
-        if let Ok(data) = plinth_runtime::settings::data_dir() {
-            if let Ok(saved) = plinth_runtime::settings::engine_scan_dirs(&data) {
-                dirs.extend(saved);
-            }
-        }
         if let Some(v) = std::env::var_os("PLINTH_ENGINE_SCAN") {
             dirs.extend(std::env::split_paths(&v));
         }
@@ -175,8 +169,7 @@ pub enum EngineCommand {
         lib: LibraryArgs,
     },
     /// The folders searched for engines that are already on this PC (the `engine_scan` setting the app uses).
-    /// Adding a folder only records it: nothing is moved, copied or run; a build is brought in with
-    /// `plinth engine import` or the app's "use this build".
+    /// Adding a folder only records it. The desktop app can test and activate a build with "Use this build".
     Scan {
         #[command(subcommand)]
         command: ScanCommand,
@@ -462,8 +455,7 @@ pub enum ScanCommand {
 }
 
 /// `plinth engine scan add|remove|list`: the folders the desktop app and this command both search for engines that are
-/// already on this PC. Adding one records it in `<data dir>/desktop-ui.json` (`engine_scan`); the builds are found by
-/// `engine list`, `engine import` and the desktop app, and a build is only ever used when the person asks for it.
+/// already on this PC. Adding one records it in `<data dir>/desktop-ui.json` (`engine_scan`) for discovery.
 pub fn engine_scan(cmd: ScanCommand) -> Res<u8> {
     match cmd {
         ScanCommand::Add { folder } => {
@@ -521,7 +513,7 @@ fn clean_dir(p: &Path) -> PathBuf {
     }
 }
 
-fn scan_list(lib: LibraryArgs) -> Res<u8> {
+fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
     let data = plinth_runtime::settings::data_dir()?;
     let saved = plinth_runtime::settings::engine_scan_dirs(&data)?;
     let mut folders: Vec<(PathBuf, &'static str)> = saved.iter().map(|d| (d.clone(), "settings")).collect();
@@ -538,6 +530,7 @@ fn scan_list(lib: LibraryArgs) -> Res<u8> {
         }
     }
     // the folders are a setting of their own: the list works before a library is chosen, and then only lists the folders
+    lib.scan.extend(saved);
     let library = lib.library().ok();
     let mut builds = Vec::new();
     let engines: &[EngineId] = if library.is_some() { &[EngineId::LlamaCpp, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] } else { &[] };
@@ -1338,7 +1331,10 @@ fn derived_line(ad: &Adapter) -> Option<String> {
     }
 }
 
-fn list(lib: LibraryArgs) -> Res<u8> {
+fn list(mut lib: LibraryArgs) -> Res<u8> {
+    if let Ok(data) = plinth_runtime::settings::data_dir() {
+        lib.scan.extend(plinth_runtime::settings::engine_scan_dirs(&data).unwrap_or_default());
+    }
     let hw = HardwareFacts::probe_basic();
     let mut engines = Vec::new();
     for id in EngineId::ALL {
