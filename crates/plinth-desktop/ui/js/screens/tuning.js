@@ -242,9 +242,9 @@ function $$meter() { el().querySelectorAll('.meter i').forEach((i) => i.style.se
 
 export function update(what) {
   if (what === 'hub') {
-    // do not rebuild the page under a name being typed
+    // do not rebuild the page under a name or a number being typed
     const a = document.activeElement;
-    if (a && /^prof-/.test(a.id) && el().contains(a)) return;
+    if (a && (a.id === 'ctx-num' || /^prof-/.test(a.id)) && el().contains(a)) return;
     render();
   } else if (what === 'instance' || what === 'current' || what === 'refresh') render();
 }
