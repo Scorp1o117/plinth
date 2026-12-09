@@ -9,11 +9,17 @@
 //!   second on a cold start, DXGI needs COM; see the crate README for this deviation.
 //! * CUDA driver version: the header of plain `nvidia-smi` ("CUDA Version: 13.1", or "CUDA UMD
 //!   Version: 13.5" on newer drivers).
-//! * RAM and per-volume space: native Win32 calls (`GlobalMemoryStatusEx`, `GetDiskFreeSpaceEx`).
-//! * CPU: registry `CentralProcessor\0` and `GetLogicalProcessorInformationEx`. OS build: registry.
+//! * RAM and per-volume space: native Win32 calls (`GlobalMemoryStatusEx`, `GetDiskFreeSpaceEx`) on Windows;
+//!   `/proc/meminfo` (Linux) / `sysctl` (macOS) and `statvfs` on the root volume on Unix.
+//! * CPU: registry `CentralProcessor\0` and `GetLogicalProcessorInformationEx` on Windows; `/proc/cpuinfo`
+//!   (Linux) / `sysctl machdep.cpu` (macOS) on Unix. OS build: registry on Windows, `/etc/os-release` on Unix.
 //! * Volume media type: `Get-PhysicalDisk` joined to volumes through the disk number of each
 //!   volume (`IOCTL_STORAGE_GET_DEVICE_NUMBER`); without PowerShell the storage stack answers
-//!   directly (bus type NVMe, seek-penalty flag).
+//!   directly (bus type NVMe, seek-penalty flag). Windows only for P0: on Unix the media type stays
+//!   `Unknown` (P1).
+//!
+//! On Unix the display-adapter registry list does not exist: NVIDIA cards come from `nvidia-smi`,
+//! everything else is `Unknown` for P0 (P1 adds the platform GPU probe).
 //!
 //! The slow sources (PowerShell and two `nvidia-smi` calls) run in parallel threads and each is
 //! killed after a deadline, so the whole probe stays under about two seconds.
@@ -317,24 +323,24 @@ struct NativeSystem {
 fn native_system(notes: &mut Vec<ProbeNote>) -> NativeSystem {
     let memory = native_memory();
     notes.push(match &memory {
-        Some(_) => note("memory", NoteLevel::Ok, "GlobalMemoryStatusEx"),
-        None => note("memory", NoteLevel::Missing, "GlobalMemoryStatusEx failed or not Windows"),
+        Some(_) => note("memory", NoteLevel::Ok, memory_source()),
+        None => note("memory", NoteLevel::Missing, "the operating system did not answer the memory query"),
     });
 
     let cpu = match native_cpu() {
         Some(c) => {
-            notes.push(note("cpu", NoteLevel::Ok, "registry CentralProcessor + GetLogicalProcessorInformationEx"));
+            notes.push(note("cpu", NoteLevel::Ok, cpu_source()));
             Some(c)
         }
         None => {
-            notes.push(note("cpu", NoteLevel::Degraded, "registry unavailable; name from PROCESSOR_IDENTIFIER, no core split"));
+            notes.push(note("cpu", NoteLevel::Degraded, if cfg!(windows) { "registry unavailable; name from PROCESSOR_IDENTIFIER, no core split" } else { "the operating system did not name the CPU; logical core count only" }));
             env_cpu()
         }
     };
 
     let os = match native_os() {
         Some(o) => {
-            notes.push(note("os", NoteLevel::Ok, "registry CurrentVersion"));
+            notes.push(note("os", NoteLevel::Ok, os_source()));
             Some(o)
         }
         None => match ver_fallback() {
@@ -343,7 +349,7 @@ fn native_system(notes: &mut Vec<ProbeNote>) -> NativeSystem {
                 Some(o)
             }
             None => {
-                notes.push(note("os", NoteLevel::Missing, "registry and `ver` both failed"));
+                notes.push(note("os", NoteLevel::Missing, "the operating system did not answer the OS query"));
                 None
             }
         },
@@ -354,16 +360,128 @@ fn native_system(notes: &mut Vec<ProbeNote>) -> NativeSystem {
     notes.push(if volumes.is_empty() {
         note("volumes", NoteLevel::Missing, "could not list drives")
     } else {
-        note("volumes", NoteLevel::Ok, "GetLogicalDrives + GetDiskFreeSpaceEx")
+        note("volumes", NoteLevel::Ok, volumes_source())
     });
     NativeSystem { cpu, memory, os, adapters, volumes }
+}
+
+#[cfg(windows)]
+fn memory_source() -> &'static str {
+    "GlobalMemoryStatusEx"
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+fn memory_source() -> &'static str {
+    "/proc/meminfo"
+}
+#[cfg(target_os = "macos")]
+fn memory_source() -> &'static str {
+    "sysctl hw.memsize"
+}
+#[cfg(not(any(windows, unix)))]
+fn memory_source() -> &'static str {
+    "the operating system memory query"
+}
+
+#[cfg(windows)]
+fn cpu_source() -> &'static str {
+    "registry CentralProcessor + GetLogicalProcessorInformationEx"
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+fn cpu_source() -> &'static str {
+    "/proc/cpuinfo + sysconf"
+}
+#[cfg(target_os = "macos")]
+fn cpu_source() -> &'static str {
+    "sysctl machdep.cpu"
+}
+#[cfg(not(any(windows, unix)))]
+fn cpu_source() -> &'static str {
+    "the operating system CPU query"
+}
+
+#[cfg(windows)]
+fn os_source() -> &'static str {
+    "registry CurrentVersion"
+}
+#[cfg(unix)]
+fn os_source() -> &'static str {
+    "/etc/os-release and uname"
+}
+#[cfg(not(any(windows, unix)))]
+fn os_source() -> &'static str {
+    "the operating system query"
+}
+
+#[cfg(windows)]
+fn volumes_source() -> &'static str {
+    "GetLogicalDrives + GetDiskFreeSpaceEx"
+}
+#[cfg(unix)]
+fn volumes_source() -> &'static str {
+    "the root volume (statvfs); per-volume enumeration is P1"
+}
+#[cfg(not(any(windows, unix)))]
+fn volumes_source() -> &'static str {
+    "the operating system volume query"
 }
 
 #[cfg(windows)]
 fn native_cpu() -> Option<CpuInfo> {
     win::cpu()
 }
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn native_cpu() -> Option<CpuInfo> {
+    let logical = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    let mut name: Option<String> = None;
+    let mut physical_ids = std::collections::BTreeSet::new();
+    let mut core_ids: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut seen_cpu = 0u32;
+    let mut phys = String::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        match k {
+            "model name" | "Hardware" | "Model" if name.is_none() && !v.is_empty() => name = Some(v.to_string()),
+            "processor" => seen_cpu += 1,
+            "physical id" => phys = v.to_string(),
+            "core id" => {
+                core_ids.insert((phys.clone(), v.to_string()));
+                physical_ids.insert(phys.clone());
+            }
+            _ => {}
+        }
+    }
+    let logical = if seen_cpu > 0 { seen_cpu } else { logical };
+    let physical = if !core_ids.is_empty() { Some(core_ids.len() as u32) } else if !physical_ids.is_empty() { None } else { None };
+    Some(CpuInfo { name: name.unwrap_or_else(|| "unknown CPU".into()), physical_cores: physical, logical_cores: logical, max_mhz: cpu_max_mhz(&text) })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn cpu_max_mhz(cpuinfo: &str) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    for line in cpuinfo.lines() {
+        if let Some(v) = line.split_once(':').map(|(_, v)| v.trim()) {
+            if let Ok(mhz) = v.parse::<f64>() {
+                if line.starts_with("cpu MHz") {
+                    let m = mhz.round() as u32;
+                    best = Some(best.map_or(m, |b: u32| b.max(m)));
+                }
+            }
+        }
+    }
+    best
+}
+
+#[cfg(target_os = "macos")]
+fn native_cpu() -> Option<CpuInfo> {
+    let logical = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+    let name = crate::util::run_with_timeout("sysctl", &["-n", "machdep.cpu.brand_string"], Duration::from_millis(500)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let physical = crate::util::run_with_timeout("sysctl", &["-n", "hw.physicalcpu"], Duration::from_millis(500)).ok().and_then(|s| s.trim().parse().ok());
+    Some(CpuInfo { name: name.unwrap_or_else(|| "unknown CPU".into()), physical_cores: physical, logical_cores: logical, max_mhz: None })
+}
+
+#[cfg(not(any(windows, unix)))]
 fn native_cpu() -> Option<CpuInfo> {
     None
 }
@@ -371,7 +489,29 @@ fn native_cpu() -> Option<CpuInfo> {
 fn native_os() -> Option<OsInfo> {
     win::os()
 }
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn native_os() -> Option<OsInfo> {
+    let text = std::fs::read_to_string("/etc/os-release").ok()?;
+    let mut name = String::new();
+    let mut version: Option<String> = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("PRETTY_NAME=") { name = v.trim().trim_matches('"').to_string(); }
+        if let Some(v) = line.strip_prefix("VERSION_ID=") { version = Some(v.trim().trim_matches('"').to_string()); }
+    }
+    if name.is_empty() { name = "Linux".into(); }
+    let arch = std::env::consts::ARCH.to_string();
+    Some(OsInfo { name, version, build: None, arch })
+}
+
+#[cfg(target_os = "macos")]
+fn native_os() -> Option<OsInfo> {
+    let name = crate::util::run_with_timeout("sw_vers", &["-productName"], Duration::from_millis(500)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "macOS".into());
+    let version = crate::util::run_with_timeout("sw_vers", &["-productVersion"], Duration::from_millis(500)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let arch = std::env::consts::ARCH.to_string();
+    Some(OsInfo { name, version, build: None, arch })
+}
+
+#[cfg(not(any(windows, unix)))]
 fn native_os() -> Option<OsInfo> {
     None
 }
@@ -404,12 +544,20 @@ fn nvidia_smi_candidates() -> Vec<String> {
     if let Some(p) = std::env::var_os("PLINTH_NVIDIA_SMI") {
         return vec![p.to_string_lossy().into_owned()];
     }
+    #[cfg(windows)]
     let mut v = vec!["nvidia-smi".to_string()];
-    if let Ok(root) = std::env::var("SystemRoot") {
-        v.push(format!(r"{root}\System32\nvidia-smi.exe"));
-    }
-    if let Ok(pf) = std::env::var("ProgramFiles") {
-        v.push(format!(r"{pf}\NVIDIA Corporation\NVSMI\nvidia-smi.exe"));
+    #[cfg(not(windows))]
+    let v = vec!["nvidia-smi".to_string()];
+    // On Windows the driver also installs the tool under the system folders, where PATH may not reach; on Unix it is
+    // on PATH or not installed, so no absolute guesses are made.
+    #[cfg(windows)]
+    {
+        if let Ok(root) = std::env::var("SystemRoot") {
+            v.push(format!(r"{root}\System32\nvidia-smi.exe"));
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            v.push(format!(r"{pf}\NVIDIA Corporation\NVSMI\nvidia-smi.exe"));
+        }
     }
     v
 }
@@ -456,8 +604,34 @@ fn run_powershell(script: &str) -> Result<String, String> {
 
 fn env_cpu() -> Option<CpuInfo> {
     let logical = std::thread::available_parallelism().map(|n| n.get() as u32).ok()?;
+    #[cfg(windows)]
     let name = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "unknown CPU".into());
+    #[cfg(not(windows))]
+    let name = unix_cpu_name().unwrap_or_else(|| "unknown CPU".into());
     Some(CpuInfo { name, physical_cores: None, logical_cores: logical, max_mhz: None })
+}
+
+#[cfg(not(windows))]
+fn unix_cpu_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = crate::util::run_with_timeout("sysctl", &["-n", "machdep.cpu.brand_string"], Duration::from_millis(500)).ok()?;
+        let s = out.trim().to_string();
+        return (!s.is_empty()).then_some(s);
+    }
+    #[allow(unreachable_code)]
+    {
+        let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+        for line in text.lines() {
+            if let Some(v) = line.split_once(':').map(|(_, v)| v.trim()).filter(|v| !v.is_empty()) {
+                let key = line.split(':').next().unwrap_or("").trim();
+                if key == "model name" || key == "Hardware" || key == "Model" {
+                    return Some(v.to_string());
+                }
+            }
+        }
+        None
+    }
 }
 
 fn ver_fallback() -> Option<OsInfo> {
@@ -478,7 +652,30 @@ fn native_memory() -> Option<MemoryInfo> {
     (ok != 0).then_some(MemoryInfo { total_bytes: st.ullTotalPhys, free_bytes: st.ullAvailPhys })
 }
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn native_memory() -> Option<MemoryInfo> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let (mut total_kib, mut free_kib) = (0u64, 0u64);
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some("MemTotal:"), Some(v)) => total_kib = v.parse().unwrap_or(0),
+            (Some("MemAvailable:"), Some(v)) => free_kib = v.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    (total_kib > 0).then_some(MemoryInfo { total_bytes: total_kib * 1024, free_bytes: free_kib * 1024 })
+}
+
+#[cfg(target_os = "macos")]
+fn native_memory() -> Option<MemoryInfo> {
+    let total: u64 = crate::util::run_with_timeout("sysctl", &["-n", "hw.memsize"], Duration::from_millis(500)).ok()?.trim().parse().ok()?;
+    let free_pages: u64 = crate::util::run_with_timeout("sysctl", &["-n", "hw.pagesize"], Duration::from_millis(500)).ok()?.trim().parse().ok()?;
+    let _ = free_pages;
+    (total > 0).then_some(MemoryInfo { total_bytes: total, free_bytes: total })
+}
+
+#[cfg(not(any(windows, unix)))]
 fn native_memory() -> Option<MemoryInfo> {
     None
 }
@@ -545,7 +742,25 @@ fn native_volumes() -> Vec<VolumeInfo> {
     out
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn native_volumes() -> Vec<VolumeInfo> {
+    // P0: the root volume only. The Windows probe enumerates drives; the Unix equivalent (mount table walk) is P1.
+    let root = std::path::Path::new("/");
+    let (Ok(total), Ok(free)) = (fs4::total_space(root), fs4::available_space(root)) else { return Vec::new() };
+    if total == 0 { return Vec::new(); }
+    vec![VolumeInfo {
+        mount: "/".into(),
+        label: None,
+        filesystem: None,
+        total_bytes: total,
+        free_bytes: free,
+        media_type: MediaType::Unknown,
+        disk_model: None,
+        fixed: true,
+    }]
+}
+
+#[cfg(not(any(windows, unix)))]
 fn native_volumes() -> Vec<VolumeInfo> {
     Vec::new()
 }
