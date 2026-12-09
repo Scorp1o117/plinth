@@ -14,12 +14,24 @@ use std::{
 };
 use tauri::AppHandle;
 
-/// `PLINTH_LEGACY_DIR` points tests at a fixture; otherwise `%APPDATA%\Plinth`.
+/// `PLINTH_LEGACY_DIR` points tests at a fixture; otherwise `%APPDATA%\Plinth` (Windows), `$XDG_CONFIG_HOME/Plinth`
+/// or `~/.config/Plinth` on Unix.
 pub fn legacy_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("PLINTH_LEGACY_DIR") {
         return Some(PathBuf::from(d));
     }
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Plinth"))
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Plinth"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".config")))
+            .map(|d| d.join("Plinth"))
+    }
 }
 
 pub fn looks_like_earlier_plinth(dir: &Path) -> bool {
