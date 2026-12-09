@@ -763,16 +763,40 @@ impl Gate {
 
     /// The variant this PC would install, when the engine has a Windows package for its card.
     pub fn package(&self, hw: &HardwareFacts) -> Option<Backend> {
+        self.package_for_platform(hw, crate::platform::HostPlatform::host())
+    }
+
+    /// [`Self::package`] for one platform: on Linux only the packages Plinth pins there race
+    /// (Strata's CUDA pair, PolyStrata's CUDA 13, Basalt's CUDA 13); an AMD or Intel card there
+    /// gets no package and the probe says why instead of offering a HIP/SYCL guess.
+    pub fn package_for_platform(&self, hw: &HardwareFacts, platform: crate::platform::HostPlatform) -> Option<Backend> {
         if !self.cards.is_empty() && !self.cards.contains(&HwClass::of(hw)) {
             return None;
         }
         let preferred = hwclass::needed(hw).backend()?;
-        self.candidates(hw, preferred).into_iter().find(|&b| self.driver_matches(hw, b))
+        self.candidates(hw, preferred).into_iter().find(|&b| self.driver_matches(hw, b) && self.package_exists_for(b, platform))
+    }
+
+    /// Whether Plinth pins a package of this backend for this engine on this platform.
+    fn package_exists_for(&self, backend: Backend, platform: crate::platform::HostPlatform) -> bool {
+        use crate::platform::HostPlatform;
+        match platform {
+            HostPlatform::Linux => match backend {
+                Backend::Cuda12 | Backend::Cuda13 => matches!(self.engine, "Strata" | "PolyStrata" | "Basalt"),
+                _ => false,
+            },
+            _ => true,
+        }
     }
 
     pub(crate) fn supports_package(&self, hw: &HardwareFacts, backend: Backend) -> bool {
+        self.supports_package_for(hw, backend, crate::platform::HostPlatform::host())
+    }
+
+    /// [`Self::supports_package`] for one platform.
+    pub(crate) fn supports_package_for(&self, hw: &HardwareFacts, backend: Backend, platform: crate::platform::HostPlatform) -> bool {
         hwclass::needed(hw).backend().is_some_and(|preferred| {
-            self.candidates(hw, preferred).contains(&backend) && self.driver_matches(hw, backend)
+            self.candidates(hw, preferred).contains(&backend) && self.driver_matches(hw, backend) && self.package_exists_for(backend, platform)
         })
     }
 
@@ -829,17 +853,21 @@ impl Gate {
                 // The package this card needs first, then the CUDA 12 one as the fallback for an NVIDIA card whose driver is
                 // too old for CUDA 13 (Pascal and Volta already need CUDA 12, so only a CUDA 13 card is retried).
                 let candidates = self.candidates(hw, preferred);
-                let shipped: Vec<(Backend, Option<(u32, u32)>)> =
-                    candidates.iter().filter_map(|b| self.packages.iter().find(|(p, _)| p == b).copied()).collect();
+                let shipped: Vec<(Backend, Option<(u32, u32)>)> = candidates
+                    .iter()
+                    .filter(|b| self.package_exists_for(**b, crate::platform::HostPlatform::host()))
+                    .filter_map(|b| self.packages.iter().find(|(p, _)| p == b).copied())
+                    .collect();
                 if shipped.is_empty() {
                     let have: Vec<&str> = self.packages.iter().map(|(p, _)| p.label()).collect();
                     why.push(format!(
-                        "{} ships no Windows package for {} ({}); its packages are {}.",
+                        "{} ships no {} package for {} ({}); its Linux packages are CUDA 12 and CUDA 13 only.",
                         self.engine,
+                        crate::platform::HostPlatform::host().word(),
                         card,
-                        class_label(class),
-                        have.join(", ")
+                        class_label(class)
                     ));
+                    let _ = have;
                     warnings.push(format!("llama.cpp's Vulkan build runs on this card; choose {} only if you have its package yourself.", self.engine));
                     return (SupportLevel::Limited, why, warnings);
                 }
@@ -851,7 +879,7 @@ impl Gate {
                 };
                 let chosen = shipped.iter().find(|(_, min)| driver_ok(*min) != Some(false)).copied().unwrap_or(shipped[0]);
                 let (b, min_driver) = chosen;
-                why.push(format!("{} is {}, and {} ships that Windows package.", card, b.label(), self.engine));
+                why.push(format!("{} is {}, and {} ships that {} package.", card, b.label(), self.engine, crate::platform::HostPlatform::host().word()));
                 if let Some((major, minor)) = min_driver {
                     let have = hw.primary_gpu().and_then(|g| g.driver_version.clone());
                     match driver_ok(Some((major, minor))) {
@@ -1051,7 +1079,7 @@ mod tests {
         assert_eq!(POLY.package(&nv("Tesla P40", 24_576, (6, 1), "576.02")), None);
         let (level, why, warn) = POLY.check_advisory(&nv("Tesla P40", 24_576, (6, 1), "576.02"));
         assert_eq!(level, SupportLevel::Limited, "{why:?}");
-        assert!(why.join(" ").contains("no Windows package"), "{why:?}");
+        assert!(why.join(" ").contains("ships no") && why.join(" ").contains("package for Tesla P40"), "{why:?}");
         assert!(!warn.is_empty());
     }
 

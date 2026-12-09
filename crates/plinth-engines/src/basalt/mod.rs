@@ -1851,7 +1851,11 @@ impl BasaltAdapter {
     fn spec_with_budget(&self, prepared: &Prepared, preset: &Preset, _hw: &HardwareFacts, budget_gib: f64) -> LaunchSpec {
         let ctx = control::context_for(preset.id, &prepared.options, 2048);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
-        // Python's folder (the service imports from it) and the CUDA runtime go in front of PATH.
+        // Python's folder (the service imports from it) and the CUDA runtime go in front of the
+        // loader's search variable: `PATH` on Windows (where the exe's own DLLs ride it), and on
+        // Linux `LD_LIBRARY_PATH` for the runtime `.so`s plus `PATH` has no library role there.
+        // The config path separator follows the platform too (`{run_dir}\…` is a Windows spelling;
+        // a Linux path with a backslash in it names a different file).
         let mut path: Vec<PathBuf> = Vec::new();
         if let Some(py) = prepared.build.components.get("python").and_then(|p| p.parent()) {
             path.push(py.to_path_buf());
@@ -1859,13 +1863,27 @@ impl BasaltAdapter {
         if let Some(rt) = prepared.build.components.get("runtime_dir") {
             path.push(rt.clone());
         }
-        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        let linux = crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux;
+        let (var, sep) = if linux { ("LD_LIBRARY_PATH", "/") } else { ("PATH", "\\") };
+        path.extend(std::env::split_paths(&std::env::var_os(var).unwrap_or_default()));
         let path = std::env::join_paths(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut env = BTreeMap::from([(var.to_string(), path)]);
+        if linux {
+            // Python's folder also on PATH, so a helper the service spawns by name is found.
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            if let Some(py) = prepared.build.components.get("python").and_then(|p| p.parent()) {
+                dirs.push(py.to_path_buf());
+            }
+            dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+            if let Ok(v) = std::env::join_paths(dirs) {
+                env.insert("PATH".into(), v.to_string_lossy().into_owned());
+            }
+        }
         LaunchSpec {
             engine: EngineId::Basalt,
             command: prepared.build.server_exe.clone(),
-            args: vec!["serve".into(), "--config".into(), format!("{RUN_DIR}\\basalt_config.json")],
-            env: BTreeMap::from([("PATH".to_string(), path)]),
+            args: vec!["serve".into(), "--config".into(), format!("{RUN_DIR}{sep}basalt_config.json")],
+            env,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: alias.clone() },
             files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version), vision_on(&prepared.options)) }],

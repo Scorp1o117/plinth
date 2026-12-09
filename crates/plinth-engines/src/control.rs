@@ -230,6 +230,10 @@ fn p(path: &Path) -> String {
 
 /// The JSON text of the run config. The run folder is written as [`RUN_DIR`] and filled in by the
 /// supervisor.
+fn run_sep() -> &'static str {
+    if cfg!(windows) { "\\" } else { "/" }
+}
+
 pub fn run_config_json(c: &ControlConfig, port: u16) -> String {
     let mut cfg = json!({
         "exe": p(&c.exe),
@@ -244,7 +248,7 @@ pub fn run_config_json(c: &ControlConfig, port: u16) -> String {
         "drafting": "off",
         "qwen4_mtp_mode": "off",
         "thinking": "off",
-        "log": format!("{RUN_DIR}\\{}", c.log_name),
+        "log": format!("{RUN_DIR}{}{}", run_sep(), c.log_name),
         "lib_dirs": c.lib_dirs.iter().map(|d| p(d)).collect::<Vec<_>>(),
         "open_browser": false,
     });
@@ -271,7 +275,7 @@ pub fn run_config_json(c: &ControlConfig, port: u16) -> String {
 
 /// The launch of the control server for one engine run.
 pub fn control_spec(engine: EngineId, env: &PyEnv, c: &ControlConfig, port: u16, alias: String) -> LaunchSpec {
-    let cfg = format!("{RUN_DIR}\\strata-run.json");
+    let cfg = format!("{RUN_DIR}{}strata-run.json", run_sep());
     LaunchSpec {
         engine,
         command: env.python.clone(),
