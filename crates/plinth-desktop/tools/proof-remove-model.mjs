@@ -39,11 +39,12 @@ writeFileSync(`${data}/desktop-ui.json`, JSON.stringify({
   current_model: { repo: 'local/Proof-A-Q4_K_M', file: 'proof-a-Q4_K_M.gguf', engine: 'llama_cpp' },
 }));
 
-const app = await launch({ data, port: 9282, env: { PLINTH_MAX_NEW_BYTES: '5000000000', PLINTH_CHECK_DELAY_SECS: '99999' } });
+const app = await launch({ data, port: 9282, env: { PLINTH_LEGACY_DIR: path.join(data, 'empty-legacy'), PLINTH_MAX_NEW_BYTES: '5000000000', PLINTH_CHECK_DELAY_SECS: '99999' } });
 const { page } = app;
 const inv = (c, r) => page.evaluate(([c2, r2]) => window.__TAURI_INTERNALS__.invoke(c2, r2), [c, r]);
 const go = async (h) => { await page.evaluate((x) => { location.hash = x; }, h); await page.waitForTimeout(1000); };
 try {
+  check('the fixture starts without a legacy migration', !existsSync(path.join(data, 'migration-progress.json')) && !existsSync(path.join(data, 'backup-0.3')));
   await page.waitForTimeout(3000);
   // both models are in the library (each as its own model, as part A proved through the UI)
   for (const f of [`${models}\\Proof-A-Q4_K_M`, `${models}\\Proof-B-Q8_0`]) await inv('library_import_folder', { req: { path: f, confirm: true, only: [] } });
