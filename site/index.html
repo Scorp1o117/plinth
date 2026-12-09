@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Plinth — Windows 本地大模型一站式推理平台</title>
-  <meta name="description" content="Plinth 是面向 Windows x64 的开源本地大模型推理平台（Rust + Tauri），选定 Hugging Face 模型后自动判断硬件兼容性、推荐并自由切换推理引擎、校验下载并提供固定本机地址 127.0.0.1:17870/v1" />
+  <meta name="description" content="Plinth 是面向 Windows x64 与 Linux x86_64 的开源本地大模型推理平台（Rust + Tauri），选定 Hugging Face 模型后自动判断硬件兼容性、推荐并自由切换推理引擎、校验下载并提供固定本机地址 127.0.0.1:17870/v1" />
   <meta name="theme-color" content="#EEEFEF" />
   <link rel="canonical" href="https://plinth.sc117.org/" />
 
@@ -12,13 +12,13 @@
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://plinth.sc117.org/" />
   <meta property="og:title" content="Plinth — One Base for Every Local Engine" />
-  <meta property="og:description" content="One-click local LLM inference platform for Windows x64 with hardware fit checks, four on-demand engines, real-time monitoring, and an agent-ready CLI." />
+  <meta property="og:description" content="One-click local LLM inference platform for Windows x64 and Linux x86_64 with hardware fit checks, four on-demand engines, real-time monitoring, and an agent-ready CLI." />
   <meta property="og:image" content="https://plinth.sc117.org/assets/brand/og-image.png" />
   <meta property="og:image:width" content="1280" />
   <meta property="og:image:height" content="640" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Plinth — One Base for Every Local Engine" />
-  <meta name="twitter:description" content="One-click local LLM inference for Windows x64. Hardware fit checks, four engines, OpenAI + Anthropic local API, and plinth.exe for agents." />
+  <meta name="twitter:description" content="One-click local LLM inference for Windows x64 and Linux x86_64. Hardware fit checks, four engines, OpenAI + Anthropic local API, and plinth CLI for agents." />
   <meta name="twitter:image" content="https://plinth.sc117.org/assets/brand/og-image.png" />
 
   <!-- Adaptive Favicon -->
@@ -138,18 +138,24 @@
           </div>
 
           <div class="slab-cta-wrap">
-            <a class="btn btn--slab-white" id="hero-download-btn" href="https://github.com/Scorp1o117/plinth/releases/download/v0.1.2/Plinth_0.1.2_x64-setup.exe">
+            <a class="btn btn--slab-white" id="hero-download-btn" href="https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_x64-setup.exe">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                 <polyline points="7 10 12 15 17 10" />
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
-              <span data-i18n="hero.ctaPrimary">下载 v0.1.2（Windows x64）</span>
+              <span data-i18n="hero.ctaPrimary">下载 v0.1.5（Windows x64）</span>
             </a>
-            <p class="slab-cta-note" data-i18n="hero.ctaNote">安装包 16.7 MB · Windows 10/11 x64</p>
+            <p class="slab-cta-note" data-i18n="hero.ctaNote">安装包 16.4 MB · Windows 10/11 x64</p>
+            <p class="slab-cta-note">
+              <span data-i18n="hero.linuxNote">Linux（deb / AppImage）</span>：
+              <a class="slab-cta-link" id="hero-linux-deb" href="https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_amd64.deb">.deb（33.9 MB）</a>
+              ·
+              <a class="slab-cta-link" id="hero-linux-appimage" href="https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_amd64.AppImage">AppImage（102.6 MB）</a>
+            </p>
             <div class="slab-verify">
               <span class="slab-verify-label" data-i18n="hero.ctaHashLabel">SHA-256</span>
-              <code class="slab-verify-hash mono" id="hero-installer-sha">1192c540…94212b0</code>
+              <code class="slab-verify-hash mono" id="hero-installer-sha">f71db751…360a4ea6</code>
               <button type="button" class="slab-verify-copy" id="copy-sha-btn" title="复制安装包 SHA-256">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect x="9" y="9" width="13" height="13" rx="2" />
@@ -158,7 +164,7 @@
                 <span data-i18n="hero.ctaCopyHash">复制 SHA-256</span>
               </button>
             </div>
-            <a class="slab-cta-link" href="https://github.com/Scorp1o117/plinth/releases/tag/v0.1.2" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaReleases">查看 v0.1.2 发布页</a>
+            <a class="slab-cta-link" href="https://github.com/Scorp1o117/plinth/releases/tag/v0.1.5" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaReleases">查看 v0.1.5 发布页</a>
           </div>
         </div>
 
@@ -171,7 +177,7 @@
                   <circle cx="12" cy="12" r="9" />
                   <polyline points="12 7 12 12 15 14" />
                 </svg>
-                <span data-i18n="hero.badgeReleased">已发布 · v0.1.2</span>
+                <span data-i18n="hero.badgeReleased">已发布 · v0.1.5</span>
               </span>
               <span class="pill-badge pill-badge--mist">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -781,8 +787,8 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
               </div>
               <span class="pill-badge pill-badge--mist" data-i18n="limits.l1.badge">平台与显卡</span>
             </div>
-            <h3 class="card-title" data-i18n="limits.l1.title">仅支持 Windows x64，推荐 NVIDIA CUDA 显卡</h3>
-            <p class="card-body" data-i18n="limits.l1.body">目前只提供 Windows 10 / 11 x64 版本，暂无 macOS 或 Linux 构建；安装包为每用户目录安装，无需管理员权限，推荐使用 NVIDIA 显卡（CUDA）以获得最佳速度</p>
+            <h3 class="card-title" data-i18n="limits.l1.title">Windows x64 与 Linux x86_64，推荐 NVIDIA CUDA 显卡</h3>
+            <p class="card-body" data-i18n="limits.l1.body">提供 Windows 10/11 x64 与 Linux x86_64（.deb / AppImage）两个版本，暂无 macOS；Windows 安装包为每用户目录安装，无需管理员权限，推荐使用 NVIDIA 显卡（CUDA）以获得最佳速度</p>
             <div class="card-spacer"></div>
             <div class="card-footer">
               <span class="card-meta mono">Windows 10/11 x64</span>
@@ -821,8 +827,8 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
               </div>
               <span class="pill-badge pill-badge--sand" data-i18n="limits.l3.badge">SmartScreen 提示</span>
             </div>
-            <h3 class="card-title" data-i18n="limits.l3.title">0.1.2 安装包暂未购买 Windows 代码签名</h3>
-            <p class="card-body" data-i18n="limits.l3.body">首次运行安装包时 Windows SmartScreen 会弹出保护提示，请先对照 Releases 页面核对 SHA-256 哈希，确认一致后点击「更多信息 → 仍要运行」继续安装（应用自更新已具备独立签名保护）</p>
+            <h3 class="card-title" data-i18n="limits.l3.title">0.1.5 安装包未做代码签名，Linux 包也未签名</h3>
+            <p class="card-body" data-i18n="limits.l3.body">Windows 安装包没有 Authenticode 代码签名，首次运行会弹 SmartScreen，请先对照 Releases 页面核对 SHA-256 哈希，确认一致后点击「更多信息 → 仍要运行」继续安装（应用自更新已具备独立签名保护）；Linux 的 .deb 与 AppImage 同样没有签名，发布页有它们的 SHA-256 可核对，应用内更新不覆盖 Linux 包，升级请下载新包</p>
             <div class="card-spacer"></div>
             <div class="card-footer">
               <span class="card-meta" data-i18n="limits.l3.meta">建议先核对 SHA-256</span>
@@ -841,8 +847,8 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
               </div>
               <span class="pill-badge pill-badge--sage" data-i18n="limits.l4.badge">版本与协议</span>
             </div>
-            <h3 class="card-title" data-i18n="limits.l4.title">v0.1.2 已发布，Apache-2.0 开源</h3>
-            <p class="card-body" data-i18n="limits.l4.body">0.1.2 已发布，安装包可以从 Releases 页直接下载（16.7 MB，SHA-256 1192c540…94212b0）；安装包暂未购买 Windows 代码签名，自更新使用独立签名；只出 Windows x64，AMD（HIP）、Intel、Pascal（CUDA 12）的引擎包只验证了下载、校验、解压，没在对应真卡上跑过，端到端推理仍只在一台 RTX 5070 Ti 桌面上测过；拒绝覆盖较新安装是从 0.1.2 才有的，更早的安装包仍会覆盖；英文安装页是在强制英文的编译变体上验的，不是真的英文 Windows。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue</p>
+            <h3 class="card-title" data-i18n="limits.l4.title">v0.1.5 已发布，Apache-2.0 开源</h3>
+            <p class="card-body" data-i18n="limits.l4.body">0.1.5 已发布：Windows 安装包（16.4 MB，SHA-256 f71db751…360a4ea6）、Linux .deb（33.9 MB）、AppImage（102.6 MB）都可从 Releases 页直接下载；Windows 安装包未做代码签名，首次运行会弹 SmartScreen，Linux 包未签名，应用内更新不覆盖 Linux 包；拒绝覆盖较新安装是从 0.1.2 就有的，更早的安装包仍会覆盖；英文安装页是在强制英文的编译变体上验的，不是真的英文 Windows。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue</p>
             <div class="card-spacer"></div>
             <div class="card-footer">
               <span class="card-meta mono">Apache-2.0</span>
@@ -859,11 +865,11 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
         <div class="cta-band">
           <div class="cta-band-copy">
             <div class="hero-badges">
-              <span class="pill-badge pill-badge--sand" data-i18n="cta.badge">v0.1.2 已发布</span>
+              <span class="pill-badge pill-badge--sand" data-i18n="cta.badge">v0.1.5 已发布</span>
               <span class="pill-badge pill-badge--sage">Apache-2.0 · Open Source</span>
             </div>
-            <h2 class="cta-band-title" data-i18n="cta.title">Plinth 0.1.2 已经发布，下载安装或直接参与反馈</h2>
-            <p class="cta-band-desc" data-i18n="cta.desc">安装包在 Releases 页可以直接下载，遇到兼容或使用问题也欢迎在 Issues 里告诉我们</p>
+            <h2 class="cta-band-title" data-i18n="cta.title">Plinth 0.1.5 已经发布，下载安装或直接参与反馈</h2>
+            <p class="cta-band-desc" data-i18n="cta.desc">Windows 与 Linux x86_64 安装包在 Releases 页可以直接下载，遇到兼容或使用问题也欢迎在 Issues 里告诉我们</p>
           </div>
 
           <div class="cta-band-actions">
@@ -873,7 +879,7 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
                 <polyline points="7 10 12 15 17 10" />
                 <line x1="12" y1="15" x2="12" y2="3" />
               </svg>
-              <span data-i18n="cta.releases">Releases（v0.1.2 已发布）</span>
+              <span data-i18n="cta.releases">Releases（v0.1.5 已发布）</span>
             </a>
             <a class="btn btn--pebble" href="https://github.com/Scorp1o117/plinth" target="_blank" rel="noopener noreferrer">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -910,7 +916,7 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
         <a class="footer-link" href="https://github.com/Scorp1o117/plinth" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a class="footer-link" href="https://github.com/Scorp1o117/plinth/releases" target="_blank" rel="noopener noreferrer">Releases</a>
         <a class="footer-link" href="https://github.com/Scorp1o117/plinth/issues" target="_blank" rel="noopener noreferrer" data-i18n="footer.issues">问题反馈</a>
-        <a class="footer-link" href="https://github.com/Scorp1o117/plinth/blob/main/docs/release-notes-0.1.2.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.notes">0.1.2 发布说明</a>
+        <a class="footer-link" href="https://github.com/Scorp1o117/plinth/blob/main/docs/release-notes-0.1.5.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.notes">0.1.5 发布说明</a>
         <a class="footer-link" href="https://github.com/Scorp1o117/plinth/blob/main/docs/cli-for-agents.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.cli">Agent CLI 文档</a>
       </nav>
     </div>
