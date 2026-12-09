@@ -1344,6 +1344,8 @@
   "onb.try_a_chat_then_connect": "Try a chat</b>, then connect the chat app you already use",
   "onb.tutorial_progress": "Tutorial progress",
   "onb.type_here_press_enter_to": "Type here. Press Enter to send.",
+  "onb.virtual_display_adapter": " (virtual display adapter)",
+  "onb.virtual_display_adapters": "Virtual display adapters, not counted as the graphics card: {names}",
   "onb.wait_for_preparation_to_finish": "Wait for preparation to finish, or fix the problems above first",
   "onb.webui_add_connection": "Add an OpenAI API connection. Use <code>{URL_}</code> as the URL and <code>{KEY_}</code> as the key.",
   "onb.webui_docker": "If Open WebUI runs in Docker, replace 127.0.0.1 with <code>host.docker.internal</code>.",

@@ -127,7 +127,7 @@ impl HardwareSummary {
                 }
                 None => (GpuClass::None, Coded::new(Code::HwGpuNoVram).with("name", g.name.clone())),
             },
-            None => match p.gpus.first() {
+            None => match p.gpus.iter().find(|g| !g.virtual_display) {
                 Some(g) => (GpuClass::None, Coded::new(Code::HwGpuIntegrated).with("name", g.name.clone())),
                 None => (GpuClass::None, Coded::new(Code::HwGpuNone)),
             },
@@ -205,6 +205,7 @@ mod tests {
                 name: "Test GPU".into(),
                 vendor,
                 integrated: false,
+                virtual_display: false,
                 vram_total_mib: vram_mib,
                 vram_free_mib: None,
                 driver_version: None,
@@ -261,6 +262,36 @@ mod tests {
         for c in s.tips.iter().chain(s.storage.iter()).chain([&gpu.clone()]) {
             assert!(c.missing().is_empty(), "{:?}", c);
         }
+    }
+
+    #[test]
+    fn a_virtual_display_never_sets_the_card_or_the_class() {
+        // issue #60: the virtual screen's larger memory must not become the number the summary shows
+        let mut p = profile(Some(20_480), 32, GpuVendor::Amd, MediaType::Nvme);
+        p.gpus[0].name = "AMD Radeon RX 7900 XT".into();
+        let screen = GpuInfo {
+            name: "Virtual Display".into(),
+            vendor: GpuVendor::Other,
+            integrated: false,
+            virtual_display: true,
+            vram_total_mib: Some(65_536),
+            vram_free_mib: None,
+            driver_version: None,
+            compute_capability: None,
+            source: GpuSource::Registry,
+        };
+        p.gpus.insert(0, screen.clone());
+        let s = HardwareSummary::describe(&p);
+        assert_eq!(s.gpu_class, GpuClass::Enthusiast);
+        assert_eq!(s.gpu.as_ref().unwrap().params["name"], "AMD Radeon RX 7900 XT");
+        assert_eq!(s.headline.as_ref().unwrap().params["name"], "AMD Radeon RX 7900 XT");
+        // a machine with nothing but a virtual display has no card to report
+        p.gpus.retain(|g| g.virtual_display);
+        let only_virtual = HardwareSummary::describe(&p);
+        assert_eq!(only_virtual.gpu_class, GpuClass::None);
+        assert_eq!(only_virtual.gpu.as_ref().unwrap().code, Code::HwGpuNone);
+        assert_eq!(only_virtual.headline.as_ref().unwrap().code, Code::HwHeadlineRam);
+        assert!(screen.virtual_display);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Native Windows sources: registry, `GetLogicalProcessorInformationEx`, storage IOCTLs.
+//! Native Windows sources: registry, `GetLogicalProcessorInformationEx`, `CM_Get_Device_ID`, storage IOCTLs.
 //! All of them are millisecond calls; none needs administrator rights.
 
 use std::ffi::c_void;
@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
 
-use super::parse::{is_integrated, vendor_of};
+use super::parse::{is_integrated, is_virtual_display, vendor_of};
 use super::{CpuInfo, GpuInfo, GpuSource, MediaType, OsInfo};
 
 pub fn cpu() -> Option<CpuInfo> {
@@ -108,14 +108,19 @@ pub fn display_adapters() -> Vec<GpuInfo> {
         }
         let k = RegKey::predef(handle);
         let Ok(name) = k.get_value::<String, _>("DriverDesc") else { continue };
-        let lower = name.to_lowercase();
-        if lower.contains("microsoft basic") || lower.contains("remote display") || lower.contains("virtual") {
+        // The fallback driver of a card whose own driver is missing: it has no name of its own and no memory of its own,
+        // so there is nothing to report; this is the one adapter left out of the list. Virtual display adapters are
+        // kept, and marked, because the settings page and the diagnostics still have to show what is installed.
+        if name.to_lowercase().contains("microsoft basic") {
             continue;
         }
         let provider: Option<String> = k.get_value("ProviderName").ok();
+        let device_id = device_instance_id(device.DevInst);
+        let virtual_display = is_virtual_display(&name, provider.as_deref(), device_id.as_deref());
         let vendor = vendor_of(&name, provider.as_deref());
         out.push(GpuInfo {
             integrated: is_integrated(&name, vendor),
+            virtual_display,
             name,
             vendor,
             vram_total_mib: vram_bytes(&k).filter(|b| *b > 0).map(|b| b / (1024 * 1024)),
@@ -128,6 +133,22 @@ pub fn display_adapters() -> Vec<GpuInfo> {
     // SAFETY: the set came from SetupAPI and is no longer in use.
     unsafe { setup::SetupDiDestroyDeviceInfoList(devices) };
     out
+}
+
+/// The PnP device instance id of this device node: `PCI\VEN_1002&DEV_744C...` for a card on the bus,
+/// `ROOT\...` or `SWD\...` for a device that only software enumerates (an indirect display driver).
+fn device_instance_id(devinst: u32) -> Option<String> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::CM_Get_Device_IDW;
+    // MAX_DEVICE_ID_LEN is 200; this buffer is comfortably above it.
+    let mut buf = [0u16; 256];
+    // SAFETY: `buf` is valid for `buf.len()` UTF-16 units and `devinst` comes from this enumeration.
+    let cr = unsafe { CM_Get_Device_IDW(devinst, buf.as_mut_ptr(), buf.len() as u32, 0) };
+    if cr != 0 {
+        // CR_SUCCESS is 0; any other code leaves the buffer unusable.
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
 }
 
 /// REG_QWORD on most drivers, REG_BINARY (little endian) on some, REG_DWORD on old ones.

@@ -291,6 +291,10 @@ pub fn probe_display_adapters() -> Vec<GpuFacts> {
     plinth_runtime::hardware::native_adapters()
         .into_iter()
         .filter_map(|g| {
+            // A virtual display adapter has no compute device behind it: the engine facts never include one.
+            if g.virtual_display {
+                return None;
+            }
             let vendor = match g.vendor {
                 Vendor::Nvidia => GpuVendor::Nvidia,
                 Vendor::Amd => GpuVendor::Amd,
