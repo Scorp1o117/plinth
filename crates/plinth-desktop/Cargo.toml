@@ -25,8 +25,6 @@ tauri-plugin-opener = "2"
 regex = "1"
 zip = { workspace = true }
 sha2.workspace = true
-winreg = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Security_Credentials", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Globalization"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
@@ -40,6 +38,10 @@ plinth-engines = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 futures-util = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+winreg = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Security_Credentials", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Globalization"] }
 
 [features]
 # The demo backend (fixtures, no network, no engine process) for UI tests. Release builds use the real backend.

@@ -4,8 +4,10 @@
 
 use std::sync::Mutex;
 
+#[cfg(windows)]
 use plinth_runtime::hardware::{GpuClass, HardwareProfile, MediaType, NoteLevel};
 
+#[cfg(windows)]
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(windows)]
@@ -54,4 +56,19 @@ fn probe_degrades_field_by_field_without_nvidia_smi_and_powershell() {
         assert!(g.vram_total_mib.unwrap() > 1024);
         assert_ne!(p.summary.gpu_class, GpuClass::None);
     }
+}
+
+/// Linux/Unix: the probe fills the basic fields from `/proc` and `statvfs` without any Windows source.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn probe_fills_the_basic_fields_on_linux() {
+    use plinth_runtime::hardware::HardwareProfile;
+    let p = HardwareProfile::probe();
+    assert!(p.memory.as_ref().unwrap().total_bytes > 1 << 30, "meminfo on the CI runner");
+    assert!(p.cpu.as_ref().unwrap().logical_cores >= 1);
+    assert!(!p.volumes.is_empty(), "the root volume");
+    assert!(p.os.is_some(), "os-release");
+    let json = serde_json::to_string(&p).unwrap();
+    let back: HardwareProfile = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, p);
 }

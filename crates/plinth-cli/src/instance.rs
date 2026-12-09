@@ -106,7 +106,7 @@ pub async fn send_signed(c: &reqwest::Client, base: &str, method: reqwest::Metho
     let token = match plinth_runtime::local_token::read_for_user() {
         Ok(Some(t)) => t,
         Ok(None) => return Err(PeerError::Local("there is no local management token for this Windows user yet: start Plinth (the app, or `plinth serve`) once as this user".into())),
-        Err(e) => return Err(PeerError::Local(format!("the local management token cannot be read from Windows Credential Manager: {e}"))),
+        Err(e) => return Err(PeerError::Local(format!("the local management token cannot be read from {}: {e}", plinth_runtime::secrets::STORE_NAME))),
     };
     local_peer::send_signed(c, base, &token, method, &target, body, |rb| rb).await
 }

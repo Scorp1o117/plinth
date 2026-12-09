@@ -67,11 +67,18 @@ pub fn detect(mode: GpuMode, interval: Duration) -> Option<Box<dyn GpuSource>> {
 // ---------------------------------------------------------------------------------------------
 // NVML
 
+/// The NVML source. Windows only for P0: on Unix `crate::nvml::open` answers nothing, so the source never
+/// opens and `detect` falls through to `nvidia-smi` (see `crate::nvml`).
+#[cfg(windows)]
 pub struct NvmlSource {
     nvml: nvml_wrapper::Nvml,
     names: Vec<String>,
 }
 
+#[cfg(not(windows))]
+pub struct NvmlSource;
+
+#[cfg(windows)]
 impl NvmlSource {
     pub fn open() -> Option<Self> {
         // by full path from the driver's folders: a bare name is resolved through this application's folder before the system folders,
@@ -86,6 +93,14 @@ impl NvmlSource {
     }
 }
 
+#[cfg(not(windows))]
+impl NvmlSource {
+    pub fn open() -> Option<Self> {
+        None
+    }
+}
+
+#[cfg(windows)]
 impl GpuSource for NvmlSource {
     fn name(&self) -> &'static str {
         "nvml"
@@ -112,6 +127,17 @@ impl GpuSource for NvmlSource {
             });
         }
         out
+    }
+}
+
+#[cfg(not(windows))]
+impl GpuSource for NvmlSource {
+    fn name(&self) -> &'static str {
+        "nvml"
+    }
+
+    fn sample(&mut self) -> Vec<GpuSample> {
+        Vec::new()
     }
 }
 

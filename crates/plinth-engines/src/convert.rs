@@ -1230,6 +1230,7 @@ mod tests {
     }
     use plinth_core::fingerprint::SourceInput;
     use sha2::{Digest, Sha256};
+    #[cfg(windows)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn inputs() -> Inputs {

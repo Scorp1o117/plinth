@@ -182,12 +182,35 @@ fn detect_hardware(a: &HwArgs) -> (Hardware, Vec<String>) {
         notes.push("No NVIDIA GPU detected (nvidia-smi); assuming 16 GiB VRAM. Use --vram-gib.".to_string());
     }
     let mut detected_ram = false;
+    #[cfg(windows)]
     if let Ok(out) = Proc::new("powershell").args(["-NoProfile", "-Command", "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"]).output() {
         if let Ok(b) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
             hw.ram_bytes = b;
             detected_ram = true;
         }
     }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>() {
+                    if kib > 0 {
+                        hw.ram_bytes = kib * 1024;
+                        detected_ram = true;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = Proc::new("sysctl").args(["-n", "hw.memsize"]).output() {
+        if let Ok(b) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+            hw.ram_bytes = b;
+            detected_ram = true;
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    let _ = &detected_ram;
     if !detected_ram {
         notes.push("Could not read installed RAM; assuming 32 GiB. Use --ram-gib.".to_string());
     }
