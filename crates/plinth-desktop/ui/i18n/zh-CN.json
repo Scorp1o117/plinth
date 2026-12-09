@@ -1344,6 +1344,8 @@
   "onb.try_a_chat_then_connect": "试着聊一句</b>，再接上你常用的聊天软件",
   "onb.tutorial_progress": "教程进度",
   "onb.type_here_press_enter_to": "输入内容，Enter 发送",
+  "onb.virtual_display_adapter": "（虚拟显示适配器）",
+  "onb.virtual_display_adapters": "虚拟显示适配器（不计为显卡）：{names}",
   "onb.wait_for_preparation_to_finish": "等准备完成，或先处理上面的问题",
   "onb.webui_add_connection": "添加一个 OpenAI API 连接，URL 填 <code>{URL_}</code>，密钥填 <code>{KEY_}</code>",
   "onb.webui_docker": "Open WebUI 如果跑在 Docker 里，把 127.0.0.1 换成 <code>host.docker.internal</code>",

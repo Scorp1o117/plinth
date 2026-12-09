@@ -5,8 +5,12 @@
 //! * GPUs: `nvidia-smi --query-gpu` (name, VRAM total/free, driver, compute capability). Other
 //!   adapters (and NVIDIA ones when `nvidia-smi` is missing) come from the display class registry
 //!   key (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}`): name, driver and the
-//!   64-bit `HardwareInformation.qwMemorySize`. WMI `AdapterRAM` caps at 4 GiB and WMI costs about a
-//!   second on a cold start, DXGI needs COM; see the crate README for this deviation.
+//!   64-bit `HardwareInformation.qwMemorySize`, plus the PnP device id that tells a card on the bus
+//!   from a display that only exists in software. Such a virtual display adapter is marked
+//!   (`GpuInfo::virtual_display`) rather than dropped, and [`select_primary_gpu`] never lets it stand
+//!   in for the card the memory estimate, the engine choice and the hardware card mean (issue #60).
+//!   WMI `AdapterRAM` caps at 4 GiB and WMI costs about a second on a cold start, DXGI needs COM; see
+//!   the crate README for this deviation.
 //! * CUDA driver version: the header of plain `nvidia-smi` ("CUDA Version: 13.1", or "CUDA UMD
 //!   Version: 13.5" on newer drivers).
 //! * RAM and per-volume space: native Win32 calls (`GlobalMemoryStatusEx`, `GetDiskFreeSpaceEx`).
@@ -89,6 +93,12 @@ pub struct GpuInfo {
     pub vendor: GpuVendor,
     /// `true` for integrated adapters we can recognise by name (Intel UHD/Iris, AMD Radeon Graphics).
     pub integrated: bool,
+    /// `true` when this is a display that exists only in software (an indirect display driver, or a remote-desktop
+    /// or screen-casting product's virtual monitor), not a graphics card. Such an adapter stays in the list — the
+    /// settings page and the diagnostics show it — but it is never the card a memory estimate or an engine choice
+    /// means; see [`select_primary_gpu`]. A profile written before this field existed reads as `false`.
+    #[serde(default)]
+    pub virtual_display: bool,
     pub vram_total_mib: Option<u64>,
     pub vram_free_mib: Option<u64>,
     pub driver_version: Option<String>,
@@ -276,13 +286,28 @@ impl HardwareProfile {
         profile.probe_ms = started.elapsed().as_millis() as u64;
         profile
     }
-    /// The discrete GPU with the most VRAM, if any. Integrated adapters are ignored.
+    /// The card Plinth measures this PC by: the discrete, real adapter with the most video memory, if any. Integrated
+    /// adapters are ignored, and so is any adapter [`select_primary_gpu`] reports as a virtual display: a screen that
+    /// exists only in software has no memory a model could run in.
     pub fn best_gpu(&self) -> Option<&GpuInfo> {
-        self.gpus
-            .iter()
-            .filter(|g| !g.integrated)
-            .max_by_key(|g| g.vram_total_mib.unwrap_or(0))
+        select_primary_gpu(&self.gpus).filter(|g| !g.virtual_display && !g.integrated)
     }
+}
+
+/// The one card a hardware profile means: the card a memory estimate, an engine recommendation and the hardware card
+/// all name. The rules, in order:
+///
+/// 1. a real adapter before a virtual display adapter ([`GpuInfo::virtual_display`]),
+/// 2. a discrete card before an integrated one,
+/// 3. more video memory before less, and a card that reports its memory before one that does not,
+/// 4. then the name (case-insensitive, ascending), so a tie between two cards resolves the same way however the
+///    enumeration ordered them. Without this last step an absent `qwMemorySize` (`None`, once compared as `0`) would
+///    let the enumeration order decide, which is the bug in issue #60.
+///
+/// The selected adapter may be a virtual display when it is the only one there is; callers that need a real card ask
+/// [`HardwareProfile::best_gpu`] instead.
+pub fn select_primary_gpu(gpus: &[GpuInfo]) -> Option<&GpuInfo> {
+    gpus.iter().max_by_key(|g| (!g.virtual_display, !g.integrated, g.vram_total_mib, std::cmp::Reverse(g.name.to_lowercase())))
 }
 
 /// The physical cores of this PC, or the logical processors when the system will not say. An engine's "all cores" is this
@@ -548,4 +573,133 @@ fn native_volumes() -> Vec<VolumeInfo> {
 #[cfg(not(windows))]
 fn native_volumes() -> Vec<VolumeInfo> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpu(name: &str, integrated: bool, virtual_display: bool, vram_total_mib: Option<u64>) -> GpuInfo {
+        GpuInfo {
+            name: name.into(),
+            vendor: GpuVendor::Other,
+            integrated,
+            virtual_display,
+            vram_total_mib,
+            vram_free_mib: None,
+            driver_version: None,
+            compute_capability: None,
+            source: GpuSource::Registry,
+        }
+    }
+
+    fn radeon() -> GpuInfo {
+        gpu("AMD Radeon RX 7900 XT", false, false, Some(20_480))
+    }
+
+    fn virtual_monitor(vram: Option<u64>) -> GpuInfo {
+        gpu("Virtual Display", false, true, vram)
+    }
+
+    fn name_of(gpus: &[GpuInfo]) -> Option<String> {
+        select_primary_gpu(gpus).map(|g| g.name.clone())
+    }
+
+    #[test]
+    fn a_real_card_beat_a_virtual_display_with_more_memory() {
+        // the shape of issue #60: the virtual screen claims more memory than the card itself
+        let gpus = [virtual_monitor(Some(32_768)), radeon()];
+        assert_eq!(name_of(&gpus).as_deref(), Some("AMD Radeon RX 7900 XT"));
+    }
+
+    #[test]
+    fn a_real_card_with_unreadable_memory_still_beats_a_virtual_display() {
+        // `None` used to compare as 0: whichever adapter the enumeration listed first won, or the virtual one did
+        let card = gpu("AMD Radeon RX 7900 XT", false, false, None);
+        let gpus = [virtual_monitor(Some(8_192)), card.clone()];
+        assert_eq!(select_primary_gpu(&gpus), Some(&card));
+    }
+
+    #[test]
+    fn an_integrated_adapter_beats_a_virtual_display() {
+        let igpu = gpu("Intel(R) UHD Graphics 770", true, false, Some(128));
+        let gpus = [virtual_monitor(Some(16_384)), igpu.clone()];
+        assert_eq!(select_primary_gpu(&gpus), Some(&igpu));
+    }
+
+    #[test]
+    fn a_lone_virtual_display_is_still_selected_and_stays_marked() {
+        let gpus = [virtual_monitor(Some(4_096))];
+        let picked = select_primary_gpu(&gpus).expect("a profile with one adapter names it");
+        assert!(picked.virtual_display);
+        // but no memory estimate may be taken from it
+        let profile = HardwareProfile {
+            cpu: None,
+            memory: None,
+            gpus: gpus.to_vec(),
+            cuda_driver_version: None,
+            volumes: vec![],
+            os: None,
+            summary: HardwareSummary::default(),
+            notes: vec![],
+            probe_ms: 0,
+        };
+        assert!(profile.best_gpu().is_none());
+    }
+
+    #[test]
+    fn the_real_card_with_the_most_memory_wins() {
+        let gpus = [
+            gpu("NVIDIA GeForce RTX 4090", false, false, Some(24_563)),
+            gpu("AMD Radeon RX 7900 XT", false, false, Some(20_480)),
+            gpu("NVIDIA GeForce RTX 3060", false, false, Some(12_288)),
+        ];
+        assert_eq!(name_of(&gpus).as_deref(), Some("NVIDIA GeForce RTX 4090"));
+    }
+
+    #[test]
+    fn a_tie_resolves_the_same_way_whichever_order_the_enumeration_gave() {
+        let a = gpu("AMD Radeon RX 7900 XT", false, false, Some(20_480));
+        let b = gpu("NVIDIA GeForce RTX 4090", false, false, Some(20_480));
+        let forwards = [a.clone(), b.clone()];
+        let backwards = [b.clone(), a.clone()];
+        let (first, second) = (name_of(&forwards), name_of(&backwards));
+        assert_eq!(first, second, "the same adapters in another order must name the same card");
+        assert_eq!(first.as_deref(), Some("AMD Radeon RX 7900 XT"), "the name breaks the tie, ascending");
+        // a card that reports its memory also wins a tie against one that does not
+        let known = gpu("Radeon Pro W7900", false, false, Some(1));
+        let unknown = gpu("Radeon Pro W7800", false, false, None);
+        assert_eq!(name_of(&[unknown.clone(), known.clone()]), Some(known.name.clone()));
+        assert_eq!(name_of(&[known, unknown]), Some("Radeon Pro W7900".to_string()));
+    }
+
+    #[test]
+    fn best_gpu_is_the_discrete_real_card() {
+        let mut profile = HardwareProfile {
+            cpu: None,
+            memory: None,
+            gpus: vec![virtual_monitor(Some(65_536)), gpu("Intel(R) UHD Graphics 770", true, false, Some(128)), radeon()],
+            cuda_driver_version: None,
+            volumes: vec![],
+            os: None,
+            summary: HardwareSummary::default(),
+            notes: vec![],
+            probe_ms: 0,
+        };
+        assert_eq!(profile.best_gpu().map(|g| g.name.as_str()), Some("AMD Radeon RX 7900 XT"));
+        // integrated-only machine: no card for an estimate, as before
+        profile.gpus.retain(|g| g.integrated || g.virtual_display);
+        assert!(profile.best_gpu().is_none());
+        assert!(select_primary_gpu(&profile.gpus).is_some_and(|g| g.integrated));
+    }
+
+    #[test]
+    fn a_profile_written_before_the_field_existed_still_reads() {
+        let json = r#"{"name":"AMD Radeon RX 7900 XT","vendor":"amd","integrated":false,"vram_total_mib":20480,
+                       "vram_free_mib":null,"driver_version":null,"compute_capability":null,"source":"registry"}"#;
+        let g: GpuInfo = serde_json::from_str(json).unwrap();
+        assert!(!g.virtual_display);
+        let round = serde_json::to_string(&g).unwrap();
+        assert!(round.contains("\"virtual_display\":false"));
+    }
 }
