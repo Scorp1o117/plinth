@@ -25,13 +25,13 @@ const INSTALLER = {
 const LINUX = {
   deb: {
     url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_amd64.deb",
-    sha256: "59c10bb307eebaa9c3c1b414acfdd8059bc254727be84573b9731c8aa350240e",
-    bytes: 35504648
+    sha256: "e3e02f5f5626d1f1e17a34889b5e342a410c1c8b8dc887f0e90996cd16d16ff0",
+    bytes: 35413064
   },
   appimage: {
     url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_amd64.AppImage",
-    sha256: "3f82db23958af39029f450fb59770d113119c9111895d9ad646b087806f2fc82",
-    bytes: 107612664
+    sha256: "eb48ac3b09271ffda29f61ca19765ecfa41e1b5f5ca9e276b103fad50f7de94b",
+    bytes: 102730232
   }
 };
 
@@ -53,7 +53,7 @@ const I18N = {
     "hero.ctaHashLabel": "SHA-256",
     "hero.ctaCopyHash": "复制 SHA-256",
     "hero.ctaReleases": "查看 v0.1.5 发布页",
-    "hero.linuxNote": "Linux（deb / AppImage）",
+    "hero.linuxNote": "Linux（Ubuntu 24.04+，deb / AppImage）",
     "hero.badgeReleased": "已发布 · v0.1.5",
     "hero.badgeZero": "零遥测 · 纯本地",
     "hero.title": "选好模型，交给 Plinth",
@@ -158,7 +158,7 @@ const I18N = {
     "limits.desc": "我们把边界和已知限制写在前面，方便你评估是否适合自己的设备",
     "limits.l1.badge": "平台与显卡",
     "limits.l1.title": "Windows x64 与 Linux x86_64，推荐 NVIDIA CUDA 显卡",
-    "limits.l1.body": "提供 Windows 10/11 x64 与 Linux x86_64（.deb / AppImage）两个版本，暂无 macOS；Windows 安装包为每用户目录安装，无需管理员权限，推荐使用 NVIDIA 显卡（CUDA）以获得最佳速度",
+    "limits.l1.body": "提供 Windows 10/11 x64 与 Linux x86_64（Ubuntu 24.04 及以上，.deb / AppImage）两个版本，暂无 macOS；Windows 安装包为每用户目录安装，无需管理员权限，推荐使用 NVIDIA 显卡（CUDA）以获得最佳速度",
     "limits.l1.meta": "每用户安装 · 免管理员",
     "limits.l2.badge": "引擎范围",
     "limits.l2.title": "专用引擎的实测范围是 Qwen4-35B-A3B",
@@ -170,7 +170,7 @@ const I18N = {
     "limits.l3.meta": "建议先核对 SHA-256",
     "limits.l4.badge": "版本与协议",
     "limits.l4.title": "v0.1.5 已发布，Apache-2.0 开源",
-    "limits.l4.body": "0.1.5 已发布：Windows 安装包（16.4 MB，SHA-256 f71db751…360a4ea6）、Linux .deb（33.9 MB）、AppImage（102.6 MB）都可从 Releases 页直接下载；Windows 安装包未做代码签名，首次运行会弹 SmartScreen，Linux 包未签名，应用内更新不覆盖 Linux 包；拒绝覆盖较新安装是从 0.1.2 就有的，更早的安装包仍会覆盖；英文安装页是在强制英文的编译变体上验的，不是真的英文 Windows。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
+    "limits.l4.body": "0.1.5 已发布：Windows 安装包（16.4 MB，SHA-256 f71db751…360a4ea6）、Linux .deb（33.8 MB）、AppImage（98.0 MB）都可从 Releases 页直接下载；Windows 安装包未做代码签名，首次运行会弹 SmartScreen，Linux 包未签名，应用内更新不覆盖 Linux 包；拒绝覆盖较新安装是从 0.1.2 就有的，更早的安装包仍会覆盖；英文安装页是在强制英文的编译变体上验的，不是真的英文 Windows。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
     "limits.l4.meta": "欢迎 Star 与反馈",
 
     "cta.badge": "v0.1.5 已发布",
@@ -202,7 +202,7 @@ const I18N = {
     "hero.ctaHashLabel": "SHA-256",
     "hero.ctaCopyHash": "Copy SHA-256",
     "hero.ctaReleases": "v0.1.5 release page",
-    "hero.linuxNote": "Linux (deb / AppImage)",
+    "hero.linuxNote": "Linux (Ubuntu 24.04+, deb / AppImage)",
     "hero.badgeReleased": "Released · v0.1.5",
     "hero.badgeZero": "Zero Telemetry · Local",
     "hero.title": "pick a model. plinth runs it.",
@@ -307,7 +307,7 @@ const I18N = {
     "limits.desc": "Clear boundaries up front so you know exactly what 0.1.5 supports today.",
     "limits.l1.badge": "PLATFORM",
     "limits.l1.title": "Windows x64 and Linux x86_64, NVIDIA CUDA recommended",
-    "limits.l1.body": "Ships for Windows 10/11 x64 and Linux x86_64 (.deb and AppImage); there is no macOS build yet. The Windows installer is per-user and needs no administrator rights. An NVIDIA CUDA GPU is recommended.",
+    "limits.l1.body": "Ships for Windows 10/11 x64 and Linux x86_64 (Ubuntu 24.04 or newer, .deb and AppImage); there is no macOS build yet. The Windows installer is per-user and needs no administrator rights. An NVIDIA CUDA GPU is recommended.",
     "limits.l1.meta": "Per-user install · No admin",
     "limits.l2.badge": "ENGINE SCOPE",
     "limits.l2.title": "Specialist engines were tested with Qwen4-35B-A3B",
@@ -319,7 +319,7 @@ const I18N = {
     "limits.l3.meta": "Verify SHA-256 first",
     "limits.l4.badge": "STATUS & LICENSE",
     "limits.l4.title": "v0.1.5 released, Apache-2.0 open source",
-    "limits.l4.body": "0.1.5 is released: the Windows installer (16.4 MB, SHA-256 f71db751…360a4ea6), the Linux .deb (33.9 MB) and AppImage (102.6 MB) all download straight from the release page. The Windows installer is not code-signed, so SmartScreen warns; the Linux packages are unsigned and the in-app updater does not cover them. Refusing to replace a newer install has applied since 0.1.2, so earlier setups still overwrite; the English installer pages were checked on a compiled variant forced to English, not on an English Windows. Full source is open under Apache-2.0 on GitHub.",
+    "limits.l4.body": "0.1.5 is released: the Windows installer (16.4 MB, SHA-256 f71db751…360a4ea6), the Linux .deb (33.8 MB) and AppImage (98.0 MB) all download straight from the release page. The Windows installer is not code-signed, so SmartScreen warns; the Linux packages are unsigned and the in-app updater does not cover them. Refusing to replace a newer install has applied since 0.1.2, so earlier setups still overwrite; the English installer pages were checked on a compiled variant forced to English, not on an English Windows. Full source is open under Apache-2.0 on GitHub.",
     "limits.l4.meta": "Star or open an issue",
 
     "cta.badge": "v0.1.5 released",
