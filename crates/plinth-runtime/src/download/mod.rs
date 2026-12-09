@@ -34,7 +34,7 @@ use tokio::task::JoinSet;
 
 use crate::budget::{Budget, BudgetError, Deleted, Tally};
 use crate::error::{Error, IoContext, Result};
-use crate::library::Library;
+use crate::library::{DownloadStage, Library};
 use crate::progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
 use crate::settings::Settings;
 use crate::util::{read_at, write_all_at};
@@ -223,7 +223,7 @@ enum Target {
     /// Content store plus a link under `models/`.
     Store,
     /// The same Hub transfer and CAS, with its link staged outside the model library.
-    Staged(PathBuf),
+    Staged { stage: DownloadStage, dest: PathBuf },
     /// Complete URLs in order; the verified file is renamed to `dest`.
     Asset { urls: Vec<String>, dest: PathBuf },
 }
@@ -379,16 +379,16 @@ impl Downloader {
     }
 
     /// Stage one Hub file while a caller validates and commits a complete model set.
-    pub fn start_staged(&self, req: DownloadRequest, stage: &Path) -> Result<DownloadHandle> {
+    pub fn start_staged(&self, req: DownloadRequest, stage: &DownloadStage) -> Result<DownloadHandle> {
         req.validate()?;
-        if !stage.starts_with(self.inner.library.downloads_dir()) || !stage.is_dir() {
+        if !stage.path().starts_with(self.inner.library.downloads_dir()) || !stage.path().is_dir() {
             return Err(Error::InvalidRequest("A staged Hub model must stay under downloads".into()));
         }
         if req.file.split('/').any(|part| part.ends_with(['.', ' ']) || part.contains(['\0', '*', '?', '"', '<', '>', '|'])) {
             return Err(Error::InvalidRequest("A staged Hub path must be a regular file name".into()));
         }
-        let dest = stage.join(&req.file);
-        self.start_target(req, Target::Staged(dest))
+        let dest = stage.path().join(&req.file);
+        self.start_target(req, Target::Staged { stage: stage.clone(), dest })
     }
 
     /// Queue a pinned asset (see [`AssetRequest`]). Must be called inside a tokio runtime.
@@ -592,18 +592,18 @@ impl Job {
                 });
             }
         }
-        if let (Target::Store | Target::Staged(_), Some(hash)) = (&target, req.expected_sha256.clone()) {
+        if let (Target::Store | Target::Staged { .. }, Some(hash)) = (&target, req.expected_sha256.clone()) {
             let lib2 = lib.clone();
             let req2 = req.clone();
-            let staged = match &target { Target::Staged(p) => Some(p.clone()), _ => None };
+            let staged = match &target { Target::Staged { stage, dest } => Some((stage.clone(), dest.clone())), _ => None };
             let hit = tokio::task::spawn_blocking(move || -> Result<Option<DownloadOutcome>> {
                 let _g = lib2.lock_store();
                 let mut cas = lib2.open_cas()?;
                 match cas.stored_size(&hash) {
                     Some(size) if req2.expected_size.is_none_or(|s| s == size) => {
-                        let dest = if let Some(dest) = staged {
+                        let dest = if let Some((stage, dest)) = staged {
                             cas.verify_blob(&hash)?;
-                            cas.materialize(&hash, &dest, CopyPolicy::forbid())?.dest
+                            stage.materialize(&cas, &hash, &dest)?
                         } else {
                             cas.add_refs(&req2.manifest_id(), [hash.as_str()])?;
                             materialize_into_models(&lib2, &cas, &req2, &hash)?
@@ -635,7 +635,7 @@ impl Job {
         }
 
         let endpoints = match &target {
-            Target::Store | Target::Staged(_) => inner.cfg.endpoints.clone(),
+            Target::Store | Target::Staged { .. } => inner.cfg.endpoints.clone(),
             Target::Asset { urls, .. } => urls.clone(),
         };
         let mut failed: Vec<String> = Vec::new();
@@ -877,7 +877,7 @@ impl Job {
         let part2 = part.clone();
         let state2 = state_path.clone();
         let digest2 = digest.clone();
-        let staged = match &target { Target::Staged(p) => Some(p.clone()), _ => None };
+        let staged = match &target { Target::Staged { stage, dest } => Some((stage.clone(), dest.clone())), _ => None };
         let manifest_id2 = staged.is_none().then_some(manifest_id);
         if let Target::Asset { dest, .. } = &target {
             let (part2, state2, dest2) = (part.clone(), state_path.clone(), dest.clone());
@@ -925,8 +925,8 @@ impl Job {
             debug_assert!(matches!(o.placement, Placement::Hardlinked | Placement::AlreadyPresent));
             let _ = std::fs::remove_file(&part2);
             let _ = std::fs::remove_file(&state2);
-            let dest = if let Some(dest) = staged {
-                cas.materialize(&digest2, &dest, CopyPolicy::forbid())?.dest
+            let dest = if let Some((stage, dest)) = staged {
+                stage.materialize(&cas, &digest2, &dest)?
             } else {
                 materialize_into_models(&lib2, &cas, &req2, &digest2)?
             };
@@ -1382,7 +1382,7 @@ fn spawn_hasher(file: Arc<File>, size: u64, frontier: Arc<AtomicU64>, wake: Arc<
 /// The URL of the file on one endpoint: Hub layout for model files, the endpoint itself for assets.
 fn source_url(target: &Target, endpoint: &str, req: &DownloadRequest) -> Result<Url> {
     match target {
-        Target::Store | Target::Staged(_) => resolve_url(endpoint, &req.repo, &req.revision, &req.file),
+        Target::Store | Target::Staged { .. } => resolve_url(endpoint, &req.repo, &req.revision, &req.file),
         Target::Asset { .. } => Url::parse(endpoint).map_err(|e| Error::InvalidRequest(format!("asset URL {}: {e}", plinth_core::redact::url_for_message(endpoint)))),
     }
 }

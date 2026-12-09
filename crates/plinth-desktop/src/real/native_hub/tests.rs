@@ -168,13 +168,13 @@ async fn staged_companions_publish_together_and_reopen_the_selected_native_model
     let dl = Downloader::new(lib.clone(), DownloaderConfig { endpoints: vec![url], space_reserve_bytes: 0, ..Default::default() }, Arc::new(NullSink)).unwrap();
     let parallel = Downloader::new(Library::open(t.path()).unwrap(), DownloaderConfig::default(), Arc::new(NullSink)).unwrap();
     for file in [OTHER, PACK] {
-        let stage = tempfile::tempdir_in(lib.downloads_dir()).unwrap();
+        let stage = lib.download_stage().unwrap();
         let pack = candidate(&report, &report.native_packs.iter().find(|p| p.file.path == file).unwrap().file).ok().unwrap();
         let mut outcomes = Vec::new();
         for r in pack.files {
             let req = DownloadRequest { repo: repo.into(), revision: REV.into(), file: r.path.clone(), expected_size: Some(r.size), expected_sha256: r.sha256.clone() };
-            let handle = dl.start_staged(req.clone(), stage.path()).unwrap();
-            assert!(parallel.start_staged(req, stage.path()).is_err());
+            let handle = dl.start_staged(req.clone(), &stage).unwrap();
+            assert!(parallel.start_staged(req, &stage).is_err());
             outcomes.push(handle.wait().await.unwrap());
         }
         assert!(ready_path(t.path(), repo, REV, file).is_none());
@@ -208,12 +208,12 @@ async fn staged_companions_publish_together_and_reopen_the_selected_native_model
     assert!(ready_path(t.path(), repo, REV, PACK).is_none());
     assert_eq!(library::list(t.path()).len(), 1);
 
-    let stage = tempfile::tempdir_in(lib.downloads_dir()).unwrap();
+    let stage = lib.download_stage().unwrap();
     let pack = candidate(&report, &report.native_packs.iter().find(|p| p.file.path == PACK).unwrap().file).ok().unwrap();
     let mut outcomes = Vec::new();
     for r in pack.files {
         let req = DownloadRequest { repo: repo.into(), revision: REV.into(), file: r.path.clone(), expected_size: Some(r.size), expected_sha256: r.sha256.clone() };
-        outcomes.push(dl.start_staged(req, stage.path()).unwrap().wait().await.unwrap());
+        outcomes.push(dl.start_staged(req, &stage).unwrap().wait().await.unwrap());
     }
     let id = format!("{repo}@{REV}:{PACK}");
     let other_id = format!("{repo}@{REV}:{OTHER}");
@@ -251,6 +251,78 @@ async fn staged_companions_publish_together_and_reopen_the_selected_native_model
     let after = refs(&lib);
     assert!(after[ple_hash].contains(&id) && after[ple_hash].contains(&other_id));
     assert_eq!(library::list(t.path()).len(), 2);
+}
+
+#[tokio::test]
+async fn native_stage_watchdog_counts_growth_but_not_verified_cas_links() {
+    use plinth_runtime::budget::{Budget, BudgetError};
+    use plinth_runtime::DownloadPlacement;
+    use std::time::Duration;
+
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::open(t.path()).unwrap();
+    let files = fixture_files();
+    let cached = &files[GGUF];
+    let cap = 2048;
+    assert!(cached.len() as u64 > cap);
+    let seed = t.path().join("seed.gguf");
+    fs::write(&seed, cached).unwrap();
+    let hash = sha256_bytes(cached);
+    let blob = lib.open_cas().unwrap().import(&seed, &ImportOptions {
+        copy: CopyPolicy::forbid(), expect_sha256: Some(hash.clone()), manifest: None,
+    }).unwrap().blob;
+
+    let budget = Budget::new(t.path(), cap);
+    let dl = Downloader::with_budget(lib.clone(), DownloaderConfig {
+        endpoints: vec![server().await], space_reserve_bytes: 0, ..Default::default()
+    }, Arc::new(NullSink), Some(budget.clone())).unwrap();
+    let ctl = Arc::new(TaskCtl::default());
+    let _watch = qeng::watch_budget(t.path().to_path_buf(), ctl.clone(), budget.clone()).await;
+    let stage = lib.download_stage().unwrap();
+    let request = |revision: &str, file: &str, bytes: &[u8]| DownloadRequest {
+        repo: "test/mixed".into(), revision: revision.into(), file: file.into(),
+        expected_size: Some(bytes.len() as u64), expected_sha256: Some(sha256_bytes(bytes)),
+    };
+    let hit = dl.start_staged(request(REV, GGUF, cached), &stage).unwrap().wait().await.unwrap();
+    assert_eq!(hit.placement, DownloadPlacement::AlreadyInStore);
+    assert_eq!(hit.blob, blob);
+    let tokenizer = "quant A/tokenizer/generation_config.json";
+    let body = &files[tokenizer];
+    let new = dl.start_staged(request(REV, tokenizer, body), &stage).unwrap().wait().await.unwrap();
+    assert_eq!(new.placement, DownloadPlacement::Stored);
+    assert_eq!(budget.used().unwrap(), body.len() as u64);
+    assert_eq!(budget.charged_paths().unwrap().len(), 1);
+    assert_eq!(fs::read(&new.materialized).unwrap(), *body);
+    let digest_cache = fs::metadata(plinth_runtime::digests::cache_path(t.path())).unwrap().len();
+
+    // An ordinary file in the same stage must still be seen by the real watchdog.
+    fs::write(stage.path().join("unmetered"), [0u8; 32]).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while ctl.written.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(ctl.written.load(Ordering::SeqCst), digest_cache + 32);
+    assert!(!ctl.cancelled.load(Ordering::SeqCst));
+
+    // A real transfer still needs a reservation for its own content.
+    let old = payload(GGUF, cached, true);
+    let err = dl.start_staged(request(OLD_REV, GGUF, &old), &stage).unwrap().wait().await.unwrap_err();
+    assert!(matches!(err, Error::Budget(BudgetError::Exceeded { needed, remaining, .. })
+        if needed == old.len() as u64 && remaining == cap - body.len() as u64));
+
+    // Even a previously registered path counts once it names newly written bytes.
+    fs::remove_file(&hit.materialized).unwrap();
+    fs::write(&hit.materialized, cached).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ctl.cancelled.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert!(ctl.guard_hit.load(Ordering::SeqCst));
+    assert_eq!(ctl.written.load(Ordering::SeqCst), cached.len() as u64 + digest_cache + 32);
+    assert_eq!(fs::read(blob).unwrap(), *cached);
+    assert_eq!(budget.used().unwrap(), body.len() as u64);
 }
 
 #[tokio::test]

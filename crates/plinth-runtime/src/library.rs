@@ -63,6 +63,31 @@ struct Activity {
     /// The store is single-writer (ADR 0001): every mutation in this process takes this lock.
     store: Mutex<()>,
     downloads: Mutex<HashSet<String>>,
+    stages: Mutex<Vec<Weak<Stage>>>,
+}
+
+/// A private staging directory for the verified CAS links of one Hub model set.
+#[derive(Debug, Clone)]
+pub struct DownloadStage(Arc<Stage>);
+
+#[derive(Debug)]
+struct Stage {
+    dir: tempfile::TempDir,
+    links: Mutex<HashMap<PathBuf, (PathBuf, u64)>>,
+}
+
+impl DownloadStage {
+    pub fn path(&self) -> &Path {
+        self.0.dir.path()
+    }
+
+    pub(crate) fn materialize(&self, cas: &Cas, hash: &str, dest: &Path) -> Result<PathBuf> {
+        let blob = cas.blob_path(hash)?;
+        let size = fs::metadata(&blob).at(&blob)?.len();
+        // Register the pair before the hardlink becomes visible to the disk watchdog.
+        self.0.links.lock().unwrap().insert(dest.to_owned(), (blob, size));
+        Ok(cas.materialize(hash, dest, CopyPolicy::forbid())?.dest)
+    }
 }
 
 fn activity_for(root: &Path) -> Arc<Activity> {
@@ -130,6 +155,34 @@ impl Library {
     }
     pub fn downloads_dir(&self) -> PathBuf {
         self.root.join("downloads")
+    }
+
+    pub fn download_stage(&self) -> Result<DownloadStage> {
+        let downloads = self.downloads_dir();
+        let dir = tempfile::Builder::new().prefix("native-model-").tempdir_in(&downloads).at(&downloads)?;
+        let stage = Arc::new(Stage { dir, links: Mutex::default() });
+        let mut stages = self.activity.stages.lock().unwrap();
+        stages.retain(|s| s.strong_count() > 0);
+        stages.push(Arc::downgrade(&stage));
+        Ok(DownloadStage(stage))
+    }
+
+    /// Recognize a live stage's actual link to its CAS blob. Fresh transfers are
+    /// charged at their partial file and then at the blob, and reuse writes no body.
+    /// Count a replacement or an unrelated hardlink like any other file.
+    pub fn staged_cas_link_filter(root: &Path) -> impl Fn(&Path) -> bool + Clone + 'static {
+        let downloads = root.join("downloads");
+        let activity = activity_for(root);
+        move |path| {
+            if !path.starts_with(&downloads) { return false; }
+            let blob = activity.stages.lock().unwrap().iter().filter_map(Weak::upgrade)
+                .find_map(|stage| stage.links.lock().unwrap().get(path).cloned());
+            blob.is_some_and(|(blob, size)| {
+                if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size) { return false; }
+                let identity = crate::filelock::identity_of(&blob).ok();
+                identity.is_some() && crate::filelock::identity_of(path).ok() == identity
+            })
+        }
     }
     pub fn quarantine_dir(&self) -> PathBuf {
         self.downloads_dir().join("quarantine")

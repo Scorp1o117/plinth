@@ -449,21 +449,25 @@ impl Drop for Watch {
     }
 }
 
-pub fn spawn_watchdog(root: PathBuf, ctl: Arc<TaskCtl>) -> Watch {
+pub async fn spawn_watchdog(root: PathBuf, ctl: Arc<TaskCtl>) -> Option<Watch> {
+    let cap = guard::max_new_bytes()?;
+    let ledger = plinth_runtime::budget::Budget::new(&root, cap);
+    Some(watch_budget(root, ctl, ledger).await)
+}
+
+pub(super) async fn watch_budget(root: PathBuf, ctl: Arc<TaskCtl>, ledger: plinth_runtime::budget::Budget) -> Watch {
+    let dirs = ["downloads", "components", "derived"].map(|d| root.join(d));
+    let is_cas_link = plinth_runtime::Library::staged_cas_link_filter(&root);
+    let measure = move || dirs.iter().map(|d| guard::dir_bytes_except(d, &is_cas_link)).sum::<u64>();
+    // Take the baseline before the caller starts writing files.
+    let (room, base) = {
+        let measure = measure.clone();
+        tokio::task::spawn_blocking(move || (ledger.remaining().unwrap_or(0), measure())).await.unwrap_or_default()
+    };
     Watch(tokio::spawn(async move {
-        let Some(cap) = guard::max_new_bytes() else { return };
-        let ledger = plinth_runtime::budget::Budget::new(&root, cap);
-        // No limit left at all (an earlier run used it): any new byte stops the run, which is what the limit says.
-        let room = ledger.remaining().unwrap_or(0);
-        let dirs: Vec<PathBuf> = ["downloads", "components", "derived"].iter().map(|d| root.join(d)).collect();
-        let base: u64 = {
-            let ds = dirs.clone();
-            tokio::task::spawn_blocking(move || ds.iter().map(|d| guard::dir_bytes(d)).sum()).await.unwrap_or(0)
-        };
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let ds = dirs.clone();
-            let now: u64 = tokio::task::spawn_blocking(move || ds.iter().map(|d| guard::dir_bytes(d)).sum()).await.unwrap_or(0);
+            let now = tokio::task::spawn_blocking(measure.clone()).await.unwrap_or(0);
             let grown = now.saturating_sub(base);
             ctl.written.store(grown, Ordering::SeqCst);
             if grown > room {
@@ -487,7 +491,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let confirmed_download = plan.json["confirm"]["download_bytes"].as_u64().unwrap_or(0);
     let confirmed_write = plan.json["confirm"]["write_bytes"].as_u64().unwrap_or(0);
     let write_cap = approved_write_cap(&plan.json);
-    let _watch = spawn_watchdog(root.clone(), ctl.clone());
+    let _watch = spawn_watchdog(root.clone(), ctl.clone()).await;
     let revision = plinth_hub::probe::is_commit(&plan.revision).then_some(plan.revision.as_str());
     let path = match revision {
         Some(revision) => super::library::find_pinned_model_path(&root, &plan.repo, revision, &plan.file_label),
@@ -731,7 +735,7 @@ fn eev_err(h: &AppHandle, task: &str, u: &UiErr) {
 /// The engine install task behind the `engine_install` command for the three Qwen4 engines.
 pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBuf, id: EngineId, facts: HardwareFacts, approved_bytes: u64, ctl: Arc<TaskCtl>) {
     let name = label(id);
-    let _watch = spawn_watchdog(root.clone(), ctl.clone());
+    let _watch = spawn_watchdog(root.clone(), ctl.clone()).await;
     eev(&h, &task, "running", json!({ "message": mp(Code::QengChecking, &[("name", json!(name))]), "pct": 0.0 }));
     let res = {
         let (a2, h2, r2, t2, c2) = (app.clone(), h.clone(), root.clone(), task.clone(), ctl.clone());

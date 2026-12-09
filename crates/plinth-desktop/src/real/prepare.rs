@@ -331,7 +331,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     app.log(&h, "info", "prepare", format!("Preparing {} · {} · task {task}", plan.repo, plan.engine));
     let local = plan.repo.starts_with("local/");
     let native_download = !plan.json["native_download"].is_null();
-    let _watch = qeng::spawn_watchdog(plan.library_root.clone(), ctl.clone());
+    let _watch = qeng::spawn_watchdog(plan.library_root.clone(), ctl.clone()).await;
 
     // 1. check: space again (it changes), and remember the library choice.
     ev(&h, &task, "check", "running", json!({ "message": m(Code::PrepChecking) }));
@@ -395,10 +395,9 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     let counted: std::collections::HashSet<String> = plan.files.iter().enumerate().filter(|(i, _)| plan.json["downloads"][*i]["reuse"] != json!(true)).map(|(_, f)| format!("download:{}", key_of(&plan, &f.0))).collect();
     let mut model_path: Option<PathBuf> = None;
     let stage = if native_download {
-        match tempfile::Builder::new().prefix("native-model-").tempdir_in(lib.downloads_dir()) {
+        match lib.download_stage() {
             Ok(dir) => Some(dir),
-            Err(source) => {
-                let e = plinth_runtime::Error::Io { path: lib.downloads_dir(), source };
+            Err(e) => {
                 ev_err(&h, &task, "download", &errors::from_runtime(&e));
                 return;
             }
@@ -452,7 +451,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         let mut handles: Vec<(String, DownloadHandle)> = vec![];
         for (_, (path, size, sha)) in &to_fetch {
             let req = download_request(&plan.repo, &plan.revision, path, *size, sha.clone());
-            let started = match &stage { Some(dir) => dl.start_staged(req, dir.path()), None => dl.start(req) };
+            let started = match &stage { Some(dir) => dl.start_staged(req, dir), None => dl.start(req) };
             match started {
                 Ok(hd) => handles.push((path.clone(), hd)),
                 Err(e) => {
