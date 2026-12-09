@@ -78,7 +78,7 @@ async fn auto_load(app: &Arc<App>, h: &AppHandle) {
     let root = app.library_root().await;
     let revision = cur["revision"].as_str();
     let have = match revision {
-        Some(r) if super::native_hub::engine(&file).is_some() => super::native_hub::ready_path(&root, &repo, r, &file).is_some(),
+        Some(r) => library::find_pinned_model_path(&root, &repo, r, &file).is_some(),
         _ => library::find_model_path(&root, &repo, &file).is_some() || library::import_with_file(&root, &file).is_some(),
     };
     if !have {

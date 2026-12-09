@@ -3,16 +3,19 @@
 #[cfg(test)]
 mod tests;
 
-use std::{io::Read, path::{Path, PathBuf}};
+use std::{
+    fs, io::{self, Read}, path::{Path, PathBuf}, sync::atomic::Ordering,
+};
 
 use plinth_core::{
+    cas::{Cas, CopyPolicy, ImportOptions, Placement},
     hash::sha256_bytes,
     manifest::{ManifestFile, Role, Variant, VariantTag, MANIFEST_SCHEMA},
     msg::{Code, Coded},
 };
 use plinth_engines::{basalt::native_pack, qwen4, EngineId, HardwareFacts, SupportLevel};
 use plinth_hub::{probe::{is_commit, ProbeReport}, repo::RepoFile};
-use plinth_runtime::{download::DownloadOutcome, library::{native_hub_manifest, MANIFEST_FILE}, Library};
+use plinth_runtime::{digests, download::DownloadOutcome, library::{native_hub_manifest, MANIFEST_FILE}, Error, Library};
 use serde_json::{json, Value};
 
 use super::{errors::{self, UiErr}, qeng, state::{gb, App, TaskCtl}};
@@ -114,15 +117,13 @@ pub(super) fn ready_path(root: &Path, repo: &str, revision: &str, file: &str) ->
 }
 
 pub(super) fn publish(app: &App, lib: &Library, stage: &Path, repo: &str, revision: &str, file: &str, outcomes: Vec<DownloadOutcome>, facts: &HardwareFacts, ctl: &TaskCtl) -> Result<PathBuf, UiErr> {
-    use plinth_core::cas::{CopyPolicy, ImportOptions};
-    use plinth_runtime::{digests, Error};
     let id = engine(file).expect("native plan");
     let fail = |detail: String| UiErr::of(blocked(file, id, detail));
     let path = stage.join(file);
     let model = qeng::model_files(&path)?;
     if id == EngineId::Strata {
         let mut magic = [0; 8];
-        if std::fs::File::open(&path).and_then(|mut f| f.read_exact(&mut magic)).is_err() || !valid_strata_header(&magic) {
+        if fs::File::open(&path).and_then(|mut f| f.read_exact(&mut magic)).is_err() || !valid_strata_header(&magic) {
             return Err(fail("The file has no Strata v1 pack header.".into()));
         }
         if !model.facts.has_per_layer_token_embd {
@@ -143,33 +144,132 @@ pub(super) fn publish(app: &App, lib: &Library, stage: &Path, repo: &str, revisi
             ManifestFile { path, role, size: o.size, sha256: o.sha256.clone(), shared: role != Role::Weights }
         }).collect(),
     };
-    let io = |p: &Path, source| errors::from_runtime(&Error::Io { path: p.to_path_buf(), source });
-    let save = |e| errors::from_runtime(&Error::Core(e));
-    variant.save(&stage.join(MANIFEST_FILE)).map_err(save)?;
-    if ctl.cancelled.load(std::sync::atomic::Ordering::SeqCst) { return Err(errors::from_runtime(&Error::Cancelled)); }
+    commit_set(lib, stage, &dest, &variant, ctl).map_err(|e| errors::from_runtime(&e))?;
+    Ok(dest.join(file))
+}
+
+fn commit_set(lib: &Library, stage: &Path, dest: &Path, variant: &Variant, ctl: &TaskCtl) -> plinth_runtime::Result<()> {
+    variant.save(&stage.join(MANIFEST_FILE))?;
+    check_cancelled(ctl)?;
     let parent = dest.parent().expect("model has a library parent");
-    std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
     let _g = lib.lock_store();
-    if native_hub_manifest(&dest).is_some_and(|v| v == variant) { return Ok(dest.join(file)); }
-    let mut cas = lib.open_cas().map_err(|e| errors::from_runtime(&e))?;
+    check_cancelled(ctl)?;
+    let models = lib.models_dir();
+    let mut dir = models.clone();
+    ensure_directory(&dir)?;
+    for part in parent.strip_prefix(&models).expect("model directory under library").components() {
+        dir.push(part);
+        ensure_directory(&dir)?;
+    }
+
+    let repair = match fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        other => {
+            let directory = io_at(dest, other)?;
+            let receipt = dest.join(MANIFEST_FILE);
+            let owned = directory.is_dir() && !is_link(&directory)
+                && fs::symlink_metadata(&receipt).is_ok_and(|m| m.is_file() && !is_link(&m))
+                && Variant::load(&receipt).is_ok_and(|old| old == *variant);
+            if !owned {
+                return Err(Error::InvalidRequest(format!("{} contains a different model or has no matching native manifest", dest.display())));
+            }
+            true
+        }
+    };
+    let mut cas = lib.open_cas()?;
     let mut stamps = Vec::new();
     for f in &variant.files {
         let p = stage.join(&f.path);
         if !cas.has_blob(&f.sha256, f.size) {
-            cas.import(&p, &ImportOptions { copy: CopyPolicy::forbid(), expect_sha256: Some(f.sha256.clone()), manifest: None }).map_err(save)?;
+            cas.import(&p, &ImportOptions { copy: CopyPolicy::forbid(), expect_sha256: Some(f.sha256.clone()), manifest: None })?;
         }
         stamps.push(digests::stat(&p));
     }
-    variant.register(&mut cas).map_err(save)?;
-    if let Err(e) = std::fs::rename(stage, &dest) {
-        if native_hub_manifest(&dest).is_some_and(|v| v == variant) { return Ok(dest.join(file)); }
-        let _ = cas.remove_manifest(&variant.id);
-        return Err(io(&dest, e));
+    // Track the exact delta so a failed rename or repair cannot unregister an earlier set.
+    let added: std::collections::BTreeSet<_> = variant.files.iter().map(|f| f.sha256.as_str())
+        .filter(|sha| !cas.entry(sha).is_some_and(|e| e.manifests.contains(&variant.id))).collect();
+    check_cancelled(ctl)?;
+    if !added.is_empty() { cas.add_refs(&variant.id, added.iter().copied())?; }
+    let result = check_cancelled(ctl).and_then(|()| {
+        if repair { repair_set(&cas, dest, variant, ctl) } else { io_at(dest, fs::rename(stage, dest)) }
+    });
+    if let Err(e) = result {
+        if !added.is_empty() { cas.remove_refs(&variant.id, added)?; }
+        return Err(e);
     }
     for (f, stamp) in variant.files.iter().zip(stamps) {
         if let Some(stamp) = stamp {
             let _ = digests::record_at(lib.root(), &dest.join(&f.path), &f.sha256, digests::Origin::Download, stamp);
         }
     }
-    Ok(dest.join(file))
+    Ok(())
+}
+
+fn io_at<T>(path: &Path, result: io::Result<T>) -> plinth_runtime::Result<T> {
+    result.map_err(|source| Error::Io { path: path.to_path_buf(), source })
+}
+
+/// Returns true when this call created the directory.
+fn ensure_directory(path: &Path) -> plinth_runtime::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !is_link(&meta) => Ok(false),
+        Ok(_) => Err(Error::InvalidRequest(format!("{} is not a regular model directory", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => io_at(path, fs::create_dir(path)).map(|()| true),
+        Err(e) => io_at(path, Err(e)),
+    }
+}
+
+fn check_cancelled(ctl: &TaskCtl) -> plinth_runtime::Result<()> {
+    if ctl.cancelled.load(Ordering::SeqCst) { Err(Error::Cancelled) } else { Ok(()) }
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT, including junctions
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
+}
+
+fn repair_set(cas: &Cas, dest: &Path, variant: &Variant, ctl: &TaskCtl) -> plinth_runtime::Result<()> {
+    let mut links = Vec::new();
+    let mut dirs = Vec::new();
+    let result = (|| {
+        for f in &variant.files {
+            check_cancelled(ctl)?;
+            let path = Path::new(&f.path);
+            let mut parent = dest.to_path_buf();
+            for part in path.parent().expect("manifest paths are relative").components() {
+                parent.push(part);
+                if ensure_directory(&parent)? { dirs.push(parent.clone()); }
+            }
+            let dest_file = dest.join(path);
+            match fs::symlink_metadata(&dest_file) {
+                Ok(meta) if meta.is_file() && !is_link(&meta) && meta.len() == f.size => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(Error::InvalidRequest(format!("{} is not a regular model file of the expected size", dest_file.display()))),
+            }
+            match cas.materialize(&f.sha256, &dest_file, CopyPolicy::forbid()) {
+                Ok(linked) if linked.placement == Placement::Hardlinked => links.push(dest_file),
+                Ok(_) => {}
+                Err(plinth_core::Error::DestinationExists { .. }) if plinth_core::hash::sha256_file(&dest_file)? == (f.sha256.clone(), f.size) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        // Try every rollback step even if Windows holds one of the new entries open.
+        let mut rollback_error = None;
+        for path in links.iter().rev() {
+            if let Err(err) = io_at(path, fs::remove_file(path)) { rollback_error.get_or_insert(err); }
+        }
+        for path in dirs.iter().rev() {
+            if let Err(err) = io_at(path, fs::remove_dir(path)) { rollback_error.get_or_insert(err); }
+        }
+        return Err(rollback_error.unwrap_or(e));
+    }
+    Ok(())
 }

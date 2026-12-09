@@ -9,6 +9,7 @@ use super::*;
 use crate::real::{hubmap, library};
 
 const REV: &str = "df3612e336d400ab7b7b28ca6d2b6dc9778a5fc6";
+const OLD_REV: &str = "feb45d323a97520240d06cf65211e10315ae6b17";
 const PACK: &str = "quant A/twin.strata";
 const OTHER: &str = "quant B/twin.strata";
 const PROJECTOR: &str = "quant A/model-Vision.strata";
@@ -60,7 +61,8 @@ async fn server() -> String {
                 let path = request.split_whitespace().nth(1).unwrap_or("");
                 let mut status = "200 OK";
                 let mut range_header = String::new();
-                let data = if path.starts_with("/api/models/") && path.contains(&format!("/tree/{REV}?")) {
+                let historical = path.contains(OLD_REV);
+                let data = if path.starts_with("/api/models/") && path.contains("/tree/") && (path.contains(REV) || historical) {
                     let name = path.split('/').nth(4).unwrap_or("");
                     let tree: Vec<_> = if name == "basalt" {
                         vec![json!({"type":"file","path":format!("sub/{}",native_pack::FILE),"size":native_pack::SIZE_BYTES,"lfs":{"oid":native_pack::SHA256,"size":native_pack::SIZE_BYTES}})]
@@ -69,14 +71,18 @@ async fn server() -> String {
                             "gguf" => p.as_str() == GGUF || p.as_str() == "mmproj-F16.gguf",
                             "strata" => p.as_str() != GGUF && p.as_str() != "mmproj-F16.gguf",
                             _ => true,
-                        }).map(|(p, b)| json!({"type":"file","path":p,"size":b.len(),"lfs":{"oid":sha256_bytes(b),"size":b.len()}})).collect()
+                        }).map(|(p, b)| {
+                            let bytes = payload(p, b, historical);
+                            json!({"type":"file","path":p,"size":bytes.len(),"lfs":{"oid":sha256_bytes(&bytes),"size":bytes.len()}})
+                        }).collect()
                     };
                     serde_json::to_vec(&tree).unwrap()
                 } else if path.starts_with("/api/models/") && !path.contains("/tree/") {
-                    json!({"sha": REV}).to_string().into_bytes()
-                } else if let Some((_, file)) = path.split_once(&format!("/resolve/{REV}/")) {
+                    json!({"sha": if historical { OLD_REV } else { REV }}).to_string().into_bytes()
+                } else if let Some((_, file)) = path.split_once(&format!("/resolve/{}/", if historical { OLD_REV } else { REV }))
+                    .or_else(|| path.split_once("/resolve/main/")) {
                     let file = percent_encoding::percent_decode_str(file).decode_utf8_lossy();
-                    let bytes = files.get(file.as_ref()).expect("fixture requested an exact path");
+                    let bytes = payload(&file, files.get(file.as_ref()).expect("fixture requested an exact path"), historical);
                     if let Some(range) = request.lines().find_map(|l| l.strip_prefix("range: bytes=")) {
                         let (start, end) = range.trim().split_once('-').unwrap();
                         let start = start.parse::<usize>().unwrap();
@@ -84,7 +90,7 @@ async fn server() -> String {
                         status = "206 Partial Content";
                         range_header = format!("Content-Range: bytes {start}-{end}/{}\r\n", bytes.len());
                         bytes[start..=end].to_vec()
-                    } else { bytes.clone() }
+                    } else { bytes.into_owned() }
                 } else {
                     status = "404 Not Found";
                     Vec::new()
@@ -96,6 +102,15 @@ async fn server() -> String {
         }
     });
     url
+}
+
+fn payload<'a>(path: &str, bytes: &'a [u8], historical: bool) -> std::borrow::Cow<'a, [u8]> {
+    if path == GGUF && historical {
+        let mut old = bytes.to_vec();
+        *old.last_mut().unwrap() = 42;
+        return std::borrow::Cow::Owned(old);
+    }
+    std::borrow::Cow::Borrowed(bytes)
 }
 
 fn app(dir: &Path, url: &str) -> Arc<App> {
@@ -188,7 +203,93 @@ async fn staged_companions_publish_together_and_reopen_the_selected_native_model
     let model = qeng::model_files(&reopened).map_err(|e| e.english()).unwrap();
     assert!(model.facts.has_per_layer_token_embd);
     assert_eq!(model.companions.len(), 4);
-    std::fs::remove_file(qwen4::native_ple(&model)).unwrap();
+    let ple = qwen4::native_ple(&model);
+    std::fs::remove_file(&ple).unwrap();
     assert!(ready_path(t.path(), repo, REV, PACK).is_none());
     assert_eq!(library::list(t.path()).len(), 1);
+
+    let stage = tempfile::tempdir_in(lib.downloads_dir()).unwrap();
+    let pack = candidate(&report, &report.native_packs.iter().find(|p| p.file.path == PACK).unwrap().file).ok().unwrap();
+    let mut outcomes = Vec::new();
+    for r in pack.files {
+        let req = DownloadRequest { repo: repo.into(), revision: REV.into(), file: r.path.clone(), expected_size: Some(r.size), expected_sha256: r.sha256.clone() };
+        outcomes.push(dl.start_staged(req, stage.path()).unwrap().wait().await.unwrap());
+    }
+    let id = format!("{repo}@{REV}:{PACK}");
+    let other_id = format!("{repo}@{REV}:{OTHER}");
+    let ple_hash = &outcomes[1].sha256;
+    let receipt = model_dir(&lib, repo, REV, PACK).unwrap().join(MANIFEST_FILE);
+    let old_manifest = std::fs::read(&receipt).unwrap();
+    let old_weights = std::fs::read(&reopened).unwrap();
+    // Simulate an index missing one entry for this model, while another variant still references it.
+    let mut cas = lib.open_cas().unwrap();
+    assert!(cas.entry(ple_hash).unwrap().manifests.contains(&other_id));
+    cas.remove_refs(&id, [ple_hash.as_str()]).unwrap();
+    let refs = |lib: &Library| lib.open_cas().unwrap().index().blobs.iter()
+        .map(|(sha, e)| (sha.clone(), e.manifests.clone())).collect::<BTreeMap<_, _>>();
+    let before = refs(&lib);
+    assert!(before.values().any(|r| r.contains(&id)));
+    // A later companion obstructed by an unrelated directory causes a rollback after the PLE is linked.
+    let last = model.companions.last().unwrap();
+    let backup = last.with_extension("kept");
+    std::fs::rename(last, &backup).unwrap();
+    std::fs::create_dir(last).unwrap();
+    let failed = publish(&app, &lib, stage.path(), repo, REV, PACK, outcomes.clone(), &device(), &ctl).unwrap_err();
+    assert!(failed.english().contains("is not a regular model file"), "{}", failed.english());
+    assert!(!ple.exists(), "the newly linked companion was rolled back");
+    assert!(last.is_dir() && backup.is_file());
+    assert_eq!(std::fs::read(&receipt).unwrap(), old_manifest);
+    assert_eq!(std::fs::read(&reopened).unwrap(), old_weights);
+    assert_eq!(refs(&lib), before, "keep pre-existing references of both variants");
+
+    std::fs::remove_dir(last).unwrap();
+    std::fs::rename(&backup, last).unwrap();
+    let repaired = publish(&app, &lib, stage.path(), repo, REV, PACK, outcomes.clone(), &device(), &ctl).map_err(|e| e.english()).unwrap();
+    assert_eq!(ready_path(t.path(), repo, REV, PACK), Some(repaired.clone()));
+    assert_eq!(std::fs::read(&repaired).unwrap(), old_weights);
+    assert_eq!(std::fs::read(&receipt).unwrap(), old_manifest);
+    let after = refs(&lib);
+    assert!(after[ple_hash].contains(&id) && after[ple_hash].contains(&other_id));
+    assert_eq!(library::list(t.path()).len(), 2);
+}
+
+#[tokio::test]
+async fn historical_gguf_link_downloads_and_resolves_the_selected_commit() {
+    use crate::real::prepare::{download_request, gguf_selection};
+
+    let t = tempfile::tempdir().unwrap();
+    let url = server().await;
+    let app = app(t.path(), &url);
+    let repo = "test/mixed";
+    let link = format!("https://huggingface.co/{repo}/blob/{OLD_REV}/{GGUF}");
+    let cards = hubmap::search(&app, &link, "").await.unwrap();
+    let card = &cards[0];
+    let file = card["selected_file"].as_str().unwrap();
+    let row = card["files"].as_array().unwrap().iter().find(|r| r["name"] == file).unwrap();
+    assert_eq!(file, GGUF);
+    assert_eq!(row["revision"], OLD_REV);
+    let (old, _) = hubmap::probe_cached_revision(&app, repo, row["revision"].as_str().unwrap()).await.unwrap();
+    let (main, _) = hubmap::probe_cached(&app, repo).await.unwrap();
+    let (historic, pinned_revision) = gguf_selection(&old, file, true).unwrap();
+    let (ordinary, ordinary_revision) = gguf_selection(&main, file, false).unwrap();
+    assert!(gguf_selection(&old, "missing.gguf", true).is_err());
+    assert_ne!(historic.files[0].sha256, ordinary.files[0].sha256);
+    assert_eq!(pinned_revision, OLD_REV);
+    assert_eq!(ordinary_revision, "main");
+
+    let lib = Library::open(t.path()).unwrap();
+    let dl = Downloader::new(lib, DownloaderConfig { endpoints: vec![url], space_reserve_bytes: 0, ..Default::default() }, Arc::new(NullSink)).unwrap();
+    let mut paths = Vec::new();
+    for (variant, revision) in [(ordinary, ordinary_revision), (historic, pinned_revision)] {
+        let first = &variant.files[0];
+        let outcome = dl.download(download_request(repo, &revision, &first.path, first.size, first.sha256.clone())).await.unwrap();
+        paths.push(outcome.materialized);
+    }
+    let pinned = library::find_pinned_model_path(t.path(), repo, OLD_REV, file).unwrap();
+    assert_eq!(pinned, paths[1]);
+    assert_eq!(std::fs::read(&pinned).unwrap(), payload(file, &fixture_files()[file], true).as_ref());
+    assert_eq!(library::find_model_path(t.path(), repo, file), Some(paths[0].clone()));
+    assert!(library::find_pinned_model_path(t.path(), repo, REV, file).is_none());
+    assert_eq!(qeng::model_files(&pinned).map_err(|e| e.english()).unwrap().first(), pinned);
+    assert!(library::list(t.path()).iter().any(|row| row["revision"] == OLD_REV && row["files"][0]["name"] == file));
 }

@@ -57,8 +57,9 @@ export const actions = {
     try {
       // The model file of the entry, never its vision projector: a native pack is the only file, a GGUF folder may hold an mmproj.
       const w = l.files.find((f) => f.kind !== 'mmproj') || l.files[0];
-      if (l.revision && l.engine && w) {
-        await setCurrent({ repo: l.repo, file: w.name, engine: l.engine, revision: l.revision });
+      if (l.revision && w) {
+        const remembered = S.current?.repo === l.repo && S.current.file === w.name && S.current.revision === l.revision ? S.current.engine : null;
+        await setCurrent({ repo: l.repo, file: w.name, engine: l.engine || remembered || 'llama_cpp', revision: l.revision });
         go('workspace');
         return;
       }

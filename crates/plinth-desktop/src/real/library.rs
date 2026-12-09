@@ -120,7 +120,7 @@ pub fn list(root: &Path) -> Vec<Value> {
                 let size: u64 = weights.iter().map(|f| f.size).sum();
                 let import = owner == "local";
                 let added = std::fs::metadata(rev.path()).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
-                out.push(json!({
+                let mut row = json!({
                     "id": format!("{owner}/{repo_name}@{revision}"),
                     "repo": format!("{owner}/{repo_name}"),
                     "name": repo_name,
@@ -129,7 +129,9 @@ pub fn list(root: &Path) -> Vec<Value> {
                     "files": weights.iter().map(|f| json!({ "name": f.path, "size_gb": gb(f.size), "size_bytes": f.size, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.path), "kind": file_kind(&f.path) })).collect::<Vec<_>>(),
                     "size_gb": gb(size),
                     "added_ms": added,
-                }));
+                });
+                if plinth_hub::probe::is_commit(&revision) { row["revision"] = json!(revision); }
+                out.push(row);
             }
         }
     }
@@ -158,7 +160,10 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
     let (owner, name) = repo.split_once('/')?;
     let dir = root.join("models").join(owner).join(name);
     let mut best: Option<PathBuf> = None;
-    for rev in std::fs::read_dir(&dir).ok()?.flatten().filter(|e| e.path().is_dir()) {
+    let mut revisions: Vec<_> = std::fs::read_dir(&dir).ok()?.flatten().filter(|e| e.path().is_dir()).collect();
+    // A historical download can have the same relative name as the ordinary main selection.
+    revisions.sort_by_key(|rev| rev.file_name() != "main");
+    for rev in revisions {
         let rev_dir = rev.path();
         if let Some(commit) = native_hub_commit(&rev_dir) {
             if !file.is_empty() {
@@ -183,6 +188,27 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
         }
     }
     best
+}
+
+/// Look up a file from an explicit Hub selection inside its commit, by the exact relative path.
+pub(super) fn find_pinned_model_path(root: &Path, repo: &str, revision: &str, file: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    if pack_engine(file).is_some() {
+        return super::native_hub::ready_path(root, repo, revision, file);
+    }
+    let (owner, name) = repo.split_once('/')?;
+    let path = Path::new(file);
+    if !plinth_hub::probe::is_commit(revision)
+        || [owner, name].iter().any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(['/', '\\', ':']))
+        || file.contains(['\\', ':']) || !path.components().all(|c| matches!(c, Component::Normal(_)))
+        || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        || path.file_name().and_then(|base| base.to_str()).is_some_and(plinth_engines::vision::is_mmproj_file)
+    {
+        return None;
+    }
+    let model = root.join("models").join(owner).join(name).join(revision).join(path);
+    model.is_file().then_some(model)
 }
 
 fn same_volume(a: &Path, b: &Path) -> bool {

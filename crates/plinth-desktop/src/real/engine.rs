@@ -283,14 +283,8 @@ fn arg_after(args: &[String], flag: &str) -> Option<String> {
 }
 
 /// Start (or switch to) a model. The instance state is pushed to the UI as it changes.
-/// A start never begins a download or a conversion that needs confirmation: those go through the prepare plan.
-pub async fn start_instance(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>) -> Result<(), UiErr> {
-    start_instance_approved(app, handle, repo, file, engine, preset, profile, None, None).await
-}
-
-/// [`start_instance`] for a model that was approved by its identity (a Qwen4 engine's prepare plan): the model is found by name as
-/// always, and the files found must be the ones approved (`plan_input_changed` otherwise; `plan_inputs_unresolved` when the
-/// approval is not of content). `None` is a start nobody approved a plan for (the model list, the lifecycle).
+/// Start a model without any new download or conversion that needs confirmation. The optional
+/// approval holds the start to the content recorded by a specialist engine's prepare plan.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>) -> Result<(), UiErr> {
     let fail_with = |u: UiErr, offer: Option<FallbackOffer>| -> UiErr {
@@ -318,8 +312,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     // decides whether it runs (audit row 22). The plan and the engine list show the figure as a label.
     let root = app.library_root().await;
     // Files the user imported are used before anything else; a Hub repository name resolves to them when the file is there.
-    let (repo, path) = if let Some(revision) = revision.filter(|_| pack_engine.is_some()) {
-        (repo.to_string(), super::native_hub::ready_path(&root, repo, revision, file))
+    let (repo, path) = if let Some(revision) = revision {
+        (repo.to_string(), super::library::find_pinned_model_path(&root, repo, revision, file))
     } else { match find_model_path(&root, repo, file) {
         Some(p) => (repo.to_string(), Some(p)),
         None => match super::library::import_with_file(&root, file) {

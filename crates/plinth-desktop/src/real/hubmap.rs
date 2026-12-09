@@ -408,6 +408,7 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
     if let Some(link) = parse_link(q) {
         let (rep, _) = probe_cached_revision(app, &link.repo, &link.revision).await?;
         let mut card = card_from_probe(app, &root, &rep, &hw, &facts)?;
+        let explicit = link.file.is_some() || link.directory.is_some() || link.revision != "main";
         let files = card["files"].as_array().expect("model card files");
         let picked = if let Some(file) = link.file {
             let variant = rep.variants.iter().find(|v| v.files.iter().any(|f| f.path == file));
@@ -422,6 +423,12 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
         if let Some(picked) = picked {
             card["selected_file"] = card["files"][picked]["name"].clone();
             card["verdict"] = card["files"][picked]["verdict"].clone();
+        }
+        if explicit {
+            let files = card["files"].as_array_mut().expect("model card files");
+            for file in files.iter_mut().filter(|f| f["native_engine"].is_null()) {
+                file["revision"] = json!(rep.revision);
+            }
         }
         return Ok(vec![card]);
     }

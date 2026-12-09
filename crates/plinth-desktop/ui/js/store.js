@@ -91,7 +91,9 @@ export async function live(repo) {
 export const cardOf = (repo) => S.cards.get(repo);
 export const fileOf = (c, name) => c?.files.find((f) => f.name === name) || c?.files[c?.recommended ?? 0];
 
-export const librarySelection = (cur) => cur && S.library.find((l) => l.repo === cur.repo && (!cur.revision || l.revision === cur.revision) && l.files.some((f) => f.name === cur.file));
+export const librarySelection = (cur) => cur && S.library.find((l) => l.repo === cur.repo
+  && (cur.revision ? l.revision === cur.revision : !l.revision || l.engine)
+  && l.files.some((f) => f.name === cur.file));
 
 export function selectedCard(cur) {
   if (!cur) return null;
@@ -100,8 +102,10 @@ export function selectedCard(cur) {
   const matching = c?.files.find((f) => f.name === cur.file && f.revision === cur.revision);
   const row = librarySelection(cur);
   const verdict = { level: 'slow', level_label: 'unverified', engine: cur.engine };
-  const f = matching || { name: cur.file, quant: cur.engine, size_gb: row?.size_gb, native_engine: cur.engine, verdict };
-  return { repo: cur.repo, name: c?.name || row?.name || cur.repo.split('/').pop(), files: [f], recommended: 0, engines: [cur.engine] };
+  const native = /\.(basalt|strata)$/i.test(cur.file);
+  const f = matching || { name: cur.file, quant: native ? cur.engine : undefined, size_gb: row?.size_gb, native_engine: native ? cur.engine : undefined, verdict };
+  const card = matching && !native ? c : { engines: [cur.engine] };
+  return { ...card, repo: cur.repo, name: c?.name || row?.name || cur.repo.split('/').pop(), files: [f], recommended: 0 };
 }
 
 /** A prepare that is still going belongs to the old choice. Cancel it (partial files are kept) before a new one starts. */

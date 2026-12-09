@@ -1,7 +1,7 @@
 // Models: find any Hugging Face model, see in plain words whether this PC can run it, pick a file, import your own.
 import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, closeDlg, errorBlock, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, authorLabel, quantLabel } from '../util.js';
 import { flip } from '../motion.js';
-import { S, setCurrent, live, refresh } from '../store.js';
+import { S, librarySelection, setCurrent, live, refresh } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, modelSettingsBlock } from '../hub.js';
 import { packInLibrary, packLine, publishedPack } from '../nativepack.js';
 import { currentPlan } from './prepare.js';
@@ -281,8 +281,12 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   // the card class and the model family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp
   // is last). `verdict.engine` only names the engine the numbers came from. `engine` is what a caller that starts a named path asks
   // for (the native pack's entry asks for Basalt).
-  const remembered = S.current && S.current.repo === repo && S.current.file === f.name ? S.current.engine : null;
-  await setCurrent({ repo, file: f.name, engine: f.native_engine || engine || remembered || c.engine_default || f.verdict.engine || c.engines[0] || 'llama_cpp', ...(f.revision ? { revision: f.revision } : {}) });
+  const revision = f.revision;
+  const remembered = S.current?.repo === repo && S.current.file === f.name && S.current.revision === revision ? S.current.engine : null;
+  // The specialist prepare routes require local GGUF files before conversion.
+  const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: f.name, revision });
+  const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : remembered || c.engine_default || f.verdict.engine || c.engines[0]) || 'llama_cpp';
+  await setCurrent({ repo, file: f.name, engine: selectedEngine, ...(revision ? { revision } : {}) });
   toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant) }), 'success');
   if (then) go(then);
   return true;

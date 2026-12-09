@@ -18,9 +18,9 @@ use plinth_engines::{
     basalt::{self, BasaltAdapter},
     download::{Downloader, RuntimeDownloader},
     install,
-    polystrata::{self, PolyStrataAdapter},
-    strata::{self, StrataAdapter},
-    Backend, BuildRef, EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPlan, SupportLevel,
+    polystrata::PolyStrataAdapter,
+    strata::StrataAdapter,
+    EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPlan, SupportLevel,
 };
 use plinth_core::msg::{Code, Coded};
 use plinth_runtime::DownloaderConfig;
@@ -488,9 +488,9 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let confirmed_write = plan.json["confirm"]["write_bytes"].as_u64().unwrap_or(0);
     let write_cap = approved_write_cap(&plan.json);
     let _watch = spawn_watchdog(root.clone(), ctl.clone());
-    let revision = Some(plan.revision.as_str()).filter(|r| plinth_hub::probe::is_commit(r) && super::native_hub::engine(&plan.file_label).is_some());
+    let revision = plinth_hub::probe::is_commit(&plan.revision).then_some(plan.revision.as_str());
     let path = match revision {
-        Some(revision) => super::native_hub::ready_path(&root, &plan.repo, revision, &plan.file_label),
+        Some(revision) => super::library::find_pinned_model_path(&root, &plan.repo, revision, &plan.file_label),
         None => super::library::find_model_path(&root, &plan.repo, &plan.file_label),
     };
     let model_path = match path {

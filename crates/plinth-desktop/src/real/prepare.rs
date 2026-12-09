@@ -54,6 +54,19 @@ fn pick_variant<'a>(variants: &'a [Variant], file: &str, recommended: Option<&st
     recommended.and_then(|r| variants.iter().filter(ok).find(|v| v.id == r)).or_else(|| variants.iter().find(ok))
 }
 
+pub(super) fn gguf_selection<'a>(rep: &'a plinth_hub::ProbeReport, file: &str, pinned: bool) -> Result<(&'a Variant, String), String> {
+    if pinned {
+        if !plinth_hub::probe::is_commit(&rep.revision) {
+            return Err(errors::from_hub(&plinth_hub::HubError::Input(format!("Hugging Face did not resolve {} to a commit", rep.revision))));
+        }
+        let v = rep.variants.iter().find(|v| v.complete && v.files.iter().any(|f| f.path == file))
+            .ok_or_else(|| err(Code::FileNotFound, &[("file", json!(file))]))?;
+        return Ok((v, rep.revision.clone()));
+    }
+    let v = pick_variant(&rep.variants, file, rep.recommended_variant.as_deref()).ok_or_else(|| err(Code::PlanNoComplete, &[]))?;
+    Ok((v, "main".into()))
+}
+
 pub struct PlanReq {
     pub repo: String,
     pub file: Option<String>,
@@ -62,7 +75,7 @@ pub struct PlanReq {
     pub revision: Option<String>,
 }
 
-pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, String> {
+pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Value, String> {
     if let Some(e) = req.engine.as_deref().filter(|e| !e.is_empty() && *e != "llama_cpp" && qeng::engine_id(e).filter(|i| qeng::Q4.contains(i)).is_none()) {
         return Err(err(Code::PlanUnknownEngine, &[("engine", json!(e))]));
     }
@@ -101,17 +114,22 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, 
             native_hub::support(app, &root, &facts, file, id).map_err(|c| errors::coded_string(&c))?;
             return plan_native_hub(app, &root, &hw, &facts, &rep, file, pack).await;
         }
-        let v = pick_variant(&rep.variants, file, rep.recommended_variant.as_deref()).ok_or_else(|| err(Code::PlanNoComplete, &[]))?;
+        let pinned = req.revision.is_some();
+        let (v, revision) = gguf_selection(&rep, file, pinned)?;
         let verdict = card["files"].as_array().and_then(|a| a.iter().find(|f| f["variant_id"] == v.id.as_str())).map(|f| f["verdict"].clone()).unwrap_or(Value::Null);
         let files = v.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect::<Vec<_>>();
-        // A folder the user imported is always preferred over a Hub download of the same files.
-        if let Some(local) = super::library::matching_import(&root, &files) {
+        // Keep local reuse for ordinary selections. A pinned download uses the content store instead.
+        if let Some(local) = (!pinned).then(|| super::library::matching_import(&root, &files)).flatten() {
             let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None })).await?;
             j["preferred_local"] = json!(local);
             j["hub_repo"] = json!(req.repo);
             return Ok(j);
         }
-        (card["name"].as_str().unwrap_or("").to_string(), v.quant.clone().unwrap_or_else(|| v.id.clone()), files, verdict, "main".to_string(), card)
+        if pinned {
+            req.revision = Some(revision.clone());
+            req.file = Some(v.files[0].path.clone());
+        }
+        (card["name"].as_str().unwrap_or("").to_string(), v.quant.clone().unwrap_or_else(|| v.id.clone()), files, verdict, revision, card)
     };
     if verdict["level"] == "unsupported" {
         return Err(err(Code::PlanUnsupported, &[]));
@@ -120,7 +138,9 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, 
     // model family decide, and llama.cpp is the last entry). A choice already made for this model is passed in by the screen and
     // wins here.
     let asked = req.engine.as_deref().filter(|e| !e.is_empty()).map(str::to_string);
-    let engine = asked.or_else(|| card["engine_default"].as_str().map(str::to_string)).unwrap_or_else(|| "llama_cpp".to_string());
+    let engine = asked.or_else(|| {
+        if req.revision.is_some() { None } else { card["engine_default"].as_str().map(str::to_string) }
+    }).unwrap_or_else(|| "llama_cpp".to_string());
     if let Some(id) = qeng::engine_id(&engine).filter(|i| qeng::Q4.contains(i)) {
         let mut pj = plan_q4(app, h, &req, id, &hw, &root, name, quant, verdict).await?;
         // the same order the card and the Studio list, so the engine choice shows why it is first and which one is the fallback
@@ -139,7 +159,12 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, 
     let mut downloads = vec![];
     let (mut dl_bytes, mut reuse_bytes) = (0u64, 0u64);
     for (path, size, sha) in &files {
-        let here = std::fs::metadata(model_dir.join(path.replace('/', "\\"))).map(|m| m.len() == *size).unwrap_or(false);
+        let local_file = model_dir.join(path);
+        let here = if req.revision.is_some() {
+            sha.as_deref().is_some_and(|s| plinth_runtime::digests::recorded(&root, &local_file).as_deref() == Some(s))
+        } else {
+            std::fs::metadata(local_file).is_ok_and(|m| m.len() == *size)
+        };
         let stored = sha.as_deref().map(|h| cas.as_ref().map(|c| c.has_blob(h, *size)).unwrap_or(false)).unwrap_or(false);
         let reuse = req.repo.starts_with("local/") || here || stored;
         if reuse {
@@ -167,6 +192,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, req: PlanReq) -> Result<Value, 
     let first = files.first().map(|f| f.0.clone()).unwrap_or_default();
     let pj = json!({
         "id": id, "repo": req.repo, "name": name, "file": first, "quant": quant, "engine": "llama_cpp", "engine_name": "llama.cpp",
+        "revision": req.revision,
         "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(dl_bytes), "reuse_gb": gb(reuse_bytes),
         "disk_needed_gb": gb(needed), "free_gb": free.map(gb).unwrap_or(0.0), "ok": problems.is_empty(), "problems": problems,
         "needs_convert": false, "verdict": verdict, "confirm": big.json(),
@@ -425,7 +451,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         };
         let mut handles: Vec<(String, DownloadHandle)> = vec![];
         for (_, (path, size, sha)) in &to_fetch {
-            let req = DownloadRequest { repo: plan.repo.clone(), revision: plan.revision.clone(), file: path.clone(), expected_sha256: sha.clone(), expected_size: Some(*size) };
+            let req = download_request(&plan.repo, &plan.revision, path, *size, sha.clone());
             let started = match &stage { Some(dir) => dl.start_staged(req, dir.path()), None => dl.start(req) };
             match started {
                 Ok(hd) => handles.push((path.clone(), hd)),
@@ -527,7 +553,7 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         ev(&h, &task, "launch", "ready", json!({ "message": m(Code::PrepReadyAnytime), "finished": true }));
         return;
     }
-    if !local {
+    if plan.revision == "main" {
         super::hfupd::remember(&app, &plan.repo, &plan.files);
     }
     let reused: f64 = plan.json["reuse_gb"].as_f64().unwrap_or(0.0);
@@ -537,15 +563,22 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     // 4. launch
     if mode == "prepare_and_start" {
         ev(&h, &task, "launch", "running", json!({ "message": mp(Code::PrepStarting, &[("name", json!(name))]) }));
-        let file = model_path.as_deref().and_then(|p| path_rel(&lib, p, &plan)).unwrap_or_else(|| plan.file_label.clone());
-        match engine::start_instance(&app, &h, &plan.repo, &file, "llama_cpp", Value::Null, None).await {
+        let revision = plinth_hub::probe::is_commit(&plan.revision).then_some(plan.revision.as_str());
+        let file = match revision {
+            Some(_) => plan.file_label.clone(),
+            None => model_path.as_deref().and_then(|p| path_rel(&lib, p, &plan)).unwrap_or_else(|| plan.file_label.clone()),
+        };
+        match engine::start_instance_approved(&app, &h, &plan.repo, &file, "llama_cpp", Value::Null, None, None, revision).await {
             Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
             Err(u) => ev_err(&h, &task, "launch", &u),
         }
     } else {
         ev(&h, &task, "launch", "ready", json!({ "message": m(Code::PrepReadyAnytime), "finished": true }));
     }
-    let _ = find_model_path;
+}
+
+pub(super) fn download_request(repo: &str, revision: &str, file: &str, size: u64, sha256: Option<String>) -> DownloadRequest {
+    DownloadRequest { repo: repo.into(), revision: revision.into(), file: file.into(), expected_sha256: sha256, expected_size: Some(size) }
 }
 
 fn key_of(plan: &PlanRec, file: &str) -> String {
@@ -615,7 +648,7 @@ pub fn plan_read_event(e: &plinth_engines::adapter::ProgressEvent, shards: &[Pat
 async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
     let file = req.file.clone().unwrap_or_default();
     let model_path = match req.revision.as_deref() {
-        Some(revision) if native_hub::engine(&file).is_some() => native_hub::ready_path(root, &req.repo, revision, &file),
+        Some(revision) => super::library::find_pinned_model_path(root, &req.repo, revision, &file),
         _ => find_model_path(root, &req.repo, &file),
     };
     let Some(model_path) = model_path else {
@@ -668,7 +701,7 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
         problems.push(Coded::new(Code::PlanInputsUnresolved).with("model", name.clone()).to_json());
     }
     let model_gb = pj["model_gb"].as_f64().unwrap_or(0.0);
-    let file_name = if native_hub::engine(&file).is_some() { file } else { model_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
+    let file_name = if req.revision.is_some() || native_hub::engine(&file).is_some() { file } else { model_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
     let install_bytes = qp.big.download_bytes;
     let write_bytes = qp.big.write_bytes;
     // The state and the steps left decide whether the convert step does anything; the bytes are only the cap and the text. An older-rule
