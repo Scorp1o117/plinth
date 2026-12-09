@@ -135,24 +135,21 @@ pub fn extract_zip(archive: &Path, dest: &Path, map: &dyn Fn(&str) -> Option<Pat
     result
 }
 
-/// Uncompressed size of a gzip file from its trailer (the size modulo 4 GiB). `None` when the
-/// file is too short.
+/// Uncompressed size of a gzip file: every member decoded and counted. A gzip file may be many
+/// members laid end to end (the Strata engine packages are one member per 4 MiB block: 278 of them
+/// for 0.1.77, 496 for its CUDA12 sibling), and only the last member's trailer carries that
+/// member's own size (modulo 4 GiB), never the whole file's. `None` when the bytes are not a gzip,
+/// or a member of it is broken.
 fn gzip_isize(path: &Path) -> Option<u64> {
-    use std::io::{Seek, SeekFrom};
-    let mut f = File::open(path).ok()?;
-    if f.metadata().ok()?.len() < 18 {
-        return None;
-    }
-    f.seek(SeekFrom::End(-4)).ok()?;
-    let mut b = [0u8; 4];
-    f.read_exact(&mut b).ok()?;
-    Some(u32::from_le_bytes(b) as u64)
+    let f = File::open(path).ok()?;
+    let mut d = flate2::read::MultiGzDecoder::new(f);
+    std::io::copy(&mut d, &mut std::io::sink()).ok()
 }
 
-/// What an archive takes on the disk once it is unpacked, from its own bytes: the gzip trailer's
-/// ISIZE for a `.tar.gz` (the size modulo 4 GiB, so never less than the compressed size). `None`
-/// for anything else (a zip keeps no total of its files where it can be read for nothing): the
-/// caller then falls back to a guess of its own.
+/// What an archive takes on the disk once it is unpacked, from its own bytes: every gzip member
+/// decoded and counted for a `.tar.gz` (at least the compressed size, for the archives that are
+/// over 4 GiB). `None` for anything else (a zip keeps no total of its files where it can be read
+/// for nothing): the caller then falls back to a guess of its own.
 pub(crate) fn unpacked_size(archive: &Path) -> Option<u64> {
     let mut magic = [0u8; 2];
     File::open(archive).ok()?.read_exact(&mut magic).ok()?;
@@ -182,19 +179,24 @@ fn with_sources(e: &(dyn std::error::Error + 'static)) -> String {
 }
 
 /// Extracts a whole `.tar.gz` below `dest`. `budget` works as for [`extract_zip`]; the size to
-/// ask for comes from the gzip trailer (at least the compressed size, for archives of 4 GiB or more
-/// where the trailer wraps around). An entry is counted before it is written.
+/// ask for is the sum of every member, decoded from the archive itself (at least the compressed
+/// size, for archives of 4 GiB or more). An entry is counted before it is written.
+///
+/// Every gzip member is decoded, not only the first: the engine packages on the hub are cut into
+/// one member per 4 MiB block, and an entry's bytes run across the boundaries (issues #34, #49).
 pub fn extract_tar_gz(archive: &Path, dest: &Path, task: &str, sink: &dyn Progress, budget: Option<&Budget>) -> Result<u64> {
     let bad = |reason: String| Error::Archive { archive: archive.to_path_buf(), reason };
     let size = std::fs::metadata(archive).at(archive)?.len();
     let tally: Option<Tally> = match budget {
+        // every member counted, so a multi-member package asks for all of itself; `max(size)`
+        // still stands in for an archive the decoder cannot read, and for one over 4 GiB
         Some(b) => Some(b.begin(task, gzip_isize(archive).unwrap_or(0).max(size))?),
         None => None,
     };
     let result = (|| -> Result<u64> {
     let counter = Arc::new(AtomicU64::new(0));
     let file = Counting { inner: File::open(archive).at(archive)?, n: counter.clone() };
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(file));
     let mut tick = Ticker::new(task, size, sink);
     let mut written = 0u64;
     for entry in tar.entries().map_err(|e| bad(e.to_string()))? {
@@ -294,6 +296,35 @@ mod tests {
         b.into_inner().unwrap().finish().unwrap();
     }
 
+    /// A tar byte stream made of `files`, in memory.
+    fn tar_of(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, data) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, *name, data.as_slice()).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    /// A `.tar.gz` of several gzip members: the tar stream is cut at `cuts` and each piece is
+    /// compressed as its own member, appended to the same file (what the hub's engine packages are).
+    fn make_multi_member_tgz(path: &Path, tar: &[u8], cuts: &[usize]) {
+        let mut ends = cuts.to_vec();
+        ends.push(tar.len());
+        let mut f = File::create(path).unwrap();
+        let mut start = 0;
+        for end in ends {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(&tar[start..end]).unwrap();
+            f.write_all(&gz.finish().unwrap()).unwrap();
+            start = end;
+        }
+        f.flush().unwrap();
+    }
+
     #[test]
     fn tar_gz_extracts_files_and_refuses_links() {
         let t = tempfile::tempdir().unwrap();
@@ -360,8 +391,53 @@ mod tests {
         assert!(msg.starts_with("unpacking ") && msg.contains("failed: "), "the archive is still named: {msg}");
     }
 
+    /// Issues #34, #49: the engine packages on the hub are one gzip member per 4 MiB block (278 of
+    /// them for 0.1.77, 496 for its CUDA12 sibling), and an entry's bytes run across the member
+    /// boundaries. A decoder that stops at the end of the first member ends inside a file, and that
+    /// file cannot be unpacked; every member must be decoded.
     #[test]
-    fn what_an_archive_unpacks_to_is_read_from_its_gzip_trailer() {
+    fn a_tar_gz_of_many_gzip_members_unpacks_whole() {
+        let t = tempfile::tempdir().unwrap();
+        let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let files: Vec<(&str, Vec<u8>)> = vec![
+            ("BUILD.json", br#"{"engine":"strata","release":"0.1.77"}"#.to_vec()),
+            ("cuda/cublas64_13.dll", big),
+            ("licenses/a.txt", b"licence".to_vec()),
+        ];
+        let tar = tar_of(&files);
+
+        // where the big entry's data starts in the tar stream, so a boundary can be put inside it
+        let mut data_at = 0usize;
+        let mut a = tar::Archive::new(tar.as_slice());
+        for e in a.entries().unwrap() {
+            let e = e.unwrap();
+            if e.path().unwrap().to_string_lossy().ends_with("cublas64_13.dll") {
+                data_at = e.raw_file_position() as usize;
+            }
+        }
+        assert!(data_at > 0, "the entry holding the data was found");
+        // two boundaries inside the big file's data: the first member holds all of `BUILD.json` and
+        // the beginning of `cublas64_13.dll`, so that is the entry whose bytes cross a member
+        let cuts = [data_at + 100_000, data_at + 200_000];
+        assert!(cuts[0] < cuts[1] && cuts[1] < tar.len(), "the cut points are inside the stream");
+        let tgz = t.path().join("engine.tar.gz");
+        make_multi_member_tgz(&tgz, &tar, &cuts);
+
+        let out = t.path().join("out");
+        let n = extract_tar_gz(&tgz, &out, "t", &NoProgress, None).unwrap();
+        assert_eq!(n, files.iter().map(|(_, b)| b.len() as u64).sum::<u64>(), "every byte of every file is counted");
+        for (name, bytes) in &files {
+            assert_eq!(&std::fs::read(out.join(name)).unwrap(), bytes, "{name} is unpacked whole");
+        }
+
+        // sized from every member: the whole tar stream, more than the first member's share
+        let size = unpacked_size(&tgz).expect("a gzip is sized");
+        assert_eq!(size, tar.len() as u64, "the sum of the members is the tar stream");
+        assert!(size > cuts[0] as u64, "{size} is more than the first member's {} bytes", cuts[0]);
+    }
+
+    #[test]
+    fn what_an_archive_unpacks_to_is_read_from_its_gzip_members() {
         let t = tempfile::tempdir().unwrap();
         let tgz = t.path().join("a.tar.gz");
         make_tgz(&tgz, |b| {
@@ -372,9 +448,9 @@ mod tests {
             b.append_data(&mut h, "big.bin", &[3u8; 4096][..]).unwrap();
         });
         let packed = std::fs::metadata(&tgz).unwrap().len();
-        let n = unpacked_size(&tgz).expect("a gzip trailer carries the size");
+        let n = unpacked_size(&tgz).expect("a gzip is counted from its members");
         assert!(n >= packed && n >= 4096, "{n} for a {packed} byte archive holding 4096 bytes");
-        // a zip has no trailer of that kind: the caller guesses
+        // a zip has no size of that kind: the caller guesses
         let zip = t.path().join("a.zip");
         make_zip(&zip, &[("a.bin", &[1u8; 10])]);
         assert_eq!(unpacked_size(&zip), None);
