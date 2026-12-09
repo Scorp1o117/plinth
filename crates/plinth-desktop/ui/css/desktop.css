@@ -66,12 +66,13 @@ button.link:active { transform: scale(var(--motion-press-scale)); transition-dur
 .foot-row { display: flex; gap: var(--space-8); align-items: center; flex-wrap: wrap; }
 /* ---- dialogs: bounded by the window, the body scrolls, the buttons stay at the bottom edge ----
    A dialog is only as tall as the viewport it is centred in, and the viewport is the window's size in CSS pixels, which a
-   display scaling factor shrinks the desktop around but not the dialog's text: the window is 1280x800 and at least
-   1024x700 CSS pixels, so on a 1920x1080 screen at 200% (a 960x540 desktop) the window no longer fits and a dialog
-   taller than what is left is centred outside it. mockup.css gives a dialog a width and no height, so a confirm that
-   carries sizes, a path and two warnings (issue #23, "continue download" on the v0.1.0 preview) grows past the window
-   and the browser's own overflow puts the title and the footer buttons outside it. Bound the height here and keep the
-   footer at the bottom edge. */
+   display scaling factor shrinks the desktop around but not the dialog's text: a window taller than the work area (a
+   1280x800 one on a 1920x1080 screen at 200%, a 960x540 desktop, was) leaves a dialog taller than what is left of the
+   screen, and it is centred outside it. The window now comes from the work area at every scaling (issue #27,
+   src/window_fit.rs), but a dialog must never rely on the window being big enough: mockup.css gives a dialog a width and
+   no height, so a confirm that carries sizes, a path and two warnings (issue #23, "continue download" on the v0.1.0
+   preview) grows past the window and the browser's own overflow puts the title and the footer buttons outside it. Bound
+   the height here and keep the footer at the bottom edge. */
 dialog { max-height: calc(100vh - var(--space-34)); overflow: auto; overscroll-behavior: contain; }
 dialog.wide { width: min(720px, calc(100vw - var(--space-34))); }
 /* the dialog's own bottom padding moves onto the footer, so the buttons sit exactly where they sat and can stick to the
