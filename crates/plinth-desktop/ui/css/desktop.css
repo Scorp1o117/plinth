@@ -361,6 +361,14 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .bench-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
 /* ---- parameters tab: the save bar is a bar of its own, opaque, and sticks to the bottom of the scroll area without covering text ---- */
+/* the context length has two controls (issue #53, screens/tuning.js): the field to type an exact number into, above the
+   slider that drags it. The field is a normal .input with room for seven digits and the unit beside it; the slider keeps
+   the full width of the parameter, so the pair reads top-down at every window size and at 150% and 200% scaling. */
+.ctx-set { display: grid; gap: var(--space-8); min-width: 0; }
+.ctx-set .input-row { align-items: center; }
+.ctx-set .ctx-num { flex: 0 1 13ch; width: 13ch; min-width: 0; font-variant-numeric: tabular-nums; }
+.ctx-set .ctx-unit { color: var(--color-secondary); }
+.ctx-set input[type=range] { width: 100%; min-width: 0; margin: 0; }
 .save-bar { z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); flex-wrap: wrap; padding: var(--space-12) var(--space-16); background: var(--color-paper); border-top: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-panel); }
 .save-bar .chips { margin-left: auto; }.est-raw { margin-top: var(--space-4); }
 .est-raw summary { cursor: pointer; width: fit-content; }

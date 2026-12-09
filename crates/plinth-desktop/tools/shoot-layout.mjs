@@ -79,6 +79,25 @@ try {
   await page.keyboard.press('Escape');
   // each tab of each view: workspace (概览, 参数), models (已下载), chat, monitor (实时, 日志); the history tab is shot on the real backend
   for (const [n, name] of [['workspace', 'workspace'], ['workspace/tuning', 'workspace-tuning'], ['chat', 'chat'], ['models/downloaded', 'models-downloaded'], ['monitor', 'monitor-live'], ['monitor/logs', 'monitor-logs']]) { await go(n); uneven += await audit(name); await shotT(name); }
+  // the context length's typed field above its slider (issue #53) at the CSS viewport each display scaling leaves: 1280x800
+  // at 100%, 853x533 at 150% and the app's own 720x400 floor at 200% (a 1440x800 desktop). The pair is shot on its own, in
+  // both themes, so the field and the slider are readable at the sizes the row audit would otherwise bury in a full page.
+  const bounds = await page.evaluate(() => {
+    const field = document.getElementById('ctx-num'), range = document.getElementById('p-ctx');
+    return field && range ? { field: [field.min, field.max, field.step], slider: [range.min, range.max, range.step], value: [field.value, range.value] } : null;
+  });
+  console.log(`CTX bounds: ${JSON.stringify(bounds)}`);
+  for (const [w, h, name] of [[1280, 800, 'ctx-field-100'], [853, 533, 'ctx-field-150'], [720, 400, 'ctx-field-200']]) {
+    await page.setViewportSize({ width: w, height: h }); await page.waitForTimeout(400);
+    await go('workspace/tuning'); uneven += await audit(name);
+    if (auditOnly) continue;
+    const pair = page.locator('[data-view=tuning] .param[data-k=ctx]');
+    // the top of the scroll area, not just "visible": the save bar is sticky over the bottom of it
+    await pair.evaluate((e) => { e.scrollIntoView({ block: 'start' }); const m = document.getElementById('main'); m.scrollTop = Math.max(0, m.scrollTop - 8); });
+    for (const t of ['light', 'dark']) { await theme(t); await page.waitForTimeout(250); await pair.screenshot({ path: `${out}/${name}-${t}.png` }); }
+    await theme('light');
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
   // the history tab needs the real backend: shoot-monitor-layout.mjs
   await go('settings'); uneven += await audit('settings'); await shotT('settings');
   await go('help/feedback'); uneven += await audit('help-feedback'); await shotT('help-feedback');
