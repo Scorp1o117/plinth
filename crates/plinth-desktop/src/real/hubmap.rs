@@ -266,7 +266,8 @@ pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport
     } }
     for candidate in &rep.native_packs {
         let file = &candidate.file;
-        let id = native_hub::engine(&file.path).expect("native pack from Hub layout");
+        // A tree entry whose name is not a native pack is skipped: a malformed card must not panic the UI.
+        let Some(id) = native_hub::engine(&file.path) else { continue };
         let pack = native_hub::candidate(rep, file).and_then(|pack| {
             native_hub::support(app, root, facts, &file.path, id)?;
             Ok(pack)
@@ -275,7 +276,7 @@ pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport
         files.push(json!({
             "name": file.path, "native_engine": id.as_str(), "variant_id": file.path, "revision": rep.revision,
             "quant": id.label(), "size_gb": gb(size), "split": 1, "recommended": false,
-            "verdict": native_hub::verdict(file, &pack),
+            "verdict": native_hub::verdict(id, file, &pack),
         }));
         sizes.push(size);
     }
@@ -369,7 +370,10 @@ pub async fn probe_cached_revision(app: &Arc<App>, repo: &str, revision: &str) -
     let client = app.hub_client()?;
     let hw = hub_hardware(&*app.hardware().await);
     let started = Instant::now();
-    let rep = plinth_hub::probe::probe_pinned(&client, repo, revision, &ProbeOptions::new(hw)).await.map_err(|e| errors::from_hub(&e))?;
+    let mut opts = ProbeOptions::new(hw);
+    // The engine side owns the PLE table names; the hub only matches them to keep a companion table out of the model list.
+    opts.ple_files = plinth_engines::qwen4::native_ple_files();
+    let rep = plinth_hub::probe::probe_pinned(&client, repo, revision, &opts).await.map_err(|e| errors::from_hub(&e))?;
     let ms = started.elapsed().as_millis() as u64;
     let rep = Arc::new(rep);
     let mut cache = app.probes.lock().unwrap();
@@ -562,7 +566,7 @@ pub async fn compat(app: &Arc<App>, repo: &str, file: Option<&str>) -> Result<Va
 /// Refresh the catalog snapshot from the Hub (top 30 by trending and downloads; takes a few minutes on a slow link).
 pub async fn refresh_catalog(app: &Arc<App>) -> Result<(String, usize), String> {
     let client = app.hub_client()?;
-    let opts = plinth_hub::catalog::CatalogOptions { top: 30, max_bytes: plinth_hub::catalog::DEFAULT_MAX_BYTES, concurrency: 8, kv: plinth_hub::KvType::F16, depth: plinth_hub::probe::ReadDepth::Quick };
+    let opts = plinth_hub::catalog::CatalogOptions { top: 30, max_bytes: plinth_hub::catalog::DEFAULT_MAX_BYTES, concurrency: 8, kv: plinth_hub::KvType::F16, depth: plinth_hub::probe::ReadDepth::Quick, ple_files: plinth_engines::qwen4::native_ple_files() };
     let cat = tokio::time::timeout(Duration::from_secs(420), plinth_hub::catalog::generate(&client, &opts))
         .await
         .map_err(|_| errors::coded_string(&Coded::new(Code::CatalogTimeout)))?
