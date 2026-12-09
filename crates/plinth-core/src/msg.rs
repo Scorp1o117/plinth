@@ -229,6 +229,7 @@ codes! {
     ImportHashing = "import_hashing" ["file"] Text;
     ImportNoHardlink = "import_no_hardlink" ["reason"] Text;
     ImportDone = "import_done" ["count"] Text;
+    ImportTooBig = "import_too_big" ["path", "files"] Text;
     HwHeadlineGpu = "hw_headline_gpu" ["name", "ram", "class"] Text;
     HwHeadlineRam = "hw_headline_ram" ["ram", "class"] Text;
     HwHeadlineClass = "hw_headline_class" ["class"] Text;

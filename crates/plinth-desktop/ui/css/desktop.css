@@ -379,3 +379,11 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .upd-notes .t-meta { max-width: 100%; white-space: pre-line; overflow-wrap: anywhere; }
 .upd-notes > .btn .icon { transition: transform var(--t-fast); }
 .upd-notes > .btn[aria-expanded="true"] .icon { transform: rotate(180deg); }
+/* import candidates: one row per model a folder holds, each with a tick (issue #39) */
+.imp-cands { display: grid; gap: var(--space-2); }
+.imp-cands > li { padding: var(--space-4) var(--space-8); border-radius: var(--radius-tile); transition: background-color var(--t-fast); animation: view-in var(--motion-short) var(--motion-ease-enter); }
+.imp-cands > li:hover { background: var(--color-hover); }
+.imp-cands .check { width: 100%; }
+.imp-cands .check > .grow { display: grid; gap: var(--space-2); min-width: 0; }
+.imp-cands .t-item { overflow-wrap: anywhere; }
+.imp-cands .t-meta { font-variant-numeric: tabular-nums; }

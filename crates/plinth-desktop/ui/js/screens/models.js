@@ -1,5 +1,5 @@
 // Models: find any Hugging Face model, see in plain words whether this PC can run it, pick a file, import your own.
-import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, closeDlg, errorBlock, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, authorLabel, quantLabel } from '../util.js';
+import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, closeDlg, errorBlock, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, authorLabel, quantLabel, candidateRows, setCandidateTicks } from '../util.js';
 import { flip } from '../motion.js';
 import { S, librarySelection, setCurrent, live, refresh } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, modelSettingsBlock } from '../hub.js';
@@ -152,13 +152,22 @@ function mtpChip(c, f) {
 }
 function importHtml() {
   const i = M.imp;
+  const sel = i?.selected || [];
+  const total = i?.candidates?.length || 0;
+  const all = total > 0 && sel.length === total;
   return `<section class="card" aria-labelledby="h-imp">
     <header><h2 class="t-card" id="h-imp">${t('common.i_already_have_model_files')}</h2>${ico('folder')}</header>
     <p class="t-meta">${t('models.choose_the_folder_that_holds')}${hint('hardlink', t('common.what_is_a_hard_link'))}</p>
     <div class="input-row"><input class="input mono" id="imp-path" placeholder="${ta('common.d_models_some_model')}" value="${esc(i?.path || '')}" aria-label="${ta('models.model_folder_path')}" autocomplete="off"><button class="btn btn-outline" data-action="imp-pick">${ico('folder', true)}${t('models.choose_folder')}</button><button class="btn btn-primary" data-action="imp-scan">${ico('search', true)}${t('common.check')}</button></div>
     ${i?.error ? errorBlock({ what: t('common.this_folder_cant_be_used'), why: i.error, next: [{ label: t('models.choose_again'), action: 'imp-pick' }] }) : ''}
-    ${i?.files ? `<div class="imp-res"><p class="t-item">${t('models.found_other_in_total', { files: i.files.length, total_gb: fmtGb(i.total_gb) })}${i.guess_repo ? th('models.looks_like', { guess_repo: i.guess_repo }) : ''}</p><ul class="items">${i.files.slice(0, 4).map((f) => `<li>${ico('link', true)}<span class="grow"><span class="t-item mono">${esc(f.name)}</span></span><span class="t-meta">${fmtGb(f.size_gb)}</span></li>`).join('')}</ul><p class="t-meta">${esc(msgText(i.note))}</p>
-      ${importBar(S.importing)}<div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-primary sm" data-action="imp-add" ${S.importing ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
+    ${total ? `<div class="imp-res">
+      <div class="acts-row"><p class="t-item">${total === 1 ? t('models.one_model_in_this_folder') : th('models.models_in_this_folder', { n: raw(total) })}${i.guess_repo ? th('models.looks_like', { guess_repo: i.guess_repo }) : ''}</p>
+        ${total > 1 ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
+      <ul class="items imp-cands">${candidateRows(i.candidates, sel)}</ul>
+      ${i.depth_limited ? `<p class="t-meta">${ico('info', true)} ${t('models.scan_depth_limited')}</p>` : ''}
+      <p class="t-meta">${esc(msgText(i.note))}</p>
+      ${importBar(S.importing)}
+      <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !sel.length ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
   </section>`;
 }
 
@@ -324,6 +333,17 @@ export const actions = {
   async 'model-use'(b) { if (!(await useModel(b.dataset.repo, null))) bad(b, t('models.this_model_cant_be_used')); },
   async 'imp-pick'() { const p = await api.pickFolder(); if (p) { $('#imp-path') && ($('#imp-path').value = p); M.imp = { path: p }; await scan(); } },
   async 'imp-scan'() { M.imp = { path: $('#imp-path').value.trim() }; await scan(); },
+  // Select all / none: the boxes already on screen tick or untick in place (no redraw), so the check animates.
+  'imp-toggle'(b) {
+    if (!M.imp?.candidates) return;
+    const all = M.imp.candidates.map((c) => c.id);
+    M.imp.selected = b.dataset.mode === 'all' ? all : [];
+    setCandidateTicks(el(), M.imp.selected);
+    const none = !M.imp.selected.length;
+    b.dataset.mode = none ? 'all' : 'none';
+    b.innerHTML = `${ico(none ? 'plus' : 'check', true)}${none ? t('models.select_all') : t('models.select_none')}`;
+    el().querySelector('[data-action="imp-add"]')?.setAttribute('aria-disabled', String(none));
+  },
   async 'mtp-check'(b) {
     try {
       const r = await api.mtpCheck(b.dataset.path);
@@ -365,22 +385,35 @@ export const actions = {
   async 'imp-add'() {
     if (S.importing) return;
     S.importing = { pct: 0, message: null }; draw();
-    try { M.imp = { ...(await api.importFolder(M.imp.path, true)), path: M.imp.path }; await import('../store.js').then((m) => m.refresh(['library'])); toast(t('models.added_to_the_model_library')); }
-    catch (e) { M.imp = { path: M.imp.path, error: e.message }; }
+    try { M.imp = { ...(await api.importFolder(M.imp.path, true, M.imp.selected || [])), path: M.imp.path, selected: M.imp.selected || [] }; await import('../store.js').then((m) => m.refresh(['library'])); toast(t('models.added_to_the_model_library')); }
+    catch (e) { M.imp = { ...M.imp, error: e.message }; }
     finally { S.importing = null; draw(); }
   },
   async 'imp-use'() {
-    const l = S.library.find((x) => x.path === M.imp.path);
     let c = null;
-    for (const repo of [M.imp.local_repo, l?.repo, M.imp.guess_repo]) { if (repo && (c = await live(repo).catch(() => null))) break; }
+    for (const repo of [M.imp.repo, M.imp.local_repo, M.imp.guess_repo]) { if (repo && (c = await live(repo).catch(() => null))) break; }
     if (c) { const f = c.files[c.recommended]; await setCurrent({ repo: c.repo, file: f.name, engine: c.engine_default || f.verdict.engine || 'llama_cpp' }); go('prepare'); }
     else { toast(t('models.this_model_wasnt_found_search'), 'info'); }
   },
 };
+
+/** The ticks of the import preview: the screen keeps which candidates will be imported (issue #39). */
+export function onChange(e) {
+  const box = e.target;
+  if (!box?.dataset?.imp || !M.imp?.candidates) return;
+  const has = M.imp.selected.includes(box.dataset.imp);
+  if (box.checked && !has) M.imp.selected.push(box.dataset.imp);
+  if (!box.checked && has) M.imp.selected = M.imp.selected.filter((x) => x !== box.dataset.imp);
+  const all = M.imp.selected.length === M.imp.candidates.length;
+  const toggle = el().querySelector('[data-action="imp-toggle"]');
+  if (toggle) { toggle.dataset.mode = all ? 'none' : 'all'; toggle.innerHTML = `${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}`; }
+  el().querySelector('[data-action="imp-add"]')?.setAttribute('aria-disabled', String(!M.imp.selected.length));
+}
+
 async function scan() {
   const p = M.imp.path;
   if (!p) { M.imp = { path: '', error: t('models.enter_a_folder_path_first') }; return draw(); }
-  try { M.imp = { ...(await api.importFolder(p, false)), path: p }; } catch (e) { M.imp = { path: p, error: e.message }; bad($('#h-imp')?.closest('section')); }
+  try { const r = await api.importFolder(p, false); M.imp = { ...r, path: p, selected: (r.candidates || []).map((c) => c.id) }; } catch (e) { M.imp = { path: p, error: e.message }; bad($('#h-imp')?.closest('section')); }
   draw();
 }
 export function onKey(e) { if (e.key === 'Enter' && e.target.id === 'q') actions['models-search'](); if (e.key === 'Enter' && e.target.id === 'imp-path') actions['imp-scan'](); }

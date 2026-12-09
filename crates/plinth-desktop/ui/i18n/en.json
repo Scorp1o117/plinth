@@ -1992,5 +1992,16 @@
   "models.mtp_working": "Working…",
   "models.mtp_done": "The MTP weights are updated and verified.",
   "models.mtp_failed": "The MTP upgrade failed: {why}",
-  "models.mtp_update": "MTP update"
+  "models.mtp_update": "MTP update",
+  "msg.import_too_big": "This folder holds more than {files} files, which is not one model folder. Choose the model's own folder.",
+  "models.kind_gguf": "GGUF",
+  "models.kind_safetensors": "Safetensors",
+  "models.kind_strata": "Strata pack",
+  "models.kind_basalt": "Basalt pack",
+  "models.models_in_this_folder": "{n, plural, one {# model} other {# models}} in this folder. Tick the ones to import",
+  "models.one_model_in_this_folder": "One model in this folder",
+  "models.select_all": "Select all",
+  "models.select_none": "Select none",
+  "models.candidate_meta": "{files} files · {size} · {kind}",
+  "models.scan_depth_limited": "The folder is nested deeper than the scan looks, so some folders were not checked"
 }

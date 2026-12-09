@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use plinth_runtime::library::{folder_files, import_sidecar, native_hub_commit, native_hub_manifest, FolderFile};
+use plinth_runtime::library::{folder_files, import_sidecar, is_projector_file, native_hub_commit, native_hub_manifest, shard_of, FolderFile};
 
 use crate::adapter::{EngineAdapter, NoProgress};
 use crate::error::Error;
@@ -152,15 +152,6 @@ pub trait Management: Send + Sync {
 // ---------------------------------------------------------------------------------------------
 // the library on disk
 
-/// `name-00002-of-00005.gguf` -> (index, count, "name")
-fn shard_of(file_name: &str) -> Option<(u32, u32, &str)> {
-    let stem = file_name.strip_suffix(".gguf").or_else(|| file_name.strip_suffix(".GGUF"))?;
-    let (rest, count) = stem.rsplit_once("-of-")?;
-    let (base, idx) = rest.rsplit_once('-')?;
-    (idx.len() == 5 && count.len() == 5).then_some(())?;
-    Some((idx.parse().ok()?, count.parse().ok()?, base))
-}
-
 /// The path below `<library>/models` an id is, joined with `/`: the separator the ids and the API use.
 fn join_id(folder: &str, path: &str) -> String {
     if folder.is_empty() {
@@ -215,7 +206,7 @@ fn collect(root: &Path, out: &mut Vec<LibraryModel>) {
         for file in here.iter().copied() {
             let name = file.path.as_str();
             let lower = name.to_ascii_lowercase();
-            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || lower.contains("mmproj") {
+            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || is_projector_file(&lower) {
                 continue;
             }
             let (shards, size) = match shard_of(name) {

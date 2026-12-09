@@ -1992,5 +1992,16 @@
   "models.mtp_working": "正在处理……",
   "models.mtp_done": "MTP 权重已更新并通过校验。",
   "models.mtp_failed": "MTP 升级失败：{why}",
-  "models.mtp_update": "MTP 更新"
+  "models.mtp_update": "MTP 更新",
+  "msg.import_too_big": "这个文件夹里的文件超过 {files} 个，不像是一个模型的文件夹，请选择模型自己的文件夹",
+  "models.kind_gguf": "GGUF",
+  "models.kind_safetensors": "Safetensors",
+  "models.kind_strata": "Strata 包",
+  "models.kind_basalt": "Basalt 包",
+  "models.models_in_this_folder": "这个文件夹里有 {n} 个模型，勾选要导入的",
+  "models.one_model_in_this_folder": "这个文件夹里有一个模型",
+  "models.select_all": "全选",
+  "models.select_none": "全不选",
+  "models.candidate_meta": "{files} 个文件 · {size} · {kind}",
+  "models.scan_depth_limited": "文件夹的层级比扫描能看的更深，下面还有一些文件夹没有查看"
 }
