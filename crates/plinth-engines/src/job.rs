@@ -516,11 +516,13 @@ mod imp {
     use super::SpawnError;
     /// The process group this job tracks. On Unix a `JobObject` is a process group: the engine (and, for a
     /// conversion, the step program) is started in its own group, `terminate` sends the group SIGKILL, and
-    /// `active_processes` counts the group's members through `/proc`. Memory limits are not applied: there is
-    /// no per-process-group equivalent that is cheap and portable, so a limited job records the failure in
-    /// `limit_failure` and the conversion fails loudly (P0) instead of running unlimited behind the caller's
-    /// back. `PR_SET_PDEATHSIG` on the child would tie it to Plinth's death; that, and `setrlimit` ceilings,
-    /// are P1.
+    /// `active_processes` counts the group's members through `/proc`. A limited job puts `RLIMIT_AS` (the
+    /// private-memory ceiling) and `RLIMIT_RSS` (ignored by Linux, kept for the contract) on the child in
+    /// `pre_exec`, before it runs a single instruction; `limit_working_sets` then has nothing per-process
+    /// to re-apply (the limit is inherited, and `unlimited_members` is empty), and a failure to set one is
+    /// recorded and refuses the start. There is no working-set ceiling on Unix (the kernel does not have
+    /// one); the free-RAM stop in the conversion loop covers the PC-level guard. `PR_SET_PDEATHSIG` on the
+    /// child (tie it to Plinth's death) is P1.
     pub struct JobObject {
         /// The process-group leader's pid (the direct child), when one was spawned through this job.
         leader: Mutex<Option<u32>>,
@@ -534,8 +536,7 @@ mod imp {
     }
     impl JobObject {
         fn blank(limits: Option<super::MemoryLimits>) -> Self {
-            let failure = limits.map(|_| "memory limits are not implemented on this platform yet (the Windows Job Object has no Unix equivalent in P0); the conversion was not started".to_string());
-            Self { leader: Mutex::new(None), limits, failure: Arc::new(Mutex::new(failure)), fail_assign: None, query_failure_until: None, terminate_failure_until: None }
+            Self { leader: Mutex::new(None), limits, failure: Arc::new(Mutex::new(None)), fail_assign: None, query_failure_until: None, terminate_failure_until: None }
         }
         pub fn new() -> std::io::Result<Self> {
             Ok(Self::blank(None))
@@ -552,6 +553,8 @@ mod imp {
             0
         }
         pub fn limit_working_sets(&self) -> Result<(), String> {
+            // The rlimits were set in the child before exec and are inherited by anything it starts;
+            // there is no per-process ceiling to re-read here (see the module note).
             match self.limit_failure() {
                 Some(f) => Err(f),
                 None => Ok(()),
@@ -561,7 +564,7 @@ mod imp {
             self.failure.lock().unwrap().clone()
         }
         pub fn unlimited_members(&self) -> Vec<u32> {
-            if self.limits.is_some() { self.pids() } else { Vec::new() }
+            Vec::new()
         }
         /// No job object to join on Unix: the caller gives the job the child's pid (see `spawn`), and the
         /// group is what `terminate`/`active_processes` read. `process` is the raw handle/fd the caller
@@ -574,16 +577,54 @@ mod imp {
             Ok(())
         }
         pub fn spawn(&self, cmd: &mut Command, _creation_flags: u32) -> Result<Child, SpawnError> {
-            // A limited conversion must not run unlimited: fail before starting anything (P0).
-            if let Some(f) = self.limit_failure() {
-                return Err(SpawnError::Limit(std::io::Error::other(f)));
-            }
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
                 cmd.process_group(0);
+                if let Some(limits) = self.limits {
+                    // Applied in the child between fork and exec: a failure here fails the spawn with
+                    // that error (recorded below as the job's limit failure), so a conversion that
+                    // cannot be limited never runs unlimited.
+                    #[allow(clippy::all)]
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            #[repr(C)]
+                            struct Rlimit {
+                                rlim_cur: u64,
+                                rlim_max: u64,
+                            }
+                            unsafe extern "C" {
+                                fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+                            }
+                            const RLIMIT_AS: i32 = 9;
+                            const RLIMIT_RSS: i32 = 5;
+                            let set = |res: i32, max: u64| -> std::io::Result<()> {
+                                let rl = Rlimit { rlim_cur: max, rlim_max: max };
+                                if unsafe { setrlimit(res, &rl) } != 0 {
+                                    return Err(std::io::Error::last_os_error());
+                                }
+                                Ok(())
+                            };
+                            set(RLIMIT_AS, limits.private_max)?;
+                            let _ = set(RLIMIT_RSS, limits.working_set_max);
+                            Ok(())
+                        });
+                    }
+                }
             }
-            let child = cmd.spawn().map_err(SpawnError::Start)?;
+            let child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    if self.limits.is_some() {
+                        if let Ok(mut f) = self.failure.lock() {
+                            if f.is_none() {
+                                *f = Some(format!("the memory limit could not be put on the program before it started: {e}"));
+                            }
+                        }
+                    }
+                    return Err(SpawnError::Start(e));
+                }
+            };
             if let Some(mut slot) = self.leader.lock().ok() {
                 *slot = Some(child.id());
             }

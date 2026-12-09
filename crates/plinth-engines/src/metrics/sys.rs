@@ -298,11 +298,21 @@ mod tests {
         let a = m.sample(&[pid]).unwrap();
         assert_eq!(a.pid, pid);
         assert!(a.rss_bytes > 1 << 20);
-        // burn a little CPU, the second sample must show some
+        // burn a little CPU, the second sample must show some. On Linux the CPU times are clock ticks
+        // (10 ms at 100 Hz), so a 150 ms spin can round to no tick at all on a fast runner; burn longer
+        // there until a tick has certainly passed (the Windows read is fine-grained and needs no wait).
         let t = Instant::now();
         let mut x = 0u64;
-        while t.elapsed().as_millis() < 150 {
+        let burn_ms = 150;
+        while t.elapsed().as_millis() < burn_ms {
             x = x.wrapping_add(1);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let t2 = Instant::now();
+            while t2.elapsed().as_millis() < 300 {
+                x = x.wrapping_add(1);
+            }
         }
         std::hint::black_box(x);
         let b = m.sample(&[pid]).unwrap();

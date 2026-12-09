@@ -1224,7 +1224,10 @@ mod tests {
         assert!(!plain.iter().any(|a| a == "--vision"), "{plain:?}");
         // the engine reads the file itself, so the flag takes the path (a bare `--vision` on strata-q4-lite only prints "note:
         // --vision (no file) is accepted and ignored") and it is not required to be last: a value follows it
+        #[cfg(windows)]
         let file = Path::new("D:/m/Qwen4-35B-A3B-Vision.strata");
+        #[cfg(not(windows))]
+        let file = Path::new("/m/Qwen4-35B-A3B-Vision.strata");
         let on = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), Some(file));
         assert_eq!(on.len(), plain.len() + 2, "one flag and one value: {on:?}");
         assert_eq!(&on[on.len() - 2..], ["--vision", file.to_string_lossy().as_ref()]);
