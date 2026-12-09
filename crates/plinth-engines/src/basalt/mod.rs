@@ -1486,10 +1486,23 @@ impl EngineAdapter for BasaltAdapter {
             });
         }
         if model.shards.len() == 1 && model.first().extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
+            // Name the file's own name, size and recorded digest (when there is one) next to the published values, so
+            // the user can see which of the three differs. Only the digest record is read; the 34 GB pack is never
+            // hashed just to build this error.
+            let file = model.first();
+            let actual_name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let actual_size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+            let actual_sha = model_digest::known(&self.library, file);
+            let actual_sha_text = actual_sha.as_deref().unwrap_or("<no digest record; the file was not read>");
             return Err(Error::Unsupported(format!(
-                "Basalt only reads packs it can identify. {} is a .basalt file that is not the published {} (name, size and published SHA-256), and Plinth has no conversion for it. Use a GGUF file, or choose {} from the library.",
-                model.first().display(),
+                "Basalt only reads packs it can identify. {} is a .basalt file that is not the published {}: it is named \"{actual_name}\" ({} bytes, SHA-256 {actual_sha_text}), not \"{}\" ({} bytes, published SHA-256 {} or the previous published SHA-256 {}), and Plinth has no conversion for it. Use a GGUF file, or choose {} from the library.",
+                file.display(),
                 native_pack::MODEL_NAME,
+                actual_size,
+                native_pack::FILE,
+                native_pack::SIZE_BYTES,
+                native_pack::SHA256,
+                native_pack::PREVIOUS_SHA256,
                 native_pack::MODEL_NAME
             )));
         }
@@ -1621,15 +1634,17 @@ impl EngineAdapter for BasaltAdapter {
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
         // the files must be the ones the plan was approved for, before any derived folder is looked up or reused
         qwen4::check_approved_inputs(&self.library, plan)?;
-        // The plan chose the native pack: it must still be the published file. It is read once here when its digest record was
-        // lost (or the file was replaced, which makes the record not fit), and another file is refused instead of converted.
+        // The plan chose the native pack: it must still be a known published file (the current pack or the previous
+        // published one). It is read once here when its digest record was lost (or the file was replaced, which makes
+        // the record not fit), and another file is refused instead of converted.
         if let Some(pack) = &plan.native_pack {
             let sha = model_digest::ensure(&self.library, "basalt native pack", pack, sink)?;
-            if sha != native_pack::SHA256 {
+            if !native_pack::is_known_sha256(&sha) {
                 return Err(Error::Unsupported(format!(
-                    "The native Basalt pack {} is not the published file (its SHA-256 is {sha}, not {}); it will not be used. Get the pack again. Nothing was converted.",
+                    "The native Basalt pack {} is not a known published file (its SHA-256 is {sha}, not the published {} or the previous published {}); it will not be used. Get the pack again. Nothing was converted.",
                     pack.display(),
-                    native_pack::SHA256
+                    native_pack::SHA256,
+                    native_pack::PREVIOUS_SHA256
                 )));
             }
             return native_prepared(plan, pack, &sha);
@@ -1650,13 +1665,15 @@ impl EngineAdapter for BasaltAdapter {
         // the plan chose the native pack: only the record (written when it was got, or by `prepare`) is read here
         if let Some(pack) = &plan.native_pack {
             let sha = model_digest::known(&self.library, pack);
-            if sha.as_deref() != Some(native_pack::SHA256) {
+            if !sha.as_deref().is_some_and(native_pack::is_known_sha256) {
                 return Err(Error::Unsupported(format!(
-                    "The native Basalt pack {} is not checked (its published SHA-256 is not on record for it). Get the pack again before a start can use it. Nothing was converted.",
-                    pack.display()
+                    "The native Basalt pack {} is not checked (a known published SHA-256, {} or the previous published {}, is not on record for it). Get the pack again before a start can use it. Nothing was converted.",
+                    pack.display(),
+                    native_pack::SHA256,
+                    native_pack::PREVIOUS_SHA256
                 )));
             }
-            return native_prepared(plan, pack, native_pack::SHA256);
+            return native_prepared(plan, pack, sha.as_deref().unwrap());
         }
         let (dir, st) = self.pack_status_for(&plan.build, &plan.model, checked_projector(plan)?.as_deref())?;
         let fingerprint = match st {

@@ -515,8 +515,10 @@ Strata's own `extract_hf`, a few seconds) is cached and stamped the same way.
 
 **The native NVFP4 pack is a model of its own.** `basalt/native_pack.rs` pins it:
 `SC117/Qwen4-35B-A3B-abliterated-Basalt` / `Qwen4-35B-A3B-abliterated-NVFP4.basalt`, 34,384,266,513 bytes,
-SHA-256 `e61ae948…a057` (`NATIVE`; the GGUF notice's `NATIVE_PACK` reads the same constants, so the link and the
-fetched file cannot disagree). Plinth never substitutes it for a model the user selected: a GGUF on Basalt is always that
+SHA-256 `75c5399d…36edf` (`NATIVE`; the GGUF notice's `NATIVE_PACK` reads the same constants, so the link and the
+fetched file cannot disagree). The previous published digest `e61ae948…a057` (before the 2026-12-08 MTP-only
+re-upload, same name and size) is also accepted as this model, so a copy already in a library is not re-downloaded;
+`75c5399d…36edf` stays the download target. Plinth never substitutes it for a model the user selected: a GGUF on Basalt is always that
 file's own conversion (with the compatibility notice), and the prepare page offers this pack next to it as a separate model,
 named "SC117 Qwen4-35B-A3B abliterated, native Basalt pack". The offer says whether the selected GGUF is proven by the
 pinned SC117 digests on record to be the same weights (then it may call it the same model in Basalt's native format), and
@@ -530,7 +532,7 @@ list and the fit question; the recommendation order only offers it to Basalt (on
 llama.cpp says it needs Basalt instead of answering about a GGUF. `plinth run x.basalt` picks Basalt, and
 `--engine llama_cpp` on it is a usage error.
 When the library holds the official base pack (`jesdga/Qwen4-35B-A3B-Basalt` / `Qwen4-35B-A3B-NVFP4.basalt`,
-SHA-256 `82d6bdee…9371`) the offer's plan uses the 4.17 GB `BPDELTA1` patch instead of the 34.4 GB download: the
+SHA-256 `09bc931b…07c0`) the offer's plan uses the 4.17 GB `BPDELTA1` patch instead of the 34.4 GB download: the
 applier is pure Rust and streaming, reads the source read-only, checks the header, the source length, the source and output
 hashes, the record order and bounds (each record names a span of the base and carries the bytes that replace it) and that
 no byte follows the last record, writes `<name>.partial` while hashing both sides, and renames it only when the output is

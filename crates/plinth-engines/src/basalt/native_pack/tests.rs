@@ -396,6 +396,66 @@ fn only_the_published_basalt_file_is_the_native_model() {
     assert!(!is_model(&lib, &model_files(&other).unwrap()));
 }
 
+/// Issue #98: the pack was re-uploaded with only the MTP section changed (same name and size). Both the current
+/// published digest and the previous published one are this model; any other digest is another file. The current
+/// one stays the download target (`NATIVE.sha256` / `SHA256`).
+#[test]
+fn both_the_current_and_the_previous_published_pack_digests_are_accepted() {
+    let other = "0".repeat(64);
+    for known in [SHA256, PREVIOUS_SHA256] {
+        assert!(matches_model(FILE, SIZE_BYTES, Some(known)), "{known} must be accepted");
+        assert!(is_known_sha256(known));
+        assert!(NATIVE.accepts_sha256(known));
+    }
+    assert!(!matches_model(FILE, SIZE_BYTES, Some(&other)), "another digest is rejected");
+    assert!(!is_known_sha256(&other));
+    assert!(!NATIVE.accepts_sha256(&other));
+    // name and size still decide too, and an unknown digest is still a preview
+    assert!(matches_model(FILE, SIZE_BYTES, None));
+    assert!(!matches_model("other.basalt", SIZE_BYTES, Some(SHA256)));
+    assert!(!matches_model(FILE, SIZE_BYTES - 1, Some(PREVIOUS_SHA256)));
+    assert_eq!(NATIVE.sha256, SHA256, "the current pack stays the download target");
+    assert_eq!(KNOWN_SHA256, [SHA256, PREVIOUS_SHA256]);
+}
+
+/// Issue #98: a library that already holds the previous published pack (recorded under the old pin) is ready, is
+/// installed as a model keeping its own digest, and `installed_model` answers for it — no 34 GB re-download. A
+/// third digest at the same paths is still refused.
+#[test]
+fn the_previous_published_pack_is_ready_installed_and_kept() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    let pack = target(&lib);
+    std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    crate::qwen4_tests::sparse_file(&pack, SIZE_BYTES);
+    model_digest::record(&lib, &pack, PREVIOUS_SHA256, model_digest::Origin::Download).unwrap();
+    // identity and plan: ready with the previous pack, nothing to download
+    assert!(is_model(&lib, &model_files(&pack).unwrap()));
+    let p = plan(&lib, None, false, &NoProgress).unwrap();
+    assert!(p.ready && p.download_bytes == 0 && p.write_bytes == 0, "the previous pack needs no re-download: {p:?}");
+    assert_eq!(installed(&lib), Some(pack.clone()));
+    // installed as a model of its own, keeping the previous digest on record for the entry
+    let entry = install_model(&lib).unwrap();
+    assert_eq!(model_digest::known(&lib, &entry).as_deref(), Some(PREVIOUS_SHA256));
+    assert_eq!(installed_model(&lib), Some(entry.clone()));
+    assert!(is_model(&lib, &model_files(&entry).unwrap()));
+    // a third digest at the entry is refused, not overwritten (sparse file keeps this fast)
+    std::fs::remove_file(&entry).unwrap();
+    let third = t.path().join("third.basalt");
+    crate::qwen4_tests::sparse_file(&third, SIZE_BYTES);
+    std::fs::rename(&third, &entry).unwrap();
+    model_digest::record(&lib, &entry, &"0".repeat(64), model_digest::Origin::Download).unwrap();
+    assert!(!is_model(&lib, &model_files(&entry).unwrap()));
+    assert!(installed_model(&lib).is_none());
+    let e = install_model(&lib).unwrap_err();
+    assert!(e.to_string().contains("already holds another file"), "{e}");
+    // and a third digest recorded for the target file itself makes the plan not ready (the record decides without
+    // reading the file, so this stays fast)
+    model_digest::record(&lib, &pack, &"0".repeat(64), model_digest::Origin::Download).unwrap();
+    let p = plan(&lib, None, false, &NoProgress).unwrap();
+    assert!(!p.ready, "another digest at the target path is not ready");
+}
+
 #[test]
 fn installed_answers_only_for_the_published_size_and_the_record_of_that_file() {
     let s = small();

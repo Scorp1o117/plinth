@@ -102,14 +102,14 @@ mod tests {
             repo: "owner/Qwen4-35B-A3B-Basalt",
             file: "Qwen4-35B-A3B-NVFP4.basalt",
             size_bytes: 34_384_266_513,
-            sha256: "82d6bdee6ec49ecf56ba38c55265d698d0954070ca8089c368820c14bfdd9371",
+            sha256: "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0",
         };
         let linked = notices_for(&gguf, &known);
         assert_eq!(linked[0], soon[0], "the compatibility warning does not depend on the constant");
         assert_eq!(linked[1].code, Code::BasaltNativePackLink);
         assert!(linked[1].missing().is_empty());
         let text = linked[1].english();
-        assert!(text.contains("owner/Qwen4-35B-A3B-Basalt") && text.contains("Qwen4-35B-A3B-NVFP4.basalt") && text.contains("82d6bdee"), "{text}");
+        assert!(text.contains("owner/Qwen4-35B-A3B-Basalt") && text.contains("Qwen4-35B-A3B-NVFP4.basalt") && text.contains("09bc931b"), "{text}");
         assert!(text.contains("34.4 GB"), "the size as bytes, rendered: {text}");
         assert!(!known.is_empty() && EMPTY_NATIVE_PACK.is_empty());
         assert_eq!(known.json()["known"], serde_json::json!(true));
@@ -120,7 +120,7 @@ mod tests {
         assert!(shipped.iter().all(|c| c.missing().is_empty()), "{shipped:?}");
         assert_eq!(shipped[1].code, Code::BasaltNativePackLink);
         let text = shipped[1].english();
-        assert!(text.contains("SC117/Qwen4-35B-A3B-abliterated-Basalt") && text.contains("e61ae948") && text.contains("34.4 GB"), "{text}");
+        assert!(text.contains("SC117/Qwen4-35B-A3B-abliterated-Basalt") && text.contains("75c5399d") && text.contains("34.4 GB"), "{text}");
         assert_eq!(NATIVE_PACK.json()["known"], serde_json::json!(true));
     }
 

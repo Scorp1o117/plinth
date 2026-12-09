@@ -151,7 +151,7 @@ async fn public_links_keep_basalt_strata_and_gguf_cards_and_select_the_exact_inl
     assert!(inspect_strata(&app, "test/mixed", REV, GGUF).await.is_err());
     assert!(support(&app, dir.path(), &HardwareFacts::default(), PACK, EngineId::Strata).is_err());
     let wrong_digest: TreeEntry = serde_json::from_value(json!({"type":"file","path":native_pack::FILE,"size":native_pack::SIZE_BYTES,
-        "lfs":{"oid":"75c5399dafda59944137ffc470882b0e9fb006957697ee32deadefb84ed36edf","size":native_pack::SIZE_BYTES}})).unwrap();
+        "lfs":{"oid":"0000000000000000000000000000000000000000000000000000000000000000","size":native_pack::SIZE_BYTES}})).unwrap();
     let (rep, _) = hubmap::probe_cached(&app, "test/basalt").await.unwrap();
     assert!(candidate(&rep, &plinth_hub::repo::files_from_tree(vec![wrong_digest])[0]).is_err());
 }
