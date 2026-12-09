@@ -302,12 +302,56 @@ pub fn engine_list(m: M<'_>) -> Value {
         let (name, label, mb, conv) = engine_label(id);
         json!({ "id": id, "name": name, "role": role, "note": note, "build": label, "size_mb": mb, "needs_convert": conv, "installed": inst.contains(id) })
     };
+    let found = m.inner.lock().unwrap().found.clone();
+    let found_of = |id: &str| -> Vec<Value> { found.iter().filter(|f| f["engine"] == id).cloned().collect() };
     json!([
         mk("llama_cpp", "general", mj(Code::EngineNoteLlama)),
         mk("strata", "specialist", mj(Code::EngineNoteStrata)),
         mk("polystrata", "specialist", mj(Code::EngineNotePolystrata)),
         mk("basalt", "specialist", mj(Code::EngineNoteBasalt))
-    ])
+    ]
+    .into_iter()
+    .map(|mut v| { let id = v["id"].as_str().unwrap_or_default().to_string(); v["found"] = json!(found_of(&id)); v })
+    .collect::<Vec<_>>())
+}
+
+#[tauri::command]
+pub fn engine_scan_list(m: M<'_>) -> Value {
+    let i = m.inner.lock().unwrap();
+    json!({ "folders": i.scan_dirs, "env": [] })
+}
+
+#[tauri::command]
+pub fn engine_scan_add(m: M<'_>, req: PathReq) -> R<Value> {
+    let mut i = m.inner.lock().unwrap();
+    let added = !i.scan_dirs.iter().any(|d| d.eq_ignore_ascii_case(&req.path));
+    if added {
+        i.scan_dirs.push(req.path);
+    }
+    Ok(json!({ "folders": i.scan_dirs, "added": added }))
+}
+
+#[tauri::command]
+pub fn engine_scan_remove(m: M<'_>, req: PathReq) -> R<Value> {
+    let mut i = m.inner.lock().unwrap();
+    let before = i.scan_dirs.len();
+    i.scan_dirs.retain(|d| !d.eq_ignore_ascii_case(&req.path));
+    Ok(json!({ "folders": i.scan_dirs, "removed": i.scan_dirs.len() != before }))
+}
+
+#[derive(Deserialize)]
+pub struct FoundReq {
+    engine: String,
+    root: String,
+}
+
+/// In the mock backend a found build always passes its start-up test: the real test runs the program.
+#[tauri::command]
+pub fn engine_use_found(m: M<'_>, req: FoundReq) -> R<Value> {
+    let mut i = m.inner.lock().unwrap();
+    i.engines_installed.insert(req.engine.clone());
+    let version = i.found.iter().find(|f| f["root"] == req.root && f["engine"] == req.engine).and_then(|f| f["version"].as_str()).unwrap_or("b0").to_string();
+    Ok(json!({ "ok": true, "build": { "engine": req.engine, "version": version, "dir": version }, "smoke": { "passed": true, "steps": [] } }))
 }
 
 #[derive(Deserialize)]

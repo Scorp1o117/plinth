@@ -202,6 +202,33 @@ pub async fn engine_list(app: A<'_>) -> R<Value> {
     tokio::task::spawn_blocking(move || engine::engine_list_json(&a, &root, &facts)).await.map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub fn engine_scan_list(app: A<'_>) -> Value {
+    engine::engine_scan_json(app.inner())
+}
+
+#[tauri::command]
+pub fn engine_scan_add(app: A<'_>, req: PathReq) -> R<Value> {
+    engine::engine_scan_add(app.inner(), &req.path)
+}
+
+#[tauri::command]
+pub fn engine_scan_remove(app: A<'_>, req: PathReq) -> R<Value> {
+    engine::engine_scan_remove(app.inner(), &req.path)
+}
+
+#[derive(Deserialize)]
+pub struct UseFoundReq {
+    engine: String,
+    root: String,
+}
+
+/// Bring a build found in one of the engine folders into the library and use it, if its start-up test passes.
+#[tauri::command]
+pub async fn engine_use_found(app: A<'_>, handle: AppHandle, req: UseFoundReq) -> R<Value> {
+    engine::use_found(app.inner(), handle, req.engine, req.root).await
+}
+
 /// Marks a task finished when its future ends, whichever way it ends.
 struct DoneOnDrop(Arc<super::state::TaskCtl>);
 impl Drop for DoneOnDrop {

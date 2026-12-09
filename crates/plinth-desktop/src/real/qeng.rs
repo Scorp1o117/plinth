@@ -113,6 +113,10 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     let Ok(a) = make(app, root, id) else { return json!({ "id": id.as_str(), "name": name, "role": role, "installed": false, "note": Value::Null, "size_mb": 0 }) };
     let sup = a.probe_support(facts);
     let installed = installed_for(a.as_ref(), facts);
+    let found: Vec<Value> = a.discover_existing_readonly().into_iter().filter(|f| !f.root.starts_with(root)).map(|f| {
+        let linked = installed.iter().any(|b| b.build.version == f.version && b.build.backend == f.backend);
+        super::engine::found_json(&f, linked)
+    }).collect();
     let lib = EngLibrary::new(root);
     let plan = install::plan_install_for(&lib, id, facts).ok();
     let missing: u64 = plan.as_ref().map(|p| p.download_bytes()).unwrap_or(0);
@@ -132,6 +136,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         "install_parts": plan.as_ref().map(|p| p.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|a| a.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>()).unwrap_or_default(),
         "install_note": plan.as_ref().and_then(|p| p.note.clone()),
         "native_pack": basalt::notice::NATIVE_PACK.json(),
+        "found": found,
     })
 }
 

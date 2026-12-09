@@ -22,6 +22,104 @@ pub const DEFAULT_ENDPOINTS: [&str; 2] = ["https://hf-mirror.com", "https://hugg
 /// GitHub mirrors tried before the official address, in order (`<mirror>/<official url>`).
 pub const DEFAULT_GITHUB_MIRRORS: [&str; 1] = ["https://gh-proxy.com"];
 
+/// The engine folders the person added, from `engine_scan` in `<data dir>/desktop-ui.json`: the same setting the
+/// desktop app reads. They are searched read-only for builds (issue #39, part 5).
+pub fn engine_scan_dirs(data_dir: &Path) -> Result<Vec<PathBuf>> {
+    let path = data_dir.join("desktop-ui.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Vec::new()) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Ok(Vec::new()) };
+    Ok(v.get("engine_scan")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.as_str()).map(PathBuf::from).collect())
+        .unwrap_or_default())
+}
+
+/// Add one engine folder to `engine_scan`, unless it is there already (compared case-insensitively, as Windows paths
+/// are). Returns every folder after the change and whether this one was added.
+pub fn add_engine_scan_dir(data_dir: &Path, dir: &Path) -> Result<(Vec<PathBuf>, bool)> {
+    let mut dirs = engine_scan_dirs(data_dir)?;
+    let key = dir_key(dir);
+    if dirs.iter().any(|d| dir_key(d) == key) {
+        return Ok((dirs, false));
+    }
+    dirs.push(dir.to_path_buf());
+    write_engine_scan_dirs(data_dir, &dirs)?;
+    Ok((dirs, true))
+}
+
+/// Remove one engine folder from `engine_scan`. Returns every folder after the change and whether one was removed.
+pub fn remove_engine_scan_dir(data_dir: &Path, dir: &Path) -> Result<(Vec<PathBuf>, bool)> {
+    let dirs = engine_scan_dirs(data_dir)?;
+    let key = dir_key(dir);
+    let kept: Vec<PathBuf> = dirs.iter().filter(|d| dir_key(d) != key).cloned().collect();
+    let removed = kept.len() != dirs.len();
+    if removed {
+        write_engine_scan_dirs(data_dir, &kept)?;
+    }
+    Ok((kept, removed))
+}
+
+fn dir_key(p: &Path) -> String {
+    // Both spellings of one folder must compare equal: a short 8.3 path and the long one, a junction and its target.
+    let full = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = full.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.replace('/', r"\").trim_end_matches(r"\").to_ascii_lowercase()
+}
+
+/// Write the folder list into `desktop-ui.json`, keeping every other setting: a temp file and a rename, so a Plinth
+/// that starts meanwhile reads either the old or the new file.
+fn write_engine_scan_dirs(data_dir: &Path, dirs: &[PathBuf]) -> Result<()> {
+    let path = data_dir.join("desktop-ui.json");
+    std::fs::create_dir_all(data_dir).at(data_dir)?;
+    let mut v = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    if !v.is_object() {
+        v = serde_json::json!({});
+    }
+    v["engine_scan"] = serde_json::Value::Array(dirs.iter().map(|d| serde_json::Value::String(d.to_string_lossy().into_owned())).collect());
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_vec_pretty(&v).map_err(|source| Error::Json { path: path.clone(), source })?;
+    std::fs::write(&tmp, data).at(&tmp)?;
+    std::fs::rename(&tmp, &path).at(&path)?;
+    Ok(())
+}
+
+
+/// Clear the app's saved references to a model that is no longer in the library: the current model
+/// (`current_model`) and the first-run tutorial's model choice (`onboarding.choices.model`), both in
+/// `<data dir>/desktop-ui.json`. Only a reference whose `repo` is `repo` is cleared; nothing else in the file changes.
+/// Returns the names of what was cleared, for the person to be told.
+pub fn clear_model_references(data_dir: &Path, repo: &str) -> Result<Vec<String>> {
+    let path = data_dir.join("desktop-ui.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Vec::new()) };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else { return Ok(Vec::new()) };
+    let names = |x: &serde_json::Value| x.get("repo").and_then(serde_json::Value::as_str) == Some(repo);
+    let mut cleared = Vec::new();
+    if v.get("current_model").is_some_and(names) {
+        if let Some(o) = v.as_object_mut() {
+            o.remove("current_model");
+        }
+        cleared.push("current_model".to_string());
+    }
+    let tutorial = v.get_mut("onboarding").and_then(|o| o.get_mut("choices")).and_then(|c| c.as_object_mut()).and_then(|c| c.remove("model"));
+    if tutorial.as_ref().is_some_and(names) {
+        cleared.push("onboarding.choices.model".to_string());
+    } else if let Some(t) = tutorial {
+        // not this model: put it back exactly as it was
+        if let Some(c) = v.get_mut("onboarding").and_then(|o| o.get_mut("choices")).and_then(|c| c.as_object_mut()) {
+            c.insert("model".into(), t);
+        }
+    }
+    if cleared.is_empty() {
+        return Ok(cleared);
+    }
+    let data = serde_json::to_vec_pretty(&v).map_err(|source| Error::Json { path: path.clone(), source })?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, data).at(&tmp)?;
+    std::fs::rename(&tmp, &path).at(&path)?;
+    Ok(cleared)
+}
+
 /// The Plinth data folder, the one place the desktop app and the command line both keep `settings.json`:
 /// `PLINTH_DATA_DIR` when set, else `%APPDATA%\Plinth` (without `APPDATA`, not Windows: `$XDG_CONFIG_HOME` or `~/.config`).
 pub fn data_dir() -> Result<PathBuf> {
@@ -1236,4 +1334,45 @@ mod tests {
         assert_eq!(s.language, "en");
         assert_eq!(s.gateway_port, 17870);
     }
+    /// The engine folders are one setting in the app's own file: adding one keeps every other setting, adding the same
+    /// folder twice (however it is spelled) changes nothing, and removing one touches no file in it.
+    #[test]
+    fn engine_folders_are_added_once_and_removed_by_any_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let a = dir.path().join("engines");
+        let b = dir.path().join("more");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(data.join("desktop-ui.json"), r#"{"theme":"dark","engine_scan":[]}"#).is_err(); // the folder does not exist yet
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("desktop-ui.json"), r#"{"theme":"dark","engine_scan":[]}"#).unwrap();
+
+        let (list, added) = add_engine_scan_dir(&data, &a).unwrap();
+        assert!(added);
+        assert_eq!(list, vec![a.clone()]);
+        // the same folder, spelled with a trailing separator and a different case: not added again
+        let spelled = PathBuf::from(format!("{}\\", a.display().to_string().to_uppercase()));
+        let (list, added) = add_engine_scan_dir(&data, &spelled).unwrap();
+        assert!(!added, "the same folder that is already listed is not added twice");
+        assert_eq!(list.len(), 1);
+
+        let (list, _) = add_engine_scan_dir(&data, &b).unwrap();
+        assert_eq!(list, vec![a.clone(), b.clone()]);
+        // removing with a path that walks through its parent still names the same folder
+        let (list, removed) = remove_engine_scan_dir(&data, &a.join("..").join(a.file_name().unwrap())).unwrap();
+        assert!(removed);
+        assert_eq!(list, vec![b.clone()]);
+        let (list, removed) = remove_engine_scan_dir(&data, &a).unwrap();
+        assert!(!removed, "a folder that is not listed is not reported as removed");
+        assert_eq!(list, vec![b.clone()]);
+
+        // every other setting survives the writes
+        let text = std::fs::read_to_string(data.join("desktop-ui.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["engine_scan"], serde_json::json!([b.display().to_string()]));
+        assert!(b.is_dir(), "removing a folder from the list does not touch the folder");
+    }
+
 }

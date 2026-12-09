@@ -151,18 +151,20 @@ pub fn import_build(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &
         if let Some(p) = target.parent() {
             std::fs::create_dir_all(p).at(p)?;
         }
-        if let Err(e) = std::fs::hard_link(from, &target) {
-            for m in &made {
-                let _ = std::fs::remove_file(m);
+        match std::fs::hard_link(from, &target) {
+            Ok(()) => {
+                made.push(target);
+                sink.event(ProgressEvent { task: task.clone(), done_bytes: i as u64 + 1, total_bytes: Some(total), message: None });
             }
-            return Err(Error::Unsupported(format!(
-                "could not hardlink {} into the library ({e}). The engine files must be on the same drive as the library; \
-                 nothing was copied or changed.",
-                from.display()
-            )));
+            Err(_) => {
+                // Another volume: the build stays where the person keeps it and the library only records where it is
+                // (issue #39, part 5). Nothing is copied and the folder is never written to; only the links made so far go.
+                for m in &made {
+                    let _ = std::fs::remove_file(m);
+                }
+                return write_referenced(&dest, meta, items);
+            }
         }
-        made.push(target);
-        sink.event(ProgressEvent { task: task.clone(), done_bytes: i as u64 + 1, total_bytes: Some(total), message: None });
     }
     write_engine_json(&dest, meta, InstallMode::Hardlinked, false)?;
     let built = installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: meta.build.engine.label().into() })?;
@@ -171,6 +173,44 @@ pub fn import_build(lib: &Library, meta: &BuildMeta, items: &[LinkItem], sink: &
     Ok(built)
 }
 
+/// The record of a build used where it is: the executable, its folder and every linked part are absolute paths into the
+/// folder the person keeps, so nothing is copied and nothing in that folder changes. The library folder holds the record
+/// (and, for a shared component, a link Plinth made itself).
+fn write_referenced(dest: &Path, meta: &BuildMeta, items: &[LinkItem]) -> Result<InstalledBuild> {
+    let server = items
+        .iter()
+        .find(|i| i.to == meta.server_exe_rel)
+        .map(|i| i.from.clone())
+        .ok_or_else(|| Error::Unsupported(format!("the build in {} has no {} to record", meta.imported_from.display(), meta.server_exe_rel.display())))?;
+    let mut components: BTreeMap<String, String> = BTreeMap::new();
+    for (name, rel) in &meta.linked_components {
+        let from = items.iter().find(|i| &i.to == rel).map(|i| i.from.clone()).unwrap_or_else(|| meta.imported_from.join(rel));
+        components.insert(name.clone(), from.to_string_lossy().into_owned());
+    }
+    for (name, rel) in &meta.library_components {
+        components.insert(name.clone(), format!("{LIB_PREFIX}{}", rel_string(rel)));
+    }
+    for (name, path) in &meta.external_components {
+        components.insert(name.clone(), path.to_string_lossy().into_owned());
+    }
+    let json = EngineJson {
+        engine: meta.build.engine,
+        version: meta.build.version.clone(),
+        backend: meta.build.backend,
+        commit: meta.commit.clone(),
+        mode: InstallMode::Referenced,
+        server_exe: server.to_string_lossy().into_owned(),
+        bin_dir: server.parent().map(rel_string).unwrap_or_default(),
+        components,
+        imported_from: Some(meta.imported_from.clone()),
+        created_at: utc_iso(std::time::SystemTime::now()),
+        manifest: Some(false),
+    };
+    std::fs::create_dir_all(dest).at(dest)?;
+    let path = dest.join(ENGINE_JSON);
+    std::fs::write(&path, serde_json::to_vec_pretty(&json).map_err(|source| Error::Json { path: path.clone(), source })?).at(&path)?;
+    installed_from(dest).ok_or_else(|| Error::NoBuild { engine: meta.build.engine.label().into() })
+}
 /// Writes `engine.json` into `dir` (which must already hold the build files). Used by the
 /// importer, and by the installers on their staging folder before it is renamed into place.
 /// For an installed build `meta.imported_from` is ignored when `mode` is `Downloaded`.
@@ -354,4 +394,31 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].ends_with("a/engine/Tool.EXE") || found[0].ends_with(r"a\engine\Tool.EXE"));
     }
+    /// A build on another volume (the hard link fails) is recorded where it is: the library holds the record, the executable
+    /// and every part stay in the person's folder, which is not written to (issue #39, part 5).
+    #[test]
+    fn a_build_that_cannot_be_hardlinked_is_recorded_where_it_is() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("elsewhere");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::create_dir_all(src.join("serve")).unwrap();
+        std::fs::write(src.join("bin/basalt.exe"), b"exe").unwrap();
+        std::fs::write(src.join("serve/x.py"), b"x").unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let items = [
+            LinkItem { from: src.join("bin/basalt.exe"), to: PathBuf::from("src/bin/basalt.exe") },
+            LinkItem { from: src.join("serve"), to: PathBuf::from("src/serve") },
+        ];
+        let dest = lib.build_dir(EngineId::Basalt, &meta().build.dir_name());
+        let b = write_referenced(&dest, &meta(), &items).unwrap();
+        assert_eq!(b.mode, InstallMode::Referenced);
+        assert_eq!(b.server_exe, src.join("bin/basalt.exe"), "the executable is used where the person keeps it");
+        assert_eq!(b.components.get("serve_dir").map(PathBuf::as_path), Some(src.join("serve").as_path()));
+        assert!(!dest.join("src").exists(), "nothing is copied into the library for a referenced build");
+        assert!(src.join("bin/basalt.exe").is_file() && std::fs::read(src.join("bin/basalt.exe")).unwrap() == b"exe", "the source folder is untouched");
+        // and it reads back from disk with the same absolute paths
+        let again = installed_from(&dest).unwrap();
+        assert_eq!((again.mode, again.server_exe), (InstallMode::Referenced, b.server_exe));
+    }
+
 }
