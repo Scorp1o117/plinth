@@ -197,6 +197,7 @@ cargo build -p plinth-desktop --features custom-protocol # 带界面的调试版
 | `crates/plinth-desktop` | Tauri 2 桌面应用（纯 HTML、CSS 和 ES 模块，不用前端框架） |
 | `site/` | 静态网站，<https://plinth.sc117.org/> |
 | `docs/` | 架构说明、命令行契约、发布说明 |
+| `docs/roadmap.md` | 版本文档：已发布版本、下一版本计划、推迟事项与已知限制 |
 | `design/` | 令牌、图标、品牌标记、模拟图 |
 
 ## 许可证

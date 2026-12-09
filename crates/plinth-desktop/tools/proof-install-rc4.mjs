@@ -17,7 +17,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { armProofCredentialCleanup } from './cred-clean.mjs';
+import { armProofCredentialCleanup, listProofCredentials } from './cred-clean.mjs';
 import { refuseWhenPlinthInstalled } from './installed-guard.mjs';
 import { WORK } from './workdir.mjs';
 
@@ -332,7 +332,8 @@ try {
 await app4.close(true);
 await sleep(1500);
 cleanupCredentials();
-check('clean-up: the throw-away credential entry is deleted again', !credLine());
+const leftCreds = listProofCredentials(CRED);
+check('clean-up: no credential under the throw-away prefix is left (the token and every other entry)', leftCreds.length === 0, leftCreds.join(', '));
 restorePath(pathBefore);
 const failed = results.filter((x) => !x.ok);
 writeFileSync(`${shots}/install-rc4-proof.txt`, results.map((x) => `${x.ok ? 'PASS' : 'FAIL'}  ${x.name}${x.detail ? '  ' + x.detail : ''}`).join('\n') + `\n\n${results.length - failed.length}/${results.length} checks passed\n`);
