@@ -24,8 +24,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// Where the app records the entry it put on the user's PATH (the uninstaller reads it through `--remove-cli-path`).
+/// Where the app records the entry it put on the user's PATH (the uninstaller reads it through `--remove-cli-path`). Windows only: off Windows the PATH switch has no store behind it.
+#[cfg(windows)]
 const RECORD_KEY: &str = r"Software\SC117\Plinth";
+#[cfg(windows)]
 const RECORD_VALUE: &str = "CliPathEntry";
 /// The binary name of the command line this platform ships: `plinth.exe` on Windows, `plinth` elsewhere.
 #[cfg(windows)]
