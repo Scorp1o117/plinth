@@ -23,7 +23,7 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 - **Engines.** The engine catalogs carry Linux packages now: llama.cpp (the pinned b12971 Ubuntu builds — CUDA 12.8, CUDA 13.5, CPU and Vulkan), Strata and PolyStrata CUDA builds, and Basalt's Linux tarball. Downloads are checked against their published SHA-256 digests and unpacked the same way as on Windows. Linux HIP and SYCL packages are not offered in this release.
 - **Hardware.** GPU detection reads `/sys/class/drm` on Linux: AMD and Intel cards are named from their PCI ids, AMD VRAM sizes come from sysfs, and NVIDIA stays on `nvidia-smi`. A card Plinth does not know keeps its plain PCI name instead of being matched to a guessed package.
 - **Install notes.** The deb declares its runtime dependencies (WebKitGTK 4.1, GTK 3, libsoup 3) and `apt` installs them with it. The AppImage needs FUSE to run directly; on a system without it, run `./Plinth_0.1.5_amd64.AppImage --appimage-extract-and-run`.
-- **Limits of a first release.** The Linux build is new and has not been exercised on real hardware the way the Windows build has; treat engine start on Linux as best-effort. The in-app updater does not cover the Linux packages yet, so update a Linux install by downloading the new package. The packages are unsigned.
+- **Limits of a first release.** The Linux build is new: it was verified on Ubuntu 24.04 under WSL2 with an RTX 4080 SUPER (release build, GPU detection, a llama.cpp CUDA smoke run, the .deb install and the desktop's first screen), but not yet on a bare-metal install or other distributions. Treat starting Strata and Basalt on Linux as best-effort. The in-app updater does not cover the Linux packages yet, so update a Linux install by downloading the new package. The packages are unsigned.
 
 ### Models and library
 
@@ -44,6 +44,7 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 - **Context length as a number.** A numeric field above the slider, both bound to one value: type an exact trained length (32768, 262144) instead of dragging to it, clamped to the model's ceiling exactly like a dragged value, in run settings and saved profiles.
 - **Prepare page.** Switching engines no longer races the plan: the page shows a real loading state with the buttons disabled, plan errors are shown instead of a frozen page, and a switch fires one plan. Choosing an offline catalog variant saves the real file name, so it still resolves after a reload. Plans use the quick probe for unpinned selections instead of waiting on full header reads, and the network proxy field shows a format example and validates the scheme.
 - **Steadier engine list.** While an engine installs, the engine list no longer reorders under you, and progress ticks move the bar in place instead of rebuilding the page (which restarted every animation on the screen each poll).
+- **A native pack's context ceiling.** A Basalt native pack no longer stops at 32768 tokens of context; the card and the plan use the ceiling the pack itself declares.
 
 ### Fixes
 
@@ -57,7 +58,7 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 
 ### Known limits
 
-- This is the first Linux release: the Linux packages are unsigned, the in-app updater does not cover them yet, and Linux engine start has not been exercised on real hardware. macOS is not supported yet.
+- This is the first Linux release: the Linux packages are unsigned, the in-app updater does not cover them yet, and the Linux build was verified under WSL2 (Ubuntu 24.04, RTX 4080 SUPER) rather than on a bare-metal install. macOS is not supported yet.
 - The Windows installer is not Authenticode-signed, so SmartScreen warns on first run; the update signature is separate and is in place.
 - Downgrade protection lives in the setup itself, so the 0.1.0 and 0.1.1 setups still replace a newer install; 0.1.2 and 0.1.5 refuse and change nothing.
 - Verification is still one Windows PC (RTX 5070 Ti 16 GB, 32 GB RAM) and a small set of model files. The interface marks estimates as estimates.
@@ -83,7 +84,7 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 - **引擎。** 引擎目录现在带 Linux 包了：llama.cpp（锁定的 b12971 Ubuntu 版——CUDA 12.8、CUDA 13.5、CPU 和 Vulkan）、Strata 和 PolyStrata 的 CUDA 版、Basalt 的 Linux tar 包。下载按发布的 SHA-256 校验，解包方式和 Windows 一样。这个版本还不提供 Linux 的 HIP 和 SYCL 包。
 - **硬件。** Linux 上从 `/sys/class/drm` 读显卡：AMD 和 Intel 卡按 PCI 编号认，AMD 显存从 sysfs 读，NVIDIA 还是走 `nvidia-smi`。认不出的卡只留一个普通 PCI 名字，不会去猜一个包配给它。
 - **安装说明。** deb 里写了运行时依赖（WebKitGTK 4.1、GTK 3、libsoup 3），`apt` 会一起装。AppImage 直接跑需要 FUSE；在没有 FUSE 的系统上用 `./Plinth_0.1.5_amd64.AppImage --appimage-extract-and-run`。
-- **第一个版本的限制。** Linux 构建还很新，没有像 Windows 版那样在真机上跑过，Linux 上启动引擎请按「新功能」看待。应用内更新还不覆盖 Linux 包，Linux 版要靠下载新包升级。这些包没有签名。
+- **第一个版本的限制。** Linux 构建还很新：已在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上验过 release 构建、显卡识别、llama.cpp CUDA 冒烟、.deb 安装和桌面首屏，但还没在裸机安装和其他发行版上跑过。Strata/Basalt 在 Linux 上启动请按「新功能」看待。应用内更新还不覆盖 Linux 包，Linux 版要靠下载新包升级。这些包没有签名。
 
 ### 模型与库
 
@@ -104,6 +105,7 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 - **上下文长度可以打数字。** 滑杆上方多了一个数字框，两边绑同一个数：训练长度（32768、262144）可以直接打出来，不用靠拖；打超了和拖超了一样钳到模型上限，运行设置和保存的配置里都有。
 - **准备页。** 切换引擎时不再和计划抢：页面会显示真正的加载状态、按钮真的禁用，计划出错会显示出来而不是卡住不动，切换只发一次计划请求。选离线目录的变体时保存的是真实文件名，重开后还能找得到。计划生成对未锁定的选择走快速探测，不再等读完整个 GGUF 头；网络代理输入框会给格式例子并校验协议名。
 - **引擎列表不再抖。** 引擎安装中列表不会在你眼前重排，进度 tick 原地改进度条，不再重画整页（那样会让屏幕上每个动画每轮询一次就重播一遍）。
+- **原生包的上下文上限。** Basalt 原生包不再停在 32768 token 的上下文，卡片和方案按包自己声明的上限走。
 
 ### 修复
 
@@ -117,7 +119,7 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 
 ### 已知限制
 
-- 这是第一个 Linux 版本：Linux 包没有签名，应用内更新还覆盖不到它们，Linux 上启动引擎没有在真机上验证过。还不支持 macOS。
+- 这是第一个 Linux 版本：Linux 包没有签名，应用内更新还覆盖不到它们，Linux 构建是在 WSL2（Ubuntu 24.04、RTX 4080 SUPER）上验的，还没在裸机安装上跑过。还不支持 macOS。
 - Windows 安装包没有 Authenticode 签名，首次运行会弹 SmartScreen；更新签名是另外一套，已经在用。
 - 拒绝降级的逻辑在安装器自己身上，所以 0.1.0 和 0.1.1 的安装包仍然会覆盖更新的版本；0.1.2 和 0.1.5 会拒绝并且什么都不改。
 - 验证仍然是一台 Windows 桌面（RTX 5070 Ti 16 GB、32 GB 内存）和一小批模型文件。界面里估算的地方都标了估算。
