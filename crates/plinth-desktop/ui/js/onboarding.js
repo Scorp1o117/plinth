@@ -73,10 +73,14 @@ function sHardware() {
   const best = [...vols].sort((a, b) => b.free_gb - a.free_gb)[0];
   const vram = g?.vram_gb ?? 0;
   const lvl = vram >= 20 ? t('onb.flagship_runs_most_models_smoothly') : vram >= 14 ? t('onb.high_end_models_from_7b') : vram >= 10 ? t('onb.good_models_from_7b_to') : vram >= 6 ? t('onb.mid_range_small_models_from') : t('onb.entry_pick_a_very_small');
+  // A display that exists only in software is never the card the numbers come from, so it is named beside them, marked.
+  const virtualTag = g?.virtual_display ? ` <span class="t-meta">${esc(t('onb.virtual_display_adapter'))}</span>` : '';
+  const virtualOthers = (S.hw?.gpus || []).filter((x) => x.virtual_display && x !== g).map((x) => x.name);
+  const virtualLine = virtualOthers.length ? `<p class="t-meta">${esc(t('onb.virtual_display_adapters', { names: virtualOthers.join(', ') }))}</p>` : '';
   return `<h2 class="t-display" id="onb-t" tabindex="-1">${t('onb.look_at_your_pc')}</h2>
   <p class="t-item" id="onb-d">${t('onb.whether_a_model_can_run')}</p>
   <div class="hw-grid">
-    <div class="hw"><span class="thumb th-sage">${ico('gpu')}</span><div><p class="t-meta">${t('onb.graphics_card')} ${hint('vram', t('onb.what_is_vram'))}</p><p class="t-item">${esc(g ? g.name.replace('NVIDIA GeForce ', '') : t('onb.no_dedicated_graphics_card_detected'))}</p><p class="t-num">${g ? `${g.vram_gb} GB` : '—'}</p></div></div>
+    <div class="hw"><span class="thumb th-sage">${ico('gpu')}</span><div><p class="t-meta">${t('onb.graphics_card')} ${hint('vram', t('onb.what_is_vram'))}</p><p class="t-item">${esc(g ? g.name.replace('NVIDIA GeForce ', '') : t('onb.no_dedicated_graphics_card_detected'))}${virtualTag}</p>${virtualLine}<p class="t-num">${g ? `${g.vram_gb} GB` : '—'}</p></div></div>
     <div class="hw"><span class="thumb th-sand">${ico('ram')}</span><div><p class="t-meta">${t('common.memory')} ${hint('ram', '?')}</p><p class="t-item">${t('onb.gb_available', { free_gb: gb(ram?.free_gb ?? 0) })}</p><p class="t-num">${ram?.total_gb ?? '—'} GB</p></div></div>
     <div class="hw"><span class="thumb th-mist">${ico('disk')}</span><div><p class="t-meta">${t('onb.disk_space_models_take_a')}</p><p class="t-item">${best ? esc(best.mount) : ''} ${t('onb.free')}</p><p class="t-num">${best ? fmtGb(best.free_gb) : '—'}</p></div></div>
   </div>

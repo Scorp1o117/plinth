@@ -3,7 +3,10 @@
 use super::state::gib;
 use plinth_engines::{GpuFacts, GpuVendor as EGpuVendor, HardwareFacts};
 use plinth_hub::Hardware;
-use plinth_runtime::{hardware::GpuVendor, HardwareProfile};
+use plinth_runtime::{
+    hardware::{select_primary_gpu, GpuInfo, GpuVendor},
+    HardwareProfile,
+};
 use serde_json::{json, Value};
 
 fn cc(s: &Option<String>) -> Option<(u32, u32)> {
@@ -15,6 +18,19 @@ fn r1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
 
+/// The adapters in the order the UI reads them: the primary card first ([`select_primary_gpu`]), then the rest as the
+/// probe listed them. The UI shows `gpus[0]` wherever it means "this PC's card", so the virtual display adapter some
+/// remote-desktop software installs must not be first (issue #60); it stays in the list, marked, for the hardware card.
+fn ordered_gpus(p: &HardwareProfile) -> Vec<&GpuInfo> {
+    let primary = select_primary_gpu(&p.gpus);
+    let mut out: Vec<&GpuInfo> = Vec::with_capacity(p.gpus.len());
+    if let Some(primary) = primary {
+        out.push(primary);
+    }
+    out.extend(p.gpus.iter().filter(|g| !primary.is_some_and(|primary| std::ptr::eq(*g, primary))));
+    out
+}
+
 pub fn profile_json(p: &HardwareProfile) -> Value {
     let cpu = p.cpu.as_ref();
     let mem = p.memory.as_ref();
@@ -23,10 +39,11 @@ pub fn profile_json(p: &HardwareProfile) -> Value {
         "probe_ms": p.probe_ms,
         "cpu": { "name": cpu.map(|c| c.name.clone()).unwrap_or_default(), "cores": cpu.and_then(|c| c.physical_cores).unwrap_or(0), "threads": cpu.map(|c| c.logical_cores).unwrap_or(0) },
         "ram": { "total_gb": mem.map(|m| r1(gib(m.total_bytes))).unwrap_or(0.0), "free_gb": mem.map(|m| r1(gib(m.free_bytes))).unwrap_or(0.0) },
-        "gpus": p.gpus.iter().map(|g| json!({
+        "gpus": ordered_gpus(p).into_iter().map(|g| json!({
             "name": g.name,
             "vendor": match g.vendor { GpuVendor::Nvidia => "nvidia", GpuVendor::Amd => "amd", GpuVendor::Intel => "intel", GpuVendor::Other => "other" },
             "integrated": g.integrated,
+            "virtual_display": g.virtual_display,
             "vram_gb": g.vram_total_mib.map(|m| (m as f64 / 1024.0 * 10.0).round() / 10.0).unwrap_or(0.0),
             "vram_free_gb": g.vram_free_mib.map(|m| r1(m as f64 / 1024.0)),
             "driver": g.driver_version,
@@ -64,6 +81,9 @@ pub fn engine_facts(p: &HardwareProfile) -> HardwareFacts {
         gpus: p
             .gpus
             .iter()
+            // A virtual display adapter is not a device an engine can run on: it has no compute device and its
+            // memory is the screen's, so it never enters the facts a launch and its estimate are read from.
+            .filter(|g| !g.virtual_display)
             .map(|g| GpuFacts {
                 name: g.name.clone(),
                 vendor: match g.vendor {

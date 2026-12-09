@@ -52,7 +52,6 @@ pub mod model_digest;
 pub mod mtp;
 pub mod modelmeta;
 pub mod net;
-#[cfg(windows)]
 pub mod nvml;
 pub mod polystrata;
 pub mod qwen4;

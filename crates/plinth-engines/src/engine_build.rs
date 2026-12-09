@@ -313,10 +313,13 @@ fn walk(dir: &Path, name: &str, depth: usize, out: &mut Vec<PathBuf>) {
 }
 
 /// A Python interpreter that can run the control servers: `<venv>/Scripts/python.exe` found in or
-/// below `root` (the interpreters of virtual environments carry the installed packages).
+/// below `root` (the interpreters of virtual environments carry the installed packages). On Unix the
+/// venv layout is `<venv>/bin/python` (no `.exe`), so both spellings are looked for.
 pub fn find_venv_python(root: &Path) -> Option<PathBuf> {
     // `venv` is on the skip list for engine searches, so look for it by name here.
-    for rel in ["venv/Scripts/python.exe", "Scripts/python.exe", ".venv/Scripts/python.exe", "data/venv/Scripts/python.exe"] {
+    let mut rels = vec!["venv/Scripts/python.exe", "Scripts/python.exe", ".venv/Scripts/python.exe", "data/venv/Scripts/python.exe"];
+    rels.extend(["venv/bin/python", "bin/python", ".venv/bin/python", "data/venv/bin/python"]);
+    for rel in rels {
         let p = rel.split('/').fold(root.to_path_buf(), |acc, part| acc.join(part));
         if p.is_file() {
             return Some(p);

@@ -62,6 +62,56 @@ pub fn is_integrated(name: &str, vendor: GpuVendor) -> bool {
     }
 }
 
+/// Products and drivers that are not a graphics card: remote-desktop and screen-casting adapters that add a monitor of
+/// their own. Compared case-insensitively against the driver name, the provider and the PnP device id, so one list
+/// covers the vendor's own name ("ToDesk Virtual Display Adapter"), a bare product name ("spacedesk") and a driver name
+/// ("IddSampleDriver"). A word is never enough on its own: issue #60 is a Radeon RX 7900 XT machine whose memory was
+/// read off a virtual monitor, so the list errs on the side of naming a display device virtual.
+const VIRTUAL_DISPLAY_MARKERS: &[&str] = &[
+    "parsec",
+    "todesk",
+    "sunlogin",
+    // 向日葵, Oray's screen sharing product
+    "向日葵",
+    "oray",
+    "rustdesk",
+    "spacedesk",
+    "duet display",
+    "duet",
+    "displaylink",
+    "iddsampledriver",
+    "indirect display",
+    "meta virtual monitor",
+    "splashtop",
+    "usb mobile monitor",
+    "virtual display",
+    "mirror driver",
+    "vdd",
+    "virtual",
+    "remote display",
+];
+
+/// Is this display adapter a screen that exists only in software?
+///
+/// Two independent signals, either one enough:
+///
+/// * the device is enumerated by software, not on a bus. A real card is a `PCI\` (or `USB\`) device; an indirect
+///   display driver installs under `ROOT\` or `SWD\` and its device id or service name carries `UMDF`/`IDD`.
+/// * the driver or provider names a known virtual display product or driver (see [`VIRTUAL_DISPLAY_MARKERS`]).
+///
+/// `name` is the driver key's `DriverDesc`, `provider` its `ProviderName`, `device_id` the PnP device instance id
+/// (`PCI\VEN_1002&DEV_744C...`, `ROOT\DISPLAY\0000`, `SWD\IddSampleDriver\0001`). A caller without a device id passes
+/// `None`; the name then has to answer on its own.
+pub fn is_virtual_display(name: &str, provider: Option<&str>, device_id: Option<&str>) -> bool {
+    let id = device_id.unwrap_or("").trim().to_lowercase();
+    // `idd` appears in no PCI id: those are hexadecimal VEN_/DEV_/SUBSYS_ numbers, and a real card never carries it.
+    if id.starts_with("root\\") || id.starts_with("swd\\") || id.contains("umdf") || id.contains("idd") {
+        return true;
+    }
+    let hay = format!("{} {} {}", name, provider.unwrap_or(""), id).to_lowercase();
+    VIRTUAL_DISPLAY_MARKERS.iter().any(|marker| hay.contains(marker))
+}
+
 /// `Radeon 780M`, `Radeon 890M`: integrated parts carry an `M` suffix.
 fn ends_with_digits_m(l: &str) -> bool {
     let t = l.trim();
@@ -88,6 +138,8 @@ pub fn parse_nvidia_smi_csv(text: &str, with_compute_cap: bool) -> Result<Vec<Gp
         out.push(GpuInfo {
             vendor: GpuVendor::Nvidia,
             integrated: false,
+            // `nvidia-smi` lists the driver's own cards, never a screen that exists only in software.
+            virtual_display: false,
             name,
             vram_total_mib: num(tailf[0]),
             vram_free_mib: num(tailf[1]),
@@ -224,6 +276,65 @@ mod tests {
         assert!(!is_integrated("Intel(R) Arc(TM) A770", GpuVendor::Intel));
         assert_eq!(vendor_of("NVIDIA GeForce RTX 5070 Ti", None), GpuVendor::Nvidia);
     }
+    #[test]
+    fn a_virtual_display_product_is_recognised_by_its_name() {
+        // every product and driver the issue names, one case each, in the spelling Windows uses
+        let virtual_ones = [
+            ("Parsec Virtual Display Adapter", None),
+            ("ToDesk Virtual Display Adaptor", None),
+            ("Sunlogin Virtual Display", Some("Oray")),
+            ("向日葵远程控制虚拟显示器", None),
+            ("RustDesk Virtual Display", None),
+            ("spacedesk Display", None),
+            ("Duet Display", None),
+            ("DisplayLink USB Device", Some("DisplayLink Corp.")),
+            ("IddSampleDriver Device", None),
+            ("Indirect Display Driver", None),
+            ("Meta Virtual Monitor", None),
+            ("Splashtop Virtual Display", None),
+            ("USB Mobile Monitor", None),
+            ("Virtual Display", None),
+            ("Demo Mirror Driver", None),
+            ("VDD Device", None),
+            ("Microsoft Remote Display Adapter", Some("Microsoft")),
+        ];
+        for (name, provider) in virtual_ones {
+            assert!(is_virtual_display(name, provider, None), "{name:?} should be a virtual display");
+        }
+        // the same names on a card, in the odd capitalisation a driver key may hold
+        assert!(is_virtual_display("SPACEDESK", None, None));
+        assert!(is_virtual_display("todesk", None, None));
+    }
+
+    #[test]
+    fn a_software_enumerated_device_is_a_virtual_display_whatever_its_name() {
+        // indirect display drivers install under ROOT\ or SWD\; a real card is a PCI device
+        for id in [
+            r"ROOT\DISPLAY\0000",
+            r"ROOT\PARSEC\0000",
+            r"SWD\IddSampleDriver\0001",
+            r"SWD\WudfRd\0002",
+        ] {
+            assert!(is_virtual_display("Display Adapter", None, Some(id)), "{id} should be a virtual display");
+        }
+        assert!(is_virtual_display("Display Adapter", None, Some(r"PCI\VEN_1234&DEV_5678\1&umdf")));
+    }
+
+    #[test]
+    fn a_real_card_is_not_a_virtual_display() {
+        let real = [
+            ("AMD Radeon RX 7900 XT", Some("Advanced Micro Devices, Inc.")),
+            ("NVIDIA GeForce RTX 4090", Some("NVIDIA")),
+            ("Intel(R) UHD Graphics 770", Some("Intel Corporation")),
+            ("AMD Radeon(TM) Graphics", Some("Advanced Micro Devices, Inc.")),
+        ];
+        for (name, provider) in real {
+            let id = r"PCI\VEN_1002&DEV_744C&SUBSYS_79001DA2&REV_C8\6&1A2B3C4D&0&00000019";
+            assert!(!is_virtual_display(name, provider, Some(id)), "{name:?} should be a real card");
+            assert!(!is_virtual_display(name, provider, None), "{name:?} should be a real card");
+        }
+    }
+
     #[test]
     fn ver_output_english_and_localised() {
         let a = parse_ver("\r\nMicrosoft Windows [Version 10.0.26100.4061]\r\n").unwrap();

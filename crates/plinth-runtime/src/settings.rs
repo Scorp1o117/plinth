@@ -59,10 +59,18 @@ pub fn remove_engine_scan_dir(data_dir: &Path, dir: &Path) -> Result<(Vec<PathBu
 
 fn dir_key(p: &Path) -> String {
     // Both spellings of one folder must compare equal: a short 8.3 path and the long one, a junction and its target.
+    // On Unix there are no 8.3 names or drive separators and folder names are case-sensitive, so the comparison is exact.
     let full = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let s = full.to_string_lossy();
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    s.replace('/', r"\").trim_end_matches(r"\").to_ascii_lowercase()
+    #[cfg(windows)]
+    {
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        s.replace('/', r"\").trim_end_matches(r"\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s.trim_end_matches('/').to_string()
+    }
 }
 
 fn read_engine_scan_settings(data_dir: &Path) -> Result<serde_json::Value> {
@@ -102,8 +110,9 @@ pub fn data_dir() -> Result<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
-        .ok_or_else(|| Error::Settings("cannot find %APPDATA%".into()))?;
+        .filter(|b| !b.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| Path::new(&h).join(".config")))
+        .ok_or_else(|| Error::Settings("cannot find the Plinth data folder (no APPDATA, XDG_CONFIG_HOME or HOME; set PLINTH_DATA_DIR)".into()))?;
     Ok(base.join("Plinth"))
 }
 
@@ -673,12 +682,12 @@ impl SettingsStore {
     ///
     /// The desktop app and the command line use the same folder, so they share one `settings.json` and one library list.
     /// `PLINTH_DATA_DIR` replaces the folder for both (throw-away profiles in tests and proofs); a throw-away profile
-    /// without `PLINTH_CRED_TARGET` keeps its secrets in its own files, never in the real Credential Manager entries.
+    /// without `PLINTH_CRED_TARGET` keeps its secrets in its own files, never in the real credential entries.
     pub fn default_location() -> Result<SettingsStore> {
         let store = SettingsStore::at(data_dir()?.join("settings.json"));
-        // The real user profile keeps its token and keys in Windows Credential Manager.
+        // The real user profile keeps its token and keys in the operating system's credential store.
         let fixture_profile = std::env::var_os("PLINTH_DATA_DIR").is_some() && std::env::var_os("PLINTH_CRED_TARGET").is_none();
-        Ok(if cfg!(windows) && !fixture_profile { store.with_secrets(Arc::new(CredentialStore::for_user())) } else { store })
+        Ok(if !fixture_profile { store.with_secrets(Arc::new(CredentialStore::for_user())) } else { store })
     }
 
     pub fn path(&self) -> &Path {
@@ -1394,8 +1403,13 @@ mod tests {
         let (list, added) = add_engine_scan_dir(&data, &a).unwrap();
         assert!(added);
         assert_eq!(list, vec![a.clone()]);
-        // the same folder, spelled with a trailing separator and a different case: not added again
+        // the same folder, spelled with a trailing separator: not added again. On Windows the different case is
+        // also the same folder (the filesystem is case-insensitive) and canonicalize resolves it; on Unix the
+        // upper-case spelling names a different (missing) folder, so only the trailing separator is collapsed.
+        #[cfg(windows)]
         let spelled = PathBuf::from(format!("{}\\", a.display().to_string().to_uppercase()));
+        #[cfg(not(windows))]
+        let spelled = PathBuf::from(format!("{}/", a.display()));
         let (list, added) = add_engine_scan_dir(&data, &spelled).unwrap();
         assert!(!added, "the same folder that is already listed is not added twice");
         assert_eq!(list.len(), 1);

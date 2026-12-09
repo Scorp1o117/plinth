@@ -17,30 +17,66 @@
 //!
 //! Do not call `nvml_wrapper::Nvml::init()` (it loads the bare name) or `LoadLibraryExW` with a path that is not absolute: both go through
 //! the search order this module exists to avoid.
+//!
+//! On Unix there is no `windows-sys` loader path: the NVML shared library (`libnvidia-ml.so.1`) lives in the driver
+//! folders the loader itself knows (`/usr/lib`, `/usr/lib/x86_64-linux-gnu`, ...), so [`open`] returns `None` and the
+//! caller falls back to `nvidia-smi`, exactly as it does when no driver is installed. Loading `libnvidia-ml.so` by a
+//! full path from those folders is P1 (it needs the same "driver's own folder only" candidate list for Unix).
 
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::FreeLibrary;
+#[cfg(windows)]
 use windows_sys::Win32::System::Com::CoTaskMemFree;
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
+#[cfg(windows)]
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+#[cfg(windows)]
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+#[cfg(windows)]
 use windows_sys::core::GUID;
 
-/// The library's name. The only name this module ever builds a path with.
+/// The library's name on Windows. The only name this module ever builds a path with.
+#[cfg(windows)]
 const NVML: &str = "nvml.dll";
 
 /// The registry key the driver's installer fills in.
+#[cfg(windows)]
 const NVSMI_KEY: &str = r"SOFTWARE\NVIDIA Corporation\Global\NVSMI";
 
 /// The full paths `nvml.dll` may be at on this PC, in the order they are tried: only places the NVIDIA driver installs it in, and only
 /// files that are there. Empty when this PC has no NVIDIA driver. Never the application's folder and never the current directory, and
 /// never a relative path (see the module comment).
+#[cfg(not(windows))]
+pub fn library_paths() -> Vec<std::path::PathBuf> {
+    Vec::new()
+}
+
+/// This platform's NVML library name: `libnvidia-ml.so.1` on Unix, `nvml.dll` on Windows.
+#[cfg(not(windows))]
+pub const NVML_NAME: &str = "libnvidia-ml.so.1";
+#[cfg(windows)]
+pub const NVML_NAME: &str = "nvml.dll";
+
+#[cfg(not(windows))]
+pub fn open() -> Option<()> {
+    // The Unix driver library lives in the loader's own folders; loading it by full path from there is P1. Until
+    // then every caller takes its `nvidia-smi` fallback, which is the same "unknown" path a missing driver takes.
+    // The return type names no wrapper crate: `nvml-wrapper` is a Windows-only dependency for P0, so this stub
+    // cannot carry its `Nvml` handle. Callers gate their NVML use on Windows and never reach here on Unix.
+    None
+}
+
+#[cfg(windows)]
 pub fn library_paths() -> Vec<PathBuf> {
     library_paths_from(windows_dir(), registered(), known_folder)
 }
 
 /// [`library_paths`] with every source passed in, so a test can see what is left when one of them answers nothing.
+#[cfg(windows)]
 fn library_paths_from(windows: Option<PathBuf>, registered: Vec<PathBuf>, known: impl Fn(&GUID) -> Option<PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
@@ -70,12 +106,12 @@ fn library_paths_from(windows: Option<PathBuf>, registered: Vec<PathBuf>, known:
 
 /// NVML from the first of [`library_paths`] that answers, with the full path it was read from; `None` when this PC has no NVIDIA driver or
 /// its library does not initialise. Nothing is started, and no library is loaded from the application's folder or the current directory.
+#[cfg(windows)]
 pub fn open() -> Option<(nvml_wrapper::Nvml, PathBuf)> {
     open_in(library_paths())
 }
 
-/// [`open`] for a list of candidates: the first one that loads is answered, and a list with nothing in it is the `None` the caller reads as
-/// "unknown".
+#[cfg(windows)]
 fn open_in(paths: impl IntoIterator<Item = PathBuf>) -> Option<(nvml_wrapper::Nvml, PathBuf)> {
     for path in paths {
         if let Some(nvml) = open_at(&path) {
@@ -86,6 +122,7 @@ fn open_in(paths: impl IntoIterator<Item = PathBuf>) -> Option<(nvml_wrapper::Nv
 }
 
 /// [`open`] for one path: loaded here with the loader's search restricted, then handed to the wrapper.
+#[cfg(windows)]
 fn open_at(path: &Path) -> Option<nvml_wrapper::Nvml> {
     // Load it here first, so its own dependencies are looked for in the library's folder and in the system folder only. A plain
     // `LoadLibraryExW(full_path, 0)` (what the wrapper does when it is given the path) would resolve the dependencies through the
@@ -106,6 +143,7 @@ fn open_at(path: &Path) -> Option<nvml_wrapper::Nvml> {
     loaded
 }
 
+#[cfg(windows)]
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.encode_wide().chain(Some(0)).collect()
@@ -113,6 +151,7 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
 
 /// The same path with everything a path may hold resolved (`..`, a junction), without the `\\?\` prefix so that it reads as a normal path.
 /// `None` when it cannot be resolved.
+#[cfg(windows)]
 fn resolved(p: &Path) -> Option<PathBuf> {
     let c = std::fs::canonicalize(p).ok()?;
     let s = c.to_string_lossy();
@@ -123,6 +162,7 @@ fn resolved(p: &Path) -> Option<PathBuf> {
 }
 
 /// The Windows folder, from the API (not from an environment variable anyone could set for the process).
+#[cfg(windows)]
 fn windows_dir() -> Option<PathBuf> {
     let mut buf = vec![0u16; 260];
     loop {
@@ -142,6 +182,7 @@ fn windows_dir() -> Option<PathBuf> {
 /// The program folder older drivers keep their tools under (`<ProgramFiles>\NVIDIA Corporation\NVSMI`), from the shell's known-folder API:
 /// Windows reads it from its own registry and profile, so nothing in this process's environment can move it. `None` when Windows cannot name
 /// it, and then that place is not tried at all: a folder that cannot be confirmed is not a place to load a library from.
+#[cfg(windows)]
 fn program_files(known: impl Fn(&GUID) -> Option<PathBuf>) -> Option<PathBuf> {
     // the 64-bit folder first: a 32-bit process asking for `FOLDERID_ProgramFiles` would be handed the x86 folder, where a 64-bit driver is
     // not installed; a full path is still required whatever the API answers
@@ -150,6 +191,7 @@ fn program_files(known: impl Fn(&GUID) -> Option<PathBuf>) -> Option<PathBuf> {
 
 /// One of the shell's known folders, by its `FOLDERID_*` id, as `SHGetKnownFolderPath` gives it: never a value from an environment variable.
 /// `None` when the call fails.
+#[cfg(windows)]
 pub(crate) fn known_folder(id: &GUID) -> Option<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
@@ -176,6 +218,7 @@ pub(crate) fn known_folder(id: &GUID) -> Option<PathBuf> {
 }
 
 /// The paths the driver's registration names: the `NVML` value (the library itself, or the folder it is in) and `InstallDir`.
+#[cfg(windows)]
 fn registered() -> Vec<PathBuf> {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
     use winreg::RegKey;
@@ -194,7 +237,7 @@ fn registered() -> Vec<PathBuf> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::ffi::{OsStr, OsString};
@@ -311,5 +354,19 @@ mod tests {
         // nothing confirmed anywhere leaves no candidate to try, which is exactly the `None` the caller reads as "unknown"
         assert!(unnamed.is_empty(), "{:?}", unnamed);
         assert!(open_in(unnamed).is_none(), "a driver that cannot be confirmed is unknown, and no library is loaded");
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod unix_tests {
+    use super::*;
+
+    /// P0 on Unix: no candidate is ever returned and nothing is loaded, so every caller takes its
+    /// `nvidia-smi` fallback exactly as it does when no driver is installed.
+    #[test]
+    fn no_library_is_a_candidate_on_unix_yet() {
+        assert!(library_paths().is_empty());
+        assert!(open().is_none());
+        assert_eq!(NVML_NAME, "libnvidia-ml.so.1");
     }
 }

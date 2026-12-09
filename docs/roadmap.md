@@ -78,6 +78,14 @@ request with the required check green, not merged.
   documented; the prepare watchdog overlaps the engine's own watcher.
 - **Install-proof assertions and this document (PR #58).** The rc3/rc4 install proofs assert the whole
   `Plinth/test-*` prefix is empty, and this roadmap is added.
+- **Linux (x86_64) — P0 platform decoupling + P1 first Linux build (item 213).** The Rust crates build
+  and their library unit tests run on Linux (`ubuntu-latest` CI), with every Windows-only integration
+  point behind a platform seam: credentials (a user-only file store in P0), the Recycle Bin (the
+  freedesktop trash), the process supervisor (a process group in place of the Job Object; conversion
+  memory limits fail loudly until P1), hardware detection (`/proc` + `statvfs` + `nvidia-smi`), and no
+  hard-error dialogs on Unix. Windows behaviour and its tests are unchanged. P1 then adds the first
+  Linux build: the desktop packaging, the engine catalogs' Linux packages, the AMD/Intel GPU probe
+  and the conversion limits. *In review; a 0.1.3 release blocker.*
 
 #### 0.1.3 acceptance checklist
 
@@ -93,6 +101,8 @@ request with the required check green, not merged.
 - The install proofs leave no credential under their own `Plinth/test-*` prefix (asserted, not just the HF
   token).
 - Release notes for 0.1.3 in English and Chinese, and the site download moved to the new installer.
+- Linux x86_64 installs, starts an engine (at least llama.cpp CUDA), and runs one real inference.
+  Verified on a Linux machine, not only in CI.
 
 ## Backlog (deferred; must not be forgotten)
 
@@ -128,7 +138,7 @@ request with the required check green, not merged.
   Chinese section with the same facts (download, SHA-256, what changed, verified, not verified/known
   limits). A fact added to one language goes into the other in the same change; the site's download card
   points at the same installer.
-- Windows x64 only; no macOS or Linux build. The installer is not Authenticode-signed, so SmartScreen warns
-  on first run; the update signature is separate and is in place.
+- 0.1.0–0.1.2 are Windows x64 only; 0.1.3 adds Linux. No macOS build yet. The installer is not
+  Authenticode-signed, so SmartScreen warns on first run; the update signature is separate and is in place.
 - Verification is one PC (RTX 5070 Ti 16 GB, 32 GB RAM) and a small set of model files. The interface marks
   estimates as estimates.

@@ -5,15 +5,25 @@
 //! * GPUs: `nvidia-smi --query-gpu` (name, VRAM total/free, driver, compute capability). Other
 //!   adapters (and NVIDIA ones when `nvidia-smi` is missing) come from the display class registry
 //!   key (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}`): name, driver and the
-//!   64-bit `HardwareInformation.qwMemorySize`. WMI `AdapterRAM` caps at 4 GiB and WMI costs about a
-//!   second on a cold start, DXGI needs COM; see the crate README for this deviation.
+//!   64-bit `HardwareInformation.qwMemorySize`, plus the PnP device id that tells a card on the bus
+//!   from a display that only exists in software. Such a virtual display adapter is marked
+//!   (`GpuInfo::virtual_display`) rather than dropped, and [`select_primary_gpu`] never lets it stand
+//!   in for the card the memory estimate, the engine choice and the hardware card mean (issue #60).
+//!   WMI `AdapterRAM` caps at 4 GiB and WMI costs about a second on a cold start, DXGI needs COM; see
+//!   the crate README for this deviation.
 //! * CUDA driver version: the header of plain `nvidia-smi` ("CUDA Version: 13.1", or "CUDA UMD
 //!   Version: 13.5" on newer drivers).
-//! * RAM and per-volume space: native Win32 calls (`GlobalMemoryStatusEx`, `GetDiskFreeSpaceEx`).
-//! * CPU: registry `CentralProcessor\0` and `GetLogicalProcessorInformationEx`. OS build: registry.
+//! * RAM and per-volume space: native Win32 calls (`GlobalMemoryStatusEx`, `GetDiskFreeSpaceEx`) on Windows;
+//!   `/proc/meminfo` (Linux) / `sysctl` (macOS) and `statvfs` on the root volume on Unix.
+//! * CPU: registry `CentralProcessor\0` and `GetLogicalProcessorInformationEx` on Windows; `/proc/cpuinfo`
+//!   (Linux) / `sysctl machdep.cpu` (macOS) on Unix. OS build: registry on Windows, `/etc/os-release` on Unix.
 //! * Volume media type: `Get-PhysicalDisk` joined to volumes through the disk number of each
 //!   volume (`IOCTL_STORAGE_GET_DEVICE_NUMBER`); without PowerShell the storage stack answers
-//!   directly (bus type NVMe, seek-penalty flag).
+//!   directly (bus type NVMe, seek-penalty flag). Windows only for P0: on Unix the media type stays
+//!   `Unknown` (P1).
+//!
+//! On Unix the display-adapter registry list does not exist: NVIDIA cards come from `nvidia-smi`,
+//! everything else is `Unknown` for P0 (P1 adds the platform GPU probe).
 //!
 //! The slow sources (PowerShell and two `nvidia-smi` calls) run in parallel threads and each is
 //! killed after a deadline, so the whole probe stays under about two seconds.
@@ -89,6 +99,12 @@ pub struct GpuInfo {
     pub vendor: GpuVendor,
     /// `true` for integrated adapters we can recognise by name (Intel UHD/Iris, AMD Radeon Graphics).
     pub integrated: bool,
+    /// `true` when this is a display that exists only in software (an indirect display driver, or a remote-desktop
+    /// or screen-casting product's virtual monitor), not a graphics card. Such an adapter stays in the list — the
+    /// settings page and the diagnostics show it — but it is never the card a memory estimate or an engine choice
+    /// means; see [`select_primary_gpu`]. A profile written before this field existed reads as `false`.
+    #[serde(default)]
+    pub virtual_display: bool,
     pub vram_total_mib: Option<u64>,
     pub vram_free_mib: Option<u64>,
     pub driver_version: Option<String>,
@@ -276,13 +292,28 @@ impl HardwareProfile {
         profile.probe_ms = started.elapsed().as_millis() as u64;
         profile
     }
-    /// The discrete GPU with the most VRAM, if any. Integrated adapters are ignored.
+    /// The card Plinth measures this PC by: the discrete, real adapter with the most video memory, if any. Integrated
+    /// adapters are ignored, and so is any adapter [`select_primary_gpu`] reports as a virtual display: a screen that
+    /// exists only in software has no memory a model could run in.
     pub fn best_gpu(&self) -> Option<&GpuInfo> {
-        self.gpus
-            .iter()
-            .filter(|g| !g.integrated)
-            .max_by_key(|g| g.vram_total_mib.unwrap_or(0))
+        select_primary_gpu(&self.gpus).filter(|g| !g.virtual_display && !g.integrated)
     }
+}
+
+/// The one card a hardware profile means: the card a memory estimate, an engine recommendation and the hardware card
+/// all name. The rules, in order:
+///
+/// 1. a real adapter before a virtual display adapter ([`GpuInfo::virtual_display`]),
+/// 2. a discrete card before an integrated one,
+/// 3. more video memory before less, and a card that reports its memory before one that does not,
+/// 4. then the name (case-insensitive, ascending), so a tie between two cards resolves the same way however the
+///    enumeration ordered them. Without this last step an absent `qwMemorySize` (`None`, once compared as `0`) would
+///    let the enumeration order decide, which is the bug in issue #60.
+///
+/// The selected adapter may be a virtual display when it is the only one there is; callers that need a real card ask
+/// [`HardwareProfile::best_gpu`] instead.
+pub fn select_primary_gpu(gpus: &[GpuInfo]) -> Option<&GpuInfo> {
+    gpus.iter().max_by_key(|g| (!g.virtual_display, !g.integrated, g.vram_total_mib, std::cmp::Reverse(g.name.to_lowercase())))
 }
 
 /// The physical cores of this PC, or the logical processors when the system will not say. An engine's "all cores" is this
@@ -317,24 +348,24 @@ struct NativeSystem {
 fn native_system(notes: &mut Vec<ProbeNote>) -> NativeSystem {
     let memory = native_memory();
     notes.push(match &memory {
-        Some(_) => note("memory", NoteLevel::Ok, "GlobalMemoryStatusEx"),
-        None => note("memory", NoteLevel::Missing, "GlobalMemoryStatusEx failed or not Windows"),
+        Some(_) => note("memory", NoteLevel::Ok, memory_source()),
+        None => note("memory", NoteLevel::Missing, "the operating system did not answer the memory query"),
     });
 
     let cpu = match native_cpu() {
         Some(c) => {
-            notes.push(note("cpu", NoteLevel::Ok, "registry CentralProcessor + GetLogicalProcessorInformationEx"));
+            notes.push(note("cpu", NoteLevel::Ok, cpu_source()));
             Some(c)
         }
         None => {
-            notes.push(note("cpu", NoteLevel::Degraded, "registry unavailable; name from PROCESSOR_IDENTIFIER, no core split"));
+            notes.push(note("cpu", NoteLevel::Degraded, if cfg!(windows) { "registry unavailable; name from PROCESSOR_IDENTIFIER, no core split" } else { "the operating system did not name the CPU; logical core count only" }));
             env_cpu()
         }
     };
 
     let os = match native_os() {
         Some(o) => {
-            notes.push(note("os", NoteLevel::Ok, "registry CurrentVersion"));
+            notes.push(note("os", NoteLevel::Ok, os_source()));
             Some(o)
         }
         None => match ver_fallback() {
@@ -343,7 +374,7 @@ fn native_system(notes: &mut Vec<ProbeNote>) -> NativeSystem {
                 Some(o)
             }
             None => {
-                notes.push(note("os", NoteLevel::Missing, "registry and `ver` both failed"));
+                notes.push(note("os", NoteLevel::Missing, "the operating system did not answer the OS query"));
                 None
             }
         },
@@ -354,16 +385,128 @@ fn native_system(notes: &mut Vec<ProbeNote>) -> NativeSystem {
     notes.push(if volumes.is_empty() {
         note("volumes", NoteLevel::Missing, "could not list drives")
     } else {
-        note("volumes", NoteLevel::Ok, "GetLogicalDrives + GetDiskFreeSpaceEx")
+        note("volumes", NoteLevel::Ok, volumes_source())
     });
     NativeSystem { cpu, memory, os, adapters, volumes }
+}
+
+#[cfg(windows)]
+fn memory_source() -> &'static str {
+    "GlobalMemoryStatusEx"
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+fn memory_source() -> &'static str {
+    "/proc/meminfo"
+}
+#[cfg(target_os = "macos")]
+fn memory_source() -> &'static str {
+    "sysctl hw.memsize"
+}
+#[cfg(not(any(windows, unix)))]
+fn memory_source() -> &'static str {
+    "the operating system memory query"
+}
+
+#[cfg(windows)]
+fn cpu_source() -> &'static str {
+    "registry CentralProcessor + GetLogicalProcessorInformationEx"
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+fn cpu_source() -> &'static str {
+    "/proc/cpuinfo + sysconf"
+}
+#[cfg(target_os = "macos")]
+fn cpu_source() -> &'static str {
+    "sysctl machdep.cpu"
+}
+#[cfg(not(any(windows, unix)))]
+fn cpu_source() -> &'static str {
+    "the operating system CPU query"
+}
+
+#[cfg(windows)]
+fn os_source() -> &'static str {
+    "registry CurrentVersion"
+}
+#[cfg(unix)]
+fn os_source() -> &'static str {
+    "/etc/os-release and uname"
+}
+#[cfg(not(any(windows, unix)))]
+fn os_source() -> &'static str {
+    "the operating system query"
+}
+
+#[cfg(windows)]
+fn volumes_source() -> &'static str {
+    "GetLogicalDrives + GetDiskFreeSpaceEx"
+}
+#[cfg(unix)]
+fn volumes_source() -> &'static str {
+    "the root volume (statvfs); per-volume enumeration is P1"
+}
+#[cfg(not(any(windows, unix)))]
+fn volumes_source() -> &'static str {
+    "the operating system volume query"
 }
 
 #[cfg(windows)]
 fn native_cpu() -> Option<CpuInfo> {
     win::cpu()
 }
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn native_cpu() -> Option<CpuInfo> {
+    let logical = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    let mut name: Option<String> = None;
+    let mut physical_ids = std::collections::BTreeSet::new();
+    let mut core_ids: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
+    let mut seen_cpu = 0u32;
+    let mut phys = String::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        match k {
+            "model name" | "Hardware" | "Model" if name.is_none() && !v.is_empty() => name = Some(v.to_string()),
+            "processor" => seen_cpu += 1,
+            "physical id" => phys = v.to_string(),
+            "core id" => {
+                core_ids.insert((phys.clone(), v.to_string()));
+                physical_ids.insert(phys.clone());
+            }
+            _ => {}
+        }
+    }
+    let logical = if seen_cpu > 0 { seen_cpu } else { logical };
+    let physical = if !core_ids.is_empty() { Some(core_ids.len() as u32) } else if !physical_ids.is_empty() { None } else { None };
+    Some(CpuInfo { name: name.unwrap_or_else(|| "unknown CPU".into()), physical_cores: physical, logical_cores: logical, max_mhz: cpu_max_mhz(&text) })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn cpu_max_mhz(cpuinfo: &str) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    for line in cpuinfo.lines() {
+        if let Some(v) = line.split_once(':').map(|(_, v)| v.trim()) {
+            if let Ok(mhz) = v.parse::<f64>() {
+                if line.starts_with("cpu MHz") {
+                    let m = mhz.round() as u32;
+                    best = Some(best.map_or(m, |b: u32| b.max(m)));
+                }
+            }
+        }
+    }
+    best
+}
+
+#[cfg(target_os = "macos")]
+fn native_cpu() -> Option<CpuInfo> {
+    let logical = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+    let name = crate::util::run_with_timeout("sysctl", &["-n", "machdep.cpu.brand_string"], Duration::from_millis(500)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let physical = crate::util::run_with_timeout("sysctl", &["-n", "hw.physicalcpu"], Duration::from_millis(500)).ok().and_then(|s| s.trim().parse().ok());
+    Some(CpuInfo { name: name.unwrap_or_else(|| "unknown CPU".into()), physical_cores: physical, logical_cores: logical, max_mhz: None })
+}
+
+#[cfg(not(any(windows, unix)))]
 fn native_cpu() -> Option<CpuInfo> {
     None
 }
@@ -371,7 +514,29 @@ fn native_cpu() -> Option<CpuInfo> {
 fn native_os() -> Option<OsInfo> {
     win::os()
 }
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn native_os() -> Option<OsInfo> {
+    let text = std::fs::read_to_string("/etc/os-release").ok()?;
+    let mut name = String::new();
+    let mut version: Option<String> = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("PRETTY_NAME=") { name = v.trim().trim_matches('"').to_string(); }
+        if let Some(v) = line.strip_prefix("VERSION_ID=") { version = Some(v.trim().trim_matches('"').to_string()); }
+    }
+    if name.is_empty() { name = "Linux".into(); }
+    let arch = std::env::consts::ARCH.to_string();
+    Some(OsInfo { name, version, build: None, arch })
+}
+
+#[cfg(target_os = "macos")]
+fn native_os() -> Option<OsInfo> {
+    let name = crate::util::run_with_timeout("sw_vers", &["-productName"], Duration::from_millis(500)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "macOS".into());
+    let version = crate::util::run_with_timeout("sw_vers", &["-productVersion"], Duration::from_millis(500)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let arch = std::env::consts::ARCH.to_string();
+    Some(OsInfo { name, version, build: None, arch })
+}
+
+#[cfg(not(any(windows, unix)))]
 fn native_os() -> Option<OsInfo> {
     None
 }
@@ -404,12 +569,20 @@ fn nvidia_smi_candidates() -> Vec<String> {
     if let Some(p) = std::env::var_os("PLINTH_NVIDIA_SMI") {
         return vec![p.to_string_lossy().into_owned()];
     }
+    #[cfg(windows)]
     let mut v = vec!["nvidia-smi".to_string()];
-    if let Ok(root) = std::env::var("SystemRoot") {
-        v.push(format!(r"{root}\System32\nvidia-smi.exe"));
-    }
-    if let Ok(pf) = std::env::var("ProgramFiles") {
-        v.push(format!(r"{pf}\NVIDIA Corporation\NVSMI\nvidia-smi.exe"));
+    #[cfg(not(windows))]
+    let v = vec!["nvidia-smi".to_string()];
+    // On Windows the driver also installs the tool under the system folders, where PATH may not reach; on Unix it is
+    // on PATH or not installed, so no absolute guesses are made.
+    #[cfg(windows)]
+    {
+        if let Ok(root) = std::env::var("SystemRoot") {
+            v.push(format!(r"{root}\System32\nvidia-smi.exe"));
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            v.push(format!(r"{pf}\NVIDIA Corporation\NVSMI\nvidia-smi.exe"));
+        }
     }
     v
 }
@@ -456,8 +629,34 @@ fn run_powershell(script: &str) -> Result<String, String> {
 
 fn env_cpu() -> Option<CpuInfo> {
     let logical = std::thread::available_parallelism().map(|n| n.get() as u32).ok()?;
+    #[cfg(windows)]
     let name = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "unknown CPU".into());
+    #[cfg(not(windows))]
+    let name = unix_cpu_name().unwrap_or_else(|| "unknown CPU".into());
     Some(CpuInfo { name, physical_cores: None, logical_cores: logical, max_mhz: None })
+}
+
+#[cfg(not(windows))]
+fn unix_cpu_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = crate::util::run_with_timeout("sysctl", &["-n", "machdep.cpu.brand_string"], Duration::from_millis(500)).ok()?;
+        let s = out.trim().to_string();
+        return (!s.is_empty()).then_some(s);
+    }
+    #[allow(unreachable_code)]
+    {
+        let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+        for line in text.lines() {
+            if let Some(v) = line.split_once(':').map(|(_, v)| v.trim()).filter(|v| !v.is_empty()) {
+                let key = line.split(':').next().unwrap_or("").trim();
+                if key == "model name" || key == "Hardware" || key == "Model" {
+                    return Some(v.to_string());
+                }
+            }
+        }
+        None
+    }
 }
 
 fn ver_fallback() -> Option<OsInfo> {
@@ -478,7 +677,30 @@ fn native_memory() -> Option<MemoryInfo> {
     (ok != 0).then_some(MemoryInfo { total_bytes: st.ullTotalPhys, free_bytes: st.ullAvailPhys })
 }
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn native_memory() -> Option<MemoryInfo> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let (mut total_kib, mut free_kib) = (0u64, 0u64);
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some("MemTotal:"), Some(v)) => total_kib = v.parse().unwrap_or(0),
+            (Some("MemAvailable:"), Some(v)) => free_kib = v.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    (total_kib > 0).then_some(MemoryInfo { total_bytes: total_kib * 1024, free_bytes: free_kib * 1024 })
+}
+
+#[cfg(target_os = "macos")]
+fn native_memory() -> Option<MemoryInfo> {
+    let total: u64 = crate::util::run_with_timeout("sysctl", &["-n", "hw.memsize"], Duration::from_millis(500)).ok()?.trim().parse().ok()?;
+    let free_pages: u64 = crate::util::run_with_timeout("sysctl", &["-n", "hw.pagesize"], Duration::from_millis(500)).ok()?.trim().parse().ok()?;
+    let _ = free_pages;
+    (total > 0).then_some(MemoryInfo { total_bytes: total, free_bytes: total })
+}
+
+#[cfg(not(any(windows, unix)))]
 fn native_memory() -> Option<MemoryInfo> {
     None
 }
@@ -545,7 +767,154 @@ fn native_volumes() -> Vec<VolumeInfo> {
     out
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn native_volumes() -> Vec<VolumeInfo> {
+    // P0: the root volume only. The Windows probe enumerates drives; the Unix equivalent (mount table walk) is P1.
+    let root = std::path::Path::new("/");
+    let (Ok(total), Ok(free)) = (fs4::total_space(root), fs4::available_space(root)) else { return Vec::new() };
+    if total == 0 { return Vec::new(); }
+    vec![VolumeInfo {
+        mount: "/".into(),
+        label: None,
+        filesystem: None,
+        total_bytes: total,
+        free_bytes: free,
+        media_type: MediaType::Unknown,
+        disk_model: None,
+        fixed: true,
+    }]
+}
+
+#[cfg(not(any(windows, unix)))]
 fn native_volumes() -> Vec<VolumeInfo> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpu(name: &str, integrated: bool, virtual_display: bool, vram_total_mib: Option<u64>) -> GpuInfo {
+        GpuInfo {
+            name: name.into(),
+            vendor: GpuVendor::Other,
+            integrated,
+            virtual_display,
+            vram_total_mib,
+            vram_free_mib: None,
+            driver_version: None,
+            compute_capability: None,
+            source: GpuSource::Registry,
+        }
+    }
+
+    fn radeon() -> GpuInfo {
+        gpu("AMD Radeon RX 7900 XT", false, false, Some(20_480))
+    }
+
+    fn virtual_monitor(vram: Option<u64>) -> GpuInfo {
+        gpu("Virtual Display", false, true, vram)
+    }
+
+    fn name_of(gpus: &[GpuInfo]) -> Option<String> {
+        select_primary_gpu(gpus).map(|g| g.name.clone())
+    }
+
+    #[test]
+    fn a_real_card_beat_a_virtual_display_with_more_memory() {
+        // the shape of issue #60: the virtual screen claims more memory than the card itself
+        let gpus = [virtual_monitor(Some(32_768)), radeon()];
+        assert_eq!(name_of(&gpus).as_deref(), Some("AMD Radeon RX 7900 XT"));
+    }
+
+    #[test]
+    fn a_real_card_with_unreadable_memory_still_beats_a_virtual_display() {
+        // `None` used to compare as 0: whichever adapter the enumeration listed first won, or the virtual one did
+        let card = gpu("AMD Radeon RX 7900 XT", false, false, None);
+        let gpus = [virtual_monitor(Some(8_192)), card.clone()];
+        assert_eq!(select_primary_gpu(&gpus), Some(&card));
+    }
+
+    #[test]
+    fn an_integrated_adapter_beats_a_virtual_display() {
+        let igpu = gpu("Intel(R) UHD Graphics 770", true, false, Some(128));
+        let gpus = [virtual_monitor(Some(16_384)), igpu.clone()];
+        assert_eq!(select_primary_gpu(&gpus), Some(&igpu));
+    }
+
+    #[test]
+    fn a_lone_virtual_display_is_still_selected_and_stays_marked() {
+        let gpus = [virtual_monitor(Some(4_096))];
+        let picked = select_primary_gpu(&gpus).expect("a profile with one adapter names it");
+        assert!(picked.virtual_display);
+        // but no memory estimate may be taken from it
+        let profile = HardwareProfile {
+            cpu: None,
+            memory: None,
+            gpus: gpus.to_vec(),
+            cuda_driver_version: None,
+            volumes: vec![],
+            os: None,
+            summary: HardwareSummary::default(),
+            notes: vec![],
+            probe_ms: 0,
+        };
+        assert!(profile.best_gpu().is_none());
+    }
+
+    #[test]
+    fn the_real_card_with_the_most_memory_wins() {
+        let gpus = [
+            gpu("NVIDIA GeForce RTX 4090", false, false, Some(24_563)),
+            gpu("AMD Radeon RX 7900 XT", false, false, Some(20_480)),
+            gpu("NVIDIA GeForce RTX 3060", false, false, Some(12_288)),
+        ];
+        assert_eq!(name_of(&gpus).as_deref(), Some("NVIDIA GeForce RTX 4090"));
+    }
+
+    #[test]
+    fn a_tie_resolves_the_same_way_whichever_order_the_enumeration_gave() {
+        let a = gpu("AMD Radeon RX 7900 XT", false, false, Some(20_480));
+        let b = gpu("NVIDIA GeForce RTX 4090", false, false, Some(20_480));
+        let forwards = [a.clone(), b.clone()];
+        let backwards = [b.clone(), a.clone()];
+        let (first, second) = (name_of(&forwards), name_of(&backwards));
+        assert_eq!(first, second, "the same adapters in another order must name the same card");
+        assert_eq!(first.as_deref(), Some("AMD Radeon RX 7900 XT"), "the name breaks the tie, ascending");
+        // a card that reports its memory also wins a tie against one that does not
+        let known = gpu("Radeon Pro W7900", false, false, Some(1));
+        let unknown = gpu("Radeon Pro W7800", false, false, None);
+        assert_eq!(name_of(&[unknown.clone(), known.clone()]), Some(known.name.clone()));
+        assert_eq!(name_of(&[known, unknown]), Some("Radeon Pro W7900".to_string()));
+    }
+
+    #[test]
+    fn best_gpu_is_the_discrete_real_card() {
+        let mut profile = HardwareProfile {
+            cpu: None,
+            memory: None,
+            gpus: vec![virtual_monitor(Some(65_536)), gpu("Intel(R) UHD Graphics 770", true, false, Some(128)), radeon()],
+            cuda_driver_version: None,
+            volumes: vec![],
+            os: None,
+            summary: HardwareSummary::default(),
+            notes: vec![],
+            probe_ms: 0,
+        };
+        assert_eq!(profile.best_gpu().map(|g| g.name.as_str()), Some("AMD Radeon RX 7900 XT"));
+        // integrated-only machine: no card for an estimate, as before
+        profile.gpus.retain(|g| g.integrated || g.virtual_display);
+        assert!(profile.best_gpu().is_none());
+        assert!(select_primary_gpu(&profile.gpus).is_some_and(|g| g.integrated));
+    }
+
+    #[test]
+    fn a_profile_written_before_the_field_existed_still_reads() {
+        let json = r#"{"name":"AMD Radeon RX 7900 XT","vendor":"amd","integrated":false,"vram_total_mib":20480,
+                       "vram_free_mib":null,"driver_version":null,"compute_capability":null,"source":"registry"}"#;
+        let g: GpuInfo = serde_json::from_str(json).unwrap();
+        assert!(!g.virtual_display);
+        let round = serde_json::to_string(&g).unwrap();
+        assert!(round.contains("\"virtual_display\":false"));
+    }
 }

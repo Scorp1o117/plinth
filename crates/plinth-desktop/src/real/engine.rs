@@ -221,6 +221,23 @@ pub(super) fn proc_mem_mb(pid: u32) -> u32 {
             }
         }
     }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Linux: resident pages from `/proc/<pid>/statm`.
+        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm"));
+        if let Ok(text) = statm {
+            if let Some(pages) = text.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) {
+                let page = unsafe {
+                    unsafe extern "C" {
+                        fn sysconf(name: i32) -> i64;
+                    }
+                    let v = unsafe { sysconf(30) };
+                    if v > 0 { v as u64 } else { 4096 }
+                };
+                return ((pages * page) / (1024 * 1024)) as u32;
+            }
+        }
+    }
     let _ = pid;
     0
 }

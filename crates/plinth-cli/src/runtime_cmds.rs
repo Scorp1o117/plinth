@@ -120,13 +120,15 @@ pub fn hw() -> CliResult {
     }
     for g in &p.gpus {
         println!(
-            "GPU  {}  vram {} MiB (free {} MiB)  driver {}  cc {}  [{:?}]",
+            "GPU  {}  vram {} MiB (free {} MiB)  driver {}  cc {}  [{:?}]{}",
             g.name,
             g.vram_total_mib.map(|v| v.to_string()).unwrap_or("?".into()),
             g.vram_free_mib.map(|v| v.to_string()).unwrap_or("?".into()),
             g.driver_version.as_deref().unwrap_or("?"),
             g.compute_capability.as_deref().unwrap_or("?"),
-            g.source
+            g.source,
+            // A virtual display adapter is listed (a diagnostics reader needs to see it) but never counted as a card.
+            if g.virtual_display { " (virtual display adapter)" } else { "" }
         );
     }
     for v in &p.volumes {

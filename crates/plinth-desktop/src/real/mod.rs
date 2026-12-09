@@ -49,11 +49,11 @@ fn build_app() -> Arc<App> {
     // The earlier Plinth (0.3.x) used this folder too. If its files are here and this is the first start: copy the small ones
     // to backup-0.3 first, then bring over what maps. Before anything of ours is read or written.
     let migration = migrate::first_start(&dir, appdata::legacy_dir().as_deref());
-    // The Hugging Face token and the remote keys live in Windows Credential Manager. A throw-away profile (PLINTH_DATA_DIR set,
-    // PLINTH_CRED_TARGET not) keeps them in its own files, so tests never touch the real entries.
+    // The Hugging Face token and the remote keys live in the operating system's credential store. A throw-away profile
+    // (PLINTH_DATA_DIR set, PLINTH_CRED_TARGET not) keeps them in its own files, so tests never touch the real entries.
     let store = plinth_runtime::SettingsStore::at(dir.join("settings.json"));
     let fixture_profile = std::env::var_os("PLINTH_DATA_DIR").is_some() && std::env::var_os("PLINTH_CRED_TARGET").is_none();
-    let store = if cfg!(windows) && !fixture_profile { store.with_secrets(Arc::new(plinth_runtime::secrets::CredentialStore::for_user())) } else { store };
+    let store = if !fixture_profile { store.with_secrets(Arc::new(plinth_runtime::secrets::CredentialStore::for_user())) } else { store };
     let (loaded, secrets_report) = store.load_report().unwrap_or_else(|e| {
         eprintln!("settings could not be read, starting with the defaults: {e}");
         (Default::default(), Default::default())

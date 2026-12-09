@@ -1,0 +1,57 @@
+# Plinth CI (Linux): the same library unit tests as the Windows job, on ubuntu-latest.
+#
+# Why this file exists: Linux is the second platform (0.1.3). The Windows job in ci.yml stays
+# the required check; this job proves the platform boundary holds — the Rust crates build and
+# their `#[cfg(test)]` unit tests pass where every Windows-only integration point is behind a
+# `#[cfg]` seam. Nothing here builds the desktop/Tauri app (its Linux system libraries are the
+# P1 packaging work), installs anything, or runs an engine.
+#
+# What runs, deliberately the same command shape as the Windows job:
+#   - `cargo test -p plinth-core -p plinth-runtime -p plinth-engines -p plinth-cli --lib`
+#     plus plinth-hub, which the desktop/CLI depend on and which has no platform code of its
+#     own to excuse it from the list.
+#   - Python 3.12 for the tokenizer conversion tests, passed the same way as the Windows job
+#     (`PLINTH_TEST_PYTHON` = the absolute path setup-python writes).
+#   - No `cargo fmt --check`, no clippy: the tree is not clean today, and a formatting/clippy
+#     gate belongs in its own pull request (see ci.yml).
+name: CI (Linux)
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: cargo test (lib unit tests, Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust (stable, default host toolchain)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      # The tokenizer and conversion unit tests run a real Python, found through
+      # PLINTH_TEST_PYTHON (same contract as the Windows job).
+      - name: Set up Python for the tokenizer conversion tests
+        id: python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests of plinth-core, plinth-runtime, plinth-engines, plinth-cli and plinth-hub
+        env:
+          PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: cargo test -p plinth-core -p plinth-runtime -p plinth-engines -p plinth-cli -p plinth-hub --lib
