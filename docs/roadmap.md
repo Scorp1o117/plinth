@@ -107,8 +107,11 @@ Nothing is scoped beyond 0.1.5 yet. The next version's scope is written here whe
   download link" entry point is noted for evaluation in the next version.
 - **0.1.5 release acceptance checks** (carried over from the 0.1.5 checklist; record the result here when
   run): the installer proof on an empty profile and an in-place 0.1.2 → 0.1.5 upgrade keeping models and
-  settings; the window proof at 125% and 175% display scaling (pending — changing the desktop scale needs a
-  Windows setting change, not a safely restorable API call); and Linux x86_64 on real hardware (install,
+  settings; the window proof at 125% and 175% display scaling — **done** in the 0.1.5 acceptance on build
+  `080c776`: 17/17 checks at each scaling, the window fully on screen and nothing clipped at the 720x400
+  minimum. The scaling was set through the Windows Settings UI (`ms-settings:display`, the scale
+  combobox) because a registry/API change does not take effect live on Windows 11, then restored to
+  100% with the registry byte-identical to the pre-run snapshot; and Linux x86_64 on real hardware (install,
   engine start, one real inference — CI proves the build and the unit tests only).
 
 ## Known limitations
