@@ -14,7 +14,7 @@ import { launch } from './drive.mjs';
 import { WORK } from './workdir.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const shots = path.join(here, '../screenshots/issue39-import');
+const shots = process.env.PLINTH_PROOF_SHOTS || path.join(here, '../screenshots/issue39-import');
 mkdirSync(shots, { recursive: true });
 const base = (process.env.PLINTH_PROOF_DIR || `${WORK}/tmp`).replace(/\\/g, '/');
 const data = `${base}/proof-import-profile`;

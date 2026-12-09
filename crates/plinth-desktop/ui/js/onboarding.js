@@ -247,11 +247,12 @@ export const actions = {
   async 'onb-import-use'() {
     if (S.importing) return;
     S.importing = { pct: 0, message: null }; update('import');
-    try { await api.importFolder(O.imp.path, true, O.imp.selected || []); } catch (e) { S.importing = null; update('import'); O.imp = { path: O.imp.path, error: e.message }; return render(); }
+    let imported;
+    try { imported = await api.importFolder(O.imp.path, true, O.imp.selected || []); } catch (e) { S.importing = null; update('import'); O.imp = { path: O.imp.path, error: e.message }; return render(); }
     S.importing = null;
     // The import can finish and still leave nothing to choose (its files vanished, the library went away): the step shows
     // that instead of waiting for a model that will never appear.
-    try { await refresh(['library']); await pickRepo(O.imp.repo || O.imp.candidates?.[0]?.id || O.imp.local_repo || O.imp.guess_repo); } catch (e) { O.imp = { path: O.imp.path, error: e.message }; return render(); }
+    try { await refresh(['library']); await pickRepo(imported.repo || O.imp.selected?.[0]); } catch (e) { O.imp = { path: O.imp.path, error: e.message }; return render(); }
   },
   async 'onb-loc'(b) { O.loc = b.dataset.path; S.settings = await api.setSettings({ library_root: O.loc }); render(); $(`[data-path="${CSS.escape(O.loc)}"]`)?.focus(); },
   async 'onb-run'(b) {

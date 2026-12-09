@@ -21,7 +21,7 @@ use plinth_core::Error as CoreError;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    guess_quant, guess_role, rel_to_string, strip_verbatim, ImportPlacement, ImportSidecar, ImportedFile, ImportReport, Library,
+    guess_quant, guess_role, import_sidecar, rel_to_string, strip_verbatim, ImportPlacement, ImportSidecar, ImportedFile, ImportReport, Library,
     ReferencedFile, IMPORT_SIDECAR, MANIFEST_FILE,
 };
 use crate::digests;
@@ -101,15 +101,34 @@ impl Library {
         let src = self.import_source(src)?;
         let scan = scan_import(&src)?;
         let picked = scan.pick(keys)?;
-        let mut out = Vec::with_capacity(picked.len());
-        for c in picked {
-            out.push(self.import_one(&mut cas, &c.target(&src), sink)?);
+        let targets: Vec<_> = picked.iter().map(|c| c.target(&src)).collect();
+        for target in &targets {
+            self.check_import_target(target)?;
+        }
+        let mut out = Vec::with_capacity(targets.len());
+        for target in targets {
+            out.push(self.import_one(&mut cas, &target, sink)?);
         }
         Ok(out)
     }
 
+    fn check_import_target(&self, target: &ImportTarget) -> Result<()> {
+        let model_dir = self.model_dir("local", &target.repo, "imported")?;
+        let existing = import_sidecar(&model_dir);
+        if model_dir.join(MANIFEST_FILE).exists() && !existing.as_ref().is_some_and(|side| {
+            fs::canonicalize(&side.source_folder).ok().zip(fs::canonicalize(&target.dir).ok()).is_some_and(|(a, b)| a == b)
+        }) {
+            return Err(Error::InvalidRequest(format!("{} already belongs to another import", target.id)));
+        }
+        if target.files.iter().any(|p| p.eq_ignore_ascii_case(MANIFEST_FILE) || p.eq_ignore_ascii_case(IMPORT_SIDECAR)) {
+            return Err(Error::InvalidRequest(format!("{} contains a file name reserved for Plinth's import records", target.dir.display())));
+        }
+        Ok(())
+    }
+
     /// One model: hash, link and record the files of `target`.
     fn import_one(&self, cas: &mut Cas, target: &ImportTarget, sink: &dyn ProgressSink) -> Result<ImportReport> {
+        self.check_import_target(target)?;
         let started = Instant::now();
         let model_dir = self.model_dir("local", &target.repo, "imported")?;
         fs::create_dir_all(&model_dir).at(&model_dir)?;
@@ -396,7 +415,7 @@ pub struct ImportScan {
     pub candidates: Vec<ImportCandidate>,
     /// How many files the walk looked at (the cap is [`SCAN_MAX_FILES`]).
     pub files_scanned: usize,
-    /// A folder below the depth cap ([`SCAN_MAX_DEPTH`]) was not looked into: the list may miss models.
+    /// Retained for clients of the preview. An incomplete scan now returns an error.
     pub depth_limited: bool,
 }
 
@@ -406,13 +425,23 @@ impl ImportScan {
     pub fn pick<'a>(&'a self, keys: &[String]) -> Result<Vec<&'a ImportCandidate>> {
         let mut out: Vec<&ImportCandidate> = Vec::new();
         for k in keys {
-            match self.candidates.iter().find(|c| c.matches(k)) {
-                Some(c) if !out.contains(&c) => out.push(c),
-                Some(_) => {}
-                None => {
+            let normalized = k.trim().trim_end_matches(['/', '\\']).replace('\\', "/");
+            let exact = self.candidates.iter().find(|c| c.id.eq_ignore_ascii_case(&normalized));
+            let candidate = if let Some(exact) = exact {
+                exact
+            } else {
+                let mut matches = self.candidates.iter().filter(|c| c.matches(k));
+                let Some(first) = matches.next() else {
                     let have: Vec<&str> = self.candidates.iter().map(|c| c.id.as_str()).collect();
                     return Err(Error::InvalidRequest(format!("no model {k:?} in this folder; it holds {}", have.join(", "))));
+                };
+                if matches.next().is_some() {
+                    return Err(Error::InvalidRequest(format!("{k:?} names more than one model; use a candidate ID or relative folder path")));
                 }
+                first
+            };
+            if !out.contains(&candidate) {
+                out.push(candidate);
             }
         }
         Ok(out)
@@ -456,18 +485,23 @@ pub fn scan_import(src: &Path) -> Result<ImportScan> {
 
 /// `scan_import` with the file cap a test can reach (the shipped cap is `SCAN_MAX_FILES`).
 fn scan_import_limits(src: &Path, max_files: usize) -> Result<ImportScan> {
-    let mut st = Scan { candidates: vec![], files: 0, depth_limited: false, max_files };
-    walk_models(src, src, "", 0, &mut st)?;
+    let mut st = Scan { candidates: vec![], files: 0, dirs: 0, max_files };
+    walk_models(src, src, "", 0, None, &mut st)?;
+    for candidate in &mut st.candidates {
+        candidate.files.sort();
+        candidate.file_count = candidate.files.len();
+        candidate.family = guess_quant(&candidate.folder, &candidate.files.iter().map(PathBuf::from).collect::<Vec<_>>()).unwrap_or_default();
+    }
     let mut candidates: Vec<ImportCandidate> = st.candidates;
     assign_ids(&mut candidates);
     candidates.sort_by(|a, b| a.rel.cmp(&b.rel));
-    Ok(ImportScan { candidates, files_scanned: st.files, depth_limited: st.depth_limited })
+    Ok(ImportScan { candidates, files_scanned: st.files, depth_limited: false })
 }
 
 struct Scan {
     candidates: Vec<ImportCandidate>,
     files: usize,
-    depth_limited: bool,
+    dirs: usize,
     max_files: usize,
 }
 
@@ -476,18 +510,29 @@ fn too_big(path: &Path, files: usize) -> Error {
 }
 
 /// The names directly in `dir` (files and folders apart), without following symlinks.
-fn list_dir(dir: &Path) -> Result<(Vec<String>, Vec<String>)> {
+fn list_dir(root: &Path, dir: &Path, st: &mut Scan) -> Result<(Vec<String>, Vec<String>)> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     for e in fs::read_dir(dir).at(dir)? {
         let e = e.at(dir)?;
         let name = e.file_name().to_string_lossy().into_owned();
         match e.file_type().at(e.path())? {
-            t if t.is_dir() => dirs.push(name),
-            t if t.is_file() => files.push(name),
+            t if t.is_dir() && !name.starts_with('.') => {
+                st.dirs += 1;
+                dirs.push(name);
+            }
+            t if t.is_file() => {
+                st.files += 1;
+                files.push(name);
+            }
             _ => {}
         }
+        if st.files > st.max_files || st.dirs > st.max_files {
+            return Err(too_big(root, st.max_files));
+        }
     }
+    files.sort();
+    dirs.sort();
     Ok((files, dirs))
 }
 
@@ -510,49 +555,36 @@ fn holds_weights(files: &[String]) -> bool {
     safetensors && config
 }
 
-fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, st: &mut Scan) -> Result<()> {
-    let (files, mut dirs) = list_dir(dir)?;
-    if holds_weights(&files) {
-        let mut all = Vec::new();
-        collect_files_capped(dir, dir, &mut all, &mut st.files, st.max_files)?;
-        all.sort();
-        let folder = dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(rel).to_string());
-        let bytes = all.iter().map(|f| fs::metadata(dir.join(f)).map(|m| m.len()).unwrap_or(0)).sum();
-        let format = all.iter().find_map(|f| ModelFormat::of(f)).unwrap_or(ModelFormat::Gguf);
-        let family = guess_quant(&folder, &all.iter().map(PathBuf::from).collect::<Vec<_>>()).unwrap_or_default();
+fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<usize>, st: &mut Scan) -> Result<()> {
+    let (files, dirs) = list_dir(root, dir, st)?;
+    if depth >= SCAN_MAX_DEPTH && !dirs.is_empty() {
+        return Err(Error::InvalidRequest(format!("{} exceeds the import scan depth of {SCAN_MAX_DEPTH}; choose a folder closer to the model", root.display())));
+    }
+    let owner = if holds_weights(&files) {
+        let folder = dir.file_name().and_then(|n| n.to_str())
+            .ok_or_else(|| Error::InvalidRequest(format!("{} has no usable folder name", dir.display())))?;
+        let format = files.iter().find_map(|f| ModelFormat::of(f)).expect("a model folder has recognised weights");
+        let index = st.candidates.len();
         st.candidates.push(ImportCandidate {
-            rel: rel.to_string(),
-            folder,
-            id: String::new(), // assigned once every candidate is known
-            format,
-            family,
-            file_count: all.len(),
-            bytes,
-            files: all,
+            rel: rel.to_string(), folder: folder.to_string(), id: String::new(), format,
+            family: String::new(), files: Vec::new(), file_count: 0, bytes: 0,
         });
-        return Ok(());
-    }
-    st.files += files.len();
-    if st.files > st.max_files {
-        return Err(too_big(root, st.max_files));
-    }
-    if depth >= SCAN_MAX_DEPTH {
-        if !dirs.is_empty() {
-            st.depth_limited = true;
+        Some(index)
+    } else {
+        parent
+    };
+    if let Some(index) = owner {
+        let candidate = &mut st.candidates[index];
+        let base = root.join(&candidate.rel);
+        for f in files {
+            let path = dir.join(f);
+            let relative = path.strip_prefix(&base).expect("a model owns files below its folder");
+            candidate.files.push(rel_to_string(relative));
+            candidate.bytes += fs::metadata(&path).at(&path)?.len();
         }
-        return Ok(());
     }
-    dirs.sort();
-    for d in dirs {
-        // `.git` and `.cache` are not models, and neither is anything else hidden.
-        if d.starts_with('.') {
-            continue;
-        }
-        walk_models(root, &dir.join(&d), &join_rel(rel, &d), depth + 1, st)?;
+    for child in dirs {
+        walk_models(root, &dir.join(&child), &join_rel(rel, &child), depth + 1, owner, st)?;
     }
     Ok(())
 }
@@ -604,7 +636,7 @@ pub(crate) fn collect_files_capped(base: &Path, dir: &Path, out: &mut Vec<String
         let ft = entry.file_type().at(entry.path())?;
         let name = entry.file_name();
         if ft.is_dir() {
-            if name == ".git" || name == ".cache" {
+            if name.to_string_lossy().starts_with('.') {
                 continue;
             }
             collect_files_capped(base, &entry.path(), out, seen, max_files)?;
@@ -681,6 +713,39 @@ mod tests {
         assert_eq!(deep.bytes, 20);
     }
 
+    #[test]
+    fn nested_weights_belong_to_their_own_model_even_when_the_parent_has_weights() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Parent");
+        write(&src.join("parent.gguf"), b"parent");
+        write(&src.join("support/extra.txt"), b"support");
+        write(&src.join("Child/child.gguf"), b"child");
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/Parent", "local/Child"]);
+        assert_eq!(named(&scan, "local/Parent").files, ["parent.gguf", "support/extra.txt"]);
+        assert_eq!(named(&scan, "local/Child").files, ["child.gguf"]);
+        let deep = (0..=SCAN_MAX_DEPTH).fold(src, |p, _| p.join("more"));
+        fs::create_dir_all(&deep).unwrap();
+        assert!(scan_import(&d.path().join("Parent")).unwrap_err().to_string().contains("scan depth"));
+    }
+
+    #[test]
+    fn an_import_cannot_replace_another_source_or_overwrite_its_own_reserved_file() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let a = d.path().join("A/Model");
+        let b = d.path().join("B/Model");
+        write(&a.join("a.gguf"), b"a");
+        write(&b.join("b.gguf"), b"b");
+        let sink = crate::progress::NullSink;
+        let first = lib.import_folder(&a, &sink).unwrap();
+        assert!(lib.import_folder(&b, &sink).is_err());
+        assert!(!first.model_dir.join("b.gguf").exists());
+        write(&a.join(MANIFEST_FILE), b"user's existing file");
+        assert!(lib.import_folder(&a, &sink).is_err());
+        assert_eq!(fs::read(a.join(MANIFEST_FILE)).unwrap(), b"user's existing file");
+    }
+
     /// The split shards and the projector of one model stay with it, and a projector is never a model of its own.
     #[test]
     fn split_shards_and_projectors_stay_with_their_model() {
@@ -716,6 +781,7 @@ mod tests {
         assert!(scan.candidates[0].matches(r"ONE\MODEL"));
         assert_eq!(scan.pick(&["two/Model".to_string()]).unwrap()[0].id, "local/two-Model");
         assert!(scan.pick(&["nope".to_string()]).is_err(), "a typo imports nothing");
+        assert!(scan.pick(&["Model".to_string()]).is_err(), "an ambiguous name imports nothing");
     }
 
     /// A folder with a lone safetensors file is not a model of its own (an adapter, or part of a set kept

@@ -15,7 +15,6 @@ pub use import::{is_projector_file, is_weight_file, scan_import, shard_of, Impor
 use std::{collections::{HashMap, HashSet}, fs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::Instant;
 
 use plinth_core::cas::{Cas, CopyPolicy};
 use plinth_core::msg::Coded;

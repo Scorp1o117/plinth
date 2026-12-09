@@ -298,6 +298,9 @@ pub fn library(cmd: LibraryCommand) -> CliResult {
             let lib = Library::open(&library)?;
             let scan = lib.import_scan(&folder)?;
             if scan.candidates.is_empty() {
+                if !only.is_empty() {
+                    return Err(out::usage("no named model was found in this folder"));
+                }
                 // No weights anywhere in the folder: the one-model call says what it always said about it.
                 return import_whole_folder(&lib, &folder);
             }
