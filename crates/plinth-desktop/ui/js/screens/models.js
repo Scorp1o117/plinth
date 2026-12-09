@@ -260,9 +260,23 @@ function ownSettings(repo, file, revision) {
   return `<div class="own-set"><h3 class="t-card">${t('models.this_file_on_this_pc')}</h3>${modelSettingsBlock(id)}</div>`;
 }
 
+/** What the detail dialog shows when its card has nothing usable to draw (issue #104 item 4): a real message
+ *  inside the dialog — never an empty open dialog. `M.detail` names the repository; `why` says which piece is
+ *  missing ('card' | 'files' | 'sel'), for the log and the next person. */
+function detailMissingHtml(why) {
+  return `<div class="in">
+    <header class="dm-head"><div class="grow"><p class="t-eyebrow">${esc(M.detail || '')}</p><h2 class="t-section" id="dm-t">${t('models.no_results')}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-model" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    <p class="t-meta">${t('models.reading_file_header')}</p>
+    <p class="t-meta" hidden>${esc(why)}</p>
+    <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-model">${t('models.not_now')}</button></div>
+  </div>`;
+}
 function detailHtml() {
-  const c = S.cards.get(M.detail); if (!c) return '';
-  const f = c.files.find((x) => x.name === M.sel) || c.files[c.recommended], v = f.verdict, p = M.probe;
+  const c = S.cards.get(M.detail); if (!c) return detailMissingHtml('card');
+  const files = Array.isArray(c.files) ? c.files : [];
+  const rec = files[c.recommended] || files[0];
+  if (!rec) return detailMissingHtml('files');
+  const f = files.find((x) => x.name === M.sel) || rec, v = f.verdict || {}, p = M.probe;
   const unsupported = v.level === 'unsupported';
   return `<div class="in">
     <header class="dm-head"><span class="fam-card">${cardFamilyIcon(c, false)}</span><div class="grow"><p class="t-eyebrow">${esc(c.repo)}</p><h2 class="t-section" id="dm-t">${esc(c.name)}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-model" aria-label="${ta('common.close')}">${ico('close')}</button></header>
@@ -271,7 +285,7 @@ function detailHtml() {
     <div class="file-list" role="radiogroup" aria-label="${ta('models.file_version')}">${c.files.map((x) => `<button class="row${x.name === f.name ? ' sel' : ''}" role="radio" aria-checked="${x.name === f.name}" data-action="model-file" data-file="${esc(x.name)}">
       <span class="grow"><span class="t-item">${esc(quantLabel(x.quant))}${x.recommended ? t('models.recommended') : ''}</span><span class="t-meta mono">${esc(x.name)}${x.split > 1 ? t('models.other_2', { split: x.split }) : ''}</span></span>
       <span class="tail"><span class="t-item">${fmtGb(x.size_gb)}</span>${mtpChip(c, x)}${verdictBadge(x.verdict)}</span></button>`).join('')}</div>
-    ${M.sel === c.files[c.recommended].name ? packHtml(c) : ''}
+    ${M.sel === rec.name ? packHtml(c) : ''}
     ${mtpHtml(c, f)}
     <dl class="stat-grid">
       ${f.native_engine ? '' : `<div class="stat"><span class="t-meta">${t('models.estimated_vram')}${v.estimate ? t('common.estimate') : ''}</span><b>${gb(v.vram_gb)} GB</b></div>
@@ -285,7 +299,12 @@ function detailHtml() {
     <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-model">${t('models.not_now')}</button><button class="btn btn-primary" data-action="model-pick" ${unsupported ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('models.choose_this_and_prepare')}</button></div>
   </div>`;
 }
-function drawDetail() { $('#dlg-model').innerHTML = detailHtml(); applyVars($('#dlg-model')); }
+function drawDetail() {
+  const dlg = $('#dlg-model'); if (!dlg) return;
+  try { dlg.innerHTML = detailHtml(); }
+  catch (e) { console.error('model detail failed to draw', e); dlg.innerHTML = detailMissingHtml('draw'); }
+  applyVars(dlg);
+}
 const closeModelDlg = () => { const d = $('#dlg-model'); if (d.open) closeDlg(d); };
 
 async function useModel(repo, file, then = 'prepare', engine = null) {
@@ -322,7 +341,14 @@ export const actions = {
   'models-tab'(b) { M.tab = b.dataset.tab; M.query = ''; load(); },
   'models-tier'(b) { M.tier = +b.dataset.v; load(); },
   'model-detail'(b) {
-    M.detail = b.dataset.repo; const c = S.cards.get(M.detail); M.sel = c.selected_file || (S.current?.repo === M.detail ? S.current.file : null) || c.files[c.recommended].name; M.probe = null;
+    M.detail = b.dataset.repo; const c = S.cards.get(M.detail);
+    // A card without usable files has no detail to show: say so in place (issue #104) instead of throwing
+    // outside the dialog on `.name` and leaving whatever backdrop was up with nothing in it.
+    if (!c) { drawDetail(); openDlg($('#dlg-model')); return; }
+    const files = Array.isArray(c.files) ? c.files : [];
+    const rec = files[c.recommended] || files[0];
+    M.sel = c.selected_file || (S.current?.repo === M.detail ? S.current.file : null) || rec?.name || '';
+    M.probe = null;
     drawDetail(); openDlg($('#dlg-model'));
     api.probe(M.detail, c.revision).then((p) => { if (M.detail === b.dataset.repo && S.cards.get(M.detail) === c) { M.probe = p; const d = $('#dlg-model details'); const open = d?.open; drawDetail(); if (open) $('#dlg-model details').open = true; } }).catch(() => {});
   },

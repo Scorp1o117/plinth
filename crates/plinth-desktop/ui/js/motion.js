@@ -168,7 +168,7 @@ export function closeDlg(el, value) {
   const anim = el.animate([
     { opacity: cs.opacity, transform: cs.transform === 'none' ? 'none' : cs.transform },
     { opacity: 0, transform: move },
-  ], { duration: ms('--motion-fast'), easing: curve('--motion-ease-exit'), fill: 'forwards' });
+  ], { duration: ms('--motion-fast'), easing: curve('--motion-ease-exit') });
   closing.set(el, anim);
   let settled = false;
   const finish = () => {
@@ -176,9 +176,13 @@ export function closeDlg(el, value) {
     if (settled || closing.get(el) !== anim) return; settled = true;
     closing.delete(el);
     if (el.open) el.close(value);
+    // Nothing of the exit may outlive the close: the next open starts from the resting style (issue #104).
+    clearDialogMotion(el);
   };
   // A cancelled or rejected animation, and the deadline below, all end the same way: closed. The deadline is a little
   // longer than the exit itself, so it only ever fires when the animation did not (hidden window, no compositor frame).
+  // No fill: the exit ends at opacity 0 for its own duration, and a reopen that supersedes the dismissal must find
+  // nothing left behind — a `forwards` fill would keep the reopened dialog invisible under its backdrop (issue #104).
   anim.finished.then(finish, finish).catch(() => {});
   setTimeout(finish, ms('--motion-fast') + 150);
 }
@@ -188,6 +192,13 @@ export function cancelClose(el) {
   if (!a) return;
   closing.delete(el);
   a.cancel();
+}
+/** Drops every animation a dialog still carries (open or closed) so nothing can hold it at opacity 0: the CSS
+ *  entrance's end state and a superseded exit alike (issue #104). Called on open (see util.js openDlg) and after
+ *  a close settles. The dialog's own style is the resting state, so cancelling returns it there at once. */
+export function clearDialogMotion(el) {
+  if (!el?.getAnimations) return;
+  for (const a of el.getAnimations()) a.cancel();
 }
 
 /* ---------- numbers ---------- */
