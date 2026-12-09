@@ -44,10 +44,11 @@ mkdirSync(lib, { recursive: true });
 writeFileSync(`${data}/settings.json`, JSON.stringify({ schema: 1, library_roots: [lib], active_library: lib, endpoints: ['https://hf-mirror.com'], gateway_port: 17871, language: 'zh-CN', telemetry: false }));
 writeFileSync(`${data}/desktop-ui.json`, JSON.stringify({ theme: 'dark', ui_language: 'zh-CN', onboarding: { done: true, step: 8, choices: {} } }));
 
-const app = await launch({ data, port: 9281, env: { PLINTH_MAX_NEW_BYTES: '5000000000', PLINTH_CHECK_DELAY_SECS: '99999' } });
+const app = await launch({ data, port: 9281, env: { PLINTH_LEGACY_DIR: path.join(data, 'empty-legacy'), PLINTH_MAX_NEW_BYTES: '5000000000', PLINTH_CHECK_DELAY_SECS: '99999' } });
 const { page } = app;
 const inv = (c, r) => page.evaluate(([c2, r2]) => window.__TAURI_INTERNALS__.invoke(c2, r2), [c, r]);
 try {
+  check('the fixture starts without a legacy migration', !existsSync(path.join(data, 'migration-progress.json')) && !existsSync(path.join(data, 'backup-0.3')));
   await page.waitForTimeout(3000);
   await page.evaluate(() => { location.hash = '#/models'; });
   await page.waitForTimeout(1500);
