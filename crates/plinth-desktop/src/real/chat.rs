@@ -50,6 +50,58 @@ fn chat_body(alias: &str, messages: &[Value], s: &plinth_runtime::settings::Chat
     body
 }
 
+/// The generation clock: started by the first chunk that carries anything (thinking or answer), so the speed below
+/// measures generating, not the wait for the first token. It used to start only on an answer chunk, while the final
+/// total was the engine's `completion_tokens` (thinking + answer): a turn that only thought divided a real token
+/// count by the 1 ms floor and reported a speed a thousand times too large (issue #83). One clock, one pair of counts.
+struct GenClock { first: Option<Instant>, content_chunks: u64, thinking_chunks: u64 }
+
+impl GenClock {
+    fn new() -> Self {
+        GenClock { first: None, content_chunks: 0, thinking_chunks: 0 }
+    }
+
+    /// One streamed chunk: thinking and answer both start the clock. Returns nothing; the counts are read back with `speed`.
+    fn note(&mut self, thinking: bool, content: bool) {
+        if thinking || content {
+            self.first.get_or_insert_with(Instant::now);
+        }
+        if thinking {
+            self.thinking_chunks += 1;
+        }
+        if content {
+            self.content_chunks += 1;
+        }
+    }
+
+    /// Seconds since the first chunk, never below the time one chunk takes to emit (the floor the old code used).
+    /// With no chunk at all there is no generation to time, and the caller reports no speed.
+    fn secs(&self) -> f64 {
+        self.first.map(|f| f.elapsed().as_secs_f64()).unwrap_or(0.0).max(0.001)
+    }
+
+    fn any(&self) -> bool {
+        self.first.is_some()
+    }
+
+    /// Tokens over the generation time. The live figure counts answer chunks (the only count known mid-stream);
+    /// the final figure uses the engine's `completion_tokens` total when it sent one, over the same clock.
+    fn speed(&self, tokens: u64) -> f64 {
+        tokens as f64 / self.secs()
+    }
+}
+
+/// Split one SSE `data:` payload into (thinking, answer, usage completion tokens). Pure, so the speed test below
+/// needs no model. Both text fields default to empty when the shape does not carry them.
+fn sse_pieces(v: &Value) -> (&str, &str, Option<u64>) {
+    let usage = v["usage"]["completion_tokens"].as_u64();
+    let delta = v["choices"][0]["delta"]["content"].as_str().unwrap_or("");
+    // A reasoning model streams its thinking before the answer (`reasoning_content`, or `thinking` on the other
+    // shape). It goes out as its own field so the page can show it above the answer and keep it out of the reply.
+    let think = v["choices"][0]["delta"]["reasoning_content"].as_str().or_else(|| v["delta"]["thinking"].as_str()).unwrap_or("");
+    (think, delta, usage)
+}
+
 pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Value>) {
     let inst = app.instance.lock().unwrap().clone();
     if inst.state != "running" {
@@ -91,7 +143,7 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
     let mut tokens: u64 = 0;
     let mut usage_tokens: Option<u64> = None;
     let vram = inst.vram_mb;
-    let mut first: Option<Instant> = None;
+    let mut clock = GenClock::new();
     let mut bytes: Vec<u8> = Vec::new();
     loop {
         if app.chat_cancel.lock().unwrap().remove(&id) {
@@ -125,13 +177,13 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
-            if let Some(n) = v["usage"]["completion_tokens"].as_u64() {
+            let (think, delta, usage) = sse_pieces(&v);
+            if let Some(n) = usage {
                 usage_tokens = Some(n);
             }
-            let delta = v["choices"][0]["delta"]["content"].as_str().unwrap_or("");
-            // A reasoning model streams its thinking before the answer (`reasoning_content`, or `thinking` on the other
-            // shape). It goes out as its own field so the page can show it above the answer and keep it out of the reply.
-            let think = v["choices"][0]["delta"]["reasoning_content"].as_str().or_else(|| v["delta"]["thinking"].as_str()).unwrap_or("");
+            // Thinking counts for the clock exactly like an answer chunk (issue #83): the generation starts at the
+            // first thinking token, not at the first answer token.
+            clock.note(!think.is_empty(), !delta.is_empty());
             if !think.is_empty() {
                 let el = started.elapsed().as_millis() as u64;
                 let _ = h.emit("chat://delta", json!({ "id": id, "thinking": think, "done": false, "elapsed_ms": el }));
@@ -139,17 +191,18 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
             if delta.is_empty() {
                 continue;
             }
-            first.get_or_insert_with(Instant::now);
             tokens += 1;
             let el = started.elapsed().as_millis() as u64;
-            let gen = first.map(|f| f.elapsed().as_secs_f64()).unwrap_or(0.0).max(0.001);
-            let _ = h.emit("chat://delta", json!({ "id": id, "delta": delta, "done": false, "tokens": tokens, "tok_s": tokens as f64 / gen, "vram_mb": vram, "elapsed_ms": el }));
+            let _ = h.emit("chat://delta", json!({ "id": id, "delta": delta, "done": false, "tokens": tokens, "tok_s": clock.speed(tokens), "vram_mb": vram, "elapsed_ms": el }));
         }
     }
+    // One numerator and one clock (issue #83): when the engine sent its usage total, the speed is that total over the
+    // generation time measured from the first chunk of either kind; without it, the counted answer chunks. A turn
+    // that produced nothing has nothing to divide, so it reports 0 rather than a speed over the 1 ms floor.
     let total = usage_tokens.unwrap_or(tokens);
     let el = started.elapsed().as_millis() as u64;
-    let gen = first.map(|f| f.elapsed().as_secs_f64()).unwrap_or(0.0).max(0.001);
-    let _ = h.emit("chat://delta", json!({ "id": id, "delta": "", "done": true, "tokens": total, "tok_s": total as f64 / gen, "vram_mb": vram, "elapsed_ms": el }));
+    let tok_s = if clock.any() { clock.speed(total) } else { 0.0 };
+    let _ = h.emit("chat://delta", json!({ "id": id, "delta": "", "done": true, "tokens": total, "tok_s": tok_s, "vram_mb": vram, "elapsed_ms": el }));
 }
 
 #[cfg(test)]
@@ -212,5 +265,69 @@ mod tests {
         assert_eq!(u.coded.code, Code::ChatNoLocalToken);
         assert!(u.coded.missing().is_empty());
         assert!(u.json()["next"].as_array().unwrap().iter().any(|n| n["action"] == "retry"));
+    }
+
+    /// Issue #83: the clock starts at the first chunk of either kind. Backdating `first` simulates a thinking phase
+    /// that ran before any answer arrived — the shape that used to report an absurd speed.
+    #[test]
+    fn thinking_starts_the_clock_so_a_thinking_only_turn_reports_a_sane_speed() {
+        let mut c = GenClock::new();
+        c.note(true, false); // a thinking chunk, no answer yet
+        c.first = Some(Instant::now() - std::time::Duration::from_millis(2000));
+        // the old code never set `first` here and divided the usage total by the 1 ms floor (x1000)
+        let secs = c.secs();
+        assert!(secs >= 2.0, "the clock must run from the first thinking chunk, not the floor: {secs}");
+        let total = 50u64; // what the engine would report as completion_tokens for a thinking-only turn
+        let s = c.speed(total);
+        assert!(s < 100.0, "50 thinking tokens over 2 s is 25 tok/s, not thousands: {s}");
+        assert_eq!(c.thinking_chunks, 1);
+        assert_eq!(c.content_chunks, 0);
+    }
+
+    #[test]
+    fn an_answer_chunk_alone_also_starts_the_clock_and_both_kinds_count() {
+        let mut c = GenClock::new();
+        assert!(!c.any());
+        c.note(false, true); // an answer chunk with no thinking before it
+        assert!(c.any());
+        assert_eq!(c.content_chunks, 1);
+        assert_eq!(c.thinking_chunks, 0);
+        // a chunk carrying both kinds is one generation step of each kind, and the clock is already running
+        c.note(true, true);
+        assert_eq!(c.content_chunks, 2);
+        assert_eq!(c.thinking_chunks, 1);
+        // an empty chunk starts nothing
+        let mut e = GenClock::new();
+        e.note(false, false);
+        assert!(!e.any());
+    }
+
+    #[test]
+    fn the_final_speed_uses_the_usage_total_over_the_same_clock() {
+        let mut c = GenClock::new();
+        c.note(true, false);
+        c.note(false, true);
+        c.note(false, true);
+        c.first = Some(Instant::now() - std::time::Duration::from_millis(1000));
+        // 30 completion tokens (thinking + answer) over the 1 s the generation took: the numerator and the clock
+        // now describe the same span, so the figure is the engine's own generation pace.
+        let s = c.speed(30);
+        assert!((25.0..=35.0).contains(&s), "expected about 30 tok/s, got {s}");
+    }
+
+    #[test]
+    fn sse_payloads_split_into_thinking_answer_and_usage() {
+        let both = json!({
+            "choices": [{ "delta": { "reasoning_content": "hmm", "content": "hi" } }],
+            "usage": { "completion_tokens": 7 }
+        });
+        assert_eq!(sse_pieces(&both), ("hmm", "hi", Some(7)));
+        // the other shape carries its thinking outside `choices`
+        let other = json!({ "choices": [{ "delta": {} }], "delta": { "thinking": "wait", "content": "no" } });
+        assert_eq!(sse_pieces(&other).0, "wait");
+        assert_eq!(sse_pieces(&other).2, None);
+        // a payload with neither field is empty, not a generation step
+        let empty = json!({ "choices": [{ "delta": {} }] });
+        assert_eq!(sse_pieces(&empty), ("", "", None));
     }
 }
