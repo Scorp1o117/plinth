@@ -70,7 +70,13 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
     settings: async () => { S.settings = await api.settings(); S.current = S.settings.current_model || S.current; },
     hw: async () => { S.hw = await api.hardware(); },
   };
-  await Promise.all(parts.map((p) => jobs[p]()));
+  // A part with no job is a caller typo, not a failure (issue #83): warn and skip it, so the parts that do exist still
+  // refresh instead of the whole call throwing and the caller reporting a failure that never happened.
+  const known = parts.filter((p) => jobs[p]);
+  const unknown = parts.filter((p) => !jobs[p]);
+  if (unknown.length) console.warn(`refresh: no job for ${unknown.join(', ')} (skipped)`);
+  if (!known.length) return;
+  await Promise.all(known.map((p) => jobs[p]()));
   notify('refresh');
 }
 
