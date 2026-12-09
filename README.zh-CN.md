@@ -73,6 +73,22 @@ Plinth 是一个只支持 Windows x64 的本地大模型工具（桌面应用加
 2. **挑模型。** 打开「模型」搜索 Hugging Face，或者指着已有的模型文件夹导入。Plinth 只读文件头就会告诉你这台电脑能不能跑，再决定下不下；第一次打开时向导也会按这台电脑的档位推荐一个入门模型。
 3. **启动并接入。** 在「工作台」按启动。Plinth 会下载这张显卡对应的引擎包、校验、启动，然后给出固定地址。把这个地址填进任何软件，或者直接用下面的片段。
 
+### 在 Linux 上（x86_64）
+
+Linux 安装包由 CI 构建，作为工作流产物附在运行记录里，还没有作为正式版本发布。**.deb** 面向 Debian / Ubuntu 及其衍生发行版：
+
+```bash
+sudo apt install ./Plinth_<version>_amd64.deb   # 会装上运行时依赖，包括 WebKitGTK
+```
+
+**AppImage** 不需要安装，在大多数发行版上直接运行：
+
+```bash
+chmod +x Plinth_<version>_amd64.AppImage && ./Plinth_<version>_amd64.AppImage
+```
+
+两者都依赖 WebKitGTK 4.1 的运行时库（`libwebkit2gtk-4.1-0`，以及 GTK 3 与 libsoup 3）：deb 里已经声明，`apt` 会装上；AppImage 自带了大部分所需库，但在系统库版本差得远的发行版上仍可能起不来。Linux 构建是新的，还没在真实硬件上验证过：Linux 的引擎接入还在进行中，不要指望它现在就能做推理。Windows 上仍以安装包为正式支持的路径。
+
 ### 接入你的软件
 
 **OpenAI 兼容**（Cherry Studio、Chatbox、VS Code、Open WebUI、OpenAI 的 SDK）：
@@ -168,11 +184,11 @@ cargo build --release -p plinth-cli                      # target\release\plinth
 cargo build -p plinth-desktop --features custom-protocol # 带界面的调试版桌面应用
 ```
 
-安装包（NSIS，带更新签名）从 `crates/plinth-desktop` 构建；`pwsh scripts\release-build.ps1` 会先构建 `plinth.exe`，再用同一个提交构建应用，需要更新用的私钥（见文件头）。`scripts\msvc-env.ps1` 是维护者用的便携工具链辅助脚本，正常装了 Rust 和 Build Tools 就不需要。`crates/plinth-desktop/tools` 里的验证脚本写进 `PLINTH_WORK` 指定的工作目录（默认是检出目录的上一级）。应用从哪里检查更新、链接指向哪里，都写在 `crates/plinth-desktop/release-config.env`。
+安装包（NSIS，带更新签名）从 `crates/plinth-desktop` 构建；`pwsh scripts\release-build.ps1` 会先构建 `plinth.exe`，再用同一个提交构建应用，需要更新用的私钥（见文件头）。Linux 安装包走同样的步骤，写在 `.github/workflows/linux-package.yml` 里（`tauri build --bundles deb,appimage --config tauri.linux.json`，不需要签名私钥）。`scripts\msvc-env.ps1` 是维护者用的便携工具链辅助脚本，正常装了 Rust 和 Build Tools 就不需要。`crates/plinth-desktop/tools` 里的验证脚本写进 `PLINTH_WORK` 指定的工作目录（默认是检出目录的上一级）。应用从哪里检查更新、链接指向哪里，都写在 `crates/plinth-desktop/release-config.env`。
 
 ## 系统要求与现阶段说明
 
-- **只支持 Windows 10 / 11 x64。** 没有 macOS 或 Linux 构建。推荐 NVIDIA CUDA 显卡；AMD、Intel 和只用 CPU 的机器通过 llama.cpp 和各引擎自己的 Windows 包运行。
+- **Windows 10 / 11 x64 是经测试的平台。** Linux x86_64 有 CI 构建的安装包（见上面「在 Linux 上」一节），但还没在真实硬件上验证过；没有 macOS 构建。推荐 NVIDIA CUDA 显卡；AMD、Intel 和只用 CPU 的机器通过 llama.cpp 和各引擎自己的 Windows 包运行。
 - **安装包没有代码签名。** 第一次运行时 SmartScreen 会提示，请先核对 SHA-256 再继续。应用自更新另有一套签名，引擎更新只安装校验值内置在 Plinth 里、或由 GitHub 官方接口发布的版本。
 - **引擎按需下载，不随安装包分发。** 三套专用引擎只在一个模型家族、一台电脑上真跑过；其他模型会先警告，由引擎决定。Basalt 上的 GGUF 要先转换（约 37 GB，你确认后才会开始，比原生包慢），Strata 目前的一次转换约 25 GB、约 60 分钟。
 - **PolyStrata 会把约 11.5 GB 的逐层表映射进内存。** 空闲内存比验证时少时它会从磁盘分页，加载会变慢；Plinth 只提示不拦启动。

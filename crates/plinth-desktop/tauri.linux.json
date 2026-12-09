@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["deb", "appimage"],
+    "createUpdaterArtifacts": false,
+    "resources": {
+      "../../target/cli-stage/plinth": "plinth"
+    },
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/bin/plinth": "../../target/cli-stage/plinth"
+        }
+      }
+    }
+  }
+}
