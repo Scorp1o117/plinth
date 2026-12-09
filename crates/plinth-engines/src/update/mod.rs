@@ -495,7 +495,7 @@ impl Updater {
             None => self.gh.release_latest(LLAMA_REPO, force)?,
             Some(t) => self.gh.release_by_tag(LLAMA_REPO, &normalize_tag(t), force)?,
         };
-        let (build_tag, assets_rel, assets_fetch) = if has_windows_builds(&rel) {
+        let (build_tag, assets_rel, assets_fetch) = if has_platform_builds(&rel) {
             (rel.tag_name.clone(), rel.clone(), f.clone())
         } else {
             let tag = nightly_tag_of(&rel).ok_or_else(|| {
@@ -505,7 +505,7 @@ impl Updater {
             (tag, r2, f2)
         };
         let official = assets_fetch.via == self.gh.api;
-        let assets = pick_assets(&assets_rel, &build_tag, backend, &self.gh.web, official)?;
+        let assets = pick_assets_host(&assets_rel, &build_tag, backend, &self.gh.web, official)?;
         let mut note = f.note.clone();
         if let Some(n) = &assets_fetch.note {
             note = Some(match note {
@@ -610,18 +610,38 @@ pub(crate) fn release_of_url(url: &str) -> Option<String> {
 }
 
 fn engine_asset_matches(engine: EngineId, name: &str) -> bool {
+    use crate::platform::HostPlatform;
     match engine {
-        EngineId::Strata => name.starts_with("strata-q4-lite-") && name.ends_with("-windows-x86_64-cuda-cuda13.tar.gz"),
-        EngineId::Polystrata => name.starts_with("strata-poly-windows-x64-") && name.ends_with(".zip") && !name.contains("-hip-"),
-        EngineId::Basalt => name.starts_with("basalt-") && name.ends_with("-windows-x64.zip"),
+        EngineId::Strata => {
+            name.starts_with("strata-q4-lite-")
+                && match HostPlatform::host() {
+                    HostPlatform::Linux => name.ends_with("-linux-x86_64-cuda-cuda13.tar.gz"),
+                    _ => name.ends_with("-windows-x86_64-cuda-cuda13.tar.gz"),
+                }
+        }
+        EngineId::Polystrata => match HostPlatform::host() {
+            HostPlatform::Linux => name.starts_with("strata-poly-linux-x64-cuda13-") && name.ends_with(".tar.gz"),
+            _ => name.starts_with("strata-poly-windows-x64-") && name.ends_with(".zip") && !name.contains("-hip-"),
+        },
+        EngineId::Basalt => match HostPlatform::host() {
+            HostPlatform::Linux => name.starts_with("basalt-") && name.ends_with("-linux-x64.tar.gz"),
+            _ => name.starts_with("basalt-") && name.ends_with("-windows-x64.zip"),
+        },
         EngineId::LlamaCpp => false,
     }
 }
 
-/// Does `name` name the Windows package of `backend` for this engine? The variants a release carries differ only in this
+/// Does `name` name this platform's package of `backend` for this engine? The variants a release carries differ only in this
 /// suffix (`-cuda-cuda12`, `-cuda-cuda13`, `-hip-rdna2`, `-hip-rdna3`, `-hip-rx9070`, `-sycl` for Strata;
 /// `-hip-rdna1` … `-hip-igpu` for PolyStrata), so the name is the whole answer and nothing is guessed from the order.
 pub fn asset_matches_backend(engine: EngineId, backend: Backend, name: &str) -> bool {
+    use crate::platform::HostPlatform;
+    asset_matches_backend_for(engine, backend, name, HostPlatform::host())
+}
+
+/// [`asset_matches_backend`] for one platform.
+pub fn asset_matches_backend_for(engine: EngineId, backend: Backend, name: &str, platform: crate::platform::HostPlatform) -> bool {
+    use crate::platform::HostPlatform;
     let strata = match backend {
         Backend::Cuda13 => "-cuda-cuda13.tar.gz",
         Backend::Cuda12 => "-cuda-cuda12.tar.gz",
@@ -641,8 +661,19 @@ pub fn asset_matches_backend(engine: EngineId, backend: Backend, name: &str) -> 
         _ => "",
     };
     match engine {
-        EngineId::Strata => !strata.is_empty() && name.starts_with("strata-q4-lite-") && name.contains("-windows-x86_64") && name.ends_with(strata),
+        EngineId::Strata => {
+            if strata.is_empty() || !name.starts_with("strata-q4-lite-") || !name.ends_with(strata) {
+                return false;
+            }
+            match platform {
+                HostPlatform::Linux => name.contains("-linux-x86_64"),
+                _ => name.contains("-windows-x86_64"),
+            }
+        }
         EngineId::Polystrata => {
+            if platform == HostPlatform::Linux {
+                return backend == Backend::Cuda13 && name.starts_with("strata-poly-linux-x64-cuda13-") && name.ends_with(".tar.gz");
+            }
             if !(name.starts_with("strata-poly-windows-x64-") && name.ends_with(".zip")) {
                 return false;
             }
@@ -670,6 +701,19 @@ fn has_windows_builds(rel: &github::GhRelease) -> bool {
     rel.assets.iter().any(|a| a.name.starts_with("llama-") && a.name.contains("-bin-win-"))
 }
 
+fn has_linux_builds(rel: &github::GhRelease) -> bool {
+    rel.assets.iter().any(|a| a.name.starts_with("llama-") && a.name.contains("-bin-ubuntu-"))
+}
+
+/// Whether a release carries this platform's own build files (so its tag is the build tag).
+fn has_platform_builds(rel: &github::GhRelease) -> bool {
+    if crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux {
+        has_linux_builds(rel)
+    } else {
+        has_windows_builds(rel)
+    }
+}
+
 /// The `bNNNN` of a stable release whose assets are only a pointer: either the `Nightly build:`
 /// line of the notes or the `nightly-tag.txt` convention.
 fn nightly_tag_of(rel: &github::GhRelease) -> Option<String> {
@@ -681,15 +725,28 @@ fn nightly_tag_of(rel: &github::GhRelease) -> Option<String> {
     (!digits.is_empty()).then(|| format!("b{digits}"))
 }
 
-/// The files of build `tag` for `backend`: the llama.cpp zip, plus the CUDA runtime zip for CUDA.
+/// [`pick_assets`] for this platform.
+pub(crate) fn pick_assets_host(rel: &github::GhRelease, tag: &str, backend: Backend, web: &str, official: bool) -> Result<Vec<TargetAsset>> {
+    pick_assets_for(rel, tag, backend, web, official, crate::platform::HostPlatform::host())
+}
+
+/// The files of build `tag` for `backend` on one platform: the llama.cpp archive, plus the CUDA
+/// runtime archive for CUDA. Windows archives are zips (`-bin-win-…-x64.zip`), Linux ones are
+/// tarballs (`-bin-ubuntu-…-x64.tar.gz`, CPU is the bare `-bin-ubuntu-x64.tar.gz`), and the
+/// runtime names differ (`cudart-llama-bin-win-…` vs `cudart-llama-b12971-bin-ubuntu-…`).
 ///
 /// `web` is the official download address: a mirror's answer cannot send the download somewhere
 /// else, any other address in it is replaced by the official one. `official` says whether the
 /// release answer came from api.github.com itself (then its digests are trusted).
 fn pick_assets(rel: &github::GhRelease, tag: &str, backend: Backend, web: &str, official: bool) -> Result<Vec<TargetAsset>> {
-    let prefix = format!("llama-{tag}-bin-win-");
+    pick_assets_for(rel, tag, backend, web, official, crate::platform::HostPlatform::Windows)
+}
+
+fn pick_assets_for(rel: &github::GhRelease, tag: &str, backend: Backend, web: &str, official: bool, platform: crate::platform::HostPlatform) -> Result<Vec<TargetAsset>> {
+    use crate::platform::HostPlatform;
+    let linux = platform == HostPlatform::Linux;
     let want = |what: &str| match backend {
-        Backend::Cpu => what == "cpu",
+        Backend::Cpu => what == "" || what == "cpu",
         Backend::Vulkan => what == "vulkan",
         Backend::Cuda12 => what.starts_with("cuda-12."),
         Backend::Cuda13 => what.starts_with("cuda-13."),
@@ -698,15 +755,23 @@ fn pick_assets(rel: &github::GhRelease, tag: &str, backend: Backend, web: &str, 
     };
     let mut main: Option<(&github::GhAsset, String)> = None;
     for a in &rel.assets {
-        if let Some(what) = a.name.strip_prefix(&prefix).and_then(|r| r.strip_suffix("-x64.zip")) {
-            if want(what) && main.as_ref().is_none_or(|(_, w)| what > w.as_str()) {
-                main = Some((a, what.to_string()));
+        let (prefix, suffix) = if linux {
+            (format!("llama-{tag}-bin-ubuntu"), "-x64.tar.gz")
+        } else {
+            (format!("llama-{tag}-bin-win"), "-x64.zip")
+        };
+        // The Linux CPU archive is `llama-<tag>-bin-ubuntu-x64.tar.gz` (no `-cpu` segment).
+        let what = a.name.strip_prefix(&prefix).and_then(|r| r.strip_suffix(suffix)).map(|r| r.trim_start_matches('-').to_string());
+        if let Some(what) = what {
+            if want(&what) && main.as_ref().is_none_or(|(_, w)| what.as_str() > w.as_str()) {
+                main = Some((a, what));
             }
         }
     }
+    let plat = if linux { "Linux" } else { "Windows" };
     let Some((main_asset, what)) = main else {
         return Err(Error::Unsupported(format!(
-            "The release {tag} has no Windows build for \"{}\", so it cannot be installed on this PC yet.",
+            "The release {tag} has no {plat} build for \"{}\", so it cannot be installed on this PC yet.",
             backend.label()
         )));
     };
@@ -728,7 +793,11 @@ fn pick_assets(rel: &github::GhRelease, tag: &str, backend: Backend, web: &str, 
     };
     let mut v = vec![as_target(main_asset)];
     if what.starts_with("cuda-") {
-        let rt = format!("cudart-llama-bin-win-{what}-x64.zip");
+        let rt = if linux {
+            format!("cudart-llama-{tag}-bin-ubuntu-{what}-x64.tar.gz")
+        } else {
+            format!("cudart-llama-bin-win-{what}-x64.zip")
+        };
         let a = rel.assets.iter().find(|a| a.name == rt).ok_or_else(|| {
             Error::Unsupported(format!("The release {tag} lacks the CUDA runtime files ({rt}), so the CUDA build cannot be installed yet."))
         })?;
@@ -740,7 +809,15 @@ fn pick_assets(rel: &github::GhRelease, tag: &str, backend: Backend, web: &str, 
 /// The checksum and size Plinth has committed for a known llama.cpp file name (the catalog of the
 /// pinned release). First in the order of trust.
 pub fn pinned_asset(name: &str) -> Option<catalog::Asset> {
-    [Backend::Cpu, Backend::Vulkan, Backend::Cuda12, Backend::Cuda13].iter().flat_map(|b| catalog::assets(*b).iter()).find(|a| a.file == name).copied()
+    [Backend::Cpu, Backend::Vulkan, Backend::Cuda12, Backend::Cuda13]
+        .iter()
+        .flat_map(|b| {
+            catalog::assets_for(*b, crate::platform::HostPlatform::Windows)
+                .iter()
+                .chain(catalog::assets_for(*b, crate::platform::HostPlatform::Linux).iter())
+        })
+        .find(|a| a.file == name)
+        .copied()
 }
 
 /// Puts the pinned checksum on the file when there is one. A source that says something else
@@ -843,6 +920,32 @@ mod tests {
         let only_main = rel(&["llama-b9-bin-win-cuda-12.4-x64.zip"]);
         assert!(pick_assets(&only_main, "b9", Backend::Cuda12, github::DEFAULT_WEB, true).unwrap_err().to_string().contains("CUDA runtime"));
         assert!(pick_assets(&rel(&["llama-b9-bin-win-cpu-x64.zip"]), "b9", Backend::Vulkan, github::DEFAULT_WEB, true).is_err());
+    }
+
+    #[test]
+    fn picks_linux_cpu_vulkan_and_cuda_assets() {
+        use crate::platform::HostPlatform;
+        let r = rel(&[
+            "llama-b9-bin-ubuntu-x64.tar.gz",
+            "llama-b9-bin-ubuntu-arm64.tar.gz",
+            "llama-b9-bin-ubuntu-vulkan-x64.tar.gz",
+            "llama-b9-bin-ubuntu-cuda-12.8-x64.tar.gz",
+            "cudart-llama-b9-bin-ubuntu-cuda-12.8-x64.tar.gz",
+            "llama-b9-bin-ubuntu-cuda-13.5-x64.tar.gz",
+            "cudart-llama-b9-bin-ubuntu-cuda-13.5-x64.tar.gz",
+            "llama-b9-bin-win-cpu-x64.zip",
+        ]);
+        let names = |b| pick_assets_for(&r, "b9", b, github::DEFAULT_WEB, true, HostPlatform::Linux).unwrap().into_iter().map(|a| a.name).collect::<Vec<_>>();
+        assert_eq!(names(Backend::Cpu), vec!["llama-b9-bin-ubuntu-x64.tar.gz"], "the bare ubuntu tarball is the CPU build");
+        assert_eq!(names(Backend::Vulkan), vec!["llama-b9-bin-ubuntu-vulkan-x64.tar.gz"]);
+        assert_eq!(names(Backend::Cuda12), vec!["llama-b9-bin-ubuntu-cuda-12.8-x64.tar.gz", "cudart-llama-b9-bin-ubuntu-cuda-12.8-x64.tar.gz"]);
+        assert_eq!(names(Backend::Cuda13), vec!["llama-b9-bin-ubuntu-cuda-13.5-x64.tar.gz", "cudart-llama-b9-bin-ubuntu-cuda-13.5-x64.tar.gz"]);
+        assert!(has_linux_builds(&r) && !has_windows_builds(&rel(&["llama-b9-bin-ubuntu-x64.tar.gz"])));
+        // the Linux matchers name only the Linux packages
+        assert!(asset_matches_backend_for(EngineId::Strata, Backend::Cuda12, "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz", HostPlatform::Linux));
+        assert!(!asset_matches_backend_for(EngineId::Strata, Backend::Cuda12, "strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda12.tar.gz", HostPlatform::Linux));
+        assert!(asset_matches_backend_for(EngineId::Polystrata, Backend::Cuda13, "strata-poly-linux-x64-cuda13-7c16e2d38bef8f3b.tar.gz", HostPlatform::Linux));
+        assert!(!asset_matches_backend_for(EngineId::Polystrata, Backend::HipRdna3, "strata-poly-linux-x64-hip-rdna3-12b1aa6eb62bc3af.tar.gz", HostPlatform::Linux));
     }
 
     #[test]
