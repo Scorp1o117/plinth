@@ -197,6 +197,7 @@ The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`
 | `crates/plinth-desktop` | the Tauri 2 desktop app (plain HTML, CSS and ES modules, no front-end framework) |
 | `site/` | the static website, <https://plinth.sc117.org/> |
 | `docs/` | architecture notes, the CLI contract, release notes |
+| `docs/roadmap.md` | the version document: what shipped, what the next version plans, deferred work and known limits |
 | `design/` | tokens, icons, brand marks, mockups |
 
 ## License
