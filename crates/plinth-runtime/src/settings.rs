@@ -25,9 +25,7 @@ pub const DEFAULT_GITHUB_MIRRORS: [&str; 1] = ["https://gh-proxy.com"];
 /// The engine folders the person added, from `engine_scan` in `<data dir>/desktop-ui.json`: the same setting the
 /// desktop app reads. They are searched read-only for builds (issue #39, part 5).
 pub fn engine_scan_dirs(data_dir: &Path) -> Result<Vec<PathBuf>> {
-    let path = data_dir.join("desktop-ui.json");
-    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Vec::new()) };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Ok(Vec::new()) };
+    let v = read_engine_scan_settings(data_dir)?;
     Ok(v.get("engine_scan")
         .and_then(serde_json::Value::as_array)
         .map(|a| a.iter().filter_map(|x| x.as_str()).map(PathBuf::from).collect())
@@ -67,57 +65,32 @@ fn dir_key(p: &Path) -> String {
     s.replace('/', r"\").trim_end_matches(r"\").to_ascii_lowercase()
 }
 
+fn read_engine_scan_settings(data_dir: &Path) -> Result<serde_json::Value> {
+    let path = data_dir.join("desktop-ui.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(serde_json::json!({})),
+        Err(source) => return Err(Error::Io { path, source }),
+    };
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|source| Error::Json { path, source })?;
+    if !v.is_object() {
+        return Err(Error::Settings("desktop-ui.json should contain an object".into()));
+    }
+    Ok(v)
+}
+
 /// Write the folder list into `desktop-ui.json`, keeping every other setting: a temp file and a rename, so a Plinth
 /// that starts meanwhile reads either the old or the new file.
 fn write_engine_scan_dirs(data_dir: &Path, dirs: &[PathBuf]) -> Result<()> {
     let path = data_dir.join("desktop-ui.json");
     std::fs::create_dir_all(data_dir).at(data_dir)?;
-    let mut v = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
-    if !v.is_object() {
-        v = serde_json::json!({});
-    }
+    let mut v = read_engine_scan_settings(data_dir)?;
     v["engine_scan"] = serde_json::Value::Array(dirs.iter().map(|d| serde_json::Value::String(d.to_string_lossy().into_owned())).collect());
     let tmp = path.with_extension("json.tmp");
     let data = serde_json::to_vec_pretty(&v).map_err(|source| Error::Json { path: path.clone(), source })?;
     std::fs::write(&tmp, data).at(&tmp)?;
     std::fs::rename(&tmp, &path).at(&path)?;
     Ok(())
-}
-
-
-/// Clear the app's saved references to a model that is no longer in the library: the current model
-/// (`current_model`) and the first-run tutorial's model choice (`onboarding.choices.model`), both in
-/// `<data dir>/desktop-ui.json`. Only a reference whose `repo` is `repo` is cleared; nothing else in the file changes.
-/// Returns the names of what was cleared, for the person to be told.
-pub fn clear_model_references(data_dir: &Path, repo: &str) -> Result<Vec<String>> {
-    let path = data_dir.join("desktop-ui.json");
-    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Vec::new()) };
-    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else { return Ok(Vec::new()) };
-    let names = |x: &serde_json::Value| x.get("repo").and_then(serde_json::Value::as_str) == Some(repo);
-    let mut cleared = Vec::new();
-    if v.get("current_model").is_some_and(names) {
-        if let Some(o) = v.as_object_mut() {
-            o.remove("current_model");
-        }
-        cleared.push("current_model".to_string());
-    }
-    let tutorial = v.get_mut("onboarding").and_then(|o| o.get_mut("choices")).and_then(|c| c.as_object_mut()).and_then(|c| c.remove("model"));
-    if tutorial.as_ref().is_some_and(names) {
-        cleared.push("onboarding.choices.model".to_string());
-    } else if let Some(t) = tutorial {
-        // not this model: put it back exactly as it was
-        if let Some(c) = v.get_mut("onboarding").and_then(|o| o.get_mut("choices")).and_then(|c| c.as_object_mut()) {
-            c.insert("model".into(), t);
-        }
-    }
-    if cleared.is_empty() {
-        return Ok(cleared);
-    }
-    let data = serde_json::to_vec_pretty(&v).map_err(|source| Error::Json { path: path.clone(), source })?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, data).at(&tmp)?;
-    std::fs::rename(&tmp, &path).at(&path)?;
-    Ok(cleared)
 }
 
 /// The Plinth data folder, the one place the desktop app and the command line both keep `settings.json`:
@@ -1344,7 +1317,6 @@ mod tests {
         let b = dir.path().join("more");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
-        std::fs::write(data.join("desktop-ui.json"), r#"{"theme":"dark","engine_scan":[]}"#).is_err(); // the folder does not exist yet
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("desktop-ui.json"), r#"{"theme":"dark","engine_scan":[]}"#).unwrap();
 
@@ -1373,6 +1345,9 @@ mod tests {
         assert_eq!(v["theme"], "dark");
         assert_eq!(v["engine_scan"], serde_json::json!([b.display().to_string()]));
         assert!(b.is_dir(), "removing a folder from the list does not touch the folder");
+        std::fs::write(data.join("desktop-ui.json"), "invalid JSON").unwrap();
+        assert!(add_engine_scan_dir(&data, &a).is_err());
+        assert_eq!(std::fs::read_to_string(data.join("desktop-ui.json")).unwrap(), "invalid JSON");
     }
 
 }
