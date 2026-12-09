@@ -21,7 +21,7 @@ const INSTALLER = {
   bytes: 17208189
 };
 
-/* The 0.1.5 Linux packages, linked quietly beside the Windows download. */
+/* The 0.1.5 Linux packages, linked from the hero and the Linux install block. */
 const LINUX = {
   deb: {
     url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_amd64.deb",
@@ -37,8 +37,8 @@ const LINUX = {
 
 const I18N = {
   zh: {
-    pageTitle: "Plinth — Windows 本地大模型一站式推理平台",
-    pageDesc: "Plinth 是面向 Windows x64 的开源本地大模型推理平台（Rust + Tauri），选定 Hugging Face 模型后自动判断硬件兼容性、推荐并自由切换推理引擎、校验下载并提供固定本机地址 127.0.0.1:17870/v1",
+    pageTitle: "Plinth — Windows 与 Linux 本地大模型一站式推理平台",
+    pageDesc: "Plinth 是面向 Windows 与 Linux 的开源本地大模型推理平台（Rust + Tauri），选定 Hugging Face 模型后自动判断硬件兼容性、推荐并自由切换推理引擎、校验下载并提供固定本机地址 127.0.0.1:17870/v1",
     skip: "跳到正文",
     themeLabel: "切换深色或浅色主题",
     "nav.workflow": "工作流",
@@ -53,14 +53,27 @@ const I18N = {
     "hero.ctaHashLabel": "SHA-256",
     "hero.ctaCopyHash": "复制 SHA-256",
     "hero.ctaReleases": "查看 v0.1.5 发布页",
-    "hero.linuxNote": "Linux（Ubuntu 24.04+，deb / AppImage）",
+    "hero.ctaLinux": "Linux 下载（deb / AppImage）",
+    "hero.linuxNote": "Linux（Ubuntu 24.04+）",
     "hero.badgeReleased": "已发布 · v0.1.5",
     "hero.badgeZero": "零遥测 · 纯本地",
     "hero.title": "选好模型，交给 Plinth",
-    "hero.lead": "在 Windows 上挑选任意 Hugging Face 模型，Plinth 仅读取文件头就能判断这台电脑能不能跑、推荐合适量化与推理引擎（也可自由切换与调参），随后断点续传校验下载、一键启动，并把稳定的本机接口统一交给所有聊天软件与编程 Agent",
+    "hero.lead": "在 Windows 与 Linux 上挑选任意 Hugging Face 模型，Plinth 仅读取文件头就能判断这台电脑能不能跑、推荐合适量化与推理引擎（也可自由切换与调参），随后断点续传校验下载、一键启动，并把稳定的本机接口统一交给所有聊天软件与编程 Agent",
     "hero.apiLabel": "统一本机地址",
     "hero.ctaStar": "查看源码 / Star",
     "hero.ctaIssues": "反馈与建议",
+
+    "linux.title": "在 Linux 上安装",
+    "linux.lead": ".deb 面向 Ubuntu / Debian 系，AppImage 不安装直接跑；两包都在下方，命令复制即可",
+    "linux.ctaDeb": ".deb · 33.8 MB",
+    "linux.ctaAppImage": "AppImage · 98.0 MB",
+    "linux.debLabel": "Debian / Ubuntu 安装（装上 WebKitGTK 4.1 等运行时依赖）",
+    "linux.appimageLabel": "不安装直接运行（需要 FUSE）",
+    "linux.fuseLabel": "没有 FUSE 时解包后运行",
+    "linux.fuseFallback": "仍起不来就先解包：",
+    "linux.notes": "要求 Ubuntu 24.04+ 或 Debian 13+（glibc 2.39），deb 里声明了 WebKitGTK 4.1 运行时依赖、apt 会一并装好；包未签名，校验值在发布页，应用内更新不覆盖 Linux、升级请下新包。Linux 已在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上验证（构建、硬件识别、llama.cpp CUDA 冒烟、deb 安装与 AppImage 解包首屏），其他发行版与裸机未验，Strata/Basalt 启动仍按新功能看待。",
+    "linux.notesLink": "0.1.5 发布说明（Linux 一节）",
+    "linux.readmeLink": "README 的 Linux 一节",
 
     "common.copy": "复制地址",
     "common.copied": "已复制",
@@ -135,7 +148,7 @@ const I18N = {
     "features.f4.meta": "支持模型自动加载",
     "features.f5.badge": "局域网访问",
     "features.f5.title": "可选局域网共享，密钥托管",
-    "features.f5.body": "默认仅监听本机 127.0.0.1，打开局域网访问后启用独立访问密钥保护；Hugging Face Token 与网关密钥统一存入 Windows 凭据管理器，不写明文",
+    "features.f5.body": "默认仅监听本机 127.0.0.1，打开局域网访问后启用独立访问密钥保护；Hugging Face Token 与网关密钥统一存入操作系统凭据库（Windows 凭据管理器 / Linux 用户专用文件600），不写明文",
     "features.f5.meta": "默认关闭远程",
     "features.f6.badge": "中英双语",
     "features.f6.title": "简中 / English 与零遥测",
@@ -158,8 +171,9 @@ const I18N = {
     "limits.desc": "我们把边界和已知限制写在前面，方便你评估是否适合自己的设备",
     "limits.l1.badge": "平台与显卡",
     "limits.l1.title": "Windows x64 与 Linux x86_64，推荐 NVIDIA CUDA 显卡",
-    "limits.l1.body": "提供 Windows 10/11 x64 与 Linux x86_64（Ubuntu 24.04 及以上，.deb / AppImage）两个版本，暂无 macOS；Windows 安装包为每用户目录安装，无需管理员权限，推荐使用 NVIDIA 显卡（CUDA）以获得最佳速度",
-    "limits.l1.meta": "每用户安装 · 免管理员",
+    "limits.l1.body": "提供 Windows 10/11 x64 与 Linux x86_64（Ubuntu 24.04 及以上，.deb / AppImage）两个版本，暂无 macOS；Windows 安装包为每用户目录安装，无需管理员权限，推荐使用 NVIDIA 显卡（CUDA）以获得最佳速度。Linux 版已在 Ubuntu 24.04（WSL2，RTX 4080 SUPER）上验证，要求 glibc 2.39（Ubuntu 24.04+ / Debian 13+），Debian 12 及更早跑不了这个构建",
+    "limits.l1.meta": "Windows 每用户安装 · 免管理员",
+    "limits.l1.meta2": "Ubuntu 24.04+ · glibc 2.39",
     "limits.l2.badge": "引擎范围",
     "limits.l2.title": "专用引擎的实测范围是 Qwen4-35B-A3B",
     "limits.l2.body": "三套引擎在 Plinth 里只在一台 RTX 5070 Ti 16 GB 机器上真跑过 Qwen4-35B-A3B；AMD、Intel 和 CUDA 12 的安装包只做到下载、校验和解压，没有在对应显卡上跑过，界面会照实说明；其他模型也可尝试，启动前会提示仅验证过 Qwen4-35B-A3B，能否运行由引擎决定，失败直接展示引擎报错；手动启动没有固定内存或显存下限，网关自动加载仍按可用内存与显存估算；转换会检查磁盘空间，Basalt 首次约 37 GB 转换需用户明确同意后才开始",
@@ -186,8 +200,8 @@ const I18N = {
     "footer.cli": "Agent CLI 文档"
   },
   en: {
-    pageTitle: "Plinth — One Base for Every Local Engine on Windows",
-    pageDesc: "Plinth is an open-source Windows x64 desktop app and agent-ready CLI for running local LLMs. Check hardware fit from headers, pick or switch engines freely, download with SHA-256 verification, and serve 127.0.0.1:17870/v1.",
+    pageTitle: "Plinth — Windows and Linux local LLM base",
+    pageDesc: "Plinth is an open-source local LLM platform for Windows and Linux (Rust + Tauri). Check hardware fit from headers, pick or switch engines freely, download with SHA-256 verification, and serve 127.0.0.1:17870/v1.",
     skip: "Skip to content",
     themeLabel: "Toggle light or dark theme",
     "nav.workflow": "Workflow",
@@ -202,14 +216,27 @@ const I18N = {
     "hero.ctaHashLabel": "SHA-256",
     "hero.ctaCopyHash": "Copy SHA-256",
     "hero.ctaReleases": "v0.1.5 release page",
-    "hero.linuxNote": "Linux (Ubuntu 24.04+, deb / AppImage)",
+    "hero.ctaLinux": "Linux download (deb / AppImage)",
+    "hero.linuxNote": "Linux (Ubuntu 24.04+)",
     "hero.badgeReleased": "Released · v0.1.5",
     "hero.badgeZero": "Zero Telemetry · Local",
     "hero.title": "pick a model. plinth runs it.",
-    "hero.lead": "Pick any Hugging Face model on Windows. Plinth inspects file headers to judge hardware fit before downloading, recommends a quant and engine you can override anytime, verifies every byte by SHA-256, and serves one fixed local API for all your chat apps and coding agents.",
+    "hero.lead": "Pick any Hugging Face model on Windows or Linux. Plinth inspects file headers to judge hardware fit before downloading, recommends a quant and engine you can override anytime, verifies every byte by SHA-256, and serves one fixed local API for all your chat apps and coding agents.",
     "hero.apiLabel": "Fixed local endpoint",
     "hero.ctaStar": "Source & Star",
     "hero.ctaIssues": "Issues & Feedback",
+
+    "linux.title": "Install on Linux",
+    "linux.lead": "The .deb is for Ubuntu and Debian derivatives; the AppImage runs without installing. Both packages are below — copy a command and go.",
+    "linux.ctaDeb": ".deb · 33.8 MB",
+    "linux.ctaAppImage": "AppImage · 98.0 MB",
+    "linux.debLabel": "Debian / Ubuntu install (pulls in the WebKitGTK 4.1 runtime and friends)",
+    "linux.appimageLabel": "Run without installing (needs FUSE)",
+    "linux.fuseLabel": "No FUSE? Extract, then run",
+    "linux.fuseFallback": "If that still will not start, extract first:",
+    "linux.notes": "Needs Ubuntu 24.04+ or Debian 13+ (glibc 2.39); the deb declares its WebKitGTK 4.1 runtime dependencies and apt installs them with it. The packages are unsigned — digests are on the release page — and the in-app updater does not cover Linux, so update by downloading the new package. Linux was verified on Ubuntu 24.04 under WSL2 with an RTX 4080 SUPER (release build, hardware detection, llama.cpp CUDA smoke run, deb install and AppImage extract with the GUI); other distributions and bare-metal installs are not exercised yet, and Strata/Basalt starts on Linux are still best-effort.",
+    "linux.notesLink": "0.1.5 release notes (Linux section)",
+    "linux.readmeLink": "README: On Linux",
 
     "common.copy": "Copy URL",
     "common.copied": "Copied",
@@ -284,7 +311,7 @@ const I18N = {
     "features.f4.meta": "Auto-load ready",
     "features.f5.badge": "SECURITY",
     "features.f5.title": "Optional LAN access with keys",
-    "features.f5.body": "Loopback-only by default. Enabling LAN mode adds access-key protection while storing HF tokens and keys in Windows Credential Manager rather than plain files.",
+    "features.f5.body": "Loopback-only by default. Enabling LAN mode adds access-key protection while storing HF tokens and keys in the operating system's credential store (Windows Credential Manager on Windows, user-only files on Linux) rather than plain files.",
     "features.f5.meta": "Remote off by default",
     "features.f6.badge": "BILINGUAL",
     "features.f6.title": "English / Chinese & zero telemetry",
@@ -307,8 +334,9 @@ const I18N = {
     "limits.desc": "Clear boundaries up front so you know exactly what 0.1.5 supports today.",
     "limits.l1.badge": "PLATFORM",
     "limits.l1.title": "Windows x64 and Linux x86_64, NVIDIA CUDA recommended",
-    "limits.l1.body": "Ships for Windows 10/11 x64 and Linux x86_64 (Ubuntu 24.04 or newer, .deb and AppImage); there is no macOS build yet. The Windows installer is per-user and needs no administrator rights. An NVIDIA CUDA GPU is recommended.",
-    "limits.l1.meta": "Per-user install · No admin",
+    "limits.l1.body": "Ships for Windows 10/11 x64 and Linux x86_64 (Ubuntu 24.04 or newer, .deb and AppImage); there is no macOS build yet. The Windows installer is per-user and needs no administrator rights. An NVIDIA CUDA GPU is recommended. Linux was verified on Ubuntu 24.04 (WSL2, RTX 4080 SUPER) and needs glibc 2.39 (Ubuntu 24.04+ / Debian 13+); Debian 12 or older will not run this build.",
+    "limits.l1.meta": "Windows: per-user, no admin",
+    "limits.l1.meta2": "Ubuntu 24.04+ · glibc 2.39",
     "limits.l2.badge": "ENGINE SCOPE",
     "limits.l2.title": "Specialist engines were tested with Qwen4-35B-A3B",
     "limits.l2.body": "In Plinth the three engines were really run on Qwen4-35B-A3B only, on one RTX 5070 Ti 16 GB PC; the AMD, Intel and CUDA 12 packages were downloaded, checked and unpacked here but not run on their cards, and the UI says so. Other models can also be tried: Plinth warns before launch, lets the engine decide, and surfaces its own error on failure. Manual starts have no fixed RAM or VRAM floor. Gateway auto-load still checks available memory against the estimate. Conversion checks disk space, and Basalt's ~37 GB first conversion waits for explicit consent.",
@@ -925,11 +953,15 @@ function init() {
   const downloadBtn = document.getElementById("hero-download-btn");
   if (downloadBtn) downloadBtn.setAttribute("href", INSTALLER.url);
 
-  // Linux downloads beside the Windows one.
+  // Linux downloads: the hero links and the Linux install block share the one LINUX record above.
   const linuxDeb = document.getElementById("hero-linux-deb");
   if (linuxDeb) linuxDeb.setAttribute("href", LINUX.deb.url);
   const linuxAppImage = document.getElementById("hero-linux-appimage");
   if (linuxAppImage) linuxAppImage.setAttribute("href", LINUX.appimage.url);
+  const linuxBlockDeb = document.getElementById("linux-block-deb");
+  if (linuxBlockDeb) linuxBlockDeb.setAttribute("href", LINUX.deb.url);
+  const linuxBlockAppImage = document.getElementById("linux-block-appimage");
+  if (linuxBlockAppImage) linuxBlockAppImage.setAttribute("href", LINUX.appimage.url);
 
   const copyShaBtn = document.getElementById("copy-sha-btn");
   if (copyShaBtn) {
