@@ -143,6 +143,14 @@ pub async fn pick_folder(handle: AppHandle) -> Option<String> {
     handle.dialog().file().set_title(crate::i18n::tr("dialog.pick_folder", &[])).blocking_pick_folder().map(|p| p.to_string())
 }
 
+/// Choose the PLE table file yourself (issue #62): the GGUF that holds `per_layer_token_embd.weight`,
+/// usually the last shard of a multi-shard model. The caller validates it before using it.
+#[tauri::command]
+pub async fn pick_ple_file(handle: AppHandle) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    handle.dialog().file().set_title(crate::i18n::tr("dialog.pick_ple_file", &[])).add_filter(crate::i18n::tr("dialog.gguf_filter", &[]), &["gguf"]).blocking_pick_file().map(|p| p.to_string())
+}
+
 #[derive(Deserialize)]
 pub struct PlanArgs {
     #[serde(default)]
@@ -399,6 +407,31 @@ pub async fn settings_get(app: A<'_>) -> R<Value> {
 #[derive(Deserialize)]
 pub struct SettingsReq {
     patch: Value,
+}
+
+#[derive(Deserialize)]
+pub struct ModelSettingsReq {
+    model: String,
+    #[serde(default)]
+    ple_gguf: Option<Option<String>>,
+}
+
+/// Save (or clear, with null) the PLE table file the person chose for a model (issue #62): the file
+/// must be a model id below the library holding `per_layer_token_embd.weight`, checked here.
+#[tauri::command]
+pub async fn model_settings_set(app: A<'_>, req: ModelSettingsReq) -> R<Value> {
+    let Some(ple) = req.ple_gguf else { return Err(super::errors::err(Code::InvalidRequest, &[("detail", json!("ple_gguf is required"))])); };
+    let root = app.library_root().await;
+    let id = req.model.clone();
+    let ple2 = ple.clone();
+    tokio::task::spawn_blocking(move || {
+        let lib = plinth_engines::Library::new(&root);
+        plinth_engines::modelmeta::ModelStore::new(&lib).set_ple_gguf(&id, ple2.as_deref())
+    })
+    .await
+    .map_err(|e| super::errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
+    .map_err(|e| super::errors::from_engines(&plinth_engines::Error::Unsupported(e.message)).plain())?;
+    Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]

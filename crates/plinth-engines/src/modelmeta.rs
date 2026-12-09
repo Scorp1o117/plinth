@@ -31,7 +31,7 @@
 //! and fields this version does not know, are kept as they are when something is saved. Writes go through a
 //! temporary file and a rename, one writer at a time.
 
-use plinth_core::msg::Code;
+use plinth_core::msg::{Code, HasCode};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -95,6 +95,11 @@ pub struct LaunchProfile {
     /// A draft model for speculative decoding: a model id below `<library>/models`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_model: Option<String>,
+    /// The PLE table file the person chose (issue #62): a model id below `<library>/models`, read by
+    /// Strata's GGUF route as `--ple-gguf` when no shard holds the tensor. A reference like the draft
+    /// model: a profile saved for another engine carries it without being refused for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_gguf: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mtp: bool,
     /// Engine tuning: cache type, Flash Attention, batch, threads, slots and the Strata-family reserves. Optional fields; an
@@ -130,6 +135,7 @@ impl LaunchProfile {
             alias: None,
             embedding: false,
             draft_model: None,
+            ple_gguf: None,
             mtp: false,
             tuning: Tuning::default(),
             extra_args: Vec::new(),
@@ -144,6 +150,10 @@ pub struct ModelMeta {
     pub auto_load: AutoLoadPolicy,
     #[serde(default)]
     pub mmproj: MmprojSetting,
+    /// The PLE table file the person chose for this model (issue #62): a model id below
+    /// `<library>/models`, like the chosen projector. `None` (the default) is the model's own shard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_gguf: Option<String>,
     #[serde(default)]
     pub profiles: Vec<LaunchProfile>,
     /// The profile a load without an explicit choice uses. Must be one of `profiles`.
@@ -208,6 +218,9 @@ impl ModelMeta {
             if let Some(d) = &p.draft_model {
                 check_id("the draft model", d)?;
             }
+            if let Some(d) = &p.ple_gguf {
+                check_id("the PLE table", d)?;
+            }
             p.tuning.validate().map_err(|e| format!("profile {:?}: {e}", p.name))?;
             crate::types::validate_extra_args(&p.extra_args).map_err(|e| format!("profile {:?}: {e}", p.name))?;
         }
@@ -218,6 +231,9 @@ impl ModelMeta {
         }
         if let MmprojSetting::File { file } = &self.mmproj {
             check_id("the vision projector", file)?;
+        }
+        if let Some(f) = &self.ple_gguf {
+            check_id("the PLE table", f)?;
         }
         Ok(())
     }
@@ -366,6 +382,20 @@ impl ModelStore {
         })
     }
 
+    /// Sets (or clears, with `None`) the PLE table file the person chose for this model (issue #62):
+    /// a model id below `<library>/models`. The file must exist now and really hold the PLE tensor;
+    /// `None` restores the model's own shard.
+    pub fn set_ple_gguf(&self, id: &str, file: Option<&str>) -> Result<ModelMeta, ManageError> {
+        if let Some(f) = file {
+            let path = resolve_model_file(&self.lib, f).map_err(|m| ManageError::new(404, Code::MmprojNotFound, m))?;
+            crate::qwen4::validate_ple_file(&path).map_err(|e| ManageError::new(400, Code::StrataNoPleSource, e.coded().english()))?;
+        }
+        self.update(id, |m| {
+            m.ple_gguf = file.map(str::to_string);
+            Ok(m.clone())
+        })
+    }
+
     /// Adds a profile, or replaces the one with the same name.
     pub fn save_profile(&self, id: &str, profile: LaunchProfile) -> Result<ModelMeta, ManageError> {
         self.update(id, |m| {
@@ -427,6 +457,9 @@ pub struct ResolvedLaunch {
     /// started with an engine that takes none (and a draft file that is gone must not refuse that engine). [`resolve_draft`] turns the
     /// reference into a file for the engine that reads one.
     pub draft: Option<String>,
+    /// The PLE table the chosen profile names, as a model id below `<library>/models` (issue #62),
+    /// resolved like [`ResolvedLaunch::draft`]: looked up only for an engine that reads one.
+    pub ple: Option<String>,
 }
 
 /// Works out the launch for `id`: the named profile, else the model's default profile, else llama.cpp with the
@@ -441,6 +474,7 @@ pub fn resolve_launch(lib: &Library, id: &str, profile: Option<&str>, embedding:
     };
     let mut o = LaunchOptions::default();
     let mut draft = None;
+    let mut ple = None;
     let (engine, preset) = match chosen {
         Some(p) => {
             o.alias = p.alias.clone();
@@ -453,6 +487,7 @@ pub fn resolve_launch(lib: &Library, id: &str, profile: Option<&str>, embedding:
             o.extra_args = p.extra_args.clone();
             // a reference, not a file: resolved only for an engine that reads a draft model (see `resolve_draft`)
             draft = p.draft_model.clone();
+            ple = p.ple_gguf.clone();
             (p.engine, p.preset)
         }
         None => (EngineId::for_native_pack(&model_path).unwrap_or(EngineId::LlamaCpp), PresetId::Balanced),
@@ -466,7 +501,7 @@ pub fn resolve_launch(lib: &Library, id: &str, profile: Option<&str>, embedding:
         // a file that is gone is passed on as it is: the plan then warns and the model runs without vision
         MmprojSetting::File { file } => Some(MmprojChoice::File(resolve_model_file(lib, file).unwrap_or_else(|_| lib.root().join("models").join(file)))),
     };
-    Ok(ResolvedLaunch { model_path, engine, preset, options: o, profile: chosen.map(|p| p.name.clone()), draft })
+    Ok(ResolvedLaunch { model_path, engine, preset, options: o, profile: chosen.map(|p| p.name.clone()), draft, ple })
 }
 
 /// The draft model to start with, from its saved reference: a file below the library's models, looked up only for an engine whose side
@@ -479,6 +514,20 @@ pub fn resolve_draft(lib: &Library, draft: Option<&str>, side: crate::adapter::S
     }
     let Some(id) = draft else { return Ok(None) };
     resolve_model_file(lib, id).map(Some).map_err(|m| ManageError::new(404, Code::DraftNotFound, m))
+}
+
+/// The PLE table file a launch uses (issue #62): the model's own chosen file (`meta.ple_gguf`), else
+/// the profile's, looked up only for an engine whose side inputs include a PLE table
+/// ([`crate::adapter::SideInputs::ple`]). For every other engine the reference is dropped without a
+/// lookup, exactly like the draft model. A chosen file that is gone, or that no longer holds the
+/// tensor, is refused with the PLE message instead of being passed to the engine unchecked.
+pub fn resolve_ple(lib: &Library, meta: &ModelMeta, ple: Option<&str>, side: crate::adapter::SideInputs) -> Result<Option<PathBuf>, ManageError> {
+    if !side.ple {
+        return Ok(None);
+    }
+    let Some(id) = meta.ple_gguf.as_deref().or(ple) else { return Ok(None) };
+    let path = resolve_model_file(lib, id).map_err(|m| ManageError::new(404, Code::StrataNoPleSource, m))?;
+    crate::qwen4::validate_ple_file(&path).map(Some).map_err(|e| ManageError::new(400, Code::StrataNoPleSource, e.coded().english()))
 }
 
 #[cfg(test)]
@@ -497,6 +546,50 @@ mod tests {
     }
 
     const M: &str = "o/r/main/m-Q4_K_M.gguf";
+
+    #[test]
+    fn a_chosen_ple_table_is_validated_saved_and_resolved_for_strata_only() {
+        // a real GGUF header holding the PLE tensor, and one without it
+        let ple_bytes = crate::gguf::testutil::Builder::new().str("general.architecture", "qwen4exp").tensor("per_layer_token_embd.weight").build();
+        let plain_bytes = crate::gguf::testutil::Builder::new().str("general.architecture", "llama").tensor("t").build();
+        let ple_id = "o/shared/main/PLE-Q4.gguf";
+        let bad_id = "o/shared/main/not-ple.gguf";
+        let (d, lib) = lib_with(&[M]);
+        for (p, bytes) in [(ple_id, &ple_bytes), (bad_id, &plain_bytes)] {
+            let f = d.path().join("models").join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, bytes).unwrap();
+        }
+        let s = ModelStore::new(&lib);
+        // a file without the tensor is refused, and nothing is saved (issue #62)
+        let e = s.set_ple_gguf(M, Some(bad_id)).unwrap_err();
+        assert_eq!(e.code, "strata_no_ple_source", "{e:?}");
+        assert!(s.get(M).unwrap().ple_gguf.is_none());
+        // a file that holds it saves, and resolves for Strata only
+        s.set_ple_gguf(M, Some(ple_id)).unwrap();
+        let meta = s.get(M).unwrap();
+        assert_eq!(meta.ple_gguf.as_deref(), Some(ple_id));
+        let strata = crate::adapter::SideInputs::for_engine(EngineId::Strata);
+        let got = resolve_ple(&lib, &meta, None, strata).unwrap().unwrap();
+        assert!(got.ends_with("PLE-Q4.gguf") && got.is_absolute(), "{got:?}");
+        // llama.cpp reads no PLE table: the choice is dropped without a lookup
+        assert_eq!(resolve_ple(&lib, &meta, None, crate::adapter::SideInputs::NONE).unwrap(), None);
+        // clearing restores the model's own shard
+        s.set_ple_gguf(M, None).unwrap();
+        assert!(s.get(M).unwrap().ple_gguf.is_none());
+        // a profile's choice resolves when the model has none of its own
+        let mut p = LaunchProfile::new("Strata");
+        p.ple_gguf = Some(ple_id.into());
+        s.save_profile(M, p).unwrap();
+        let l = resolve_launch(&lib, M, Some("Strata"), false).unwrap();
+        assert_eq!(l.ple.as_deref(), Some(ple_id));
+        let meta = s.get(M).unwrap();
+        assert!(resolve_ple(&lib, &meta, l.ple.as_deref(), strata).unwrap().is_some());
+        // a bad profile value is refused whole
+        let mut bad = LaunchProfile::new("bad");
+        bad.ple_gguf = Some("../escape.gguf".into());
+        assert!(s.save_profile(M, bad).is_err());
+    }
 
     #[test]
     fn a_descriptive_profile_name_is_accepted_up_to_96_characters() {

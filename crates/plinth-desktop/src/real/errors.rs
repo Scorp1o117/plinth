@@ -29,6 +29,7 @@ pub const GO_LAUNCH: Next = ("act.go_launch", "open_workspace");
 pub const GO_PARAMS: Next = ("act.go_params", "open_workspace");
 pub const GO_MODELS: Next = ("act.go_models", "choose_file");
 pub const SWITCH_LLAMACPP: Next = ("act.switch_llamacpp", "choose_file");
+pub const CHOOSE_PLE: Next = ("act.choose_ple", "choose_ple");
 pub const CHOOSE_SMALLER_FILE: Next = ("act.choose_smaller_file", "choose_file");
 pub const REPREPARE_RETRY: Next = ("act.reprepare", "retry");
 
@@ -52,6 +53,8 @@ pub fn default_next(code: Code) -> Vec<Next> {
         C::StartModelUnreadable | C::ShardMissing => &[REPREPARE, OPEN_LOGS],
         C::StartPortInUse | C::StartFailed | C::NoBuild => LOGS,
         C::NotGguf => &[CHOOSE_OTHER_FILE],
+        // No PLE table in the model's shards (issue #62): choose the file yourself, or use another engine.
+        C::StrataNoPleSource => &[CHOOSE_PLE, SWITCH_LLAMACPP],
         C::Unsupported => &[CHOOSE_OTHER_MODEL],
         C::AlreadyRunning => &[GO_WORKSPACE],
         C::GatewayFailed => &[OPEN_SETTINGS],

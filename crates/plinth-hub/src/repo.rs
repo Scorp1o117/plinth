@@ -142,18 +142,12 @@ impl RepoLayout {
 }
 
 /// `(prefix, index, total)` for `name-00001-of-00004.gguf`.
+///
+/// One parser for every crate (`plinth_core::shard::parse_shard_name`): a Hub listing carries the
+/// published names, so no downloader suffix appears here, but the remote header probe pairs parts
+/// by the same rule the local opener uses.
 pub fn split_parts(file_name: &str) -> Option<(String, u32, u32)> {
-    let stem = file_name.strip_suffix(".gguf").or_else(|| file_name.strip_suffix(".GGUF"))?;
-    let (rest, total) = stem.rsplit_once("-of-")?;
-    let (prefix, idx) = rest.rsplit_once('-')?;
-    if idx.len() != 5 || total.len() != 5 {
-        return None;
-    }
-    let (i, t) = (idx.parse::<u32>().ok()?, total.parse::<u32>().ok()?);
-    if i == 0 || t == 0 || i > t {
-        return None;
-    }
-    Some((prefix.to_string(), i, t))
+    plinth_core::shard::parse_shard_name(file_name).map(|s| (s.base, s.index, s.total))
 }
 
 fn is_quant_token(t: &str) -> bool {
@@ -309,6 +303,8 @@ mod tests {
         assert_eq!(split_parts("model.gguf"), None);
         assert_eq!(split_parts("m-00006-of-00005.gguf"), None);
         assert_eq!(split_parts("m-2-of-5.gguf"), None);
+        // the shared parser: a downloader suffix after the core pairs too (issue #81)
+        assert_eq!(split_parts("Model-Q4_K_M-00002-of-00005-2.gguf"), Some(("Model-Q4_K_M".into(), 2, 5)));
     }
 
     #[test]

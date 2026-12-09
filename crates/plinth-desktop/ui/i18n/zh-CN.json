@@ -731,6 +731,8 @@
   "msg.already_running.why": "先停止当前模型，再启动新的",
   "msg.another_model_loading": "{model} 正在载入，请等它完成",
   "msg.another_model_running": "{model} 正在运行。Plinth 不会为了给另一个模型腾地方而卸载它，请先停止它",
+  "msg.adapter_file.what": "这份文件是 LoRA 适配器，不是模型",
+  "msg.adapter_file.why": "{path} 是 LoRA 适配器，不是模型：它只存了加在基础模型上的小型训练差分，单独跑不了。请用它所基于的基础模型",
   "msg.app_update_bad_url": "更新地址不是有效的网址：{url}",
   "msg.app_update_proxy_bad": "代理地址有问题：{detail}",
   "msg.app_update_endpoint_https": "更新地址必须以 https:// 开头",
@@ -757,7 +759,7 @@
   "msg.basalt_native_pack_soon": "SC117 的 Qwen4-35B-A3B abliterated 模型之后会作为独立的原生 Basalt 包在 Plinth 里提供",
   "msg.basalt_native_pack_link": "SC117 的 Qwen4-35B-A3B abliterated 模型另有一个独立的原生 Basalt 包：{repo}，文件 {file}，{size, size}，SHA-256 {sha256}。它是库里单独的模型；准备页会说明它与所选 GGUF 是同一套权重还是另一个模型",
   "msg.strata_no_ple_source.what": "Strata 找不到读取逐层表的文件",
-  "msg.strata_no_ple_source.why": "Strata 要用 --ple-gguf 从 GGUF 文件读取逐层 token 表（{tensor}），缺了它第一层的表会被悄悄跳过，所有数值都会变。{model} 里没有 {tensor}，旁边也没有存放它的其他分片（应为 {file}）。没有转换任何东西",
+  "msg.strata_no_ple_source.why": "Strata 要用 --ple-gguf 从 GGUF 文件读取逐层 token 表（{tensor}），缺了它第一层的表会被悄悄跳过，所有数值都会变。{model} 里没有 {tensor}，旁边也没有存放它的其他分片（应为 {file}）。{renamed, select, other {{renamed} 看起来被下载工具改了名；把它改回原来的名字，分片就能配对。} other {}}这张表通常在多分片模型最后一个分片里——你也可以自己选那份 PLE 文件，或者换个引擎（比如 llama.cpp）跑这个模型。没有转换任何东西",
   "msg.plan_input_changed.what": "自你批准计划后，文件已经变了",
   "msg.plan_input_changed.why": "你批准的是 {model} 的那一组文件，但 Plinth 现在要读取的文件已经不是它们了（批准之后有文件被替换、还原或修改）。没有转换任何东西。请重新规划，看看文件现在是什么，再批准",
   "msg.plan_inputs_unresolved.what": "文件还没有检查过",
@@ -1167,7 +1169,7 @@
   "msg.settings_no_location": "存放位置不能为空",
   "msg.settings_not_saved": "设置没有保存下来：{detail}",
   "msg.shard_missing.what": "模型的分片文件不齐",
-  "msg.shard_missing.why": "这个模型分成 {expected} 个文件，找不到 {missing}。把所有分片放在同一个文件夹，或重新准备",
+  "msg.shard_missing.why": "这个模型分成 {expected} 个文件，找不到 {missing}。把所有分片放在同一个文件夹。{renamed, select, other {{renamed} 看起来被下载工具改了名；把它改回原来的名字，分片就能配对。} other {如果某个分片被下载工具改了名（比如末尾多了 -2、(1) 或 copy），请改回原来的名字。}}",
   "msg.size_conflict.what": "文件大小和清单对不上",
   "msg.size_conflict.why": "{path}（{hash}）：清单写的是 {manifest_size} 字节，库里是 {store_size} 字节",
   "msg.smoke_chat_http": "新的 llama-server 回答聊天请求时返回了 HTTP {status}",
@@ -2086,5 +2088,8 @@
   "hub.extra_args_count": "{n} 个额外参数",
   "prepare.making_plan": "正在生成方案…",
   "prepare.making_plan_hint": "正在确认需要哪些文件、占多少空间。大模型可能需要一点时间",
-  "settings.proxy_format_hint": "格式例如"
+  "settings.proxy_format_hint": "格式例如",
+  "act.choose_ple": "选择 PLE 文件",
+  "dialog.pick_ple_file": "选择 PLE 文件",
+  "dialog.gguf_filter": "GGUF 模型文件"
 }

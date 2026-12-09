@@ -1,6 +1,7 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
 import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, ENGINE_NAME, quantLabel, mediaLabel, driveLetter } from '../util.js';
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify } from '../store.js';
+import { idOf } from '../hub.js';
 import { api } from '../api.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
@@ -41,7 +42,7 @@ export function runBlock(run, ctl = true) {
   const dl = run.steps.download;
   let html = '';
   if (run.error) {
-    html += errorBlock(run.error, { retry: 'prep-retry', retry_launch: 'prep-retry', open_settings: 'open-settings', open_logs: 'open-logs', choose_location: 'prep-focus-loc', choose_file: 'choose-file' });
+    html += errorBlock(run.error, { retry: 'prep-retry', retry_launch: 'prep-retry', open_settings: 'open-settings', open_logs: 'open-logs', choose_location: 'prep-focus-loc', choose_file: 'choose-file', choose_ple: 'prep-choose-ple' });
   } else if (run.cancelled) {
     html += `<div class="notice">${ico('info')}<span>${t('prepare.cancelled_what_was_already_downloaded')}</span></div>`;
   } else if (run.finished) {
@@ -381,6 +382,23 @@ export const actions = {
   },
   'prep-vision-later'() { P.visionFetch = 'later'; render(); },
   'prep-focus-loc'() { $('#loc')?.focus(); },
+  async 'prep-choose-ple'() {
+    // Choose the PLE table file yourself (issue #62): the GGUF holding per_layer_token_embd.weight —
+    // usually the last shard of a multi-shard model. The backend validates it (exists, holds the
+    // tensor) before saving it for this model; a file without it is refused with the PLE message.
+    const cur = S.current;
+    if (!cur) return;
+    const picked = await api.pickPleFile();
+    if (!picked) return;
+    const root = S.settings?.library_root || '';
+    const rel = picked.startsWith(root) ? picked.slice(root.length).replace(/^[\\/]+/, '').replace(/\\/g, '/') : picked;
+    const id = idOf(cur.repo, cur.file, cur.revision) || rel;
+    try {
+      await api.setModelSettings(id, { ple_gguf: rel });
+    } catch (e) { toast(e.message, 'error'); return; }
+    invalidatePlan();
+    render();
+  },
   async 'prep-use-native'() {
     const np = P.plan?.q4?.native_pack;
     if (!np?.model_repo || !np?.model_file) return;

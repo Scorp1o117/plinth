@@ -10,7 +10,7 @@ use super::{
 };
 use plinth_engines::{
     adapter::{EngineAdapter, Progress, ProgressEvent},
-    modelmeta::{resolve_draft, resolve_launch, resolve_model_file, MmprojSetting, ModelStore},
+    modelmeta::{resolve_draft, resolve_launch, resolve_model_file, resolve_ple, MmprojSetting, ModelStore},
     download::RuntimeDownloader,
     host::EngineHost,
     llama_cpp::{catalog as lcat, LlamaCppAdapter},
@@ -337,6 +337,17 @@ fn mmproj_choice(lib: &EngLibrary, id: &str) -> Option<MmprojChoice> {
     }
 }
 
+/// The PLE table file the person chose for this model (issue #62), looked up for the engine that
+/// starts: only Strata's GGUF route reads one. A file that is gone or no longer holds the tensor
+/// refuses the start with the PLE message, never a silent fallback.
+fn ple_choice(lib: &EngLibrary, id: &str, profile_ple: Option<&str>, side: plinth_engines::adapter::SideInputs) -> Result<Option<PathBuf>, UiErr> {
+    let meta = match ModelStore::new(lib).get(id) {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    resolve_ple(lib, &meta, profile_ple, side).map_err(|e| ui(Code::StrataNoPleSource, &[("model", json!(id)), ("tensor", json!(plinth_engines::qwen4::PLE_TENSOR)), ("file", json!(e.message.clone())), ("renamed", json!(""))], &[errors::GO_PREPARE]))
+}
+
 fn arg_after(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
 }
@@ -450,6 +461,8 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
             let mut o = l.options;
             o.draft_model = resolve_draft(&lib, l.draft.as_deref(), adapter_dyn.side_inputs())
                 .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+            // the chosen PLE table (issue #62), looked up only when this engine reads one
+            o.ple_gguf = ple_choice(&lib, id, l.ple.as_deref(), adapter_dyn.side_inputs()).map_err(fail)?;
             // the profile's extra arguments are judged for the engine that starts: a list saved for another engine is
             // refused whole (saying so), never silently stripped to the part this engine takes
             plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
@@ -462,6 +475,7 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
             let (p, mut o) = preset_options(&preset).map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
             if let Some(id) = id {
                 o.mmproj = mmproj_choice(&lib, id);
+                o.ple_gguf = ple_choice(&lib, id, None, adapter_dyn.side_inputs()).map_err(fail)?;
             }
             // what the engine does not take is refused whole, before anything is stopped or started
             plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)

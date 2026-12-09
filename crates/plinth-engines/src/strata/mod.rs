@@ -905,8 +905,9 @@ impl EngineAdapter for StrataAdapter {
         }
         .map_err(|why| Error::Unsupported(why))?;
         // The PLE source comes first: with none there is nothing to convert for, and the answer names the file.
+        // A file the person chose themselves (issue #62) is validated here, before any build is picked.
         let ple = match route {
-            Route::Gguf => qwen4::gguf_ple_source(model)?,
+            Route::Gguf => qwen4::gguf_ple_source_with(model, opts.ple_gguf.as_deref())?,
             Route::Native => qwen4::native_ple(model),
         };
         let (build, other_build) = self.pick_build_for(route, model, opts)?;
@@ -994,9 +995,10 @@ impl EngineAdapter for StrataAdapter {
 
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
         let route = if qwen4::is_strata_native(plan.model.first()) { Route::Native } else { Route::Gguf };
-        // the PLE source first, so a model without one is refused before anything is read or converted
+        // the PLE source first, so a model without one is refused before anything is read or converted;
+        // a chosen file (issue #62) is re-validated here — it may have been replaced since the plan
         if route == Route::Gguf {
-            qwen4::gguf_ple_source(&plan.model)?;
+            qwen4::gguf_ple_source_with(&plan.model, plan.options.ple_gguf.as_deref())?;
         }
         // the files must be the ones the plan was approved for (a native pack by its pack, its PLE table and its tokenizer files),
         // before anything is looked up, reused, read or converted
@@ -1028,7 +1030,7 @@ impl EngineAdapter for StrataAdapter {
         let mut artifacts = std::collections::BTreeMap::new();
         // the PLE source first, so a model without one is refused before anything is read
         let ple = match route {
-            Route::Gguf => qwen4::gguf_ple_source(&plan.model)?,
+            Route::Gguf => qwen4::gguf_ple_source_with(&plan.model, plan.options.ple_gguf.as_deref())?,
             Route::Native => qwen4::native_ple(&plan.model),
         };
         // the files must be the ones the plan was approved for, before anything is looked up or read
@@ -1203,14 +1205,14 @@ impl EngineAdapter for StrataAdapter {
     }
 }
 
-/// The file passed as `--ple-gguf`: what `prepare` resolved (`artifacts["ple"]`), else resolved again from the model files. It is
-/// never an index into the parts: a model has exactly the parts it has.
+/// The file passed as `--ple-gguf`: what `prepare` resolved (`artifacts["ple"]`), else resolved again from the model files
+/// and the launch's chosen file (issue #62). It is never an index into the parts: a model has exactly the parts it has.
 fn ple_of(prepared: &Prepared) -> PathBuf {
     prepared.artifacts.get("ple").cloned().unwrap_or_else(|| {
         if qwen4::is_strata_native(prepared.model.first()) {
             qwen4::native_ple(&prepared.model)
         } else {
-            qwen4::gguf_ple_source(&prepared.model).unwrap_or_else(|_| prepared.model.first().to_path_buf())
+            qwen4::gguf_ple_source_with(&prepared.model, prepared.options.ple_gguf.as_deref()).unwrap_or_else(|_| prepared.model.first().to_path_buf())
         }
     })
 }

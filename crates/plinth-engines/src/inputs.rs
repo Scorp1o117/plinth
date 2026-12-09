@@ -63,6 +63,10 @@ pub struct ResolvedInputs {
     mmproj: Option<MmprojChoice>,
     /// Every part of the draft model, or `None`. Always `None` for an engine that reads no draft model.
     draft: Option<DraftModel>,
+    /// The PLE table the start reads (`--ple-gguf`): the person's chosen file (issue #62) when given,
+    /// else the model's own shard that holds the tensor — which is already a model file and is not
+    /// recorded again. `None` for an engine that reads no PLE table.
+    ple: Option<InputFile>,
     /// What the engine this set was resolved for reads besides the model's own weights.
     side: SideInputs,
     /// What the pairing had to say (a missing override, a projector that is not a GGUF file, ...); shown with the estimate.
@@ -123,7 +127,21 @@ impl ResolvedInputs {
             }
             _ => None,
         };
-        Ok(Self { model_files, projector, mmproj: opts.mmproj.clone(), draft, side, warnings })
+        // The chosen PLE table (issue #62): validated here (it must really hold the tensor), then
+        // locked and identity-checked like every other file of the launch. A file that is already one
+        // of the model's shards is not recorded twice.
+        let ple = match (&opts.ple_gguf, side.ple) {
+            (Some(path), true) => {
+                let path = crate::qwen4::validate_ple_file(path)?;
+                if model.shards.iter().chain(model.companions.iter()).any(|p| p == &path) {
+                    None
+                } else {
+                    Some(InputFile { identity: identity_of(&path)?, path })
+                }
+            }
+            _ => None,
+        };
+        Ok(Self { model_files, projector, mmproj: opts.mmproj.clone(), draft, ple, side, warnings })
     }
 
     /// Opens `path` for a launch: the identities are read from the first opening and the model (the headers and sizes the estimate
@@ -140,7 +158,7 @@ impl ResolvedInputs {
     /// and every part of the draft model.
     pub fn lock_paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> =
-            self.model_files.iter().chain(self.projector.iter()).map(|f| f.path.clone()).collect();
+            self.model_files.iter().chain(self.projector.iter()).chain(self.ple.iter()).map(|f| f.path.clone()).collect();
         if let Some(draft) = &self.draft {
             paths.extend(draft.parts.iter().map(|f| f.path.clone()));
         }
@@ -157,6 +175,11 @@ impl ResolvedInputs {
     /// The draft model the launch uses, every part of it.
     pub fn draft(&self) -> Option<&DraftModel> {
         self.draft.as_ref()
+    }
+
+    /// The chosen PLE table the launch reads, when it is not one of the model's own files.
+    pub fn ple(&self) -> Option<&Path> {
+        self.ple.as_ref().map(|f| f.path.as_path())
     }
 
     /// The side inputs this set was resolved for.
@@ -184,6 +207,11 @@ impl ResolvedInputs {
         if self.side.draft {
             effective.draft_model = self.draft.as_ref().map(|d| d.first().to_path_buf());
         }
+        if self.side.ple {
+            if let Some(p) = &self.ple {
+                effective.ple_gguf = Some(p.path.clone());
+            }
+        }
         effective
     }
 
@@ -196,7 +224,7 @@ impl ResolvedInputs {
         if recorded != now {
             return Err(format!("{} names different files now; a part was added or removed", model.name));
         }
-        for f in self.model_files.iter().chain(self.projector.iter()) {
+        for f in self.model_files.iter().chain(self.projector.iter()).chain(self.ple.iter()) {
             match identity_of(&f.path) {
                 Ok(now) if now == f.identity => {}
                 Ok(_) => return Err(format!("{} was replaced after the estimate", f.path.display())),
@@ -290,6 +318,38 @@ mod tests {
         assert!(!none.lock_paths().contains(&mmproj));
         assert_eq!(none.options(&opts).mmproj, None);
         none.check(&model).unwrap();
+    }
+
+    #[test]
+    fn a_chosen_ple_table_is_validated_locked_and_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let model = ModelFiles::from_gguf(&gguf(d.path(), "m.gguf")).unwrap();
+        // a standalone PLE table beside the model (issue #62): holds the tensor, so it validates
+        let ple = d.path().join("PLE-Q4.gguf");
+        std::fs::write(&ple, Builder::new().str("general.architecture", "qwen4exp").tensor("per_layer_token_embd.weight").build()).unwrap();
+        let opts = LaunchOptions { ple_gguf: Some(ple.clone()), ..Default::default() };
+        let strata = ResolvedInputs::resolve(&model, &opts, SideInputs::for_engine(EngineId::Strata)).unwrap();
+        assert_eq!(strata.ple(), Some(ple.as_path()));
+        assert!(strata.lock_paths().contains(&ple), "the chosen table is locked with the launch");
+        assert_eq!(strata.options(&opts).ple_gguf, Some(ple.clone()));
+        // replaced after the estimate: refused
+        let newer = ple.with_extension("gguf.new");
+        std::fs::write(&newer, Builder::new().str("general.architecture", "qwen4exp").tensor("per_layer_token_embd.weight").tensor("x").build()).unwrap();
+        std::fs::rename(&newer, &ple).unwrap();
+        assert!(strata.check(&model).unwrap_err().contains("replaced"));
+
+        // a file without the tensor is refused at resolve time, coded (issue #62)
+        let bad = d.path().join("no-ple.gguf");
+        std::fs::write(&bad, Builder::new().str("general.architecture", "llama").tensor("t").build()).unwrap();
+        let opts = LaunchOptions { ple_gguf: Some(bad.clone()), ..Default::default() };
+        let e = ResolvedInputs::resolve(&model, &opts, SideInputs::for_engine(EngineId::Strata)).unwrap_err();
+        use plinth_core::msg::HasCode;
+        assert_eq!(e.coded().code, plinth_core::msg::Code::StrataNoPleSource, "{e}");
+        assert!(e.coded().missing().is_empty());
+        // an engine that reads no PLE table does not resolve or judge one
+        let llama = ResolvedInputs::resolve(&model, &opts, SideInputs::for_engine(EngineId::LlamaCpp)).unwrap();
+        assert!(llama.ple().is_none());
+        assert!(!llama.lock_paths().contains(&bad));
     }
 
     #[test]

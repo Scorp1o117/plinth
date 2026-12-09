@@ -250,6 +250,11 @@ pub enum EngineCommand {
         /// Prepare for this installed build (for example v0.7.0) instead of the one Plinth would pick.
         #[arg(long)]
         build: Option<String>,
+        /// Strata only: the PLE table file to pass as `--ple-gguf` when no shard of the model holds
+        /// `per_layer_token_embd.weight` (issue #62). The file must really contain that tensor, or the
+        /// plan is refused. Usually the last shard of a multi-shard model, kept in another folder.
+        #[arg(long = "ple-gguf", value_name = "FILE")]
+        ple_gguf: Option<PathBuf>,
         /// The most the conversion may have written in its work folder, in bytes (finished steps of an earlier run count). The
         /// default is what the plan prints (its estimate plus a small allowance); a run past it stops cleanly, keeps its
         /// finished steps, and says how much was written. Raise it to continue after such a stop.
@@ -332,6 +337,11 @@ pub struct RunArgs {
     /// Use this installed build (for example v0.7.0) instead of the one Plinth would pick.
     #[arg(long)]
     build: Option<String>,
+    /// Strata only: the PLE table file to pass as `--ple-gguf` when no shard of the model holds
+    /// `per_layer_token_embd.weight` (issue #62). The file must really contain that tensor, or the
+    /// start is refused. Usually the last shard of a multi-shard model, kept in another folder.
+    #[arg(long = "ple-gguf", value_name = "FILE")]
+    ple_gguf: Option<PathBuf>,
     /// Show what would run (command line, .bat, plain-language notes) without starting the engine or the gateway.
     #[arg(long, visible_alias = "dry-run")]
     print_only: bool,
@@ -760,7 +770,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
         EngineCommand::CheckUpdates(a) => crate::engine_update::check_updates(a),
         EngineCommand::Update(a) => crate::engine_update::update(a),
         EngineCommand::Rollback(a) => crate::engine_update::rollback(a),
-        EngineCommand::Prepare { lib, gguf, engine, plan_only, cancel_after, build, max_write_bytes } => prepare_cmd(lib, gguf, engine, plan_only, cancel_after, build, max_write_bytes),
+        EngineCommand::Prepare { lib, gguf, engine, plan_only, cancel_after, build, max_write_bytes, ple_gguf } => prepare_cmd(lib, gguf, engine, plan_only, cancel_after, build, max_write_bytes, ple_gguf),
         EngineCommand::GetPack { lib, engine, dry_run, patch, base } => get_pack_cmd(lib, engine, dry_run, patch, base),
     }
 }
@@ -926,7 +936,7 @@ fn named_build(installed: &[plinth_engines::InstalledBuild], id: EngineId, versi
 }
 
 /// `plinth engine prepare <gguf> --engine ...`
-fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool, cancel_after: Option<u64>, build: Option<String>, max_write_bytes: Option<u64>) -> Res<u8> {
+fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool, cancel_after: Option<u64>, build: Option<String>, max_write_bytes: Option<u64>, ple_gguf: Option<PathBuf>) -> Res<u8> {
     let id: EngineId = parse_word(&engine)?;
     if id == EngineId::LlamaCpp {
         return Err(out::usage("llama.cpp reads the GGUF file as it is; there is nothing to prepare"));
@@ -955,7 +965,7 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
             ),
         ));
     }
-    let opts = LaunchOptions { build: named_build(&a.installed(), id, build.as_deref())?, ..Default::default() };
+    let opts = LaunchOptions { build: named_build(&a.installed(), id, build.as_deref())?, ple_gguf, ..Default::default() };
     let mut plan = a.plan_for_hardware(&model, &opts, &HardwareFacts::probe_basic())?;
     // A GGUF on Basalt is converted first and runs slower than a native pack: said here, in the plan card of the UI too, as a
     // coded warning (also when the converted pack is already there and reused). It never blocks anything.
@@ -1581,6 +1591,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         context: args.context,
         gpu_layers: args.gpu_layers,
         n_cpu_moe: args.n_cpu_moe,
+        ple_gguf: args.ple_gguf.clone(),
         tuning,
         extra_args,
         // a preview of an engine that is not installed names the build a start would import; nothing is imported, so no build is named
@@ -2245,6 +2256,7 @@ mod tests {
             threads: None,
             extra_arg: Vec::new(),
             build: None,
+            ple_gguf: None,
             print_only: true,
             smoke: false,
         }

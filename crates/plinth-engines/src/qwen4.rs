@@ -624,7 +624,39 @@ pub fn native_ple(model: &ModelFiles) -> std::path::PathBuf {
 /// The tensor Strata's `--ple-gguf` reads.
 pub const PLE_TENSOR: &str = "per_layer_token_embd.weight";
 
+/// Validates a caller-chosen PLE file (issue #62): it must exist and really hold the tensor
+/// Strata reads. Returns the file, or a coded refusal naming what is wrong with it — a file
+/// without the tensor is never passed on as `--ple-gguf`.
+pub fn validate_ple_file(path: &Path) -> crate::Result<std::path::PathBuf> {
+    let mut params = serde_json::Map::new();
+    params.insert("model".into(), path.to_string_lossy().into_owned().into());
+    params.insert("tensor".into(), PLE_TENSOR.into());
+    params.insert("file".into(), path.to_string_lossy().into_owned().into());
+    params.insert("renamed".into(), String::new().into());
+    if !path.is_file() {
+        params.insert("file".into(), path.to_string_lossy().into_owned().into());
+        return Err(crate::Error::refused(
+            plinth_core::msg::Code::StrataNoPleSource,
+            format!("The chosen PLE file {} does not exist or is not a file. Choose the GGUF file that holds {} (--ple-gguf), or use another engine for this model.", path.display(), PLE_TENSOR),
+            params,
+        ));
+    }
+    if !crate::gguf::has_tensor(path, PLE_TENSOR) {
+        params.insert("file".into(), path.to_string_lossy().into_owned().into());
+        return Err(crate::Error::refused(
+            plinth_core::msg::Code::StrataNoPleSource,
+            format!("{} holds no {} tensor, so Strata cannot read its per-layer token table from it. Choose a GGUF file that really contains that tensor (--ple-gguf), or use another engine for this model.", path.display(), PLE_TENSOR),
+            params,
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
 /// The GGUF file that holds the PLE table of a GGUF model: what the Strata GGUF route passes as `--ple-gguf`.
+///
+/// The PLE source comes first: a shard that holds the tensor, else the caller's chosen file
+/// ([`validate_ple_file`], issue #62) when one is given, else the coded refusal. A chosen file
+/// that does not hold the tensor is refused, never silently replaced by a shard guess.
 ///
 /// What the pinned engine says (`strata.exe --help`, 0.1.77): `--ple-gguf PATH` is the n-gram/PLE shard, "the model's shard that
 /// holds per_layer_token_embd.weight", and without it the first layer's PLE is silently skipped, which changes every number. It
@@ -635,23 +667,46 @@ pub const PLE_TENSOR: &str = "per_layer_token_embd.weight";
 /// A set none of whose files holds the tensor has no PLE source: that is an error that names the file expected, returned before
 /// anything is converted.
 pub fn gguf_ple_source(model: &ModelFiles) -> crate::Result<std::path::PathBuf> {
+    gguf_ple_source_with(model, None)
+}
+
+/// [`gguf_ple_source`] with the caller's chosen PLE file (issue #62): a shard that holds the
+/// tensor wins; otherwise the chosen file, validated by [`validate_ple_file`]; otherwise the
+/// coded refusal that names where the table usually is and that another engine can be used.
+pub fn gguf_ple_source_with(model: &ModelFiles, chosen: Option<&Path>) -> crate::Result<std::path::PathBuf> {
     if let Some(p) = model.shards.iter().find(|p| crate::gguf::read_facts(p).is_ok_and(|f| f.has_per_layer_token_embd)) {
         return Ok(p.clone());
     }
+    if let Some(p) = chosen {
+        return validate_ple_file(p);
+    }
+    // A renamed copy of the expected part standing next to the model is not a missing PLE (issue
+    // #81): the shard pairing tolerates downloader suffixes, and what is left is told plainly.
     let first = model.shards.first().cloned().unwrap_or_default();
     let dir = first.parent().unwrap_or(Path::new("."));
     let n = model.shards.len() as u32 + 1;
     let file = dir.join(format!("{}-{n:05}-of-{n:05}.gguf", model.name));
+    let renamed = crate::types::renamed_shards_in(dir, &model.name, n, &[])
+        .iter()
+        .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut params = serde_json::Map::new();
     params.insert("model".into(), first.to_string_lossy().into_owned().into());
     params.insert("tensor".into(), PLE_TENSOR.into());
     params.insert("file".into(), file.to_string_lossy().into_owned().into());
+    params.insert("renamed".into(), renamed.clone().into());
+    let tail = if renamed.is_empty() {
+        format!("{} expected next to it. The table usually lives in the last shard of a multi-shard model; choose that PLE file yourself (--ple-gguf), or use another engine for this model.", file.display())
+    } else {
+        format!("{renamed} looks renamed by a downloader; rename it back to {} and the shards will pair. The table usually lives in the last shard of a multi-shard model; you can also choose the PLE file yourself (--ple-gguf), or use another engine for this model.", file.file_name().unwrap_or_default().to_string_lossy())
+    };
     Err(crate::Error::refused(
         plinth_core::msg::Code::StrataNoPleSource,
         format!(
-            "Strata reads the per-layer token table ({PLE_TENSOR}) from a GGUF file with --ple-gguf, and without it the first layer's table is silently skipped. {} holds no {PLE_TENSOR}, and there is no other part that does ({} expected next to it). Nothing is converted.",
+            "Strata reads the per-layer token table ({PLE_TENSOR}) from a GGUF file with --ple-gguf, and without it the first layer's table is silently skipped. {} holds no {PLE_TENSOR}, and there is no other part that does ({}). Nothing is converted.",
             first.display(),
-            file.display()
+            tail
         ),
         params,
     ))

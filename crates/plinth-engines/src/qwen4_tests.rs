@@ -544,6 +544,51 @@ fn a_single_file_gguf_without_a_ple_table_is_refused_at_plan_time_and_names_the_
 }
 
 #[test]
+fn a_user_chosen_ple_file_is_validated_and_passed_as_ple_gguf() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib"));
+    strata_build(&lib, t.path());
+    // a single-file model with no table in its own file (issue #62)
+    let f = gguf(t.path(), "single.gguf", false, 1);
+    let m = ModelFiles::from_gguf(&f).unwrap();
+    // the chosen file: a standalone PLE table that really holds the tensor
+    let ple = gguf_with(&t.path().join("chosen"), "Qwen4-35B-A3B-PLE-Q4.gguf", &[qwen4::PLE_TENSOR], 1);
+    assert_eq!(qwen4::gguf_ple_source_with(&m, Some(&ple)).unwrap(), ple);
+    assert_eq!(qwen4::validate_ple_file(&ple).unwrap(), ple);
+    // plan + prepare + launch carry it as --ple-gguf, and the plan names it
+    crate::qwen4_tests::stamp_strata_gguf(&lib, t.path(), &m);
+    let strata = StrataAdapter::new(lib.clone());
+    let opts = LaunchOptions { ple_gguf: Some(ple.clone()), ..Default::default() };
+    let plan = strata.resolve_inputs(strata.plan(&m, &opts).unwrap(), &NoProgress).unwrap();
+    assert!(plan.steps.iter().any(|s| s.contains("Qwen4-35B-A3B-PLE-Q4.gguf") && s.contains("--ple-gguf")), "{:?}", plan.steps);
+    assert_eq!(plan.options.ple_gguf, Some(ple.clone()));
+    let prepared = strata.prepare(&plan, &NoProgress).unwrap();
+    assert_eq!(prepared.artifacts.get("ple"), Some(&ple));
+    let preset = strata.presets().remove(0);
+    let spec = strata.launch_spec(&prepared, &preset, &HardwareFacts::default());
+    let args = run_args(&spec);
+    assert_eq!(PathBuf::from(value_after(&args, "--ple-gguf")), ple, "{args:?}");
+    // a chosen file without the tensor is refused at the plan, before anything is converted
+    let bad = gguf(t.path(), "not-a-ple.gguf", false, 1);
+    let e = strata.plan(&m, &LaunchOptions { ple_gguf: Some(bad.clone()), ..Default::default() }).unwrap_err();
+    assert_eq!(e.coded().code, Code::StrataNoPleSource, "{e}");
+    assert!(e.coded().missing().is_empty());
+    assert!(e.to_string().contains("not-a-ple.gguf") && e.to_string().contains(qwen4::PLE_TENSOR), "{e}");
+    // a missing chosen file is refused the same way
+    let gone = t.path().join("gone.gguf");
+    let e = strata.plan(&m, &LaunchOptions { ple_gguf: Some(gone), ..Default::default() }).unwrap_err();
+    assert_eq!(e.coded().code, Code::StrataNoPleSource, "{e}");
+    // a shard that holds the tensor still wins over the choice (the choice is not consulted)
+    let holder = gguf(t.path(), "holder.gguf", true, 1);
+    let m2 = ModelFiles::from_gguf(&holder).unwrap();
+    assert_eq!(qwen4::gguf_ple_source_with(&m2, Some(&bad)).unwrap(), holder);
+    // without a choice the refusal names where the table usually is and the other-engine way out
+    let e = strata.plan(&m, &LaunchOptions::default()).unwrap_err();
+    let text = e.to_string();
+    assert!(text.contains("last shard") && text.contains("another engine"), "{text}");
+}
+
+#[test]
 fn a_single_file_gguf_that_holds_the_ple_table_is_passed_to_strata_as_its_ple_input() {
     let t = tempfile::tempdir().unwrap();
     let lib = Library::new(t.path().join("lib"));

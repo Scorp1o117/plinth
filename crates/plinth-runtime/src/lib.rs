@@ -10,6 +10,7 @@ pub mod digests;
 pub mod download;
 pub mod error;
 pub mod filelock;
+pub mod gguf_peek;
 pub mod hardware;
 pub mod library;
 pub mod local_peer;
