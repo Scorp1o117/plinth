@@ -350,6 +350,22 @@ export const profileText = (p) => optionsText({ context: p.context, gpu_layers: 
 
 /** The vision tag of a model that has a projector. Colour: mist (information about what the model can do). Sage is for a ready state and lavender for beta (design/brand/BRAND.md), so neither fits a capability. */
 export const visionBadge = (row) => (row?.vision ? `<span class="badge mist plain" title="${esc(row.mmproj || '')}">${ico('eye', true)}${t('hub.vision')}</span>` : '');
+
+/**
+ * The multimodal state of a card or a plan (issue #73): whether the model understands images and whether
+ * its local files hold the projector, from the same facts the launch uses. A native pack answers from its
+ * extension and never warns about a missing projector; a GGUF vision model without one warns, because a
+ * start would silently ignore images. The label is the catalog word (图文 / 仅文本); the warning state
+ * adds the reason. Falls back to the static task label when no state was computed.
+ */
+export function multimodalBadge(state, task) {
+  const s = state || {};
+  if (s.kind === 'native_pack') return `<span class="chip" title="${esc(t('hub.vision_state_native_pack'))}">${ico('eye', true)}${t('task.text_vision')}</span>`;
+  if (s.understands_images && !s.turned_off && !s.projector_present) return `<span class="badge sand plain" title="${esc(t('hub.vision_state_projector_missing'))}">${ico('warning', true)}${t('task.vision_without_projector')}</span>`;
+  const label = task || (s.understands_images ? 'text_vision' : 'text');
+  const icon = label === 'text_vision' ? 'eye' : 'eye-off';
+  return `<span class="chip">${ico(icon, true)}${t('task.' + label)}</span>`;
+}
 /** The auto-load tag of a model the gateway loaded for a request. Colour: mist, as asked. */
 export const autoBadge = () => `<span class="badge mist plain">${ico('bolt', true)}${t('common.auto_load')}</span>`;
 
@@ -366,7 +382,8 @@ export async function loadProjectors() {
 const base = (id) => String(id).split('/').pop();
 const projSize = (id) => { for (const l of S.library) { const f = l.files.find((x) => x.id === id); if (f) return f.size_gb; } return null; };
 
-/** One sentence about the vision projector of a model row: which file, from where, how big. */
+/** One sentence about the vision projector of a model row: which file, from where, how big. A native pack
+ *  never warns about a projector (issue #73): the engine reads its pictures itself. */
 export function visionText(row) {
   const sz = row.mmproj ? projSize(row.mmproj) : null;
   const size = sz != null ? t('hub.text_2', { sz: fmtGb(sz) }) : '';
@@ -374,7 +391,7 @@ export function visionText(row) {
     case 'folder': return t('hub.uses_from_the_same_folder', { mmproj: base(row.mmproj), size });
     case 'override': return t('hub.uses_your_chosen', { mmproj: base(row.mmproj), size });
     case 'off': return t('hub.turned_off_this_model_is');
-    default: return t('hub.no_vision_projector_file_found');
+    default: return row.multimodal?.kind === 'native_pack' ? t('hub.vision_state_native_pack') : t('hub.no_vision_projector_file_found');
   }
 }
 
@@ -399,11 +416,15 @@ export function modelSettingsBlock(id) {
   if (!row) return '';
   if (H.projectors == null) { H.projectors = []; loadProjectors(); }
   const auto = row.auto_load === 'allow';
-  const showVision = row.mmproj_source !== 'none' || (H.projectors || []).length > 0;
+  // A native pack reads pictures through the engine itself: never warn about a missing projector (#73).
+  const nativePack = row.multimodal?.kind === 'native_pack';
+  const showVision = !nativePack && (row.mmproj_source !== 'none' || (H.projectors || []).length > 0);
+  const missingProjector = row.multimodal?.understands_images && !row.multimodal?.turned_off && !row.multimodal?.projector_present && !nativePack;
   return `<details class="model-set" data-id="${esc(id)}"${H.open.has(id) ? ' open' : ''}>
-    <summary class="t-meta">${t('hub.model_settings')} ${auto ? t('common.allow_auto_load') : t('hub.dont_auto_load')}${row.vision ? t('hub.vision_on') : row.mmproj_source === 'off' ? t('hub.vision_off_2') : ''}</summary>
+    <summary class="t-meta">${t('hub.model_settings')} ${auto ? t('common.allow_auto_load') : t('hub.dont_auto_load')}${row.vision || nativePack ? t('hub.vision_on') : row.mmproj_source === 'off' ? t('hub.vision_off_2') : ''}</summary>
     <div class="ms-body">
       <div class="ms-auto">${switchHtml(`data-hub="autoload" data-id="${esc(id)}"`, auto, t('common.allow_auto_load'))}<p class="t-meta">${AUTO_NOTE}</p></div>
+      ${missingProjector ? `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-meta">${t('hub.vision_state_projector_missing')}</p></div></div>` : ''}
       ${showVision ? visionControl(id, row) : ''}
       ${row.settings_error ? `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-meta">${th('hub.the_saved_settings_for_this', { settings_error: row.settings_error })}</p></div></div>` : ''}
     </div></details>`;

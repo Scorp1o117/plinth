@@ -5,7 +5,7 @@ import { api } from '../api.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=prepare]');
-const P = { plan: null, key: '', loading: false, err: null, root: null };
+const P = { plan: null, key: '', loading: false, err: null, root: null, visionFetch: null };
 
 export const STEPS = [
   ['check', lz('common.check'), lz('prepare.checks_that_theres_enough_disk')],
@@ -77,6 +77,26 @@ function planReadBlock(r) {
   <div class="split t-meta"><span id="prep-read-text">${t('prepare.reading_bytes', { done: fmtGb((r.bytes_done || 0) / 1e9), total: fmtGb((r.bytes_total || 0) / 1e9) })}</span><span>${esc(r.file || '')}</span></div>`;
 }
 
+/** The multimodal state of the plan (issue #73): 图文 when the model understands images, 仅文本 otherwise,
+ *  and the missing-projector warning for a vision model whose files hold no mmproj. A native pack never
+ *  warns about a projector — the engine reads its pictures itself. */
+export function multimodalHtml(plan, withOffer = false) {
+  const s = plan?.multimodal || {};
+  const missing = Boolean(s.understands_images && !s.turned_off && !s.projector_present && s.kind !== 'native_pack');
+  const label = missing ? t('task.vision_without_projector') : s.understands_images ? t('task.text_vision') : t('task.text_only');
+  let html = `<div class="notice">${ico(s.understands_images ? 'eye' : 'eye-off')}<div class="grow"><p class="t-item">${esc(label)}</p></div></div>`;
+  if (missing && withOffer) {
+    const fetchable = Boolean(s.projector_fetchable);
+    const busy = P.visionFetch === 'busy', done = P.visionFetch === 'done', failed = P.visionFetch === 'error';
+    html += `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${t('prepare.vision_missing_offer')}</p>
+      ${fetchable && !done ? `<div class="chips"><button class="btn btn-primary sm" data-action="prep-vision-fetch" ${busy ? 'aria-disabled="true"' : ''}>${ico('download', true)}${busy ? t('prepare.vision_fetching') : t('prepare.vision_fetch')}</button><button class="btn btn-ghost sm" data-action="prep-vision-later" ${busy ? 'aria-disabled="true"' : ''}>${t('prepare.vision_fetch_later')}</button></div>` : ''}
+      ${done ? `<p class="t-meta">${t('prepare.vision_fetch_done')}</p>` : ''}
+      ${failed ? `<p class="t-meta">${t('prepare.vision_fetch_failed')}</p>` : ''}
+      </div></div>`;
+  }
+  return html;
+}
+
 /** Coded notices of the plan (a GGUF on Basalt is a compatibility route): shown with the engine choice and on the approval card. */
 export function noticesHtml(plan) {
   const list = plan?.q4?.notices || [];
@@ -123,6 +143,7 @@ export function planHtml(plan) {
   <ul class="items">${plan.downloads.map((d) => `<li>${ico(d.reuse ? 'link' : 'download', true)}<span class="grow"><span class="t-item mono">${esc(d.name)}</span><span class="t-meta">${d.reuse ? t('prepare.already_here_fingerprint_matches_reused') : t('prepare.needs_download')}</span></span><span class="badge ${d.reuse ? 'sage' : 'mist'}">${d.reuse ? t('common.reuse') : t('prepare.download')} · ${fmtGb(d.size_gb)}</span></li>`).join('')}
   ${plan.engine_install.needed ? `<li>${ico('engine-llama', true)}<span class="grow"><span class="t-item">${esc(plan.engine_install.label)}</span><span class="t-meta">${t('prepare.the_engine_that_runs_this')}${hint('engine', t('prepare.what_is_an_engine'))}</span></span><span class="badge mist">${t('prepare.download_mb', { size_mb: plan.engine_install.size_mb })}</span></li>` : ''}</ul>
   ${plan.q4?.steps_detail?.length ? `<ul class="items">${plan.q4.steps_detail.map((s) => `<li>${ico('info', true)}<span class="t-meta">${esc(s)}</span></li>`).join('')}</ul>` : ''}
+  ${multimodalHtml(plan)}
   ${noticesHtml(plan)}
   ${plan.q4?.warnings?.length ? `<div class="notice">${ico('warning')}<span>${esc(msgText(plan.q4.warnings[0]))}</span></div>` : ''}
   ${plan.confirm?.required ? `<div class="notice">${ico('lock')}<span>${t('prepare.this_step_is_large_youll')}</span></div>` : ''}
@@ -208,6 +229,7 @@ export async function render() {
       <div class="hl-row"><span class="thumb th-sand">${ico('engine-llama')}</span><div class="grow"><p class="t-item">${esc(c.name)} · ${esc(quantLabel(f?.quant))}</p><p class="t-meta">${esc(c.repo)}</p></div><button class="btn btn-ghost sm" data-action="goto" data-to="models">${ico('discover', true)}${t('prepare.change')}</button></div>
       <div class="field"><label for="eng">${t('common.engine')} ${hint('engine', '?')}</label><select class="input" id="eng" ${busy ? 'disabled' : ''}>${c.engines.map((id) => { const o = order.find((x) => x.engine === id); return `<option value="${id}"${cur.engine === id ? ' selected' : ''}>${esc(ENGINE_NAME[id] || id)}${o?.fallback ? ` (${t('studio.engine_fallback')})` : ''}</option>`; }).join('')}</select>${engReason ? `<p class="t-meta">${esc(msgText(engReason.reason))}</p>` : ''}</div>
       ${noticesHtml(plan)}
+      ${multimodalHtml(plan, true)}
       <div class="field"><label for="loc">${t('common.location')} <span class="hint">${t('prepare.models_and_temporary_download_files')}</span></label><select class="input" id="loc" ${busy ? 'disabled' : ''}>${volumeOptions(root)}</select></div>
       <div class="chips">
         <button class="btn btn-primary" id="btn-run" data-action="prep-run" data-mode="prepare_and_start" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('common.prepare_and_start')}</button>
@@ -277,6 +299,26 @@ export const actions = {
   async 'prep-retry'() { try { await start(S.run?.mode || 'prepare_and_start'); } catch (e) { toast(e.message, 'error'); } },
   async 'prep-pause'() { const d = S.run.steps.download; await api.downloadPause(S.run.task_id, d.state !== 'paused'); },
   async 'prep-cancel'() { await api.downloadCancel(S.run.task_id); },
+  async 'prep-vision-fetch'() {
+    // The offer: fetch the projector the repository ships, through the existing download path — `downloadStart`
+    // plans the current model (its plan already carries the projector beside the weights) and runs it
+    // download-only, so no new download code exists for this one file.
+    if (P.visionFetch === 'busy') return;
+    const cur = S.current;
+    if (!cur) return;
+    P.visionFetch = 'busy';
+    render();
+    try {
+      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false);
+      newRun(r.task_id, r.plan, 'download_only');
+      P.visionFetch = 'done';
+    } catch (e) {
+      P.visionFetch = 'error';
+      toast(e.message, 'error');
+    }
+    render();
+  },
+  'prep-vision-later'() { P.visionFetch = 'later'; render(); },
   'prep-focus-loc'() { $('#loc')?.focus(); },
   async 'prep-use-native'() {
     const np = P.plan?.q4?.native_pack;

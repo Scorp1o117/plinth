@@ -80,6 +80,10 @@ pub struct LibraryModel {
     pub mmproj: Option<String>,
     /// `folder` (found beside the model), `override` (chosen), `off` (turned off), `none` (there is none).
     pub mmproj_source: crate::vision::VisionSource,
+    /// The model's multimodal state (issue #73): whether it understands images and whether a projector is
+    /// there for it, from the same facts the launch uses. A native pack never warns about a projector.
+    #[serde(default)]
+    pub multimodal: Option<crate::vision::MultimodalState>,
     /// May a request for this model start it? Default `deny`.
     pub auto_load: crate::modelmeta::AutoLoadPolicy,
     /// Names of the saved launch profiles.
@@ -233,7 +237,7 @@ fn collect(root: &Path, out: &mut Vec<LibraryModel>) {
 
 fn model_row(id: String, name: String, size_bytes: u64, shards: u32) -> LibraryModel {
     LibraryModel { id, api_name: name.clone(), name, size_bytes, shards, vision: false, mmproj: None,
-        mmproj_source: crate::vision::VisionSource::None, auto_load: Default::default(), profiles: vec![],
+        mmproj_source: crate::vision::VisionSource::None, multimodal: None, auto_load: Default::default(), profiles: vec![],
         default_profile: None, settings_error: None, loaded: false }
 }
 
@@ -286,6 +290,10 @@ fn enrich(lib: &Library, models: &mut [LibraryModel]) {
         m.vision = file.is_some();
         m.mmproj = file.as_deref().and_then(id_of);
         m.mmproj_source = source;
+        // The multimodal state the card and the library row show: read from the file the launch reads (a
+        // header only), with the saved choice applied exactly as the launch applies it (issue #73). A native
+        // pack's state comes from its extension, and it never warns about a projector.
+        m.multimodal = Some(vision::multimodal_state(&path, choice.as_ref()));
     }
 }
 

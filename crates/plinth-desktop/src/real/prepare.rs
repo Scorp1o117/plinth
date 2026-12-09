@@ -131,6 +131,10 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         }
         (card["name"].as_str().unwrap_or("").to_string(), v.quant.clone().unwrap_or_else(|| v.id.clone()), files, verdict, revision, card)
     };
+    // A vision model's projector, when this repository ships one and the chosen files do not already carry
+    // it, joins the plan's downloads (issue #73): the prepare page offers the fetch, and accepting goes
+    // through the existing download path like every other file of the plan.
+    let files = with_projector_file(files, &card);
     if verdict["level"] == "unsupported" {
         return Err(err(Code::PlanUnsupported, &[]));
     }
@@ -196,6 +200,10 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(dl_bytes), "reuse_gb": gb(reuse_bytes),
         "disk_needed_gb": gb(needed), "free_gb": free.map(gb).unwrap_or(0.0), "ok": problems.is_empty(), "problems": problems,
         "needs_convert": false, "verdict": verdict, "confirm": big.json(),
+        // The multimodal state (issue #73): whether the model understands images and whether its local files
+        // hold the projector. A projector this repository ships but the plan does not reuse becomes a fetch
+        // offer on the prepare page; a native pack never warns about one.
+        "multimodal": multimodal_state_for_plan(&card, &downloads),
         "engine_install": { "needed": !bi.installed, "label": bi.label, "size_mb": bi.size_mb },
         "engine_order": card["engine_order"].clone(), "engine_default": card["engine_default"].clone(),
         "steps": [
@@ -207,6 +215,51 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     });
     app.plans.lock().unwrap().insert(id.clone(), PlanRec { id, repo: req.repo, revision, file_label: first, engine: "llama_cpp".into(), library_root: root, files, json: pj.clone() });
     Ok(pj)
+}
+
+/// The multimodal state a prepare plan shows (issue #73), refined from the card with what the plan itself
+/// found on disk: a projector the repository ships that the plan would download (not reuse) is fetchable
+/// and not present yet; one already reused is present. A native pack's state comes from its card and never
+/// warns. The fetch itself goes through the existing download path (the plan's `downloads` list).
+fn multimodal_state_for_plan(card: &Value, downloads: &[Value]) -> Value {
+    let mut state = card["multimodal"].clone();
+    if state.is_null() {
+        return state;
+    }
+    let shipped = downloads.iter().any(|d| plinth_engines::vision::is_mmproj_file(d["name"].as_str().unwrap_or("")));
+    if shipped {
+        let reused = downloads.iter().any(|d| plinth_engines::vision::is_mmproj_file(d["name"].as_str().unwrap_or("")) && d["reuse"] == json!(true));
+        state["understands_images"] = json!(true);
+        state["projector_fetchable"] = json!(true);
+        state["projector_present"] = json!(reused);
+    }
+    state
+}
+
+/// The projector file a vision model's plan should carry beside its weights (issue #73): the one the
+/// repository ships (the card's `projector_file`, from the probe's `mmproj` groups), when the chosen files
+/// do not already include a projector and the model understands images. `None` for a text model, for a
+/// native pack (its engine supplies vision), and for a repository that ships no projector.
+fn projector_for_plan(card: &Value, files: &[(String, u64, Option<String>)]) -> Option<(String, u64, Option<String>)> {
+    let state = &card["multimodal"];
+    if state["kind"] == json!("native_pack") || state["understands_images"] != json!(true) {
+        return None;
+    }
+    if files.iter().any(|(p, _, _)| plinth_engines::vision::is_mmproj_file(p)) {
+        return None;
+    }
+    let name = card["projector_file"].as_str().filter(|s| !s.is_empty())?;
+    let size = card["projector_bytes"].as_u64().unwrap_or(0);
+    let sha = card["projector_sha256"].as_str().map(str::to_string);
+    Some((name.to_string(), size, sha))
+}
+
+/// `files` plus the plan's projector file, when there is one ([`projector_for_plan`]).
+fn with_projector_file(mut files: Vec<(String, u64, Option<String>)>, card: &Value) -> Vec<(String, u64, Option<String>)> {
+    if let Some(p) = projector_for_plan(card, &files) {
+        files.push(p);
+    }
+    files
 }
 
 fn check_pack_engine(req: &PlanReq, id: plinth_engines::EngineId, file: &str) -> Result<(), String> {
@@ -746,8 +799,7 @@ mod tests {
 
     #[test]
     fn a_plan_read_of_a_multi_part_model_says_which_file_and_part_it_is_on() {
-        let shards: Vec<PathBuf> = ["m-00001-of-00003.gguf", "m-00002-of-00003.gguf", "m-00003-of-00003.gguf"].iter().map(|n| Path::new(r"D:\models").join(n)).collect();
-        let e = ProgressEvent { task: "hash weights:shard-2".into(), done_bytes: 50, total_bytes: Some(200), message: Some("Computing the SHA-256 of m-00002-of-00003.gguf".into()) };
+        let shards: Vec<PathBuf> = ["m-00001-of-00003.gguf", "m-00002-of-00003.gguf", "m-00003-of-00003.gguf"].iter().map(|n| Path::new(r"D:\models").join(n)).collect();        let e = ProgressEvent { task: "hash weights:shard-2".into(), done_bytes: 50, total_bytes: Some(200), message: Some("Computing the SHA-256 of m-00002-of-00003.gguf".into()) };
         let p = plan_read_event(&e, &shards).expect("a part of this set has a progress line");
         assert_eq!(p["kind"], "plan");
         assert_eq!(p["state"], "running");
@@ -767,5 +819,41 @@ mod tests {
         assert!(plan_read_event(&other, &shards).is_none());
         assert!(plan_read_event(&e, &shards[..1]).is_none(), "there is no part 2 in a one-part set");
         assert!(plan_read_event(&ProgressEvent { task: "hash weights:shard-0".into(), done_bytes: 0, total_bytes: None, message: None }, &shards).is_none());
+    }
+
+    /// The plan's multimodal state (issue #73): a vision model whose repository ships a projector the plan
+    /// would download is fetchable and not present; one already reused is present; a native pack never
+    /// becomes a projector warning.
+    #[test]
+    fn the_plan_carries_a_fetchable_projector_for_a_vision_model_and_none_for_a_native_pack() {
+        let weights = vec![("vision-Q4_K_M.gguf".to_string(), 100u64, None)];
+        let card = json!({
+            "multimodal": { "understands_images": true, "turned_off": false, "projector_present": false, "projector_fetchable": false, "kind": "projector" },
+            "projector_file": "mmproj-vision-F16.gguf", "projector_bytes": 600, "projector_sha256": "aa",
+        });
+        assert_eq!(projector_for_plan(&card, &weights), Some(("mmproj-vision-F16.gguf".to_string(), 600, Some("aa".to_string()))));
+        let with = with_projector_file(weights.clone(), &card);
+        assert_eq!(with.len(), 2, "the projector joins the plan's downloads through the existing path");
+        let downloads = vec![json!({ "name": "vision-Q4_K_M.gguf", "reuse": true }), json!({ "name": "mmproj-vision-F16.gguf", "reuse": false })];
+        let state = multimodal_state_for_plan(&card, &downloads);
+        assert_eq!(state["understands_images"], json!(true), "{state}");
+        assert_eq!(state["projector_fetchable"], json!(true), "{state}");
+        assert_eq!(state["projector_present"], json!(false), "{state}");
+        let downloads = vec![json!({ "name": "mmproj-vision-F16.gguf", "reuse": true })];
+        let state = multimodal_state_for_plan(&card, &downloads);
+        assert_eq!(state["projector_present"], json!(true), "{state}");
+
+        // a native pack: no projector file, whatever the card says about the repository
+        let pack_card = json!({
+            "multimodal": { "understands_images": true, "turned_off": false, "projector_present": false, "projector_fetchable": false, "kind": "native_pack" },
+            "projector_file": "mmproj-x.gguf", "projector_bytes": 1,
+        });
+        assert_eq!(projector_for_plan(&pack_card, &weights), None, "a native pack never warns about a projector");
+        // a text model whose repository happens to ship an mmproj: no offer either
+        let text_card = json!({
+            "multimodal": { "understands_images": false, "kind": "projector" },
+            "projector_file": "mmproj-x.gguf", "projector_bytes": 1,
+        });
+        assert_eq!(projector_for_plan(&text_card, &weights), None);
     }
 }

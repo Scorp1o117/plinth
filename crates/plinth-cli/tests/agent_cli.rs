@@ -405,6 +405,52 @@ fn library_import_lists_the_models_of_a_parent_folder_and_imports_only_the_chose
     assert_eq!(o.code, 64, "{}", o.stderr);
 }
 
+/// The reported layout of issue #71: a `models` collection whose children are model folders, one holding a native
+/// `.basalt` pack one level down. The folder is listed as its models (never one entry called `Models`), the
+/// one-shot import without a choice imports nothing, and importing every one gives each model its own manifest
+/// with only its own files.
+#[test]
+fn library_import_of_a_models_collection_lists_each_model_and_imports_them_separately() {
+    let d = scratch("import-collection");
+    let root = d.join("models");
+    for (p, n) in [
+        ("Qwen4-35B-A3B-abliterated-Basalt/Qwen4-35B-A3B-Q4_K_M.gguf", 100usize),
+        ("Qwen4-35B-A3B-abliterated-Basalt/tokenizer.json", 2),
+        ("Qwen4-35B-A3B-abliterated-Basalt/NVFP4/Qwen4-35B-A3B-abliterated-NVFP4.basalt", 500),
+        ("Llama-3.2-3B-Q8_0/llama-3.2-3b-q8_0.gguf", 200),
+    ] {
+        let f = root.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, vec![0u8; n]).unwrap();
+    }
+    let lib = d.join("lib");
+
+    let o = with_lib(&lib, &["library", "import", s(&root)]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    let ids: Vec<&str> = v["candidates"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["local/Llama-3.2-3B-Q8_0", "local/Qwen4-35B-A3B-abliterated-Basalt", "local/NVFP4"], "{v}");
+    assert_eq!(v["imported"].as_array().map(Vec::len), Some(0), "nothing is imported without a choice: {v}");
+
+    let o = with_lib(&lib, &["library", "import", s(&root), "--all"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = o.json();
+    let mut imported: Vec<&str> = v["imported"].as_array().unwrap().iter().map(|r| r["manifest_id"].as_str().unwrap()).collect();
+    imported.sort();
+    assert_eq!(imported, ["local/Llama-3.2-3B-Q8_0", "local/NVFP4", "local/Qwen4-35B-A3B-abliterated-Basalt"], "{v}");
+    for id in ["Llama-3.2-3B-Q8_0", "NVFP4", "Qwen4-35B-A3B-abliterated-Basalt"] {
+        assert!(lib.join(format!("models/local/{id}/imported/plinth.manifest.json")).is_file(), "{id} has its own manifest");
+    }
+    assert!(!lib.join("models/local/Models").exists(), "the collection did not collapse into one entry");
+    // The GGUF model's manifest holds only its own files: the pack one level down is the next model, not its file.
+    let manifest: Value = serde_json::from_slice(&std::fs::read(lib.join("models/local/Qwen4-35B-A3B-abliterated-Basalt/imported/plinth.manifest.json")).unwrap()).unwrap();
+    let paths: Vec<&str> = manifest["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["Qwen4-35B-A3B-Q4_K_M.gguf", "tokenizer.json"], "{manifest}");
+    let pack: Value = serde_json::from_slice(&std::fs::read(lib.join("models/local/NVFP4/imported/plinth.manifest.json")).unwrap()).unwrap();
+    let paths: Vec<&str> = pack["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["Qwen4-35B-A3B-abliterated-NVFP4.basalt"], "{pack}");
+}
+
 /// A folder that holds weights itself is one model and keeps its manifest id, as it always was.
 #[test]
 fn library_import_of_one_model_folder_keeps_its_id() {

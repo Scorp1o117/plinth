@@ -4,7 +4,7 @@ import { S, setCurrent, card } from '../store.js';
 import { api } from '../api.js';
 import { pick } from './models.js';
 import { hfNotices } from './workspace.js';
-import { ensureModels, rowOf, visionBadge, modelSettingsBlock } from '../hub.js';
+import { ensureModels, rowOf, visionBadge, multimodalBadge, modelSettingsBlock } from '../hub.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=assets]');
@@ -29,7 +29,7 @@ export function render() {
       ${S.library.length ? `<ul class="items lib-list">${S.library.map((l) => `<li><span class="thumb th-sand">${ico('assets')}</span>
         <span class="grow"><span class="t-item">${esc(l.name)}</span><span class="t-meta mono">${esc(l.path)}</span>
         <span class="t-meta">${l.files.map((f) => `${esc(f.name)} · ${fmtGb(f.size_gb)} · ${f.hash_state === 'ok' ? t('assets.fingerprint_verified') : t('assets.fingerprint_pending')}${f.kind === 'mmproj' ? t('assets.vision_projector_file') : ''}`).join('<br>')}</span>
-        ${l.files.filter((f) => f.kind !== 'mmproj').map((f) => { const row = rowOf(f.id); return `<span class="file-tags">${l.files.length > 1 ? `<span class="t-meta mono">${esc(f.name)}</span>` : ''}${visionBadge(row)}${row?.auto_load === 'allow' ? `<span class="badge mist plain">${ico('bolt', true)}${t('common.allow_auto_load')}</span>` : ''}</span>${modelSettingsBlock(f.id)}`; }).join('')}</span>
+        ${l.files.filter((f) => f.kind !== 'mmproj').map((f) => { const row = rowOf(f.id); return `<span class="file-tags">${l.files.length > 1 ? `<span class="t-meta mono">${esc(f.name)}</span>` : ''}${multimodalBadge(row?.multimodal, null)}${visionBadge(row)}${row?.auto_load === 'allow' ? `<span class="badge mist plain">${ico('bolt', true)}${t('common.allow_auto_load')}</span>` : ''}</span>${modelSettingsBlock(f.id)}`; }).join('')}</span>
         <span class="tail"><span class="badge mist">${l.source === 'import' ? t('assets.import_in_place') : t('common.downloaded')}</span><button class="btn btn-outline sm" data-action="asset-use" data-id="${esc(l.id)}">${ico('start', true)}${t('common.use_it')}</button><button class="btn btn-ghost sm" data-action="asset-remove" data-id="${esc(l.id)}" aria-label="${ta('assets.remove_model')}">${ico('minus', true)}${t('common.remove')}</button></span></li>`).join('')}</ul>`
       : `<div class="empty"><p class="t-item">${t('assets.the_library_is_empty')}</p><p class="t-meta">${t('assets.download_one_on_the_models')}</p><div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="models">${ico('discover', true)}${t('common.choose_a_model')}</button></div></div>`}
     </section>

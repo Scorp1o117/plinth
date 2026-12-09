@@ -424,8 +424,16 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
         verdict["verified"] = json!(true);
     }
     let name = repo.rsplit('/').next().unwrap_or(repo).to_string();
+    // The multimodal state (issue #73): a native pack answers from its extension and never warns about a
+    // projector; a GGUF model answers from the pairing the launch makes — a projector beside the weights
+    // or not — so the card's 图文/仅文本 label and the warning match what a start would do.
+    let multimodal = match find_model_path(&root, repo, &first) {
+        Some(path) => serde_json::to_value(plinth_engines::vision::multimodal_state(&path, None)).unwrap_or(Value::Null),
+        None => Value::Null,
+    };
+    let task = if multimodal["understands_images"] == json!(true) { "text_vision" } else { "text" };
     Ok(json!({
-        "repo": repo, "name": name, "author": "", "params_b": 0.0, "arch": "", "task": "text",
+        "repo": repo, "name": name, "author": "", "params_b": 0.0, "arch": "", "task": task, "multimodal": multimodal,
         "summary": Coded::new(Code::LocalSummary), "downloads": 0, "likes": 0, "verified": native,
         "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": [{ "name": first, "quant": plinth_runtime::library::guess_quant(&name, &[PathBuf::from(&first)]).unwrap_or_default(), "size_gb": size_gb, "split": if native { 1 } else { ggufs.len() }, "recommended": true, "verdict": verdict.clone(), "variant_id": "" }],
@@ -569,6 +577,10 @@ mod tests {
 
     /// The smallest GGUF header Plinth reads: the signature, version 3, no tensors, and the architecture it is of.
     fn minimal_gguf() -> Vec<u8> {
+        minimal_gguf_arch("qwen3")
+    }
+
+    fn minimal_gguf_arch(arch: &str) -> Vec<u8> {
         let mut b: Vec<u8> = b"GGUF".to_vec();
         let u32le = |b: &mut Vec<u8>, n: u32| b.extend_from_slice(&n.to_le_bytes());
         let u64le = |b: &mut Vec<u8>, n: u64| b.extend_from_slice(&n.to_le_bytes());
@@ -581,8 +593,8 @@ mod tests {
         u64le(&mut b, 2);
         s(&mut b, "general.architecture");
         u32le(&mut b, 8);
-        s(&mut b, "qwen3");
-        s(&mut b, "qwen3.block_count");
+        s(&mut b, arch);
+        s(&mut b, &format!("{arch}.block_count"));
         u32le(&mut b, 4);
         u32le(&mut b, 32);
         b
@@ -631,6 +643,49 @@ mod tests {
         // the file the card names is the one prepare resolves, so the pack is what Basalt is planned and started with
         let file = card["files"][0]["name"].as_str().unwrap();
         assert_eq!(find_model_path(&library, "local/Qwen3 8B", file), Some(rev.join("qwen4-35b-a3b.basalt")));
+    }
+
+    /// A vision model whose local files hold no projector is carded as one (issue #73): the card says it
+    /// understands images and its multimodal state warns, so a start cannot silently ignore pictures.
+    #[tokio::test]
+    async fn a_vision_model_without_a_projector_is_carded_with_the_warning() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("VisionModel").join("imported");
+        write(&rev.join("vision-Q4_K_M.gguf"), &minimal_gguf_arch("qwen3vl"));
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+
+        let card = local_card(&app, "local/VisionModel").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(card["task"], "text_vision", "{card}");
+        assert_eq!(card["multimodal"]["understands_images"], json!(true), "{card}");
+        assert_eq!(card["multimodal"]["kind"], "projector", "{card}");
+        assert_eq!(card["multimodal"]["projector_present"], json!(false), "{card}");
+        assert_eq!(card["multimodal"]["turned_off"], json!(false), "{card}");
+
+        // the projector beside the weights clears the warning: the same facts the launch pairs
+        write(&rev.join("mmproj-vision-F16.gguf"), &minimal_gguf_arch("clip"));
+        let card = local_card(&app, "local/VisionModel").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(card["multimodal"]["projector_present"], json!(true), "{card}");
+    }
+
+    /// A native pack is carded as understanding images through its engine (issue #73): its multimodal state
+    /// is the native-pack kind, which never warns about a missing projector.
+    #[tokio::test]
+    async fn a_native_pack_is_carded_as_vision_without_a_projector_warning() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("PackedVision").join("imported");
+        write(&rev.join("packed.basalt"), &[9u8; 4096]);
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+
+        let card = local_card(&app, "local/PackedVision").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(card["task"], "text_vision", "{card}");
+        assert_eq!(card["multimodal"]["kind"], "native_pack", "{card}");
+        assert_eq!(card["multimodal"]["understands_images"], json!(true), "{card}");
     }
 
     /// The import preview of a parent folder: one entry per model it holds, with its own manifest id, file count, size
