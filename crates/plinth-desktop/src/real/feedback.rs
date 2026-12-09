@@ -320,9 +320,12 @@ static FLOW: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
 fn client(app: &App) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent(format!("Plinth/{}", diag::VERSION));
-    match app.settings().proxy {
-        Some(p) => b = b.proxy(reqwest::Proxy::all(p).map_err(|e| err(Code::FbProxyBad, &[("detail", json!(e.to_string()))]))?),
-        None => b = b.no_proxy(),
+    // No proxy in settings: leave the builder alone so the system proxy applies (issue #83 — `no_proxy()` cut off
+    // machines that reach GitHub only through their system proxy). A bad proxy string is a visible error.
+    match super::errors::parse_proxy(&app.settings().proxy, Code::FbProxyBad) {
+        Ok(Some(p)) => b = b.proxy(reqwest::Proxy::all(p).map_err(|e| super::errors::coded_string(&Coded::new(Code::FbProxyBad).with("detail", e.to_string())))?),
+        Ok(None) => {}
+        Err(e) => return Err(super::errors::coded_string(&e)),
     }
     b.build().map_err(|e| e.to_string())
 }

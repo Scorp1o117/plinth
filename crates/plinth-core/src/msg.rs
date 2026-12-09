@@ -471,6 +471,7 @@ codes! {
     AppUpdateSaveFailed = "app_update_save_failed" ["detail"] Text;
     AppUpdateReady = "app_update_ready" [] Text;
     AppUpdateEndpointHttps = "app_update_endpoint_https" [] Text;
+    AppUpdateProxyBad = "app_update_proxy_bad" ["detail"] Text;
 
     GuardRefused = "guard_refused" ["size", "limit", "used", "remaining", "ledger"] WhatWhy;
     GuardConfirmNeeded = "guard_confirm_needed" ["download", "write", "path"] WhatWhy;

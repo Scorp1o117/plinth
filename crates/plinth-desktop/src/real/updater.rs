@@ -86,13 +86,13 @@ fn build(app: &App, h: &AppHandle) -> Result<tauri_plugin_updater::Updater, Code
         return Err(Coded::new(Code::AppUpdateEndpointHttps));
     }
     let mut b = h.updater_builder().endpoints(vec![url]).map_err(|e| plain_err(&e))?.timeout(Duration::from_secs(20));
-    match app.settings().proxy {
-        Some(p) => {
-            if let Ok(u) = p.parse() {
-                b = b.proxy(u);
-            }
-        }
-        None => b = b.no_proxy(),
+    // No proxy in settings: leave the builder alone so the system proxy applies (issue #83 — `no_proxy()` cut off
+    // machines that reach the update server only through their system proxy). A bad proxy string is a visible
+    // error, not a silent fall-through to a direct connection.
+    match super::errors::parse_proxy(&app.settings().proxy, Code::AppUpdateProxyBad) {
+        Ok(Some(p)) => b = b.proxy(p),
+        Ok(None) => {}
+        Err(e) => return Err(e),
     }
     b.build().map_err(|e| plain_err(&e))
 }

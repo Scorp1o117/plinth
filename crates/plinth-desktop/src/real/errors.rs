@@ -138,6 +138,18 @@ pub fn from_engines(e: &plinth_engines::Error) -> UiErr {
     UiErr::of(e.coded())
 }
 
+/// The proxy address a settings string asks for, as a URL: `Ok(None)` when no proxy is set (the builder then keeps
+/// the system proxy — never `no_proxy()`, which would cut off a machine that needs its system proxy to reach
+/// anything, issue #83), `Ok(Some(_))` for a parseable address, `Err(..)` naming the caller's code for a bad one.
+/// The hub applies the same rule (`plinth_hub::client`): a configured-but-unparseable proxy is an error, never
+/// silently ignored.
+pub fn parse_proxy(proxy: &Option<String>, bad_code: Code) -> Result<Option<reqwest::Url>, Coded> {
+    match proxy {
+        None => Ok(None),
+        Some(p) => p.parse::<reqwest::Url>().map(Some).map_err(|e| Coded::new(bad_code).with("detail", e.to_string())),
+    }
+}
+
 /// Search and probe failures: the code and parameters as the error string.
 pub fn from_hub(e: &plinth_hub::HubError) -> String {
     coded_string(&e.coded())
@@ -185,5 +197,21 @@ mod tests {
         let v: Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["code"], "hub_auth_required");
         assert_eq!(v["params"]["what"], "x");
+    }
+
+    /// Issue #83: no proxy in settings means no proxy call at all (the system proxy applies); a bad one is an
+    /// error naming the caller's code, never a silent fall-through.
+    #[test]
+    fn a_missing_proxy_leaves_the_builder_alone_and_a_bad_one_is_named() {
+        assert!(matches!(parse_proxy(&None, Code::FbProxyBad), Ok(None)));
+        assert!(matches!(parse_proxy(&Some("http://127.0.0.1:7890".into()), Code::FbProxyBad), Ok(Some(_))));
+        let bad = parse_proxy(&Some("not a proxy at all".into()), Code::FbProxyBad).unwrap_err();
+        assert_eq!(bad.code, Code::FbProxyBad);
+        assert!(bad.params["detail"].as_str().is_some_and(|d| !d.is_empty()));
+        assert!(bad.missing().is_empty());
+        // the updater's own code, carried the same way
+        let bad = parse_proxy(&Some("://broken".into()), Code::AppUpdateProxyBad).unwrap_err();
+        assert_eq!(bad.code, Code::AppUpdateProxyBad);
+        assert_eq!(bad.to_json()["code"], "app_update_proxy_bad");
     }
 }

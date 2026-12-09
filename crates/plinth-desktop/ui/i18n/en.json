@@ -730,6 +730,7 @@
   "msg.another_model_loading": "{model} is being loaded; wait for it to finish.",
   "msg.another_model_running": "{model} is running. Plinth does not unload a model to make room for another; stop it first.",
   "msg.app_update_bad_url": "The update address is not a valid URL: {url}",
+  "msg.app_update_proxy_bad": "The proxy address is not valid: {detail}",
   "msg.app_update_endpoint_https": "The update address must start with https://.",
   "msg.app_update_insecure": "The update address must use https.",
   "msg.app_update_latest": "You have the latest version.",
