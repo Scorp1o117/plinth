@@ -52,7 +52,7 @@ const win = (p) => p.replace(/\//g, '\\');
 writeFileSync(`${profile}/settings.json`, JSON.stringify({ schema: 1, library_roots: [win(lib)], active_library: win(lib), gateway_port: 17873, language: 'zh-CN', telemetry: false }));
 writeFileSync(`${profile}/desktop-ui.json`, JSON.stringify({ theme: 'dark', engine_scan: [] }));
 
-const app = await launch({ data: profile, port: 9353, env: { PLINTH_MAX_NEW_BYTES: '5000000000', PLINTH_CHECK_DELAY_SECS: '99999' } });
+const app = await launch({ data: profile, port: 9353, env: { PLINTH_LEGACY_DIR: path.join(profile, 'empty-legacy'), PLINTH_MAX_NEW_BYTES: '5000000000', PLINTH_CHECK_DELAY_SECS: '99999' } });
 const { page, logs, close } = app;
 const inv = (c, r) => page.evaluate(([c2, r2]) => window.__TAURI_INTERNALS__.invoke(c2, r2 === undefined ? {} : { req: r2 }), [c, r]);
 const refresh = (parts) => page.evaluate(async (p) => { const m = await import('/js/store.js'); await m.refresh(p); }, parts);
@@ -61,6 +61,7 @@ const shot = (n) => page.screenshot({ path: `${shots}/${n}.png` });
 const text = async () => page.evaluate(() => document.getElementById('main')?.innerText || '');
 
 try {
+  check('the fixture starts without a legacy migration', !existsSync(path.join(profile, 'migration-progress.json')) && !existsSync(path.join(profile, 'backup-0.3')));
   await page.waitForTimeout(1500);
   // the first-run tour is not part of this proof
   if (await page.evaluate(() => document.getElementById('onb')?.open)) await page.click('#onb [data-action="onb-skip"]').catch(() => {});
@@ -96,6 +97,9 @@ try {
   check('the build in the library is a hard link, not the source moved', existsSync(`${found}/llama-server.exe`) && existsSync(`${found}/README.txt`), '');
   check('the engine folder metadata was not overwritten', readFileSync(`${found}/Engine.json`, 'utf8') === sourceMetadata);
   const imported = `${lib}/engines/llama_cpp/${active.active}`;
+  const sourceExe = statSync(`${found}/llama-server.exe`, { bigint: true });
+  const importedExe = statSync(`${imported}/llama-server.exe`, { bigint: true });
+  check('the imported executable shares the source file identity', sourceExe.dev === importedExe.dev && sourceExe.ino === importedExe.ino);
   const mode = JSON.parse(readFileSync(`${imported}/engine.json`, 'utf8')).mode;
   check('the library record says how it was brought in', mode === 'hardlinked' || mode === 'referenced', mode);
   await refresh(['engines']);
@@ -120,7 +124,7 @@ try {
   await page.waitForTimeout(500);
   const after = JSON.parse(readFileSync(`${lib}/engines/llama_cpp/active.json`, 'utf8'));
   check('a build that fails its start-up test leaves the current one active', after.active === active.active, JSON.stringify(after));
-  check('the failed build was never published', !existsSync(`${lib}/engines/llama_cpp/b8888-cuda12`));
+  check('the failed build was never published', !existsSync(`${lib}/engines/llama_cpp/${active.active.replace(/^b9999/, 'b8888')}`));
   t = await text();
   check('zh: the failure is said in the page or a toast', (toast + t).includes('没能通过启动测试'), `${toast} | ${t.slice(0, 200)}`);
   await shot('engine-folders-failed-zh-dark');
