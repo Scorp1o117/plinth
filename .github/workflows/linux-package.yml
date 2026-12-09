@@ -1,4 +1,14 @@
-# Plinth Linux package build: the desktop app as .deb and AppImage, built on ubuntu-latest.
+# Plinth Linux package build: the desktop app as .deb and AppImage, built on ubuntu-24.04.
+#
+# The runner is pinned to ubuntu-24.04 (glibc 2.39) and must NOT be `ubuntu-latest`:
+# the AppImage bundles the WebKitGTK/GLib system libraries it links against, so its
+# minimum glibc is the runner's. A build on a newer runner (ubuntu-latest then carried
+# glibc 2.42/2.43) produced an AppImage that Ubuntu 24.04 could not run at all
+# (`version 'GLIBC_2.43' not found`, FUSE-independent). ubuntu-22.04 (glibc 2.35) was
+# tried first: WebKitGTK 4.1 installs there, but aws-lc-sys then fails to link because
+# its prebuilt objects reference the C23 symbols __isoc23_sscanf/__isoc23_strtol
+# (glibc >= 2.38). So the oldest supported distro is Ubuntu 24.04. Only move this pin
+# together with a deliberate change to the supported-distro floor.
 #
 # Why this file exists: Linux P1 packaging. ci-linux.yml proves the libraries build and their
 # unit tests pass; this workflow proves the Tauri desktop crate bundles into installable Linux
@@ -62,7 +72,7 @@ concurrency:
 jobs:
   package:
     name: Tauri deb + AppImage (Linux)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - name: Checkout repository
@@ -73,6 +83,10 @@ jobs:
 
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@v2
+        with:
+          # Native artifacts cached from a different-glibc runner must not be reused:
+          # they can reference versioned symbols the pinned runner's glibc lacks.
+          prefix-key: v1-ubuntu2404
 
       - name: Set up Node (only for the Tauri CLI, as on Windows)
         uses: actions/setup-node@v4
