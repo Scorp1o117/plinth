@@ -284,7 +284,7 @@ async fn start_up_failures_carry_the_log_tail() {
     let plan = a.plan(&dummy_model(), &LaunchOptions::default()).unwrap();
     let p = a.prepare(&plan, &NoProgress).unwrap();
     match sup.start(&a.launch_spec(&p, &a.presets()[0], &HardwareFacts::default()), &fast(), vec![]).await {
-        Err(Error::StartFailed { reason, log_tail }) => {
+        Err(Error::StartFailed { reason, log_tail, .. }) => {
             assert!(reason.contains("exit code 3"), "{reason}");
             assert!(log_tail.contains("CUDA out of memory"), "{log_tail}");
         }
@@ -302,7 +302,7 @@ async fn start_up_failures_carry_the_log_tail() {
     let p = b.prepare(&plan, &NoProgress).unwrap();
     let opts = StartOptions { ready_timeout: Duration::from_millis(800), poll_interval: Duration::from_millis(50) };
     match sup.start(&b.launch_spec(&p, &b.presets()[0], &HardwareFacts::default()), &opts, vec![]).await {
-        Err(Error::StartFailed { reason, log_tail }) => {
+        Err(Error::StartFailed { reason, log_tail, .. }) => {
             assert!(reason.contains("did not become ready"), "{reason}");
             assert!(log_tail.contains("fake engine slow"), "{log_tail}");
         }
@@ -939,7 +939,10 @@ async fn a_crash_travels_with_the_cleared_publish_and_its_exit_code() {
     .expect("the crash never reached the watch");
     assert_eq!(cleared.generation, generation);
     assert!(cleared.run.is_none());
-    assert_eq!(cleared.last_end, Some((generation, plinth_engines::host::Ended::Crashed { exit_code: Some(3) })));
+    match &cleared.last_end {
+        Some((gen, plinth_engines::host::Ended::Crashed { exit_code: Some(3), .. })) if *gen == generation => {}
+        other => panic!("the cleared publish does not carry the crash: {other:?}"),
+    }
     assert!(h.running().is_none());
 }
 
@@ -1001,7 +1004,10 @@ async fn a_crash_reason_stays_in_the_last_end_of_the_next_publish() {
     })
     .await
     .expect("the next publish never reached the watch");
-    assert_eq!(v.last_end, Some((first, plinth_engines::host::Ended::Crashed { exit_code: Some(3) })), "the crash reason was lost to the newer publish");
+    match &v.last_end {
+        Some((gen, plinth_engines::host::Ended::Crashed { exit_code: Some(3), .. })) if *gen == first => {}
+        other => panic!("the crash reason was lost to the newer publish: {other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1180,4 +1186,36 @@ async fn a_retry_after_the_model_changed_is_refused_with_plan_input_changed() {
         .unwrap_err();
     assert_eq!(e.coded().code, Code::PlanInputChanged, "the retry must not start on changed files: {e}");
     assert!(h.supervisor.status().await.is_none(), "nothing may be left running after the refusal");
+}
+
+/// The owner's RTX 5070 Ti (16 GB) Basalt run, end to end through the host: the engine answers
+/// `/health`, is declared ready, then refuses the warm-up's first completion and exits after
+/// writing `error: --resident-budget-gib 3.1 too high: ...; max 1.3` to its log. The start error
+/// must carry that line and the run folder it came from -- not only "the engine refused its
+/// first request (HTTP ...)". The fake engine dies on every completion, so no retry can succeed
+/// either: the first attempt's enriched failure is the one reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_that_exits_refusing_its_first_request_surfaces_its_own_error_line_and_run_folder() {
+    use plinth_core::msg::{Code, HasCode};
+    let t = tempfile::tempdir().unwrap();
+    let (h, _base) = host(t.path(), local_cfg()).await;
+    let mut a = FakeAdapter::new(&h.library, "refuses-first-request");
+    a.exit_on_first_chat = true;
+    let model = own_model(t.path());
+    let e = h
+        .switch_to(Arc::new(a), &model, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress)
+        .await
+        .unwrap_err();
+    let text = e.to_string();
+    assert!(text.contains(common::REFUSED_BUDGET_LINE), "the engine's own error line is in the start error:\n{text}");
+    assert!(text.contains("refused its first request"), "the generic reason is kept below the engine's line:\n{text}");
+    let c = e.coded();
+    assert_eq!(c.code, Code::StartFailed, "{c:?}");
+    assert_eq!(c.params["engine_error"].as_str(), Some(common::REFUSED_BUDGET_LINE));
+    let run_dir = c.params["run_dir"].as_str().expect("the run folder is named");
+    assert!(run_dir.contains("runs"), "run_dir should name the run folder: {run_dir}");
+    assert!(std::path::Path::new(run_dir).join("stderr.log").is_file(), "the named folder holds the engine log: {run_dir}");
+    assert!(c.english().contains("--resident-budget-gib 3.1 too high"), "the sentence a person reads names the cause: {}", c.english());
+    assert!(h.running().is_none(), "nothing was published for a refused start");
+    assert!(h.gateway.backend().is_none(), "no backend was published for a refused start");
 }

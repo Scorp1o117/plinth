@@ -478,8 +478,7 @@ see the tests in each module): Strata native `--device 0 --kv <cache> --vram-res
 Strata GGUF `--gpu 0 --kv <cache> --vram-reserve-mib <reserve> --pool-workers <0> --prefill <256>
 --ple-io direct --ram-keep-gib <free RAM less the OS room> --mmap-experts --conversation-cache-mib <0>
 --max-context N`; PolyStrata `--threads <all physical cores> --vram-reserve-mib <reserve> --kv <cache>
---conversation-cache-mib 0 --max-context N`; Basalt `kv fp16, parallel 1, mmap-experts, resident-budget
-4 GiB, expert-cache auto`. The reserved video memory is 512 MiB unless set; `--ram-keep-gib` is the free
+--conversation-cache-mib 0 --max-context N`; Basalt `kv fp16, parallel 1, mmap-experts, expert-cache auto` (no resident budget: the engine sizes it). The reserved video memory is 512 MiB unless set; `--ram-keep-gib` is the free
 RAM less the larger of 3 GiB and 15 % of the installed RAM, never below 1 GiB (8 GiB when free RAM cannot
 be read); `--threads` is every physical core; the conversation cache stays off unless set, because nothing
 documents it for this build on Windows. Basalt takes none of these: it works its own out. The context of a
@@ -753,17 +752,26 @@ Control (0.1.77, `make_profile.py` pinned) has other tool hashes than the protot
 the Strata folder has another fingerprint than an adopted one and is converted again. PolyStrata and
 Basalt fingerprints equal the adopted ones.
 
-**Basalt RAM budget.** `--resident-budget-gib` was fixed at 4.0. It is now
-`clamp(free RAM - 7.8 GiB, 0.25, 4.0)` rounded down to a tenth (`basalt::resident_budget`), read at
-launch from `HardwareFacts`. The plain-language note says what changed; with less than about 8 GiB
-free it says there is too little RAM and asks to close other programs (floor 0.25). Unknown free
-RAM gives 2.0 and says so. The formula is empirical (7.8 = the engine's reserve of 6.7 to 8.0 GiB
-plus margin, see `resident_load.cpp`), and the engine's own view of free RAM is lower than Windows'
-once it has allocated its slots, so it can still refuse. Basalt's `/health` answers before the model
-is loaded and the refusal appears only on the first request, so `EngineAdapter::warm_up` (Basalt: one
-one-token request) runs after health, and `EngineHost::switch_to` retries once through
-`EngineAdapter::retry_launch` with the maximum the engine names minus 0.1 ("... too high ...; max
-0.4"). The result is in `RunReport.notes` and printed by the CLI.
+**Basalt RAM budget.** A launch sends no `--resident-budget-gib` at all: the engine sizes the
+resident set itself, from the RAM it actually sees once its session and its (auto) expert cache
+are up. Plinth used to guess the value from the free RAM sampled before launch (the verified 4.0,
+later `clamp(free - 7.8 GiB, 0.25, 4.0)`), and on the owner's RTX 5070 Ti (16 GB) run
+`20261209-224040-basalt` that guess was refused: it sampled 11.0 GiB free, wrote `3.2`, and the
+engine -- session up, 8.25 GiB auto expert cache committed -- saw 9.0 GiB free against a 7.6 GiB
+reserve and refused it (`error: --resident-budget-gib 3.1 too high: ...; max 1.3`). The engine's
+free-RAM view at that moment is lower than any pre-launch sample (its own slots and cache are
+already committed), so no subtraction made beforehand can stay below its line; running with no
+resident budget is the measured-good configuration (`docs/evidence/basalt-official-vs-ours/`:
+"Basalt made its own RAM and expert plan (no resident budget)", and it degrades by keeping fewer
+experts -- `the hottest 6.07 GiB are kept in RAM` -- never by refusing to start). `resident-experts:
+false`, `mmap-experts: true` and `expert-cache: auto` are unchanged. Basalt's `/health` still
+answers before the model is loaded, so `EngineAdapter::warm_up` (Basalt: one one-token request)
+runs after health, and a refusal that names a budget anyway is retried once with the key omitted
+(`EngineAdapter::retry_launch`, `basalt::is_budget_refusal`). A warm-up (or start-up) failure now
+carries the engine's own last `error:` log line and its run folder (`error::last_engine_error_line`,
+`error::enrich_start_failure`, the `engine_error`/`run_dir` parameters of `start_failed` /
+`engine_crashed`), so the error a person reads leads with the engine's words and keeps Plinth's
+generic reason below them, instead of only "the engine refused its first request (HTTP 503)".
 
 ## Updates
 

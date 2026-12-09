@@ -188,7 +188,10 @@ pub struct RunInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
     /// The engine process exited on its own; `exit_code` is what the supervisor saw, when it saw one.
-    Crashed { exit_code: Option<i32> },
+    /// `detail` is the engine's own last `error:` line from its log when it wrote one, and
+    /// `run_dir` the folder holding that log: a crash after a successful start is shown with
+    /// the engine's words, not only its exit code.
+    Crashed { exit_code: Option<i32>, detail: Option<String>, run_dir: Option<std::path::PathBuf> },
     /// It was stopped on request (a person, the management API, the idle timer).
     Stopped,
     /// Another model was started in its place.
@@ -313,13 +316,14 @@ impl EngineHost {
                     EngineEvent::Ready { .. } => m.engine_ready(),
                     EngineEvent::Crashed { status } => {
                         backend.clear_if_port(status.port);
-                        let code = match &status.state {
-                            crate::supervisor::InstanceState::Crashed { exit_code, .. } => *exit_code,
-                            _ => None,
+                        let (code, tail) = match &status.state {
+                            crate::supervisor::InstanceState::Crashed { exit_code, log_tail } => (*exit_code, log_tail.clone()),
+                            _ => (None, String::new()),
                         };
+                        let detail = crate::error::last_engine_error_line(&tail);
                         // The reason travels with the cleared publish, before the metrics service gets the error: the app
                         // must not take a crash for an ordinary stop when it reads the publish first.
-                        clear_running(status.port, Ended::Crashed { exit_code: code });
+                        clear_running(status.port, Ended::Crashed { exit_code: code, detail, run_dir: Some(status.run_dir.clone()) });
                         m.engine_error(format!("the engine exited (exit code {})", code.map_or("unknown".to_string(), |c| c.to_string())));
                     }
                     EngineEvent::Stopped { status } => {
@@ -677,6 +681,7 @@ impl EngineHost {
                             return Err(last_error.take().unwrap_or_else(|| crate::error::Error::StartFailed {
                                 reason: "the engine was not started".into(),
                                 log_tail: String::new(),
+                                run_dir: None,
                             }))
                         }
                     }
@@ -687,6 +692,16 @@ impl EngineHost {
                 Ok(s) => match blocking(|| adapter.warm_up(&spec, start.ready_timeout)) {
                     Ok(()) => Ok(s),
                     Err(e) => {
+                        // The engine answered /health and then refused (or exited on) the warm-up
+                        // request: its own log tail -- the `error: ...` line it wrote as it went --
+                        // and its run folder ride along, so the failure a person sees names the
+                        // engine's words and where its log lives, not only Plinth's generic
+                        // "refused its first request (HTTP 503)". The tail is read while the
+                        // instance is still the supervisor's; `stop` only then takes it down, and a
+                        // start that is retried re-reads nothing from this attempt (`retry_launch`
+                        // gets the enriched failure, which still names the refused budget).
+                        let tail = crate::supervisor::log_tail(&s.run_dir, 40);
+                        let e = crate::error::enrich_start_failure(e, &s.run_dir, &tail);
                         let _ = self.supervisor.stop().await;
                         Err(e)
                     }
@@ -714,7 +729,7 @@ impl EngineHost {
                 }
             }
         }
-        let status = started.ok_or_else(|| crate::error::Error::StartFailed { reason: "the engine was not started".into(), log_tail: String::new() })?;
+        let status = started.ok_or_else(|| crate::error::Error::StartFailed { reason: "the engine was not started".into(), log_tail: String::new(), run_dir: None })?;
         // What the engine said about itself when it started (a facts line in its log) is the best evidence there is: record it.
         {
             let lines = crate::supervisor::startup_lines(&status.run_dir);
@@ -784,7 +799,7 @@ impl EngineHost {
                 None => ("the engine was stopped while it was being started".to_string(), String::new()),
             };
             let _ = self.supervisor.stop().await;
-            return Err(crate::error::Error::StartFailed { reason, log_tail });
+            return Err(crate::error::Error::StartFailed { reason, log_tail, run_dir: Some(status.run_dir.clone()) });
         }
         // The backend and the running model are published: from here a dropped future leaves a published engine, not an unpublished one.
         start_guard.disarm();

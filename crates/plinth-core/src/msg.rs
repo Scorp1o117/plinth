@@ -114,7 +114,7 @@ codes! {
     ConvertWriteCapReached = "convert_write_cap_reached" ["written", "cap"] WhatWhy;
     ConvertSpaceReserveReached = "convert_space_reserve_reached" ["written", "free", "reserve"] WhatWhy;
     ConvertFreeSpaceUnreadable = "convert_free_space_unreadable" ["dir"] WhatWhy;
-    StartFailed = "start_failed" ["reason", "detail"] WhatWhy;
+    StartFailed = "start_failed" ["reason", "detail", "engine_error", "run_dir"] WhatWhy;
     NotEnoughVram = "not_enough_vram" ["needed", "available"] WhatWhy;
     NotEnoughRam = "not_enough_ram" ["needed", "available"] WhatWhy;
     RamFloor = "ram_floor" ["needed", "available"] WhatWhy;
@@ -421,7 +421,7 @@ codes! {
     ProfileUnusable = "profile_unusable" ["detail"] WhatWhy;
     ProfileEngineMismatch = "profile_engine_mismatch" ["profile", "profile_engine", "current_engine"] WhatWhy;
     ProfileNotInLibrary = "profile_not_in_library" ["profile"] WhatWhy;
-    EngineCrashed = "engine_crashed" ["exit_code"] WhatWhy;
+    EngineCrashed = "engine_crashed" ["exit_code", "engine_error", "run_dir"] WhatWhy;
     InstPreparing = "inst_preparing" [] Text;
     InstLoading = "inst_loading" [] Text;
     InstRunning = "inst_running" [] Text;
