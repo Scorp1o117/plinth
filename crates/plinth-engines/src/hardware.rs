@@ -297,7 +297,36 @@ mod ram {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn total_and_free() -> (u64, u64) {
+        // Linux: `/proc/meminfo` (MemTotal / MemAvailable), the same figures `free` reports.
+        let Ok(text) = std::fs::read_to_string("/proc/meminfo") else { return (0, 0) };
+        let (mut total_kib, mut avail_kib) = (0u64, 0u64);
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some("MemTotal:"), Some(v)) => total_kib = v.parse().unwrap_or(0),
+                (Some("MemAvailable:"), Some(v)) => avail_kib = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        (total_kib * 1024, avail_kib * 1024)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn total_and_free() -> (u64, u64) {
+        // macOS: `sysctl hw.memsize` is the total; free is answered as the total for P0 (the pages
+        // probe is P1), so a caller that needs free RAM treats the machine as empty rather than full.
+        let total: u64 = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+            .unwrap_or(0);
+        (total, total)
+    }
+
+    #[cfg(not(any(windows, unix)))]
     pub fn total_and_free() -> (u64, u64) {
         (0, 0)
     }

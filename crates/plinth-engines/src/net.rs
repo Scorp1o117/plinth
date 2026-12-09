@@ -134,7 +134,63 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+    /// Linux: the IPv4 addresses of `/proc/net/fib_trie` are the routing table's view of this host, not its
+    /// interfaces. The interface list comes from `ip -o addr` when `iproute2` is present (the usual case),
+    /// parsed with the same shape the Windows probe returns; without it there is no answer for P0 rather
+    /// than a wrong one. Adapter/description carry the interface name; the default-route flag is answered
+    /// from `/proc/net/route` (the interface of the `00000000` destination).
+    pub fn adapters() -> Vec<LanAddress> {
+        let out = std::process::Command::new("ip")
+            .args(["-o", "addr", "show", "scope", "global"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let Ok(out) = out else { return Vec::new() };
+        if !out.status.success() { return Vec::new(); }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let default_iface = default_route_iface();
+        let mut v = Vec::new();
+        for line in text.lines() {
+            // `2: eth0    inet 192.168.1.20/24 brd ... scope global ...`
+            let mut fields = line.split_whitespace();
+            let _idx = fields.next();
+            let iface = fields.next().unwrap_or("").trim_end_matches(':');
+            let kind = fields.next().unwrap_or("");
+            let addr = fields.next().unwrap_or("");
+            if kind != "inet" || iface == "lo" { continue; }
+            let Some(ip_str) = addr.split('/').next() else { continue };
+            let Ok(ip) = ip_str.parse::<Ipv4Addr>() else { continue };
+            if ip.is_loopback() || ip.is_unspecified() { continue; }
+            let virt = looks_virtual(iface);
+            v.push(LanAddress {
+                ip,
+                adapter: iface.to_string(),
+                description: iface.to_string(),
+                default_route: default_iface.as_deref() == Some(iface),
+                likely_virtual: virt,
+                link_local: ip.is_link_local(),
+            });
+        }
+        v
+    }
+    fn default_route_iface() -> Option<String> {
+        let text = std::fs::read_to_string("/proc/net/route").ok()?;
+        for line in text.lines().skip(1) {
+            let mut f = line.split_whitespace();
+            let iface = f.next()?;
+            let dest = f.next()?;
+            if dest == "00000000" {
+                return Some(iface.to_string());
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use super::*;
     pub fn adapters() -> Vec<LanAddress> {
@@ -281,6 +337,7 @@ pub fn rules_open_port(rules: &[FirewallRule], port: u16, our_program: Option<&P
 // Read through the firewall's COM policy object: unlike Get-NetFirewall* (which answers "access denied"
 // to a standard user) it can be read without administrator rights, takes about 0.1 s, and its property
 // names do not depend on the Windows display language.
+#[cfg(windows)]
 const FIREWALL_SCRIPT: &str = r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'

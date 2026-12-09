@@ -512,8 +512,20 @@ mod imp {
 mod imp {
     use std::ffi::c_void;
     use std::process::{Child, Command};
+    use std::sync::{Arc, Mutex};
     use super::SpawnError;
+    /// The process group this job tracks. On Unix a `JobObject` is a process group: the engine (and, for a
+    /// conversion, the step program) is started in its own group, `terminate` sends the group SIGKILL, and
+    /// `active_processes` counts the group's members through `/proc`. Memory limits are not applied: there is
+    /// no per-process-group equivalent that is cheap and portable, so a limited job records the failure in
+    /// `limit_failure` and the conversion fails loudly (P0) instead of running unlimited behind the caller's
+    /// back. `PR_SET_PDEATHSIG` on the child would tie it to Plinth's death; that, and `setrlimit` ceilings,
+    /// are P1.
     pub struct JobObject {
+        /// The process-group leader's pid (the direct child), when one was spawned through this job.
+        leader: Mutex<Option<u32>>,
+        limits: Option<super::MemoryLimits>,
+        failure: Arc<Mutex<Option<String>>>,
         /// For tests: the next assignment waits this long and fails.
         fail_assign: Option<std::time::Duration>,
         /// For tests: the query (and the terminate) fail until these instants.
@@ -521,11 +533,15 @@ mod imp {
         terminate_failure_until: Option<std::time::Instant>,
     }
     impl JobObject {
-        pub fn new() -> std::io::Result<Self> {
-            Ok(Self { fail_assign: None, query_failure_until: None, terminate_failure_until: None })
+        fn blank(limits: Option<super::MemoryLimits>) -> Self {
+            let failure = limits.map(|_| "memory limits are not implemented on this platform yet (the Windows Job Object has no Unix equivalent in P0); the conversion was not started".to_string());
+            Self { leader: Mutex::new(None), limits, failure: Arc::new(Mutex::new(failure)), fail_assign: None, query_failure_until: None, terminate_failure_until: None }
         }
-        pub fn with_memory_limits(_limits: super::MemoryLimits) -> std::io::Result<Self> {
-            Ok(Self { fail_assign: None, query_failure_until: None, terminate_failure_until: None })
+        pub fn new() -> std::io::Result<Self> {
+            Ok(Self::blank(None))
+        }
+        pub fn with_memory_limits(limits: super::MemoryLimits) -> std::io::Result<Self> {
+            Ok(Self::blank(Some(limits)))
         }
         /// For tests: the next [`assign`](Self::assign) waits `delay` and fails.
         #[doc(hidden)]
@@ -536,14 +552,20 @@ mod imp {
             0
         }
         pub fn limit_working_sets(&self) -> Result<(), String> {
-            Ok(())
+            match self.limit_failure() {
+                Some(f) => Err(f),
+                None => Ok(()),
+            }
         }
         pub fn limit_failure(&self) -> Option<String> {
-            None
+            self.failure.lock().unwrap().clone()
         }
         pub fn unlimited_members(&self) -> Vec<u32> {
-            Vec::new()
+            if self.limits.is_some() { self.pids() } else { Vec::new() }
         }
+        /// No job object to join on Unix: the caller gives the job the child's pid (see `spawn`), and the
+        /// group is what `terminate`/`active_processes` read. `process` is the raw handle/fd the caller
+        /// passes; on Unix it is unused because the group leader is registered at spawn.
         pub fn assign(&self, _process: *mut c_void) -> std::io::Result<()> {
             if let Some(d) = self.fail_assign {
                 std::thread::sleep(d);
@@ -552,7 +574,20 @@ mod imp {
             Ok(())
         }
         pub fn spawn(&self, cmd: &mut Command, _creation_flags: u32) -> Result<Child, SpawnError> {
-            cmd.spawn().map_err(SpawnError::Start)
+            // A limited conversion must not run unlimited: fail before starting anything (P0).
+            if let Some(f) = self.limit_failure() {
+                return Err(SpawnError::Limit(std::io::Error::other(f)));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            let child = cmd.spawn().map_err(SpawnError::Start)?;
+            if let Some(mut slot) = self.leader.lock().ok() {
+                *slot = Some(child.id());
+            }
+            Ok(child)
         }
         /// For tests: every query call fails until this time has passed.
         #[doc(hidden)]
@@ -568,18 +603,79 @@ mod imp {
             if self.terminate_failure_until.is_some_and(|until| std::time::Instant::now() < until) {
                 return Err(std::io::Error::other("TerminateJobObject was made to fail for a test"));
             }
+            #[cfg(unix)]
+            if let Some(pid) = self.leader() {
+                // Kill the whole group (`kill(-pgid, SIGKILL)`): the engine and everything it started.
+                unsafe { libc_kill_group(pid)? };
+            }
             Ok(())
         }
         pub fn pids(&self) -> Vec<u32> {
-            Vec::new()
+            match self.active_processes() {
+                Ok(0) => Vec::new(),
+                Ok(_) => self.leader().into_iter().collect(),
+                Err(_) => Vec::new(),
+            }
         }
-        /// Nothing to account for without a job object: the direct child is what this platform tracks (see the Windows job above).
+        /// How many processes the group holds right now, counted through `/proc` on Linux (the leader counts
+        /// itself). With no leader this is 0, which is the supervisor's "nothing is running" answer.
         pub fn active_processes(&self) -> std::io::Result<u32> {
             if self.query_failure_until.is_some_and(|until| std::time::Instant::now() < until) {
                 return Err(std::io::Error::other("QueryInformationJobObject was made to fail for a test"));
             }
+            #[cfg(target_os = "linux")]
+            {
+                let Some(leader) = self.leader() else { return Ok(0) };
+                let mut count = 0u32;
+                let Ok(rd) = std::fs::read_dir("/proc") else { return Ok(0) };
+                for e in rd.flatten() {
+                    let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+                    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+                    // Fields after the parenthesised comm: state ppid pgrp ... (pgrp is the 5th field overall).
+                    let Some(close) = stat.rfind(')') else { continue };
+                    let rest: Vec<&str> = stat[close + 2..].split_whitespace().collect();
+                    // rest[0]=state, rest[1]=ppid, rest[2]=pgrp
+                    if rest.get(2).and_then(|s| s.parse::<u32>().ok()) == Some(leader) {
+                        count += 1;
+                    }
+                }
+                return Ok(count);
+            }
+            #[allow(unreachable_code)]
             Ok(0)
         }
+        fn leader(&self) -> Option<u32> {
+            self.leader.lock().ok().and_then(|g| *g)
+        }
+        /// Supervisor hook: registers the direct child's pid as the group leader. Called by the supervisor
+        /// after it spawns (the child was created in its own group there).
+        pub fn set_leader(&self, pid: u32) {
+            if let Some(mut slot) = self.leader.lock().ok() {
+                *slot = Some(pid);
+            }
+        }
+    }
+    pub fn resume_process(_pid: u32) -> std::io::Result<()> {
+        Ok(())
+    }
+    #[cfg(unix)]
+    unsafe fn libc_kill_group(pid: u32) -> std::io::Result<()> {
+        // `kill(-pid, SIGKILL)` through the libc already linked for `std` (no new dependency): declared here
+        // with the C ABI the platform guarantees.
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        let rc = unsafe { kill(-(pid as i32), SIGKILL) };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(3) {
+                // ESRCH: no such group (already gone) is success for a terminate.
+                return Ok(());
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -604,7 +700,6 @@ impl std::fmt::Display for SpawnError {
 impl std::error::Error for SpawnError {}
 
 pub use imp::JobObject;
-#[cfg(windows)]
 #[doc(hidden)]
 pub use imp::resume_process;
 

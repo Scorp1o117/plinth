@@ -1,5 +1,7 @@
 use super::*;
 use crate::adapter::NoProgress;
+#[cfg(windows)]
+use crate::bpdelta::delete_unfinished;
 use plinth_core::msg::HasCode;
 use crate::download::RuntimeDownloader;
 use plinth_runtime::budget::{Budget, Deleted};

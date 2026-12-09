@@ -313,7 +313,17 @@ impl Supervisor {
             // instruction, so every helper it starts later joins the job too, and a process that never gets into the job is killed and
             // reaped there, by the task that already owns the child and the model's locks.
             #[cfg(windows)]
-            cmd.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000 | 0x0000_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
+            }
+            // Unix: the engine runs in its own process group from the first instruction, so `terminate`
+            // takes down everything it started (the supervisor registers the leader below).
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
             let child = cmd.spawn().map_err(|e| Error::StartFailed {
                 reason: format!("could not start {}: {e}", spec.command.display()),
                 log_tail: String::new(),
@@ -657,7 +667,13 @@ async fn watch(
         None => Err(std::io::Error::other("the process handle was gone before it could be put into its job")),
     };
     #[cfg(not(windows))]
-    let started: std::io::Result<()> = Ok(());
+    let started: std::io::Result<()> = (|| {
+        job.assign(std::ptr::null_mut())?;
+        if let Some(pid) = child.id() {
+            job.set_leader(pid);
+        }
+        Ok(())
+    })();
     let _ = assign.send(match &started {
         Ok(()) => Ok(()),
         // a fresh error: the caller must not depend on this task's copy

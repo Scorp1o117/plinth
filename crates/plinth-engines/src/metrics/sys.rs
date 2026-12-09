@@ -1,5 +1,6 @@
-//! Memory and process numbers from plain Win32 calls: no child process, no WMI, a few microseconds
-//! per call.
+//! Memory and process numbers: plain operating-system calls on Windows, `/proc` on Linux, no child
+//! process and no WMI, a few microseconds per call. On macOS `ram`/`proc` answer nothing for P0
+//! (the `sysctl`/`vm_stat` metrics probe is P1).
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -21,7 +22,26 @@ pub fn ram() -> Option<RamSample> {
             Some(RamSample { total_bytes: m.ullTotalPhys, used_bytes: m.ullTotalPhys.saturating_sub(m.ullAvailPhys) })
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Linux: `/proc/meminfo` (MemTotal / MemAvailable), the same figures `free` reports.
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let (mut total_kib, mut avail_kib) = (0u64, 0u64);
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some("MemTotal:"), Some(v)) => total_kib = v.parse().unwrap_or(0),
+                (Some("MemAvailable:"), Some(v)) => avail_kib = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        (total_kib > 0).then(|| RamSample { total_bytes: total_kib * 1024, used_bytes: (total_kib.saturating_sub(avail_kib)) * 1024 })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        None
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         None
     }
@@ -45,7 +65,46 @@ pub fn local_utc_offset_minutes() -> i32 {
             -bias
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Linux: `tm_gmtoff` from libc's `localtime_r` (seconds east of UTC), daylight saving included.
+        #[cfg(target_os = "linux")]
+        {
+            #[repr(C)]
+            struct Tm {
+                tm_sec: i32,
+                tm_min: i32,
+                tm_hour: i32,
+                tm_mday: i32,
+                tm_mon: i32,
+                tm_year: i32,
+                tm_wday: i32,
+                tm_yday: i32,
+                tm_isdst: i32,
+                tm_gmtoff: i64,
+                tm_zone: *const u8,
+            }
+            unsafe extern "C" {
+                fn time(t: *mut i64) -> i64;
+                fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+            }
+            let mut tm: Tm = unsafe { std::mem::zeroed() };
+            let mut now: i64 = 0;
+            unsafe { time(&mut now) };
+            let p = unsafe { localtime_r(&now, &mut tm) };
+            if p.is_null() { return 0; }
+            (tm.tm_gmtoff / 60) as i32
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        0
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         0
     }
@@ -71,12 +130,39 @@ pub fn thread_cpu_100ns() -> u64 {
             ft(k) + ft(u)
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Linux: `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` in 100 ns units.
+        #[cfg(target_os = "linux")]
+        {
+            #[repr(C)]
+            struct Timespec {
+                tv_sec: i64,
+                tv_nsec: i64,
+            }
+            unsafe extern "C" {
+                fn clock_gettime(clk: i32, ts: *mut Timespec) -> i32;
+            }
+            const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            if rc != 0 { return 0; }
+            (ts.tv_sec as u64) * 10_000_000 + (ts.tv_nsec as u64) / 100
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        0
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         0
     }
 }
-
 #[cfg(windows)]
 mod win {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
@@ -108,7 +194,46 @@ mod win {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod win {
+    /// (resident bytes, kernel + user time in 100 ns units) from `/proc/<pid>/stat` and `/proc/<pid>/statm`.
+    pub fn read(pid: u32) -> Option<(u64, u64)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let close = stat.rfind(')')?;
+        let rest: Vec<&str> = stat[close + 2..].split_whitespace().collect();
+        // rest[0]=state, rest[1]=ppid, rest[2]=pgrp, rest[12]=utime, rest[13]=stime (clock ticks)
+        let utime: u64 = rest.get(12).and_then(|s| s.parse().ok())?;
+        let stime: u64 = rest.get(13).and_then(|s| s.parse().ok())?;
+        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let resident_pages: u64 = statm.split_whitespace().nth(1).and_then(|s| s.parse().ok())?;
+        let page = page_size();
+        Some((resident_pages * page, (utime + stime) * ticks_to_100ns()))
+    }
+    fn page_size() -> u64 {
+        static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *P.get_or_init(|| unsafe {
+            unsafe extern "C" {
+                fn sysconf(name: i32) -> i64;
+            }
+            const SC_PAGESIZE: i32 = 30;
+            let v = unsafe { sysconf(SC_PAGESIZE) };
+            if v > 0 { v as u64 } else { 4096 }
+        })
+    }
+    fn ticks_to_100ns() -> u64 {
+        static T: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *T.get_or_init(|| unsafe {
+            unsafe extern "C" {
+                fn sysconf(name: i32) -> i64;
+            }
+            const SC_CLK_TCK: i32 = 2;
+            let hz = unsafe { sysconf(SC_CLK_TCK) };
+            if hz > 0 { 10_000_000u64 / hz as u64 } else { 10_000 }
+        })
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 mod win {
     pub fn read(_pid: u32) -> Option<(u64, u64)> {
         None
@@ -160,7 +285,7 @@ impl ProcMeter {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
 
