@@ -4,7 +4,7 @@ import { slideView } from './motion.js';
 import { S, setCurrent, card, live, refresh, running } from './store.js';
 import { api } from './api.js';
 import { stagesHtml, runBlock, stepNotes, patchRun, start, volumeOptions } from './screens/prepare.js';
-import { send, msgHtml, statsHtml } from './screens/chat.js';
+import { send, stopChat, msgHtml, statsHtml } from './screens/chat.js';
 import { t, th, ta, lz, raw, msgText } from './i18n.js';
 
 const dlg = () => $('#onb');
@@ -268,7 +268,7 @@ export const actions = {
   },
   async 'onb-suggest'(b) { if (await send(b.dataset.text)) render(); },
   async 'onb-send'() { const box = $('#onb-in'), v = box.value; if (!v.trim()) return bad(box); box.value = ''; if (await send(v)) { render(); $('#onb-in').focus(); } },
-  'onb-stop'() { api.chatCancel(S.chat.id); },
+  'onb-stop'() { stopChat(); },
   'onb-guide'(b) { O.guide = b.dataset.g; render(); $(`[data-g="${O.guide}"]`)?.focus(); },
   // errors from the run view
   'prep-retry'() { actions['onb-run']($('#onb-run')); },

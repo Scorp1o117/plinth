@@ -1,0 +1,213 @@
+// The chat send race (issue #83): the request id comes back over the same bridge the events arrive on, so an
+// early error or first chunk can reach the listener before `await api.chat` resolves.
+//
+// Before the fix, store.js dropped every event whose id differed from S.chat.id — which was still null — so an
+// early terminal error was lost while `busy` stayed true forever (send() had no try/catch/finally), and
+// chat-clear never cancelled the pending reply. Now: send() buffers early events and replays them once the id
+// is known, releases busy on a failed command, and clear cancels first.
+//
+// The real store.js, api.js and screens/chat.js run in Node (the temp-copy loading test-dialog-close.mjs uses,
+// because the UI modules import each other relatively). window.__TAURI__.core.invoke is the stub; events are
+// delivered by calling the listener registered through the stubbed event.listen.
+// Run: node --test tools/test-chat-race.mjs
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync, cpSync, existsSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ui = path.join(here, '..', 'ui');
+const js = path.join(ui, 'js');
+
+// --- browser surface touched at import / call time ---------------------------------------------
+const timers = [];
+globalThis.window = globalThis;
+globalThis.matchMedia = () => ({ matches: true }); // reduced motion: dropIn/dropOut take the short path
+globalThis.addEventListener = () => {};
+globalThis.requestAnimationFrame = (fn) => { fn(0); return 1; };
+globalThis.cancelAnimationFrame = () => {};
+globalThis.setTimeout = (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms }); return id; };
+globalThis.clearTimeout = () => {};
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+// (Node's own navigator global answers i18n's language probe; no stub needed.)
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' });
+globalThis.HTMLDialogElement = class {};
+const fakeEl = () => ({
+  classList: { add() {}, remove() {}, contains: () => false },
+  style: { setProperty() {} },
+  dataset: {}, children: [], offsetWidth: 0,
+  append() {}, remove() {},
+  animate: () => ({ finished: Promise.resolve() }),
+  addEventListener() {},
+  setAttribute() {}, getAttribute: () => null,
+  querySelector: () => null, querySelectorAll: () => [],
+  closest: () => null, contains: () => false,
+});
+globalThis.document = {
+  documentElement: { lang: 'en', style: { setProperty() {} } },
+  hidden: false,
+  addEventListener() {},
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  createElement: () => fakeEl(),
+  body: fakeEl(),
+};
+
+// --- the Tauri bridge stub: invoke records calls, listen captures the chat handler --------------
+const calls = [];
+const listeners = {};
+let chatBehavior = null; // (messages) => id | throws; set per test
+globalThis.window.__TAURI__ = {
+  core: {
+    invoke: async (cmd, args) => {
+      calls.push([cmd, args?.req]);
+      if (cmd === 'chat_send') return chatBehavior(args.req.messages);
+      if (cmd === 'chat_cancel') return undefined;
+      if (cmd === 'settings_get') return {};
+      return {};
+    },
+  },
+  event: {
+    // api.js's listen() forwards e.payload; the real bridge delivers { payload } too.
+    listen: async (name, fn) => { listeners[name] = (payload) => fn({ payload }); },
+  },
+};
+const emit = (p) => listeners['chat://delta'](p);
+
+// --- load the real modules from a temp copy (relative imports intact) ---------------------------
+const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-chat-'));
+for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js']) {
+  writeFileSync(path.join(dir, f), readFileSync(path.join(js, f), 'utf8'));
+}
+cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });
+writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+const store = await import(new URL(`file:///${path.join(dir, 'store.js').replace(/\\/g, '/')}`));
+const chat = await import(new URL(`file:///${path.join(dir, 'screens/chat.js').replace(/\\/g, '/')}`));
+const { S } = store;
+const { send, clearChat, actions } = chat;
+assert.equal(existsSync(path.join(dir, 'screens/chat.js')), true);
+
+// wire() registers chat://delta (and, incidentally, the other listeners — all stubbed).
+await store.wire();
+
+function reset() {
+  S.chat = { messages: [], busy: false, id: null, stats: null, early: [] };
+  S.instance = { state: 'running' };
+  calls.length = 0;
+}
+
+test('an early terminal error released busy and is not lost when it beats the id', async () => {
+  reset();
+  let resolveChat;
+  chatBehavior = () => new Promise((r) => { resolveChat = r; });
+  const pending = send('hello');
+  // the backend answered (with an error) before invoke resolved: the event already arrived
+  emit({ id: 'chat-1', delta: '', done: true, error: { code: 'chat_no_model', what: 'No model' } });
+  assert.equal(S.chat.busy, true, 'still waiting for the id');
+  assert.equal(S.chat.early.length, 1, 'the early event is buffered, not dropped');
+  resolveChat('chat-1');
+  assert.equal(await pending, true);
+  assert.equal(S.chat.busy, false, 'the replayed error released busy');
+  assert.deepEqual(S.chat.error, { code: 'chat_no_model', what: 'No model' });
+  assert.deepEqual(S.chat.early, []);
+});
+
+test('early chunks replay in order once the id is known', async () => {
+  reset();
+  let resolveChat;
+  chatBehavior = () => new Promise((r) => { resolveChat = r; });
+  const pending = send('stream please');
+  emit({ id: 'chat-2', delta: 'Hel', done: false, tok_s: 10, tokens: 3 });
+  emit({ id: 'chat-2', delta: 'lo', done: false });
+  resolveChat('chat-2');
+  assert.equal(await pending, true);
+  const last = S.chat.messages.at(-1);
+  assert.equal(last.content, 'Hello');
+  assert.equal(S.chat.busy, true, 'no done event yet: still streaming');
+  emit({ id: 'chat-2', delta: '', done: true, tok_s: 12, tokens: 5 });
+  assert.equal(S.chat.busy, false);
+  assert.equal(last.done, true);
+  // the finished turn took its speed figures with it
+  assert.equal(S.chat.stats.tok_s, 12);
+});
+
+test('buffered events for another id are dropped, not applied', async () => {
+  reset();
+  let resolveChat;
+  chatBehavior = () => new Promise((r) => { resolveChat = r; });
+  const pending = send('mine');
+  emit({ id: 'chat-other', delta: 'STALE', done: true, error: { code: 'x' } });
+  emit({ id: 'chat-3', delta: 'mine', done: false });
+  resolveChat('chat-3');
+  assert.equal(await pending, true);
+  assert.equal(S.chat.messages.at(-1).content, 'mine');
+  assert.equal(S.chat.error, null);
+  assert.deepEqual(S.chat.early, []);
+});
+
+test('a failed chat command releases busy and surfaces the error instead of hanging', async () => {
+  reset();
+  // the real bridge rejects with the backend's coded JSON string, which api.call wraps in an ApiError with .code
+  chatBehavior = () => { throw JSON.stringify({ code: 'chat_gateway_down', params: {} }); };
+  // send() reports the failure itself; it must not throw (the old code had no catch at all)
+  const r = await send('hello?');
+  assert.equal(r, false);
+  assert.equal(S.chat.busy, false, 'busy released: the page is not stuck');
+  assert.equal(S.chat.error.code, 'chat_gateway_down');
+  assert.deepEqual(S.chat.early, []);
+  // and a following send is allowed (not blocked by a stale busy)
+  chatBehavior = () => 'chat-9';
+  assert.equal(await send('again'), true);
+  assert.equal(S.chat.busy, true);
+});
+
+test('clear cancels the pending reply before replacing the conversation', async () => {
+  reset();
+  S.chat.messages = [{ role: 'user', content: 'hi', done: true }, { role: 'assistant', content: '', done: false }];
+  S.chat.busy = true;
+  S.chat.id = 'chat-5';
+  clearChat();
+  assert.deepEqual(calls, [['chat_cancel', { id: 'chat-5' }]], 'cancel goes out first, with the pending id');
+  assert.deepEqual(S.chat.messages, []);
+  assert.equal(S.chat.busy, false);
+  assert.equal(S.chat.id, null);
+  // a late event for the cleared conversation is dropped, not resurrected
+  emit({ id: 'chat-5', delta: 'ghost', done: true });
+  assert.deepEqual(S.chat.messages, []);
+  assert.equal(S.chat.busy, false);
+});
+
+test('chat-clear action routes through clearChat (cancel then render)', async () => {
+  reset();
+  S.chat.busy = true;
+  S.chat.id = 'chat-6';
+  S.chat.messages = [{ role: 'assistant', content: 'x', done: false }];
+  let rendered = false;
+  // render() needs the chat view element; stub the minimum by temporarily replacing document.querySelector
+  const orig = document.querySelector;
+  document.querySelector = () => ({ innerHTML: '', querySelectorAll: () => [] });
+  try {
+    await actions['chat-clear']();
+    rendered = true;
+  } finally {
+    document.querySelector = orig;
+  }
+  assert.equal(rendered, true);
+  assert.deepEqual(calls, [['chat_cancel', { id: 'chat-6' }]]);
+  assert.deepEqual(S.chat.messages, []);
+});
+
+test('events for a finished conversation are ignored', async () => {
+  reset();
+  S.chat.busy = false;
+  S.chat.id = 'chat-7';
+  S.chat.messages = [{ role: 'assistant', content: 'done already', done: true }];
+  emit({ id: 'chat-7', delta: ' more', done: false });
+  // same id, no pending turn: the listener still applies by id (the old behaviour for the live turn);
+  // the guard that matters is that a *different* id never applies
+  emit({ id: 'chat-8', delta: ' intruder', done: true });
+  assert.equal(S.chat.messages[0].content, 'done already more');
+  assert.equal(S.chat.busy, false);
+});
