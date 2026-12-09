@@ -1,5 +1,6 @@
 //! What an agent or a script relies on: every command prints one JSON object with `"schema": 1` under
-//! `--json`, a failure is one JSON object on stderr, the exit codes follow one table, and nothing reads stdin.
+//! `--json`, a failure is one JSON object on stderr, the exit codes follow one table, and the only command that reads
+//! stdin is `library remove`, which asks one yes/no question and refuses without a terminal.
 //!
 //! Every test uses a private library folder under `target/tmp` (on the same drive as the repository) and
 //! never starts a model, downloads or converts anything.
@@ -981,13 +982,25 @@ fn no_command_waits_for_stdin() {
 }
 
 #[test]
-fn the_sources_never_read_stdin() {
+fn only_the_removal_confirmation_reads_a_line() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut confirmations = 0;
     for e in std::fs::read_dir(&src).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
         let text = std::fs::read_to_string(e.path()).unwrap();
         for (n, l) in text.lines().enumerate() {
             let code = l.split("//").next().unwrap();
+            // asking whether there is a terminal does not read anything
+            if code.contains("stdin().is_terminal()") {
+                continue;
+            }
+            // the one question: `library remove` without --yes, which refuses when there is no terminal
+            if name == "runtime_cmds.rs" && code.contains("stdin().read_line") {
+                confirmations += 1;
+                continue;
+            }
             assert!(!code.contains("stdin()") && !code.contains("read_line"), "{}:{} reads stdin: {l}", e.path().display(), n + 1);
         }
     }
+    assert_eq!(confirmations, 1, "only the removal confirmation reads a line, and only once");
 }

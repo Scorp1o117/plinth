@@ -434,15 +434,18 @@ mod tests {
     /// The user's Recycle Bin, faked: the file leaves the folder (it is "in the bin") and the test can see the list.
     struct FakeBin {
         moved: Mutex<Vec<PathBuf>>,
-        fail_on: Option<PathBuf>,
+        /// The file name the bin refuses. A name, not a path: the temporary folder can be an 8.3 short name on one
+        /// machine and its long name on another, and the planner records the canonical long path. The test cares which
+        /// file is refused, not how this machine spells the folder around it.
+        fail_name: Option<String>,
     }
 
     impl FakeBin {
         fn new() -> Self {
-            FakeBin { moved: Mutex::new(Vec::new()), fail_on: None }
+            FakeBin { moved: Mutex::new(Vec::new()), fail_name: None }
         }
-        fn failing(path: PathBuf) -> Self {
-            FakeBin { moved: Mutex::new(Vec::new()), fail_on: Some(path) }
+        fn failing(name: &str) -> Self {
+            FakeBin { moved: Mutex::new(Vec::new()), fail_name: Some(name.to_string()) }
         }
         fn moved(&self) -> Vec<PathBuf> {
             self.moved.lock().unwrap().clone()
@@ -451,7 +454,7 @@ mod tests {
 
     impl Recycler for FakeBin {
         fn recycle(&self, path: &Path) -> std::result::Result<(), String> {
-            if self.fail_on.as_deref() == Some(path) {
+            if self.fail_name.as_deref().is_some_and(|n| path.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(n))) {
                 return Err("this drive has no Recycle Bin".into());
             }
             fs::remove_file(path).map_err(|e| e.to_string())?;
@@ -654,7 +657,7 @@ mod tests {
         lib.import_folder(&src, &NullSink).unwrap();
         let dir = lib.model_dir("local", "Stuck-Q4_K_M", "imported").unwrap();
 
-        let bin = FakeBin::failing(src.join("tokenizer.json"));
+        let bin = FakeBin::failing("tokenizer.json");
         let e = lib.remove_model_with("local/Stuck-Q4_K_M@imported", true, &bin).unwrap_err();
         match &e {
             Error::RecycleFailed { path, reason } => {
