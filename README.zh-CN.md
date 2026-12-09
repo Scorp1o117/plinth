@@ -13,9 +13,9 @@
 
 [![最新版本](https://img.shields.io/github/v/release/Scorp1o117/plinth?label=%E7%89%88%E6%9C%AC&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases/latest) [![总下载量](https://img.shields.io/github/downloads/Scorp1o117/plinth/total?label=%E4%B8%8B%E8%BD%BD&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases) [![许可证](https://img.shields.io/github/license/Scorp1o117/plinth?label=%E8%AE%B8%E5%8F%AF%E8%AF%81&color=1C1D1E)](LICENSE) [![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20x64-1C1D1E)](#系统要求与现阶段说明) [![主页](https://img.shields.io/badge/%E4%B8%BB%E9%A1%B5-plinth.sc117.org-1C1D1E)](https://plinth.sc117.org/)
 
-### [下载 v0.1.0（Windows x64）](https://github.com/Scorp1o117/plinth/releases/download/v0.1.0/Plinth_0.1.0_x64-setup.exe)
+### [下载 v0.1.2（Windows x64）](https://github.com/Scorp1o117/plinth/releases/download/v0.1.2/Plinth_0.1.2_x64-setup.exe)
 
-16.2 MB（16,237,038 字节） · [发布页](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.0) · <sub>SHA-256 <code>192353304eef5807f9be1cdad77059c6e5ada8fc8d738f08e65176bce4a006b7</code></sub>
+16.7 MB（16,727,658 字节） · [发布页](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.2) · <sub>SHA-256 <code>1192c540e381c540b0fecebdbf6e7b8a7ac2cda7a8402f961926850e494212b0</code></sub>
 
 [主页](https://plinth.sc117.org/) · [Releases](https://github.com/Scorp1o117/plinth/releases) · [报告问题](https://github.com/Scorp1o117/plinth/issues/new/choose)
 
@@ -69,7 +69,7 @@ Plinth 是一个只支持 Windows x64 的本地大模型工具（桌面应用加
 
 ## 快速开始
 
-1. **安装。** 下载 [Plinth_0.1.0_x64-setup.exe](https://github.com/Scorp1o117/plinth/releases/download/v0.1.0/Plinth_0.1.0_x64-setup.exe) 并运行。它装在当前用户的 `%LOCALAPPDATA%\Plinth`，不会弹管理员权限。安装包还没有 Windows 代码签名，SmartScreen 会提示：先核对上面的 SHA-256，再点「更多信息 → 仍要运行」。
+1. **安装。** 下载 [Plinth_0.1.2_x64-setup.exe](https://github.com/Scorp1o117/plinth/releases/download/v0.1.2/Plinth_0.1.2_x64-setup.exe) 并运行。它装在当前用户的 `%LOCALAPPDATA%\Plinth`，不会弹管理员权限。安装包还没有 Windows 代码签名，SmartScreen 会提示：先核对上面的 SHA-256，再点「更多信息 → 仍要运行」。
 2. **挑模型。** 打开「模型」搜索 Hugging Face，或者指着已有的模型文件夹导入。Plinth 只读文件头就会告诉你这台电脑能不能跑，再决定下不下；第一次打开时向导也会按这台电脑的档位推荐一个入门模型。
 3. **启动并接入。** 在「工作台」按启动。Plinth 会下载这张显卡对应的引擎包、校验、启动，然后给出固定地址。把这个地址填进任何软件，或者直接用下面的片段。
 
