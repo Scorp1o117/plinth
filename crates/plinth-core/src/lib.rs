@@ -14,6 +14,7 @@ pub mod manifest;
 pub mod msg;
 pub mod origin;
 pub mod redact;
+pub mod shard;
 pub mod tmpl;
 
 pub use error::{Error, Result};
