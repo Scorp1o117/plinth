@@ -117,6 +117,8 @@ pub async fn library_import_folder(handle: AppHandle, app: A<'_>, req: ImportReq
 pub struct RemoveReq {
     id: String,
     #[serde(default)]
+    sources: Vec<plinth_runtime::RemovalFile>,
+    #[serde(default)]
     delete_source: bool,
 }
 
@@ -129,7 +131,7 @@ pub async fn library_remove_plan(app: A<'_>, req: RemoveReq) -> R<Value> {
 /// Remove the model; with `delete_source` its source files go to the Recycle Bin first.
 #[tauri::command]
 pub async fn library_remove(app: A<'_>, req: RemoveReq) -> R<Value> {
-    library::remove(app.inner(), req.id, req.delete_source).await
+    library::remove(app.inner(), req.id, req.delete_source, req.sources).await
 }
 
 #[tauri::command]

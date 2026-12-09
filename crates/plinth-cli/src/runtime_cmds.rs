@@ -299,70 +299,6 @@ async fn download_dry_run(args: &DownloadArgs, cfg: &DownloaderConfig) -> CliRes
 
 pub fn library(cmd: LibraryCommand) -> CliResult {
     match cmd {
-        LibraryCommand::Remove { id, delete_source, yes, library } => {
-            let library = crate::defaults::library(&library)?;
-            let lib = Library::open(&library)?;
-            let plan = lib.model_removal(&id, delete_source)?;
-            // A removal that stops here still prints its plan: the only object on stdout.
-            if plan.blocked.is_some() {
-                if out::json() {
-                    out::print_json(serde_json::to_value(&plan)?)?;
-                } else {
-                    print_removal_plan(&plan, delete_source);
-                }
-                let c = plan.blocked.clone().expect("blocked");
-                return Err(Box::new(out::CliError::new(c, format!("{} is in use: stop the model first, then remove it", plan.model_dir.display()))));
-            }
-            if !yes {
-                use std::io::IsTerminal;
-                if !std::io::stdin().is_terminal() {
-                    if out::json() {
-                        out::print_json(serde_json::to_value(&plan)?)?;
-                    } else {
-                        print_removal_plan(&plan, delete_source);
-                    }
-                    return Err(out::check_failed("nothing can answer a confirmation here: pass --yes to remove the model (the plan above is what it would remove)"));
-                }
-                if out::json() {
-                    // the plan goes to stderr as one line, so stdout stays the single result object
-                    out::event_err("plan", serde_json::to_value(&plan)?);
-                } else {
-                    print_removal_plan(&plan, delete_source);
-                    eprint!("Remove this model{}? [y/N] ", if delete_source { " and send its source files to the Recycle Bin" } else { "" });
-                }
-                let mut line = String::new();
-                std::io::stdin().read_line(&mut line)?;
-                if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                    if out::json() {
-                        out::print_json(json!({ "removed": false, "cancelled": true, "plan": serde_json::to_value(&plan)? }))?;
-                    } else {
-                        println!("nothing was removed");
-                    }
-                    return Ok(exit::CANCELLED);
-                }
-            }
-            let outcome = lib.remove_model(&id, delete_source)?;
-            let repo = plan.id.rsplit_once('@').map(|(r, _)| r.to_string()).unwrap_or_else(|| plan.id.clone());
-            let cleared = plinth_runtime::settings::data_dir()
-                .and_then(|d| plinth_runtime::settings::clear_model_references(&d, &repo))
-                .unwrap_or_default();
-            if out::json() {
-                let mut v = serde_json::to_value(&outcome)?;
-                if let Some(o) = v.as_object_mut() {
-                    o.insert("removed".into(), json!(true));
-                    o.insert("cleared".into(), json!(cleared));
-                }
-                out::print_json(v)?;
-                return Ok(exit::OK);
-            }
-            println!("removed {}  ->  {}", plan.id, plan.model_dir.display());
-            println!("recycled      {} files", outcome.recycled.len());
-            println!("space freed   {} bytes", outcome.frees_now_bytes);
-            if !cleared.is_empty() {
-                println!("cleared       {} (it named this model)", cleared.join(", "));
-            }
-            Ok(exit::OK)
-        }
         LibraryCommand::Import { folder, library } => {
             let library = crate::defaults::library(&library)?;
             let lib = Library::open(&library)?;
@@ -409,7 +345,92 @@ pub fn library(cmd: LibraryCommand) -> CliResult {
             println!("elapsed       {:.1} s", r.elapsed_ms as f64 / 1000.0);
             Ok(exit::OK)
         }
+        LibraryCommand::Remove { id, delete_source, yes, library } => {
+            let library = crate::defaults::library(&library)?;
+            let lib = Library::open(&library)?;
+            let plan = lib.model_removal(&id, delete_source)?;
+            // A removal that stops here still prints its plan: the only object on stdout.
+            if plan.blocked.is_some() {
+                if out::json() {
+                    out::print_json(serde_json::to_value(&plan)?)?;
+                } else {
+                    print_removal_plan(&plan, delete_source);
+                }
+                let c = plan.blocked.clone().expect("blocked");
+                return Err(Box::new(out::CliError::new(c, format!("{} is in use: stop the model first, then remove it", plan.model_dir.display()))));
+            }
+            if !yes {
+                use std::io::IsTerminal;
+                if !std::io::stdin().is_terminal() {
+                    if out::json() {
+                        out::print_json(serde_json::to_value(&plan)?)?;
+                    } else {
+                        print_removal_plan(&plan, delete_source);
+                    }
+                    return Err(out::check_failed("nothing can answer a confirmation here: pass --yes to remove the model (the plan above is what it would remove)"));
+                }
+                if out::json() {
+                    // the plan goes to stderr as one line, so stdout stays the single result object
+                    out::event_err("plan", serde_json::to_value(&plan)?);
+                } else {
+                    print_removal_plan(&plan, delete_source);
+                    eprint!("Remove this model{}? [y/N] ", if delete_source { " and send its source files to the Recycle Bin" } else { "" });
+                }
+                let confirm = || -> std::io::Result<bool> {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+                    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+                };
+                let confirmed = confirm()? && (!delete_source || plan.sources.is_empty() || {
+                    eprint!("Send the listed source files to the Windows Recycle Bin? [y/N] ");
+                    confirm()?
+                });
+                if !confirmed {
+                    if out::json() {
+                        out::print_json(json!({ "removed": false, "cancelled": true, "plan": serde_json::to_value(&plan)? }))?;
+                    } else {
+                        println!("nothing was removed");
+                    }
+                    return Ok(exit::CANCELLED);
+                }
+            }
+            let outcome = lib.remove_model_confirmed(&plan.id, delete_source, &plan.sources)?;
+            let cleared = match plinth_runtime::settings::data_dir()
+                .and_then(|d| plinth_runtime::settings::clear_model_references(&d, &outcome.plan.id))
+            {
+                Ok(cleared) => cleared,
+                Err(e) => {
+                    let warning = format!("the model was removed, but its saved choices could not be updated: {e}");
+                    if out::json() {
+                        out::event_err("warning", json!({ "message": warning }));
+                    } else {
+                        eprintln!("{warning}");
+                    }
+                    Vec::new()
+                }
+            };
+            if out::json() {
+                let mut v = serde_json::to_value(&outcome)?;
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("removed".into(), json!(true));
+                    o.insert("cleared".into(), json!(cleared));
+                }
+                out::print_json(v)?;
+                return Ok(exit::OK);
+            }
+            println!("removed {}  ->  {}", plan.id, plan.model_dir.display());
+            println!("recycled      {} files", outcome.recycled.len());
+            println!("space freed   {} bytes", outcome.frees_now_bytes);
+            if !cleared.is_empty() {
+                println!("cleared       {} (it named this model)", cleared.join(", "));
+            }
+            Ok(exit::OK)
+        }
     }
+}
+
+fn en(c: &Option<plinth_core::msg::Coded>) -> String {
+    c.as_ref().map(|c| c.english()).unwrap_or_default()
 }
 
 fn print_removal_plan(plan: &plinth_runtime::RemovalPlan, delete_source: bool) {
@@ -430,8 +451,4 @@ fn print_removal_plan(plan: &plinth_runtime::RemovalPlan, delete_source: bool) {
     for s in &plan.sources {
         println!("  recycle     {:>14} B  {}", s.size, s.path.display());
     }
-}
-
-fn en(c: &Option<plinth_core::msg::Coded>) -> String {
-    c.as_ref().map(|c| c.english()).unwrap_or_default()
 }

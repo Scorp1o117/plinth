@@ -22,41 +22,6 @@ pub const DEFAULT_ENDPOINTS: [&str; 2] = ["https://hf-mirror.com", "https://hugg
 /// GitHub mirrors tried before the official address, in order (`<mirror>/<official url>`).
 pub const DEFAULT_GITHUB_MIRRORS: [&str; 1] = ["https://gh-proxy.com"];
 
-/// Clear the app's saved references to a model that is no longer in the library: the current model
-/// (`current_model`) and the first-run tutorial's model choice (`onboarding.choices.model`), both in
-/// `<data dir>/desktop-ui.json`. Only a reference whose `repo` is `repo` is cleared; nothing else in the file changes.
-/// Returns the names of what was cleared, for the person to be told.
-pub fn clear_model_references(data_dir: &Path, repo: &str) -> Result<Vec<String>> {
-    let path = data_dir.join("desktop-ui.json");
-    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Vec::new()) };
-    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else { return Ok(Vec::new()) };
-    let names = |x: &serde_json::Value| x.get("repo").and_then(serde_json::Value::as_str) == Some(repo);
-    let mut cleared = Vec::new();
-    if v.get("current_model").is_some_and(names) {
-        if let Some(o) = v.as_object_mut() {
-            o.remove("current_model");
-        }
-        cleared.push("current_model".to_string());
-    }
-    let tutorial = v.get_mut("onboarding").and_then(|o| o.get_mut("choices")).and_then(|c| c.as_object_mut()).and_then(|c| c.remove("model"));
-    if tutorial.as_ref().is_some_and(names) {
-        cleared.push("onboarding.choices.model".to_string());
-    } else if let Some(t) = tutorial {
-        // not this model: put it back exactly as it was
-        if let Some(c) = v.get_mut("onboarding").and_then(|o| o.get_mut("choices")).and_then(|c| c.as_object_mut()) {
-            c.insert("model".into(), t);
-        }
-    }
-    if cleared.is_empty() {
-        return Ok(cleared);
-    }
-    let data = serde_json::to_vec_pretty(&v).map_err(|source| Error::Json { path: path.clone(), source })?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, data).at(&tmp)?;
-    std::fs::rename(&tmp, &path).at(&path)?;
-    Ok(cleared)
-}
-
 /// The Plinth data folder, the one place the desktop app and the command line both keep `settings.json`:
 /// `PLINTH_DATA_DIR` when set, else `%APPDATA%\Plinth` (without `APPDATA`, not Windows: `$XDG_CONFIG_HOME` or `~/.config`).
 pub fn data_dir() -> Result<PathBuf> {
@@ -69,6 +34,51 @@ pub fn data_dir() -> Result<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
         .ok_or_else(|| Error::Settings("cannot find %APPDATA%".into()))?;
     Ok(base.join("Plinth"))
+}
+
+/// Clear the two saved model choices for the removed revision. Older choices without
+/// a revision only name the repository and are cleared when that repository matches.
+pub fn clear_model_selection(ui: &mut serde_json::Value, id: &str) -> Vec<String> {
+    let (repo, revision) = id.rsplit_once('@').unwrap_or((id, ""));
+    let matches = |v: &serde_json::Value| {
+        v.get("repo").and_then(serde_json::Value::as_str) == Some(repo)
+            && v.get("revision").and_then(serde_json::Value::as_str).filter(|r| !r.is_empty())
+                .is_none_or(|saved| saved == revision)
+    };
+    let mut cleared = Vec::new();
+    if let Some(ui) = ui.as_object_mut() {
+        if ui.get("current_model").is_some_and(matches) {
+            ui.remove("current_model");
+            cleared.push("current_model".to_string());
+        }
+        if let Some(choices) = ui.get_mut("onboarding").and_then(|o| o.get_mut("choices")).and_then(|c| c.as_object_mut()) {
+            if choices.get("model").is_some_and(matches) {
+                choices.remove("model");
+                cleared.push("onboarding.choices.model".to_string());
+            }
+        }
+    }
+    cleared
+}
+
+/// Clear a removed model from <data dir>/desktop-ui.json and report the choices that were cleared.
+pub fn clear_model_references(data_dir: &Path, id: &str) -> Result<Vec<String>> {
+    let path = data_dir.join("desktop-ui.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(Error::Io { path, source }),
+    };
+    let mut v = serde_json::from_str(&text).map_err(|source| Error::Json { path: path.clone(), source })?;
+    let cleared = clear_model_selection(&mut v, id);
+    if cleared.is_empty() {
+        return Ok(cleared);
+    }
+    let data = serde_json::to_vec_pretty(&v).map_err(|source| Error::Json { path: path.clone(), source })?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, data).at(&tmp)?;
+    std::fs::rename(&tmp, &path).at(&path)?;
+    Ok(cleared)
 }
 
 /// The gateway port the app and `plinth status` agree on: `gateway_port` of the shared `settings.json`, else the default.
@@ -810,7 +820,6 @@ mod tests {
 
     /// Rows 41 and 42: the chat's reply length and thinking are settings, and leaving them empty keeps the engine's own
     /// behaviour (no `max_tokens`, thinking asked for).
-    #[test]
     /// Removing a model keeps no reference to it in the app's saved choices, and clears nothing else.
     #[test]
     fn a_removed_model_is_cleared_from_the_current_model_and_the_tutorial_choice() {
@@ -832,6 +841,9 @@ mod tests {
         assert!(clear_model_references(d.path(), "local/A").unwrap().is_empty());
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(d.path().join("desktop-ui.json")).unwrap()).unwrap();
         assert_eq!(v["current_model"]["repo"], "local/B");
+        let mut ui = serde_json::json!({ "current_model": { "repo": "local/A", "revision": "r2" } });
+        assert!(clear_model_selection(&mut ui, "local/A@r1").is_empty());
+        assert_eq!(clear_model_selection(&mut ui, "local/A@r2"), ["current_model"]);
     }
 
     #[test]

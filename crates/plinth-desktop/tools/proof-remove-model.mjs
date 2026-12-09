@@ -13,7 +13,7 @@ import { launch } from './drive.mjs';
 import { WORK } from './workdir.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const shots = path.join(here, '../screenshots/issue39-remove');
+const shots = process.env.PLINTH_PROOF_SHOTS || path.join(here, '../screenshots/issue39-remove');
 mkdirSync(shots, { recursive: true });
 const base = (process.env.PLINTH_PROOF_DIR || `${WORK}/tmp`).replace(/\\/g, '/');
 const data = `${base}/proof-remove-profile`;
@@ -85,8 +85,9 @@ try {
   const left = await inv('library_list');
   check('the removed model is gone and the other stays', JSON.stringify(left.map((l) => l.repo)) === JSON.stringify(['local/Proof-B-Q8_0']), JSON.stringify(left.map((l) => l.repo)));
   check('the source files went to the Recycle Bin (they are no longer in the folder)', !existsSync(`${models}/Proof-A-Q4_K_M/proof-a-Q4_K_M.gguf`) && !existsSync(`${models}/Proof-A-Q4_K_M/tokenizer.json`), ps(`Get-ChildItem '${models}\\Proof-A-Q4_K_M' -Name`));
-  const inBin = ps(`$s=(New-Object -ComObject Shell.Application).NameSpace(10); @($s.Items() | Where-Object { $_.Name -like 'proof-a-Q4_K_M.gguf' -or $_.Name -like 'tokenizer.json' }).Count`);
-  check('and they are in the Windows Recycle Bin, restorable', Number(inBin) >= 1, `${inBin} of the two tiny files seen in the bin`);
+  const sourceDir = path.win32.normalize(`${models}/Proof-A-Q4_K_M`);
+  const inBin = ps(`$s=(New-Object -ComObject Shell.Application).NameSpace(10); @($s.Items() | Where-Object { $_.ExtendedProperty('System.Recycle.DeletedFrom') -eq '${sourceDir.replaceAll("'", "''")}' -and ($_.Name -like 'proof-a-Q4_K_M*' -or $_.Name -like 'tokenizer*') }).Count`);
+  check('both fixture files are in the Windows Recycle Bin', Number(inBin) === 2, `${inBin} of the two fixture files seen in the bin`);
   check('the other model folder was never touched', existsSync(`${models}/Proof-B-Q8_0/proof-b-Q8_0.gguf`));
 
   const ui = JSON.parse(readFileSync(`${data}/desktop-ui.json`, 'utf8'));

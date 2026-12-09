@@ -3174,6 +3174,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "windows",
  "windows-sys 0.101.0",
  "winreg",
 ]

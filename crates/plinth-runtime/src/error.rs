@@ -27,6 +27,9 @@ pub enum Error {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    /// A refusal with the sentence the person should read (a model in use, a path that kept changing).
+    #[error("{0}")]
+    Unsupported(String),
 
     /// No model folder in the library has this id.
     #[error("no model {0:?} in the library")]
@@ -39,10 +42,6 @@ pub enum Error {
     /// The Recycle Bin would not take a source file. That file was not deleted for good, and nothing after it ran.
     #[error("the Recycle Bin could not take {path}: {reason}")]
     RecycleFailed { path: PathBuf, reason: String },
-
-    /// A refusal with the sentence the person should read (a model in use, a path that kept changing).
-    #[error("{0}")]
-    Unsupported(String),
 
     #[error("settings error: {0}")]
     Settings(String),
@@ -114,10 +113,10 @@ impl plinth_core::msg::HasCode for Error {
             Error::Core(c) => c.coded(),
             Error::Json { path, source } => Coded::new(C::JsonUnreadable).path("path", path).with("detail", source.to_string()),
             Error::InvalidRequest(m) => Coded::new(C::InvalidRequest).with("detail", m.clone()),
+            Error::Unsupported(m) => Coded::new(C::Unsupported).with("detail", m.clone()),
             Error::ModelNotFound(m) => Coded::new(C::ModelNotFound).with("id", m.clone()),
             Error::ModelInUse(p) => Coded::new(C::LibRemoveRunning).with("path", p.clone()),
             Error::RecycleFailed { path, reason } => Coded::new(C::LibRecycleFailed).path("path", path).with("reason", reason.clone()),
-            Error::Unsupported(m) => Coded::new(C::Unsupported).with("detail", m.clone()),
             Error::Settings(m) => Coded::new(C::SettingsInvalid).with("detail", m.clone()),
             Error::RemoteRevokeUnwritten(_) => Coded::new(C::RemoteRevokeUnwritten),
             Error::InsufficientSpace { dir, needed, available } => {

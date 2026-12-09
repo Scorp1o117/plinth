@@ -94,11 +94,21 @@ function drawRemove() {
 }
 
 async function loadPlan() {
+  const { id, source } = RM;
   RM.plan = null;
   RM.error = null;
-  drawRemove();
-  try { RM.plan = await api.removePlan(RM.id, RM.source); } catch (e) { RM.error = e.message; }
-  drawRemove();
+  const dlg = $('#dlg-remove');
+  dlg.querySelector('[data-action="rm-confirm"]')?.setAttribute('disabled', '');
+  try {
+    const plan = await api.removePlan(id, source);
+    if (RM.id !== id || RM.source !== source) return;
+    RM.plan = plan;
+    drawRemove();
+  } catch (e) {
+    if (RM.id !== id || RM.source !== source) return;
+    closeDlg(dlg);
+    toast(e.message, 'error');
+  }
 }
 
 export const actions = {
@@ -126,15 +136,14 @@ export const actions = {
   },
   'rm-cancel'() { closeDlg($('#dlg-remove')); },
   async 'rm-confirm'(b) {
-    if (RM.busy || RM.plan?.blocked) return;
+    if (RM.busy || !RM.plan || RM.plan.blocked) return;
     // The source deletion asks once more, with the list on screen: the first press only takes it to that step.
     if (RM.source && !RM.second) { RM.second = true; drawRemove(); $('#dlg-remove .notice.caution')?.scrollIntoView({ block: 'nearest' }); return; }
     RM.busy = true; RM.error = null; drawRemove();
     try {
-      const r = await api.removeModel(RM.id, RM.source);
+      const r = await api.removeModel(RM.plan.id, RM.source, RM.source ? RM.plan.sources : []);
       closeDlg($('#dlg-remove'));
-      const repo = r.plan.id.split('@')[0];
-      if (S.current?.repo === repo || (r.cleared || []).includes('current_model')) S.current = null;
+      if ((r.cleared || []).includes('current_model')) S.current = null;
       await import('../store.js').then((m) => m.refresh(['library', 'settings', 'current']));
       const cleared = (r.cleared || []).map((k) => t(k === 'current_model' ? 'assets.ref_current_model' : 'assets.ref_tutorial_choice'));
       const name = r.plan.id;

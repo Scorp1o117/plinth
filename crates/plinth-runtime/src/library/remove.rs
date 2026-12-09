@@ -20,7 +20,7 @@ use plinth_core::manifest::Variant;
 use plinth_core::msg::{Code, Coded};
 use serde::{Deserialize, Serialize};
 
-use super::{import_sidecar, Library, MANIFEST_FILE};
+use super::{import_sidecar, strip_verbatim, Library, MANIFEST_FILE};
 use crate::error::{Error, IoContext, Result};
 use crate::filelock::{self, FileIdentity, LockError, LockKind};
 use crate::recycle::Recycler;
@@ -33,6 +33,9 @@ pub struct RemovalFile {
     pub size: u64,
     /// Hard links to the same data (`None` when the platform cannot tell).
     pub link_count: Option<u32>,
+    /// Stable across path aliases, so confirmation cannot authorize a same-size replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
 }
 
 /// What removing a model would do, before anything is touched.
@@ -87,33 +90,53 @@ impl Library {
     /// Remove a model. Without `delete_sources` the user's files are never touched; with it, the files the manifest
     /// records as sources are moved to the Recycle Bin before anything else happens, and a refusal stops the removal.
     pub fn remove_model(&self, id: &str, delete_sources: bool) -> Result<RemovalOutcome> {
-        self.remove_model_with(id, delete_sources, &crate::recycle::RecycleBin)
+        self.remove_model_checked(id, delete_sources, None, &crate::recycle::RecycleBin)
     }
 
-    /// [`Library::remove_model`] with a caller-supplied Recycle Bin (tests use a fake one).
-    #[doc(hidden)]
-    pub fn remove_model_with(&self, id: &str, delete_sources: bool, recycler: &dyn Recycler) -> Result<RemovalOutcome> {
+    /// Apply a plan with the same source files the caller reviewed and confirmed.
+    pub fn remove_model_confirmed(&self, id: &str, delete_sources: bool, sources: &[RemovalFile]) -> Result<RemovalOutcome> {
+        self.remove_model_checked(id, delete_sources, Some(sources), &crate::recycle::RecycleBin)
+    }
+
+    #[cfg(test)]
+    fn remove_model_with(&self, id: &str, delete_sources: bool, recycler: &dyn Recycler) -> Result<RemovalOutcome> {
+        self.remove_model_checked(id, delete_sources, None, recycler)
+    }
+
+    fn remove_model_checked(
+        &self, id: &str, delete_sources: bool, expected: Option<&[RemovalFile]>, recycler: &dyn Recycler,
+    ) -> Result<RemovalOutcome> {
         let _guard = self.lock_store();
         let folder = self.resolve_model_folder(id)?;
         let plan = self.removal_plan_for(&folder, delete_sources)?;
         if plan.blocked.is_some() {
             return Err(Error::ModelInUse(plan.model_dir.to_string_lossy().into_owned()));
         }
-        // Hold the exclusive lock of every file that is about to change, for the whole removal: a start that begins now
-        // sees the model being removed, and a start already running refuses here (the plan says so first).
+        if delete_sources && expected.is_some_and(|expected| expected != plan.sources) {
+            return Err(Error::InvalidRequest("the source files changed since the preview; review the removal plan again".into()));
+        }
+        let references = referenced_paths(&folder);
+        let paths = plan.library_files.iter().chain(&plan.blobs).map(|f| &f.path)
+            .chain(references.iter()).chain(plan.sources.iter().filter(|_| delete_sources).map(|f| &f.path));
+        // Keep the locks through removal of the revision and its CAS references.
         let mut locks = Vec::new();
-        let mut locked: HashSet<FileIdentity> = HashSet::new();
-        for f in plan.library_files.iter().chain(plan.sources.iter()).map(|f| f.path.clone()) {
-            // one lock per file identity: the source and the library link of one file are the same file, and locking it
-            // twice would refuse itself
-            if let Ok(id) = filelock::identity_of(&f) {
-                if !locked.insert(id) {
-                    continue;
-                }
+        let mut locked = HashSet::new();
+        for path in paths {
+            let id = match filelock::identity_of(path) {
+                Ok(id) => id,
+                Err(LockError::Refused(_)) => return Err(Error::ModelInUse(path.display().to_string())),
+                Err(LockError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(LockError::Io { path, source }) => return Err(Error::Io { path, source }),
+            };
+            if locked.contains(&id) {
+                continue;
             }
-            match filelock::acquire(&f, LockKind::Maintenance) {
-                Ok(l) => locks.push(l),
-                Err(LockError::Refused(_)) => return Err(Error::ModelInUse(f.to_string_lossy().into_owned())),
+            match filelock::acquire(path, LockKind::Maintenance) {
+                Ok(lock) => {
+                    locked.insert(lock.identity());
+                    locks.push(lock);
+                }
+                Err(LockError::Refused(_)) => return Err(Error::ModelInUse(path.display().to_string())),
                 Err(LockError::Io { path, source }) => return Err(Error::Io { path, source }),
             }
         }
@@ -122,6 +145,12 @@ impl Library {
         let mut recycled = Vec::new();
         if delete_sources {
             for s in &plan.sources {
+                recycler.check(&s.path).map_err(|reason| Error::RecycleFailed { path: s.path.clone(), reason })?;
+            }
+            for s in &plan.sources {
+                if filelock::identity_of(&s.path).ok().map(FileIdentity::lock_name) != s.identity {
+                    return Err(Error::RecycleFailed { path: s.path.clone(), reason: "the source file changed during removal".into() });
+                }
                 recycler.recycle(&s.path).map_err(|reason| Error::RecycleFailed { path: s.path.clone(), reason })?;
                 if fs::symlink_metadata(&s.path).is_ok() {
                     return Err(Error::RecycleFailed {
@@ -180,7 +209,8 @@ impl Library {
                 }
             }
             None => {
-                let dir = self.models_dir().join(owner).join(repo);
+                let sample = self.model_dir(owner, repo, "imported")?;
+                let dir = sample.parent().expect("model directory has a repository");
                 if let Ok(rd) = fs::read_dir(&dir) {
                     for e in rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
                         if has_any_file(&e.path()) {
@@ -193,7 +223,29 @@ impl Library {
         found.sort();
         match found.len() {
             0 => Err(Error::ModelNotFound(id.to_string())),
-            1 => Ok(found.remove(0)),
+            1 => {
+                let folder = found.remove(0);
+                let mut path = self.models_dir();
+                let rel = folder.strip_prefix(&path).expect("model directory is below models");
+                for part in std::iter::once(None).chain(rel.components().map(Some)) {
+                    if let Some(part) = part {
+                        let name = part.as_os_str().to_string_lossy();
+                        if name.ends_with(['.', ' ']) {
+                            return Err(Error::InvalidRequest(format!("unsafe model folder name: {name:?}")));
+                        }
+                        path.push(part);
+                    }
+                    if !plain_directory(&path)? {
+                        return Err(Error::InvalidRequest(format!("refusing to remove a redirected model folder: {}", path.display())));
+                    }
+                }
+                let models = self.models_dir();
+                let actual_models = fs::canonicalize(&models).at(&models)?;
+                let actual_folder = fs::canonicalize(&folder).at(&folder)?;
+                let relative = actual_folder.strip_prefix(&actual_models)
+                    .map_err(|_| Error::InvalidRequest("the selected model folder is outside the library".into()))?;
+                Ok(models.join(relative))
+            }
             _ => {
                 let list: Vec<String> = found.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
                 Err(Error::InvalidRequest(format!(
@@ -246,7 +298,7 @@ impl Library {
             .filter(|(_, e)| e.manifests.iter().all(|m| reference_ids.iter().any(|r| r == m)))
             .filter_map(|(h, e)| cas.blob_path(h).ok().map(|p| (p, e.size)))
             .collect();
-        let blobs: Vec<RemovalFile> = blob_paths.iter().map(|(p, size)| RemovalFile { path: p.clone(), size: *size, link_count: link_count(p) }).collect();
+        let blobs: Vec<RemovalFile> = blob_paths.iter().map(|(p, size)| RemovalFile { path: p.clone(), size: *size, link_count: link_count(p), identity: None }).collect();
         let blob_bytes = blobs.iter().map(|b| b.size).sum();
 
         // The files the import recorded outside the library: the manifest's own paths under the sidecar's folder.
@@ -255,13 +307,23 @@ impl Library {
             Some(side) => {
                 let mut v: Vec<RemovalFile> = Vec::new();
                 let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+                let root = fs::canonicalize(self.root()).map(strip_verbatim).at(self.root())?;
                 for f in manifest.iter().flat_map(|m| m.files.iter()) {
-                    let recorded = side.referenced.iter().find(|r| r.path == f.path).map(|r| r.absolute.clone());
-                    let p = recorded.unwrap_or_else(|| s_join(&side.source_folder, &f.path));
-                    if p.starts_with(folder) || !p.is_file() || !seen.insert(p.clone()) {
+                    // Import records source paths relative to this canonical folder. Ignore paths
+                    // redirected through a symlink/junction, outside that folder or into the library.
+                    let expected = s_join(&side.source_folder, &f.path);
+                    let Ok(p) = fs::canonicalize(&expected).map(strip_verbatim) else { continue };
+                    if !p.is_file() || !same_spelling(&p, &expected) || !seen.insert(p.clone()) {
                         continue;
                     }
-                    v.push(RemovalFile { size: fs::metadata(&p).map(|m| m.len()).unwrap_or(0), link_count: link_count(&p), path: p });
+                    if p.ancestors().any(|a| same_spelling(a, &root)) {
+                        continue;
+                    }
+                    let identity = filelock::identity_of(&p).ok().map(FileIdentity::lock_name);
+                    if delete_sources && identity.is_none() {
+                        return Err(Error::RecycleFailed { path: p, reason: "cannot verify the identity of the source file".into() });
+                    }
+                    v.push(RemovalFile { size: fs::metadata(&p).at(&p)?.len(), link_count: link_count(&p), path: p, identity });
                 }
                 (Some(side.source_folder.clone()), v)
             }
@@ -314,11 +376,13 @@ impl Library {
 
         // A model that is loading or running holds a shared start lock on its files, and the exclusive lock is refused.
         let mut blocked = None;
-        for f in &library_files {
-            match filelock::acquire(&f.path, LockKind::Maintenance) {
+        let references = referenced_paths(folder);
+        let paths = library_files.iter().map(|f| &f.path).chain(references.iter());
+        for path in paths {
+            match filelock::acquire(path, LockKind::Maintenance) {
                 Ok(l) => drop(l),
                 Err(LockError::Refused(_)) => {
-                    blocked = Some(Coded::new(Code::LibRemoveRunning).path("path", &f.path));
+                    blocked = Some(Coded::new(Code::LibRemoveRunning).path("path", path));
                     break;
                 }
                 Err(LockError::Io { .. }) => {}
@@ -379,6 +443,29 @@ impl Library {
     }
 }
 
+fn referenced_paths(folder: &Path) -> Vec<PathBuf> {
+    import_sidecar(folder).map(|side| side.referenced.into_iter().map(|r| r.absolute).collect()).unwrap_or_default()
+}
+
+fn same_spelling(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    return a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+    #[cfg(not(windows))]
+    return a == b;
+}
+
+fn plain_directory(path: &Path) -> Result<bool> {
+    let meta = fs::symlink_metadata(path).at(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(meta.is_dir())
+}
+
 /// One group of names of the same data.
 struct Group {
     names: u32,
@@ -400,12 +487,12 @@ fn walk_files(dir: &Path, out: &mut Vec<RemovalFile>) -> Result<()> {
     for e in fs::read_dir(dir).at(dir)? {
         let e = e.at(dir)?;
         let ft = e.file_type().at(e.path())?;
-        if ft.is_dir() {
+        if ft.is_dir() && plain_directory(&e.path())? {
             walk_files(&e.path(), out)?;
         } else if ft.is_file() {
             let p = e.path();
             let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-            out.push(RemovalFile { path: p.clone(), size, link_count: link_count(&p) });
+            out.push(RemovalFile { path: p.clone(), size, link_count: link_count(&p), identity: None });
         }
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -544,6 +631,10 @@ mod tests {
         let lib = lib_in(&d);
         let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(NoLinks)).unwrap();
         lib.import_folder_with(cas, &src, &NullSink).unwrap();
+        let running = filelock::start_lock(&src.join("m.gguf")).unwrap();
+        assert!(lib.model_removal("local/Model-F16@imported", false).unwrap().blocked.is_some());
+        assert!(matches!(lib.remove_model("local/Model-F16@imported", false), Err(Error::ModelInUse(_))));
+        drop(running);
         let plan = lib.model_removal("local/Model-F16@imported", false).unwrap();
         assert_eq!(plan.library_files.len(), 2, "only the manifest and the sidecar are in the library: {plan:?}");
         assert_eq!(plan.sources.len(), 1);
@@ -670,10 +761,28 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_source_with_the_same_size_invalidates_confirmation() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Replace");
+        let weights = src.join("m.gguf");
+        write(&weights, b"original");
+        let lib = lib_in(&d);
+        lib.import_folder(&src, &NullSink).unwrap();
+        let plan = lib.model_removal("local/Replace@imported", true).unwrap();
+        fs::rename(&weights, src.join("old.gguf")).unwrap();
+        write(&weights, b"replaced");
+        let error = lib.remove_model_confirmed(&plan.id, true, &plan.sources).unwrap_err();
+        assert!(matches!(error, Error::InvalidRequest(_)), "{error}");
+        assert_eq!(fs::read(weights).unwrap(), b"replaced");
+        assert!(plan.model_dir.is_dir());
+    }
+
+    #[test]
     fn an_id_that_names_no_model_is_missing() {
         let d = tempfile::tempdir().unwrap();
         let lib = lib_in(&d);
         assert!(matches!(lib.model_removal("local/nope@imported", false), Err(Error::ModelNotFound(_))));
         assert!(matches!(lib.model_removal("local", false), Err(Error::ModelNotFound(_))));
+        assert!(matches!(lib.model_removal("../elsewhere", false), Err(Error::InvalidRequest(_))));
     }
 }

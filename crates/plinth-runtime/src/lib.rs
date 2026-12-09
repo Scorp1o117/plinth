@@ -25,7 +25,8 @@ pub use download::{
 };
 pub use error::{Error, Result};
 pub use hardware::{GpuClass, HardwareProfile, HardwareSummary};
-pub use library::{ImportPlacement, ImportReport, Library, RemovalFile, RemovalOutcome, RemovalPlan};
+pub use library::{ImportPlacement, ImportReport, Library};
 pub use progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
 pub use settings::{EngineLimits, Settings, SettingsStore};
 pub use util::link_count;
+pub use library::{RemovalFile, RemovalOutcome, RemovalPlan};

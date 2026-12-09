@@ -428,16 +428,14 @@ pub async fn removal_plan(app: &Arc<App>, id: String, delete_source: bool) -> Re
 
 /// Remove a model, and send the source files to the Recycle Bin when asked. The app's own saved references to the
 /// removed model (the current model and the tutorial's choice) are cleared, and the answer names what was cleared.
-pub async fn remove(app: &Arc<App>, id: String, delete_source: bool) -> Result<Value, String> {
+pub async fn remove(app: &Arc<App>, id: String, delete_source: bool, sources: Vec<plinth_runtime::RemovalFile>) -> Result<Value, String> {
     let root = app.library_root().await;
     let lib = Library::open(&root).map_err(|e| errors::from_runtime(&e).plain())?;
-    let id2 = id.clone();
-    let outcome = tokio::task::spawn_blocking(move || lib.remove_model(&id2, delete_source))
+    let outcome = tokio::task::spawn_blocking(move || lib.remove_model_confirmed(&id, delete_source, &sources))
         .await
         .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
         .map_err(|e| errors::from_runtime(&e).plain())?;
-    let repo = outcome.plan.id.rsplit_once('@').map(|(r, _)| r.to_string()).unwrap_or_else(|| outcome.plan.id.clone());
-    let cleared = clear_references(app, &repo);
+    let cleared = clear_references(app, &outcome.plan.id);
     let mut v = serde_json::to_value(&outcome).map_err(|e| e.to_string())?;
     v["removed"] = json!(true);
     v["cleared"] = json!(cleared);
@@ -446,31 +444,8 @@ pub async fn remove(app: &Arc<App>, id: String, delete_source: bool) -> Result<V
 
 /// Forget a model the app still points at: the current model and the first-run tutorial's model choice. Returns the
 /// names of the references that were cleared, so the screen can say what changed.
-fn clear_references(app: &Arc<App>, repo: &str) -> Vec<String> {
-    let same = |v: &Value| v.get("repo").and_then(Value::as_str) == Some(repo);
-    let cleared = {
-        let mut ui = app.ui.lock().unwrap();
-        let mut cleared = Vec::new();
-        if ui.get("current_model").is_some_and(same) {
-            if let Some(o) = ui.as_object_mut() {
-                o.remove("current_model");
-            }
-            cleared.push("current_model".to_string());
-        }
-        let choice = ui
-            .get_mut("onboarding")
-            .and_then(|o| o.get_mut("choices"))
-            .and_then(|c| c.as_object_mut())
-            .and_then(|c| c.remove("model"));
-        if let Some(m) = choice {
-            if same(&m) {
-                cleared.push("onboarding.choices.model".to_string());
-            } else if let Some(c) = ui.get_mut("onboarding").and_then(|o| o.get_mut("choices")).and_then(|c| c.as_object_mut()) {
-                c.insert("model".into(), m);
-            }
-        }
-        cleared
-    };
+fn clear_references(app: &Arc<App>, id: &str) -> Vec<String> {
+    let cleared = plinth_runtime::settings::clear_model_selection(&mut app.ui.lock().unwrap(), id);
     if !cleared.is_empty() {
         app.save_ui();
     }

@@ -9,10 +9,6 @@
 //! <library>/downloads/        .part + .part.json, and quarantine/
 //! ```
 
-mod remove;
-
-pub use remove::{RemovalFile, RemovalOutcome, RemovalPlan};
-
 use std::{collections::{HashMap, HashSet}, fs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -117,6 +113,9 @@ fn check_segment(what: &str, s: &str) -> Result<()> {
     }
     Ok(())
 }
+
+mod remove;
+pub use remove::{RemovalFile, RemovalOutcome, RemovalPlan};
 
 impl Library {
     /// Open (and create the directory skeleton of) a library root.

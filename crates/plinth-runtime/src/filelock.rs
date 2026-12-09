@@ -80,7 +80,7 @@ pub struct FileIdentity {
 
 impl FileIdentity {
     /// The lock file's name: `<volume>-<file index>.lock`, hex, so it is one short flat name per file.
-    fn lock_name(self) -> String {
+    pub(crate) fn lock_name(self) -> String {
         format!("{:x}-{:016x}.lock", self.volume, self.index)
     }
 }
