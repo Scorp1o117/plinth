@@ -436,6 +436,20 @@ async fn lookup_reads_size_and_lfs_oid() {
     assert!(lookup_file(&http, &[srv.url.clone()], "o/r", "main", "nope.bin").await.is_err());
 }
 
+/// Issue #76: a mirror may 308 a resolve/paths-info request to the official host. A failed lookup
+/// must name the final URL it ended at, in the recorded attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn lookup_failure_names_the_final_url_after_a_redirect() {
+    let srv = TestServer::start().await;
+    // the mirror 308s the resolve path to a dead end on this same server (404 there)
+    srv.redirect("/o/r/resolve/main/m.gguf", &format!("{}/o/r/resolve/main/other.bin", srv.url));
+    let http = plinth_runtime::download::remote::HttpConfig::default();
+    let e = lookup_file(&http, &[srv.url.clone()], "o/r", "main", "m.gguf").await.unwrap_err();
+    let text = format!("{e}");
+    assert!(text.contains("other.bin"), "the attempt names where the redirect ended: {text}");
+    assert!(matches!(e, Error::AllEndpointsFailed { .. }), "{e:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_file_cannot_be_started_twice() {
     let srv = TestServer::start().await;

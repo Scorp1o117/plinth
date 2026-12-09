@@ -380,10 +380,24 @@ pub async fn probe_cached(app: &Arc<App>, repo: &str) -> Result<(Arc<ProbeReport
 }
 
 pub async fn probe_cached_revision(app: &Arc<App>, repo: &str, revision: &str) -> Result<(Arc<ProbeReport>, u64), String> {
+    probe_with_depth(app, repo, revision, plinth_hub::probe::ReadDepth::Full).await
+}
+
+/// The quick read (`plinth hub probe --quick`): the shape keys only, tens of kilobytes, so a plan
+/// preview can be made without waiting for full header reads of every shard (issue #76). The report
+/// has the same variants, files and sizes; only the parameter counts and head counts are derived from
+/// the shape and the file size instead of read exactly.
+pub async fn probe_quick_revision(app: &Arc<App>, repo: &str, revision: &str) -> Result<(Arc<ProbeReport>, u64), String> {
+    probe_with_depth(app, repo, revision, plinth_hub::probe::ReadDepth::Quick).await
+}
+
+async fn probe_with_depth(app: &Arc<App>, repo: &str, revision: &str, depth: plinth_hub::probe::ReadDepth) -> Result<(Arc<ProbeReport>, u64), String> {
     let repo_key = repo.to_ascii_lowercase();
     let key = if revision == "main" { repo_key.clone() } else { format!("{repo_key}@{revision}") };
     if let Some((at, rep, ms)) = app.probes.lock().unwrap().get(&key).cloned() {
-        if at.elapsed() < Duration::from_secs(900) {
+        // A full report answers a quick ask as well; a quick one never answers a full ask.
+        let have_full = rep.header.as_ref().map_or(true, |h| h.depth == plinth_hub::probe::ReadDepth::Full);
+        if at.elapsed() < Duration::from_secs(900) && (depth == plinth_hub::probe::ReadDepth::Quick || have_full) {
             return Ok((rep, ms));
         }
     }
@@ -391,15 +405,19 @@ pub async fn probe_cached_revision(app: &Arc<App>, repo: &str, revision: &str) -
     let hw = hub_hardware(&*app.hardware().await);
     let started = Instant::now();
     let mut opts = ProbeOptions::new(hw);
+    opts.depth = depth;
     // The engine side owns the PLE table names; the hub only matches them to keep a companion table out of the model list.
     opts.ple_files = plinth_engines::qwen4::native_ple_files();
     let rep = plinth_hub::probe::probe_pinned(&client, repo, revision, &opts).await.map_err(|e| errors::from_hub(&e))?;
     let ms = started.elapsed().as_millis() as u64;
     let rep = Arc::new(rep);
-    let mut cache = app.probes.lock().unwrap();
-    let value = (Instant::now(), rep.clone(), ms);
-    cache.insert(format!("{repo_key}@{}", rep.revision), value.clone());
-    cache.insert(key, value);
+    // Only a full report may answer a later full ask, so only it is cached.
+    if depth == plinth_hub::probe::ReadDepth::Full {
+        let mut cache = app.probes.lock().unwrap();
+        let value = (Instant::now(), rep.clone(), ms);
+        cache.insert(format!("{repo_key}@{}", rep.revision), value.clone());
+        cache.insert(key, value);
+    }
     Ok((rep, ms))
 }
 

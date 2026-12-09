@@ -224,6 +224,12 @@ async fn handle(mut sock: TcpStream, st: Arc<State>) {
         return respond(&mut sock, 200, &[("Content-Type", "application/json".into())], &b).await;
     }
 
+    if method == "HEAD" {
+        let file = st.files.lock().unwrap().get(&path).cloned();
+        let Some(file) = file else { return respond(&mut sock, 404, &[], b"").await };
+        return respond(&mut sock, 200, &[("x-linked-size", file.len().to_string()), ("x-linked-etag", sha256_hex(&file))], b"").await;
+    }
+
     let file = st.files.lock().unwrap().get(&path).cloned();
     let Some(file) = file else { return respond(&mut sock, 404, &[], b"").await };
     let total = file.len();

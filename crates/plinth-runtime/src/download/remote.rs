@@ -217,15 +217,23 @@ async fn lookup_one(auth: &Authorizer, client: &Client, no_redirect: &Client, ep
     let url = resolve_url(ep, repo, revision, file).map_err(|e| e.to_string())?;
     let req = auth.apply(no_redirect.head(url.clone()), &url).timeout(Duration::from_secs(15));
     let resp = req.send().await.map_err(|e| e.to_string())?;
-    let h = resp.headers();
+    let h = resp.headers().clone();
+    // Where this request ended up: the resolve path itself may answer with a redirect and no body
+    // (a mirror's 308 to the official host, then to the CDN), so a bare 3xx carries no size of its
+    // own — only `x-linked-size` counts there, and the redirect target is the address to record.
+    let final_url = h
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|loc| url.join(loc.trim()).map(|u| u.to_string()).unwrap_or_else(|_| loc.trim().to_string()))
+        .unwrap_or_else(|| resp.url().to_string());
     let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(|s| s.trim().trim_matches('"').to_string());
     let sha = get("x-linked-etag").map(|s| s.to_lowercase()).filter(|s| plinth_core::hash::is_valid_sha256(s));
     let size = get("x-linked-size")
         .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| h.get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse().ok()));
+        .or_else(|| if resp.status().is_success() { h.get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse().ok()) } else { None });
     match (resp.status().as_u16(), size) {
         (200..=399, Some(size)) => Ok(RemoteFile { size, sha256: sha, endpoint: ep.to_string() }),
-        (code, _) => Err(format!("HTTP {code} for {file}")),
+        (code, _) => Err(format!("HTTP {code} for {file} at {}", plinth_core::redact::url_shape_for_diagnostics(&final_url))),
     }
 }
 
@@ -238,6 +246,7 @@ pub struct RangeProbe {
 /// `GET bytes=0-0`: size from `Content-Range`, or from `Content-Length` when the server answers 200.
 pub async fn probe_size(auth: &Authorizer, client: &Client, url: Url) -> std::result::Result<RangeProbe, String> {
     let resp = auth.apply(client.get(url.clone()), &url).header(RANGE, "bytes=0-0").send().await.map_err(|e| e.to_string())?;
+    let final_url = plinth_core::redact::url_shape_for_diagnostics(resp.url().as_str());
     let status = resp.status();
     if status.as_u16() == 206 {
         let total = resp
@@ -251,7 +260,7 @@ pub async fn probe_size(auth: &Authorizer, client: &Client, url: Url) -> std::re
     if status.as_u16() == 200 {
         return resp.content_length().map(|size| RangeProbe { size }).ok_or_else(|| "200 without Content-Length".to_string());
     }
-    Err(format!("HTTP {}", status.as_u16()))
+    Err(format!("HTTP {} at {}", status.as_u16(), final_url))
 }
 
 /// What a size check on one URL found. Nothing is downloaded.

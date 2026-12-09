@@ -59,7 +59,7 @@ pub(super) fn gguf_selection<'a>(rep: &'a plinth_hub::ProbeReport, file: &str, p
         if !plinth_hub::probe::is_commit(&rep.revision) {
             return Err(errors::from_hub(&plinth_hub::HubError::Input(format!("Hugging Face did not resolve {} to a commit", rep.revision))));
         }
-        let v = rep.variants.iter().find(|v| v.complete && v.files.iter().any(|f| f.path == file))
+        let v = rep.variants.iter().find(|v| v.complete && (v.id == file || v.files.iter().any(|f| f.path == file)))
             .ok_or_else(|| err(Code::FileNotFound, &[("file", json!(file))]))?;
         return Ok((v, rep.revision.clone()));
     }
@@ -104,7 +104,15 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         let size = (f["size_gb"].as_f64().unwrap_or(0.0) * 1e9) as u64;
         (card["name"].as_str().unwrap_or("").to_string(), f["quant"].as_str().unwrap_or("").to_string(), vec![(f["name"].as_str().unwrap_or("").to_string(), size, None::<String>)], f["verdict"].clone(), "imported".to_string(), card)
     } else {
-        let (rep, _) = hubmap::probe_cached_revision(app, &req.repo, req.revision.as_deref().unwrap_or("main")).await?;
+        // The plan preview is made from the quick read (the CLI's `--quick`): the file list, sizes and
+        // LFS hashes come from the repository listing either way, so the plan is exact where it matters
+        // and is not held up by full header reads of every shard (issue #76). A pinned selection keeps
+        // the full read, whose requested variant is judged exactly.
+        let (rep, _) = if req.revision.is_some() {
+            hubmap::probe_cached_revision(app, &req.repo, req.revision.as_deref().unwrap_or("main")).await?
+        } else {
+            hubmap::probe_quick_revision(app, &req.repo, "main").await?
+        };
         let card = hubmap::card_from_probe(app, &root, &rep, &super::hw::hub_hardware(&hw), &facts)?;
         let file = req.file.as_deref().filter(|f| !f.is_empty()).unwrap_or_else(|| card["files"][card["recommended"].as_u64().unwrap_or(0) as usize]["name"].as_str().unwrap_or(""));
         if let Some(id) = native_hub::engine(file) {

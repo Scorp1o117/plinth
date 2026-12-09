@@ -149,6 +149,9 @@ pub(crate) struct Resp {
     pub status: u16,
     pub body: Vec<u8>,
     pub endpoint: String,
+    /// The URL the answer actually came from, after every redirect hop (a mirror may 308 to the
+    /// official host); recorded in failures so a failed request says where it ended up.
+    pub final_url: String,
     /// Total size from `Content-Range: bytes a-b/total`.
     pub total_size: Option<u64>,
     /// `rel="next"` target of a `Link` header (path and query).
@@ -160,8 +163,9 @@ pub(crate) struct Resp {
 enum Fail {
     /// Network error, timeout, 429, 5xx: try again here, then move on.
     Retry(String),
-    /// Move to the next endpoint.
-    Next { why: String, kind: FailKind },
+    /// Move to the next endpoint. `redirected` says a 3xx was followed first, so the final URL in
+    /// `why` differs from the endpoint the request started from.
+    Next { why: String, kind: FailKind, redirected: bool },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -242,7 +246,7 @@ impl HfClient {
     pub(crate) async fn fetch(&self, req: &Req<'_>) -> Result<Resp> {
         let _permit = self.inner.sem.acquire().await.map_err(|_| HubError::Input("client closed".into()))?;
         let mut notes: Vec<String> = Vec::new();
-        let (mut saw_404, mut saw_auth, mut saw_other) = (false, false, false);
+        let (mut saw_404, mut saw_auth, mut saw_other, mut saw_redirect) = (false, false, false, false);
         for i in self.endpoint_order() {
             let ep = self.inner.cfg.endpoints[i].trim_end_matches('/').to_string();
             for attempt in 0..=self.inner.cfg.retries {
@@ -258,9 +262,10 @@ impl HfClient {
                             tokio::time::sleep(self.inner.cfg.retry_backoff * (attempt + 1)).await;
                         }
                     }
-                    Err(Fail::Next { why, kind }) => {
+                    Err(Fail::Next { why, kind, redirected }) => {
                         self.inner.counters.failed_attempts.fetch_add(1, Ordering::Relaxed);
                         notes.push(format!("{ep}: {why}"));
+                        if redirected { saw_redirect = true; }
                         match kind {
                             FailKind::NotFound => saw_404 = true,
                             FailKind::Auth => saw_auth = true,
@@ -275,7 +280,10 @@ impl HfClient {
         if saw_auth {
             return Err(HubError::AuthRequired { what: req.what.to_string() });
         }
-        if saw_404 && !saw_other && notes.iter().all(|n| n.contains("HTTP 404")) {
+        if saw_404 && !saw_other && !saw_redirect && notes.iter().all(|n| n.contains("HTTP 404")) {
+            // One plain 404 and no redirect in the story: the short answer. When a redirect was
+            // followed the final URL is the diagnosis a mirror's 308 needs, so the attempts stay
+            // visible in the Unreachable text instead of collapsing to a bare "not found".
             return Err(HubError::NotFound { what: req.what.to_string() });
         }
         Err(HubError::Unreachable { what: req.what.to_string(), attempts: notes.join("; ") })
@@ -283,7 +291,7 @@ impl HfClient {
 
     async fn once(&self, ep: &str, req: &Req<'_>) -> std::result::Result<Resp, Fail> {
         let first = reqwest::Url::parse(&format!("{ep}{}", req.path))
-            .map_err(|e| Fail::Next { why: format!("not a usable address: {e}"), kind: FailKind::Other })?;
+            .map_err(|e| Fail::Next { why: format!("not a usable address: {e}"), kind: FailKind::Other, redirected: false })?;
         let mut timeout = self.inner.cfg.request_timeout;
         let (start, want) = match req.range {
             Some((s, l)) => {
@@ -303,29 +311,29 @@ impl HfClient {
             // decided for this URL only: a redirect to another origin, to a sub-domain or from https to http gets no header
             if let Some(t) = self.token_for(&url) {
                 let mut v = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", t.expose()))
-                    .map_err(|_| Fail::Next { why: "token contains characters not allowed in a header".into(), kind: FailKind::Other })?;
+                    .map_err(|_| Fail::Next { why: "token contains characters not allowed in a header".into(), kind: FailKind::Other, redirected: hops > 0 })?;
                 v.set_sensitive(true);
                 rb = rb.header(reqwest::header::AUTHORIZATION, v);
             }
-            let r = rb.send().await.map_err(|e| Fail::Retry(describe(&e)))?;
+            let r = rb.send().await.map_err(|e| Fail::Retry(format!("{} at {}", describe(&e), plinth_core::redact::url_shape_for_diagnostics(url.as_str()))))?;
             if !r.status().is_redirection() || r.status().as_u16() == 304 {
                 break r;
             }
             let Some(loc) = r.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else { break r };
             hops += 1;
-            let next = url.join(loc).map_err(|e| Fail::Next { why: format!("bad redirect target: {e}"), kind: FailKind::Other })?;
+            let next = url.join(loc).map_err(|e| Fail::Next { why: format!("bad redirect target: {e}"), kind: FailKind::Other, redirected: hops > 0 })?;
             if hops > 10 || !matches!(next.scheme(), "http" | "https") {
-                return Err(Fail::Next { why: "too many or unusable redirects".into(), kind: FailKind::Other });
+                return Err(Fail::Next { why: format!("too many or unusable redirects (last: {})", plinth_core::redact::url_shape_for_diagnostics(url.as_str())), kind: FailKind::Other, redirected: true });
             }
             url = next;
         };
         let status = resp.status().as_u16();
         match status {
             200 | 206 | 416 => {}
-            404 => return Err(Fail::Next { why: "HTTP 404".into(), kind: FailKind::NotFound }),
-            401 | 403 => return Err(Fail::Next { why: format!("HTTP {status}"), kind: FailKind::Auth }),
-            429 | 500..=599 => return Err(Fail::Retry(format!("HTTP {status}"))),
-            s => return Err(Fail::Next { why: format!("HTTP {s}"), kind: FailKind::Other }),
+            404 => return Err(Fail::Next { why: format!("HTTP 404 at {}", plinth_core::redact::url_shape_for_diagnostics(url.as_str())), kind: FailKind::NotFound, redirected: hops > 0 }),
+            401 | 403 => return Err(Fail::Next { why: format!("HTTP {status} at {}", plinth_core::redact::url_shape_for_diagnostics(url.as_str())), kind: FailKind::Auth, redirected: hops > 0 }),
+            429 | 500..=599 => return Err(Fail::Retry(format!("HTTP {status} at {}", plinth_core::redact::url_shape_for_diagnostics(url.as_str())))),
+            s => return Err(Fail::Next { why: format!("HTTP {s} at {}", plinth_core::redact::url_shape_for_diagnostics(url.as_str())), kind: FailKind::Other, redirected: hops > 0 }),
         }
         let total_size = resp
             .headers()
@@ -369,11 +377,11 @@ impl HfClient {
                         body.extend_from_slice(c);
                     }
                     Ok(None) => break,
-                    Err(e) => return Err(Fail::Retry(format!("reading body: {}", describe(&e)))),
+                    Err(e) => return Err(Fail::Retry(format!("reading body: {} at {}", describe(&e), plinth_core::redact::url_shape_for_diagnostics(url.as_str())))),
                 }
             }
         }
-        Ok(Resp { status, body, endpoint: ep.to_string(), total_size, next, cut })
+        Ok(Resp { status, body, endpoint: ep.to_string(), final_url: plinth_core::redact::url_shape_for_diagnostics(url.as_str()), total_size, next, cut })
     }
 
     // ---- typed helpers ----

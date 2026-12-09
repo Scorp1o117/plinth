@@ -2081,5 +2081,8 @@
   "extra.empty": "有一个额外参数是空的：请去掉它（一个元素就是一个参数）",
   "extra.control": "参数“{arg}”含有控制字符（比如制表符或换行），不能作为一个参数",
   "extra.shell": "参数“{arg}”含有“{ch}”，这是命令行解释器的符号：额外参数是直接传给引擎的，不经过命令行解释器，请去掉它",
-  "hub.extra_args_count": "{n} 个额外参数"
+  "hub.extra_args_count": "{n} 个额外参数",
+  "prepare.making_plan": "正在生成方案…",
+  "prepare.making_plan_hint": "正在确认需要哪些文件、占多少空间。大模型可能需要一点时间",
+  "settings.proxy_format_hint": "格式例如"
 }

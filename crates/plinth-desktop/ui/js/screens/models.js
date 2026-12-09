@@ -1,7 +1,7 @@
 // Models: find any Hugging Face model, see in plain words whether this PC can run it, pick a file, import your own.
 import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, closeDlg, errorBlock, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, patchBar, patchText, authorLabel, quantLabel, candidateRows, setCandidateTicks } from '../util.js';
 import { flip } from '../motion.js';
-import { S, librarySelection, setCurrent, live, refresh } from '../store.js';
+import { S, librarySelection, setCurrent, live, refresh, realFileName } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, multimodalBadge, modelSettingsBlock } from '../hub.js';
 import { packInLibrary, packLine, publishedPack } from '../nativepack.js';
 import { currentPlan } from './prepare.js';
@@ -300,11 +300,14 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   // is last). `verdict.engine` only names the engine the numbers came from. `engine` is what a caller that starts a named path asks
   // for (the native pack's entry asks for Basalt).
   const revision = f.revision;
-  const remembered = S.current?.repo === repo && S.current.file === f.name && S.current.revision === revision ? S.current.engine : null;
+  // The selection names a real file, never an offline card's variant id (issue #76): a live card's names
+  // are already real; a catalog card's id gains its `.gguf` and its first-shard suffix here.
+  const fileName = realFileName(c, f);
+  const remembered = S.current?.repo === repo && (S.current.file === fileName || S.current.file === f.name) && S.current.revision === revision ? S.current.engine : null;
   // The specialist prepare routes require local GGUF files before conversion.
-  const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: f.name, revision });
+  const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: fileName, revision });
   const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : remembered || c.engine_default || f.verdict.engine || c.engines[0]) || 'llama_cpp';
-  await setCurrent({ repo, file: f.name, engine: selectedEngine, ...(revision ? { revision } : {}) });
+  await setCurrent({ repo, file: fileName, engine: selectedEngine, ...(revision ? { revision } : {}) });
   toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant) }), 'success');
   if (then) go(then);
   return true;

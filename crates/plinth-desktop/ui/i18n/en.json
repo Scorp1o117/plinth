@@ -2081,5 +2081,8 @@
   "extra.empty": "One extra argument is empty; remove it (one element per argument)",
   "extra.control": "The argument \"{arg}\" contains a control character (tab, newline or similar), which cannot be one argv element",
   "extra.shell": "The argument \"{arg}\" contains \"{ch}\", a shell character: extra arguments are passed as argv, never through a shell, so drop it",
-  "hub.extra_args_count": "{n} extra arguments"
+  "hub.extra_args_count": "{n} extra arguments",
+  "prepare.making_plan": "Making the plan…",
+  "prepare.making_plan_hint": "Checking which files are needed and how much space they take. For a large model this can take a little while.",
+  "settings.proxy_format_hint": "Format, for example"
 }

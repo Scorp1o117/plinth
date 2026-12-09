@@ -132,7 +132,7 @@ function networkCard() {
     <header><h2 class="t-card" id="h-net">${t('settings.network')}</h2></header>
     <div class="stack-sm">
       <div class="field"><label for="s-ep">${t('settings.download_sources_tried_in_order')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-ep" rows="2" data-s="endpoints" spellcheck="false">${esc((s.endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.one_per_line_if_the')}</span></div>
-      <div class="field"><label for="s-proxy">${t('settings.network_proxy')} <span class="hint">${t('settings.optional_downloads_and_update_checks')}</span></label><input class="input mono" id="s-proxy" data-s="proxy" value="${esc(s.proxy || '')}" placeholder="http://127.0.0.1:7890" autocomplete="off"></div>
+      <div class="field"><label for="s-proxy">${t('settings.network_proxy')} <span class="hint">${t('settings.optional_downloads_and_update_checks')}</span></label><input class="input mono" id="s-proxy" data-s="proxy" value="${esc(s.proxy || '')}" placeholder="http://127.0.0.1:7890" autocomplete="off"><span class="hint">${t('settings.proxy_format_hint')} <code>http://127.0.0.1:7890</code></span></div>
       ${tokenField()}
       <div class="field"><label for="s-limit">${t('settings.download_speed_limit')}</label><input class="input" id="s-limit" disabled value="${ta('settings.not_supported_yet')}"><span class="hint">${t('settings.the_download_engine_has_no')}</span></div>
       <div class="field"><label for="s-par">${t('settings.downloads_at_once')}</label><input class="input mono" id="s-par" type="number" min="1" max="16" data-dl="parallel_files" value="${s.downloads?.parallel_files ?? ''}" placeholder="2"><span class="hint">${t('settings.downloads_at_once_hint')}</span></div>
@@ -565,6 +565,10 @@ export async function onChange(e) {
     const k = box.dataset.s;
     const NUMERIC = new Set(['gateway_port', 'conversion_working_set_mib', 'conversion_private_mib', 'engine_ready_timeout_secs']);
     const v = k === 'endpoints' ? box.value.split('\n').map((x) => x.trim()).filter(Boolean) : NUMERIC.has(k) ? (box.value.trim() === '' ? 0 : +box.value) : box.value.trim();
+    if (k === 'proxy') {
+      const v2 = v.trim();
+      if (v2 && !/^(https?|socks5):\/\/[^\s@\/]+(:\d+)?$/i.test(v2) && !/^(https?|socks5):\/\/[^\s@]+@[^\s@\/]+(:\d+)?$/i.test(v2)) return bad(box, `${t('settings.proxy_format_hint')} http://127.0.0.1:7890`);
+    }
     if (k === 'endpoints' && !v.every((x) => /^https?:\/\//.test(x))) return bad(box, t('settings.the_address_must_start_with'));
     if (k === 'gateway_port' && !(v >= 1024 && v <= 65535)) return bad(box, t('settings.the_port_must_be_between'));
     if ((k === 'conversion_working_set_mib' || k === 'conversion_private_mib') && !(v === 0 || v >= 512)) return bad(box, t('settings.zero_or_at_least_512_mib'));

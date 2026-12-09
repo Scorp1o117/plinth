@@ -97,7 +97,36 @@ export async function live(repo) {
 }
 
 export const cardOf = (repo) => S.cards.get(repo);
-export const fileOf = (c, name) => c?.files.find((f) => f.name === name) || c?.files[c?.recommended ?? 0];
+/** A file of a card: by its own name first. A selection saved by an older build can hold the variant id of
+ *  an offline card (no `.gguf`), and a real name can be the first shard of a split the card names by its
+ *  variant id; both still find their file here (issue #76). */
+function pickFile(c, name) {
+  if (!c || !name) return c?.files?.[c?.recommended ?? 0];
+  const exact = c.files.find((f) => f.name === name)
+    || c.files.find((f) => f.variant_id === name)
+    || c.files.find((f) => realFileName(c, f) === name);
+  if (exact) return exact;
+  // A longer saved name whose prefix is a file's variant id (an old selection, or a shard other than
+  // the first): the longest such prefix wins, so `…-UD-Q4_K_XL-00002-…` cannot land on `…-UD-Q4_K_S`.
+  let best = null;
+  for (const f of c.files) {
+    const id = f.variant_id || f.name;
+    if (id && name.startsWith(`${id}-`) && (!best || id.length > (best.variant_id || best.name).length)) best = f;
+  }
+  return best || c.files[c.recommended ?? 0];
+}
+export const fileOf = (c, name) => pickFile(c, name);
+
+/** The repository path of a card file. A live card names real files; a card from the bundled catalog names
+ *  variants by id (`UD-Q4_K_XL/Qwen4-...-UD-Q4_K_XL`, no extension, no shard suffix), so the real name is
+ *  rebuilt from the id and the split count: shard 1 of N is `…-00001-of-0000N.gguf` (the grouping in
+ *  plinth-hub's repo.rs), a single file is `….gguf`. A name that already has its extension is kept. */
+export function realFileName(card, f) {
+  const name = f?.name || f?.variant_id || '';
+  if (!name || /\.(gguf|basalt|strata)$/i.test(name)) return name;
+  const shard = (f.split || 1) > 1 ? `-00001-of-${String(f.split).padStart(5, '0')}` : '';
+  return `${name}${shard}.gguf`;
+}
 
 export const librarySelection = (cur) => cur && S.library.find((l) => l.repo === cur.repo
   && (cur.revision ? l.revision === cur.revision : !l.revision || l.engine)
@@ -106,7 +135,25 @@ export const librarySelection = (cur) => cur && S.library.find((l) => l.repo ===
 export function selectedCard(cur) {
   if (!cur) return null;
   const c = cardOf(cur.repo);
-  if (!cur.revision) return c;
+  if (!cur.revision) {
+    // A selection saved against an offline card (or by an older build) can name a real file the card
+    // lists by variant id, or the variant id itself: hand back the card with that file first, so the
+    // prepare page shows the chosen file and its verdict instead of the recommended one (issue #76).
+    if (c && cur.file) {
+      const picked = c.files.find((f) => f.name === cur.file || f.variant_id === cur.file || realFileName(c, f) === cur.file);
+      if (picked) {
+        const at = c.files.indexOf(picked);
+        if (at !== (c.recommended ?? 0)) {
+          return { ...c, files: [picked, ...c.files.filter((f) => f !== picked)], recommended: 0 };
+        }
+        // The chosen file is already the recommended one, but the selection names it by its real file
+        // name while the card lists the variant id: answers that read the file name must see the real
+        // name (issue #76), so the returned file carries it.
+        return { ...c, files: c.files.map((f) => (f === picked ? { ...f, name: realFileName(c, f) } : f)) };
+      }
+    }
+    return c;
+  }
   const matching = c?.files.find((f) => f.name === cur.file && f.revision === cur.revision);
   const row = librarySelection(cur);
   const verdict = { level: 'slow', level_label: 'unverified', engine: cur.engine };
