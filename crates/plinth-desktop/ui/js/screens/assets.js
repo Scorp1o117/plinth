@@ -6,12 +6,31 @@ import { pick } from './models.js';
 import { hfNotices } from './workspace.js';
 import { ensureModels, rowOf, visionBadge, multimodalBadge, modelSettingsBlock } from '../hub.js';
 import { libraryFamilyIcon } from '../modelfamily.js';
+import { libraryIdentity } from '../modelidentity.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=assets]');
 
 /** The removal dialog: the plan of the model picked last, the source checkbox and its second confirmation. */
 const RM = { plan: null, id: null, source: false, second: false, busy: false, error: null };
+
+/** One library row: the model's own name first, the file or folder it is stored under second, and the
+ *  quantization as a tag (issue #84). A folder named only after its quantization is not a model name. */
+function libraryRow(l) {
+  const id = libraryIdentity(l, S.cards.get(l.repo)?.name || '');
+  const quant = id.quant ? `<span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(id.quant)}</span>` : '';
+  const files = l.files.map((f) => `${esc(f.name)} · ${fmtGb(f.size_gb)} · ${f.hash_state === 'ok' ? t('assets.fingerprint_verified') : t('assets.fingerprint_pending')}${f.kind === 'mmproj' ? t('assets.vision_projector_file') : ''}`).join('<br>');
+  const perFile = l.files.filter((f) => f.kind !== 'mmproj').map((f) => {
+    const row = rowOf(f.id);
+    return `<span class="file-tags">${l.files.length > 1 ? `<span class="t-meta mono model-sub" title="${esc(f.name)}">${esc(f.name)}</span>` : ''}${multimodalBadge(row?.multimodal, null)}${visionBadge(row)}${row?.auto_load === 'allow' ? `<span class="badge mist plain">${ico('bolt', true)}${t('common.allow_auto_load')}</span>` : ''}</span>${modelSettingsBlock(f.id)}`;
+  }).join('');
+  return `<li><span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}</span>
+    <span class="grow"><span class="t-item model-name" title="${esc(id.name)}">${esc(id.name)}</span><span class="t-meta mono model-sub" title="${esc(l.path)}">${esc(id.secondary)}</span>
+    <span class="file-tags">${quant}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span></span>
+    <span class="t-meta">${files}</span>
+    ${perFile}</span>
+    <span class="tail"><span class="badge mist">${l.source === 'import' ? t('assets.import_in_place') : t('common.downloaded')}</span><button class="btn btn-outline sm" data-action="asset-use" data-id="${esc(l.id)}">${ico('start', true)}${t('common.use_it')}</button><button class="btn btn-ghost sm" data-action="asset-remove" data-id="${esc(l.id)}" aria-label="${ta('assets.remove_model')}">${ico('minus', true)}${t('common.remove')}</button></span></li>`;
+}
 
 export function render() {
   ensureModels();
@@ -27,11 +46,7 @@ export function render() {
   <div class="grid g-7-5">
     <section class="card" aria-labelledby="h-lib">
       <header><h2 class="t-card" id="h-lib">${t('assets.model_library')}</h2><span class="badge mist">${t('assets.other', { library: S.library.length, total: fmtGb(total) })}</span><button class="btn btn-ghost sm" data-action="hf-check">${ico('refresh', true)}${t('assets.check_for_new_model_versions')}</button></header>
-      ${S.library.length ? `<ul class="items lib-list">${S.library.map((l) => `<li><span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}</span>
-        <span class="grow"><span class="t-item">${esc(l.name)}</span><span class="t-meta mono">${esc(l.path)}</span>
-        <span class="t-meta">${l.files.map((f) => `${esc(f.name)} · ${fmtGb(f.size_gb)} · ${f.hash_state === 'ok' ? t('assets.fingerprint_verified') : t('assets.fingerprint_pending')}${f.kind === 'mmproj' ? t('assets.vision_projector_file') : ''}`).join('<br>')}</span>
-        ${l.files.filter((f) => f.kind !== 'mmproj').map((f) => { const row = rowOf(f.id); return `<span class="file-tags">${l.files.length > 1 ? `<span class="t-meta mono">${esc(f.name)}</span>` : ''}${multimodalBadge(row?.multimodal, null)}${visionBadge(row)}${row?.auto_load === 'allow' ? `<span class="badge mist plain">${ico('bolt', true)}${t('common.allow_auto_load')}</span>` : ''}</span>${modelSettingsBlock(f.id)}`; }).join('')}</span>
-        <span class="tail"><span class="badge mist">${l.source === 'import' ? t('assets.import_in_place') : t('common.downloaded')}</span><button class="btn btn-outline sm" data-action="asset-use" data-id="${esc(l.id)}">${ico('start', true)}${t('common.use_it')}</button><button class="btn btn-ghost sm" data-action="asset-remove" data-id="${esc(l.id)}" aria-label="${ta('assets.remove_model')}">${ico('minus', true)}${t('common.remove')}</button></span></li>`).join('')}</ul>`
+      ${S.library.length ? `<ul class="items lib-list">${S.library.map(libraryRow).join('')}</ul>`
       : `<div class="empty"><p class="t-item">${t('assets.the_library_is_empty')}</p><p class="t-meta">${t('assets.download_one_on_the_models')}</p><div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="models">${ico('discover', true)}${t('common.choose_a_model')}</button></div></div>`}
     </section>
     <div class="stack">

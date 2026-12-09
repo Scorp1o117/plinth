@@ -118,6 +118,10 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 /* assets, logs, help */
 .lib-list .tail { display: grid; gap: var(--space-8); justify-items: end; flex: none; }
 .lib-list .grow { gap: var(--space-4); }
+/* the model's own name leads, and a long one ends in an ellipsis instead of pushing the row wider (issue #84) */
+.model-name, .model-sub { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-list .file-tags { min-width: 0; }
+.hl-row .model-name, .hl-row .model-sub { flex: none; }
 .ll { display: grid; grid-template-columns: auto auto auto 1fr; gap: var(--space-12); align-items: baseline; font: var(--type-code); color: var(--color-text); }
 .ll .t, .ll .src { color: var(--color-secondary); }
 .ll .lv { font-weight: 700; }
