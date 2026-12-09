@@ -43,7 +43,8 @@ pub fn native_hub_manifest(dir: &Path) -> Option<Variant> {
     let mut weights = variant.files.iter().filter(|f| f.role == Role::Weights);
     let file = weights.next()?;
     let digest = plinth_core::hash::sha256_bytes(file.path.as_bytes());
-    if weights.next().is_some() || variant.id != format!("{owner}/{repo}@{revision}:{}", file.path) || !dir.file_name()?.to_str()?.ends_with(&digest[..16]) {
+    let (source_repo, source_file) = variant.id.split_once('@')?;
+    if weights.next().is_some() || !source_repo.eq_ignore_ascii_case(&format!("{owner}/{repo}")) || source_file != format!("{revision}:{}", file.path) || !dir.file_name()?.to_str()?.ends_with(&digest[..16]) {
         return None;
     }
     variant.files.iter().all(|f| fs::metadata(dir.join(&f.path)).is_ok_and(|m| m.is_file() && m.len() == f.size)).then_some(variant)

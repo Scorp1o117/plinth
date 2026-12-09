@@ -129,6 +129,9 @@ async fn public_links_keep_basalt_strata_and_gguf_cards_and_select_the_exact_inl
     let inline = hubmap::search(&app, &format!("https://huggingface.co/test/mixed/blob/{REV}/quant%20B/twin.strata?download=true"), "").await.unwrap();
     assert_eq!(inline[0]["selected_file"], OTHER);
     assert_eq!(inline[0]["files"][0]["name"], GGUF);
+    let folder = hubmap::search(&app, "https://huggingface.co/test/mixed/tree/main/quant%20B", "").await.unwrap();
+    assert_eq!(folder[0]["selected_file"], OTHER);
+    assert_eq!(folder[0]["files"][0]["name"], GGUF);
     inspect_strata(&app, "test/mixed", REV, OTHER).await.unwrap();
     assert!(inspect_strata(&app, "test/mixed", REV, GGUF).await.is_err());
     assert!(support(&app, dir.path(), &HardwareFacts::default(), PACK, EngineId::Strata).is_err());
@@ -148,13 +151,16 @@ async fn staged_companions_publish_together_and_reopen_the_selected_native_model
     let lib = Library::open(t.path()).unwrap();
     let ctl = TaskCtl::default();
     let dl = Downloader::new(lib.clone(), DownloaderConfig { endpoints: vec![url], space_reserve_bytes: 0, ..Default::default() }, Arc::new(NullSink)).unwrap();
+    let parallel = Downloader::new(Library::open(t.path()).unwrap(), DownloaderConfig::default(), Arc::new(NullSink)).unwrap();
     for file in [OTHER, PACK] {
         let stage = tempfile::tempdir_in(lib.downloads_dir()).unwrap();
         let pack = candidate(&report, &report.native_packs.iter().find(|p| p.file.path == file).unwrap().file).ok().unwrap();
         let mut outcomes = Vec::new();
         for r in pack.files {
             let req = DownloadRequest { repo: repo.into(), revision: REV.into(), file: r.path.clone(), expected_size: Some(r.size), expected_sha256: r.sha256.clone() };
-            outcomes.push(dl.start_staged(req, stage.path()).unwrap().wait().await.unwrap());
+            let handle = dl.start_staged(req.clone(), stage.path()).unwrap();
+            assert!(parallel.start_staged(req, stage.path()).is_err());
+            outcomes.push(handle.wait().await.unwrap());
         }
         assert!(ready_path(t.path(), repo, REV, file).is_none());
         if file == PACK {

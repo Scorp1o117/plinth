@@ -46,6 +46,7 @@ struct HubLink {
     repo: String,
     revision: String,
     file: Option<String>,
+    directory: Option<String>,
 }
 
 fn parse_link(q: &str) -> Option<HubLink> {
@@ -58,21 +59,25 @@ fn parse_link(q: &str) -> Option<HubLink> {
         let repo = format!("{}/{}", segments.next()?, segments.next()?);
         let (repo, mut revision) = plinth_hub::util::split_repo_rev(&repo).ok()?;
         let mut file = None;
+        let mut directory = None;
         if let Some(kind @ ("blob" | "resolve" | "tree")) = segments.next() {
             revision = percent_decode_str(segments.next()?).decode_utf8().ok()?.into_owned();
-            if matches!(kind, "blob" | "resolve") {
-                let path = segments.map(|s| {
-                    let decoded = percent_decode_str(s).decode_utf8().ok()?;
-                    (!decoded.is_empty() && !decoded.contains(['/', '\\', ':']) && decoded != "." && decoded != "..").then(|| decoded.into_owned())
-                }).collect::<Option<Vec<_>>>()?.join("/");
-                if path.is_empty() { return None; }
+            let path = segments.filter(|s| !s.is_empty()).map(|s| {
+                let decoded = percent_decode_str(s).decode_utf8().ok()?;
+                (!decoded.contains(['/', '\\', ':']) && decoded != "." && decoded != "..").then(|| decoded.into_owned())
+            }).collect::<Option<Vec<_>>>()?.join("/");
+            if kind == "tree" {
+                if !path.is_empty() { directory = Some(path); }
+            } else if !path.is_empty() {
                 file = Some(path);
+            } else {
+                return None;
             }
         }
-        return Some(HubLink { repo, revision, file });
+        return Some(HubLink { repo, revision, file, directory });
     }
     let (repo, revision) = plinth_hub::util::split_repo_rev(q.trim_end_matches('/')).ok()?;
-    Some(HubLink { repo, revision, file: None })
+    Some(HubLink { repo, revision, file: None, directory: None })
 }
 
 pub fn parse_repo(q: &str) -> Option<String> { parse_link(q).map(|link| link.repo) }
@@ -398,10 +403,18 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
     if let Some(link) = parse_link(q) {
         let (rep, _) = probe_cached_revision(app, &link.repo, &link.revision).await?;
         let mut card = card_from_probe(app, &root, &rep, &hw, &facts)?;
-        if let Some(file) = link.file {
+        let files = card["files"].as_array().expect("model card files");
+        let picked = if let Some(file) = link.file {
             let variant = rep.variants.iter().find(|v| v.files.iter().any(|f| f.path == file));
-            let picked = card["files"].as_array().and_then(|a| a.iter().position(|f| f["name"] == file || variant.is_some_and(|v| f["variant_id"] == v.id.as_str())))
-                .ok_or_else(|| card_err(Coded::new(Code::FileNotFound).with("file", file)))?;
+            Some(files.iter().position(|f| f["name"] == file || variant.is_some_and(|v| f["variant_id"] == v.id.as_str()))
+                .ok_or_else(|| card_err(Coded::new(Code::FileNotFound).with("file", file)))?)
+        } else if let Some(dir) = link.directory {
+            let prefix = format!("{dir}/");
+            Some(files.iter().enumerate().filter(|(_, f)| f["name"].as_str().is_some_and(|name| name.starts_with(&prefix)))
+                .min_by_key(|(_, f)| (rank(f["verdict"]["level"].as_str().unwrap_or("")), f["recommended"] != true))
+                .map(|(i, _)| i).ok_or_else(|| card_err(Coded::new(Code::FileNotFound).with("file", dir)))?)
+        } else { None };
+        if let Some(picked) = picked {
             card["selected_file"] = card["files"][picked]["name"].clone();
             card["verdict"] = card["files"][picked]["verdict"].clone();
         }

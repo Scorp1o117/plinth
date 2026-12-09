@@ -1,6 +1,6 @@
 //! Repository file listing: sizes, LFS hashes and the grouping the rest of the hub works on.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -219,14 +219,15 @@ pub fn layout(files: &[RepoFile]) -> RepoLayout {
     // GGUF groups
     let mut groups: BTreeMap<String, (Vec<(u32, RepoFile)>, u32, GgufKind, Option<String>)> = BTreeMap::new();
     let mut st_shards: Vec<RepoFile> = Vec::new();
-    let has_strata = files.iter().any(|f| f.name().to_ascii_lowercase().ends_with(".strata"));
+    let strata_dirs: BTreeSet<_> = files.iter().filter(|f| f.name().to_ascii_lowercase().ends_with(".strata")).map(RepoFile::dir).collect();
     for f in files {
         let lname = f.name().to_ascii_lowercase();
         if lname.ends_with(".gguf") {
             let (prefix, idx, total) = split_parts(f.name()).unwrap_or_else(|| (f.name().trim_end_matches(".gguf").trim_end_matches(".GGUF").to_string(), 1, 1));
             let dir = f.dir();
             let id = if dir.is_empty() { prefix.clone() } else { format!("{dir}/{prefix}") };
-            let kind = if has_strata && lname.contains("-ple-") { GgufKind::Ple } else { classify_gguf(&f.path) };
+            let is_strata_ple = strata_dirs.contains(dir) && matches!(lname.as_str(), "qwen4-35b-a3b-ple-q4.gguf" | "qwen4-35b-a3b-ple-q8_0.gguf");
+            let kind = if is_strata_ple { GgufKind::Ple } else { classify_gguf(&f.path) };
             let quant = quant_label(&prefix).or_else(|| quant_label(dir.rsplit('/').next().unwrap_or("")));
             let e = groups.entry(id).or_insert_with(|| (vec![], total, kind, quant));
             e.0.push((idx, f.clone()));

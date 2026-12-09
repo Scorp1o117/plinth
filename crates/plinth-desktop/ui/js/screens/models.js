@@ -72,7 +72,7 @@ function cardHtml(c) {
     </div>
     ${f.native_engine ? '' : packHtml(c)}
     <div class="acts-row">
-      <span class="t-meta">${th('models.recommended_file', { quant: quantLabel(f.quant) })}${c.files.length > 1 ? t('models.other', { files: c.files.length }) : ''}</span>
+      <span class="t-meta">${c.selected_file ? esc(f.name) : th('models.recommended_file', { quant: quantLabel(f.quant) })}${c.files.length > 1 ? t('models.other', { files: c.files.length }) : ''}</span>
       <span class="chips"><button class="btn btn-outline sm" data-action="model-detail" data-repo="${esc(c.repo)}">${ico('info', true)}${t('models.details_and_files')}</button>
       <button class="btn btn-primary sm" data-action="model-use" data-repo="${esc(c.repo)}" ${v.level === 'unsupported' ? 'aria-disabled="true"' : ''}>${ico(cur ? 'check' : 'start', true)}${cur ? t('models.selected') : t('models.use_this')}</button></span>
     </div>
