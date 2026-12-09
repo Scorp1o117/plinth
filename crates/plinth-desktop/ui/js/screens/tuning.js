@@ -78,7 +78,7 @@ const locked = () => S.instance.state !== 'stopped';
 // the workspace, a model loaded from another device and auto-load all use it.
 const P = { editing: '', err: '', errAt: '', name: '', preset: 'balanced', busy: false };
 
-const curId = () => (S.current ? idOf(S.current.repo, S.current.file) : null);
+const curId = () => (S.current ? idOf(S.current.repo, S.current.file, S.current.revision) : null);
 const profilesOf = () => H.meta.get(curId())?.profiles || [];
 const defaultOf = () => H.meta.get(curId())?.default_profile || '';
 const fail = (where, msg) => { P.err = msg; P.errAt = where; };
@@ -276,7 +276,7 @@ export const actions = {
   async 'prof-launch'(b) {
     const name = b.dataset.name, p = profilesOf().find((x) => x.name === name);
     if (!p) return;
-    try { await api.start(S.current.repo, S.current.file, p.engine, null, name); go('workspace'); } catch (e) { fail(name, e.message); bad(b); render(); }
+    try { await api.start(S.current.repo, S.current.file, p.engine, null, name, S.current.revision); go('workspace'); } catch (e) { fail(name, e.message); bad(b); render(); }
   },
   async 'prof-default'(b) {
     try { await setDefaultProfile(curId(), b.dataset.on ? b.dataset.name : null); P.err = ''; P.errAt = ''; toast(b.dataset.on ? t('tuning.is_now_the_default_profile', { name: b.dataset.name }) : t('tuning.there_is_no_default_profile'), 'success'); }
@@ -321,7 +321,7 @@ export const actions = {
   async 'tune-start'(b) {
     if (!extraOk(b)) return;
     await save();
-    try { await api.start(S.current.repo, S.current.file, S.current.engine, T.vals); go('workspace'); } catch (e) { bad(b, e.message); }
+    try { await api.start(S.current.repo, S.current.file, S.current.engine, T.vals, null, S.current.revision); go('workspace'); } catch (e) { bad(b, e.message); }
   },
 };
 
