@@ -434,13 +434,31 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
         ggufs[0]["name"].as_str().unwrap_or("").to_string()
     };
     let mut verdict = json!({ "level": level, "reason": reason, "vram_gb": size_gb.min(vram), "ram_gb": (size_gb - vram).max(0.0), "disk_gb": size_gb, "ctx": 4096, "engine": engine, "engine_note": Coded::new(Code::LocalEngineNote), "verified": false, "estimate": true, "gpu_layers": Value::Null, "total_layers": 0, "cpu_moe": false });
+    // A `.basalt` pack is Basalt's own file, but "verified" is a claim about the bytes: it is made only when the pack's digest is a
+    // pack Plinth published ([`plinth_engines::basalt::native_pack::is_verified`]). Any other pack is carded as unverified — the
+    // plan carries the `basalt_pack_unverified` warning and Basalt decides at load — never hidden and never refused.
+    let unverified_basalt = engine == "basalt" && first.to_ascii_lowercase().ends_with(".basalt") && {
+        match find_model_path(&root, repo, &first) {
+            Some(path) => {
+                let root = root.clone();
+                tokio::task::spawn_blocking(move || {
+                    let lib = plinth_engines::Library::new(&root);
+                    super::qeng::model_files(&path).map(|m| !plinth_engines::basalt::native_pack::is_verified(&lib, &m)).unwrap_or(true)
+                })
+                .await
+                .unwrap_or(true)
+            }
+            None => true,
+        }
+    };
     if native {
-        // A native pack is the engine's own format, so the combination is a verified one and the engine is the pack's own, not
-        // a conversion route. The numbers stay the size's: only the engine's plan measures a run.
-        verdict["level_label"] = json!("verified");
+        // A native pack is the engine's own format, so the engine is the pack's own, not a conversion route. The numbers stay the
+        // size's: only the engine's plan measures a run. A Basalt pack whose bytes Plinth did not publish is unverified: it keeps
+        // that reason and loses the "verified" label, which is about the digest and not about the format.
+        verdict["level_label"] = json!(if unverified_basalt { "unverified" } else { "verified" });
         verdict["reason"] = json!(Coded::new(Code::LocalVerdictNative).with("engine", label));
-        verdict["engine_note"] = json!(Coded::new(Code::LocalEngineVerified));
-        verdict["verified"] = json!(true);
+        verdict["engine_note"] = json!(Coded::new(if unverified_basalt { Code::LocalEngineNote } else { Code::LocalEngineVerified }));
+        verdict["verified"] = json!(!unverified_basalt);
     }
     let name = repo.rsplit('/').next().unwrap_or(repo).to_string();
     // The multimodal state (issue #73): a native pack answers from its extension and never warns about a
@@ -453,7 +471,7 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     let task = if multimodal["understands_images"] == json!(true) { "text_vision" } else { "text" };
     Ok(json!({
         "repo": repo, "name": name, "author": "", "params_b": 0.0, "arch": "", "task": task, "multimodal": multimodal,
-        "summary": Coded::new(Code::LocalSummary), "downloads": 0, "likes": 0, "verified": native,
+        "summary": Coded::new(Code::LocalSummary), "downloads": 0, "likes": 0, "verified": native && !unverified_basalt,
         "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": [{ "name": first, "quant": plinth_runtime::library::guess_quant(&name, &[PathBuf::from(&first)]).unwrap_or_default(), "size_gb": size_gb, "split": if native { 1 } else { ggufs.len() }, "recommended": true, "verdict": verdict.clone(), "variant_id": "" }],
         "recommended": 0, "verdict": verdict, "moe": false, "offline": false, "local": true,
@@ -657,7 +675,11 @@ mod tests {
         assert_eq!(card["engine_default"], "basalt", "the one engine that reads a .basalt pack: {card}");
         assert_eq!(card["engines"], json!(["basalt"]), "{card}");
         assert_eq!(card["verdict"]["engine"], "basalt", "{card}");
-        assert_eq!(card["verdict"]["verified"], true, "a native pack is the engine's own format: {card}");
+        // the pack is Basalt's own format, but these bytes are not one Plinth published: the card says verified only about the
+        // digest, so an unrecognised pack is carded as unverified (the plan warns and Basalt decides at load)
+        assert_eq!(card["verdict"]["verified"], false, "an unpublished pack is not a verified one: {card}");
+        assert_eq!(card["verdict"]["level_label"], "unverified", "{card}");
+        assert_eq!(card["verified"], false, "{card}");
         assert_eq!(card["verdict"]["reason"]["code"], "local_verdict_native", "{card}");
         // the file the card names is the one prepare resolves, so the pack is what Basalt is planned and started with
         let file = card["files"][0]["name"].as_str().unwrap();

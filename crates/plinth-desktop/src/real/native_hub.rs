@@ -13,7 +13,7 @@ use plinth_core::{
     manifest::{ManifestFile, Role, Variant, VariantTag, MANIFEST_SCHEMA},
     msg::{Code, Coded},
 };
-use plinth_engines::{basalt::native_pack, qwen4, EngineId, HardwareFacts, SupportLevel};
+use plinth_engines::{qwen4, EngineId, HardwareFacts, SupportLevel};
 use plinth_hub::{probe::{is_commit, ProbeReport}, repo::RepoFile};
 use plinth_runtime::{digests, download::DownloadOutcome, library::{native_hub_manifest, MANIFEST_FILE}, Error, Library};
 use serde_json::{json, Value};
@@ -67,8 +67,12 @@ pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Resu
     }
     let mut files = vec![file];
     if id == EngineId::Basalt {
-        if !native_pack::matches_model(file.name(), file.size, file.sha256.as_deref()) {
-            return Err(refuse(format!("This pack has SHA-256 {}. The current Basalt adapter accepts {} ({} bytes, SHA-256 {}).", file.sha256.as_deref().unwrap_or_default(), native_pack::FILE, native_pack::SIZE_BYTES, native_pack::SHA256)));
+        // Any `.basalt` pack is Basalt's file: Plinth does not decide whether its bytes are the published ones, and a pack it
+        // did not publish is imported as it is and shown as unverified (the engine decides at load). Only the Hub's own
+        // metadata is required — a resolved commit, a size and a SHA-256 — so the download's integrity check has something
+        // to check the bytes against.
+        if !file.name().to_ascii_lowercase().ends_with(".basalt") {
+            return Err(refuse(format!("{} is not a .basalt pack.", file.path)));
         }
     } else {
         let name = file.name().to_ascii_lowercase();

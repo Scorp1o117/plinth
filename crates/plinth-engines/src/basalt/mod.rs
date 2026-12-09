@@ -351,7 +351,9 @@ pub fn pinned_layer_groups_problem(version: &str) -> Option<LayerGroups> {
     layer_groups_problem(version, &pinned_facts())
 }
 
-/// The plain sentence for a file the build cannot take (also the English text of the coded message).
+/// The plain sentence for a file the build probably cannot take. It is a warning, never a refusal: the file is
+/// converted anyway and the engine decides at start (its own error, if any, is shown by the host).
+/// [`layer_groups_refusal`] keeps the coded form for callers that still need one; nothing in the run path raises it.
 pub fn layer_groups_sentence(version: &str, g: LayerGroups) -> String {
     format!(
         "This model file has {} layers. Basalt {} needs a number of layers that is a multiple of {}, so it cannot run this file, and converting the file again would not change that. Use Basalt 0.6.2 or the official Basalt pack of this model.",
@@ -361,7 +363,9 @@ pub fn layer_groups_sentence(version: &str, g: LayerGroups) -> String {
     )
 }
 
-/// The refusal before any conversion: coded, with the same sentence for the command line.
+/// The coded form of [`layer_groups_sentence`], kept for the message catalog and older callers. The adapter no
+/// longer raises it: a layer count that is not whole groups is warned about and converted anyway, and Basalt's own
+/// error at load is the refusal the user sees.
 pub fn layer_groups_refusal(version: &str, g: LayerGroups) -> Error {
     let mut params = serde_json::Map::new();
     params.insert("version".into(), version.trim_start_matches('v').into());
@@ -1284,20 +1288,20 @@ impl EngineAdapter for BasaltAdapter {
 
     fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
         let base = self.probe_support(hw);
-        // The published native pack is the model Basalt was verified with: it is offered as its own model, with no file-set warning.
-        if native_pack::is_model(&self.library, model) {
-            return base;
-        }
-        if model.shards.len() == 1 && model.first().extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
-            return Support {
-                level: SupportLevel::Unsupported,
-                reasons: vec![format!(
-                    "Basalt reads the published {} as it is; {} is another .basalt file, and Plinth has no conversion for it.",
-                    native_pack::MODEL_NAME,
-                    model.first().display()
-                )],
-                warnings: Vec::new(),
-            };
+        // A `.basalt` pack is Basalt's file: any of them is offered. The published pack is verified and gets no
+        // warning; any other — an upstream or third-party pack whose bytes Plinth cannot confirm — is offered as
+        // unverified, named by its file, size and recorded digest when there is one. Whether Basalt can load it is
+        // Basalt's answer at start, never a Plinth pre-check on its digest.
+        if native_pack::is_basalt_pack(model) {
+            if native_pack::is_verified(&self.library, model) {
+                return base;
+            }
+            let file = model.first();
+            let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(model.total_bytes);
+            let sha = model_digest::known(&self.library, file);
+            let mut s = base;
+            s.warnings.push(native_pack::unverified_sentence(file, size, sha.as_deref()));
+            return s;
         }
         match qwen4::require_gguf("Basalt", model) {
             Ok(()) => {
@@ -1447,27 +1451,33 @@ impl EngineAdapter for BasaltAdapter {
         // Basalt is started with a generated config file, not an argument line, so it takes no extra arguments: refuse
         // them whole here, so a saved profile (or a CLI flag) says why instead of the arguments being dropped silently
         check_extra_args_for(EngineId::Basalt, false, &opts.extra_args).map_err(Error::Unsupported)?;
-        // The native NVFP4 pack is a model of its own: only the model whose only file is that published `.basalt` pack is planned as
-        // it is. A GGUF, whatever its name or architecture, is never replaced by it, and a `.basalt` that is not the published one is
-        // refused instead of converted (Basalt reads packs, not GGUF files, and Plinth has no conversion for an arbitrary pack).
-        if native_pack::is_model(&self.library, model) {
+        // A `.basalt` pack is a model of its own and is planned as it is: the published pack (verified), or any
+        // other pack the user already has (unverified — named by its file, size and digest, and Basalt decides at
+        // load). A GGUF, whatever its name or architecture, is never replaced by it; it converts below.
+        if native_pack::is_basalt_pack(model) {
             let pack = model.first().to_path_buf();
             let build = self.pick_build(opts)?;
+            let verified = native_pack::is_verified(&self.library, model);
             let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
             let steps = vec![
-                format!(
-                    "Run {} as it is (the published SHA-256 is checked; no conversion, and no GGUF file is read).",
-                    native_pack::MODEL_NAME
-                ),
+                if verified {
+                    format!("Run {} as it is (the published SHA-256 is checked; no conversion, and no GGUF file is read).", native_pack::MODEL_NAME)
+                } else {
+                    format!("Run {} as it is (no conversion, and no GGUF file is read). Plinth has not verified these bytes; Basalt decides at load.", pack.display())
+                },
                 format!("Start Basalt {} with a generated basalt_config.json.", build.build.version),
             ];
-            // the published pack is used as it is: Plinth does not convert it, so it cannot put a tower in it, and Plinth says nothing
+            if !verified {
+                let size = std::fs::metadata(&pack).map(|m| m.len()).unwrap_or(model.total_bytes);
+                let sha = model_digest::known(&self.library, &pack);
+                warnings.push(native_pack::unverified_sentence(&pack, size, sha.as_deref()));
+            }
+            // A pack is used as it is: Plinth does not convert it, so it cannot put a tower in it, and Plinth says nothing
             // about its `vision` key (the engine's own default, `off`, applies)
             let mut plan_options = opts.clone();
             if vision_on(opts) {
                 warnings.push(format!(
-                    "The published pack is used as it is: Plinth does not convert it, so the vision projector you chose is not used for it ({} has whatever pictures its publisher converted in).",
-                    native_pack::MODEL_NAME
+                    "This pack is used as it is: Plinth does not convert it, so the vision projector you chose is not used for it (the pack has whatever pictures its publisher converted in)."
                 ));
             }
             plan_options.mmproj = Some(MmprojChoice::Off);
@@ -1485,28 +1495,7 @@ impl EngineAdapter for BasaltAdapter {
                 native_pack: Some(pack),
             });
         }
-        if model.shards.len() == 1 && model.first().extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
-            // Name the file's own name, size and recorded digest (when there is one) next to the published values, so
-            // the user can see which of the three differs. Only the digest record is read; the 34 GB pack is never
-            // hashed just to build this error.
-            let file = model.first();
-            let actual_name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let actual_size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
-            let actual_sha = model_digest::known(&self.library, file);
-            let actual_sha_text = actual_sha.as_deref().unwrap_or("<no digest record; the file was not read>");
-            return Err(Error::Unsupported(format!(
-                "Basalt only reads packs it can identify. {} is a .basalt file that is not the published {}: it is named \"{actual_name}\" ({} bytes, SHA-256 {actual_sha_text}), not \"{}\" ({} bytes, published SHA-256 {} or the previous published SHA-256 {}), and Plinth has no conversion for it. Use a GGUF file, or choose {} from the library.",
-                file.display(),
-                native_pack::MODEL_NAME,
-                actual_size,
-                native_pack::FILE,
-                native_pack::SIZE_BYTES,
-                native_pack::SHA256,
-                native_pack::PREVIOUS_SHA256,
-                native_pack::MODEL_NAME
-            )));
-        }
-        qwen4::require_gguf("Basalt", model).map_err(|why| Error::Unsupported(why))?;
+        qwen4::require_gguf("Basalt", model).map_err(Error::Unsupported)?;
         // the one projector pairing of this plan (the same the build is picked with): the sentence below, the pack's identity and
         // the conversion are all built from it, and it is pinned in the plan's options so that a second resolution cannot pick
         // another file
@@ -1634,19 +1623,11 @@ impl EngineAdapter for BasaltAdapter {
     fn prepare(&self, plan: &PrepPlan, sink: &dyn Progress) -> Result<Prepared> {
         // the files must be the ones the plan was approved for, before any derived folder is looked up or reused
         qwen4::check_approved_inputs(&self.library, plan)?;
-        // The plan chose the native pack: it must still be a known published file (the current pack or the previous
-        // published one). It is read once here when its digest record was lost (or the file was replaced, which makes
-        // the record not fit), and another file is refused instead of converted.
+        // The plan chose the native pack: it is read once here when its digest record was lost (or the file was
+        // replaced, which makes the record not fit), so the plan the user approved names these exact bytes. Any
+        // `.basalt` file is then used as it is — published (verified) or not; Basalt decides at load.
         if let Some(pack) = &plan.native_pack {
             let sha = model_digest::ensure(&self.library, "basalt native pack", pack, sink)?;
-            if !native_pack::is_known_sha256(&sha) {
-                return Err(Error::Unsupported(format!(
-                    "The native Basalt pack {} is not a known published file (its SHA-256 is {sha}, not the published {} or the previous published {}); it will not be used. Get the pack again. Nothing was converted.",
-                    pack.display(),
-                    native_pack::SHA256,
-                    native_pack::PREVIOUS_SHA256
-                )));
-            }
             return native_prepared(plan, pack, &sha);
         }
         let projector = checked_projector(plan)?;
@@ -1662,18 +1643,18 @@ impl EngineAdapter for BasaltAdapter {
     fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
         // the files must be the ones the plan was approved for, before any derived folder is looked up or read
         qwen4::check_approved_inputs(&self.library, plan)?;
-        // the plan chose the native pack: only the record (written when it was got, or by `prepare`) is read here
+        // the plan chose the native pack: only the record (written by `prepare`, or when the file was read for the
+        // plan) is read here. Whatever its digest — known or not — the pack is used as it is; a missing record is
+        // the one thing that refuses, because nothing names which bytes were approved.
         if let Some(pack) = &plan.native_pack {
             let sha = model_digest::known(&self.library, pack);
-            if !sha.as_deref().is_some_and(native_pack::is_known_sha256) {
-                return Err(Error::Unsupported(format!(
-                    "The native Basalt pack {} is not checked (a known published SHA-256, {} or the previous published {}, is not on record for it). Get the pack again before a start can use it. Nothing was converted.",
-                    pack.display(),
-                    native_pack::SHA256,
-                    native_pack::PREVIOUS_SHA256
-                )));
-            }
-            return native_prepared(plan, pack, sha.as_deref().unwrap());
+            let sha = sha.ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "The native Basalt pack {} has no SHA-256 on record, so Plinth does not know which bytes this start would run. Prepare it once (`plinth engine prepare`) to read it, then start it. Nothing was converted.",
+                    pack.display()
+                ))
+            })?;
+            return native_prepared(plan, pack, &sha);
         }
         let (dir, st) = self.pack_status_for(&plan.build, &plan.model, checked_projector(plan)?.as_deref())?;
         let fingerprint = match st {
@@ -2457,10 +2438,11 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         std::fs::write(&entry, b"another file, not the pack").unwrap();
         let e = ad.prepare(&np, &crate::adapter::NoProgress).unwrap_err();
         assert_eq!(e.coded().code, Code::PlanInputChanged, "{e}");
-        // the model file is no longer the published one, so it is not planned as it
+        // the replaced file is another`.basalt` pack now: it is planned as an unverified pack, not refused
         let native_now = native_pack::model_files(&entry).unwrap();
-        let e = ad.plan(&native_now, &LaunchOptions::default()).unwrap_err();
-        assert!(e.to_string().contains("not the published"), "{e}");
+        let replanned = ad.plan(&native_now, &LaunchOptions::default()).unwrap();
+        assert_eq!(replanned.native_pack.as_deref(), Some(entry.as_path()));
+        assert!(replanned.warnings.iter().any(|w| w.contains("Unverified third-party pack")), "{:?}", replanned.warnings);
         // 5. and the GGUF is still its own conversion after all of that
         let again = ad.plan(&m, &LaunchOptions::default()).unwrap();
         assert!(again.native_pack.is_none(), "the pack never takes the selected file's place");

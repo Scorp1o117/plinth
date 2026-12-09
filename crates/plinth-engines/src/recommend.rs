@@ -22,10 +22,11 @@
 //! reason instead of dropping them.
 //!
 //! An entry is kept only while the engine can run the model on this PC: the engine's own [`probe_model`] answer (what its
-//! Windows package needs — a card class, a driver, the file format) and the model family its kernels were built for
-//! ([`crate::families::reads`]). A model outside an engine's verified set is a *warning* (the entry stays, with the warning in
-//! [`EngineChoice::support`]); a model an engine has no route for at all is left out. The caller's explicit choice always wins:
-//! this order decides the default and how the choices are listed, never a choice already made.
+//! Windows package needs — a card class, a driver, the file format). A model outside an engine's verified set — including one
+//! of a family the engine's own documentation does not list — is a *warning* (the entry stays, with the warning in
+//! [`EngineChoice::support`]); a file format no other engine reads (a `.basalt` pack off Blackwell, a `.strata` pack) is left
+//! out by the adapter's own answer, never by Plinth's family table, which only decides the seat's reason. The caller's
+//! explicit choice always wins: this order decides the default and how the choices are listed, never a choice already made.
 //!
 //! [`probe_model`]: crate::adapter::EngineAdapter::probe_model
 
@@ -53,6 +54,13 @@ impl ModelShape {
             native_pack: model.shards.first().is_some_and(|p| qwen4::is_strata_native(p)),
             basalt_pack: model.shards.first().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt"))),
         }
+    }
+
+    /// Whether the engine documents this family ([`crate::families::reads`]): it decides only the seat's reason
+    /// ([`Code::EngineChoiceUnlisted`]) now, never whether the engine is offered. Kept so the seat table can still
+    /// say plainly that the engine does not list the family while the user is free to try it.
+    pub fn listed(&self, engine: EngineId) -> bool {
+        crate::families::reads(engine, self.architecture.as_deref().unwrap_or(""))
     }
 
     /// A GGUF of the one family Strata, PolyStrata and Basalt were built for (`qwen4exp`).
@@ -115,21 +123,36 @@ pub fn is_rtx50(hw: &HardwareFacts) -> bool {
 ///
 /// `support` is each engine's [`probe_model`](crate::adapter::EngineAdapter::probe_model) answer for this model and this
 /// PC. An engine whose answer is [`SupportLevel::Unsupported`] is not in the list; an engine that would only warn stays,
-/// with the warning.
+/// with the warning. The family table ([`ModelShape::listed`]) no longer removes an engine: a seat an engine does not list
+/// the family for stays with [`Code::EngineChoiceUnlisted`] as its reason, so the choice is the user's and the engine's. What
+/// the table still decides is the recommendation: a GGUF of a family no in-place specialist documents puts llama.cpp first,
+/// because it reads that file without a conversion.
 pub fn engine_order(hw: &HardwareFacts, shape: &ModelShape, support: &dyn Fn(EngineId) -> Support) -> Vec<EngineChoice> {
     let mut order: Vec<_> = seats(hw, shape)
         .into_iter()
         .filter(|s| reads(s.engine, shape))
+        .map(|s| {
+            let reason = if shape.listed(s.engine) || s.engine == EngineId::LlamaCpp || shape.native_pack || shape.basalt_pack {
+                s.reason
+            } else {
+                Coded::new(Code::EngineChoiceUnlisted).with("engine", s.engine.label().to_string())
+            };
+            Seat { reason, ..s }
+        })
         .filter_map(|s| {
             let answer = support(s.engine);
             (answer.level != SupportLevel::Unsupported).then(|| EngineChoice { engine: s.engine, tier: s.tier, reason: s.reason, level: answer.level, support: answer })
         })
         .collect();
-    // When neither direct specialist handles this GGUF, prefer reading it directly in llama.cpp over the Basalt
-    // conversion. A native Basalt pack is the route for which Basalt leads.
-    if !shape.basalt_pack && order.first().is_some_and(|c| c.engine == EngineId::Basalt) {
+    // When no specialist that reads a GGUF in place documents this family, prefer reading it directly in llama.cpp over a
+    // conversion (Basalt and Strata both convert a GGUF; PolyStrata does not). A native pack is the route for which its own
+    // engine leads, and a specialist that does document the family keeps its seat ahead of llama.cpp: this prefers, it never
+    // hides an engine.
+    let direct_specialist = shape.listed(EngineId::Strata) || shape.listed(EngineId::Polystrata);
+    if !shape.native_pack && !shape.basalt_pack && !direct_specialist {
         if let Some(llama) = order.iter().position(|c| c.engine == EngineId::LlamaCpp) {
-            order.swap(0, llama);
+            let l = order.remove(llama);
+            order.insert(0, l);
         }
     }
     order
@@ -193,9 +216,10 @@ pub fn first_ready<'a>(order: &'a [EngineChoice], ready: impl Fn(EngineId) -> bo
 
 /// The seats of the rule on this PC, best first, llama.cpp last, each with the reason it is there.
 ///
-/// The order is a function of the card class ([`HwClass`]), never of the model: which engine can read the file is
-/// [`reads`]'s question. Some GGUF families list only Basalt among the specialists. The final order prefers llama.cpp
-/// for those families because it can read GGUF without conversion.
+/// The order is a function of the card class ([`HwClass`]), never of the model: which file formats an engine can be
+/// given at all is [`reads`]'s question, and which families its package documents only changes the seat's reason
+/// ([`Code::EngineChoiceUnlisted`]). The final order prefers llama.cpp for a GGUF no specialist lists, because it can
+/// read GGUF without conversion — it prefers, it never hides the specialists.
 ///
 /// Two rules shape the list:
 ///
@@ -296,22 +320,21 @@ struct Seat {
     reason: Coded,
 }
 
-/// Whether the engine has a route for this model at all: the file format it reads, and a model family its Windows
-/// package documents ([`crate::families`], the whole answer, not a chain of `if`s here).
-///
-/// This is support the engine really has, not the file set it was verified on: another quantization of the same
-/// architecture stays in the list as a warning.
+/// Whether the engine has a file-format route for this model at all: the formats are structural (llama.cpp cannot be
+/// given a native pack; the GGUF engines cannot be given a pack of another engine's), never a family question. Which
+/// families an engine's package documents is [`ModelShape::listed`]'s answer, used only for the seat's reason. The
+/// seat table itself still decides which engines have kernels for the card: there is no Basalt seat off Blackwell, and
+/// none for any specialist on a processor-only PC — those removals are the binaries', not a family whitelist.
 fn reads(engine: EngineId, shape: &ModelShape) -> bool {
-    let arch = shape.architecture.as_deref().unwrap_or("");
     match engine {
         // The general GGUF engine; it cannot read either native pack.
         EngineId::LlamaCpp => !shape.native_pack && !shape.basalt_pack,
-        // Strata reads its own `.strata` pack and the families its engine packages were built for.
-        EngineId::Strata => shape.native_pack || (!shape.basalt_pack && crate::families::reads(engine, arch)),
-        // PolyStrata reads the GGUF files in place; it has no pack route in Plinth.
-        EngineId::Polystrata => !shape.native_pack && !shape.basalt_pack && crate::families::reads(engine, arch),
-        // Basalt reads its own `.basalt` pack, and a GGUF of a family its build was compiled for (convert once).
-        EngineId::Basalt => shape.basalt_pack || (!shape.native_pack && crate::families::reads(engine, arch)),
+        // Strata reads its own `.strata` pack and any GGUF (its tools convert, the engine labels the result).
+        EngineId::Strata => shape.native_pack || !shape.basalt_pack,
+        // PolyStrata reads GGUF files; it has no pack route in Plinth.
+        EngineId::Polystrata => !shape.native_pack && !shape.basalt_pack,
+        // Basalt reads its own `.basalt` pack, and converts any GGUF it is given once.
+        EngineId::Basalt => shape.basalt_pack || !shape.native_pack,
     }
 }
 
@@ -374,8 +397,10 @@ mod tests {
         ModelShape { architecture: Some("qwen4exp".into()), native_pack: false, basalt_pack: true }
     }
 
-    /// Every adapter says it can run the model: the order then shows exactly the seats and the family table, which is what
-    /// these tests are about. The adapters' own refusals are tested with them (`qwen4`, `strata`, `polystrata`, `basalt`).
+    /// Every adapter says it can run the model: the order then shows exactly the seats, which is what these tests are
+    /// about. The adapters' own refusals are tested with them (`qwen4`, `strata`, `polystrata`, `basalt`). A GGUF of
+    /// any architecture keeps every seat on this card — the family table only changes the seat's reason
+    /// ([`Code::EngineChoiceUnlisted`]), never whether the engine is offered.
     fn all_work(_: EngineId) -> Support {
         Support { level: SupportLevel::Works, reasons: vec!["can run".into()], warnings: Vec::new() }
     }
@@ -397,19 +422,19 @@ mod tests {
             ("blackwell + qwen4", rtx5070ti, || gguf("qwen4exp"), &["polystrata", "strata", "basalt", "llama_cpp"]),
             ("blackwell + qwen3.8-flash-next (same arch)", rtx5070ti, || gguf("qwen4exp"), &["polystrata", "strata", "basalt", "llama_cpp"]),
             ("blackwell + qwen3.6", rtx5070ti, || gguf("qwen35moe"), &["polystrata", "strata", "basalt", "llama_cpp"]),
-            ("blackwell + gemma4", rtx5070ti, || gguf("gemma4"), &["polystrata", "basalt", "llama_cpp"]),
-            ("blackwell + glm5 (Basalt is the only specialist)", rtx5070ti, || gguf("glm5-next"), &["llama_cpp", "basalt"]),
-            ("blackwell + deepseek41", rtx5070ti, || gguf("deepseek41"), &["llama_cpp", "basalt"]),
-            ("blackwell + qwen3.8-27b", rtx5070ti, || gguf("qwen35"), &["llama_cpp", "basalt"]),
-            ("blackwell + lfm2.5", rtx5070ti, || gguf("lfm2moe"), &["polystrata", "llama_cpp"]),
-            ("blackwell + a plain llama GGUF", rtx5070ti, || gguf("llama"), &["llama_cpp"]),
+            ("blackwell + gemma4 (Strata does not list it, and is still offered)", rtx5070ti, || gguf("gemma4"), &["polystrata", "strata", "basalt", "llama_cpp"]),
+            ("blackwell + glm5 (only Basalt lists it, and all are still offered)", rtx5070ti, || gguf("glm5-next"), &["llama_cpp", "polystrata", "strata", "basalt"]),
+            ("blackwell + deepseek41", rtx5070ti, || gguf("deepseek41"), &["llama_cpp", "polystrata", "strata", "basalt"]),
+            ("blackwell + qwen3.8-27b", rtx5070ti, || gguf("qwen35"), &["llama_cpp", "polystrata", "strata", "basalt"]),
+            ("blackwell + lfm2.5 (Basalt does not list it, and is still offered)", rtx5070ti, || gguf("lfm2moe"), &["polystrata", "strata", "basalt", "llama_cpp"]),
+            ("blackwell + a plain llama GGUF (no specialist lists it, and all are still offered)", rtx5070ti, || gguf("llama"), &["llama_cpp", "polystrata", "strata", "basalt"]),
             ("blackwell + a native Basalt pack", rtx5070ti, basalt_pack, &["basalt"]),
             ("blackwell + a native Strata pack", rtx5070ti, strata_pack, &["strata"]),
             // --- NVIDIA Ada and Ampere: no Basalt, PolyStrata first ---
             ("ada + qwen4", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), || gguf("qwen4exp"), &["polystrata", "strata", "llama_cpp"]),
             ("ampere + qwen4", || nv("NVIDIA GeForce RTX 3080", Some((8, 6))), || gguf("qwen4exp"), &["polystrata", "strata", "llama_cpp"]),
-            ("ampere + gemma4", || nv("NVIDIA GeForce RTX 3080", Some((8, 6))), || gguf("gemma4"), &["polystrata", "llama_cpp"]),
-            ("ada + glm5", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), || gguf("glm5-next"), &["llama_cpp"]),
+            ("ampere + gemma4", || nv("NVIDIA GeForce RTX 3080", Some((8, 6))), || gguf("gemma4"), &["polystrata", "strata", "llama_cpp"]),
+            ("ada + glm5 (no specialist that reads a GGUF in place documents it, so llama.cpp leads; every seat is still listed)", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), || gguf("glm5-next"), &["llama_cpp", "polystrata", "strata"]),
             ("ada + a native Basalt pack (only Basalt reads it)", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), basalt_pack, &["basalt"]),
             // --- Turing: Strata is the documented one ---
             ("turing + qwen4", || nv("NVIDIA GeForce RTX 2080 Ti", Some((7, 5))), || gguf("qwen4exp"), &["strata", "polystrata", "llama_cpp"]),
@@ -425,7 +450,7 @@ mod tests {
             ("rdna1 + qwen4 (PolyStrata only)", || amd("AMD Radeon RX 5700 XT"), || gguf("qwen4exp"), &["polystrata", "llama_cpp", "strata"]),
             ("strix halo + qwen3.6", || amd("AMD Radeon 8060S Graphics"), || gguf("qwen35moe"), &["strata", "polystrata", "llama_cpp"]),
             ("an AMD card whose family is unknown", || amd("AMD Radeon Pro V520"), || gguf("qwen4exp"), &["llama_cpp", "strata", "polystrata"]),
-            ("amd + glm5 (Basalt only, and Basalt needs Blackwell)", || amd("AMD Radeon RX 9070 XT"), || gguf("glm5-next"), &["llama_cpp"]),
+            ("amd + glm5 (Basalt needs Blackwell and has no seat here; llama.cpp leads and the listed specialists stay)", || amd("AMD Radeon RX 9070 XT"), || gguf("glm5-next"), &["llama_cpp", "strata", "polystrata"]),
             // --- Intel and the processor alone ---
             ("intel G31 + qwen4", || intel("Intel Arc Pro B70 Graphics"), || gguf("qwen4exp"), &["strata", "llama_cpp"]),
             ("intel B580 + qwen4", || intel("Intel Arc B580 Graphics"), || gguf("qwen4exp"), &["llama_cpp", "strata"]),
@@ -454,6 +479,10 @@ mod tests {
         // an Arc the SYCL package does not cover lists Strata with its reason instead of hiding it
         assert_eq!(codes(&intel("Intel Arc B580 Graphics"), &gguf("qwen4exp")), [Code::EngineChoiceFallback, Code::EngineChoiceNoPackage]);
         assert_eq!(codes(&nv("Tesla P40", Some((6, 1))), &gguf("qwen4exp")), [Code::EngineChoiceStrataCuda12, Code::EngineChoiceNoPackage, Code::EngineChoiceFallback]);
+        // a family the engine's package does not list keeps the seat, with the unlisted reason naming the engine
+        let unlisted = engine_order(&rtx5070ti(), &gguf("llama"), &all_work);
+        assert!(unlisted.iter().filter(|c| c.reason.code == Code::EngineChoiceUnlisted).count() >= 2, "{:?}", unlisted.iter().map(|c| c.reason.code).collect::<Vec<_>>());
+        assert_eq!(unlisted.iter().find(|c| c.engine == EngineId::Basalt).unwrap().reason.params.get("engine").and_then(|v| v.as_str()), Some("Basalt"));
         // the no-package row names the engine it is about
         let o = engine_order(&nv("Tesla P40", Some((6, 1))), &gguf("qwen4exp"), &all_work);
         assert_eq!(o[1].reason.params.get("engine").and_then(|v| v.as_str()), Some("PolyStrata"));

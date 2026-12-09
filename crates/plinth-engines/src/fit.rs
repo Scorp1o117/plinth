@@ -149,10 +149,11 @@ pub fn check_auto(
 
 fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOptions, preset: PresetId, hw: &HardwareFacts, auto: bool) -> FitReport {
     let engine = adapter.id();
-    // The native Basalt pack is a model of its own, and only Basalt reads it. A fit question that would send it to llama.cpp (the
-    // default when nothing was chosen) says what it needs instead of reading the pack as a GGUF.
+    // A `.basalt` pack is Basalt's own file, whatever its name, size or digest: no other engine can be given it, so a fit
+    // question that would send it to llama.cpp (the default when nothing was chosen) says which engine reads it instead of
+    // reading the pack as a GGUF. Nothing about the pack's identity is decided here.
     if is_basalt_pack(model) && engine != EngineId::Basalt {
-        return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, "This is SC117's native Basalt pack, a model of its own; it needs Basalt on an RTX 50 with a Basalt build, not a GGUF engine. Nothing is started.");
+        return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, "This is a native Basalt pack: only Basalt reads a .basalt file, so no GGUF engine can be given it. Start it with Basalt. Nothing is started.");
     }
     let plan = match adapter.plan_for_hardware(model, opts, hw) {
         Ok(p) => p,
@@ -161,7 +162,7 @@ fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOpti
     if is_basalt_pack(model) {
         let support = adapter.probe_model(model, hw);
         if support.level == SupportLevel::Unsupported {
-            return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, format!("This native Basalt pack needs Basalt on an RTX 50 with a Basalt build: {}", support.reasons.join(" "))).with("detail", support.reasons.join(" "));
+            return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, format!("This Basalt pack can only run where Basalt can: {}", support.reasons.join(" "))).with("detail", support.reasons.join(" "));
         }
     }
     let derived_not_ready = plan.derived.as_ref().is_some_and(|d| d.state != "ready");
@@ -1327,12 +1328,16 @@ mod tests {
         let r = check(&llama, &m, &LaunchOptions::default(), PresetId::Balanced, &h);
         assert!(!r.fits);
         assert_eq!(r.engine, EngineId::Basalt);
-        assert!(r.message.contains("not a GGUF engine"), "{}", r.message);
-        // Basalt itself refuses a .basalt it cannot identify, and says why, not "not a GGUF"
+        assert!(r.message.contains("only Basalt reads a .basalt file"), "{}", r.message);
+        // Basalt itself takes the pack as it is: a pack whose bytes Plinth did not publish is planned (unverified, the
+        // engine decides at load). With no build installed the one thing that stops the plan is the missing build, and
+        // the answer says so rather than blaming the pack's identity.
         let basalt = crate::basalt::BasaltAdapter::new(crate::library::Library::new(dir.path()));
         let r = check(&basalt, &m, &LaunchOptions::default(), PresetId::Balanced, &h);
         assert!(!r.fits);
         assert_eq!(r.engine, EngineId::Basalt);
-        assert!(r.message.contains("not the published"), "{}", r.message);
+        assert_eq!(r.code.as_deref(), Some("engine_unavailable"), "{r:?}");
+        assert!(r.message.contains("Basalt build"), "{}", r.message);
+        assert!(!r.message.contains("not the published"), "{}", r.message);
     }
 }

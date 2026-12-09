@@ -5,6 +5,8 @@ use plinth_hub::{gguf::builder::{GgufBuilder, V}, repo::TreeEntry};
 use plinth_runtime::{progress::NullSink, DownloadRequest, Downloader, DownloaderConfig, HardwareProfile};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
 
+use plinth_engines::basalt::native_pack;
+
 use super::*;
 use crate::real::{hubmap, library};
 
@@ -153,7 +155,17 @@ async fn public_links_keep_basalt_strata_and_gguf_cards_and_select_the_exact_inl
     let wrong_digest: TreeEntry = serde_json::from_value(json!({"type":"file","path":native_pack::FILE,"size":native_pack::SIZE_BYTES,
         "lfs":{"oid":"0000000000000000000000000000000000000000000000000000000000000000","size":native_pack::SIZE_BYTES}})).unwrap();
     let (rep, _) = hubmap::probe_cached(&app, "test/basalt").await.unwrap();
-    assert!(candidate(&rep, &plinth_hub::repo::files_from_tree(vec![wrong_digest])[0]).is_err());
+    // a .basalt pack whose digest is not a published one is still Basalt's to run: it is imported as it is (the card and the
+    // plan call it unverified), and the Hub's own SHA-256 is what the download is checked against
+    let listed = plinth_hub::repo::files_from_tree(vec![wrong_digest]);
+    let unverified = candidate(&rep, &listed[0]).expect("an unpublished .basalt pack stays importable");
+    assert_eq!(unverified.engine, EngineId::Basalt);
+    assert_eq!(unverified.files.len(), 1, "a Basalt pack is the whole model");
+    // a file that is not a .basalt pack is not a Basalt model
+    let not_a_pack: TreeEntry = serde_json::from_value(json!({"type":"file","path":"sub/notes.txt","size":12,
+        "lfs":{"oid":"0000000000000000000000000000000000000000000000000000000000000001","size":12}})).unwrap();
+    let listed = plinth_hub::repo::files_from_tree(vec![not_a_pack]);
+    assert!(candidate(&rep, &listed[0]).is_err());
 }
 
 #[tokio::test]
