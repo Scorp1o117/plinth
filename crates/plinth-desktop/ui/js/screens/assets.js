@@ -144,7 +144,7 @@ export const actions = {
       const r = await api.removeModel(RM.plan.id, RM.source, RM.source ? RM.plan.sources : []);
       closeDlg($('#dlg-remove'));
       if ((r.cleared || []).includes('current_model')) S.current = null;
-      await import('../store.js').then((m) => m.refresh(['library', 'settings', 'current']));
+      await import('../store.js').then((m) => m.refresh(['library', 'settings']));
       const cleared = (r.cleared || []).map((k) => t(k === 'current_model' ? 'assets.ref_current_model' : 'assets.ref_tutorial_choice'));
       const name = r.plan.id;
       toast(r.recycled.length ? t('assets.removed_and_recycled', { name, files: r.recycled.length }) : t('assets.removed', { name }));

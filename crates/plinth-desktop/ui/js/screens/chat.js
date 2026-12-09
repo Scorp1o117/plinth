@@ -1,6 +1,6 @@
 // Chat: built-in chat test page. Streams from the running instance and shows speed and VRAM.
 import { $, esc, ico, bad, toast, go, gb, hint, errorBlock } from '../util.js';
-import { S, running } from '../store.js';
+import { S, running, applyChat } from '../store.js';
 import { api } from '../api.js';
 import { t, th, ta, lz, raw } from '../i18n.js';
 
@@ -25,17 +25,56 @@ export function statsHtml() {
     <span class="chip">${ico('terminal', true)}${th('chat.wrote_tokens', { tokens: raw(s?.tokens ?? 0) })}</span></div>`;
 }
 
+/** Stop the pending reply: tell the backend to drop the stream (it then stops generating). Also used by onboarding. */
+export function stopChat() {
+  const c = S.chat;
+  if (c.id) api.chatCancel(c.id).catch(() => {});
+  // No id yet (the command is still out): the request is already registered backend-side, and its first event
+  // arrives after the id is known — send()'s finally releases busy either way once the id lands, and the
+  // cancelled turn's done event finds c.id still set for it.
+}
+
+/** Clear the conversation: cancel the pending reply first (issue #83 — clearing used to leave it generating),
+ *  then replace the conversation. The fresh object drops any buffered early events with it. */
+export function clearChat() {
+  stopChat();
+  S.chat = { messages: [], busy: false, id: null, stats: null, early: [] };
+}
+
 export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats', input: '#chat-in', btn: '#chat-send' }) {
   const c = S.chat;
   if (!text.trim() || c.busy) return;
   if (!running()) return false;
   c.error = null;
+  c.stats = null;
+  c.id = null;
+  c.early = [];
   c.messages.push({ role: 'user', content: text, done: true, _new: true });
   c.messages.push({ role: 'assistant', content: '', thinking: '', done: false, _new: true });
   c.busy = true;
-  c.id = await api.chat(c.messages.filter((m) => m.content || m.role === 'user').map(({ role, content }) => ({ role, content })));
-  c.stats = null;
-  return true;
+  // The request goes out now and the id comes back over the same bridge the events arrive on (issue #83): an early
+  // error or first chunk can reach the listener before `await api.chat` resolves. The listener buffers those in
+  // c.early until the id is known (store.js), and anything buffered for another id is dropped below. If the
+  // command itself fails, the catch releases `busy` — without it the page stayed busy forever.
+  try {
+    const id = await api.chat(c.messages.filter((m) => m.content || m.role === 'user').map(({ role, content }) => ({ role, content })));
+    c.id = id;
+    // Replay what arrived early, in arrival order, and only what belongs to this request.
+    const early = (c.early || []).filter((p) => p.id === id);
+    c.early = [];
+    for (const p of early) applyChat(p);
+    return true;
+  } catch (e) {
+    // No id came back, so no event will ever finish this turn: say why here, and drop whatever was buffered.
+    c.error = e && e.code ? { code: e.code, params: e.params || {}, next: e.next || [] } : { what: e?.message || String(e), why: '' };
+    c.early = [];
+    return false;
+  } finally {
+    // A turn whose command never came back must not stay busy (the catch above set the error). A streaming turn
+    // keeps its flag until its done/error event. A conversation cleared mid-flight now lives in a fresh object
+    // that is not this one, so nothing here may touch it.
+    if (S.chat === c && c.id == null) c.busy = false;
+  }
 }
 
 export function render() {
@@ -83,8 +122,8 @@ export const actions = {
     if ((await send(text)) === false) { bad(b, t('chat.no_model_is_running_yet')); return; }
     render(); $('#chat-in').focus();
   },
-  'chat-stop'() { api.chatCancel(S.chat.id); },
-  'chat-clear'() { S.chat = { messages: [], busy: false, id: null, stats: null }; render(); },
+  'chat-stop'() { stopChat(); },
+  'chat-clear'() { clearChat(); render(); },
   async 'chat-suggest'(b) { if (await send(b.dataset.text)) render(); },
 };
 

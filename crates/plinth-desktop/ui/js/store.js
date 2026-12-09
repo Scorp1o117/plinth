@@ -8,7 +8,7 @@ export const S = {
   current: null,          // { repo, file, engine, revision? }
   run: null,              // active prepare: { task_id, plan, steps, error, mode, finished }
   planRead: null,         // a plan is reading a large model file: { file, part, parts, bytes_done, bytes_total, pct, message }
-  chat: { messages: [], busy: false, id: null, stats: null },
+  chat: { messages: [], busy: false, id: null, stats: null, early: [] },
   update: { state: 'idle' },   // the app's own update (settings screen, top bar chip)
   gh: null,                    // GitHub device sign-in: { state, user_code, verification_uri, ... }
   engineTask: null,            // an engine install started from the engine list: { engine, task_id, state, pct, message, error }
@@ -70,7 +70,13 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
     settings: async () => { S.settings = await api.settings(); S.current = S.settings.current_model || S.current; },
     hw: async () => { S.hw = await api.hardware(); },
   };
-  await Promise.all(parts.map((p) => jobs[p]()));
+  // A part with no job is a caller typo, not a failure (issue #83): warn and skip it, so the parts that do exist still
+  // refresh instead of the whole call throwing and the caller reporting a failure that never happened.
+  const known = parts.filter((p) => jobs[p]);
+  const unknown = parts.filter((p) => !jobs[p]);
+  if (unknown.length) console.warn(`refresh: no job for ${unknown.join(', ')} (skipped)`);
+  if (!known.length) return;
+  await Promise.all(known.map((p) => jobs[p]()));
   notify('refresh');
 }
 
@@ -133,6 +139,20 @@ export function newRun(task_id, plan, mode) {
   notify('run');
 }
 
+/** One chat event applied to the pending reply (see the listener in wire()): the error, the streamed thinking and
+ * answer text, the speed figures and the end mark. `done` (or an error) releases `busy`. */
+export function applyChat(p) {
+  const c = S.chat;
+  const last = c.messages[c.messages.length - 1];
+  if (!last) return;
+  if (p.error) { c.error = p.error; c.busy = false; notify('chat'); return; }
+  if (p.thinking) last.thinking = (last.thinking || '') + p.thinking;
+  if (p.delta) last.content += p.delta;
+  if (p.tok_s) c.stats = { tok_s: p.tok_s, vram_mb: p.vram_mb, tokens: p.tokens, elapsed_ms: p.elapsed_ms };
+  if (p.done) { c.busy = false; last.done = true; if (p.cancelled) last.cancelled = true; }
+  notify('chat');
+}
+
 export async function wire() {
   await listen('instance://state', (p) => { S.instance = p; api.gateway().then((g) => { S.gateway = g; notify('instance'); }); notify('instance'); });
   await listen('log://line', (p) => { S.logs.push(p); if (S.logs.length > 500) S.logs.shift(); notify('log'); });
@@ -179,15 +199,12 @@ export async function wire() {
   // A hidden window gets no samples; when it comes back, take the last 15 minutes again.
   document.addEventListener('visibilitychange', () => { S.mon.paused = document.hidden; if (!document.hidden) syncMonitor(); });
   await listen('chat://delta', (p) => {
+    // The command returns the request id over the same bridge the events arrive on (issue #83): an early error or
+    // first chunk can beat it. Buffer those (by id) until send() learns the id, then replay them in order; an event
+    // for no pending request — a finished or cleared conversation (issue #83) — is dropped.
     const c = S.chat;
-    if (c.id !== p.id) return;
-    const last = c.messages[c.messages.length - 1];
-    if (p.error) { c.error = p.error; c.busy = false; notify('chat'); return; }
-    if (p.thinking) last.thinking = (last.thinking || '') + p.thinking;
-    if (p.delta) last.content += p.delta;
-    if (p.tok_s) c.stats = { tok_s: p.tok_s, vram_mb: p.vram_mb, tokens: p.tokens, elapsed_ms: p.elapsed_ms };
-    if (p.done) { c.busy = false; last.done = true; if (p.cancelled) last.cancelled = true; }
-    notify('chat');
+    if (p.id === c.id) return applyChat(p);
+    if (c.busy && p.id && !c.id) { (c.early ||= []).push(p); return; }
   });
 }
 

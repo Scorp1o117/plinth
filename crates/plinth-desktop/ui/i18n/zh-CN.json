@@ -730,6 +730,7 @@
   "msg.another_model_loading": "{model} 正在载入，请等它完成",
   "msg.another_model_running": "{model} 正在运行。Plinth 不会为了给另一个模型腾地方而卸载它，请先停止它",
   "msg.app_update_bad_url": "更新地址不是有效的网址：{url}",
+  "msg.app_update_proxy_bad": "代理地址有问题：{detail}",
   "msg.app_update_endpoint_https": "更新地址必须以 https:// 开头",
   "msg.app_update_insecure": "更新地址必须是 https",
   "msg.app_update_latest": "已经是最新版本",

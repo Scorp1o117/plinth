@@ -461,6 +461,9 @@ pub struct ChatReq {
 pub fn chat_send(handle: AppHandle, app: A<'_>, req: ChatReq) -> String {
     let app = app.inner().clone();
     let id = app.next_id("chat");
+    // Registered before the spawn (issue #83): a stop or clear that lands while the command is still returning
+    // already finds the id in the set, so the stream is dropped at its first cancel check instead of running on.
+    app.chat_cancel.lock().unwrap().remove(&id);
     let i = id.clone();
     tauri::async_runtime::spawn(async move { chat::run_chat(app, handle, i, req.messages).await });
     id
@@ -473,6 +476,8 @@ pub struct IdReq {
 
 #[tauri::command]
 pub fn chat_cancel(app: A<'_>, req: IdReq) {
+    // Idempotent (issue #83): a cancel for an id nobody has registered yet is kept, so a stop pressed before
+    // chat_send returned still cancels the stream at its first check.
     app.chat_cancel.lock().unwrap().insert(req.id);
 }
 
