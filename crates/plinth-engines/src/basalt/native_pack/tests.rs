@@ -376,24 +376,30 @@ fn the_published_pack_is_added_to_the_library_as_a_model_of_its_own_once() {
 }
 
 #[test]
-fn only_the_published_basalt_file_is_the_native_model() {
+fn any_basalt_file_is_the_model_and_only_a_published_digest_is_verified() {
     let t = tempfile::tempdir().unwrap();
     let lib = Library::new(t.path().join("lib"));
     let pack = target(&lib);
     std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
     crate::qwen4_tests::sparse_file(&pack, SIZE_BYTES);
     let m = model_files(&pack).unwrap();
-    assert!(is_model(&lib, &m), "no record yet: a preview of the published file");
+    assert!(is_model(&lib, &m), "the published file is a Basalt model");
     assert_eq!(m.name, MODEL_NAME);
+    assert!(!is_verified(&lib, &m), "no record yet: nothing has read the bytes");
+    model_digest::record(&lib, &pack, SHA256, model_digest::Origin::Download).unwrap();
+    assert!(is_verified(&lib, &m), "the published digest on record is what verified means");
     // a GGUF with the same name and tag is not the pack
     let gguf = t.path().join("Qwen4-35B-A3B-abliterated-NVFP4.gguf");
     std::fs::write(&gguf, crate::gguf::testutil::Builder::new().str("general.architecture", "qwen4exp").build()).unwrap();
     let g = ModelFiles { name: m.name.clone(), shards: vec![gguf], total_bytes: 1, facts: Default::default(), companions: vec![] };
     assert!(!is_model(&lib, &g));
-    // a .basalt of another size is not it either
+    // a `.basalt` of another name and size is still a Basalt model: unverified, and the engine decides at load
     let other = t.path().join("other.basalt");
     std::fs::write(&other, b"BASALTMF").unwrap();
-    assert!(!is_model(&lib, &model_files(&other).unwrap()));
+    let o = model_files(&other).unwrap();
+    assert!(is_model(&lib, &o), "identity no longer refuses a pack Basalt can be asked to run");
+    assert!(!is_verified(&lib, &o));
+    assert_eq!(o.name, "other", "an unpublished pack is named by its own stem, not as the pinned model");
 }
 
 /// Issue #98: the pack was re-uploaded with only the MTP section changed (same name and size). Both the current
@@ -407,7 +413,9 @@ fn both_the_current_and_the_previous_published_pack_digests_are_accepted() {
         assert!(is_known_sha256(known));
         assert!(NATIVE.accepts_sha256(known));
     }
-    assert!(!matches_model(FILE, SIZE_BYTES, Some(&other)), "another digest is rejected");
+    // another digest with the published name and size is the published file's shape, but not its bytes: it downloads
+    // again (the digest is the download target) and, as a file the user already has, it is unverified rather than refused
+    assert!(matches_model(FILE, SIZE_BYTES, Some(&other)), "the shape is the name, the size and a real SHA-256");
     assert!(!is_known_sha256(&other));
     assert!(!NATIVE.accepts_sha256(&other));
     // name and size still decide too, and an unknown digest is still a preview
@@ -445,12 +453,13 @@ fn the_previous_published_pack_is_ready_installed_and_kept() {
     crate::qwen4_tests::sparse_file(&third, SIZE_BYTES);
     std::fs::rename(&third, &entry).unwrap();
     model_digest::record(&lib, &entry, &"0".repeat(64), model_digest::Origin::Download).unwrap();
-    assert!(!is_model(&lib, &model_files(&entry).unwrap()));
-    assert!(installed_model(&lib).is_none());
+    assert!(is_model(&lib, &model_files(&entry).unwrap()), "the entry is still a pack Basalt can be asked to run");
+    assert!(!is_verified(&lib, &model_files(&entry).unwrap()), "but it is not the published pack any more");
+    assert!(installed_model(&lib).is_none(), "the published pack's entry is not this file");
     let e = install_model(&lib).unwrap_err();
     assert!(e.to_string().contains("already holds another file"), "{e}");
-    // and a third digest recorded for the target file itself makes the plan not ready (the record decides without
-    // reading the file, so this stays fast)
+    // and a third digest recorded for the target file itself makes the plan not ready: the target is the download's
+    // own destination, so bytes that are not the published ones are fetched again (the integrity check stays)
     model_digest::record(&lib, &pack, &"0".repeat(64), model_digest::Origin::Download).unwrap();
     let p = plan(&lib, None, false, &NoProgress).unwrap();
     assert!(!p.ready, "another digest at the target path is not ready");

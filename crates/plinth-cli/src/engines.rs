@@ -1513,8 +1513,17 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     }
     let mut would_import = None;
     // A GGUF on Basalt is converted first and runs slower than a native pack. The user sees it before anything starts, also when the
-    // converted pack is already there and reused; it blocks nothing.
+    // converted pack is already there and reused; it blocks nothing. A Basalt pack Plinth did not publish gets the unverified notice
+    // instead: the pack is run as it is, and Basalt decides at load.
     let mut notices: Vec<Coded> = if engine == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
+    if engine == EngineId::Basalt && plinth_engines::basalt::native_pack::is_basalt_pack(&model) {
+        let lib = args.lib.library()?;
+        if !plinth_engines::basalt::native_pack::is_verified(&lib, &model) {
+            let pack = model.first();
+            let size = std::fs::metadata(pack).map(|m| m.len()).unwrap_or(model.total_bytes);
+            notices.push(plinth_engines::basalt::native_pack::unverified_coded(pack, size, plinth_engines::model_digest::known(&lib, pack).as_deref()));
+        }
+    }
     for n in &notices {
         out::note(format!("warning: {n}"));
     }
@@ -2281,7 +2290,10 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(err.contains("Basalt"), "{err}");
-        assert!(err.contains("another .basalt file") || err.to_ascii_lowercase().contains("basalt build"), "{err}");
+        // the pack's identity is not what stops it: this PC's card is outside Basalt's kernels, or no build is installed, and the
+        // engine's own reasons say which. An unverified pack is a warning (printed above), never a refusal for its bytes.
+        assert!(err.contains("Blackwell") || err.to_ascii_lowercase().contains("basalt build"), "{err}");
+        assert!(!err.contains("another .basalt file") && !err.contains("another `.basalt`"), "identity does not refuse a pack: {err}");
         assert!(!err.contains("llama.cpp"), "a .basalt is not planned as a llama.cpp model: {err}");
     }
 

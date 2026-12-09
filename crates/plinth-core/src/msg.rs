@@ -105,6 +105,7 @@ codes! {
     BasaltGgufCompat = "basalt_gguf_compat" [] Text;
     BasaltNativePackSoon = "basalt_native_pack_soon" [] Text;
     BasaltNativePackLink = "basalt_native_pack_link" ["repo", "file", "size", "sha256"] Text;
+    BasaltPackUnverified = "basalt_pack_unverified" ["file", "size", "sha256"] Text;
     StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file", "renamed"] WhatWhy;
     PlanInputChanged = "plan_input_changed" ["model"] WhatWhy;
     PlanInputsUnresolved = "plan_inputs_unresolved" ["model"] WhatWhy;
@@ -278,6 +279,7 @@ codes! {
     EngineChoiceStrataCuda12 = "engine_choice_strata_cuda12" [] Text;
     EngineChoiceStrataIntel = "engine_choice_strata_intel" [] Text;
     EngineChoiceNoPackage = "engine_choice_no_package" ["engine"] Text;
+    EngineChoiceUnlisted = "engine_choice_unlisted" ["engine"] Text;
     EngineChoiceFallback = "engine_choice_fallback" [] Text;
     EngineTryNextOffer = "engine_try_next_offer" ["engine"] Text;
     QengStepInstallLink = "qeng_step_install_link" ["engine"] Text;

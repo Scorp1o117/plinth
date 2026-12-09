@@ -304,14 +304,21 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         (None, true) => {
             let pack = model.first().to_path_buf();
             let entry = plinth_engines::basalt::native_pack::installed_model(&lib);
+            // The pack's own bytes: a pack Plinth published is described by the published values; any other pack by its own file
+            // name, size and recorded digest (or none), with `unverified` saying Plinth cannot confirm them. Either way the plan
+            // is the pack as it is, and Basalt decides at load.
+            let verified = plinth_engines::basalt::native_pack::is_verified(&lib, &model);
+            let name = pack.file_name().and_then(|n| n.to_str()).unwrap_or("pack.basalt");
+            let sha = plinth_engines::model_digest::known(&lib, &pack);
             json!({
                 "recommended": true, "selected": true, "state": "ready", "route": "none",
-                "model_name": plinth_engines::basalt::native_pack::MODEL_NAME,
-                "model_repo": plinth_engines::basalt::native_pack::REPO,
-                "model_file": plinth_engines::basalt::native_pack::FILE,
+                "unverified": !verified,
+                "model_name": model.name,
+                "model_repo": if verified { json!(plinth_engines::basalt::native_pack::REPO) } else { Value::Null },
+                "model_file": name,
                 "model_path": entry.map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| pack.to_string_lossy().into_owned()),
-                "size_bytes": plinth_engines::basalt::native_pack::SIZE_BYTES,
-                "sha256": plinth_engines::basalt::native_pack::SHA256,
+                "size_bytes": std::fs::metadata(&pack).map(|m| m.len()).unwrap_or(model.total_bytes),
+                "sha256": sha,
             })
         }
         (None, false) => Value::Null,
@@ -332,8 +339,15 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         warnings.push(Coded::new(Code::QengModelUnverified).with("engine", label(id)).to_json());
     }
     // A GGUF on Basalt is converted first and runs slower than a native pack: the user is told so next to the engine choice and on
-    // the approval card, every time, also when the converted pack is already there and reused. A native pack gets no such notice.
-    let notices = if id == EngineId::Basalt { basalt::notice::gguf_notices(&model) } else { Vec::new() };
+    // the approval card, every time, also when the converted pack is already there and reused. A native pack gets no such notice;
+    // a native pack whose bytes Plinth did not publish gets the unverified notice instead, worded in both languages. Neither
+    // notice blocks anything.
+    let mut notices = if id == EngineId::Basalt { basalt::notice::gguf_notices(&model) } else { Vec::new() };
+    if basalt_native && !plinth_engines::basalt::native_pack::is_verified(&lib, &model) {
+        let pack = model.first();
+        let size = std::fs::metadata(pack).map(|m| m.len()).unwrap_or(model.total_bytes);
+        notices.push(plinth_engines::basalt::native_pack::unverified_coded(pack, size, plinth_engines::model_digest::known(&lib, pack).as_deref()));
+    }
     let mut exact = false;
     // the identity of the model's files, whether or not an engine is installed: the approval is of the files, not of a build
     let inputs = identity_now(&lib, &model)?;
@@ -358,10 +372,15 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
         warnings.extend(sup.warnings.iter().skip(1).map(|w| json!(w)));
         steps.push(if linkable { mp(Code::QengStepInstallLink, &[("engine", json!(label(id)))]) } else { mp(Code::QengStepInstallDl, &[("engine", json!(label(id))), ("size", json!(install_bytes))]) });
         if basalt_native {
-            // The selected model is the published pack itself: there is nothing to convert (this only plans it as it is).
+            // The selected model is the pack itself: there is nothing to convert (this only plans it as it is). A published
+            // pack is checked against its SHA-256; any other pack is started as it is, and Basalt decides at load.
             write_bytes = 0;
             needs_prepare = false;
-            steps.push(json!("Run the native Basalt pack as it is (its published SHA-256 is checked); nothing is converted."));
+            steps.push(json!(if plinth_engines::basalt::native_pack::is_verified(&lib, &model) {
+                "Run the native Basalt pack as it is (its published SHA-256 is checked); nothing is converted."
+            } else {
+                "Run this Basalt pack as it is; Plinth did not publish these bytes, so it starts what is there and Basalt decides at load."
+            }));
         } else {
             write_bytes = estimated_write(&lib, id, &model);
             // no build yet, so nothing can be planned: the estimate is the only sign of work, and the run plans again after the install
@@ -928,9 +947,12 @@ mod tests {
             companions: vec![],
         };
         let ids: Vec<&str> = engines_for(&app, t.path(), &other, &hw).iter().map(|(id, _)| id.as_str()).collect();
-        // another architecture: the three Qwen4 kernels were built for qwen4exp, so they are not choices for it (their own probe still
-        // warns about it where they are shown); llama.cpp is the only one left
-        assert_eq!(ids, ["llama_cpp"], "an engine whose kernels were built for another architecture is not a choice");
+        // another architecture: the seats stay. llama.cpp leads, because it reads such a GGUF in place and no specialist documents the
+        // family, and the three Qwen4 specialists are listed with the reason that they do not (their own probe still warns about it).
+        // An engine is no longer hidden because the family is outside the table it was built for.
+        assert_eq!(ids, ["llama_cpp", "polystrata", "strata", "basalt"], "every seat stays for an architecture no specialist lists");
+        // the reasons the seats carry are the recommendation's own (`EngineChoiceUnlisted`), tested there; here what matters is that
+        // no engine disappears from the card
         // a file set of the right architecture that is not the verified one stays listed, with the warning
         let q4 = ModelFiles { facts: plinth_engines::gguf::GgufFacts { architecture: Some(plinth_engines::qwen4::ARCH.into()), ..Default::default() }, ..other.clone() };
         let ids: Vec<&str> = engines_for(&app, t.path(), &q4, &hw).iter().map(|(id, _)| id.as_str()).collect();
@@ -957,13 +979,15 @@ mod tests {
         assert_eq!(refused.level, SupportLevel::Unsupported, "{:?}", refused.reasons);
         assert!(refused.reasons.iter().any(|r| r.contains("compiled only for RTX 50-series cards")), "{:?}", refused.reasons);
         assert!(pack_order(&hw_ada).is_empty(), "a card the pack cannot run on lists no engine for it");
-        // a .basalt file that is not the published pack is named as such instead of being read as one (the adapter's own reason)
+        // a .basalt file that is not the published pack is offered as an unverified pack instead of being refused (the adapter's own
+        // warning names the file, its size and its digest): the plan and the start happen, and Basalt decides at load
         std::fs::write(t.path().join("other.basalt"), b"basalt pack").unwrap();
         let other_pack = ModelFiles { name: "other".into(), shards: vec![t.path().join("other.basalt")], total_bytes: 11, facts: Default::default(), companions: vec![] };
         let basalt = match make(&app, t.path(), EngineId::Basalt) { Ok(a) => a, Err(e) => panic!("a Basalt adapter: {}", e.plain()) };
         let s = basalt.probe_model(&other_pack, &hw);
-        assert_eq!(s.level, SupportLevel::Unsupported);
-        assert!(s.reasons.join(" ").contains("another .basalt file"), "{:?}", s.reasons);
+        assert_ne!(s.level, SupportLevel::Unsupported, "identity does not refuse a pack: {:?}", s.reasons);
+        assert!(s.reasons.iter().all(|r| !r.contains("another .basalt file")), "{:?}", s.reasons);
+        assert!(s.warnings.iter().any(|w| w.contains("Unverified third-party pack") && w.contains("other.basalt")), "{:?}", s.warnings);
     }
 
     #[test]

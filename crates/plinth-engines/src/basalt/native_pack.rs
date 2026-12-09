@@ -56,10 +56,11 @@ pub const SHA256: &str = "75c5399dafda59944137ffc470882b0e9fb006957697ee32deadef
 /// MTP drafter, and still runs: a copy already in a library stays accepted as this model instead of forcing a 34 GB
 /// re-download (issue #98). It is never a download target; [`SHA256`] is.
 pub const PREVIOUS_SHA256: &str = "e61ae94815946348d8fa7bbf4de98b756c5b0bd681163989bdafa1ed3782a057";
-/// Every digest local identity accepts for the published pack: the current download target [`SHA256`] and the previous
-/// published version [`PREVIOUS_SHA256`]. Any other digest is another file. This is the one known set; `matches_model`,
-/// `is_model`, `install_model`, `installed_model`, `installed_with` and the plan's `ready` all decide through it (via
-/// [`is_known_sha256`] / [`Spec::accepts_sha256`]), so the set is stated once, here.
+/// The digests of the packs Plinth itself published: the current download target [`SHA256`] and the previous
+/// published version [`PREVIOUS_SHA256`]. They decide only the honest label — a file whose SHA-256 is one of these is
+/// "verified"; any other `.basalt` file is an unverified third-party pack the user may still run, and Basalt decides
+/// at load. They are also the download targets: a download whose bytes do not match its published digest is corrupt
+/// and is refused/retried. Nothing about using a file the user already has is gated on this set.
 pub const KNOWN_SHA256: [&str; 2] = [SHA256, PREVIOUS_SHA256];
 /// The patch: Track B, applied to the official base pack below. Its output is bit-identical to the full pack.
 pub const PATCH_FILE: &str = "delta/basalt-p3-delta.bin";
@@ -118,10 +119,11 @@ pub const NATIVE: Spec = Spec {
 };
 
 impl Spec {
-    /// Whether `sha` is a digest local identity accepts for this spec: for [`NATIVE`] the known set [`KNOWN_SHA256`]
+    /// Whether `sha` is a digest Plinth published for this spec: for [`NATIVE`] the known set [`KNOWN_SHA256`]
     /// (the current pack and the previous published one); for any other spec (the test stand-ins) exactly its own
     /// `sha256`, so a small fixture decides by its one digest and nothing else. Downloads and patch output still
-    /// target `sha256` itself; this only widens what an already-present file may be.
+    /// target `sha256` itself, and a plan is only `ready` (nothing to download) for an accepted digest; a file on
+    /// disk with another digest is unverified, never refused for that alone.
     pub fn accepts_sha256(&self, sha: &str) -> bool {
         if *self == NATIVE {
             is_known_sha256(sha)
@@ -168,26 +170,59 @@ pub fn model_entry(lib: &Library) -> PathBuf {
     lib.root().join("models").join("SC117").join("Qwen4-35B-A3B-abliterated-Basalt").join("main").join(FILE)
 }
 
-/// Whether this model is the published native pack itself, and not a GGUF that some rule might have been tempted to replace: exactly
-/// one `.basalt` shard with the published name and size, whose digest is either unknown (a preview until it is read)
-/// or one of the known published digests ([`KNOWN_SHA256`]: the current pack or the previous published one). Nothing
-/// about a GGUF, its name or its header makes this true.
-pub fn is_model(lib: &Library, model: &ModelFiles) -> bool {
-    let Some(p) = model.shards.first() else { return false };
-    if model.shards.len() != 1 || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
-        return false;
-    }
-    std::fs::metadata(p).is_ok_and(|m| matches_model(p.file_name().and_then(|n| n.to_str()).unwrap_or(""), m.len(), model_digest::known(lib, p).as_deref()))
+/// Whether this model is a `.basalt` pack Basalt can be asked to run: exactly one `.basalt` shard. Identity is
+/// informational only — [`matches_model`] / [`is_known_sha256`] say whether it is a published pack (verified) or an
+/// unverified third-party one; neither refuses the start, and Basalt decides at load. Nothing about a GGUF, its name
+/// or its header makes this true.
+pub fn is_model(_lib: &Library, model: &ModelFiles) -> bool {
+    is_basalt_pack(model)
 }
 
-/// The adapter's native-pack identity rule, also usable against Hub file metadata: the published file name and size,
-/// and a digest that is either unknown (a preview until it is read) or in the known set ([`KNOWN_SHA256`]).
+/// Whether the model is a single `.basalt` pack file (any name, any size, published or not).
+pub fn is_basalt_pack(model: &ModelFiles) -> bool {
+    model.shards.len() == 1 && model.shards.first().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")))
+}
+
+/// Whether this pack is verified: a `.basalt` pack whose recorded SHA-256 is a known published digest
+/// ([`KNOWN_SHA256`]). A pack with no record yet is not verified — it has not been read.
+pub fn is_verified(lib: &Library, model: &ModelFiles) -> bool {
+    is_basalt_pack(model) && model_digest::known(lib, model.first()).is_some_and(|s| is_known_sha256(&s))
+}
+
+/// One sentence naming an unverified pack by its file name, size and actual SHA-256 (or that it has not been read
+/// yet), with the published values beside it: shown in plans and probes, never a refusal.
+pub fn unverified_sentence(pack: &Path, size: u64, sha: Option<&str>) -> String {
+    let name = pack.file_name().and_then(|n| n.to_str()).unwrap_or("pack.basalt");
+    let actual = sha.unwrap_or("<not read yet>");
+    format!(
+        "Unverified third-party pack: \"{name}\" ({size} bytes, SHA-256 {actual}) is not a pack Plinth published ({FILE}, {SIZE_BYTES} bytes, SHA-256 {SHA256} or the previous published {PREVIOUS_SHA256}), so Plinth cannot confirm these bytes. It is started as it is and Basalt decides at load; if Basalt refuses it, its own error is shown."
+    )
+}
+
+/// The same statement as a coded message (`basalt_pack_unverified`, from [`plinth_core::msg::Code`]) for a screen or a
+/// command line that words it in its own language: the file name, its size and its recorded digest (or that there is
+/// none). Nothing is refused; the caller shows it beside a plan that runs the pack as it is.
+pub fn unverified_coded(pack: &Path, size: u64, sha: Option<&str>) -> plinth_core::msg::Coded {
+    let name = pack.file_name().and_then(|n| n.to_str()).unwrap_or("pack.basalt").to_string();
+    plinth_core::msg::Coded::new(plinth_core::msg::Code::BasaltPackUnverified)
+        .with("file", name)
+        .with("size", size)
+        .with("sha256", sha.map(str::to_string).unwrap_or_else(|| "<not read yet>".into()))
+}
+
+/// Whether a file has the published pack's name and size and, when its digest has been read, a real SHA-256: the
+/// shape of the published file. Verified additionally requires the digest to be a known published one
+/// ([`is_known_sha256`]); an upstream (`jesdga/...`) or otherwise unpublished `.basalt` file fails this on its name
+/// or size and is still usable as an unverified pack (see [`is_model`]).
 pub fn matches_model(name: &str, size: u64, sha: Option<&str>) -> bool {
-    name == FILE && size == SIZE_BYTES && sha.is_none_or(is_known_sha256)
+    name == FILE && size == SIZE_BYTES && sha.is_none_or(plinth_core::hash::is_valid_sha256)
 }
 
 /// The model a native pack file is, for a plan, a start and the approval: its own name, one shard (the pack) and the facts of the
 /// model it holds. The file is only measured here; its content is named by a digest record or read once by the caller.
+/// A pack whose name is the published file keeps the published model's name; any other `.basalt` file — an upstream
+/// or third-party pack — is named by its own stem, because its weight facts (the pinned model's) are a best-effort
+/// guess for it, not a claim about what it holds.
 pub fn model_files(pack: &Path) -> Result<ModelFiles> {
     let len = std::fs::metadata(pack).at(pack)?.len();
     let facts = crate::gguf::GgufFacts {
@@ -201,7 +236,12 @@ pub fn model_files(pack: &Path) -> Result<ModelFiles> {
         context_length: Some(crate::qwen4::PINNED_CONTEXT_LENGTH),
         ..Default::default()
     };
-    Ok(ModelFiles { name: MODEL_NAME.into(), shards: vec![pack.to_path_buf()], total_bytes: len, facts, companions: vec![] })
+    let name = match pack.file_name().and_then(|n| n.to_str()) {
+        Some(FILE) => MODEL_NAME.into(),
+        Some(n) => Path::new(n).file_stem().and_then(|s| s.to_str()).unwrap_or(n).to_string(),
+        None => MODEL_NAME.into(),
+    };
+    Ok(ModelFiles { name, shards: vec![pack.to_path_buf()], total_bytes: len, facts, companions: vec![] })
 }
 
 /// Puts the pack in the library as a model of its own, once, as a hardlink and with a digest record for that path. The pack itself
@@ -217,22 +257,23 @@ pub fn install_model(lib: &Library) -> Result<PathBuf> {
         std::fs::create_dir_all(parent).at(parent)?;
     }
     if dst.exists() {
+        // The entry holds a file already: keep it and say so. Overwriting another file — verified or not — would
+        // destroy the user's bytes; the published pack is added again only once that file is deleted.
         let sha = digest(lib, &dst, true, &crate::adapter::NoProgress)?;
-        if !is_known_sha256(&sha) {
-            return Err(Error::Unsupported(format!(
-                "{} already holds another file (its SHA-256 is {sha}, not a known published native pack SHA-256: the published {SHA256} or the previous published {PREVIOUS_SHA256}). It was not replaced; delete it to have Plinth add the native pack as a model there.",
-                dst.display()
-            )));
+        if is_known_sha256(&sha) {
+            return Ok(dst);
         }
-        return Ok(dst);
+        return Err(Error::Unsupported(format!(
+            "{} already holds another file (its SHA-256 is {sha}, not a known published native pack SHA-256: the published {SHA256} or the previous published {PREVIOUS_SHA256}). It was not replaced; delete it to have Plinth add the native pack as a model there.",
+            dst.display()
+        )));
     }
     std::fs::hard_link(&src, &dst).map_err(|e| Error::Io { path: dst.clone(), source: e })?;
-    // Record what the source pack actually is, by its own record when it has a known one: a previous published copy
-    // installed as a model keeps its own digest on record for the entry (its bytes were not re-downloaded). A source
-    // with no known record gets no record for the entry either — hashing it here would read the whole pack, and
-    // writing the published digest for an unread file would claim a check that never happened. `get` records the
-    // digest of what it downloaded or built before calling this, so that path always has one.
-    if let Some(src_sha) = model_digest::known(lib, &src).filter(|s| is_known_sha256(s)) {
+    // Record what the source pack actually is, by its own record when it has one: this path is only reached after
+    // `get`, which downloaded or built the published bytes and recorded their digest, so the record carried over is
+    // a known published one. A source with no record gets no record for the entry either — hashing it here would
+    // read the whole pack, and writing the published digest for an unread file would claim a check that never happened.
+    if let Some(src_sha) = model_digest::known(lib, &src) {
         model_digest::record(lib, &dst, &src_sha, model_digest::Origin::Download)?;
     }
     Ok(dst)
