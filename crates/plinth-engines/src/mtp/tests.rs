@@ -1159,9 +1159,13 @@ fn a_lock_taken_while_the_path_is_replaced_locks_the_file_the_path_names_now() {
     assert_ne!(old_identity, new_identity, "a new file is a new identity");
     let pause = std::sync::Arc::new(test_hooks::Pause::default());
     test_hooks::pause_next_acquire(&f.path, pause.clone());
+    // the acquisition runs on its own thread, and a thread's throw-away lock folder is its own: hand this thread the fixture's
+    // folder, or it would lock in the process-wide fallback and not see this test's locks
+    let lock_dir = plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
     let path = f.path.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let t = std::thread::spawn(move || {
+        plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(lock_dir);
         let locked = maintenance_lock(&path).map(|l| l.identity());
         tx.send(locked).unwrap();
     });

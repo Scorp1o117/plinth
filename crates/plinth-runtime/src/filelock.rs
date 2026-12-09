@@ -531,11 +531,26 @@ fn run_pause_hook(path: &Path) {
 /// one empty mutex lock per acquisition.
 pub mod test_hooks {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
     /// The lock folder a test asked for, in place of `PLINTH_LOCK_DIR` and the user's own folder. `None` (the normal case) means
-    /// the variable decides.
+    /// the variable decides. This is the process-wide override [`use_lock_dir`] sets, and the integration tests in
+    /// `tests/filelock.rs` drive it under a serial lock of their own.
     static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    // Each test thread's own folders, set by [`use_throwaway_lock_dir`] and [`use_lock_dir_on_this_thread`]: `Some` on the thread
+    // that opted in, `None` everywhere else, checked before the process-wide [`DIR`].
+    thread_local! {
+        /// The calling test thread's throw-away folder. Set once, on the first [`use_throwaway_lock_dir`] of the thread, and kept
+        /// for the thread's life: a test may call the hook several times (every fixture build does) and must get the same folder
+        /// back, or a lock it took under the first folder would be invisible to the next fixture on the same thread.
+        static THREAD_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+
+        /// The folder a spawning test handed to the locks this thread takes (see [`use_lock_dir_on_this_thread`]): the value the
+        /// spawning test itself uses, so the worker locks in the same folder as the test. `None` until a test sets one.
+        static THREAD_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
 
     /// Runs `hook` once, in the next [`acquire`](super::acquire) of `path`, between taking the lock and checking that the
     /// path still names the locked file.
@@ -544,34 +559,143 @@ pub mod test_hooks {
             Some((path.to_path_buf(), hook));
     }
 
-    /// Sends this process' lock files to `dir`: a test that locks files in a temp library keeps them there instead of in the
-    /// owner's real folder, and can move the folder between tests (the variable alone is read once per process). Processes a test
-    /// starts itself get it as `PLINTH_LOCK_DIR`, the same way.
+    /// Sends this process' lock files to `dir` process-wide: a test that locks files in a temp library keeps them there instead of
+    /// in the owner's real folder, and can move the folder between tests (the variable alone is read once per process). Processes a
+    /// test starts itself get it as `PLINTH_LOCK_DIR`, the same way. Tests that run in parallel must not share this one folder (see
+    /// [`use_throwaway_lock_dir`]); only a test that serialises itself against every other user of the hook may use it.
     pub fn use_lock_dir(dir: impl Into<PathBuf>) {
         *DIR.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.into());
     }
 
-    /// Back to the variable and the user's folder: a test that set [`use_lock_dir`] drops back to the default.
+    /// Back to the variable and the user's folder: a test that set [`use_lock_dir`] drops back to the default. (A thread's own
+    /// throw-away folder has no such undo: a test thread runs one test, and the folder is per-thread, so there is nothing to undo.)
+    /// A folder recorded process-wide for the fallback (see [`lock_dir`]) is left alone: the integration tests that drive the folder
+    /// through this hook serialise themselves, and the fallback only ever records itself while no folder is named.
     pub fn leave_lock_dir() {
         *DIR.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
-    /// A folder of this test binary's own, made once per process and returned every time - one throw-away lock folder for the whole
-    /// test run, so tests that lock files in temp libraries (and the helper processes they start on it) never touch the owner's
-    /// real folder. Nothing deletes it: it is empty lock files in the system temp folder.
+    /// Sends this thread's lock files to `dir`: the way a test that spawned the thread taking its locks (a worker thread, a
+    /// `spawn_blocking` closure) points that thread at the folder the test itself uses - the value [`use_throwaway_lock_dir`]
+    /// returned on the spawning thread. Without it the worker would fall back to the process-wide folder and its locks would not
+    /// see the test's. Only the calling thread is affected.
+    pub fn use_lock_dir_on_this_thread(dir: impl Into<PathBuf>) {
+        THREAD_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(dir.into()));
+    }
+
+    /// The folder this thread's locks go to, by hand-down or opt-in: the one handed to it with
+    /// [`use_lock_dir_on_this_thread`], else its own throw-away folder when it opted in with [`use_throwaway_lock_dir`].
+    fn thread_lock_dir() -> Option<PathBuf> {
+        THREAD_OVERRIDE.with(|slot| slot.borrow().clone()).or_else(|| THREAD_DIR.with(|dir| dir.borrow().clone()))
+    }
+
+    /// The folders handed out so far, counted process-wide so two threads never get the same one (a thread-local counter could
+    /// hand both threads folder 0).
+    static THREAD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// A throw-away lock folder of this test's own, made once per calling thread and returned every time that thread asks again -
+    /// one folder per test thread, never one per test binary, so tests that lock files in temp libraries (and the helper processes
+    /// they start on it) never touch the owner's real folder, and never lock each other's files either. Nothing deletes the folders:
+    /// they hold empty lock files in the system temp folder.
+    ///
+    /// **Why per-thread, not per-process.** A lock file is named after the file identity (device + inode on Linux), and Linux reuses
+    /// inode numbers quickly once a temp file is deleted. Two parallel tests then hold two different temp files that happen to share
+    /// an identity, and with one shared lock folder the second test's lock collides with the first test's still-held lock: it reports
+    /// the model `ModelInUse` even though no start holds it (seen on Linux CI in the remove tests, which pass on rerun). One folder
+    /// per thread makes that collision impossible: a reused identity still names a file in this thread's own folder, where its own
+    /// locks are the only ones that can block it, and this thread deletes its own temp files only after its locks are dropped.
+    ///
+    /// The folder applies to the calling thread only. Code a test runs on another thread (a spawned thread passing the folder the
+    /// value this returns, or a helper process started with it as `PLINTH_LOCK_DIR`) must opt in there itself; threads that never
+    /// call this fall back to the one process-wide throw-away folder (below), so no lock ever lands in the owner's real folder.
     pub fn use_throwaway_lock_dir() -> PathBuf {
-        static DIR: OnceLock<PathBuf> = OnceLock::new();
-        DIR.get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("plinth-locks-test-{}", std::process::id()));
-            use_lock_dir(&dir);
+        let fresh = THREAD_DIR.with(|dir| {
+            let mut dir = dir.borrow_mut();
+            if let Some(existing) = dir.as_ref() {
+                return existing.clone();
+            }
+            let seq = THREAD_SEQ.fetch_add(1, Ordering::Relaxed);
+            let fresh = std::env::temp_dir().join(format!("plinth-locks-test-{}-{seq}", std::process::id()));
+            *dir = Some(fresh.clone());
+            fresh
+        });
+        // The first throw-away folder of the process also records the one process-wide fallback folder (see [`lock_dir`]), so a
+        // thread that takes locks without opting in of its own still never lands in the owner's real folder. Recorded only while
+        // no test has named a folder process-wide ([`use_lock_dir`]): a serialised suite drives the folder itself, and a fallback
+        // must not move it under them.
+        static FALLBACK: OnceLock<PathBuf> = OnceLock::new();
+        FALLBACK.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("plinth-locks-test-proc-{}", std::process::id()));
+            let mut slot = DIR.lock().unwrap_or_else(|p| p.into_inner());
+            if slot.is_none() {
+                *slot = Some(dir.clone());
+            }
             dir
-        })
-        .clone()
+        });
+        fresh
     }
 
-    /// The folder the test hook names, if any.
+    /// The folder this thread's locks go to: its own throw-away folder when it opted in (or the one a spawning test handed it),
+    /// else the process-wide one [`use_lock_dir`] set, else - when this process has already handed out a throw-away folder - that
+    /// one process-wide folder, else `None` and the variable decides. The process-wide throw-away folder is the fallback for a
+    /// thread that takes locks without ever opting in (a worker thread of a test that locked on its own thread, say), so its lock
+    /// files still never land in the owner's real folder; one folder for every such thread is the exposure the old hook had for
+    /// every test, so a test that needs its locks isolated calls [`use_throwaway_lock_dir`] on the thread that takes them.
     pub(super) fn lock_dir() -> Option<PathBuf> {
-        DIR.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        thread_lock_dir().or_else(|| DIR.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+}
+
+#[cfg(test)]
+mod test_hooks_tests {
+    use super::test_hooks::{use_lock_dir_on_this_thread, use_throwaway_lock_dir};
+    use super::{lock_directory, maintenance_lock};
+    use std::path::PathBuf;
+
+    /// Two test threads must not share a throw-away lock folder: a lock file is named after the file identity (device + inode
+    /// on Linux, where a deleted temp file's inode is reused quickly), so one shared folder let one parallel test's still-held
+    /// lock refuse another test's model with `ModelInUse` (Linux CI, the remove tests). Each thread that opts in gets its own
+    /// folder, the same folder when it asks twice, and a thread it hands its folder to locks in that folder.
+    #[test]
+    fn each_thread_gets_its_own_throwaway_lock_dir_and_keeps_it() {
+        let mine = use_throwaway_lock_dir();
+        assert_eq!(use_throwaway_lock_dir(), mine, "a thread asks twice and gets its folder back");
+
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let model = dir.path().join("model.gguf");
+        std::fs::write(&model, b"GGUF").expect("a model file");
+        let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, bool, Option<PathBuf>)>();
+        let other_model = model.clone();
+        let theirs = std::thread::spawn(move || {
+            let other = use_throwaway_lock_dir();
+            let same = other == use_throwaway_lock_dir();
+            let held_dir = maintenance_lock(&other_model).map(|_| lock_directory()).ok().flatten();
+            tx.send((other, same, held_dir)).expect("report back");
+        });
+        theirs.join().expect("the other thread finished");
+        let (other, same, held_dir) = rx.recv().expect("the other thread reported");
+        assert!(same, "the other thread also gets its folder back when it asks twice");
+        assert_eq!(held_dir, Some(other.clone()), "the other thread's lock landed in its own folder");
+        assert_ne!(other, mine, "two test threads never share a throw-away lock folder");
+        assert_eq!(lock_directory(), Some(mine), "this thread's locks still go to its own folder");
     }
 
+    /// A thread a test spawns takes its locks in the folder the test hands it, so the two really lock against each other.
+    #[test]
+    fn a_spawned_thread_locks_in_the_folder_it_is_handed() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let locks = dir.path().join("locks");
+        let model = dir.path().join("model.gguf");
+        std::fs::write(&model, b"GGUF").expect("a model file");
+        let handed = locks.clone();
+        let worker_model = model.clone();
+        let worker = std::thread::spawn(move || {
+            use_lock_dir_on_this_thread(&handed);
+            maintenance_lock(&worker_model)
+        });
+        let held = worker.join().expect("the worker finished").expect("the worker took the lock");
+        let identity = super::identity_of(&model).expect("the model identity");
+        assert_eq!(held.identity(), identity);
+        assert!(locks.join(identity.lock_name()).is_file(), "the lock file is in the handed folder");
+    }
 }
