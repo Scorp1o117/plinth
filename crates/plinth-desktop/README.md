@@ -24,7 +24,7 @@ cargo build -p plinth-desktop --features custom-protocol   # debug build with th
 # Tauri CLI (installed locally, 17 MB):
 cd crates\plinth-desktop; npm install
 npx tauri build --debug --no-bundle             # target\debug\plinth-desktop.exe
-npx tauri build --debug                         # + target\debug\bundle\nsis\Plinth_0.1.0_x64-setup.exe
+npx tauri build --debug                         # + target\debug\bundle\nsis\Plinth_0.1.5_x64-setup.exe
 ```
 
 `build.rs` copies the shared design assets into `ui/vendor/` (git-ignored): `tokens.css`, the icon sprite, the

@@ -13,9 +13,9 @@
 
 [![最新版本](https://img.shields.io/github/v/release/Scorp1o117/plinth?label=%E7%89%88%E6%9C%AC&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases/latest) [![总下载量](https://img.shields.io/github/downloads/Scorp1o117/plinth/total?label=%E4%B8%8B%E8%BD%BD&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases) [![许可证](https://img.shields.io/github/license/Scorp1o117/plinth?label=%E8%AE%B8%E5%8F%AF%E8%AF%81&color=1C1D1E)](LICENSE) [![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20x64-1C1D1E)](#系统要求与现阶段说明) [![主页](https://img.shields.io/badge/%E4%B8%BB%E9%A1%B5-plinth.sc117.org-1C1D1E)](https://plinth.sc117.org/)
 
-### [下载 v0.1.2（Windows x64）](https://github.com/Scorp1o117/plinth/releases/download/v0.1.2/Plinth_0.1.2_x64-setup.exe)
+### [下载 v0.1.5（Windows x64）](https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_x64-setup.exe)
 
-16.7 MB（16,727,658 字节） · [发布页](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.2) · <sub>SHA-256 <code>1192c540e381c540b0fecebdbf6e7b8a7ac2cda7a8402f961926850e494212b0</code></sub>
+Windows x64 安装包 · [发布页](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.5) · [Linux 包](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.5) · <sub>SHA-256 在发布页里</sub>
 
 [主页](https://plinth.sc117.org/) · [Releases](https://github.com/Scorp1o117/plinth/releases) · [报告问题](https://github.com/Scorp1o117/plinth/issues/new/choose)
 
@@ -69,13 +69,13 @@ Plinth 是一个只支持 Windows x64 的本地大模型工具（桌面应用加
 
 ## 快速开始
 
-1. **安装。** 下载 [Plinth_0.1.2_x64-setup.exe](https://github.com/Scorp1o117/plinth/releases/download/v0.1.2/Plinth_0.1.2_x64-setup.exe) 并运行。它装在当前用户的 `%LOCALAPPDATA%\Plinth`，不会弹管理员权限。安装包还没有 Windows 代码签名，SmartScreen 会提示：先核对上面的 SHA-256，再点「更多信息 → 仍要运行」。
+1. **安装。** 下载 [Plinth_0.1.5_x64-setup.exe](https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_x64-setup.exe) 并运行。它装在当前用户的 `%LOCALAPPDATA%\Plinth`，不会弹管理员权限。安装包还没有 Windows 代码签名，SmartScreen 会提示：先核对发布页上的 SHA-256，再点「更多信息 → 仍要运行」。
 2. **挑模型。** 打开「模型」搜索 Hugging Face，或者指着已有的模型文件夹导入。Plinth 只读文件头就会告诉你这台电脑能不能跑，再决定下不下；第一次打开时向导也会按这台电脑的档位推荐一个入门模型。
 3. **启动并接入。** 在「工作台」按启动。Plinth 会下载这张显卡对应的引擎包、校验、启动，然后给出固定地址。把这个地址填进任何软件，或者直接用下面的片段。
 
 ### 在 Linux 上（x86_64）
 
-Linux 安装包由 CI 构建，作为工作流产物附在运行记录里，还没有作为正式版本发布。**.deb** 面向 Debian / Ubuntu 及其衍生发行版：
+Linux 安装包随正式版本发布。**.deb** 面向 Debian / Ubuntu 及其衍生发行版：
 
 ```bash
 sudo apt install ./Plinth_<version>_amd64.deb   # 会装上运行时依赖，包括 WebKitGTK
@@ -87,7 +87,7 @@ sudo apt install ./Plinth_<version>_amd64.deb   # 会装上运行时依赖，包
 chmod +x Plinth_<version>_amd64.AppImage && ./Plinth_<version>_amd64.AppImage
 ```
 
-两者都依赖 WebKitGTK 4.1 的运行时库（`libwebkit2gtk-4.1-0`，以及 GTK 3 与 libsoup 3）：deb 里已经声明，`apt` 会装上；AppImage 自带了大部分所需库，但在系统库版本差得远的发行版上仍可能起不来。Linux 构建是新的，还没在真实硬件上验证过：Linux 的引擎接入还在进行中，不要指望它现在就能做推理。Windows 上仍以安装包为正式支持的路径。
+两者都依赖 WebKitGTK 4.1 的运行时库（`libwebkit2gtk-4.1-0`，以及 GTK 3 与 libsoup 3）：deb 里已经声明，`apt` 会装上；AppImage 自带了大部分所需库，但在系统库版本差得远的发行版上仍可能起不来。引擎目录带 Linux 包了（llama.cpp、Strata、PolyStrata 和 Basalt 的 CUDA 版），显卡从 `/sys/class/drm` 读。Linux 构建还很新，没有像 Windows 版那样在真机上跑过，Linux 上启动引擎请按「新功能」看待，升级靠下载新包。Windows 上仍以安装包为正式支持的路径。
 
 ### 接入你的软件
 

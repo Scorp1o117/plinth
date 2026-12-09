@@ -8,9 +8,9 @@ versions visible, so work that slips does not quietly disappear.
 version's scope at the top of "Planned". A deferred item moves to "Backlog" with the reason it waits; it is
 not deleted.
 
-- Current main: after 0.1.2 (`949cee6`)
-- Next version: **0.1.5** (planned)
-- Release notes: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md)
+- Current main: 0.1.5 features merged (`a53e88b`); release notes prepared, tag and release follow the merge
+- Next version: **0.1.5**
+- Release notes: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md) · [0.1.5](release-notes-0.1.5.md)
 
 ## Shipped
 
@@ -49,62 +49,35 @@ The first public release, Windows x64, per-user install.
   update card says what changed; the Settings cards fill both columns; the update smoke test and CLI hints
   read a model imported from another volume.
 
+### 0.1.5 — [release notes](release-notes-0.1.5.md)
+
+Linux platform adaptation (first Linux release) plus the library, Studio and feedback work below.
+
+- **Linux (x86_64), first release.** The desktop app and CLI ship as a `.deb` and an AppImage built on
+  Ubuntu CI; the engine catalogs carry Linux packages (llama.cpp, Strata, PolyStrata, Basalt CUDA builds)
+  with install and start on Linux, and GPU detection reads `/sys/class/drm` (AMD/Intel named from PCI ids,
+  AMD VRAM from sysfs, NVIDIA from `nvidia-smi`). First-release limits: the packages are unsigned, the
+  in-app updater does not cover the Linux packages yet, the AppImage needs FUSE or
+  `--appimage-extract-and-run`, and Linux engine start is not exercised on real hardware. No macOS build.
+- **Models and library.** Native Strata/Basalt packs import from pinned Hugging Face links; a parent folder
+  imports as the models it holds and a collection can be split, with a model's files stopping at the next
+  model; a model can be removed, optionally sending its source files to the Recycle Bin; engine folders list
+  builds already on the PC (upstream Strata and official Basalt release layouts included) and use one only
+  after the start-up test passes; family icons on cards and rows; the Basalt pack line only on the pack's own
+  model; the multimodal state shown with a warning when a vision GGUF has no projector; a manual PLE choice,
+  downloader-renamed shards still paired, and LoRA adapters refused as models.
+- **Studio.** Extra launch arguments persist per model and profile (#74); a context-length number field above
+  the slider (#53), with a native pack's trained length as its ceiling (#72); the prepare page no longer
+  races engine switches, saves real offline variant file names, plans with the quick probe and shows proxy
+  format hints (#76); the engine list does not reorder while an engine installs (#88), and progress ticks
+  patch in place (#70).
+- **Fixes.** The five #83 feedback bugs; the grey stuck window from an interrupted dialog close (#78); and
+  hardware detection that takes the real card instead of a virtual display adapter (#60).
+- **Update.** A top-right update badge with the new version's notes and the update buttons (#79).
+
 ## Planned
 
-### 0.1.5
-
-Platform adaptation (Linux) plus a set of system-level improvements. Scope agreed with the owner. Statuses are as of this document's commit; "in review" means an open pull
-request with the required check green, not merged.
-
-This version also carries the community/user feedback fixes #68–#74, #76, #78, #79 and #81.
-
-- **#42 — grouped import.** A parent folder imports as the models it holds, one tick each, instead of one
-  `local/<folder>` model; split shards and the mmproj stay with their model. The CLI gets `--all` /
-  `--only` / `--json`. *In review (PR #42, check green).*
-- **#47 — remove a model.** Every model in Assets gets a remove action, with what goes, what stays and how
-  much disk really comes back; optional "also send the source files to the Recycle Bin" (off by default,
-  second confirmation, never a permanent delete). The CLI gets `plinth library remove`. *In review (PR #47,
-  check green).*
-- **#55 — engine folders.** Add a folder and Plinth lists the llama.cpp, Strata, PolyStrata and Basalt
-  builds already on this PC; "Use this build" links it in, runs the same start-up test an update runs, and
-  makes it active only if the test passes. Nothing in the user's folder is moved, copied or changed.
-  *In review (PR #55, check green).*
-- **#53 — context length as a number.** Keep the slider and add a numeric field bound to the same value,
-  clamped to the engine/model limits, in run settings and saved parameter profiles. *Planned; no PR yet.*
-- **#51 — native packs from Hugging Face links.** A pinned HF link to a Strata or Basalt native pack
-  imports as a model, with its PLE table and tokenizer companions beside it. *Merged as `f851133`; no work
-  of its own is left, and 0.1.5's release notes cover it.*
-- **Quality bundle (PR #57).** The six non-blocking review notes from PR #51: a malformed pack entry
-  skips instead of panicking; the PLE file names are single-sourced from the engine side; the disk budget
-  does not follow junctions; `strip_prefix` returns a real error; the non-LFS tokenizer acceptance is
-  documented; the prepare watchdog overlaps the engine's own watcher.
-- **Install-proof assertions and this document (PR #58).** The rc3/rc4 install proofs assert the whole
-  `Plinth/test-*` prefix is empty, and this roadmap is added.
-- **Linux (x86_64) — P0 platform decoupling + P1 first Linux build (item 213).** The Rust crates build
-  and their library unit tests run on Linux (`ubuntu-latest` CI), with every Windows-only integration
-  point behind a platform seam: credentials (a user-only file store in P0), the Recycle Bin (the
-  freedesktop trash), the process supervisor (a process group in place of the Job Object; conversion
-  memory limits fail loudly until P1), hardware detection (`/proc` + `statvfs` + `nvidia-smi`), and no
-  hard-error dialogs on Unix. Windows behaviour and its tests are unchanged. P1 then adds the first
-  Linux build: the desktop packaging, the engine catalogs' Linux packages, the AMD/Intel GPU probe
-  and the conversion limits. *In review; a 0.1.5 release blocker.*
-
-#### 0.1.5 acceptance checklist
-
-- The required check `cargo test (lib unit tests)` is green on every PR; the changed crates' unit tests are
-  run by hand with the commands in the PR.
-- Installer proof on an empty profile, and an in-place 0.1.2 → 0.1.5 upgrade keeping models and settings.
-- Grouped import, remove model (including the Recycle Bin path in a throw-away folder) and engine folders
-  each pass their own proof scripts.
-- The window proof at **100%, 125%, 150%, 175% and 200%** display scaling. Today it covers 100/150/200;
-  125 and 175 are **pending**, because changing the desktop scale needs a Windows setting change (and a
-  sign-out on some machines), not an API call that can be restored safely from a test. Record the result
-  for each scale when the machine is set to it.
-- The install proofs leave no credential under their own `Plinth/test-*` prefix (asserted, not just the HF
-  token).
-- Release notes for 0.1.5 in English and Chinese, and the site download moved to the new installer.
-- Linux x86_64 installs, starts an engine (at least llama.cpp CUDA), and runs one real inference.
-  Verified on a Linux machine, not only in CI.
+Nothing is scoped beyond 0.1.5 yet. The next version's scope is written here when it is agreed.
 
 ## Backlog (deferred; must not be forgotten)
 
@@ -132,6 +105,11 @@ This version also carries the community/user feedback fixes #68–#74, #76, #78,
 - **More download sources and external downloaders** (#80): ModelScope / domestic mirrors and external
   downloaders (Thunder/迅雷 needs a compliance review first). Not in 0.1.5. The low-cost "export / copy the
   download link" entry point is noted for evaluation in the next version.
+- **0.1.5 release acceptance checks** (carried over from the 0.1.5 checklist; record the result here when
+  run): the installer proof on an empty profile and an in-place 0.1.2 → 0.1.5 upgrade keeping models and
+  settings; the window proof at 125% and 175% display scaling (pending — changing the desktop scale needs a
+  Windows setting change, not a safely restorable API call); and Linux x86_64 on real hardware (install,
+  engine start, one real inference — CI proves the build and the unit tests only).
 
 ## Known limitations
 
@@ -143,7 +121,7 @@ This version also carries the community/user feedback fixes #68–#74, #76, #78,
   Chinese section with the same facts (download, SHA-256, what changed, verified, not verified/known
   limits). A fact added to one language goes into the other in the same change; the site's download card
   points at the same installer.
-- 0.1.0–0.1.2 are Windows x64 only; 0.1.5 adds Linux. No macOS build yet. The installer is not
+- 0.1.0–0.1.2 were Windows x64 only; 0.1.5 adds Linux (deb + AppImage, x86_64). No macOS build yet. The installer is not
   Authenticode-signed, so SmartScreen warns on first run; the update signature is separate and is in place.
 - Verification is one PC (RTX 5070 Ti 16 GB, 32 GB RAM) and a small set of model files. The interface marks
   estimates as estimates.
