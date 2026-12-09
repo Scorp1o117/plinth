@@ -34,6 +34,7 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 - **Engine folders.** Add a folder and Plinth lists the llama.cpp, Strata, PolyStrata and Basalt builds already on this PC, including a generic upstream Strata package and the official Basalt release zip; "Use this build" runs the same start-up test an update runs and makes the build active only if it passes. Nothing in your folder is moved or changed.
 - **Model family icons.** Model cards, the detail dialog and library rows carry the family mark (Qwen, Llama, Gemma, and so on), mapped in one place with a neutral fallback.
 - **The Basalt pack line is scoped.** The "published native pack" line now shows only on the card of the model that pack really holds; unrelated Basalt-capable cards stay quiet.
+- **The published Basalt pack follows upstream.** The SC117 native pack was re-uploaded on 2026-12-08 (same name and size, MTP only); Plinth checks the new SHA-256 and still accepts the previous pack, and a hash mismatch now prints the file's real name, size and digest instead of a generic refusal.
 - **Multimodal state.** Cards and library rows say whether a model takes pictures or is text-only, from the same facts the launch uses. A vision GGUF whose files hold no projector now warns on the prepare page instead of starting silently text-only, and offers to fetch the projector the repository ships; a native pack never warns, because its engine supplies vision itself.
 - **PLE choice and shard names.** When a model has several PLE files you can choose which one it uses, saved per model. Split GGUF shards renamed by a downloader (with suffixes appended) are still paired with their model. A LoRA adapter file is refused as a model instead of being imported as weights.
 - **Strata and Basalt release folders.** Engine folder discovery also recognises upstream Strata packages (checked against their own `engine-component.json`) and the official Basalt release layout, and lists a found-but-incomplete build with what is still missing instead of hiding it.
@@ -95,6 +96,7 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 - **引擎文件夹。** 加一个文件夹，Plinth 会列出这台机器上已有的 llama.cpp、Strata、PolyStrata 和 Basalt 构建，包括上游原版 Strata 包和官方 Basalt 发布包；「用这个构建」会跑和更新一样的启动测试，测过才设为当前构建。你文件夹里的东西不会被移动或改动。
 - **模型家族图标。** 模型卡片、详情对话框和库列表行都带家族标记（Qwen、Llama、Gemma 等），集中在一处映射，没有命中的用中性的兜底。
 - **Basalt 包那一行只认自己的包。** 「已发布的原生包」那一行现在只出现在那个包真正对应的模型的卡片上，其他能跑 Basalt 的卡片不再跟着显示。
+- **Basalt 原生包跟上上游重传。** SC117 原生包在 2026-12-08 重传过（同名同大小，只改了 MTP）；Plinth 认新的 SHA-256，也仍然接受旧包，哈希不符时会打出文件真实的名称、大小和摘要，而不是一句笼统的拒绝。
 - **多模态状态。** 卡片和库里会直接写这个模型是图文还是仅文本，用的是和启动时同一套事实。GGUF 视觉模型本地没有投影仪文件时，准备页会提醒，不再悄悄变成纯文本启动，并提供去取仓库自带的投影仪文件；原生包永远不提醒，因为它的引擎自己带视觉。
 - **PLE 自己选、还有分片改名。** 一个模型有多个 PLE 文件时可以自己选哪一个，按模型保存。被下载器改了名（带上后缀）的分片 GGUF 也能认回自己的模型。LoRA 适配器文件会被拒绝当成模型导入，不会当权重装进来。
 - **Strata 与 Basalt 的发布文件夹。** 引擎文件夹发现现在也认上游 Strata 包（按它自己的 `engine-component.json` 核对）和官方 Basalt 发布布局；找到了但不完整的构建会列出来，并说清还缺什么，不再直接藏掉。
