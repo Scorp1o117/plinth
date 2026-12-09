@@ -1619,23 +1619,6 @@ mod tests {
     const ENGINE_SHA: &str = "09c07620d847c1baa2b82956fbd83fad15fd3d1831e06f42c0945c7934c5ab10";
     const CONTROL_SHA: &str = "dbdf09a219a4bd9268a260120a38e49bd502fc1d3633a83bb60361e9c67c46f1";
 
-    fn strata_release(tag: &str, engine_sha: &str) -> github::GhRelease {
-        let a = |name: &str, size: u64, sha: &str| github::GhAsset { name: name.into(), size, digest: Some(format!("sha256:{sha}")), browser_download_url: format!("https://github.com/Niko1221/Strata/releases/download/{tag}/{name}") };
-        github::GhRelease {
-            tag_name: tag.into(),
-            name: None,
-            html_url: format!("https://github.com/Niko1221/Strata/releases/tag/{tag}"),
-            published_at: None,
-            body: Some("The notes still say engine 0.1.74.".into()),
-            prerelease: false,
-            assets: vec![
-                a("strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz", 613_451_733, engine_sha),
-                a("strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda12.tar.gz", 1_029_183_555, &"ee".repeat(32)),
-                a("strata-control-0.1.75.2-windows-x86_64.zip", 63_516_583, CONTROL_SHA),
-            ],
-        }
-    }
-
     /// The feed fixture, shaped for this platform (on Windows the windows-x86_64 entries, on
     /// Linux the linux-x86_64 ones — `strata_from` reads this platform's entries).
     fn strata_feed_text() -> String {
