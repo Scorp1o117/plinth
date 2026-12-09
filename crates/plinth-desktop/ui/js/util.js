@@ -154,7 +154,24 @@ export function errorBlock(e, actions = {}) {
   return `<div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-item">${esc(what)}</p>${why ? `<p class="t-meta">${esc(why)}</p>` : ''}${next || report ? `<div class="chips">${next}${report}</div>` : ''}</div></div>`;
 }
 
-export function openDlg(el) { if (!el.open) { cancelClose(el); el.showModal(); } }
+/** Opens a modal dialog. The content comes first (the caller fills the element), and a failure to show it is a close,
+ *  never a backdrop without a dialog (issue #78): an element that is missing or has nothing to show is left closed, and
+ *  a `showModal()` that throws (already open in another stack, removed from the document) closes what it can instead
+ *  of leaving the grey layer up. */
+export function openDlg(el) {
+  if (!el) return;
+  // A dialog still travelling away from a close that is being superseded: cancel that dismissal first, so its
+  // deadline cannot close the dialog again underneath the reopen (issue #78).
+  cancelClose(el);
+  if (el.open) return;
+  if (!el.textContent.trim()) { try { el.close(); } catch { /* nothing was open */ } return; }
+  try { el.showModal(); }
+  catch {
+    try { el.close(); } catch { /* nothing was open */ }
+    // A dialog that was already open in the modal stack is not ours to close from here; the one we failed to show is.
+    if (el.open) el.close();
+  }
+}
 
 export const go = (name) => { location.hash = `#/${name}`; };
 

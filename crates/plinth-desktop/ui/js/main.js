@@ -163,6 +163,14 @@ document.addEventListener('keydown', (e) => { for (const s of Object.values(SCRE
 // A dialog opened with showModal() closes on backdrop click; Esc (cancel) goes the same way, on the entry path.
 document.addEventListener('click', (e) => { if (e.target instanceof HTMLDialogElement && e.target.id !== 'onb') closeDlg(e.target); });
 document.addEventListener('cancel', (e) => { if (e.target instanceof HTMLDialogElement) { e.preventDefault(); closeDlg(e.target); } }, true);
+// Escape always closes what is open (issue #78): the native `cancel` above is the first line, but a synthetic or
+// swallowed one must not leave a modal dialog — and its dim backdrop — up with nothing to close it. The onboarding
+// dialog is excluded here too: its own step handling owns Escape (it saves where you stopped).
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const d = document.querySelector('dialog[open]:not(#onb)');
+  if (d) closeDlg(d);
+}, true);
 
 /* ---------- language ---------- */
 /** Words everything that is on screen again: the rail, the static text, the top bar and the panel. */
