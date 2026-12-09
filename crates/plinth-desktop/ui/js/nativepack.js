@@ -28,6 +28,44 @@ export function packInLibrary(library, np) {
 }
 
 /**
+ * Whether this card is the model the published pack really holds (issue #68): the published pack is one model's native
+ * weights, so the line belongs only on that model's card. The pack's identity is matched against the card the way the
+ * backend proves it (`selected_is_sc117`): the same release family and size class. The pack's repository and file name
+ * name the model (`SC117/Qwen4-35B-A3B-abliterated-Basalt`, `Qwen4-35B-A3B-abliterated-NVFP4.basalt`), and the card's
+ * repository and file name must name the same one: `Qwen4-35B-A3B` at about 35B parameters. A different family
+ * (Qwen3, Gemma) or a different size (27B, 26B, 8B) is another model, and its card stays quiet even though Basalt
+ * could convert its GGUF.
+ */
+export function packMatchesCard(np, card) {
+  if (!np || !card) return false;
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const words = (s) => norm(s).split(' ').filter(Boolean);
+  // the pack's own identity: its model name without the format and quantisation tails
+  const packName = words(`${np.repo || ''} ${np.file || ''}`);
+  const cut = (list) => {
+    const stop = ['basalt', 'nvfp4', 'gguf'];
+    const i = list.findIndex((w) => stop.includes(w));
+    return i >= 0 ? list.slice(0, i) : list;
+  };
+  const identity = cut(packName);
+  const cardName = cut(words(`${card.repo || ''} ${card.files?.[card.recommended ?? 0]?.name || ''} ${card.name || ''}`));
+  if (!identity.length || !cardName.length) return false;
+  // the family word (qwen4) must be one of the card's words, and a size word (35b) must agree when both sides name one
+  const sizes = (list) => list.filter((w) => /^\d+(\.\d+)?b$/.test(w)).map((w) => parseFloat(w));
+  const packSizes = sizes(identity), cardSizes = sizes(cardName);
+  const family = identity.find((w) => /^(qwen|llama|gemma|mistral|phi|deepseek|minimax|gptoss|glm)/.test(w));
+  if (family && !cardName.includes(family)) return false;
+  if (packSizes.length && cardSizes.length && !packSizes.some((s) => cardSizes.some((c) => Math.abs(s - c) < 1.5))) return false;
+  if (typeof card.params_b === 'number' && card.params_b > 0 && packSizes.length) {
+    if (!packSizes.some((s) => Math.abs(s - card.params_b) < 1.5)) return false;
+  }
+  // the release name beyond family and size (abliterated) belongs to the pack's model, not to every card of the family
+  const release = identity.filter((w) => !/^(qwen|llama|gemma|mistral|phi|deepseek|minimax|gptoss|glm)/.test(w) && !/^\d+(\.\d+)?b$/.test(w) && !/^(a\d+b|moe|instruct|chat)$/.test(w));
+  if (release.length && !release.every((w) => cardName.includes(w))) return false;
+  return true;
+}
+
+/**
  * What a card says about the native pack, or null when it stays quiet.
  * `card` is a Hub or library card, `engines` the engine list (S.engines), `library` the model library (S.library), and `offer` the
  * plan's `q4.native_pack` when the prepare screen has already made a plan for this model (null when it has not).
@@ -44,6 +82,9 @@ export function packLine({ card, engines, library, offer } = {}) {
   // the offer says plainly when the pack holds another model: that is not this card's business
   if (offer && offer.same_model !== true) return null;
   const same = offer?.same_model === true;
+  // Without an offer that proves the same weights, the line appears only on the card of the model the published pack
+  // really holds (issue #68): Basalt being able to convert this GGUF does not make this card the pack's model.
+  if (!same && !packMatchesCard(np, card)) return null;
   const here = packInLibrary(library, np);
   // before this model's own files are in the library no plan can be made, so the entry would lead nowhere
   if (!here && !(library || []).some((l) => l.repo === card.repo)) return null;

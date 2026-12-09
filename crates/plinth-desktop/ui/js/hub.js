@@ -4,7 +4,7 @@
 // Error whose text is a plain sentence chosen by the refusal's code, with `.code` kept for the caller.
 import { api, ApiError } from './api.js';
 import { S, notify, subscribe } from './store.js';
-import { esc, ico, toast, fmtGb, fmtTps, fmtMs, ENGINE_NAME } from './util.js';
+import { esc, ico, toast, fmtGb, fmtTps, fmtMs, patchBar, ENGINE_NAME } from './util.js';
 import { t, th, ta, lz, raw, hasKey, msgText } from './i18n.js';
 
 export const H = {
@@ -292,7 +292,7 @@ export function benchPanel(id, compact = false) {
   const last = b.last;
   let body;
   if (b.running) {
-    body = `<div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('hub.benchmark_progress')}"><i></i></div>
+    body = `<div class="bar" id="${id}-bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('hub.benchmark_progress')}"><i></i></div>
       <p class="t-meta" id="${id}-step">${th('hub.step_of', { steps_done: raw((p?.steps_done ?? 0) + 1), steps_total: raw(p?.steps_total ?? '?'), step: stepText(p?.step) })}</p>
       <div class="chips"><button class="btn btn-outline sm" data-action="bench-cancel">${ico('close', true)}${t('hub.cancel_benchmark')}</button></div>`;
   } else {
@@ -301,6 +301,22 @@ export function benchPanel(id, compact = false) {
       ${last ? (compact ? `<p class="t-meta">${last.status === 'completed' ? t('hub.latest_benchmark_prompt_generation_tok', { prefill_tps: fmtTps(last.summary.prefill_tps), decode_tps: fmtTps(last.summary.decode_tps), ttft_ms: fmtMs(last.summary.ttft_ms) }) : last.status === 'cancelled' ? t('hub.the_last_benchmark_was_cancelled') : `${t('hub.the_last_benchmark_failed')}${esc(last.error || t('hub.unknown_reason'))}`}</p>` : `<div class="bench-last">${last.status === 'completed' ? benchStats(last) : `<p class="t-meta">${last.status === 'cancelled' ? t('hub.the_last_benchmark_was_cancelled_2') : `${t('hub.the_last_benchmark_failed')}${esc(last.error || t('hub.unknown_reason'))}`}</p>`}<p class="t-meta">${esc(last.model || '')} · ${resultMeta(last)}</p></div>`) : (run && !compact ? t('hub.a_benchmark_makes_the_running') : '')}`;
   }
   return `<div class="bench" id="${id}">${body}</div>`;
+}
+
+/**
+ * Moves one running benchmark's bar and step line in place (issue #70) and returns true when both are already on the
+ * page, so the screen can skip repainting the panel on every bench tick. A start/finish changes the panel's shape
+ * and the caller redraws it once.
+ */
+export function patchBench(root, id) {
+  const b = H.bench;
+  if (!b.running || !root) return false;
+  const p = b.progress, pct = p && p.steps_total ? Math.min(1, p.steps_done / p.steps_total) : 0;
+  const bar = root.querySelector(`#${id}-bar`);
+  if (!patchBar(bar, pct)) return false;
+  const step = root.querySelector(`#${id}-step`);
+  if (step) { const text = th('hub.step_of', { steps_done: raw((p?.steps_done ?? 0) + 1), steps_total: raw(p?.steps_total ?? '?'), step: stepText(p?.step) }); if (step.innerHTML !== text) step.innerHTML = text; }
+  return true;
 }
 
 export const actions = {

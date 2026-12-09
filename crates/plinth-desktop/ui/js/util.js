@@ -37,6 +37,34 @@ export const verdictBadge = (v) => `<span class="badge ${LEVEL_BADGE[v.level] ||
 /** Sets a CSS custom property through CSSOM, which a strict CSP allows (inline style attributes are not). */
 export const setVar = (el, name, val) => el && el.style.setProperty(name, String(val));
 
+/**
+ * One progress number as the bar shows it: the fill fraction, the `data-p` text and the `aria-valuenow` percent.
+ * Pure (no DOM), so tools/test-progress-patch.mjs can pin the rounding the screens share.
+ */
+export function progressParts(pct) {
+  const p = Math.max(0, Math.min(1, Number(pct) || 0));
+  return { p, data: p.toFixed(3), now: String(Math.round(p * 100)) };
+}
+
+/**
+ * Moves one progress bar in place (issue #70): updates only `data-p`, `--p` and `aria-valuenow` on the element the
+ * markup already drew, so no screen is rebuilt and no CSS animation on the page restarts on every progress tick.
+ * Returns false when the bar is not on the page (the caller then redraws the whole strip, once).
+ */
+export function patchBar(bar, pct) {
+  if (!bar) return false;
+  const { p, data, now } = progressParts(pct);
+  bar.dataset.p = data;
+  setVar(bar, '--p', data);
+  bar.setAttribute('aria-valuenow', now);
+  return true;
+}
+
+/** Sets an element's text only when it changed, so a progress tick touches no node it does not have to. */
+export function patchText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
+
 /** "What is this?" link for a glossary term. */
 export const hint = (id, text = lz('common.what_is_this')) => `<button type="button" class="hint" data-action="term" data-term="${id}">${esc(text)}</button>`;
 

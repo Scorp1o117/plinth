@@ -3,7 +3,7 @@ import { $, $$, esc, ico, toast, bad, go, fmtGb, gb, hint, verdictBadge, errorBl
 import { slideView } from './motion.js';
 import { S, setCurrent, card, live, refresh, running } from './store.js';
 import { api } from './api.js';
-import { stagesHtml, runBlock, stepNotes, start, volumeOptions } from './screens/prepare.js';
+import { stagesHtml, runBlock, stepNotes, patchRun, start, volumeOptions } from './screens/prepare.js';
 import { send, msgHtml, statsHtml } from './screens/chat.js';
 import { t, th, ta, lz, raw, msgText } from './i18n.js';
 
@@ -201,7 +201,11 @@ export function update(what) {
   if (!dlg().open) return;
   if (O.step === 2 && what === 'import') { const b = $('#onb-imp'); if (b) { b.innerHTML = importBar(S.importing); applyVars(b); } return; }
   if (O.step === 4 && ['run', 'instance'].includes(what)) {
-    const r = $('#onb-run'); if (r) { r.innerHTML = runPart(); applyVars(r); }
+    const r = $('#onb-run');
+    // A tick that only moves a bar stays in place (issue #70); a step change redraws the step once.
+    const busy = S.run && !S.run.finished && !S.run.error && !S.run.cancelled;
+    if (r && what === 'run' && busy && patchRun(r, S.run, null)) { /* patched in place */ }
+    else if (r) { r.innerHTML = runPart(); applyVars(r); }
     const n = $('#onb-next'); if (n) n.setAttribute('aria-disabled', String(!canNext()));
     if (canNext() && !O.auto) { O.auto = true; later(() => { if (dlg().open && O.step === 4) goStep(5); }, 1100); }
   } else if (O.step === 5 && ['chat', 'instance'].includes(what)) {

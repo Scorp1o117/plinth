@@ -1,5 +1,5 @@
 // Models: find any Hugging Face model, see in plain words whether this PC can run it, pick a file, import your own.
-import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, closeDlg, errorBlock, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, authorLabel, quantLabel, candidateRows, setCandidateTicks } from '../util.js';
+import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, closeDlg, errorBlock, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, patchBar, patchText, authorLabel, quantLabel, candidateRows, setCandidateTicks } from '../util.js';
 import { flip } from '../motion.js';
 import { S, librarySelection, setCurrent, live, refresh } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, modelSettingsBlock } from '../hub.js';
@@ -110,8 +110,8 @@ function mtpHtml(c, f) {
   const s = M.mtp.get(path); if (!s) return '';
   const task = M.mtpTask && M.mtpTask.path === path ? M.mtpTask : null;
   if (task) {
-    return `<div class="mtp-notice"><p class="t-item">${esc(task.message || t('models.mtp_working'))}</p>
-      <div class="bar" data-p="${(task.pct || 0).toFixed(3)}" role="progressbar" aria-valuenow="${Math.round((task.pct || 0) * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('models.mtp_working')}"><i></i></div>
+    return `<div class="mtp-notice"><p class="t-item" id="mtp-msg">${esc(task.message || t('models.mtp_working'))}</p>
+      <div class="bar" id="mtp-bar" data-p="${(task.pct || 0).toFixed(3)}" role="progressbar" aria-valuenow="${Math.round((task.pct || 0) * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('models.mtp_working')}"><i></i></div>
       <div class="acts-row"><button class="btn btn-ghost sm" data-action="mtp-cancel">${t('common.cancel')}</button></div></div>`;
   }
   if (M.mtpConfirm && M.mtpConfirm.path === path) return mtpConfirmHtml(path, s);
@@ -229,6 +229,9 @@ function wireMtp() {
     }
     if (p.state === 'cancelled') { M.mtpTask = null; loadMtp(M.detail); return; }
     M.mtpTask = { ...t0, pct: p.pct ?? t0.pct, message: p.message || t0.message };
+    // A tick that only moves the bar stays in place (issue #70); the dialog redraws on a state change.
+    const bar = document.getElementById('mtp-bar');
+    if (bar && patchBar(bar, M.mtpTask.pct)) { patchText(document.getElementById('mtp-msg'), M.mtpTask.message || t('models.mtp_working')); return; }
     drawDetail();
   });
 }

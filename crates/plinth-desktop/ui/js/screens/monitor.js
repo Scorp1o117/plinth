@@ -5,7 +5,7 @@ import { $, esc, ico, toast, bad, go, tabBar, tabOf, hint, later, fmtMs, fmtTps,
 import { fadeIn, swapIn, tweenText } from '../motion.js';
 import { S, syncMonitor } from '../store.js';
 import { api } from '../api.js';
-import { H, ensureModels, ensureBench, loadResults, rowOf, idOf, visionBadge, autoBadge, benchPanel, loadInfo, liveTps, isLiveTps, engineName, buildText, optionsText, benchStats } from '../hub.js';
+import { H, ensureModels, ensureBench, loadResults, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, engineName, buildText, optionsText, benchStats } from '../hub.js';
 import { sparkHtml, sparkUpdate, barsHtml, lineHtml } from '../charts.js';
 import { t, th, ta, lz, raw, fmtTime } from '../i18n.js';
 
@@ -64,7 +64,12 @@ export function update(what) {
     if (M.tab === 'live') paint();
     else { clearTimeout(M.timer); M.timer = later(() => loadHist(true), 800); }
   } else if (what === 'refresh' && M.tab === 'live') paint();
-  else if (what === 'bench' || what === 'hub') {
+  else if (what === 'bench') {
+    // A running benchmark's tick moves only its bar (issue #70); a start/finish repaints the live page once.
+    if (M.tab === 'live' && document.getElementById('mon-bench-bar') && patchBench(document, 'mon-bench')) { /* patched in place */ }
+    else if (M.tab === 'live') paint();
+    else paintBenchList();
+  } else if (what === 'hub') {
     if (M.tab === 'live') paint();
     else paintBenchList();
   }

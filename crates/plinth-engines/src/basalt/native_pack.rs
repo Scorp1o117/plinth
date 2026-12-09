@@ -163,6 +163,10 @@ pub fn model_files(pack: &Path) -> Result<ModelFiles> {
         block_count: Some(crate::qwen4::PINNED_BLOCK_COUNT),
         full_attention_interval: Some(crate::qwen4::PINNED_ATTENTION_INTERVAL),
         nextn_predict_layers: Some(crate::qwen4::PINNED_NEXTN_LAYERS),
+        // The pack holds the pinned model's weights, so its trained length is the pinned GGUF header's (issue #72):
+        // a `.basalt` file has no header to read it from, and without this the parameters screen caps the slider at
+        // the unknown-length fallback.
+        context_length: Some(crate::qwen4::PINNED_CONTEXT_LENGTH),
         ..Default::default()
     };
     Ok(ModelFiles { name: MODEL_NAME.into(), shards: vec![pack.to_path_buf()], total_bytes: len, facts, companions: vec![] })

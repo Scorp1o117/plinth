@@ -1,5 +1,5 @@
 // Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
-import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, bytesExact, later, confirmDialog, driveLetter } from '../util.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, bytesExact, later, confirmDialog, driveLetter } from '../util.js';
 import { S, refresh, notify, refreshRemote } from '../store.js';
 import { api } from '../api.js';
 import { GUIDES, URL_, KEY_, remoteGuide, maskKeys } from '../onboarding.js';
@@ -55,7 +55,7 @@ function updateCard() {
     <header><h2 class="t-card" id="h-upd">${t('settings.updates')}</h2><span class="badge mist">${t('settings.current')} ${esc(u.current || s.version || '')}</span></header>
     <div class="notice" id="upd-state" data-state="${esc(st)}">${ico(st === 'error' ? 'warning' : st === 'available' || st === 'ready' ? 'download' : 'info')}<div class="grow"><p class="t-item">${status}</p>${u.message ? `<p class="t-meta">${esc(msgText(u.message))}</p>` : ''}</div></div>
     ${nv.text ? `<div class="upd-notes" id="upd-notes"><p class="lbl">${t('settings.whats_new')}</p><p class="t-meta">${esc(nv.text)}</p>${nv.total > NOTES_MAX ? `<button class="btn btn-ghost sm" data-action="upd-notes-more" aria-expanded="${nv.open}">${ico('chevron-down', true)}${nv.open ? t('settings.show_less_notes') : t('settings.show_more_notes')}</button>` : ''}</div>` : ''}
-    ${st === 'downloading' ? `<div class="bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('settings.update_download_progress')}"><i></i></div>` : ''}
+    ${st === 'downloading' ? `<div class="bar" id="upd-dl-bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('settings.update_download_progress')}"><i></i></div>` : ''}
     ${u.pending ? `<p class="t-meta">${ico('check', true)}${th('settings.the_downloaded_update_installs_on', { version: u.pending.version })}</p>` : ''}
     ${rel ? `<div class="chips"><button class="btn btn-ghost sm" data-action="upd-release-notes" data-url="${esc(rel)}">${ico('external', true)}${t('settings.view_release_notes')}</button></div>` : ''}
     ${u.key_configured === false ? `<div class="notice">${ico('warning')}<span>${t('settings.this_build_doesnt_contain_the')}</span></div>` : ''}
@@ -413,6 +413,11 @@ export function render() {
 
 export function update(what) {
   if (what === 'engupd') { paintEngUpd(); return; }
+  // An update-download tick only moves its bar (issue #70); the state change redraws the card.
+  if (what === 'update' && S.update?.state === 'downloading') {
+    const bar = document.getElementById('upd-dl-bar');
+    if (bar && patchBar(bar, S.update.pct)) return;
+  }
   if (what === 'remote' || ['update', 'refresh', 'legacy', 'import', 'hub'].includes(what)) {
     // Do not rebuild the page under a field the user is typing in.
     const a = document.activeElement;

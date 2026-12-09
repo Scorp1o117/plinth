@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(path.join(here, '..', 'ui/js/nativepack.js'), 'utf8');
-const { packInLibrary, packLine, publishedPack } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+const { packInLibrary, packLine, packMatchesCard, publishedPack } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 
 const FILE = 'Qwen4-35B-A3B-abliterated-NVFP4.basalt';
 const PACK_REPO = 'SC117/Qwen4-35B-A3B-abliterated-Basalt';
@@ -68,4 +68,25 @@ test('the offer proves the same weights: its size wins, and only then is the pac
   const hint = packLine({ card, engines, library: lib, offer: null });
   assert.equal(hint.kind, 'hint');
   assert.equal(hint.bytes, SIZE_BYTES);
+});
+
+test('issue #68: the line belongs only on the card of the model the published pack really holds', () => {
+  // The pack identity (repo + file) names Qwen4-35B-A3B abliterated; unrelated Basalt-capable cards stay quiet even
+  // when their GGUF is in the library and Basalt would convert it.
+  assert.equal(packMatchesCard(pack, card), true, 'the pack model itself');
+  const unrelated = [
+    { repo: 'Qwen/Qwen3.8-27B', name: 'Qwen3.8-27B', params_b: 27, recommended: 0, engines: ['basalt', 'llama_cpp'], files: [{ name: 'Qwen3.8-27B-Q4_K_M.gguf', size_gb: 16 }] },
+    { repo: 'google/gemma-4-26B-it', name: 'gemma-4-26B', params_b: 26, recommended: 0, engines: ['basalt', 'llama_cpp'], files: [{ name: 'gemma-4-26B-Q4_K_M.gguf', size_gb: 15 }] },
+    { repo: 'someone/Qwen4-35B-A3B-Cloudroom', name: 'Qwen4-35B-A3B-Cloudroom', params_b: 35.2, recommended: 0, engines: ['basalt', 'llama_cpp'], files: [{ name: 'Qwen4-35B-A3B-Cloudroom-Q4_K_M.gguf', size_gb: 21 }] },
+    { repo: 'Qwen/Qwen4-8B', name: 'Qwen4-8B', params_b: 8, recommended: 0, engines: ['basalt', 'llama_cpp'], files: [{ name: 'Qwen4-8B-Q4_K_M.gguf', size_gb: 5 }] },
+  ];
+  for (const other of unrelated) {
+    assert.equal(packMatchesCard(pack, other), false, `${other.repo} is not the pack model`);
+    const otherLib = [{ repo: other.repo, files: [{ name: other.files[0].name, size_gb: other.files[0].size_gb }] }];
+    assert.equal(packLine({ card: other, engines, library: otherLib }), null, `${other.repo} stays quiet without an offer`);
+    assert.equal(packLine({ card: other, engines, library: otherLib, offer: { same_model: false, size_bytes: SIZE_BYTES } }), null, `${other.repo} stays quiet when the offer says another model`);
+  }
+  // an offer that proves the same weights still wins, whatever the name matching says
+  const proven = packLine({ card: unrelated[2], engines, library: [{ repo: unrelated[2].repo, files: [{ name: unrelated[2].files[0].name, size_gb: 21 }] }], offer: same });
+  assert.equal(proven.kind, 'same', 'a proven same-model offer is shown even on a differently named card');
 });
