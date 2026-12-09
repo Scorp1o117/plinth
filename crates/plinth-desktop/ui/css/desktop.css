@@ -211,7 +211,20 @@ main { scroll-padding-bottom: calc(var(--layout-control-h) + 2 * var(--space-12)
 .settings-cols > .stack { min-width: 0; }
 @media (max-width: 1100px) { .settings-cols { grid-template-columns: minmax(0, 1fr); } }
 .cache-list .mono { overflow-wrap: anywhere; }
-#update-chip { text-decoration: none; }
+/* model family marks (issue #69): filled brand glyphs from ui/modelfamilies/sprite.svg, recoloured with
+   currentColor. Plinth's own icons are stroked (svg.icon); a family mark is filled, so it opts out of the
+   stroke and takes its colour from the tile it sits on. */
+svg.icon.fam { fill: currentColor; stroke: none; }
+.fam-thumb .icon.fam { width: var(--size-icon-sm); height: var(--size-icon-sm); }
+.fam-card .icon.fam { width: var(--size-icon-sm); height: var(--size-icon-sm); color: var(--color-secondary); }
+/* update badge (issue #79): the quiet pill in the top-right, and the panel it opens */
+.upd-badge-wrap { display: inline-flex; align-items: center; gap: var(--space-8); }
+button.upd-badge { cursor: pointer; }
+button.upd-badge:hover { background: var(--color-hover); }
+button.upd-badge:active { transform: scale(var(--motion-press-scale)); transition-duration: var(--motion-instant); transition-timing-function: var(--motion-ease-exit); }
+#dlg-update { width: min(520px, calc(100vw - var(--space-34))); }
+#dlg-update .upd-notes { margin-top: var(--space-12); }
+#dlg-update .foot { margin-top: var(--space-16); }
 
 /* ---- cards that share a grid row: same height, bottoms line up ----
    The grid stretches every cell to the row height. The card is a flex column, so what belongs at the bottom (a link row, a

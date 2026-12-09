@@ -519,6 +519,49 @@ pub struct TailReq {
     n: usize,
 }
 
+// ---- App updates (issue #79): the demo backend answers from its own update slot when a proof sets one,
+// so the top-right badge and its panel can be walked without a real update server. Never polled.
+#[tauri::command]
+pub fn update_status(m: M<'_>) -> Value {
+    let g = m.inner.lock().unwrap();
+    if let Some(u) = &g.update { return u.clone(); }
+    json!({ "state": "idle", "current": g.settings["version"], "mode": g.settings["update_mode"], "endpoint": g.settings["update_endpoint"], "source_configured": true, "key_configured": true, "pending": Value::Null })
+}
+
+#[derive(Deserialize)]
+pub struct UpdateCheckReq {
+    #[serde(default)]
+    manual: bool,
+}
+
+#[tauri::command]
+pub async fn update_check(_m: M<'_>, _req: UpdateCheckReq) -> R<Value> {
+    Ok(json!({ "state": "idle" }))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateDownloadReq {
+    #[serde(default)]
+    install: bool,
+}
+
+#[tauri::command]
+pub async fn update_download(app: AppHandle, m: M<'_>, req: UpdateDownloadReq) -> R<Value> {
+    let u = { let g = m.inner.lock().unwrap(); g.update.clone() };
+    let u = u.unwrap_or_else(|| json!({ "state": "available", "version": "0.1.5" }));
+    if req.install {
+        m.inner.lock().unwrap().update = Some(json!({ "state": "installing", "version": u["version"], "current": m.inner.lock().unwrap().settings["version"], "pending": Value::Null }));
+        let _ = app.emit("update://state", m.inner.lock().unwrap().update.clone().unwrap());
+        Ok(json!({ "installing": true }))
+    } else {
+        let cur = m.inner.lock().unwrap().settings["version"].clone();
+        let ready = json!({ "state": "ready", "version": u["version"], "current": cur, "pending": { "version": u["version"], "notes": u["notes"], "release_url": u["release_url"] } });
+        m.inner.lock().unwrap().update = Some(ready.clone());
+        let _ = app.emit("update://state", ready);
+        Ok(json!({ "pending": true, "version": u["version"] }))
+    }
+}
+
 #[tauri::command]
 pub fn logs_tail(m: M<'_>, req: TailReq) -> Vec<crate::mock::LogLine> {
     let g = m.inner.lock().unwrap();

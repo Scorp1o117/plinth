@@ -1,5 +1,5 @@
 // Shell: routing, top bar, global actions. Screens live in js/screens/*.js.
-import { $, $$, ico, toast, later, openDlg, closeDlg, copyButton, go, bad, autoPlainBadges, fmtTps } from './util.js';
+import { $, $$, esc, ico, toast, later, openDlg, closeDlg, copyButton, go, bad, autoPlainBadges, applyVars, fmtTps } from './util.js';
 import { slideView, glideRail, reduceMotion, syncSegs } from './motion.js';
 import { S, init, refresh, subscribe, running } from './store.js';
 import { inTauri, api } from './api.js';
@@ -19,7 +19,9 @@ import * as onboarding from './onboarding.js';
 import * as hub from './hub.js';
 import { renderRail, RAIL } from './rail.js';
 import { TITLES, parse, hashOf } from './routes.js';
-import { t, th, lz, raw, loadCatalogs, resolve, applyStatic } from './i18n.js';
+import { t, th, ta, lz, raw, loadCatalogs, resolve, applyStatic, msgText } from './i18n.js';
+import { notesView, releaseUrl } from './updatenotes.js';
+import { badgeView } from './updatebadge.js';
 
 // Panels, by name. Which view and tab shows which panel is in js/routes.js.
 const SCREENS = { workspace, models, prepare, chat, tuning, assets, monitor, logs, settings, feedback, help };
@@ -100,10 +102,66 @@ function renderStatus() {
   const lv = $('#status-live');
   if (lv && lv.textContent !== live) { lv.textContent = live; lv.hidden = !live; }
   $('#mock-chip').hidden = !S.gateway?.mock;
+  renderUpdateBadge();
+}
+
+/* ---------- update badge (issue #79) ----------
+// The pill in the top-right and the panel it opens. Both read S.update, the state the Updates card
+// already watches, so there is no second check loop here: checking is only ever shown while a check
+// the app started is running, and the panel's buttons call the same commands the card calls. The pure
+// mapping (which states show the badge, which words, which buttons) is js/updatebadge.js. */
+const UPD_NOTES_MAX = 8;
+let updNotesOpen = false;
+
+/** The badge itself: hidden unless an update is on its way, worded by the card's own keys. */
+function renderUpdateBadge() {
+  const btn = $('#update-badge');
+  if (!btn) return;
+  const v = badgeView(S.update || {});
+  btn.hidden = !v.visible;
+  if (btn.hidden) return;
+  const label = t(v.labelKey);
+  btn.innerHTML = ico('download', true) + '<span>' + label + '</span>';
+  btn.setAttribute('aria-label', label);
+  if (!$('#dlg-update')?.open) btn.setAttribute('aria-expanded', 'false');
+}
+
+/** The panel body for the current update status: the version, its notes, and the card's buttons. */
+function updatePanelHtml() {
   const u = S.update || {};
-  const chip = $('#update-chip');
-  chip.hidden = !['available', 'downloading', 'ready'].includes(u.state);
-  chip.textContent = u.state === 'ready' ? t('app.update_ready') : u.state === 'downloading' ? t('app.downloading_update') : t('common.new_version_available');
+  const v = badgeView(u);
+  const nv = notesView(u, updNotesOpen, UPD_NOTES_MAX);
+  const rel = releaseUrl(u);
+  const status = v.statusKey ? (Object.keys(v.statusParams || {}).length ? th(v.statusKey, v.statusParams) : t(v.statusKey)) : '';
+  return `<div class="in">
+    <header class="dm-head"><div class="grow"><p class="t-eyebrow">${esc(t('settings.updates'))}</p><h2 class="t-section" id="du-t">${esc(t(v.labelKey || 'settings.updates'))}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-update" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    ${status ? `<div class="notice" data-state="${esc(v.state)}">${ico(v.state === 'error' ? 'warning' : v.installNow || v.state === 'available' ? 'download' : 'info')}<div class="grow"><p class="t-item">${status}</p>${u.message ? `<p class="t-meta">${esc(msgText(u.message))}</p>` : ''}</div></div>` : ''}
+    ${v.state === 'downloading' ? `<div class="bar" id="upd-dl-bar2" data-p="${Math.min(1, u.pct || 0).toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(Math.min(1, u.pct || 0) * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('settings.update_download_progress')}"><i></i></div>` : ''}
+    ${nv.text ? `<div class="upd-notes" id="upd-notes2"><p class="lbl">${t('settings.whats_new')}</p><p class="t-meta">${esc(nv.text)}</p>${nv.total > UPD_NOTES_MAX ? `<button class="btn btn-ghost sm" data-action="upd2-notes-more" aria-expanded="${nv.open}">${ico('chevron-down', true)}${nv.open ? t('settings.show_less_notes') : t('settings.show_more_notes')}</button>` : ''}</div>` : ''}
+    ${u.pending ? `<p class="t-meta">${ico('check', true)}${th('settings.the_downloaded_update_installs_on', { version: u.pending.version })}</p>` : ''}
+    ${rel ? `<div class="chips"><button class="btn btn-ghost sm" data-action="upd2-release-notes" data-url="${esc(rel)}">${ico('external', true)}${t('settings.view_release_notes')}</button></div>` : ''}
+    <div class="foot">
+      <button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-update">${t('common.close')}</button>
+      ${v.state === 'available' ? `<button class="btn btn-ghost" data-action="upd2-later">${t('settings.download_install_on_next_start')}</button><button class="btn btn-primary" data-action="upd2-install">${ico('download', true)}${t('settings.update_now_and_restart')}</button>` : ''}
+      ${v.state === 'ready' ? `<button class="btn btn-primary" data-action="upd2-install-pending">${ico('restart', true)}${t('settings.install_now_and_restart')}</button>` : ''}
+    </div>
+  </div>`;
+}
+
+function drawUpdatePanel() {
+  const dlg = $('#dlg-update');
+  if (!dlg) return;
+  dlg.innerHTML = updatePanelHtml();
+  applyVars(dlg);
+}
+
+/** Redraws an open panel once when the state changes shape (and closes it when nothing is on its way). */
+function syncUpdatePanel() {
+  const dlg = $('#dlg-update');
+  if (!dlg?.open) return;
+  const st = (S.update || {}).state || 'idle';
+  if (!badgeView(S.update || {}).visible && st !== 'error') { closeDlg(dlg); return; }
+  drawUpdatePanel();
 }
 
 /* ---------- global actions ---------- */
@@ -119,6 +177,17 @@ export const ACTIONS = {
     await refresh(['hw', 'instance', 'gateway', 'library', 'engines', 'settings']).catch(() => {});
     later(() => { i.classList.remove('spin'); toast(t('app.status_refreshed'), 'refresh'); }, 500);
   },
+  'upd-badge'() {
+    updNotesOpen = false;
+    drawUpdatePanel();
+    openDlg($('#dlg-update'));
+    $('#update-badge')?.setAttribute('aria-expanded', 'true');
+  },
+  'upd2-notes-more'() { updNotesOpen = !updNotesOpen; drawUpdatePanel(); },
+  async 'upd2-release-notes'(b) { try { await api.openUrl(b.dataset.url); } catch (e) { bad(b, e.message || String(e)); } },
+  async 'upd2-install'(b) { try { await api.updateDownload(true); } catch (e) { bad(b, e.message); } },
+  async 'upd2-later'(b) { try { await api.updateDownload(false); S.update = await api.updateStatus(); drawUpdatePanel(); } catch (e) { bad(b, e.message); } },
+  async 'upd2-install-pending'(b) { try { await api.updateCheck(true); await api.updateDownload(true); } catch (e) { bad(b, e.message); } },
   'dlg-close'(el) { closeDlg(document.getElementById(el.dataset.dlg)); },
   term(el) { showTerm(el.dataset.term); },
   'goto-help'() { closeDlg($('#dlg-term')); go('help'); },
@@ -161,6 +230,7 @@ document.addEventListener('input', (e) => { for (const s of Object.values(SCREEN
 document.addEventListener('change', (e) => { for (const s of Object.values(SCREENS)) s.onChange?.(e); onboarding.onChange?.(e); hub.onChange(e); });
 document.addEventListener('keydown', (e) => { for (const s of Object.values(SCREENS)) s.onKey?.(e); onboarding.onKey?.(e); });
 // A dialog opened with showModal() closes on backdrop click; Esc (cancel) goes the same way, on the entry path.
+document.addEventListener('close', (e) => { if (e.target?.id === 'dlg-update') $('#update-badge')?.setAttribute('aria-expanded', 'false'); }, true);
 document.addEventListener('click', (e) => { if (e.target instanceof HTMLDialogElement && e.target.id !== 'onb') closeDlg(e.target); });
 document.addEventListener('cancel', (e) => { if (e.target instanceof HTMLDialogElement) { e.preventDefault(); closeDlg(e.target); } }, true);
 // Escape always closes what is open (issue #78): the native `cancel` above is the first line, but a synthetic or
@@ -219,6 +289,7 @@ async function boot() {
       return;
     }
     renderStatus();
+    if (what === 'update') syncUpdatePanel();
     onboarding.update?.(what);
     if (what === 'log' && current !== 'logs') return;
     if (what === 'chat' && current !== 'chat') return;
