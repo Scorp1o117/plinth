@@ -218,6 +218,7 @@ async fn probe_cmd(a: ProbeArgs) -> Result<u8, Box<dyn std::error::Error>> {
     let client = make_client(&a.net)?;
     let (hw, hw_notes) = detect_hardware(&a.hw);
     let mut opts = ProbeOptions::new(hw);
+    opts.ple_files = plinth_engines::qwen4::native_ple_files();
     opts.variant = a.variant.clone();
     opts.read_all_shards = !a.first_shard_only;
     if a.quick {
@@ -270,7 +271,7 @@ async fn probe_cmd(a: ProbeArgs) -> Result<u8, Box<dyn std::error::Error>> {
 async fn catalog_cmd(a: CatalogArgs) -> Result<u8, Box<dyn std::error::Error>> {
     let client = make_client(&a.net)?;
     let t = Instant::now();
-    let cat = catalog::generate(&client, &CatalogOptions { top: a.top, max_bytes: a.max_mb * 1_000_000, concurrency: a.net.concurrency.min(4), kv: KvType::F16, depth: if a.full_headers { ReadDepth::Full } else { ReadDepth::Quick } }).await?;
+    let cat = catalog::generate(&client, &CatalogOptions { top: a.top, max_bytes: a.max_mb * 1_000_000, concurrency: a.net.concurrency.min(4), kv: KvType::F16, depth: if a.full_headers { ReadDepth::Full } else { ReadDepth::Quick }, ple_files: plinth_engines::qwen4::native_ple_files() }).await?;
     let json = serde_json::to_string_pretty(&cat)?;
     std::fs::write(&a.out, &json)?;
     let cov = cat.coverage();
@@ -428,6 +429,7 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
         out::note(format!("note: {n}"));
     }
     let mut opts = ProbeOptions::new(hw);
+    opts.ple_files = plinth_engines::qwen4::native_ple_files();
     opts.variant = a.variant.clone();
     opts.depth = ReadDepth::Quick;
     let report = rt.block_on(probe::probe(&client, &repo, &rev, &opts))?;

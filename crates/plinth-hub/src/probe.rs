@@ -75,6 +75,10 @@ pub struct ProbeOptions {
     pub depth: ReadDepth,
     /// Also report the estimate for this exact setting (`ProbeReport::plan_at`).
     pub at: Option<AtRequest>,
+    /// The names of the per-layer embedding tables a native Strata tree may carry, lower-case. The engine side owns
+    /// these names ([`plinth_engines::qwen4::native_ple_files`] builds them from its pinned table); the hub only matches
+    /// them, so a tree's PLE table is a companion and not a model. Empty means the hub has no list to match.
+    pub ple_files: Vec<String>,
 }
 
 impl ProbeOptions {
@@ -89,6 +93,7 @@ impl ProbeOptions {
             max_safetensors_headers: 16,
             depth: ReadDepth::Full,
             at: None,
+            ple_files: Vec::new(),
         }
     }
 }
@@ -513,7 +518,7 @@ async fn probe_files(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOp
     if let Some(g) = &info.gated {
         notes.push(format!("This repository is gated ({g}): downloading needs a Hugging Face login that accepted its terms. Headers were read anyway."));
     }
-    let layout = repo::layout(&files);
+    let layout = repo::layout(&files, &opts.ple_files);
     let build = LlamaCppBuild::pinned();
     let hw = &opts.hardware;
 

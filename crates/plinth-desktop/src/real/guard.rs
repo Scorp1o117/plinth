@@ -141,8 +141,14 @@ pub(super) fn dir_bytes_except(dir: &Path, except: impl Fn(&Path) -> bool) -> u6
         for e in rd.flatten() {
             let path = e.path();
             if except(&path) { continue; }
-            // A stage may have been renamed or removed since read_dir saw it.
+            // `symlink_metadata` is read, not `metadata`, so a link is never followed. On Windows `is_dir()` is also
+            // true for a directory junction (it has the directory attribute), so a reparse point is skipped outright:
+            // the budget counts a junction under `downloads/`, `components/` or `derived/` as zero, never once more
+            // through the folder it points at. Otherwise the same engine files would be charged twice, and a junction
+            // out of the library could pull a whole other volume into the count.
             match std::fs::symlink_metadata(&path) {
+                Ok(m) if is_reparse_point(&m) => {}
+                // A stage may have been renamed or removed since read_dir saw it.
                 Ok(m) if m.is_dir() => stack.push(path),
                 Ok(m) => total += m.len(),
                 Err(_) => {}
@@ -150,6 +156,17 @@ pub(super) fn dir_bytes_except(dir: &Path, except: impl Fn(&Path) -> bool) -> u6
         }
     }
     total
+}
+
+/// True for a symlink and for a Windows junction (`FILE_ATTRIBUTE_REPARSE_POINT`), which is what the budget must not walk.
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT, junctions included
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
 }
 
 #[cfg(test)]
@@ -176,6 +193,29 @@ mod tests {
         assert_eq!(j["free_bytes"], 1_700_000_000_000u64);
         assert_eq!(j["reasons"][0]["code"], "guard_reason_write");
         assert_eq!(j["reasons"][0]["params"]["size"], 24_900_000_000u64);
+    }
+
+    /// A junction is a folder to `is_dir()` but a reparse point to `symlink_metadata`: the budget must count its target
+    /// once, through the real folder, and never again through the junction (and never walk out of the library).
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_not_followed_or_counted_twice() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("a.bin"), vec![0u8; 4096]).unwrap();
+        let link = t.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !made {
+            eprintln!("skipped: this machine did not let the test make a junction");
+            return;
+        }
+        assert_eq!(dir_bytes(t.path()), 4096, "the junction must not be walked");
     }
 
     #[test]

@@ -543,10 +543,14 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         };
         ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": m(Code::PrepFilesReady) }));
         if let Some(identity) = identity {
-            drop(_watch);
             plan.json["q4"] = json!({ "inputs": identity });
             plan.json["confirm"]["download_bytes"] = plan.json["native_download"]["engine_bytes"].clone();
-            return qeng::run(app, h, task, plan, mode, ctl).await;
+            // Keep this watcher until the engine's own watcher has taken over (`qeng::run` starts one on the same control):
+            // dropping it first would leave a window where neither watches the library, and engine install bytes written
+            // in that window would never be charged against the budget.
+            let result = qeng::run(app, h, task, plan, mode, ctl).await;
+            drop(_watch);
+            return result;
         }
         ev(&h, &task, "convert", "skipped", json!({ "message": m(Code::PrepNoConvert) }));
         ev(&h, &task, "launch", "ready", json!({ "message": m(Code::PrepReadyAnytime), "finished": true }));

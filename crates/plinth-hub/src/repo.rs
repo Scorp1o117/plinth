@@ -213,7 +213,7 @@ fn classify_gguf(path: &str) -> GgufKind {
     }
 }
 
-pub fn layout(files: &[RepoFile]) -> RepoLayout {
+pub fn layout(files: &[RepoFile], ple_files: &[String]) -> RepoLayout {
     let mut l = RepoLayout { total_bytes: files.iter().map(|f| f.size).sum(), file_count: files.len(), ..Default::default() };
 
     // GGUF groups
@@ -226,7 +226,7 @@ pub fn layout(files: &[RepoFile]) -> RepoLayout {
             let (prefix, idx, total) = split_parts(f.name()).unwrap_or_else(|| (f.name().trim_end_matches(".gguf").trim_end_matches(".GGUF").to_string(), 1, 1));
             let dir = f.dir();
             let id = if dir.is_empty() { prefix.clone() } else { format!("{dir}/{prefix}") };
-            let is_strata_ple = strata_dirs.contains(dir) && matches!(lname.as_str(), "qwen4-35b-a3b-ple-q4.gguf" | "qwen4-35b-a3b-ple-q8_0.gguf");
+            let is_strata_ple = strata_dirs.contains(dir) && ple_files.iter().any(|n| n.eq_ignore_ascii_case(&lname));
             let kind = if is_strata_ple { GgufKind::Ple } else { classify_gguf(&f.path) };
             let quant = quant_label(&prefix).or_else(|| quant_label(dir.rsplit('/').next().unwrap_or("")));
             let e = groups.entry(id).or_insert_with(|| (vec![], total, kind, quant));
@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(classify_gguf("Qwen3.6-35B-A3B-MTP-Q4_K_M.gguf"), GgufKind::Model, "a full model that has MTP layers inside");
         assert_eq!(classify_gguf("mmproj-F16.gguf"), GgufKind::Mmproj);
         let files = vec![f("MTP/mtp-A-Q8_0.gguf", 10, None), f("A-Q4_0.gguf", 100, None)];
-        let l = layout(&files);
+        let l = layout(&files, &[]);
         assert_eq!(l.models().count(), 1);
         assert_eq!(l.models().next().unwrap().id, "A-Q4_0");
     }
@@ -343,7 +343,7 @@ mod tests {
             f("tokenizer.json", 5, None),
             f("generation_config.json", 5, None),
         ];
-        let l = layout(&files);
+        let l = layout(&files, &[]);
         let models: Vec<_> = l.models().collect();
         assert_eq!(models.len(), 3);
         let split = models.iter().find(|g| g.id == "Q4_K_M/M-Q4_K_M").unwrap();
@@ -360,6 +360,18 @@ mod tests {
         assert_eq!(l.pickle_weights.len(), 1);
         assert!(l.configs.config.is_some() && l.configs.tokenizer.is_some() && l.configs.generation_config.is_some());
         assert_eq!(l.file_count, files.len());
+    }
+
+    #[test]
+    fn a_ple_table_beside_a_strata_pack_is_a_companion_not_a_model() {
+        let files = vec![f("quant A/qwen4-35b-a3b-ple-q4.gguf", 100, None), f("quant A/twin.strata", 50, None), f("qwen4-35b-a3b-ple-q4.gguf", 100, None)];
+        // The caller gives the names (the engine side owns them); without the list the hub cannot tell.
+        let named: Vec<String> = ["qwen4-35b-a3b-ple-q4.gguf", "qwen4-35b-a3b-ple-q8_0.gguf"].iter().map(|s| s.to_string()).collect();
+        let l = layout(&files, &named);
+        assert_eq!(l.gguf.iter().filter(|g| g.kind == GgufKind::Ple).count(), 1, "only the table beside the pack");
+        assert_eq!(l.models().count(), 1, "the top-level table is still a model: it has no pack beside it");
+        let unnamed = layout(&files, &[]);
+        assert_eq!(unnamed.gguf.iter().filter(|g| g.kind == GgufKind::Ple).count(), 0);
     }
 
     #[test]

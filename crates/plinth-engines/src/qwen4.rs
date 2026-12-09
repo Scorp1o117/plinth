@@ -84,6 +84,16 @@ pub const NATIVE_PLE: Pinned = Pinned {
     size: 11_520_226_288,
     sha256: "2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60",
 };
+/// The Q8_0 per-layer embedding table of the Balanced pack. It has no pinned digest here (nothing downloads it by
+/// name yet), but the Hub layout must still know it is a companion table and not a model.
+pub const NATIVE_PLE_Q8_0_FILE: &str = "Qwen4-35B-A3B-PLE-Q8_0.gguf";
+
+/// The PLE table names a Strata native-pack tree may carry, lower-case: a Hub path is matched case-insensitively.
+/// This is the one place that names them; [`plinth_hub::repo::layout`] is given this list by its caller instead of
+/// writing the names down in the hub ([`NATIVE_PLE`] is the pinned Q4 table, [`NATIVE_PLE_Q8_0_FILE`] the Q8_0 one).
+pub fn native_ple_files() -> Vec<String> {
+    [NATIVE_PLE.file_name(), NATIVE_PLE_Q8_0_FILE].iter().map(|n| n.to_ascii_lowercase()).collect()
+}
 pub const NATIVE_TOKENIZER: [Pinned; 4] = [
     Pinned {
         name: "tokenizer/chat_template.jinja",

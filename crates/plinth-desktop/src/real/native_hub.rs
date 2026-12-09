@@ -34,6 +34,11 @@ fn blocked(file: &str, engine: EngineId, detail: impl Into<String>) -> Coded {
     Coded::new(Code::HubPackUnavailable).with("file", file).with("engine", engine.label()).with("detail", detail.into())
 }
 
+/// A tree entry in the native-pack list whose path names no engine: skipped by the card, never a panic.
+fn not_a_pack(file: &str) -> Coded {
+    Coded::new(Code::HubPackUnavailable).with("file", file).with("detail", "This file is not a native pack.")
+}
+
 pub(super) fn wrong_engine(file: &str, engine: EngineId) -> UiErr {
     UiErr::of(blocked(file, engine, "Choose the engine that reads this pack."))
 }
@@ -52,7 +57,7 @@ pub(super) async fn inspect_strata(app: &App, repo: &str, revision: &str, file: 
 }
 
 pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Result<Pack<'a>, Coded> {
-    let id = engine(&file.path).expect("native pack from Hub layout");
+    let id = engine(&file.path).ok_or_else(|| not_a_pack(&file.path))?;
     let refuse = |detail: String| blocked(&file.path, id, detail);
     if !is_commit(&report.revision) {
         return Err(refuse("Hugging Face did not resolve this revision to a commit.".into()));
@@ -72,6 +77,11 @@ pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Resu
         }
         for name in std::iter::once(qwen4::NATIVE_PLE.file_name()).chain(qwen4::NATIVE_TOKENIZER.iter().map(|p| p.name)) {
             let path = if file.dir().is_empty() { name.to_string() } else { format!("{}/{name}", file.dir()) };
+            // The tokenizer files are plain (non-LFS) Hub files, so the tree carries no SHA-256 for them, unlike the
+            // weights. Accepting the size here is safe because the downloader records the hash of the bytes it
+            // received and the manifest pins it: the next launch verifies the local file against that hash. These
+            // files are small JSON/templates the engine only reads; nothing here is executed, and a different
+            // upstream revision is not silently mixed in because the pack itself is pinned to a commit.
             let companion = report.repo_files.iter().find(|f| f.path == path && f.size > 0)
                 .ok_or_else(|| refuse(format!("Strata requires {path} beside the pack.")))?;
             files.push(companion);
@@ -88,8 +98,7 @@ pub(super) fn support(app: &App, root: &Path, facts: &HardwareFacts, file: &str,
     Ok(())
 }
 
-pub(super) fn verdict(file: &RepoFile, result: &Result<Pack<'_>, Coded>) -> Value {
-    let id = engine(&file.path).expect("native pack from Hub layout");
+pub(super) fn verdict(id: EngineId, file: &RepoFile, result: &Result<Pack<'_>, Coded>) -> Value {
     let reason = match result {
         Ok(_) => Coded::new(Code::HubPackUnverified).with("engine", id.label()),
         Err(why) => why.clone(),
@@ -135,14 +144,16 @@ pub(super) fn publish(app: &App, lib: &Library, stage: &Path, repo: &str, revisi
     if s.level == SupportLevel::Unsupported { return Err(fail(s.reasons.join(" "))); }
 
     let dest = model_dir(lib, repo, revision, file).map_err(|e| errors::from_runtime(&e))?;
+    let files = outcomes.iter().map(|o| {
+        let path = o.materialized.strip_prefix(stage)
+            .map_err(|_| fail(format!("The downloaded file {} is not inside the test folder {}.", o.materialized.display(), stage.display())))?;
+        let path = path.to_string_lossy().replace('\\', "/");
+        let role = if path == file { Role::Weights } else if path.ends_with(".gguf") { Role::Ple } else { Role::Tokenizer };
+        Ok(ManifestFile { path, role, size: o.size, sha256: o.sha256.clone(), shared: role != Role::Weights })
+    }).collect::<Result<Vec<_>, UiErr>>()?;
     let variant = Variant {
         schema: MANIFEST_SCHEMA, id: format!("{repo}@{revision}:{file}"), family: model.facts.architecture.unwrap_or_else(|| "unknown".into()),
-        variant: VariantTag::Custom, name: file.into(), engines: vec![id.as_str().into()],
-        files: outcomes.iter().map(|o| {
-            let path = o.materialized.strip_prefix(stage).expect("downloaded into stage").to_string_lossy().replace('\\', "/");
-            let role = if path == file { Role::Weights } else if path.ends_with(".gguf") { Role::Ple } else { Role::Tokenizer };
-            ManifestFile { path, role, size: o.size, sha256: o.sha256.clone(), shared: role != Role::Weights }
-        }).collect(),
+        variant: VariantTag::Custom, name: file.into(), engines: vec![id.as_str().into()], files,
     };
     commit_set(lib, stage, &dest, &variant, ctl).map_err(|e| errors::from_runtime(&e))?;
     Ok(dest.join(file))

@@ -439,6 +439,9 @@ pub struct CatalogOptions {
     pub kv: KvType,
     /// `Quick` (early stop, the default of the CLI) or `Full` (every tokenizer table and tensor info).
     pub depth: ReadDepth,
+    /// The PLE table names a native Strata tree may carry, lower-case; passed to every probe (see
+    /// [`ProbeOptions::ple_files`]). The engine side owns the names.
+    pub ple_files: Vec<String>,
 }
 
 /// The most response bytes a catalog run may read (a quick read of one repository costs about 68 KB, so this is about
@@ -496,6 +499,7 @@ pub async fn generate(client: &HfClient, opts: &CatalogOptions) -> Result<Catalo
     let mut set = JoinSet::new();
     for (rank, hit) in listed.iter().cloned().enumerate() {
         let (c, sem, kv, depth) = (client.clone(), sem.clone(), opts.kv, opts.depth);
+        let ple_files = opts.ple_files.clone();
         let (max_bytes, hit_flag) = (opts.max_bytes, budget_hit.clone());
         set.spawn(async move {
             let _p = sem.acquire().await.expect("semaphore open");
@@ -511,6 +515,7 @@ pub async fn generate(client: &HfClient, opts: &CatalogOptions) -> Result<Catalo
             po.discover_quantized = false;
             po.max_extra_shards = 8;
             po.depth = depth;
+            po.ple_files = ple_files.clone();
             let r = probe(&c, &hit.id, "main", &po).await;
             (rank, hit, Ok(r))
         });
