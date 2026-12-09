@@ -5,7 +5,10 @@ import { api } from '../api.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=prepare]');
-const P = { plan: null, key: '', loading: false, err: null, root: null, visionFetch: null };
+// The plan cache: `key` is the last *settled* key (the plan, or the failure, it describes), `flight` the one
+// request in the air for a key, and `token` decides which answer may still land. A key is only ever published
+// with its plan in hand, never before the request returns (issue #76).
+const P = { plan: null, key: '', flight: null, token: 0, loading: false, err: null, errKey: '', root: null, visionFetch: null };
 
 export const STEPS = [
   ['check', lz('common.check'), lz('prepare.checks_that_theres_enough_disk')],
@@ -157,24 +160,66 @@ export function volumeOptions(sel) {
   return own + vols.map((v) => `<option value="${esc(v.mount)}Plinth"${sel === `${v.mount}Plinth` ? ' selected' : ''}>${th('prepare.plinth_free', { mount: v.mount, free_gb: raw(fmtGb(v.free_gb)), media: mediaLabel(v.media) })}</option>`).join('');
 }
 
+export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.engine}|${root}|${S.settings?.mock_fail}|${S.library.length}` : '');
+
+/** The loading note of the plan preview: no plan yet (or a different engine's), while the request runs. */
+function planLoadingBlock() {
+  return `<div class="notice" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<div class="grow"><p class="t-item">${t('prepare.making_plan')}</p><p class="t-meta">${t('prepare.making_plan_hint')}</p></div></div>`;
+}
+
+/** Drops the cached plan and error (a new choice, a finished pack run): the next ensurePlan makes a fresh one. */
+export function invalidatePlan() {
+  P.plan = null; P.key = ''; P.err = null; P.errKey = ''; P.flight = null; P.token += 1;
+}
+
 export async function ensurePlan(force = false) {
   const cur = S.current;
-  if (!cur) { P.plan = null; return; }
+  if (!cur) { invalidatePlan(); return null; }
   const root = P.root || S.settings?.library_root;
-  const key = `${cur.repo}|${cur.file}|${cur.revision}|${cur.engine}|${root}|${S.settings?.mock_fail}|${S.library.length}`;
+  const key = planKeyOf(cur, root);
   if (!force && key === P.key) return P.plan;
-  P.key = key; P.loading = true; P.err = null;
-  try { P.plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision); } catch (e) { P.err = e.message; P.plan = null; }
-  P.loading = false;
-  // The files are already here as an imported folder: use that, never download the same model again.
-  const pl = P.plan?.preferred_local;
-  if (pl && cur.repo !== pl) {
-    toast(t('prepare.youve_already_imported_this_exact'), 'link');
-    await setCurrent({ repo: pl, file: P.plan.file, engine: cur.engine });
-    P.key = '';
-    return ensurePlan(true);
-  }
-  return P.plan;
+  if (!force && P.err && key === P.errKey) return null;
+  // One request per key: a re-render during the flight joins it instead of starting another (issue #76).
+  if (P.flight && P.flight.key === key && !force) return P.flight.promise;
+  const token = ++P.token;
+  // The cached plan describes the previous choice, not this key: drop it now, so the page shows the
+  // loading state (and disabled buttons) instead of the old engine's plan while the new one is made.
+  if (key !== P.key) P.plan = null;
+  P.loading = true; P.err = null; P.errKey = '';
+  const promise = (async () => {
+    let plan, error;
+    try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision); } catch (e) { error = e; }
+    // A newer request (another engine, another location) has taken over: its answer is the page's, ours is dropped.
+    if (token !== P.token) {
+      if (planKeyOf(S.current) === key) return P.plan;
+      // The caller asked about a choice the page has moved away from: hand it the current plan instead
+      // of the stale answer it no longer needs.
+      return P.flight && P.flight.key === planKeyOf(S.current) ? P.flight.promise : P.plan;
+    }
+    if (P.flight?.token === token) P.flight = null;
+    if (error) {
+      P.loading = false;
+      P.err = error.message ?? String(error); P.errKey = key; P.plan = null; P.key = '';
+      render();
+      return null;
+    }
+    P.plan = plan;
+    // The key is published only now, together with the plan it describes.
+    P.key = key;
+    // The files are already here as an imported folder: use that, never download the same model again.
+    const pl = plan?.preferred_local;
+    if (pl && cur.repo !== pl) {
+      toast(t('prepare.youve_already_imported_this_exact'), 'link');
+      P.loading = false;
+      await setCurrent({ repo: pl, file: plan.file, engine: cur.engine });
+      P.key = '';
+      return ensurePlan(true);
+    }
+    P.loading = false;
+    return P.plan;
+  })();
+  P.flight = { key, token, promise };
+  return promise;
 }
 export const currentPlan = () => P.plan;
 
@@ -210,8 +255,22 @@ export async function render() {
       <section class="card"><p class="t-item">${t('common.no_model_chosen_yet')}</p><p class="t-meta">${t('prepare.pick_one_on_the_models')}</p><div><button class="btn btn-primary" data-action="goto" data-to="models">${ico('discover', true)}${t('common.choose_a_model')}</button></div></section>`;
     return;
   }
-  if (!busy) await ensurePlan();
-  const plan = busy ? run.plan : P.plan;
+  if (!busy) {
+    const pending = ensurePlan();
+    if (P.loading && !P.plan) {
+      // The plan is still being made: draw the page now with its loading state instead of holding a blank
+      // preview until it lands (issue #76), then redraw once it settles.
+      drawPlanPage(c, f, cur, run, busy, null);
+      await pending;
+      if (!P.loading) drawPlanPage(c, f, cur, run, busy, P.plan);
+      return;
+    }
+    await pending;
+  }
+  drawPlanPage(c, f, cur, run, busy, busy ? run.plan : P.plan);
+}
+
+function drawPlanPage(c, f, cur, run, busy, plan) {
   const root = (plan?.library_root) || S.settings?.library_root;
   // The order the choices are listed in ([`plinth_engines::recommend`]): the plan's (made by the backend) or the card's. The last entry is
   // llama.cpp, labelled as the fallback, and each choice says why it is there.
@@ -232,9 +291,10 @@ export async function render() {
       ${multimodalHtml(plan, true)}
       <div class="field"><label for="loc">${t('common.location')} <span class="hint">${t('prepare.models_and_temporary_download_files')}</span></label><select class="input" id="loc" ${busy ? 'disabled' : ''}>${volumeOptions(root)}</select></div>
       <div class="chips">
-        <button class="btn btn-primary" id="btn-run" data-action="prep-run" data-mode="prepare_and_start" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('common.prepare_and_start')}</button>
-        <button class="btn btn-outline" data-action="prep-run" data-mode="download_only" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''}>${ico('download', true)}${t('prepare.download_only')}</button>
+        <button class="btn btn-primary" id="btn-run" data-action="prep-run" data-mode="prepare_and_start" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('start', true)}${t('common.prepare_and_start')}</button>
+        <button class="btn btn-outline" data-action="prep-run" data-mode="download_only" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('download', true)}${t('prepare.download_only')}</button>
       </div>
+      ${P.loading && !plan ? planLoadingBlock() : ''}
       ${P.err ? errorBlock({ what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }) : ''}
     </section>
     <section class="card" aria-labelledby="h-prev">
@@ -242,6 +302,7 @@ export async function render() {
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
       ${nativePackBlock(plan)}
       ${S.planRead ? planReadBlock(S.planRead) : ''}
+      ${!plan && P.loading ? planLoadingBlock() : ''}
       ${planHtml(plan)}
     </section>
   </div>
@@ -344,6 +405,8 @@ export const actions = {
 };
 
 export async function onChange(e) {
-  if (e.target.id === 'loc') { P.root = e.target.value; await api.setSettings({ library_root: P.root }); P.key = ''; render(); }
-  if (e.target.id === 'eng') { await setCurrent({ ...S.current, engine: e.target.value }); P.key = ''; render(); }
+  // setCurrent notifies 'current', which redraws this page and starts the one plan for the new choice
+  // (joined in flight by ensurePlan); the handler itself starts nothing more (issue #76).
+  if (e.target.id === 'loc') { P.root = e.target.value; await api.setSettings({ library_root: P.root }); render(); }
+  if (e.target.id === 'eng') { await setCurrent({ ...S.current, engine: e.target.value }); }
 }

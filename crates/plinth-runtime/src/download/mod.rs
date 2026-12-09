@@ -1264,9 +1264,9 @@ async fn one_request(ctx: &WorkerCtx, idx: usize, pos: &mut u64, end: u64, tx: &
             }
         }
         200 if *pos == 0 && end + 1 == ctx.size => {}
-        200 => return Err(fatal("the server ignored the Range header")),
-        408 | 425 | 429 | 500..=599 => return Err(transient(format!("HTTP {status}"))),
-        s => return Err(fatal(format!("HTTP {s}"))),
+        200 => return Err(fatal(format!("the server ignored the Range header at {}", plinth_core::redact::url_shape_for_diagnostics(resp.url().as_str())))),
+        408 | 425 | 429 | 500..=599 => return Err(transient(format!("HTTP {status} at {}", plinth_core::redact::url_shape_for_diagnostics(resp.url().as_str())))),
+        s => return Err(fatal(format!("HTTP {s} at {}", plinth_core::redact::url_shape_for_diagnostics(resp.url().as_str())))),
     }
 
     let mut stream = resp.bytes_stream();

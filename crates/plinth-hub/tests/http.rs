@@ -401,6 +401,31 @@ async fn a_same_origin_redirect_keeps_the_token_and_a_redirect_loop_stops() {
     assert!(looping.requests().len() <= 12);
 }
 
+/// Issue #76: hf-mirror.com answers some paths with a 308 to huggingface.co. When the final answer is
+/// a failure, the recorded attempt names the final URL (after the redirect), not only the endpoint the
+/// request started from, so a failed download shows where it ended up.
+#[tokio::test]
+async fn a_308_to_the_final_url_is_named_in_the_failure() {
+    let origin = Fake::start(|_| Response::status(404)).await;
+    let origin_url = origin.url.clone();
+    let target_url = origin_url.clone();
+    let mirror = Fake::start(move |r| {
+        if r.path.starts_with("/api/models/a/b/tree/") {
+            Response { status: 308, headers: vec![("location".into(), format!("{target_url}/api/models/a/b/tree/main"))], body: vec![] }
+        } else {
+            Response::status(404)
+        }
+    })
+    .await;
+    let mut cfg = config(vec![mirror.url.clone()]);
+    cfg.retries = 0;
+    let e = HfClient::new(cfg).unwrap().list_files("a/b", "main").await.unwrap_err();
+    let text = format!("{e}");
+    assert!(matches!(e, HubError::NotFound { .. }) || matches!(e, HubError::Unreachable { .. }), "{e:?}");
+    assert!(text.contains(&origin_url) || format!("{e:?}").contains(&origin_url), "the failure names the final URL {origin_url}: {text} / {e:?}");
+    assert!(origin.requests().len() == 1, "the 308 was followed once");
+}
+
 #[tokio::test]
 async fn tree_listing_follows_link_pagination() {
     let fake = Fake::start(|r| {

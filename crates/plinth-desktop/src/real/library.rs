@@ -183,6 +183,25 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
         let pick = candidates
             .iter()
             .find(|f| !f.path.to_ascii_lowercase().contains("mmproj") && (f.path.eq_ignore_ascii_case(file) || (!file.contains('/') && f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(file)))))
+            .or_else(|| {
+                // A saved variant id (`UD-Q4_K_XL/Qwen4-...-UD-Q4_K_XL`, from an offline catalog card
+                // before the UI resolved it to a real name) names the variant's first shard (issue #76).
+                if exact_pack { return None; }
+                let base = file.rsplit('/').next().unwrap_or(file);
+                let stem = base.strip_suffix(".gguf").or_else(|| base.strip_suffix(".GGUF")).unwrap_or(base);
+                let variant_id = stem.rsplit_once('-').map(|(pre, tail)| {
+                    if tail.len() == 5 && tail.bytes().all(|b| b.is_ascii_digit()) {
+                        pre.rsplit_once('-').map(|(p2, _)| p2.to_string())
+                    } else { None }
+                }).flatten().unwrap_or_else(|| stem.to_string());
+                candidates.iter()
+                    .filter(|f| pack_engine(&f.path).is_none() && !f.path.to_ascii_lowercase().contains("mmproj"))
+                    .filter(|f| {
+                        let pfx = if stem.len() > variant_id.len() { stem } else { &variant_id[..] };
+                        f.path.to_ascii_lowercase().contains(&pfx.to_ascii_lowercase())
+                    })
+                    .min_by_key(|f| f.path.to_ascii_lowercase())
+            })
             .or_else(|| if fl.is_empty() || exact_pack { None } else { candidates.iter().find(|f| pack_engine(&f.path).is_none() && f.path.to_ascii_lowercase().contains(&fl) && !f.path.to_ascii_lowercase().contains("mmproj")) });
         if let Some(p) = pick {
             return Some(p.absolute.clone());
@@ -731,6 +750,24 @@ mod tests {
         assert_eq!(found, find_model_path(&library, "local/Qwen3-0.6B-Q4_K_M", "").unwrap(), "picked by name alone too");
         assert_eq!(import_with_file(&library, "Qwen3-0.6B-Q4_K_M.gguf").as_deref(), Some("local/Qwen3-0.6B-Q4_K_M"));
         assert_eq!(matching_import(&library, &[("Qwen3-0.6B-Q4_K_M.gguf".to_string(), 4096, None)]).as_deref(), Some("local/Qwen3-0.6B-Q4_K_M"));
+    }
+
+    /// Issue #76: a selection saved from an offline catalog card named the variant id
+    /// (`UD-Q4_K_XL/Qwen4-...-UD-Q4_K_XL`, no `.gguf`, no shard suffix). The plan must still find the
+    /// model's first shard by that id, so a reload does not lose the choice.
+    #[test]
+    fn a_variant_id_selection_finds_the_first_shard() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("SC117").join("Qwen4-35B-A3B-abliterated-UD-GGUF").join("main").join("UD-Q4_K_XL");
+        write(&rev.join("Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf"), &[7u8; 4096]);
+        write(&rev.join("Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf"), &[7u8; 4096]);
+        let repo = "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF";
+        let found = find_model_path(&library, repo, "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL").expect("the variant id finds shard 1");
+        assert!(found.ends_with("Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf"), "{found:?}");
+        // and the real name finds the same file, as does the second shard's name
+        assert_eq!(find_model_path(&library, repo, "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf"), Some(found.clone()));
+        assert!(find_model_path(&library, repo, "UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf").is_some());
     }
 
     /// The file stayed where the user keeps it: when it is gone, the library says so instead of offering a model that
