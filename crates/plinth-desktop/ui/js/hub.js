@@ -6,6 +6,7 @@ import { api, ApiError } from './api.js';
 import { S, notify, subscribe } from './store.js';
 import { esc, ico, toast, fmtGb, fmtTps, fmtMs, patchBar, ENGINE_NAME } from './util.js';
 import { t, th, ta, lz, raw, hasKey, msgText } from './i18n.js';
+import { visionBadgeHtml, visionState } from './visionstate.js';
 
 export const H = {
   models: new Map(),   // library id -> row of GET /models (api_name, vision, mmproj, auto_load, profiles, default_profile, loaded ...)
@@ -353,19 +354,14 @@ export const profileText = (p) => optionsText({ context: p.context, gpu_layers: 
 export const visionBadge = (row) => (row?.vision ? `<span class="badge mist plain" title="${esc(row.mmproj || '')}">${ico('eye', true)}${t('hub.vision')}</span>` : '');
 
 /**
- * The multimodal state of a card or a plan (issue #73): whether the model understands images and whether
- * its local files hold the projector, from the same facts the launch uses. A native pack answers from its
- * extension and never warns about a missing projector; a GGUF vision model without one warns, because a
- * start would silently ignore images. The label is the catalog word (图文 / 仅文本); the warning state
- * adds the reason. Falls back to the static task label when no state was computed.
+ * The multimodal state of a card, a library row or a plan (issue #73 and the 0.1.5 model list report): whether the model understands
+ * images, whether a projector is here, and whether its repository ships one. The two missing-projector cases
+ * are worded apart — "the repository ships one, the download brings it" and "there is none" — so a card never
+ * claims a file is missing that the repository publishes. A native pack answers from its extension and never
+ * warns. The decision itself is js/visionstate.js, which the tests and the backend's `label()` mirror.
  */
 export function multimodalBadge(state, task) {
-  const s = state || {};
-  if (s.kind === 'native_pack') return `<span class="chip" title="${esc(t('hub.vision_state_native_pack'))}">${ico('eye', true)}${t('task.text_vision')}</span>`;
-  if (s.understands_images && !s.turned_off && !s.projector_present) return `<span class="badge sand plain" title="${esc(t('hub.vision_state_projector_missing'))}">${ico('warning', true)}${t('task.vision_without_projector')}</span>`;
-  const label = task || (s.understands_images ? 'text_vision' : 'text');
-  const icon = label === 'text_vision' ? 'eye' : 'eye-off';
-  return `<span class="chip">${ico(icon, true)}${t('task.' + label)}</span>`;
+  return visionBadgeHtml(state, { t, ico, esc, task });
 }
 /** The auto-load tag of a model the gateway loaded for a request. Colour: mist, as asked. */
 export const autoBadge = () => `<span class="badge mist plain">${ico('bolt', true)}${t('common.auto_load')}</span>`;
@@ -420,7 +416,9 @@ export function modelSettingsBlock(id) {
   // A native pack reads pictures through the engine itself: never warn about a missing projector (#73).
   const nativePack = row.multimodal?.kind === 'native_pack';
   const showVision = !nativePack && (row.mmproj_source !== 'none' || (H.projectors || []).length > 0);
-  const missingProjector = row.multimodal?.understands_images && !row.multimodal?.turned_off && !row.multimodal?.projector_present && !nativePack;
+  // js/visionstate.js decides: a library row's files are here, so the case that warns is one whose repository has
+  // no projector at all (a repository that ships one is only ever "not downloaded yet", and the setting offers it).
+  const missingProjector = visionState(row.multimodal) === 'vision_without_projector';
   return `<details class="model-set" data-id="${esc(id)}"${H.open.has(id) ? ' open' : ''}>
     <summary class="t-meta">${t('hub.model_settings')} ${auto ? t('common.allow_auto_load') : t('hub.dont_auto_load')}${row.vision || nativePack ? t('hub.vision_on') : row.mmproj_source === 'off' ? t('hub.vision_off_2') : ''}</summary>
     <div class="ms-body">

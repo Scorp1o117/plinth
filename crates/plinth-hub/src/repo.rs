@@ -65,7 +65,8 @@ pub fn files_from_tree(entries: Vec<TreeEntry>) -> Vec<RepoFile> {
 pub enum GgufKind {
     /// Model weights.
     Model,
-    /// Multimodal projector (`mmproj`), needed next to a model for image input.
+    /// Multimodal projector (`mmproj`), needed next to a model for image input. The name spellings
+    /// are [`plinth_core::projector::is_projector`]'s: the repository listing is where they are read.
     Mmproj,
     /// Importance matrix, not a model.
     Imatrix,
@@ -196,7 +197,7 @@ fn classify_gguf(path: &str) -> GgufKind {
     let draft_name = ["mtp-", "mtp_", "draft-", "draft_", "eagle"].iter().any(|p| name.starts_with(p));
     if in_mtp_dir || draft_name {
         GgufKind::Draft
-    } else if l.contains("mmproj") || l.contains("mm-proj") {
+    } else if plinth_core::projector::is_projector(path) {
         GgufKind::Mmproj
     } else if l.contains("imatrix") {
         GgufKind::Imatrix
@@ -282,6 +283,32 @@ mod tests {
 
     fn f(path: &str, size: u64, sha: Option<&str>) -> RepoFile {
         RepoFile { path: path.into(), size, sha256: sha.map(str::to_string) }
+    }
+
+    #[test]
+    fn the_projectors_the_real_repositories_ship_are_found_in_the_listing() {
+        // the file lists of the three repositories of the report, shortened to the projector and one
+        // weights file each (Hugging Face API, revision main)
+        let qwen38 = vec![f("Qwen3.8-27B-UD-Q4_K_XL.gguf", 17_659_407_264, Some("a")), f("mmproj-BF16.gguf", 931_146_432, Some("b")), f("mmproj-F16.gguf", 927_607_488, Some("c"))];
+        let l = layout(&qwen38, &[]);
+        assert_eq!(l.mmproj().count(), 2, "unsloth/Qwen3.8-27B-GGUF ships mmproj-BF16 and mmproj-F16");
+        assert_eq!(l.models().count(), 1);
+        let gemma = vec![f("gemma-4-26B-A4B-it-UD-Q4_K_M.gguf", 16_947_541_728, Some("d")), f("mmproj-F32.gguf", 2_291_200_480, Some("e")), f("mmproj-F16.gguf", 1_193_058_784, Some("g")), f("mmproj-BF16.gguf", 1_194_828_256, Some("h")), f("MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf", 461_766_816, Some("i"))];
+        let l = layout(&gemma, &[]);
+        assert_eq!(l.mmproj().count(), 3, "unsloth/gemma-4-26B-A4B-it-GGUF ships F32, F16 and BF16");
+        assert_eq!(l.models().count(), 1, "the draft head is not a model");
+        let cloudroom = vec![f("Qwen4-35B-A3B-Cloudroom-4bit.gguf", 31_432_015_456, Some("j")), f("mmproj-BF16.gguf", 902_822_144, Some("k"))];
+        let l = layout(&cloudroom, &[]);
+        assert_eq!(l.mmproj().count(), 1, "davidondrej/Qwen4-35B-A3B-Cloudroom-GGUF ships mmproj-BF16");
+        assert_eq!(l.models().next().unwrap().id, "Qwen4-35B-A3B-Cloudroom-4bit", "a name without a quant token is still the model");
+        // a repository without a projector says so (nothing to fetch)
+        let none = vec![f("model-Q4_K_M.gguf", 100, None), f("imatrix_unsloth.gguf", 10, None)];
+        assert_eq!(layout(&none, &[]).mmproj().count(), 0);
+        // a vision model's weights say "Vision" too, and stay the model
+        let weights = vec![f("qwen4-35b-a3b-Vision-Q4_K_XL.gguf", 100, None), f("Model-vision-f16.gguf", 20, None), f("Granite-Vision-3.3-2B-BE-F16.gguf", 30, None)];
+        let l = layout(&weights, &[]);
+        assert_eq!(l.mmproj().count(), 1, "only the `-vision-<precision>` tail is a projector name");
+        assert_eq!(l.models().count(), 2);
     }
 
     #[test]
