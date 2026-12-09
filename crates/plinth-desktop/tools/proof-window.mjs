@@ -71,17 +71,31 @@ async function quit(app) {
 
 const saved = () => JSON.parse(readFileSync(state, 'utf8'));
 
-/** Resizes the real window through Win32 (physical pixels), the way a person drags its corner. */
-function resize(widthPhysical, heightPhysical) {
+/**
+ * Resizes the real window through Win32, the way a person drags its corner, to an *inner* (client) size in CSS pixels.
+ *
+ * The PowerShell has to declare itself per-monitor DPI aware first (`SetThreadDpiAwarenessContext`, -4): a DPI-unaware
+ * caller's MoveWindow coordinates are virtual pixels, which Windows scales a second time at 150% and 200%, so the window
+ * lands a scaling factor away from the size asked for. The title bar and frame are measured on the real window rather than
+ * taken from `CHROME`, because a frame does not grow exactly with the display factor either: at 150% the estimate
+ * overshoots the minimum by a few pixels, which fails a check that expects the minimum size itself.
+ */
+function resize(innerCssWidth, innerCssHeight, scale) {
+  const width = Math.round(innerCssWidth * scale);
+  const height = Math.round(innerCssHeight * scale);
   execFileSync('powershell', ['-NoProfile', '-Command', `
 Add-Type -TypeDefinition @'
 using System; using System.Text; using System.Runtime.InteropServices;
 public static class PWResize {
   public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc p, IntPtr l);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool repaint);
+  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
   public static IntPtr Find(uint pid) {
     IntPtr found = IntPtr.Zero;
     EnumWindows((h, l) => {
@@ -95,10 +109,17 @@ public static class PWResize {
   }
 }
 '@
+[void][PWResize]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $p = Get-Process plinth-desktop -ErrorAction Stop | Select-Object -First 1
 $h = [PWResize]::Find([uint32]$p.Id)
 if ($h -eq [IntPtr]::Zero) { throw 'main window not found' }
-[void][PWResize]::MoveWindow($h, 120, 120, ${Math.round(widthPhysical)}, ${Math.round(heightPhysical)}, $true)
+$outer = New-Object PWResize+RECT
+$client = New-Object PWResize+RECT
+if (-not [PWResize]::GetWindowRect($h, [ref]$outer)) { throw 'GetWindowRect failed' }
+if (-not [PWResize]::GetClientRect($h, [ref]$client)) { throw 'GetClientRect failed' }
+$frameW = ($outer.Right - $outer.Left) - ($client.Right - $client.Left)
+$frameH = ($outer.Bottom - $outer.Top) - ($client.Bottom - $client.Top)
+[void][PWResize]::MoveWindow($h, 120, 120, ${width} + $frameW, ${height} + $frameH, $true)
 `]);
 }
 
@@ -156,8 +177,8 @@ writeFileSync(`${data}/desktop-ui.json`, JSON.stringify({ theme: 'light', ui_lan
 writeFileSync(state, JSON.stringify({ width: 720, height: 400, maximized: false }));
 app = await start();
 const f0 = app.size;
-// a target *inner* size, which is what the app sets; MoveWindow takes the outer one, so add the title bar and frame
-resize((minOf(f0.avail).w + CHROME.w) * f0.scale, (minOf(f0.avail).h + CHROME.h) * f0.scale);
+// the minimum as a target *inner* size, which is what the app sets; resize() adds this window's own title bar and frame
+resize(minOf(f0.avail).w, minOf(f0.avail).h, f0.scale);
 await app.page.waitForTimeout(700);
 const f = await measure(app.page);
 const shell = await app.page.evaluate(() => {
