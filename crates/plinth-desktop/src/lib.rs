@@ -141,6 +141,9 @@ pub fn run() {
             cmds::mtp_upgrade,
             cmds::mtp_cancel,
             cmds::mtp_not_now,
+            cmds::update_status,
+            cmds::update_check,
+            cmds::update_download,
         ])
         .setup(move |app| {
             i18n::set_from_setting(mock.inner.lock().unwrap().settings["ui_language"].as_str().unwrap_or("system"));

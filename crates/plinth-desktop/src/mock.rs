@@ -121,6 +121,7 @@ pub struct Inner {
     pub requests: u64,
     pub gateway_error: Option<Value>,
     pub fail_used: HashSet<String>,
+    pub update: Option<Value>, // the demo backend's app-update status, set by a proof for issue #79
 }
 
 pub struct Mock {
@@ -197,6 +198,7 @@ impl Mock {
                 requests: 0,
                 gateway_error: None,
                 fail_used: HashSet::new(),
+                update: None,
             }),
         }
     }
