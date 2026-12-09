@@ -1444,6 +1444,9 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
+        // Basalt is started with a generated config file, not an argument line, so it takes no extra arguments: refuse
+        // them whole here, so a saved profile (or a CLI flag) says why instead of the arguments being dropped silently
+        check_extra_args_for(EngineId::Basalt, false, &opts.extra_args).map_err(Error::Unsupported)?;
         // The native NVFP4 pack is a model of its own: only the model whose only file is that published `.basalt` pack is planned as
         // it is. A GGUF, whatever its name or architecture, is never replaced by it, and a `.basalt` that is not the published one is
         // refused instead of converted (Basalt reads packs, not GGUF files, and Plinth has no conversion for an arbitrary pack).

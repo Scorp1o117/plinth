@@ -19,7 +19,8 @@
 //! * **`mmproj`**: `{"mode": "auto"}` (a `mmproj*.gguf` in the folder is used), `{"mode": "none"}` (vision off) or
 //!   `{"mode": "file", "file": "<model id>"}`, a projector anywhere below `<library>/models` (see [`crate::vision`]).
 //! * **`profiles`**: named sets of launch options on top of the engine's presets (Balanced, Long context, Low
-//!   video memory). `default_profile` is the one a plain load or an auto-load uses.
+//!   video memory), including the person's own extra engine arguments (`extra_args`, one element per argument,
+//!   issue #74). `default_profile` is the one a plain load or an auto-load uses.
 //! * **`basalt_down_experts`** (`as_is`, `q5_1` or `q8_0`): how Basalt's requantize step treats this file's Q5_K down experts when it
 //!   converts it for Basalt. `as_is` leaves them as they are (the engine's device-planned MoE tail stays off for those layers); the
 //!   other two switch it on and add error. Absent: [`crate::basalt::requant::DEFAULT_DOWN_CHOICE`], which the evidence measured.
@@ -101,6 +102,12 @@ pub struct LaunchProfile {
     /// q8_0 cache and six threads runs exactly that.
     #[serde(default, skip_serializing_if = "Tuning::is_empty")]
     pub tuning: Tuning,
+    /// Extra engine arguments (issue #74): one element per argument, appended after everything Plinth passes, never
+    /// through a shell. Saved with the profile; the shape rules are checked here and the engine's own rules again when
+    /// the profile starts (see [`crate::types::extra_args`]), so a profile saved for one engine and started with
+    /// another is refused whole rather than silently stripped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
 }
 
 fn default_engine() -> EngineId {
@@ -125,6 +132,7 @@ impl LaunchProfile {
             draft_model: None,
             mtp: false,
             tuning: Tuning::default(),
+            extra_args: Vec::new(),
         }
     }
 }
@@ -201,6 +209,7 @@ impl ModelMeta {
                 check_id("the draft model", d)?;
             }
             p.tuning.validate().map_err(|e| format!("profile {:?}: {e}", p.name))?;
+            crate::types::validate_extra_args(&p.extra_args).map_err(|e| format!("profile {:?}: {e}", p.name))?;
         }
         if let Some(d) = &self.default_profile {
             if !self.profiles.iter().any(|p| &p.name == d) {
@@ -441,6 +450,7 @@ pub fn resolve_launch(lib: &Library, id: &str, profile: Option<&str>, embedding:
             o.embedding = p.embedding;
             o.mtp = p.mtp;
             o.tuning = p.tuning.clone();
+            o.extra_args = p.extra_args.clone();
             // a reference, not a file: resolved only for an engine that reads a draft model (see `resolve_draft`)
             draft = p.draft_model.clone();
             (p.engine, p.preset)
@@ -531,6 +541,31 @@ mod tests {
         assert_eq!((m.auto_load, m.profiles, m.default_profile.as_deref()), (AutoLoadPolicy::Allow, vec![p], Some("Long chat")));
         // the temporary file is gone
         assert!(!d.path().join("models/o/r/main").join(format!("{FILE_NAME}.tmp")).exists());
+    }
+
+    #[test]
+    fn a_profile_keeps_its_extra_arguments_and_the_launch_carries_them() {
+        let (d, lib) = lib_with(&[M]);
+        let s = ModelStore::new(&lib);
+        let mut p = LaunchProfile::new("Custom");
+        p.extra_args = vec!["--temp".into(), "0.7".into(), "-n".into(), "512".into()];
+        s.save_profile(M, p.clone()).unwrap();
+        s.set_default_profile(M, Some("Custom")).unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(d.path().join("models/o/r/main").join(FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(raw["models"]["m-Q4_K_M.gguf"]["profiles"][0]["extra_args"], serde_json::json!(["--temp", "0.7", "-n", "512"]));
+        // read back, and out through the launch a start would use
+        assert_eq!(s.get(M).unwrap().profiles[0].extra_args, p.extra_args);
+        let l = resolve_launch(&lib, M, None, false).unwrap();
+        assert_eq!(l.options.extra_args, p.extra_args);
+        // an empty list adds no key at all: it is the default, not a value
+        s.save_profile(M, LaunchProfile::new("Plain")).unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(d.path().join("models/o/r/main").join(FILE_NAME)).unwrap()).unwrap();
+        assert!(raw["models"]["m-Q4_K_M.gguf"]["profiles"][1].get("extra_args").is_none(), "{raw}");
+        // a shell character in a saved argument refuses the save and writes nothing new
+        let mut bad = LaunchProfile::new("Bad");
+        bad.extra_args = vec!["x".into(), "a&b".into()];
+        assert!(s.save_profile(M, bad).is_err());
+        assert_eq!(s.get(M).unwrap().profiles.len(), 2);
     }
 
     #[test]

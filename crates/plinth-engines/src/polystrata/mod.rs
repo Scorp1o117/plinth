@@ -331,9 +331,11 @@ fn resolve_tokenizer(dir: &Path) -> Option<PathBuf> {
     [dir.join("tokenizer").join("tokenizer"), dir.join("tokenizer")].into_iter().find(|p| p.join("tokenizer.json").is_file())
 }
 
-pub(crate) fn engine_args(shard1: &Path, ctx: u32, t: &control::EngineTuning) -> Vec<String> {
+pub(crate) fn engine_args(shard1: &Path, ctx: u32, t: &control::EngineTuning, extra: &[String]) -> Vec<String> {
     let mut a = vec!["--model".to_string(), shard1.to_string_lossy().into_owned(), "--max-context".into(), ctx.to_string()];
     a.extend(["--threads", &t.threads.to_string(), "--vram-reserve-mib", &t.vram_reserve_mib.to_string(), "--kv", t.kv, "--conversation-cache-mib", &t.conversation_cache_mib.to_string()].map(String::from));
+    // the person's own extra arguments, last and verbatim (validated in the plan)
+    a.extend(extra.iter().cloned());
     a
 }
 
@@ -469,6 +471,8 @@ impl EngineAdapter for PolyStrataAdapter {
     }
 
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
+        // extra arguments are one argv list after Plinth's own; what this engine does not take stops the plan here
+        check_extra_args_for(EngineId::Polystrata, false, &opts.extra_args).map_err(Error::Unsupported)?;
         qwen4::require_gguf("PolyStrata", model).map_err(|why| Error::Unsupported(why))?;
         let build = self.pick_build(opts)?;
         PyEnv::from_build(&build)?;
@@ -575,7 +579,7 @@ impl EngineAdapter for PolyStrataAdapter {
         let section = control::VisionSection::of_prepared(prepared, prepared.model.first().to_path_buf());
         let cfg = ControlConfig {
             exe: prepared.build.server_exe.clone(),
-            args: engine_args(prepared.model.first(), ctx, &t),
+            args: engine_args(prepared.model.first(), ctx, &t, &prepared.options.extra_args),
             tokenizer: prepared.artifacts["tokenizer"].clone(),
             model_name: alias.clone(),
             family_model_name: None,
@@ -611,8 +615,15 @@ mod tests {
     #[test]
     fn engine_arguments_are_the_verified_ones_when_nothing_is_tuned() {
         let t = control::EngineTuning { kv: "fp16", kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
-        let j = engine_args(Path::new("s1.gguf"), 1536, &t).join(" ");
+        let j = engine_args(Path::new("s1.gguf"), 1536, &t, &[]).join(" ");
         assert_eq!(j, "--model s1.gguf --max-context 1536 --threads 8 --vram-reserve-mib 1536 --kv fp16 --conversation-cache-mib 0");
+    }
+
+    #[test]
+    fn extra_arguments_are_appended_after_plinths_own() {
+        let t = control::EngineTuning { kv: "fp16", kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
+        let j = engine_args(Path::new("s1.gguf"), 1536, &t, &["--seed".into(), "7".into()]).join(" ");
+        assert!(j.ends_with("--conversation-cache-mib 0 --seed 7"), "{j}");
     }
 
     #[test]
@@ -717,7 +728,7 @@ mod tests {
             assert!(!s.contains("llama.cpp") && !s.contains("does not take image input"), "{s}");
         }
         // and the engine's own arguments say nothing about pictures
-        let args = engine_args(m.first(), 1536, &control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &HardwareFacts::default()));
+        let args = engine_args(m.first(), 1536, &control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &HardwareFacts::default()), &[]);
         assert!(!args.iter().any(|a| a.starts_with("--vision")), "{args:?}");
     }
 

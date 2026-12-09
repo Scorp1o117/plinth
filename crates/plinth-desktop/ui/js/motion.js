@@ -153,11 +153,14 @@ document.addEventListener('change', (e) => { if (e.target.closest?.('.seg')) que
 const closing = new WeakMap();
 /** A surface that covers most of the window travels down; a small one settles in place. */
 const moving = (el) => el.getBoundingClientRect().height > window.innerHeight * 0.8;
-/** Closes a dialog on the path it opened from; the state change still happens at once, only the surface travels. */
+/** Closes a dialog on the path it opened from; the state change still happens at once, only the surface travels.
+ *  The close is unconditional (issue #78): the travelling animation is only dressing, so it is capped by a deadline
+ *  and a rejected `finished` still closes. Nothing may leave a modal dialog open with its backdrop up and its content
+ *  gone — that grey, stuck window is exactly what an animation that never settles used to leave (an interrupted exit,
+ *  a Web Animations promise rejected by a cancel, a document the compositor stopped painting). */
 export function closeDlg(el, value) {
   if (!el || !el.open) { if (el?.close) el.close(value); return; }
-  const running = closing.get(el);
-  if (running) { running.cancel(); closing.delete(el); }
+  cancelClose(el);
   if (reduceMotion()) { el.close(value); return; }
   // the exit continues from wherever the dialog is right now (it may still be arriving)
   const cs = getComputedStyle(el);
@@ -167,14 +170,24 @@ export function closeDlg(el, value) {
     { opacity: 0, transform: move },
   ], { duration: ms('--motion-fast'), easing: curve('--motion-ease-exit'), fill: 'forwards' });
   closing.set(el, anim);
-  anim.finished.then(() => { closing.delete(el); if (el.open) el.close(value); }).catch(() => {});
+  let settled = false;
+  const finish = () => {
+    // A dismissal superseded by a reopen (cancelClose ran) must not close the dialog that took its place.
+    if (settled || closing.get(el) !== anim) return; settled = true;
+    closing.delete(el);
+    if (el.open) el.close(value);
+  };
+  // A cancelled or rejected animation, and the deadline below, all end the same way: closed. The deadline is a little
+  // longer than the exit itself, so it only ever fires when the animation did not (hidden window, no compositor frame).
+  anim.finished.then(finish, finish).catch(() => {});
+  setTimeout(finish, ms('--motion-fast') + 150);
 }
 /** A dialog that is opening again must not be closed by the animation of the last dismissal. */
 export function cancelClose(el) {
   const a = closing.get(el);
   if (!a) return;
-  a.cancel();
   closing.delete(el);
+  a.cancel();
 }
 
 /* ---------- numbers ---------- */

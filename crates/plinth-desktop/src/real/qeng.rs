@@ -38,6 +38,13 @@ pub fn is_q4(engine: &str) -> bool {
     matches!(engine, "strata" | "polystrata" | "basalt")
 }
 
+/// Whether a launch of `engine` on the file at `path` is the Strata native-pack route (the only route whose engine
+/// program differs); every other combination is the GGUF route. Used to judge a person's extra arguments for the
+/// engine that will actually start (see `plinth_engines::types::extra_args`).
+pub fn is_strata_native_engine(engine: EngineId, path: &Path) -> bool {
+    engine == EngineId::Strata && plinth_engines::qwen4::is_strata_native(path)
+}
+
 pub fn engine_id(s: &str) -> Option<EngineId> {
     s.parse().ok()
 }

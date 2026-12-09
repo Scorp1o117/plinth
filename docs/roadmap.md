@@ -9,7 +9,7 @@ version's scope at the top of "Planned". A deferred item moves to "Backlog" with
 not deleted.
 
 - Current main: after 0.1.2 (`949cee6`)
-- Next version: **0.1.3** (planned)
+- Next version: **0.1.5** (planned)
 - Release notes: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md)
 
 ## Shipped
@@ -51,10 +51,12 @@ The first public release, Windows x64, per-user install.
 
 ## Planned
 
-### 0.1.3
+### 0.1.5
 
-Scope agreed with the owner. Statuses are as of this document's commit; "in review" means an open pull
+Platform adaptation (Linux) plus a set of system-level improvements. Scope agreed with the owner. Statuses are as of this document's commit; "in review" means an open pull
 request with the required check green, not merged.
+
+This version also carries the community/user feedback fixes #68–#74, #76, #78, #79 and #81.
 
 - **#42 — grouped import.** A parent folder imports as the models it holds, one tick each, instead of one
   `local/<folder>` model; split shards and the mmproj stay with their model. The CLI gets `--all` /
@@ -71,7 +73,7 @@ request with the required check green, not merged.
   clamped to the engine/model limits, in run settings and saved parameter profiles. *Planned; no PR yet.*
 - **#51 — native packs from Hugging Face links.** A pinned HF link to a Strata or Basalt native pack
   imports as a model, with its PLE table and tokenizer companions beside it. *Merged as `f851133`; no work
-  of its own is left, and 0.1.3's release notes cover it.*
+  of its own is left, and 0.1.5's release notes cover it.*
 - **Quality bundle (PR #57).** The six non-blocking review notes from PR #51: a malformed pack entry
   skips instead of panicking; the PLE file names are single-sourced from the engine side; the disk budget
   does not follow junctions; `strip_prefix` returns a real error; the non-LFS tokenizer acceptance is
@@ -85,13 +87,13 @@ request with the required check green, not merged.
   memory limits fail loudly until P1), hardware detection (`/proc` + `statvfs` + `nvidia-smi`), and no
   hard-error dialogs on Unix. Windows behaviour and its tests are unchanged. P1 then adds the first
   Linux build: the desktop packaging, the engine catalogs' Linux packages, the AMD/Intel GPU probe
-  and the conversion limits. *In review; a 0.1.3 release blocker.*
+  and the conversion limits. *In review; a 0.1.5 release blocker.*
 
-#### 0.1.3 acceptance checklist
+#### 0.1.5 acceptance checklist
 
 - The required check `cargo test (lib unit tests)` is green on every PR; the changed crates' unit tests are
   run by hand with the commands in the PR.
-- Installer proof on an empty profile, and an in-place 0.1.2 → 0.1.3 upgrade keeping models and settings.
+- Installer proof on an empty profile, and an in-place 0.1.2 → 0.1.5 upgrade keeping models and settings.
 - Grouped import, remove model (including the Recycle Bin path in a throw-away folder) and engine folders
   each pass their own proof scripts.
 - The window proof at **100%, 125%, 150%, 175% and 200%** display scaling. Today it covers 100/150/200;
@@ -100,7 +102,7 @@ request with the required check green, not merged.
   for each scale when the machine is set to it.
 - The install proofs leave no credential under their own `Plinth/test-*` prefix (asserted, not just the HF
   token).
-- Release notes for 0.1.3 in English and Chinese, and the site download moved to the new installer.
+- Release notes for 0.1.5 in English and Chinese, and the site download moved to the new installer.
 - Linux x86_64 installs, starts an engine (at least llama.cpp CUDA), and runs one real inference.
   Verified on a Linux machine, not only in CI.
 
@@ -127,6 +129,9 @@ request with the required check green, not merged.
   a forced-English build, not on an English Windows.
 - **Basalt temperature-0 determinism**: whether the same settings give the same answer with the MTP draft
   model on and off could not be shown on the test PC (the engine differs between fresh starts on its own).
+- **More download sources and external downloaders** (#80): ModelScope / domestic mirrors and external
+  downloaders (Thunder/迅雷 needs a compliance review first). Not in 0.1.5. The low-cost "export / copy the
+  download link" entry point is noted for evaluation in the next version.
 
 ## Known limitations
 
@@ -138,7 +143,7 @@ request with the required check green, not merged.
   Chinese section with the same facts (download, SHA-256, what changed, verified, not verified/known
   limits). A fact added to one language goes into the other in the same change; the site's download card
   points at the same installer.
-- 0.1.0–0.1.2 are Windows x64 only; 0.1.3 adds Linux. No macOS build yet. The installer is not
+- 0.1.0–0.1.2 are Windows x64 only; 0.1.5 adds Linux. No macOS build yet. The installer is not
   Authenticode-signed, so SmartScreen warns on first run; the update signature is separate and is in place.
 - Verification is one PC (RTX 5070 Ti 16 GB, 32 GB RAM) and a small set of model files. The interface marks
   estimates as estimates.

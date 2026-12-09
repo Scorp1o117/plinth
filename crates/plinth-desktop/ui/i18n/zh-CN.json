@@ -1890,7 +1890,7 @@
   "tuning.the_part_kept_in_memory": "放在内存里的部分由 CPU 计算。一般填你的物理核心数",
   "tuning.the_part_that_doesnt_fit": "。超出的部分会放进内存，速度变慢",
   "tuning.there_is_no_default_profile": "没有默认配置了",
-  "tuning.this_is_the_exact_command": "这就是 Plinth 实际会运行的命令，你也可以自己复制去用",
+  "tuning.this_is_the_exact_command": "这就是 Plinth 实际会运行的命令，你也可以自己复制去用。你加的额外参数在最前面",
   "tuning.this_models_files_arent_in": "这个模型的文件还没有下载到模型库里。下载好以后，这里可以存几套启动配置；现在的选项会存在这个模型文件上，下次启动自动使用",
   "tuning.tokens": "token",
   "tuning.unsaved_changes": "有未保存的修改",
@@ -2070,5 +2070,15 @@
   "prepare.vision_fetching": "正在下载投影文件…",
   "prepare.vision_fetch_done": "投影文件已下载，图片能用了",
   "prepare.vision_fetch_failed": "投影文件下载失败",
-  "prepare.vision_fetch_later": "先不"
+  "prepare.vision_fetch_later": "先不",
+  "tuning.extra_args": "额外引擎参数",
+  "tuning.extra_args_hint": "一次一个参数，不经过命令行解释器：比如 --temp 0.7 -n 512。用引号包起来的内容算一个参数，空格也不会拆开。这些参数会加在 Plinth 自己传的参数之后，并随这个模型的参数和配置一起保存。模型、本地地址和 Plinth 自己的选项始终由 Plinth 决定：Plinth 已经在传的参数（比如 --port）会被拒绝；Basalt 读取的是 Plinth 生成的配置文件，不接受额外参数。清空输入框即可全部去掉",
+  "tuning.extra_args_placeholder": "比如：--temp 0.7 -n 512",
+  "extra.unterminated_quote": "开头有一个引号没有闭合：补上闭合引号，或者去掉它",
+  "extra.too_many": "额外参数最多 64 个，现在有 {n} 个",
+  "extra.too_long": "参数“{arg}”太长了：最多 512 个字符",
+  "extra.empty": "有一个额外参数是空的：请去掉它（一个元素就是一个参数）",
+  "extra.control": "参数“{arg}”含有控制字符（比如制表符或换行），不能作为一个参数",
+  "extra.shell": "参数“{arg}”含有“{ch}”，这是命令行解释器的符号：额外参数是直接传给引擎的，不经过命令行解释器，请去掉它",
+  "hub.extra_args_count": "{n} 个额外参数"
 }

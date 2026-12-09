@@ -312,6 +312,11 @@ pub fn download_start(app: AppHandle, m: M<'_>, req: PlanReq) -> R<Value> {
 }
 
 #[derive(Deserialize)]
+pub struct PathReq {
+    path: String,
+}
+
+#[derive(Deserialize)]
 pub struct TaskReq {
     task_id: String,
     #[serde(default)]

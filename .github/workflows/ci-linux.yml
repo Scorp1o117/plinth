@@ -1,6 +1,6 @@
 # Plinth CI (Linux): the same library unit tests as the Windows job, on ubuntu-latest.
 #
-# Why this file exists: Linux is the second platform (0.1.3). The Windows job in ci.yml stays
+# Why this file exists: Linux is the second platform (0.1.5). The Windows job in ci.yml stays
 # the required check; this job proves the platform boundary holds — the Rust crates build and
 # their `#[cfg(test)]` unit tests pass where every Windows-only integration point is behind a
 # `#[cfg]` seam. Nothing here builds the desktop/Tauri app (its Linux system libraries are the

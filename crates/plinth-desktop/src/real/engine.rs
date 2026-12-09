@@ -252,6 +252,15 @@ fn set_instance(app: &Arc<App>, handle: &AppHandle, f: impl FnOnce(&mut Instance
     app.emit_instance(handle);
 }
 
+/// The options the Parameters screen saved for this file (the `preset` value it sends), or the sentence that refuses
+/// them. The extra arguments are the person's own argv list (issue #74), checked for shape here; which engine takes
+/// them is decided at the start, because this mapping does not know the engine.
+fn preset_options(preset: &Value) -> Result<(PresetId, LaunchOptions), String> {
+    let (id, mut o) = preset_from(preset);
+    o.extra_args = extra_args_from(preset)?;
+    Ok((id, o))
+}
+
 fn preset_from(preset: &Value) -> (PresetId, LaunchOptions) {
     let id = preset.get("preset").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(PresetId::Balanced);
     let mut o = LaunchOptions::default();
@@ -300,6 +309,23 @@ fn tuning_from(preset: &Value) -> Tuning {
     t.pool_workers = zero("pool_workers");
     t.conversation_cache_mib = zero("conversation_cache_mib");
     t
+}
+
+/// The extra arguments the Parameters screen saved for this file: a list of strings (one element per argument), each
+/// checked by the shape rules, or the sentence that refuses the whole list. A lone string is split the way a person
+/// typed it (quotes group one element), so a value saved by hand or by another client still means one thing.
+fn extra_args_from(preset: &Value) -> Result<Vec<String>, String> {
+    let args = match preset.get("extra_args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(String::from).ok_or_else(|| "every extra argument must be text (one element per argument)".to_string()))
+            .collect::<Result<Vec<String>, String>>()?,
+        Some(Value::String(s)) => plinth_engines::split_extra_args(s)?,
+        Some(_) => return Err("the extra arguments must be a list of text (one element per argument)".into()),
+    };
+    plinth_engines::validate_extra_args(&args)?;
+    Ok(args)
 }
 
 /// The vision setting a model has saved, as the launch options want it (`None` = use a projector from the folder if there is one).
@@ -424,15 +450,22 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
             let mut o = l.options;
             o.draft_model = resolve_draft(&lib, l.draft.as_deref(), adapter_dyn.side_inputs())
                 .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e.message))], &[GO_PARAMS])))?;
+            // the profile's extra arguments are judged for the engine that starts: a list saved for another engine is
+            // refused whole (saying so), never silently stripped to the part this engine takes
+            plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
+                .map_err(|e| fail(ui(Code::ProfileUnusable, &[("detail", json!(e))], &[GO_PARAMS])))?;
             (l.preset, o, l.profile)
         }
         (None, Some(name)) => return Err(fail(ui(Code::ProfileNotInLibrary, &[("profile", json!(name))], &[]))),
         // No profile: the options saved for this file in the parameters tab, plus the model's vision setting.
         (id, None) => {
-            let (p, mut o) = preset_from(&preset);
+            let (p, mut o) = preset_options(&preset).map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
             if let Some(id) = id {
                 o.mmproj = mmproj_choice(&lib, id);
             }
+            // what the engine does not take is refused whole, before anything is stopped or started
+            plinth_engines::check_extra_args_for(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), qeng::is_strata_native_engine(qeng::engine_id(eng_id).unwrap_or(EngineId::LlamaCpp), &path), &o.extra_args)
+                .map_err(|e| fail(ui(Code::InvalidPreset, &[("detail", json!(e))], &[GO_PARAMS])))?;
             (p, o, None)
         }
     };
@@ -839,6 +872,25 @@ mod tests {
         // empty or null is no setting, never a zero
         let (_, o) = preset_from(&json!({"threads": "", "batch": null, "kv": "", "fa": "", "projector_on_cpu": ""}));
         assert_eq!(o.tuning, Tuning::default());
+    }
+
+    #[test]
+    fn the_extra_arguments_of_the_parameters_screen_are_one_argv_list() {
+        // a list as the screen saves it (one element per argument)
+        let (_, o) = preset_options(&json!({"extra_args": ["--temp", "0.7", "-n", "512"]})).unwrap();
+        assert_eq!(o.extra_args, ["--temp", "0.7", "-n", "512"]);
+        // absent, empty and null are all "no extra arguments"
+        for v in [json!({}), json!({"extra_args": []}), json!({"extra_args": null}), json!({"extra_args": ""})] {
+            assert_eq!(preset_options(&v).unwrap().1.extra_args, Vec::<String>::new(), "{v}");
+        }
+        // a lone typed string is split the same way the field splits it (quotes group one element)
+        let (_, o) = preset_options(&json!({"extra_args": "--temp 0.7 --prompt \"a b\""})).unwrap();
+        assert_eq!(o.extra_args, ["--temp", "0.7", "--prompt", "a b"]);
+        // a shell character, a non-text element and a wrong type are refused whole, with the reason named
+        let e = preset_options(&json!({"extra_args": ["a&b"]})).unwrap_err();
+        assert!(e.contains("shell"), "{e}");
+        assert!(preset_options(&json!({"extra_args": [7]})).is_err());
+        assert!(preset_options(&json!({"extra_args": 7})).is_err());
     }
     /// A found build that fails its start-up test must leave the current build in place; only a pass moves the active pointer
     /// (and a build this call made, then rejected, is removed again).
