@@ -380,6 +380,8 @@ impl EngineAdapter for PolyStrataAdapter {
                     origin: origin.clone(),
                     size_bytes: engine_build::tree_size(dir),
                     components,
+                    recognition: None,
+                    missing: Vec::new(),
                 });
             }
         }

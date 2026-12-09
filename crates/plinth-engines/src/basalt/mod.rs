@@ -444,8 +444,92 @@ fn serve_ok(root: &Path) -> bool {
         && s.join("data").join("profiles").join("qwen4exp-41x256.prof").is_file()
 }
 
+/// The official release zip's `basalt.exe` (windows-x64), by version: size and SHA-256, from the release assets
+/// Plinth pins for the version it installs (v0.7.1) and from the v0.7.2 release asset digest. A folder build is
+/// recognised by this table alone (issue #61); a build Plinth downloads itself still goes through the pinned asset
+/// check in `install`, which is unchanged.
+pub(crate) const RELEASE_EXE_PINS: &[(&str, u64, &str)] = &[
+    ("v0.7.1", 272_913_920, "225294f893ab8b0832cd577948dd83bdd53524c8cb2ddf338ae844a332cc6450"),
+    ("v0.7.2", 202_115_072, "71fb1cacb1106b264a4e7ad4c278a5b95b65fc199853b71de4109a8769ec307a"),
+];
+
+/// Test-only pin for a fixture exe: lets the layout tests exercise the positive route without a 200 MB stand-in.
+/// Compiled out of release builds, so a shipped scan recognises only the releases above.
+#[cfg(test)]
+pub(crate) const FIXTURE_EXE: &[u8] = b"fixture-exe-v0.7.2";
+#[cfg(test)]
+pub(crate) const FIXTURE_PIN: (&str, u64, &str) = ("v0.7.2", 18, "dfa2f921067333603849fe79b99923ae5a6450cf7b71a6a82ecd3941f6ffdd67");
+
+/// What an official-release folder says, when it is recognised.
+struct ReleaseFolder {
+    version: String,
+    recognition: String,
+}
+
+/// Recognises an unpacked official Basalt release (issue #61): `<root>/bin/basalt.exe` whose size and SHA-256 are
+/// exactly a pinned release exe, beside the serve tree, `tools/model_file.py` and the Qwen4 profile the release
+/// ships. The version comes from the pin the exe matches, never from a folder name. `discover_existing` (the real
+/// scan) additionally asks the exe itself (`basalt --version`) and requires the three to agree; this helper is the
+/// on-disk half, used by the read-only scan and by tests with fixture exes.
+fn detect_release_at(root: &Path, exe: &Path) -> Option<ReleaseFolder> {
+    detect_release_with(root, exe, RELEASE_EXE_PINS)
+}
+
+fn detect_release_with(root: &Path, exe: &Path, pins: &[(&str, u64, &str)]) -> Option<ReleaseFolder> {
+    let (version, _size, sha) = pins.iter().find(|(_, s, _)| std::fs::metadata(exe).map(|m| m.len()).ok() == Some(*s))?;
+    let (got, _) = sha256_file(exe).ok()?;
+    if got != *sha {
+        return None;
+    }
+    if !root.join("serve").join("__init__.py").is_file() || !root.join("tools").join("model_file.py").is_file() || !root.join("data").join("profiles").join("qwen4exp-40x256.prof").is_file() {
+        return None;
+    }
+    Some(ReleaseFolder {
+        version: version.to_string(),
+        recognition: format!("official Basalt {version} release: basalt.exe SHA-256 matches the pinned release exe ({sha})"),
+    })
+}
+
+/// `basalt --version` (for example `v0.7.2`): the release folder's second witness. `None` when the exe will not answer.
+fn basalt_version_of(exe: &Path) -> Option<String> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < std::time::Duration::from_secs(15) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut text = String::new();
+    use std::io::Read as _;
+    if let Some(mut o) = child.stdout.take() {
+        let _ = o.read_to_string(&mut text);
+    }
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut text);
+    }
+    let v = text.trim().lines().next()?.trim().to_string();
+    // `v0.7.2` exactly: a banner with more words is not a version answer.
+    let ok = v.starts_with('v') && v.len() >= 4 && v[1..].chars().all(|c| c.is_ascii_digit() || c == '.');
+    ok.then_some(v)
+}
+
 fn converter_ok(dir: &Path) -> bool {
     CONVERTER_FILES.iter().all(|f| dir.join(f).is_file())
+}
+
+/// `p` below the library root, else `p` itself: a shared component recorded relative so a moved library still works
+/// (the same rule `write_referenced` uses for `lib:` entries).
+fn components_rel(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| p.to_string_lossy().into_owned())
 }
 
 fn find_converter(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
@@ -1167,6 +1251,18 @@ pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, bud
     .expect("json")
 }
 
+/// One folder the scan found, fully resolved.
+struct Scanned {
+    version: String,
+    commit: Option<String>,
+    root: PathBuf,
+    exe: PathBuf,
+    recognition: String,
+    components: BTreeMap<String, PathBuf>,
+    missing: Vec<String>,
+    size: u64,
+}
+
 impl EngineAdapter for BasaltAdapter {
     fn id(&self) -> EngineId {
         EngineId::Basalt
@@ -1216,50 +1312,16 @@ impl EngineAdapter for BasaltAdapter {
         }
     }
 
+
+
     fn discover_existing(&self) -> Vec<FoundBuild> {
-        let mut out: Vec<FoundBuild> = Vec::new();
-        for (root, origin) in &self.scan_dirs {
-            for exe in engine_build::find_files(root, "basalt.exe", 5) {
-                // <build>/src/bin/basalt.exe
-                let Some(build_root) = exe.parent().and_then(Path::parent).and_then(Path::parent) else { continue };
-                if out.iter().any(|f| f.root == build_root) || detect_build(build_root).is_none() || !serve_ok(build_root) {
-                    continue;
-                }
-                let mut components = BTreeMap::new();
-                if let Some(py) = control::discover_python(root, self.python.as_deref()) {
-                    components.insert("python".into(), py);
-                }
-                if let Some(c) = find_converter(root, self.converter.as_deref()) {
-                    components.insert("converter_dir".into(), c);
-                }
-                let rt = build_root.join("cuda").join("root").join("bin").join("x64");
-                if CUDA_DLLS.iter().all(|d| rt.join(d).is_file()) {
-                    components.insert("runtime_dir".into(), rt);
-                }
-                let size = engine_build::tree_size(&build_root.join("src").join("bin"))
-                    + components.get("runtime_dir").map_or(0, |r| engine_build::tree_size(r))
-                    + engine_build::tree_size(&build_root.join("src").join("serve"))
-                    + engine_build::tree_size(&build_root.join("src").join("tools"))
-                    + engine_build::tree_size(&build_root.join("src").join("data"));
-                out.push(FoundBuild {
-                    engine: EngineId::Basalt,
-                    version: VERSION.into(),
-                    backend: Backend::Cuda13,
-                    root: build_root.to_path_buf(),
-                    server_exe: exe.clone(),
-                    commit: Some(COMMIT.into()),
-                    origin: origin.clone(),
-                    size_bytes: size,
-                    components,
-                });
-            }
-        }
-        out
+        self.discover_with(true)
     }
 
-    /// The scan reads the receipt and the folder's files (and hashes the executable) but never runs one: the same list, nothing executed.
+    /// The scan reads receipts, hashes the executable and (for an official release folder) asks it `--version`;
+    /// it never starts a server. The read-only scan hashes and lists by what is on disk alone.
     fn discover_existing_readonly(&self) -> Vec<FoundBuild> {
-        self.discover_existing()
+        self.discover_with(false)
     }
 
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
@@ -1274,34 +1336,87 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {
-        if detect_build(&found.root).is_none() {
-            return Err(Error::Unsupported(format!("{} is not the pinned Basalt {VERSION} build (receipt or executable hash differs).", found.root.display())));
+        // Which route recognised this folder? The pinned receipt route keeps its exact check and layout; an official
+        // release folder is recognised by its pinned exe hash (and, on the real scan, its `--version` answer).
+        let is_pinned = detect_build(&found.root).is_some();
+        let release = if is_pinned { None } else { detect_release_at(&found.root, &found.server_exe) };
+        if !is_pinned && release.is_none() {
+            return Err(Error::Unsupported(format!(
+                "{} is neither the pinned Basalt {VERSION} build (BUILD-RECEIPT.json / executable hash) nor an official Basalt release (bin/basalt.exe SHA-256). Recognised releases: {}.",
+                found.root.display(),
+                RELEASE_EXE_PINS.iter().map(|(v, _, _)| *v).collect::<Vec<_>>().join(", ")
+            )));
         }
         for (k, what) in [("python", "Python interpreter"), ("converter_dir", "converter folder"), ("runtime_dir", "CUDA runtime folder")] {
             if !found.components.contains_key(k) {
-                return Err(Error::Unsupported(format!("The Basalt build {} was found, but not its {what}. Give it with --python / --converter.", found.root.display())));
+                let missing = if found.missing.is_empty() { what.to_string() } else { found.missing.join("; ") };
+                return Err(Error::Unsupported(format!(
+                    "The Basalt build {} was found, but not its {what} ({missing}). Give it with --python / --converter, or install the pinned part with `plinth engine install --engine basalt --only <part>`.",
+                    found.root.display()
+                )));
             }
         }
+        // The converter and runtime may be Plinth's own pinned components: record those by library-relative path so a
+        // moved library still finds them, exactly as a downloaded build records them.
+        let lib_converter = crate::install::basalt_converter_for(&self.library, &found.version).filter(|p| *p == found.components["converter_dir"]);
+        let lib_runtime = crate::install::basalt_runtime_dir(&self.library).filter(|p| *p == found.components["runtime_dir"]);
         let r = &found.root;
-        let items = vec![
-            LinkItem { from: r.join("src").join("bin").join("basalt.exe"), to: "src/bin/basalt.exe".into() },
-            LinkItem { from: r.join("src").join("bin").join("basalt-probe.exe"), to: "src/bin/basalt-probe.exe".into() },
-            LinkItem { from: r.join("src").join("serve"), to: "src/serve".into() },
-            LinkItem { from: r.join("src").join("tools"), to: "src/tools".into() },
-            LinkItem { from: r.join("src").join("data"), to: "src/data".into() },
-            LinkItem { from: r.join("src").join("LICENSE"), to: "src/LICENSE".into() },
-            LinkItem { from: r.join("src").join("THIRD_PARTY_LICENSES"), to: "src/THIRD_PARTY_LICENSES".into() },
-            LinkItem { from: r.join("BUILD-RECEIPT.json"), to: "BUILD-RECEIPT.json".into() },
-            LinkItem { from: found.components["runtime_dir"].clone(), to: "runtime".into() },
-            LinkItem { from: found.components["converter_dir"].clone(), to: "converter".into() },
-        ];
+        let (items, server_rel, version) = if is_pinned {
+            (
+                vec![
+                    LinkItem { from: r.join("src").join("bin").join("basalt.exe"), to: "src/bin/basalt.exe".into() },
+                    LinkItem { from: r.join("src").join("bin").join("basalt-probe.exe"), to: "src/bin/basalt-probe.exe".into() },
+                    LinkItem { from: r.join("src").join("serve"), to: "src/serve".into() },
+                    LinkItem { from: r.join("src").join("tools"), to: "src/tools".into() },
+                    LinkItem { from: r.join("src").join("data"), to: "src/data".into() },
+                    LinkItem { from: r.join("src").join("LICENSE"), to: "src/LICENSE".into() },
+                    LinkItem { from: r.join("src").join("THIRD_PARTY_LICENSES"), to: "src/THIRD_PARTY_LICENSES".into() },
+                    LinkItem { from: r.join("BUILD-RECEIPT.json"), to: "BUILD-RECEIPT.json".into() },
+                ],
+                PathBuf::from("src/bin/basalt.exe"),
+                VERSION.to_string(),
+            )
+        } else {
+            let found_rel = release.expect("checked above");
+            (
+                vec![
+                    LinkItem { from: r.join("bin").join("basalt.exe"), to: "bin/basalt.exe".into() },
+                    LinkItem { from: r.join("bin").join("basalt-probe.exe"), to: "bin/basalt-probe.exe".into() },
+                    LinkItem { from: r.join("serve"), to: "serve".into() },
+                    LinkItem { from: r.join("tools"), to: "tools".into() },
+                    LinkItem { from: r.join("data"), to: "data".into() },
+                    LinkItem { from: r.join("LICENSE"), to: "LICENSE".into() },
+                    LinkItem { from: r.join("THIRD_PARTY_LICENSES"), to: "THIRD_PARTY_LICENSES".into() },
+                ],
+                PathBuf::from("bin/basalt.exe"),
+                found_rel.version,
+            )
+        };
+        let mut items = items;
+        let mut linked: Vec<(String, PathBuf)> = Vec::new();
+        let mut library_components: Vec<(String, PathBuf)> = Vec::new();
+        let root = self.library.root().to_path_buf();
+        match &lib_converter {
+            Some(_) => library_components.push(("converter_dir".into(), PathBuf::from(components_rel(&root, &found.components["converter_dir"])))),
+            None => {
+                items.push(LinkItem { from: found.components["converter_dir"].clone(), to: "converter".into() });
+                linked.push(("converter_dir".into(), "converter".into()));
+            }
+        }
+        match &lib_runtime {
+            Some(_) => library_components.push(("runtime_dir".into(), PathBuf::from(components_rel(&root, &found.components["runtime_dir"])))),
+            None => {
+                items.push(LinkItem { from: found.components["runtime_dir"].clone(), to: "runtime".into() });
+                linked.push(("runtime_dir".into(), "runtime".into()));
+            }
+        }
         let meta = BuildMeta {
-            build: BuildRef { engine: EngineId::Basalt, version: VERSION.into(), backend: Backend::Cuda13 },
+            build: BuildRef { engine: EngineId::Basalt, version, backend: Backend::Cuda13 },
             commit: found.commit.clone(),
-            server_exe_rel: PathBuf::from("src/bin/basalt.exe"),
-            linked_components: vec![("runtime_dir".into(), "runtime".into()), ("converter_dir".into(), "converter".into())],
+            server_exe_rel: server_rel,
+            linked_components: linked,
             external_components: vec![("python".into(), found.components["python"].clone())],
-            library_components: vec![],
+            library_components,
             imported_from: found.root.clone(),
         };
         engine_build::import_build(&self.library, &meta, &items, sink)
@@ -1601,6 +1716,135 @@ impl EngineAdapter for BasaltAdapter {
     fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
         self.spec_with_budget(prepared, preset, hw, resident_budget(hw.ram_free_bytes).gib)
     }
+}
+
+impl BasaltAdapter {
+    fn scan_one(&self, root: &Path, exe: &Path, run_version: bool) -> Option<Scanned> {
+        // Pinned prototype build: <build>/src/bin/basalt.exe with its receipt (unchanged route).
+        if let Some(build_root) = exe.parent().and_then(Path::parent).and_then(Path::parent) {
+            if detect_build(build_root).is_some() && serve_ok(build_root) {
+                let mut components = BTreeMap::new();
+                if let Some(py) = control::discover_python(root, self.python.as_deref()) {
+                    components.insert("python".into(), py);
+                }
+                if let Some(c) = find_converter(root, self.converter.as_deref()) {
+                    components.insert("converter_dir".into(), c);
+                }
+                let rt = build_root.join("cuda").join("root").join("bin").join("x64");
+                if CUDA_DLLS.iter().all(|d| rt.join(d).is_file()) {
+                    components.insert("runtime_dir".into(), rt);
+                }
+                let mut missing: Vec<String> = Vec::new();
+                for (k, what) in [("python", "Python interpreter (--python)"), ("converter_dir", "converter folder (--converter)"), ("runtime_dir", "CUDA runtime folder (the pinned CUDA 13 libraries)")] {
+                    if !components.contains_key(k) {
+                        missing.push(what.to_string());
+                    }
+                }
+                let size = engine_build::tree_size(&build_root.join("src").join("bin")) + components.get("runtime_dir").map_or(0, |r| engine_build::tree_size(r)) + engine_build::tree_size(&build_root.join("src").join("serve")) + engine_build::tree_size(&build_root.join("src").join("tools")) + engine_build::tree_size(&build_root.join("src").join("data"));
+                return Some(Scanned {
+                    version: VERSION.into(),
+                    commit: Some(COMMIT.into()),
+                    root: build_root.to_path_buf(),
+                    exe: exe.to_path_buf(),
+                    recognition: format!("pinned Basalt {VERSION}: BUILD-RECEIPT.json and the executable hash ({EXE_SHA256}) match"),
+                    components,
+                    missing,
+                    size,
+                });
+            }
+        }
+        // Official release folder: <root>/bin/basalt.exe (the release zip's layout, no receipt).
+        let bin = exe.parent()?;
+        if bin.file_name()?.to_string_lossy().eq_ignore_ascii_case("bin") {
+            let rel_root = bin.parent()?.to_path_buf();
+            let found = detect_release_at(&rel_root, exe)?;
+            let mut recognition = found.recognition;
+            if run_version {
+                let said = basalt_version_of(exe)?;
+                if said != found.version {
+                    return None;
+                }
+                recognition = format!("{recognition}; `basalt --version` answers {}", found.version);
+            }
+            let mut components = BTreeMap::new();
+            let mut runtime: Option<PathBuf> = None;
+            for cand in [rel_root.join("runtime"), bin.to_path_buf()] {
+                if CUDA_DLLS.iter().all(|d| cand.join(d).is_file()) {
+                    runtime = Some(cand);
+                    break;
+                }
+            }
+            if runtime.is_none() {
+                runtime = crate::install::basalt_runtime_dir(&self.library);
+            }
+            if let Some(rt) = runtime {
+                components.insert("runtime_dir".into(), rt);
+            }
+            let mut python: Option<PathBuf> = None;
+            for cand_root in [root.to_path_buf(), rel_root.clone(), rel_root.parent().map(Path::to_path_buf)?] {
+                if let Some(py) = control::discover_python(&cand_root, self.python.as_deref()) {
+                    python = Some(py);
+                    break;
+                }
+            }
+            if python.is_none() {
+                python = crate::install::strata_control(&self.library).map(|sc| sc.python);
+            }
+            if let Some(py) = python {
+                components.insert("python".into(), py);
+            }
+            let mut converter: Option<PathBuf> = None;
+            if let Some(p) = self.converter.as_deref() {
+                if converter_ok(p) {
+                    converter = Some(p.to_path_buf());
+                }
+            } else {
+                converter = find_converter(root, None);
+                if converter.is_none() {
+                    converter = crate::install::basalt_converter_for(&self.library, &found.version);
+                }
+            }
+            if let Some(c) = converter {
+                components.insert("converter_dir".into(), c);
+            }
+            let mut missing: Vec<String> = Vec::new();
+            for (k, what) in [("python", "Python interpreter (--python)"), ("converter_dir", "converter folder (--converter; an official release zip carries none)"), ("runtime_dir", "CUDA 13 runtime libraries (cudart64_13.dll, cublas64_13.dll, cublasLt64_13.dll, nvblas64_13.dll beside basalt.exe)")] {
+                if !components.contains_key(k) {
+                    missing.push(what.to_string());
+                }
+            }
+            let size = engine_build::tree_size(&rel_root.join("bin")) + engine_build::tree_size(&rel_root.join("serve")) + engine_build::tree_size(&rel_root.join("tools")) + engine_build::tree_size(&rel_root.join("data")) + components.get("runtime_dir").map_or(0, |r| engine_build::tree_size(r));
+            return Some(Scanned { version: found.version, commit: None, root: rel_root, exe: exe.to_path_buf(), recognition, components, missing, size });
+        }
+        None
+    }
+
+    fn discover_with(&self, run_version: bool) -> Vec<FoundBuild> {
+        let mut out: Vec<FoundBuild> = Vec::new();
+        for (root, origin) in &self.scan_dirs {
+            for exe in engine_build::find_files(root, "basalt.exe", 5) {
+                let Some(s) = self.scan_one(root, &exe, run_version) else { continue };
+                if out.iter().any(|f| f.root == s.root) {
+                    continue;
+                }
+                out.push(FoundBuild {
+                    engine: EngineId::Basalt,
+                    version: s.version,
+                    backend: Backend::Cuda13,
+                    root: s.root,
+                    server_exe: s.exe,
+                    commit: s.commit,
+                    origin: origin.clone(),
+                    size_bytes: s.size,
+                    components: s.components,
+                    recognition: Some(s.recognition),
+                    missing: s.missing,
+                });
+            }
+        }
+        out
+    }
+
 }
 
 impl BasaltAdapter {
@@ -2571,6 +2815,66 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         std::fs::write(t.path().join("src/bin/basalt.exe"), b"x").unwrap();
         std::fs::write(t.path().join("BUILD-RECEIPT.json"), br#"{"version":"v0.7.0","commit":"abc"}"#).unwrap();
         assert!(detect_build(t.path()).is_none());
+    }
+
+    /// A fixture official-release folder (`bin/basalt.exe` + serve/tools/data). The exe bytes are written by the
+    /// caller so the positive route can use the test-only [`FIXTURE_PIN`] instead of a 200 MB stand-in.
+    fn release_layout(dir: &Path, exe_bytes: &[u8]) {
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("serve")).unwrap();
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        std::fs::create_dir_all(dir.join("data/profiles")).unwrap();
+        std::fs::write(dir.join("bin/basalt.exe"), exe_bytes).unwrap();
+        std::fs::write(dir.join("serve/__init__.py"), b"x").unwrap();
+        std::fs::write(dir.join("tools/model_file.py"), b"VERSION = 2\n").unwrap();
+        std::fs::write(dir.join("data/profiles/qwen4exp-40x256.prof"), b"x").unwrap();
+    }
+
+    #[test]
+    fn release_exe_pins_match_the_published_assets() {
+        // v0.7.1 is the release Plinth pins (same zip the issue names: 113,947,537 bytes); v0.7.2 is the release
+        // asset digest of basalt-v0.7.2-windows-x64.zip (80,145,993 bytes; exe 202,115,072 bytes).
+        assert_eq!(crate::assets::BASALT_RELEASE.size, 113_947_537);
+        assert_eq!(crate::assets::BASALT_RELEASE.sha256, "bc39b60e2929ca274f693b7c7a76e988698a052a37c36f90765d9bac1aebe65c");
+        let v71 = RELEASE_EXE_PINS.iter().find(|(v, _, _)| *v == "v0.7.1").unwrap();
+        assert_eq!((v71.1, v71.2), (272_913_920, "225294f893ab8b0832cd577948dd83bdd53524c8cb2ddf338ae844a332cc6450"));
+        let v72 = RELEASE_EXE_PINS.iter().find(|(v, _, _)| *v == "v0.7.2").unwrap();
+        assert_eq!((v72.1, v72.2), (202_115_072, "71fb1cacb1106b264a4e7ad4c278a5b95b65fc199853b71de4109a8769ec307a"));
+    }
+
+    #[test]
+    fn an_official_release_folder_with_a_wrong_exe_is_not_recognised() {
+        let t = tempfile::tempdir().unwrap();
+        let rel = t.path().join("basalt-v0.7.2-windows-x64");
+        release_layout(&rel, b"not the release exe");
+        assert!(detect_release_at(&rel, &rel.join("bin/basalt.exe")).is_none());
+        // ... and the scan lists nothing (the pinned receipt route does not claim it either)
+        assert!(detect_build(&rel).is_none());
+        let ad = BasaltAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(t.path(), "a folder you added");
+        assert!(ad.discover_existing_readonly().is_empty());
+    }
+
+    #[test]
+    fn a_release_folder_missing_the_profile_is_not_recognised() {
+        let t = tempfile::tempdir().unwrap();
+        let rel = t.path().join("basalt-v0.7.2-windows-x64");
+        release_layout(&rel, FIXTURE_EXE);
+        std::fs::remove_file(rel.join("data/profiles/qwen4exp-40x256.prof")).unwrap();
+        assert!(detect_release_with(&rel, &rel.join("bin/basalt.exe"), &[FIXTURE_PIN]).is_none());
+    }
+
+    #[test]
+    fn an_official_release_layout_is_recognised_by_its_pinned_exe() {
+        let t = tempfile::tempdir().unwrap();
+        let rel = t.path().join("basalt-v0.7.2-windows-x64");
+        release_layout(&rel, FIXTURE_EXE);
+        let f = detect_release_with(&rel, &rel.join("bin/basalt.exe"), &[FIXTURE_PIN]).expect("the layout + pinned exe");
+        assert_eq!(f.version, "v0.7.2");
+        assert!(f.recognition.contains("official Basalt v0.7.2"));
+        // a tampered exe (same size, different bytes) is refused
+        std::fs::write(rel.join("bin/basalt.exe"), b"fixture-exe-XXXXXX").unwrap();
+        assert_eq!(std::fs::metadata(rel.join("bin/basalt.exe")).unwrap().len(), FIXTURE_PIN.1);
+        assert!(detect_release_with(&rel, &rel.join("bin/basalt.exe"), &[FIXTURE_PIN]).is_none());
     }
     #[test]
     fn the_pack_job_names_the_verify_rule_and_keeps_the_conversion_as_its_body() {

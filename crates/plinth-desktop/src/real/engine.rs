@@ -591,6 +591,7 @@ pub(super) fn found_json(f: &FoundBuild, linked: bool) -> Value {
         "backend": f.backend.label(), "root": f.root.display().to_string(),
         "exe": f.server_exe.display().to_string(), "origin": f.origin,
         "size_bytes": f.size_bytes, "commit": f.commit, "linked": linked,
+        "recognition": f.recognition, "missing": f.missing,
     })
 }
 

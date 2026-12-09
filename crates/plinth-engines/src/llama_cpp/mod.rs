@@ -1050,6 +1050,8 @@ mod tests {
             origin: "test".into(),
             size_bytes: 3,
             components: Default::default(),
+            recognition: None,
+            missing: Vec::new(),
         };
         let lib = Library::new(t.join("lib"));
         builds::import(&lib, &found, &crate::adapter::NoProgress).unwrap();

@@ -545,7 +545,7 @@ fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
                 "engine": f.engine.as_str(), "name": f.engine.label(), "version": f.version,
                 "backend": f.backend.label(), "root": f.root.display().to_string(),
                 "exe": f.server_exe.display().to_string(), "origin": f.origin, "size_bytes": f.size_bytes,
-                "commit": f.commit,
+                "commit": f.commit, "recognition": f.recognition, "missing": f.missing,
             }));
         }
     }
@@ -578,6 +578,12 @@ fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
                 b["backend"].as_str().unwrap_or(""),
                 b["root"].as_str().unwrap_or("")
             );
+            if let Some(r) = b["recognition"].as_str() {
+                println!("    recognised: {r}");
+            }
+            if let Some(m) = b["missing"].as_array().filter(|a| !a.is_empty()) {
+                println!("    not yet usable: {}", m.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("; "));
+            }
         }
     }
     Ok(exit::OK)
@@ -1399,6 +1405,12 @@ fn list(mut lib: LibraryArgs) -> Res<u8> {
                 f.version.clone()
             };
             println!("      {} {}  {}  [{}]  {}", version, f.backend.label(), gb(f.size_bytes), f.origin, f.root.display());
+            if let Some(r) = &f.recognition {
+                println!("        recognised: {r}");
+            }
+            if !f.missing.is_empty() {
+                println!("        not yet usable: {}", f.missing.join("; "));
+            }
         }
         println!("    presets:");
         for p in presets {

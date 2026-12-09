@@ -158,6 +158,8 @@ pub fn detect(dir: &Path, origin: &str) -> Option<FoundBuild> {
         origin: origin.to_string(),
         size_bytes: dir_size(dir),
         components: Default::default(),
+        recognition: None,
+        missing: Vec::new(),
     })
 }
 
@@ -196,6 +198,8 @@ pub fn detect_static(dir: &Path, origin: &str) -> Option<FoundBuild> {
         origin: origin.to_string(),
         size_bytes: dir_size(dir),
         components: Default::default(),
+        recognition: None,
+        missing: Vec::new(),
     })
 }
 
@@ -594,6 +598,8 @@ mod tests {
             origin: "test".into(),
             size_bytes: 6,
             components: Default::default(),
+            recognition: None,
+            missing: Vec::new(),
         }
     }
 
