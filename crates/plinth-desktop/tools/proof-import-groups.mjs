@@ -7,7 +7,7 @@
 // target/tmp): nothing of the owner's %APPDATA%\Plinth or model folders is read or written. Screenshots go to
 // crates/plinth-desktop/screenshots/issue39-import (zh-CN, dark).
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launch } from './drive.mjs';
