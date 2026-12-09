@@ -244,7 +244,11 @@ export function render() {
   if (S.gateway && !S.gateway.listening) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
   if (verdict?.level === 'slow' && cur && !on) attention.push({ what: t('studio.this_combination_will_be_slower'), why: msgText(verdict.reason), next: [{ label: t('studio.see_smaller_versions'), action: 'choose-file' }] });
   if (cur && !haveFiles(cur) && !on) attention.push({ what: t('studio.the_model_file_isnt_downloaded'), why: t('studio.click_prepare_and_start_and'), next: [{ label: t('common.go_to_prepare'), action: 'choose-location' }] });
-  flip(el(), '.engine-list .row', 'data-eng', () => {
+  // While an engine installs, a re-render (the finish, a refresh, an instance change) must not FLIP the engine
+  // rows (issue #88): the install line above them changes height as the backend names each file, and FLIP would
+  // animate every row below it from its old place on every such redraw — the overlap in the report. The rows
+  // simply appear where they belong; the reorder swoop is for when nothing is installing.
+  const paint = () => {
   el().innerHTML = `
   ${legacyBanner()}${hfNotices()}
   <div class="page-head">
@@ -317,7 +321,9 @@ export function render() {
       <div id="alerts">${attention.length ? attention.map((a) => `<div class="alert-row">${errorBlock(a)}</div>`).join('') : `<p class="t-meta">${ico('success', true)} ${t('studio.all_good')}</p>`}</div>
     </section>
   </div>`;
-  });
+  };
+  if (S.engineTask?.state === 'running') paint();
+  else flip(el(), '.engine-list .row', 'data-eng', paint);
   applyVars(el());
   if (lastHead !== h.title) { const box = $('#slab-title'); box.classList.add('swap'); lastHead = h.title; }
   if (lastState && lastState !== h.state) { const em = $('#slab .emblem'); em.classList.add('bump'); }
