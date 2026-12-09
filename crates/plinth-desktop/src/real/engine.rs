@@ -283,16 +283,10 @@ fn arg_after(args: &[String], flag: &str) -> Option<String> {
 }
 
 /// Start (or switch to) a model. The instance state is pushed to the UI as it changes.
-/// A start never begins a download or a conversion that needs confirmation: those go through the prepare plan.
-pub async fn start_instance(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>) -> Result<(), UiErr> {
-    start_instance_approved(app, handle, repo, file, engine, preset, profile, None).await
-}
-
-/// [`start_instance`] for a model that was approved by its identity (a Qwen4 engine's prepare plan): the model is found by name as
-/// always, and the files found must be the ones approved (`plan_input_changed` otherwise; `plan_inputs_unresolved` when the
-/// approval is not of content). `None` is a start nobody approved a plan for (the model list, the lifecycle).
+/// Start a model without any new download or conversion that needs confirmation. The optional
+/// approval holds the start to the content recorded by a specialist engine's prepare plan.
 #[allow(clippy::too_many_arguments)]
-pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>) -> Result<(), UiErr> {
+pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &str, file: &str, engine: &str, preset: Value, profile: Option<String>, approved: Option<plinth_engines::types::InputIdentity>, revision: Option<&str>) -> Result<(), UiErr> {
     let fail_with = |u: UiErr, offer: Option<FallbackOffer>| -> UiErr {
         app.log(handle, "error", "engines", format!("Start failed: {}", u.english()));
         super::notify::send_coded(app, handle, "error", "model_failed", &u.coded);
@@ -305,6 +299,11 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         u
     };
     let fail = |u: UiErr| fail_with(u, None);
+    let pack_engine = super::native_hub::engine(file);
+    if let Some(id) = pack_engine.filter(|id| !engine.is_empty() && engine != id.as_str()) {
+        return Err(fail(super::native_hub::wrong_engine(file, id)));
+    }
+    let engine = pack_engine.map(|id| id.as_str()).unwrap_or(engine);
     let q4 = qeng::engine_id(engine).filter(|i| qeng::Q4.contains(i));
     if !engine.is_empty() && engine != "llama_cpp" && q4.is_none() {
         return Err(fail(ui(Code::EngineUnknown, &[("engine", json!(engine))], &[GO_WORKSPACE])));
@@ -313,7 +312,9 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     // decides whether it runs (audit row 22). The plan and the engine list show the figure as a label.
     let root = app.library_root().await;
     // Files the user imported are used before anything else; a Hub repository name resolves to them when the file is there.
-    let (repo, path) = match find_model_path(&root, repo, file) {
+    let (repo, path) = if let Some(revision) = revision {
+        (repo.to_string(), super::library::find_pinned_model_path(&root, repo, revision, file))
+    } else { match find_model_path(&root, repo, file) {
         Some(p) => (repo.to_string(), Some(p)),
         None => match super::library::import_with_file(&root, file) {
             Some(local) => {
@@ -322,7 +323,7 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
             }
             None => (repo.to_string(), None),
         },
-    };
+    } };
     let repo = repo.as_str();
     let name = repo.rsplit('/').next().unwrap_or(repo).trim_end_matches("-GGUF").to_string();
     let Some(path) = path else {

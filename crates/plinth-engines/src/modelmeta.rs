@@ -445,7 +445,7 @@ pub fn resolve_launch(lib: &Library, id: &str, profile: Option<&str>, embedding:
             draft = p.draft_model.clone();
             (p.engine, p.preset)
         }
-        None => (EngineId::LlamaCpp, PresetId::Balanced),
+        None => (EngineId::for_native_pack(&model_path).unwrap_or(EngineId::LlamaCpp), PresetId::Balanced),
     };
     if embedding {
         o.embedding = true;

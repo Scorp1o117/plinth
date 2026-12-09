@@ -7,7 +7,7 @@ use super::{
 };
 use plinth_core::msg::{Code, Coded};
 use plinth_runtime::{
-    library::{folder_files, FolderFile},
+    library::{folder_files, native_hub_commit, native_hub_manifest, FolderFile},
     progress::FnSink,
     ImportPlacement, Library, TaskProgress, TaskState,
 };
@@ -48,14 +48,7 @@ pub(super) fn is_weights(name: &str) -> bool {
 /// The engine that reads a native pack, from the pack's own extension: only Strata reads a `.strata` pack, and only Basalt a
 /// `.basalt` one. A native pack is the model file the engine reads, not a file it converts first.
 pub fn pack_engine(name: &str) -> Option<&'static str> {
-    let n = name.to_ascii_lowercase();
-    if n.ends_with(".strata") {
-        Some("strata")
-    } else if n.ends_with(".basalt") {
-        Some("basalt")
-    } else {
-        None
-    }
+    plinth_engines::EngineId::for_native_pack(Path::new(name)).map(|id| id.as_str())
 }
 
 /// The model a query names when it is one of this PC's own: `local/<folder>`, the id [`import_folder`] returns for a folder.
@@ -102,6 +95,22 @@ pub fn list(root: &Path) -> Vec<Value> {
             let Ok(revs) = std::fs::read_dir(r.path()) else { continue };
             for rev in revs.flatten().filter(|e| e.path().is_dir()) {
                 let revision = rev.file_name().to_string_lossy().into_owned();
+                let rev_dir = rev.path();
+                if let Some(commit) = native_hub_commit(&rev_dir) {
+                    if let Some(manifest) = native_hub_manifest(&rev_dir) {
+                        let size: u64 = manifest.files.iter().map(|f| f.size).sum();
+                        let weights = manifest.files.iter().filter(|f| f.role == plinth_core::manifest::Role::Weights);
+                        out.push(json!({
+                            "id": format!("{owner}/{repo_name}@{revision}"), "repo": format!("{owner}/{repo_name}"),
+                            "name": repo_name, "source": "download", "path": rev.path().to_string_lossy(), "size_gb": gb(size),
+                            "revision": commit, "engine": manifest.engines.first(),
+                            "files": weights.map(|f| json!({ "name": f.path, "size_gb": gb(f.size), "size_bytes": f.size,
+                                "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.path), "kind": "model" })).collect::<Vec<_>>(),
+                            "added_ms": std::fs::metadata(rev.path()).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0),
+                        }));
+                    }
+                    continue;
+                }
                 // A file imported from another volume is not linked into the folder: the sidecar names where it stays.
                 let files = folder_files(&rev.path());
                 let weights: Vec<&FolderFile> = files.iter().filter(|f| is_weights(&f.path)).collect();
@@ -111,7 +120,7 @@ pub fn list(root: &Path) -> Vec<Value> {
                 let size: u64 = weights.iter().map(|f| f.size).sum();
                 let import = owner == "local";
                 let added = std::fs::metadata(rev.path()).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
-                out.push(json!({
+                let mut row = json!({
                     "id": format!("{owner}/{repo_name}@{revision}"),
                     "repo": format!("{owner}/{repo_name}"),
                     "name": repo_name,
@@ -120,7 +129,9 @@ pub fn list(root: &Path) -> Vec<Value> {
                     "files": weights.iter().map(|f| json!({ "name": f.path, "size_gb": gb(f.size), "size_bytes": f.size, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.path), "kind": file_kind(&f.path) })).collect::<Vec<_>>(),
                     "size_gb": gb(size),
                     "added_ms": added,
-                }));
+                });
+                if plinth_hub::probe::is_commit(&revision) { row["revision"] = json!(revision); }
+                out.push(row);
             }
         }
     }
@@ -149,23 +160,59 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
     let (owner, name) = repo.split_once('/')?;
     let dir = root.join("models").join(owner).join(name);
     let mut best: Option<PathBuf> = None;
-    for rev in std::fs::read_dir(&dir).ok()?.flatten().filter(|e| e.path().is_dir()) {
+    let mut revisions: Vec<_> = std::fs::read_dir(&dir).ok()?.flatten().filter(|e| e.path().is_dir()).collect();
+    // Keep ordinary Hub selections on main when several unpinned revisions have the same name.
+    revisions.sort_by_key(|rev| rev.file_name() != "main");
+    for rev in revisions {
+        let rev_dir = rev.path();
+        if let Some(commit) = native_hub_commit(&rev_dir) {
+            if !file.is_empty() {
+                if let Some(p) = super::native_hub::ready_path(root, repo, commit, file) { return Some(p); }
+            }
+            continue;
+        }
         // A file the import referenced in place (another volume) is not in the folder: its absolute path is the model.
-        let files = folder_files(&rev.path());
-        let ggufs: Vec<&FolderFile> = files.iter().filter(|f| { let l = f.path.to_ascii_lowercase(); l.ends_with(".gguf") || l.ends_with(".strata") || l.ends_with(".basalt") }).collect();
+        let files = folder_files(&rev_dir);
+        let pinned = rev_dir.file_name().and_then(|name| name.to_str()).is_some_and(plinth_hub::probe::is_commit);
+        let candidates: Vec<&FolderFile> = files.iter().filter(|f| {
+            // A commit-tagged GGUF is available only through the exact resolver, including when the file name is omitted.
+            pack_engine(&f.path).is_some() || (!pinned && f.path.to_ascii_lowercase().ends_with(".gguf"))
+        }).collect();
         let fl = file.to_ascii_lowercase();
-        let pick = ggufs
+        let exact_pack = pack_engine(file).is_some();
+        let pick = candidates
             .iter()
-            .find(|f| f.path.eq_ignore_ascii_case(file) || f.path.rsplit('/').next().map(|n| n.eq_ignore_ascii_case(file)).unwrap_or(false))
-            .or_else(|| if fl.is_empty() { None } else { ggufs.iter().find(|f| f.path.to_ascii_lowercase().contains(&fl) && !f.path.to_ascii_lowercase().contains("mmproj")) })
-            .or_else(|| ggufs.iter().find(|f| { let l = f.path.to_ascii_lowercase(); l.ends_with(".strata") || l.ends_with(".basalt") }))
-            .or_else(|| ggufs.iter().find(|f| !f.path.to_ascii_lowercase().contains("mmproj") && (f.path.contains("00001-of-") || !f.path.contains("-of-"))));
+            .find(|f| !f.path.to_ascii_lowercase().contains("mmproj") && (f.path.eq_ignore_ascii_case(file) || (!file.contains('/') && f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(file)))))
+            .or_else(|| if fl.is_empty() || exact_pack { None } else { candidates.iter().find(|f| pack_engine(&f.path).is_none() && f.path.to_ascii_lowercase().contains(&fl) && !f.path.to_ascii_lowercase().contains("mmproj")) });
         if let Some(p) = pick {
-            best = Some(p.absolute.clone());
-            break;
+            return Some(p.absolute.clone());
+        }
+        if best.is_none() && !exact_pack {
+            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !f.path.to_ascii_lowercase().contains("mmproj") && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).map(|f| f.absolute.clone());
         }
     }
     best
+}
+
+/// Look up a file from an explicit Hub selection inside its commit, by the exact relative path.
+pub(super) fn find_pinned_model_path(root: &Path, repo: &str, revision: &str, file: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    if pack_engine(file).is_some() {
+        return super::native_hub::ready_path(root, repo, revision, file);
+    }
+    let (owner, name) = repo.split_once('/')?;
+    let path = Path::new(file);
+    if !plinth_hub::probe::is_commit(revision)
+        || [owner, name].iter().any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(['/', '\\', ':']))
+        || file.contains(['\\', ':']) || !path.components().all(|c| matches!(c, Component::Normal(_)))
+        || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        || path.file_name().and_then(|base| base.to_str()).is_some_and(plinth_engines::vision::is_mmproj_file)
+    {
+        return None;
+    }
+    let model = root.join("models").join(owner).join(name).join(revision).join(path);
+    model.is_file().then_some(model)
 }
 
 fn same_volume(a: &Path, b: &Path) -> bool {

@@ -420,6 +420,16 @@ impl Cas {
         self.save()
     }
 
+    /// Drop a manifest's reference to only the specified blobs.
+    pub fn remove_refs<'a>(&mut self, manifest: &str, hashes: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        for hash in hashes {
+            if let Some(entry) = self.index.blobs.get_mut(hash) {
+                entry.manifests.remove(manifest);
+            }
+        }
+        self.save()
+    }
+
     /// Drop every reference held by `manifest`. Returns how many blobs it referenced.
     pub fn remove_manifest(&mut self, manifest: &str) -> Result<usize> {
         let mut n = 0;

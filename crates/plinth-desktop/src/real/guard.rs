@@ -130,13 +130,20 @@ pub fn ledger_label(root: &Path) -> String {
 
 /// Bytes under `dir` (files only), for the watchdog. Missing folder: 0.
 pub fn dir_bytes(dir: &Path) -> u64 {
+    dir_bytes_except(dir, |_| false)
+}
+
+pub(super) fn dir_bytes_except(dir: &Path, except: impl Fn(&Path) -> bool) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
-            match e.metadata() {
-                Ok(m) if m.is_dir() => stack.push(e.path()),
+            let path = e.path();
+            if except(&path) { continue; }
+            // A stage may have been renamed or removed since read_dir saw it.
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() => stack.push(path),
                 Ok(m) => total += m.len(),
                 Err(_) => {}
             }

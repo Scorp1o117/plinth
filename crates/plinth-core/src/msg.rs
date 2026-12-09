@@ -499,6 +499,8 @@ codes! {
     CardSafetensors = "card_safetensors" ["repo"] Text;
     CardSafetensorsAlts = "card_safetensors_alts" ["repo", "alts"] Text;
     CardNativePacks = "card_native_packs" ["repo"] Text;
+    HubPackUnavailable = "hub_pack_unavailable" ["file", "engine", "detail"] Text;
+    HubPackUnverified = "hub_pack_unverified" ["engine"] Text;
     CardNoGguf = "card_no_gguf" ["repo"] Text;
     CardNoInfo = "card_no_info" ["repo"] Text;
     CardIncomplete = "card_incomplete" ["repo"] Text;

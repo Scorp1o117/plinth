@@ -47,7 +47,8 @@ export async function ask(method, path, body, query) {
 
 /* ---------- which library file is which ---------- */
 /** The library id (`owner/repo/revision/file.gguf`) of a model the app knows by repo and file name, or null. */
-export function idOf(repo, file) {
+export function idOf(repo, file, revision) {
+  if (revision) return S.library.find((l) => l.repo === repo && l.revision === revision && l.files.some((f) => f.name === file))?.files.find((f) => f.name === file)?.id || null;
   const l = S.library.find((x) => x.repo === repo);
   if (!l) return null;
   const base = (n) => String(n).split('/').pop().toLowerCase();
@@ -89,8 +90,8 @@ function keep(id, r) {
 }
 
 /** The model's default launch profile, when it exists and was saved for the engine that is about to start; else null (start with the plain options). */
-export async function defaultProfileFor(repo, file, engine) {
-  const id = idOf(repo, file);
+export async function defaultProfileFor(repo, file, engine, revision) {
+  const id = idOf(repo, file, revision);
   if (!id) return null;
   try {
     const set = H.meta.get(id) || await settingsOf(id);

@@ -76,7 +76,11 @@ async fn auto_load(app: &Arc<App>, h: &AppHandle) {
         return;
     }
     let root = app.library_root().await;
-    let have = library::find_model_path(&root, &repo, &file).is_some() || library::import_with_file(&root, &file).is_some();
+    let revision = cur["revision"].as_str();
+    let have = match revision {
+        Some(r) => library::find_pinned_model_path(&root, &repo, r, &file).is_some(),
+        _ => library::find_model_path(&root, &repo, &file).is_some() || library::import_with_file(&root, &file).is_some(),
+    };
     if !have {
         app.log(h, "info", "startup", format!("Auto-load of the last model: the files of {repo} are not in the library now. Skipped"));
         return;
@@ -87,7 +91,7 @@ async fn auto_load(app: &Arc<App>, h: &AppHandle) {
     }
     app.log(h, "info", "startup", format!("Auto-loading the last model: {repo}"));
     let preset = cur.get("preset").cloned().unwrap_or(Value::Null);
-    let _ = engine::start_instance(app, h, &repo, &file, &eng, preset, None).await;
+    let _ = engine::start_instance_approved(app, h, &repo, &file, &eng, preset, None, None, revision).await;
 }
 
 /// Everything that runs once the window is up. Returns early (the process exits) when an update starts installing.

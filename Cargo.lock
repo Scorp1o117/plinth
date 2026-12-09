@@ -3092,6 +3092,7 @@ version = "0.1.0"
 dependencies = [
  "fs4",
  "futures-util",
+ "percent-encoding",
  "plinth-core",
  "plinth-engines",
  "plinth-hub",

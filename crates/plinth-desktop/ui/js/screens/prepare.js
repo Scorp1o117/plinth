@@ -1,6 +1,6 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
 import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, confirmBig, ENGINE_NAME, quantLabel, mediaLabel, driveLetter } from '../util.js';
-import { S, cardOf, fileOf, newRun, setCurrent, notify } from '../store.js';
+import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify } from '../store.js';
 import { api } from '../api.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
@@ -140,10 +140,10 @@ export async function ensurePlan(force = false) {
   const cur = S.current;
   if (!cur) { P.plan = null; return; }
   const root = P.root || S.settings?.library_root;
-  const key = `${cur.repo}|${cur.file}|${cur.engine}|${root}|${S.settings?.mock_fail}|${S.library.length}`;
+  const key = `${cur.repo}|${cur.file}|${cur.revision}|${cur.engine}|${root}|${S.settings?.mock_fail}|${S.library.length}`;
   if (!force && key === P.key) return P.plan;
   P.key = key; P.loading = true; P.err = null;
-  try { P.plan = await api.plan(cur.repo, cur.file, cur.engine, root); } catch (e) { P.err = e.message; P.plan = null; }
+  try { P.plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision); } catch (e) { P.err = e.message; P.plan = null; }
   P.loading = false;
   // The files are already here as an imported folder: use that, never download the same model again.
   const pl = P.plan?.preferred_local;
@@ -161,9 +161,12 @@ export async function start(mode = 'prepare_and_start') {
   const plan = await ensurePlan(true);
   if (!plan) throw new Error(P.err || t('prepare.no_preparation_plan_available_yet'));
   if (!plan.ok) { const e = new Error(msgText(plan.problems[0])); e.plan = plan; throw e; }
+  const nativeStart = mode === 'prepare_and_start' && plan.native_download;
+  if (nativeStart?.start_problems?.length) throw new Error(msgText(nativeStart.start_problems[0]));
+  const confirm = nativeStart?.start_confirm || plan.confirm;
   let confirmed = false;
-  if (plan.confirm?.required) {
-    const yes = await confirmBig(plan.confirm, { title: mode === 'download_only' ? t('prepare.there_is_a_lot_to') : t('prepare.this_preparation_is_large'), intro: plan.confirm.reasons?.map(msgText).join(t('prepare.text_2')), ok: t('common.confirm_and_start') });
+  if (confirm?.required) {
+    const yes = await confirmBig(confirm, { title: mode === 'download_only' ? t('prepare.there_is_a_lot_to') : t('prepare.this_preparation_is_large'), intro: confirm.reasons?.map(msgText).join(t('prepare.text_2')), ok: t('common.confirm_and_start') });
     if (!yes) throw new Error(t('prepare.not_started_you_cancelled_the'));
     confirmed = true;
   }
@@ -176,8 +179,8 @@ export async function render() {
   const cur = S.current;
   // A model in the library that has no Hub card (the native Basalt pack is one) is still a model to prepare: build the little the
   // page needs from the library row, so choosing it there starts it like any other.
-  const libRow = cur && S.library.find((l) => l.repo === cur.repo && l.files.some((x) => x.name === cur.file));
-  const c = (cur && cardOf(cur.repo)) || (libRow ? { name: libRow.name, repo: libRow.repo, engines: ['basalt'], files: libRow.files } : null);
+  const libRow = librarySelection(cur);
+  const c = selectedCard(cur) || (libRow ? { name: libRow.name, repo: libRow.repo, engines: ['basalt'], files: libRow.files } : null);
   const f = c && fileOf(c, cur.file);
   const run = S.run;
   const busy = run && !run.finished && !run.error && !run.cancelled;

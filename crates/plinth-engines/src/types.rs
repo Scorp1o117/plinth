@@ -22,6 +22,13 @@ pub enum EngineId {
 impl EngineId {
     pub const ALL: [EngineId; 4] = [EngineId::LlamaCpp, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt];
 
+    pub fn for_native_pack(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?;
+        if ext.eq_ignore_ascii_case("strata") { Some(Self::Strata) }
+        else if ext.eq_ignore_ascii_case("basalt") { Some(Self::Basalt) }
+        else { None }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             EngineId::LlamaCpp => "llama_cpp",
@@ -311,13 +318,10 @@ impl ModelFiles {
     /// Opens a model by what its file is: a `.strata` native pack, the published `.basalt` Basalt pack, or a GGUF. One constructor
     /// for the gateway, the adapters and the desktop, so a registered native pack is never parsed as a GGUF.
     pub fn open(path: &Path) -> Result<Self> {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
-        if ext.eq_ignore_ascii_case("strata") {
-            crate::strata::native_model(path)
-        } else if ext.eq_ignore_ascii_case("basalt") {
-            crate::basalt::native_pack::model_files(path)
-        } else {
-            Self::from_gguf(path)
+        match EngineId::for_native_pack(path) {
+            Some(EngineId::Strata) => crate::strata::native_model(path),
+            Some(EngineId::Basalt) => crate::basalt::native_pack::model_files(path),
+            _ => Self::from_gguf(path),
         }
     }
 

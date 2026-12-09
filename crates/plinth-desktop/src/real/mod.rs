@@ -16,6 +16,7 @@ mod guard;
 mod hfupd;
 mod hub;
 mod hubmap;
+mod native_hub;
 mod hw;
 mod migrate;
 mod library;

@@ -9,9 +9,9 @@
 //! <library>/downloads/        .part + .part.json, and quarantine/
 //! ```
 
-use std::fs;
+use std::{collections::{HashMap, HashSet}, fs};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Instant;
 
 use plinth_core::cas::{Cas, CopyPolicy, ImportOptions, Placement};
@@ -28,14 +28,78 @@ use crate::progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
 use crate::util::link_count;
 
 pub const MANIFEST_FILE: &str = "plinth.manifest.json";
+
+/// A Hub native set is committed as one directory, keyed by source commit and weights path.
+pub fn native_hub_commit(dir: &Path) -> Option<&str> {
+    let (revision, key) = dir.file_name()?.to_str()?.split_once('-')?;
+    (revision.len() == 40 && key.len() == 16 && revision.bytes().chain(key.bytes()).all(|b| b.is_ascii_hexdigit())).then_some(revision)
+}
+
+pub fn native_hub_manifest(dir: &Path) -> Option<Variant> {
+    let revision = native_hub_commit(dir)?;
+    let variant = Variant::load(&dir.join(MANIFEST_FILE)).ok()?;
+    let owner = dir.parent()?.parent()?.file_name()?.to_str()?;
+    let repo = dir.parent()?.file_name()?.to_str()?;
+    let mut weights = variant.files.iter().filter(|f| f.role == Role::Weights);
+    let file = weights.next()?;
+    let digest = plinth_core::hash::sha256_bytes(file.path.as_bytes());
+    let (source_repo, source_file) = variant.id.split_once('@')?;
+    if weights.next().is_some() || !source_repo.eq_ignore_ascii_case(&format!("{owner}/{repo}")) || source_file != format!("{revision}:{}", file.path) || !dir.file_name()?.to_str()?.ends_with(&digest[..16]) {
+        return None;
+    }
+    variant.files.iter().all(|f| fs::metadata(dir.join(&f.path)).is_ok_and(|m| m.is_file() && m.len() == f.size)).then_some(variant)
+}
 /// Sidecar next to the manifest for files that were referenced in place (not hardlinked).
 pub const IMPORT_SIDECAR: &str = "plinth.import.json";
 
 #[derive(Debug, Clone)]
 pub struct Library {
     root: PathBuf,
+    activity: Arc<Activity>,
+}
+
+#[derive(Debug, Default)]
+struct Activity {
     /// The store is single-writer (ADR 0001): every mutation in this process takes this lock.
-    store_lock: Arc<Mutex<()>>,
+    store: Mutex<()>,
+    downloads: Mutex<HashSet<String>>,
+    stages: Mutex<Vec<Weak<Stage>>>,
+}
+
+/// A private staging directory for the verified CAS links of one Hub model set.
+#[derive(Debug, Clone)]
+pub struct DownloadStage(Arc<Stage>);
+
+#[derive(Debug)]
+struct Stage {
+    dir: tempfile::TempDir,
+    links: Mutex<HashMap<PathBuf, (PathBuf, u64)>>,
+}
+
+impl DownloadStage {
+    pub fn path(&self) -> &Path {
+        self.0.dir.path()
+    }
+
+    pub(crate) fn materialize(&self, cas: &Cas, hash: &str, dest: &Path) -> Result<PathBuf> {
+        let blob = cas.blob_path(hash)?;
+        let size = fs::metadata(&blob).at(&blob)?.len();
+        // Register the pair before the hardlink becomes visible to the disk watchdog.
+        self.0.links.lock().unwrap().insert(dest.to_owned(), (blob, size));
+        Ok(cas.materialize(hash, dest, CopyPolicy::forbid())?.dest)
+    }
+}
+
+fn activity_for(root: &Path) -> Arc<Activity> {
+    type Locks = Mutex<HashMap<PathBuf, Weak<Activity>>>;
+    static LOCKS: OnceLock<Locks> = OnceLock::new();
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut locks = LOCKS.get_or_init(Locks::default).lock().unwrap_or_else(|p| p.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&canonical).and_then(Weak::upgrade) { return lock; }
+    let lock = Arc::new(Activity::default());
+    locks.insert(canonical, Arc::downgrade(&lock));
+    lock
 }
 
 /// One path segment of `<owner>/<repo>/<revision>`: no separators, no `..`, no drive prefix.
@@ -53,7 +117,9 @@ fn check_segment(what: &str, s: &str) -> Result<()> {
 impl Library {
     /// Open (and create the directory skeleton of) a library root.
     pub fn open(root: impl Into<PathBuf>) -> Result<Library> {
-        let lib = Library { root: root.into(), store_lock: Arc::new(Mutex::new(())) };
+        let root = root.into();
+        fs::create_dir_all(&root).at(&root)?;
+        let lib = Library { activity: activity_for(&root), root };
         // Creates store/sha256 and store/tmp.
         Cas::open(lib.store_dir())?;
         for d in [
@@ -90,13 +156,45 @@ impl Library {
     pub fn downloads_dir(&self) -> PathBuf {
         self.root.join("downloads")
     }
+
+    pub fn download_stage(&self) -> Result<DownloadStage> {
+        let downloads = self.downloads_dir();
+        let dir = tempfile::Builder::new().prefix("native-model-").tempdir_in(&downloads).at(&downloads)?;
+        let stage = Arc::new(Stage { dir, links: Mutex::default() });
+        let mut stages = self.activity.stages.lock().unwrap();
+        stages.retain(|s| s.strong_count() > 0);
+        stages.push(Arc::downgrade(&stage));
+        Ok(DownloadStage(stage))
+    }
+
+    /// Recognize a live stage's actual link to its CAS blob. Fresh transfers are
+    /// charged at their partial file and then at the blob, and reuse writes no body.
+    /// Count a replacement or an unrelated hardlink like any other file.
+    pub fn staged_cas_link_filter(root: &Path) -> impl Fn(&Path) -> bool + Clone + 'static {
+        let downloads = root.join("downloads");
+        let activity = activity_for(root);
+        move |path| {
+            if !path.starts_with(&downloads) { return false; }
+            let blob = activity.stages.lock().unwrap().iter().filter_map(Weak::upgrade)
+                .find_map(|stage| stage.links.lock().unwrap().get(path).cloned());
+            blob.is_some_and(|(blob, size)| {
+                if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size) { return false; }
+                let identity = crate::filelock::identity_of(&blob).ok();
+                identity.is_some() && crate::filelock::identity_of(path).ok() == identity
+            })
+        }
+    }
     pub fn quarantine_dir(&self) -> PathBuf {
         self.downloads_dir().join("quarantine")
     }
 
-    /// Hold this while mutating the store (import, gc). Clones of a `Library` share it.
+    /// Hold this while mutating the store (import, gc). The library's handles share it within the process.
     pub fn lock_store(&self) -> MutexGuard<'_, ()> {
-        self.store_lock.lock().unwrap_or_else(|p| p.into_inner())
+        self.activity.store.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn active_downloads(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.activity.downloads.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn open_cas(&self) -> Result<Cas> {

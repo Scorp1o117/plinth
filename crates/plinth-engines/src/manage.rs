@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use plinth_runtime::library::{folder_files, import_sidecar, FolderFile};
+use plinth_runtime::library::{folder_files, import_sidecar, native_hub_commit, native_hub_manifest, FolderFile};
 
 use crate::adapter::{EngineAdapter, NoProgress};
 use crate::error::Error;
@@ -181,7 +181,7 @@ fn join_id(folder: &str, path: &str) -> String {
 fn walk_folders(dir: &Path, id: &str, depth: u32, f: &mut impl FnMut(&str, &[FolderFile])) {
     let files = folder_files(dir);
     // A folder with a sidecar is one model folder, so the files the import listed under it belong to it as they are.
-    let model_folder = import_sidecar(dir).is_some();
+    let model_folder = import_sidecar(dir).is_some() || native_hub_commit(dir).is_some();
     f(id, &files);
     if model_folder || depth >= 8 {
         return;
@@ -201,6 +201,15 @@ fn walk_folders(dir: &Path, id: &str, depth: u32, f: &mut impl FnMut(&str, &[Fol
 /// them. A source the user moved or deleted is not a model any more and is not listed.
 fn collect(root: &Path, out: &mut Vec<LibraryModel>) {
     walk_folders(root, "", 0, &mut |id, files| {
+        let dir = root.join(id);
+        if native_hub_commit(&dir).is_some() {
+            if let Some(manifest) = native_hub_manifest(&dir) {
+                let f = manifest.files.iter().find(|f| f.role == plinth_core::manifest::Role::Weights).expect("validated manifest");
+                let name = Path::new(&f.path).file_stem().and_then(|s| s.to_str()).unwrap_or(&f.path);
+                out.push(model_row(join_id(id, &f.path), name.into(), manifest.files.iter().map(|f| f.size).sum(), 1));
+            }
+            return;
+        }
         // the files of this folder itself; a file of a subfolder is listed under that subfolder's own id
         let here: Vec<&FolderFile> = files.iter().filter(|f| !f.path.contains('/')).collect();
         for file in here.iter().copied() {
@@ -226,23 +235,15 @@ fn collect(root: &Path, out: &mut Vec<LibraryModel>) {
                 Some((_, _, base)) => base.to_string(),
                 None => name,
             };
-            out.push(LibraryModel {
-                id: join_id(id, &file.path),
-                api_name: name.clone(),
-                name,
-                size_bytes: size,
-                shards,
-                vision: false,
-                mmproj: None,
-                mmproj_source: crate::vision::VisionSource::None,
-                auto_load: Default::default(),
-                profiles: vec![],
-                default_profile: None,
-                settings_error: None,
-                loaded: false,
-            });
+            out.push(model_row(join_id(id, &file.path), name, size, shards));
         }
     });
+}
+
+fn model_row(id: String, name: String, size_bytes: u64, shards: u32) -> LibraryModel {
+    LibraryModel { id, api_name: name.clone(), name, size_bytes, shards, vision: false, mmproj: None,
+        mmproj_source: crate::vision::VisionSource::None, auto_load: Default::default(), profiles: vec![],
+        default_profile: None, settings_error: None, loaded: false }
 }
 
 /// Fills the saved settings and the vision decision of every listed model.
@@ -380,6 +381,16 @@ pub fn model_id_of_file(lib: &Library, file: &Path) -> Option<String> {
 pub fn resolve_model(lib: &Library, id: &str) -> Result<PathBuf, ManageError> {
     check_id(id)?;
     let root = lib.root().join("models");
+    let rev = id.split('/').take(3).fold(root.clone(), |p, s| p.join(s));
+    if native_hub_commit(&rev).is_some() {
+        if let Some(rel) = id.splitn(4, '/').nth(3) {
+            if native_hub_manifest(&rev).is_some_and(|m| m.files.iter().any(|f| f.role == plinth_core::manifest::Role::Weights && f.path == rel)) {
+                let path = rev.join(rel);
+                if path.canonicalize().is_ok_and(|p| root.canonicalize().is_ok_and(|r| p.starts_with(&r))) { return Ok(path); }
+            }
+        }
+        return Err(ManageError::new(404, Code::ModelNotFound, format!("no model {id:?} in the library")).with("id", id));
+    }
     let (folder, rel) = model_folder(lib, id);
     let path = folder.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
     // A file that is really in the folder, as it stands; a link must not carry the models folder anywhere else.
@@ -600,6 +611,9 @@ impl Management for HostManager {
             let mut launch = crate::modelmeta::resolve_launch(&me.library, &req.model, req.profile.as_deref(), false)?;
             if let Some(e) = req.engine.as_deref() {
                 launch.engine = e.parse().map_err(|e: String| ManageError::new(400, Code::InvalidEngine, e))?;
+            }
+            if let Some(id) = EngineId::for_native_pack(&launch.model_path).filter(|id| *id != launch.engine) {
+                return Err(ManageError::new(400, Code::InvalidEngine, format!("This native pack requires {}.", id.label())));
             }
             if let Some(p) = req.preset.as_deref() {
                 launch.preset = p.parse().map_err(|e: String| ManageError::new(400, Code::InvalidPreset, e))?;

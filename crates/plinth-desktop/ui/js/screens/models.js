@@ -1,7 +1,7 @@
 // Models: find any Hugging Face model, see in plain words whether this PC can run it, pick a file, import your own.
 import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, closeDlg, errorBlock, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, authorLabel, quantLabel } from '../util.js';
 import { flip } from '../motion.js';
-import { S, setCurrent, live, refresh } from '../store.js';
+import { S, librarySelection, setCurrent, live, refresh } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, modelSettingsBlock } from '../hub.js';
 import { packInLibrary, packLine, publishedPack } from '../nativepack.js';
 import { currentPlan } from './prepare.js';
@@ -56,23 +56,23 @@ function ownVision(repo) {
 }
 
 function cardHtml(c) {
-  const v = c.verdict, f = c.files[c.recommended];
+  const v = c.verdict, f = c.files.find((x) => x.name === c.selected_file) || c.files[c.recommended];
   const cur = S.current?.repo === c.repo;
   const eng = v.engine || c.engines[0];
   return `<article class="mcard${cur ? ' sel' : ''}" data-repo="${esc(c.repo)}">
     ${c._role ? `<p class="t-eyebrow">${esc(t('starter.role.' + c._role))}</p>` : ''}
-    <header><div class="grow"><h3 class="t-card">${esc(c.name)}</h3><p class="t-meta">${esc(authorLabel(c))} · ${c.params_b}B ${hint('params', '?')} · ${esc(t('task.' + c.task))}${c.moe ? t('models.mixture_of_experts') : ''}</p></div>${verdictBadge(v)}</header>
-    <p class="t-meta">${esc(msgText(c.summary))}</p>
+    <header><div class="grow"><h3 class="t-card">${esc(c.name)}</h3><p class="t-meta">${esc(authorLabel(c))}${c.params_b > 0 ? ` · ${c.params_b}B ${hint('params', '?')}` : ''}${f.native_engine ? '' : ` · ${esc(t('task.' + c.task))}${c.moe ? t('models.mixture_of_experts') : ''}`}</p></div>${verdictBadge(v)}</header>
+    <p class="t-meta">${f.native_engine ? esc(msgText(v.reason)) : esc(msgText(c.summary))}</p>
     <div class="chips">
       ${eng ? `<span class="badge ${ENGINE_KIND[eng] || 'mist'}">${esc(ENGINE_NAME[eng] || eng)}</span>` : ''}
       <span class="chip line">${c.verified ? `${ico('verify', true)}${t('common.verified')}` : `${ico('flask', true)}${t('common.not_verified')}`}</span>
-      ${v.level !== 'unsupported' ? `<span class="chip">${ico('gpu', true)}${t('models.vram_gb', { vram_gb: gb(v.vram_gb) })}${v.estimate ? t('common.estimate') : ''}</span><span class="chip">${ico('disk', true)}${t('models.disk', { size_gb: fmtGb(f.size_gb) })}</span>` : ''}
+      ${v.level !== 'unsupported' ? `${f.native_engine ? '' : `<span class="chip">${ico('gpu', true)}${t('models.vram_gb', { vram_gb: gb(v.vram_gb) })}${v.estimate ? t('common.estimate') : ''}</span>`}<span class="chip">${ico('disk', true)}${t('models.disk', { size_gb: fmtGb(f.size_gb) })}</span>` : ''}
       <span class="chip">${ico('download', true)}${fmtNum(c.downloads)}</span>
       ${ownVision(c.repo)}
     </div>
-    ${packHtml(c)}
+    ${f.native_engine ? '' : packHtml(c)}
     <div class="acts-row">
-      <span class="t-meta">${th('models.recommended_file', { quant: quantLabel(f.quant) })}${c.files.length > 1 ? t('models.other', { files: c.files.length }) : ''}</span>
+      <span class="t-meta">${c.selected_file ? esc(f.name) : th('models.recommended_file', { quant: quantLabel(f.quant) })}${c.files.length > 1 ? t('models.other', { files: c.files.length }) : ''}</span>
       <span class="chips"><button class="btn btn-outline sm" data-action="model-detail" data-repo="${esc(c.repo)}">${ico('info', true)}${t('models.details_and_files')}</button>
       <button class="btn btn-primary sm" data-action="model-use" data-repo="${esc(c.repo)}" ${v.level === 'unsupported' ? 'aria-disabled="true"' : ''}>${ico(cur ? 'check' : 'start', true)}${cur ? t('models.selected') : t('models.use_this')}</button></span>
     </div>
@@ -235,8 +235,8 @@ export function update(what) {
 
 /* ---------- detail dialog ---------- */
 /** The per-model settings (auto-load, vision) of a file that is in the library. */
-function ownSettings(repo, file) {
-  const id = idOf(repo, file);
+function ownSettings(repo, file, revision) {
+  const id = idOf(repo, file, revision);
   if (!id || !rowOf(id)) return '';
   return `<div class="own-set"><h3 class="t-card">${t('models.this_file_on_this_pc')}</h3>${modelSettingsBlock(id)}</div>`;
 }
@@ -255,13 +255,13 @@ function detailHtml() {
     ${M.sel === c.files[c.recommended].name ? packHtml(c) : ''}
     ${mtpHtml(c, f)}
     <dl class="stat-grid">
-      <div class="stat"><span class="t-meta">${t('models.estimated_vram')}${v.estimate ? t('common.estimate') : ''}</span><b>${gb(v.vram_gb)} GB</b></div>
-      <div class="stat"><span class="t-meta">${t('models.estimated_memory')}</span><b>${gb(v.ram_gb)} GB</b></div>
+      ${f.native_engine ? '' : `<div class="stat"><span class="t-meta">${t('models.estimated_vram')}${v.estimate ? t('common.estimate') : ''}</span><b>${gb(v.vram_gb)} GB</b></div>
+      <div class="stat"><span class="t-meta">${t('models.estimated_memory')}</span><b>${gb(v.ram_gb)} GB</b></div>`}
       <div class="stat"><span class="t-meta">${t('models.disk_usage')}</span><b>${fmtGb(f.size_gb)}</b></div>
-      <div class="stat"><span class="t-meta">${t('models.engine_context')} ${hint('context', '?')}</span><b>${esc(ENGINE_NAME[v.engine] || t('common.none'))} · ${v.ctx}</b></div>
+      <div class="stat"><span class="t-meta">${f.native_engine ? t('common.engine') : `${t('models.engine_context')} ${hint('context', '?')}`}</span><b>${esc(ENGINE_NAME[v.engine] || t('common.none'))}${f.native_engine ? '' : ` · ${v.ctx}`}</b></div>
     </dl>
     ${v.engine_note ? `<p class="t-meta">${v.verified ? ico('verify', true) : ico('flask', true)} ${esc(msgText(v.engine_note))} · ${v.verified ? t('common.verified') : t('models.not_verified_estimated_from_the')}</p>` : ''}
-    ${ownSettings(c.repo, f.name)}
+    ${ownSettings(c.repo, f.name, f.revision)}
     <details class="how"><summary class="t-meta">${t('models.how_was_this_decided')}</summary>${p ? `<ul class="items"><li>${ico('globe', true)}<span class="grow">${th('models.source_took_ms', { endpoint: p.endpoint === 'local' ? t('lib.local_endpoint') : p.endpoint, took_ms: raw(p.took_ms) })}</span></li><li>${ico('verify', true)}<span class="grow">${th('models.read_mb_of_file_header', { header_bytes_read: raw((p.header_bytes_read / 1048576).toFixed(0)), weights_downloaded_bytes: raw(p.weights_downloaded_bytes) })}</span></li><li>${ico('cpu', true)}<span class="grow">${th('models.architecture_layers_kv_heads_trained', { arch: p.arch, layers: raw(p.layers), kv_heads: raw(p.kv_heads), ctx_train: raw(p.ctx_train) })}${p.experts ? t('models.of_experts', { experts: p.experts[0], experts2: p.experts[1] }) : ''}</span></li><li>${ico('info', true)}<span class="grow">${th('models.engine_support_list', { support_source: p.support_source })}${p.supported ? '' : t('models.without_this_structure')}</span></li></ul>` : t('models.reading_file_header')}</details>
     <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-model">${t('models.not_now')}</button><button class="btn btn-primary" data-action="model-pick" ${unsupported ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('models.choose_this_and_prepare')}</button></div>
   </div>`;
@@ -272,14 +272,21 @@ const closeModelDlg = () => { const d = $('#dlg-model'); if (d.open) closeDlg(d)
 async function useModel(repo, file, then = 'prepare', engine = null) {
   const quant = file ? S.cards.get(repo)?.files.find((x) => x.name === file)?.quant : null;
   const c = await live(repo);
-  const f = c.files.find((x) => x.name === file) || (quant && c.files.find((x) => x.quant === quant)) || c.files[c.recommended];
+  const chosen = file || c.selected_file;
+  const exact = c.files.find((x) => x.name === chosen);
+  if (!exact && /\.(basalt|strata)$/i.test(chosen || '')) return false;
+  const f = exact || (quant && c.files.find((x) => x.quant === quant)) || c.files[c.recommended];
   if (f.verdict.level === 'unsupported') return false;
   // An engine already chosen for this exact file is remembered and wins; otherwise the card's recommended default (the shared order:
   // the card class and the model family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp
   // is last). `verdict.engine` only names the engine the numbers came from. `engine` is what a caller that starts a named path asks
   // for (the native pack's entry asks for Basalt).
-  const remembered = S.current && S.current.repo === repo && S.current.file === f.name ? S.current.engine : null;
-  await setCurrent({ repo, file: f.name, engine: engine || remembered || c.engine_default || f.verdict.engine || c.engines[0] || 'llama_cpp' });
+  const revision = f.revision;
+  const remembered = S.current?.repo === repo && S.current.file === f.name && S.current.revision === revision ? S.current.engine : null;
+  // The specialist prepare routes require local GGUF files before conversion.
+  const firstDownload = revision && !f.native_engine && !librarySelection({ repo, file: f.name, revision });
+  const selectedEngine = f.native_engine || engine || (firstDownload ? 'llama_cpp' : remembered || c.engine_default || f.verdict.engine || c.engines[0]) || 'llama_cpp';
+  await setCurrent({ repo, file: f.name, engine: selectedEngine, ...(revision ? { revision } : {}) });
   toast(t('models.selected_2', { name: c.name, quant: quantLabel(f.quant) }), 'success');
   if (then) go(then);
   return true;
@@ -293,9 +300,9 @@ export const actions = {
   'models-tab'(b) { M.tab = b.dataset.tab; M.query = ''; load(); },
   'models-tier'(b) { M.tier = +b.dataset.v; load(); },
   'model-detail'(b) {
-    M.detail = b.dataset.repo; const c = S.cards.get(M.detail); M.sel = (S.current?.repo === M.detail ? S.current.file : null) || c.files[c.recommended].name; M.probe = null;
+    M.detail = b.dataset.repo; const c = S.cards.get(M.detail); M.sel = c.selected_file || (S.current?.repo === M.detail ? S.current.file : null) || c.files[c.recommended].name; M.probe = null;
     drawDetail(); openDlg($('#dlg-model'));
-    api.probe(M.detail).then((p) => { if (M.detail === b.dataset.repo) { M.probe = p; const d = $('#dlg-model details'); const open = d?.open; drawDetail(); if (open) $('#dlg-model details').open = true; } }).catch(() => {});
+    api.probe(M.detail, c.revision).then((p) => { if (M.detail === b.dataset.repo && S.cards.get(M.detail) === c) { M.probe = p; const d = $('#dlg-model details'); const open = d?.open; drawDetail(); if (open) $('#dlg-model details').open = true; } }).catch(() => {});
   },
   // The entry of the native pack: choose the pack that is already in the library, or take this model to the prepare screen with
   // Basalt chosen, whose offer block holds the pack's size, its relation to this GGUF and the button that starts the download
