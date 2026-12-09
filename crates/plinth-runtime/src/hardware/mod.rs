@@ -28,6 +28,7 @@
 //! The slow sources (PowerShell and two `nvidia-smi` calls) run in parallel threads and each is
 //! killed after a deadline, so the whole probe stays under about two seconds.
 
+pub mod linux;
 pub mod parse;
 pub mod summary;
 #[cfg(windows)]
@@ -77,6 +78,9 @@ pub enum GpuSource {
     NvidiaSmi,
     /// Display class registry key: name, driver and 64-bit VRAM size, no live data.
     Registry,
+    /// Linux sysfs (`/sys/class/drm/card*`): PCI vendor/device ids and VRAM size where the
+    /// driver exposes it; free VRAM only when `rocm-smi` answered.
+    Sysfs,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -215,7 +219,7 @@ impl HardwareProfile {
         notes.push(note(
             "gpus.registry",
             if added > 0 { NoteLevel::Degraded } else { NoteLevel::Ok },
-            &format!("display device driver keys added {added} present adapter(s) (name, driver, 64-bit VRAM size; no free VRAM)"),
+            &format!("display adapters added {added} present adapter(s) (name, driver/VRAM size; free VRAM only where a tool reports it)"),
         ));
 
         let cuda_driver_version = match &raw.smi_header {
@@ -544,7 +548,14 @@ fn native_os() -> Option<OsInfo> {
 pub fn native_adapters() -> Vec<GpuInfo> {
     win::display_adapters()
 }
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn native_adapters() -> Vec<GpuInfo> {
+    // Linux: sysfs DRM cards (AMD/Intel, and NVIDIA when nvidia-smi is missing), with rocm-smi's
+    // free-VRAM figures when the tool runs. A probe that cannot run simply contributes nothing.
+    let free = linux::rocm_smi_free_mib();
+    linux::sysfs_gpus(std::path::Path::new("/sys"), &free)
+}
+#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 pub fn native_adapters() -> Vec<GpuInfo> {
     Vec::new()
 }
