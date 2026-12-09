@@ -1,5 +1,6 @@
 // Parameters: launch options for the current model and engine, in plain words, with the command line shown.
 import { $, esc, ico, toast, bad, go, tabBar, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
+import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { S, cardOf, fileOf, setCurrent, notify } from '../store.js';
 import { H, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, idOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
 import { api } from '../api.js';
@@ -29,9 +30,13 @@ async function ensure() {
   if (T.repo !== `${cur.repo}|${cur.file}`) {
     T.repo = `${cur.repo}|${cur.file}`;
     const f = fileOf(c, cur.file);
-    T.vals = { ...defaults(c, f), ...(S.settings?.presets?.[cur.repo]?.[cur.file] || {}) };
-    T.saved = JSON.stringify(T.vals);
     T.probe = await api.probe(cur.repo).catch(() => null);
+    T.vals = { ...defaults(c, f), ...(S.settings?.presets?.[cur.repo]?.[cur.file] || {}) };
+    // A saved or recommended context this model cannot take (a preset from a longer model, a file that changed) opens at
+    // the limit this model does take, so what the field shows is what the start command uses.
+    const ctx = ctxClamp(T.vals.ctx, ctxMax(T.probe, T.vals.ctx));
+    if (ctx != null) T.vals.ctx = ctx;
+    T.saved = JSON.stringify(T.vals);
   }
   return true;
 }
@@ -135,9 +140,26 @@ function profileFromOptions(name) {
 
 function loadMeta() { ensureModels(); ensureMeta(curId()); }
 
-function param(id, label, why, control, term) {
-  return `<div class="param" data-k="${id}"><div class="lbl"><label for="p-${id}">${label}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why">${why}</p></div>`;
+function param(id, label, why, control, term, forId) {
+  return `<div class="param" data-k="${id}"><div class="lbl"><label for="${forId || `p-${id}`}">${label}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why">${why}</p></div>`;
 }
+
+// The context length is the one value with two controls (issue #53): the field you type an exact number into, above the
+// slider that drags it. Both carry v.ctx and the same min, max and step, so neither can show a number the other cannot;
+// js/ctxlen.js decides what a typed number may be. The field commits when it is left, the slider on every move.
+function ctxControl(v, maxCtx, d) {
+  return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('tuning.tokens')}</span></div><input id="p-ctx" type="range" min="${CTX_MIN}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('tuning.context_length')}" ${d}></div>`;
+}
+
+/** Both context controls carry the same number: the field above the slider and the slider itself. */
+function setCtx(n) {
+  const field = $('#ctx-num'), range = $('#p-ctx');
+  if (field) field.value = String(n);
+  if (range) range.value = String(n);
+}
+
+/** The ceiling of the field and the slider for this model, with the number it already holds as the fallback probe fails. */
+const ctxCeiling = () => ctxMax(T.probe, T.vals?.ctx);
 
 export async function render() {
   const ok = await ensure();
@@ -147,15 +169,18 @@ export async function render() {
   }
   loadMeta();
   const cur = S.current, c = cardOf(cur.repo), f = fileOf(c, cur.file), v = T.vals, p = T.probe, L = p?.layers || 48;
+  // The slider reaches the model's whole trained length: a 131072- or 262144-token model is a selling point, and the old
+  // 65536 cap hid it (audit row 40). Memory is the limit Plinth warns about, not a policy number. The typed field obeys
+  // the same ceiling, so the number is brought inside it before anything is drawn or estimated.
+  const maxCtx = ctxCeiling();
+  const ctx = ctxClamp(v.ctx, maxCtx);
+  if (ctx != null) v.ctx = ctx;
   const e = estimate(c, f), lock = locked(), d = lock ? 'disabled' : '';
   // What a projector (vision), a draft model and MTP blocks add, from the engine's own resource check.
   // The verdict card asks with exactly what will start: the context and the engine tuning of these controls (an empty value is
   // Plinth's default and adds nothing), so a q8_0 cache is not estimated as f16.
   const rep = fitNow(curId(), { engine: cur.engine, context: v.ctx, tuning: tuningOf(v) }), exr = extraRows(rep), fv = fitText(rep), exGb = exr.reduce((a, r) => a + Number(r[2]), 0);
   e.used += exGb;
-  // The slider reaches the model's whole trained length: a 131072- or 262144-token model is a selling point, and the old
-  // 65536 cap hid it (audit row 40). Memory is the limit Plinth warns about, not a policy number.
-  const maxCtx = Math.max(2048, p?.ctx_train || 32768);
   const has = (k) => !!(TUNING_OF[cur.engine] || {})[k];
   const off = (k) => (has(k) ? '' : ' disabled');
   const whyOr = (k, why) => (has(k) ? why : th('tuning.engine_works_this_out_itself', { engine: ENGINE_NAME[cur.engine] || cur.engine }));
@@ -184,7 +209,7 @@ export async function render() {
       <header><h2 class="t-card" id="h-par">${t('common.run_options')}</h2><button class="btn btn-ghost sm" data-action="tune-reset" ${d}>${ico('reset', true)}${t('tuning.restore_recommended')}</button></header>
       ${profileBar()}
       <div class="param-grid">
-        ${param('ctx', th('tuning.context_length', { ctx: raw(v.ctx) }), t('tuning.how_long_a_conversation_it'), `<input id="p-ctx" type="range" min="2048" max="${maxCtx}" step="1024" value="${v.ctx}" data-p="ctx" ${d}>`, 'context')}
+        ${param('ctx', t('tuning.context_length'), t('tuning.how_long_a_conversation_it'), ctxControl(v, maxCtx, d), 'context', 'ctx-num')}
         ${c.moe ? param('cpu_moe', t('tuning.expert_weights_in_memory'), t('tuning.puts_the_large_weights_of'), `<label class="switch"><input id="p-cpu_moe" type="checkbox" data-p="cpu_moe" ${v.cpu_moe ? 'checked' : ''} ${d}><span class="track"></span><span>${v.cpu_moe ? t('tuning.on') : t('tuning.off')}</span></label>`, 'moe')
           : param('ngl', th('tuning.layers_on_the_gpu', { L: raw(Math.min(v.ngl, L)), L2: raw(L) }), t('tuning.more_is_faster_if_vram'), `<input id="p-ngl" type="range" min="0" max="${L}" step="1" value="${Math.min(v.ngl, L)}" data-p="ngl" ${d}>`, 'offload')}
         ${param('kv', t('tuning.chat_cache_precision'), whyOr('kv', t('tuning.f16_is_the_most_accurate')), `<select class="input" id="p-kv" data-p="kv" ${d}${off('kv')}><option value=""${v.kv === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option>${['f16', 'q8_0', 'q4_0'].map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv')}
@@ -293,15 +318,44 @@ export function onInput(e) {
   if (e.target.id === 'prof-preset' && el().contains(e.target)) { P.preset = e.target.value; return; }
   const k = e.target.dataset?.p; if (!k || !T.vals || !e.target.closest('[data-view=tuning]')) return;
   const box = e.target;
-  if (box.type === 'checkbox') T.vals[k] = box.checked;
+  // The typed context reaches the slider at once, but the page is not redrawn while the field has focus: a rebuild would
+  // clamp "2" on the way to "262144". A number both controls can show is applied here; anything else waits for the
+  // commit on change (onChange below).
+  if (box.id === 'ctx-num') {
+    const n = ctxClamp(box.value, ctxCeiling());
+    if (n == null || String(n) !== box.value.trim()) return;
+    T.vals.ctx = n; setCtx(n);
+    return;
+  }
+  if (k === 'ctx') {
+    const n = ctxClamp(box.value, ctxCeiling());
+    if (n == null) return;
+    T.vals.ctx = n; setCtx(n);
+  } else if (box.type === 'checkbox') T.vals[k] = box.checked;
   // an empty tuning control is "Plinth's default", so it must stay empty and never become 0; a batch is a number when set
   else if (box.value === '') T.vals[k] = '';
   else if (box.type === 'range' || box.type === 'number' || k === 'batch') T.vals[k] = +box.value;
   else T.vals[k] = box.value;
-  if (k === 'ctx') $('#v-ctx').textContent = box.value;
   if (k === 'ngl') $('#v-ngl').textContent = box.value;
   if (box.type === 'checkbox') box.parentElement.lastElementChild.textContent = box.checked ? t('tuning.on') : t('tuning.off');
-  // cheap partial refresh: estimate, command, dirty flag
+  refresh();
+}
+
+// The typed context is committed when it is left (Enter or blur), the same moment the tuning number fields commit: the
+// number is clamped to the model's limit, both controls are set to it, and the estimate and the launch command follow.
+// Garbage and emptiness leave the number as it was, so the field always ends on a value the start command would use.
+export function onChange(e) {
+  const box = e.target;
+  if (!box || box.id !== 'ctx-num' || !T.vals || !el().contains(box)) return;
+  const next = ctxCommit(box.value, ctxCeiling(), T.vals.ctx);
+  T.vals.ctx = next;
+  setCtx(next);
+  refresh();
+}
+
+// cheap partial refresh: estimate, command, dirty flag. The scroll position and the focused control are kept, so a number
+// can be dragged or typed past a redraw. 120 ms is the shortest pause that does not redraw between two keystrokes.
+function refresh() {
   clearTimeout(onInput.t); onInput.t = setTimeout(() => { const y = $('#main').scrollTop, id = document.activeElement?.id; render().then(() => { $('#main').scrollTop = y; if (id) $('#' + id)?.focus(); }); }, 120);
 }
 
