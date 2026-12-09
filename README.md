@@ -13,9 +13,9 @@
 
 [![Latest release](https://img.shields.io/github/v/release/Scorp1o117/plinth?label=release&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases/latest) [![Total downloads](https://img.shields.io/github/downloads/Scorp1o117/plinth/total?label=downloads&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases) [![License](https://img.shields.io/github/license/Scorp1o117/plinth?label=license&color=1C1D1E)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-1C1D1E)](#requirements-and-limits) [![Website](https://img.shields.io/badge/website-plinth.sc117.org-1C1D1E)](https://plinth.sc117.org/)
 
-### [Download v0.1.2 for Windows x64](https://github.com/Scorp1o117/plinth/releases/download/v0.1.2/Plinth_0.1.2_x64-setup.exe)
+### [Download v0.1.5 for Windows x64](https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_x64-setup.exe)
 
-16.7 MB (16,727,658 bytes) · [release page](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.2) · <sub>SHA-256 <code>1192c540e381c540b0fecebdbf6e7b8a7ac2cda7a8402f961926850e494212b0</code></sub>
+Windows x64 installer · [release page](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.5) · [Linux packages](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.5) · <sub>SHA-256 in the release</sub>
 
 [Website](https://plinth.sc117.org/) · [Releases](https://github.com/Scorp1o117/plinth/releases) · [Report an issue](https://github.com/Scorp1o117/plinth/issues/new/choose)
 
@@ -69,13 +69,13 @@ Also: optional LAN sharing with its own access key (off by default), zero teleme
 
 ## Quick start
 
-1. **Install.** Download [Plinth_0.1.2_x64-setup.exe](https://github.com/Scorp1o117/plinth/releases/download/v0.1.2/Plinth_0.1.2_x64-setup.exe) and run it. It installs for the current user in `%LOCALAPPDATA%\Plinth`, so there is no administrator prompt. The installer has no Windows code signature yet, so SmartScreen will warn: compare the SHA-256 above, then choose **More info → Run anyway**.
+1. **Install.** Download [Plinth_0.1.5_x64-setup.exe](https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_x64-setup.exe) and run it. It installs for the current user in `%LOCALAPPDATA%\Plinth`, so there is no administrator prompt. The installer has no Windows code signature yet, so SmartScreen will warn: compare the SHA-256 in the release, then choose **More info → Run anyway**.
 2. **Pick a model.** Open **Models** and search Hugging Face, or point Plinth at a folder you already have. Plinth reads the headers and tells you whether it fits before anything is downloaded; the first-run wizard offers a model for this PC's class if you would rather be led through it.
 3. **Start it and connect.** Press start in **Studio**. Plinth downloads the engine build for this card, verifies it, starts it and serves the fixed address. Copy that address into any app, or use the snippets below.
 
 ### On Linux (x86_64)
 
-Linux packages are built by CI and attached to a workflow run as artifacts, not published as a release yet. The **deb** is for Debian/Ubuntu and derivatives:
+Linux packages are published with the release: the **deb** is for Debian/Ubuntu and derivatives:
 
 ```bash
 sudo apt install ./Plinth_<version>_amd64.deb   # pulls in the runtime dependencies, WebKitGTK among them
@@ -87,7 +87,7 @@ The **AppImage** runs on most distributions without installing anything:
 chmod +x Plinth_<version>_amd64.AppImage && ./Plinth_<version>_amd64.AppImage
 ```
 
-Both need the WebKitGTK 4.1 runtime (`libwebkit2gtk-4.1-0`, with GTK 3 and libsoup 3): the deb declares it and `apt` installs it; an AppImage bundles most of what it needs but may still not start on a distribution whose system libraries are much older or newer. The Linux build is new and not yet exercised on real hardware: engines for Linux are still being wired up, so model inference on Linux is not a promise. On Windows the installer remains the supported path.
+Both need the WebKitGTK 4.1 runtime (`libwebkit2gtk-4.1-0`, with GTK 3 and libsoup 3): the deb declares it and `apt` installs it; an AppImage bundles most of what it needs but may still not start on a distribution whose system libraries are much older or newer. The engine catalogs carry Linux packages (llama.cpp, Strata, PolyStrata and Basalt CUDA builds), and GPU detection reads `/sys/class/drm`. The Linux build is new and not yet exercised on real hardware the way the Windows build is, so treat engine start on Linux as best-effort, and update a Linux install by downloading the new package. On Windows the installer remains the supported path.
 
 ### Connect your apps
 
