@@ -73,6 +73,8 @@ pub enum GgufKind {
     Lora,
     /// Multi-token-prediction / speculative draft head (MTP/mtp-*.gguf): speeds up a model, does not run alone.
     Draft,
+    /// A per-layer embedding table beside native Strata packs.
+    Ple,
 }
 
 /// A GGUF model as the user would choose it: one file, or all shards of a split.
@@ -121,7 +123,7 @@ pub struct RepoLayout {
     /// `.bin`/`.pt`/`.pth` pickled weights (cannot be read without code execution).
     pub pickle_weights: Vec<RepoFile>,
     pub onnx: Vec<RepoFile>,
-    /// Strata native packs (`*.strata`).
+    /// Native pack candidates (`*.strata` and `*.basalt`).
     pub native_packs: Vec<RepoFile>,
     pub configs: ConfigFiles,
     /// `model_index.json` present (diffusers pipeline).
@@ -217,13 +219,14 @@ pub fn layout(files: &[RepoFile]) -> RepoLayout {
     // GGUF groups
     let mut groups: BTreeMap<String, (Vec<(u32, RepoFile)>, u32, GgufKind, Option<String>)> = BTreeMap::new();
     let mut st_shards: Vec<RepoFile> = Vec::new();
+    let has_strata = files.iter().any(|f| f.name().to_ascii_lowercase().ends_with(".strata"));
     for f in files {
         let lname = f.name().to_ascii_lowercase();
         if lname.ends_with(".gguf") {
             let (prefix, idx, total) = split_parts(f.name()).unwrap_or_else(|| (f.name().trim_end_matches(".gguf").trim_end_matches(".GGUF").to_string(), 1, 1));
             let dir = f.dir();
             let id = if dir.is_empty() { prefix.clone() } else { format!("{dir}/{prefix}") };
-            let kind = classify_gguf(&f.path);
+            let kind = if has_strata && lname.contains("-ple-") { GgufKind::Ple } else { classify_gguf(&f.path) };
             let quant = quant_label(&prefix).or_else(|| quant_label(dir.rsplit('/').next().unwrap_or("")));
             let e = groups.entry(id).or_insert_with(|| (vec![], total, kind, quant));
             e.0.push((idx, f.clone()));
@@ -236,7 +239,7 @@ pub fn layout(files: &[RepoFile]) -> RepoLayout {
             }
         } else if lname.ends_with(".onnx") {
             l.onnx.push(f.clone());
-        } else if lname.ends_with(".strata") {
+        } else if lname.ends_with(".strata") || lname.ends_with(".basalt") {
             l.native_packs.push(f.clone());
         }
         let c = &mut l.configs;

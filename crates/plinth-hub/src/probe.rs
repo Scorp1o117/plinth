@@ -101,7 +101,7 @@ pub enum RepoKind {
     /// Only pickled `.bin` weights.
     PickleOnly,
     Diffusers,
-    /// Strata native packs without GGUF files.
+    /// Native packs without standalone GGUF weights.
     NativePacks,
     NoWeights,
 }
@@ -296,6 +296,9 @@ pub struct ProbeReport {
     pub mmproj: Vec<GgufGroup>,
     pub other_gguf: Vec<GgufGroup>,
     pub native_packs: Vec<NativePack>,
+    /// Full tree for native formats whose adapters require exact companion paths.
+    #[serde(skip)]
+    pub repo_files: Vec<RepoFile>,
     pub safetensors: Option<SafetensorsReport>,
     pub config_files: repo::ConfigFiles,
     pub header: Option<HeaderRead>,
@@ -479,7 +482,26 @@ fn variant_score(plan: &Plan, bpw: f64) -> Option<(u8, i64)> {
 pub async fn probe(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOptions) -> Result<ProbeReport> {
     let u0 = client.usage();
     let (files_res, info_res) = tokio::join!(client.list_files(repo_id, rev), client.model_info(repo_id, rev));
-    let (files, endpoint) = files_res?;
+    probe_files(client, repo_id, rev, opts, u0, files_res?, info_res).await
+}
+
+/// Resolve the reference before listing files or reading headers, so the report's file identity
+/// and the revision used to download it cannot disagree if a branch moves during discovery.
+pub async fn probe_pinned(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOptions) -> Result<ProbeReport> {
+    let u0 = client.usage();
+    let info = client.model_info(repo_id, rev).await;
+    // A mirror without model info can still supply existing GGUF listings. Native selection
+    // requires a commit, so its eligibility check refuses symbolic refs in that case.
+    let resolved = if is_commit(rev) { rev } else { info.as_ref().ok().and_then(|v| v["sha"].as_str()).filter(|s| is_commit(s)).unwrap_or(rev) }.to_string();
+    let files = client.list_files(repo_id, &resolved).await?;
+    probe_files(client, repo_id, &resolved, opts, u0, files, info).await
+}
+
+pub fn is_commit(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn probe_files(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOptions, u0: Usage, (files, endpoint): (Vec<RepoFile>, String), info_res: Result<Value>) -> Result<ProbeReport> {
     let mut notes: Vec<String> = Vec::new();
     let (resolved_sha, info) = match info_res {
         Ok(v) => repo_info(&v),
@@ -513,7 +535,7 @@ pub async fn probe(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOpti
         recommendation: None,
         compat: vec![],
         mmproj: layout.mmproj().cloned().collect(),
-        other_gguf: layout.gguf.iter().filter(|g| matches!(g.kind, GgufKind::Imatrix | GgufKind::Lora | GgufKind::Draft)).cloned().collect(),
+        other_gguf: layout.gguf.iter().filter(|g| matches!(g.kind, GgufKind::Imatrix | GgufKind::Lora | GgufKind::Draft | GgufKind::Ple)).cloned().collect(),
         native_packs: layout
             .native_packs
             .iter()
@@ -522,6 +544,7 @@ pub async fn probe(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOpti
                 file: f.clone(),
             })
             .collect(),
+        repo_files: files,
         safetensors: None,
         config_files: layout.configs.clone(),
         header: None,
@@ -536,14 +559,13 @@ pub async fn probe(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOpti
 
     if !models.is_empty() {
         report.kind = RepoKind::Gguf;
-        probe_gguf(client, repo_id, rev, opts, &layout, &models, &mut report).await?;
-        // A Strata native-pack repository also carries a small companion GGUF; the packs are what matters.
-        if report.model.is_none() && !layout.native_packs.is_empty() {
-            report.kind = RepoKind::NativePacks;
-            report.notes.push("Strata native packs: only the Strata engine reads them, and only the verified Qwen4-35B-A3B pack.".into());
-            let verified_sha = layout.native_packs.iter().filter_map(|f| f.sha256.as_deref()).find(|s| compat::verified().lookup(EngineId::Strata, s).is_some());
-            report.compat = vec![compat::judge_qwen_engines(EngineId::Strata, "qwen4exp", verified_sha, hw)];
+        if let Err(e) = probe_gguf(client, repo_id, rev, opts, &layout, &models, &mut report).await {
+            if layout.native_packs.is_empty() { return Err(e); }
+            report.notes.push(format!("GGUF inspection failed: {e}"));
         }
+        if report.model.is_none() && !layout.native_packs.is_empty() { report.kind = RepoKind::NativePacks; }
+    } else if !layout.native_packs.is_empty() {
+        report.kind = RepoKind::NativePacks;
     } else if layout.safetensors.is_some() {
         report.kind = RepoKind::Safetensors;
         probe_safetensors(client, repo_id, rev, opts, &layout, &mut report).await?;
@@ -553,13 +575,15 @@ pub async fn probe(client: &HfClient, repo_id: &str, rev: &str, opts: &ProbeOpti
     } else if !layout.pickle_weights.is_empty() {
         report.kind = RepoKind::PickleOnly;
         report.notes.push("Only pickled PyTorch weights (.bin/.pt): they cannot be read safely without running code, and llama.cpp cannot load them. Look for a safetensors or GGUF version.".into());
-    } else if !layout.native_packs.is_empty() {
-        report.kind = RepoKind::NativePacks;
-        report.notes.push("Strata native packs: only the Strata engine reads them, and only the verified Qwen4-35B-A3B pack.".into());
-        let verified_sha = layout.native_packs.iter().filter_map(|f| f.sha256.as_deref()).find(|s| compat::verified().lookup(EngineId::Strata, s).is_some());
-        report.compat = vec![compat::judge_qwen_engines(EngineId::Strata, "qwen4exp", verified_sha, hw)];
     } else {
         report.notes.push("No model weights found in this repository (no GGUF, safetensors or pickle files).".into());
+    }
+    if !layout.native_packs.is_empty() {
+        report.notes.push("A native pack's file extension identifies its engine. The pack and any companion files must satisfy that engine's requirements.".into());
+        if matches!(report.kind, RepoKind::NativePacks) && layout.native_packs.iter().any(|f| f.name().to_ascii_lowercase().ends_with(".strata")) {
+            let verified_sha = report.native_packs.iter().find(|p| p.strata_verified).and_then(|p| p.file.sha256.as_deref());
+            report.compat = vec![compat::judge_qwen_engines(EngineId::Strata, "qwen4exp", verified_sha, hw)];
+        }
     }
     report.usage = client.usage().since(u0);
     Ok(report)

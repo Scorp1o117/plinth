@@ -1,6 +1,6 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
 import { $, esc, ico, toast, bad, go, tabBar, fmtGb, gb, ringHtml, legendHtml, verdictBadge, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, confirmBig, fmtTps, setVar } from '../util.js';
-import { S, cardOf, fileOf, setCurrent, running, notify } from '../store.js';
+import { S, selectedCard, librarySelection, fileOf, setCurrent, running, notify } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { engUpdNote } from '../engupd.js';
 import { api } from '../api.js';
@@ -11,10 +11,10 @@ import { t, th, ta, raw, msgText } from '../i18n.js';
 const el = () => $('[data-view=workspace]');
 let lastHead = '', lastState = '';
 
-const haveFiles = (cur) => !!cur && S.library.some((l) => l.repo === cur.repo && l.files.some((f) => f.name === cur.file));
+const haveFiles = (cur) => !!librarySelection(cur);
 
 function head() {
-  const i = S.instance, cur = S.current, c = cur && cardOf(cur.repo);
+  const i = S.instance, cur = S.current, c = selectedCard(cur);
   const eng = ENGINE_NAME[i.state !== 'stopped' ? i.engine : cur?.engine] || '';
   if (i.state === 'running') return { state: 'running', eyebrow: t('studio.running', { eng }), title: t('studio.running_api_ready'), main: ['stop', t('common.stop')], second: true };
   if (i.state === 'starting') return { state: 'starting', eyebrow: t('studio.starting', { eng }), title: t('studio.starting_2'), main: ['loader', t('studio.starting_3')], busy: true };
@@ -26,15 +26,15 @@ function head() {
 }
 
 function meta(h) {
-  const i = S.instance, cur = S.current, c = cur && cardOf(cur.repo), f = c && fileOf(c, cur.file);
+  const i = S.instance, cur = S.current, c = selectedCard(cur), f = c && fileOf(c, cur.file);
   const vram = S.hw?.gpus?.[0]?.vram_gb ?? 16;
   if (i.state === 'running') return `<span>${ico('gpu', true)}${th('studio.vram_gb', { vram_mb: raw(gb(i.vram_mb / 1024, 2)), vram: raw(vram) })}</span><span>${ico('link', true)}${th('studio.port', { port: raw(i.port) })}</span><span>${ico('terminal', true)}PID <b>${i.pid}</b></span>`;
-  if (f && h.state === 'stopped' && cur) return `<span>${ico('gpu', true)}${th('studio.estimated_vram_gb', { vram_gb: raw(gb(f.verdict.vram_gb)), estimate: raw(f.verdict.estimate ? t('studio.estimate') : t('studio.measured')) })}</span><span>${ico('disk', true)}${th('studio.file', { size_gb: raw(fmtGb(f.size_gb)) })}</span><span>${esc(f.quant)}</span>`;
+  if (f && h.state === 'stopped' && cur) return `${f.native_engine ? '' : `<span>${ico('gpu', true)}${th('studio.estimated_vram_gb', { vram_gb: raw(gb(f.verdict.vram_gb)), estimate: raw(f.verdict.estimate ? t('studio.estimate') : t('studio.measured')) })}</span>`}${f.size_gb == null ? '' : `<span>${ico('disk', true)}${th('studio.file', { size_gb: raw(fmtGb(f.size_gb)) })}</span>`}<span>${esc(ENGINE_NAME[f.native_engine] || f.quant)}</span>`;
   return '';
 }
 
 function engineRows() {
-  const cur = S.current, c = cur && cardOf(cur.repo);
+  const cur = S.current, c = selectedCard(cur);
   if (!c) return `<p class="t-meta">${t('studio.once_you_pick_a_model')}</p>`;
   const lock = S.instance.state !== 'stopped';
   return c.engines.map((id) => {
@@ -180,7 +180,7 @@ function benchRow() {
 }
 
 export function render() {
-  const h = head(), i = S.instance, cur = S.current, c = cur && cardOf(cur.repo), f = c && fileOf(c, cur.file);
+  const h = head(), i = S.instance, cur = S.current, c = selectedCard(cur), f = c && fileOf(c, cur.file);
   const name = i.state !== 'stopped' ? i.name : c?.name;
   const vram = S.hw?.gpus?.[0]?.vram_gb ?? 16, ram = S.hw?.ram?.total_gb ?? 32;
   const on = i.state === 'running';
@@ -308,14 +308,14 @@ export const actions = {
     if (i.state === 'starting' || i.state === 'stopping') return;
     if (!cur) return go('models');
     if (!haveFiles(cur)) return go('prepare');
-    try { await api.start(cur.repo, cur.file, cur.engine, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, cur.engine)); } catch (e) { bad(btn, e.message); }
+    try { await api.start(cur.repo, cur.file, cur.engine, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, cur.engine, cur.revision), cur.revision); } catch (e) { bad(btn, e.message); }
   },
   async 'start-fallback'(btn) {
     const i = S.instance, cur = S.current, next = i.fallback?.engine;
     if (!cur || !next) return;
     // The person picked the offer, so it becomes their choice for this model (remembered like any other engine pick).
     await setCurrent({ ...cur, engine: next });
-    try { await api.start(cur.repo, cur.file, next, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, next)); } catch (e) { bad(btn, e.message); }
+    try { await api.start(cur.repo, cur.file, next, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, next, cur.revision), cur.revision); } catch (e) { bad(btn, e.message); }
   },
   async 'select-engine'(btn) {
     if (S.instance.state !== 'stopped') return bad(btn, t('studio.stop_the_current_instance_first'));

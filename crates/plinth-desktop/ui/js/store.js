@@ -4,7 +4,7 @@ import { api, listen } from './api.js';
 export const S = {
   hw: null, settings: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
   library: [], engines: [], logs: [], cards: new Map(),
-  current: null,          // { repo, file, engine }
+  current: null,          // { repo, file, engine, revision? }
   run: null,              // active prepare: { task_id, plan, steps, error, mode, finished }
   planRead: null,         // a plan is reading a large model file: { file, part, parts, bytes_done, bytes_total, pct, message }
   chat: { messages: [], busy: false, id: null, stats: null },
@@ -91,6 +91,19 @@ export async function live(repo) {
 export const cardOf = (repo) => S.cards.get(repo);
 export const fileOf = (c, name) => c?.files.find((f) => f.name === name) || c?.files[c?.recommended ?? 0];
 
+export const librarySelection = (cur) => cur && S.library.find((l) => l.repo === cur.repo && (!cur.revision || l.revision === cur.revision) && l.files.some((f) => f.name === cur.file));
+
+export function selectedCard(cur) {
+  if (!cur) return null;
+  const c = cardOf(cur.repo);
+  if (!cur.revision) return c;
+  const matching = c?.files.find((f) => f.name === cur.file && f.revision === cur.revision);
+  const row = librarySelection(cur);
+  const verdict = { level: 'slow', level_label: 'unverified', engine: cur.engine };
+  const f = matching || { name: cur.file, quant: cur.engine, size_gb: row?.size_gb, native_engine: cur.engine, verdict };
+  return { repo: cur.repo, name: c?.name || row?.name || cur.repo.split('/').pop(), files: [f], recommended: 0, engines: [cur.engine] };
+}
+
 /** A prepare that is still going belongs to the old choice. Cancel it (partial files are kept) before a new one starts. */
 export async function abandonRun() {
   const r = S.run;
@@ -100,10 +113,10 @@ export async function abandonRun() {
 }
 
 export async function setCurrent(sel) {
-  const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine;
+  const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine && S.current.revision === sel.revision;
   if (!same) await abandonRun();
   S.current = sel;
-  if (sel?.repo) await card(sel.repo).catch(() => {});
+  if (sel?.repo && !sel.revision) await card(sel.repo).catch(() => {});
   await api.setSettings({ current_model: sel });
   notify('current');
 }

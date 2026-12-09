@@ -5,7 +5,7 @@
 use super::{
     errors,
     hw::{engine_facts, hub_hardware},
-    qeng,
+    native_hub, qeng,
     state::{gb, gib, App},
 };
 use plinth_core::msg::{Code, Coded};
@@ -16,7 +16,7 @@ use plinth_hub::{
     compat::{LlamaCppBuild, ModelKind},
     discovery,
     estimate::{Estimator, Hardware, Offload},
-    probe::{PlanSummary, RepoKind, Variant},
+    probe::{PlanSummary, RepoKind},
     util::pct_encode,
     HubError, ProbeOptions, ProbeReport,
 };
@@ -42,20 +42,40 @@ pub fn load_catalog(data_dir: &std::path::Path) -> Catalog {
     bundled
 }
 
-/// Accepts `owner/name`, a full huggingface.co / hf-mirror.com URL, or free text (then `None`).
-pub fn parse_repo(q: &str) -> Option<String> {
-    let q = q.trim().trim_end_matches('/');
-    let stripped = ["https://huggingface.co/", "https://hf-mirror.com/", "http://huggingface.co/", "huggingface.co/", "hf-mirror.com/"]
-        .iter()
-        .find_map(|p| q.strip_prefix(p))
-        .unwrap_or(q);
-    let parts: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.len() >= 2 && !stripped.contains(' ') && !stripped.contains('\\') {
-        Some(format!("{}/{}", parts[0], parts[1].split(['?', '#']).next().unwrap_or(parts[1])))
-    } else {
-        None
-    }
+struct HubLink {
+    repo: String,
+    revision: String,
+    file: Option<String>,
 }
+
+fn parse_link(q: &str) -> Option<HubLink> {
+    use percent_encoding::percent_decode_str;
+    let q = q.trim();
+    let q = if q.starts_with("huggingface.co/") || q.starts_with("hf-mirror.com/") { format!("https://{q}") } else { q.to_string() };
+    if let Ok(url) = reqwest::Url::parse(&q) {
+        if !matches!(url.scheme(), "https" | "http") || !matches!(url.host_str(), Some("huggingface.co" | "hf-mirror.com")) { return None; }
+        let mut segments = url.path_segments()?;
+        let repo = format!("{}/{}", segments.next()?, segments.next()?);
+        let (repo, mut revision) = plinth_hub::util::split_repo_rev(&repo).ok()?;
+        let mut file = None;
+        if let Some(kind @ ("blob" | "resolve" | "tree")) = segments.next() {
+            revision = percent_decode_str(segments.next()?).decode_utf8().ok()?.into_owned();
+            if matches!(kind, "blob" | "resolve") {
+                let path = segments.map(|s| {
+                    let decoded = percent_decode_str(s).decode_utf8().ok()?;
+                    (!decoded.is_empty() && !decoded.contains(['/', '\\', ':']) && decoded != "." && decoded != "..").then(|| decoded.into_owned())
+                }).collect::<Option<Vec<_>>>()?.join("/");
+                if path.is_empty() { return None; }
+                file = Some(path);
+            }
+        }
+        return Some(HubLink { repo, revision, file });
+    }
+    let (repo, revision) = plinth_hub::util::split_repo_rev(q.trim_end_matches('/')).ok()?;
+    Some(HubLink { repo, revision, file: None })
+}
+
+pub fn parse_repo(q: &str) -> Option<String> { parse_link(q).map(|link| link.repo) }
 
 /// The tier name (`tier.<name>` in the catalogs) and its VRAM in GB.
 pub fn tier_label(vram_gb: f64) -> (&'static str, f64) {
@@ -214,17 +234,14 @@ pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport
                 Coded::new(Code::CardSafetensorsAlts).with("repo", rep.repo.clone()).with("alts", alts)
             }));
         }
-        RepoKind::NativePacks => return Err(card_err(Coded::new(Code::CardNativePacks).with("repo", rep.repo.clone()))),
+        RepoKind::NativePacks => {},
         _ => return Err(card_err(Coded::new(Code::CardNoGguf).with("repo", rep.repo.clone()))),
     }
-    let m = rep.model.as_ref().ok_or_else(|| card_err(Coded::new(Code::CardNoInfo).with("repo", rep.repo.clone())))?;
-    let variants: Vec<&Variant> = rep.variants.iter().filter(|v| v.complete && !v.files.is_empty()).collect();
-    if variants.is_empty() {
-        return Err(card_err(Coded::new(Code::CardIncomplete).with("repo", rep.repo.clone())));
-    }
-    let params_b = (m.parameters as f64 / 1e7).round() / 100.0;
+    let model = rep.model.as_ref();
+    let params_b = model.map_or(0.0, |m| (m.parameters as f64 / 1e7).round() / 100.0);
     let mut files: Vec<Value> = Vec::new();
-    for v in &variants {
+    let mut sizes = Vec::new();
+    if let Some(m) = model { for v in rep.variants.iter().filter(|v| v.complete && !v.files.is_empty()) {
         let j = Judge { arch: &m.architecture, kind: m.kind, plan: v.plan.clone(), verified: !v.verified_engines.is_empty(), total_layers: m.layers as u32, hw, file_bytes: v.total_bytes };
         files.push(json!({
             "name": v.files[0].path,
@@ -235,24 +252,46 @@ pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport
             "verdict": verdict(&j),
             "variant_id": v.id,
         }));
+        sizes.push(v.total_bytes);
+    } }
+    for candidate in &rep.native_packs {
+        let file = &candidate.file;
+        let id = native_hub::engine(&file.path).expect("native pack from Hub layout");
+        let pack = native_hub::candidate(rep, file).and_then(|pack| {
+            native_hub::support(app, root, facts, &file.path, id)?;
+            Ok(pack)
+        });
+        let size = pack.as_ref().map_or(file.size, |p| p.files.iter().map(|f| f.size).sum());
+        files.push(json!({
+            "name": file.path, "native_engine": id.as_str(), "variant_id": file.path, "revision": rep.revision,
+            "quant": id.label(), "size_gb": gb(size), "split": 1, "recommended": false,
+            "verdict": native_hub::verdict(file, &pack),
+        }));
+        sizes.push(size);
     }
-    let mut rec = rep.recommended_variant.as_ref().and_then(|id| variants.iter().position(|v| &v.id == id));
-    if rec.is_none() {
-        rec = (0..files.len()).min_by_key(|i| (rank(files[*i]["verdict"]["level"].as_str().unwrap_or("")), variants[*i].total_bytes));
+    if files.is_empty() {
+        let code = if model.is_none() { Code::CardNoInfo } else { Code::CardIncomplete };
+        return Err(card_err(Coded::new(code).with("repo", rep.repo.clone())));
     }
-    let rec = rec.unwrap_or(0);
+    let gguf = rep.recommended_variant.as_ref().and_then(|id| files.iter().position(|f| f["variant_id"] == id.as_str() && f["verdict"]["level"] != "unsupported"));
+    let rec = gguf.unwrap_or_else(|| (0..files.len()).min_by_key(|&i| (rank(files[i]["verdict"]["level"].as_str().unwrap_or("")), sizes[i])).unwrap_or(0));
     files[rec]["recommended"] = json!(true);
     let verdict_v = files[rec]["verdict"].clone();
     let quant = files[rec]["quant"].as_str().unwrap_or("").to_string();
-    let moe = m.experts.unwrap_or(0) > 1;
-    let verified = variants.iter().any(|v| !v.verified_engines.is_empty());
+    let moe = model.and_then(|m| m.experts).unwrap_or(0) > 1;
+    let verified = verdict_v["verified"] == true;
     // Best first, llama.cpp last ([`plinth_engines::recommend`]): the same order the prepare screen and the Studio use.
-    let fields = engine_fields(&engine_order(app, root, facts, &ModelShape { architecture: Some(m.architecture.clone()), native_pack: false, basalt_pack: false }));
+    let fields = if let Some(m) = model {
+        engine_fields(&engine_order(app, root, facts, &ModelShape { architecture: Some(m.architecture.clone()), native_pack: false, basalt_pack: false }))
+    } else {
+        let engine = files[rec]["native_engine"].as_str().filter(|_| verdict_v["level"] != "unsupported");
+        json!({ "engines": engine.into_iter().collect::<Vec<_>>(), "engine_default": engine, "engine_order": [] })
+    };
     Ok(json!({
         "repo": rep.repo, "name": name, "author": rep.repo.split('/').next().unwrap_or(""),
-        "params_b": params_b, "arch": m.architecture,
-        "task": task_label(rep.info.pipeline_tag.as_deref(), m.multimodal_projector),
-        "summary": summary_line(params_b, moe, &quant, variants[rec].total_bytes, verdict_v["level"].as_str().unwrap_or("")),
+        "params_b": params_b, "arch": model.map(|m| m.architecture.as_str()).unwrap_or(""),
+        "task": task_label(rep.info.pipeline_tag.as_deref(), model.is_some_and(|m| m.multimodal_projector)),
+        "summary": summary_line(params_b, moe, &quant, sizes[rec], verdict_v["level"].as_str().unwrap_or("")),
         "downloads": rep.info.downloads.unwrap_or(0), "likes": rep.info.likes.unwrap_or(0),
         "verified": verified, "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": files, "recommended": rec, "verdict": verdict_v, "moe": moe, "offline": false,
@@ -306,7 +345,12 @@ pub fn card_from_entry(app: &Arc<App>, root: &std::path::Path, e: &CatalogEntry,
 
 /// Probe a repository (cached for 15 minutes). The error is a code as JSON text for the UI.
 pub async fn probe_cached(app: &Arc<App>, repo: &str) -> Result<(Arc<ProbeReport>, u64), String> {
-    let key = repo.to_ascii_lowercase();
+    probe_cached_revision(app, repo, "main").await
+}
+
+pub async fn probe_cached_revision(app: &Arc<App>, repo: &str, revision: &str) -> Result<(Arc<ProbeReport>, u64), String> {
+    let repo_key = repo.to_ascii_lowercase();
+    let key = if revision == "main" { repo_key.clone() } else { format!("{repo_key}@{revision}") };
     if let Some((at, rep, ms)) = app.probes.lock().unwrap().get(&key).cloned() {
         if at.elapsed() < Duration::from_secs(900) {
             return Ok((rep, ms));
@@ -315,10 +359,13 @@ pub async fn probe_cached(app: &Arc<App>, repo: &str) -> Result<(Arc<ProbeReport
     let client = app.hub_client()?;
     let hw = hub_hardware(&*app.hardware().await);
     let started = Instant::now();
-    let rep = plinth_hub::probe(&client, repo, "main", &ProbeOptions::new(hw)).await.map_err(|e| errors::from_hub(&e))?;
+    let rep = plinth_hub::probe::probe_pinned(&client, repo, revision, &ProbeOptions::new(hw)).await.map_err(|e| errors::from_hub(&e))?;
     let ms = started.elapsed().as_millis() as u64;
     let rep = Arc::new(rep);
-    app.probes.lock().unwrap().insert(key, (Instant::now(), rep.clone(), ms));
+    let mut cache = app.probes.lock().unwrap();
+    let value = (Instant::now(), rep.clone(), ms);
+    cache.insert(format!("{repo_key}@{}", rep.revision), value.clone());
+    cache.insert(key, value);
     Ok((rep, ms))
 }
 
@@ -348,9 +395,17 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
     if let Some(repo) = super::library::local_repo(q) {
         return super::library::local_card(app, &repo).await.map(|c| vec![c]);
     }
-    if let Some(repo) = parse_repo(q) {
-        let (rep, _) = probe_cached(app, &repo).await?;
-        return card_from_probe(app, &root, &rep, &hw, &facts).map(|c| vec![c]);
+    if let Some(link) = parse_link(q) {
+        let (rep, _) = probe_cached_revision(app, &link.repo, &link.revision).await?;
+        let mut card = card_from_probe(app, &root, &rep, &hw, &facts)?;
+        if let Some(file) = link.file {
+            let variant = rep.variants.iter().find(|v| v.files.iter().any(|f| f.path == file));
+            let picked = card["files"].as_array().and_then(|a| a.iter().position(|f| f["name"] == file || variant.is_some_and(|v| f["variant_id"] == v.id.as_str())))
+                .ok_or_else(|| card_err(Coded::new(Code::FileNotFound).with("file", file)))?;
+            card["selected_file"] = card["files"][picked]["name"].clone();
+            card["verdict"] = card["files"][picked]["verdict"].clone();
+        }
+        return Ok(vec![card]);
     }
     // Free text: ask the Hub for GGUF repositories, then probe the best few in parallel.
     let client = app.hub_client()?;
@@ -398,11 +453,11 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
     Ok(got.into_iter().map(|g| g.1).collect())
 }
 
-pub async fn probe_json(app: &Arc<App>, repo: &str) -> Result<Value, String> {
+pub async fn probe_json(app: &Arc<App>, repo: &str, revision: Option<&str>) -> Result<Value, String> {
     if repo.starts_with("local/") {
         return super::library::local_probe(app, repo).await;
     }
-    let (rep, ms) = probe_cached(app, repo).await?;
+    let (rep, ms) = probe_cached_revision(app, repo, revision.unwrap_or("main")).await?;
     let m = rep.model.as_ref();
     let arch = m.map(|m| m.architecture.clone()).unwrap_or_default();
     let build = LlamaCppBuild::pinned();
@@ -410,6 +465,7 @@ pub async fn probe_json(app: &Arc<App>, repo: &str) -> Result<Value, String> {
         .variants
         .iter()
         .flat_map(|v| v.files.iter())
+        .chain(rep.native_packs.iter().map(|p| &p.file))
         .map(|f| json!({ "name": f.path, "size_bytes": f.size, "lfs_sha256_prefix": f.sha256.as_deref().map(|h| h.chars().take(16).collect::<String>()).unwrap_or_default() }))
         .collect();
     Ok(json!({

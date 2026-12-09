@@ -38,7 +38,7 @@ export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload))
 export const api = {
   hardware: () => call('hardware_profile'),
   search: (query, sort = 'trending') => call('hub_search', { query, sort }),
-  probe: (repo) => call('hub_probe', { repo }),
+  probe: (repo, revision) => call('hub_probe', { repo, revision }),
   compat: (repo, file) => call('hub_compat', { repo, file }),
   starters: (vram_gb) => call('catalog_starters', { vram_gb: vram_gb ?? null }),
   library: () => call('library_list'),
@@ -56,7 +56,7 @@ export const api = {
   engineUpdateRun: (engine, confirmed_generation = null) => call('engine_update_run', { engine, confirmed_generation }),
   engineUpdateCancel: () => call('engine_update_cancel'),
   engineRollback: (engine, confirmed_generation = null) => call('engine_rollback', { engine, confirmed_generation }),
-  plan: (repo, file, engine, library_root) => call('prepare_plan', { repo, file, engine, library_root }),
+  plan: (repo, file, engine, library_root, revision) => call('prepare_plan', { repo, file, engine, library_root, revision }),
   run: (plan_id, mode = 'prepare_and_start', confirm = false) => call('prepare_run', { plan_id, mode, confirm }),
   basaltPack: (plan_id, confirm = false) => call('basalt_pack_run', { plan_id, confirm }),
   // MTP updates of a GGUF shard (item 112): cheap status, the one-time hash job, the plan, the upgrade and "Not now"
@@ -66,7 +66,7 @@ export const api = {
   mtpUpgrade: (path, mode, confirmed) => call('mtp_upgrade', { path, mode, confirmed }),
   mtpCancel: (task_id) => call('mtp_cancel', { task_id }),
   mtpNotNow: (digest, hide = true) => call('mtp_not_now', { digest, hide }),
-  start: (repo, file, engine, preset, profile) => call('instance_start', { repo, file, engine, preset: preset ?? null, profile: profile ?? null }),
+  start: (repo, file, engine, preset, profile, revision) => call('instance_start', { repo, file, engine, preset: preset ?? null, profile: profile ?? null, revision }),
   stop: () => call('instance_stop'),
   status: () => call('instance_status'),
   gateway: () => call('gateway_status'),

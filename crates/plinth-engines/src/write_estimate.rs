@@ -130,7 +130,11 @@ pub fn polystrata_tokenizer_bytes(lib: &Library, model: &ModelFiles) -> Estimate
 /// from the sizes of the files it reads (three times their size, and a margin), never marked exact.
 pub fn native_tokenizer_bytes(model: &ModelFiles) -> Estimate {
     let read: u64 = model.companions.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
-    Estimate { bytes: read.saturating_mul(3).saturating_add(NATIVE_TOKENIZER_SLACK), exact: false }
+    Estimate { bytes: native_tokenizer_upper_bound(read), exact: false }
+}
+
+pub fn native_tokenizer_upper_bound(input_bytes: u64) -> u64 {
+    input_bytes.saturating_mul(3).saturating_add(NATIVE_TOKENIZER_SLACK)
 }
 
 /// What converting `model` for `engine` is expected to write when no build is installed yet and no job can be planned: the

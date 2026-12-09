@@ -146,10 +146,12 @@ pub fn is_model(lib: &Library, model: &ModelFiles) -> bool {
     if model.shards.len() != 1 || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
         return false;
     }
-    if p.file_name().and_then(|n| n.to_str()) != Some(FILE) || !std::fs::metadata(p).is_ok_and(|m| m.len() == SIZE_BYTES) {
-        return false;
-    }
-    model_digest::known(lib, p).is_none_or(|sha| sha == SHA256)
+    std::fs::metadata(p).is_ok_and(|m| matches_model(p.file_name().and_then(|n| n.to_str()).unwrap_or(""), m.len(), model_digest::known(lib, p).as_deref()))
+}
+
+/// The adapter's native-pack identity rule, also usable against Hub file metadata.
+pub fn matches_model(name: &str, size: u64, sha: Option<&str>) -> bool {
+    name == FILE && size == SIZE_BYTES && sha.is_none_or(|sha| sha == SHA256)
 }
 
 /// The model a native pack file is, for a plan, a start and the approval: its own name, one shard (the pack) and the facts of the

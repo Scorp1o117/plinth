@@ -145,15 +145,7 @@ fn engines_for(app: &App, root: &Path, model: &ModelFiles, facts: &HardwareFacts
 }
 
 pub fn model_files(path: &Path) -> Result<ModelFiles, UiErr> {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
-    let r = if ext.eq_ignore_ascii_case("strata") {
-        strata::native_model(path)
-    } else if ext.eq_ignore_ascii_case("basalt") {
-        plinth_engines::basalt::native_pack::model_files(path)
-    } else {
-        ModelFiles::from_gguf(path)
-    };
-    r.map_err(|e| errors::from_engines(&e))
+    ModelFiles::open(path).map_err(|e| errors::from_engines(&e))
 }
 
 /// What the conversion of this model is expected to write, when no build is installed yet and the adapter cannot plan: the
@@ -496,7 +488,12 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let confirmed_write = plan.json["confirm"]["write_bytes"].as_u64().unwrap_or(0);
     let write_cap = approved_write_cap(&plan.json);
     let _watch = spawn_watchdog(root.clone(), ctl.clone());
-    let model_path = match super::library::find_model_path(&root, &plan.repo, &plan.file_label) {
+    let revision = Some(plan.revision.as_str()).filter(|r| plinth_hub::probe::is_commit(r) && super::native_hub::engine(&plan.file_label).is_some());
+    let path = match revision {
+        Some(revision) => super::native_hub::ready_path(&root, &plan.repo, revision, &plan.file_label),
+        None => super::library::find_model_path(&root, &plan.repo, &plan.file_label),
+    };
+    let model_path = match path {
         Some(p) => p,
         None => {
             ev_err(&h, &task, "check", &ui(Code::QengModelMissing, &[], &[errors::GO_MODELS]));
@@ -640,7 +637,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     if mode == "prepare_and_start" {
         ev(&h, &task, "launch", "running", json!({ "message": mp(Code::PrepStarting, &[("name", json!(plan.repo.rsplit('/').next().unwrap_or("")))]) }));
         // the start is held to the approved files too: it looks the model up again by name, and a file put there since is refused
-        match super::engine::start_instance_approved(&app, &h, &plan.repo, &plan.file_label, id.as_str(), Value::Null, None, Some(approved.clone())).await {
+        match super::engine::start_instance_approved(&app, &h, &plan.repo, &plan.file_label, id.as_str(), Value::Null, None, Some(approved.clone()), revision).await {
             Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
             Err(u) => ev_err(&h, &task, "launch", &u),
         }

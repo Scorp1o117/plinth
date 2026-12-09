@@ -56,6 +56,7 @@ pub async fn hub_search(app: A<'_>, req: SearchReq) -> R<Vec<Value>> {
 #[derive(Deserialize)]
 pub struct RepoReq {
     repo: String,
+    revision: Option<String>,
 }
 
 #[tauri::command]
@@ -63,7 +64,7 @@ pub async fn hub_probe(app: A<'_>, req: RepoReq) -> R<Value> {
     if req.repo.starts_with("local/") {
         return local_probe(app.inner(), &req.repo).await;
     }
-    hubmap::probe_json(app.inner(), &req.repo).await
+    hubmap::probe_json(app.inner(), &req.repo, req.revision.as_deref()).await
 }
 
 #[derive(Deserialize)]
@@ -126,11 +127,12 @@ pub struct PlanArgs {
     file: Option<String>,
     engine: Option<String>,
     library_root: Option<String>,
+    revision: Option<String>,
 }
 
 impl From<PlanArgs> for PlanReq {
     fn from(a: PlanArgs) -> PlanReq {
-        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root }
+        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision }
     }
 }
 
@@ -306,6 +308,7 @@ pub struct StartReq {
     /// A saved launch profile of the model (see `hub.rs`). Empty: the options saved for the file.
     #[serde(default)]
     profile: Option<String>,
+    revision: Option<String>,
 }
 
 #[tauri::command]
@@ -316,7 +319,7 @@ pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
     let app = app.inner().clone();
     tauri::async_runtime::spawn(async move {
         // On failure `start_instance` has already put the instance into the error state and written the log.
-        let _ = engine::start_instance(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile).await;
+        let _ = engine::start_instance_approved(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, None, req.revision.as_deref()).await;
     });
     Ok(())
 }
