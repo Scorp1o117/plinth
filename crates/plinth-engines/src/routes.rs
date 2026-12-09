@@ -7,7 +7,7 @@
 //! | `GET /models` | | the library, each model with `auto_load`, `vision`, `mmproj`, `profiles`, `loaded` ... |
 //! | `GET /models/settings?model=<id>` | | `{settings, model}` |
 //! | `POST /models/settings` | `{model, auto_load?: "allow"\|"deny", mmproj?: {mode: "auto"\|"none"\|"file", file?}, default_profile?: name\|null}` | `{settings, model}` |
-//! | `POST /models/profiles` | `{model, profile: {name, engine?, preset?, context?, gpu_layers?, n_cpu_moe?, alias?, embedding?, draft_model?, mtp?}}` | `{settings, model}` |
+//! | `POST /models/profiles` | `{model, profile: {name, engine?, preset?, context?, gpu_layers?, n_cpu_moe?, alias?, embedding?, draft_model?, mtp?, tuning?, extra_args?}}` | `{settings, model}` |
 //! | `POST /models/profiles/delete` | `{model, name}` | `{settings, model}` |
 //! | `GET /models/projectors` | | `{data: [id ...]}` all `mmproj*.gguf` files, for the override |
 //! | `POST /models/fit` | `{model, profile?, engine?, preset?, context?, tuning?, embedding?}` | a [`FitReport`](crate::fit::FitReport) |

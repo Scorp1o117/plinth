@@ -379,6 +379,11 @@ pub struct LaunchOptions {
     /// so the plan that was approved is the plan that runs. Never saved with a model's launch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_cpu: bool,
+    /// Extra engine arguments the person added (issue #74): one element per argument, appended after everything Plinth
+    /// itself passes, never through a shell. Validated per engine before anything starts (see [`extra_args`]); an engine with
+    /// no argument line of its own (Basalt, which reads a generated config file) takes none and refuses them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
     /// Tuning the user set. Every field is optional; an empty one means Plinth's own default for the engine.
     #[serde(flatten)]
     pub tuning: Tuning,
@@ -889,10 +894,250 @@ fn quote_cmd(a: &str) -> String {
     out
 }
 
+/// Extra engine arguments a person adds (issue #74): the one deliberate hole in Plinth's generated command lines.
+///
+/// The shape is fixed so the hole stays small: **extra argv elements only** (one element per argument, appended after
+/// everything Plinth itself passes, run without a shell), never a free-form command. The executable, the model file,
+/// the loopback host/port and Plinth's own options are always Plinth's; the arguments are saved with the launch profile
+/// (or the model's parameters), validated here before anything starts, shown in the command preview and appended by
+/// every engine that has an argument line of its own. Resetting is clearing the list.
+///
+/// Two layers of rules, both engine-specific:
+///
+/// * the *shape* rules ([`validate_extra_args`] alone): at most 64 arguments, each at most 512 characters, no empty
+///   element, no control characters, no NUL/newline (an element can never smuggle a second command into a copied `.bat`),
+///   and no shell metacharacter outside quotes (`& | < > ^ %`), so a copied command or `.bat` cannot chain. A leading
+///   `-` element is a flag and is fine; a bare value is fine too (some engines take positional values).
+/// * the *engine* rules ([`check_extra_args_for`]): the arguments Plinth itself owns are refused, so an extra argument
+///   cannot silently override the model, the context Plinth sized, the loopback address, the alias or a Plinth-owned
+///   switch — the person changes those with Plinth's own controls. An engine that takes no argument line (Basalt:
+///   `serve --config <generated file>`) refuses every extra argument, and says why.
+///
+/// Validation is a refusal, never a silent drop: a saved profile the engine cannot take is refused whole, and the
+/// message names the engine and the argument.
+pub mod extra_args {
+    use super::EngineId;
+
+    /// At most this many extra arguments: a person adds a handful of flags, not a second command line.
+    pub const MAX_ARGS: usize = 64;
+    /// At most this many characters in one argument.
+    pub const MAX_ARG_CHARS: usize = 512;
+
+    /// Splits typed text into argv elements ([`MAX_ARGS`] at most, each [`MAX_ARG_CHARS`] at most): whitespace separates,
+    /// single or double quotes group one element (with their contents verbatim), and a backslash before a quote or a
+    /// backslash escapes it, so a Windows path can be typed either way. An unterminated quote is an error naming the
+    /// problem, never a guessed split. `Err` is one plain sentence; the callers word it for their own surface.
+    pub fn split(text: &str) -> Result<Vec<String>, String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut started = false;
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                c if c.is_whitespace() => {
+                    if started {
+                        out.push(std::mem::take(&mut cur));
+                        started = false;
+                    }
+                }
+                '\\' if matches!(chars.peek(), Some('"') | Some('\'') | Some('\\')) => {
+                    cur.push(chars.next().expect("peeked"));
+                    started = true;
+                }
+                '"' | '\'' => {
+                    started = true;
+                    let quote = c;
+                    loop {
+                        match chars.next() {
+                            None => return Err("an opening quote (\" or ') is never closed; add the closing quote or remove it".into()),
+                            Some(c) if c == quote => break,
+                            Some('\\') if quote == '"' && matches!(chars.peek(), Some('"') | Some('\\')) => cur.push(chars.next().expect("peeked")),
+                            Some(c) => cur.push(c),
+                        }
+                    }
+                }
+                _ => {
+                    cur.push(c);
+                    started = true;
+                }
+            }
+        }
+        if started {
+            out.push(cur);
+        }
+        if out.len() > MAX_ARGS {
+            return Err(format!("at most {MAX_ARGS} extra arguments are allowed, and {} were given", out.len()));
+        }
+        for a in &out {
+            if a.chars().count() > MAX_ARG_CHARS {
+                return Err(format!("one extra argument is {} characters; at most {MAX_ARG_CHARS} are allowed", a.chars().count()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The shape rules alone, for a saved list: any engine. The message names the offending argument.
+    pub fn validate_shape(args: &[String]) -> Result<(), String> {
+        if args.len() > MAX_ARGS {
+            return Err(format!("at most {MAX_ARGS} extra arguments are allowed, and {} were given", args.len()));
+        }
+        // Shell metacharacters that would chain or redirect a copied command line or `.bat` (and nothing else runs them:
+        // the launch itself is argv through `Command`, never a shell). A `%` inside a value is Plinth's own `%VAR%`
+        // expansion risk in a `.bat`, so it is refused everywhere, quoted or not.
+        const SHELL: &[char] = &['&', '|', '<', '>', '^', '%', '\n', '\r'];
+        for a in args {
+            if a.is_empty() {
+                return Err("an extra argument is empty; remove it (one element per argument)".into());
+            }
+            if a.chars().count() > MAX_ARG_CHARS {
+                return Err(format!("the argument {a:?} is too long; at most {MAX_ARG_CHARS} characters are allowed"));
+            }
+            if a.chars().any(char::is_control) {
+                return Err(format!("the argument {a:?} contains a control character (tab, newline or similar), which cannot be one argv element"));
+            }
+            if a.chars().any(|c| SHELL.contains(&c)) {
+                let bad = a.chars().find(|c| SHELL.contains(c)).expect("checked above");
+                return Err(format!("the argument {a:?} contains {bad:?}, a shell character: extra arguments are passed as argv, never through a shell, so drop it"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The flags Plinth itself passes for llama.cpp (the generated line in `llama_cpp::build_args` and the launch spec):
+    /// an extra argument may not re-decide any of them. Short and long spellings of the same switch are both listed.
+    const LLAMA_OWNED: &[&str] = &[
+        "-m", "--model", "-c", "--ctx-size", "--host", "--port", "--alias", "-np", "--parallel", "-b", "--batch-size", "-ub",
+        "--ubatch-size", "-fa", "--flash-attn", "--cache-type-k", "--cache-type-v", "-ngl", "--n-gpu-layers", "--cpu-moe",
+        "--n-cpu-moe", "-ot", "--override-tensor", "--embedding", "-embd", "--mmproj", "--no-mmproj-offload", "-md",
+        "--model-draft", "-ngld", "--n-gpu-layers-draft", "--spec-type", "--no-webui", "--device",
+    ];
+    /// The flags the Strata engine program itself takes (its native and GGUF routes in `strata::native_args`/`gguf_args`):
+    /// the model/pack paths, the context, the device, `--kv` and the reserves Plinth sizes and passes. `--vision` is
+    /// Plinth-owned too: the engine opens a picture file Plinth itself names.
+    const STRATA_OWNED: &[&str] = &[
+        "--model", "--pack", "--native", "--native-dense-gguf", "--ple-gguf", "--expert-profile", "--max-ctx",
+        "--max-context", "--device", "--gpu", "--kv", "--vram-reserve", "--vram-reserve-mib", "--vision",
+    ];
+    /// The flags the PolyStrata engine program itself takes (`polystrata::engine_args`).
+    const POLYSTRATA_OWNED: &[&str] = &["--model", "--max-context", "--max-ctx", "--device", "--gpu"];
+
+    /// `flag` in `owned`'s sense: an `--flag=value` element counts as the flag.
+    fn owns(owned: &[&str], flag: &str) -> bool {
+        owned.iter().any(|o| flag == *o || flag.strip_prefix(o).is_some_and(|rest| rest.starts_with('=')))
+    }
+
+    /// The extra arguments refused for `engine`, with the reason in one sentence, or `Ok(())` when the engine takes them
+    /// all as they are. The shape rules run first. `strata_native` tells the Strata native route from its GGUF route
+    /// (only the GGUF route reads pictures through a reader program; extra arguments go to the engine program either way).
+    pub fn check_for(engine: EngineId, strata_native: bool, args: &[String]) -> Result<(), String> {
+        validate_shape(args)?;
+        if args.is_empty() {
+            return Ok(());
+        }
+        let label = engine.label();
+        if engine == EngineId::Basalt {
+            return Err(format!(
+                "{label} takes no extra arguments: it is started with a generated config file (serve --config), not an argument line. Use the Parameters controls for the settings Basalt reads, and remove the extra arguments from this profile"
+            ));
+        }
+        let owned: &[&str] = match engine {
+            EngineId::LlamaCpp => LLAMA_OWNED,
+            EngineId::Strata => STRATA_OWNED,
+            EngineId::Polystrata => POLYSTRATA_OWNED,
+            EngineId::Basalt => unreachable!("handled above"),
+        };
+        let _ = strata_native;
+        for a in args {
+            if a.starts_with("--") || (a.starts_with('-') && a.len() > 1) {
+                if owns(owned, a) {
+                    return Err(format!(
+                        "the extra argument {a:?} was refused: {label} already gets the model, the loopback address and Plinth's own settings from Plinth. Change them with the Parameters controls instead (context, GPU layers, cache, and so on), and remove {a:?} from the extra arguments"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Splits typed extra arguments (the field on the Parameters screen, `plinth run --extra-arg`) into argv elements.
+/// See [`extra_args::split`].
+pub fn split_extra_args(text: &str) -> std::result::Result<Vec<String>, String> {
+    extra_args::split(text)
+}
+
+/// The shape rules for a saved extra-argument list (any engine). See [`extra_args::validate_shape`].
+pub fn validate_extra_args(args: &[String]) -> std::result::Result<(), String> {
+    extra_args::validate_shape(args)
+}
+
+/// The engine rules for extra arguments: refused whole (never silently dropped) when the engine does not take them.
+/// See [`extra_args::check_for`].
+pub fn check_extra_args_for(engine: EngineId, strata_native: bool, args: &[String]) -> std::result::Result<(), String> {
+    extra_args::check_for(engine, strata_native, args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gguf::testutil::Builder;
+
+    #[test]
+    fn typed_extra_arguments_split_one_element_per_argument() {
+        assert_eq!(split_extra_args("").unwrap(), Vec::<String>::new());
+        assert_eq!(split_extra_args("  --temp 0.7   -n 512 ").unwrap(), ["--temp", "0.7", "-n", "512"]);
+        // quotes group one element; a quoted value keeps its spaces
+        assert_eq!(split_extra_args("--prompt \"a b c\" 'd e'").unwrap(), ["--prompt", "a b c", "d e"]);
+        // a Windows path, quoted or with escaped backslashes
+        assert_eq!(split_extra_args(r#"--log-file "D:\my logs\llama.log""#).unwrap(), ["--log-file", r"D:\my logs\llama.log"]);
+        assert_eq!(split_extra_args(r"--log-file D:\\logs\\llama.log").unwrap(), ["--log-file", r"D:\logs\llama.log"]);
+        // `=` stays inside its element, and a quoted empty element is still an (invalid) argument, not nothing
+        assert_eq!(split_extra_args("--temp=0.7").unwrap(), ["--temp=0.7"]);
+        assert_eq!(split_extra_args("''").unwrap(), [""]);
+        assert!(validate_extra_args(&split_extra_args("''").unwrap()).is_err());
+        // an unterminated quote is refused, never guessed
+        assert!(split_extra_args("--prompt \"abc").is_err());
+        // the caps are the caps
+        assert!(split_extra_args(&"x ".repeat(extra_args::MAX_ARGS + 1)).is_err());
+        assert!(split_extra_args(&"x".repeat(extra_args::MAX_ARG_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn extra_arguments_refuse_shell_characters_and_control_characters() {
+        for bad in ["a&b", "a|b", "a<b", "a>b", "100%", "a^b", "line\nbreak", "tab\there"] {
+            assert!(validate_extra_args(&[bad.to_string()]).is_err(), "{bad:?} must be refused");
+        }
+        // an ordinary flag and value, and a path, pass
+        assert!(validate_extra_args(&["--temp".into(), "0.7".into(), "-n".into(), "512".into(), r"D:\logs\a.log".into()]).is_ok());
+    }
+
+    #[test]
+    fn extra_arguments_cannot_redecide_what_plinth_already_passes() {
+        let bad: &[&[&str]] = &[
+            &["-m", "other.gguf"], &["--model=other.gguf"], &["-c", "8192"], &["--port", "9999"], &["--host", "0.0.0.0"],
+            &["--alias=x"], &["--cache-type-k", "q8_0"], &["-ngl", "0"], &["--mmproj", "x.gguf"],
+        ];
+        for b in bad {
+            let args: Vec<String> = b.iter().map(|s| s.to_string()).collect();
+            assert!(check_extra_args_for(EngineId::LlamaCpp, false, &args).is_err(), "{b:?} must be refused for llama.cpp");
+        }
+        // an engine flag Plinth does not pass is accepted as it is
+        assert!(check_extra_args_for(EngineId::LlamaCpp, false, &["--temp".into(), "0.7".into(), "-n".into(), "512".into()]).is_ok());
+        // the longest Plinth-owned spellings are covered too, in `--flag=value` form
+        assert!(check_extra_args_for(EngineId::LlamaCpp, false, &["--ctx-size=8192".into()]).is_err());
+        assert!(check_extra_args_for(EngineId::Strata, false, &["--max-context".into(), "8192".into()]).is_err());
+        assert!(check_extra_args_for(EngineId::Strata, true, &["--vision".into(), "p.strata".into()]).is_err());
+        assert!(check_extra_args_for(EngineId::Polystrata, false, &["--model".into(), "x.gguf".into()]).is_err());
+        // a flag of another engine's is not this engine's business
+        assert!(check_extra_args_for(EngineId::LlamaCpp, false, &["--max-context".into(), "8192".into()]).is_ok());
+    }
+
+    #[test]
+    fn basalt_takes_no_extra_arguments_at_all() {
+        assert!(check_extra_args_for(EngineId::Basalt, false, &[]).is_ok());
+        let e = check_extra_args_for(EngineId::Basalt, false, &["--temp".into()]).unwrap_err();
+        assert!(e.contains("Basalt") && e.contains("config file"), "{e}");
+    }
 
     #[test]
     fn a_partial_tuning_changes_only_the_fields_it_names() {

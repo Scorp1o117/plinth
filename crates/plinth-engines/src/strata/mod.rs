@@ -380,7 +380,7 @@ impl StrataAdapter {
 /// estimate reads. `t` holds the person's tuning, each value from `settings.json`/the model profile or from Plinth's default.
 /// `vision` is the pack's own picture file, passed as `--vision <absolute path>`; the engine reads it itself, and never a bare
 /// `--vision` (on `strata-q4-lite` a flag with no file only prints "note: --vision (no file) is accepted and ignored").
-pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device: usize, t: &control::EngineTuning, vision: Option<&Path>) -> Vec<String> {
+pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device: usize, t: &control::EngineTuning, vision: Option<&Path>, extra: &[String]) -> Vec<String> {
     let mut a: Vec<String> = ["--model".to_string(), pack.to_string_lossy().into_owned(), "--ple-gguf".into(), ple.to_string_lossy().into_owned(), "--max-ctx".into(), ctx.to_string()].into();
     a.extend(["--device".to_string(), device.to_string()]);
     a.extend(["--kv", t.kv, "--vram-reserve", &t.vram_reserve_mib.to_string()].map(String::from));
@@ -388,6 +388,8 @@ pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device: usize, t: &
         // a value, not a switch: the engine opens the shard itself, so the control server keeps the pair as it is
         a.extend(["--vision".to_string(), absolute(file).to_string_lossy().into_owned()]);
     }
+    // the person's own extra arguments, last and verbatim (validated in the plan)
+    a.extend(extra.iter().cloned());
     a
 }
 
@@ -405,7 +407,7 @@ fn absolute(p: &Path) -> PathBuf {
 /// run config has a picture reader - and it is appended **last** on purpose: the control server removes it with a walker that eats
 /// the following token when it does not start with `--` (`serve/qwen4_kind.py::_without`), so nothing may follow it. That is what
 /// [`caps_shim::bare_vision_last`] says for every engine Plinth pins.
-pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Path, ctx: u32, device: usize, t: &control::EngineTuning, vision: bool) -> Vec<String> {
+pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Path, ctx: u32, device: usize, t: &control::EngineTuning, vision: bool, extra: &[String]) -> Vec<String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut a: Vec<String> = vec![
         "--pack".into(),
@@ -446,6 +448,9 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Pat
         ]
         .map(String::from),
     );
+    // the person's own extra arguments go before the bare `--vision` below: the control server removes that flag with a
+    // walker that eats the following token when it does not start with `--`, so nothing may follow it (see above)
+    a.extend(extra.iter().cloned());
     if vision {
         // a bare flag, last (see the doc comment)
         a.push("--vision".into());
@@ -892,6 +897,8 @@ impl EngineAdapter for StrataAdapter {
 
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
         let route = if qwen4::is_strata_native(model.first()) { Route::Native } else { Route::Gguf };
+        // extra arguments are one argv list after Plinth's own; what this engine does not take stops the plan here
+        check_extra_args_for(EngineId::Strata, route == Route::Native, &opts.extra_args).map_err(Error::Unsupported)?;
         let model_warnings = match route {
             Route::Native => qwen4::native_requirement(model).map(|()| qwen4::native_warnings(model)),
             Route::Gguf => qwen4::require_gguf("Strata", model).map(|()| qwen4::gguf_warnings("Strata", model)),
@@ -1125,7 +1132,7 @@ impl EngineAdapter for StrataAdapter {
         let cfg = if native {
             ControlConfig {
                 exe: prepared.build.server_exe.clone(),
-                args: native_args(&prepared.model.shards[0], &ple_of(prepared), ctx, device, &t, vision_file.as_deref()),
+                args: native_args(&prepared.model.shards[0], &ple_of(prepared), ctx, device, &t, vision_file.as_deref(), &prepared.options.extra_args),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 // with pictures on, the control reads the pack by its own build name (the alias goes in `aliases`) and sees the engine
@@ -1152,7 +1159,7 @@ impl EngineAdapter for StrataAdapter {
             let vision_flag = section.is_some() && caps_shim::bare_vision_last(&prepared.build.build);
             ControlConfig {
                 exe: gguf_exe,
-                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device, &t, vision_flag),
+                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device, &t, vision_flag, &prepared.options.extra_args),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 family_model_name: section.as_ref().and(qwen4::gguf_family_model_name(&prepared.model)).map(String::from),
@@ -1224,7 +1231,7 @@ mod tests {
 
     #[test]
     fn native_arguments_are_the_verified_ones() {
-        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), None);
+        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), None, &[]);
         assert_eq!(&a[..6], ["--model", "p.strata", "--ple-gguf", "ple.gguf", "--max-ctx", "1536"]);
         assert!(a.join(" ").ends_with("--device 0 --kv int8 --vram-reserve 1536"));
     }
@@ -1234,8 +1241,20 @@ mod tests {
         let mut t = verified();
         t.vram_reserve_mib = 512;
         t.kv = "q4_0";
-        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &t, None).join(" ");
+        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &t, None, &[]).join(" ");
         assert!(a.ends_with("--kv q4_0 --vram-reserve 512"), "{a}");
+    }
+
+    #[test]
+    fn extra_arguments_travel_with_the_engine_args_and_never_after_the_bare_vision() {
+        let extra = ["--seed".to_string(), "7".to_string()];
+        // native route: after Plinth's own arguments, verbatim
+        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), None, &extra);
+        assert_eq!(&n[n.len() - 2..], ["--seed", "7"], "{}", n.join(" "));
+        // GGUF route with pictures: the bare `--vision` stays last (the control server's walker eats what follows it)
+        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), true, &extra);
+        assert_eq!(g.last().map(String::as_str), Some("--vision"), "{}", g.join(" "));
+        assert_eq!(&g[g.len() - 3..g.len() - 1], ["--seed", "7"], "{}", g.join(" "));
     }
 
     #[test]
@@ -1247,16 +1266,16 @@ mod tests {
         let device = hw.launch_gpu_index().unwrap();
         assert_eq!(hw.gpus[device].name, "big");
         assert_eq!(hw.primary_gpu().map(|g| g.name.as_str()), Some("big"));
-        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, device, &verified(), None).join(" ");
+        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, device, &verified(), None, &[]).join(" ");
         assert!(n.contains("--device 1 "), "{n}");
-        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, device, &verified(), false).join(" ");
+        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, device, &verified(), false, &[]).join(" ");
         assert!(g.contains("--gpu 1 "), "{g}");
         assert!(!n.contains("--device 0") && !g.contains("--gpu 0"));
     }
 
     #[test]
     fn gguf_arguments_are_the_verified_ones() {
-        let a = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), false);
+        let a = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), false, &[]);
         let j = a.join(" ");
         assert!(j.contains("--gpu 0 --kv int8"), "{j}");
         assert!(j.starts_with("--pack pk --native t.gguf --native-dense-gguf t.gguf --ple-gguf s2.gguf --expert-profile prof.bin --expert-cache auto --spec 2 --max-context 1024"), "{j}");
@@ -1274,7 +1293,7 @@ mod tests {
         t.prefill = 512;
         t.conversation_cache_mib = 4096;
         t.kv = "fp16";
-        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 2048, 0, &t, false).join(" ");
+        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 2048, 0, &t, false, &[]).join(" ");
         for want in ["--kv fp16", "--vram-reserve-mib 512", "--ram-keep-gib 3", "--pool-workers 2", "--prefill 512", "--conversation-cache-mib 4096"] {
             assert!(j.contains(want), "{want} missing: {j}");
         }
@@ -1453,9 +1472,9 @@ mod tests {
 
     #[test]
     fn the_vision_flag_is_bare_last_and_not_there_without_pictures() {
-        let plain = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), false);
+        let plain = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), false, &[]);
         assert!(!plain.iter().any(|a| a == "--vision"), "{plain:?}");
-        let on = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), true);
+        let on = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), true, &[]);
         // the whole line is the one without pictures plus the bare flag at the very end: nothing else moved, and nothing follows it
         // (the control server's own removal of `--vision` eats the next token when it does not start with `--`)
         assert_eq!(on, [plain.clone(), vec!["--vision".to_string()]].concat());
@@ -1491,7 +1510,7 @@ mod tests {
 
     #[test]
     fn the_native_route_names_the_pack_s_picture_file_as_a_value_and_never_a_bare_flag() {
-        let plain = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), None);
+        let plain = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), None, &[]);
         assert!(!plain.iter().any(|a| a == "--vision"), "{plain:?}");
         // the engine reads the file itself, so the flag takes the path (a bare `--vision` on strata-q4-lite only prints "note:
         // --vision (no file) is accepted and ignored") and it is not required to be last: a value follows it
@@ -1499,13 +1518,13 @@ mod tests {
         let file = Path::new("D:/m/Qwen4-35B-A3B-Vision.strata");
         #[cfg(not(windows))]
         let file = Path::new("/m/Qwen4-35B-A3B-Vision.strata");
-        let on = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), Some(file));
+        let on = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), Some(file), &[]);
         assert_eq!(on.len(), plain.len() + 2, "one flag and one value: {on:?}");
         assert_eq!(&on[on.len() - 2..], ["--vision", file.to_string_lossy().as_ref()]);
         assert_eq!(on.iter().filter(|a| *a == "--vision").count(), 1, "{on:?}");
         // an absolute path whatever it was given, because the engine is started in its own folder
         assert!(Path::new(on.last().unwrap()).is_absolute(), "{on:?}");
-        let relative = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), Some(Path::new("Vision.strata")));
+        let relative = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), Some(Path::new("Vision.strata")), &[]);
         assert!(Path::new(relative.last().unwrap()).is_absolute(), "{relative:?}");
     }
 
@@ -1650,8 +1669,8 @@ mod tests {
         assert!(!s.contains("http") && !s.contains("download it"), "no invented download: {s}");
         // the pack is complete without it: the same start carries no --vision at all
         assert_eq!(
-            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, 0, &verified(), off.projector()),
-            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, 0, &verified(), None),
+            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, 0, &verified(), off.projector(), &[]),
+            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, 0, &verified(), None, &[]),
             "pictures off is the argument line without the flag"
         );
         // and the engine's own size and digest are pinned, so the file a person puts there is known

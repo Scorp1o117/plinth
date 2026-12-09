@@ -173,6 +173,8 @@ impl EngineAdapter for LlamaCppAdapter {
     }
 
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
+        // extra arguments are one argv list after Plinth's own; what this engine does not take stops the plan here, before any build is picked
+        check_extra_args_for(EngineId::LlamaCpp, false, &opts.extra_args).map_err(Error::Unsupported)?;
         let installed = self.installed();
         let build = match &opts.build {
             Some(want) => installed.into_iter().find(|b| &b.build == want),
@@ -716,6 +718,8 @@ fn build_args(p: &Prepared, preset: PresetId, hw: &HardwareFacts) -> Vec<String>
         a.extend(["--spec-type".into(), spec.join(",")]);
     }
     a.push("--no-webui".into());
+    // the person's own extra arguments, last and verbatim (validated in the plan; one argv element each, no shell)
+    a.extend(p.options.extra_args.iter().cloned());
     a
 }
 
@@ -1144,5 +1148,22 @@ mod tests {
         assert_eq!(spec.endpoint.alias, "m");
         assert!(spec.args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
         assert!(spec.to_bat().contains("--port 18200"));
+    }
+
+    #[test]
+    fn extra_arguments_are_appended_verbatim_after_plinths_own() {
+        let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(std::env::temp_dir().join("plinth-test-lib")).unwrap());
+        let a = LlamaCppAdapter::new(Library::new(r"D:\lib"), dl);
+        let opts = LaunchOptions { extra_args: vec!["--temp".into(), "0.7".into(), "-n".into(), "512".into()], ..Default::default() };
+        let p = prepared(moe_facts(), 36_000 * MIB, Backend::Cuda12, opts);
+        let preset = a.presets().remove(0);
+        // the real start and the preview build the same line (the preview differs only in the device probe)
+        for spec in [a.launch_spec(&p, &preset, &hw(13_700)), a.launch_spec_preview(&p, &preset, &hw(13_700)).spec] {
+            assert_eq!(&spec.args[spec.args.len() - 4..], ["--temp", "0.7", "-n", "512"], "{}", spec.command_line());
+            assert!(spec.command_line().ends_with("--temp 0.7 -n 512"), "{}", spec.command_line());
+        }
+        // and the plan refuses what this engine does not take, before any build is picked
+        let bad = LaunchOptions { extra_args: vec!["--port".into(), "9999".into()], ..Default::default() };
+        assert!(a.plan(&p.model, &bad).is_err());
     }
 }
