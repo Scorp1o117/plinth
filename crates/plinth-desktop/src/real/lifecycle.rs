@@ -8,15 +8,20 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tauri::AppHandle;
 
+/// The Windows startup list the autostart switch writes. Windows only: off Windows there is no Run key to write.
+#[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 const VALUE: &str = "Plinth";
 const DAY_MS: u64 = 24 * 3600 * 1000;
 
 /// `PLINTH_RUN_KEY` lets tests use another registry key than the real startup list.
+#[cfg(windows)]
 fn run_key() -> String {
     std::env::var("PLINTH_RUN_KEY").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| RUN_KEY.to_string())
 }
 
+#[cfg(windows)]
 pub fn autostart_command() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     Ok(format!("\"{}\" --autostart", exe.display()))

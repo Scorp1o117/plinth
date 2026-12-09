@@ -75,12 +75,14 @@ fn remove_known_secrets(text: &str) -> String {
     s
 }
 
-/// Folders that name the Windows user, longest first: the profile and the folders under it, in every spelling the text may use.
+/// The user's home and data folders, longest first: the profile and the folders under it, in every spelling the text may use.
+/// On Windows those are `USERPROFILE` and its app-data folders; on Linux `HOME` and the `XDG_*` folders (the last two are
+/// unset on Windows, so the same list serves both). The home spelling also catches a user name written on its own.
 fn local_paths() -> &'static Vec<(Regex, &'static str)> {
     static P: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     P.get_or_init(|| {
         let mut v: Vec<(String, &'static str)> = Vec::new();
-        for (var, to) in [("USERPROFILE", "<home>"), ("LOCALAPPDATA", "<local-appdata>"), ("APPDATA", "<appdata>"), ("TEMP", "<temp>"), ("TMP", "<temp>")] {
+        for (var, to) in [("USERPROFILE", "<home>"), ("HOME", "<home>"), ("LOCALAPPDATA", "<local-appdata>"), ("APPDATA", "<appdata>"), ("XDG_CONFIG_HOME", "<config>"), ("XDG_DATA_HOME", "<data>"), ("TEMP", "<temp>"), ("TMP", "<temp>")] {
             let Ok(p) = std::env::var(var) else { continue };
             let p = p.trim().trim_end_matches(['\\', '/']).trim_start_matches(r"\\?\").to_string();
             if p.chars().count() < 6 {

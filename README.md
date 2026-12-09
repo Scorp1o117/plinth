@@ -73,6 +73,22 @@ Also: optional LAN sharing with its own access key (off by default), zero teleme
 2. **Pick a model.** Open **Models** and search Hugging Face, or point Plinth at a folder you already have. Plinth reads the headers and tells you whether it fits before anything is downloaded; the first-run wizard offers a model for this PC's class if you would rather be led through it.
 3. **Start it and connect.** Press start in **Studio**. Plinth downloads the engine build for this card, verifies it, starts it and serves the fixed address. Copy that address into any app, or use the snippets below.
 
+### On Linux (x86_64)
+
+Linux packages are built by CI and attached to a workflow run as artifacts, not published as a release yet. The **deb** is for Debian/Ubuntu and derivatives:
+
+```bash
+sudo apt install ./Plinth_<version>_amd64.deb   # pulls in the runtime dependencies, WebKitGTK among them
+```
+
+The **AppImage** runs on most distributions without installing anything:
+
+```bash
+chmod +x Plinth_<version>_amd64.AppImage && ./Plinth_<version>_amd64.AppImage
+```
+
+Both need the WebKitGTK 4.1 runtime (`libwebkit2gtk-4.1-0`, with GTK 3 and libsoup 3): the deb declares it and `apt` installs it; an AppImage bundles most of what it needs but may still not start on a distribution whose system libraries are much older or newer. The Linux build is new and not yet exercised on real hardware: engines for Linux are still being wired up, so model inference on Linux is not a promise. On Windows the installer remains the supported path.
+
 ### Connect your apps
 
 **OpenAI-compatible** (Cherry Studio, Chatbox, VS Code, Open WebUI, the OpenAI SDKs):
@@ -168,11 +184,11 @@ cargo build --release -p plinth-cli                      # target\release\plinth
 cargo build -p plinth-desktop --features custom-protocol # debug desktop app with the UI embedded
 ```
 
-The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`; `pwsh scripts\release-build.ps1` builds `plinth.exe` first and then the app from the same commit, and needs the updater key (see the file header). `scripts\msvc-env.ps1` is the maintainers' portable-toolchain helper and is not needed with a normal Rust and Build Tools install. The proof scripts in `crates/plinth-desktop/tools` write into a work folder that `PLINTH_WORK` selects (default: the folder above your checkout). Where the app looks for updates and where its links point is set in `crates/plinth-desktop/release-config.env`.
+The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`; `pwsh scripts\release-build.ps1` builds `plinth.exe` first and then the app from the same commit, and needs the updater key (see the file header). The Linux packages follow the same steps in `.github/workflows/linux-package.yml` (`tauri build --bundles deb,appimage --config tauri.linux.json`, no signing key). `scripts\msvc-env.ps1` is the maintainers' portable-toolchain helper and is not needed with a normal Rust and Build Tools install. The proof scripts in `crates/plinth-desktop/tools` write into a work folder that `PLINTH_WORK` selects (default: the folder above your checkout). Where the app looks for updates and where its links point is set in `crates/plinth-desktop/release-config.env`.
 
 ## Requirements and limits
 
-- **Windows 10 or 11 x64 only.** There is no macOS or Linux build. An NVIDIA CUDA card is recommended; AMD, Intel and the processor alone run through llama.cpp and the engines' own Windows packages.
+- **Windows 10 or 11 x64 is the tested platform.** Linux x86_64 packages exist as CI artifacts (see "On Linux" above) but are not yet exercised on real hardware, and there is no macOS build. An NVIDIA CUDA card is recommended; AMD, Intel and the processor alone run through llama.cpp and the engines' own Windows packages.
 - **The installer is not code-signed.** Windows SmartScreen warns on first run; verify the SHA-256 before you continue. App updates carry a separate updater signature, and engine updates only install builds whose checksum is pinned in Plinth or published by GitHub's own API.
 - **Engines are downloaded on demand, never bundled.** The specialist engines were verified on one model family, on one PC; another model is offered with a warning and the engine decides. A GGUF on Basalt is converted first (about 37 GB, only after you agree, and slower than a native pack), and a Strata conversion today is about 25 GB and about 60 minutes.
 - **PolyStrata maps about 11.5 GB of per-layer table into RAM.** With less free memory than the verified run had it pages from disk, so loading is slower; Plinth warns rather than refusing.

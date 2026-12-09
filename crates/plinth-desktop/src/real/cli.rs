@@ -1,6 +1,6 @@
-//! The command line that ships with the app: where `plinth.exe` is, and the "Add plinth to my PATH" switch.
+//! The command line that ships with the app: where the `plinth` binary is, and the "Add plinth to my PATH" switch.
 //!
-//! The setup puts `plinth.exe` next to `plinth-desktop.exe` in the per-user install folder. The switch edits only the
+//! The setup puts `plinth.exe` (Linux: `plinth`) next to the app binary in the per-user install folder. The switch edits only the
 //! user's PATH (`HKCU\Environment`, `Path`, keeping its registry type) and tells running programs with `WM_SETTINGCHANGE`.
 //! It is off by default and never touches the machine PATH.
 //!
@@ -24,17 +24,23 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// Where the app records the entry it put on the user's PATH (the uninstaller reads it through `--remove-cli-path`).
+/// Where the app records the entry it put on the user's PATH (the uninstaller reads it through `--remove-cli-path`). Windows only: off Windows the PATH switch has no store behind it.
+#[cfg(windows)]
 const RECORD_KEY: &str = r"Software\SC117\Plinth";
+#[cfg(windows)]
 const RECORD_VALUE: &str = "CliPathEntry";
+/// The binary name of the command line this platform ships: `plinth.exe` on Windows, `plinth` elsewhere.
+#[cfg(windows)]
 const CLI_FILE: &str = "plinth.exe";
+#[cfg(not(windows))]
+const CLI_FILE: &str = "plinth";
 
 /// The folder the running app lives in (and where the setup put `plinth.exe`).
 fn app_dir() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))
 }
 
-/// `plinth.exe` next to the app, when it is there.
+/// The command line next to the app, when it is there.
 pub fn cli_exe() -> Option<PathBuf> {
     app_dir().map(|d| d.join(CLI_FILE)).filter(|p| p.is_file())
 }

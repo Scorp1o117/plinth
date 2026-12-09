@@ -1,0 +1,127 @@
+# Plinth Linux package build: the desktop app as .deb and AppImage, built on ubuntu-latest.
+#
+# Why this file exists: Linux P1 packaging. ci-linux.yml proves the libraries build and their
+# unit tests pass; this workflow proves the Tauri desktop crate bundles into installable Linux
+# packages. It uploads both bundles as workflow artifacts (14 days) for manual testing. It
+# publishes nothing and signs nothing: the artifacts are unsigned, and the in-app updater is
+# not fed by them (see below).
+#
+# Trigger choice — pull requests, but only when packaging-relevant files change, plus manual runs:
+# a full Tauri release build takes most of the timeout on a cold cache, so running it on every
+# pull request would tax contributors whose change cannot affect the bundles. The path filter
+# keeps the signal where it matters: every push to this branch while packaging is being worked
+# on, and any later change to the desktop crate, the bundle configs, the Cargo manifests or
+# this workflow itself. Deliberately NOT a required status check (same reasoning as ci.yml):
+# the Windows job stays the required check, and a red packaging build must not block a library
+# change that cannot fix it. Revisit once the build is routinely green.
+#
+# What it builds, mirroring scripts/release-build.ps1 on Windows:
+#   1. cargo build --release -p plinth-cli        (the `plinth` command line)
+#   2. copy it to target/cli-stage/plinth         (what tauri.linux.json bundles next to the app)
+#   3. tauri build --bundles deb,appimage --config tauri.linux.json
+# The Tauri CLI is the one from crates/plinth-desktop/package-lock.json (npm ci), exactly as
+# the Windows script uses node_modules\.bin\tauri.cmd — the CLI version cannot drift from the
+# lockfile. tauri.linux.json is the Linux override merged over tauri.conf.json (the same pattern
+# as tauri.release.json on Windows): it sets the Linux bundle targets, turns off updater
+# artifacts and stages the command line. The Windows NSIS config in tauri.conf.json is untouched
+# and unused here; on Linux the `windows` bundle section is inert.
+#
+# No updater signing: `createUpdaterArtifacts` is false in tauri.linux.json, so the build needs
+# no signing key and CI holds none. The signed latest.json the Windows release publishes names
+# only the NSIS installer, so a Linux build checking it would be offered a Windows setup; the
+# Linux updater manifest (and the per-platform selection in the app) is deferred work. Do not
+# "fix" that by generating a key in CI.
+#
+# System libraries are the Tauri 2 Linux prerequisites for the locked CLI: WebKitGTK 4.1 and
+# libsoup 3 (the webview), GTK 3, libappindicator (the tray icon), librsvg (bundler icon
+# rendering) and patchelf (AppImage). `fakeroot` is not listed: recent dpkg-deb builds as root
+# without it, and the runner user is uid 0 by sudo. The deb's runtime dependencies are declared
+# by the bundler from the linked libraries, not by this apt line.
+name: Linux packages (deb / AppImage)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/plinth-desktop/**"
+      - "crates/plinth-cli/**"
+      - "design/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/release-build.ps1"
+      - ".github/workflows/linux-package.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Tauri deb + AppImage (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust (stable, default host toolchain)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Node (only for the Tauri CLI, as on Windows)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install the Tauri Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            build-essential \
+            libssl-dev
+
+      # Step 1-2 of scripts/release-build.ps1, for Linux paths and file names.
+      - name: Build the plinth command line and stage it next to the app
+        run: |
+          cargo build --release -p plinth-cli
+          mkdir -p target/cli-stage
+          cp target/release/plinth target/cli-stage/plinth
+          chmod +x target/cli-stage/plinth
+          target/cli-stage/plinth --help | head -n 5
+
+      - name: Install the Tauri CLI from the lockfile
+        working-directory: crates/plinth-desktop
+        run: npm ci
+
+      # Step 3 of scripts/release-build.ps1, for Linux: deb and AppImage instead of nsis.
+      # No TAURI_SIGNING_PRIVATE_KEY: tauri.linux.json sets createUpdaterArtifacts to false.
+      - name: Build the deb and the AppImage
+        working-directory: crates/plinth-desktop
+        run: ./node_modules/.bin/tauri build --bundles deb,appimage --config tauri.linux.json
+
+      - name: Show what was built
+        run: |
+          ls -lh target/release/bundle/deb target/release/bundle/appimage
+          dpkg-deb --contents target/release/bundle/deb/*.deb | grep -E "usr/bin|usr/share/applications|usr/share/icons" | head -n 20
+
+      - name: Upload the deb and the AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: plinth-linux-packages
+          path: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 14
