@@ -11,11 +11,11 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![Latest release](https://img.shields.io/github/v/release/Scorp1o117/plinth?label=release&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases/latest) [![Total downloads](https://img.shields.io/github/downloads/Scorp1o117/plinth/total?label=downloads&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases) [![License](https://img.shields.io/github/license/Scorp1o117/plinth?label=license&color=1C1D1E)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20x64-1C1D1E)](#requirements-and-limits) [![Website](https://img.shields.io/badge/website-plinth.sc117.org-1C1D1E)](https://plinth.sc117.org/)
+[![Latest release](https://img.shields.io/github/v/release/Scorp1o117/plinth?label=release&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases/latest) [![Total downloads](https://img.shields.io/github/downloads/Scorp1o117/plinth/total?label=downloads&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases) [![License](https://img.shields.io/github/license/Scorp1o117/plinth?label=license&color=1C1D1E)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-1C1D1E)](#requirements-and-limits) [![Website](https://img.shields.io/badge/website-plinth.sc117.org-1C1D1E)](https://plinth.sc117.org/)
 
-### [Download v0.1.5 for Windows x64](https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_x64-setup.exe)
+### [Download v0.1.5 for Windows x64](https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_x64-setup.exe) · [Linux x86_64: .deb](https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_amd64.deb) · [Linux x86_64: AppImage](https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_amd64.AppImage)
 
-Windows x64 installer · [release page](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.5) · [Linux packages](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.5) · <sub>SHA-256 in the release</sub>
+Windows x64 installer · Linux x86_64 (Ubuntu 24.04+, Debian 13+; the AppImage needs FUSE to run directly) · [release page](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.5) · <sub>SHA-256 in the release</sub>
 
 [Website](https://plinth.sc117.org/) · [Releases](https://github.com/Scorp1o117/plinth/releases) · [Report an issue](https://github.com/Scorp1o117/plinth/issues/new/choose)
 
@@ -26,7 +26,7 @@ Windows x64 installer · [release page](https://github.com/Scorp1o117/plinth/rel
 
 </div>
 
-Plinth is a Windows desktop app and command line that runs local language models for you. It checks your hardware, judges whether a Hugging Face model will run on it (without downloading the whole model first), downloads the files, starts an inference engine, and gives every other app one fixed local address: `http://127.0.0.1:17870/v1` (OpenAI-compatible, and Anthropic Messages for tools such as Claude Code). The installer is per-user, needs no administrator rights, and ships an interface in English and Simplified Chinese.
+Plinth is a desktop app and command line for Windows 10/11 x64 and Linux x86_64 (Ubuntu 24.04+, Debian 13+) that runs local language models for you. It checks your hardware, judges whether a Hugging Face model will run on it (without downloading the whole model first), downloads the files, starts an inference engine, and gives every other app one fixed local address: `http://127.0.0.1:17870/v1` (OpenAI-compatible, and Anthropic Messages for tools such as Claude Code). The Windows installer is per-user and needs no administrator rights; on Linux the deb installs system-wide with `apt`. It ships an interface in English and Simplified Chinese.
 
 ## Why Plinth
 
@@ -75,19 +75,19 @@ Also: optional LAN sharing with its own access key (off by default), zero teleme
 
 ### On Linux (x86_64)
 
-Linux packages are published with the release: the **deb** is for Debian/Ubuntu and derivatives:
+0.1.5 ships Linux packages built on the pinned `ubuntu-24.04` runner: the **deb** for Debian/Ubuntu and derivatives, and the **AppImage** for everything else. Direct download: [`Plinth_0.1.5_amd64.deb`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_amd64.deb) · [`Plinth_0.1.5_amd64.AppImage`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_amd64.AppImage).
 
 ```bash
-sudo apt install ./Plinth_<version>_amd64.deb   # pulls in the runtime dependencies, WebKitGTK among them
+sudo apt install ./Plinth_0.1.5_amd64.deb   # pulls in the runtime dependencies, WebKitGTK among them
 ```
-
-The **AppImage** runs on most distributions without installing anything:
 
 ```bash
-chmod +x Plinth_<version>_amd64.AppImage && ./Plinth_<version>_amd64.AppImage
+chmod +x Plinth_0.1.5_amd64.AppImage && ./Plinth_0.1.5_amd64.AppImage
 ```
 
-Both need the WebKitGTK 4.1 runtime (`libwebkit2gtk-4.1-0`, with GTK 3 and libsoup 3): the deb declares it and `apt` installs it; an AppImage bundles most of what it needs but may still not start on a distribution whose system libraries are much older or newer. The engine catalogs carry Linux packages (llama.cpp, Strata, PolyStrata and Basalt CUDA builds), and GPU detection reads `/sys/class/drm`. The Linux build is new and not yet exercised on real hardware the way the Windows build is, so treat engine start on Linux as best-effort, and update a Linux install by downloading the new package. On Windows the installer remains the supported path.
+Both packages need glibc 2.39 or newer — Ubuntu 24.04+ or Debian 13+; Debian 12 and older will not run this build. The deb declares the WebKitGTK 4.1 runtime (`libwebkit2gtk-4.1-0`, with GTK 3 and libsoup 3) and `apt` installs it; the AppImage bundles most of what it needs but may still not start on a distribution whose system libraries are much older or newer. On a system without FUSE the AppImage cannot mount directly: run `./Plinth_0.1.5_amd64.AppImage --appimage-extract-and-run`, or `--appimage-extract` and then `squashfs-root/AppRun`. The engine catalogs carry Linux packages (llama.cpp, Strata, PolyStrata and Basalt CUDA builds), and GPU detection reads `/sys/class/drm`.
+
+What was verified: on Ubuntu 24.04 under WSL2 with an RTX 4080 SUPER — the release build, `plinth hw` hardware detection, a llama.cpp CUDA smoke run (6/6), the deb install plus the GUI's first screen, and the AppImage extracted plus GUI. Other distributions and bare-metal Linux have not been exercised yet, and starting Strata and Basalt on Linux is still best-effort. The packages are unsigned, and the in-app updater does not cover Linux yet: update a Linux install by downloading the new package. On Windows the installer remains the supported path.
 
 ### Connect your apps
 
@@ -121,7 +121,7 @@ All four engines are listed and start like any other; nothing is bundled in the 
 
 | Engine | Upstream | What it reads | Where it runs |
 | --- | --- | --- | --- |
-| **llama.cpp** | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | GGUF directly, no conversion | Any Windows PC: processor, Vulkan, or CUDA 12/13 builds; always the last fallback |
+| **llama.cpp** | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | GGUF directly, no conversion | Windows and Linux: processor, Vulkan, or CUDA 12/13 builds; always the last fallback |
 | **Strata** | [Niko1221/Strata](https://github.com/Niko1221/Strata) | a native `.strata` pack, converted once (Qwen4-35B-A3B today) | NVIDIA CUDA 12 (Pascal, Volta, or a driver older than 580) and CUDA 13, AMD HIP (RX 6000 / 7000 / 9000), Intel Arc Battlemage G31 SYCL |
 | **PolyStrata** | [simplexai-labs/PolyStrata](https://github.com/simplexai-labs/PolyStrata) | dual-shard GGUF in place, no conversion | NVIDIA CUDA 13, AMD HIP (RDNA 1 to 4 and the integrated parts, such as Strix Halo) |
 | **Basalt** | [jesdga95/basalt](https://github.com/jesdga95/basalt) | a native `.basalt` pack; a plain GGUF is converted first, the slower route Basalt documents | RTX 50 (Blackwell) only; pins official v0.7.1 |
@@ -147,7 +147,7 @@ Only one RTX 5070 Ti 16 GB was tested for real, with Qwen4-35B-A3B from the SC11
 
 ## For agents
 
-`plinth.exe` ships next to the app (`%LOCALAPPDATA%\Plinth` by default; Settings has "Add plinth to my PATH", off by default and user PATH only). It is built for scripts and coding agents: no command reads stdin, output is English, and `--json` is a global flag (`PLINTH_JSON=1` turns it on for the session).
+`plinth.exe` ships next to the app on Windows (`%LOCALAPPDATA%\Plinth` by default; Settings has "Add plinth to my PATH", off by default and user PATH only); on Linux the deb installs it at `/usr/bin/plinth` and the AppImage bundles it next to the app. It is built for scripts and coding agents: no command reads stdin, output is English, and `--json` is a global flag (`PLINTH_JSON=1` turns it on for the session).
 
 - With `--json`, stdout is **one JSON object** with `"schema": 1` — or, for commands that stay up (`run`, `serve`, `gateway`, `quickstart`, `metrics live`), one object per line with an `"event"` name.
 - A failure prints one object on stderr and nothing on stdout, for example `{"schema":1,"error":{"code":"model_not_found","params":{"id":"x"},"message":"no model \"x\" in the library"}}`.
@@ -176,7 +176,7 @@ The full contract — every command, what it prints, what it writes and which gu
 
 ## Build from source
 
-You need Windows 10 or 11 x64, Rust 1.85 or newer (MSVC toolchain, `x86_64-pc-windows-msvc`), the Visual Studio Build Tools with the Windows SDK, and Node.js only for the desktop tools.
+On Windows you need Windows 10 or 11 x64, Rust 1.85 or newer (MSVC toolchain, `x86_64-pc-windows-msvc`), the Visual Studio Build Tools with the Windows SDK, and Node.js only for the desktop tools.
 
 ```powershell
 cargo test --workspace
@@ -184,12 +184,22 @@ cargo build --release -p plinth-cli                      # target\release\plinth
 cargo build -p plinth-desktop --features custom-protocol # debug desktop app with the UI embedded
 ```
 
-The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`; `pwsh scripts\release-build.ps1` builds `plinth.exe` first and then the app from the same commit, and needs the updater key (see the file header). The Linux packages follow the same steps in `.github/workflows/linux-package.yml` (`tauri build --bundles deb,appimage --config tauri.linux.json`, no signing key). `scripts\msvc-env.ps1` is the maintainers' portable-toolchain helper and is not needed with a normal Rust and Build Tools install. The proof scripts in `crates/plinth-desktop/tools` write into a work folder that `PLINTH_WORK` selects (default: the folder above your checkout). Where the app looks for updates and where its links point is set in `crates/plinth-desktop/release-config.env`.
+On Linux (Ubuntu 24.04+, the supported floor) you need Rust 1.85 or newer, Node.js for the Tauri CLI, and the Tauri 2 system libraries:
+
+```bash
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libappindicator3-dev librsvg2-dev patchelf
+cd crates/plinth-desktop && npm ci   # the Tauri CLI from the lockfile; the version cannot drift
+cargo test --workspace
+cargo build --release -p plinth-cli                      # target/release/plinth
+cargo build -p plinth-desktop --features custom-protocol # debug desktop app with the UI embedded
+```
+
+The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`; `pwsh scripts\release-build.ps1` builds `plinth.exe` first and then the app from the same commit, and needs the updater key (see the file header). The Linux packages follow the same steps in `.github/workflows/linux-package.yml` (`tauri build --bundles deb,appimage --config tauri.linux.json`, no signing key, built on the pinned `ubuntu-24.04` runner so the packages need glibc 2.39 and no newer). `scripts\msvc-env.ps1` is the maintainers' portable-toolchain helper and is not needed with a normal Rust and Build Tools install. The proof scripts in `crates/plinth-desktop/tools` write into a work folder that `PLINTH_WORK` selects (default: the folder above your checkout). Where the app looks for updates and where its links point is set in `crates/plinth-desktop/release-config.env`.
 
 ## Requirements and limits
 
-- **Windows 10 or 11 x64 is the tested platform.** Linux x86_64 packages exist as CI artifacts (see "On Linux" above) but are not yet exercised on real hardware, and there is no macOS build. An NVIDIA CUDA card is recommended; AMD, Intel and the processor alone run through llama.cpp and the engines' own Windows packages.
-- **The installer is not code-signed.** Windows SmartScreen warns on first run; verify the SHA-256 before you continue. App updates carry a separate updater signature, and engine updates only install builds whose checksum is pinned in Plinth or published by GitHub's own API.
+- **Windows 10/11 x64 and Ubuntu 24.04 x86_64 are tested; other distributions, and bare-metal Linux, have not been exercised yet**, and there is no macOS build. Linux needs glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+; Debian 12 and older will not run this build). An NVIDIA CUDA card is recommended; AMD, Intel and the processor alone run through llama.cpp and the engines' own packages.
+- **The installer is not code-signed.** Windows SmartScreen warns on first run; verify the SHA-256 before you continue. The Linux packages are unsigned too. App updates carry a separate updater signature (Windows only for now; the in-app updater does not cover Linux yet), and engine updates only install builds whose checksum is pinned in Plinth or published by GitHub's own API.
 - **Engines are downloaded on demand, never bundled.** The specialist engines were verified on one model family, on one PC; another model is offered with a warning and the engine decides. A GGUF on Basalt is converted first (about 37 GB, only after you agree, and slower than a native pack), and a Strata conversion today is about 25 GB and about 60 minutes.
 - **PolyStrata maps about 11.5 GB of per-layer table into RAM.** With less free memory than the verified run had it pages from disk, so loading is slower; Plinth warns rather than refusing.
 - **Estimates are estimates.** Video memory, loading progress and non-live speed are worked out from this PC and the file headers, and the interface marks them as such. Downloads cannot be speed-limited yet.
@@ -198,7 +208,7 @@ The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`
 
 - **Zero telemetry.** No analytics, no accounts, no crash reporting. Plinth talks to Hugging Face for models and to GitHub for updates, and to nothing else.
 - **Remote access is off by default.** Turned on, it listens on the local network over plain HTTP with its own access key: that is for a trusted LAN, and a VPN or another encrypted link is the answer across networks. Remote management and remote auto-load are separately off by default.
-- **Secrets stay in Windows.** The Hugging Face token and the gateway keys live in Windows Credential Manager, not in a settings file; older plaintext values are migrated and cleared.
+- **Secrets stay in the operating system's credential store, never in a settings file.** On Windows the Hugging Face token and the gateway keys live in Windows Credential Manager; on Linux they live in user-only files (mode 0600, in a 0700 folder) under the app's data folder. Older plaintext values are migrated and cleared on both.
 - **Feedback shows a preview first.** The diagnostic bundle is redacted for your keys and user folder, engine logs are not attached by default, and the browser opens only after you confirm.
 
 ## What is in this repository
