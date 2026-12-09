@@ -11,7 +11,7 @@
 - Repository: `https://github.com/Scorp1o117/plinth`
 - Release: `https://github.com/Scorp1o117/plinth/releases/tag/v0.1.5`
 - Windows installer: `Plinth_0.1.5_x64-setup.exe` (Windows x64, per-user install, no administrator rights)
-- Linux package: `Plinth_0.1.5_amd64.deb` (Debian/Ubuntu and derivatives, x86_64)
+- Linux package: `Plinth_0.1.5_amd64.deb` (Ubuntu 24.04 or newer and derivatives, x86_64; Debian 13+)
 - Linux package: `Plinth_0.1.5_amd64.AppImage` (x86_64, runs without installing)
 - Checksums are in the release. The installers are not code-signed; SmartScreen warns on first run on Windows.
 
@@ -19,10 +19,10 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 
 ### Linux (first release)
 
-- **Packages.** The desktop app ships as a `.deb` and an AppImage for x86_64 Linux, built on Ubuntu CI. The deb also installs the `plinth` command line at `/usr/bin/plinth`; the AppImage bundles it next to the app.
+- **Packages.** The desktop app ships as a `.deb` and an AppImage for x86_64 Linux, built on Ubuntu 24.04 CI. The deb also installs the `plinth` command line at `/usr/bin/plinth`; the AppImage bundles it next to the app.
 - **Engines.** The engine catalogs carry Linux packages now: llama.cpp (the pinned b12971 Ubuntu builds — CUDA 12.8, CUDA 13.5, CPU and Vulkan), Strata and PolyStrata CUDA builds, and Basalt's Linux tarball. Downloads are checked against their published SHA-256 digests and unpacked the same way as on Windows. Linux HIP and SYCL packages are not offered in this release.
 - **Hardware.** GPU detection reads `/sys/class/drm` on Linux: AMD and Intel cards are named from their PCI ids, AMD VRAM sizes come from sysfs, and NVIDIA stays on `nvidia-smi`. A card Plinth does not know keeps its plain PCI name instead of being matched to a guessed package.
-- **Install notes.** The deb declares its runtime dependencies (WebKitGTK 4.1, GTK 3, libsoup 3) and `apt` installs them with it. The AppImage needs FUSE to run directly; on a system without it, run `./Plinth_0.1.5_amd64.AppImage --appimage-extract-and-run`.
+- **Install notes.** The deb declares its runtime dependencies (WebKitGTK 4.1, GTK 3, libsoup 3) and `apt` installs them with it. The AppImage needs FUSE to run directly; on a system without it, run `./Plinth_0.1.5_amd64.AppImage --appimage-extract-and-run` (if extraction is refused, `--appimage-extract` and run `squashfs-root/AppRun`). Both packages need **glibc 2.39 or newer** — Ubuntu 24.04+ and Debian 13+; Debian 12 and older are not supported by this build.
 - **Limits of a first release.** The Linux build is new: it was verified on Ubuntu 24.04 under WSL2 with an RTX 4080 SUPER (release build, GPU detection, a llama.cpp CUDA smoke run, the .deb install and the desktop's first screen), but not yet on a bare-metal install or other distributions. Treat starting Strata and Basalt on Linux as best-effort. The in-app updater does not cover the Linux packages yet, so update a Linux install by downloading the new package. The packages are unsigned.
 
 ### Models and library
@@ -59,7 +59,7 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 
 ### Known limits
 
-- This is the first Linux release: the Linux packages are unsigned, the in-app updater does not cover them yet, and the Linux build was verified under WSL2 (Ubuntu 24.04, RTX 4080 SUPER) rather than on a bare-metal install. macOS is not supported yet.
+- This is the first Linux release: the Linux packages are unsigned, need glibc 2.39 (Ubuntu 24.04+, Debian 13+), the in-app updater does not cover them yet, and the Linux build was verified under WSL2 (Ubuntu 24.04, RTX 4080 SUPER) rather than on a bare-metal install. macOS is not supported yet.
 - The Windows installer is not Authenticode-signed, so SmartScreen warns on first run; the update signature is separate and is in place.
 - Downgrade protection lives in the setup itself, so the 0.1.0 and 0.1.1 setups still replace a newer install; 0.1.2 and 0.1.5 refuse and change nothing.
 - Verification is still one Windows PC (RTX 5070 Ti 16 GB, 32 GB RAM) and a small set of model files. The interface marks estimates as estimates.
@@ -73,7 +73,7 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 - 仓库：`https://github.com/Scorp1o117/plinth`
 - 发布页：`https://github.com/Scorp1o117/plinth/releases/tag/v0.1.5`
 - Windows 安装包：`Plinth_0.1.5_x64-setup.exe`（Windows x64，每用户安装，不需要管理员权限）
-- Linux 包：`Plinth_0.1.5_amd64.deb`（Debian/Ubuntu 及其衍生版，x86_64）
+- Linux 包：`Plinth_0.1.5_amd64.deb`（Ubuntu 24.04 及以上及其衍生版，x86_64；Debian 13 及以上）
 - Linux 包：`Plinth_0.1.5_amd64.AppImage`（x86_64，不安装直接运行）
 - 校验值在发布页里。安装包没有代码签名，Windows 上首次运行会弹 SmartScreen。
 
@@ -81,10 +81,10 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 
 ### Linux（第一个版本）
 
-- **安装包。** 桌面应用出 x86_64 Linux 的 `.deb` 和 AppImage，是在 Ubuntu CI 上构建的。deb 还会把 `plinth` 命令行装到 `/usr/bin/plinth`；AppImage 把它带在应用旁边。
+- **安装包。** 桌面应用出 x86_64 Linux 的 `.deb` 和 AppImage，是在 Ubuntu 24.04 CI 上构建的。deb 还会把 `plinth` 命令行装到 `/usr/bin/plinth`；AppImage 把它带在应用旁边。
 - **引擎。** 引擎目录现在带 Linux 包了：llama.cpp（锁定的 b12971 Ubuntu 版——CUDA 12.8、CUDA 13.5、CPU 和 Vulkan）、Strata 和 PolyStrata 的 CUDA 版、Basalt 的 Linux tar 包。下载按发布的 SHA-256 校验，解包方式和 Windows 一样。这个版本还不提供 Linux 的 HIP 和 SYCL 包。
 - **硬件。** Linux 上从 `/sys/class/drm` 读显卡：AMD 和 Intel 卡按 PCI 编号认，AMD 显存从 sysfs 读，NVIDIA 还是走 `nvidia-smi`。认不出的卡只留一个普通 PCI 名字，不会去猜一个包配给它。
-- **安装说明。** deb 里写了运行时依赖（WebKitGTK 4.1、GTK 3、libsoup 3），`apt` 会一起装。AppImage 直接跑需要 FUSE；在没有 FUSE 的系统上用 `./Plinth_0.1.5_amd64.AppImage --appimage-extract-and-run`。
+- **安装说明。** deb 里写了运行时依赖（WebKitGTK 4.1、GTK 3、libsoup 3），`apt` 会一起装。AppImage 直接跑需要 FUSE；在没有 FUSE 的系统上用 `./Plinth_0.1.5_amd64.AppImage --appimage-extract-and-run`（如果解包被拒，用 `--appimage-extract` 后跑 `squashfs-root/AppRun`）。两个包都要求 **glibc 2.39 或更新**——Ubuntu 24.04+、Debian 13+；Debian 12 及更早不支持这个构建。
 - **第一个版本的限制。** Linux 构建还很新：已在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上验过 release 构建、显卡识别、llama.cpp CUDA 冒烟、.deb 安装和桌面首屏，但还没在裸机安装和其他发行版上跑过。Strata/Basalt 在 Linux 上启动请按「新功能」看待。应用内更新还不覆盖 Linux 包，Linux 版要靠下载新包升级。这些包没有签名。
 
 ### 模型与库
@@ -121,7 +121,7 @@ Plinth 0.1.5 is the first release with a Linux build. There is no macOS build ye
 
 ### 已知限制
 
-- 这是第一个 Linux 版本：Linux 包没有签名，应用内更新还覆盖不到它们，Linux 构建是在 WSL2（Ubuntu 24.04、RTX 4080 SUPER）上验的，还没在裸机安装上跑过。还不支持 macOS。
+- 这是第一个 Linux 版本：Linux 包没有签名、要求 glibc 2.39（Ubuntu 24.04+、Debian 13+），应用内更新还覆盖不到它们，Linux 构建是在 WSL2（Ubuntu 24.04、RTX 4080 SUPER）上验的，还没在裸机安装上跑过。还不支持 macOS。
 - Windows 安装包没有 Authenticode 签名，首次运行会弹 SmartScreen；更新签名是另外一套，已经在用。
 - 拒绝降级的逻辑在安装器自己身上，所以 0.1.0 和 0.1.1 的安装包仍然会覆盖更新的版本；0.1.2 和 0.1.5 会拒绝并且什么都不改。
 - 验证仍然是一台 Windows 桌面（RTX 5070 Ti 16 GB、32 GB 内存）和一小批模型文件。界面里估算的地方都标了估算。
