@@ -1,6 +1,6 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
 import { $, esc, ico, toast, bad, go, tabBar, fmtGb, gb, ringHtml, legendHtml, verdictBadge, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, confirmBig, fmtTps, setVar } from '../util.js';
-import { S, selectedCard, librarySelection, fileOf, setCurrent, running, notify } from '../store.js';
+import { S, selectedCard, librarySelection, fileOf, setCurrent, running, notify, refresh } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { engUpdNote } from '../engupd.js';
 import { api } from '../api.js';
@@ -67,6 +67,27 @@ function engineRows() {
 function nativePackMessage(np) {
   if (!np || !np.known) return { code: 'basalt_native_pack_soon' };
   return { code: 'basalt_native_pack_link', params: { repo: np.repo, file: np.file, size: np.size_bytes, sha256: np.sha256 } };
+}
+
+/** The engine folders: where Plinth looks for engines that are already on this PC, read-only, and the builds it found. */
+function engineFolders() {
+  const sc = S.engineScan || { folders: [], env: [] };
+  const seen = new Set(), found = [];
+  for (const e of S.engines || []) {
+    for (const f of e.found || []) {
+      const k = f.engine + '|' + f.root.toLowerCase();
+      if (!seen.has(k)) { seen.add(k); found.push(f); }
+    }
+  }
+  const busy = S.foundUse;
+  const rows = found.map((f) => `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} ${esc(f.version)} <span class="badge mist">${esc(f.backend)}</span>${f.linked ? `<span class="badge sage">${t('studio.in_your_library')}</span>` : ''}</span><span class="t-meta mono">${esc(f.root)} · ${fmtGb(f.size_bytes / 1e9)}</span></span>${f.linked ? '' : `<button class="btn btn-outline sm" data-action="found-use" data-eng="${f.engine}" data-root="${esc(f.root)}" ${busy ? 'aria-disabled="true"' : ''}>${busy === f.root ? t('studio.found_testing') : t('studio.use_this_build')}</button>`}</li>`).join('');
+  return `<div class="eng-folders">
+    ${sc.folders?.length ? `<ul class="items">${sc.folders.map((p) => `<li>${ico('folder', true)}<span class="grow"><span class="t-item mono">${esc(p)}</span></span><button class="btn btn-ghost sm" data-action="scan-remove" data-path="${esc(p)}">${ico('close', true)}${t('studio.remove_engine_folder')}</button></li>`).join('')}</ul>` : `<p class="t-meta">${t('studio.no_engine_folders')}</p>`}
+    ${sc.env?.length ? `<p class="t-meta">${t('studio.engine_folders_env')} ${sc.env.map(esc).join(' · ')}</p>` : ''}
+    <div><button class="btn btn-outline sm" data-action="scan-add" ${S.instance.state !== 'stopped' ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('studio.add_engine_folder')}</button></div>
+    <h3 class="t-item">${t('studio.found_on_this_pc')}</h3>
+    ${rows ? `<ul class="items eng-found">${rows}</ul>` : `<p class="t-meta">${t('studio.no_found_builds')}</p>`}
+  </div>`;
 }
 
 /** Install buttons for the specialist engines (Strata, PolyStrata, Basalt) with progress and cancel. */
@@ -238,6 +259,10 @@ export function render() {
       <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>${engUpdNote()}
       <p class="t-meta pin-end">${hint('engine')}</p>
     </section>
+    <section class="card" aria-labelledby="h-engfolders">
+      <header><h2 class="t-card" id="h-engfolders">${t('studio.engine_folders')}</h2><span class="t-meta">${t('studio.engine_folders_note')}</span></header>
+      ${engineFolders()}
+    </section>
   </div>
   <div class="api-pill">
     ${ico('api')}
@@ -302,6 +327,41 @@ export const actions = {
     } catch (err) { S.engineTask = null; notify('engine'); bad(b, err.message); }
   },
   async 'eng-cancel'() { if (S.engineTask?.task_id) await api.downloadCancel(S.engineTask.task_id).catch(() => {}); },
+  async 'scan-add'(b) {
+    try {
+      const path = await api.pickFolder();
+      if (!path) return;
+      const r = await api.engineScanAdd(path);
+      S.engineScan = { folders: r.folders || [], env: S.engineScan?.env || [] };
+      toast(t('studio.engine_folder_added'), 'engine');
+      render();
+      await refresh(['engines']);
+      render();
+    } catch (e) { bad(b, e.message); }
+  },
+  async 'scan-remove'(b) {
+    try {
+      const r = await api.engineScanRemove(b.dataset.path);
+      S.engineScan = { folders: r.folders || [], env: S.engineScan?.env || [] };
+      toast(t('studio.engine_folder_removed'), 'engine');
+      render();
+      await refresh(['engines']);
+      render();
+    } catch (e) { bad(b, e.message); }
+  },
+  async 'found-use'(b) {
+    const root = b.dataset.root, eng = b.dataset.eng;
+    S.foundUse = root;
+    render();
+    try {
+      const r = await api.engineUseFound(eng, root);
+      S.foundUse = null;
+      if (r.ok) toast(t('studio.found_added'), 'engine');
+      else toast(t('studio.found_failed'), 'error');
+      await refresh(['engines']);
+      render();
+    } catch (e) { S.foundUse = null; render(); bad(b, e.message); }
+  },
   async 'ws-main'(btn) {
     const i = S.instance, cur = S.current;
     if (i.state === 'running') { api.stop(); return; }

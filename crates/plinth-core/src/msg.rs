@@ -261,6 +261,8 @@ codes! {
     EngineNoteStrata = "engine_note_strata" [] Text;
     EngineNotePolystrata = "engine_note_polystrata" [] Text;
     EngineNoteBasalt = "engine_note_basalt" [] Text;
+    EngineScanNotAFolder = "engine_scan_not_a_folder" ["path"] Text;
+    EngineFoundNone = "engine_found_none" ["engine", "path"] Text;
     // A llama.cpp build the person already has that the catalog would not pick for this card (the CUDA 12.4 build on a
     // Blackwell card runs only through the driver's JIT of its PTX): the start says so and goes on.
     EngineBuildPtxJit = "engine_build_ptx_jit" ["version"] Text;

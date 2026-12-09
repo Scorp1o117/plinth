@@ -59,9 +59,13 @@ fn downloader(app: &App, root: &Path) -> Option<Arc<dyn Downloader>> {
 
 /// An adapter for one of the three. Build it inside `spawn_blocking` (the downloader owns a blocking runtime).
 pub fn make(app: &App, root: &Path, id: EngineId) -> Result<Arc<dyn EngineAdapter>, UiErr> {
+    make_with_scan(app, root, id, false)
+}
+
+pub(super) fn make_with_scan(app: &App, root: &Path, id: EngineId, include_saved: bool) -> Result<Arc<dyn EngineAdapter>, UiErr> {
     let lib = EngLibrary::new(root);
     let dl = downloader(app, root);
-    let scans = super::engine::scan_dirs(app);
+    let scans = super::engine::scan_dirs(app, include_saved);
     let origin = "a folder you chose";
     Ok(match id {
         EngineId::Strata => {
@@ -110,9 +114,13 @@ fn level(l: SupportLevel) -> &'static str {
 /// One engine row for `engine_list`. Reads the library and the hardware facts only; nothing is scanned or downloaded.
 pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Value {
     let (role, name) = ("specialist", label(id));
-    let Ok(a) = make(app, root, id) else { return json!({ "id": id.as_str(), "name": name, "role": role, "installed": false, "note": Value::Null, "size_mb": 0 }) };
+    let Ok(a) = make_with_scan(app, root, id, true) else { return json!({ "id": id.as_str(), "name": name, "role": role, "installed": false, "note": Value::Null, "size_mb": 0 }) };
     let sup = a.probe_support(facts);
     let installed = installed_for(a.as_ref(), facts);
+    let found: Vec<Value> = a.discover_existing_readonly().into_iter().filter(|f| !f.root.starts_with(root)).map(|f| {
+        let linked = installed.iter().any(|b| super::engine::same_found_executable(b, &f));
+        super::engine::found_json(&f, linked)
+    }).collect();
     let lib = EngLibrary::new(root);
     let plan = install::plan_install_for(&lib, id, facts).ok();
     let missing: u64 = plan.as_ref().map(|p| p.download_bytes()).unwrap_or(0);
@@ -132,6 +140,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         "install_parts": plan.as_ref().map(|p| p.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|a| a.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>()).unwrap_or_default(),
         "install_note": plan.as_ref().and_then(|p| p.note.clone()),
         "native_pack": basalt::notice::NATIVE_PACK.json(),
+        "found": found,
     })
 }
 

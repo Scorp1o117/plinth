@@ -312,7 +312,7 @@ pub fn import(lib: &Library, found: &FoundBuild, sink: &dyn Progress) -> Result<
     let entries: Vec<_> = std::fs::read_dir(&found.root).at(&found.root)?.flatten().collect();
     let total = entries.len() as u64;
     for e in &entries {
-        if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+        if crate::engine_build::is_import_metadata_file(&e.file_name().to_string_lossy()) || !e.file_type().is_ok_and(|t| t.is_file()) {
             continue; // top-level files only: llama.cpp release zips are flat
         }
         if let Err(err) = std::fs::hard_link(e.path(), dest.join(e.file_name())) {

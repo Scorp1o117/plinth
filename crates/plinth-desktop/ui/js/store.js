@@ -4,6 +4,7 @@ import { api, listen } from './api.js';
 export const S = {
   hw: null, settings: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
   library: [], engines: [], logs: [], cards: new Map(),
+  engineScan: { folders: [], env: [] }, // the engine folders the person added, and the builds found in them
   current: null,          // { repo, file, engine, revision? }
   run: null,              // active prepare: { task_id, plan, steps, error, mode, finished }
   planRead: null,         // a plan is reading a large model file: { file, part, parts, bytes_done, bytes_total, pct, message }
@@ -59,12 +60,13 @@ const subs = new Set();
 export const subscribe = (fn) => { subs.add(fn); return () => subs.delete(fn); };
 export const notify = (what) => subs.forEach((f) => f(what));
 
-export async function refresh(parts = ['instance', 'gateway', 'library', 'engines', 'settings']) {
+export async function refresh(parts = ['instance', 'gateway', 'library', 'engines', 'engine_scan', 'settings']) {
   const jobs = {
     instance: async () => { const r = await api.status(); S.instance = r.instance; S.launchSpec = r.launch_spec; },
     gateway: async () => { S.gateway = await api.gateway(); },
     library: async () => { S.library = await api.library(); },
     engines: async () => { S.engines = await api.engines(); },
+    engine_scan: async () => { S.engineScan = await api.engineScanList(); },
     settings: async () => { S.settings = await api.settings(); S.current = S.settings.current_model || S.current; },
     hw: async () => { S.hw = await api.hardware(); },
   };
@@ -190,7 +192,7 @@ export async function wire() {
 }
 
 export async function init() {
-  await refresh(['hw', 'instance', 'gateway', 'library', 'engines', 'settings']);
+  await refresh(['hw', 'instance', 'gateway', 'library', 'engines', 'engine_scan', 'settings']);
   S.logs = await api.logs(300);
   api.updateStatus().then((s) => { S.update = s; notify('update'); }).catch(() => {});
   api.engineUpdateStatus().then((s) => { S.engUpdRun = { busy: !!s.busy, progress: s.progress, last: s.last }; notify('engupd'); }).catch(() => {});

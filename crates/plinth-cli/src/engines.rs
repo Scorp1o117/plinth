@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -90,6 +90,16 @@ impl LibraryArgs {
         if let Some(v) = std::env::var_os("PLINTH_ENGINE_SCAN") {
             dirs.extend(std::env::split_paths(&v));
         }
+        let mut seen: Vec<String> = Vec::new();
+        dirs.retain(|d| {
+            let k = d.to_string_lossy().replace('/', r"\").trim_end_matches(r"\").to_ascii_lowercase();
+            if seen.contains(&k) {
+                false
+            } else {
+                seen.push(k);
+                true
+            }
+        });
         dirs
     }
 
@@ -157,6 +167,12 @@ pub enum EngineCommand {
     List {
         #[command(flatten)]
         lib: LibraryArgs,
+    },
+    /// The folders searched for engines that are already on this PC (the `engine_scan` setting the app uses).
+    /// Adding a folder only records it. The desktop app can test and activate a build with "Use this build".
+    Scan {
+        #[command(subcommand)]
+        command: ScanCommand,
     },
     /// Bring an existing build into the library (hardlink, never a copy or a move).
     Import {
@@ -424,9 +440,153 @@ fn missing_error(code: plinth_core::msg::Coded, message: String) -> Box<dyn std:
 /// reserve as the runtime's downloads and the content store's copy: a half GiB, not a whole one.
 pub(crate) const DOWNLOAD_RESERVE: u64 = 512 << 20;
 
+#[derive(Subcommand)]
+pub enum ScanCommand {
+    /// Add a folder to search for engines already on this PC. It is recorded in the same `engine_scan` setting the
+    /// desktop app uses; nothing is moved, copied or run.
+    Add { folder: PathBuf },
+    /// Remove a folder from that list.
+    Remove { folder: PathBuf },
+    /// The folders that are searched, and the builds found in them (read-only).
+    List {
+        #[command(flatten)]
+        lib: LibraryArgs,
+    },
+}
+
+/// `plinth engine scan add|remove|list`: the folders the desktop app and this command both search for engines that are
+/// already on this PC. Adding one records it in `<data dir>/desktop-ui.json` (`engine_scan`) for discovery.
+pub fn engine_scan(cmd: ScanCommand) -> Res<u8> {
+    match cmd {
+        ScanCommand::Add { folder } => {
+            if !folder.is_dir() {
+                let msg = format!("{} is not a folder", folder.display());
+                return Err(crate::out::usage(msg));
+            }
+            let full = clean_dir(&folder);
+            let data = plinth_runtime::settings::data_dir()?;
+            let (dirs, added) = plinth_runtime::settings::add_engine_scan_dir(&data, &full)?;
+            if out::json() {
+                out::print_json(json!({
+                    "engine_scan": dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
+                    "added": added, "path": full.display().to_string(),
+                }))?;
+                return Ok(exit::OK);
+            }
+            if added {
+                println!("added {} to the engine folders (nothing was moved or copied)", full.display());
+            } else {
+                println!("{} is already in the engine folders", full.display());
+            }
+            for d in &dirs {
+                println!("  {}", d.display());
+            }
+            Ok(exit::OK)
+        }
+        ScanCommand::Remove { folder } => {
+            let data = plinth_runtime::settings::data_dir()?;
+            let (dirs, removed) = plinth_runtime::settings::remove_engine_scan_dir(&data, &folder)?;
+            if !removed {
+                let msg = format!("{} is not in the engine folders", folder.display());
+                return Err(crate::out::usage(msg));
+            }
+            if out::json() {
+                out::print_json(json!({
+                    "engine_scan": dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
+                    "removed": true, "path": folder.display().to_string(),
+                }))?;
+                return Ok(exit::OK);
+            }
+            println!("removed {} from the engine folders (no file was touched)", folder.display());
+            Ok(exit::OK)
+        }
+        ScanCommand::List { lib } => scan_list(lib),
+    }
+}
+
+fn clean_dir(p: &Path) -> PathBuf {
+    let full = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = full.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => full,
+    }
+}
+
+fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
+    let data = plinth_runtime::settings::data_dir()?;
+    let saved = plinth_runtime::settings::engine_scan_dirs(&data)?;
+    let mut folders: Vec<(PathBuf, &'static str)> = saved.iter().map(|d| (d.clone(), "settings")).collect();
+    if let Some(v) = std::env::var_os("PLINTH_ENGINE_SCAN") {
+        for d in std::env::split_paths(&v) {
+            if !folders.iter().any(|(f, _)| f == &d) {
+                folders.push((d, "env"));
+            }
+        }
+    }
+    for d in &lib.scan {
+        if !folders.iter().any(|(f, _)| f == d) {
+            folders.push((d.clone(), "flag"));
+        }
+    }
+    // the folders are a setting of their own: the list works before a library is chosen, and then only lists the folders
+    lib.scan.extend(saved);
+    let library = lib.library().ok();
+    let mut builds = Vec::new();
+    let engines: &[EngineId] = if library.is_some() { &[EngineId::LlamaCpp, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] } else { &[] };
+    for &id in engines {
+        let a = lib.adapter_for(id)?;
+        for f in a.dynamic().discover_existing_readonly() {
+            // the library's own builds are listed as installed, not as found
+            if library.as_ref().is_some_and(|l| f.root.starts_with(l.root())) {
+                continue;
+            }
+            builds.push(json!({
+                "engine": f.engine.as_str(), "name": f.engine.label(), "version": f.version,
+                "backend": f.backend.label(), "root": f.root.display().to_string(),
+                "exe": f.server_exe.display().to_string(), "origin": f.origin, "size_bytes": f.size_bytes,
+                "commit": f.commit,
+            }));
+        }
+    }
+    if out::json() {
+        out::print_json(json!({
+            "folders": folders.iter().map(|(p, source)| json!({ "path": p.display().to_string(), "source": source })).collect::<Vec<_>>(),
+            "builds": builds, "count": builds.len(),
+        }))?;
+        return Ok(exit::OK);
+    }
+    if folders.is_empty() {
+        println!("no engine folders are added (plinth engine scan add <folder>)");
+    } else {
+        println!("engine folders searched (read-only):");
+        for (p, source) in &folders {
+            println!("  {:<48}  {}", p.display(), source);
+        }
+    }
+    if library.is_none() {
+        println!("no library is chosen yet, so only the folders are listed (plinth autoload show)");
+    } else if builds.is_empty() {
+        println!("no {} build was found in them", "llama.cpp, Strata, PolyStrata or Basalt");
+    } else {
+        println!("builds found in them:");
+        for b in &builds {
+            println!(
+                "  {:<10} {:<28} {:<10} {}",
+                b["name"].as_str().unwrap_or(""),
+                b["version"].as_str().unwrap_or(""),
+                b["backend"].as_str().unwrap_or(""),
+                b["root"].as_str().unwrap_or("")
+            );
+        }
+    }
+    Ok(exit::OK)
+}
+
 pub fn engine(cmd: EngineCommand) -> Res<u8> {
     match cmd {
         EngineCommand::List { lib } => list(lib),
+        EngineCommand::Scan { command } => engine_scan(command),
         EngineCommand::Caps(args) => crate::engine_caps::run(args),
         EngineCommand::Import { lib, engine, dir } => {
             let id: EngineId = parse_word(&engine)?;
@@ -1171,7 +1331,10 @@ fn derived_line(ad: &Adapter) -> Option<String> {
     }
 }
 
-fn list(lib: LibraryArgs) -> Res<u8> {
+fn list(mut lib: LibraryArgs) -> Res<u8> {
+    if let Ok(data) = plinth_runtime::settings::data_dir() {
+        lib.scan.extend(plinth_runtime::settings::engine_scan_dirs(&data).unwrap_or_default());
+    }
     let hw = HardwareFacts::probe_basic();
     let mut engines = Vec::new();
     for id in EngineId::ALL {

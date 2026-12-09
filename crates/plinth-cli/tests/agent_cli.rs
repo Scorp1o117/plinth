@@ -1067,3 +1067,49 @@ fn only_the_removal_confirmation_reads_a_line() {
     }
     assert_eq!(confirmations, 1, "only the removal confirmation reads a line, and only once");
 }
+
+/// The engine folders are the desktop app's own setting: adding one records it there, adding it again (spelled another way)
+/// changes nothing, removing one touches no file, and listing shows it read-only.
+#[test]
+fn engine_scan_add_remove_and_list_use_the_apps_own_setting() {
+    let data = scratch("engine-scan-data");
+    let a = scratch("engine-scan-a");
+    let b = scratch("engine-scan-b");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("desktop-ui.json"), r#"{"theme":"dark"}"#).unwrap();
+    let run = |args: &[&str]| finish(command(args).env("PLINTH_DATA_DIR", &data));
+
+    let o = run(&["engine", "scan", "add", s(&a), "--json"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let v = o.json();
+    assert_eq!(v["added"], true, "{v}");
+    let canonical = |p: &str| std::fs::canonicalize(p).unwrap();
+    assert_eq!(canonical(v["engine_scan"][0].as_str().unwrap()), canonical(s(&a)), "{v}");
+
+    let spelled = format!("{}\\", a.display());
+    let o = run(&["engine", "scan", "add", &spelled, "--json"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let v = o.json();
+    assert_eq!(v["added"], false, "the same folder is not listed twice: {v}");
+    assert_eq!(v["engine_scan"].as_array().unwrap().len(), 1, "{v}");
+
+    let o = run(&["engine", "scan", "add", s(&b), "--json"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let o = run(&["engine", "scan", "list", "--json"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let v = o.json();
+    let folders: Vec<&str> = v["folders"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(folders.iter().map(|f| canonical(f)).collect::<Vec<_>>(), [canonical(s(&a)), canonical(s(&b))], "{v}");
+    assert_eq!(v["builds"], serde_json::json!([]), "an empty folder holds no build: {v}");
+
+    let o = run(&["engine", "scan", "remove", s(&a), "--json"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.json()["removed"], true);
+    let o = run(&["engine", "scan", "remove", s(&a), "--json"]);
+    assert_eq!(o.code, 64, "removing a folder that is not listed is a usage error: {}{}", o.stdout, o.stderr);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(data.join("desktop-ui.json")).unwrap()).unwrap();
+    assert_eq!(v["theme"], "dark", "every other app setting survives: {v}");
+    assert_eq!(v["engine_scan"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(canonical(v["engine_scan"][0].as_str().unwrap()), canonical(s(&b)), "{v}");
+    assert!(a.is_dir() && b.is_dir(), "no folder was touched");
+}

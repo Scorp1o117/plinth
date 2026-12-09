@@ -1231,68 +1231,7 @@ impl Updater {
     // ---- the start-up test ------------------------------------------------------------------------
 
     fn smoke_other(&self, b: &InstalledBuild, t: &EngineTarget, log_dir: &Path) -> SmokeReport {
-        let t0 = Instant::now();
-        let _ = std::fs::create_dir_all(log_dir);
-        let mut steps: Vec<SmokeStep> = Vec::new();
-        let mut version_line = None;
-        let mut failure: Option<String> = None;
-        let mut path_extra: Vec<PathBuf> = vec![b.bin_dir.clone()];
-        if let Some(py) = b.components.get("python").and_then(|p| p.parent()) {
-            path_extra.push(py.to_path_buf());
-        }
-        if let Some(rt) = b.components.get("runtime_dir") {
-            path_extra.push(rt.clone());
-        }
-        let mut run = |name: &str, exe: &Path, args: &[&str], expect: &dyn Fn(i32, &str) -> std::result::Result<(), String>| {
-            let r = run_probe(exe, args, &path_extra, log_dir, name);
-            let (ok, detail) = match r {
-                Ok((code, out)) => match expect(code, &out) {
-                    Ok(()) => (true, one_line(&out)),
-                    Err(why) => (false, why),
-                },
-                Err(e) => (false, e),
-            };
-            if !ok && failure.is_none() {
-                failure = Some(format!("{name}: {detail}"));
-            }
-            if ok && version_line.is_none() {
-                version_line = Some(detail.clone());
-            }
-            steps.push(SmokeStep { name: name.to_string(), ok, detail });
-        };
-        match t.engine {
-            EngineId::Strata => {
-                run("version", &b.server_exe, &["--version"], &|code, out| if code == 0 && out.contains(&t.version) { Ok(()) } else { Err(format!("it said {:?} (exit {code}), not version {}", one_line(out), t.version)) });
-                if let Some(py) = b.components.get("python") {
-                    run("python", py, &["-c", "import sys; print(sys.version_info[0])"], &|code, out| if code == 0 && out.trim() == "3" { Ok(()) } else { Err(format!("the control server's Python did not start (exit {code})")) });
-                }
-                let server = b.components.get("control_dir").map(|d| d.join("serve").join("server.py"));
-                let ok = server.as_ref().is_some_and(|p| p.is_file());
-                steps.push(SmokeStep { name: "control".into(), ok, detail: server.map(|p| p.display().to_string()).unwrap_or_default() });
-                if !ok && failure.is_none() {
-                    failure = Some("control server: serve/server.py is missing".into());
-                }
-            }
-            EngineId::Polystrata => {
-                let vision = b.root.join("strata-vision.exe");
-                run("vision", &vision, &["--version"], &|code, _| if code == 0 { Ok(()) } else { Err(format!("strata-vision did not start (exit {code})")) });
-                run("engine", &b.server_exe, &["--help"], &|_, out| if out.contains("usage: strata-poly") { Ok(()) } else { Err(format!("strata-poly did not print its usage: {:?}", one_line(out))) });
-            }
-            _ => {
-                run("flags", &b.server_exe, &["--list-flags"], &|code, out| if code == 0 && !out.trim().is_empty() { Ok(()) } else { Err(format!("basalt did not list its flags (exit {code})")) });
-            }
-        }
-        SmokeReport {
-            passed: failure.is_none(),
-            kind: SmokeKind::VersionAndHealth,
-            version_line,
-            model: None,
-            steps,
-            failure_code: failure.as_ref().map(|f| Coded::new(Code::UpdateSmokeFailed).with("build", t.version.clone()).with("detail", f.clone())),
-            failure,
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-            log_dir: log_dir.to_path_buf(),
-        }
+        start_up_test_for(b, &t.version, log_dir)
     }
 
     // ---- rollback ---------------------------------------------------------------------------------
@@ -1818,5 +1757,78 @@ mod tests {
     fn names_come_from_the_end_of_a_url() {
         assert_eq!(name_of("https://github.com/o/r/releases/download/v1/a-b.zip"), "a-b.zip");
         assert_eq!(name_of("plain.zip"), "plain.zip");
+    }
+}
+
+/// The start-up test a build of Strata, PolyStrata or Basalt must pass before Plinth uses it: its own version or help
+/// probe, with the build's runtime and Python on the path. This is the same test the updater runs before it switches to a
+/// new build; `None` expects the build's own version (a found build). llama.cpp has its own test in
+/// [`crate::update::smoke`].
+pub fn start_up_test(b: &InstalledBuild, log_dir: &Path) -> SmokeReport {
+    start_up_test_for(b, &b.build.version, log_dir)
+}
+
+fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path) -> SmokeReport {
+    let t0 = Instant::now();
+    let _ = std::fs::create_dir_all(log_dir);
+    let mut steps: Vec<SmokeStep> = Vec::new();
+    let mut version_line = None;
+    let mut failure: Option<String> = None;
+    let mut path_extra: Vec<PathBuf> = vec![b.bin_dir.clone()];
+    if let Some(py) = b.components.get("python").and_then(|p| p.parent()) {
+        path_extra.push(py.to_path_buf());
+    }
+    if let Some(rt) = b.components.get("runtime_dir") {
+        path_extra.push(rt.clone());
+    }
+    let mut run = |name: &str, exe: &Path, args: &[&str], expect: &dyn Fn(i32, &str) -> std::result::Result<(), String>| {
+        let r = run_probe(exe, args, &path_extra, log_dir, name);
+        let (ok, detail) = match r {
+            Ok((code, out)) => match expect(code, &out) {
+                Ok(()) => (true, one_line(&out)),
+                Err(why) => (false, why),
+            },
+            Err(e) => (false, e),
+        };
+        if !ok && failure.is_none() {
+            failure = Some(format!("{name}: {detail}"));
+        }
+        if ok && version_line.is_none() {
+            version_line = Some(detail.clone());
+        }
+        steps.push(SmokeStep { name: name.to_string(), ok, detail });
+    };
+    match b.build.engine {
+        EngineId::Strata => {
+            run("version", &b.server_exe, &["--version"], &|code, out| if code == 0 && out.contains(version) { Ok(()) } else { Err(format!("it said {:?} (exit {code}), not version {version}", one_line(out))) });
+            if let Some(py) = b.components.get("python") {
+                run("python", py, &["-c", "import sys; print(sys.version_info[0])"], &|code, out| if code == 0 && out.trim() == "3" { Ok(()) } else { Err(format!("the control server's Python did not start (exit {code})")) });
+            }
+            let server = b.components.get("control_dir").map(|d| d.join("serve").join("server.py"));
+            let ok = server.as_ref().is_some_and(|p| p.is_file());
+            steps.push(SmokeStep { name: "control".into(), ok, detail: server.map(|p| p.display().to_string()).unwrap_or_default() });
+            if !ok && failure.is_none() {
+                failure = Some("control server: serve/server.py is missing".into());
+            }
+        }
+        EngineId::Polystrata => {
+            let vision = b.bin_dir.join("strata-vision.exe");
+            run("vision", &vision, &["--version"], &|code, _| if code == 0 { Ok(()) } else { Err(format!("strata-vision did not start (exit {code})")) });
+            run("engine", &b.server_exe, &["--help"], &|_, out| if out.contains("usage: strata-poly") { Ok(()) } else { Err(format!("strata-poly did not print its usage: {:?}", one_line(out))) });
+        }
+        _ => {
+            run("flags", &b.server_exe, &["--list-flags"], &|code, out| if code == 0 && !out.trim().is_empty() { Ok(()) } else { Err(format!("basalt did not list its flags (exit {code})")) });
+        }
+    }
+    SmokeReport {
+        passed: failure.is_none(),
+        kind: SmokeKind::VersionAndHealth,
+        version_line,
+        model: None,
+        steps,
+        failure_code: failure.as_ref().map(|f| Coded::new(Code::UpdateSmokeFailed).with("build", version.to_string()).with("detail", f.clone())),
+        failure,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        log_dir: log_dir.to_path_buf(),
     }
 }
