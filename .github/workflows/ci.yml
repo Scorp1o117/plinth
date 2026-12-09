@@ -56,7 +56,7 @@ jobs:
       # the absolute path setup-python writes; a bare `python` is not a file this process can resolve.
       - name: Set up Python for the tokenizer conversion tests
         id: python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
