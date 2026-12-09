@@ -315,8 +315,20 @@ impl LlamaCppAdapter {
             alias.clone(),
         ];
         args.extend(build_args(prepared, preset.id, hw));
-        let (device_args, env) = device_args(binding);
+        let (device_args, mut env) = device_args(binding);
         args.extend(device_args);
+        // On Linux the loader must find this build's own libraries beside the server (the CUDA build
+        // links the runtime libraries the second archive put in the same folder); on Windows the DLLs
+        // beside an exe are found without any search path, so nothing is added there.
+        if !cfg!(windows) {
+            let mut dirs = vec![prepared.build.bin_dir.clone()];
+            if let Some(have) = std::env::var_os("LD_LIBRARY_PATH") {
+                dirs.extend(std::env::split_paths(&have));
+            }
+            if let Ok(v) = std::env::join_paths(dirs) {
+                env.insert("LD_LIBRARY_PATH".into(), v.to_string_lossy().into_owned());
+            }
+        }
         LaunchSpec {
             engine: EngineId::LlamaCpp,
             command: prepared.build.server_exe.clone(),

@@ -127,6 +127,18 @@ pub fn list_devices(server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
     plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = std::process::Command::new(server_exe);
     cmd.arg("--list-devices").env(CUDA_ORDER.0, CUDA_ORDER.1).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    // On Linux the build's libraries sit beside the server, not on the loader's path.
+    if !cfg!(windows) {
+        if let Some(dir) = server_exe.parent() {
+            let mut dirs = vec![dir.to_path_buf()];
+            if let Some(have) = std::env::var_os("LD_LIBRARY_PATH") {
+                dirs.extend(std::env::split_paths(&have));
+            }
+            if let Ok(v) = std::env::join_paths(dirs) {
+                cmd.env("LD_LIBRARY_PATH", v);
+            }
+        }
+    }
     if let Some(dir) = server_exe.parent() {
         cmd.current_dir(dir);
     }
