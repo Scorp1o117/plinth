@@ -41,6 +41,27 @@ pub enum Error {
     #[error("{path} is a LoRA adapter, not a model: it holds only the small trained deltas that go on top of a base model, so no engine can run it on its own")]
     AdapterFile { path: PathBuf },
 
+    /// The id this import targets already holds a model made from another folder with other files (issue #145). The
+    /// person is told which model is there and where it came from, and replaces it only by asking to.
+    #[error("{id} is already in the library (imported from {from}, {files} files) and that folder holds different files than {picked}")]
+    ImportConflict {
+        id: String,
+        /// The folder the earlier import recorded (named `from`, not `source`: this is not a wrapped error).
+        from: PathBuf,
+        files: usize,
+        /// The folder the person picked now (for the log; the message names the model that is there).
+        picked: PathBuf,
+    },
+
+    /// The same conflict with a model imported by an older Plinth, which wrote the manifest and no
+    /// `.plinth-import.json`: there is no source folder to name (issue #145).
+    #[error("{id} is already in the library ({files} files) with different files than {picked}; it was imported by an older Plinth, which did not record its source folder")]
+    ImportConflictLegacy {
+        id: String,
+        files: usize,
+        picked: PathBuf,
+    },
+
     /// No model folder in the library has this id.
     #[error("no model {0:?} in the library")]
     ModelNotFound(String),
@@ -130,6 +151,10 @@ impl plinth_core::msg::HasCode for Error {
             Error::ImportTooBig { path, files } => Coded::new(C::ImportTooBig).path("path", path).with("files", *files),
             Error::Unsupported(m) => Coded::new(C::Unsupported).with("detail", m.clone()),
             Error::AdapterFile { path } => Coded::new(C::AdapterFile).path("path", path),
+            Error::ImportConflict { id, from, files, .. } => {
+                Coded::new(C::ImportConflict).with("id", id.clone()).path("source", from).with("files", *files)
+            }
+            Error::ImportConflictLegacy { id, files, .. } => Coded::new(C::ImportConflictLegacy).with("id", id.clone()).with("files", *files),
             Error::ModelNotFound(m) => Coded::new(C::ModelNotFound).with("id", m.clone()),
             Error::ModelInUse(p) => Coded::new(C::LibRemoveRunning).with("path", p.clone()),
             Error::RecycleFailed { path, reason } => Coded::new(C::LibRecycleFailed).path("path", path).with("reason", reason.clone()),
@@ -191,6 +216,8 @@ mod code_tests {
             (Error::Json { path: p.clone(), source: serde_json::from_str::<u8>("x").unwrap_err() }, C::JsonUnreadable),
             (Error::InvalidRequest(s()), C::InvalidRequest),
             (Error::AdapterFile { path: p.clone() }, C::AdapterFile),
+            (Error::ImportConflict { id: s(), from: p.clone(), files: 2, picked: p.clone() }, C::ImportConflict),
+            (Error::ImportConflictLegacy { id: s(), files: 2, picked: p.clone() }, C::ImportConflictLegacy),
             (Error::Settings(s()), C::SettingsInvalid),
             (Error::RemoteRevokeUnwritten(s()), C::RemoteRevokeUnwritten),
             (Error::InsufficientSpace { dir: p.clone(), needed: 2, available: 1 }, C::DiskSpaceLow),

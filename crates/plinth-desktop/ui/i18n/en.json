@@ -2307,5 +2307,12 @@
   "app.downloading": "Downloading",
   "app.downloading_pct": "Downloading {pct}%",
   "prepare.leftover_downloads": "Unfinished downloads left on disk",
-  "prepare.leftover_downloads_hint": "Plinth cannot take these over after a restart. Starting the same download again continues from the bytes already here."
+  "prepare.leftover_downloads_hint": "Plinth cannot take these over after a restart. Starting the same download again continues from the bytes already here.",
+  "msg.import_conflict.what": "The library already holds {id}",
+  "msg.import_conflict.why": "It was imported from {source}, holds {files, plural, one {# file} other {# files}}, and does not match the folder you picked. Replacing it removes that entry from the library and imports this folder in its place; the files in your own folders are never moved or changed",
+  "msg.import_conflict_legacy.what": "The library already holds {id}",
+  "msg.import_conflict_legacy.why": "Its record names no source folder, because it was imported by an older Plinth; it holds {files, plural, one {# file} other {# files}} and does not match the folder you picked. Replacing it removes that entry from the library and imports this folder in its place; the files in your own folders are never moved or changed",
+  "models.replace_existing": "Replace the model in the library",
+  "models.already_in_library": "Already in the library: its source folder record was updated",
+  "msg.lib_note_refreshed": "This model was already in the library with exactly these files, so it was not imported again: the folder it is imported from was updated (an older version wrote no such record). Nothing in your folders was moved or changed."
 }

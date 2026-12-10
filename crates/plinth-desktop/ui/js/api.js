@@ -42,7 +42,7 @@ export const api = {
   compat: (repo, file) => call('hub_compat', { repo, file }),
   starters: (vram_gb) => call('catalog_starters', { vram_gb: vram_gb ?? null }),
   library: () => call('library_list'),
-  importFolder: (path, confirm = false, only = []) => call('library_import_folder', { path, confirm, only }),
+  importFolder: (path, confirm = false, only = [], replace = false) => call('library_import_folder', { path, confirm, only, replace }),
   pickFolder: () => call('pick_folder'),
   pickPleFile: () => call('pick_ple_file'),
   setModelSettings: (model, settings) => call('model_settings_set', { model, ...settings }),

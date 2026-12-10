@@ -107,6 +107,15 @@ impl Library {
         &self, id: &str, delete_sources: bool, expected: Option<&[RemovalFile]>, recycler: &dyn Recycler,
     ) -> Result<RemovalOutcome> {
         let _guard = self.lock_store();
+        self.remove_model_locked(id, delete_sources, expected, recycler)
+    }
+
+    /// The removal itself, for a caller that already holds the store lock: an import that replaces a model with other
+    /// files (issue #145) removes the old entry through this very path, so no link or blob of it is left behind.
+    /// Nothing in the user's own folders is touched (`delete_sources` is false there).
+    pub(crate) fn remove_model_locked(
+        &self, id: &str, delete_sources: bool, expected: Option<&[RemovalFile]>, recycler: &dyn Recycler,
+    ) -> Result<RemovalOutcome> {
         let folder = self.resolve_model_folder(id)?;
         let plan = self.removal_plan_for(&folder, delete_sources)?;
         if plan.blocked.is_some() {

@@ -278,6 +278,10 @@ pub struct ImportReport {
     pub bytes_linked: u64,
     pub bytes_referenced: u64,
     pub elapsed_ms: u64,
+    /// `true` when the folder held exactly the files the library already had for this id (issue #145): nothing was read
+    /// again, the manifest was kept, and only the record of where the files are (`.plinth-import.json`) was written.
+    #[serde(default)]
+    pub refreshed: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

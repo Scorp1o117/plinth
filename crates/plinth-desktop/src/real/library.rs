@@ -328,8 +328,12 @@ pub fn import_source_folders(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Import a folder the user already has. `confirm = false` scans only; `only` names the candidates to import (their
-/// ids, as the scan returned them), and an empty `only` imports every candidate — every one starts ticked.
-pub async fn import_folder(app: &Arc<App>, handle: &AppHandle, path: String, confirm: bool, only: Vec<String>) -> Result<Value, String> {
+/// ids, as the scan returned them), and an empty `only` imports every candidate — every one starts ticked. `replace` is
+/// the person's answer to a conflict: the model already in the library has other files, and they chose to replace it
+/// (issue #145). A folder with the same files is never replaced; its record is refreshed instead.
+pub async fn import_folder(
+    app: &Arc<App>, handle: &AppHandle, path: String, confirm: bool, only: Vec<String>, replace: bool,
+) -> Result<Value, String> {
     let src = PathBuf::from(&path);
     if !src.is_dir() {
         return Err(errors::err(Code::LibFolderMissing, &[("path", json!(path))]));
@@ -417,7 +421,11 @@ pub async fn import_folder(app: &Arc<App>, handle: &AppHandle, path: String, con
                 json!({ "task_id": p.task_id, "kind": "import", "step": "import", "state": state, "pct": pct, "bytes_done": p.bytes_done, "bytes_total": p.bytes_total, "message": p.message.as_ref().map(|m| m.to_json()), "file": p.label }),
             );
         });
-        lib.import_selected(&src3, &keys2, &sink)
+        if replace {
+            lib.import_selected_replacing(&src3, &keys2, &sink)
+        } else {
+            lib.import_selected(&src3, &keys2, &sink)
+        }
     })
     .await
     .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
@@ -437,17 +445,26 @@ pub async fn import_folder(app: &Arc<App>, handle: &AppHandle, path: String, con
         format!("Import done: {} models, {files} files, {:.1} GB hard-linked, {:.1} GB referenced in place, {:.1} s", reports.len(), gb(linked), gb(referenced), started.elapsed().as_secs_f64()),
     );
     result["added"] = json!(true);
+    // Every model this call named was already in the library with exactly these files: nothing was imported again, and
+    // only the record of where the files are was written (issue #145).
+    let refreshed = !reports.is_empty() && reports.iter().all(|r| r.refreshed);
+    result["refreshed"] = json!(refreshed);
     result["repo"] = json!(reports.first().map(|r| r.manifest_id.clone()).unwrap_or_else(|| first.id.clone()));
     result["imported"] = json!(reports
         .iter()
         .map(|r| json!({
             "id": r.manifest_id, "repo": r.manifest_id, "source": r.source, "path": r.model_dir, "files": r.files.len(),
             "bytes_total": r.bytes_total, "bytes_linked": r.bytes_linked, "bytes_referenced": r.bytes_referenced,
+            "refreshed": r.refreshed,
         }))
         .collect::<Vec<_>>());
     result["linked_gb"] = json!(gb(linked));
     result["referenced_gb"] = json!(gb(referenced));
-    result["note"] = Coded::new(Code::LibNoteImported).with("hard", hard).to_json();
+    result["note"] = if refreshed {
+        Coded::new(Code::LibNoteRefreshed).to_json()
+    } else {
+        Coded::new(Code::LibNoteImported).with("hard", hard).to_json()
+    };
     Ok(result)
 }
 /// A card for something that only exists on this PC (`local/<folder>`): a rough verdict from file size and hardware.
