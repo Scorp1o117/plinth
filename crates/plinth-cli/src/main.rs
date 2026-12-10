@@ -94,7 +94,7 @@ Prints one {\"event\":\"ready\",...} line when the gateway answers, then runs un
         #[command(subcommand)]
         command: models_cmds::ModelsCommand,
     },
-    /// Global auto-load settings (wait time, idle unload, other devices).
+    /// Global auto-load settings (wait time, idle unload, other devices, switching models on request).
     Autoload {
         #[command(subcommand)]
         command: models_cmds::AutoloadCommand,

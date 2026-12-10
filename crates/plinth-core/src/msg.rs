@@ -211,6 +211,7 @@ codes! {
     InvalidSince = "invalid_since" [] Text;
     RemoteAutoLoadDisabled = "remote_auto_load_disabled" [] Text;
     AnotherModelLoading = "another_model_loading" ["model"] Text;
+    SwitchBusy = "switch_busy" ["model", "other"] Text;
     RemoteDisabled = "remote_disabled" [] Text;
     ManagementRemoteDisabled = "management_remote_disabled" [] Text;
     EngineError = "engine_error" ["detail"] Text;

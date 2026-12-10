@@ -305,6 +305,7 @@ try {
   await go('settings', 1200);
   await page.waitForSelector('[data-al=allow_remote]', { timeout: 5000 }).catch(() => {});
   check('remote on: the "other devices may trigger auto-load" switch appears', (await page.locator('[data-al=allow_remote]').count()) === 1);
+  check('the "switch models when a request asks for another one" switch is on the card', (await page.locator('[data-al=switch_on_request]').count()) === 1);
   await shot('hub-remote-on', '#h-remote');
   await shot('hub-autoload-settings-remote-on', '#sec-autoload');
   await audit('settings with remote on');
@@ -357,12 +358,23 @@ try {
   const monBadge = await page.locator('#m-tags').innerText().catch(() => '');
   check('monitor shows the 自动加载 badge', /自动加载/.test(monBadge), monBadge.trim());
   await shot('hub-autoload-badge-monitor');
-  // never unloads another model: Qwen is not allowed, so allow it and ask while granite runs
+  // switching models on request (issue #240): Qwen is not allowed yet, so allow it and ask while granite runs
   await hubCall('POST', '/models/settings', { model: qid, auto_load: 'allow' });
+  // with the switch off, the old refusal stands and granite keeps running
+  await hubCall('POST', '/autoload', { switch_on_request: false });
   await sleep(4000);
   const other = chat('http://127.0.0.1:17870/v1/chat/completions', 'Qwen3-0.6B-Q8_0', 'Say hi');
-  say('request for another allowed model while one runs ->', other.code, other.body.slice(0, 160));
-  check('an auto-load never unloads the running model (409 another_model_running, granite still runs)', other.code === '409' && /another_model_running/.test(other.body) && (await S(`S.instance.state`)) === 'running' && /granite/i.test(await S('S.instance.name')), `status ${other.code} ${other.body.slice(0, 90)}`);
+  say('switch off: request for another allowed model while one runs ->', other.code, other.body.slice(0, 160));
+  check('switch off: the running model is not unloaded (409 another_model_running, granite still runs)', other.code === '409' && /another_model_running/.test(other.body) && (await S(`S.instance.state`)) === 'running' && /granite/i.test(await S('S.instance.name')), `status ${other.code} ${other.body.slice(0, 90)}`);
+  // with it on, the request stops granite, loads Qwen and is answered by it
+  await hubCall('POST', '/autoload', { switch_on_request: true });
+  const t2 = Date.now();
+  const switched = chat('http://127.0.0.1:17870/v1/chat/completions', 'Qwen3-0.6B-Q8_0', 'Say hi');
+  say(`switch on: request for another allowed model -> ${switched.code} after ${((Date.now() - t2) / 1000).toFixed(1)} s`);
+  await sleep(1500);
+  check('switch on: the request stopped granite, loaded Qwen and was answered by it', switched.code === '200' && /qwen/i.test(await S('S.instance.name')), `status ${switched.code} ${switched.body.slice(0, 90)}`);
+  await waitS(`S.instance.origin === 'auto'`, 40000).catch(() => {});
+  check('the switch is shown as an auto-load', (await S('S.instance.origin')) === 'auto', await S('S.instance.origin'));
   await go('settings', 1200);
   await audit('settings with the auto-load card');
   // settings fields

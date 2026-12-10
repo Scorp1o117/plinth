@@ -866,6 +866,16 @@ fn openai_error(status: u16, c: Coded, message: &str, kind: &str, g: &mut LogGua
     json_response(status, json!({"error": {"message": message, "type": kind, "code": c.code.as_str(), "params": c.params}}), g)
 }
 
+/// `Retry-After` on a refusal that passes by itself (a model that is loading, a request that is in flight), so a client
+/// knows when to ask again instead of retrying in a tight loop.
+fn retry_after(r: &mut Response, secs: Option<u64>) {
+    if let Some(s) = secs {
+        if let Ok(v) = HeaderValue::from_str(&s.to_string()) {
+            r.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+    }
+}
+
 fn anthropic_error(status: u16, c: Coded, message: &str, g: &mut LogGuard) -> Response {
     g.entry.error = Some(message.to_string());
     json_response(status, anthropic::error_body(status, message, &c), g)
@@ -1132,7 +1142,15 @@ async fn route(
     // Auto-load: the request names a model that is not the running one and that is allowed to start on request.
     if let (true, Some(mg), Some(name)) = (is_post_api, &mg, g.entry.model.clone()) {
         if backend.as_ref().is_none_or(|b| b.alias != name) {
-            let ask = crate::autoload::AutoLoadAsk { model: name, remote: g.entry.remote, management_auth: admitted.is_some_and(|a| a.is_management()), embeddings: path == "/v1/embeddings" };
+            let ask = crate::autoload::AutoLoadAsk {
+                model: name,
+                remote: g.entry.remote,
+                management_auth: admitted.is_some_and(|a| a.is_management()),
+                embeddings: path == "/v1/embeddings",
+                // This request is already counted (`start_recording` above); anything beyond it is another request, and
+                // switching will not stop the running model under one of those (issue #240).
+                others_in_flight: st.in_flight.load(Ordering::Relaxed).saturating_sub(1),
+            };
             match mg.auto_load(ask).await {
                 crate::autoload::AutoLoadAnswer::NotApplicable => {}
                 crate::autoload::AutoLoadAnswer::Ready => {
@@ -1141,7 +1159,25 @@ async fn route(
                     g.entry.alias = backend.as_ref().map(|b| b.alias.clone());
                     g.entry.engine = backend.as_ref().and_then(|b| b.engine);
                 }
-                crate::autoload::AutoLoadAnswer::Refused(e) => return err(&mut g, e.status, e.coded(), &e.message, &e.code),
+                crate::autoload::AutoLoadAnswer::Refused(e) => {
+                    let mut r = err(&mut g, e.status, e.coded(), &e.message, &e.code);
+                    retry_after(&mut r, e.retry_after());
+                    return r;
+                }
+            }
+        }
+    }
+    // A model is being loaded for a request (an auto-load, or the switch above): every request that names another model
+    // gets the readable refusal with a retry time instead of being handed to the model that is about to be stopped (issue
+    // #240). The request whose load is pending waits in the auto-load block above, so it never reaches this.
+    if is_post_api {
+        if let Some(loading) = mg.as_ref().and_then(|m| m.request_load_in_progress()) {
+            if g.entry.model.as_deref() != Some(loading.as_str()) {
+                let c = Coded::new(Code::AnotherModelLoading).with("model", loading.clone());
+                let msg = format!("{loading} is being loaded; wait for it to finish.");
+                let mut r = err(&mut g, 409, c, &msg, "another_model_loading");
+                retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
+                return r;
             }
         }
     }

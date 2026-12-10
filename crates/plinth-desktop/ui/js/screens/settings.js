@@ -343,6 +343,7 @@ function autoLoadCard() {
     <div class="stack-sm">
       <div class="field"><label for="al-timeout">${t('settings.longest_wait_for_a_load')}</label><input class="input mono" id="al-timeout" type="number" min="1" max="3600" data-al="timeout_secs" value="${a.timeout_secs ?? 120}"><span class="hint">${t('settings.when_a_request_asks_for')}</span></div>
       <div class="field"><label for="al-idle">${t('settings.unload_a_model_after_this')}</label><input class="input mono" id="al-idle" type="number" min="0" max="10080" data-al="idle_unload_minutes" value="${idle}"><span class="hint">${t('settings.0_means_off_which_is')}</span></div>
+      <label class="switch"><input type="checkbox" data-al="switch_on_request" ${a.switch_on_request !== false ? 'checked' : ''}><span class="track"></span><span>${t('settings.switch_models_on_request')}<span class="hint"> ${t('settings.switch_models_on_request_hint')}</span></span></label>
       ${r?.enabled ? `<label class="switch"><input type="checkbox" data-al="allow_remote" ${a.allow_remote ? 'checked' : ''}><span class="track"></span><span>${t('settings.allow_other_devices_to_trigger')}<span class="hint"> ${t('settings.off_by_default_only_devices')}</span></span></label>` : ''}
       ${AL.err ? `<div class="notice caution" id="al-err" role="alert">${ico('error')}<div class="grow"><p class="t-meta">${esc(AL.err)}</p></div></div>` : ''}
     </div>
@@ -354,7 +355,7 @@ async function autoChange(box) {
   let v = box.type === 'checkbox' ? box.checked : Math.trunc(+box.value);
   if (k === 'timeout_secs' && !(v >= 1 && v <= 3600)) return bad(box, t('settings.must_be_between_1_and'));
   if (k === 'idle_unload_minutes' && !(v >= 0 && v <= 10080)) return bad(box, t('settings.must_be_between_0_and'));
-  try { await setAuto({ [k]: v }); AL.err = null; toast(k === 'allow_remote' ? (v ? t('settings.other_devices_can_now_trigger') : t('settings.other_devices_can_no_longer')) : t('settings.auto_load_settings_saved'), 'bolt'); }
+  try { await setAuto({ [k]: v }); AL.err = null; toast(k === 'allow_remote' ? (v ? t('settings.other_devices_can_now_trigger') : t('settings.other_devices_can_no_longer')) : k === 'switch_on_request' ? (v ? t('settings.switching_models_now_allowed') : t('settings.switching_models_no_longer')) : t('settings.auto_load_settings_saved'), 'bolt'); }
   catch (e) { AL.err = e.message; if (box.type === 'checkbox') box.checked = !v; await loadAuto(); }
   render();
 }

@@ -60,6 +60,15 @@ impl ManageError {
         self.params.insert(name.into(), value.into());
         self
     }
+
+    /// Seconds a client should wait before asking again, for a refusal that passes by itself: the named model is being
+    /// loaded, or a request is in flight so the model that runs may not be stopped yet. Sent as `Retry-After`.
+    pub fn retry_after(&self) -> Option<u64> {
+        match self.coded().code {
+            Code::AnotherModelLoading | Code::SwitchBusy => Some(crate::autoload::RETRY_AFTER_SECS),
+            _ => None,
+        }
+    }
 }
 
 /// A model file in `<library>/models`. `id` is the path below `models/` with `/` separators; it is
@@ -146,6 +155,13 @@ pub trait Management: Send + Sync {
     /// `management_auth`: the request itself passed management authentication.
     fn api_models(&self, _remote: bool, _management_auth: bool) -> BoxFut<'_, Vec<crate::autoload::ApiModel>> {
         Box::pin(async { Vec::new() })
+    }
+
+    /// The model a request-driven load is working on (an auto-load or a switch), as clients name it, while it lasts.
+    /// The gateway refuses a request that names another model with `409 another_model_loading` and `Retry-After` for
+    /// that time, so the model that is about to be stopped is handed no request (issue #240).
+    fn request_load_in_progress(&self) -> Option<String> {
+        None
     }
 
     /// Every other `/plinth/v1` route (model settings, estimate, auto-load settings, speed test). `sub` is the
@@ -544,7 +560,7 @@ pub(crate) fn plain(e: &Error) -> String {
 /// The HTTP status a refusal code is answered with.
 pub(crate) fn refusal_status(code: Code) -> u16 {
     match code {
-        Code::AnotherModelRunning | Code::AnotherModelLoading | Code::NeedsPreparation => 409,
+        Code::AnotherModelRunning | Code::AnotherModelLoading | Code::NeedsPreparation | Code::SwitchBusy => 409,
         Code::EstimateUnavailable => 422,
         _ => 503,
     }
@@ -737,6 +753,10 @@ impl Management for HostManager {
     fn api_models(&self, remote: bool, management_auth: bool) -> BoxFut<'_, Vec<crate::autoload::ApiModel>> {
         let me = self.inner.clone();
         Box::pin(async move { crate::autoload::api_models(&me, remote, management_auth).await })
+    }
+
+    fn request_load_in_progress(&self) -> Option<String> {
+        self.inner.flight.lock().unwrap().as_ref().map(|f| f.name.clone())
     }
 
     fn handle<'a>(&'a self, method: &'a str, sub: &'a str, query: &'a str, body: Option<Value>) -> BoxFut<'a, Option<Result<(u16, Value), ManageError>>> {

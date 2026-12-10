@@ -64,6 +64,9 @@ pub struct ServeArgs {
     /// Let requests from other devices auto-load a model even when remote management is off (saved).
     #[arg(long)]
     allow_remote_auto_load: Option<bool>,
+    /// Let a request stop the running model and load the one it names, when no other request is in flight (saved).
+    #[arg(long)]
+    switch_models: Option<bool>,
 }
 
 /// The gateway and the management API with no model loaded. A request for a model whose auto-load is
@@ -88,7 +91,7 @@ pub fn serve(args: ServeArgs) -> Res<u8> {
         let shutdown = crate::instance::install_shutdown(&gw);
         let host = Arc::new(EngineHost::new(lib.clone(), gw));
         let manager = HostManager::attach_llama_cpp(&host);
-        if args.auto_load_timeout.is_some() || args.idle_unload_minutes.is_some() || args.allow_remote_auto_load.is_some() {
+        if args.auto_load_timeout.is_some() || args.idle_unload_minutes.is_some() || args.allow_remote_auto_load.is_some() || args.switch_models.is_some() {
             let mut cfg = manager.auto_load_config();
             if let Some(v) = args.auto_load_timeout {
                 cfg.timeout_secs = v;
@@ -98,6 +101,9 @@ pub fn serve(args: ServeArgs) -> Res<u8> {
             }
             if let Some(v) = args.allow_remote_auto_load {
                 cfg.allow_remote = v;
+            }
+            if let Some(v) = args.switch_models {
+                cfg.switch_on_request = v;
             }
             manager.set_auto_load_config(cfg).map_err(err)?;
         }
@@ -120,10 +126,11 @@ pub fn serve(args: ServeArgs) -> Res<u8> {
         } else {
             println!("Serving {base}  (OpenAI API {base}/v1, management API {base}/plinth/v1). No model is loaded.");
             println!(
-                "Auto-load: wait up to {} s, idle unload {}, other devices {}.",
+                "Auto-load: wait up to {} s, idle unload {}, other devices {}, switching models on request {}.",
                 cfg.timeout_secs,
                 if cfg.idle_unload_minutes == 0 { "off".to_string() } else { format!("after {} min", cfg.idle_unload_minutes) },
                 if cfg.allow_remote { "allowed" } else { "need management access" },
+                if cfg.switch_on_request { "on" } else { "off" },
             );
             if allowed.is_empty() {
                 println!("No model has auto-load set to allow yet: plinth models auto-load <model> allow --library ...");
@@ -687,6 +694,9 @@ pub enum AutoloadCommand {
         idle_unload_minutes: Option<u32>,
         #[arg(long)]
         allow_remote: Option<bool>,
+        /// Let a request stop the running model and load the one it names, when no other request is in flight.
+        #[arg(long)]
+        switch_models: Option<bool>,
     },
 }
 
@@ -705,7 +715,7 @@ pub fn autoload(cmd: AutoloadCommand) -> Res<u8> {
             show(&AutoLoadConfig::load(&lib.library()?))?;
             Ok(exit::OK)
         }
-        AutoloadCommand::Set { lib, timeout_secs, idle_unload_minutes, allow_remote } => {
+        AutoloadCommand::Set { lib, timeout_secs, idle_unload_minutes, allow_remote, switch_models } => {
             let lib = lib.library()?;
             let mut c = AutoLoadConfig::load(&lib);
             if let Some(v) = timeout_secs {
@@ -716,6 +726,9 @@ pub fn autoload(cmd: AutoloadCommand) -> Res<u8> {
             }
             if let Some(v) = allow_remote {
                 c.allow_remote = v;
+            }
+            if let Some(v) = switch_models {
+                c.switch_on_request = v;
             }
             c.validate()?;
             c.save(&lib)?;

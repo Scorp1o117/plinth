@@ -13,9 +13,20 @@
 //!    `management_remote` setting does not count: it says who may *reach* the management API, not what an ordinary
 //!    access key may do. Otherwise `403 remote_auto_load_disabled`. `GET /v1/models` follows the same rule.
 //! 2. The model is already running: the request is forwarded.
-//! 3. Another model is running or loading: `409 another_model_running` / `another_model_loading`. **A model is never
-//!    unloaded to make room.** (Stop it first, or turn auto-load into a manual load.)
-//! 4. The model loads with its saved launch (default profile, vision setting; embeddings models are started as such
+//! 3. Another model is running: **switching on request** ([`AutoLoadConfig::switch_on_request`], default on) stops it and
+//!    loads the named one, then forwards the request. Two things bound it. It never interrupts a request: when another
+//!    request is in flight the answer is `409 switch_busy` with `Retry-After`, and for the length of the switch every
+//!    request that names another model gets `409 another_model_loading` ("… is being loaded", also with `Retry-After`)
+//!    instead of being handed to the model that is about to be stopped. And it is switched off in the auto-load settings,
+//!    where a request for another model gets `409 another_model_running` and the model that runs is left alone. Switching
+//!    is only possible where auto-load itself is on: a model whose per-model `auto_load` is `deny` is never started, so it
+//!    is never the reason another model is stopped. One switch runs at a time (one flight, the host's operation lock): the
+//!    estimate and the plan come first, so a request that cannot start leaves the running model alone; once the stop has
+//!    happened a failure leaves a clean state (nothing running, the attempt recorded as failed, the next request free to
+//!    start either model).
+//! 4. Another model is loading for a request: `409 another_model_loading` with `Retry-After`, unless the request names that
+//!    same model, in which case it shares the one load (single flight) below.
+//! 5. The model loads with its saved launch (default profile, vision setting; embeddings models are started as such
 //!    for `/v1/embeddings`). First [`crate::fit::check`] compares the estimate (video memory and RAM for the chosen
 //!    engine and options, the PolyStrata RAM floor, preparation that would be needed) with what is free now and
 //!    refuses with `not_enough_vram`, `not_enough_ram`, `ram_floor`, `needs_preparation`, `estimate_unavailable` or
@@ -23,10 +34,10 @@
 //!    no real estimate (`estimated: false`) it gets `estimate_unavailable` (422), and with no readable free-RAM
 //!    number `memory_unreadable` (503). The start itself repeats the engine's fixed RAM floor (PolyStrata,
 //!    [`crate::POLYSTRATA_FREE_RAM_BYTES`]) under the host's lock, before the running model is touched.
-//! 5. The request waits up to [`AutoLoadConfig::timeout_secs`] (default 120) for the model to be ready, then it is
+//! 6. The request waits up to [`AutoLoadConfig::timeout_secs`] (default 120) for the model to be ready, then it is
 //!    forwarded. At the timeout it gets `504 load_timeout`; **the load goes on in the background** and the next
 //!    request finds the model ready.
-//! 6. Requests that arrive while the model loads share that one load (single flight).
+//! 7. Requests that arrive while the model loads share that one load (single flight).
 //!
 //! **Idle unload** ([`AutoLoadConfig::idle_unload_minutes`], default 0 = off): a model that was started by an
 //! auto-load and has had no request for that long, and has none running, is stopped. A model somebody loaded by
@@ -56,6 +67,11 @@ use crate::types::{EngineId, LaunchOptions, ModelFiles};
 pub const CONFIG_FILE: &str = "autoload.json";
 pub const CONFIG_SCHEMA: u32 = 1;
 
+/// Seconds a temporary refusal asks a client to wait: a model is being loaded, or a request is in flight so the running
+/// model may not be stopped yet. Written as `Retry-After` on the HTTP answer (5 seconds: a load for a request that is
+/// already under way, or the last seconds of a generation).
+pub const RETRY_AFTER_SECS: u64 = 5;
+
 /// Global auto-load settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoLoadConfig {
@@ -71,6 +87,14 @@ pub struct AutoLoadConfig {
     /// Let requests from other devices auto-load even when remote management is off. Default off.
     #[serde(default)]
     pub allow_remote: bool,
+    /// Let a request stop the model that is running and load the one it names, when nothing else is in flight. Default on.
+    /// It only applies to models whose own `auto_load` is `allow`, so it is never on where auto-load itself is off.
+    #[serde(default = "yes")]
+    pub switch_on_request: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn schema() -> u32 {
@@ -82,7 +106,7 @@ fn default_timeout() -> u64 {
 
 impl Default for AutoLoadConfig {
     fn default() -> Self {
-        Self { schema: CONFIG_SCHEMA, timeout_secs: 120, idle_unload_minutes: 0, allow_remote: false }
+        Self { schema: CONFIG_SCHEMA, timeout_secs: 120, idle_unload_minutes: 0, allow_remote: false, switch_on_request: true }
     }
 }
 
@@ -132,6 +156,9 @@ pub struct AutoLoadAsk {
     pub management_auth: bool,
     /// The route is `/v1/embeddings`.
     pub embeddings: bool,
+    /// Requests the gateway is serving besides this one (an answer that is still streaming, a request waiting for a
+    /// load). Switching never interrupts one: with any of these the answer is `409 switch_busy`.
+    pub others_in_flight: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -157,7 +184,10 @@ type FlightResult = Option<Result<(), ManageError>>;
 
 /// An auto-load in progress.
 pub(crate) struct Flight {
+    /// The library id of the model that is loading.
     model: String,
+    /// The name clients use for it, for the refusals that name the model being loaded.
+    pub(crate) name: String,
     rx: watch::Receiver<FlightResult>,
 }
 
@@ -204,25 +234,21 @@ pub(crate) async fn auto_load(me: &Arc<Inner>, ask: AutoLoadAsk) -> AutoLoadAnsw
     if cand.loaded {
         return AutoLoadAnswer::Ready;
     }
-    if let Some(r) = &running {
-        return refuse_with(
-            409,
-            Code::AnotherModelRunning,
-            format!("{} is running. Plinth does not unload a model to make room for another; stop it first.", r.alias),
-            "model",
-            r.alias.clone(),
-        );
-    }
+    // A different model runs. With switching on, and with no other request in flight, a request may replace it (issue #240).
+    // The stop itself happens in the load task below, under the host's operation lock, after the estimate and the plan.
     let wait = Duration::from_secs(cfg.timeout_secs);
 
-    // join the load in progress, or start one
+    // Join the load in progress, or start one. A request for the model that is already loading joins that load even when the
+    // model it replaces is still running (the switch has not stopped it yet): one load, one wait, one answer for all of them.
     let mut start: Option<(watch::Sender<FlightResult>, watch::Receiver<FlightResult>)> = None;
     let mut manual_wait = false;
+    let mut replace = false;
     let rx = {
         let mut fl = me.flight.lock().unwrap();
         match &*fl {
             Some(f) if f.model == cand.id => f.rx.clone(),
-            Some(f) => return refuse_with(409, Code::AnotherModelLoading, format!("{} is being loaded; wait for it to finish.", f.model), "model", f.model.clone()),
+            // another request is loading a different model: name the model being loaded as the client knows it
+            Some(f) => return refuse_with(409, Code::AnotherModelLoading, format!("{} is being loaded; wait for it to finish.", f.name), "model", f.name.clone()),
             None => {
                 let mut st = me.state.lock().unwrap();
                 match &*st {
@@ -232,9 +258,36 @@ pub(crate) async fn auto_load(me: &Arc<Inner>, ask: AutoLoadAsk) -> AutoLoadAnsw
                     }
                     LoadState::Loading { model, .. } => return refuse_with(409, Code::AnotherModelLoading, format!("{model} is being loaded; wait for it to finish."), "model", model.clone()),
                     _ => {
+                        // Nothing is loading: this request starts the model. A different model running is a switch, and a
+                        // switch has to be allowed and must not interrupt a request that is in flight (issue #240).
+                        replace = match &running {
+                            Some(r) => {
+                                if !cfg.switch_on_request {
+                                    return refuse_with(
+                                        409,
+                                        Code::AnotherModelRunning,
+                                        format!("{} is running. Switching models on request is turned off, so Plinth does not unload it to make room for another; stop it first.", r.alias),
+                                        "model",
+                                        r.alias.clone(),
+                                    );
+                                }
+                                if ask.others_in_flight > 0 {
+                                    let mut e = ManageError::new(
+                                        409,
+                                        Code::SwitchBusy,
+                                        format!("{} is answering another request right now, so Plinth will not stop it to load {}. Try again when that request is done.", r.alias, cand.api_name),
+                                    );
+                                    e.params.insert("model".into(), r.alias.clone().into());
+                                    e.params.insert("other".into(), cand.api_name.clone().into());
+                                    return AutoLoadAnswer::Refused(e);
+                                }
+                                true
+                            }
+                            None => false,
+                        };
                         let (tx, rx) = watch::channel(None);
                         *st = LoadState::Loading { model: cand.id.clone(), since: std::time::Instant::now() };
-                        *fl = Some(Flight { model: cand.id.clone(), rx: rx.clone() });
+                        *fl = Some(Flight { model: cand.id.clone(), name: cand.api_name.clone(), rx: rx.clone() });
                         start = Some((tx, rx.clone()));
                         rx
                     }
@@ -251,7 +304,7 @@ pub(crate) async fn auto_load(me: &Arc<Inner>, ask: AutoLoadAsk) -> AutoLoadAnsw
         let embeddings = ask.embeddings;
         // The load belongs to the manager, not to the request that asked for it: it goes on if that request leaves or times out.
         tokio::spawn(async move {
-            let res = do_load(&me2, &id, embeddings).await;
+            let res = do_load(&me2, &id, embeddings, replace).await;
             {
                 let mut st = me2.state.lock().unwrap();
                 *st = match &res {
@@ -321,8 +374,10 @@ pub(crate) async fn recommended_start_engine(factory: AdapterFactory, hw: crate:
     .flatten()
 }
 
-/// The load itself: the saved launch, the resource check, then the start.
-async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), ManageError> {
+/// The load itself: the saved launch, the resource check, then the start. With `replace`, the model that runs now is
+/// stopped to make room for this one (the one place a request unloads a model); without it, a model that appeared
+/// meanwhile keeps running and the start refuses with 409.
+async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool, replace: bool) -> Result<(), ManageError> {
     let host = me.host.upgrade().ok_or_else(|| ManageError::new(503, Code::Unavailable, "Plinth is shutting down"))?;
     let lib = me.library.clone();
     let id2 = id.to_string();
@@ -404,22 +459,17 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool) -> Result<(), Mana
     // The estimate is done; a download's same-name replace may happen from here on, and the Host must not start the new file on the
     // estimate of the old one (a test stops here to do exactly that).
     host.sync_point("autoload.estimated").await;
-    // Never unload another model. The checks above looked at a moment that is already past, so the start itself
-    // looks again under the host's lock (a person may have loaded something meanwhile) and refuses with 409.
-    host.switch_to_if_idle(
-        adapter,
-        &model,
-        &launch.options,
-        launch.preset,
-        &hw,
-        &StartOptions::configured(),
-        &NoProgress,
-        LoadOrigin::Auto,
-        Some(&inputs),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| crate::manage::manage_error(&e, 500, Code::LoadFailed))
+    // Without switching, never unload another model: the checks above looked at a moment that is already past, so the start
+    // itself looks again under the host's lock (a person may have loaded something meanwhile) and refuses with 409.
+    // With switching, this start is the one that replaces the model that runs; both are one operation under the host's lock.
+    let started = if replace {
+        host.switch_to_on_request(adapter, &model, &launch.options, launch.preset, &hw, &StartOptions::configured(), &NoProgress, LoadOrigin::Auto, Some(&inputs)).await
+    } else {
+        host.switch_to_if_idle(adapter, &model, &launch.options, launch.preset, &hw, &StartOptions::configured(), &NoProgress, LoadOrigin::Auto, Some(&inputs)).await
+    };
+    started
+        .map(|_| ())
+        .map_err(|e| crate::manage::manage_error(&e, 500, Code::LoadFailed))
 }
 
 /// The models a client may name: the running one and the ones allowed to auto-load.
@@ -487,9 +537,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let lib = Library::new(d.path());
         let c = AutoLoadConfig::load(&lib);
-        assert_eq!((c.timeout_secs, c.idle_unload_minutes, c.allow_remote), (120, 0, false));
+        assert_eq!((c.timeout_secs, c.idle_unload_minutes, c.allow_remote, c.switch_on_request), (120, 0, false, true));
         let mut c2 = c.clone();
         c2.idle_unload_minutes = 30;
+        c2.switch_on_request = false;
         c2.save(&lib).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(d.path().join(CONFIG_FILE)).unwrap()).unwrap();
         assert_eq!(raw["schema"], 1);
@@ -499,6 +550,19 @@ mod tests {
         assert_eq!(AutoLoadConfig::load(&lib), AutoLoadConfig::default());
         assert!(AutoLoadConfig { timeout_secs: 0, ..Default::default() }.validate().is_err());
         assert!(AutoLoadConfig { idle_unload_minutes: 99_999, ..Default::default() }.validate().is_err());
+    }
+
+    /// A settings file written before switching existed keeps the new switch on: the default is what the desktop and the
+    /// CLI save, and a file that does not mention it is not a file that turned it off.
+    #[test]
+    fn an_older_settings_file_switches_models_on_request() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::new(d.path());
+        std::fs::write(d.path().join(CONFIG_FILE), br#"{"schema":1,"timeout_secs":30,"idle_unload_minutes":0,"allow_remote":false}"#).unwrap();
+        let c = AutoLoadConfig::load(&lib);
+        assert_eq!((c.timeout_secs, c.switch_on_request), (30, true));
+        std::fs::write(d.path().join(CONFIG_FILE), br#"{"schema":1,"switch_on_request":false}"#).unwrap();
+        assert!(!AutoLoadConfig::load(&lib).switch_on_request);
     }
 
     #[test]
