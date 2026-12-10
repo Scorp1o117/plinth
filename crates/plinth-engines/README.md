@@ -300,24 +300,49 @@ named model when it is not running and its `auto_load` is `allow` (default `deny
 matches a model by library id, file stem or the alias of the model's default profile. The gateway checks the fit
 first (`fit::check`: estimator with projector and draft/MTP weights, free VRAM and RAM, the PolyStrata RAM floor, a
 missing build or a conversion that has not run) and refuses with a code instead of unloading anything. The host runs
-one model, so a request for another model while one is running or loading gets 409. Concurrent requests share one
-load (single flight). The wait is `timeout_secs` (default 120); after it the request gets 504 `load_timeout` and the
-load continues. Idle unload (`idle_unload_minutes`, default 0 = off) stops only models auto-load started, and only when
-no request is in flight. Requests from other devices need the access key and also the `allow_remote` switch (default off), else 403
-`remote_auto_load_disabled`; the global `management_remote` setting does not change that. The decision uses the
-authorization of the request itself: only a request that passed management authentication (the management key on a
-management route; never the access key) carries management rights. `GET /v1/models` lists the running model
-plus the models that may auto-load, each with `loaded`.
+one model, so a request for another model is either switched to or refused, never answered by the wrong one (below).
+Concurrent requests share one load (single flight). The wait is `timeout_secs` (default 120); after it the request
+gets 504 `load_timeout` and the load continues. Idle unload (`idle_unload_minutes`, default 0 = off) stops only models
+auto-load started, and only when no request is in flight. Requests from other devices need the access key and also the
+`allow_remote` switch (default off), else 403 `remote_auto_load_disabled`; the global `management_remote` setting does not
+change that. The decision uses the authorization of the request itself: only a request that passed management
+authentication (the management key on a management route; never the access key) carries management rights.
+`GET /v1/models` lists the running model plus the models that may auto-load, each with `loaded`.
+
+**Switching models on request (issue #240).** A chat client can only call `/v1`, so it cannot stop one model and start
+another itself. When a request names a model that may auto-load while a *different* model runs, the gateway switches:
+it stops the running model, loads the named one, then forwards the request to it. It is one operation under the host's
+operation lock (one switch at a time, no parallel loads), and the estimate and the plan come before the stop, so a
+request that cannot start leaves the running model alone. `switch_on_request` in the auto-load settings (default **on**)
+turns the behaviour off; it only ever applies to models whose own `auto_load` is `allow`, so switching is never on where
+auto-load itself is off. The switch is bounded in two ways:
+
+* **A request that is in flight is never killed.** When the gateway is serving another request at that moment, the
+  answer is `409 switch_busy` with `Retry-After: 5`, immediately (it does not queue and does not wait for the request to
+  end). The running model keeps answering.
+* **During the switch every other request is refused, not handed to the model that is about to stop.** Any request that
+  names a model other than the one loading gets `409 another_model_loading` with `Retry-After: 5`; requests for the model
+  that is loading wait for that same load (up to `timeout_secs`) and are then answered by it. A refusal never starts a
+  second load, and the request that asked for the switch is the only one that waits.
+
+A switch that fails after the stop leaves a clean state: nothing runs, nothing is locked, the attempt is recorded as
+`failed` (`GET /plinth/v1/running`, `GET /plinth/v1/status` → `load`), and the next request may start either model.
+`POST /plinth/v1/models/load` and `POST /plinth/v1/stop` keep their meaning: an explicit load replaces whatever runs and is
+not bounded by requests in flight, and switching is not multi-model residency - one model runs, before and after.
 
 | Status | `type` | When |
 |---|---|---|
 | 403 | `remote_auto_load_disabled` | a remote device may not auto-load |
-| 409 | `another_model_running`, `another_model_loading` | the single-instance host is busy |
+| 409 | `another_model_running` | another model runs and switching is off |
+| 409 | `switch_busy` | another request is in flight, so the running model is not stopped (`Retry-After: 5`) |
+| 409 | `another_model_loading` | another model is loading for a request (`Retry-After: 5`) |
 | 409 | `needs_preparation` | the engine must convert the model first |
 | 422 | `estimate_unavailable` | the model file could not be read for the estimate, or no estimate exists for it: a request never starts a model on a guess |
 | 503 | `memory_unreadable` | the system would not say how much memory is free: auto-load, and any start of an engine with a fixed floor, refuse |
 | 503 | `vram_unreadable` | the start needs the graphics card and there is no real free-video-memory reading for it (none from the driver, or no card in the hardware data): auto-load and the fit check refuse; CPU-only launches are not affected |
 | 503 | `not_enough_vram`, `not_enough_ram`, `ram_floor`, `engine_unavailable` | the resource check says no |
+| 504 | `load_timeout` | the model is still loading; the load goes on and the next request finds it ready |
+| 500 | `load_failed` | the engine did not start (after a switch, nothing runs then) |
 
 `ram_floor` is also enforced by the host's start itself (`EngineHost::switch_to` and `switch_to_if_idle`), before it
 touches the running instance, so the desktop, the management API, auto-load and the CLI all get PolyStrata's

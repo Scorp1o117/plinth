@@ -285,7 +285,7 @@ fn engine_list_models_list_bench_results_autoload() {
     assert!(v["results"].is_array());
 
     let v = with_lib(&d, &["autoload", "show"]).json();
-    has_keys(&v, &["schema", "timeout_secs", "idle_unload_minutes", "allow_remote"]);
+    has_keys(&v, &["schema", "timeout_secs", "idle_unload_minutes", "allow_remote", "switch_on_request"]);
     let o = with_lib(&d, &["autoload", "set", "--timeout-secs", "90"]);
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(o.json()["timeout_secs"], 90);

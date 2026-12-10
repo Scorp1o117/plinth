@@ -115,6 +115,13 @@ curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/js
      -d '{"model":"<model>","messages":[{"role":"user","content":"Say hi"}]}'
 ```
 
+**Choosing another model from a client.** Plinth runs one model at a time, so choosing a different model in the client
+is a switch. When the request names a model whose "Allow auto-load" is on, Plinth stops the running model, loads the
+one it names and answers that request with it; `GET /v1/models` lists the models a client may name. It never stops a
+model while another request is being answered: that request gets `409 switch_busy` with `Retry-After`, and for the
+length of a switch any request for another model gets `409 another_model_loading`, also with `Retry-After`. The switch
+can be turned off in the settings ("Switch models when a request asks for another one").
+
 A reasoning model (Qwen3 and the templates like it) writes its thinking before the answer. Ask for none with
 `"reasoning_effort": "none"`, or `"chat_template_kwargs": {"enable_thinking": false}`; Anthropic's `/v1/messages` takes
 `"thinking": {"type": "disabled"}`. The gateway maps them to the field the running engine reads (llama.cpp's chat template);
@@ -213,7 +220,7 @@ The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`
 ## Privacy and security
 
 - **Zero telemetry.** No analytics, no accounts, no crash reporting. Plinth talks to Hugging Face for models and to GitHub for updates, and to nothing else.
-- **Remote access is off by default.** Turned on, it listens on the local network over plain HTTP with its own access key: that is for a trusted LAN, and a VPN or another encrypted link is the answer across networks. Remote management and remote auto-load are separately off by default.
+- **Remote access is off by default.** Turned on, it listens on the local network over plain HTTP with its own access key: that is for a trusted LAN, and a VPN or another encrypted link is the answer across networks. Remote management and remote auto-load are separately off by default; switching models on a request is on by default, and only between models whose own auto-load is allowed.
 - **Secrets stay in the operating system's credential store, never in a settings file.** On Windows the Hugging Face token and the gateway keys live in Windows Credential Manager; on Linux they live in user-only files (mode 0600, in a 0700 folder) under the app's data folder. Older plaintext values are migrated and cleared on both.
 - **Feedback shows a preview first.** The diagnostic bundle is redacted for your keys and user folder, engine logs are not attached by default, and the browser opens only after you confirm.
 

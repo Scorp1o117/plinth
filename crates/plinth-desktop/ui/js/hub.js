@@ -12,7 +12,7 @@ export const H = {
   models: new Map(),   // library id -> row of GET /models (api_name, vision, mmproj, auto_load, profiles, default_profile, loaded ...)
   meta: new Map(),     // library id -> saved settings (profiles in full), from GET /models/settings
   ready: false, loading: false, error: null,
-  auto: null,          // { timeout_secs, idle_unload_minutes, allow_remote }
+  auto: null,          // { timeout_secs, idle_unload_minutes, allow_remote, switch_on_request }
   running: null,       // GET /running -> engine, build, options, preset, origin ... or null
   bench: { running: false, progress: null, last: null, error: null, starting: false },
   results: null,       // finished speed tests, newest first
