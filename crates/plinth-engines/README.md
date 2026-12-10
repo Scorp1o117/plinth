@@ -512,6 +512,25 @@ fits the free video memory after the model's own bytes and the reserve (and a qu
 the cache), capped at the model's training length; `low_vram` stays at 1024. Support is never
 `Recommended`: `Works` for Strata and PolyStrata, `Limited` for Basalt.
 
+**Acceleration defaults follow the engine (issue #135, owner's rule of 2026-12-10).** A setting that only
+makes a start faster or slower is not Plinth's to decide, for the engine or for the person. Where the engine
+has a default, Plinth passes nothing and the engine keeps it; where Plinth must choose (it has to size
+something, or the engine documents no default), it chooses the favourable value and says why beside it. What
+the audit found, with the source of each engine default in the pinned trees:
+
+| Knob | Engine's own default | This build |
+|---|---|---|
+| Speculative decoding, PolyStrata `"drafting"` | `auto` — the model's own MTP layer where the file has it (`terminal/strata_control/drafting.py`, `DEFAULT_MODE = "auto"`; `docs/models/qwen4.md`) | `auto` unless a person chooses `mtp` or `off`; only an explicit `off` writes the word that becomes `--no-draft` |
+| Draft layer, Strata routes | on, unless the run config says `"mtp": false` | `false` for the Strata GGUF route, whose `trunk40.gguf` has no `blk.40` to draft with (`qwen4_split_gguf.py` cuts it), and for the native pack, which carries no drafter |
+| Flash Attention, llama.cpp `-fa` | the build's own choice for the card | nothing unless set (`-fa on`/`off` only for a choice) |
+| KV type, `--kv` / `-ctk -ctv` | PolyStrata `fp16` (`docs/Q8_KV.md`), Strata `int8` (`docs/DETAILS.md`), llama.cpp `f16` | each engine's own word, or the person's |
+| Batch and micro-batch, `-b`/`-ub` | llama.cpp 2048/512 | Plinth's estimate, which the launch and the memory plan share; a person's `batch` wins |
+| Expert cache | `auto` (`docs/DETAILS.md`) | `auto` on both routes (never an explicit count unless set) |
+| Experts mapped (`--mmap-experts`, Basalt `mmap-experts`) | Basalt's own choice | Strata GGUF `--mmap-experts` (the route's verified command), Basalt `mmap-experts: true` (measured good), PolyStrata: no flag (it maps the model in place) |
+| Threads (`--threads`, `-t`, `--pool-workers`) | PolyStrata 70 % of the usable CPUs (`docs/BACKENDS.md`) | every physical core, measured faster than every logical CPU (`docs/RADEON_PRO_5500M.md`); `--pool-workers 0` unless set |
+| Conversation cache (`--conversation-cache-mib`) | `0` — off (`docs/bench-results/2026-10-02-community-rtx-5090-iq3s/README.md`, `src/program/generate.cpp`) | `0`, as the verified run; a person's value wins |
+| Prompt chunk (`--prefill`) and draft depth (`--spec`) | `--prefill auto`, `--spec 4` (`docs/DETAILS.md`) | the Strata GGUF route's verified `--prefill 256 --spec 2` (left as the run that was measured; a change needs its own measured start) |
+
 **Hardware gates.** NVIDIA, driver 580 or later; that is a refusal (the build cannot run). Video memory
 12000 MiB (Strata, PolyStrata) or 15000 MiB (Basalt) and, for PolyStrata, the 30 GB of RAM the verified run
 had, are **warnings**: the free-memory check at start and the engine decide, and the reasons keep the

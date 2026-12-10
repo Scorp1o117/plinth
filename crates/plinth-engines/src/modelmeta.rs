@@ -606,9 +606,17 @@ mod tests {
         // a start from the profile carries it into the launch options the adapter reads
         let l = resolve_launch(&lib, M, Some("MTP"), false).unwrap();
         assert_eq!(l.options.tuning.drafting, Some(crate::types::Drafting::Mtp));
-        // and the empty choice stays absent from the file: a profile that says nothing is the start Plinth always made
+        // an explicit off is saved as the engine's own word too, because it is the only choice that tells it not to draft
+        let mut off = LaunchProfile::new("off");
+        off.engine = EngineId::Polystrata;
+        off.tuning = Tuning { drafting: Some(crate::types::Drafting::Off), ..Default::default() };
+        s.save_profile(M, off.clone()).unwrap();
+        assert!(std::fs::read_to_string(lib.root().join("models/o/r/main").join(FILE_NAME)).unwrap().contains(r#""drafting": "off""#));
+        assert_eq!(resolve_launch(&lib, M, Some("off"), false).unwrap().options.tuning.drafting, Some(crate::types::Drafting::Off));
+        // and the empty choice stays absent from the file: a profile that says nothing is Plinth's default, which is auto
         let plain = LaunchProfile::new("plain");
         assert!(!serde_json::to_string(&plain).unwrap().contains("drafting"));
+        assert_eq!(plain.tuning.drafting.unwrap_or_default(), crate::types::Drafting::Auto);
         s.save_profile(M, plain).unwrap();
     }
 

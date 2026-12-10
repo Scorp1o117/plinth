@@ -308,8 +308,10 @@ fn tuning_from(preset: &Value) -> Tuning {
     t.vram_reserve_mib = zero("vram_reserve_mib");
     t.pool_workers = zero("pool_workers");
     t.conversation_cache_mib = zero("conversation_cache_mib");
-    // speculative decoding (issue #135): PolyStrata's own words only; an empty control and "off" are the same start Plinth always made
-    t.drafting = preset.get("drafting").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "off").and_then(|s| s.parse().ok());
+    // speculative decoding (issue #135): PolyStrata's own words only. An empty control is Plinth's default, which is auto (the
+    // engine uses the model's MTP when it has one); "off" is a real choice and is passed on as such, so only an explicit off
+    // makes a start without a drafter
+    t.drafting = preset.get("drafting").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).and_then(|s| s.parse().ok());
     t
 }
 
@@ -920,12 +922,15 @@ mod tests {
         // empty or null is no setting, never a zero
         let (_, o) = preset_from(&json!({"threads": "", "batch": null, "kv": "", "fa": "", "projector_on_cpu": ""}));
         assert_eq!(o.tuning, Tuning::default());
-        // speculative decoding: PolyStrata's own words, and off / empty / an unknown word are the same start Plinth always made
+        // speculative decoding: PolyStrata's own words, and the default is auto (nothing set means the engine's own behaviour);
+        // off is a choice of its own and is kept, because it is the only one that tells the engine not to draft
         assert_eq!(preset_from(&json!({"drafting": "mtp"})).1.tuning.drafting, Some(Drafting::Mtp));
         assert_eq!(preset_from(&json!({"drafting": "auto"})).1.tuning.drafting, Some(Drafting::Auto));
-        assert_eq!(preset_from(&json!({"drafting": "off"})).1.tuning.drafting, None);
+        assert_eq!(preset_from(&json!({"drafting": "off"})).1.tuning.drafting, Some(Drafting::Off));
         assert_eq!(preset_from(&json!({"drafting": ""})).1.tuning.drafting, None);
         assert_eq!(preset_from(&json!({"drafting": "dflash2"})).1.tuning.drafting, None);
+        // and nothing set is Plinth's default, which PolyStrata reads as auto rather than off
+        assert_eq!(Tuning::default().drafting.unwrap_or_default(), Drafting::Auto);
     }
 
     #[test]
