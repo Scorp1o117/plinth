@@ -540,6 +540,61 @@ impl FromStr for CacheType {
     }
 }
 
+/// Speculative decoding for the engines that have a drafter of their own (PolyStrata's embedded MTP layer, issue #135).
+///
+/// The words are the engine's: PolyStrata's control server reads `"drafting": "off" | "auto" | "mtp"` (its own
+/// `dflash2`, which needs a downloaded drafter pack Plinth does not manage, is not offered). `Off` is Plinth's default and the
+/// start it has always made: the control server is told to draft nothing. `Auto` leaves the choice to the engine. `Mtp` asks for
+/// the model's own MTP layer and, when the PolyStrata control folder ships `data/draft_vocab.bin`, adds its draft vocabulary and
+/// the 4-bit draft head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Drafting {
+    /// No speculative decoding: the same start Plinth made before this choice existed.
+    #[default]
+    Off,
+    /// The engine decides (PolyStrata runs its embedded MTP where the weights have it).
+    Auto,
+    /// The model's own MTP draft layer, with PolyStrata's draft vocabulary when the control folder has it.
+    Mtp,
+}
+
+impl Drafting {
+    pub const ALL: [Drafting; 3] = [Drafting::Off, Drafting::Auto, Drafting::Mtp];
+
+    /// The word PolyStrata's control server reads as `"drafting"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Drafting::Off => "off",
+            Drafting::Auto => "auto",
+            Drafting::Mtp => "mtp",
+        }
+    }
+
+    /// The same choice as the run config's `"qwen4_mtp_mode"` word (Strata's Qwen4 family: `off` | `auto` | `on`). PolyStrata's
+    /// control server does not read this key today; it is written from the same choice so the file never claims a different
+    /// setting than the one the person made.
+    pub fn qwen4_mtp_mode(self) -> &'static str {
+        match self {
+            Drafting::Off => "off",
+            Drafting::Auto => "auto",
+            Drafting::Mtp => "on",
+        }
+    }
+}
+
+impl FromStr for Drafting {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Drafting::Off),
+            "auto" => Ok(Drafting::Auto),
+            "mtp" => Ok(Drafting::Mtp),
+            other => Err(format!("unknown drafting choice {other:?}; use off, auto or mtp")),
+        }
+    }
+}
+
 /// Engine tuning a person can set per model (a launch profile keeps the same fields). `None` is "Plinth's default": what the
 /// engine gets then is decided by Plinth from the PC (see each adapter), never a fixed number from a past test run.
 /// Which fields an engine takes is [`Tuning::supported`]; a field the engine has no option for is ignored with a plan warning.
@@ -581,6 +636,10 @@ pub struct Tuning {
     /// go to the card with the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projector_on_cpu: Option<bool>,
+    /// Speculative decoding (PolyStrata's `"drafting"`, issue #135). Unset is [`Drafting::Off`]: the start Plinth made before
+    /// this choice existed. Only PolyStrata has the option; every other engine says so in [`Tuning::ignored_warning`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafting: Option<Drafting>,
 }
 
 impl Tuning {
@@ -608,6 +667,7 @@ impl Tuning {
         keep(&mut self.prefill, other.prefill);
         keep(&mut self.conversation_cache_mib, other.conversation_cache_mib);
         keep(&mut self.projector_on_cpu, other.projector_on_cpu);
+        keep(&mut self.drafting, other.drafting);
     }
 
     /// The names of the fields set, in the order of the struct.
@@ -646,6 +706,9 @@ impl Tuning {
         if self.projector_on_cpu.is_some() {
             v.push("projector_on_cpu");
         }
+        if self.drafting.is_some() {
+            v.push("drafting");
+        }
         v
     }
 
@@ -658,7 +721,7 @@ impl Tuning {
             (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu"],
             (EngineId::Strata, true) => &["cache_type", "vram_reserve_mib"],
             (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib"],
-            (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib"],
+            (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib", "drafting"],
             (EngineId::Basalt, _) => &[],
         }
     }

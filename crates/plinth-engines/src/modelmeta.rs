@@ -592,6 +592,27 @@ mod tests {
     }
 
     #[test]
+    fn a_profiles_speculative_decoding_choice_is_saved_and_resolved_as_the_engine_word() {
+        let (_d, lib) = lib_with(&[M]);
+        let s = ModelStore::new(&lib);
+        let mut p = LaunchProfile::new("MTP");
+        p.engine = EngineId::Polystrata;
+        p.tuning = Tuning { drafting: Some(crate::types::Drafting::Mtp), ..Default::default() };
+        s.save_profile(M, p.clone()).unwrap();
+        // the word in the file is the one PolyStrata's control server reads, and reading the profile back keeps the choice
+        let text = std::fs::read_to_string(lib.root().join("models/o/r/main").join(FILE_NAME)).unwrap();
+        assert!(text.contains(r#""drafting": "mtp""#), "{text}");
+        assert_eq!(s.get(M).unwrap().profiles[0], p);
+        // a start from the profile carries it into the launch options the adapter reads
+        let l = resolve_launch(&lib, M, Some("MTP"), false).unwrap();
+        assert_eq!(l.options.tuning.drafting, Some(crate::types::Drafting::Mtp));
+        // and the empty choice stays absent from the file: a profile that says nothing is the start Plinth always made
+        let plain = LaunchProfile::new("plain");
+        assert!(!serde_json::to_string(&plain).unwrap().contains("drafting"));
+        s.save_profile(M, plain).unwrap();
+    }
+
+    #[test]
     fn a_descriptive_profile_name_is_accepted_up_to_96_characters() {
         let (d, lib) = lib_with(&[M]);
         let s = ModelStore::new(&lib);

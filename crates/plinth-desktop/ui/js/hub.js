@@ -345,6 +345,8 @@ export function optionsText(o = {}, preset) {
   if (g.batch) p.push(t('hub.batch_size_tokens', { batch: g.batch }));
   if (g.threads) p.push(t('hub.threads_count', { threads: g.threads }));
   if (g.parallel > 1) p.push(t('hub.parallel_slots', { parallel: g.parallel }));
+  // speculative decoding is PolyStrata's own choice (issue #135); `off` is Plinth's default and says nothing
+  if (g.drafting === 'mtp' || g.drafting === 'auto') p.push(t('hub.drafting', { mode: g.drafting === 'mtp' ? t('hub.drafting_mtp') : t('hub.drafting_auto') }));
   if ((o.extra_args || []).length) p.push(t('hub.extra_args_count', { n: o.extra_args.length }));
   return p.join(' · ') || t('common.recommended');
 }

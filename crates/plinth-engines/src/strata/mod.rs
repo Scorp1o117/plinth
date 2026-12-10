@@ -1331,6 +1331,7 @@ impl EngineAdapter for StrataAdapter {
                 lib_dirs: vec![engine_dir],
                 log_name: "strata.log",
                 mtp_flag: false,
+                drafting: Drafting::Off,
             }
         } else {
             // An upstream `strata-engine` build has no q4-lite exe: `strata` is both the recorded server exe and the
@@ -1357,6 +1358,7 @@ impl EngineAdapter for StrataAdapter {
                 lib_dirs: vec![engine_dir],
                 log_name: "strata.log",
                 mtp_flag: true,
+                drafting: Drafting::Off,
             }
         };
         control::control_spec(EngineId::Strata, &env, &cfg, prepared.port, alias)

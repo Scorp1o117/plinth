@@ -135,6 +135,12 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     let lib = EngLibrary::new(root);
     let plan = install::plan_install_for(&lib, id, facts).ok();
     let missing: u64 = plan.as_ref().map(|p| p.download_bytes()).unwrap_or(0);
+    // PolyStrata's MTP draft vocabulary is the one in its installed control folder (`terminal/data/draft_vocab.bin`); the
+    // Parameters screen shows the exact flag the start will pass, and nothing when the file is not there (issue #135).
+    let draft_vocab = (id == EngineId::Polystrata)
+        .then(|| installed.first().and_then(|b| b.components.get("control_dir")).and_then(|d| plinth_engines::control::draft_vocab_file(d)))
+        .flatten()
+        .map(|p| p.display().to_string());
     let note = match id {
         EngineId::Strata => m(Code::EngineNoteStrata),
         EngineId::Polystrata => m(Code::EngineNotePolystrata),
@@ -144,6 +150,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         "id": id.as_str(), "name": name, "role": role, "note": note,
         "build": installed.first().map(|b| format!("{} {} · {}", name, b.build.version, b.build.backend.label())).unwrap_or_default(),
         "size_mb": missing / 1_000_000, "needs_convert": id != EngineId::Polystrata, "installed": !installed.is_empty(),
+        "draft_vocab": draft_vocab,
         "ram": ram_json(id, ram_now(id)),
         // The plain sentence of the RAM figure when it is below the verified one: a label beside the engine, never a refusal.
         "ram_note": ram_label(id, ram_now(id)).map_or(Value::Null, |c| c.to_json()),
