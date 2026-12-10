@@ -133,9 +133,9 @@ pub trait EngineAdapter: Send + Sync {
         SideInputs::for_engine(self.id())
     }
 
-    /// How a launch on `build` is tied to the card whose free video memory the resource check read (see
-    /// [`crate::devices`]). The launch must use the device this names. Default: nothing to bind.
-    fn gpu_binding(&self, _build: &InstalledBuild, _hw: &HardwareFacts) -> crate::devices::GpuBinding {
+    /// How a launch with `opts` on `build` is tied to the cards whose free video memory the resource check read (see
+    /// [`crate::devices`]). The launch must use the devices this names. Default: nothing to bind.
+    fn gpu_binding(&self, _build: &InstalledBuild, _hw: &HardwareFacts, _opts: &LaunchOptions) -> crate::devices::GpuBinding {
         crate::devices::GpuBinding::Unneeded
     }
 

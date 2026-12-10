@@ -1,24 +1,25 @@
-//! Which backend device a launch uses, so that the card whose free video memory was read is the card the engine runs on.
+//! Which backend devices a launch uses, so that the cards whose free video memory was read are the cards the engine runs on.
 //!
-//! The hardware probe lists the NVIDIA cards in `nvidia-smi` order (PCI bus order) and the memory estimate reads the one
-//! [`HardwareFacts::launch_gpu_index`] names. llama.cpp numbers its own devices (`CUDA0`, `CUDA1`, `Vulkan0`, ...), in
-//! CUDA's order unless told otherwise, and a build can see devices the probe does not list (a Vulkan build sees every card,
-//! also an integrated one). The numbers of the two lists are therefore not the same thing.
+//! The hardware probe lists the cards in `nvidia-smi` order (PCI bus order) and the memory figures read the set of cards
+//! [`HardwareFacts::select_gpus`] names ([`Devices`]: every suitable card by default, or the person's own list). llama.cpp numbers
+//! its own devices (`CUDA0`, `CUDA1`, `Vulkan0`, ...), in CUDA's order unless told otherwise, and a build can see devices the probe
+//! does not list (a Vulkan build sees every card, also an integrated one). The numbers of the two lists are therefore not the same
+//! thing.
 //!
-//! * A CUDA build is started with `CUDA_DEVICE_ORDER=PCI_BUS_ID` (the order `nvidia-smi` uses) and `--device CUDA<n>`,
-//!   `n` being the probed card's index, and only after the build's own `--list-devices` showed the same cards in the same
-//!   order: as many devices as the probe has, with the same names.
-//! * For every other backend (Vulkan, HIP, SYCL) and for a CUDA build that lists more or other devices than the probe,
-//!   Plinth cannot tell which backend device the probed card is. [`GpuBinding::Unmappable`] says so, and a start that
-//!   nobody is watching (auto-load) is refused with `vram_unreadable`. A start from the desktop may go ahead with its
-//!   existing warning, and then gets no `--device`.
+//! * A CUDA build is started with `CUDA_DEVICE_ORDER=PCI_BUS_ID` (the order `nvidia-smi` uses) and `--device CUDA<n>,CUDA<m>`, the
+//!   numbers of the probed cards of the launch's set, and only after the build's own `--list-devices` showed the same cards in the
+//!   same order as the probe.
+//! * A Vulkan build is bound the same way when its `--list-devices` names exactly the probed cards, in the same order.
+//! * When the build's device list cannot be matched to the probe, [`GpuBinding::Unmappable`] says why, and a start that nobody is
+//!   watching (auto-load) is refused with `vram_unreadable`. A start from the desktop may go ahead with the existing warning, and
+//!   then gets no `--device`: with no device named the engine picks the cards itself.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use crate::hardware::{GpuVendor, HardwareFacts};
+use crate::hardware::{GpuSet, GpuVendor, HardwareFacts};
 use crate::types::Backend;
 
 /// One device line of `llama-server --list-devices`: `  CUDA0: NVIDIA GeForce RTX 5070 Ti (16275 MiB, 15037 MiB free)`.
@@ -29,15 +30,31 @@ pub struct BackendDevice {
     pub name: String,
 }
 
-/// How a GPU launch is tied to the probed card.
+/// How a GPU launch is tied to the probed cards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpuBinding {
-    /// Nothing to bind: a CPU build, an engine that takes the probe's index itself (Strata), or no card was probed.
+    /// Nothing to bind: a CPU build, an engine that takes the probe's index itself (Strata), no card was probed, or no card was
+    /// selected.
     Unneeded,
-    /// Start the engine on this backend device (`--device CUDA1`) with the PCI bus order.
-    Device(String),
-    /// The probed card cannot be matched to a device of the backend; the sentence says why.
+    /// Start the engine on these backend devices (`--device CUDA1`, `--device CUDA0,CUDA1`) with the PCI bus order.
+    Devices(Vec<String>),
+    /// The probed cards cannot be matched to the devices of the backend; the sentence says why.
     Unmappable(String),
+}
+
+impl GpuBinding {
+    /// One device, the common case of a one-card launch.
+    pub fn one(id: impl Into<String>) -> GpuBinding {
+        GpuBinding::Devices(vec![id.into()])
+    }
+
+    /// The backend device ids, empty for [`GpuBinding::Unneeded`] and [`GpuBinding::Unmappable`].
+    pub fn ids(&self) -> &[String] {
+        match self {
+            GpuBinding::Devices(v) => v,
+            _ => &[],
+        }
+    }
 }
 
 /// The environment variable that makes CUDA number the cards the way `nvidia-smi` does.
@@ -60,48 +77,86 @@ pub fn parse_list_devices(text: &str) -> Vec<BackendDevice> {
         .collect()
 }
 
-/// Decides the binding of a CUDA build from what it lists and what the probe saw. Pure, so the decision is tested without a GPU.
-pub fn bind_cuda(listed: &[BackendDevice], hw: &HardwareFacts) -> GpuBinding {
-    let Some(index) = hw.launch_vendor_index(GpuVendor::Nvidia) else {
-        return if hw.gpus.is_empty() { GpuBinding::Unneeded } else { GpuBinding::Unmappable("Plinth has no CUDA device matching the primary card.".into()) };
-    };
-    let nvidia: Vec<_> = hw.gpus.iter().filter(|g| g.vendor == GpuVendor::Nvidia).collect();
-    let listed: Vec<_> = listed.iter().filter(|d| d.id.starts_with("CUDA")).collect();
-    if listed.len() != nvidia.len() {
+/// Decides the binding of a build from what it lists and what the probe saw, for the cards of `set`. Pure, so the decision is
+/// tested without a GPU.
+///
+/// `prefix` is the backend's device prefix (`CUDA`, `Vulkan`). The build's devices of that prefix are compared with the probed
+/// cards of that vendor, position by position: when the names agree, the selected cards are bound to the devices at their
+/// positions. A build that lists devices the probe does not (or other names at the same place) cannot be matched, and says so.
+pub fn bind_backend(listed: &[BackendDevice], hw: &HardwareFacts, set: &GpuSet, prefix: &str, vendor: GpuVendor) -> GpuBinding {
+    if set.is_empty() {
+        return GpuBinding::Unneeded;
+    }
+    let listed: Vec<&BackendDevice> = listed.iter().filter(|d| d.id.starts_with(prefix)).collect();
+    let probed: Vec<&crate::hardware::GpuFacts> = hw.gpus.iter().filter(|g| g.vendor == vendor).collect();
+    if listed.len() < set.len() || listed.len() != probed.len() {
         return GpuBinding::Unmappable(format!(
-            "This llama.cpp build sees {} graphics devices and Plinth read {} card{}, so Plinth cannot tell which device is the card whose free video memory it read.",
+            "This llama.cpp build sees {} {prefix} graphics device{} and Plinth read {} {vendor} card{}, so Plinth cannot tell which device is the card whose free video memory it read.",
             listed.len(),
-            nvidia.len(),
-            if nvidia.len() == 1 { "" } else { "s" }
+            if listed.len() == 1 { "" } else { "s" },
+            probed.len(),
+            if probed.len() == 1 { "" } else { "s" },
+            vendor = vendor_word(vendor),
         ));
     }
-    for (i, (d, g)) in listed.iter().zip(nvidia).enumerate() {
-        if !d.id.starts_with("CUDA") || !d.name.trim().eq_ignore_ascii_case(g.name.trim()) {
+    for (i, (d, g)) in listed.iter().zip(&probed).enumerate() {
+        if !d.id.starts_with(prefix) || !d.name.trim().eq_ignore_ascii_case(g.name.trim()) {
             return GpuBinding::Unmappable(format!(
                 "Device {i} of this llama.cpp build is {} ({}) but Plinth read {} there, so Plinth cannot tell which device is the card whose free video memory it read.",
                 d.id, d.name, g.name
             ));
         }
     }
-    GpuBinding::Device(listed[index].id.clone())
+    let ids: Vec<String> = hw.vendor_indices(set).into_iter().filter_map(|i| listed.get(i).map(|d| d.id.clone())).collect();
+    if ids.len() != set.len() {
+        return GpuBinding::Unmappable(format!(
+            "Plinth chose {}{} {}, and this build lists {} {prefix} device{}.",
+            set.len(),
+            if set.len() == 1 { " card" } else { " cards" },
+            set.names(hw).join(" + "),
+            listed.len(),
+            if listed.len() == 1 { "" } else { "s" },
+        ));
+    }
+    GpuBinding::Devices(ids)
 }
 
-/// The binding of a llama.cpp build: CPU needs none, a CUDA build is listed and matched, any other backend cannot be matched.
-pub fn bind_llama_build(backend: Backend, server_exe: &Path, hw: &HardwareFacts) -> GpuBinding {
+fn vendor_word(vendor: GpuVendor) -> &'static str {
+    match vendor {
+        GpuVendor::Nvidia => "NVIDIA",
+        GpuVendor::Amd => "AMD",
+        GpuVendor::Intel => "Intel",
+        GpuVendor::Other => "other-vendor",
+    }
+}
+
+/// [`bind_backend`] for CUDA, the backend this matching was written for (see the module's doc).
+pub fn bind_cuda(listed: &[BackendDevice], hw: &HardwareFacts, set: &GpuSet) -> GpuBinding {
+    bind_backend(listed, hw, set, "CUDA", GpuVendor::Nvidia)
+}
+
+/// The binding of a llama.cpp build: CPU needs none, a CUDA build is listed and matched, a Vulkan build is matched by name when
+/// its own device list is the probe's, any other backend cannot be matched at all.
+pub fn bind_llama_build(backend: Backend, server_exe: &Path, hw: &HardwareFacts, set: &GpuSet) -> GpuBinding {
+    if set.is_empty() {
+        return GpuBinding::Unneeded;
+    }
+    let vendor = backend.gpu_vendor();
     match backend {
         Backend::Cpu => GpuBinding::Unneeded,
-        Backend::Cuda12 | Backend::Cuda13 => {
-            if hw.launch_gpu_index().is_none() {
-                return GpuBinding::Unneeded;
-            }
-            match list_devices(server_exe) {
-                Ok(listed) => bind_cuda(&listed, hw),
-                Err(why) => GpuBinding::Unmappable(format!("Plinth could not list the graphics devices of this llama.cpp build ({why}), so it cannot tell which one is the card whose free video memory it read.")),
-            }
-        }
-        Backend::Vulkan => GpuBinding::Unmappable(
-            "A Vulkan build of llama.cpp numbers its devices in its own order and may also see cards Plinth does not read, so Plinth cannot tell which one is the card whose free video memory it read.".into(),
-        ),
+        Backend::Cuda12 | Backend::Cuda13 => match list_devices(server_exe) {
+            Ok(listed) => bind_cuda(&listed, hw, set),
+            Err(why) => GpuBinding::Unmappable(format!("Plinth could not list the graphics devices of this llama.cpp build ({why}), so it cannot tell which one is the card whose free video memory it read.")),
+        },
+        Backend::Vulkan => match list_devices(server_exe) {
+            Ok(listed) => match vendor {
+                Some(v) => bind_backend(&listed, hw, set, "Vulkan", v),
+                None => GpuBinding::Unmappable(
+                    "A Vulkan build of llama.cpp numbers its devices in its own order and may also see cards Plinth does not read, so Plinth cannot tell which one is the card whose free video memory it read.".into(),
+                ),
+            },
+            Err(why) => GpuBinding::Unmappable(format!("Plinth could not list the graphics devices of this llama.cpp build ({why}), so it cannot tell which one is the card whose free video memory it read.")),
+        },
         // A HIP or SYCL package is not a llama.cpp build; nothing bundles one with llama.cpp, so this is unreachable from
         // the adapter and is answered the way an unmappable backend is rather than by panicking.
         Backend::HipRdna1 | Backend::HipRdna2 | Backend::HipRdna3 | Backend::HipRdna4 | Backend::HipIgpu | Backend::Sycl => {
@@ -185,13 +240,17 @@ pub fn list_devices(server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hardware::{GpuFacts, GpuVendor};
+    use crate::hardware::{Devices, GpuFacts, GpuVendor};
 
     fn card(name: &str, total: u64) -> GpuFacts {
         GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: total, vram_free_mib: Some(total / 2), compute_capability: None, driver_version: None }
     }
     fn hw(cards: Vec<GpuFacts>) -> HardwareFacts {
         HardwareFacts { gpus: cards, ram_total_bytes: 32 << 30, ram_free_bytes: Some(16 << 30) }
+    }
+    /// The set a launch uses on a CUDA build: every NVIDIA card (the default, `Devices::Auto`).
+    fn all(hw: &HardwareFacts) -> GpuSet {
+        hw.select_gpus(&Devices::Auto, Some(GpuVendor::Nvidia))
     }
 
     #[test]
@@ -210,7 +269,8 @@ mod tests {
     #[test]
     fn one_matching_card_is_bound_to_its_index() {
         let listed = parse_list_devices("  CUDA0: NVIDIA GeForce RTX 5070 Ti (16275 MiB, 15037 MiB free)");
-        assert_eq!(bind_cuda(&listed, &hw(vec![card("NVIDIA GeForce RTX 5070 Ti", 16303)])), GpuBinding::Device("CUDA0".into()));
+        let h = hw(vec![card("NVIDIA GeForce RTX 5070 Ti", 16303)]);
+        assert_eq!(bind_cuda(&listed, &h, &all(&h)), GpuBinding::one("CUDA0"));
     }
 
     #[test]
@@ -218,20 +278,27 @@ mod tests {
         let listed = parse_list_devices("  CUDA0: RTX 5070 Ti (16303 MiB, 15000 MiB free)\n  Vulkan0: Intel UHD (2048 MiB, 1024 MiB free)");
         let mut intel = card("Intel UHD", 2048);
         intel.vendor = GpuVendor::Intel;
-        assert_eq!(bind_cuda(&listed, &hw(vec![intel, card("RTX 5070 Ti", 16303)])), GpuBinding::Device("CUDA0".into()));
+        let h = hw(vec![intel, card("RTX 5070 Ti", 16303)]);
+        assert_eq!(bind_cuda(&listed, &h, &all(&h)), GpuBinding::one("CUDA0"));
     }
 
     #[test]
-    fn the_biggest_card_is_the_one_that_is_named_when_there_are_two() {
+    fn two_cards_are_bound_together_and_so_is_one_of_them_chosen_by_hand() {
         let listed = parse_list_devices("  CUDA0: Small (8000 MiB, 1 MiB free)\n  CUDA1: Big (24000 MiB, 1 MiB free)");
-        assert_eq!(bind_cuda(&listed, &hw(vec![card("Small", 8000), card("Big", 24000)])), GpuBinding::Device("CUDA1".into()));
+        let h = hw(vec![card("Small", 8000), card("Big", 24000)]);
+        // the default: every card the build and the probe agree on, in the probe's order
+        assert_eq!(bind_cuda(&listed, &h, &all(&h)), GpuBinding::Devices(vec!["CUDA0".into(), "CUDA1".into()]));
+        // an explicit choice names only that card
+        let one = h.select_gpus(&Devices::Cards(vec![1]), Some(GpuVendor::Nvidia));
+        assert_eq!(bind_cuda(&listed, &h, &one), GpuBinding::one("CUDA1"));
     }
 
     #[test]
     fn a_backend_that_sees_more_devices_than_the_probe_cannot_be_mapped() {
         let listed = parse_list_devices("  CUDA0: NVIDIA GeForce RTX 5070 Ti (16275 MiB, 15037 MiB free)\n  CUDA1: NVIDIA GeForce RTX 3060 (12000 MiB, 11000 MiB free)");
-        match bind_cuda(&listed, &hw(vec![card("NVIDIA GeForce RTX 5070 Ti", 16303)])) {
-            GpuBinding::Unmappable(why) => assert!(why.contains("sees 2") && why.contains("read 1 card"), "{why}"),
+        let h = hw(vec![card("NVIDIA GeForce RTX 5070 Ti", 16303)]);
+        match bind_cuda(&listed, &h, &all(&h)) {
+            GpuBinding::Unmappable(why) => assert!(why.contains("sees 2 CUDA") && why.contains("read 1 NVIDIA card"), "{why}"),
             other => panic!("{other:?}"),
         }
     }
@@ -239,21 +306,27 @@ mod tests {
     #[test]
     fn a_different_name_at_the_same_place_cannot_be_mapped() {
         let listed = parse_list_devices("  CUDA0: NVIDIA GeForce RTX 3060 (12000 MiB, 11000 MiB free)");
-        assert!(matches!(bind_cuda(&listed, &hw(vec![card("NVIDIA GeForce RTX 5070 Ti", 16303)])), GpuBinding::Unmappable(_)));
+        let h = hw(vec![card("NVIDIA GeForce RTX 5070 Ti", 16303)]);
+        assert!(matches!(bind_cuda(&listed, &h, &all(&h)), GpuBinding::Unmappable(_)));
     }
 
     #[test]
-    fn vulkan_is_never_mapped_and_a_cpu_build_needs_no_binding() {
+    fn a_vulkan_build_is_matched_when_its_own_list_is_the_probe_s_and_a_cpu_build_needs_no_binding() {
         let h = hw(vec![card("NVIDIA GeForce RTX 5070 Ti", 16303)]);
-        assert!(matches!(bind_llama_build(Backend::Vulkan, Path::new("x"), &h), GpuBinding::Unmappable(_)));
-        assert_eq!(bind_llama_build(Backend::Cpu, Path::new("x"), &h), GpuBinding::Unneeded);
-        // no probed card: nothing to bind (the fit check refuses a GPU start with no card on its own)
-        assert_eq!(bind_llama_build(Backend::Cuda12, Path::new("x"), &hw(vec![])), GpuBinding::Unneeded);
+        let set = all(&h);
+        // this path lists devices only after running the build; a path that cannot be run is the existing "cannot be listed" answer
+        assert!(matches!(bind_llama_build(Backend::Vulkan, Path::new("D:/definitely/not/there/llama-server.exe"), &h, &set), GpuBinding::Unmappable(_)));
+        assert_eq!(bind_llama_build(Backend::Cpu, Path::new("x"), &h, &set), GpuBinding::Unneeded);
+        // no probed card, or no card selected: nothing to bind (the fit check refuses a GPU start with no card on its own)
+        let none = hw(vec![]);
+        assert_eq!(bind_llama_build(Backend::Cuda12, Path::new("x"), &none, &all(&none)), GpuBinding::Unneeded);
+        assert_eq!(bind_llama_build(Backend::Cuda12, Path::new("x"), &h, &GpuSet::default()), GpuBinding::Unneeded);
     }
 
     #[test]
     fn a_build_that_cannot_be_run_cannot_be_mapped() {
         let h = hw(vec![card("NVIDIA GeForce RTX 5070 Ti", 16303)]);
-        assert!(matches!(bind_llama_build(Backend::Cuda12, Path::new("D:/definitely/not/there/llama-server.exe"), &h), GpuBinding::Unmappable(_)));
+        let set = all(&h);
+        assert!(matches!(bind_llama_build(Backend::Cuda12, Path::new("D:/definitely/not/there/llama-server.exe"), &h, &set), GpuBinding::Unmappable(_)));
     }
 }

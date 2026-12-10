@@ -481,13 +481,14 @@ impl StrataAdapter {
         (out, rejected)
     }
 }
-/// `device` is the card number the engine is told to use: [`HardwareFacts::launch_gpu_index`], the same card the memory
-/// estimate reads. `t` holds the person's tuning, each value from `settings.json`/the model profile or from Plinth's default.
-/// `vision` is the pack's own picture file, passed as `--vision <absolute path>`; the engine reads it itself, and never a bare
-/// `--vision` (on `strata-q4-lite` a flag with no file only prints "note: --vision (no file) is accepted and ignored").
-pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device: usize, t: &control::EngineTuning, vision: Option<&Path>, extra: &[String]) -> Vec<String> {
+/// `device_args` is the card (or cards) the engine is told to use, decided by [`device_plan`] from the person's
+/// [`HardwareFacts::select_gpus`] choice and the engine's own `--help`: `--device <n>`, or the whole set when this build's help says
+/// its `--device` takes several numbers. `t` holds the person's tuning, each value from `settings.json`/the model profile or from
+/// Plinth's default. `vision` is the pack's own picture file, passed as `--vision <absolute path>`; the engine reads it itself, and
+/// never a bare `--vision` (on `strata-q4-lite` a flag with no file only prints "note: --vision (no file) is accepted and ignored").
+pub(crate) fn native_args(pack: &Path, ple: &Path, ctx: u32, device_args: &[String], t: &control::EngineTuning, vision: Option<&Path>, extra: &[String]) -> Vec<String> {
     let mut a: Vec<String> = ["--model".to_string(), pack.to_string_lossy().into_owned(), "--ple-gguf".into(), ple.to_string_lossy().into_owned(), "--max-ctx".into(), ctx.to_string()].into();
-    a.extend(["--device".to_string(), device.to_string()]);
+    a.extend(device_args.iter().cloned());
     a.extend(["--kv", t.kv, "--vram-reserve", &t.vram_reserve_mib.to_string()].map(String::from));
     if let Some(file) = vision {
         // a value, not a switch: the engine opens the shard itself, so the control server keeps the pair as it is
@@ -508,11 +509,13 @@ fn absolute(p: &Path) -> PathBuf {
     }
 }
 
-/// `device` as for [`native_args`]. `t` as there. `vision` appends the bare `--vision` - the flag the control server adds when the
-/// run config has a picture reader - and it is appended **last** on purpose: the control server removes it with a walker that eats
-/// the following token when it does not start with `--` (`serve/qwen4_kind.py::_without`), so nothing may follow it. That is what
+/// `device_args` as for [`native_args`]: the GGUF route spreads the model over several cards with the engine's own
+/// `--layer-split auto --split-device` when its `--help` documents them (see [`multigpu::gguf_device_args`]), and takes `--gpu <n>`
+/// for one card. `t` as there. `vision` appends the bare `--vision` - the flag the control server adds when the run config has a
+/// picture reader - and it is appended **last** on purpose: the control server removes it with a walker that eats the following
+/// token when it does not start with `--` (`serve/qwen4_kind.py::_without`), so nothing may follow it. That is what
 /// [`caps_shim::bare_vision_last`] says for every engine Plinth pins.
-pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Path, ctx: u32, device: usize, t: &control::EngineTuning, vision: bool, extra: &[String]) -> Vec<String> {
+pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Path, ctx: u32, device_args: &[String], t: &control::EngineTuning, vision: bool, extra: &[String]) -> Vec<String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let mut a: Vec<String> = vec![
         "--pack".into(),
@@ -532,7 +535,7 @@ pub(crate) fn gguf_args(pack_dir: &Path, trunk: &Path, ple: &Path, profile: &Pat
         "--max-context".into(),
         ctx.to_string(),
     ];
-    a.extend(["--gpu".to_string(), device.to_string()]);
+    a.extend(device_args.iter().cloned());
     a.extend(
         [
             "--kv",
@@ -1303,14 +1306,49 @@ impl EngineAdapter for StrataAdapter {
     }
 
     fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
-        // the card the memory estimate reads (see `HardwareFacts::launch_gpu_index`)
-        let device = prepared.build.build.backend.gpu_vendor().and_then(|vendor| hw.launch_vendor_index(vendor)).unwrap_or(0);
+        self.spec_of(prepared, preset, hw, true)
+    }
+
+    /// A preview decides the same command line from the hardware alone: it does not run the engine's `--help` to read which
+    /// multi-GPU flags this build documents, so it starts from `--gpu <first card>` and `probes` says what a real start would ask.
+    /// Everything else (which cards, their total video memory, the context) is the same.
+    fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
+        let devices = device_plan(prepared, hw, qwen4::is_strata_native(prepared.model.first()), false);
+        let mut probes = Vec::new();
+        if devices.cards.is_multi() {
+            let exe = if qwen4::is_strata_native(prepared.model.first()) { prepared.build.server_exe.clone() } else { gguf_exe(prepared) };
+            probes.push(format!(
+                "a real start runs `{} --help` (a fraction of a second) to read which graphics-card flags this build documents, and passes `--layer-split auto` with `--split-device` (or `--tensor-split`) only when that help names them; this preview runs nothing and shows the single-card form",
+                exe.display()
+            ));
+        }
+        LaunchPreview { spec: self.spec_of(prepared, preset, hw, false), probes }
+    }
+
+    fn launch_notes(&self, prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
+        let mut notes = Vec::new();
+        // The cards this start tells the engine about, the same decision the command line uses. No program is run here: a note is
+        // written on a preview too (`plinth run --dry-run`), so it uses what a start already read from the build's `--help`, and a
+        // preview's note says what a real start would decide.
+        let plan = device_plan(prepared, hw, qwen4::is_strata_native(prepared.model.first()), false);
+        notes.extend(plan.note.clone());
+        notes.extend(self.vision_notes(prepared));
+        notes
+    }
+}
+
+impl StrataAdapter {
+    /// [`EngineAdapter::launch_spec`] with the graphics cards decided (`ask_help`: whether this start may run the engine's own
+    /// `--help`; a preview may not).
+    fn spec_of(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, ask_help: bool) -> LaunchSpec {
         let env = PyEnv::from_build(&prepared.build).expect("checked in plan");
         let t = control::EngineTuning::for_engine(EngineId::Strata, &prepared.options, hw);
-        let ctx = control::engine_context(preset.id, &prepared.options, &prepared.model, hw, &t);
+        let ctx = control::engine_context(preset.id, &prepared.options, &prepared.model, hw, &t, prepared.build.build.backend.gpu_vendor());
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
         let engine_dir = prepared.build.bin_dir.clone();
         let native = qwen4::is_strata_native(prepared.model.first());
+        let device = device_plan(prepared, hw, native, ask_help);
+        let device_args = device.args.as_slice();
         // the pack's picture file the prepare pinned, and only while it is still a file: one removed in between is said in the launch
         // notes rather than named on a command line the engine cannot open
         let vision_file = match native {
@@ -1320,7 +1358,7 @@ impl EngineAdapter for StrataAdapter {
         let cfg = if native {
             ControlConfig {
                 exe: prepared.build.server_exe.clone(),
-                args: native_args(&prepared.model.shards[0], &ple_of(prepared), ctx, device, &t, vision_file.as_deref(), &prepared.options.extra_args),
+                args: native_args(&prepared.model.shards[0], &ple_of(prepared), ctx, device_args, &t, vision_file.as_deref(), &prepared.options.extra_args),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 // with pictures on, the control reads the pack by its own build name (the alias goes in `aliases`) and sees the engine
@@ -1334,13 +1372,7 @@ impl EngineAdapter for StrataAdapter {
                 drafting: Drafting::Off,
             }
         } else {
-            // An upstream `strata-engine` build has no q4-lite exe: `strata` is both the recorded server exe and the
-            // GGUF-route engine (issue #61). The component is preferred when present so an imported q4-lite build keeps
-            // its recorded shape.
-            let gguf_exe = prepared.build.components.get("gguf_exe").cloned().unwrap_or_else(|| {
-                let named = prepared.build.bin_dir.join(crate::platform::exe_file("strata"));
-                if named.is_file() { named } else { prepared.build.server_exe.clone() }
-            });
+            let gguf_exe = gguf_exe(prepared);
             // the reader's `model` is the trunk the engine reads as its text model, as Strata's setup writes it; the section itself is
             // dropped when either of its files is gone (see `VisionSection::of_prepared`)
             let section = control::VisionSection::of_prepared(prepared, prepared.artifacts["trunk"].clone());
@@ -1348,7 +1380,7 @@ impl EngineAdapter for StrataAdapter {
             let vision_flag = section.is_some() && caps_shim::bare_vision_last(&prepared.build.build);
             ControlConfig {
                 exe: gguf_exe,
-                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device, &t, vision_flag, &prepared.options.extra_args),
+                args: gguf_args(&prepared.artifacts["pack"], &prepared.artifacts["trunk"], &ple_of(prepared), &prepared.artifacts["profile"], ctx, device_args, &t, vision_flag, &prepared.options.extra_args),
                 tokenizer: prepared.artifacts["tokenizer"].clone(),
                 model_name: alias.clone(),
                 family_model_name: section.as_ref().and(qwen4::gguf_family_model_name(&prepared.model)).map(String::from),
@@ -1364,7 +1396,8 @@ impl EngineAdapter for StrataAdapter {
         control::control_spec(EngineId::Strata, &env, &cfg, prepared.port, alias)
     }
 
-    fn launch_notes(&self, prepared: &Prepared, _hw: &HardwareFacts) -> Vec<String> {
+    /// What this start does with the model's pictures (the vision half of [`EngineAdapter::launch_notes`]).
+    fn vision_notes(&self, prepared: &Prepared) -> Vec<String> {
         if let Some(pack) = prepared.artifacts.get(control::VISION_PACK) {
             return if pack.is_file() {
                 vec![format!(
@@ -1393,6 +1426,73 @@ impl EngineAdapter for StrataAdapter {
     }
 }
 
+/// The program the GGUF route runs: the recorded `gguf_exe` component, else `strata` beside the recorded exe. An upstream
+/// `strata-engine` build has no q4-lite exe, so `strata` is both the recorded server exe and the GGUF-route engine (issue #61); the
+/// component is preferred when present so an imported q4-lite build keeps its recorded shape.
+fn gguf_exe(prepared: &Prepared) -> PathBuf {
+    prepared.build.components.get("gguf_exe").cloned().unwrap_or_else(|| {
+        let named = prepared.build.bin_dir.join(crate::platform::exe_file("strata"));
+        if named.is_file() {
+            named
+        } else {
+            prepared.build.server_exe.clone()
+        }
+    })
+}
+
+/// What this launch tells the engine about the graphics cards, and the sentence that explains it.
+struct DevicePlan {
+    /// The cards the launch may use: the person's choice ([`crate::hardware::Devices`]), else every card that suits this build.
+    cards: crate::hardware::GpuSet,
+    /// The arguments that name them (`--device 0`, `--gpu 0`, `--layer-split auto --split-device 0,1`, ...).
+    args: Vec<String>,
+    /// Why these arguments. `None` for the one-card launch that needs no explanation.
+    note: Option<String>,
+}
+
+/// Decides the graphics cards of one start: which cards ([`DevicePlan::cards`]), their numbers, and the arguments that name them.
+///
+/// The flags come from the engine's own `--help` ([`crate::multigpu`]), never from a guess: a build that documents
+/// `--layer-split auto` with `--split-device` (or `--tensor-split`) gets the whole set, and one that does not — or that could not be
+/// asked — is started on the first card with a note that says so. Nothing here refuses a start. `ask` is `false` for a preview,
+/// which runs no program of the engine.
+fn device_plan(prepared: &Prepared, hw: &HardwareFacts, native: bool, ask: bool) -> DevicePlan {
+    let (cards, cpu_ignored) = hw.launch_gpus(
+        prepared.options.tuning.devices.as_ref().unwrap_or(&crate::hardware::Devices::Auto),
+        prepared.build.build.backend.gpu_vendor(),
+        prepared.options.force_cpu,
+        true,
+    );
+    let numbers = hw.vendor_indices(&cards);
+    let weights: Vec<u64> = cards.indices.iter().filter_map(|i| hw.gpus.get(*i)).map(|g| g.vram_total_mib).collect();
+    let exe = if native { prepared.build.server_exe.clone() } else { gguf_exe(prepared) };
+    // a real start asks the build; a preview (and a note written for a preview) uses only what a start already read
+    let read = if ask { crate::multigpu::read_help(&exe) } else { crate::multigpu::known_help(&exe) };
+    let help = if ask { crate::multigpu::Help::Asked(read.as_ref()) } else { read.as_ref().map_or(crate::multigpu::Help::NotRun, |h| crate::multigpu::Help::Asked(Some(h))) };
+    let decided = if native {
+        crate::multigpu::single_device_args(help, &numbers, "native `.strata` route")
+    } else {
+        crate::multigpu::gguf_device_args(help, &numbers, &weights)
+    };
+    let mut note = decided.note;
+    if cpu_ignored {
+        let said = "The Strata engines run on a graphics card only, so a CPU-only choice is not applied: this launch uses every card that suits this build.".to_string();
+        note = Some(match note {
+            Some(n) => format!("{n} {said}"),
+            None => said,
+        });
+    }
+    let chosen = prepared.options.tuning.devices.as_ref().is_some_and(|d| d.chosen().is_some());
+    if chosen && !cards.is_empty() && note.is_none() {
+        note = Some(format!(
+            "You chose {}, so this launch uses {} and nothing else.",
+            cards.names(hw).join(" + "),
+            if cards.len() == 1 { "it" } else { "them" }
+        ));
+    }
+    DevicePlan { cards, args: decided.args, note }
+}
+
 /// The file passed as `--ple-gguf`: what `prepare` resolved (`artifacts["ple"]`), else resolved again from the model files
 /// and the launch's chosen file (issue #62). It is never an index into the parts: a model has exactly the parts it has.
 fn ple_of(prepared: &Prepared) -> PathBuf {
@@ -1414,6 +1514,16 @@ pub fn native_model(pack: &Path) -> Result<ModelFiles> {
 mod tests {
     use super::*;
 
+    /// The `--device <n>` arguments of the native route, as [`device_plan`] hands them to [`native_args`].
+    fn device(n: usize) -> Vec<String> {
+        vec!["--device".to_string(), n.to_string()]
+    }
+
+    /// The `--gpu <n>` arguments of the GGUF route for one card.
+    fn gpu(n: usize) -> Vec<String> {
+        vec!["--gpu".to_string(), n.to_string()]
+    }
+
     /// The values the verified run passed, as a person could set them (and as the audit's "old values" name them).
     fn verified() -> control::EngineTuning {
         control::EngineTuning { kv: "int8", kv_bytes: control::kv_word_bytes("int8"), threads: 8, vram_reserve_mib: 1536, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 }
@@ -1421,7 +1531,7 @@ mod tests {
 
     #[test]
     fn native_arguments_are_the_verified_ones() {
-        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), None, &[]);
+        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &verified(), None, &[]);
         assert_eq!(&a[..6], ["--model", "p.strata", "--ple-gguf", "ple.gguf", "--max-ctx", "1536"]);
         assert!(a.join(" ").ends_with("--device 0 --kv int8 --vram-reserve 1536"));
     }
@@ -1431,7 +1541,7 @@ mod tests {
         let mut t = verified();
         t.vram_reserve_mib = 512;
         t.kv = "q4_0";
-        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &t, None, &[]).join(" ");
+        let a = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &t, None, &[]).join(" ");
         assert!(a.ends_with("--kv q4_0 --vram-reserve 512"), "{a}");
     }
 
@@ -1439,33 +1549,62 @@ mod tests {
     fn extra_arguments_travel_with_the_engine_args_and_never_after_the_bare_vision() {
         let extra = ["--seed".to_string(), "7".to_string()];
         // native route: after Plinth's own arguments, verbatim
-        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), None, &extra);
+        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &verified(), None, &extra);
         assert_eq!(&n[n.len() - 2..], ["--seed", "7"], "{}", n.join(" "));
         // GGUF route with pictures: the bare `--vision` stays last (the control server's walker eats what follows it)
-        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), true, &extra);
+        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &gpu(0), &verified(), true, &extra);
         assert_eq!(g.last().map(String::as_str), Some("--vision"), "{}", g.join(" "));
         assert_eq!(&g[g.len() - 3..g.len() - 1], ["--seed", "7"], "{}", g.join(" "));
     }
 
     #[test]
-    fn both_launch_paths_take_the_device_the_memory_estimate_reads() {
-        use crate::hardware::{GpuFacts, GpuVendor};
+    fn one_chosen_card_is_named_by_both_launch_paths() {
+        use crate::hardware::{Devices, GpuFacts, GpuVendor};
         let card = |name: &str, vendor, mib| GpuFacts { name: name.into(), vendor, vram_total_mib: mib, vram_free_mib: Some(mib), compute_capability: None, driver_version: None };
-        // the big NVIDIA card is the second one listed: the estimate reads it, so the launch must name it, not "0"
         let hw = HardwareFacts { gpus: vec![card("small", GpuVendor::Nvidia, 8192), card("big", GpuVendor::Nvidia, 24576)], ram_total_bytes: 32 << 30, ram_free_bytes: None };
-        let device = hw.launch_gpu_index().unwrap();
-        assert_eq!(hw.gpus[device].name, "big");
-        assert_eq!(hw.primary_gpu().map(|g| g.name.as_str()), Some("big"));
-        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, device, &verified(), None, &[]).join(" ");
+        // a person names the second card: both routes are told that number, not "0"
+        let mut opts = LaunchOptions::default();
+        opts.tuning.devices = Some(Devices::Cards(vec![1]));
+        let cards = hw.launch_gpus(&Devices::Cards(vec![1]), Some(GpuVendor::Nvidia), false, true).0;
+        let numbers = hw.vendor_indices(&cards);
+        assert_eq!(numbers, [1]);
+        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(1), &verified(), None, &[]).join(" ");
         assert!(n.contains("--device 1 "), "{n}");
-        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, device, &verified(), false, &[]).join(" ");
+        let g = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &gpu(1), &verified(), false, &[]).join(" ");
         assert!(g.contains("--gpu 1 "), "{g}");
-        assert!(!n.contains("--device 0") && !g.contains("--gpu 0"));
+        // the default is every card, and the estimate's figures are the set's total
+        let all = hw.launch_gpus(&Devices::Auto, Some(GpuVendor::Nvidia), false, true).0;
+        assert_eq!(all.indices, [0, 1]);
+        assert_eq!(all.total_mib(&hw), 8192 + 24576);
+        assert_eq!(all.names(&hw), ["small", "big"]);
+    }
+
+    /// The command line of a two-card GGUF start, as the user sees it in the plan: the engine's own split flags, generated from what its
+    /// `--help` documents. (No real two-card PC is needed: the flags are pure text, `crate::multigpu` decides them.)
+    #[test]
+    fn a_two_card_gguf_start_gets_the_split_flags_and_a_two_card_native_start_says_it_takes_one() {
+        use crate::multigpu::{gguf_device_args, single_device_args, HelpFlags, ListForm};
+        let two = HelpFlags { gpu: true, layer_split: true, split_device: Some(ListForm::Comma), tensor_split: Some(ListForm::Comma), device: None };
+        let split = gguf_device_args(crate::multigpu::Help::Asked(Some(&two)), &[0, 1], &[16303, 24576]);
+        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &split.args, &verified(), false, &[]).join(" ");
+        assert!(j.contains("--layer-split auto --split-device 0,1"), "{j}");
+        assert!(!j.contains("--gpu"), "one --gpu flag would pin the start to one card: {j}");
+        // the native route's own help names one card, so the plan says that plainly instead of writing a flag the build may refuse
+        let native = single_device_args(crate::multigpu::Help::Asked(Some(&two)), &[0, 1], "native `.strata` route");
+        let n = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &native.args, &verified(), None, &[]).join(" ");
+        assert!(n.contains("--device 0 "), "{n}");
+        assert!(!n.contains("--device 0,1"), "{n}");
+        assert!(native.note.unwrap_or_default().contains("takes one graphics card"));
+        // an engine whose help documents no split flags: one card, and the note names the flags to add by hand
+        let plain = HelpFlags { gpu: true, ..Default::default() };
+        let single = gguf_device_args(crate::multigpu::Help::Asked(Some(&plain)), &[0, 1], &[16303, 24576]);
+        assert_eq!(single.args, ["--gpu", "0"]);
+        assert!(single.note.unwrap_or_default().contains("--layer-split auto --split-device 0,1"));
     }
 
     #[test]
     fn gguf_arguments_are_the_verified_ones() {
-        let a = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), false, &[]);
+        let a = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &gpu(0), &verified(), false, &[]);
         let j = a.join(" ");
         assert!(j.contains("--gpu 0 --kv int8"), "{j}");
         assert!(j.starts_with("--pack pk --native t.gguf --native-dense-gguf t.gguf --ple-gguf s2.gguf --expert-profile prof.bin --expert-cache auto --spec 2 --max-context 1024"), "{j}");
@@ -1483,7 +1622,7 @@ mod tests {
         t.prefill = 512;
         t.conversation_cache_mib = 4096;
         t.kv = "fp16";
-        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 2048, 0, &t, false, &[]).join(" ");
+        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 2048, &gpu(0), &t, false, &[]).join(" ");
         for want in ["--kv fp16", "--vram-reserve-mib 512", "--ram-keep-gib 3", "--pool-workers 2", "--prefill 512", "--conversation-cache-mib 4096"] {
             assert!(j.contains(want), "{want} missing: {j}");
         }
@@ -1762,9 +1901,9 @@ mod tests {
 
     #[test]
     fn the_vision_flag_is_bare_last_and_not_there_without_pictures() {
-        let plain = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), false, &[]);
+        let plain = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &gpu(0), &verified(), false, &[]);
         assert!(!plain.iter().any(|a| a == "--vision"), "{plain:?}");
-        let on = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, 0, &verified(), true, &[]);
+        let on = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &gpu(0), &verified(), true, &[]);
         // the whole line is the one without pictures plus the bare flag at the very end: nothing else moved, and nothing follows it
         // (the control server's own removal of `--vision` eats the next token when it does not start with `--`)
         assert_eq!(on, [plain.clone(), vec!["--vision".to_string()]].concat());
@@ -1800,7 +1939,7 @@ mod tests {
 
     #[test]
     fn the_native_route_names_the_pack_s_picture_file_as_a_value_and_never_a_bare_flag() {
-        let plain = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), None, &[]);
+        let plain = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &verified(), None, &[]);
         assert!(!plain.iter().any(|a| a == "--vision"), "{plain:?}");
         // the engine reads the file itself, so the flag takes the path (a bare `--vision` on strata-q4-lite only prints "note:
         // --vision (no file) is accepted and ignored") and it is not required to be last: a value follows it
@@ -1808,13 +1947,13 @@ mod tests {
         let file = Path::new("D:/m/Qwen4-35B-A3B-Vision.strata");
         #[cfg(not(windows))]
         let file = Path::new("/m/Qwen4-35B-A3B-Vision.strata");
-        let on = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), Some(file), &[]);
+        let on = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &verified(), Some(file), &[]);
         assert_eq!(on.len(), plain.len() + 2, "one flag and one value: {on:?}");
         assert_eq!(&on[on.len() - 2..], ["--vision", file.to_string_lossy().as_ref()]);
         assert_eq!(on.iter().filter(|a| *a == "--vision").count(), 1, "{on:?}");
         // an absolute path whatever it was given, because the engine is started in its own folder
         assert!(Path::new(on.last().unwrap()).is_absolute(), "{on:?}");
-        let relative = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, 0, &verified(), Some(Path::new("Vision.strata")), &[]);
+        let relative = native_args(Path::new("p.strata"), Path::new("ple.gguf"), 1536, &device(0), &verified(), Some(Path::new("Vision.strata")), &[]);
         assert!(Path::new(relative.last().unwrap()).is_absolute(), "{relative:?}");
     }
 
@@ -1959,8 +2098,8 @@ mod tests {
         assert!(!s.contains("http") && !s.contains("download it"), "no invented download: {s}");
         // the pack is complete without it: the same start carries no --vision at all
         assert_eq!(
-            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, 0, &verified(), off.projector(), &[]),
-            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, 0, &verified(), None, &[]),
+            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, &device(0), &verified(), off.projector(), &[]),
+            native_args(&m.shards[0], &qwen4::native_ple(&m), 1536, &device(0), &verified(), None, &[]),
             "pictures off is the argument line without the flag"
         );
         // and the engine's own size and digest are pinned, so the file a person puts there is known

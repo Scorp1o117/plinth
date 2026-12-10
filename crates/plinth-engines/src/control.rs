@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::derived;
 use crate::engine_build::find_venv_python;
 use crate::error::{Error, Result};
-use crate::hardware::HardwareFacts;
+use crate::hardware::{GpuVendor, HardwareFacts};
 use crate::types::*;
 
 /// Python and the control server tree of one build.
@@ -479,7 +479,11 @@ pub fn kv_word_bytes(word: &str) -> f64 {
 /// (the same KV estimate llama.cpp uses), and the cache may take a quarter of the free RAM at most. It never goes past the
 /// model's training length, is rounded down to a multiple of 256, and stays at the verified value without a training length in
 /// the file or without a reading of the free video memory. The engine decides whether a context it cannot hold is refused.
-pub fn engine_context(preset: PresetId, opts: &LaunchOptions, model: &ModelFiles, hw: &HardwareFacts, tuning: &EngineTuning) -> u32 {
+///
+/// The free video memory is the **total of every card the launch may use** ([`crate::hardware::Devices`], every card of `vendor` by
+/// default): a context is `--max-ctx` for the whole engine, so with two cards the engine has both, whether it spreads layers over
+/// them or starts on one.
+pub fn engine_context(preset: PresetId, opts: &LaunchOptions, model: &ModelFiles, hw: &HardwareFacts, tuning: &EngineTuning, vendor: Option<GpuVendor>) -> u32 {
     if let Some(c) = opts.context {
         return c;
     }
@@ -493,7 +497,8 @@ pub fn engine_context(preset: PresetId, opts: &LaunchOptions, model: &ModelFiles
         return floor;
     }
     // Without a reading of the free video memory there is nothing to size the cache from: the verified value stays.
-    let Some(free) = hw.primary_gpu().and_then(|g| g.vram_free_mib) else { return floor };
+    let cards = hw.select_gpus(opts.tuning.devices.as_ref().unwrap_or(&crate::hardware::Devices::Auto), vendor);
+    let Some(free) = cards.free_mib(hw) else { return floor };
     let weights_mib = model.total_bytes.div_ceil(MIB);
     let spare = free.saturating_sub(weights_mib).saturating_sub(u64::from(tuning.vram_reserve_mib));
     let mut ctx = (u64::from(floor) + (spare as f64 * MIB as f64 / per_token) as u64).min(u64::from(train));
@@ -780,20 +785,20 @@ mod tests {
         let o = LaunchOptions::default();
         let model = small_model(Some(40_960));
         // a card with room: the whole training length (the old default was the verified 1536 for every PC)
-        assert_eq!(engine_context(PresetId::Balanced, &o, &model, &card(Some(14_000), 20), &tuning()), 40_960);
+        assert_eq!(engine_context(PresetId::Balanced, &o, &model, &card(Some(14_000), 20), &tuning(), Some(GpuVendor::Nvidia)), 40_960);
         // a card with no room beside the weights: the verified value stays as the floor
-        assert_eq!(engine_context(PresetId::Balanced, &o, &model, &card(Some(600), 20), &tuning()), VERIFIED_CONTEXT);
+        assert_eq!(engine_context(PresetId::Balanced, &o, &model, &card(Some(600), 20), &tuning(), Some(GpuVendor::Nvidia)), VERIFIED_CONTEXT);
         // free RAM caps the conversation memory at a quarter of it
-        assert!(engine_context(PresetId::Balanced, &o, &model, &card(Some(14_000), 1), &tuning()) < 40_960);
+        assert!(engine_context(PresetId::Balanced, &o, &model, &card(Some(14_000), 1), &tuning(), Some(GpuVendor::Nvidia)) < 40_960);
         // nobody can say what is free, or the file has no training length: the verified value
-        assert_eq!(engine_context(PresetId::Balanced, &o, &model, &card(None, 20), &tuning()), VERIFIED_CONTEXT);
-        assert_eq!(engine_context(PresetId::Balanced, &o, &small_model(None), &card(Some(14_000), 20), &tuning()), VERIFIED_CONTEXT);
+        assert_eq!(engine_context(PresetId::Balanced, &o, &model, &card(None, 20), &tuning(), Some(GpuVendor::Nvidia)), VERIFIED_CONTEXT);
+        assert_eq!(engine_context(PresetId::Balanced, &o, &small_model(None), &card(Some(14_000), 20), &tuning(), Some(GpuVendor::Nvidia)), VERIFIED_CONTEXT);
         // a context the person chose wins, the low-video-memory preset keeps its 1024, and it never passes the training length
         let own = LaunchOptions { context: Some(20_000), ..Default::default() };
-        assert_eq!(engine_context(PresetId::Balanced, &own, &model, &card(Some(14_000), 20), &tuning()), 20_000);
-        assert_eq!(engine_context(PresetId::LowVram, &o, &model, &card(Some(14_000), 20), &tuning()), 1024);
+        assert_eq!(engine_context(PresetId::Balanced, &own, &model, &card(Some(14_000), 20), &tuning(), Some(GpuVendor::Nvidia)), 20_000);
+        assert_eq!(engine_context(PresetId::LowVram, &o, &model, &card(Some(14_000), 20), &tuning(), Some(GpuVendor::Nvidia)), 1024);
         let long = small_model(Some(2_048));
-        assert_eq!(engine_context(PresetId::Balanced, &o, &long, &card(Some(14_000), 20), &tuning()), 2_048);
+        assert_eq!(engine_context(PresetId::Balanced, &o, &long, &card(Some(14_000), 20), &tuning(), Some(GpuVendor::Nvidia)), 2_048);
         // a q8_0 cache holds more tokens than f16 for the same video memory
         let mut q8 = tuning();
         q8.kv = "int8";
@@ -801,7 +806,7 @@ mod tests {
         f16.kv = "fp16";
         f16.kv_bytes = 2.0;
         let tight = card(Some(2_000), 20);
-        assert!(engine_context(PresetId::Balanced, &o, &model, &tight, &q8) >= engine_context(PresetId::Balanced, &o, &model, &tight, &f16));
+        assert!(engine_context(PresetId::Balanced, &o, &model, &tight, &q8, Some(GpuVendor::Nvidia)) >= engine_context(PresetId::Balanced, &o, &model, &tight, &f16, Some(GpuVendor::Nvidia)));
     }
 
     #[test]
@@ -827,7 +832,9 @@ mod tests {
         // and which fields an engine takes, so the screen can hide the rest with a reason
         assert!(Tuning::supported(EngineId::Polystrata, false).contains(&"threads"));
         assert!(!Tuning::supported(EngineId::Strata, false).contains(&"threads"));
-        assert_eq!(Tuning::supported(EngineId::Basalt, false).len(), 0);
+        // every engine can be told which cards to use; Basalt picks everything else itself
+        assert_eq!(Tuning::supported(EngineId::Basalt, false), &["devices"]);
+        assert!(Tuning::supported(EngineId::Strata, false).contains(&"devices"));
         let t = Tuning { batch: Some(128), ..Default::default() };
         assert!(t.ignored_warning(EngineId::Strata, false).unwrap().contains("batch"));
         assert!(Tuning { threads: Some(4), ..Default::default() }.ignored_warning(EngineId::Strata, true).is_some());
