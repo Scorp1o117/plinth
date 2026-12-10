@@ -213,6 +213,11 @@ impl GpuSet {
     pub fn names(&self, hw: &HardwareFacts) -> Vec<String> {
         self.indices.iter().filter_map(|i| hw.gpus.get(*i)).map(|g| g.name.clone()).collect()
     }
+
+    /// This set without `i`, for a note about a card a launch leaves idle.
+    pub fn without(&self, i: usize) -> GpuSet {
+        GpuSet { indices: self.indices.iter().copied().filter(|n| *n != i).collect() }
+    }
 }
 
 impl HardwareFacts {
@@ -257,19 +262,54 @@ impl HardwareFacts {
         (self.select_gpus(&choice, vendor), ignored)
     }
 
-    /// Index in [`gpus`](Self::gpus) of the card a launch is anchored on: the NVIDIA card with the most memory, else the card
-    /// with the most memory. A launch that may use several cards keeps them all in [`GpuSet`], and a plan's notes name that set;
-    /// this is the one card an engine that only takes one is given, and what a single-card figure (a clock, a driver floor) reads.
+    /// Index in [`gpus`](Self::gpus) of the card a launch is anchored on: the **best** NVIDIA card, else the least bad card of
+    /// another vendor. A launch that may use several cards keeps them all in [`GpuSet`], and a plan's notes name that set; this is
+    /// the one card an engine that only takes one is given (see [`Self::best_card`]), and what a single-card figure (a clock, a
+    /// driver floor) reads. It is not the largest card by itself: a big card another program has filled, or one this build has no
+    /// kernels for, is not the card a start would rather use.
     pub fn launch_gpu_index(&self) -> Option<usize> {
-        let best = |nvidia_only: bool| {
-            self.gpus
+        let all: GpuSet = GpuSet { indices: (0..self.gpus.len()).collect() };
+        self.best_card(&all, Some(GpuVendor::Nvidia), None).or_else(|| self.best_card(&all, None, None))
+    }
+
+    /// The card of `set` a one-card launch should use, or `None` when `set` is empty. `prefer` limits the first look to one
+    /// vendor (the NVIDIA card of the anchor); `vendor` is the backend's vendor when the caller wants a card that build can run on.
+    ///
+    /// The ranking, best first (nothing here is guessed from one figure):
+    ///
+    /// 1. **Backend compatibility** — a card of the backend's vendor whose class has kernels in a build Plinth installs runs
+    ///    before one that cannot (`NvidiaGen::cuda`, an AMD family with a HIP package). A card whose class cannot be read is not
+    ///    demoted: it is a may-run, placed after the ones known to run.
+    /// 2. **Architecture / compute** — the newer NVIDIA generation first (Blackwell, Ada, Ampere, Turing, Pascal/Volta), then the
+    ///    card class's own ranking for AMD and Intel; a card nobody can classify comes last.
+    /// 3. **Free video memory**, then **total video memory** — with the knowledge that the free figure is only a reading: a card
+    ///    that does not report it is not assumed to be full, it is ranked by its total.
+    /// 4. **Probe order** — the last tiebreak is the order the probe listed the cards, never the only one.
+    pub fn best_card(&self, set: &GpuSet, prefer: Option<GpuVendor>, vendor: Option<GpuVendor>) -> Option<usize> {
+        let rank = |i: usize, g: &GpuFacts| -> (u8, u8, u64, u64, std::cmp::Reverse<usize>) {
+            let of_vendor = vendor.is_none_or(|v| g.vendor == v);
+            // 1. can this card run the chosen backend at all? yes / unknown / no
+            let compat = if !of_vendor {
+                0
+            } else if crate::hwclass::card_can_run(g) {
+                2
+            } else {
+                crate::hwclass::card_support(g)
+            };
+            // 2. architecture and compute class
+            let class = crate::hwclass::class_rank(g);
+            // 3./4. free, then total video memory; probe order last
+            (compat, class, g.vram_free_mib.unwrap_or(0), g.vram_total_mib, std::cmp::Reverse(i))
+        };
+        let pick = |only: Option<GpuVendor>| {
+            set.indices
                 .iter()
-                .enumerate()
-                .filter(|(_, g)| !nvidia_only || g.vendor == GpuVendor::Nvidia)
-                .max_by_key(|(i, g)| (g.vram_total_mib, std::cmp::Reverse(*i)))
+                .filter(|i| only.is_none_or(|v| self.gpus.get(**i).is_some_and(|g| g.vendor == v)))
+                .filter_map(|i| self.gpus.get(*i).map(|g| (*i, rank(*i, g))))
+                .max_by(|(ia, ra), (ib, rb)| ra.cmp(rb).then(ib.cmp(ia)))
                 .map(|(i, _)| i)
         };
-        best(true).or_else(|| best(false))
+        prefer.and_then(|v| pick(Some(v))).or_else(|| pick(None))
     }
 
     /// The card [`launch_gpu_index`](Self::launch_gpu_index) names.
@@ -640,6 +680,49 @@ mod tests {
         assert!(serde_json::from_str::<Devices>("[]").is_err(), "the empty list is not a choice");
         assert!(serde_json::from_str::<Devices>("\"gpu\"").is_err(), "an unknown word is refused, not read as auto");
         assert_eq!(Tuning::default().devices, None, "unset is auto, and the field is left out of the JSON");
+    }
+
+    /// The one card a one-card route is given: the best of the set, never the first of the probe.
+    #[test]
+    fn the_best_card_is_chosen_by_compatibility_class_and_free_memory_not_by_probe_order() {
+        let card = |name: &str, vendor, mib, free, cc| GpuFacts { name: name.into(), vendor, vram_total_mib: mib, vram_free_mib: free, compute_capability: cc, driver_version: None };
+        // the newer architecture wins over the larger card (Blackwell 12 GB over Ada 24 GB)
+        let hw = HardwareFacts {
+            gpus: vec![card("Ada 24GB", GpuVendor::Nvidia, 24576, Some(22_000), Some((8, 9))), card("Blackwell 12GB", GpuVendor::Nvidia, 12288, Some(11_000), Some((12, 0)))],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+        };
+        let all = hw.select_gpus(&Devices::Auto, Some(GpuVendor::Nvidia));
+        assert_eq!(hw.best_card(&all, Some(GpuVendor::Nvidia), Some(GpuVendor::Nvidia)), Some(1), "the newer architecture");
+        // within one class the free reading decides, and a card that does not report it is not assumed full
+        let hw = HardwareFacts {
+            gpus: vec![card("Ada A", GpuVendor::Nvidia, 16303, Some(2_000), Some((8, 9))), card("Ada B", GpuVendor::Nvidia, 16303, Some(14_000), Some((8, 9))), card("Ada blind", GpuVendor::Nvidia, 24576, None, Some((8, 9)))],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+        };
+        let all = hw.select_gpus(&Devices::Auto, Some(GpuVendor::Nvidia));
+        assert_eq!(hw.best_card(&all, None, None), Some(1), "more free memory of the same class");
+        // equal on everything: the probe order is the last tiebreak and nothing else
+        let hw = HardwareFacts {
+            gpus: vec![card("A", GpuVendor::Nvidia, 16303, Some(10_000), Some((8, 9))), card("B", GpuVendor::Nvidia, 16303, Some(10_000), Some((8, 9)))],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+        };
+        let all = hw.select_gpus(&Devices::Auto, Some(GpuVendor::Nvidia));
+        // the reverse-Probe difference: the later card wins only when the earlier one is worse
+        assert_eq!(hw.best_card(&all, None, None), Some(0), "a tie keeps the probe's first card");
+        // the anchor (`primary_gpu`) is that same card: a PC whose largest card is a Pascal one does not anchor on it when a newer
+        // card is there
+        let mixed = HardwareFacts {
+            gpus: vec![card("P40", GpuVendor::Nvidia, 24576, Some(20_000), Some((6, 1))), card("RTX 4080", GpuVendor::Nvidia, 16303, Some(15_000), Some((8, 9)))],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+        };
+        assert_eq!(mixed.launch_gpu_index(), Some(1), "the newer, Ada card is the anchor");
+        // an explicit choice is never replaced: the set is the person's, and its best card is the best *of it*
+        let chosen = mixed.select_gpus(&Devices::Cards(vec![0]), Some(GpuVendor::Nvidia));
+        assert_eq!(chosen.indices, [0]);
+        assert_eq!(mixed.best_card(&chosen, Some(GpuVendor::Nvidia), Some(GpuVendor::Nvidia)), Some(0));
     }
 
     #[test]

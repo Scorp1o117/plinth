@@ -196,7 +196,15 @@ pub enum HwClass {
 impl HwClass {
     /// The class of [`HardwareFacts::primary_gpu`] — the one card a launch and its memory estimate both mean.
     pub fn of(hw: &HardwareFacts) -> HwClass {
-        let Some(g) = hw.primary_gpu() else { return HwClass::Cpu };
+        match hw.primary_gpu() {
+            Some(g) => HwClass::of_card(g),
+            None => HwClass::Cpu,
+        }
+    }
+
+    /// The class of one card, which is what a set of cards of different classes is compared card by card by
+    /// [`HardwareFacts::best_card`].
+    pub fn of_card(g: &GpuFacts) -> HwClass {
         match g.vendor {
             GpuVendor::Nvidia => HwClass::Nvidia(NvidiaGen::of_compute_capability(g.compute_capability)),
             GpuVendor::Amd => HwClass::Amd(AmdFamily::of_name(&g.name)),
@@ -205,6 +213,42 @@ impl HwClass {
         }
     }
 
+    /// How good a card of this class is for a model, newer and faster first: the second key [`HardwareFacts::best_card`] sorts by.
+    /// It ranks the architecture the way the vendors do (Blackwell over Ada over Ampere over Turing over Pascal/Volta; RDNA 4
+    /// over 3 over 2 over 1), never the card's marketing tier: a card nobody can classify is ranked last, not guessed at.
+    pub fn class_rank(self) -> u8 {
+        match self {
+            HwClass::Nvidia(NvidiaGen::Blackwell) => 9,
+            HwClass::Nvidia(NvidiaGen::Ada) => 8,
+            HwClass::Nvidia(NvidiaGen::Ampere) => 7,
+            HwClass::Nvidia(NvidiaGen::Turing) => 6,
+            HwClass::Nvidia(NvidiaGen::PascalVolta) => 5,
+            HwClass::Nvidia(NvidiaGen::Other) => 3,
+            HwClass::Nvidia(NvidiaGen::Unknown) => 2,
+            HwClass::Amd(AmdFamily::Rdna4) => 9,
+            HwClass::Amd(AmdFamily::Rdna3) => 8,
+            HwClass::Amd(AmdFamily::Rdna2) => 7,
+            HwClass::Amd(AmdFamily::Rdna1) => 6,
+            HwClass::Amd(AmdFamily::Igpu) => 3,
+            HwClass::Amd(AmdFamily::Unknown) => 2,
+            HwClass::Intel(IntelKind::ArcG31) => 9,
+            HwClass::Intel(IntelKind::Arc) => 7,
+            HwClass::Intel(IntelKind::Integrated) => 3,
+            HwClass::Cpu => 0,
+        }
+    }
+
+    /// Whether a build Plinth installs is known to run on this card: `2` known to run, `1` Plinth cannot tell, `0` no package
+    /// has kernels for it. [`HardwareFacts::best_card`] sorts a card known to run before one nobody can read, and both before one
+    /// no package covers — a card that may run is never treated as one that cannot.
+    pub fn support(self) -> u8 {
+        match self.needed() {
+            Needed::One(_) => 2,
+            Needed::Unknown(_) => 1,
+            Needed::Impossible(_) => 0,
+        }
+    }
+    
     /// Which package a card of this class needs, and whether one exists at all.
     pub fn needed(self) -> Needed {
         match self {
@@ -283,6 +327,27 @@ impl Needed {
 /// [`HwClass::needed`] of this PC's card.
 pub fn needed(hw: &HardwareFacts) -> Needed {
     HwClass::of(hw).needed()
+}
+
+/// The class of one card ([`HwClass::of_card`]).
+pub fn class_of_card(g: &GpuFacts) -> HwClass {
+    HwClass::of_card(g)
+}
+
+/// Whether a build Plinth installs is known to run on this card, read from its class: `true` for a class
+/// [`Needed::One`] names (a package exists), `false` for one no package covers ([`Needed::Impossible`]).
+pub fn card_can_run(g: &GpuFacts) -> bool {
+    HwClass::of_card(g).needed().backend().is_some()
+}
+
+/// The [`HwClass::support`] rating of this card (2 known to run, 1 unknown, 0 impossible).
+pub fn card_support(g: &GpuFacts) -> u8 {
+    HwClass::of_card(g).support()
+}
+
+/// The [`HwClass::class_rank`] of this card.
+pub fn class_rank(g: &GpuFacts) -> u8 {
+    HwClass::of_card(g).class_rank()
 }
 
 /// Active display devices and their driver facts. The runtime uses the same probe for the desktop.
