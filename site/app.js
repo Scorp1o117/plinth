@@ -121,12 +121,12 @@ const I18N = {
     "engines.polystrata.badge": "双分片",
     "engines.polystrata.short": "双分片直读引擎，直接把 GGUF 读进显存；Windows 有 NVIDIA CUDA 13 和 AMD HIP（RDNA 1-4 与核显）包，8 GB 显卡实测可跑，已验证 Qwen4-35B-A3B；映射 11.5 GB 的表，空闲内存紧张时从磁盘分页，Plinth 只提示不拦启动",
     "engines.basalt.badge": "Blackwell 原生包",
-    "engines.basalt.short": "固定官方 v0.7.1，只跑 RTX 50（Blackwell）；Basalt 原生包时推荐顺序第一，普通 GGUF 要先转换一次（Basalt 自己说这样更慢）；已验证 Qwen4-35B-A3B 并支持 MTP 草稿模型",
+    "engines.basalt.short": "已验证 v0.7.1，不锁版本：其他版本或自行构建的 Basalt 也能直接导入或更新，Plinth 只校核来源与完整性，不兼容时展示引擎报错；只跑 RTX 50（Blackwell）；Basalt 原生包时推荐顺序第一，普通 GGUF 要先转换一次（Basalt 自己说这样更慢）；已验证 Qwen4-35B-A3B 并支持 MTP 草稿模型",
     "engines.spec.format": "文件格式",
     "engines.spec.scope": "模型范围",
     "engines.spec.update": "更新保护",
     "engines.spec.status": "当前状态",
-    "engines.note": "所有推理引擎均按需下载并校验官方 SHA-256，不随安装包分发；若新版本要求重新转换已生成文件，Plinth 会提前告知耗时与磁盘占用，绝不擅自后台转换",
+    "engines.note": "所有推理引擎均按需下载并校验官方 SHA-256，不随安装包分发；Plinth 不锁引擎版本，其他版本或自行构建的引擎同样可以导入并启动，只校核来源与完整性，不兼容时展示引擎自己的报错；若新版本要求重新转换已生成文件，Plinth 会提前告知耗时与磁盘占用，绝不擅自后台转换",
 
     "features.title": "为日常顺手与工程可控而打磨",
     "features.desc": "原生 Tauri 2 + Rust 架构，无冗余框架，所有状态透明可查",
@@ -284,12 +284,12 @@ const I18N = {
     "engines.polystrata.badge": "DUAL-SHARD",
     "engines.polystrata.short": "Dual-shard direct engine that reads the GGUF files in place; Windows packages for NVIDIA CUDA 13 and AMD HIP (RDNA 1 to 4 and Strix Halo), measured on an 8 GB card, verified on Qwen4-35B-A3B; it maps an 11.5 GB table and pages it from disk when free RAM is short, and Plinth warns instead of refusing.",
     "engines.basalt.badge": "BLACKWELL NATIVE",
-    "engines.basalt.short": "Pins official v0.7.1 and runs on an RTX 50 (Blackwell) only; first in the order for a native Basalt pack, and a plain GGUF is converted first (Basalt calls that pack slower); verified on Qwen4-35B-A3B with MTP draft support.",
+    "engines.basalt.short": "Verified on v0.7.1, not locked to it: another version or your own Basalt build imports or updates the same way, and Plinth only checks the source and the integrity, showing the engine's own error when it is incompatible. Runs on an RTX 50 (Blackwell) only; first in the order for a native Basalt pack, and a plain GGUF is converted first (Basalt calls that pack slower); verified on Qwen4-35B-A3B with MTP draft support.",
     "engines.spec.format": "Format",
     "engines.spec.scope": "Model scope",
     "engines.spec.update": "Update safety",
     "engines.spec.status": "Status",
-    "engines.note": "All engines download on demand with official SHA-256 verification and are never bundled. If a new build requires reconverting existing packs, Plinth reports disk and time cost up front and never converts automatically.",
+    "engines.note": "All engines download on demand with official SHA-256 verification and are never bundled. Plinth does not lock an engine version: another version or a build of your own imports and starts the same way, checked for source and integrity only, and an incompatible one shows the engine's own error. If a new build requires reconverting existing packs, Plinth reports disk and time cost up front and never converts automatically.",
 
     "features.title": "built for daily use and control.",
     "features.desc": "Native Rust and Tauri 2 desktop architecture with no heavy front-end framework and transparent local state.",
@@ -501,18 +501,18 @@ const ENGINE_DATA = {
     badgeClass: "pill-badge--sand",
     zh: {
       badge: "Blackwell 原生包",
-      desc: "默认开放可选，固定官方 v0.7.1 构建并内置校验值，目前在 RTX 5070 Ti 16 GB 上保证兼容 Qwen4-35B-A3B 并支持 MTP 草稿模型（约 0.3 GB 显存）；其他模型也可尝试，启动前提示仅验证过 Qwen4-35B-A3B 并展示引擎报错，保留磁盘检查，首次约 37 GB 转换需用户明确同意后开始",
+      desc: "默认开放可选，不锁引擎版本：v0.7.1 已验证，内置校验值只用来核对下载的来源与完整性，并不限定你要用哪个构建；其他版本或自行构建的 Basalt 同样能导入或一键更新，不兼容时展示引擎报错。目前在 RTX 5070 Ti 16 GB 上验证过 Qwen4-35B-A3B 并支持 MTP 草稿模型（约 0.3 GB 显存）；其他模型也可尝试，启动前提示仅验证过 Qwen4-35B-A3B 并展示引擎报错，保留磁盘检查，首次约 37 GB 转换需用户明确同意后开始",
       format: ".basalt 包 + MTP 草稿",
       scope: "已验证 Qwen4-35B-A3B · 可试其他模型",
-      update: "官方 v0.7.1 固定校验值",
+      update: "已验证 v0.7.1 · 不锁版本，其他构建可导入",
       status: "默认开放 · 首次转换需确认"
     },
     en: {
       badge: "BLACKWELL NATIVE",
-      desc: "Open by default. Pins official v0.7.1 with verified checksums and MTP draft support (~0.3 GB VRAM), guaranteed on Qwen4-35B-A3B. First in Plinth's order for a native Basalt pack on an RTX 50 (compute capability 12.x); other models can be tried after a pre-launch notice, surfacing the engine's own error on failure; disk checks remain and the ~37 GB first conversion waits for explicit consent.",
+      desc: "Open by default, with no version lock: v0.7.1 is verified, and the checksum Plinth carries only confirms the source and integrity of a download, it does not decide which build you use. Another version or your own Basalt build imports or one-click updates the same way, with the engine's own error shown when it is incompatible. Verified on Qwen4-35B-A3B with MTP draft support (~0.3 GB VRAM) on an RTX 5070 Ti 16 GB. First in Plinth's order for a native Basalt pack on an RTX 50 (compute capability 12.x); other models can be tried after a pre-launch notice, surfacing the engine's own error on failure; disk checks remain and the ~37 GB first conversion waits for explicit consent.",
       format: ".basalt pack + MTP drafter",
       scope: "Verified: Qwen4-35B-A3B · Others open",
-      update: "Pinned v0.7.1 checksum",
+      update: "Verified on v0.7.1 · no version lock, other builds import",
       status: "Open by default · Consent to convert"
     }
   }

@@ -165,7 +165,7 @@ curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/js
 | **llama.cpp** | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | 直接读 GGUF，不需要转换 | Windows 与 Linux：CPU、Vulkan 或 CUDA 12/13 版；推荐顺序里永远是最后一项 |
 | **Strata** | [Niko1221/Strata](https://github.com/Niko1221/Strata) | 原生 `.strata` 包，转换一次（目前是 Qwen4-35B-A3B） | NVIDIA CUDA 12（Pascal、Volta，或驱动低于 580）与 CUDA 13、AMD HIP（RX 6000 / 7000 / 9000）、Intel Arc Battlemage G31 SYCL |
 | **PolyStrata** | [simplexai-labs/PolyStrata](https://github.com/simplexai-labs/PolyStrata) | 双分片 GGUF 原地读取，不需要转换 | NVIDIA CUDA 13、AMD HIP（RDNA 1-4 与核显，例如 Strix Halo） |
-| **Basalt** | [jesdga95/basalt](https://github.com/jesdga95/basalt) | 原生 `.basalt` 包；普通 GGUF 要先转换，也就是 Basalt 自己说的那条更慢的路 | 只跑 RTX 50（Blackwell）；固定官方 v0.7.1 |
+| **Basalt** | [jesdga95/basalt](https://github.com/jesdga95/basalt) | 原生 `.basalt` 包；普通 GGUF 要先转换，也就是 Basalt 自己说的那条更慢的路 | 只跑 RTX 50（Blackwell）；已验证官方 v0.7.1，Plinth 不锁版本，其他版本或自行构建的也能导入并启动 |
 
 ### Plinth 按哪张显卡推荐哪个引擎
 
@@ -241,7 +241,7 @@ cargo build -p plinth-desktop --features custom-protocol # 带界面的调试版
 ## 系统要求与现阶段说明
 
 - **Windows 10/11 x64 与 Ubuntu 24.04 x86_64 是经测试的平台；其他发行版和裸机 Linux 还没跑过**，没有 macOS 构建。Linux 要求 glibc 2.39 或更新（Ubuntu 24.04+、Debian 13+；Debian 12 及更早跑不了这个构建）。推荐 NVIDIA CUDA 显卡；AMD、Intel 和只用 CPU 的机器通过 llama.cpp 和各引擎自己的包运行。
-- **安装包没有代码签名。** 第一次运行时 SmartScreen 会提示，请先核对 SHA-256 再继续。Linux 包同样没有签名。应用自更新在 Windows 上另有一套签名；Linux 包没有签名，应用内更新靠 `latest.json` 经 HTTPS 提供的 SHA-256 加 GitHub 发布资源地址来校验（见 [docs/linux-updates.md](docs/linux-updates.md)）。引擎更新只安装校验值内置在 Plinth 里、或由 GitHub 官方接口发布的版本。
+- **安装包没有代码签名。** 第一次运行时 SmartScreen 会提示，请先核对 SHA-256 再继续。Linux 包同样没有签名。应用自更新在 Windows 上另有一套签名；Linux 包没有签名，应用内更新靠 `latest.json` 经 HTTPS 提供的 SHA-256 加 GitHub 发布资源地址来校验（见 [docs/linux-updates.md](docs/linux-updates.md)）。引擎更新会装 Plinth 有校验值的构建（内置在 Plinth 里，或由 GitHub 官方接口发布）；你导入的其他版本或自行构建的引擎同样能启动，只校核来源与完整性，不兼容时展示引擎自己的报错。
 - **引擎按需下载，不随安装包分发。** 三套专用引擎只在一个模型家族、一台电脑上真跑过；其他模型会先警告，由引擎决定。Basalt 上的 GGUF 要先转换（约 37 GB，你确认后才会开始，比原生包慢），Strata 目前的一次转换约 25 GB、约 60 分钟。
 - **PolyStrata 会把约 11.5 GB 的逐层表映射进内存。** 空闲内存比验证时少时它会从磁盘分页，加载会变慢；Plinth 只提示不拦启动。
 - **估算就是估算。** 显存、加载进度和非实时速度都是从这台电脑和文件头算出来的，界面上会标明。下载暂不支持限速。
