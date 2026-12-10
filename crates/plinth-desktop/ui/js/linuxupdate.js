@@ -1,0 +1,107 @@
+// The Linux package update (0.1.7): an AppImage replaces itself, a .deb is only downloaded.
+//
+// The state comes from `linux_update_status` / `linux_update_check` / `linux_update_download` (src/real/linuxupd.rs) and
+// from the `linux_update://state` and `linux_update://progress` events. This module is the pure half: it maps that state
+// to the card's words (js/i18n.js keys) and to the buttons the card offers, so tools/test-linux-update.mjs can pin the
+// mapping without a webview. No DOM here, like js/updatebadge.js.
+//
+// The two packages do not share a flow, and the card must not pretend they do:
+//   appimage  download beside the running file, verify sha256+size, replace it, keep `<name>.old`, offer a restart
+//   deb       download and verify only; the person installs it with the `sudo apt install ./...` command shown
+// Neither is signed: the trust line names the sha256 from latest.json over HTTPS and the GitHub release asset as the
+// whole check, and the app never elevates.
+
+/** The package kinds this flow owns; anything else (`unmanaged`) keeps the Windows-style card. */
+export const LINUX_KINDS = ['appimage', 'deb'];
+
+/** Whether the Linux card replaces the app's own update card on this install. */
+export const linuxVisible = (s) => !!s && LINUX_KINDS.includes(String(s.kind || ''));
+
+/** The card's words for each state; `refused` asks the reason table instead. */
+const STATE_KEYS = {
+  idle: 'settings.linux_idle',
+  checking: 'settings.checking',
+  up_to_date: 'settings.youre_on_the_latest_version',
+  available: 'settings.linux_available',
+  downloading: 'settings.downloading_and_verifying',
+  ready: 'settings.linux_appimage_ready',
+  downloaded: 'settings.linux_deb_ready',
+  error: 'settings.linux_failed',
+};
+
+/**
+ * The reason a release was refused, worded. Every code the backend can send is here; an unknown one falls back to the
+ * plain failure line rather than showing a code.
+ */
+const REASON_KEYS = {
+  no_entry: 'settings.linux_reason_no_entry',
+  bad_version: 'settings.linux_reason_bad_version',
+  not_https: 'settings.linux_reason_not_https',
+  endpoint_https: 'settings.linux_reason_not_https',
+  not_release_host: 'settings.linux_reason_not_release_host',
+  bad_file_name: 'settings.linux_reason_bad_file_name',
+  unmanaged: 'settings.linux_reason_unmanaged',
+  no_repo: 'settings.linux_reason_no_repo',
+  unreachable: 'settings.linux_failed',
+  download_failed: 'settings.linux_failed',
+};
+
+/** The package name as a person reads it. */
+const KIND_KEYS = { appimage: 'settings.linux_kind_appimage', deb: 'settings.linux_kind_deb' };
+
+const baseName = (p) => String(p || '').split(/[\\/]/).filter(Boolean).pop() || '';
+
+/**
+ * Everything the card draws for one Linux status. `show` decides the buttons: `check` always (unless a download is
+ * running), `download` for an announced package, `relaunch` only after an AppImage replacement, `folder` once a file is
+ * on disk, `copy` only for the deb command; `integrityKey` is the unsigned-package line both packages share.
+ */
+export function linuxView(s) {
+  if (!linuxVisible(s)) return { visible: false };
+  const kind = String(s.kind);
+  const state = String(s.state || 'idle');
+  const reason = String(s.reason || '');
+  const version = String(s.version || '');
+  const pct = Math.max(0, Math.min(1, Number(s.pct) || 0));
+  const command = String(s.command || '').trim();
+  const stateKey = state === 'refused' ? REASON_KEYS[reason] || 'settings.linux_failed' : STATE_KEYS[state] || 'settings.linux_failed';
+  const oldName = baseName(s.old);
+  return {
+    visible: true,
+    kind,
+    kindKey: KIND_KEYS[kind],
+    state,
+    stateKey,
+    // The words that name a version only get one when the state has one.
+    stateParams: { version },
+    current: String(s.current || ''),
+    version,
+    file: String(s.file || ''),
+    detail: state === 'error' || state === 'refused' ? String(s.detail || '') : '',
+    sha256: String(s.sha256 || ''),
+    size: Number(s.size) || 0,
+    notes: String(s.notes || ''),
+    releaseUrl: String(s.release_url || ''),
+    command,
+    folder: String(s.folder || ''),
+    path: String(s.path || ''),
+    oldName,
+    pct,
+    // The trust line: unsigned, sha256 from latest.json over HTTPS, GitHub release asset only, no elevation.
+    integrityKey: 'settings.linux_unsigned',
+    elevationKey: 'settings.linux_no_elevation',
+    show: {
+      // No second check while one is running or a download is in flight; the backend has its own guard as well.
+      check: state !== 'downloading' && state !== 'checking',
+      download: state === 'available',
+      relaunch: state === 'ready' && kind === 'appimage',
+      // The folder button belongs to the downloaded .deb: an AppImage never lands in the downloads folder, and its
+      // "ready" state offers the restart instead.
+      folder: state === 'downloaded' && !!(s.folder || s.path),
+      copy: state === 'downloaded' && !!command,
+    },
+  };
+}
+
+/** The text the copy button puts on the clipboard for a downloaded `.deb`; empty when there is nothing to copy. */
+export const linuxCopyText = (s) => (s?.state === 'downloaded' ? String(s.command || '').trim() : '');

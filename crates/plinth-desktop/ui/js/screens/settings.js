@@ -8,6 +8,7 @@ import { t, th, ta, lz, raw, msgText, getLang } from '../i18n.js';
 import { engUpdCard, engUpdActions, paintEngUpd } from '../engupd.js';
 import { updateAddressField } from '../updatesrc.js';
 import { notesView, releaseUrl } from '../updatenotes.js';
+import { linuxView } from '../linuxupdate.js';
 import { cliPathState } from '../clipath.js';
 
 const el = () => $('[data-view=settings]');
@@ -43,7 +44,41 @@ export function legacyBanner() {
   </section>`;
 }
 
+/**
+ * The Linux card (0.1.7) replaces the one below on an AppImage or a dpkg install: those two packages move through their
+ * own flow in src/real/linuxupd.rs, and the words are the linux.* keys, so this card never borrows the Windows card's
+ * promises (a signature check, an installer that runs at the next start). A dev build keeps the Windows-style card.
+ */
+function linuxUpdateCard(v) {
+  const st = v.state;
+  const fail = st === 'error' || st === 'refused';
+  const ok = st === 'up_to_date' || st === 'ready' || st === 'downloaded';
+  const meta = [v.size ? bytesExact(v.size) : '', v.file].filter(Boolean).join(' · ');
+  return `<section class="card" id="sec-update" aria-labelledby="h-upd">
+    <header><h2 class="t-card" id="h-upd">${t('settings.updates')}</h2><span class="badge mist">${t('settings.current')} ${esc(v.current)}</span></header>
+    <p class="t-meta">${ico('info', true)}${th('settings.linux_package_line', { kind: t(v.kindKey) })}</p>
+    <div class="notice" id="lin-state" data-state="${esc(st)}">${ico(fail ? 'warning' : ok ? 'check' : 'info')}<div class="grow"><p class="t-item">${th(v.stateKey, v.stateParams)}</p>${v.detail ? `<p class="t-meta">${esc(v.detail)}</p>` : ''}</div></div>
+    ${st === 'downloading' ? `<div class="bar" id="lin-dl-bar" data-p="${v.pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(v.pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('settings.update_download_progress')}"><i></i></div>` : ''}
+    ${meta ? `<p class="t-meta mono">${esc(meta)}</p>` : ''}
+    ${v.sha256 ? `<p class="t-meta">${t('settings.linux_sha256')} <code class="mono" title="${esc(v.sha256)}">${esc(v.sha256)}</code></p>` : ''}
+    <p class="t-meta">${ico('info', true)}${t(v.integrityKey)}</p>
+    ${v.notes ? `<div class="upd-notes"><p class="lbl">${t('settings.whats_new')}</p><p class="t-meta">${esc(v.notes)}</p></div>` : ''}
+    ${v.command ? `<div class="field"><span class="lbl">${t('settings.linux_run_command')}</span><pre class="code" tabindex="0">${esc(v.command)}</pre><div class="chips"><button class="btn btn-outline sm" data-action="copy" data-copy="${esc(v.command)}">${ico('copy', true)}<span>${t('act.copy_command')}</span></button><button class="btn btn-ghost sm" data-action="linux-upd-folder">${ico('folder', true)}${t('act.open_downloads')}</button></div><p class="t-meta mono">${esc(v.folder)}</p></div>
+      <p class="t-meta">${ico('info', true)}${t(v.elevationKey)}</p>` : ''}
+    ${v.oldName ? `<p class="t-meta">${ico('check', true)}${th('settings.linux_old_kept', { name: v.oldName })}</p>` : ''}
+    <div class="chips">
+      <button class="btn btn-outline sm" data-action="linux-upd-check" ${v.show.check ? '' : 'aria-disabled="true"'}>${ico('refresh', true)}${t('settings.check_for_updates')}</button>
+      ${v.show.download ? `<button class="btn btn-primary sm" data-action="linux-upd-download">${ico('download', true)}${t('act.download_update')}</button>` : ''}
+      ${v.show.relaunch ? `<button class="btn btn-primary sm" data-action="linux-upd-relaunch">${ico('restart', true)}${t('act.restart_plinth')}</button>` : ''}
+      ${v.show.folder && !v.command ? `<button class="btn btn-ghost sm" data-action="linux-upd-folder">${ico('folder', true)}${t('act.open_downloads')}</button>` : ''}
+      ${v.releaseUrl ? `<button class="btn btn-ghost sm" data-action="upd-release-notes" data-url="${esc(v.releaseUrl)}">${ico('external', true)}${t('settings.view_release_notes')}</button>` : ''}
+    </div>
+  </section>`;
+}
+
 function updateCard() {
+  const lin = linuxView(S.linux);
+  if (lin.visible) return linuxUpdateCard(lin);
   const u = S.update || { state: 'idle' }, s = S.settings || {};
   const st = u.state || 'idle';
   const pct = Math.min(1, u.pct || 0);
@@ -452,7 +487,12 @@ export function update(what) {
     const bar = document.getElementById('upd-dl-bar');
     if (bar && patchBar(bar, S.update.pct)) return;
   }
-  if (what === 'remote' || ['update', 'refresh', 'legacy', 'import', 'hub'].includes(what)) {
+  // The Linux download ticks the same way, into its own bar.
+  if (what === 'linux' && S.linux?.state === 'downloading') {
+    const bar = document.getElementById('lin-dl-bar');
+    if (bar && patchBar(bar, S.linux.pct)) return;
+  }
+  if (what === 'remote' || ['update', 'linux', 'refresh', 'legacy', 'import', 'hub'].includes(what)) {
     // Do not rebuild the page under a field the user is typing in.
     const a = document.activeElement;
     if (a && el().contains(a) && /^(INPUT|TEXTAREA)$/.test(a.tagName) && a.type !== 'checkbox' && a.type !== 'radio') return;
@@ -480,6 +520,17 @@ export const actions = {
   'upd-notes-more'() { T.notesOpen = !T.notesOpen; render(); },
   async 'upd-release-notes'(b) { try { await api.openUrl(b.dataset.url); } catch (e) { bad(b, e.message || String(e)); } },
   async 'upd-install-pending'(b) { try { await api.updateCheck(true); await api.updateDownload(true); } catch (e) { bad(b, e.message); } },
+  // ---- Linux packages (0.1.7): the AppImage replaces itself, the .deb is only downloaded and installed by the person.
+  async 'linux-upd-check'(b) {
+    try { S.linux = await api.linuxUpdateCheck(); } catch (e) { bad(b, e.message); S.linux = await api.linuxUpdateStatus().catch(() => S.linux); }
+    render();
+  },
+  async 'linux-upd-download'(b) {
+    try { S.linux = await api.linuxUpdateDownload(); } catch (e) { bad(b, e.message); S.linux = await api.linuxUpdateStatus().catch(() => S.linux); }
+    render();
+  },
+  async 'linux-upd-relaunch'(b) { try { await api.linuxUpdateRelaunch(); } catch (e) { bad(b, e.message); } },
+  async 'linux-upd-folder'(b) { try { await api.linuxUpdateOpenFolder(); } catch (e) { bad(b, e.message); } },
   'tok-toggle'(b) {
     T.tokShow = !T.tokShow;
     const inp = document.getElementById('s-hf-token');

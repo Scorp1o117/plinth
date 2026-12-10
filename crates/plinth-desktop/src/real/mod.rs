@@ -21,6 +21,7 @@ mod hw;
 mod migrate;
 mod library;
 mod lifecycle;
+mod linuxupd;
 mod monitor;
 mod mtp;
 mod notify;
@@ -215,6 +216,11 @@ pub fn run() {
             cmds::update_status,
             cmds::update_check,
             cmds::update_download,
+            cmds::linux_update_status,
+            cmds::linux_update_check,
+            cmds::linux_update_download,
+            cmds::linux_update_relaunch,
+            cmds::linux_update_open_folder,
             cmds::diagnostics_export,
             cmds::reveal_path,
             cmds::cache_scan,
@@ -278,6 +284,8 @@ pub fn run() {
             }
             let (st, h) = (setup_state.clone(), app.handle().clone());
             tauri::async_runtime::spawn(async move {
+                // An AppImage restart hands over the pid of the process it replaced: wait for it, so the gateway port is free.
+                linuxupd::wait_for_previous_process().await;
                 // A crash during an in-place MTP upgrade left a journal: put the old bytes back, and verify them, before the gateway
                 // exists - so its auto-load cannot race a replay (and the host refuses a start while a journal waits, anyway).
                 let root = st.library_root().await;

@@ -90,6 +90,12 @@ export const api = {
   updateStatus: () => call('update_status'),
   updateCheck: (manual = true) => call('update_check', { manual }),
   updateDownload: (install) => call('update_download', { install }),
+  // Linux packages (0.1.7): an AppImage replaces itself, a .deb is only downloaded. Absent in the demo backend.
+  linuxUpdateStatus: () => call('linux_update_status'),
+  linuxUpdateCheck: () => call('linux_update_check'),
+  linuxUpdateDownload: () => call('linux_update_download'),
+  linuxUpdateRelaunch: () => call('linux_update_relaunch'),
+  linuxUpdateOpenFolder: () => call('linux_update_open_folder'),
   diagnostics: (engineLog = false) => call('diagnostics_export', { engine_log: !!engineLog }),
   reveal: (path) => call('reveal_path', { path }),
   cacheScan: () => call('cache_scan'),
