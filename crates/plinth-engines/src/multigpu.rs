@@ -13,6 +13,12 @@
 //! name several cards: it is never turned into a "multi-GPU" claim. A build that cannot be asked is [`Help::Asked(None)`], which
 //! is an unknown, never a "no".
 //!
+//! A `--help` is not the whole truth about a build: Strata `0.1.77` accepts `--layer-split auto` and never prints the flag, so a
+//! real two-card start of that GGUF route needs a **probe** of the build beside the help ([`read_split_in`]). The probe runs the build
+//! with the smallest argument set that reaches the split parser (`--serve --layer-split bogus`), which loads no model and starts no
+//! server: the grammar line it prints for the bad value is the yes, and `unknown argument: --layer-split` is the no. The answer is
+//! cached per build like the help answer, so a start asks once and a preview reads what the start wrote down.
+//!
 //! The parser is pinned by real help text: `tests` below carries the output of llama.cpp `b12977`
 //! (`llama-server --help`, CPU x64 release), Strata `0.1.56` (`strata.exe --help`), PolyStrata `0.1.66`
 //! (`strata-poly.exe --help`) and the shapes of Plinth's own Go and native routes.
@@ -593,9 +599,28 @@ pub fn read_help_in(build_dir: &Path, exe: &Path) -> Option<HelpFlags> {
         return Some(v);
     }
     let key: Key = (exe.to_path_buf(), meta.len(), meta.modified().ok());
+    let text = ask(exe, &["--help"], Duration::from_secs(30))?;
+    let flags = parse_help(&text);
+    cache().lock().unwrap().insert(key, flags);
+    let answer = Answer { exe: exe.to_path_buf(), bytes: meta.len(), modified_ns: modified_ns(&meta), flags };
+    if let Ok(text) = serde_json::to_string(&answer) {
+        // best effort: a build folder that cannot be written (a read-only external install) only means the next preview asks again
+        let _ = std::fs::write(answer_path(build_dir, exe), text);
+    }
+    Some(flags)
+}
+
+/// [`read_help_in`] with the answer written beside the executable (a build with no library folder at hand).
+pub fn read_help(exe: &Path) -> Option<HelpFlags> {
+    read_help_in(exe.parent().unwrap_or(Path::new(".")), exe)
+}
+
+/// Runs `exe` with `args` from its own folder (the engine's libraries sit beside it, not on the loader's path) and returns what it
+/// printed, both streams joined. `None` when it could not be asked: it did not start, printed nothing, or did not answer in `timeout`.
+fn ask(exe: &Path, args: &[&str], timeout: Duration) -> Option<String> {
     plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--help").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     // On Linux the engine's libraries sit beside it, not on the loader's path.
     if !cfg!(windows) {
         if let Some(dir) = exe.parent() {
@@ -633,7 +658,7 @@ pub fn read_help_in(build_dir: &Path, exe: &Path) -> Option<HelpFlags> {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if t0.elapsed() < Duration::from_secs(30) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) if t0.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -643,22 +668,114 @@ pub fn read_help_in(build_dir: &Path, exe: &Path) -> Option<HelpFlags> {
         }
     }
     let text = reader.join().unwrap_or_default();
-    if text.trim().is_empty() {
-        return None;
-    }
-    let flags = parse_help(&text);
-    cache().lock().unwrap().insert(key, flags);
-    let answer = Answer { exe: exe.to_path_buf(), bytes: meta.len(), modified_ns: modified_ns(&meta), flags };
-    if let Ok(text) = serde_json::to_string(&answer) {
-        // best effort: a build folder that cannot be written (a read-only external install) only means the next preview asks again
-        let _ = std::fs::write(answer_path(build_dir, exe), text);
-    }
-    Some(flags)
+    (!text.trim().is_empty()).then_some(text)
 }
 
-/// [`read_help_in`] with the answer written beside the executable (a build with no library folder at hand).
-pub fn read_help(exe: &Path) -> Option<HelpFlags> {
-    read_help_in(exe.parent().unwrap_or(Path::new(".")), exe)
+/// The arguments of the split probe: the smallest set that reaches Strata's `--layer-split` parser. `--serve` is the flag the
+/// split needs (the build's own grammar says so), and `bogus` is a value no build accepts, so the parser answers and the program
+/// stops in argument validation: **no model is loaded and no server starts**. `auto` is what a launch passes, and the grammar line
+/// the build prints for the bad value lists it, so the probe proves both the flag and its automatic form.
+const SPLIT_PROBE: [&str; 3] = ["--serve", "--layer-split", "bogus"];
+
+/// What a build answered to [`SPLIT_PROBE`]: `Some(true)` when it takes `--layer-split` (and with it `auto`), `Some(false)` when it
+/// says it does not know the flag, and `None` when the answer was neither (an unknown, never a "no").
+///
+/// The yes is the flag's own grammar line (`strata generate: --layer-split K[,K2..]|auto needs --serve, ...`), which a build prints
+/// for a value it does not accept, or one of the split lines it prints when it built a placement (`layer split across 2 GPUs: CUDA0,
+/// then CUDA1 (split auto)`, `--layer-split auto: one GPU visible, so no split`). The no is the build's own words for a flag it does
+/// not have (`unknown argument: --layer-split`, `unknown option --layer-split`). Any other unknown argument (an older build that
+/// does not even know `--serve`) is not a no about `--layer-split`, so it stays unknown.
+pub fn split_answer(text: &str) -> Option<bool> {
+    let lower = text.to_ascii_lowercase();
+    let unknown_flag = lower.lines().any(|l| {
+        (l.contains("unknown argument") || l.contains("unknown option") || l.contains("unrecognized")) && l.contains("--layer-split")
+    });
+    if unknown_flag {
+        return Some(false);
+    }
+    if lower.contains("--layer-split k[,k2..]|auto") || lower.contains("layer split across") || lower.contains("--layer-split auto:") {
+        return Some(true);
+    }
+    None
+}
+
+/// The split probe's answer for one build, written down inside the build's library folder so that a **preview** can show the launch a
+/// start would make without running an engine (`plinth-gpu-split-<exe file name>.json`). Written once per executable file (its path,
+/// size and modification time are part of the answer), and ignored when any of them has changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SplitAnswer {
+    exe: PathBuf,
+    bytes: u64,
+    modified_ns: u64,
+    /// The build takes `--layer-split`. Only a real answer is written: "could not be asked" is not a fact of the build.
+    supported: bool,
+}
+
+/// `<build dir>/plinth-gpu-split-<exe file name>.json`, with the file name made safe for the filesystem.
+fn split_answer_path(build_dir: &Path, exe: &Path) -> PathBuf {
+    let name: String = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    build_dir.join(format!("plinth-gpu-split-{name}.json"))
+}
+
+/// What a start already asked this build about `--layer-split`, when one has: never runs the engine. A preview uses this so that its
+/// command line is the launch's. The answer is looked for in this process first, then in the build's library folder.
+pub fn known_split_in(build_dir: &Path, exe: &Path) -> Option<bool> {
+    let meta = std::fs::metadata(exe).ok()?;
+    let key: Key = (exe.to_path_buf(), meta.len(), meta.modified().ok());
+    if let Some(v) = split_cache().lock().unwrap().get(&key) {
+        return Some(*v);
+    }
+    let text = std::fs::read_to_string(split_answer_path(build_dir, exe)).ok()?;
+    let a: SplitAnswer = serde_json::from_str(&text).ok()?;
+    if a.exe != exe || a.bytes != meta.len() || a.modified_ns != modified_ns(&meta) {
+        return None;
+    }
+    split_cache().lock().unwrap().insert(key, a.supported);
+    Some(a.supported)
+}
+
+/// [`known_split_in`] with the answer looked for beside the executable (a test's build, or a caller with no library folder at hand).
+pub fn known_split(exe: &Path) -> Option<bool> {
+    exe.parent().and_then(|dir| known_split_in(dir, exe))
+}
+
+/// Runs [`SPLIT_PROBE`] (a fraction of a second; no model, no server) and writes the answer into the build's folder for a later
+/// preview. `None` when the build could not be asked — an unknown, never a "no". A real answer is remembered per file (path, size,
+/// modification time), so a start asks once per build.
+pub fn read_split_in(build_dir: &Path, exe: &Path) -> Option<bool> {
+    let meta = std::fs::metadata(exe).ok()?;
+    if let Some(v) = known_split_in(build_dir, exe) {
+        return Some(v);
+    }
+    let key: Key = (exe.to_path_buf(), meta.len(), meta.modified().ok());
+    let supported = split_answer(&ask(exe, &SPLIT_PROBE, Duration::from_secs(30))?)?;
+    split_cache().lock().unwrap().insert(key, supported);
+    let answer = SplitAnswer { exe: exe.to_path_buf(), bytes: meta.len(), modified_ns: modified_ns(&meta), supported };
+    if let Ok(text) = serde_json::to_string(&answer) {
+        // best effort: a build folder that cannot be written (a read-only external install) only means the next preview asks again
+        let _ = std::fs::write(split_answer_path(build_dir, exe), text);
+    }
+    Some(supported)
+}
+
+/// [`read_split_in`] with the answer written beside the executable (a build with no library folder at hand).
+pub fn read_split(exe: &Path) -> Option<bool> {
+    read_split_in(exe.parent().unwrap_or(Path::new(".")), exe)
+}
+
+/// Test-only: remember what a build's split probe answered, so a test can drive the adapters' plans without running an engine. The
+/// file must exist (the cache is keyed by its path, size and modification time, exactly like a real answer).
+#[cfg(test)]
+pub(crate) fn remember_split(exe: &Path, supported: bool) {
+    if let Ok(meta) = std::fs::metadata(exe) {
+        split_cache().lock().unwrap().insert((exe.to_path_buf(), meta.len(), meta.modified().ok()), supported);
+    }
+}
+
+fn split_cache() -> &'static Mutex<HashMap<Key, bool>> {
+    static C: std::sync::OnceLock<Mutex<HashMap<Key, bool>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
 }
 
 #[cfg(test)]
@@ -819,6 +936,58 @@ usage: strata-q4-lite [options]
 ");
         remember_help(&exe, flags);
         assert_eq!(known_help(&exe), Some(flags), "the answer a test remembered is what a preview reads");
+    }
+
+    /// **Real output**, `strata.exe --serve --layer-split bogus` from Strata `0.1.77` (the accepted dual-GPU build): the flag is
+    /// known, and the grammar it prints for a value it does not accept lists `auto` itself. No model, no card, exit 2.
+    const SPLIT_GRAMMAR: &str = "strata generate: --layer-split K[,K2..]|auto needs --serve, rising K from 2, and one distinct GPU per K in
+--split-device (1..1; or 0 with one K: the same GPU). K is the FIRST LAYER of each later GPU, not a count of
+layers per card: \"24,36,42\" for 4 GPUs, not \"24,12,6,6\" (got \"bogus\")";
+
+    #[test]
+    fn a_build_that_takes_the_flag_says_so_in_its_own_grammar_and_a_build_that_does_not_says_unknown_argument() {
+        assert_eq!(split_answer(SPLIT_GRAMMAR), Some(true), "the grammar line is the yes");
+        // the split lines a build prints when it built a placement are a yes too (the single-device one is what a one-card PC shows)
+        assert_eq!(split_answer("strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)\n"), Some(true));
+        assert_eq!(split_answer("strata generate: --layer-split auto: one GPU visible, so no split\n"), Some(true));
+        // the build's own words for a flag it does not have: the no
+        assert_eq!(split_answer("strata generate: unknown argument: --layer-split\n"), Some(false));
+        assert_eq!(split_answer("strata generate: unknown option: --layer-split \"auto\"\n"), Some(false));
+        // a build that does not even know --serve is not a no about --layer-split: unknown, and the honest one-card launch follows
+        assert_eq!(split_answer("strata generate: unknown argument: --serve\n"), None);
+        // anything else it printed decides nothing
+        assert_eq!(split_answer(""), None);
+        assert_eq!(split_answer("strata generate: --pack is required\n"), None);
+        // the 0.1.77 `--help`, which mentions `--layer-split` inside other flags' descriptions, is not a yes either: the probe reads
+        // the build's answer, never its help text
+        assert_eq!(split_answer(STRATA_GGUF_HELP), None);
+    }
+
+    #[test]
+    fn the_split_answer_is_written_down_once_per_file_and_read_back_for_a_preview() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = t.path().join("strata.exe");
+        std::fs::write(&exe, b"strata").unwrap();
+        assert_eq!(known_split(&exe), None, "nothing written down yet");
+        // a start's answer, remembered in this process: a preview reads it without running the build
+        remember_split(&exe, true);
+        assert_eq!(known_split(&exe), Some(true));
+        // the file a start writes is what another process (a preview) reads
+        let other = t.path().join("strata-other.exe");
+        std::fs::write(&other, b"strata").unwrap();
+        let meta = std::fs::metadata(&other).unwrap();
+        let answer = SplitAnswer { exe: other.clone(), bytes: meta.len(), modified_ns: modified_ns(&meta), supported: false };
+        let path = split_answer_path(t.path(), &other);
+        assert!(path.ends_with("plinth-gpu-split-strata-other.exe.json"), "{}", path.display());
+        std::fs::write(&path, serde_json::to_string(&answer).unwrap()).unwrap();
+        assert_eq!(known_split(&other), Some(false));
+        // an answer for another size of the same name is another build: it is ignored
+        let stale = t.path().join("strata-stale.exe");
+        std::fs::write(&stale, b"strata").unwrap();
+        let meta = std::fs::metadata(&stale).unwrap();
+        let wrong = SplitAnswer { exe: stale.clone(), bytes: meta.len() + 1, modified_ns: modified_ns(&meta), supported: true };
+        std::fs::write(split_answer_path(t.path(), &stale), serde_json::to_string(&wrong).unwrap()).unwrap();
+        assert_eq!(known_split(&stale), None, "an answer for another size of the file is ignored");
     }
 
     #[test]

@@ -540,6 +540,15 @@ estimate the fit check compares, the plan's note — is computed from the **effe
 * a build that documents a device list is given it: llama.cpp's `-dev, --device <dev1,dev2,..>`, Strata GGUF's `--gpu LIST`
   ("comma-separated nvidia-smi/PCI indices"), the Go route's `--layer-split auto --split-device 0,1`, or `--tensor-split`
   weighted by each card's memory — in the form the help shows;
+* a build whose help documents a list of cards and **nothing that spreads the model** is asked the one question its help cannot
+  answer: Strata's real `0.1.77` GGUF engine accepts `--layer-split auto` and never prints the flag, and a launch with `--gpu 0,1`
+  alone loaded on card 0 (its log named GPU 0 and card 1 stayed idle). `multigpu::read_split_in` runs `strata.exe --serve
+  --layer-split bogus` — the smallest set that reaches the split parser, with no model, no profile and no server — and reads the
+  grammar line it prints (which lists `auto`) as a yes and `unknown argument: --layer-split` as a no. The answer is cached per build
+  beside the help answer (`plinth-gpu-split-<exe>.json`), so a start asks once and a preview reads it. A yes spreads the request's
+  cards with `--layer-split auto`, names them in `--gpu`, and binds them with `CUDA_VISIBLE_DEVICES`/`CUDA_DEVICE_ORDER=PCI_BUS_ID`
+  (a strict subset of three or more is exactly the bound set), so the context and the estimate are the cards' and not one card's;
+  a no, an answer about another flag, or a build that could not be asked keeps the honest one-card launch;
 * a route that takes one card (the native `.strata` route's `--device`, Basalt's config `"gpu"`) is started on the **best** card
   of the request (architecture/compute, free video memory, backend compatibility, probe order last) and the note says which card
   runs and which stay idle;
@@ -549,6 +558,11 @@ estimate the fit check compares, the plan's note — is computed from the **effe
   never the requested set's sum;
 * the person's own extra arguments that name the cards win over Plinth's, which step back (and the plan says so); a conflict
   (`--gpu` beside a generated `--split-device`, or a spread of the person's own) is flagged, not doubled.
+
+**Strata's run config carries the cards too.** A two-card Strata GGUF start writes the owner's own run-config keys as well as the
+engine's flags: `"gpu": [0,1]` and `"layer_split": "auto"` in `strata-run.json` (the control server sets
+`CUDA_DEVICE_ORDER`/`CUDA_VISIBLE_DEVICES` from `gpu` and adds `--layer-split auto` only when the arguments do not already carry it).
+The arguments and the keys name one launch, and a one-card start writes neither key, so an older control sees the file it always has.
 
 A `--help` that mentions devices, ids or a list without showing the form is **unclear**, and Plinth does not read it as a
 multi-GPU yes. One card that does not report its free memory leaves the set's figure unknown rather than half-known, and a start

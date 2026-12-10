@@ -38,6 +38,11 @@ pub enum Supported {
     /// The build takes a list of cards in this flag, but documents nothing that spreads the model over them: the list selects the
     /// cards the engine may see, and the model stays on one of them (Strata `0.1.77`: `--gpu 0,1` ran on card 0 alone).
     ListSelectsOne { flag: &'static str },
+    /// The build takes a list of cards in this flag **and** a spread flag its own `--help` never prints, which the build itself
+    /// accepts: Strata `0.1.77` documents `--gpu LIST` and nothing that spreads the model, yet `--serve --layer-split bogus` makes it
+    /// print the flag's grammar and a real `--layer-split auto` start splits a GGUF model over two cards (K=39 on the owner's PC).
+    /// The list selects the cards; `--layer-split auto` spreads over them.
+    ListAndSplit { flag: &'static str, form: ValueForm },
     /// The build spreads over every device it sees once the flags are added, and cannot be limited to a chosen subset.
     SpreadsAll,
     /// The build spreads by weight over the devices named (`--layer-split auto` with `--tensor-split`).
@@ -73,6 +78,7 @@ impl Supported {
             Supported::RepeatedDevice { .. } => "repeated_device",
             Supported::OneDevice { .. } => "one_device",
             Supported::ListSelectsOne { .. } => "list_selects_one",
+            Supported::ListAndSplit { .. } => "list_and_split",
             Supported::SpreadsAll => "spreads_all",
             Supported::TensorSplit => "tensor_split",
             Supported::Unclear { .. } => "unclear",
@@ -83,7 +89,7 @@ impl Supported {
 
     /// Whether this build can be told to run on several cards Plinth names.
     pub fn names_several(self) -> bool {
-        matches!(self, Supported::DeviceList { .. } | Supported::RepeatedDevice { .. } | Supported::TensorSplit)
+        matches!(self, Supported::DeviceList { .. } | Supported::RepeatedDevice { .. } | Supported::TensorSplit | Supported::ListAndSplit { .. })
     }
 }
 
@@ -216,11 +222,16 @@ impl GpuPlan {
     ///
     /// Not for a build that was not asked ([`Supported::Unknown`]) or one whose list selects a card without spreading the model
     /// ([`Supported::ListSelectsOne`]): neither is a one-card *route*, and each already says in its own note what it knows and what
-    /// the engine's help allows. Claiming "this route takes one graphics card" there would be a decision Plinth did not make.
+    /// the engine's help allows. Claiming "this route takes one graphics card" there would be a decision Plinth did not make. Nor for
+    /// a build that does spread ([`Supported::ListAndSplit`]) but whose cards Plinth could not all name: that note says why it is one
+    /// card here, and "this route takes one card" would be the wrong reason.
     pub fn explain_single(mut self, hw: &HardwareFacts, requested: &GpuSet) -> GpuPlan {
         if self.effective.len() == 1
             && requested.len() > 1
-            && !matches!(self.supported, Supported::Unknown | Supported::ListSelectsOne { .. } | Supported::ChoosesItself)
+            && !matches!(
+                self.supported,
+                Supported::Unknown | Supported::ListSelectsOne { .. } | Supported::ListAndSplit { .. } | Supported::ChoosesItself
+            )
             && !self.notes.iter().any(|n| n.contains("takes one"))
         {
             let idle: Vec<String> = requested
@@ -264,6 +275,8 @@ impl GpuPlan {
                 user.flags.join(", ")
             ));
             self.binding = GpuBinding::Unneeded;
+            // the binding Plinth made is for the cards it named; the person's own answer replaces it, not adds to it
+            self.env.clear();
             if let Some(note) = multigpu::user_args_note(user) {
                 self = self.with_note(note);
             }
@@ -276,6 +289,7 @@ impl GpuPlan {
                     | Supported::DeviceList { .. }
                     | Supported::RepeatedDevice { .. }
                     | Supported::ListSelectsOne { .. }
+                    | Supported::ListAndSplit { .. }
             ) {
                 self.args.clear();
                 self = self.with_note("Plinth's own collection of spread arguments was left out because your extra arguments decide the spread themselves.");

@@ -262,7 +262,11 @@ with `Retry-After`, and while the switch runs any request for a different model 
 list use; `cpu`: none, honoured by llama.cpp and reported as not applied by the Strata engines and Basalt, which cannot start on
 the processor). What the build **supports** is read from its own `--help`/config: llama.cpp's `-dev, --device <dev1,dev2,..>`,
 Strata GGUF's `--gpu LIST` ("comma-separated nvidia-smi/PCI indices"), the Go route's `--layer-split auto --split-device`, or one
-card (the native `.strata` route's `--device`, Basalt's config `"gpu"`). What is **effective** is the cards that will really run,
+card (the native `.strata` route's `--device`, Basalt's config `"gpu"`). A Strata GGUF build whose help names a card list and no
+spread is asked the build itself (`--serve --layer-split bogus`, no model and no server): `0.1.77` answers with the flag's grammar
+and therefore gets `--layer-split auto` beside its `--gpu`, bound with `CUDA_VISIBLE_DEVICES`, with `"gpu"` and `"layer_split"`
+in the run config as the owner's own script has them; a build that answers `unknown argument: --layer-split`, or cannot be asked,
+keeps the one-card launch and says so. What is **effective** is the cards that will really run,
 and every video-memory figure, the context, the offload and the fit check come from that set and nothing else. So a route that
 takes one card is sized from that one card (the best of your choice, not the first probed), and an engine that picks its own cards
 (PolyStrata without its documented `--layer-split auto`, a llama.cpp build whose device list cannot be matched to the probe) leaves
