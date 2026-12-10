@@ -8,9 +8,9 @@ versions visible, so work that slips does not quietly disappear.
 version's scope at the top of "Planned". A deferred item moves to "Backlog" with the reason it waits; it is
 not deleted.
 
-- Current main: 0.1.6 features merged (`efa75c4`); release notes prepared, tag and release follow the merge
-- Next version: **0.1.6**
-- Release notes: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md) · [0.1.5](release-notes-0.1.5.md) · [0.1.6](release-notes-0.1.6.md)
+- Current main: 0.1.7 features merged (`8d6f376`); release notes prepared, tag and release follow the merge
+- Next version: **0.1.7**
+- Release notes: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md) · [0.1.5](release-notes-0.1.5.md) · [0.1.6](release-notes-0.1.6.md) · [0.1.7](release-notes-0.1.7.md)
 
 ## Shipped
 
@@ -103,9 +103,43 @@ No model is bound to an engine any more, and the 0.1.5 feedback is finished.
 - **Engine start-up test (#55).** Progress while a found build's test runs, and a test that keeps a
   successful automatic update from logging a failed attempt.
 
+### 0.1.7 — [release notes](release-notes-0.1.7.md)
+
+Every card the engine can use, a model library you can choose and move, downloads that outlive a reload,
+models switched by a request, and LAN access without a key.
+
+- **Multi-GPU (#142).** Automatic uses every card that suits the build, every figure a launch depends on is
+  the selected set's total, and the Strata GGUF route's `--layer-split auto --split-device` (or
+  `--tensor-split`) is read from the build's own `--help`; a build that does not document it, or cannot be
+  asked, is started on one card with a note and nothing is refused. The native `.strata` route still says
+  plainly that it takes one card. `--devices auto|cpu|N[,N]` and the Parameters screen expose the choice.
+- **PolyStrata drafting (#135, #140).** Automatic is the default again: nothing turns the engine's drafting
+  off, the model's own MTP (`blk.40`) is used when the file carries it, and only an explicit off writes
+  `--no-draft`.
+- **Engine folders you already have (#124).** A folder that looks like an engine but is not usable is
+  listed with its reason instead of vanishing; the installer's `terminal/current` bundle is found; an
+  official Basalt folder imports without Python, the converter or the runtime.
+- **Storage, downloads, library boot (#125, #130, #137).** Settings > Storage chooses, adds and moves the
+  model library with path-only or move, checked copies and rollback, and gates on running tasks,
+  unfinished downloads and models that use files outside the library; a running download survives a reload
+  and gets a top-bar entry; the library opens before its folders are walked.
+- **ModelScope (#80, second stage).** A real download source behind a setting, Hugging Face still the
+  default and the plan's authority, tokens kept apart, size and SHA-256 unchanged.
+- **Chat and API (#131, #240, #121, #122).** Pictures and text/code files in the composer behind a
+  vision gate, OpenAI and Anthropic shapes built once in the engines crate; a `/v1` request that names
+  another model switches to it (stop, then load, 409 while busy, one switch at a time); the two remote keys
+  are named in the app and in the 401.
+- **LAN and `/admin` (#134).** One LAN switch, no key by default when it is on, private addresses only
+  with public sources refused, `Host`/`Origin` checks either way, and the gateway's own management page.
+- **Linux update (#133).** The AppImage replaces itself atomically from a verified `latest.json` entry and
+  keeps `<name>.old`; a `.deb` is downloaded and the `apt install` command is offered. No elevation.
+- **Planning (#141).** `network-audit-china-no-vpn.md` audits the four network journeys for a person in
+  mainland China without a VPN or system proxy. It changed no product code; it is the base for 0.1.8.
+
 ## Planned
 
-Nothing is scoped beyond 0.1.6 yet. The next version's scope is written here when it is agreed.
+Nothing is scoped beyond 0.1.7 yet. The China no-VPN audit (#141) names the 0.1.8 work; its scope is
+written here when it is agreed.
 
 ## Backlog (deferred; must not be forgotten)
 
