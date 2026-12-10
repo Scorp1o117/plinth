@@ -25,13 +25,13 @@ const INSTALLER = {
 const LINUX = {
   deb: {
     url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.deb",
-    sha256: "dff8cc2ea4095b6f28354e816cdf144ca434be2a626b43ce9f611937fdd86fd0",
-    bytes: 20166002
+    sha256: "3666c2dcf4ce49ae060959656a2232ad97cd03d9d56dbfdfa25dbee26ac6efc7",
+    bytes: 20213086
   },
   appimage: {
     url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.AppImage",
-    sha256: "81a4fcaeac8316759f9f675ab41901c0ac2e082a1a7005bc376e7098f1cc719f",
-    bytes: 103823864
+    sha256: "95f4c41628e703917eb994af2fbe6aed641640fd7fb84d9c2618ab9176042956",
+    bytes: 103868920
   }
 };
 
@@ -65,8 +65,8 @@ const I18N = {
 
     "linux.title": "在 Linux 上安装",
     "linux.lead": ".deb 面向 Ubuntu / Debian 系，AppImage 不安装直接跑；两包都在下方，命令复制即可",
-    "linux.ctaDeb": ".deb · 19.2 MB",
-    "linux.ctaAppImage": "AppImage · 99.0 MB",
+    "linux.ctaDeb": ".deb · 19.3 MB",
+    "linux.ctaAppImage": "AppImage · 99.1 MB",
     "linux.debLabel": "Debian / Ubuntu 安装（装上 WebKitGTK 4.1 等运行时依赖）",
     "linux.appimageLabel": "不安装直接运行（需要 FUSE）",
     "linux.fuseLabel": "没有 FUSE 时解包后运行",
@@ -184,7 +184,7 @@ const I18N = {
     "limits.l3.meta": "建议先核对 SHA-256",
     "limits.l4.badge": "版本与协议",
     "limits.l4.title": "v0.1.7 已发布，Apache-2.0 开源",
-    "limits.l4.body": "0.1.7 已发布：Windows 安装包（17.1 MB，SHA-256 b767cbb6…2af42401）、Linux .deb（19.2 MB）、AppImage（99.0 MB）都可从 Releases 页直接下载。这个版本带来引擎真正能用的显卡（llama.cpp 铺到有效集合里的每一张卡；Strata 0.1.77 的 GGUF 路线由 Plinth 自己问构建（--serve --layer-split bogus，不打开模型、不启动服务，因为 --help 从不打印这个参数），答案是有就用 --layer-split auto 把选中的卡铺开，运行配置写下 \"gpu\": [0,1] 和 \"layer_split\": \"auto\"；PolyStrata 在被要求时铺开，选了单卡或构建不支持多卡时写清单卡退路；原生 .strata 路线与 Basalt 仍只用一张卡）、设置里可以选择并能搬动的模型库、重新加载页面也不丢的下载、由 /v1 请求切换模型、不需要密钥的局域网访问与 /admin、已导入文件夹的重新导入修复（#145）、默认自动并在文件带 MTP 时启用的 MTP，以及 Linux 应用内更新。已知后续：双卡算出的上下文可能超过模型的训练窗口（引擎会警告），把上下文收进训练窗口或传 rope 缩放是后续工作。Windows 安装包未做代码签名，首次运行会弹 SmartScreen；Linux 包未签名，校验值在发布页。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
+    "limits.l4.body": "0.1.7 已发布：Windows 安装包（17.1 MB，SHA-256 b767cbb6…2af42401）、Linux .deb（19.3 MB）、AppImage（99.1 MB）都可从 Releases 页直接下载。这个版本带来引擎真正能用的显卡（llama.cpp 铺到有效集合里的每一张卡；Strata 0.1.77 的 GGUF 路线由 Plinth 自己问构建（--serve --layer-split bogus，不打开模型、不启动服务，因为 --help 从不打印这个参数），答案是有就用 --layer-split auto 把选中的卡铺开，运行配置写下 \"gpu\": [0,1] 和 \"layer_split\": \"auto\"；PolyStrata 在被要求时铺开，选了单卡或构建不支持多卡时写清单卡退路；原生 .strata 路线与 Basalt 仍只用一张卡）、设置里可以选择并能搬动的模型库、重新加载页面也不丢的下载、由 /v1 请求切换模型、不需要密钥的局域网访问与 /admin、已导入文件夹的重新导入修复（#145）、默认自动并在文件带 MTP 时启用的 MTP，以及 Linux 应用内更新。已知后续：双卡算出的上下文可能超过模型的训练窗口（引擎会警告），把上下文收进训练窗口或传 rope 缩放是后续工作。Windows 安装包未做代码签名，首次运行会弹 SmartScreen；Linux 包未签名，校验值在发布页。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
     "limits.l4.meta": "欢迎 Star 与反馈",
 
     "cta.badge": "v0.1.7 已发布",
@@ -228,8 +228,8 @@ const I18N = {
 
     "linux.title": "Install on Linux",
     "linux.lead": "The .deb is for Ubuntu and Debian derivatives; the AppImage runs without installing. Both packages are below — copy a command and go.",
-    "linux.ctaDeb": ".deb · 19.2 MB",
-    "linux.ctaAppImage": "AppImage · 99.0 MB",
+    "linux.ctaDeb": ".deb · 19.3 MB",
+    "linux.ctaAppImage": "AppImage · 99.1 MB",
     "linux.debLabel": "Debian / Ubuntu install (pulls in the WebKitGTK 4.1 runtime and friends)",
     "linux.appimageLabel": "Run without installing (needs FUSE)",
     "linux.fuseLabel": "No FUSE? Extract, then run",
@@ -347,7 +347,7 @@ const I18N = {
     "limits.l3.meta": "Verify SHA-256 first",
     "limits.l4.badge": "STATUS & LICENSE",
     "limits.l4.title": "v0.1.7 released, Apache-2.0 open source",
-    "limits.l4.body": "0.1.7 is released: the Windows installer (17.1 MB, SHA-256 b767cbb6…2af42401), the Linux .deb (19.2 MB) and AppImage (99.0 MB) all download straight from the release page. This version ships the cards the engine can really use (llama.cpp spreads over the effective set; a Strata 0.1.77 GGUF build is asked itself — --serve --layer-split bogus, no model, no server, because --help never prints the flag — and a yes spreads the chosen cards with --layer-split auto, writing \"gpu\": [0,1] and \"layer_split\": \"auto\" into the run config; PolyStrata spreads when asked; the native .strata route and Basalt stay on one card, with a single-card start as a stated fallback), a model library you choose and can move, downloads that survive a reload, a model switched by a /v1 request, LAN access without a key and its /admin page, the re-import repair (#145), automatic MTP, and Linux in-app updates. Known follow-up: a two-card context can pass the model's trained window and the engine warns; capping it or passing rope scaling is later work. The Windows installer is not code-signed, so SmartScreen warns; the Linux packages are unsigned and their digests are on the release page. Full source is open under Apache-2.0 on GitHub.",
+    "limits.l4.body": "0.1.7 is released: the Windows installer (17.1 MB, SHA-256 b767cbb6…2af42401), the Linux .deb (19.3 MB) and AppImage (99.1 MB) all download straight from the release page. This version ships the cards the engine can really use (llama.cpp spreads over the effective set; a Strata 0.1.77 GGUF build is asked itself — --serve --layer-split bogus, no model, no server, because --help never prints the flag — and a yes spreads the chosen cards with --layer-split auto, writing \"gpu\": [0,1] and \"layer_split\": \"auto\" into the run config; PolyStrata spreads when asked; the native .strata route and Basalt stay on one card, with a single-card start as a stated fallback), a model library you choose and can move, downloads that survive a reload, a model switched by a /v1 request, LAN access without a key and its /admin page, the re-import repair (#145), automatic MTP, and Linux in-app updates. Known follow-up: a two-card context can pass the model's trained window and the engine warns; capping it or passing rope scaling is later work. The Windows installer is not code-signed, so SmartScreen warns; the Linux packages are unsigned and their digests are on the release page. Full source is open under Apache-2.0 on GitHub.",
     "limits.l4.meta": "Star or open an issue",
 
     "cta.badge": "v0.1.7 released",

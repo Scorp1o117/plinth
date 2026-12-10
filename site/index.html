@@ -164,9 +164,9 @@
             </a>
             <p class="slab-cta-note">
               <span><span data-i18n="hero.linuxNote">Linux（Ubuntu 24.04+）</span>：</span>
-              <a class="slab-cta-link" id="hero-linux-deb" href="https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.deb">.deb（19.2 MB）</a>
+              <a class="slab-cta-link" id="hero-linux-deb" href="https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.deb">.deb（19.3 MB）</a>
               ·
-              <a class="slab-cta-link" id="hero-linux-appimage" href="https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.AppImage">AppImage（99.0 MB）</a>
+              <a class="slab-cta-link" id="hero-linux-appimage" href="https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.AppImage">AppImage（99.1 MB）</a>
             </p>
             <div class="slab-verify">
               <span class="slab-verify-label" data-i18n="hero.ctaHashLabel">SHA-256</span>
@@ -279,7 +279,7 @@
                   <polyline points="7 10 12 15 17 10" />
                   <line x1="12" y1="15" x2="12" y2="3" />
                 </svg>
-                <span data-i18n="linux.ctaDeb">.deb · 19.2 MB</span>
+                <span data-i18n="linux.ctaDeb">.deb · 19.3 MB</span>
               </a>
               <a class="btn btn--pebble" id="linux-block-appimage" href="https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.AppImage">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -287,7 +287,7 @@
                   <polyline points="7 10 12 15 17 10" />
                   <line x1="12" y1="15" x2="12" y2="3" />
                 </svg>
-                <span data-i18n="linux.ctaAppImage">AppImage · 99.0 MB</span>
+                <span data-i18n="linux.ctaAppImage">AppImage · 99.1 MB</span>
               </a>
             </div>
           </div>
@@ -933,7 +933,7 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
               <span class="pill-badge pill-badge--sage" data-i18n="limits.l4.badge">版本与协议</span>
             </div>
             <h3 class="card-title" data-i18n="limits.l4.title">v0.1.7 已发布，Apache-2.0 开源</h3>
-            <p class="card-body" data-i18n="limits.l4.body">0.1.7 已发布：Windows 安装包（17.1 MB，SHA-256 b767cbb6…2af42401）、Linux .deb（19.2 MB）、AppImage（99.0 MB）都可从 Releases 页直接下载。这个版本带来引擎真正能用的显卡（llama.cpp 铺到有效集合里的每一张卡；Strata 0.1.77 的 GGUF 路线由 Plinth 自己问构建（--serve --layer-split bogus，不打开模型、不启动服务，因为 --help 从不打印这个参数），答案是有就用 --layer-split auto 把选中的卡铺开，运行配置写下 "gpu": [0,1] 和 "layer_split": "auto"；PolyStrata 在被要求时铺开，选了单卡或构建不支持多卡时写清单卡退路；原生 .strata 路线与 Basalt 仍只用一张卡）、设置里可以选择并能搬动的模型库、重新加载页面也不丢的下载、由 /v1 请求切换模型、不需要密钥的局域网访问与 /admin、已导入文件夹的重新导入修复（#145）、默认自动并在文件带 MTP 时启用的 MTP，以及 Linux 应用内更新。已知后续：双卡算出的上下文可能超过模型的训练窗口（引擎会警告），把上下文收进训练窗口或传 rope 缩放是后续工作。Windows 安装包未做代码签名，首次运行会弹 SmartScreen；Linux 包未签名，校验值在发布页。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue</p>
+            <p class="card-body" data-i18n="limits.l4.body">0.1.7 已发布：Windows 安装包（17.1 MB，SHA-256 b767cbb6…2af42401）、Linux .deb（19.3 MB）、AppImage（99.1 MB）都可从 Releases 页直接下载。这个版本带来引擎真正能用的显卡（llama.cpp 铺到有效集合里的每一张卡；Strata 0.1.77 的 GGUF 路线由 Plinth 自己问构建（--serve --layer-split bogus，不打开模型、不启动服务，因为 --help 从不打印这个参数），答案是有就用 --layer-split auto 把选中的卡铺开，运行配置写下 "gpu": [0,1] 和 "layer_split": "auto"；PolyStrata 在被要求时铺开，选了单卡或构建不支持多卡时写清单卡退路；原生 .strata 路线与 Basalt 仍只用一张卡）、设置里可以选择并能搬动的模型库、重新加载页面也不丢的下载、由 /v1 请求切换模型、不需要密钥的局域网访问与 /admin、已导入文件夹的重新导入修复（#145）、默认自动并在文件带 MTP 时启用的 MTP，以及 Linux 应用内更新。已知后续：双卡算出的上下文可能超过模型的训练窗口（引擎会警告），把上下文收进训练窗口或传 rope 缩放是后续工作。Windows 安装包未做代码签名，首次运行会弹 SmartScreen；Linux 包未签名，校验值在发布页。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue</p>
             <div class="card-spacer"></div>
             <div class="card-footer">
               <span class="card-meta mono">Apache-2.0</span>
