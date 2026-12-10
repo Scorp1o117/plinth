@@ -19,6 +19,7 @@ pub mod active;
 pub mod autoload;
 pub mod bench;
 pub mod adapter;
+pub mod attachments;
 pub mod basalt;
 pub mod bpdelta;
 pub mod build_manifest;
