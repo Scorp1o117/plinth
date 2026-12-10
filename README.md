@@ -36,7 +36,7 @@ Plinth is a desktop app and command line for Windows 10/11 x64 and Linux x86_64 
 <td width="50%" valign="top"><strong>Recommended, never forced</strong><br>The auto-pick is only advice. Choose the model, the quant and any engine that lists the model, tune context, layers and KV cache, and keep several named profiles per model.</td>
 </tr>
 <tr>
-<td width="50%" valign="top"><strong>Verified, resumable downloads</strong><br>Every file is hashed with SHA-256 while it downloads, a damaged file is quarantined instead of installed, and an existing model folder is imported by content-addressed hard link so the same weights cost disk once.</td>
+<td width="50%" valign="top"><strong>Verified, resumable downloads</strong><br>Every file is hashed with SHA-256 while it downloads, a damaged file is quarantined instead of installed, and an existing model folder is imported by content-addressed hard link so the same weights cost disk once. Hugging Face is the default source; ModelScope can be chosen in Settings as an alternative with an explicit fallback order (#80, second stage; its check is still the Hugging Face fingerprint).</td>
 <td width="50%" valign="top"><strong>One address for every app</strong><br>The port does not change when the model does: OpenAI-compatible on <code>/v1</code>, plus Anthropic Messages. Cherry Studio, Chatbox, VS Code, Open WebUI and Claude Code take the same address.</td>
 </tr>
 <tr>
@@ -175,6 +175,7 @@ $plinth = Join-Path (Get-ItemProperty 'HKCU:\Software\SC117\Plinth').'(default)'
 & $plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json    # judge a repo from its headers, exit 0
 & $plinth models fit <model> --json                        # exit 0 fits, 2 does not
 & $plinth download <repo> <file> --dry-run --json          # ask what a download would write, write nothing
+& $plinth download <repo> <file> --modelscope-endpoint https://modelscope.cn  # honour the settings source order
 & $plinth run <model.gguf> --json                          # a ready line carries api_base and model
 ```
 

@@ -315,7 +315,7 @@ The fields below are the ones to rely on; more may be added, none will be rename
 - `engine install --dry-run`: `dry_run`, `engine`, `version`, `backend`, `assets[]` (`file`, `bytes`, `sha256`, `url`),
 - `engine get-pack --dry-run`: `engine`, `dry_run`, `writes_nothing`, `ok`, `plan` (`route` `full` or `patch`, `repo`, `file`, `size_bytes`, `download_bytes`, `write_bytes`, `sha256`, `patch{file,bytes,sha256,chunks}`, `speed`, `requires`), `guards`.
   `download_bytes`, `would_write_bytes`, `guards`, `ok`.
-- `download --dry-run`: `repo`, `revision`, `file`, `bytes`, `sha256`, `endpoint`, `already_in_store`,
+- `download --dry-run`: `repo`, `revision`, `file`, `bytes`, `sha256`, `endpoint`, `source` (`huggingface`/`modelscope`: which registry answered), `already_in_store`,
   `would_write_bytes`, `guards`.
 - `guards` (every dry run): `needed_bytes`, `reserve_bytes`, `disk{dir,free_bytes,needs_free_bytes,enough}`,
   `budget` (`null` when `PLINTH_MAX_NEW_BYTES` is not set, else `{env,limit_bytes,used_bytes,remaining_bytes,enough}`), `ok`.
