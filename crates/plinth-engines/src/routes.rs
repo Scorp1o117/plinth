@@ -11,7 +11,7 @@
 //! | `POST /models/profiles/delete` | `{model, name}` | `{settings, model}` |
 //! | `GET /models/projectors` | | `{data: [id ...]}` all `mmproj*.gguf` files, for the override |
 //! | `POST /models/fit` | `{model, profile?, engine?, preset?, context?, tuning?, embedding?}` | a [`FitReport`](crate::fit::FitReport) |
-//! | `GET /autoload`, `POST /autoload` | `{timeout_secs?, idle_unload_minutes?, allow_remote?}` | the settings |
+//! | `GET /autoload`, `POST /autoload` | `{timeout_secs?, idle_unload_minutes?, allow_remote?, switch_on_request?}` | the settings |
 //! | `GET /running` | | what is loaded now (engine, build, model, options, who loaded it) or `null` |
 //! | `POST /bench`, `POST /bench/cancel` | | the speed test status |
 //! | `GET /bench`, `GET /bench/results?model=&engine=&limit=` | | status; completed runs, newest first |
@@ -212,6 +212,9 @@ fn set_autoload(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Value), Ma
     }
     if let Some(v) = b.get("allow_remote") {
         cfg.allow_remote = v.as_bool().ok_or_else(|| bad("allow_remote must be true or false"))?;
+    }
+    if let Some(v) = b.get("switch_on_request") {
+        cfg.switch_on_request = v.as_bool().ok_or_else(|| bad("switch_on_request must be true or false"))?;
     }
     cfg.validate().map_err(|m| ManageError::new(422, Code::InvalidAutoloadSettings, m))?;
     cfg.save(&me.library).map_err(|m| ManageError::new(500, Code::SettingsNotSaved, m))?;

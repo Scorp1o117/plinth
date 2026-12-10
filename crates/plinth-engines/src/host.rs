@@ -547,6 +547,31 @@ impl EngineHost {
         self.switch_locked(adapter, model, opts, preset, hw, start, sink, origin, Conversions::Approved, None, estimated).await
     }
 
+    /// [`switch_to`](Self::switch_to) for the one start a *request* may make at the expense of the model that runs: a
+    /// request named another model and switching on request is on (issue #240). It replaces what runs, under the same
+    /// operation lock as every other start, switch and stop, so one switch runs at a time and no two loads overlap.
+    /// Planning and preparing come before the stop: a request that cannot start leaves the running model alone. After
+    /// the stop, a failure leaves nothing running and nothing locked, which the next request may start from.
+    ///
+    /// Nothing here looks at the gateway's request counters. The caller (the manager, [`crate::autoload`]) has already
+    /// answered `409 switch_busy` when another request was in flight, and refuses every request that names another model
+    /// for as long as this load is pending, so the only request that can be waiting is one for this very model.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn switch_to_on_request(
+        &self,
+        adapter: Arc<dyn EngineAdapter>,
+        model: &ModelFiles,
+        opts: &LaunchOptions,
+        preset: PresetId,
+        hw: &HardwareFacts,
+        start: &StartOptions,
+        sink: &dyn Progress,
+        origin: LoadOrigin,
+        estimated: Option<&ResolvedInputs>,
+    ) -> Result<RunReport> {
+        self.switch_to_with(adapter, model, opts, preset, hw, start, sink, origin, estimated).await
+    }
+
     /// The body of a start. The operation lock is held by the caller.
     #[allow(clippy::too_many_arguments)]
     async fn switch_locked(

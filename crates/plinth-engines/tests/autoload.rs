@@ -571,11 +571,14 @@ async fn a_load_that_outlasts_the_wait_goes_on_in_the_background() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn another_running_model_is_never_unloaded() {
+async fn with_switching_off_another_running_model_is_never_unloaded() {
     let t = tempfile::tempdir().unwrap();
     let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
     let c = client();
     allow(&c, &r.base, ALPHA).await;
+    // switching models on request is on by default; turned off, a request for another model is refused as it always was
+    let (s, v) = post(&c, format!("{}/plinth/v1/autoload", r.base), &json!({"switch_on_request": false})).await;
+    assert_eq!((s, v["switch_on_request"].as_bool()), (200, Some(false)), "{v}");
     r.h.switch_to(Arc::new(FakeAdapter::new(&r.h.library, "beta-running")), &dummy_model(), &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress)
         .await
         .unwrap();
