@@ -22,6 +22,9 @@
 #                       reads docs\release-notes-<version>.md (English first, then Chinese, like docs\release-notes-0.1.1.md).
 #                       When that file does not exist either, the notes are the placeholder "Plinth <version>" and the script
 #                       warns: the update card then only names the version. -TestRelease wins over the file.
+#                       Notes that come from a file go to tools\make-latest-json.mjs as --notes-file <a file under target\>, not on
+#                       the command line: a real release's notes do not fit in one argument (0.1.7's are 60 KB, over the Windows
+#                       limit of about 32 KB, which made the 0.1.0 build stop after the setup was signed).
 # -DryRun               Prints every file it would change and the final values; changes nothing, builds nothing, exits 0.
 #                       (Exits 1 with the reason when the real run would refuse to start.)
 # Without -Version nothing changes from the plain build.
@@ -88,6 +91,7 @@ $notesGiven = $PSBoundParameters.ContainsKey('Notes')
 $notesFile = Join-Path (Join-Path $root 'docs') "release-notes-$effective.md"
 $notesText = ''
 $notesSource = ''
+$notesFromFile = $false
 $releaseNotesTemplate = ''
 if ($TestRelease) {
   $testNotes = (Get-Content (Join-Path $PSScriptRoot 'test-release\updater-notes.txt') -Raw -Encoding UTF8).Replace('{{VERSION}}', $effective).Trim()
@@ -100,6 +104,7 @@ if ($TestRelease) {
 } elseif (Test-Path $notesFile) {
   $notesText = (Get-Content $notesFile -Raw -Encoding UTF8).Trim()
   $notesSource = "docs/release-notes-$effective.md"
+  $notesFromFile = $true
 } else {
   $notesText = "Plinth $effective"
   $notesSource = "placeholder, no docs/release-notes-$effective.md"
@@ -179,6 +184,7 @@ if ($DryRun) {
   Write-Host "  update address in the app: $latestUrl"
   Write-Host "  latest.json notes ($notesSource):"
   foreach ($l in ($notesText -split "`n")) { Write-Host "    | $l" }
+  if ($notesFromFile) { Write-Host "    (goes to make-latest-json.mjs as --notes-file target\latest-notes-$effective.txt, not on the command line)" }
   if ($TestRelease) {
     Write-Host '  release-notes.md:'
     foreach ($l in ((Expand-ReleaseNotes '<computed after the build>') -split "`n")) { Write-Host "    | $($l.TrimEnd())" }
@@ -195,6 +201,7 @@ $dirty = git -C $root status --porcelain -- . ':!crates/plinth-desktop/gen'
 if ($dirty) { Write-Warning "the working tree is not clean; the build record must say so:`n$dirty" }
 $originals = @{}
 foreach ($c in $changes) { $originals[$c.Path] = [IO.File]::ReadAllBytes($c.Path) }
+$notesTmp = ''
 $t0 = Get-Date
 Push-Location $root
 try {
@@ -213,15 +220,25 @@ try {
   $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = (Get-Content $pw -Raw).Trim()
   Push-Location $desktop
   try { & .\node_modules\.bin\tauri.cmd build --bundles nsis --config tauri.release.json; if ($LASTEXITCODE) { throw 'tauri build failed' } } finally { Pop-Location }
-  $mk = @((Join-Path $desktop 'tools\make-latest-json.mjs'), $setup, $latest, '--notes', $notesText)
+  $mk = @((Join-Path $desktop 'tools\make-latest-json.mjs'), $setup, $latest)
+  if ($notesFromFile) {
+    # Through a file under target\: a release's notes are too long for one command-line argument on Windows (0.1.7: 60 KB).
+    $notesTmp = Join-Path (Join-Path $root 'target') "latest-notes-$effective.txt"
+    [IO.File]::WriteAllText($notesTmp, $notesText, $utf8)
+    $mk += @('--notes-file', $notesTmp)
+  } else {
+    $mk += @('--notes', $notesText)
+  }
   if ($override) { $mk += @('--version', $Version) }
   node @mk
   if ($LASTEXITCODE) { throw 'latest.json check failed' }
+  if ($notesTmp) { Remove-Item $notesTmp -ErrorAction SilentlyContinue }
   $f = Get-Item $setup
   $sha = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
   if ($TestRelease) { [IO.File]::WriteAllText((Join-Path (Split-Path $setup) 'release-notes.md'), (Expand-ReleaseNotes $sha), $utf8); Write-Host "wrote $(Join-Path (Split-Path $setup) 'release-notes.md')" }
   '{0}  {1:N0} bytes  SHA-256 {2}  ({3:N0} s)' -f $f.Name, $f.Length, $sha, ((Get-Date) - $t0).TotalSeconds
 } finally {
+  if ($notesTmp) { Remove-Item $notesTmp -ErrorAction SilentlyContinue }
   Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
   Pop-Location
   git -C $root checkout -- crates/plinth-desktop/gen 2>$null   # the build rewrites two generated schema files (line endings only)

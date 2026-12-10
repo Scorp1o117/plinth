@@ -100,6 +100,50 @@ describe('make-latest-json.mjs', () => {
     assert.match(raw, /\\n\\n/);
     assert.equal(JSON.parse(raw).notes, notes);
   });
+  test('--notes-file: the file is read as UTF-8 and trimmed, and fills the same notes field as --notes', () => {
+    const notes = 'Plinth 0.1.1: what changed\n\n- Border import works across drives.\n- Strata reads pictures on NVIDIA.\n\n中文说明\n\n- 跨盘导入可以用了';
+    const s = scenario({ fileVersion: '0.1.1', confVersion: '0.1.1' });
+    const file = path.join(s.dir, 'release-notes.md');
+    writeFileSync(file, `${notes}\r\n\r\n`); // trailing blank lines, as a file in the checkout ends
+    const r = run(s, ['--notes-file', file]);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(r.json.notes, notes);
+    assert.equal(JSON.parse(readFileSync(s.out, 'utf8')).notes, notes);
+  });
+  test('--notes-file: 60 KB of notes, more than one command-line argument can carry, are written whole (0.1.7)', () => {
+    // docs/release-notes-0.1.7.md is 60,424 bytes; as a single --notes value it went over the Windows command-line limit.
+    const notes = Array.from({ length: 900 }, (_, i) => `## Section ${i + 1}\n\n- a line of release notes for 0.1.7, number ${i + 1}\n- 第 ${i + 1} 条中文说明`).join('\n\n');
+    assert.ok(notes.length > 60000, `the notes are ${notes.length} bytes`);
+    const s = scenario({ fileVersion: '0.1.7', confVersion: '0.1.7' });
+    const file = path.join(s.dir, 'release-notes-0.1.7.md');
+    writeFileSync(file, notes);
+    const r = run(s, ['--notes-file', file]);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(r.json.notes.length, notes.length);
+    assert.equal(r.json.notes, notes);
+  });
+  test('--notes and --notes-file together: refused (exit 2), nothing written', () => {
+    const s = scenario({ fileVersion: '0.1.1', confVersion: '0.1.1' });
+    const file = path.join(s.dir, 'notes.md');
+    writeFileSync(file, 'from the file');
+    const r = run(s, ['--notes', 'from the flag', '--notes-file', file]);
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, /--notes and --notes-file both give the notes/);
+    assert.equal(r.json, null);
+  });
+  test('a notes file that is missing or empty: refused (exit 2), nothing written', () => {
+    const s = scenario({ fileVersion: '0.1.1', confVersion: '0.1.1' });
+    let r = run(s, ['--notes-file', path.join(s.dir, 'gone.md')]);
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, /cannot read the notes file .*gone\.md/);
+    assert.equal(r.json, null);
+    const empty = path.join(s.dir, 'empty.md');
+    writeFileSync(empty, ' \r\n\r\n');
+    r = run(s, ['--notes-file', empty]);
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, /the notes file .*empty\.md is empty/);
+    assert.equal(r.json, null);
+  });
   test('without --version the version must equal the conf version (a build with no override)', () => {
     const s = scenario({ fileVersion: '0.1.0-rc.4', confVersion: '0.1.0' });
     const r = run(s);
