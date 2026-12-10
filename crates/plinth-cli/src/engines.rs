@@ -2129,6 +2129,7 @@ pub fn run_gateway(args: GatewayArgs) -> Res<u8> {
             security,
             local_token: crate::instance::hosted_local_token(),
             api_thinking_off: crate::defaults::api_thinking_off(),
+            ..GatewayConfig::default()
         };
         let remote = cfg.security.remote;
         let gw = Gateway::start(cfg).await?;

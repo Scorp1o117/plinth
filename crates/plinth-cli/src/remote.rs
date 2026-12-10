@@ -96,10 +96,12 @@ pub fn resolve(args: &RemoteArgs, listen: SocketAddr) -> Res<SecurityConfig> {
         to_save.remote.management_key = Some(k);
         dirty = true;
     }
-    if r.access_key.is_none() {
+    // 0.1.7: a LAN listen address needs no key unless one is asked for (`--require-key`, an explicit key, or the
+    // settings file's "keys required"). Without one the gateway is in the deliberate no-key LAN mode.
+    let keys_required = args.require_key || args.access_key.is_some() || args.generate_key || args.management_remote || eff.lan.require_key;
+    if keys_required && r.access_key.is_none() {
         return Err(format!(
-            "{} is not a loopback address, so the gateway needs an access key and none was given.\n\
-             Pass --access-key KEY (or set PLINTH_ACCESS_KEY), or add --generate-key to create one and store it in {}.",
+            "{} is a LAN address with keys required, and no access key was given. Pass --access-key KEY (or set PLINTH_ACCESS_KEY), or add --generate-key to create one and store it in {}.",
             listen,
             store.path().display()
         )
@@ -128,7 +130,9 @@ pub fn resolve(args: &RemoteArgs, listen: SocketAddr) -> Res<SecurityConfig> {
             }
         }
     }
-    let mut sec = SecurityConfig::from_settings(&eff.remote)?;
+    eff.lan.enabled = true;
+    eff.lan.require_key = keys_required;
+    let mut sec = SecurityConfig::from_settings(&eff)?;
     // a key given only for this run must not be taken for a stored one
     sec.remote = true;
     Ok(sec)
