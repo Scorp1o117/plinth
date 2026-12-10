@@ -334,6 +334,14 @@ pub fn folder_files(model_dir: &Path) -> Vec<FolderFile> {
 }
 
 
+/// The pack companion files below `dir`, by relative path with forward slashes: a `Vision.strata` picture file, an
+/// `MTP/` draft layer. A folder that holds one of these and no model is not an empty folder — it holds the companions
+/// of a pack that is not there (issues #75 and #94), and the screen says so instead of "no weights in this folder".
+/// Read-only, and bounded like [`folder_files`] (six folders down).
+pub fn pack_companions(dir: &Path) -> Vec<String> {
+    folder_files(dir).into_iter().map(|f| f.path).filter(|p| plinth_core::native::is_sidecar(p)).collect()
+}
+
 /// `canonicalize` returns `\\?\D:\...` on Windows; drop the prefix for display and for stored paths.
 fn strip_verbatim(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();

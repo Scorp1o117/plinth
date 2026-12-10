@@ -9,7 +9,17 @@ const el = () => $('[data-view=prepare]');
 // The plan cache: `key` is the last *settled* key (the plan, or the failure, it describes), `flight` the one
 // request in the air for a key, and `token` decides which answer may still land. A key is only ever published
 // with its plan in hand, never before the request returns (issue #76).
-const P = { plan: null, key: '', flight: null, token: 0, loading: false, err: null, errKey: '', root: null, visionFetch: null };
+// The buttons a coded failure of this page can offer (see `errors::default_next` and `plan_q4`): the next step for a
+// native package whose companions are missing is opening the model folder (issues #75 and #94).
+export const PLAN_ERROR_ACTIONS = { retry: 'prep-retry', retry_launch: 'prep-retry', open_settings: 'open-settings', open_logs: 'open-logs', choose_location: 'prep-focus-loc', choose_file: 'choose-file', choose_ple: 'prep-choose-ple', open_model_folder: 'prep-open-folder' };
+const P = { plan: null, key: '', flight: null, token: 0, loading: false, err: null, errObj: null, errKey: '', root: null, visionFetch: null };
+const paramsOf = (...errs) => errs.find((e) => e?.params)?.params || {};
+/** The folder the prepare page's "open the model folder" action opens (issues #75 and #94): the plan's native package
+ *  first, then the folder the last coded failure named — the plan's error, then the run's. */
+const modelFolder = () => {
+  const p = paramsOf(P.errObj, S.run?.error);
+  return P.plan?.q4?.native_package?.dir || p.pack_dir || p.dir || p.folder || '';
+};
 
 export const STEPS = [
   ['check', lz('common.check'), lz('prepare.checks_that_theres_enough_disk')],
@@ -42,7 +52,7 @@ export function runBlock(run, ctl = true) {
   const dl = run.steps.download;
   let html = '';
   if (run.error) {
-    html += errorBlock(run.error, { retry: 'prep-retry', retry_launch: 'prep-retry', open_settings: 'open-settings', open_logs: 'open-logs', choose_location: 'prep-focus-loc', choose_file: 'choose-file', choose_ple: 'prep-choose-ple' });
+    html += errorBlock(run.error, PLAN_ERROR_ACTIONS);
   } else if (run.cancelled) {
     html += `<div class="notice">${ico('info')}<span>${t('prepare.cancelled_what_was_already_downloaded')}</span></div>`;
   } else if (run.finished) {
@@ -134,6 +144,18 @@ function nativePackBlock(plan) {
     ${refused ? `<p class="t-meta">${esc(msgText(refused))}</p>` : action}</div></div>`;
 }
 
+/** The native Strata package a plan prepares (issues #75 and #94): the main pack and the folder its companions belong in,
+ *  with the one action that helps when a file is missing — open the model folder. A selection that named a companion of
+ *  the pack says so in the plan's own warnings (`strata_sidecar_chosen`), worded by the catalogs. */
+function strataPackageBlock(plan) {
+  const np = plan?.q4?.native_package;
+  if (!np) return '';
+  return `<div class="notice">${ico('folder')}<div class="grow"><p class="t-item mono">${esc(np.pack || '')}</p>
+    <p class="t-meta mono">${esc(np.dir || '')}</p>
+    <p class="t-meta">${t('prepare.strata_folder_hint')}</p>
+    <div class="chips"><button class="btn btn-outline sm" data-action="prep-open-folder">${ico('folder', true)}${t('act.open_model_folder')}</button></div></div></div>`;
+}
+
 export function planHtml(plan) {
   if (!plan) return '';
   return `<dl class="stat-grid">
@@ -170,7 +192,7 @@ function planLoadingBlock() {
 
 /** Drops the cached plan and error (a new choice, a finished pack run): the next ensurePlan makes a fresh one. */
 export function invalidatePlan() {
-  P.plan = null; P.key = ''; P.err = null; P.errKey = ''; P.flight = null; P.token += 1;
+  P.plan = null; P.key = ''; P.err = null; P.errObj = null; P.errKey = ''; P.flight = null; P.token += 1;
 }
 
 export async function ensurePlan(force = false) {
@@ -186,7 +208,7 @@ export async function ensurePlan(force = false) {
   // The cached plan describes the previous choice, not this key: drop it now, so the page shows the
   // loading state (and disabled buttons) instead of the old engine's plan while the new one is made.
   if (key !== P.key) P.plan = null;
-  P.loading = true; P.err = null; P.errKey = '';
+  P.loading = true; P.err = null; P.errObj = null; P.errKey = '';
   const promise = (async () => {
     let plan, error;
     try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision); } catch (e) { error = e; }
@@ -200,7 +222,7 @@ export async function ensurePlan(force = false) {
     if (P.flight?.token === token) P.flight = null;
     if (error) {
       P.loading = false;
-      P.err = error.message ?? String(error); P.errKey = key; P.plan = null; P.key = '';
+      P.err = error.message ?? String(error); P.errObj = error.coded || null; P.errKey = key; P.plan = null; P.key = '';
       render();
       return null;
     }
@@ -296,12 +318,13 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
         <button class="btn btn-outline" data-action="prep-run" data-mode="download_only" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('download', true)}${t('prepare.download_only')}</button>
       </div>
       ${P.loading && !plan ? planLoadingBlock() : ''}
-      ${P.err ? errorBlock({ what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }) : ''}
+      ${P.err ? errorBlock(P.errObj || { what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }, PLAN_ERROR_ACTIONS) : ''}
     </section>
     <section class="card" aria-labelledby="h-prev">
       <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t('prepare.ready_to_start') : t('prepare.not_enough_space')}</span>` : ''}</header>
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
       ${nativePackBlock(plan)}
+      ${strataPackageBlock(plan)}
       ${S.planRead ? planReadBlock(S.planRead) : ''}
       ${!plan && P.loading ? planLoadingBlock() : ''}
       ${planHtml(plan)}
@@ -382,6 +405,13 @@ export const actions = {
   },
   'prep-vision-later'() { P.visionFetch = 'later'; render(); },
   'prep-focus-loc'() { $('#loc')?.focus(); },
+  async 'prep-open-folder'() {
+    // Open the folder the model's own files are in: the pack's folder, where the PLE table and the tokenizer/ folder
+    // belong (issues #75 and #94). The backend only opens the library and the folders Plinth itself imported from.
+    const dir = modelFolder();
+    if (!dir) return;
+    try { await api.reveal(dir); } catch (e) { toast(e.message, 'error'); }
+  },
   async 'prep-choose-ple'() {
     // Choose the PLE table file yourself (issue #62): the GGUF holding per_layer_token_embd.weight —
     // usually the last shard of a multi-shard model. The backend validates it (exists, holds the

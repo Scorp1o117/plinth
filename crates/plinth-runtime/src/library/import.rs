@@ -409,6 +409,11 @@ pub struct ImportCandidate {
     pub files: Vec<String>,
     pub file_count: usize,
     pub bytes: u64,
+    /// What a native Strata package still lacks before it can run (issues #75 and #94): the main pack, its PLE table,
+    /// its four tokenizer files. The import is **allowed** either way — the person may add the files later — so these are
+    /// coded warnings for the preview, never a refusal. Empty for every other format and for a complete package.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Coded>,
 }
 
 impl ImportCandidate {
@@ -485,8 +490,47 @@ pub fn is_projector_file(name: &str) -> bool {
 
 /// Whether a file is model weights on its own: a GGUF (a split shard included) that is not a projector, a
 /// safetensors file, or a `.strata`/`.basalt` pack.
+///
+/// A companion of a native package is not weights of its own (issues #75 and #94): the `Vision.strata` picture file
+/// and an `MTP/` draft layer belong to the pack beside them, so a folder that holds one of those is a support folder
+/// of the model above it, never a second model of 0.38 GB.
 pub fn is_weight_file(name: &str) -> bool {
-    ModelFormat::of(name).is_some()
+    ModelFormat::of(name).is_some() && !plinth_core::native::is_sidecar(name)
+}
+
+/// What a native Strata package still lacks before it can run, as coded warnings for the import preview (issues #75
+/// and #94). The import itself is allowed either way: the person may add the files later, and Plinth names exactly
+/// which files and which folder, so the preview is not a dead end. Empty for every other format and for a complete
+/// package.
+///
+/// `dir` is the folder the pack itself is in — the package root, where the PLE table and the `tokenizer/` folder go.
+fn native_companion_warnings(candidate: &ImportCandidate, dir: &Path) -> Vec<Coded> {
+    use plinth_core::native;
+    if candidate.format != ModelFormat::Strata {
+        return Vec::new();
+    }
+    let base = |f: &String| f.rsplit('/').next().unwrap_or(f).to_string();
+    let packs: Vec<&String> = candidate.files.iter().filter(|f| native::is_pack(f)).collect();
+    if !packs.iter().any(|f| native::pack_role(f) == native::PackRole::Main) {
+        // companions alone: there is no model here to prepare, so the preview says which files these are
+        let files = packs.iter().map(|f| base(f)).collect::<Vec<_>>().join(", ");
+        return vec![Coded::new(Code::ImportStrataSidecarOnly).with("folder", dir.to_string_lossy().into_owned()).with("files", files)];
+    }
+    let mut missing: Vec<String> = Vec::new();
+    if !candidate.files.iter().any(|f| native::ple_file(f).is_some()) {
+        missing.push(native::PLE_FILES[0].to_string());
+    }
+    let has_all = |dir: &str| native::TOKENIZER_FILES.iter().all(|n| candidate.files.iter().any(|f| f.eq_ignore_ascii_case(&format!("{dir}/{n}"))));
+    let mut dirs: Vec<String> = candidate.files.iter().filter(|f| native::is_tokenizer_path(f)).filter_map(|f| f.rsplit_once('/').map(|(d, _)| d.to_string())).collect();
+    dirs.sort();
+    dirs.dedup();
+    if !dirs.iter().any(|d| has_all(d)) {
+        missing.extend(native::TOKENIZER_FILES.iter().map(|n| format!("{}/{n}", native::TOKENIZER_DIR)));
+    }
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    vec![Coded::new(Code::ImportStrataCompanions).with("folder", dir.to_string_lossy().into_owned()).with("files", missing.join(", "))]
 }
 
 /// `name-00002-of-00005.gguf` -> (index, count, "name"): the shards of one split GGUF model.
@@ -524,6 +568,10 @@ fn scan_import_limits(src: &Path, max_files: usize) -> Result<ImportScan> {
     let mut candidates: Vec<ImportCandidate> = st.candidates;
     assign_ids(&mut candidates);
     candidates.sort_by(|a, b| a.rel.cmp(&b.rel));
+    for candidate in &mut candidates {
+        let dir = if candidate.rel.is_empty() { src.to_path_buf() } else { src.join(candidate.rel.replace('/', std::path::MAIN_SEPARATOR_STR)) };
+        candidate.warnings = native_companion_warnings(candidate, &dir);
+    }
     Ok(ImportScan { candidates, files_scanned: st.files, depth_limited: false })
 }
 
@@ -596,7 +644,7 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
         let index = st.candidates.len();
         st.candidates.push(ImportCandidate {
             rel: rel.to_string(), folder: folder.to_string(), id: String::new(), format,
-            family: String::new(), files: Vec::new(), file_count: 0, bytes: 0,
+            family: String::new(), files: Vec::new(), file_count: 0, bytes: 0, warnings: Vec::new(),
         });
         Some(index)
     } else {
@@ -707,6 +755,7 @@ pub(crate) fn collect_files_capped(base: &Path, dir: &Path, out: &mut Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::pack_companions;
 
     fn write(p: &Path, bytes: &[u8]) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -872,6 +921,58 @@ mod tests {
         assert_eq!(shard_of("big-00002-of-00002-2.gguf"), Some((2, 2, "big")));
         assert_eq!(shard_of("big-00002-of-00002 (1).gguf"), Some((2, 2, "big")));
         assert_eq!(shard_of("big-00002-of-00002 copy.gguf"), Some((2, 2, "big")));
+    }
+
+    /// Issues #75 and #94: a Strata package is one model. Its `MTP/` draft layer and its `Vision.strata` picture file
+    /// are companions, never models of their own, and a package that misses its tokenizer folder still imports — with a
+    /// coded warning that names the files and the folder they belong in.
+    #[test]
+    fn a_strata_package_is_one_model_and_its_missing_companions_are_a_warning_not_a_refusal() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Qwen4-35B-A3B-abliterated-Strata");
+        write(&src.join(plinth_core::native::PACK), &[0u8; 4000]);
+        write(&src.join(plinth_core::native::PLE_FILES[0]), &[0u8; 300]);
+        write(&src.join(plinth_core::native::VISION_PACK), &[0u8; 200]);
+        write(&src.join("MTP/Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata"), &[0u8; 38]);
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/Qwen4-35B-A3B-abliterated-Strata"], "the MTP and Vision files are companions, not models");
+        let c = &scan.candidates[0];
+        assert_eq!(c.format, ModelFormat::Strata);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        let w = &c.warnings[0];
+        assert_eq!(w.code, Code::ImportStrataCompanions);
+        assert_eq!(w.params["folder"], serde_json::json!(src.to_string_lossy()), "the warning names the folder to add them in");
+        let files = w.params["files"].as_str().unwrap_or_default();
+        for name in plinth_core::native::TOKENIZER_FILES {
+            assert!(files.contains(name), "{files}");
+        }
+        // the import goes ahead as it is: the files may be added later
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let report = lib.import_folder(&src, &crate::progress::NullSink).unwrap();
+        assert!(report.model_dir.join(plinth_core::native::PACK).is_file());
+        // once the four files are in the package's tokenizer folder, the preview has nothing to warn about
+        for name in plinth_core::native::TOKENIZER_FILES {
+            write(&src.join("tokenizer").join(name), b"{}");
+        }
+        assert!(scan_import(&src).unwrap().candidates[0].warnings.is_empty());
+    }
+
+    /// A folder that holds only the companions of a package holds no model (issue #75: the selection pointed at
+    /// `MTP/Qwen4-...-MTP-ptq-*.strata`, 0.38 GB). The companions are listed by name, so the screen can say what they
+    /// are instead of "no weights here".
+    #[test]
+    fn a_folder_of_companions_alone_lists_them_and_holds_no_model() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("package");
+        write(&src.join("main.m.strata"), &[0u8; 10]);
+        write(&src.join("MTP/draft.strata"), &[0u8; 20]);
+        assert_eq!(pack_companions(&src), vec!["MTP/draft.strata".to_string()]);
+        // the package itself is a model (its missing companions are the other warning), and the draft layer is not
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(scan.candidates.len(), 1, "{scan:?}");
+        assert_eq!(scan.candidates[0].warnings[0].code, Code::ImportStrataCompanions);
+        assert_eq!(pack_companions(&src.join("MTP")), vec!["draft.strata".to_string()], "the folder alone holds no model");
+        assert!(pack_companions(&d.path().join("nothing")).is_empty());
     }
 
     /// Two folders with the same name stay apart: the parent's name goes in front, in the same way every time.

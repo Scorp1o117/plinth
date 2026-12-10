@@ -133,12 +133,19 @@ pub fn open_external(app: &Arc<App>, h: &AppHandle, url: &str) -> Result<(), Str
     h.opener().open_url(url, None::<&str>).map_err(|e| err(Code::FbOpenBrowserFailed, &[("detail", json!(e.to_string()))]))
 }
 
+/// Show a file in its folder, or open a folder itself. A folder is opened (the prepare page's "open the model folder",
+/// issues #75 and #94); a file is revealed in the folder that holds it.
 pub fn reveal(h: &AppHandle, path: &str) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     if std::env::var_os("PLINTH_OPEN_LOG").is_some() {
         return Ok(());
     }
-    h.opener().reveal_item_in_dir(path).map_err(|e| err(Code::FbOpenFolderFailed, &[("detail", json!(e.to_string()))]))
+    let done = if std::path::Path::new(path).is_dir() {
+        h.opener().open_path(path, None::<&str>)
+    } else {
+        h.opener().reveal_item_in_dir(path)
+    };
+    done.map_err(|e| err(Code::FbOpenFolderFailed, &[("detail", json!(e.to_string()))]))
 }
 
 // ---- Info and links -------------------------------------------------------------------------------------------------

@@ -779,7 +779,37 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
     } else {
         mp(Code::PlanStepConvertWrite, &[("approx", json!(pj["write_exact"] != json!(true))), ("size", json!(write_bytes)), ("path", json!(root.display().to_string()))])
     };
-    let q = pj.clone();
+    let mut q = pj.clone();
+    // The native Strata package the plan prepares (issues #75 and #94): the main pack, the folder its companions belong in,
+    // and whether the selection named a companion of the pack instead of the model. The prepare page reads the folder for
+    // its "open the model folder" action, and a redirected selection says so in the plan's warnings.
+    if id == plinth_engines::EngineId::Strata {
+        if let Ok(pkg) = plinth_engines::qwen4::native_package(&model_path) {
+            let file_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if pkg.redirected() {
+                let notice = Coded::new(Code::StrataSidecarChosen)
+                    .with("file", file_of(&pkg.selected))
+                    .with("kind", plinth_engines::qwen4::sidecar_kind(pkg.selected_role))
+                    .with("pack", file_of(&pkg.pack))
+                    .with("pack_dir", pkg.root.to_string_lossy().into_owned());
+                let list = q["warnings"].as_array_mut();
+                match list {
+                    Some(list) => list.insert(0, notice.to_json()),
+                    None => q["warnings"] = json!([notice.to_json()]),
+                }
+            }
+            q["native_package"] = json!({
+                "pack": pkg.pack.to_string_lossy(),
+                "dir": pkg.root.to_string_lossy(),
+                "selected": pkg.selected.to_string_lossy(),
+                "redirected": pkg.redirected(),
+                "tokenizer_dir": pkg.tokenizer.clone().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| pkg.root.join("tokenizer").to_string_lossy().into_owned()),
+                "ple": pkg.ple.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "missing_ple": pkg.ple.is_none(),
+                "missing_tokenizer": pkg.missing_tokenizer(),
+            });
+        }
+    }
     pj = json!({
         "id": id_s, "repo": req.repo, "name": name, "file": file_name, "quant": quant, "engine": id.as_str(), "engine_name": qeng::label(id),
         "library_root": root.to_string_lossy(), "downloads": [{ "name": file_name, "size_gb": model_gb, "reuse": true }],

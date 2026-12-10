@@ -75,9 +75,19 @@ pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Resu
             return Err(refuse(format!("{} is not a .basalt pack.", file.path)));
         }
     } else {
-        let name = file.name().to_ascii_lowercase();
-        if name.split(['-', '_', '.']).any(|p| matches!(p, "vision" | "mmproj" | "mtp" | "draft" | "dflash" | "dflash2")) {
-            return Err(refuse("This Strata file is a vision or drafting companion.".into()));
+        // One reading of a pack's name for every selection (issues #75 and #94): the picture file and the MTP draft layer
+        // are companions, and the message names the main pack of the same tree to pick instead.
+        let role = plinth_core::native::pack_role(&file.path);
+        if role.is_sidecar() {
+            let dir = file.dir();
+            let main = report.repo_files.iter().find(|f| {
+                f.dir() == dir && plinth_core::native::is_pack(&f.path) && plinth_core::native::pack_role(&f.path) == plinth_core::native::PackRole::Main
+            });
+            let kind = plinth_engines::qwen4::sidecar_kind(role);
+            return Err(refuse(match main {
+                Some(m) => format!("This is the {kind} companion of the pack, not a model. Choose the main pack {} instead.", m.path),
+                None => format!("This is the {kind} companion of a pack, not a model. Choose the repository's main .strata pack instead."),
+            }));
         }
         for name in std::iter::once(qwen4::NATIVE_PLE.file_name()).chain(qwen4::NATIVE_TOKENIZER.iter().map(|p| p.name)) {
             let path = if file.dir().is_empty() { name.to_string() } else { format!("{}/{name}", file.dir()) };
