@@ -51,6 +51,7 @@ use crate::library::utc_iso;
 use crate::manage::Management;
 use crate::metrics::usage::{self, UsageTap};
 use crate::metrics::{self, InFlight, MetricsService, RequestRecord, RequestResult};
+use crate::thinking;
 use crate::types::EngineId;
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:17870";
@@ -75,11 +76,15 @@ pub struct GatewayConfig {
     /// The Windows user's own secret that state-changing management routes need, from this PC too (see
     /// [`plinth_runtime::local_token`]). Without one those routes answer 503 and nothing can change through the API.
     pub local_token: Option<LocalToken>,
+    /// What an inference request gets when it says nothing about reasoning: `true` (the Settings switch "API requests
+    /// ask for no thinking") writes the engine's own "no thinking" field; `false` (the default) leaves the decision to
+    /// the request, so only a client that asks for it gets no reasoning. See [`crate::thinking`].
+    pub api_thinking_off: bool,
 }
 
 impl Default for GatewayConfig {
     fn default() -> Self {
-        Self { listen: DEFAULT_ADDR.parse().unwrap(), access_log: None, messages_mode: MessagesMode::Auto, security: SecurityConfig::default(), local_token: None }
+        Self { listen: DEFAULT_ADDR.parse().unwrap(), access_log: None, messages_mode: MessagesMode::Auto, security: SecurityConfig::default(), local_token: None, api_thinking_off: false }
     }
 }
 
@@ -89,7 +94,7 @@ impl GatewayConfig {
     pub fn from_settings(s: &plinth_runtime::Settings) -> Result<Self> {
         let ip = s.remote.listen_ip().map_err(|e| Error::Gateway(e.to_string()))?;
         let security = SecurityConfig::from_settings(&s.remote)?;
-        Ok(Self { listen: SocketAddr::new(ip, s.gateway_port), security, ..Self::default() })
+        Ok(Self { listen: SocketAddr::new(ip, s.gateway_port), security, api_thinking_off: s.api.thinking_off_by_default, ..Self::default() })
     }
 }
 
@@ -168,6 +173,8 @@ struct GwState {
     shutdown_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// See [`GatewayConfig::local_token`]. Kept apart from `security`, so changing remote access never drops it.
     local_token: RwLock<Option<LocalToken>>,
+    /// See [`GatewayConfig::api_thinking_off`]. Read once per inference request, so a settings change needs no restart.
+    api_thinking_off: AtomicBool,
     /// The challenges handed out to programs on this PC that want to change something (see [`plinth_runtime::local_peer`]).
     challenges: plinth_runtime::local_peer::Challenges,
     /// Inference requests being served now, and when the last one started or ended (for the idle timer).
@@ -270,6 +277,7 @@ impl Gateway {
             management: RwLock::new(None),
             shutdown_hook: RwLock::new(None),
             local_token: RwLock::new(cfg.local_token.clone()),
+            api_thinking_off: AtomicBool::new(cfg.api_thinking_off),
             challenges: plinth_runtime::local_peer::Challenges::default(),
             in_flight: AtomicU64::new(0),
             last_activity: Mutex::new(Instant::now()),
@@ -491,6 +499,12 @@ impl Gateway {
 
     pub fn set_messages_mode(&self, m: MessagesMode) {
         self.state.mode.store(m as u8, Ordering::Relaxed);
+    }
+
+    /// From now on an inference request that says nothing about reasoning gets no thinking (the Settings switch, off by
+    /// default). Requests that ask for thinking keep it. See [`GatewayConfig::api_thinking_off`].
+    pub fn set_api_thinking_off(&self, off: bool) {
+        self.state.api_thinking_off.store(off, Ordering::Relaxed);
     }
 
     /// Where per-request records and model state go. Without it the gateway still works and just
@@ -1048,6 +1062,11 @@ async fn route(
                 "uptime_secs": st.started.elapsed().as_secs(),
                 "backend": backend,
                 "messages_mode": if st.mode.load(Ordering::Relaxed) == MessagesMode::Translate as u8 { "translate" } else { "auto" },
+                // Whether a request can turn thinking off for this engine, and whether unasked requests get none
+                "thinking": {
+                    "per_request": thinking::route_of(backend.as_ref().and_then(|b| b.engine)) == thinking::ThinkingRoute::ChatTemplate,
+                    "off_by_default": st.api_thinking_off.load(Ordering::Relaxed),
+                },
                 "remote": { "enabled": sec.remote, "listen": st.listen.read().unwrap().to_string() },
             });
             return json_response(200, body, &mut g);
@@ -1130,13 +1149,20 @@ async fn route(
     if messages {
         let translate = st.mode.load(Ordering::Relaxed) == MessagesMode::Translate as u8 || !backend.native_messages;
         if translate {
-            let Some(v) = parsed else {
+            let Some(v) = parsed.clone() else {
                 return anthropic_error(400, Coded::new(Code::InvalidJson).with("detail", ""), "the request body is not valid JSON", &mut g);
             };
-            return translated_messages(st, g, &backend, v).await;
+            return translated_messages(st, g, &backend, v, st.api_thinking_off.load(Ordering::Relaxed)).await;
         }
     }
-    proxy(st, g, &backend, &method, &format!("{path}{query}"), headers, bytes, messages).await
+    // A request may ask for no thinking (issue #104 item 3): the switch is written into the body the engine reads, in
+    // the field that engine's server knows (see [`crate::thinking`]). An unasked request is forwarded byte for byte.
+    let body = if matches!(path, "/v1/chat/completions" | "/v1/messages") {
+        rewrite_thinking(parsed.as_ref(), bytes, backend.engine, st.api_thinking_off.load(Ordering::Relaxed))
+    } else {
+        bytes
+    };
+    proxy(st, g, &backend, &method, &format!("{path}{query}"), headers, body, messages).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1217,13 +1243,26 @@ async fn proxy(
     }
 }
 
-async fn translated_messages(st: &Arc<GwState>, mut g: LogGuard, backend: &ActiveBackend, req: Value) -> Response {
+/// The body `engine` receives: the client's own JSON, with the engine's "no thinking" (or "thinking") field written in
+/// when the request asked for it ([`crate::thinking`]). Anything else is passed on exactly as it arrived.
+fn rewrite_thinking(parsed: Option<&Value>, bytes: Bytes, engine: Option<EngineId>, default_off: bool) -> Bytes {
+    let Some(body) = parsed else { return bytes };
+    let mut out = body.clone();
+    match thinking::apply(&mut out, engine, default_off) {
+        Some(_) => serde_json::to_vec(&out).map(Bytes::from).unwrap_or(bytes),
+        None => bytes,
+    }
+}
+
+async fn translated_messages(st: &Arc<GwState>, mut g: LogGuard, backend: &ActiveBackend, req: Value, api_thinking_off: bool) -> Response {
     g.entry.translated = true;
     let requested_model = req.get("model").and_then(Value::as_str).unwrap_or(&backend.alias).to_string();
-    let chat = match anthropic::to_chat_request(&req, &backend.alias) {
+    let mut chat = match anthropic::to_chat_request(&req, &backend.alias) {
         Ok(c) => c,
         Err(m) => return anthropic_error(400, Coded::new(Code::InvalidRequest).with("detail", m.clone()), &m, &mut g),
     };
+    // Anthropic's `thinking` object is dropped by the translation, so its ask is carried into the chat body here.
+    thinking::apply_translated(&req, &mut chat, backend.engine, api_thinking_off);
     let stream = chat.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", backend.port);
     let up = match st.http.post(&url).json(&chat).send().await {

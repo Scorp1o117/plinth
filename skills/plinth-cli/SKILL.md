@@ -39,6 +39,8 @@ alone does not close the app and says so. With no `--library` and no `PLINTH_LIB
     plinth run LIB\models\...\FILE.gguf --library LIB --json      # background; wait for the "ready" line
     curl <ready.api_base>/chat/completions -H "Content-Type: application/json" \
          -d '{"model":"<ready.model>","messages":[{"role":"user","content":"hi"}]}'
+    # a reasoning model thinks before it answers: add "reasoning_effort":"none" (or
+    # "chat_template_kwargs":{"enable_thinking":false}; Anthropic /v1/messages: "thinking":{"type":"disabled"})
     plinth bench run --json                                       # about a minute, needs the running gateway
     plinth metrics live --count 3 --json
     plinth status --json                                          # exit 3 when nothing runs

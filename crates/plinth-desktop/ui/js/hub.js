@@ -6,7 +6,7 @@ import { api, ApiError } from './api.js';
 import { S, notify, subscribe } from './store.js';
 import { esc, ico, toast, fmtGb, fmtTps, fmtMs, patchBar, ENGINE_NAME } from './util.js';
 import { t, th, ta, lz, raw, hasKey, msgText } from './i18n.js';
-import { visionBadgeHtml, visionState } from './visionstate.js';
+import { visionBadgeHtml, visionState, projectorName } from './visionstate.js';
 
 export const H = {
   models: new Map(),   // library id -> row of GET /models (api_name, vision, mmproj, auto_load, profiles, default_profile, loaded ...)
@@ -380,13 +380,16 @@ const base = (id) => String(id).split('/').pop();
 const projSize = (id) => { for (const l of S.library) { const f = l.files.find((x) => x.id === id); if (f) return f.size_gb; } return null; };
 
 /** One sentence about the vision projector of a model row: which file, from where, how big. A native pack
- *  never warns about a projector (issue #73): the engine reads its pictures itself. */
+ *  never warns about a projector (issue #73): the engine reads its pictures itself. A row that cannot name its
+ *  projector never prints the word "null" (issue #104 item 2). */
 export function visionText(row) {
-  const sz = row.mmproj ? projSize(row.mmproj) : null;
+  const name = projectorName(row.mmproj);
+  const sz = name && row.vision ? projSize(row.mmproj) : null;
   const size = sz != null ? t('hub.text_2', { sz: fmtGb(sz) }) : '';
   switch (row.mmproj_source) {
-    case 'folder': return t('hub.uses_from_the_same_folder', { mmproj: base(row.mmproj), size });
-    case 'override': return t('hub.uses_your_chosen', { mmproj: base(row.mmproj), size });
+    case 'folder': return name ? t('hub.uses_from_the_same_folder', { mmproj: name, size }) : t('hub.no_vision_projector_file_found');
+    // a chosen file that is gone: the setting names it and says where it can come back from, instead of "null"
+    case 'override': return name ? (row.vision ? t('hub.uses_your_chosen', { mmproj: name, size }) : t('hub.chosen_projector_not_here', { mmproj: name })) : t('hub.no_vision_projector_file_found');
     case 'off': return t('hub.turned_off_this_model_is');
     default: return row.multimodal?.kind === 'native_pack' ? t('hub.vision_state_native_pack') : t('hub.no_vision_projector_file_found');
   }
@@ -395,10 +398,12 @@ export function visionText(row) {
 let uid = 0;
 function visionControl(id, row) {
   const projs = H.projectors || [];
-  const cur = row.mmproj_source === 'off' ? 'none' : row.mmproj_source === 'override' ? `file:${row.mmproj}` : 'auto';
+  const name = projectorName(row.mmproj);
+  // without a name there is no "file:" entry to select: the setting falls back to automatic (never to "file:null")
+  const cur = row.mmproj_source === 'off' ? 'none' : row.mmproj_source === 'override' && name ? `file:${row.mmproj}` : 'auto';
   const n = `mm-${++uid}`;
   const files = projs.map((p) => `<option value="file:${esc(p)}"${cur === `file:${p}` ? ' selected' : ''}>${esc(base(p))}${projSize(p) != null ? th('hub.text_3', { p: raw(fmtGb(projSize(p))) }) : ''}</option>`).join('');
-  const missing = row.mmproj_source === 'override' && !projs.includes(row.mmproj) ? `<option value="file:${esc(row.mmproj)}" selected>${th('hub.file_not_found', { mmproj: base(row.mmproj) })}</option>` : '';
+  const missing = name && row.mmproj_source === 'override' && !projs.includes(row.mmproj) ? `<option value="file:${esc(row.mmproj)}" selected>${th('hub.file_not_found', { mmproj: name })}</option>` : '';
   return `<div class="field ms-vision"><label for="${n}">${t('hub.vision_image_input')}</label>
     <select class="input" id="${n}" data-hub="mmproj" data-id="${esc(id)}">
       <option value="auto"${cur === 'auto' ? ' selected' : ''}>${t('hub.automatic_use_the_one_in')}</option>

@@ -259,6 +259,16 @@ fn library_of(v: &serde_json::Value) -> Option<PathBuf> {
     v.get("active_library").and_then(|p| p.as_str()).map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
+/// The `api` switch of `settings.json` (the desktop app's Settings page): an API request that says nothing about reasoning
+/// gets no thinking. Off unless the file says otherwise, so a request only gets what it asks for by default.
+pub fn configured_api_thinking_off() -> bool {
+    data_dir().map(|d| configured_api_thinking_off_in(&d.join("settings.json"))).unwrap_or(false)
+}
+
+fn configured_api_thinking_off_in(settings_file: &Path) -> bool {
+    saved_json(settings_file).and_then(|v| v.get("api")?.get("thinking_off_by_default")?.as_bool()).unwrap_or(false)
+}
+
 /// `http://127.0.0.1:<configured gateway port>`: where the desktop app's gateway (or `plinth run`) listens by default.
 pub fn default_gateway_url() -> String {
     format!("http://127.0.0.1:{}", configured_gateway_port())
@@ -292,6 +302,8 @@ pub struct Settings {
     pub telemetry: bool,
     /// The app's built-in chat: reply length and thinking.
     pub chat: ChatSettings,
+    /// The unified API for outside clients (OpenAI- and Anthropic-compatible requests).
+    pub api: ApiSettings,
     /// How much of the line the downloader uses: files and range requests at a time.
     pub downloads: DownloadSettings,
     /// Working-set ceiling of every conversion program, in MiB. 0 (the default) is Plinth's own: half the installed RAM, at
@@ -323,6 +335,7 @@ impl Default for Settings {
             language: "zh-CN".into(),
             telemetry: false,
             chat: ChatSettings::default(),
+            api: ApiSettings::default(),
             downloads: DownloadSettings::default(),
             conversion_working_set_mib: 0,
             conversion_private_mib: 0,
@@ -476,6 +489,18 @@ pub struct ChatSettings {
     /// no such switch simply ignores the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
+}
+
+/// The unified API (`/v1/chat/completions`, `/v1/messages`) as outside clients meet it. A field left at its default keeps
+/// the request's own say.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiSettings {
+    /// An API request that says nothing about reasoning gets no thinking. Off (the default) leaves the decision to the
+    /// request: a client asks with `reasoning_effort: "none"`, `chat_template_kwargs: {"enable_thinking": false}` or
+    /// Anthropic's `thinking: {"type": "disabled"}` (see `plinth_engines::thinking`). On, every unasked request asks
+    /// the engine for no reasoning; a request that asks for thinking still gets it.
+    pub thinking_off_by_default: bool,
 }
 
 /// How much of the line the downloader uses. A field left empty keeps the downloader's default.
@@ -946,6 +971,28 @@ mod tests {
         assert_eq!(json["chat"]["thinking"], false);
         let empty = serde_json::to_value(Settings::default()).unwrap();
         assert_eq!(empty["chat"], serde_json::json!({}), "empty means the default, so nothing is written");
+    }
+
+    /// Issue #104 item 3: the API default for reasoning is a setting, and it is off unless the person turns it on — a
+    /// request only gets what it asks for.
+    #[test]
+    fn the_api_default_for_reasoning_is_off_and_only_then_written() {
+        let s = Settings::default();
+        assert!(!s.api.thinking_off_by_default, "off by default: only a request that asks gets no thinking");
+        assert_eq!(serde_json::to_value(&s).unwrap()["api"], serde_json::json!({"thinking_off_by_default": false}));
+        // an older settings file without the key loads with the default
+        let old: Settings = serde_json::from_str(r#"{"gateway_port": 17999}"#).unwrap();
+        assert!(!old.api.thinking_off_by_default);
+        // the switch survives a save and a load, and is what the command line reads from the same file
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("settings.json");
+        let mut s = Settings::default();
+        s.api.thinking_off_by_default = true;
+        std::fs::write(&file, serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(configured_api_thinking_off_in(&file));
+        // and a file that has no switch says off, whatever else it holds
+        std::fs::write(&file, br#"{"gateway_port": 17870}"#).unwrap();
+        assert!(!configured_api_thinking_off_in(&file));
     }
 
     #[test]

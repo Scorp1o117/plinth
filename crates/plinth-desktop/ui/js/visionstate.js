@@ -36,6 +36,15 @@ export function projectorMissing(state) {
 }
 
 /**
+ * The file name a library id ends with — the words a screen puts next to a projector. `null` and `undefined`
+ * give an empty name, never the string "null": a row that cannot name its projector shows no name at all
+ * (issue #104 item 2: the vision setting drew `null (file not found)`).
+ */
+export function projectorName(id) {
+  return id ? String(id).split('/').pop() : '';
+}
+
+/**
  * The `task.<name>` key of the card's label line: the two missing-projector cases have their own words, and
  * everything else keeps the catalog word for what the model does (`task`, when the card carries one).
  */

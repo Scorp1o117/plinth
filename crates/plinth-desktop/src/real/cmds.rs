@@ -5,6 +5,7 @@ use super::{
     appdata, cache, chat, diag, engine, feedback, hfupd, hubmap, hw, updater,
     library::{self, local_card, local_probe},
     prepare::{self, PlanReq},
+    remote,
     settings,
     state::{now_ms, App, LogLine},
 };
@@ -438,7 +439,14 @@ pub async fn model_settings_set(app: A<'_>, req: ModelSettingsReq) -> R<Value> {
 pub async fn settings_set(handle: AppHandle, app: A<'_>, req: SettingsReq) -> R<Value> {
     let lib_changed = req.patch.get("library_root").is_some();
     let lang_changed = req.patch.get("ui_language").is_some();
+    let api_changed = req.patch.get("api").is_some();
     let mut out = settings::set(app.inner(), req.patch).await?;
+    if api_changed {
+        // A running gateway reads the new default on its next request: no restart and no model reload (the API default
+        // for reasoning, see `plinth_engines::thinking`).
+        let off = app.inner().settings().api.thinking_off_by_default;
+        remote::with_slot_gateway(&app.inner().slot, |g| g.set_api_thinking_off(off)).await;
+    }
     if lang_changed {
         settings::apply_language(app.inner(), &handle);
         // the answer was made before the language was applied: say which language is in force now

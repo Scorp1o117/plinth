@@ -143,6 +143,10 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             "chat" => {
                 s.chat = serde_json::from_value(v).map_err(|_| err(Code::SettingsBadFormat, &[]))?;
             }
+            // The unified API for outside clients: "an unasked request gets no thinking" (off by default).
+            "api" => {
+                s.api = serde_json::from_value(v).map_err(|_| err(Code::SettingsBadFormat, &[]))?;
+            }
             // How much of the line the downloader uses. Empty fields keep the defaults (2 files, 4 range requests).
             "downloads" => {
                 s.downloads = serde_json::from_value(v).map_err(|_| err(Code::SettingsBadFormat, &[]))?;

@@ -49,12 +49,13 @@ pub(crate) fn settings_for_start(store: &plinth_runtime::SettingsStore, loaded: 
 /// What the gateway should listen on, from the settings: the remote address when remote access is on and has a key,
 /// otherwise this PC only.
 pub fn gateway_config(s: &plinth_runtime::Settings) -> Result<GatewayConfig, String> {
+    let api_thinking_off = s.api.thinking_off_by_default;
     if s.remote.enabled {
         GatewayConfig::from_settings(s)
-            .map(|c| GatewayConfig { local_token: super::hub::local_token(), ..c })
+            .map(|c| GatewayConfig { local_token: super::hub::local_token(), api_thinking_off, ..c })
             .map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))
     } else {
-        Ok(GatewayConfig { listen: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), s.gateway_port), local_token: super::hub::local_token(), ..GatewayConfig::default() })
+        Ok(GatewayConfig { listen: SocketAddr::new(IpAddr::from([127, 0, 0, 1]), s.gateway_port), local_token: super::hub::local_token(), api_thinking_off, ..GatewayConfig::default() })
     }
 }
 
@@ -136,7 +137,7 @@ pub(crate) fn closed(s: &plinth_runtime::Settings) -> plinth_runtime::Settings {
 }
 
 /// Runs `f` on the gateway if there is one (the engine host's or the one waiting for it).
-async fn with_slot_gateway(slot: &tokio::sync::Mutex<Slot>, f: impl FnOnce(&Gateway)) {
+pub(crate) async fn with_slot_gateway(slot: &tokio::sync::Mutex<Slot>, f: impl FnOnce(&Gateway)) {
     let g = slot.lock().await;
     let _ = with_gateway(&g, f);
 }

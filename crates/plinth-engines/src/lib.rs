@@ -62,6 +62,7 @@ pub mod recommend;
 pub mod routes;
 pub mod strata;
 pub mod supervisor;
+pub mod thinking;
 pub mod types;
 pub mod update;
 pub mod vision;
