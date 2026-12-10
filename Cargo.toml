@@ -17,6 +17,8 @@ plinth-engines = { path = "crates/plinth-engines" }
 plinth-hub = { path = "crates/plinth-hub" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Version precedence for the release gate (0.1.7-rc.1 < 0.1.7); already in the tree through Tauri.
+semver = "1"
 sha2 = "0.11"
 hex = "0.4"
 thiserror = "2"
