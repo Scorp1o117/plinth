@@ -338,8 +338,8 @@ not bounded by requests in flight, and switching is not multi-model residency - 
 | 409 | `another_model_loading` | another model is loading for a request (`Retry-After: 5`) |
 | 409 | `needs_preparation` | the engine must convert the model first |
 | 422 | `estimate_unavailable` | the model file could not be read for the estimate, or no estimate exists for it: a request never starts a model on a guess |
-| 503 | `memory_unreadable` | the system would not say how much memory is free: auto-load, and any start of an engine with a fixed floor, refuse |
-| 503 | `vram_unreadable` | the start needs the graphics card and there is no real free-video-memory reading for it (none from the driver, or no card in the hardware data): auto-load and the fit check refuse; CPU-only launches are not affected |
+| 503 | `memory_unreadable` | an engine with a fixed RAM floor (PolyStrata) and no free-RAM reading at all, refused by the host; auto-load itself **warns** about an unread free-RAM figure and starts, because an unknown is not a confirmed no |
+| 503 | `vram_unreadable` | the start needs the graphics card and this build cannot run on any card of this PC (no card at all, or none of its vendor): a confirmed no, refused. An unread free-video-memory figure or a device list that cannot be matched is instead a warning in `unconfirmed`, and the start goes ahead |
 | 503 | `not_enough_vram`, `not_enough_ram`, `ram_floor`, `engine_unavailable` | the resource check says no |
 | 504 | `load_timeout` | the model is still loading; the load goes on and the next request finds it ready |
 | 500 | `load_failed` | the engine did not start (after a switch, nothing runs then) |
@@ -531,17 +531,30 @@ the audit found, with the source of each engine default in the pinned trees:
 | Conversation cache (`--conversation-cache-mib`) | `0` — off (`docs/bench-results/2026-10-02-community-rtx-5090-iq3s/README.md`, `src/program/generate.cpp`) | `0`, as the verified run; a person's value wins |
 | Prompt chunk (`--prefill`) and draft depth (`--spec`) | `--prefill auto`, `--spec 4` (`docs/DETAILS.md`) | the Strata GGUF route's verified `--prefill 256 --spec 2` (left as the run that was measured; a change needs its own measured start) |
 
-**Several graphics cards.** The card arguments above are the *selected set*, not one card: the person's choice
-(`plinth_engines::Devices`, `--devices` on the command line, the Parameters screen in the app) or, by default, **every card that
-suits the build**. Every video-memory figure a launch depends on — the Strata `--max-ctx`, the llama.cpp context ladder and
-offload, the estimate the fit check compares — is the sum over that set, and one card that does not report its free video memory
-leaves the figure unknown rather than half-known. The engine's own flags are read from its own `--help`, once per build file
-(`multigpu::read_help`, `parse_help`): a build that documents `--layer-split auto` with `--split-device` gets
-`--layer-split auto --split-device 0,1` (or the one-flag-per-id form, or `--tensor-split` weighted by each card's memory, as its
-help shows), and one that does not document them — or that cannot be asked — is started on the first card of the set with a plan
-note naming the flags to add by hand. The native `.strata` route's `--device` names one card unless its help says it takes
-several, and the note says which card it started on. Nothing here refuses a PC with two cards, and an explicit choice always wins
-over the default.
+**Several graphics cards: three sets, one source of truth.** A launch has a **requested** set (the person's `Devices` choice —
+`auto`, `cpu` or card numbers — or `auto` by default: every card that suits the build), a **supported** set (what the engine
+build's own `--help`/config actually allows, `multigpu::policy`) and an **effective** set (the cards that will really run,
+`gpuplan::GpuPlan`). Every figure a launch depends on — the Strata `--max-ctx`, the llama.cpp context ladder and offload, the
+estimate the fit check compares, the plan's note — is computed from the **effective** set, never from the requested one:
+
+* a build that documents a device list is given it: llama.cpp's `-dev, --device <dev1,dev2,..>`, Strata GGUF's `--gpu LIST`
+  ("comma-separated nvidia-smi/PCI indices"), the Go route's `--layer-split auto --split-device 0,1`, or `--tensor-split`
+  weighted by each card's memory — in the form the help shows;
+* a route that takes one card (the native `.strata` route's `--device`, Basalt's config `"gpu"`) is started on the **best** card
+  of the request (architecture/compute, free video memory, backend compatibility, probe order last) and the note says which card
+  runs and which stay idle;
+* an engine that documents no device flag at all (PolyStrata takes no device list: its `--layer-split auto` spreads over every
+  CUDA device the process sees) is either given that documented spread — when the whole suitable set was asked for — or started
+  on one card, and a build that picks its own cards silently leaves the video-memory figure **unknown**, said in the report,
+  never the requested set's sum;
+* the person's own extra arguments that name the cards win over Plinth's, which step back (and the plan says so); a conflict
+  (`--gpu` beside a generated `--split-device`, or a spread of the person's own) is flagged, not doubled.
+
+A `--help` that mentions devices, ids or a list without showing the form is **unclear**, and Plinth does not read it as a
+multi-GPU yes. One card that does not report its free memory leaves the set's figure unknown rather than half-known, and a start
+is never refused for an estimate Plinth could not read: a refusal is for a confirmed no (no card of the build's vendor, a real
+reading that is too low, a model the engine cannot read). `fit::FitReport` carries the three sets (`gpus`) and the warnings
+(`unconfirmed`) so the CLI, the API and the desktop show the same thing.
 
 **Hardware gates.** NVIDIA, driver 580 or later; that is a refusal (the build cannot run). Video memory
 12000 MiB (Strata, PolyStrata) or 15000 MiB (Basalt) and, for PolyStrata, the 30 GB of RAM the verified run

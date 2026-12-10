@@ -504,8 +504,9 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         }
     };
     let facts = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
-    // Every card's free video memory added up: a launch may use several ([`plinth_engines::Devices`]), so the figure this start is
-    // measured by is the whole PC's, not one card's.
+    // A **measurement**, not an estimate: the free video memory of the whole PC before the start and after it, so the difference is
+    // what this start (on any number of cards) took. Which cards it will use, and every figure the plan shows, comes from the
+    // engine's own effective set (`plinth_engines::GpuPlan`), never from this sum.
     let vram_before = free_vram_of_all(&facts);
     // The engine a failed start offers next: the shared order for this model, one step after the engine being started. The offer is
     // shown, never started: the person picks it (and it is then remembered as their choice). llama.cpp is the last offer.
