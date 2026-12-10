@@ -34,6 +34,10 @@ fn ordered_gpus(p: &HardwareProfile) -> Vec<&GpuInfo> {
 pub fn profile_json(p: &HardwareProfile) -> Value {
     let cpu = p.cpu.as_ref();
     let mem = p.memory.as_ref();
+    // The number each adapter has in the facts an engine launch is given ([`engine_facts`]): a virtual display adapter is not in
+    // that list and the order is the probe's, which is not this list's order (the primary card comes first here). The Parameters
+    // screen names a card by this number, so it is the same number the plan, `--devices` and the engine's own `--device` use.
+    let facts: Vec<&GpuInfo> = p.gpus.iter().filter(|g| !g.virtual_display).collect();
     json!({
         "source": "real",
         "probe_ms": p.probe_ms,
@@ -48,6 +52,8 @@ pub fn profile_json(p: &HardwareProfile) -> Value {
             "vram_free_gb": g.vram_free_mib.map(|m| r1(m as f64 / 1024.0)),
             "driver": g.driver_version,
             "cuda_cc": g.compute_capability,
+            // absent for a virtual display adapter, which no engine can run on
+            "engine_index": facts.iter().position(|f| std::ptr::eq(*f, g)),
         })).collect::<Vec<_>>(),
         "volumes": p.volumes.iter().filter(|v| v.fixed).map(|v| json!({
             "mount": v.mount,

@@ -125,10 +125,20 @@ pub fn hw() -> CliResult {
     if let Some(os) = &p.os {
         println!("System: {} {} (build {})", os.name, os.version.as_deref().unwrap_or("?"), os.build.map(|b| b.to_string()).unwrap_or("?".into()));
     }
+    // The number each real card has for `plinth run --devices` and for the plan: the position among the cards an engine can run on,
+    // which is the order the launch's facts list them (a virtual display adapter has no number).
+    let mut card_number = 0usize;
     for g in &p.gpus {
         let id = g.pci_bus_id.as_deref().or(g.uuid.as_deref()).map(|id| format!(" id {id}")).unwrap_or_default();
+        let number = if g.virtual_display {
+            " - ".to_string()
+        } else {
+            card_number += 1;
+            format!("#{}", card_number - 1)
+        };
         println!(
-            "GPU  {}  vram {} MiB (free {} MiB)  driver {}  cc {}  [{:?}]{}{}",
+            "GPU {}  {}  vram {} MiB (free {} MiB)  driver {}  cc {}  [{:?}]{}{}",
+            number,
             g.name,
             g.vram_total_mib.map(|v| v.to_string()).unwrap_or("?".into()),
             g.vram_free_mib.map(|v| v.to_string()).unwrap_or("?".into()),

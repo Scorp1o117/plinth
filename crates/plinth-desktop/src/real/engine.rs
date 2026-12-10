@@ -275,6 +275,15 @@ fn preset_from(preset: &Value) -> (PresetId, LaunchOptions) {
     (id, o)
 }
 
+/// The free video memory of every graphics card of this PC added up, in MiB, when every card reports it.
+fn free_vram_of_all(f: &HardwareFacts) -> Option<u64> {
+    let mut total = 0u64;
+    for g in &f.gpus {
+        total += g.vram_free_mib?;
+    }
+    (!f.gpus.is_empty()).then_some(total)
+}
+
 /// The engine tuning the parameters screen saved for this file. An absent or empty value is Plinth's default, which is why a
 /// missing field stays `None` here; the four controls the screen shows are the ones every engine may take (which of them an
 /// engine really has is said by [`plinth_engines::types::Tuning::supported`] and the screen disables the others).
@@ -312,6 +321,12 @@ fn tuning_from(preset: &Value) -> Tuning {
     // engine uses the model's MTP when it has one); "off" is a real choice and is passed on as such, so only an explicit off
     // makes a start without a drafter
     t.drafting = preset.get("drafting").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).and_then(|s| s.parse().ok());
+    // which graphics cards (`auto`, `cpu`, or an array of card numbers): an empty control is `auto`, the field stays unset
+    t.devices = match preset.get("devices") {
+        Some(Value::Array(a)) => a.iter().map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok())).collect::<Option<Vec<usize>>>().map(plinth_engines::Devices::Cards),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.parse().ok(),
+        _ => None,
+    };
     t
 }
 
@@ -489,7 +504,9 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
         }
     };
     let facts = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
-    let vram_before = facts.primary_gpu().and_then(|g| g.vram_free_mib);
+    // Every card's free video memory added up: a launch may use several ([`plinth_engines::Devices`]), so the figure this start is
+    // measured by is the whole PC's, not one card's.
+    let vram_before = free_vram_of_all(&facts);
     // The engine a failed start offers next: the shared order for this model, one step after the engine being started. The offer is
     // shown, never started: the person picks it (and it is then remembered as their choice). llama.cpp is the last offer.
     let offer = {
@@ -522,7 +539,7 @@ pub async fn start_instance_approved(app: &Arc<App>, handle: &AppHandle, repo: &
     *app.launch_spec.lock().unwrap() = Some(cmd);
     *app.run_dir.lock().unwrap() = Some(rep.status.run_dir.clone());
     let after = tokio::task::spawn_blocking(HardwareFacts::probe_basic).await.unwrap_or_default();
-    let vram_used = match (vram_before, after.primary_gpu().and_then(|g| g.vram_free_mib)) {
+    let vram_used = match (vram_before, free_vram_of_all(&after)) {
         (Some(b), Some(a)) if b > a => (b - a) as u32,
         _ => 0,
     };
@@ -931,6 +948,12 @@ mod tests {
         assert_eq!(preset_from(&json!({"drafting": "dflash2"})).1.tuning.drafting, None);
         // and nothing set is Plinth's default, which PolyStrata reads as auto rather than off
         assert_eq!(Tuning::default().drafting.unwrap_or_default(), Drafting::Auto);
+        // which graphics cards: auto and an empty control are the same (every card), a number list is a choice, `cpu` is another
+        assert_eq!(preset_from(&json!({"devices": "auto"})).1.tuning.devices, Some(plinth_engines::Devices::Auto));
+        assert_eq!(preset_from(&json!({"devices": ""})).1.tuning.devices, None);
+        assert_eq!(preset_from(&json!({"devices": [0, 1]})).1.tuning.devices, Some(plinth_engines::Devices::Cards(vec![0, 1])));
+        assert_eq!(preset_from(&json!({"devices": "0,1"})).1.tuning.devices, Some(plinth_engines::Devices::Cards(vec![0, 1])));
+        assert_eq!(preset_from(&json!({"devices": "cpu"})).1.tuning.devices, Some(plinth_engines::Devices::Cpu));
     }
 
     #[test]

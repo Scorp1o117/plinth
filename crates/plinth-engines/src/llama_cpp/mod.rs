@@ -262,39 +262,39 @@ impl EngineAdapter for LlamaCppAdapter {
         self.prepared_readonly(plan)
     }
 
-    fn gpu_binding(&self, build: &InstalledBuild, hw: &HardwareFacts) -> crate::devices::GpuBinding {
-        crate::devices::bind_llama_build(build.build.backend, &build.server_exe, hw)
+    fn gpu_binding(&self, build: &InstalledBuild, hw: &HardwareFacts, opts: &LaunchOptions) -> crate::devices::GpuBinding {
+        let set = launch_cards(build.build.backend, hw, opts);
+        crate::devices::bind_llama_build(build.build.backend, &build.server_exe, hw, &set)
     }
 
     fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
-        // A start that stays on the processor needs no device; any other start is tied to the probed card (listing the
+        // A start that stays on the processor needs no device; any other start is tied to the probed cards (listing the
         // build's devices is remembered per build file).
         let binding = if resolve(prepared, preset.id, hw).offload == Offload::CpuOnly {
             crate::devices::GpuBinding::Unneeded
         } else {
-            self.gpu_binding(&prepared.build, hw)
+            self.gpu_binding(&prepared.build, hw, &prepared.options)
         };
         self.launch_spec_bound(prepared, preset, hw, &binding)
     }
 
     fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
         let mut probes = Vec::new();
+        let set = launch_cards(prepared.build.build.backend, hw, &prepared.options);
         let binding = if resolve(prepared, preset.id, hw).offload == Offload::CpuOnly {
             crate::devices::GpuBinding::Unneeded
-        } else if prepared.build.build.backend == Backend::Cpu || hw.launch_gpu_index().is_none() {
+        } else if prepared.build.build.backend == Backend::Cpu || set.is_empty() {
             // a real start runs no probe here either
             crate::devices::GpuBinding::Unneeded
-        } else if prepared.build.build.backend == Backend::Vulkan {
-            // the refusal is decided from the backend alone; nothing is run
-            crate::devices::bind_llama_build(prepared.build.build.backend, &prepared.build.server_exe, hw)
         } else {
-            // a real start lists this build's devices (`--list-devices`) to find which of them is the card the probe read. A preview
+            // a real start lists this build's devices (`--list-devices`) to find which of them are the cards the probe read. A preview
             // runs nothing, so it starts like a build whose device list did not answer: no `--device`, and it says so.
             probes.push(format!(
-                "a real start lists the graphics devices of this CUDA build (`{} --list-devices`, a few seconds) to find which of them is the {} card{} Plinth read, and then starts it with `--device CUDA<n>` and CUDA_DEVICE_ORDER=PCI_BUS_ID when they match; this preview runs nothing and shows the command line without a chosen device",
+                "a real start lists the graphics devices of this {} build (`{} --list-devices`, a few seconds) to find which of them are the {} card{} Plinth read, and then starts it with `--device CUDA<n>` and CUDA_DEVICE_ORDER=PCI_BUS_ID when they match; this preview runs nothing and shows the command line without a chosen device",
+                prepared.build.build.backend.label(),
                 prepared.build.server_exe.display(),
-                hw.gpus.len(),
-                if hw.gpus.len() == 1 { "" } else { "s" }
+                set.len(),
+                if set.len() == 1 { "" } else { "s" }
             ));
             crate::devices::GpuBinding::Unneeded
         };
@@ -343,15 +343,26 @@ impl LlamaCppAdapter {
     }
 }
 
-/// What a device binding adds to the launch: `--device CUDA<n>` and the PCI bus order, so CUDA numbers the cards the way the probe did.
+/// What a device binding adds to the launch: `--device CUDA<n>[,CUDA<m>]` and the PCI bus order, so CUDA numbers the cards the way
+/// the probe did.
 fn device_args(binding: &crate::devices::GpuBinding) -> (Vec<String>, BTreeMap<String, String>) {
-    match binding {
-        crate::devices::GpuBinding::Device(id) => (
-            vec!["--device".into(), id.clone()],
-            BTreeMap::from([(crate::devices::CUDA_ORDER.0.to_string(), crate::devices::CUDA_ORDER.1.to_string())]),
-        ),
-        _ => (vec![], BTreeMap::new()),
+    let ids = binding.ids();
+    if ids.is_empty() {
+        return (vec![], BTreeMap::new());
     }
+    (
+        vec!["--device".into(), ids.join(",")],
+        BTreeMap::from([(crate::devices::CUDA_ORDER.0.to_string(), crate::devices::CUDA_ORDER.1.to_string())]),
+    )
+}
+
+/// The cards a llama.cpp launch uses: the person's choice ([`crate::hardware::Devices`]), else every card that suits this build.
+/// A launch that stays on the processor uses none.
+fn launch_cards(backend: Backend, hw: &HardwareFacts, opts: &LaunchOptions) -> crate::hardware::GpuSet {
+    if backend == Backend::Cpu || opts.force_cpu {
+        return crate::hardware::GpuSet::default();
+    }
+    hw.select_gpus(opts.tuning.devices.as_ref().unwrap_or(&crate::hardware::Devices::Auto), backend.gpu_vendor())
 }
 
 fn fingerprint(plan: &PrepPlan, artifacts: &BTreeMap<String, PathBuf>) -> Result<String> {
@@ -473,7 +484,9 @@ struct Placement {
 struct Basis<'a> {
     model: &'a ModelFiles,
     o: &'a LaunchOptions,
-    gpu: Option<&'a GpuFacts>,
+    /// Free video memory of every card the launch may use, added up (one card's figure for a one-card launch). `None` when one of
+    /// them does not report it.
+    free_mib: Option<u64>,
     cpu_only: bool,
     margin_mib: u64,
     vram_cap_mib: Option<u64>,
@@ -495,7 +508,7 @@ impl Basis<'_> {
             let offload = Offload::Explicit { gpu_layers: Some(o.gpu_layers.unwrap_or(99)), cpu_moe: o.n_cpu_moe.map_or(CpuMoe::None, CpuMoe::FirstLayers) };
             return Placement { offload, fit: Fit::Unknown, notes: vec![] };
         }
-        let Some(free) = self.gpu.and_then(|g| g.vram_free_mib) else {
+        let Some(free) = self.free_mib else {
             // No reading of the free video memory: do not pretend that 90% of the total is free. The auto-load and the fit
             // check refuse such a start; a start a person asked for lets llama.cpp work out how much fits.
             let notes = vec!["Plinth could not read how much video memory is free, so llama.cpp decides how much goes on the graphics card.".to_string()];
@@ -611,9 +624,10 @@ pub(crate) fn resolve_parts(model: &ModelFiles, o: &LaunchOptions, backend: Back
     // a batch the user chose: `-b` is it, `-ub` stays at the preset's value unless that is more than the batch
     let batch = o.tuning.batch.filter(|b| *b > 0).unwrap_or(batch);
     let ubatch = ubatch.min(batch);
-    let gpu = hw.primary_gpu();
-    let cpu_only = gpu.is_none() || backend == Backend::Cpu || o.force_cpu;
-    let basis = Basis { model, o, gpu, cpu_only, margin_mib, vram_cap_mib, kv_bytes: o.tuning.cache_type.unwrap_or(CacheType::F16).bytes_per_element() };
+    let cards = launch_cards(backend, hw, o);
+    let free_mib = cards.free_mib(hw);
+    let cpu_only = cards.is_empty() || backend == Backend::Cpu || o.force_cpu;
+    let basis = Basis { model, o, free_mib, cpu_only, margin_mib, vram_cap_mib, kv_bytes: o.tuning.cache_type.unwrap_or(CacheType::F16).bytes_per_element() };
     let train = f.context_length.and_then(|c| u32::try_from(c).ok());
     let mut notes = Vec::new();
     let mut context = match o.context {
@@ -639,6 +653,14 @@ pub(crate) fn resolve_parts(model: &ModelFiles, o: &LaunchOptions, backend: Back
     let ple_to_cpu = f.has_per_layer_token_embd;
     let placed = basis.place(context);
     notes.extend(placed.notes);
+    if cards.is_multi() && free_mib.is_some() {
+        notes.push(format!(
+            "The launch may use {} graphics cards ({}), so its context and offload are sized from their total free video memory, {} MiB.",
+            cards.len(),
+            cards.names(hw).join(" + "),
+            free_mib.unwrap_or(0)
+        ));
+    }
     Resolved { context, batch, ubatch, flash_attn: o.tuning.flash_attn, offload: placed.offload, ple_to_cpu, notes }
 }
 
@@ -782,9 +804,12 @@ mod tests {
     #[test]
     fn a_bound_start_names_its_device_and_the_card_order_and_an_unbound_one_names_nothing() {
         use crate::devices::GpuBinding;
-        let (a, e) = device_args(&GpuBinding::Device("CUDA1".into()));
+        let (a, e) = device_args(&GpuBinding::one("CUDA1"));
         assert_eq!(a, ["--device", "CUDA1"]);
         assert_eq!(e.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
+        // two cards: one --device, the ids joined the way llama.cpp takes them
+        let (a, _) = device_args(&GpuBinding::Devices(vec!["CUDA0".into(), "CUDA1".into()]));
+        assert_eq!(a, ["--device", "CUDA0,CUDA1"]);
         for none in [GpuBinding::Unneeded, GpuBinding::Unmappable("x".into())] {
             let (a, e) = device_args(&none);
             assert!(a.is_empty() && e.is_empty());

@@ -353,8 +353,10 @@ pub fn dummy_model() -> ModelFiles {
 }
 
 impl EngineAdapter for FakeAdapter {
-    fn gpu_binding(&self, _build: &InstalledBuild, hw: &HardwareFacts) -> GpuBinding {
-        self.devices.as_ref().map_or(GpuBinding::Unneeded, |d| plinth_engines::devices::bind_cuda(d, hw))
+    fn gpu_binding(&self, _build: &InstalledBuild, hw: &HardwareFacts, opts: &plinth_engines::LaunchOptions) -> GpuBinding {
+        // the cards the launch may use, the same set the fit check sized its estimate for
+        let set = hw.launch_gpus(opts.tuning.devices.as_ref().unwrap_or(&plinth_engines::Devices::Auto), None, false, false).0;
+        self.devices.as_ref().map_or(GpuBinding::Unneeded, |d| plinth_engines::devices::bind_cuda(d, hw, &set))
     }
     fn id(&self) -> EngineId {
         if let Some(e) = self.engine {

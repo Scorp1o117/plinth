@@ -645,6 +645,12 @@ pub struct Tuning {
     /// [`Tuning::ignored_warning`] and keeps its run config as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafting: Option<Drafting>,
+    /// Which graphics cards this launch may use ([`crate::hardware::Devices`]): unset is `auto`, every card that suits the engine,
+    /// so a PC with two cards uses both. `Cards` names the probe's indices (`0`, `0,1` on the command line, an array in JSON) and
+    /// `Cpu` keeps the launch off every card. Every engine has the option; a card list an engine can only take one of says so in
+    /// the plan rather than being ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<crate::hardware::Devices>,
 }
 
 impl Tuning {
@@ -673,6 +679,9 @@ impl Tuning {
         keep(&mut self.conversation_cache_mib, other.conversation_cache_mib);
         keep(&mut self.projector_on_cpu, other.projector_on_cpu);
         keep(&mut self.drafting, other.drafting);
+        if other.devices.is_some() {
+            self.devices = other.devices.clone();
+        }
     }
 
     /// The names of the fields set, in the order of the struct.
@@ -714,20 +723,23 @@ impl Tuning {
         if self.drafting.is_some() {
             v.push("drafting");
         }
+        if self.devices.is_some() {
+            v.push("devices");
+        }
         v
     }
 
     /// The fields an engine has an option for. `strata_native` is the Strata route of a `.strata` pack, whose engine program
     /// (`strata-q4-lite`) takes `--kv` and `--vram-reserve` and ignores the rest of what the GGUF route takes: its own serve
     /// path lists `--threads`, `--conversation-cache-mib` and `--ple-io` as ignored (`strata_control/qwen4_family.py`). Basalt
-    /// picks all of these itself and takes none.
+    /// picks all of these itself; only the graphics cards are a choice there (its config's one card key).
     pub fn supported(engine: EngineId, strata_native: bool) -> &'static [&'static str] {
         match (engine, strata_native) {
-            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu"],
-            (EngineId::Strata, true) => &["cache_type", "vram_reserve_mib"],
-            (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib"],
-            (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib", "drafting"],
-            (EngineId::Basalt, _) => &[],
+            (EngineId::LlamaCpp, _) => &["cache_type", "flash_attn", "batch", "threads", "parallel", "projector_on_cpu", "devices"],
+            (EngineId::Strata, true) => &["cache_type", "vram_reserve_mib", "devices"],
+            (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib", "devices"],
+            (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib", "drafting", "devices"],
+            (EngineId::Basalt, _) => &["devices"],
         }
     }
 

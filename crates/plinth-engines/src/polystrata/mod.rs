@@ -331,8 +331,11 @@ fn resolve_tokenizer(dir: &Path) -> Option<PathBuf> {
     [dir.join("tokenizer").join("tokenizer"), dir.join("tokenizer")].into_iter().find(|p| p.join("tokenizer.json").is_file())
 }
 
-pub(crate) fn engine_args(shard1: &Path, ctx: u32, t: &control::EngineTuning, draft_vocab: Option<&Path>, extra: &[String]) -> Vec<String> {
+pub(crate) fn engine_args(shard1: &Path, ctx: u32, device_args: &[String], t: &control::EngineTuning, draft_vocab: Option<&Path>, extra: &[String]) -> Vec<String> {
     let mut a = vec!["--model".to_string(), shard1.to_string_lossy().into_owned(), "--max-context".into(), ctx.to_string()];
+    // the graphics cards, only when this build's own help documents the flag (see `crate::multigpu`): an engine without it picks
+    // the cards itself, and Plinth does not name a card a build might refuse
+    a.extend(device_args.iter().cloned());
     a.extend(["--threads", &t.threads.to_string(), "--vram-reserve-mib", &t.vram_reserve_mib.to_string(), "--kv", t.kv, "--conversation-cache-mib", &t.conversation_cache_mib.to_string()].map(String::from));
     // the MTP draft head's token subset and 4-bit head (issue #135), only when the control folder ships the vocabulary: the flags
     // are Plinth's own, so they come before the person's arguments
@@ -342,6 +345,47 @@ pub(crate) fn engine_args(shard1: &Path, ctx: u32, t: &control::EngineTuning, dr
     // the person's own extra arguments, last and verbatim (validated in the plan)
     a.extend(extra.iter().cloned());
     a
+}
+
+/// The graphics cards of one PolyStrata start, and the `--device` argument that names them.
+///
+/// The set is the person's [`crate::hardware::Devices`] choice, else every card that suits the build, and every figure the plan shows is
+/// the set's total ([`crate::hardware::GpuSet`]). The flag is passed only when this build's own `--help` documents it — an engine without
+/// it picks its cards itself, which is the widening choice, and a flag a build might refuse would end the start. `ask` is `false` for a
+/// preview, which runs no program.
+fn device_plan(prepared: &Prepared, hw: &HardwareFacts, ask: bool) -> (crate::hardware::GpuSet, crate::multigpu::DeviceArgs) {
+    let (cards, cpu_ignored) = hw.launch_gpus(
+        prepared.options.tuning.devices.as_ref().unwrap_or(&crate::hardware::Devices::Auto),
+        prepared.build.build.backend.gpu_vendor(),
+        prepared.options.force_cpu,
+        true,
+    );
+    let numbers = hw.vendor_indices(&cards);
+    // a real start asks the build; a preview (and a note written for a preview) uses only what a start already read
+    let exe = prepared.build.server_exe.clone();
+    let read = if ask { crate::multigpu::read_help(&exe) } else { crate::multigpu::known_help(&exe) };
+    let help = if ask { crate::multigpu::Help::Asked(read.as_ref()) } else { read.as_ref().map_or(crate::multigpu::Help::NotRun, |h| crate::multigpu::Help::Asked(Some(h))) };
+    let mut decided = crate::multigpu::optional_device_args(help, &numbers, "PolyStrata route");
+    if cards.is_multi() {
+        let said = format!(
+            "This launch may use {} graphics cards ({}), {} MiB of video memory in all.",
+            cards.len(),
+            cards.names(hw).join(" + "),
+            cards.total_mib(hw)
+        );
+        decided.note = Some(match decided.note {
+            Some(n) => format!("{said} {n}"),
+            None => said,
+        });
+    }
+    if cpu_ignored {
+        let said = "PolyStrata runs on a graphics card only, so a CPU-only choice is not applied: this launch uses every card that suits this build.";
+        decided.note = Some(match decided.note {
+            Some(n) => format!("{n} {said}"),
+            None => said.to_string(),
+        });
+    }
+    (cards, decided)
 }
 
 /// The plan's sentence for a speculative-decoding choice; `None` for [`Drafting::Off`], which adds no step at all (the start of a
@@ -641,9 +685,39 @@ impl EngineAdapter for PolyStrataAdapter {
     }
 
     fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
+        self.spec_of(prepared, preset, hw, true)
+    }
+
+    /// A preview decides the same command line from the hardware alone, without running the engine's `--help` to read whether this
+    /// build takes `--device`; `probes` says what a real start would ask.
+    fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
+        let (cards, _device) = device_plan(prepared, hw, false);
+        let mut probes = Vec::new();
+        if !cards.is_empty() {
+            probes.push(format!(
+                "a real start runs `{} --help` (a fraction of a second) and passes `--device` only when that help documents it; this preview runs nothing and shows the command line without a card argument",
+                prepared.build.server_exe.display()
+            ));
+        }
+        LaunchPreview { spec: self.spec_of(prepared, preset, hw, false), probes }
+    }
+
+    fn launch_notes(&self, prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
+        let mut notes = Vec::new();
+        // no program is run here: a note is written on a preview too, so it uses what a start already read from the build's `--help`
+        notes.extend(device_plan(prepared, hw, false).1.note);
+        notes.extend(self.drafting_notes(prepared));
+        notes
+    }
+}
+
+impl PolyStrataAdapter {
+    /// [`EngineAdapter::launch_spec`] with the graphics cards decided (`ask_help`: whether this start may run the engine's `--help`).
+    fn spec_of(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, ask_help: bool) -> LaunchSpec {
         let env = PyEnv::from_build(&prepared.build).expect("checked in plan");
         let t = control::EngineTuning::for_engine(EngineId::Polystrata, &prepared.options, hw);
-        let ctx = control::engine_context(preset.id, &prepared.options, &prepared.model, hw, &t);
+        let ctx = control::engine_context(preset.id, &prepared.options, &prepared.model, hw, &t, prepared.build.build.backend.gpu_vendor());
+        let (_cards, device) = device_plan(prepared, hw, ask_help);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
         // speculative decoding (issue #135): PolyStrata's control server turns `off` into `--no-draft` and leaves `auto` / `mtp` to the
         // engine. The draft vocabulary and the 4-bit draft head are this start's own arguments, only for `mtp` and only when the control
@@ -655,7 +729,7 @@ impl EngineAdapter for PolyStrataAdapter {
         let section = control::VisionSection::of_prepared(prepared, prepared.model.first().to_path_buf());
         let cfg = ControlConfig {
             exe: prepared.build.server_exe.clone(),
-            args: engine_args(prepared.model.first(), ctx, &t, draft_vocab.as_deref(), &prepared.options.extra_args),
+            args: engine_args(prepared.model.first(), ctx, &device.args, &t, draft_vocab.as_deref(), &prepared.options.extra_args),
             tokenizer: prepared.artifacts["tokenizer"].clone(),
             model_name: alias.clone(),
             family_model_name: None,
@@ -670,7 +744,8 @@ impl EngineAdapter for PolyStrataAdapter {
         control::control_spec(EngineId::Polystrata, &env, &cfg, prepared.port, alias)
     }
 
-    fn launch_notes(&self, prepared: &Prepared, _hw: &HardwareFacts) -> Vec<String> {
+    /// The drafting half of [`EngineAdapter::launch_notes`] (issue #135).
+    fn drafting_notes(&self, prepared: &Prepared) -> Vec<String> {
         let mut notes = Vec::new();
         match prepared.options.tuning.drafting.unwrap_or_default() {
             Drafting::Off => {}
@@ -707,14 +782,14 @@ mod tests {
     #[test]
     fn engine_arguments_are_the_verified_ones_when_nothing_is_tuned() {
         let t = control::EngineTuning { kv: "fp16", kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
-        let j = engine_args(Path::new("s1.gguf"), 1536, &t, None, &[]).join(" ");
+        let j = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &[]).join(" ");
         assert_eq!(j, "--model s1.gguf --max-context 1536 --threads 8 --vram-reserve-mib 1536 --kv fp16 --conversation-cache-mib 0");
     }
 
     #[test]
     fn extra_arguments_are_appended_after_plinths_own() {
         let t = control::EngineTuning { kv: "fp16", kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
-        let j = engine_args(Path::new("s1.gguf"), 1536, &t, None, &["--seed".into(), "7".into()]).join(" ");
+        let j = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &["--seed".into(), "7".into()]).join(" ");
         assert!(j.ends_with("--conversation-cache-mib 0 --seed 7"), "{j}");
     }
 
@@ -722,11 +797,11 @@ mod tests {
     fn an_mtp_start_adds_the_draft_vocabulary_and_the_q4_head_before_the_persons_arguments() {
         let t = control::EngineTuning { kv: "fp16", kv_bytes: 2.0, threads: 8, vram_reserve_mib: 512, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
         let vocab = Path::new(r"D:\ctl\data\draft_vocab.bin");
-        let j = engine_args(Path::new("s1.gguf"), 1536, &t, Some(vocab), &["--seed".into(), "7".into()]).join(" ");
+        let j = engine_args(Path::new("s1.gguf"), 1536, &[], &t, Some(vocab), &["--seed".into(), "7".into()]).join(" ");
         assert!(j.contains(r"--draft-vocab-file D:\ctl\data\draft_vocab.bin --draft-head-q4"), "{j}");
         assert!(j.ends_with("--draft-head-q4 --seed 7"), "the person's arguments stay last: {j}");
         // a start without the vocabulary file adds neither flag, and is the same command as before the choice existed
-        let without = engine_args(Path::new("s1.gguf"), 1536, &t, None, &[]).join(" ");
+        let without = engine_args(Path::new("s1.gguf"), 1536, &[], &t, None, &[]).join(" ");
         assert!(!without.contains("--draft"), "{without}");
     }
 
@@ -910,7 +985,7 @@ mod tests {
             assert!(!s.contains("llama.cpp") && !s.contains("does not take image input"), "{s}");
         }
         // and the engine's own arguments say nothing about pictures
-        let args = engine_args(m.first(), 1536, &control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &HardwareFacts::default()), None, &[]);
+        let args = engine_args(m.first(), 1536, &[], &control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &HardwareFacts::default()), None, &[]);
         assert!(!args.iter().any(|a| a.starts_with("--vision")), "{args:?}");
     }
 

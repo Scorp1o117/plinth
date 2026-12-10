@@ -5,6 +5,7 @@
 //! `HardwareProfile` onto it (or replaces it) in one place.
 
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -60,11 +61,205 @@ pub struct HardwareFacts {
     pub ram_free_bytes: Option<u64>,
 }
 
+/// Which graphics cards one launch may use.
+///
+/// `Auto` is Plinth's default and means what the owner's rule of 2026-12-10 asks for: **every card that is suitable for the
+/// engine**, so the engine spreads the model over all of them. Plinth used to take the conservative route instead (one card,
+/// decided by size), which stopped a PC with two cards from using the second one. `Cards` is a person's explicit choice, with
+/// indices into [`HardwareFacts::gpus`] (the order the probe lists them, which is the order the plan, the Parameters screen and
+/// `plinth hw` show). `Cpu` keeps the launch off every card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "DevicesRepr", into = "DevicesRepr")]
+pub enum Devices {
+    Auto,
+    Cpu,
+    Cards(Vec<usize>),
+}
+
+impl Default for Devices {
+    fn default() -> Self {
+        Devices::Auto
+    }
+}
+
+impl Devices {
+    /// The cards a person named, `None` for `Auto` and `Cpu`.
+    pub fn chosen(&self) -> Option<&[usize]> {
+        match self {
+            Devices::Cards(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Keep every part of this launch off the graphics card.
+    pub fn is_cpu(&self) -> bool {
+        *self == Devices::Cpu
+    }
+}
+
+impl std::fmt::Display for Devices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Devices::Auto => f.write_str("auto"),
+            Devices::Cpu => f.write_str("cpu"),
+            Devices::Cards(v) => f.write_str(&v.iter().map(usize::to_string).collect::<Vec<_>>().join(",")),
+        }
+    }
+}
+
+impl FromStr for Devices {
+    type Err = String;
+
+    /// `auto` (or `all`), `cpu` (or `none`), one index (`1`) or a comma list (`0,1`).
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let text = s.trim();
+        match text.to_ascii_lowercase().as_str() {
+            "" | "auto" | "all" => Ok(Devices::Auto),
+            "cpu" | "none" => Ok(Devices::Cpu),
+            _ => {
+                let mut cards = Vec::new();
+                for part in text.split(',') {
+                    let n: usize = part.trim().parse().map_err(|_| format!("unknown device choice {text:?}; use auto, cpu, or card numbers such as 0 or 0,1"))?;
+                    if !cards.contains(&n) {
+                        cards.push(n);
+                    }
+                }
+                Ok(Devices::Cards(cards))
+            }
+        }
+    }
+}
+
+/// [`Devices`] as JSON reads it: a word (`auto`, `cpu`) or an array of card numbers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum DevicesRepr {
+    Word(String),
+    Cards(Vec<usize>),
+}
+
+impl From<Devices> for DevicesRepr {
+    fn from(d: Devices) -> Self {
+        match d {
+            Devices::Auto => DevicesRepr::Word("auto".into()),
+            Devices::Cpu => DevicesRepr::Word("cpu".into()),
+            Devices::Cards(v) => DevicesRepr::Cards(v),
+        }
+    }
+}
+
+impl TryFrom<DevicesRepr> for Devices {
+    type Error = String;
+
+    fn try_from(r: DevicesRepr) -> std::result::Result<Self, Self::Error> {
+        match r {
+            DevicesRepr::Word(w) => w.parse(),
+            DevicesRepr::Cards(v) => {
+                if v.is_empty() {
+                    return Err("the device list is empty: name at least one card, or use auto".into());
+                }
+                let mut out: Vec<usize> = Vec::new();
+                for n in v {
+                    if !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+                Ok(Devices::Cards(out))
+            }
+        }
+    }
+}
+
+/// The cards one launch uses: a subset of [`HardwareFacts::gpus`], in the probe's order.
+///
+/// Every memory figure a launch depends on (free video memory the context is sized from, the estimate, the plan's note) is the
+/// **sum over this set**, never one card's. That is what makes two 16 GB cards one 32 GB place for the engine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GpuSet {
+    /// Indices into [`HardwareFacts::gpus`].
+    pub indices: Vec<usize>,
+}
+
+impl GpuSet {
+    pub fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    /// More than one card: the engine is expected to spread layers over them.
+    pub fn is_multi(&self) -> bool {
+        self.indices.len() > 1
+    }
+
+    /// Total video memory of the set, in MiB.
+    pub fn total_mib(&self, hw: &HardwareFacts) -> u64 {
+        self.indices.iter().filter_map(|i| hw.gpus.get(*i)).map(|g| g.vram_total_mib).sum()
+    }
+
+    /// Free video memory of the whole set, in MiB. `None` when one card of the set does not report it: a figure that leaves a
+    /// card out would size the context against memory nobody checked.
+    pub fn free_mib(&self, hw: &HardwareFacts) -> Option<u64> {
+        let mut total = 0u64;
+        for i in &self.indices {
+            total += hw.gpus.get(*i)?.vram_free_mib?;
+        }
+        (!self.indices.is_empty()).then_some(total)
+    }
+
+    /// The cards' names, for a plan's note.
+    pub fn names(&self, hw: &HardwareFacts) -> Vec<String> {
+        self.indices.iter().filter_map(|i| hw.gpus.get(*i)).map(|g| g.name.clone()).collect()
+    }
+}
+
 impl HardwareFacts {
-    /// Index in [`gpus`](Self::gpus) of the card a launch and its memory estimate both mean: the NVIDIA card with the
-    /// most memory, else the card with the most memory. This is the one device choice. The estimate reads this card's
-    /// memory, and an engine that is told a device number (Strata's `--device` and `--gpu`) is given this index, so the
-    /// two cannot name different cards.
+    /// The cards that can take an engine of this vendor: every card of that vendor, in probe order (no card of another vendor
+    /// is offered to a CUDA build). `None` for a backend that does not name a vendor (a CPU or unified build) keeps every card.
+    pub fn suitable_gpus(&self, vendor: Option<GpuVendor>) -> Vec<usize> {
+        self.gpus.iter().enumerate().filter(|(_, g)| vendor.is_none_or(|v| g.vendor == v)).map(|(i, _)| i).collect()
+    }
+
+    /// The cards a launch with `devices` uses for a build of `vendor`. `Auto` is every suitable card (the default: the engine
+    /// spreads the model over the whole PC); `Cards` is the person's own list, kept as given (out-of-range numbers dropped); `Cpu`
+    /// uses none.
+    pub fn select_gpus(&self, devices: &Devices, vendor: Option<GpuVendor>) -> GpuSet {
+        match devices {
+            Devices::Auto => GpuSet { indices: self.suitable_gpus(vendor) },
+            Devices::Cpu => GpuSet::default(),
+            Devices::Cards(want) => {
+                let mut indices: Vec<usize> = Vec::new();
+                for n in want {
+                    if *n < self.gpus.len() && !indices.contains(n) {
+                        indices.push(*n);
+                    }
+                }
+                indices.sort_unstable();
+                GpuSet { indices }
+            }
+        }
+    }
+
+    /// The cards one launch uses, from the person's [`Devices`] choice and the build's vendor: every card that suits the vendor by
+    /// default, the chosen list when one is given, none when the launch stays on the processor.
+    ///
+    /// `gpu_only_engine` is an engine that cannot run on the processor (every Strata-family engine): a `Cpu` choice cannot be honoured
+    /// there, so it is answered with `Auto` and the second element is `true`, for the plan's note. That is not a refusal — the person
+    /// still starts the model, on the cards the engine has.
+    pub fn launch_gpus(&self, devices: &Devices, vendor: Option<GpuVendor>, force_cpu: bool, gpu_only_engine: bool) -> (GpuSet, bool) {
+        let ignored = gpu_only_engine && devices.is_cpu();
+        if force_cpu {
+            return (GpuSet::default(), ignored);
+        }
+        let choice = if ignored { Devices::Auto } else { devices.clone() };
+        (self.select_gpus(&choice, vendor), ignored)
+    }
+
+    /// Index in [`gpus`](Self::gpus) of the card a launch is anchored on: the NVIDIA card with the most memory, else the card
+    /// with the most memory. A launch that may use several cards keeps them all in [`GpuSet`], and a plan's notes name that set;
+    /// this is the one card an engine that only takes one is given, and what a single-card figure (a clock, a driver floor) reads.
     pub fn launch_gpu_index(&self) -> Option<usize> {
         let best = |nvidia_only: bool| {
             self.gpus
@@ -82,17 +277,15 @@ impl HardwareFacts {
         self.launch_gpu_index().map(|i| &self.gpus[i])
     }
 
-    /// Index of the primary card within a vendor's device list.
-    pub(crate) fn launch_vendor_index(&self, vendor: GpuVendor) -> Option<usize> {
-        let index = self.launch_gpu_index()?;
-        (self.gpus[index].vendor == vendor).then(|| self.gpus[..index].iter().filter(|g| g.vendor == vendor).count())
-    }
-
-    /// More than one card is installed. The numbering an engine uses for a device (CUDA orders the cards fastest
-    /// first, `nvidia-smi` by bus) is not known to Plinth, so with several cards it cannot tell for sure which one a
-    /// launch will use and whose free memory is the one that counts.
-    pub fn several_gpus(&self) -> bool {
-        self.gpus.len() > 1
+    /// Index of each of `set`'s cards within its own vendor's device list (the number an engine's `--device n` takes).
+    pub fn vendor_indices(&self, set: &GpuSet) -> Vec<usize> {
+        set.indices
+            .iter()
+            .filter_map(|i| {
+                let g = self.gpus.get(*i)?;
+                Some(self.gpus[..*i].iter().filter(|o| o.vendor == g.vendor).count())
+            })
+            .collect()
     }
 
     /// Free RAM right now, or `None` when the system will not say (or says zero).
@@ -335,6 +528,7 @@ mod ram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Tuning;
 
     fn card(name: &str, free: Option<u64>) -> GpuFacts {
         GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: free, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) }
@@ -369,6 +563,83 @@ mod tests {
         let text = p.unknown.join(" ");
         assert!(text.contains("graphics card") && text.contains(NVIDIA_SMI_QUERY), "the gap is named with what fills it: {text}");
         assert!(text.contains("starts no program") && text.contains("finds no card"), "{text}");
+    }
+
+    /// Two NVIDIA cards and one Intel adapter, the shape of a PC with an integrated display and two cards for the model.
+    fn mixed() -> HardwareFacts {
+        let mut intel = card("Intel UHD", Some(2_000));
+        intel.vendor = GpuVendor::Intel;
+        intel.vram_total_mib = 4_000;
+        let mut small = card("RTX 3060", Some(10_000));
+        small.vram_total_mib = 12_000;
+        HardwareFacts { gpus: vec![intel, small, card("RTX 5070 Ti", Some(15_000))], ram_total_bytes: 32 << 30, ram_free_bytes: Some(16 << 30) }
+    }
+
+    #[test]
+    fn the_default_is_every_card_that_suits_the_build_and_the_total_is_theirs() {
+        let hw = mixed();
+        // a CUDA build gets the two NVIDIA cards, in the probe's order, and not the Intel adapter
+        let (set, ignored) = hw.launch_gpus(&Devices::Auto, Some(GpuVendor::Nvidia), false, true);
+        assert_eq!(set.indices, [1, 2]);
+        assert!(!ignored);
+        assert!(set.is_multi());
+        assert_eq!(set.total_mib(&hw), 28_303);
+        assert_eq!(set.free_mib(&hw), Some(25_000));
+        assert_eq!(set.names(&hw), ["RTX 3060", "RTX 5070 Ti"]);
+        // a backend that names no vendor keeps every adapter
+        assert_eq!(hw.launch_gpus(&Devices::Auto, None, false, false).0.indices, [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_chosen_card_wins_over_the_default_and_the_engine_numbers_are_its_own() {
+        let hw = mixed();
+        let (set, _) = hw.launch_gpus(&Devices::Cards(vec![2]), Some(GpuVendor::Nvidia), false, true);
+        assert_eq!(set.indices, [2]);
+        assert_eq!(set.total_mib(&hw), 16_303);
+        // the engine's own numbering counts that vendor's cards only: the Intel adapter is not a CUDA device
+        assert_eq!(hw.vendor_indices(&set), [1]);
+        let (both, _) = hw.launch_gpus(&Devices::Cards(vec![0, 2]), Some(GpuVendor::Nvidia), false, true);
+        assert_eq!(both.indices, [0, 2], "a chosen list is kept, even a card of another vendor");
+        assert_eq!(hw.vendor_indices(&both), [0, 1], "the Intel adapter is number 0 of its own vendor");
+        // an index no card has is dropped, not looked up
+        assert!(hw.launch_gpus(&Devices::Cards(vec![9]), Some(GpuVendor::Nvidia), false, true).0.is_empty());
+    }
+
+    #[test]
+    fn a_cpu_choice_and_a_free_memory_gap_are_read_as_they_are() {
+        let hw = mixed();
+        // the processor, on a launch that can stay there
+        assert!(hw.launch_gpus(&Devices::Cpu, Some(GpuVendor::Nvidia), false, false).0.is_empty());
+        // an engine that runs on a card only cannot honour it, and says so through the second value
+        let (set, ignored) = hw.launch_gpus(&Devices::Cpu, Some(GpuVendor::Nvidia), false, true);
+        assert!(ignored && set.is_multi(), "the cards are used, and the plan is told to say why");
+        // one card of the set without a free reading leaves the set's figure unknown (never a partial sum)
+        let mut blind = hw.clone();
+        blind.gpus[1].vram_free_mib = None;
+        let set = hw.launch_gpus(&Devices::Auto, Some(GpuVendor::Nvidia), false, true).0;
+        assert_eq!(set.free_mib(&blind), None);
+        assert_eq!(set.total_mib(&blind), 28_303, "the total is known even when the free figure is not");
+    }
+
+    #[test]
+    fn the_device_choice_reads_from_a_word_or_a_list_and_back() {
+        assert_eq!("auto".parse::<Devices>(), Ok(Devices::Auto));
+        assert_eq!("all".parse::<Devices>(), Ok(Devices::Auto));
+        assert_eq!("CPU".parse::<Devices>(), Ok(Devices::Cpu));
+        assert_eq!("1".parse::<Devices>(), Ok(Devices::Cards(vec![1])));
+        assert_eq!("0, 1,1".parse::<Devices>(), Ok(Devices::Cards(vec![0, 1])), "a repeated index is one card");
+        assert!("two".parse::<Devices>().is_err());
+        assert_eq!(Devices::Cards(vec![0, 2]).to_string(), "0,2");
+        // JSON: a word for the two named choices, an array for a list, and the same values back
+        let auto: Devices = serde_json::from_str("\"auto\"").unwrap();
+        assert_eq!(auto, Devices::Auto);
+        let list: Devices = serde_json::from_str("[0,1]").unwrap();
+        assert_eq!(list, Devices::Cards(vec![0, 1]));
+        assert_eq!(serde_json::to_string(&Devices::Cpu).unwrap(), "\"cpu\"");
+        assert_eq!(serde_json::to_string(&list).unwrap(), "[0,1]");
+        assert!(serde_json::from_str::<Devices>("[]").is_err(), "the empty list is not a choice");
+        assert!(serde_json::from_str::<Devices>("\"gpu\"").is_err(), "an unknown word is refused, not read as auto");
+        assert_eq!(Tuning::default().devices, None, "unset is auto, and the field is left out of the JSON");
     }
 
     #[test]

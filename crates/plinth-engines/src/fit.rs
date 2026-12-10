@@ -175,7 +175,9 @@ fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOpti
         r.notes = plan.warnings;
         return r;
     }
-    let binding = if hw.launch_gpu_index().is_some() { adapter.gpu_binding(&plan.build, hw) } else { GpuBinding::Unneeded };
+    // The cards this launch may use, worked out the same way the estimator works them out, so the device the engine is tied to is
+    // the card whose free video memory was read (or all of them: a start may use several).
+    let binding = adapter.gpu_binding(&plan.build, hw, opts);
     let mut r = estimate_with(engine, model, opts, preset, plan.build.build.backend, hw, &Mode { auto, binding });
     for w in plan.warnings {
         if !r.notes.contains(&w) {
@@ -209,13 +211,39 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     let mut notes: Vec<String> = Vec::new();
     let llama = engine == EngineId::LlamaCpp;
 
+    // The graphics cards this launch may use: the person's choice ([`Devices`]), else every card that suits the engine, and none
+    // for a launch that stays on the processor. Every figure below is the sum over this set (two cards are one place for the
+    // engine), never one card's.
+    let (cards, cpu_choice_ignored) = hw.launch_gpus(
+        opts.tuning.devices.as_ref().unwrap_or(&crate::hardware::Devices::Auto),
+        backend.gpu_vendor(),
+        backend == Backend::Cpu || (llama && opts.force_cpu),
+        engine != EngineId::LlamaCpp,
+    );
+    if cpu_choice_ignored {
+        notes.push(format!("{} runs on a graphics card only, so the CPU choice is not applied and this launch uses every card that suits it.", engine.label()));
+    }
+    if cards.is_multi() {
+        notes.push(format!(
+            "The launch may use {} graphics cards ({}): {} MiB of video memory, and {} free.",
+            cards.len(),
+            cards.names(hw).join(" + "),
+            cards.total_mib(hw),
+            cards.free_mib(hw).map_or_else(|| "an amount that could not be read".to_string(), |f| format!("{f} MiB"))
+        ));
+    }
+
     // The launch the engine will make: context and offload. The Strata engines work their context out themselves (from the
-    // card and the RAM, never below the verified 1536), so the estimate is made for that same number, not for one number
+    // cards and the RAM, never below the verified 1536), so the estimate is made for that same number, not for one number
     // here and another at the launch.
     let mut effective = opts.clone();
+    if cpu_choice_ignored {
+        // the launch is made as it will really run: the cards the engine takes
+        effective.tuning.devices = Some(crate::hardware::Devices::Auto);
+    }
     if matches!(engine, EngineId::Strata | EngineId::Polystrata) {
         let t = crate::control::EngineTuning::for_engine(engine, opts, hw);
-        effective.context = Some(crate::control::engine_context(preset, opts, model, hw, &t));
+        effective.context = Some(crate::control::engine_context(preset, opts, model, hw, &t, backend.gpu_vendor()));
     }
     let resolved = resolve_parts(model, &effective, backend, preset, hw);
     notes.extend(resolved.notes.iter().cloned());
@@ -224,8 +252,8 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     // is never sent through the GGUF reader for an estimate. Its own engine's limits and the card check still apply.
     if is_basalt_pack(model) {
         notes.push("The native Basalt pack is run as it is; its memory is not estimated from a GGUF header.".into());
-        let mut r = unestimated(engine, hw, &resolved.context, notes, mode.auto);
-        if let Some(message) = gpu_refusal(hw, backend, launch_uses_gpu(engine, backend, opts, false)) {
+        let mut r = unestimated(engine, hw, &cards, &resolved.context, notes, mode.auto);
+        if let Some(message) = gpu_refusal(hw, backend, launch_uses_gpu(engine, backend, opts, false), &cards) {
             refuse_vram_unreadable(&mut r, message);
         }
         return r;
@@ -240,8 +268,8 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
             // Other engines can take model packs that are not GGUF; the estimate does not apply to them. The graphics
             // card is still needed to run them, so its free memory has to be readable.
             notes.push(format!("No memory estimate could be made ({why})."));
-            let mut r = unestimated(engine, hw, &resolved.context, notes, mode.auto);
-            if let Some(message) = gpu_refusal(hw, backend, launch_uses_gpu(engine, backend, opts, false)) {
+            let mut r = unestimated(engine, hw, &cards, &resolved.context, notes, mode.auto);
+            if let Some(message) = gpu_refusal(hw, backend, launch_uses_gpu(engine, backend, opts, false), &cards) {
                 refuse_vram_unreadable(&mut r, message);
             }
             return r;
@@ -249,13 +277,14 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     };
     let ModelBasis { shape, weights, first } = parsed;
 
-    let gpu = hw.primary_gpu();
-    let cpu_only = gpu.is_none() || backend == Backend::Cpu;
+    let cpu_only = cards.is_empty() || backend == Backend::Cpu;
     let est_hw = Hardware {
-        gpu_name: gpu.map(|g| g.name.clone()),
-        vram_bytes: if cpu_only { 0 } else { gpu.map_or(0, |g| g.vram_total_mib * MIB) },
+        gpu_name: (!cards.is_empty()).then(|| cards.names(hw).join(" + ")),
+        // the whole selected set: with several cards the engine spreads the model over all of them, which is exactly what one
+        // figure of their total describes
+        vram_bytes: if cpu_only { 0 } else { cards.total_mib(hw) * MIB },
         ram_bytes: hw.ram_total_bytes,
-        compute_capability: gpu.and_then(|g| g.compute_capability),
+        compute_capability: cards.indices.first().and_then(|i| hw.gpus.get(*i)).and_then(|g| g.compute_capability),
         free_disk_bytes: None,
     };
 
@@ -348,8 +377,9 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
     let plan = est.plan_for(ctx, offload);
 
     // Only a real reading counts as free video memory. A card that does not report it is not assumed to have 90% of
-    // its total free: that guess let a start go ahead on a card another program had filled.
-    let free_vram = if cpu_only { None } else { gpu.and_then(|g| g.vram_free_mib).map(|f| f * MIB) };
+    // its total free: that guess let a start go ahead on a card another program had filled. With several cards the reading is
+    // their total, and one card that does not report leaves the whole figure unknown (see `GpuSet::free_mib`).
+    let free_vram = if cpu_only { None } else { cards.free_mib(hw).map(|f| f * MIB) };
     // A GPU build (or a GPU offload) needs the free video memory of the device it will use. Whether the launch
     // needs the card is decided from the arguments it will be given (`launch_uses_gpu`), not from the plan the
     // estimator picked: with no reading of the free memory, llama.cpp is left to decide how much goes on the card, and
@@ -366,7 +396,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         // Only llama.cpp has a launch that can keep the whole model on the processor (-ngl 0); the specialist engines are GPU engines
         // and do not honour force_cpu, so a CpuOnly estimate waives nothing for them. Their card requirement is checked as before,
         // and a plan with no video memory for a card-using start is refused in judge.
-        if mode.auto && gpu.is_some() && engine == EngineId::LlamaCpp {
+        if mode.auto && !cards.is_empty() && engine == EngineId::LlamaCpp {
             cpu_fallback = true;
             needs_gpu = false;
             notes.push("The memory estimate settled on running on the processor, so this start runs with nothing on the graphics card.".into());
@@ -395,7 +425,7 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         cpu_fallback,
     };
     if needs_gpu {
-        if let Some(message) = gpu_refusal(hw, backend, true) {
+        if let Some(message) = gpu_refusal(hw, backend, true, &cards) {
             refuse_vram_unreadable(&mut report, message);
             return report;
         }
@@ -424,6 +454,11 @@ fn launch_uses_gpu(engine: EngineId, backend: Backend, opts: &LaunchOptions, mmp
     if backend == Backend::Cpu {
         return false;
     }
+    // A person who chose the processor keeps the launch off every card (`Devices::Cpu`), which llama.cpp can do (`-ngl 0`).
+    // An engine that runs on a card only is answered with `Auto` before this is asked (`launch_gpus`), with a note.
+    if opts.tuning.devices.as_ref().is_some_and(|d| d.is_cpu()) {
+        return false;
+    }
     if engine == EngineId::LlamaCpp {
         let certainly_cpu = opts.gpu_layers == Some(0) && opts.n_cpu_moe.is_none() && opts.draft_model.is_none() && !mmproj_used;
         return !certainly_cpu;
@@ -431,28 +466,31 @@ fn launch_uses_gpu(engine: EngineId, backend: Backend, opts: &LaunchOptions, mmp
     true
 }
 
-/// Why a start that needs the graphics card cannot be compared with its free memory, or `None` when it can: one card
-/// is there and reports what is free.
-fn gpu_refusal(hw: &HardwareFacts, backend: Backend, needs_gpu: bool) -> Option<String> {
+/// Why a start that needs the graphics card cannot be compared with its free memory, or `None` when it can: at least one card of
+/// the launch is there and every card of it reports what is free.
+///
+/// Several cards are not a reason to refuse: the set the launch uses is decided by Plinth (`Devices`, every suitable card by
+/// default) and passed to the engine, and the figures compared are the set's total. This used to refuse every PC with two cards,
+/// which is the conservative one-size-fits-all route the owner's rule of 2026-12-10 rules out.
+fn gpu_refusal(hw: &HardwareFacts, backend: Backend, needs_gpu: bool, cards: &crate::hardware::GpuSet) -> Option<String> {
     if !needs_gpu {
         return None;
     }
-    let Some(gpu) = hw.primary_gpu() else {
-        return Some("Plinth found no graphics card to read free video memory from, so it will not start a model that needs one.".into());
-    };
+    if cards.is_empty() {
+        let why = if hw.gpus.is_empty() { "Plinth found no graphics card to read free video memory from" } else { "Plinth has no graphics card matching this backend" };
+        return Some(format!("{why}, so it will not start a model that needs one."));
+    }
     let vendor = backend.gpu_vendor();
-    if vendor.is_some_and(|v| v != gpu.vendor) {
-        return Some(format!("Plinth cannot use the free memory of {} to size the {} backend.", gpu.name, backend.label()));
+    let of = |f: &dyn Fn(&crate::hardware::GpuFacts) -> bool| -> Vec<String> {
+        cards.indices.iter().filter_map(|i| hw.gpus.get(*i)).filter(|g| f(g)).map(|g| g.name.clone()).collect()
+    };
+    let wrong = of(&|g| vendor.is_some_and(|v| v != g.vendor));
+    if !wrong.is_empty() {
+        return Some(format!("Plinth cannot use the free memory of {} to size the {} backend.", wrong.join(", "), backend.label()));
     }
-    let available = hw.gpus.iter().filter(|card| vendor.is_none_or(|v| v == card.vendor)).count();
-    if available > 1 {
-        return Some(format!(
-            "This PC has {} graphics cards and Plinth cannot tell for sure which one the engine will use, so it will not compare the model with the free memory of one of them and will not start it by itself.",
-            available
-        ));
-    }
-    if gpu.vram_free_mib.is_none() {
-        return Some(format!("Plinth could not read how much video memory is free on {}, so it will not start a model that needs the graphics card.", gpu.name));
+    let unread = of(&|g| g.vram_free_mib.is_none());
+    if !unread.is_empty() {
+        return Some(format!("Plinth could not read how much video memory is free on {}, so it will not start a model that needs the graphics card.", unread.join(", ")));
     }
     None
 }
@@ -569,7 +607,7 @@ fn judge(r: &mut FitReport, engine: EngineId, needs_gpu: bool, auto: bool) {
 }
 
 /// A report for a model that could not be estimated: only the engine floor applies.
-fn unestimated(engine: EngineId, hw: &HardwareFacts, context: &u32, notes: Vec<String>, auto: bool) -> FitReport {
+fn unestimated(engine: EngineId, hw: &HardwareFacts, cards: &crate::hardware::GpuSet, context: &u32, notes: Vec<String>, auto: bool) -> FitReport {
     let mut r = FitReport {
         fits: true,
         code: None,
@@ -582,7 +620,7 @@ fn unestimated(engine: EngineId, hw: &HardwareFacts, context: &u32, notes: Vec<S
         need_vram_bytes: 0,
         need_ram_bytes: 0,
         need_ram_private_bytes: 0,
-        free_vram_bytes: hw.primary_gpu().and_then(|g| g.vram_free_mib).map(|f| f * MIB),
+        free_vram_bytes: cards.free_mib(hw).map(|f| f * MIB),
         free_ram_bytes: hw.ram_free_bytes,
         extras: vec![],
         notes,
@@ -759,6 +797,12 @@ mod tests {
         }
     }
 
+    /// The set a one-card reading stands for: card 0 of the same [`hw`], which is what the estimates below are about.
+    fn first_card(vram_free_mib: Option<u64>, ram_free: Option<u64>) -> crate::hardware::GpuSet {
+        let h = hw(vram_free_mib, ram_free);
+        h.select_gpus(&crate::hardware::Devices::Cards(vec![0]), Some(GpuVendor::Nvidia))
+    }
+
     fn run(m: &ModelFiles, o: &LaunchOptions, h: &HardwareFacts, backend: Backend, engine: EngineId) -> FitReport {
         estimate(engine, m, o, PresetId::Balanced, backend, h)
     }
@@ -881,13 +925,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let m = model(&write(dir.path(), "m.gguf", &llama(8)));
         // a reading is there and the report claims no video memory need: not a pass, a refusal (no GPU estimate)
-        let mut r = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(20 << 30)), &4096, vec![], false);
+        let mut r = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(20 << 30)), &first_card(Some(12000), Some(20 << 30)), &4096, vec![], false);
         assert!(r.fits && r.need_vram_bytes == 0);
         judge(&mut r, EngineId::LlamaCpp, true, false);
         assert!(!r.fits);
         assert_eq!(r.code.as_deref(), Some("estimate_unavailable"));
         // a start that stays off the card is not held to it
-        let mut cpu = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(20 << 30)), &4096, vec![], false);
+        let mut cpu = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(20 << 30)), &first_card(Some(12000), Some(20 << 30)), &4096, vec![], false);
         judge(&mut cpu, EngineId::LlamaCpp, false, false);
         assert!(cpu.fits);
         // and a real need is compared with the reading, in both a low and a high case
@@ -908,7 +952,7 @@ mod tests {
         assert_eq!(r.code.as_deref(), Some("vram_unreadable"));
         assert!(r.message.contains("sees 2"), "{}", r.message);
         // matched: it fits
-        assert!(run_auto(&m, &o, &reading, Backend::Cuda12, GpuBinding::Device("CUDA0".into())).fits);
+        assert!(run_auto(&m, &o, &reading, Backend::Cuda12, GpuBinding::one("CUDA0")).fits);
         // a person's start from the desktop may go ahead; the sentence is a note
         let manual = estimate_with(EngineId::LlamaCpp, &m, &o, PresetId::Balanced, Backend::Cuda12, &reading, &Mode { auto: false, binding: GpuBinding::Unmappable(why.clone()) });
         assert!(manual.fits && manual.notes.contains(&why), "{manual:?}");
@@ -933,28 +977,50 @@ mod tests {
     }
 
     #[test]
-    fn with_two_cards_the_estimate_and_the_launch_use_one_device_and_an_unclear_choice_is_not_started_by_itself() {
+    fn two_cards_are_one_place_for_the_engine_and_are_not_a_refusal() {
+        use crate::hardware::Devices;
         let dir = tempfile::tempdir().unwrap();
         let m = model(&write(dir.path(), "m.gguf", &llama(8)));
         let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
-        // the smaller card is listed first; the estimate reads the larger one, so the launch has to name that one
         let two = HardwareFacts { gpus: vec![card("small", 8192, 7000), card("big", 24576, 20000)], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) };
-        let device = two.launch_gpu_index().unwrap();
-        assert_eq!(two.gpus[device].name, "big");
+        // the default is every card: the figures are their total, and the start is not refused for having two
         let r = run(&m, &LaunchOptions::default(), &two, Backend::Cuda12, EngineId::LlamaCpp);
-        // the memory the report compares is the launch device's, and it is not guessed between the two
-        assert_eq!(r.free_vram_bytes, Some(20000 * MIB));
-        assert!(!r.fits, "{r:?}");
-        assert_eq!(r.code.as_deref(), Some("vram_unreadable"));
-        assert!(r.message.contains("2 graphics cards"), "{}", r.message);
-        // the same two cards in the other order give the same device choice
+        let both = Some((7000 + 20000) * MIB);
+        assert_eq!(r.free_vram_bytes, both, "{r:?}");
+        assert!(r.fits, "{r:?}");
+        assert!(r.notes.iter().any(|n| n.contains("2 graphics cards") && n.contains("small + big")), "{:?}", r.notes);
+        // one card chosen by hand: the figures are that card's, and the choice wins over "all"
+        let one = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cards(vec![1])), ..Default::default() }, ..Default::default() };
+        let r = run(&m, &one, &two, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(r.free_vram_bytes, Some(20000 * MIB), "{r:?}");
+        assert!(!r.notes.iter().any(|n| n.contains("2 graphics cards")), "{:?}", r.notes);
+        // the estimate and the launch agree in either order of the probe's list
         let swapped = HardwareFacts { gpus: vec![two.gpus[1].clone(), two.gpus[0].clone()], ..two.clone() };
-        assert_eq!(swapped.gpus[swapped.launch_gpu_index().unwrap()].name, "big");
-        // one card: nothing to choose, the reading decides
-        let one = HardwareFacts { gpus: vec![card("only", 24576, 20000)], ..two.clone() };
-        assert!(run(&m, &LaunchOptions::default(), &one, Backend::Cuda12, EngineId::LlamaCpp).fits);
-        // a start on the processor needs no choice
+        assert_eq!(run(&m, &LaunchOptions::default(), &swapped, Backend::Cuda12, EngineId::LlamaCpp).free_vram_bytes, both);
+        // a card that does not report its free memory makes the set's figure unknown, which is the old one-card rule for the whole set
+        let blind = GpuFacts { vram_free_mib: None, ..two.gpus[0].clone() };
+        let unsure = HardwareFacts { gpus: vec![blind, two.gpus[1].clone()], ..two.clone() };
+        let r = run(&m, &LaunchOptions::default(), &unsure, Backend::Cuda12, EngineId::LlamaCpp);
+        assert_eq!(r.free_vram_bytes, None, "{r:?}");
+        assert!(r.notes.iter().any(|n| n.contains("decides how much goes on the graphics card")), "{:?}", r.notes);
+        // a start on the processor needs no card at all
         assert!(run(&m, &LaunchOptions::default(), &two, Backend::Cpu, EngineId::LlamaCpp).fits);
+    }
+
+    #[test]
+    fn an_engine_that_runs_on_a_card_only_ignores_a_cpu_choice_with_a_note() {
+        use crate::hardware::Devices;
+        let dir = tempfile::tempdir().unwrap();
+        let m = model(&write(dir.path(), "m.gguf", &llama(8)));
+        let h = hw(Some(12000), Some(20 << 30));
+        let cpu = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cpu), ..Default::default() }, ..Default::default() };
+        let r = run(&m, &cpu, &h, Backend::Cuda12, EngineId::Strata);
+        assert!(r.fits, "{r:?}");
+        assert!(r.notes.iter().any(|n| n.contains("runs on a graphics card only")), "{:?}", r.notes);
+        // llama.cpp honours it, and then the launch is a processor one
+        let l = run(&m, &cpu, &h, Backend::Cuda12, EngineId::LlamaCpp);
+        assert!(l.fits, "{l:?}");
+        assert!(!l.notes.iter().any(|n| n.contains("runs on a graphics card only")), "{:?}", l.notes);
     }
 
     #[test]
@@ -977,7 +1043,7 @@ mod tests {
     fn mapped_weights_count_as_pageable_and_only_the_private_memory_has_to_be_free() {
         // the shape of a 7 GB MoE whose experts are mapped from the file: 3 GB free RAM is not the whole model, and the model
         // still runs because the engine pages the experts in (audit row 25)
-        let mut r = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(3 << 30)), &4096, vec![], false);
+        let mut r = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(3 << 30)), &first_card(Some(12000), Some(3 << 30)), &4096, vec![], false);
         r.need_ram_bytes = 7 << 30;
         r.need_ram_private_bytes = 1100 << 20;
         judge(&mut r, EngineId::LlamaCpp, false, false);
@@ -989,7 +1055,7 @@ mod tests {
         judge(&mut a, EngineId::LlamaCpp, false, true);
         assert!(a.fits, "{a:?}");
         // but the private memory (conversation memory, compute buffers, the process) must fit even when nobody watches
-        let mut b = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(3 << 30)), &4096, vec![], false);
+        let mut b = unestimated(EngineId::LlamaCpp, &hw(Some(12000), Some(3 << 30)), &first_card(Some(12000), Some(3 << 30)), &4096, vec![], false);
         b.need_ram_bytes = 7 << 30;
         b.need_ram_private_bytes = 2_500 << 20;
         judge(&mut b, EngineId::LlamaCpp, false, true);

@@ -14,15 +14,30 @@ const KV_BYTES = { f16: 2, q8_0: 1.0625, q4_0: 0.5625 };
 // Every tuning value the person did not choose is '' : an empty value is "Plinth's default", worked out for this PC and this
 // engine at launch. The four controls used to show fixed numbers from the audit (f16, Flash Attention on, batch 512, 8
 // threads) that were saved and never passed; now they are passed, and the empty option keeps Plinth's own choice (row 84).
-const defaults = (c, f) => ({ ctx: f.verdict.ctx, ngl: f.verdict.gpu_layers ?? 99, cpu_moe: !!f.verdict.cpu_moe, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', drafting: '', extra_args: [] });
+const defaults = (c, f) => ({ ctx: f.verdict.ctx, ngl: f.verdict.gpu_layers ?? 99, cpu_moe: !!f.verdict.cpu_moe, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', drafting: '', devices: '', extra_args: [] });
+
+// Which graphics cards: '' is `auto` (every card that suits the engine, so two cards are both used), 'cpu' keeps the launch off
+// every card, and an array of card numbers is a choice of exactly those. A saved profile may keep the array (the backend reads it
+// the same way); the screen shows it as "chosen" with the matching boxes ticked.
+const deviceMode = (v) => (Array.isArray(v) ? 'chosen' : v === 'cpu' ? 'cpu' : '');
+// The cards this PC has, in the order the launch names them (`engine_index`, the same number `--devices` takes). A virtual
+// display adapter is not one an engine can run on, so the backend leaves it out of that list and it has no number here.
+const cardsOf = () => (S.hw?.gpus || []).map((g, i) => ({ ...g, n: Number.isInteger(g.engine_index) ? g.engine_index : i })).filter((g) => Number.isInteger(g.engine_index)).sort((a, b) => a.n - b.n);
+const chosenOf = (v) => (Array.isArray(v) ? v : []);
+// The total video memory the estimate compares against: the chosen cards when a set is chosen, else every card there is.
+const vramTotalGb = (v) => {
+  const all = cardsOf(), picks = chosenOf(v).length ? all.filter((g) => chosenOf(v).includes(g.n)) : all;
+  const t = (picks.length ? picks : all).reduce((a, g) => a + (Number(g.vram_gb) || 0), 0);
+  return t || 16;
+};
 
 // Which of the four controls each engine really has (plinth-engines' Tuning::supported): a control an engine has no option for
 // is shown disabled with the reason, never as a switch that does nothing.
 const TUNING_OF = {
-  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true },
-  strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true },
-  polystrata: { kv: true, threads: true, vram_reserve_mib: true, conversation_cache_mib: true, drafting: true },
-  basalt: {},
+  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, devices: true },
+  strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true, devices: true },
+  polystrata: { kv: true, threads: true, vram_reserve_mib: true, conversation_cache_mib: true, drafting: true, devices: true },
+  basalt: { devices: true },
 };
 
 async function ensure() {
@@ -45,7 +60,7 @@ async function ensure() {
 }
 
 function estimate(c, f) {
-  const v = T.vals, p = T.probe, total = S.hw?.gpus?.[0]?.vram_gb ?? 16;
+  const v = T.vals, p = T.probe, total = vramTotalGb(v);
   const frac = c.moe && v.cpu_moe ? 0.18 : Math.min(1, v.ngl / (p?.layers || 48));
   const kv = p ? 2 * p.layers * v.ctx * p.kv_heads * p.head_dim * (KV_BYTES[v.kv] ?? 2) / 1e9 : 1;
   const w = f.size_gb * (f.verdict.verified && f.quant === 'q4-lite' ? 0.8 : frac);
@@ -57,7 +72,14 @@ export function argv() {
   const llama = cur.engine === 'llama_cpp', sup = TUNING_OF[cur.engine] || {};
   // Only what is set is shown: an empty value is Plinth's default and adds no flag (the audit's row 84).
   const a = llama ? ['llama-server.exe', '-m', `"${f.name}"`, '-c', v.ctx] : [`${cur.engine}.exe`, '--model', `"${f.name}"`, '--max-context', v.ctx];
-  if (llama) { if (c.moe && v.cpu_moe) a.push('--cpu-moe'); else a.push('-ngl', v.ngl); }
+  if (llama) {
+    if (v.devices === 'cpu') a.push('-ngl', '0');
+    else if (c.moe && v.cpu_moe) a.push('--cpu-moe');
+    else a.push('-ngl', v.ngl);
+  }
+  // a chosen set of cards is the one argument both routes can be shown with (`--device 0,1`; the Strata GGUF route writes its own
+  // split flags at the start, from what the build's --help documents)
+  if (Array.isArray(v.devices) && v.devices.length) a.push('--device', v.devices.join(','));
   if (sup.kv && v.kv) a.push(...(llama ? ['--cache-type-k', v.kv, '--cache-type-v', v.kv] : ['--kv', v.kv]));
   if (llama && sup.fa && v.fa) a.push('-fa', v.fa);
   if (llama && sup.batch && v.batch) a.push('-b', v.batch, '-ub', Math.min(256, Number(v.batch)));
@@ -138,6 +160,11 @@ function tuningOf(v) {
   // only PolyStrata has a drafter of its own, and only an explicit choice is saved: an empty control is Plinth's default (auto, the
   // engine uses the model's MTP when the file has it), while off and mtp are the person's own decision and are kept as such
   if (sup.drafting && v.drafting) t.drafting = v.drafting;
+  // which graphics cards: unset is auto (every card the engine suits), a list of card numbers is a choice, 'cpu' is another
+  if (sup.devices) {
+    if (Array.isArray(v.devices) && v.devices.length) t.devices = [...v.devices];
+    else if (v.devices === 'cpu') t.devices = 'cpu';
+  }
   return t;
 }
 
@@ -171,6 +198,26 @@ function setCtx(n) {
   const field = $('#ctx-num'), range = $('#p-ctx');
   if (field) field.value = String(n);
   if (range) range.value = String(n);
+}
+
+/**
+ * Which graphics cards (issue: multi-GPU). `auto` is every card that suits the engine, which is the default and the widening choice;
+ * `cpu` keeps llama.cpp off the cards; "chosen" ticks the cards the launch may use, by the number the plan and `--devices` use. The
+ * Strata engines and Basalt can only start on a card, so the CPU line is not offered for them (the plan would say it is not applied).
+ */
+function devicesControl(v, c, d) {
+  const all = cardsOf(), mode = deviceMode(v), picked = chosenOf(v);
+  const llama = c && S.current?.engine === 'llama_cpp';
+  const label = (g) => th('tuning.device_card', { n: g.n, name: g.name, vram: raw(Number(g.vram_gb || 0).toFixed(1)) });
+  const boxes = all.length
+    ? `<div class="param-grid" id="p-devices-list">${all.map((g) => `<label class="switch"><input type="checkbox" data-p="devices" value="${g.n}" ${picked.includes(g.n) ? 'checked' : ''} ${mode === 'chosen' && !d ? '' : 'disabled'}><span class="track"></span><span>${label(g)}</span></label>`).join('')}</div>`
+    : `<p class="t-meta">${t('tuning.no_graphics_card_found')}</p>`;
+  const control = `<select class="input" id="p-devices-mode" ${d}${all.length ? '' : ' disabled'}>
+    <option value=""${mode === '' ? ' selected' : ''}>${t('tuning.device_auto')}</option>
+    ${llama ? `<option value="cpu"${mode === 'cpu' ? ' selected' : ''}>${t('tuning.device_cpu')}</option>` : ''}
+    <option value="chosen"${mode === 'chosen' ? ' selected' : ''}>${t('tuning.device_chosen')}</option>
+  </select>${mode === 'chosen' ? boxes : ''}`;
+  return param('devices', t('tuning.graphics_cards'), th('tuning.graphics_cards_why', { n: all.length }), control, 'devices', 'p-devices-mode');
 }
 
 /** The ceiling of the field and the slider for this model, with the number it already holds as the fallback probe fails. */
@@ -227,6 +274,7 @@ export async function render() {
         ${param('ctx', t('tuning.context_length'), t('tuning.how_long_a_conversation_it'), ctxControl(v, maxCtx, d), 'context', 'ctx-num')}
         ${c.moe ? param('cpu_moe', t('tuning.expert_weights_in_memory'), t('tuning.puts_the_large_weights_of'), `<label class="switch"><input id="p-cpu_moe" type="checkbox" data-p="cpu_moe" ${v.cpu_moe ? 'checked' : ''} ${d}><span class="track"></span><span>${v.cpu_moe ? t('tuning.on') : t('tuning.off')}</span></label>`, 'moe')
           : param('ngl', th('tuning.layers_on_the_gpu', { L: raw(Math.min(v.ngl, L)), L2: raw(L) }), t('tuning.more_is_faster_if_vram'), `<input id="p-ngl" type="range" min="0" max="${L}" step="1" value="${Math.min(v.ngl, L)}" data-p="ngl" ${d}>`, 'offload')}
+        ${has('devices') ? devicesControl(v, c, d) : ''}
         ${param('kv', t('tuning.chat_cache_precision'), whyOr('kv', t('tuning.f16_is_the_most_accurate')), `<select class="input" id="p-kv" data-p="kv" ${d}${off('kv')}><option value=""${v.kv === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option>${['f16', 'q8_0', 'q4_0'].map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv')}
         ${param('fa', 'Flash Attention', whyOr('fa', t('tuning.a_faster_computation_method_that')), `<select class="input" id="p-fa" data-p="fa" ${d}${off('fa')}><option value=""${v.fa === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.fa === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.fa === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`)}
         ${has('drafting') ? param('drafting', t('tuning.speculative_decoding'), t('tuning.speculative_decoding_why'), `<select class="input" id="p-drafting" data-p="drafting" ${d}><option value=""${v.drafting === '' ? ' selected' : ''}>${t('tuning.drafting_auto_default')}</option><option value="mtp"${v.drafting === 'mtp' ? ' selected' : ''}>${t('tuning.drafting_mtp')}</option><option value="off"${v.drafting === 'off' ? ' selected' : ''}>${t('tuning.drafting_off')}</option></select>`) : ''}
@@ -339,6 +387,21 @@ export const actions = {
 
 export function onInput(e) {
   if (e.target.id === 'prof-name' && el().contains(e.target)) { P.name = e.target.value; return; }
+  // which cards: the mode chooses auto / cpu / a set, and the boxes of that set are kept as an array of card numbers
+  if (e.target.id === 'p-devices-mode' && el().contains(e.target)) {
+    const mode = e.target.value;
+    const all = cardsOf();
+    T.vals.devices = mode === 'cpu' ? 'cpu' : mode === 'chosen' ? (chosenOf(T.vals.devices).length ? chosenOf(T.vals.devices) : all.slice(0, 1).map((g) => g.n)) : '';
+    return render();
+  }
+  if (e.target.dataset?.p === 'devices' && e.target.type === 'checkbox' && el().contains(e.target)) {
+    const n = Number(e.target.value), have = chosenOf(T.vals.devices).filter((x) => x !== n);
+    if (e.target.checked) have.push(n);
+    have.sort((a, b) => a - b);
+    // no card ticked is not "none of them": it falls back to every card, which is what `auto` means
+    T.vals.devices = have.length ? have : '';
+    return render();
+  }
   if (e.target.id === 'prof-preset' && el().contains(e.target)) { P.preset = e.target.value; return; }
   const k = e.target.dataset?.p; if (!k || !T.vals || !e.target.closest('[data-view=tuning]')) return;
   const box = e.target;

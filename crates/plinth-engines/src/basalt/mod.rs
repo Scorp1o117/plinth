@@ -1283,15 +1283,18 @@ pub fn has_parallel_key(version: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) fn config_json(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: f64) -> String {
-    config_json_for(pack, alias, ctx, port, Some(budget_gib), true, false)
+    config_json_for(pack, alias, ctx, port, Some(budget_gib), true, false, 0)
 }
 
 /// The run config. `vision` puts `"vision": "dynamic"` in the model entry: the pack holds the vision tower (it was converted
 /// with the projector) and the engine encodes pictures itself, inside the engine, on the main card, with no sidecar program.
 /// Without it the key is left out, and Basalt's own default (`off`) applies: a pack converted without the tower has no pictures
 /// to read, and the engine would refuse an image request anyway.
-pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: Option<f64>, with_parallel: bool, vision: bool) -> String {
-    let mut model = json!({ "model": pack.to_string_lossy(), "alias": alias, "gpu": "0", "kv": "fp16" });
+/// `gpu` is the graphics card the engine is told to use, as the number it knows (`0`, `1`, ...): the card Plinth's plan names, not
+/// always the first one. Basalt's config has one card key, so a launch that may use several is started on the first of them and says
+/// so in its notes ([`BasaltAdapter::launch_notes`]); nothing is refused.
+pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: Option<f64>, with_parallel: bool, vision: bool, gpu: usize) -> String {
+    let mut model = json!({ "model": pack.to_string_lossy(), "alias": alias, "gpu": gpu.to_string(), "kv": "fp16" });
     if with_parallel {
         model["parallel"] = json!(1);
     }
@@ -1775,10 +1778,11 @@ impl EngineAdapter for BasaltAdapter {
         })
     }
 
-    fn launch_notes(&self, _prepared: &Prepared, _hw: &HardwareFacts) -> Vec<String> {
+    fn launch_notes(&self, prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
         // No guessed budget means no budget note: the engine sizes the resident set itself and
         // says what it kept in its own log (`the hottest N GiB are kept in RAM`).
-        Vec::new()
+        let cards = basalt_cards(prepared, hw);
+        (!cards.note.is_empty()).then_some(cards.note).into_iter().collect()
     }
 
     fn warm_up(&self, spec: &LaunchSpec, timeout: std::time::Duration) -> Result<()> {
@@ -1932,8 +1936,42 @@ impl BasaltAdapter {
 
 }
 
+/// The graphics cards of one Basalt launch, and the sentence a plan shows about them.
+struct BasaltCards {
+    /// The engine's own numbers (`"gpu"`), in the probe's order.
+    numbers: Vec<usize>,
+    /// Why this card (or why one card), empty when there is nothing to say.
+    note: String,
+}
+
+/// Basalt's config names one card (`"gpu": "0"` was hardcoded): the person's [`crate::hardware::Devices`] choice, else every card that
+/// suits the build, decides which one it is. Several cards selected cannot all be named, so the launch starts on the first and the
+/// note says so plainly — the person starts the model, nothing is refused.
+fn basalt_cards(prepared: &Prepared, hw: &HardwareFacts) -> BasaltCards {
+    let (cards, cpu_ignored) = hw.launch_gpus(
+        prepared.options.tuning.devices.as_ref().unwrap_or(&crate::hardware::Devices::Auto),
+        Some(crate::hardware::GpuVendor::Nvidia),
+        prepared.options.force_cpu,
+        true,
+    );
+    let numbers = hw.vendor_indices(&cards);
+    let mut note = String::new();
+    if cards.is_multi() {
+        note = format!(
+            "Basalt's config names one graphics card, so this launch starts on card {} ({}) and cards {} stay idle; nothing is refused. Choose a card in Parameters (or `--devices`) to use another one.",
+            numbers.first().copied().unwrap_or(0),
+            cards.names(hw).first().cloned().unwrap_or_default(),
+            numbers.iter().skip(1).map(usize::to_string).collect::<Vec<_>>().join(", ")
+        );
+    }
+    if cpu_ignored {
+        note = format!("{note} Basalt runs on a graphics card only, so a CPU-only choice is not applied.").trim().to_string();
+    }
+    BasaltCards { numbers, note }
+}
+
 impl BasaltAdapter {
-    fn spec_with_budget(&self, prepared: &Prepared, preset: &Preset, _hw: &HardwareFacts, budget_gib: Option<f64>) -> LaunchSpec {
+    fn spec_with_budget(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, budget_gib: Option<f64>) -> LaunchSpec {
         let ctx = control::context_for(preset.id, &prepared.options, 2048);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
         // Python's folder (the service imports from it) and the CUDA runtime go in front of the
@@ -1971,7 +2009,7 @@ impl BasaltAdapter {
             env,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: alias.clone() },
-            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version), vision_on(&prepared.options)) }],
+            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version), vision_on(&prepared.options), basalt_cards(prepared, hw).numbers.first().copied().unwrap_or(0)) }],
         }
     }
 }
@@ -2230,8 +2268,8 @@ Connection: close
     fn builds_from_v0_7_0_get_a_config_without_the_removed_parallel_key() {
         assert!(has_parallel_key("v0.6.2") && !has_parallel_key("v0.7.0") && !has_parallel_key("v0.7.1"));
         let pack = Path::new("D:/p.basalt");
-        let old: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false)).unwrap();
-        let new: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), false, false)).unwrap();
+        let old: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false, 0)).unwrap();
+        let new: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), false, false, 0)).unwrap();
         assert_eq!(old["models"][0]["parallel"], 1);
         assert!(new["models"][0].get("parallel").is_none());
         assert_eq!(new["version"], 2);
@@ -2243,11 +2281,11 @@ Connection: close
         let pack = Path::new(r"D:\p\m.basalt");
         // the pack was converted with the projector: Basalt encodes pictures inside the engine, on the main card, and reads the
         // tower from the pack's own section. `dynamic` needs no sidecar program and no second file in the config.
-        let on: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, true)).unwrap();
+        let on: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, true, 0)).unwrap();
         assert_eq!(on["models"][0]["vision"], "dynamic");
         assert!(on.get("vision").is_none() && on["engine"].get("vision").is_none() && on["server"].get("vision").is_none(), "{on}");
         // a pack converted without the tower says nothing about pictures: Basalt's own default (`off`) applies
-        let off: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false)).unwrap();
+        let off: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false, 0)).unwrap();
         assert!(off["models"][0].get("vision").is_none(), "{off}");
         assert_eq!(off["models"][0]["kv"], "fp16");
         // what the launch reads is the plan's pinned choice, never the folder again (a projector added after the plan does not

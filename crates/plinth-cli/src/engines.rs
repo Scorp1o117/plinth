@@ -329,6 +329,10 @@ pub struct RunArgs {
     /// CPU threads (llama.cpp -t, PolyStrata --threads). Omitted is every physical core.
     #[arg(long)]
     threads: Option<u32>,
+    /// Graphics cards this launch may use: `auto` (the default: every card that suits the engine, so two cards are both used), `cpu`
+    /// (llama.cpp only: nothing on a card), or card numbers as the plan lists them, `--devices 0` or `--devices 0,1`.
+    #[arg(long, value_name = "auto|cpu|N[,N]")]
+    devices: Option<String>,
     /// One extra engine argument, appended after everything Plinth passes (repeatable; quotes group one argument that
     /// contains spaces). No shell: one argv element each. What the engine does not take (the model, --port, Basalt's
     /// config-file start) is refused before anything starts. Saved profiles and the app's Parameters field carry the same list.
@@ -1600,6 +1604,8 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         batch: args.batch_size,
         threads: args.threads,
         drafting: args.drafting.as_deref().map(parse_word).transpose()?,
+        // `--devices auto` is the default, so it is written as no choice at all (the same field a saved profile keeps empty)
+        devices: args.devices.as_deref().map(str::parse).transpose().map_err(|e: String| out::usage(format!("--devices: {e}")))?,
         ..Default::default()
     };
     let opts = LaunchOptions {
@@ -2279,8 +2285,10 @@ mod tests {
             flash_attn: None,
             batch_size: None,
             threads: None,
+            devices: None,
             extra_arg: Vec::new(),
             build: None,
+            drafting: None,
             ple_gguf: None,
             print_only: true,
             smoke: false,

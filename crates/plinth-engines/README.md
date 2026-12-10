@@ -531,6 +531,18 @@ the audit found, with the source of each engine default in the pinned trees:
 | Conversation cache (`--conversation-cache-mib`) | `0` — off (`docs/bench-results/2026-10-02-community-rtx-5090-iq3s/README.md`, `src/program/generate.cpp`) | `0`, as the verified run; a person's value wins |
 | Prompt chunk (`--prefill`) and draft depth (`--spec`) | `--prefill auto`, `--spec 4` (`docs/DETAILS.md`) | the Strata GGUF route's verified `--prefill 256 --spec 2` (left as the run that was measured; a change needs its own measured start) |
 
+**Several graphics cards.** The card arguments above are the *selected set*, not one card: the person's choice
+(`plinth_engines::Devices`, `--devices` on the command line, the Parameters screen in the app) or, by default, **every card that
+suits the build**. Every video-memory figure a launch depends on — the Strata `--max-ctx`, the llama.cpp context ladder and
+offload, the estimate the fit check compares — is the sum over that set, and one card that does not report its free video memory
+leaves the figure unknown rather than half-known. The engine's own flags are read from its own `--help`, once per build file
+(`multigpu::read_help`, `parse_help`): a build that documents `--layer-split auto` with `--split-device` gets
+`--layer-split auto --split-device 0,1` (or the one-flag-per-id form, or `--tensor-split` weighted by each card's memory, as its
+help shows), and one that does not document them — or that cannot be asked — is started on the first card of the set with a plan
+note naming the flags to add by hand. The native `.strata` route's `--device` names one card unless its help says it takes
+several, and the note says which card it started on. Nothing here refuses a PC with two cards, and an explicit choice always wins
+over the default.
+
 **Hardware gates.** NVIDIA, driver 580 or later; that is a refusal (the build cannot run). Video memory
 12000 MiB (Strata, PolyStrata) or 15000 MiB (Basalt) and, for PolyStrata, the 30 GB of RAM the verified run
 had, are **warnings**: the free-memory check at start and the engine decide, and the reasons keep the
