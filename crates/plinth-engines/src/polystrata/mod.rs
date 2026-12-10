@@ -347,45 +347,104 @@ pub(crate) fn engine_args(shard1: &Path, ctx: u32, device_args: &[String], t: &c
     a
 }
 
-/// The graphics cards of one PolyStrata start, and the `--device` argument that names them.
+/// The graphics cards of one PolyStrata start, and the argument that spreads the model over them (see [`crate::gpuplan`]).
 ///
-/// The set is the person's [`crate::hardware::Devices`] choice, else every card that suits the build, and every figure the plan shows is
-/// the set's total ([`crate::hardware::GpuSet`]). The flag is passed only when this build's own `--help` documents it — an engine without
-/// it picks its cards itself, which is the widening choice, and a flag a build might refuse would end the start. `ask` is `false` for a
-/// preview, which runs no program.
-fn device_plan(prepared: &Prepared, hw: &HardwareFacts, ask: bool) -> (crate::hardware::GpuSet, crate::multigpu::DeviceArgs) {
-    let (cards, cpu_ignored) = hw.launch_gpus(
-        prepared.options.tuning.devices.as_ref().unwrap_or(&crate::hardware::Devices::Auto),
-        prepared.build.build.backend.gpu_vendor(),
-        prepared.options.force_cpu,
-        true,
-    );
-    let numbers = hw.vendor_indices(&cards);
-    // a real start asks the build; a preview (and a note written for a preview) uses only what a start already read
-    let exe = prepared.build.server_exe.clone();
-    let read = if ask { crate::multigpu::read_help(&exe) } else { crate::multigpu::known_help(&exe) };
-    let help = if ask { crate::multigpu::Help::Asked(read.as_ref()) } else { read.as_ref().map_or(crate::multigpu::Help::NotRun, |h| crate::multigpu::Help::Asked(Some(h))) };
-    let mut decided = crate::multigpu::optional_device_args(help, &numbers, "PolyStrata route");
-    if cards.is_multi() {
-        let said = format!(
-            "This launch may use {} graphics cards ({}), {} MiB of video memory in all.",
-            cards.len(),
-            cards.names(hw).join(" + "),
-            cards.total_mib(hw)
-        );
-        decided.note = Some(match decided.note {
-            Some(n) => format!("{said} {n}"),
-            None => said,
-        });
+/// The real `strata-poly.exe` `0.1.66` documents no device flag at all: its `--layer-split S` spreads "across the CUDA devices this
+/// process sees, in their order", and its default is "the first card alone". So:
+///
+/// * asked for every card ([`crate::hardware::Devices::Auto`], the default) and the help documents `--layer-split auto`: every card
+///   of the set runs, and the figure is their total — this is the build's own way of spreading, not a device list Plinth invents;
+/// * a subset chosen by hand: the engine cannot be limited to it (there is no device list), so the launch starts on one card and the
+///   note says which and why, never silently substituting the rest of the request;
+/// * no `--layer-split` in the help, or a build that could not be asked: the engine picks its own card (the first one it sees, in
+///   CUDA's order, which the probe cannot name), and the video memory is marked **unknown**;
+/// * a person's own extra arguments that name the spread: theirs win, and Plinth's `--layer-split auto` steps back.
+///
+/// Nothing is refused. `ask` is `false` for a preview, which runs no program.
+fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFacts, ask: bool) -> crate::gpuplan::GpuPlan {
+    use crate::gpuplan::{GpuPlan, Supported};
+    use crate::hardware::{Devices, GpuSet};
+    use crate::multigpu::{self, Help, Policy, Route, ValueForm};
+    let requested = options.tuning.devices.clone().unwrap_or(Devices::Auto);
+    let (cards, cpu_ignored) = hw.launch_gpus(&requested, build.build.backend.gpu_vendor(), options.force_cpu, true);
+    let exe = build.server_exe.clone();
+    let help = if ask { multigpu::read_help(&exe) } else { multigpu::known_help(&exe) };
+    let answered = help.as_ref();
+    let help_arg = if ask { Help::Asked(answered) } else { answered.map_or(Help::NotRun, |h| Help::Asked(Some(h))) };
+    let policy = multigpu::policy(Route::PolyStrata, help_arg);
+    let form = answered.and_then(|h| h.device);
+    let supported = Supported::of(&policy, form);
+    let best = hw.best_card(&cards, build.build.backend.gpu_vendor(), build.build.backend.gpu_vendor());
+    let one = best.map_or(GpuSet::default(), |c| GpuSet { indices: vec![c] });
+    let one_number = hw.vendor_indices(&one).first().copied().unwrap_or(0).to_string();
+    let user = multigpu::user_device_args(&options.extra_args);
+    if cards.is_empty() {
+        return GpuPlan::cpu(requested, supported).with_user_args(hw, &user);
     }
+    // every suitable card of the build (which is what `auto` asked for, and what a CPU choice becomes on a card-only engine): the
+    // only request a blind spread can honour
+    let every = matches!(requested, Devices::Auto) || cpu_ignored;
+    let mut plan = match &policy {
+        Policy::SpreadsAll { enable } if every && cards.is_multi() => GpuPlan::cards(requested.clone(), supported.clone(), cards.clone(), enable.iter().map(|s| (*s).to_string()).collect())
+            .with_note(format!(
+                "The model is spread over {} cards ({}), because this build's `--help` documents `{}` and that spreads across every CUDA device it sees.",
+                cards.len(),
+                cards.names(hw).join(" + "),
+                enable.join(" ")
+            )),
+        Policy::SpreadsAll { .. } if !every => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), vec![])
+            .with_note(format!(
+                "PolyStrata takes no device list: its `--layer-split` spreads across every CUDA device it sees, so it cannot be limited to the {} card{} you chose. This launch starts on {}{} (the best of them); nothing is refused. To spread over several cards there, add `--layer-split auto` to the extra arguments, which every CUDA device on this PC then joins.",
+                cards.len(),
+                if cards.len() == 1 { "" } else { "s" },
+                one.names(hw).join(" + "),
+                cards.without(best.unwrap_or(0)).names(hw).join(", ")
+            )),
+        Policy::DeviceList { flag, enable } => GpuPlan::cards(
+            requested.clone(),
+            supported.clone(),
+            cards.clone(),
+            crate::multigpu::DeviceArgs::list(
+                flag,
+                enable,
+                &hw.vendor_indices(&cards).iter().map(usize::to_string).collect::<Vec<_>>(),
+                form.unwrap_or(ValueForm::Comma),
+            )
+            .args,
+        ),
+        Policy::RepeatedDevice { flag } => GpuPlan::cards(
+            requested.clone(),
+            supported.clone(),
+            cards.clone(),
+            crate::multigpu::DeviceArgs::list(flag, &[], &hw.vendor_indices(&cards).iter().map(usize::to_string).collect::<Vec<_>>(), ValueForm::Repeated).args,
+        ),
+        Policy::OneDevice { flag } => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), crate::multigpu::DeviceArgs::one(flag, &one_number).args),
+        // the whole set was asked for and there is one card: nothing to spread, and one card's figure is the set's
+        Policy::SpreadsAll { .. } => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), vec![]),
+        Policy::TensorSplit => GpuPlan::cards(requested.clone(), supported.clone(), cards.clone(), vec!["--layer-split".to_string(), "auto".to_string()]),
+        Policy::Unclear { why } => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), vec![])
+            .with_note(format!("This build's `--help` names more than one card but not how they are given ({why}), so this launch starts on {} and the others stay idle; nothing is refused.", one.names(hw).join(" + "))),
+        Policy::ChoosesItself => GpuPlan::engine_chooses(
+            requested.clone(),
+            supported.clone(),
+            "this build documents no device flag: it runs on the first CUDA device it sees, in CUDA's own order, which the probe cannot name",
+            one.clone(),
+            vec![],
+        )
+        .with_note(format!(
+            "PolyStrata takes no device list, so it picks its own card (the first CUDA device it sees) unless `--layer-split auto` is added; the video memory is marked unknown rather than summed over the cards you asked for ({}). To use more than one card, add `--layer-split auto` to the extra arguments, or choose the whole set with `--devices auto`.",
+            cards.names(hw).join(" + ")
+        )),
+        Policy::Unknown if ask => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), vec![])
+            .with_note(format!("Plinth could not ask this build for its `--help`, so this launch starts on {} and the other cards stay idle; nothing is refused. Add `--layer-split auto` to the extra arguments if this build takes it.", one.names(hw).join(" + "))),
+        Policy::Unknown => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), vec![])
+            .with_note(format!("A real start reads the build's own `--help` and passes `--layer-split auto` when it documents it, which spreads over every card it sees; this preview runs nothing, so the line shows the one-card form ({}).", one.names(hw).join(" + "))),
+    };
+    plan = plan.explain_single(hw, &cards);
     if cpu_ignored {
-        let said = "PolyStrata runs on a graphics card only, so a CPU-only choice is not applied: this launch uses every card that suits this build.";
-        decided.note = Some(match decided.note {
-            Some(n) => format!("{n} {said}"),
-            None => said.to_string(),
-        });
+        plan = plan.with_note("PolyStrata runs on a graphics card only, so a CPU-only choice is not applied: this launch uses every card that suits this build.");
     }
-    (cards, decided)
+    plan.with_user_args(hw, &user)
 }
 
 /// The plan's sentence for a speculative-decoding choice; `None` for [`Drafting::Off`], which adds no step at all (the start of a
@@ -691,9 +750,9 @@ impl EngineAdapter for PolyStrataAdapter {
     /// A preview decides the same command line from the hardware alone, without running the engine's `--help` to read whether this
     /// build takes `--device`; `probes` says what a real start would ask.
     fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
-        let (cards, _device) = device_plan(prepared, hw, false);
+        let plan = device_plan(&prepared.build, &prepared.options, hw, false);
         let mut probes = Vec::new();
-        if !cards.is_empty() {
+        if !plan.effective.is_empty() {
             probes.push(format!(
                 "a real start runs `{} --help` (a fraction of a second) and passes `--device` only when that help documents it; this preview runs nothing and shows the command line without a card argument",
                 prepared.build.server_exe.display()
@@ -705,9 +764,13 @@ impl EngineAdapter for PolyStrataAdapter {
     fn launch_notes(&self, prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
         let mut notes = Vec::new();
         // no program is run here: a note is written on a preview too, so it uses what a start already read from the build's `--help`
-        notes.extend(device_plan(prepared, hw, false).1.note);
+        notes.extend(device_plan(&prepared.build, &prepared.options, hw, false).notes.iter().cloned());
         notes.extend(self.drafting_notes(prepared));
         notes
+    }
+
+    fn gpu_plan(&self, build: &InstalledBuild, _model: &ModelFiles, hw: &HardwareFacts, opts: &LaunchOptions) -> crate::gpuplan::GpuPlan {
+        device_plan(build, opts, hw, true)
     }
 }
 
@@ -716,8 +779,9 @@ impl PolyStrataAdapter {
     fn spec_of(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, ask_help: bool) -> LaunchSpec {
         let env = PyEnv::from_build(&prepared.build).expect("checked in plan");
         let t = control::EngineTuning::for_engine(EngineId::Polystrata, &prepared.options, hw);
-        let ctx = control::engine_context(preset.id, &prepared.options, &prepared.model, hw, &t, prepared.build.build.backend.gpu_vendor());
-        let (_cards, device) = device_plan(prepared, hw, ask_help);
+        // the cards first, so the context is sized from the effective set's free video memory (never the request's sum)
+        let device = device_plan(&prepared.build, &prepared.options, hw, ask_help);
+        let ctx = control::engine_context_on(preset.id, &prepared.options, &prepared.model, hw, &t, prepared.build.build.backend.gpu_vendor(), Some(&device));
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
         // speculative decoding (issue #135): PolyStrata's control server turns `off` into `--no-draft` and leaves `auto` / `mtp` to the
         // engine. The draft vocabulary and the 4-bit draft head are this start's own arguments, only for `mtp` and only when the control
@@ -778,6 +842,71 @@ impl PolyStrataAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_build(dir: &Path) -> InstalledBuild {
+        let exe = dir.join("strata-poly.exe");
+        std::fs::write(&exe, b"poly").unwrap();
+        InstalledBuild {
+            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66".into(), backend: Backend::Cuda13 },
+            root: dir.to_path_buf(),
+            bin_dir: dir.to_path_buf(),
+            server_exe: exe,
+            mode: InstallMode::Hardlinked,
+            commit: None,
+            components: Default::default(),
+        }
+    }
+
+    fn poly_pc() -> HardwareFacts {
+        use crate::hardware::{GpuFacts, GpuVendor};
+        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None };
+        HardwareFacts { gpus: vec![card("RTX 4060", 8192, 7000, (8, 9)), card("RTX 5080", 16303, 15000, (12, 0))], ram_total_bytes: 64 << 30, ram_free_bytes: Some(48 << 30) }
+    }
+
+    /// The real PolyStrata 0.1.66 help documents no device flag: `--layer-split auto` spreads over every CUDA device the process
+    /// sees. So the whole suitable set is used only when that is what was asked for; a chosen subset cannot be honoured, and a build
+    /// that documents no split either leaves the cards unknown — never the request's sum.
+    #[test]
+    fn the_layer_split_spreads_every_card_only_when_every_card_was_asked_for_and_never_a_chosen_subset() {
+        use crate::hardware::Devices;
+        let t = tempfile::tempdir().unwrap();
+        let b = sample_build(t.path());
+        let hw = poly_pc();
+        crate::multigpu::remember_help(
+            &b.server_exe,
+            crate::multigpu::parse_help("  --layer-split S        the model's layers across the CUDA devices this process sees, in their
+                         order: S is auto (by each card's free VRAM) or the first layer of each
+                         later card, as 20 or 20,30 (default: the first card alone)
+"),
+        );
+        // the default: every suitable card, spread by the engine's own documented flag
+        let plan = device_plan(&b, &LaunchOptions::default(), &hw, false);
+        assert_eq!(plan.args, ["--layer-split", "auto"], "{plan:?}");
+        assert_eq!(plan.effective.indices, [0, 1]);
+        assert_eq!(plan.memory(&hw), crate::gpuplan::GpuMemory::Known { total_mib: 8192 + 16303, free_mib: Some(7000 + 15000) });
+        // a chosen card: the engine cannot be limited to it, so it starts on that one card and says so
+        let opts = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cards(vec![0])), ..Default::default() }, ..Default::default() };
+        let plan = device_plan(&b, &opts, &hw, false);
+        assert!(plan.args.is_empty(), "no blind spread for a chosen card: {plan:?}");
+        assert_eq!(plan.effective.indices, [0]);
+        assert_eq!(plan.memory(&hw).free_bytes(), Some(7000 << 20));
+        assert!(plan.notes.iter().any(|n| n.contains("takes no device list")), "{:?}", plan.notes);
+        // a preview that has no answer yet shows the one-card form and says a real start would ask (nothing is decided)
+        let t2 = tempfile::tempdir().unwrap();
+        let preview = sample_build(t2.path());
+        let plan = device_plan(&preview, &LaunchOptions::default(), &hw, false);
+        assert_eq!(plan.effective.indices, [1], "the best card: {plan:?}");
+        assert!(plan.notes.iter().any(|n| n.contains("A real start reads the build's own `--help`")), "{:?}", plan.notes);
+        // a build that answered `--help` and documents no split either: it picks its own card, so the figure is unknown
+        let t3 = tempfile::tempdir().unwrap();
+        let no_split = sample_build(t3.path());
+        crate::multigpu::remember_help(&no_split.server_exe, crate::multigpu::parse_help("  --max-context N   tokens the attention caches hold (default: 8192)
+"));
+        let plan = device_plan(&no_split, &LaunchOptions::default(), &hw, false);
+        assert!(plan.unknown.is_some() && plan.effective.is_empty(), "{plan:?}");
+        assert!(matches!(plan.memory(&hw), crate::gpuplan::GpuMemory::Unknown { .. }));
+        assert_eq!(plan.estimate_set(&hw).indices.len(), 1, "the estimate may use one card, marked unknown");
+    }
 
     #[test]
     fn engine_arguments_are_the_verified_ones_when_nothing_is_tuned() {

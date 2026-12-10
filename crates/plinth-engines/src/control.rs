@@ -484,6 +484,13 @@ pub fn kv_word_bytes(word: &str) -> f64 {
 /// default): a context is `--max-ctx` for the whole engine, so with two cards the engine has both, whether it spreads layers over
 /// them or starts on one.
 pub fn engine_context(preset: PresetId, opts: &LaunchOptions, model: &ModelFiles, hw: &HardwareFacts, tuning: &EngineTuning, vendor: Option<GpuVendor>) -> u32 {
+    engine_context_on(preset, opts, model, hw, tuning, vendor, None)
+}
+
+/// [`engine_context`] with the launch's graphics-card plan: the free video memory the conversation memory is sized from is the
+/// **effective** set's figure (see [`crate::gpuplan`]), and `None` when the engine picks its own cards — the verified floor then
+/// stays instead of a sum being spent as if that card held it. `vendor` is only read when no plan is given.
+pub fn engine_context_on(preset: PresetId, opts: &LaunchOptions, model: &ModelFiles, hw: &HardwareFacts, tuning: &EngineTuning, vendor: Option<GpuVendor>, plan: Option<&crate::gpuplan::GpuPlan>) -> u32 {
     if let Some(c) = opts.context {
         return c;
     }
@@ -496,9 +503,13 @@ pub fn engine_context(preset: PresetId, opts: &LaunchOptions, model: &ModelFiles
     if per_token <= 0.0 {
         return floor;
     }
-    // Without a reading of the free video memory there is nothing to size the cache from: the verified value stays.
-    let cards = hw.select_gpus(opts.tuning.devices.as_ref().unwrap_or(&crate::hardware::Devices::Auto), vendor);
-    let Some(free) = cards.free_mib(hw) else { return floor };
+    // Without a reading of the free video memory there is nothing to size the cache from: the verified value stays. The reading is
+    // the effective set's ([`crate::gpuplan::GpuMemory`]): unknown when the engine picks its own cards, and never a partial sum.
+    let free = match plan {
+        Some(p) => p.memory(hw).free_bytes().map(|b| b / MIB),
+        None => hw.select_gpus(opts.tuning.devices.as_ref().unwrap_or(&crate::hardware::Devices::Auto), vendor).free_mib(hw),
+    };
+    let Some(free) = free else { return floor };
     let weights_mib = model.total_bytes.div_ceil(MIB);
     let spare = free.saturating_sub(weights_mib).saturating_sub(u64::from(tuning.vram_reserve_mib));
     let mut ctx = (u64::from(floor) + (spare as f64 * MIB as f64 / per_token) as u64).min(u64::from(train));
@@ -778,6 +789,27 @@ mod tests {
 
     fn tuning() -> EngineTuning {
         EngineTuning { kv: "int8", kv_bytes: kv_word_bytes("int8"), threads: 8, vram_reserve_mib: DEFAULT_VRAM_RESERVE_MIB, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 }
+    }
+
+    /// The context is `--max-ctx` for the whole engine, so it is sized from the video memory the launch will really have: one card
+    /// of a two-card request is that card's, and an engine that picks its own cards has no figure (the verified floor stays).
+    #[test]
+    fn the_engine_context_is_sized_from_the_effective_cards_never_from_the_request() {
+        use crate::gpuplan::{GpuPlan, GpuMemory, Supported};
+        let o = LaunchOptions::default();
+        let model = small_model(Some(262_144));
+        // plenty of free RAM, so the video memory is what decides the context
+        let mut pair = card(Some(14_000), 200);
+        pair.gpus.push(crate::hardware::GpuFacts { name: "Second GPU".into(), ..pair.gpus[0].clone() });
+        let one = GpuPlan::one_of(crate::hardware::Devices::Auto, Supported::OneDevice { flag: "--device" }, 0, vec![]);
+        let ctx_one = engine_context_on(PresetId::Balanced, &o, &model, &pair, &tuning(), Some(GpuVendor::Nvidia), Some(&one));
+        // the same request with no plan (the requested set stands in) sees both cards' memory: a longer context
+        let ctx_pair = engine_context(PresetId::Balanced, &o, &model, &pair, &tuning(), Some(GpuVendor::Nvidia));
+        assert!(ctx_one < ctx_pair, "one card's memory cannot hold the pair's context: {ctx_one} vs {ctx_pair}");
+        // the unknown figure of an engine that picks its own cards is the verified floor, not a sum
+        let unknown = GpuPlan::engine_chooses(crate::hardware::Devices::Auto, Supported::ChoosesItself, "no device flag", pair.select_gpus(&crate::hardware::Devices::Auto, Some(GpuVendor::Nvidia)), vec![]);
+        assert_eq!(unknown.memory(&pair), GpuMemory::Unknown { why: "no device flag".into() });
+        assert_eq!(engine_context_on(PresetId::Balanced, &o, &model, &pair, &tuning(), Some(GpuVendor::Nvidia), Some(&unknown)), VERIFIED_CONTEXT);
     }
 
     #[test]

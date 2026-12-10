@@ -24,8 +24,14 @@ const deviceMode = (v) => (Array.isArray(v) ? 'chosen' : v === 'cpu' ? 'cpu' : '
 // display adapter is not one an engine can run on, so the backend leaves it out of that list and it has no number here.
 const cardsOf = () => (S.hw?.gpus || []).map((g, i) => ({ ...g, n: Number.isInteger(g.engine_index) ? g.engine_index : i })).filter((g) => Number.isInteger(g.engine_index)).sort((a, b) => a.n - b.n);
 const chosenOf = (v) => (Array.isArray(v) ? v : []);
-// The total video memory the estimate compares against: the chosen cards when a set is chosen, else every card there is.
-const vramTotalGb = (v) => {
+// The video memory this start really has: the engine's own answer (its effective card set, `report.gpus`), never a sum of cards
+// that may stay idle. `null` when the engine picks its own cards and Plinth cannot tell — the page then says so instead of drawing
+// a meter against a figure nobody confirmed. Before the first answer arrives, the chosen cards' total stands in, so the meter is
+// drawn while the check runs and is corrected by the answer.
+const vramTotalGb = (v, rep) => {
+  const g = rep?.gpus;
+  if (g && g.memory_known && g.total_mib != null) return Math.max(0.1, g.total_mib / 1024);
+  if (g && !g.memory_known) return null;
   const all = cardsOf(), picks = chosenOf(v).length ? all.filter((g) => chosenOf(v).includes(g.n)) : all;
   const t = (picks.length ? picks : all).reduce((a, g) => a + (Number(g.vram_gb) || 0), 0);
   return t || 16;
@@ -59,8 +65,8 @@ async function ensure() {
   return true;
 }
 
-function estimate(c, f) {
-  const v = T.vals, p = T.probe, total = vramTotalGb(v);
+function estimate(c, f, rep) {
+  const v = T.vals, p = T.probe, total = vramTotalGb(v, rep);
   const frac = c.moe && v.cpu_moe ? 0.18 : Math.min(1, v.ngl / (p?.layers || 48));
   const kv = p ? 2 * p.layers * v.ctx * p.kv_heads * p.head_dim * (KV_BYTES[v.kv] ?? 2) / 1e9 : 1;
   const w = f.size_gb * (f.verdict.verified && f.quant === 'q4-lite' ? 0.8 : frac);
@@ -237,12 +243,22 @@ export async function render() {
   const maxCtx = ctxCeiling();
   const ctx = ctxClamp(v.ctx, maxCtx);
   if (ctx != null) v.ctx = ctx;
-  const e = estimate(c, f), lock = locked(), d = lock ? 'disabled' : '';
+  const lock = locked(), d = lock ? 'disabled' : '';
   // What a projector (vision), a draft model and MTP blocks add, from the engine's own resource check.
   // The verdict card asks with exactly what will start: the context and the engine tuning of these controls (an empty value is
-  // Plinth's default and adds nothing), so a q8_0 cache is not estimated as f16.
+  // Plinth's default and adds nothing), so a q8_0 cache is not estimated as f16. Its `gpus` answer is the engine's own: which
+  // cards it will really use and whether their video memory is known, which is what the estimate below is measured against.
   const rep = fitNow(curId(), { engine: cur.engine, context: v.ctx, tuning: tuningOf(v) }), exr = extraRows(rep), fv = fitText(rep), exGb = exr.reduce((a, r) => a + Number(r[2]), 0);
+  const e = estimate(c, f, rep);
   e.used += exGb;
+  const gpu = rep?.gpus;
+  const gpuNote = !gpu
+    ? ''
+    : !gpu.memory_known
+      ? `<p class="t-meta" id="est-gpus">${ico('warning', true)}${th('tuning.video_memory_unknown', { why: gpu.unknown || '' })}</p>`
+      : gpu.single && gpu.requested_cards > 1
+        ? `<p class="t-meta" id="est-gpus">${ico('info', true)}${th('tuning.estimate_for_one_card', { name: gpu.effective_names.join(' + '), requested: gpu.requested_cards })}</p>`
+        : '';
   const has = (k) => !!(TUNING_OF[cur.engine] || {})[k];
   const off = (k) => (has(k) ? '' : ' disabled');
   const whyOr = (k, why) => (has(k) ? why : th('tuning.engine_works_this_out_itself', { engine: ENGINE_NAME[cur.engine] || cur.engine }));
@@ -258,7 +274,7 @@ export async function render() {
     opt('conversation_cache_mib', t('tuning.conversation_cache')),
     opt('parallel', t('tuning.requests_at_once')),
   ].filter(Boolean);
-  const over = e.used > e.total;
+  const over = e.total != null && e.used > e.total;
   el().innerHTML = `
   <div class="page-head">
     <div><p class="t-eyebrow">${esc(c.name)} · ${esc(f.quant)} · ${esc(ENGINE_NAME[cur.engine] || cur.engine)}</p><h1 class="t-display" id="h-tuning" tabindex="-1">${t('common.studio')}</h1></div>
@@ -287,10 +303,11 @@ export async function render() {
     </section>
     <div class="stack">
       <section class="card" aria-labelledby="h-est">
-        <header><h2 class="t-card" id="h-est">${t('tuning.vram_estimate')}</h2><span class="badge ${over ? 'sand' : 'sage'}">${over ? t('tuning.exceeds_vram') : t('tuning.fits')}</span></header>
-        <div class="meter" role="img" aria-label="${ta('tuning.vram_estimate')}">${[['c1', e.w], ['c2', e.kv], ['c3', e.other], ...exr.map((r) => ['c4', Number(r[2])])].map(([k, x]) => `<i class="${k}" data-w="${x}"></i>`).join('')}<i class="c0" data-w="${Math.max(0, e.total - e.used)}"></i></div>
+        <header><h2 class="t-card" id="h-est">${t('tuning.vram_estimate')}</h2>${e.total == null ? `<span class="badge mist">${t('tuning.no_video_memory_figure')}</span>` : `<span class="badge ${over ? 'sand' : 'sage'}">${over ? t('tuning.exceeds_vram') : t('tuning.fits')}</span>`}</header>
+        ${gpuNote}
+        <div class="meter" role="img" aria-label="${ta('tuning.vram_estimate')}">${[['c1', e.w], ['c2', e.kv], ['c3', e.other], ...exr.map((r) => ['c4', Number(r[2])])].map(([k, x]) => `<i class="${k}" data-w="${x}"></i>`).join('')}<i class="c0" data-w="${Math.max(0, (e.total ?? e.used) - e.used)}"></i></div>
         <ul class="legend">${[['c1', t('common.model_weights'), e.w], ['c2', t('common.chat_cache'), e.kv], ['c3', t('tuning.other'), e.other], ...exr.map((r) => ['c4', r[1], Number(r[2])])].map(([k, l, x]) => `<li><i class="${k}"></i>${esc(l)}<b>${gb(x, 2)} GB</b></li>`).join('')}</ul>
-        <p class="t-meta">${t('tuning.about_gb_in_total_estimate', { used: gb(e.used, 2), total: e.total })}${over ? t('tuning.the_part_that_doesnt_fit') : ''}</p>
+        <p class="t-meta">${e.total == null ? t('tuning.estimate_without_a_video_memory_figure', { used: gb(e.used, 2) }) : t('tuning.about_gb_in_total_estimate', { used: gb(e.used, 2), total: e.total })}${over ? t('tuning.the_part_that_doesnt_fit') : ''}</p>
         ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.fits ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
       </section>
       <section class="card" aria-labelledby="h-cmd">

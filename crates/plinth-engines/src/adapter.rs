@@ -133,10 +133,25 @@ pub trait EngineAdapter: Send + Sync {
         SideInputs::for_engine(self.id())
     }
 
-    /// How a launch with `opts` on `build` is tied to the cards whose free video memory the resource check read (see
-    /// [`crate::devices`]). The launch must use the devices this names. Default: nothing to bind.
-    fn gpu_binding(&self, _build: &InstalledBuild, _hw: &HardwareFacts, _opts: &LaunchOptions) -> crate::devices::GpuBinding {
-        crate::devices::GpuBinding::Unneeded
+    /// Which graphics cards this launch asks for, what the build's own help supports, and which of them will really run — with
+    /// the device arguments that make the engine run on them (see [`crate::gpuplan`]). Every memory figure, the context and the
+    /// fit check are computed from the **effective** set and nothing else.
+    ///
+    /// An adapter that can read its engine answers here; the default is an honest unknown: the launch is assumed to use the
+    /// cards that were asked for, but Plinth cannot confirm it, so the figures are not presented as fact. A preview must not run a
+    /// program — callers that may not start the engine ask with what a real start already read (see
+    /// [`crate::multigpu::known_help`]).
+    fn gpu_plan(&self, _build: &InstalledBuild, _model: &ModelFiles, hw: &HardwareFacts, opts: &LaunchOptions) -> crate::gpuplan::GpuPlan {
+        let requested = opts.tuning.devices.clone().unwrap_or(crate::hardware::Devices::Auto);
+        let set = hw.select_gpus(&requested, None);
+        let assumed = hw.best_card(&set, Some(crate::hardware::GpuVendor::Nvidia), None).map_or(crate::hardware::GpuSet::default(), |c| crate::hardware::GpuSet { indices: vec![c] });
+        crate::gpuplan::GpuPlan::engine_chooses(
+            requested,
+            crate::gpuplan::Supported::Unknown,
+            "this engine's adapter does not say which cards it uses",
+            assumed,
+            Vec::new(),
+        )
     }
 
     /// Checks that the model can run and says what preparation will do. Changes nothing.
