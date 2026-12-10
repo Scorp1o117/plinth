@@ -29,6 +29,6 @@ test('a running install tick patches the bar and the message in place, never a r
 
 test('while an install is running the page paints without FLIP, so no row travels (issue #88)', () => {
   assert.match(workspace, /const paint = \(\) => \{/, 'the page markup is one paint function');
-  assert.match(workspace, /if \(S\.engineTask\?\.state === 'running'\) paint\(\);/, 'a running install paints directly');
+  assert.match(workspace, /if \(S\.engineTask\?\.state === 'running' \|\| S\.foundUse\?\.state === 'running'\) paint\(\);/, 'a running install or start-up test paints directly, with no FLIP');
   assert.match(workspace, /else flip\(el\(\), '\.engine-list \.row', 'data-eng', paint\);/, 'the reorder swoop stays for when nothing installs');
 });

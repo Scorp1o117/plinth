@@ -12,6 +12,7 @@ export const S = {
   update: { state: 'idle' },   // the app's own update (settings screen, top bar chip)
   gh: null,                    // GitHub device sign-in: { state, user_code, verification_uri, ... }
   engineTask: null,            // an engine install started from the engine list: { engine, task_id, state, pct, message, error }
+  foundUse: null,              // a found build's start-up test: { root, engine, state, stage, started, steps, result, error }
   legacy: null,                // the earlier-Plinth notice
   mon: { available: null, sample: null, model: null, series: { ts: [], vram: [], ram: [], util: [], temp: [], power: [] }, recent: [], paused: false },
   engUpd: null,                // engine update check: { checked_ms, engines: [...] }, null until asked
@@ -233,6 +234,13 @@ export async function wire() {
   });
   await listen('update://state', (p) => { S.update = { ...S.update, ...p }; if (p.state !== 'downloading') delete S.update.pct; api.updateStatus().then((s) => { S.update = s; notify('update'); }).catch(() => {}); notify('update'); });
   await listen('update://progress', (p) => { S.update = { ...S.update, state: 'downloading', pct: p.pct, bytes_done: p.bytes_done, bytes_total: p.bytes_total }; notify('update'); });
+  await listen('found://state', (p) => {
+    const f = S.foundUse;
+    if (!f || f.state !== 'running' || f.root !== p.root) return;
+    if (p.stage) f.stage = p.stage;
+    if (p.step) f.steps = [...(f.steps || []), p.step];
+    notify('found');
+  });
   await listen('engupd://state', (p) => {
     const r = S.engUpdRun;
     if (p.state === 'running') { r.busy = true; r.progress = p; notify('engupd'); return; }

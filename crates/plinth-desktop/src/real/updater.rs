@@ -430,6 +430,23 @@ mod tests {
     }
 
     #[test]
+    fn the_first_start_after_a_successful_automatic_update_does_not_warn_about_a_failed_attempt() {
+        // The record an automatic download leaves, marked as attempted when the installer starts. The next start is the new
+        // build itself, so its version is the package's and the line must say the update was applied, never that it failed.
+        let mut meta = pending_record("0.2.0", "0.1.0", None, json!({ "version": "0.2.0" }));
+        meta["attempted"] = json!(true);
+        let d = attempted_dir();
+        let outcome = finish_attempted(d.path(), &meta, "0.2.0");
+        assert_eq!(outcome, AttemptedInstall::Updated { from: "0.1.0".into(), to: "0.2.0".into() });
+        let (level, line) = outcome.line();
+        assert_eq!(level, "info");
+        assert_ne!(line, FAILED_ATTEMPT_LOG, "a successful update must not read as a dropped failed attempt");
+        assert_eq!(line, "Updated from 0.1.0 to 0.2.0");
+        assert!(!d.path().join("pending.json").exists());
+        assert!(!d.path().join("pending.bin").exists());
+    }
+
+    #[test]
     fn a_failed_install_keeps_the_warning_and_clears_the_marker() {
         // The version did not change: the installer did not replace this build, so the old warning is still right.
         let d = attempted_dir();
