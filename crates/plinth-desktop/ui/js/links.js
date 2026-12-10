@@ -1,10 +1,14 @@
-// The download links of a prepare plan (issue #80, first stage): the Hugging Face address of each file the
-// plan lists, model file first, companions (projector, PLE table, tokenizer) after it, one URL per line.
-// Pure functions only: no DOM, no network, no probing, and nothing is invented — a plan that carries no
-// repository or no revision yields no link, so the prepare page simply shows no copy button for it.
+// The download links of a prepare plan (issue #80): the address of each file the plan lists on the
+// source the person chose (Hugging Face by default, ModelScope when the source order says so), model
+// file first, companions (projector, PLE table, tokenizer) after it, one URL per line. Pure functions
+// only: no DOM, no network, no probing, and nothing is invented — a plan that carries no repository
+// or no revision yields no link, so the prepare page simply shows no copy button for it. A native
+// pack plan carries no ModelScope source (native packs stay Hugging Face downloads), so it only ever
+// yields Hugging Face links.
 // tools/test-download-links.mjs imports this module as a data URL and checks the text.
 
 const BASE = 'https://huggingface.co';
+const MS_BASE = 'https://modelscope.cn';
 
 /** One path segment as the downloader's own URL builder encodes it (`%20`, `%2F` for a ref like `refs/pr/1`). */
 const seg = (s) => encodeURIComponent(String(s).trim());
@@ -25,6 +29,43 @@ export function resolveUrl(repo, revision, file) {
   const repoPath = r.split('/').filter(Boolean).map(seg).join('/');
   if (!repoPath) return null;
   return `${BASE}/${repoPath}/resolve/${seg(rev)}/${pathOf(f)}`;
+}
+
+/**
+ * The ModelScope download address of `file` — `https://modelscope.cn/models/{repo}/resolve/{revision}/{file}`
+ * (issue #80, second stage; the same shape the downloader requests). The revision stays as written:
+ * ModelScope answers `main` on this address even though its files listing wants `master`.
+ */
+export function modelscopeResolveUrl(repo, revision, file) {
+  const r = typeof repo === 'string' ? repo.trim() : '';
+  const rev = typeof revision === 'string' ? revision.trim() : '';
+  const f = typeof file === 'string' ? file.trim() : '';
+  if (!r || !rev || !f || r.startsWith('local/')) return null;
+  const repoPath = r.split('/').filter(Boolean).map(seg).join('/');
+  if (!repoPath) return null;
+  return `${MS_BASE}/models/${repoPath}/resolve/${seg(rev)}/${pathOf(f)}`;
+}
+
+/**
+ * The source a plan's copy-links use: ModelScope only when the plan's source order puts it first (or
+ * alone) *and* the plan offers a ModelScope base. A native pack plan (empty `source_plan`) or a
+ * Hugging Face order yields Hugging Face links — the copy uses the chosen source, never a guess.
+ */
+export function planSource(plan) {
+  const order = typeof plan?.source_order === 'string' ? plan.source_order.trim() : '';
+  const first = Array.isArray(plan?.source_plan) ? plan.source_plan.find((s) => s && typeof s.endpoint === 'string' && s.endpoint.trim()) : null;
+  const msFirst = first?.kind === 'modelscope' || order === 'modelscope_first' || order === 'modelscope_only';
+  if (!msFirst) return 'huggingface';
+  // A plan that offers no ModelScope base never yields a ModelScope link.
+  const offers = Array.isArray(plan?.source_plan) && plan.source_plan.some((s) => s?.kind === 'modelscope');
+  return offers ? 'modelscope' : 'huggingface';
+}
+
+/** The first source entry of a plan (for the "current source" line): `{kind, endpoint}` or null. */
+export function planFirstSource(plan) {
+  const list = Array.isArray(plan?.source_plan) ? plan.source_plan : [];
+  const first = list.find((s) => s && typeof s.endpoint === 'string' && s.endpoint.trim());
+  return first ? { kind: first.kind === 'modelscope' ? 'modelscope' : 'huggingface', endpoint: first.endpoint.trim() } : null;
 }
 
 /** The shard a split model's file is part of (`big-00001-of-00002.gguf` → base + part), or null. */
@@ -57,8 +98,21 @@ export function planFiles(plan) {
   return files;
 }
 
-/** The URLs of a plan's files, model file first; a file with no real address is left out. */
+/**
+ * The URLs of a plan's files, model file first, on the source the plan chose; a file with no real
+ * address is left out.
+ */
 export function downloadLinks(plan) {
+  const build = planSource(plan) === 'modelscope' ? modelscopeResolveUrl : resolveUrl;
+  const urls = planFiles(plan).map((f) => build(plan?.repo, plan?.revision, f)).filter(Boolean);
+  return [...new Set(urls)];
+}
+
+/**
+ * The URLs of a plan's files on Hugging Face, model file first — what a ModelScope-first plan still
+ * falls back to, so the prepare page can offer them honestly beside the ModelScope links.
+ */
+export function huggingFaceLinks(plan) {
   const urls = planFiles(plan).map((f) => resolveUrl(plan?.repo, plan?.revision, f)).filter(Boolean);
   return [...new Set(urls)];
 }

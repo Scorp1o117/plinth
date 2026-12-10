@@ -36,7 +36,7 @@ Plinth 是一个桌面应用加命令行，同时支持 Windows 10/11 x64 与 Li
 <td width="50%" valign="top"><strong>自动推荐，但不强加</strong><br>自动挑选只是建议：模型、量化文件、可用引擎都能自己选，上下文长度、显卡层数与 KV 缓存可手动调，并给同一个模型存多套命名配置</td>
 </tr>
 <tr>
-<td width="50%" valign="top"><strong>下载全程校验，可续传</strong><br>边下载边算 SHA-256，损坏的文件自动隔离而不是装进库里；已有的本地模型文件夹按内容寻址硬链接导入，同一份权重只占一次磁盘</td>
+<td width="50%" valign="top"><strong>下载全程校验，可续传</strong><br>边下载边算 SHA-256，损坏的文件自动隔离而不是装进库里；已有的本地模型文件夹按内容寻址硬链接导入，同一份权重只占一次磁盘。默认来源仍是 Hugging Face；设置里可以选择 ModelScope，退回顺序写明（#80 第二阶段；校验仍按 Hugging Face 的指纹）</td>
 <td width="50%" valign="top"><strong>换模型不改端口</strong><br>固定在本机 <code>/v1</code> 上提供 OpenAI 与 Anthropic Messages 接口：Cherry Studio、Chatbox、VS Code、Open WebUI 和 Claude Code 填同一个地址</td>
 </tr>
 <tr>
@@ -174,6 +174,7 @@ $plinth = Join-Path (Get-ItemProperty 'HKCU:\Software\SC117\Plinth').'(default)'
 & $plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json    # 只看文件头判断能不能跑，退出 0
 & $plinth models fit <模型> --json                          # 退出 0 放得下，2 放不下
 & $plinth download <仓库> <文件> --dry-run --json            # 问一次会写多少，什么都不写
+& $plinth download <仓库> <文件> --modelscope-endpoint https://modelscope.cn  # 按设置的来源顺序下载
 & $plinth run <模型.gguf> --json                            # ready 那一行带 api_base 和 model
 ```
 

@@ -15,7 +15,7 @@ a fixed version is out or we agree on a date.
 
 Examples: the local gateway answering requests it should refuse (other origins, other machines while Remote access is off),
 a way to make the app run or write something outside its folders, a flaw in how updates or engine downloads are verified, a
-secret (Hugging Face token, gateway key) that leaks into logs, diagnostics bundles or issue reports.
+secret (Hugging Face token, ModelScope token, gateway key) that leaks into logs, diagnostics bundles or issue reports.
 
 Out of scope: problems that need the attacker to already control your Windows account, the engines Plinth downloads (report
 those upstream: llama.cpp, Basalt, Strata, PolyStrata), and the missing Windows code signature of the 0.1.0 installer (known).
@@ -38,6 +38,15 @@ only your Windows user can read. Stopping the program, unloading or loading a mo
 running the speed test all need a proof that the caller knows it, also from this PC. The token itself **never goes over the
 wire**, not even to 127.0.0.1, and is never printed, never written to a log, a diagnostics bundle or `settings.json`. The
 remote access key and the management key are for **other devices**; the token does not replace them.
+
+The **Hugging Face token** and the **ModelScope token** (issue #80) are stored the same way — Windows Credential Manager on
+Windows, the user-only file store on Unix — and never in `settings.json`, logs or diagnostics bundles (a diagnostics bundle
+shows only `<redacted>`). Each goes only to its own registry's origin (`https://huggingface.co`, resp.
+`https://modelscope.cn`, or a configured base of that registry), decided per request URL and per redirect hop: a download
+that falls back from one source to the other never offers the wrong registry's credentials, a mirror never sees either
+token, and a redirect from a token origin down to plain HTTP is refused. Choosing ModelScope as a download source sends
+the ModelScope token (when one is saved) to modelscope.cn for the file listing and the resolve request; the signed CDN
+address it redirects to carries no credentials. The Hugging Face token is never sent to ModelScope.
 
 How the proof works, and why: a long-lived secret sent as a header goes to whoever listens on the port. While Plinth is not
 running, another Windows user can bind `127.0.0.1:17870` and wait for `plinth stop`. So both sides prove it, in a challenge

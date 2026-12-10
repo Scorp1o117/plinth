@@ -68,6 +68,13 @@ pub async fn get(app: &Arc<App>) -> Value {
     out.insert("library_root_chosen".into(), json!(explicit));
     out.insert("library_roots".into(), json!(s.library_roots.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>()));
     out.insert("endpoints".into(), json!(s.endpoints));
+    // The download source order and the ModelScope bases (issue #80): the plan the downloader will
+    // walk, named base by base, so the settings screen and the prepare page show the same order the
+    // download will try. `modelscope_token_set` is a flag only — the value never leaves the store.
+    out.insert("modelscope_endpoints".into(), json!(s.modelscope_endpoints));
+    out.insert("source_order".into(), json!(s.source_order.as_str()));
+    out.insert("source_plan".into(), json!(s.source_plan().iter().map(|e| json!({ "kind": e.kind.as_str(), "endpoint": e.endpoint })).collect::<Vec<_>>()));
+    out.insert("modelscope_token_set".into(), json!(s.modelscope_token.is_some()));
     out.insert("chat".into(), json!(s.chat));
     out.insert("downloads".into(), json!(s.downloads));
     out.insert("proxy".into(), json!(s.proxy.clone().unwrap_or_default()));
@@ -135,6 +142,29 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                 };
                 net_changed = true;
             }
+            // ModelScope bases (issue #80): same shapes as `endpoints`. An empty list is "no base
+            // configured" — `validate`/`source_plan` stand the official base in when the chosen order
+            // names ModelScope, so clearing the field does not silently change the order's meaning.
+            "modelscope_endpoints" => {
+                s.modelscope_endpoints = match &v {
+                    Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(|t| t.trim().to_string())).filter(|t| !t.is_empty()).collect(),
+                    Value::String(t) => t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+                    _ => return Err(err(Code::SettingsBadSources, &[])),
+                };
+                net_changed = true;
+            }
+            // Which sources a download may use, in which order (issue #80). Anything unrecognised is
+            // refused here rather than stored: a typo must not quietly become "Hugging Face only" when
+            // the person asked for ModelScope first.
+            "source_order" => {
+                let word = v.as_str().unwrap_or("").trim();
+                let order = plinth_runtime::download::source::SourceOrder::parse(word);
+                if order.as_str() != word {
+                    return Err(err(Code::SettingsBadFormat, &[]));
+                }
+                s.source_order = order;
+                net_changed = true;
+            }
             "proxy" => {
                 s.proxy = v.as_str().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
                 net_changed = true;
@@ -154,6 +184,10 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             }
             "token" | "hf_token" => {
                 s.hf_token = v.as_str().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+                net_changed = true;
+            }
+            "modelscope_token" => {
+                s.modelscope_token = v.as_str().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
                 net_changed = true;
             }
             "gateway_port" => {
@@ -206,7 +240,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             }
             "version" | "speed_limit_supported" | "max_new_bytes" => {}
             // Read-only or derived: ignore silently so the UI can send back what it got.
-            "token_set" | "library_root_chosen" | "library_roots" | "telemetry" | "data_dir" => {}
+            "token_set" | "modelscope_token_set" | "source_plan" | "library_root_chosen" | "library_roots" | "telemetry" | "data_dir" => {}
             _ => {
                 ui_patch.insert(k, v);
             }

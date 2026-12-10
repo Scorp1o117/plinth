@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::download::source::{SourceKind, SourceOrder, DEFAULT_MODELSCOPE_ENDPOINTS};
 use crate::error::{Error, IoContext, Result};
-use crate::secrets::{CredentialStore, SecretStore, HF_TOKEN, REMOTE_ACCESS_KEY, REMOTE_MANAGEMENT_KEY, REMOTE_REVOKE};
+use crate::secrets::{CredentialStore, SecretStore, HF_TOKEN, MODELSCOPE_TOKEN, REMOTE_ACCESS_KEY, REMOTE_MANAGEMENT_KEY, REMOTE_REVOKE};
 
 pub const SETTINGS_SCHEMA: u32 = 1;
 /// What the record of a confirmed "remote access is on" says (see [`SettingsStore::remote_confirmed`]).
@@ -293,6 +294,20 @@ pub struct Settings {
     /// there and never written to `settings.json`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hf_token: Option<String>,
+    /// ModelScope bases in the order they are tried (issue #80). Empty in every settings file written
+    /// before ModelScope existed — and, with the default `source_order`, never consulted: the base is
+    /// then filled in only when an order that names ModelScope is in force and no base was configured
+    /// (see `Settings::validate`).
+    pub modelscope_endpoints: Vec<String>,
+    /// Which sources a model download may come from, and in which order (issue #80). The default keeps
+    /// every download on Hugging Face exactly as before; `ModelScopeFirst`/`ModelScopeOnly` are the
+    /// person's explicit choice, shown in the UI as the order they will be tried.
+    pub source_order: SourceOrder,
+    /// Optional ModelScope token (issue #80). Public files need none; when one is saved it goes only to
+    /// ModelScope origins — never to Hugging Face, a mirror or a CDN redirect target. Kept like
+    /// `hf_token`: hidden by `Debug`, in the secret store when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modelscope_token: Option<String>,
     pub gateway_port: u16,
     /// Opt-in access from other devices (release plan item 9). Off by default.
     pub remote: RemoteSettings,
@@ -330,6 +345,9 @@ impl Default for Settings {
             github_mirrors: DEFAULT_GITHUB_MIRRORS.iter().map(|s| s.to_string()).collect(),
             proxy: None,
             hf_token: None,
+            modelscope_endpoints: vec![],
+            source_order: SourceOrder::default(),
+            modelscope_token: None,
             gateway_port: DEFAULT_GATEWAY_PORT,
             remote: RemoteSettings::default(),
             language: "zh-CN".into(),
@@ -355,6 +373,9 @@ impl fmt::Debug for Settings {
             .field("github_mirrors", &self.github_mirrors)
             .field("proxy", &self.proxy)
             .field("hf_token", &self.hf_token.as_ref().map(|_| "<hidden>"))
+            .field("modelscope_endpoints", &self.modelscope_endpoints)
+            .field("source_order", &self.source_order)
+            .field("modelscope_token", &self.modelscope_token.as_ref().map(|_| "<hidden>"))
             .field("gateway_port", &self.gateway_port)
             .field("remote", &self.remote)
             .field("language", &self.language)
@@ -408,6 +429,30 @@ impl Settings {
             let t = t.trim();
             self.hf_token = (!t.is_empty()).then(|| t.to_string());
         }
+        if let Some(t) = &self.modelscope_token {
+            let t = t.trim();
+            self.modelscope_token = (!t.is_empty()).then(|| t.to_string());
+        }
+        // The ModelScope counterpart of `endpoints`: same shape check, same de-duplication. An empty list
+        // is allowed (it is the stored form of every older settings file, and of "no ModelScope base
+        // configured"); `source_plan` fills the official base in only when the chosen order needs one.
+        let mut ms_eps = Vec::new();
+        for e in &self.modelscope_endpoints {
+            let e = e.trim().trim_end_matches('/').to_string();
+            if e.is_empty() {
+                continue;
+            }
+            if !(e.starts_with("https://") || e.starts_with("http://")) || e.len() < 9 {
+                return Err(Error::Settings(format!("ModelScope endpoint {e:?} must start with http:// or https://")));
+            }
+            if !ms_eps.contains(&e) {
+                ms_eps.push(e);
+            }
+        }
+        self.modelscope_endpoints = ms_eps;
+        if self.source_order.needs_modelscope() && self.modelscope_endpoints.is_empty() {
+            self.modelscope_endpoints = DEFAULT_MODELSCOPE_ENDPOINTS.iter().map(|s| s.to_string()).collect();
+        }
         if let Some(active) = &self.active_library {
             if !self.library_roots.contains(active) {
                 self.library_roots.push(active.clone());
@@ -453,6 +498,33 @@ impl Settings {
             )));
         }
         Ok(())
+    }
+
+    /// The source bases a model download tries, in order (issue #80): the chosen order over the two
+    /// endpoint lists. With the default order this is the Hugging Face endpoints alone — the exact
+    /// historical behaviour. When an order names ModelScope but no base was configured, the official
+    /// ModelScope base stands in, so the choice still means what the UI said it meant.
+    pub fn source_plan(&self) -> Vec<crate::download::source::SourceEndpoint> {
+        let mut ms: Vec<String> = self.modelscope_endpoints.clone();
+        let mut out = Vec::new();
+        for kind in self.source_order.kinds() {
+            match kind {
+                SourceKind::HuggingFace => {
+                    for e in &self.endpoints {
+                        out.push(crate::download::source::SourceEndpoint { kind: *kind, endpoint: e.clone() });
+                    }
+                }
+                SourceKind::ModelScope => {
+                    if ms.is_empty() {
+                        ms = DEFAULT_MODELSCOPE_ENDPOINTS.iter().map(|s| s.to_string()).collect();
+                    }
+                    for e in &ms {
+                        out.push(crate::download::source::SourceEndpoint { kind: *kind, endpoint: e.clone() });
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Switches remote access on. Generates the inference key the first time (never replaces an
@@ -682,8 +754,13 @@ pub struct SettingsStore {
 }
 
 /// The three secrets of a [`Settings`], by store name.
-fn secret_fields(s: &mut Settings) -> [(&'static str, &mut Option<String>); 3] {
-    [(HF_TOKEN, &mut s.hf_token), (REMOTE_ACCESS_KEY, &mut s.remote.access_key), (REMOTE_MANAGEMENT_KEY, &mut s.remote.management_key)]
+fn secret_fields(s: &mut Settings) -> [(&'static str, &mut Option<String>); 4] {
+    [
+        (HF_TOKEN, &mut s.hf_token),
+        (MODELSCOPE_TOKEN, &mut s.modelscope_token),
+        (REMOTE_ACCESS_KEY, &mut s.remote.access_key),
+        (REMOTE_MANAGEMENT_KEY, &mut s.remote.management_key),
+    ]
 }
 
 impl SettingsStore {
@@ -949,6 +1026,85 @@ mod tests {
         let mut ui = serde_json::json!({ "current_model": { "repo": "local/A", "revision": "r2" } });
         assert!(clear_model_selection(&mut ui, "local/A@r1").is_empty());
         assert_eq!(clear_model_selection(&mut ui, "local/A@r2"), ["current_model"]);
+    }
+
+    #[test]
+    fn the_download_source_defaults_to_hugging_face_only_and_an_old_file_loads_the_same_way() {
+        // Issue #80, second stage: the default order is the historical behaviour — Hugging Face
+        // endpoints only, no ModelScope base consulted.
+        let mut s = Settings::default();
+        assert_eq!(s.source_order, crate::download::source::SourceOrder::HuggingFaceOnly);
+        assert!(s.modelscope_endpoints.is_empty());
+        assert_eq!(s.modelscope_token, None);
+        s.validate().unwrap();
+        assert!(s.modelscope_endpoints.is_empty(), "the default order fills in no ModelScope base");
+        let plan = s.source_plan();
+        assert!(plan.iter().all(|e| e.kind == crate::download::source::SourceKind::HuggingFace));
+        assert_eq!(plan.iter().map(|e| e.endpoint.as_str()).collect::<Vec<_>>(), s.endpoints.iter().map(|e| e.as_str()).collect::<Vec<_>>());
+        // a settings file written before these fields still loads, and gets the same defaults
+        let old: Settings = serde_json::from_str(r#"{"gateway_port": 17999}"#).unwrap();
+        assert_eq!(old.source_order, crate::download::source::SourceOrder::HuggingFaceOnly);
+        assert!(old.modelscope_endpoints.is_empty());
+        assert_eq!(old.modelscope_token, None);
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(json["source_order"], "huggingface_only");
+        assert_eq!(json["modelscope_endpoints"], serde_json::json!([]));
+        assert!(json.get("modelscope_token").is_none(), "no token, no key at all: {json}");
+    }
+
+    #[test]
+    fn a_modelscope_order_without_a_configured_base_stands_in_the_official_one() {
+        for (word, kinds) in [
+            ("modelscope_first", vec![crate::download::source::SourceKind::ModelScope, crate::download::source::SourceKind::HuggingFace]),
+            ("modelscope_only", vec![crate::download::source::SourceKind::ModelScope]),
+            ("huggingface_first", vec![crate::download::source::SourceKind::HuggingFace, crate::download::source::SourceKind::ModelScope]),
+        ] {
+            let mut s = Settings::default();
+            s.source_order = crate::download::source::SourceOrder::parse(word);
+            s.validate().unwrap();
+            assert_eq!(s.modelscope_endpoints, vec!["https://modelscope.cn".to_string()], "{word}");
+            let got: Vec<crate::download::source::SourceKind> = s.source_plan().iter().map(|e| e.kind).collect();
+            let mut want = Vec::new();
+            for k in &kinds {
+                let n = match k { crate::download::source::SourceKind::HuggingFace => s.endpoints.len(), crate::download::source::SourceKind::ModelScope => 1 };
+                want.extend(std::iter::repeat(*k).take(n));
+            }
+            assert_eq!(got, want, "{word}");
+        }
+        // an order naming ModelScope over a configured base keeps that base, in order
+        let mut s = Settings::default();
+        s.source_order = crate::download::source::SourceOrder::ModelScopeFirst;
+        s.modelscope_endpoints = vec!["https://ms1.example".into(), "https://ms2.example".into()];
+        s.validate().unwrap();
+        assert_eq!(s.modelscope_endpoints, vec!["https://ms1.example".to_string(), "https://ms2.example".to_string()]);
+        assert_eq!(s.source_plan()[0].endpoint, "https://ms1.example");
+        // a bad ModelScope base is refused like a bad Hugging Face endpoint
+        let mut s = Settings::default();
+        s.modelscope_endpoints = vec!["modelscope.cn".into()];
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn the_modelscope_token_moves_to_the_secret_store_like_the_hf_one() {
+        let d = tempfile::tempdir().unwrap();
+        let (store, mem, _path) = with_memory_store(&d);
+        let mut s = Settings::default();
+        s.modelscope_token = Some("ms_TOKENvalue0123456789".into());
+        store.save(&s).unwrap();
+        assert_eq!(mem.get(crate::secrets::MODELSCOPE_TOKEN).unwrap().as_deref(), Some("ms_TOKENvalue0123456789"));
+        let back = store.load().unwrap();
+        assert_eq!(back.modelscope_token.as_deref(), Some("ms_TOKENvalue0123456789"));
+        // and it is never written to the settings file
+        let text = std::fs::read_to_string(store.path()).unwrap();
+        assert!(!text.contains("ms_TOKEN"), "{text}");
+        // a plain value in an old file is migrated the same way
+        let d2 = tempfile::tempdir().unwrap();
+        let file = d2.path().join("settings.json");
+        std::fs::write(&file, r#"{"gateway_port":17870,"modelscope_token":"ms_PLAINtoken0123456789"}"#).unwrap();
+        let store2 = SettingsStore::at(&file).with_secrets(Arc::new(crate::secrets::MemorySecrets::default()));
+        let (s2, report) = store2.load_report().unwrap();
+        assert_eq!(s2.modelscope_token.as_deref(), Some("ms_PLAINtoken0123456789"));
+        assert!(report.migrated.contains(&"modelscope_token".to_string()), "{report:?}");
     }
 
     #[test]

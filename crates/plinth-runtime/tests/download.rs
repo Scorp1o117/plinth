@@ -264,9 +264,10 @@ async fn wrong_hash_is_quarantined_never_stored() {
     let mut req = request("o/r", "m.bin", &bytes);
     req.expected_sha256 = Some("ab".repeat(32));
     let err = dl.download(req).await.unwrap_err();
-    let Error::HashMismatch { expected, actual, quarantined } = err else { panic!("{err:?}") };
+    let Error::HashMismatch { expected, actual, quarantined, origin } = err else { panic!("{err:?}") };
     assert_eq!(expected, "ab".repeat(32));
     assert_eq!(actual, sha256_hex(&bytes));
+    assert_eq!(origin.as_deref(), Some(format!("Hugging Face ({})", srv.url).as_str()), "the mismatch names the source that served the bytes");
     assert!(quarantined.starts_with(lib.quarantine_dir()));
     assert_eq!(std::fs::read(&quarantined).unwrap(), bytes);
     assert!(quarantined.with_extension("bad.json").exists());

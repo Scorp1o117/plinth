@@ -17,6 +17,10 @@ static TLS_PROVIDER: Once = Once::new();
 /// cross-origin redirect target get requests without credentials.
 pub const TOKEN_ORIGINS: [&str; 1] = [plinth_core::origin::OFFICIAL_ORIGIN];
 
+/// The only origin that may receive a ModelScope token by default (issue #80). A custom ModelScope base
+/// (a loopback fake server in tests) replaces it in [`HttpConfig::modelscope_token_origins`].
+pub const MODELSCOPE_TOKEN_ORIGINS: [&str; 1] = ["https://modelscope.cn"];
+
 /// Network settings for one client.
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
@@ -26,6 +30,13 @@ pub struct HttpConfig {
     /// Origins (`scheme://host[:port]`) that may receive the token. Defaults to [`TOKEN_ORIGINS`].
     /// Plain `http` is accepted for loopback hosts only (tests).
     pub token_origins: Vec<String>,
+    /// The ModelScope token (issue #80), kept apart from the Hugging Face one: each goes only to its own
+    /// registry's origin, so a download that falls back from one source to the other never offers the
+    /// wrong registry's credentials. `None` is the usual case — public ModelScope files need no token.
+    pub modelscope_token: Option<String>,
+    /// Origins that may receive the ModelScope token. Defaults to [`MODELSCOPE_TOKEN_ORIGINS`]; a
+    /// configured ModelScope base replaces it (the downloader derives it from the bases it was given).
+    pub modelscope_token_origins: Vec<String>,
     pub connect_timeout: Duration,
     /// A transfer that receives no byte for this long counts as failed (the `hf_xet` stall case).
     pub read_timeout: Duration,
@@ -37,6 +48,8 @@ impl Default for HttpConfig {
             proxy: None,
             token: None,
             token_origins: TOKEN_ORIGINS.iter().map(|s| s.to_string()).collect(),
+            modelscope_token: None,
+            modelscope_token_origins: MODELSCOPE_TOKEN_ORIGINS.iter().map(|s| s.to_string()).collect(),
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(30),
         }
@@ -48,6 +61,22 @@ impl Default for HttpConfig {
 /// added per request by [`Authorizer::apply`].
 pub fn build_client(cfg: &HttpConfig) -> Result<Client> {
     client_builder(cfg)?.build().map_err(|e| Error::Http(e.to_string()))
+}
+
+/// The same client, following no redirects: a lookup that reads the redirect's own headers
+/// (`x-linked-etag`) needs the first answer, not the CDN's. Shared by the Hugging Face and
+/// ModelScope lookups.
+pub fn no_redirect_client(cfg: &HttpConfig) -> Result<Client> {
+    client_builder(cfg)?
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| Error::Http(e.to_string()))
+}
+
+/// A URL's shape for a diagnostic message (scheme, host, port and path — never userinfo or a query,
+/// which is where a signed CDN address keeps its `auth_key`). endpoints print through this helper.
+pub fn redact_url_shape(url: &str) -> String {
+    plinth_core::redact::url_shape_for_diagnostics(url)
 }
 
 fn is_loopback_host(h: &str) -> bool {
@@ -65,7 +94,17 @@ pub struct Authorizer {
 
 impl Authorizer {
     pub fn new(cfg: &HttpConfig) -> Result<Authorizer> {
-        let token = match &cfg.token {
+        Self::from_parts(cfg.token.as_deref(), &cfg.token_origins)
+    }
+
+    /// The ModelScope twin of [`new`](Self::new): the ModelScope token, allowed only to ModelScope
+    /// origins. Kept a separate value so the two tokens can never be swapped by a fallback.
+    pub fn new_ms(cfg: &HttpConfig) -> Result<Authorizer> {
+        Self::from_parts(cfg.modelscope_token.as_deref(), &cfg.modelscope_token_origins)
+    }
+
+    fn from_parts(token: Option<&str>, origins: &[String]) -> Result<Authorizer> {
+        let token = match token {
             Some(t) => {
                 let mut v = HeaderValue::from_str(&format!("Bearer {t}")).map_err(|_| Error::Http("invalid token characters".into()))?;
                 v.set_sensitive(true);
@@ -73,7 +112,7 @@ impl Authorizer {
             }
             None => None,
         };
-        Ok(Authorizer { token, origins: TokenOrigins::only(&cfg.token_origins) })
+        Ok(Authorizer { token, origins: TokenOrigins::only(origins) })
     }
 
     /// May the token go to this URL?
@@ -108,8 +147,10 @@ pub fn init_tls() {
 
 fn client_builder(cfg: &HttpConfig) -> Result<reqwest::ClientBuilder> {
     init_tls();
-    // Fails early on a token that cannot be a header value.
+    // Fails early on a token that cannot be a header value. Both authorizers are checked here, so a
+    // bad ModelScope token is refused at client build time, not in the middle of a download.
     let auth = Authorizer::new(cfg)?;
+    let ms_auth = Authorizer::new_ms(cfg)?;
     let mut b = Client::builder()
         .user_agent(concat!("plinth/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(cfg.connect_timeout)
@@ -120,7 +161,8 @@ fn client_builder(cfg: &HttpConfig) -> Result<reqwest::ClientBuilder> {
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
             }
-            let downgrade = attempt.url().scheme() != "https" && attempt.previous().iter().any(|p| auth.allows(p));
+            let downgrade = attempt.url().scheme() != "https"
+                && attempt.previous().iter().any(|p| auth.allows(p) || ms_auth.allows(p));
             if downgrade && !attempt.url().host_str().is_some_and(is_loopback_host) {
                 return attempt.error("redirect from the token origin to plain http");
             }
@@ -132,7 +174,7 @@ fn client_builder(cfg: &HttpConfig) -> Result<reqwest::ClientBuilder> {
     Ok(b)
 }
 
-fn url_with(endpoint: &str, segments: &[&str], tail: &str) -> Result<Url> {
+pub fn url_with(endpoint: &str, segments: &[&str], tail: &str) -> Result<Url> {
     let mut url = Url::parse(endpoint).map_err(|e| Error::InvalidRequest(format!("endpoint {}: {e}", plinth_core::redact::url_for_message(endpoint))))?;
     {
         let mut seg = url
@@ -178,20 +220,24 @@ struct LfsInfo {
 /// Ask the endpoints, in order, for the size and SHA-256 of one file: `paths-info` first, then the
 /// `x-linked-etag` header of the resolve redirect. Small requests only; nothing is downloaded.
 pub async fn lookup_file(cfg: &HttpConfig, endpoints: &[String], repo: &str, revision: &str, file: &str) -> Result<RemoteFile> {
-    let client = build_client(cfg)?;
-    let auth = Authorizer::new(cfg)?;
-    let no_redirect = client_builder(cfg)?
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| Error::Http(e.to_string()))?;
     let mut attempts = Vec::new();
     for ep in endpoints {
-        match lookup_one(&auth, &client, &no_redirect, ep, repo, revision, file).await {
+        match lookup_file_one(cfg, ep, repo, revision, file).await {
             Ok(f) => return Ok(f),
             Err(e) => attempts.push(format!("{ep}: {e}")),
         }
     }
     Err(Error::AllEndpointsFailed { attempts })
+}
+
+/// One Hugging Face endpoint's lookup (see [`lookup_file`]), named so a multi-source lookup can run it
+/// per base and say which source failed. The clients are built per call: a lookup is one small request
+/// pair, and `source.rs` does the same for ModelScope.
+pub async fn lookup_file_one(cfg: &HttpConfig, ep: &str, repo: &str, revision: &str, file: &str) -> std::result::Result<RemoteFile, String> {
+    let client = build_client(cfg).map_err(|e| e.to_string())?;
+    let auth = Authorizer::new(cfg).map_err(|e| e.to_string())?;
+    let no_redirect = no_redirect_client(cfg).map_err(|e| e.to_string())?;
+    lookup_one(&auth, &client, &no_redirect, ep, repo, revision, file).await
 }
 
 async fn lookup_one(auth: &Authorizer, client: &Client, no_redirect: &Client, ep: &str, repo: &str, revision: &str, file: &str) -> std::result::Result<RemoteFile, String> {

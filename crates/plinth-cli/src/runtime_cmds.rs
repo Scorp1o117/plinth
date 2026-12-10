@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
-use plinth_runtime::download::{lookup_file, DownloadRequest, Downloader, DownloaderConfig};
+use plinth_runtime::download::{lookup_file_in_sources, DownloadRequest, Downloader, DownloaderConfig};
 use plinth_runtime::hardware::HardwareProfile;
 use plinth_runtime::progress::{FnSink, TaskProgress, TaskState};
 use plinth_runtime::settings::{Settings, SettingsStore};
@@ -28,8 +28,15 @@ pub struct DownloadArgs {
     #[arg(long, default_value = "main")]
     pub revision: String,
     /// Endpoint to try, in order (repeatable). Default: settings, i.e. hf-mirror.com then huggingface.co.
+    /// Given endpoints replace the Hugging Face list; the source order (settings) still decides where
+    /// ModelScope bases sit relative to them.
     #[arg(long = "endpoint")]
     pub endpoints: Vec<String>,
+    /// ModelScope base to try, in order (repeatable). Default: settings; with no setting and a
+    /// ModelScope source order, the official modelscope.cn. Naming one does not by itself enable
+    /// ModelScope — the source order in settings still decides (issue #80).
+    #[arg(long = "modelscope-endpoint")]
+    pub modelscope_endpoints: Vec<String>,
     /// Read settings from this file instead of the settings.json the desktop app uses.
     #[arg(long)]
     pub settings: Option<PathBuf>,
@@ -174,6 +181,10 @@ async fn download_async(args: DownloadArgs) -> CliResult {
     if !args.endpoints.is_empty() {
         cfg.endpoints = args.endpoints.iter().map(|e| e.trim_end_matches('/').to_string()).collect();
     }
+    if !args.modelscope_endpoints.is_empty() {
+        cfg.modelscope_endpoints = args.modelscope_endpoints.iter().map(|e| e.trim_end_matches('/').to_string()).collect();
+        cfg.http.modelscope_token_origins = cfg.modelscope_endpoints.clone();
+    }
     if let Some(m) = args.chunk_mib {
         cfg.chunk_size = m << 20;
     }
@@ -190,9 +201,9 @@ async fn download_async(args: DownloadArgs) -> CliResult {
     req.expected_sha256 = args.sha256.clone();
     if req.expected_sha256.is_none() {
         out::note("looking up size and sha256 ...");
-        match lookup_file(&cfg.http, &cfg.endpoints, &args.repo, &args.revision, &args.file).await {
-            Ok(r) => {
-                out::note(format!("  {} bytes, sha256 {}  (via {})", r.size, r.sha256.as_deref().unwrap_or("none: not an LFS file, size check only"), r.endpoint));
+        match lookup_file_in_sources(&cfg.http, &cfg.source_plan(), &args.repo, &args.revision, &args.file).await {
+            Ok((r, kind)) => {
+                out::note(format!("  {} bytes, sha256 {}  (via {} {})", r.size, r.sha256.as_deref().unwrap_or("none: not an LFS file, size check only"), kind.label(), r.endpoint));
                 req.expected_size = Some(r.size);
                 req.expected_sha256 = r.sha256;
             }
@@ -268,7 +279,7 @@ async fn download_async(args: DownloadArgs) -> CliResult {
     println!("  blob          {}", o.blob.display());
     println!("  model link    {}", o.materialized.display());
     println!("  resumed bytes {}", o.resumed_bytes);
-    println!("  endpoint      {}", o.endpoint.as_deref().unwrap_or("-"));
+    println!("  endpoint      {} ({})", o.endpoint.as_deref().unwrap_or("-"), o.source.as_deref().unwrap_or("asset"));
     for f in &o.failed_endpoints {
         println!("  failed        {f}");
     }
@@ -279,9 +290,9 @@ async fn download_async(args: DownloadArgs) -> CliResult {
     Ok(exit::OK)
 }
 
-/// `--dry-run`: size and hash from the endpoints, then the guards. Nothing is created.
+/// `--dry-run`: size and hash from the sources, then the guards. Nothing is created.
 async fn download_dry_run(args: &DownloadArgs, cfg: &DownloaderConfig) -> CliResult {
-    let r = lookup_file(&cfg.http, &cfg.endpoints, &args.repo, &args.revision, &args.file).await?;
+    let (r, kind) = lookup_file_in_sources(&cfg.http, &cfg.source_plan(), &args.repo, &args.revision, &args.file).await?;
     let sha = args.sha256.clone().or(r.sha256.clone());
     // already in the store? read the index without opening (and so creating) the library
     let in_store = sha.as_deref().is_some_and(|h| {
@@ -293,12 +304,12 @@ async fn download_dry_run(args: &DownloadArgs, cfg: &DownloaderConfig) -> CliRes
     if out::json() {
         out::print_json(json!({
             "dry_run": true, "repo": args.repo, "revision": args.revision, "file": args.file, "library": args.lib_dir().display().to_string(),
-            "bytes": r.size, "sha256": sha, "endpoint": r.endpoint, "already_in_store": in_store,
+            "bytes": r.size, "sha256": sha, "endpoint": r.endpoint, "source": kind.as_str(), "already_in_store": in_store,
             "would_write_bytes": would_write, "guards": guards,
         }))?;
     } else {
         println!("dry run: {} {} at {} (nothing is written)", args.repo, args.file, args.revision);
-        println!("  size {} bytes ({:.2} GB), sha256 {}, via {}", r.size, r.size as f64 / 1e9, sha.as_deref().unwrap_or("none: not an LFS file"), r.endpoint);
+        println!("  size {} bytes ({:.2} GB), sha256 {}, via {} {}", r.size, r.size as f64 / 1e9, sha.as_deref().unwrap_or("none: not an LFS file"), kind.label(), r.endpoint);
         if in_store {
             println!("  already in the store: nothing would be downloaded");
         } else {

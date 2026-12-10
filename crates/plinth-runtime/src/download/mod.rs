@@ -7,12 +7,18 @@
 //!
 //! * Endpoints are tried in order. A failure that exhausts the retries of one endpoint moves the
 //!   download to the next one, keeping every byte already written (the state is endpoint-neutral).
+//! * Sources are tried in the order [`source::SourceOrder`] says (issue #80): by default Hugging Face
+//!   only, exactly as before; a person who chooses ModelScope first (or only) gets ModelScope bases
+//!   before — or instead of — the Hugging Face endpoints, with the same byte-keeping switch. A file
+//!   whose bytes fail the plan's SHA-256 is never stored from either source: the mismatch is retried
+//!   from the next source once, and only then quarantined with the source named.
 //! * At most `max_parallel_files` (2 by default, a setting) downloads run at once; a paused download gives its slot back.
 //!   Each file is fetched by at most `chunk_concurrency` (4 by default, also a setting) `Range` requests at a time.
 //! * Free space that must remain after a download (`space_reserve_bytes`, 512 MiB).
 //! * A hash mismatch moves the file to `downloads/quarantine/`. Nothing unverified enters the store.
 
 pub mod remote;
+pub mod source;
 pub mod state;
 
 use std::collections::VecDeque;
@@ -38,10 +44,12 @@ use crate::library::{DownloadStage, Library};
 use crate::progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
 use crate::settings::Settings;
 use crate::util::{read_at, write_all_at};
-use remote::{build_client, parse_content_range, probe_size, resolve_url, Authorizer, HttpConfig};
+use remote::{build_client, parse_content_range, probe_size, Authorizer, HttpConfig};
+use source::{source_resolve_url, SourceAuthorizer, SourceEndpoint, SourceKind};
 use state::{part_paths, plan_chunk_size, PartState};
 
 pub use remote::{lookup_file, RemoteFile};
+pub use source::{lookup_file_in_sources, SourceEndpoint as DownloadSourceEndpoint, SourceKind as DownloadSourceKind, SourceOrder};
 
 const WRITE_BUF: usize = 1 << 20;
 const HASH_BLOCK: usize = 4 << 20;
@@ -59,8 +67,17 @@ pub const MAX_CHUNK_CONCURRENCY: u32 = 32;
 
 #[derive(Debug, Clone)]
 pub struct DownloaderConfig {
-    /// Endpoints in the order they are tried.
+    /// Hugging Face endpoints in the order they are tried. Kept as its own list (not merged into
+    /// `sources`) so every existing caller that sets or reads `endpoints` — including the CLI's
+    /// `--endpoint` override, which replaces this list wholesale — keeps meaning exactly what it
+    /// meant before ModelScope existed.
     pub endpoints: Vec<String>,
+    /// ModelScope bases in the order they are tried (issue #80). Empty by default: with the default
+    /// source order no ModelScope base is consulted at all.
+    pub modelscope_endpoints: Vec<String>,
+    /// Which sources a model download may come from, and in which order. The default tries Hugging
+    /// Face only.
+    pub source_order: SourceOrder,
     pub http: HttpConfig,
     pub max_parallel_files: usize,
     /// Parallel range requests per file.
@@ -79,6 +96,8 @@ impl Default for DownloaderConfig {
     fn default() -> Self {
         DownloaderConfig {
             endpoints: crate::settings::DEFAULT_ENDPOINTS.iter().map(|s| s.to_string()).collect(),
+            modelscope_endpoints: vec![],
+            source_order: SourceOrder::default(),
             http: HttpConfig::default(),
             max_parallel_files: DEFAULT_PARALLEL_FILES,
             chunk_concurrency: DEFAULT_CHUNK_CONCURRENCY,
@@ -93,12 +112,60 @@ impl Default for DownloaderConfig {
 }
 
 impl DownloaderConfig {
+    /// The (source, base) pairs a model download tries, in order: [`source_order`](Self::source_order)
+    /// over the two endpoint lists above. A `ModelScopeFirst`/`ModelScopeOnly` order with no configured
+    /// ModelScope base falls back to the official base — the UI said ModelScope would be tried, so it
+    /// is, once, at modelscope.cn.
+    pub fn source_plan(&self) -> Vec<SourceEndpoint> {
+        let mut ms: Vec<String> = self.modelscope_endpoints.clone();
+        let mut out = Vec::new();
+        for kind in self.source_order.kinds() {
+            match kind {
+                SourceKind::HuggingFace => {
+                    for e in &self.endpoints {
+                        out.push(SourceEndpoint { kind: *kind, endpoint: e.clone() });
+                    }
+                }
+                SourceKind::ModelScope => {
+                    if ms.is_empty() {
+                        ms = source::DEFAULT_MODELSCOPE_ENDPOINTS.iter().map(|s| s.to_string()).collect();
+                    }
+                    for e in &ms {
+                        out.push(SourceEndpoint { kind: *kind, endpoint: e.clone() });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The endpoints of the plan as bare bases, in order — what the ModelScope token may be sent to (a
+    /// configured base stands in for the official origin in tests).
+    fn modelscope_origins(&self) -> Vec<String> {
+        let mut bases: Vec<String> = self.modelscope_endpoints.iter().map(|e| e.trim_end_matches('/').to_string()).collect();
+        if bases.is_empty() && self.source_order.needs_modelscope() {
+            bases = source::DEFAULT_MODELSCOPE_ENDPOINTS.iter().map(|s| s.to_string()).collect();
+        }
+        if bases.is_empty() {
+            bases = vec![source::MODELSCOPE_ORIGIN.to_string()];
+        }
+        bases
+    }
+
     pub fn from_settings(s: &Settings) -> DownloaderConfig {
         let mut cfg = DownloaderConfig {
             endpoints: s.endpoints.clone(),
-            http: HttpConfig { proxy: s.proxy.clone(), token: s.hf_token.clone(), ..HttpConfig::default() },
+            modelscope_endpoints: s.modelscope_endpoints.clone(),
+            source_order: s.source_order,
+            http: HttpConfig {
+                proxy: s.proxy.clone(),
+                token: s.hf_token.clone(),
+                modelscope_token: s.modelscope_token.clone(),
+                ..HttpConfig::default()
+            },
             ..DownloaderConfig::default()
         };
+        cfg.http.modelscope_token_origins = cfg.modelscope_origins();
         // Both are settings of the app and flags of `plinth dl --concurrency`. No number keeps the defaults above.
         if let Some(n) = s.downloads.parallel_files {
             cfg.max_parallel_files = n as usize;
@@ -250,9 +317,17 @@ pub struct DownloadOutcome {
     pub verified: bool,
     /// Bytes that were already on disk from an earlier run.
     pub resumed_bytes: u64,
-    /// Endpoint that delivered the last bytes (None when skipped).
+    /// Endpoint that delivered the last bytes (None when skipped). The bare base, as it was before
+    /// ModelScope existed; `source` names the registry it belongs to.
     pub endpoint: Option<String>,
-    /// Endpoints that failed during this download, with the reason.
+    /// The registry that delivered the last bytes (`huggingface` / `modelscope`), or `None` when the
+    /// file was skipped (already in the store) and for asset downloads, whose URLs are complete
+    /// addresses rather than a registry's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Endpoints that failed during this download, with the reason. A ModelScope base is named as
+    /// such (`ModelScope (https://modelscope.cn): HTTP 404 …`); a Hugging Face base keeps its bare
+    /// address, the historical shape.
     pub failed_endpoints: Vec<String>,
     pub elapsed_ms: u64,
 }
@@ -324,8 +399,12 @@ struct Inner {
     library: Library,
     cfg: DownloaderConfig,
     client: Client,
-    /// Adds the token to a request only when its URL is a token origin.
-    auth: Authorizer,
+    /// Adds each registry's token to a request only when its URL is that registry's origin:
+    /// the Hugging Face authorizer for Hugging Face bases, the ModelScope one for ModelScope bases
+    /// (issue #80). An asset URL is a complete address from neither registry and uses the Hugging
+    /// Face authorizer, which allows it only if it happens to be the official Hugging Face origin —
+    /// exactly as before.
+    auth: SourceAuthorizer,
     files: Arc<Semaphore>,
     sink: Arc<dyn ProgressSink>,
     /// PLINTH_MAX_NEW_BYTES guard of this library; None = no limit.
@@ -359,11 +438,21 @@ impl Downloader {
 
     /// [`new`](Self::new) with the disk budget given instead of read from the environment.
     pub fn with_budget(library: Library, cfg: DownloaderConfig, sink: Arc<dyn ProgressSink>, budget: Option<Budget>) -> Result<Downloader> {
-        if cfg.endpoints.is_empty() {
+        // The plan is the check: a ModelScope-only order over an empty Hugging Face list is a usable
+        // downloader (its ModelScope bases are the plan), and the historical "no endpoints at all" is
+        // still refused here, where the plan — not one list — is what runs.
+        if cfg.source_plan().is_empty() {
             return Err(Error::InvalidRequest("no endpoints configured".into()));
         }
+        // A hand-built config names its ModelScope bases as endpoints without deriving their origins;
+        // derive them here so a token set beside them is allowed to those bases and nowhere else. An
+        // explicitly configured origin list (tests, a custom base) is kept as written.
+        let mut cfg = cfg;
+        if cfg.http.modelscope_token_origins == remote::MODELSCOPE_TOKEN_ORIGINS.iter().map(|s| s.to_string()).collect::<Vec<_>>() {
+            cfg.http.modelscope_token_origins = cfg.modelscope_origins();
+        }
         let client = build_client(&cfg.http)?;
-        let auth = Authorizer::new(&cfg.http)?;
+        let auth = SourceAuthorizer::new(&cfg.http)?;
         let files = Arc::new(Semaphore::new(cfg.max_parallel_files.max(1)));
         Ok(Downloader { inner: Arc::new(Inner { library, cfg, client, auth, files, sink, budget }) })
     }
@@ -587,6 +676,7 @@ impl Job {
                     verified: true,
                     resumed_bytes: 0,
                     endpoint: None,
+                    source: None,
                     failed_endpoints: vec![],
                     elapsed_ms: started.elapsed().as_millis() as u64,
                 });
@@ -618,6 +708,7 @@ impl Job {
                             verified: true,
                             resumed_bytes: 0,
                             endpoint: None,
+                            source: None,
                             failed_endpoints: vec![],
                             elapsed_ms: 0,
                         }))
@@ -634,11 +725,19 @@ impl Job {
             }
         }
 
-        let endpoints = match &target {
-            Target::Store | Target::Staged { .. } => inner.cfg.endpoints.clone(),
-            Target::Asset { urls, .. } => urls.clone(),
+        // The endpoints this download walks, in order. For a model file they are (source, base) pairs
+        // from the config's source plan (issue #80); for a pinned asset they are its complete URLs,
+        // each wrapped as a Hugging Face "endpoint" of one — an asset has no registry, and its URL
+        // shape is already complete (see `source_url`).
+        let plan: Vec<SourceEndpoint> = match &target {
+            Target::Store | Target::Staged { .. } => inner.cfg.source_plan(),
+            Target::Asset { urls, .. } => urls.iter().map(|u| SourceEndpoint { kind: SourceKind::HuggingFace, endpoint: u.clone() }).collect(),
         };
+        let endpoints: Vec<String> = plan.iter().map(|s| s.endpoint.clone()).collect();
         let mut failed: Vec<String> = Vec::new();
+        // (source kind, bare base) of every endpoint tried so far, for the outcome and the mismatch note.
+        let kind_of = |i: usize| -> SourceKind { plan.get(i).map(|s| s.kind).unwrap_or(SourceKind::HuggingFace) };
+        let failure_name = |i: usize| -> String { plan.get(i).map(|s| s.failure_name()).unwrap_or_else(|| endpoints[i].clone()) };
 
         // 2. Resume state, or probe the size and start fresh.
         let downloads = lib.downloads_dir();
@@ -666,15 +765,15 @@ impl Job {
                     Some(s) => s,
                     None => {
                         let mut found = None;
-                        for (i, ep) in endpoints.iter().enumerate() {
-                            let url = source_url(&target, ep, &req)?;
-                            match probe_size(&inner.auth, &inner.client, url).await {
+                        for (i, _ep) in endpoints.iter().enumerate() {
+                            let url = source_url(&target, &plan[i], &req)?;
+                            match probe_size(inner.auth.for_kind(kind_of(i)), &inner.client, url).await {
                                 Ok(p) => {
                                     found = Some(p.size);
                                     start_idx = i;
                                     break;
                                 }
-                                Err(e) => failed.push(format!("{ep}: {e}")),
+                                Err(e) => failed.push(format!("{}: {e}", failure_name(i))),
                             }
                         }
                         found.ok_or_else(|| Error::AllEndpointsFailed { attempts: failed.clone() })?
@@ -753,13 +852,14 @@ impl Job {
                 Gate::Cancelled => break Err(Error::Cancelled),
                 Gate::Run => {}
             }
-            let ep = endpoints[idx].clone();
+            let src = plan[idx].clone();
+            let ep = src.endpoint.clone();
             job.endpoint = Some(ep.clone());
             job.state.endpoint = Some(ep.clone());
             job.meter.reset(job.done);
             job.emit(TaskState::Downloading);
             let before = job.done;
-            match job.round(&ep).await {
+            match job.round(&src).await {
                 RoundEnd::Complete => break Ok(()),
                 RoundEnd::Cancelled => break Err(Error::Cancelled),
                 RoundEnd::Budget => {
@@ -776,14 +876,15 @@ impl Job {
                     continue;
                 }
                 RoundEnd::Failed(why) => {
-                    failed.push(format!("{ep}: {why}"));
+                    failed.push(format!("{}: {why}", failure_name(idx)));
                     job.save();
                     no_progress = if job.done > before { 0 } else { no_progress + 1 };
                     if no_progress >= endpoints.len() {
                         break Err(Error::AllEndpointsFailed { attempts: failed.clone() });
                     }
+                    let from_name = failure_name(idx);
                     idx = (idx + 1) % endpoints.len();
-                    job.message = Some(Coded::new(Code::ProgressSwitching).with("from", ep.to_string()).with("reason", why.to_string()).with("to", endpoints[idx].to_string()));
+                    job.message = Some(Coded::new(Code::ProgressSwitching).with("from", from_name).with("reason", why.to_string()).with("to", failure_name(idx)));
                 }
             }
         };
@@ -835,38 +936,203 @@ impl Job {
             Ok(()) => {}
         }
 
-        // 4. Verify, then store.
-        job.frontier.store(size, Ordering::Release);
-        job.wake_hasher.notify_one();
-        job.message = Some(Coded::new(Code::ProgressVerifying));
-        job.emit(TaskState::Verifying);
-        let digest = hasher.finish().await?;
-        let final_endpoint = job.endpoint.clone();
+        // 4. Verify, then store. The check is the plan's fingerprint (from Hugging Face); a
+        // ModelScope mirror serves the same repo id, so the same digest must hold there too,
+        // whoever served the bytes.
+        //
+        // A file whose bytes fail that check is never stored. Before quarantining it, the download
+        // is retried once from the next *source* the order allows: the bad bytes are deleted (and
+        // their ledger charge given back), the partial file is re-planned at the size the next
+        // source announces — which must equal the plan's size when the plan pinned one — and the
+        // whole file is fetched again from zero. Bytes from two sources are never mixed, and there
+        // is exactly one such retry: a second mismatch quarantines with the source named.
+        let mut mismatch_retried = false;
+        let mut final_kind: SourceKind;
+        let mut tally = job.tally.take();
+        let mut hasher = hasher;
+        let digest = 'verify: loop {
+            job.frontier.store(job.state.size, Ordering::Release);
+            job.wake_hasher.notify_one();
+            job.message = Some(Coded::new(Code::ProgressVerifying));
+            job.emit(TaskState::Verifying);
+            let digest = hasher.finish().await?;
+            final_kind = kind_of(idx);
+            let expected = req.expected_sha256.clone();
+            match &expected {
+                Some(want) if *want == digest => break digest,
+                None => break digest,
+                Some(want) => {
+                    let next_idx = if mismatch_retried { None } else { next_source_after(&plan, idx) };
+                    let Some(next_idx) = next_idx else {
+                        let quarantined = quarantine(&lib, &part, &state_path, &req, want, &digest)?;
+                        if let Some(t) = &tally {
+                            let _ = t.rename_charged(&part, &quarantined);
+                        }
+                        let named = plan.get(idx).map(|s| s.named()).unwrap_or_else(|| failure_name(idx));
+                        return Err(Error::HashMismatch {
+                            expected: want.clone(),
+                            actual: digest,
+                            quarantined,
+                            origin: Some(named),
+                        });
+                    };
+                    mismatch_retried = true;
+                    failed.push(format!(
+                        "{}: sha256 {} does not match the expected {}, retrying from {}",
+                        plan[idx].failure_name(),
+                        digest,
+                        want,
+                        plan[next_idx].named()
+                    ));
+                    // The bad bytes are deleted, and what the ledger charged for them goes back.
+                    let freed = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                    if really_deleted(&part) {
+                        let _ = std::fs::remove_file(&state_path);
+                        give_the_part_back(&inner, &part, freed, tally.as_ref(), "a download whose bytes failed their check");
+                    }
+                    if let Some(t) = tally.take() {
+                        let _ = t.finish();
+                    }
+                    // The retry's size comes from the next source's own probe (a Range request that
+                    // announces the total), never assumed: with a pinned size it must match the
+                    // plan's, or the retry refuses instead of forcing a different file.
+                    let retry_ep = plan[next_idx].clone();
+                    let url = source_url(&target, &retry_ep, &req)?;
+                    let probe = probe_size(inner.auth.for_kind(retry_ep.kind), &inner.client, url).await
+                        .map_err(|e| Error::AllEndpointsFailed { attempts: vec![format!("{}: {e}", retry_ep.failure_name())] })?;
+                    if let Some(want_size) = req.expected_size {
+                        if probe.size != want_size {
+                            return Err(Error::AllEndpointsFailed {
+                                attempts: vec![format!("{}: size {} does not match the expected {} bytes", retry_ep.failure_name(), probe.size, want_size)],
+                            });
+                        }
+                    }
+                    let retry_size = probe.size;
+                    if let Some(b) = &inner.budget {
+                        tally = Some(b.begin(&req.label(), retry_size)?);
+                    }
+                    // The failed endpoint's bytes are not kept. The hasher of the first attempt is
+                    // dropped (its task aborts in `Drop`) and a fresh one starts over the rewritten
+                    // file below; the file handle is reopened too, since the old job's handle
+                    // points at the deleted inode.
+                    let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&part).at(&part)?;
+                    f.set_len(retry_size).at(&part)?;
+                    drop(f);
+                    check_space(&downloads, retry_size, inner.cfg.space_reserve_bytes)?;
+                    let chunk = plan_chunk_size(retry_size, inner.cfg.chunk_size);
+                    let mut st = PartState::new(&req.repo, &req.revision, &req.file, retry_size, chunk, req.expected_sha256.clone());
+                    st.endpoint = Some(retry_ep.endpoint.clone());
+                    st.save(&state_path)?;
+                    job.state = st;
+                    job.file = Arc::new(std::fs::OpenOptions::new().read(true).write(true).open(&part).at(&part)?);
+                    job.frontier = Arc::new(AtomicU64::new(0));
+                    job.wake_hasher = Arc::new(Notify::new());
+                    job.done = 0;
+                    job.first_open = 0;
+                    job.meter = Meter::new(0);
+                    job.tally = tally.take();
+                    job.budget_err = None;
+                    job.advance();
+                    hasher = spawn_hasher(job.file.clone(), retry_size, job.frontier.clone(), job.wake_hasher.clone());
+                    idx = next_idx;
+                    let mut retry_no_progress = 0usize;
+                    let retry_outcome = loop {
+                        match job.gate().await {
+                            Gate::Cancelled => break Err(Error::Cancelled),
+                            Gate::Run => {}
+                        }
+                        let src = plan[idx].clone();
+                        job.endpoint = Some(src.endpoint.clone());
+                        job.state.endpoint = Some(src.endpoint.clone());
+                        job.meter.reset(job.done);
+                        job.emit(TaskState::Downloading);
+                        let before = job.done;
+                        match job.round(&src).await {
+                            RoundEnd::Complete => break Ok(()),
+                            RoundEnd::Cancelled => break Err(Error::Cancelled),
+                            RoundEnd::Budget => {
+                                budget_abort = true;
+                                let e = job.budget_err.take().map(Error::from).unwrap_or_else(|| Error::Internal("disk budget stop without a reason".into()));
+                                break Err(e);
+                            }
+                            RoundEnd::Paused => {
+                                job.save();
+                                job.permit = None;
+                                job.message = Some(Coded::new(Code::ProgressPaused));
+                                job.emit(TaskState::Paused);
+                                continue;
+                            }
+                            RoundEnd::Failed(why) => {
+                                let from_idx = idx;
+                                failed.push(format!("{}: {why}", failure_name(idx)));
+                                job.save();
+                                retry_no_progress = if job.done > before { 0 } else { retry_no_progress + 1 };
+                                if retry_no_progress >= endpoints.len() {
+                                    break Err(Error::AllEndpointsFailed { attempts: failed.clone() });
+                                }
+                                idx = (idx + 1) % endpoints.len();
+                                job.message = Some(Coded::new(Code::ProgressSwitching)
+                                    .with("from", failure_name(from_idx))
+                                    .with("reason", why.to_string())
+                                    .with("to", failure_name(idx)));
+                            }
+                        }
+                    };
+                    match retry_outcome {
+                        Ok(()) => continue 'verify,
+                        Err(Error::Cancelled) => {
+                            hasher.abort();
+                            let (p, s) = (job.part.clone(), job.state_path.clone());
+                            let tally = job.tally.take();
+                            drop(job);
+                            let freed = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                            if really_deleted(&p) {
+                                let _ = std::fs::remove_file(&s);
+                                give_the_part_back(&inner, &p, freed, tally.as_ref(), "the cancelled download's partial file");
+                            }
+                            return Err(Error::Cancelled);
+                        }
+                        Err(e) if budget_abort => {
+                            hasher.abort();
+                            let (p, s) = (job.part.clone(), job.state_path.clone());
+                            let tally = job.tally.take();
+                            drop(job);
+                            let freed = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                            if really_deleted(&p) {
+                                let _ = std::fs::remove_file(&s);
+                                give_the_part_back(&inner, &p, freed, tally.as_ref(), "the partial file of a download that passed the disk budget");
+                            }
+                            return Err(e);
+                        }
+                        Err(e) => {
+                            hasher.abort();
+                            job.save();
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        };
+        let final_endpoint = endpoints.get(idx).cloned().or_else(|| job.endpoint.clone());
+        let final_size = job.state.size;
+        let final_source = match &target {
+            Target::Asset { .. } => None,
+            _ => Some(final_kind.as_str().to_string()),
+        };
         // The completed file's bytes were charged on the partial file as they came in; the meter stays here so the record can
         // follow them to where they end up (the store blob, the asset's destination, or the quarantine folder).
-        let tally = job.tally.take();
+        tally = job.tally.take().or(tally);
         drop(job); // closes the file handles
 
         let verified = req.expected_sha256.is_some();
-        if let Some(expected) = &req.expected_sha256 {
-            if *expected != digest {
-                let quarantined = quarantine(&lib, &part, &state_path, &req, expected, &digest)?;
-                // The bytes are still on disk, in the quarantine folder: the record follows the file, so the charge is not left on
-                // a path that no longer exists (and a cleanup that deletes the quarantined file can give it back).
-                if let Some(t) = &tally {
-                    let _ = t.rename_charged(&part, &quarantined);
-                }
-                return Err(Error::HashMismatch { expected: expected.clone(), actual: digest, quarantined });
-            }
-        }
 
         inner.sink.emit(&TaskProgress {
             task_id: task_id.clone(),
             kind: TaskKind::Download,
             state: TaskState::Importing,
             label: req.label(),
-            bytes_done: size,
-            bytes_total: size,
+            bytes_done: final_size,
+            bytes_total: final_size,
             rate_bps: 0,
             eta_secs: None,
             endpoint: final_endpoint.clone(),
@@ -903,12 +1169,13 @@ impl Job {
                 task_id,
                 placement: DownloadPlacement::Stored,
                 sha256: digest,
-                size,
+                size: final_size,
                 blob: dest.clone(),
                 materialized: dest.clone(),
                 verified,
                 resumed_bytes: resumed,
-                endpoint: final_endpoint,
+                endpoint: final_endpoint.clone(),
+                source: final_source.clone(),
                 failed_endpoints: failed,
                 elapsed_ms: started.elapsed().as_millis() as u64,
             });
@@ -945,7 +1212,7 @@ impl Job {
         // cache page gives back those bytes if it deletes the blob, and no record stays on the deleted part. A blob another
         // process had already stored keeps its own record; the part that was made here was deleted, so its bytes go back.
         match placement {
-            Placement::AlreadyPresent => give_the_part_back(&inner, &part, size, tally.as_ref(), "a downloaded part the store already had"),
+            Placement::AlreadyPresent => give_the_part_back(&inner, &part, final_size, tally.as_ref(), "a downloaded part the store already had"),
             _ => {
                 if let Some(t) = &tally {
                     let _ = t.rename_charged(&part, &blob);
@@ -957,12 +1224,13 @@ impl Job {
             task_id,
             placement: DownloadPlacement::Stored,
             sha256: digest,
-            size,
+            size: final_size,
             blob,
             materialized: dest,
             verified,
             resumed_bytes: resumed,
-            endpoint: final_endpoint,
+            endpoint: final_endpoint.clone(),
+            source: final_source.clone(),
             failed_endpoints: failed,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
@@ -1061,8 +1329,8 @@ impl Job {
         }
     }
 
-    async fn round(&mut self, endpoint: &str) -> RoundEnd {
-        let url = match source_url(&self.target, endpoint, &self.req) {
+    async fn round(&mut self, source: &SourceEndpoint) -> RoundEnd {
+        let url = match source_url(&self.target, source, &self.req) {
             Ok(u) => u,
             Err(e) => return RoundEnd::Failed(e.to_string()),
         };
@@ -1084,7 +1352,7 @@ impl Job {
         let mut set: JoinSet<std::result::Result<(), String>> = JoinSet::new();
         let ctx = Arc::new(WorkerCtx {
             client: self.inner.client.clone(),
-            auth: self.inner.auth.clone(),
+            auth: self.inner.auth.for_kind(source.kind).clone(),
             url,
             file: self.file.clone(),
             size: self.state.size,
@@ -1379,11 +1647,20 @@ fn spawn_hasher(file: Arc<File>, size: u64, frontier: Arc<AtomicU64>, wake: Arc<
     })))
 }
 
-/// The URL of the file on one endpoint: Hub layout for model files, the endpoint itself for assets.
-fn source_url(target: &Target, endpoint: &str, req: &DownloadRequest) -> Result<Url> {
+/// The URL of the file on one source: the registry's resolve layout for model files (`{repo}/resolve/…`
+/// on Hugging Face, `{base}/models/{repo}/resolve/…` on ModelScope), the endpoint itself for assets.
+/// The index of the next endpoint in `plan` whose source differs from the one at `idx` — the retry
+/// target after a hash mismatch. `None` when the plan holds a single source (the default order, a
+/// ModelScope-only order, or an asset's URL list): there is no other registry to retry from.
+fn next_source_after(plan: &[SourceEndpoint], idx: usize) -> Option<usize> {
+    let kind = plan.get(idx)?.kind;
+    plan.iter().enumerate().skip(idx.saturating_add(1)).find(|(_, s)| s.kind != kind).map(|(i, _)| i)
+}
+
+fn source_url(target: &Target, source: &SourceEndpoint, req: &DownloadRequest) -> Result<Url> {
     match target {
-        Target::Store | Target::Staged { .. } => resolve_url(endpoint, &req.repo, &req.revision, &req.file),
-        Target::Asset { .. } => Url::parse(endpoint).map_err(|e| Error::InvalidRequest(format!("asset URL {}: {e}", plinth_core::redact::url_for_message(endpoint)))),
+        Target::Store | Target::Staged { .. } => source_resolve_url(source.kind, &source.endpoint, &req.repo, &req.revision, &req.file),
+        Target::Asset { .. } => Url::parse(&source.endpoint).map_err(|e| Error::InvalidRequest(format!("asset URL {}: {e}", plinth_core::redact::url_for_message(&source.endpoint)))),
     }
 }
 
@@ -1568,6 +1845,19 @@ mod tests {
         // the endpoints and proxy still come from the same settings
         s.endpoints = vec!["https://mirror.example".into()];
         assert_eq!(DownloaderConfig::from_settings(&s).endpoints, vec!["https://mirror.example".to_string()]);
+        // and the source order with its ModelScope bases and token (issue #80): the plan the
+        // downloader walks, and the token's origins derived from those bases.
+        let mut s = Settings::default();
+        s.source_order = SourceOrder::ModelScopeFirst;
+        s.modelscope_endpoints = vec!["https://modelscope.cn".into()];
+        s.modelscope_token = Some("ms_FAKE".into());
+        s.hf_token = Some("hf_FAKE".into());
+        let c = DownloaderConfig::from_settings(&s);
+        let plan: Vec<(String, String)> = c.source_plan().iter().map(|e| (e.kind.as_str().to_string(), e.endpoint.clone())).collect();
+        assert_eq!(plan[0], ("modelscope".to_string(), "https://modelscope.cn".to_string()));
+        assert_eq!(c.http.modelscope_token.as_deref(), Some("ms_FAKE"));
+        assert_eq!(c.http.modelscope_token_origins, vec!["https://modelscope.cn".to_string()]);
+        assert_eq!(c.http.token.as_deref(), Some("hf_FAKE"));
     }
 
     #[test]

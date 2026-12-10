@@ -1,6 +1,7 @@
 //! Where secrets live: the operating system's credential store, behind a small trait so tests can use memory.
 //!
-//! The Hugging Face token and the remote-access keys are not kept in `settings.json`. [`SettingsStore`](crate::SettingsStore)
+//! The Hugging Face token, the ModelScope token and the remote-access keys are not kept in
+//! `settings.json`. [`SettingsStore`](crate::SettingsStore)
 //! reads them from a [`SecretStore`] on load, writes them on save, and moves a plain value found in an older `settings.json`
 //! into the store (and removes it from the file) the first time it loads.
 //!
@@ -18,6 +19,9 @@ use crate::error::{Error, Result};
 
 /// Names of the secrets, as used in the store.
 pub const HF_TOKEN: &str = "hf_token";
+/// The ModelScope token (issue #80), kept like the Hugging Face one and under its own name, so it can
+/// never be sent to Hugging Face (or they to ModelScope) by a fallback mix-up.
+pub const MODELSCOPE_TOKEN: &str = "modelscope_token";
 pub const REMOTE_ACCESS_KEY: &str = "remote_access_key";
 pub const REMOTE_MANAGEMENT_KEY: &str = "remote_management_key";
 /// The Windows user's own secret for state-changing management calls (see [`local_token`](crate::local_token)).

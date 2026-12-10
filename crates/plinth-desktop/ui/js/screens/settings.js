@@ -11,7 +11,7 @@ import { notesView, releaseUrl } from '../updatenotes.js';
 import { cliPathState } from '../clipath.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', notesOpen: false };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', notesOpen: false };
 // the update card shows this many lines of the release notes before it offers to expand them
 const NOTES_MAX = 8;
 
@@ -132,13 +132,22 @@ async function downloadChange(box) {
 
 function networkCard() {
   const s = S.settings || {};
+  const order = s.source_order || 'huggingface_only';
+  const plan = Array.isArray(s.source_plan) ? s.source_plan : [];
+  const firstLabel = plan.length
+      ? (plan[0].kind === 'modelscope' ? t('prepare.source_modelscope') : t('prepare.source_huggingface'))
+      : t('prepare.source_huggingface');
   return `<section class="card" aria-labelledby="h-net">
     <header><h2 class="t-card" id="h-net">${t('settings.network')}</h2></header>
     <div class="stack-sm">
+      <div class="field"><span class="lbl">${t('settings.download_source_order')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.download_source_order')}">${[['huggingface_only', t('settings.source_hf_only')], ['huggingface_first', t('settings.source_hf_first')], ['modelscope_first', t('settings.source_ms_first')], ['modelscope_only', t('settings.source_ms_only')]].map(([k, l]) => `<label><input type="radio" name="source_order" value="${k}" ${order === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div><span class="hint">${t('settings.source_order_hint')}</span></div>
+      <p class="t-meta">${th('settings.current_source_order_line', { source: raw(esc(firstLabel)), endpoint: raw(esc(plan[0]?.endpoint || '')) })}</p>
       <div class="field"><label for="s-ep">${t('settings.download_sources_tried_in_order')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-ep" rows="2" data-s="endpoints" spellcheck="false">${esc((s.endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.one_per_line_if_the')}</span></div>
+      <div class="field"><label for="s-msep">${t('settings.modelscope_sources')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-msep" rows="1" data-s="modelscope_endpoints" spellcheck="false" placeholder="https://modelscope.cn">${esc((s.modelscope_endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.modelscope_sources_hint')}</span></div>
       <p class="t-meta" id="s-dl-note">${t('settings.a_mirror_first_then_import')}</p>
       <div class="field"><label for="s-proxy">${t('settings.network_proxy')} <span class="hint">${t('settings.optional_downloads_and_update_checks')}</span></label><input class="input mono" id="s-proxy" data-s="proxy" value="${esc(s.proxy || '')}" placeholder="http://127.0.0.1:7890" autocomplete="off"><span class="hint">${t('settings.proxy_format_hint')} <code>http://127.0.0.1:7890</code></span></div>
       ${tokenField()}
+      ${msTokenField()}
       <div class="field"><label for="s-limit">${t('settings.download_speed_limit')}</label><input class="input" id="s-limit" disabled value="${ta('settings.not_supported_yet')}"><span class="hint">${t('settings.the_download_engine_has_no')}</span></div>
       <div class="field"><label for="s-par">${t('settings.downloads_at_once')}</label><input class="input mono" id="s-par" type="number" min="1" max="16" data-dl="parallel_files" value="${s.downloads?.parallel_files ?? ''}" placeholder="2"><span class="hint">${t('settings.downloads_at_once_hint')}</span></div>
       <div class="field"><label for="s-rng">${t('settings.requests_per_file')}</label><input class="input mono" id="s-rng" type="number" min="1" max="32" data-dl="range_requests" value="${s.downloads?.range_requests ?? ''}" placeholder="4"><span class="hint">${t('settings.requests_per_file_hint')}</span></div>
@@ -168,6 +177,24 @@ function tokenField() {
       <button class="icon-btn" data-action="tok-toggle" aria-pressed="${T.tokShow}" aria-label="${ta('settings.token', { tokShow: T.tokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.tokShow ? 'eye-off' : 'eye')}</button></div>
     <div class="chips"><button class="btn btn-primary sm" data-action="tok-save">${ico('save', true)}${t('settings.save_token')}</button>
       ${set ? `<button class="btn btn-ghost sm" data-action="tok-cancel">${t('settings.cancel')}</button>` : link}</div>${hintTxt}</div>`;
+}
+/* ---------- ModelScope token (issue #80; public files need none) ----------
+   Same shape as the Hugging Face token field above, kept apart: the backend never sends it back
+   (`modelscope_token_set` only). It is sent only to ModelScope origins — never to Hugging Face. */
+const MS_TOKEN_URL = 'https://modelscope.cn/my/myProfile/accessToken';
+function msTokenField() {
+  const set = !!S.settings?.modelscope_token_set, editing = T.msTokEdit || !set;
+  if (!editing) {
+    return `<div class="field key-field" id="f-ms-token"><span class="lbl">${t('settings.modelscope_access_token')} <span class="hint">${t('settings.modelscope_token_optional')}</span></span>
+      <div class="key-row"><code class="keybox mono" id="s-ms-token-box">${MASK}</code><span class="badge sage plain">${ico('success', true)}${t('common.saved')}</span>
+      <button class="btn btn-outline sm" data-action="mstok-edit">${ico('refresh', true)}${t('settings.replace')}</button>
+      <button class="btn btn-outline sm" data-action="mstok-clear">${ico('close', true)}${t('settings.clear')}</button></div><span class="hint">${t('settings.modelscope_token_hint')}</span></div>`;
+  }
+  return `<div class="field key-field" id="f-ms-token"><label for="s-ms-token">${t('settings.modelscope_access_token')} <span class="hint">${t('settings.modelscope_token_optional')}</span></label>
+    <div class="input-row"><input class="input mono" id="s-ms-token" type="${T.msTokShow ? 'text' : 'password'}" value="${esc(T.msTokDraft)}" autocomplete="off" spellcheck="false" autocapitalize="off">
+      <button class="icon-btn" data-action="mstok-toggle" aria-pressed="${T.msTokShow}" aria-label="${ta('settings.token', { tokShow: T.msTokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.msTokShow ? 'eye-off' : 'eye')}</button></div>
+    <div class="chips"><button class="btn btn-primary sm" data-action="mstok-save">${ico('save', true)}${t('settings.save_token')}</button>
+      ${set ? `<button class="btn btn-ghost sm" data-action="mstok-cancel">${t('settings.cancel')}</button>` : `<button class="btn btn-ghost sm" data-action="mstok-open">${ico('external', true)}${t('settings.open_the_token_page')}</button>`}</div><span class="hint">${t('settings.modelscope_token_hint')}</span></div>`;
 }
 /* ---------- remote access (local network access) ---------- */
 const MASK = '••••••••••••••••••••••••';
@@ -475,7 +502,30 @@ export const actions = {
     T.tokDraft = ''; T.tokShow = false; T.tokEdit = false;
     await patch({ hf_token: '' }, t('settings.token_cleared'));
   },
-  async 'tok-open'(b) { try { await api.openUrl(TOKEN_URL); } catch (e) { bad(b, e.message || String(e)); } },  'snip-guide'(b) { T.guide = b.dataset.g; render(); },
+  async 'tok-open'(b) { try { await api.openUrl(TOKEN_URL); } catch (e) { bad(b, e.message || String(e)); } },
+  'mstok-toggle'(b) {
+    T.msTokShow = !T.msTokShow;
+    const inp = document.getElementById('s-ms-token');
+    if (inp) inp.type = T.msTokShow ? 'text' : 'password';
+    b.setAttribute('aria-pressed', String(T.msTokShow));
+    b.setAttribute('aria-label', `${T.msTokShow ? t('settings.hide') : t('settings.show')}${t('settings.token_2')}`);
+    b.innerHTML = ico(T.msTokShow ? 'eye-off' : 'eye');
+  },
+  async 'mstok-save'(b) {
+    const v = (document.getElementById('s-ms-token')?.value || '').trim();
+    if (!v) return bad(b, t('settings.paste_the_token_first'));
+    if (/\s/.test(v)) return bad(b, t('settings.a_token_shouldnt_contain_spaces'));
+    T.msTokDraft = ''; T.msTokShow = false; T.msTokEdit = false;
+    await patch({ modelscope_token: v }, t('settings.token_saved'));
+  },
+  'mstok-edit'() { T.msTokEdit = true; T.msTokDraft = ''; render(); document.getElementById('s-ms-token')?.focus(); },
+  'mstok-cancel'() { T.msTokEdit = false; T.msTokDraft = ''; T.msTokShow = false; render(); },
+  async 'mstok-clear'(b) {
+    if (!(await confirmDialog({ title: t('settings.clear_the_modelscope_access'), body: t('settings.without_it_modelscope_files'), ok: t('settings.clear'), cancel: t('settings.keep_it'), danger: true }))) return;
+    T.msTokDraft = ''; T.msTokShow = false; T.msTokEdit = false;
+    await patch({ modelscope_token: '' }, t('settings.token_cleared'));
+  },
+  async 'mstok-open'(b) { try { await api.openUrl(MS_TOKEN_URL); } catch (e) { bad(b, e.message || String(e)); } },  'snip-guide'(b) { T.guide = b.dataset.g; render(); },
   async 'remote-refresh'(b) { await refreshRemote(); T.fw = undefined; render(); toast(t('settings.address_refreshed'), 'refresh'); },
   'rk-toggle'(b) {
     const k = b.dataset.k, key = S.remoteKeys?.[k === 'access' ? 'access_key' : 'management_key'];
@@ -553,8 +603,8 @@ export const actions = {
   async 'legacy-dismiss'() { await api.legacyDismiss(); S.legacy = { show: false }; notify('legacy'); },
 };
 
-export function onInput(e) { if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value; }
-export function onKey(e) { if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); } }
+export function onInput(e) { if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value; if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value; }
+export function onKey(e) { if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); } if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); } }
 export async function onChange(e) {
   const box = e.target;
   if (!el().contains(box) && !box.closest?.('[data-view=workspace]')) return;
@@ -566,6 +616,7 @@ export async function onChange(e) {
   if (box.dataset?.r) return remoteSwitch(box);
   if (box.dataset?.al && el().contains(box)) return autoChange(box);
   if (box.name === 'update_mode') return patch({ update_mode: box.value });
+  if (box.name === 'source_order') return patch({ source_order: box.value });
   if (box.type === 'checkbox' && box.dataset?.s) {
     const k = box.dataset.s;
     return patch({ [k]: box.checked }, k === 'autostart' ? (box.checked ? t('settings.added_to_startup') : t('settings.removed_from_startup')) : t('settings.settings_saved'));
@@ -578,7 +629,7 @@ export async function onChange(e) {
       const v2 = v.trim();
       if (v2 && !/^(https?|socks5):\/\/[^\s@\/]+(:\d+)?$/i.test(v2) && !/^(https?|socks5):\/\/[^\s@]+@[^\s@\/]+(:\d+)?$/i.test(v2)) return bad(box, `${t('settings.proxy_format_hint')} http://127.0.0.1:7890`);
     }
-    if (k === 'endpoints' && !v.every((x) => /^https?:\/\//.test(x))) return bad(box, t('settings.the_address_must_start_with'));
+    if ((k === 'endpoints' || k === 'modelscope_endpoints') && !v.every((x) => /^https?:\/\//.test(x))) return bad(box, t('settings.the_address_must_start_with'));
     if (k === 'gateway_port' && !(v >= 1024 && v <= 65535)) return bad(box, t('settings.the_port_must_be_between'));
     if ((k === 'conversion_working_set_mib' || k === 'conversion_private_mib') && !(v === 0 || v >= 512)) return bad(box, t('settings.zero_or_at_least_512_mib'));
     if (k === 'engine_ready_timeout_secs' && !(v === 0 || (v >= 30 && v <= 86400))) return bad(box, t('settings.zero_or_30_to_86400_seconds'));

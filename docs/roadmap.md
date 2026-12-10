@@ -125,9 +125,11 @@ Nothing is scoped beyond 0.1.6 yet. The next version's scope is written here whe
   a forced-English build, not on an English Windows.
 - **Basalt temperature-0 determinism**: whether the same settings give the same answer with the MTP draft
   model on and off could not be shown on the test PC (the engine differs between fresh starts on its own).
-- **More download sources and external downloaders** (#80): ModelScope / domestic mirrors and external
-  downloaders (Thunder/迅雷 needs a compliance review first). Not in 0.1.6: the low-cost "export / copy the
-  download link" first stage has not landed yet, and there is still no adapter for either source.
+- **More download sources and external downloaders** (#80): ModelScope landed in the second stage
+  (0.1.7) as an opt-in download source — Hugging Face stays the default and the plan's authority,
+  the fallback order is explicit in Settings, native packs and engine builds stay on Hugging Face /
+  GitHub, and Thunder/迅雷 remains unimplemented pending a compliance review (no integration, no link
+  is handed to an external download manager).
 - **0.1.5 release acceptance checks** (carried over from the 0.1.5 checklist; record the result here when
   run): the installer proof on an empty profile and an in-place 0.1.2 → 0.1.5 upgrade keeping models and
   settings; the window proof at 125% and 175% display scaling — **done** in the 0.1.5 acceptance on build

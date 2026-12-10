@@ -269,6 +269,7 @@ pub fn prepare_plan(m: M<'_>, req: PlanReq) -> R<Value> {
     let pj = json!({
         "id": id, "repo": req.repo, "name": c.name, "file": f.name, "quant": f.quant, "engine": engine, "engine_name": ename,
         "library_root": root, "downloads": downloads, "download_gb": download_gb, "reuse_gb": reuse_gb, "disk_needed_gb": disk_needed,
+        "source_order": m.inner.lock().unwrap().settings["source_order"].clone(), "source_plan": m.inner.lock().unwrap().settings["source_plan"].clone(),
         "free_gb": free, "ok": problems.is_empty(), "problems": problems, "needs_convert": needs_convert, "verdict": f.verdict,
         "engine_install": { "needed": !installed, "label": elabel, "size_mb": emb },
         "steps": [
@@ -517,6 +518,9 @@ pub fn settings_set(app: AppHandle, m: M<'_>, req: SettingsReq) -> Value {
                 if let Some(v) = m.remove(k) {
                     s["token_set"] = Value::Bool(v.as_str().map(|t| !t.trim().is_empty()).unwrap_or(false));
                 }
+            }
+            if let Some(v) = m.remove("modelscope_token") {
+                s["modelscope_token_set"] = Value::Bool(v.as_str().map(|t| !t.trim().is_empty()).unwrap_or(false));
             }
         }
         merge(&mut s, &patch);

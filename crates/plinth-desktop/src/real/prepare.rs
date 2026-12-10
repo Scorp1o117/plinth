@@ -205,6 +205,10 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     let pj = json!({
         "id": id, "repo": req.repo, "name": name, "file": first, "quant": quant, "engine": "llama_cpp", "engine_name": "llama.cpp",
         "revision": req.revision,
+        // The sources this download will try, in order (issue #80) — the prepare page shows the first
+        // one as the current source and offers copy-links for the chosen source.
+        "source_order": source_fields(app, false)["source_order"].clone(),
+        "source_plan": source_fields(app, false)["source_plan"].clone(),
         "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(dl_bytes), "reuse_gb": gb(reuse_bytes),
         "disk_needed_gb": gb(needed), "free_gb": free.map(gb).unwrap_or(0.0), "ok": problems.is_empty(), "problems": problems,
         "needs_convert": false, "verdict": verdict, "confirm": big.json(),
@@ -223,6 +227,22 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     });
     app.plans.lock().unwrap().insert(id.clone(), PlanRec { id, repo: req.repo, revision, file_label: first, engine: "llama_cpp".into(), library_root: root, files, json: pj.clone() });
     Ok(pj)
+}
+
+/// The download sources this plan will be fetched from (issue #80): the settings' source order and
+/// plan, read once at plan time so the prepare page names the source the download will actually try
+/// first — including ModelScope when the person chose it. A native pack plan never goes through
+/// ModelScope (native packs remain Hugging Face downloads), so it carries an empty plan and the page
+/// offers no ModelScope links for it.
+fn source_fields(app: &Arc<App>, native: bool) -> Value {
+    let s = app.settings();
+    if native {
+        return json!({ "source_order": "huggingface_only", "source_plan": [] });
+    }
+    json!({
+        "source_order": s.source_order.as_str(),
+        "source_plan": s.source_plan().iter().map(|e| json!({ "kind": e.kind.as_str(), "endpoint": e.endpoint })).collect::<Vec<_>>(),
+    })
 }
 
 /// The multimodal state a prepare plan shows (issue #73), refined from the card with what the plan itself
@@ -310,6 +330,8 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
     let pj = json!({
         "id": key, "repo": rep.repo, "file": file, "quant": id.label(), "engine": id.as_str(), "engine_name": id.label(),
         "revision": rep.revision, "name": rep.repo.rsplit('/').next().unwrap_or(&rep.repo),
+        // Native packs stay Hugging Face downloads (issue #80): no ModelScope source is offered.
+        "source_order": "huggingface_only", "source_plan": [],
         "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(fetch), "reuse_gb": gb(reuse),
         "disk_needed_gb": gb(fetch + engine_bytes + write), "free_gb": free.map(gb).unwrap_or(0.0),
         "native_download": { "engine_bytes": engine_bytes, "start_confirm": start_big.json(), "start_problems": start_problems },
@@ -470,7 +492,9 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         let agg = Arc::new(Mutex::new(Agg { per: HashMap::new() }));
         let first_endpoint = Arc::new(Mutex::new(None::<String>));
         let sink = {
-            let (agg, h2, t2, fe, counted) = (agg.clone(), h.clone(), task.clone(), first_endpoint.clone(), counted.clone());
+            // Cloned for the sink: it names the source behind each endpoint (issue #80) while the
+            // downloader below is built from the same settings.
+            let (agg, h2, t2, fe, counted, src_settings) = (agg.clone(), h.clone(), task.clone(), first_endpoint.clone(), counted.clone(), settings.clone());
             FnSink(move |p: &TaskProgress| {
                 if !counted.contains(&p.task_id) && !matches!(p.state, TaskState::Failed) {
                     return;
@@ -499,7 +523,12 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
                     TaskState::Queued => mp(Code::PrepQueued, &[("file", json!(p.label))]),
                     _ => mp(Code::PrepDownloading, &[("file", json!(p.label))]),
                 };
-                ev(&h2, &t2, "download", state, json!({ "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": p.endpoint.clone().or_else(|| fe.lock().unwrap().clone()), "switched": switched, "file": p.label, "message": msg }));
+                // The registry behind the endpoint doing the downloading (issue #80): matched against
+                // the settings' source plan, so the prepare page can name ModelScope when ModelScope
+                // served the bytes. `None` (an asset URL, a bare mirror) reads as Hugging Face.
+                let cur_ep = p.endpoint.clone().or_else(|| fe.lock().unwrap().clone());
+                let cur_source = cur_ep.as_deref().and_then(|ep| src_settings.source_plan().iter().find(|s| s.endpoint == ep).map(|s| s.kind.as_str().to_string()));
+                ev(&h2, &t2, "download", state, json!({ "bytes_done": done, "bytes_total": total, "pct": pct, "rate_bps": rate, "eta_s": eta, "endpoint": cur_ep, "source": cur_source, "switched": switched, "file": p.label, "message": msg }));
             })
         };
         let dl = match Downloader::new(lib.clone(), DownloaderConfig::from_settings(&settings), Arc::new(sink)) {
@@ -813,6 +842,9 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
     pj = json!({
         "id": id_s, "repo": req.repo, "name": name, "file": file_name, "quant": quant, "engine": id.as_str(), "engine_name": qeng::label(id),
         "library_root": root.to_string_lossy(), "downloads": [{ "name": file_name, "size_gb": model_gb, "reuse": true }],
+        // A Q4 plan's model files are already local (download or import); its engine install stays
+        // on its own path. No model download source is offered here (issue #80).
+        "source_order": "huggingface_only", "source_plan": [],
         "download_gb": gb(install_bytes), "reuse_gb": model_gb, "disk_needed_gb": gb(install_bytes + write_bytes), "free_gb": free.map(gb).unwrap_or(0.0),
         "ok": problems.is_empty(), "problems": problems, "needs_convert": qp.needs_prepare, "convert_ready": derived_ready, "verdict": verdict,
         "engine_install": q["engine_install"], "confirm": big_json, "q4": q,
