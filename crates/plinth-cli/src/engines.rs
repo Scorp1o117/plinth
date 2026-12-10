@@ -1766,14 +1766,15 @@ fn preview_run(args: &RunArgs, p: &Prepared) -> Res<u8> {
             match a.prepared_readonly(&plan) {
                 Ok(prepared) => {
                     let preset = a.presets().into_iter().find(|x| x.id == p.preset).ok_or("this engine has no such preset")?;
-                    // the command line a start would use, decided from the hardware facts alone (no device probe)
+                    // the command line a start would use, decided from the hardware facts and what a start already wrote down (no
+                    // device probe); the explanation is the one of that very plan, so the printed line and its text never disagree
                     let preview = a.launch_spec_preview(&prepared, &preset, &p.hw);
                     would_probe.extend(preview.probes.clone());
-                    let spec = preview.spec;
                     let explain: Vec<String> = match &p.adapter {
-                        Adapter::Llama(l) => l.explain_launch(&prepared, &preset, &p.hw),
+                        Adapter::Llama(l) => l.explain_launch_on(&prepared, &preset, &p.hw, Some(&preview.plan)),
                         _ => Vec::new(),
                     };
+                    let spec = preview.spec;
                     let notes = a.launch_notes(&prepared, &p.hw);
                     launch = Some((spec.command_line(), spec.to_bat(), spec.files.iter().map(|f| (f.name.clone(), f.contents.clone())).collect(), explain, notes));
                 }

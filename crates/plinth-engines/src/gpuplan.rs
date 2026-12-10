@@ -35,6 +35,9 @@ pub enum Supported {
     RepeatedDevice { flag: &'static str },
     /// The build takes one device number and one only.
     OneDevice { flag: &'static str },
+    /// The build takes a list of cards in this flag, but documents nothing that spreads the model over them: the list selects the
+    /// cards the engine may see, and the model stays on one of them (Strata `0.1.77`: `--gpu 0,1` ran on card 0 alone).
+    ListSelectsOne { flag: &'static str },
     /// The build spreads over every device it sees once the flags are added, and cannot be limited to a chosen subset.
     SpreadsAll,
     /// The build spreads by weight over the devices named (`--layer-split auto` with `--tensor-split`).
@@ -54,6 +57,7 @@ impl Supported {
             Policy::DeviceList { flag, .. } => Supported::DeviceList { flag: *flag, form: form.unwrap_or(ValueForm::Comma) },
             Policy::RepeatedDevice { flag } => Supported::RepeatedDevice { flag: *flag },
             Policy::OneDevice { flag } => Supported::OneDevice { flag: *flag },
+            Policy::ListSelectsOne { flag } => Supported::ListSelectsOne { flag: *flag },
             Policy::SpreadsAll { .. } => Supported::SpreadsAll,
             Policy::TensorSplit => Supported::TensorSplit,
             Policy::Unclear { why } => Supported::Unclear { why: why.clone() },
@@ -68,6 +72,7 @@ impl Supported {
             Supported::DeviceList { .. } => "device_list",
             Supported::RepeatedDevice { .. } => "repeated_device",
             Supported::OneDevice { .. } => "one_device",
+            Supported::ListSelectsOne { .. } => "list_selects_one",
             Supported::SpreadsAll => "spreads_all",
             Supported::TensorSplit => "tensor_split",
             Supported::Unclear { .. } => "unclear",
@@ -129,6 +134,9 @@ pub struct GpuPlan {
     pub assumed: GpuSet,
     /// The arguments Plinth writes for the cards (`--gpu 0,1`, `--layer-split auto`, `--device CUDA0,CUDA1`, ...).
     pub args: Vec<String>,
+    /// Environment the launch needs so the engine sees exactly these cards, for an engine with no device list of its own
+    /// (PolyStrata: `CUDA_VISIBLE_DEVICES`, because its `--layer-split auto` spreads over every CUDA device the process sees).
+    pub env: Vec<(String, String)>,
     /// The backend binding of a llama.cpp launch (its `--device` ids and the PCI bus order).
     pub binding: GpuBinding,
     /// Sentences for the plan: why this set, why not the requested one, what Plinth cannot confirm.
@@ -150,6 +158,7 @@ impl Default for GpuPlan {
             unknown: None,
             assumed: GpuSet::default(),
             args: Vec::new(),
+            env: Vec::new(),
             binding: GpuBinding::Unneeded,
             notes: Vec::new(),
         }
@@ -187,10 +196,33 @@ impl GpuPlan {
         self
     }
 
+    /// This plan with the environment the engine reads its cards from (`CUDA_VISIBLE_DEVICES` and the CUDA device order).
+    pub fn with_env(mut self, env: Vec<(String, String)>) -> GpuPlan {
+        self.env = env;
+        self
+    }
+
+    /// The `CUDA_VISIBLE_DEVICES`/`CUDA_DEVICE_ORDER` binding of a set of probed cards: the engine then sees exactly these cards, in
+    /// the order Plinth lists them, and `--layer-split auto` spreads over them instead of over every card in the PC.
+    pub fn cuda_visibility(indices: &[usize]) -> Vec<(String, String)> {
+        vec![
+            ("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()),
+            ("CUDA_VISIBLE_DEVICES".to_string(), indices.iter().map(usize::to_string).collect::<Vec<_>>().join(",")),
+        ]
+    }
+
     /// The sentence a one-card route needs when more than one card was asked for: which card runs, and which stay idle. Nothing is
     /// refused — the plan says what the engine's own flags allow.
+    ///
+    /// Not for a build that was not asked ([`Supported::Unknown`]) or one whose list selects a card without spreading the model
+    /// ([`Supported::ListSelectsOne`]): neither is a one-card *route*, and each already says in its own note what it knows and what
+    /// the engine's help allows. Claiming "this route takes one graphics card" there would be a decision Plinth did not make.
     pub fn explain_single(mut self, hw: &HardwareFacts, requested: &GpuSet) -> GpuPlan {
-        if self.effective.len() == 1 && requested.len() > 1 && !self.notes.iter().any(|n| n.contains("takes one")) {
+        if self.effective.len() == 1
+            && requested.len() > 1
+            && !matches!(self.supported, Supported::Unknown | Supported::ListSelectsOne { .. } | Supported::ChoosesItself)
+            && !self.notes.iter().any(|n| n.contains("takes one"))
+        {
             let idle: Vec<String> = requested
                 .indices
                 .iter()
@@ -237,7 +269,14 @@ impl GpuPlan {
             }
         } else if user.spread {
             // a spread decided by hand: Plinth's own spread arguments would be a second answer
-            if matches!(self.supported, Supported::SpreadsAll | Supported::TensorSplit | Supported::DeviceList { .. } | Supported::RepeatedDevice { .. }) {
+            if matches!(
+                self.supported,
+                Supported::SpreadsAll
+                    | Supported::TensorSplit
+                    | Supported::DeviceList { .. }
+                    | Supported::RepeatedDevice { .. }
+                    | Supported::ListSelectsOne { .. }
+            ) {
                 self.args.clear();
                 self = self.with_note("Plinth's own collection of spread arguments was left out because your extra arguments decide the spread themselves.");
             }

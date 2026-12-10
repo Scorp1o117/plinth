@@ -970,6 +970,10 @@ pub struct LaunchSpec {
 pub struct LaunchPreview {
     /// The command line, `.bat` and files a start would use, decided without running a program.
     pub spec: LaunchSpec,
+    /// The card plan that command line was built from (requested, supported and effective, and why): the preview's own figures —
+    /// its context, its estimate and its explanation — come from this same plan, so one preview never describes two launches.
+    #[serde(skip)]
+    pub plan: crate::gpuplan::GpuPlan,
     /// What a real start probes by running the engine's program (for example the device list of a CUDA build), in words: a
     /// preview decides without it, and says what it therefore did not decide.
     #[serde(default)]

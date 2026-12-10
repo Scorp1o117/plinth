@@ -226,7 +226,7 @@ pub trait EngineAdapter: Send + Sync {
     /// engine's program, and what this preview therefore left undecided. Default: nothing to probe, the same spec as
     /// [`launch_spec`](Self::launch_spec).
     fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
-        LaunchPreview { spec: self.launch_spec(prepared, preset, hw), probes: Vec::new() }
+        LaunchPreview { spec: self.launch_spec(prepared, preset, hw), plan: crate::gpuplan::GpuPlan::default(), probes: Vec::new() }
     }
 
     /// Plain-language remarks about this launch on this PC (for example "only 2 GB of RAM is free,

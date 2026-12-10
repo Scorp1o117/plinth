@@ -1310,19 +1310,25 @@ impl EngineAdapter for StrataAdapter {
     }
 
     /// A preview decides the same command line from the hardware alone: it does not run the engine's `--help` to read which
-    /// multi-GPU flags this build documents, so it starts from `--gpu <first card>` and `probes` says what a real start would ask.
-    /// Everything else (which cards, their total video memory, the context) is the same.
+    /// multi-GPU flags this build documents, so it decides from what a start already wrote down and `probes` says what a real start
+    /// would ask when nothing is known yet.
     fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
         let devices = device_plan(&prepared.build, &prepared.options, hw, qwen4::is_strata_native(prepared.model.first()), false);
         let mut probes = Vec::new();
-        if devices.effective.is_multi() {
-            let exe = if qwen4::is_strata_native(prepared.model.first()) { prepared.build.server_exe.clone() } else { gguf_exe(prepared) };
-            probes.push(format!(
-                "a real start runs `{} --help` (a fraction of a second) to read which graphics-card flags this build documents, and passes `--layer-split auto` with `--split-device` (or `--tensor-split`) only when that help names them; this preview runs nothing and shows the single-card form",
-                exe.display()
-            ));
+        // only a decision this preview could not make is worth naming: when the build's answer is known (a start or a fit wrote it
+        // down), the preview's line is the start's line
+        if matches!(devices.supported, crate::gpuplan::Supported::Unknown) {
+            let requested = prepared.options.tuning.devices.clone().unwrap_or(crate::hardware::Devices::Auto);
+            let cards = hw.launch_gpus(&requested, prepared.build.build.backend.gpu_vendor(), prepared.options.force_cpu, true).0;
+            if cards.is_multi() {
+                let exe = if qwen4::is_strata_native(prepared.model.first()) { prepared.build.server_exe.clone() } else { gguf_exe(prepared) };
+                probes.push(format!(
+                    "a real start runs `{} --help` (a fraction of a second) to read which graphics-card flags this build documents, then names the cards, the context and the estimate from that answer; this preview runs nothing and shows the one-card launch it can decide without asking, which is the launch of a build whose help documents no spread",
+                    exe.display()
+                ));
+            }
         }
-        LaunchPreview { spec: self.spec_of(prepared, preset, hw, false), probes }
+        LaunchPreview { plan: devices, spec: self.spec_of(prepared, preset, hw, false), probes }
     }
 
     fn launch_notes(&self, prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
@@ -1452,13 +1458,16 @@ fn gguf_exe_of(build: &InstalledBuild) -> PathBuf {
 
 /// What this launch tells the engine about the graphics cards, and the sentences that explain it (see [`crate::gpuplan`]).
 ///
-/// The flags come from the engine's own `--help` ([`crate::multigpu`]), never from a guess. The real `strata.exe` `0.1.56`
-/// documents `--gpu LIST` — "run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every visible one)" — so every
-/// card of the request is named in that one flag. The Go route documents `--layer-split auto` with `--split-device` and gets those,
-/// or `--tensor-split` weighted by each card's video memory. The native route's `--device` names one card. A build that could not be
-/// asked, or whose help does not say how several cards are given, is started on one card with a note that says so; a build that
-/// documents no device flag at all is left to pick its own cards, and the figure is then **unknown**, never the request's sum.
-/// Nothing here refuses a start. `ask` is `false` for a preview, which runs no program of the engine.
+/// The flags come from the engine's own `--help` ([`crate::multigpu`]), never from a guess. The real `strata.exe` `0.1.77`
+/// documents `--gpu LIST` — "run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every visible one)" — but nothing
+/// that spreads the model, and a real launch with `--gpu 0,1` ran on **card 0 alone**: its log named GPU 0, card 1 stayed at its
+/// baseline, and the many-card context it had been sized for (560128) could not exist on the one card that loaded. So a `--gpu` list
+/// **selects** cards, it does not prove a split: this route names one card and sizes every figure from it. Only a build that also
+/// documents `--layer-split auto` gets a spread, and the Go route's documented split pair gets its own flags. The native route's
+/// `--device` names one card. A build that could not be asked, or whose help does not say how several cards are given, is started on
+/// one card with a note that says so; a build that documents no device flag at all is left to pick its own cards, and the figure is
+/// then **unknown**, never the request's sum. Nothing here refuses a start. `ask` is `false` for a preview, which runs no program of
+/// the engine and reads what a start already wrote down.
 fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFacts, native: bool, ask: bool) -> crate::gpuplan::GpuPlan {
     use crate::gpuplan::{GpuPlan, Supported};
     use crate::hardware::{Devices, GpuSet};
@@ -1470,7 +1479,7 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
     let weights: Vec<u64> = cards.indices.iter().filter_map(|i| hw.gpus.get(*i)).map(|g| g.vram_total_mib).collect();
     let exe = if native { build.server_exe.clone() } else { gguf_exe_of(build) };
     // a real start asks the build; a preview (and a note written for a preview) uses only what a start already read
-    let help = if ask { multigpu::read_help(&exe) } else { multigpu::known_help(&exe) };
+    let help = if ask { multigpu::read_help_in(&build.root, &exe) } else { multigpu::known_help_in(&build.root, &exe) };
     let answered = help.as_ref();
     let help_arg = if ask { Help::Asked(answered) } else { answered.map_or(Help::NotRun, |h| Help::Asked(Some(h))) };
     let policy = multigpu::policy(route, help_arg);
@@ -1502,6 +1511,26 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
             GpuPlan::cards(requested.clone(), supported.clone(), cards.clone(), DeviceArgs::list(flag, &[], &numbers, ValueForm::Repeated).args)
         }
         Policy::OneDevice { flag } => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), DeviceArgs::one(flag, &one_number).args),
+        // a list of cards and nothing that spreads the model over them: the list selects the cards the engine may see, and the model
+        // stays on one. The real Strata 0.1.77 ran on card 0 alone with `--gpu 0,1` (its log named GPU 0, card 1 idle), so this
+        // launch names one card, and every figure (the context, the offload, the estimate) is that card's.
+        Policy::ListSelectsOne { flag } => {
+            let idle = cards.without(best.unwrap_or(0)).names(hw);
+            let idle = match idle.len() {
+                0 => String::new(),
+                1 => format!("; {} stays idle", idle[0]),
+                _ => format!("; {} stay idle", idle.join(", ")),
+            };
+            GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), DeviceArgs::one(flag, &one_number).args).with_note(format!(
+                "This build's `--help` documents a list in `{}`, but nothing that spreads the model over the cards it names: a real \
+                 launch of Strata 0.1.77 with `--gpu 0,1` loaded on card 0 alone (its log named GPU 0, and card 1 stayed idle), so a \
+                 large context sized for the pair could not be held. This launch names one card ({}) and sizes the context and the \
+                 estimate from it{}.",
+                flag,
+                one.names(hw).join(" + "),
+                idle
+            ))
+        }
         // the Strata routes document no blind spread (PolyStrata's `--layer-split auto` is its own): one card, said plainly
         Policy::SpreadsAll { .. } => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), DeviceArgs::one(if native { "--device" } else { "--gpu" }, &one_number).args)
             .with_note(format!("This build documents only a spread over every card it sees, which cannot be limited to a chosen set, so this launch starts on {} and the others stay idle; nothing is refused.", one.names(hw).join(" + "))),
@@ -1648,28 +1677,69 @@ mod tests {
         HardwareFacts { gpus: vec![card("RTX 4060", 8192, 7000, (8, 9)), card("RTX 5080", 16303, 15000, (12, 0))], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) }
     }
 
+    /// The dual-GPU acceptance evidence, as a test: Strata `0.1.77` documents `--gpu LIST` and nothing that spreads the model, and a
+    /// real launch with `--gpu 0,1` loaded on **card 0 alone** (its log named GPU 0, card 1 stayed at its baseline, and the 560128
+    /// token context sized for the pair could not exist on the one card that loaded). A list selects cards; it is not a split. So the
+    /// plan names one card, and its video memory — and therefore the context — is that card's, never the pair's.
     #[test]
-    fn a_two_card_gguf_start_names_both_cards_in_the_flag_the_builds_help_documents() {
-        use crate::hardware::Devices;
+    fn a_strata_gguf_gpu_list_that_documents_no_split_names_one_card_and_sizes_from_it() {
+        use crate::hardware::{Devices, GpuVendor};
         let t = tempfile::tempdir().unwrap();
         let b = sample_build(t.path(), Backend::Cuda12, "strata.exe");
         let hw = two_card_pc();
-        // the real Strata 0.1.56 GGUF help: one comma list of nvidia-smi/PCI indices in --gpu
+        // the real Strata 0.1.77 GGUF help: one comma list of nvidia-smi/PCI indices in --gpu, and no --layer-split/--split-device
         crate::multigpu::remember_help(&b.server_exe, crate::multigpu::parse_help("  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every
                        visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine,
+  --trim-stage-weights an explicit --layer-split: each GPU loads only its own layers' dense weights
 "));
         let plan = device_plan(&b, &LaunchOptions::default(), &hw, false, false);
-        assert_eq!(plan.args, ["--gpu", "0,1"], "{plan:?}");
-        assert_eq!(plan.effective.indices, [0, 1], "{plan:?}");
-        assert!(plan.supported.names_several());
-        // the command line the plan hands the engine carries them: every card the request named
+        // the plan names one card: the best of the set (the newer, roomier one here; two equal cards keep the probe's first)
+        assert_eq!(plan.args, ["--gpu", "1"], "{plan:?}");
+        assert_eq!(plan.effective.indices, [1], "{plan:?}");
+        assert_eq!(plan.supported.as_str(), "list_selects_one", "{plan:?}");
+        assert!(!plan.supported.clone().names_several(), "a list that cannot spread is not a multi-card support: {plan:?}");
+        assert_eq!(plan.memory(&hw), crate::gpuplan::GpuMemory::Known { total_mib: 16_303, free_mib: Some(15_000) });
+        assert_eq!(plan.estimate_set(&hw).indices, [1], "the estimate is that card's, never the pair's");
+        assert!(plan.notes.iter().any(|n| n.contains("0.1.77") && n.contains("card 0 alone")), "{:?}", plan.notes);
+        // the command line the plan hands the engine carries that one card
         let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &plan.args, &verified(), false, &[]).join(" ");
-        assert!(j.contains("--gpu 0,1"), "{j}");
-        // a chosen pair is the pair that is named, never both cards of the PC
-        let chosen = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cards(vec![1])), ..Default::default() }, ..Default::default() };
+        assert!(j.contains("--gpu 1 ") && !j.contains("--gpu 1,0"), "{j}");
+        // a pair chosen by hand is still one card: the best of the chosen pair, and nothing from the third card of the PC
+        let chosen = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cards(vec![0, 1])), ..Default::default() }, ..Default::default() };
         let plan = device_plan(&b, &chosen, &hw, false, false);
         assert_eq!(plan.args, ["--gpu", "1"], "{plan:?}");
         assert_eq!(plan.effective.indices, [1]);
+        // the context is the one card's: the pair's spare video memory would have sized a very much longer one
+        let model = ModelFiles {
+            name: "m".into(),
+            shards: vec![PathBuf::from("m.gguf")],
+            total_bytes: 15_000 << 20,
+            facts: crate::gguf::GgufFacts {
+                architecture: Some("qwen4exp".into()),
+                block_count: Some(8),
+                context_length: Some(600_000),
+                head_count: Some(8),
+                head_count_kv: Some(2),
+                key_length: Some(64),
+                ..Default::default()
+            },
+            companions: vec![],
+        };
+        let tuning = control::EngineTuning::for_engine(EngineId::Strata, &LaunchOptions::default(), &hw);
+        let ctx_one = control::engine_context_on(crate::types::PresetId::Balanced, &LaunchOptions::default(), &model, &hw, &tuning, Some(GpuVendor::Nvidia), Some(&plan));
+        let pair = crate::gpuplan::GpuPlan::cards(
+            Devices::Auto,
+            crate::gpuplan::Supported::DeviceList { flag: "--gpu", form: crate::multigpu::ValueForm::Comma },
+            hw.select_gpus(&Devices::Auto, Some(GpuVendor::Nvidia)),
+            vec!["--gpu".into(), "0,1".into()],
+        );
+        let ctx_pair = control::engine_context_on(crate::types::PresetId::Balanced, &LaunchOptions::default(), &model, &hw, &tuning, Some(GpuVendor::Nvidia), Some(&pair));
+        assert_eq!(ctx_one, control::VERIFIED_CONTEXT, "one card's free memory holds only the verified floor");
+        assert!(ctx_pair > 500_000, "the pair's total free memory is what the old plan sized: {ctx_pair}");
+        // a preview and a start of the same build read the same written-down `--help` and decide the same one-card launch
+        let launch = device_plan(&b, &chosen, &hw, false, true);
+        let preview = device_plan(&b, &chosen, &hw, false, false);
+        assert_eq!(launch.args, preview.args, "the preview shows the arguments a start would pass: {launch:?}");
     }
 
     #[test]
@@ -1706,9 +1776,10 @@ mod tests {
         assert!(!plan.effective.is_empty() && plan.notes.iter().any(|n| n.contains("CPU-only choice is not applied")), "{plan:?}");
     }
 
-    /// Three cards, two chosen: the binding and the split weights name the chosen pair only, never the third card.
+    /// Three cards, two chosen: a list flag with no documented split still selects one card, while a documented tensor split
+    /// names and weighs only the chosen pair — the third card is never in either launch.
     #[test]
-    fn three_cards_with_two_chosen_bind_and_weight_only_the_pair() {
+    fn three_cards_with_two_chosen_name_only_the_pair_and_never_the_third() {
         use crate::hardware::{Devices, GpuFacts, GpuVendor};
         let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
         let hw = HardwareFacts {
@@ -1718,14 +1789,14 @@ mod tests {
         };
         let t = tempfile::tempdir().unwrap();
         let b = sample_build(t.path(), Backend::Cuda12, "strata.exe");
-        // a list flag: --gpu LIST takes the pair's own numbers (0 and 2), never 1
+        // a list flag with no documented split: one card, the best of the chosen pair (card C), and never the card that was not chosen
         crate::multigpu::remember_help(&b.server_exe, crate::multigpu::parse_help("  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every
 "));
         let opts = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cards(vec![0, 2])), ..Default::default() }, ..Default::default() };
         let plan = device_plan(&b, &opts, &hw, false, false);
-        assert_eq!(plan.effective.indices, [0, 2], "{plan:?}");
-        assert_eq!(plan.args, ["--gpu", "0,2"], "the pair's numbers only: {plan:?}");
-        assert_eq!(plan.memory(&hw), crate::gpuplan::GpuMemory::Known { total_mib: 8192 + 16303, free_mib: Some(7000 + 15000) });
+        assert_eq!(plan.effective.indices, [2], "{plan:?}");
+        assert_eq!(plan.args, ["--gpu", "2"], "the chosen pair's best card, and not the third: {plan:?}");
+        assert_eq!(plan.memory(&hw), crate::gpuplan::GpuMemory::Known { total_mib: 16303, free_mib: Some(15000) });
         // a tensor split: the weights are the pair's video memory, and the third card is not in the list
         let t2 = tempfile::tempdir().unwrap();
         let b2 = sample_build(t2.path(), Backend::Cuda12, "strata.exe");
