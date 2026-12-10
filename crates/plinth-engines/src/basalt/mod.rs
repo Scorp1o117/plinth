@@ -530,12 +530,32 @@ fn converter_ok(dir: &Path) -> bool {
     CONVERTER_FILES.iter().all(|f| dir.join(f).is_file())
 }
 
+/// Where the serve tree sits, relative to the build, when the executable is at `exe_rel`: it is beside the executable's parent
+/// folder — `<build>/serve` for an official release (`bin/basalt.exe`) and `<build>/src/serve` for the pinned build
+/// (`src/bin/basalt.exe`) — never inside `bin/`. Both layouts keep it there and the engine reads its profiles and tools from that
+/// place, so a build whose tree is linked into `bin/` cannot serve.
+fn serve_tree_rel(exe_rel: &Path) -> PathBuf {
+    exe_rel.parent().and_then(Path::parent).unwrap_or(Path::new("")).join("serve")
+}
+
+/// The executable and the serve tree it reads, as the links an import makes: the tree and the `tools` and `data` beside it keep
+/// their own relative path in the build (see [`serve_tree_rel`]), exactly as the release zip and the pinned tree lay them out.
+fn exe_and_serve_items(r: &Path, exe_rel: &Path) -> Vec<LinkItem> {
+    let serve = serve_tree_rel(exe_rel);
+    vec![
+        LinkItem { from: r.join(exe_rel), to: exe_rel.to_path_buf() },
+        LinkItem { from: r.join(&serve), to: serve.clone() },
+        LinkItem { from: r.join(serve.with_file_name("tools")), to: serve.with_file_name("tools") },
+        LinkItem { from: r.join(serve.with_file_name("data")), to: serve.with_file_name("data") },
+    ]
+}
+
 /// The serve-tree folders that are not beside a build's executable: `serve`, `tools` and `data` are the Python tree and the
 /// profiles the engine reads, so a folder without them is not a whole build (the identity check already refuses a folder that
 /// never had them; this names the case in one sentence instead of an IO error).
 fn missing_serve_tree(root: &Path, exe_rel: &Path) -> Vec<String> {
-    let prefix = exe_rel.parent().and_then(Path::parent).unwrap_or(Path::new(""));
-    ["serve", "tools", "data"].into_iter().filter(|d| !root.join(prefix).join(d).is_dir()).map(str::to_string).collect()
+    let serve = serve_tree_rel(exe_rel);
+    ["serve", "tools", "data"].into_iter().filter(|d| !root.join(serve.with_file_name(d)).is_dir()).map(str::to_string).collect()
 }
 
 /// What a Basalt build's folder does not have, as plan warnings and never as a refusal (issue #124). Python and the converter are
@@ -1351,8 +1371,6 @@ impl BasaltAdapter {
                 found_rel.version,
             )
         };
-        let prefix = exe_rel.parent().and_then(Path::parent).unwrap_or(Path::new(""));
-        let root_of_serve = r.join(prefix).join("serve");
         let missing = missing_serve_tree(r, &exe_rel);
         if !missing.is_empty() {
             return Err(Error::Unsupported(format!(
@@ -1362,12 +1380,7 @@ impl BasaltAdapter {
                 exe_rel.display()
             )));
         }
-        let mut items = vec![
-            LinkItem { from: r.join(&exe_rel), to: exe_rel.clone() },
-            LinkItem { from: root_of_serve.clone(), to: exe_rel.parent().unwrap_or(Path::new("")).join("serve") },
-            LinkItem { from: root_of_serve.with_file_name("tools"), to: exe_rel.parent().unwrap_or(Path::new("")).join("tools") },
-            LinkItem { from: root_of_serve.with_file_name("data"), to: exe_rel.parent().unwrap_or(Path::new("")).join("data") },
-        ];
+        let mut items = exe_and_serve_items(r, &exe_rel);
         for (to, from) in parts {
             if from.exists() {
                 items.push(LinkItem { from, to: PathBuf::from(to) });
@@ -3033,6 +3046,39 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert!(w.contains("cudart64_13.dll") && w.contains("--only basalt-cuda"), "{w}");
         assert!(w.contains("converter") && w.contains("--only basalt-converter-071"), "{w}");
         assert!(w.contains("Python") && w.contains("--only strata-control"), "{w}");
+        // the imported build keeps the release zip's layout: the serve tree is beside `bin/`, at the path the engine reads it
+        // from (and where the release's own identity check looked), not linked into `bin/`
+        for rel in ["serve/__init__.py", "tools/model_file.py", "data/profiles/qwen4exp-40x256.prof"] {
+            assert!(b.root.join(rel).is_file(), "{rel} is not at that path in {}: the serve tree was linked somewhere else", b.root.display());
+        }
+        assert!(!b.root.join("bin").join("serve").exists(), "the serve tree belongs beside bin/, not inside it");
+        assert!(!b.root.join("bin").join("tools").exists() && !b.root.join("bin").join("data").exists(), "tools and data belong beside bin/ too");
+    }
+
+    /// The build's serve tree keeps the source folder's own relative path: `<build>/serve` and `<build>/tools` for an official
+    /// release (`bin/basalt.exe`), `<build>/src/serve` and `<build>/src/tools` for the pinned build (`src/bin/basalt.exe`). A
+    /// build that linked them into `bin/` (or `src/bin/`) imported without error and then could not serve, so the targets are
+    /// asserted here for both routes: the pinned one needs the real 272 MB executable to import, and this is the layout it makes.
+    #[test]
+    fn the_serve_tree_is_linked_beside_the_build_and_never_inside_bin() {
+        let r = Path::new("r");
+        let release = exe_and_serve_items(r, Path::new("bin/basalt.exe"));
+        let to: Vec<&Path> = release.iter().map(|i| i.to.as_path()).collect();
+        assert_eq!(to, [Path::new("bin/basalt.exe"), Path::new("serve"), Path::new("tools"), Path::new("data")]);
+        assert_eq!(release[1].from, Path::new("r/serve"));
+        let pinned = exe_and_serve_items(r, Path::new("src/bin/basalt.exe"));
+        let to: Vec<&Path> = pinned.iter().map(|i| i.to.as_path()).collect();
+        assert_eq!(to, [Path::new("src/bin/basalt.exe"), Path::new("src/serve"), Path::new("src/tools"), Path::new("src/data")]);
+        assert_eq!(pinned[1].from, Path::new("r/src/serve"));
+        // the folders a build is refused for are looked for where it links them
+        assert_eq!(serve_tree_rel(Path::new("bin/basalt.exe")), Path::new("serve"));
+        assert_eq!(serve_tree_rel(Path::new("src/bin/basalt.exe")), Path::new("src/serve"));
+        let t = tempfile::tempdir().unwrap();
+        let pinned_root = t.path().join("basalt");
+        assert_eq!(missing_serve_tree(&pinned_root, Path::new("src/bin/basalt.exe")), ["serve", "tools", "data"]);
+        std::fs::create_dir_all(pinned_root.join("src").join("serve")).unwrap();
+        std::fs::create_dir_all(pinned_root.join("src").join("tools")).unwrap();
+        assert_eq!(missing_serve_tree(&pinned_root, Path::new("src/bin/basalt.exe")), ["data"]);
     }
 
     /// The identity is not weakened: a folder whose exe is not a pinned release exe, or that has no exe at all, is refused — and a
