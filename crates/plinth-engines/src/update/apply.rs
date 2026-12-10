@@ -339,6 +339,7 @@ impl Updater {
             model: model.as_deref(),
             log_dir: &log_dir.join("smoke"),
             ready_timeout: opts.smoke_timeout,
+            on_step: None,
         });
         if !smoke_report.passed {
             let why = smoke_report.failure.clone().unwrap_or_else(|| "it did not pass".into());

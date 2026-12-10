@@ -66,6 +66,8 @@ pub struct SmokeOptions<'a> {
     pub log_dir: &'a Path,
     /// Upper limit for the server to become ready.
     pub ready_timeout: Duration,
+    /// Told about each step as it finishes, before [`run`] returns: a found build's test can show the steps while they happen.
+    pub on_step: Option<&'a dyn Fn(&SmokeStep)>,
 }
 
 struct Kill(Option<Child>);
@@ -128,6 +130,14 @@ fn http(port: u16, method: &str, path: &str, body: Option<&str>, timeout: Durati
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+/// Records a step and lets the caller's watcher see it at once (the report is only returned when the test is over).
+fn push_step(o: &SmokeOptions<'_>, rep: &mut SmokeReport, step: SmokeStep) {
+    if let Some(f) = o.on_step {
+        f(&step);
+    }
+    rep.steps.push(step);
+}
+
 pub fn run(o: &SmokeOptions<'_>) -> SmokeReport {
     let t0 = Instant::now();
     let _ = std::fs::create_dir_all(o.log_dir);
@@ -144,7 +154,7 @@ pub fn run(o: &SmokeOptions<'_>) -> SmokeReport {
         log_dir: o.log_dir.to_path_buf(),
     };
     let fail = |mut rep: SmokeReport, step: &str, detail: String, plain: String, coded: Coded| {
-        rep.steps.push(SmokeStep { name: step.into(), ok: false, detail });
+        push_step(o, &mut rep, SmokeStep { name: step.into(), ok: false, detail });
         rep.failure = Some(plain);
         rep.failure_code = Some(coded);
         rep.elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -172,7 +182,7 @@ pub fn run(o: &SmokeOptions<'_>) -> SmokeReport {
                     return fail(rep, "version", format!("reports {ver}, expected {want}"), format!("The downloaded program says it is {ver}, not the {want} that was announced, so it was not used."), Coded::new(Code::SmokeWrongVersion).with("found", ver.clone()).with("expected", want.to_string()));
                 }
             }
-            rep.steps.push(SmokeStep { name: "version".into(), ok: true, detail: format!("reports {ver}") });
+            push_step(o, &mut rep, SmokeStep { name: "version".into(), ok: true, detail: format!("reports {ver}") });
         }
     }
 
@@ -254,7 +264,7 @@ pub fn run(o: &SmokeOptions<'_>) -> SmokeReport {
             Coded::new(Code::SmokeNotReady).with("seconds", o.ready_timeout.as_secs()).with("log", one_line(&log)),
         );
     }
-    rep.steps.push(SmokeStep {
+    push_step(o, &mut rep, SmokeStep {
         name: "ready".into(),
         ok: true,
         detail: if o.model.is_some() { "model loaded, /health answered 200".into() } else { "the server started and answered HTTP".into() },
@@ -264,7 +274,7 @@ pub fn run(o: &SmokeOptions<'_>) -> SmokeReport {
     if o.model.is_some() {
         let body = r#"{"model":"plinth-smoke","messages":[{"role":"user","content":"Say hello."}],"max_tokens":8,"temperature":0,"stream":false}"#;
         match http(port, "POST", "/v1/chat/completions", Some(body), o.ready_timeout.max(Duration::from_secs(60))) {
-            Ok((200, b)) if b.contains("\"choices\"") => rep.steps.push(SmokeStep { name: "chat".into(), ok: true, detail: "answered a chat request".into() }),
+            Ok((200, b)) if b.contains("\"choices\"") => push_step(o, &mut rep, SmokeStep { name: "chat".into(), ok: true, detail: "answered a chat request".into() }),
             Ok((code, b)) => {
                 let log = tail(&err_log, 6);
                 drop(guard);

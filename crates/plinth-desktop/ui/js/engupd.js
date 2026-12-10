@@ -73,8 +73,8 @@ function progress() {
     <button class="btn btn-ghost sm" data-action="engupd-cancel">${t('engupd.action.cancel')}</button></div>`;
 }
 
-/** The start-up test, line by line. */
-function smokeHtml(s) {
+/** The start-up test, line by line (the engine update card and a found build's result share it). */
+export function smokeHtml(s) {
   if (!s) return '';
   const steps = (s.steps || []).map((x) => `<span class="badge ${x.ok ? 'sage' : 'rose'} plain" data-step="${esc(x.name)}" data-ok="${x.ok}">${ico(x.ok ? 'check' : 'close', true)}${esc(t(`engupd.smoke.step.${x.name}`))}</span>`).join('');
   const kind = s.kind === 'model' ? th('engupd.smoke.kind.model', { model: s.model || '' }) : t('engupd.smoke.kind.version_and_health');

@@ -15,7 +15,7 @@ use plinth_engines::{
     host::EngineHost,
     llama_cpp::{catalog as lcat, LlamaCppAdapter},
     supervisor::{EngineEvent, InstanceState, StartOptions},
-    Backend, BuildRef, EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, MmprojChoice, ModelFiles, PresetId, Tuning,
+    update::SmokeStep, Backend, BuildRef, EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, MmprojChoice, ModelFiles, PresetId, Tuning,
 };
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
@@ -24,7 +24,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 /// Folders where an existing llama.cpp build may already live (read-only scan; a build found there is hardlinked, never moved).
 pub fn scan_dirs(app: &App, include_saved: bool) -> Vec<PathBuf> {
@@ -818,6 +818,14 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
     let previous = plinth_engines::active::read(&lib, id).map(|p| p.active).or_else(|| before.first().map(plinth_engines::active::dir_name));
     let dest = lib.build_dir(id, &BuildRef { engine: id, version: found.version.clone(), backend: found.backend }.dir_name());
     app.log(handle, "info", "engines", format!("Using {} {} found at {}", id.label(), found.version, found.root.display()));
+    // The window hears the test move, step by step: the import first, then each check the start-up test finishes.
+    let tell = |stage: &str, step: Option<&SmokeStep>| {
+        let mut p = json!({ "root": root, "engine": id.as_str(), "stage": stage });
+        if let Some(s) = step {
+            p["step"] = json!(s);
+        }
+        let _ = handle.emit("found://state", p);
+    };
 
     let mut staging = None;
     let build = if let Some(existing) = before.into_iter().find(|b| b.root == dest) {
@@ -833,13 +841,16 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
             EngineId::LlamaCpp => Arc::new(adapter(app, tmp.path())),
             other => qeng::make(app, tmp.path(), other)?,
         };
+        tell("import", None);
         let build = importer.import(&found, &Fwd(|_| {})).map_err(|e| errors::from_engines(&e))?;
         staging = Some(tmp);
         build
     };
+    tell("test", None);
     let log_dir = library.join("logs").join("found").join(plinth_engines::active::dir_name(&build));
     let smoke = if id == EngineId::LlamaCpp {
         let model = plinth_engines::update::smoke::find_tiny_model(&lib, 1_500_000_000);
+        let on_step = |s: &SmokeStep| tell("test", Some(s));
         plinth_engines::update::smoke::run(&plinth_engines::update::smoke::SmokeOptions {
             exe: &build.server_exe,
             expect_version: Some(build.build.version.as_str()),
@@ -847,9 +858,11 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
             model: model.as_deref(),
             log_dir: &log_dir,
             ready_timeout: Duration::from_secs(180),
+            on_step: Some(&on_step),
         })
     } else {
-        plinth_engines::update::other::start_up_test(&build, &log_dir)
+        let on_step = |s: &SmokeStep| tell("test", Some(s));
+        plinth_engines::update::other::start_up_test_with(&build, &log_dir, &on_step)
     };
     let out = switch_after_smoke(&lib, id, build, &smoke, previous, staging.is_some());
     app.log(

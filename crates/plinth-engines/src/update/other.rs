@@ -1262,7 +1262,7 @@ impl Updater {
     // ---- the start-up test ------------------------------------------------------------------------
 
     fn smoke_other(&self, b: &InstalledBuild, t: &EngineTarget, log_dir: &Path) -> SmokeReport {
-        start_up_test_for(b, &t.version, log_dir)
+        start_up_test_for(b, &t.version, log_dir, None)
     }
 
     // ---- rollback ---------------------------------------------------------------------------------
@@ -1812,10 +1812,23 @@ mod tests {
 /// new build; `None` expects the build's own version (a found build). llama.cpp has its own test in
 /// [`crate::update::smoke`].
 pub fn start_up_test(b: &InstalledBuild, log_dir: &Path) -> SmokeReport {
-    start_up_test_for(b, &b.build.version, log_dir)
+    start_up_test_for(b, &b.build.version, log_dir, None)
 }
 
-fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path) -> SmokeReport {
+/// The same test, telling `on_step` about every finished step while it runs (`None` for the update path, which only needs the
+/// report at the end). A found build uses this to show the test moving.
+pub fn start_up_test_with(b: &InstalledBuild, log_dir: &Path, on_step: &dyn Fn(&SmokeStep)) -> SmokeReport {
+    start_up_test_for(b, &b.build.version, log_dir, Some(on_step))
+}
+
+fn record_step(steps: &mut Vec<SmokeStep>, on_step: Option<&dyn Fn(&SmokeStep)>, step: SmokeStep) {
+    if let Some(f) = on_step {
+        f(&step);
+    }
+    steps.push(step);
+}
+
+fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step: Option<&dyn Fn(&SmokeStep)>) -> SmokeReport {
     let t0 = Instant::now();
     let _ = std::fs::create_dir_all(log_dir);
     let mut steps: Vec<SmokeStep> = Vec::new();
@@ -1843,7 +1856,7 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path) -> Smoke
         if ok && version_line.is_none() {
             version_line = Some(detail.clone());
         }
-        steps.push(SmokeStep { name: name.to_string(), ok, detail });
+        record_step(&mut steps, on_step, SmokeStep { name: name.to_string(), ok, detail });
     };
     match b.build.engine {
         EngineId::Strata => {
@@ -1853,7 +1866,7 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path) -> Smoke
             }
             let server = b.components.get("control_dir").map(|d| d.join("serve").join("server.py"));
             let ok = server.as_ref().is_some_and(|p| p.is_file());
-            steps.push(SmokeStep { name: "control".into(), ok, detail: server.map(|p| p.display().to_string()).unwrap_or_default() });
+            record_step(&mut steps, on_step, SmokeStep { name: "control".into(), ok, detail: server.map(|p| p.display().to_string()).unwrap_or_default() });
             if !ok && failure.is_none() {
                 failure = Some("control server: serve/server.py is missing".into());
             }

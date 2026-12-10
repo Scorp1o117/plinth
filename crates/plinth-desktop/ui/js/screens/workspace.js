@@ -2,7 +2,8 @@
 import { $, esc, ico, toast, bad, go, tabBar, fmtGb, gb, ringHtml, legendHtml, verdictBadge, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, fmtTps, setVar } from '../util.js';
 import { S, selectedCard, librarySelection, fileOf, setCurrent, running, notify, refresh } from '../store.js';
 import { legacyBanner } from './settings.js';
-import { engUpdNote } from '../engupd.js';
+import { engUpdNote, smokeHtml } from '../engupd.js';
+import { foundTestView } from '../foundtest.js';
 import { api } from '../api.js';
 import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, fitNow, defaultProfileFor, extraRows, optionsText, engineName, buildText } from '../hub.js';
 import { flip, tweenText } from '../motion.js';
@@ -69,6 +70,36 @@ function nativePackMessage(np) {
   return { code: 'basalt_native_pack_link', params: { repo: np.repo, file: np.file, size: np.size_bytes, sha256: np.sha256 } };
 }
 
+/** The found build's test, where its row is: the elapsed time and the steps while it runs, then the result. */
+let foundClock = null;
+function stopFoundClock() { if (foundClock) { clearInterval(foundClock); foundClock = null; } }
+function startFoundClock() {
+  stopFoundClock();
+  foundClock = setInterval(() => {
+    const f = S.foundUse;
+    if (!f || f.state !== 'running') { stopFoundClock(); return; }
+    patchText(document.getElementById('found-elapsed'), t('studio.found_elapsed', { s: raw(foundTestView(f).elapsed_s) }));
+  }, 1000);
+}
+const foundStep = (x) => `<span class="badge ${x.ok ? 'sage' : 'rose'} plain" data-step="${esc(x.name)}" data-ok="${!!x.ok}">${ico(x.ok ? 'check' : 'close', true)}${esc(t(`engupd.smoke.step.${x.name}`))}</span>`;
+function foundTestPanel(root) {
+  const f = S.foundUse;
+  if (!f || f.root !== root) return '';
+  const v = foundTestView(f);
+  if (v.state === 'running') {
+    const stage = v.stage === 'import' ? t('studio.found_stage_import') : t('studio.found_stage_test');
+    const steps = v.determinate ? `<div class="chips" id="found-steps">${v.steps.map(foundStep).join('')}</div>` : '';
+    const bar = v.determinate ? '' : `<div class="bar indet" role="progressbar" aria-label="${ta('studio.found_test_progress')}"><i></i></div>`;
+    return `<div class="notice" id="found-test" data-state="running" data-stage="${esc(v.stage)}" role="status" aria-live="polite">${ico('loader').replace('class="icon', 'class="icon spin')}<div class="grow"><p class="t-item">${esc(t('studio.found_test_running'))} · <span id="found-elapsed">${esc(t('studio.found_elapsed', { s: raw(v.elapsed_s) }))}</span></p><p class="t-meta">${esc(stage)}</p>${steps}${bar}<p class="t-meta">${esc(t('studio.found_test_note'))}</p></div></div>`;
+  }
+  if (v.state === 'passed') {
+    return `<div class="notice ok-note" id="found-test" data-state="passed" role="status">${ico('success')}<div class="grow"><p class="t-item">${esc(t('studio.found_passed'))}</p><p class="t-meta">${esc(t('studio.found_passed_note'))}</p>${smokeHtml(v.smoke)}</div></div>`;
+  }
+  const title = v.smoke?.passed ? t('studio.found_activate_failed') : t('studio.found_failed');
+  const why = v.error ? `<p class="t-meta">${esc(msgText(v.error))}</p>` : '';
+  return `<div class="notice caution" id="found-test" data-state="failed" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(title)}</p>${why}${smokeHtml(v.smoke)}</div></div>`;
+}
+
 /** The engine folders: where Plinth looks for engines that are already on this PC, read-only, and the builds it found. */
 function engineFolders() {
   const sc = S.engineScan || { folders: [], env: [] };
@@ -79,8 +110,8 @@ function engineFolders() {
       if (!seen.has(k)) { seen.add(k); found.push(f); }
     }
   }
-  const busy = S.foundUse;
-  const rows = found.map((f) => `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} ${esc(f.version)} <span class="badge mist">${esc(f.backend)}</span>${f.linked ? `<span class="badge sage">${t('studio.in_your_library')}</span>` : ''}</span><span class="t-meta mono">${esc(f.root)} · ${fmtGb(f.size_bytes / 1e9)}</span></span>${f.linked ? '' : `<button class="btn btn-outline sm" data-action="found-use" data-eng="${f.engine}" data-root="${esc(f.root)}" ${busy ? 'aria-disabled="true"' : ''}>${busy === f.root ? t('studio.found_testing') : t('studio.use_this_build')}</button>`}</li>`).join('');
+  const busy = S.foundUse?.state === 'running';
+  const rows = found.map((f) => `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} ${esc(f.version)} <span class="badge mist">${esc(f.backend)}</span>${f.linked ? `<span class="badge sage">${t('studio.in_your_library')}</span>` : ''}</span><span class="t-meta mono">${esc(f.root)} · ${fmtGb(f.size_bytes / 1e9)}</span>${foundTestPanel(f.root)}</span>${f.linked ? '' : `<button class="btn btn-outline sm" data-action="found-use" data-eng="${f.engine}" data-root="${esc(f.root)}" ${busy ? 'aria-disabled="true"' : ''}>${busy && S.foundUse.root === f.root ? t('studio.found_testing') : t('studio.use_this_build')}</button>`}</li>`).join('');
   return `<div class="eng-folders">
     ${sc.folders?.length ? `<ul class="items">${sc.folders.map((p) => `<li>${ico('folder', true)}<span class="grow"><span class="t-item mono">${esc(p)}</span></span><button class="btn btn-ghost sm" data-action="scan-remove" data-path="${esc(p)}">${ico('close', true)}${t('studio.remove_engine_folder')}</button></li>`).join('')}</ul>` : `<p class="t-meta">${t('studio.no_engine_folders')}</p>`}
     ${sc.env?.length ? `<p class="t-meta">${t('studio.engine_folders_env')} ${sc.env.map(esc).join(' · ')}</p>` : ''}
@@ -174,6 +205,7 @@ export function updateStrip() {
 
 /** Anything else that changed: the speed-test panel patches itself, other notices redraw the page. */
 export function update(what) {
+  if (what === 'found') { render(); return; }
   if (what === 'engine') {
     // An install tick only moves its bar and message (issue #70); a start/finish changes the panel's shape and redraws.
     const et = S.engineTask;
@@ -322,7 +354,7 @@ export function render() {
     </section>
   </div>`;
   };
-  if (S.engineTask?.state === 'running') paint();
+  if (S.engineTask?.state === 'running' || S.foundUse?.state === 'running') paint();
   else flip(el(), '.engine-list .row', 'data-eng', paint);
   applyVars(el());
   if (lastHead !== h.title) { const box = $('#slab-title'); box.classList.add('swap'); lastHead = h.title; }
@@ -371,17 +403,27 @@ export const actions = {
     } catch (e) { bad(b, e.message); }
   },
   async 'found-use'(b) {
+    if (S.foundUse?.state === 'running') return; // one test at a time; the buttons already say so
     const root = b.dataset.root, eng = b.dataset.eng;
-    S.foundUse = root;
+    S.foundUse = { root, engine: eng, state: 'running', stage: 'import', started: Date.now(), steps: [] };
     render();
-    try {
-      const r = await api.engineUseFound(eng, root);
-      S.foundUse = null;
-      if (r.ok) toast(t('studio.found_added'), 'engine');
-      else toast(t('studio.found_failed'), 'error');
-      await refresh(['engines']);
+    startFoundClock();
+    let r;
+    try { r = await api.engineUseFound(eng, root); }
+    catch (e) {
+      stopFoundClock();
+      S.foundUse = { ...S.foundUse, state: 'done', ended: Date.now(), error: e.coded || e.message };
       render();
-    } catch (e) { S.foundUse = null; render(); bad(b, e.message); }
+      bad(b, e.message);
+      return;
+    }
+    stopFoundClock();
+    S.foundUse = { ...S.foundUse, state: 'done', ended: Date.now(), result: r };
+    if (r.ok) toast(t('studio.found_added'), 'engine');
+    else toast(t('studio.found_failed'), 'error');
+    // The list has changed either way (linked on a pass, unchanged on a failure); a failed refresh must not lose the result.
+    try { await refresh(['engines']); } catch { /* the result above stays on screen */ }
+    render();
   },
   async 'ws-main'(btn) {
     const i = S.instance, cur = S.current;
