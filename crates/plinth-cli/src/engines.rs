@@ -337,6 +337,10 @@ pub struct RunArgs {
     /// Use this installed build (for example v0.7.0) instead of the one Plinth would pick.
     #[arg(long)]
     build: Option<String>,
+    /// Speculative decoding on PolyStrata: off, auto or mtp. Omitted and off are the start Plinth always made; mtp uses the model's
+    /// own MTP layer and adds PolyStrata's draft vocabulary and 4-bit draft head when its control folder ships them (issue #135).
+    #[arg(long, value_name = "off|auto|mtp")]
+    drafting: Option<String>,
     /// Strata only: the PLE table file to pass as `--ple-gguf` when no shard of the model holds
     /// `per_layer_token_embd.weight` (issue #62). The file must really contain that tensor, or the
     /// start is refused. Usually the last shard of a multi-shard model, kept in another folder.
@@ -1593,6 +1597,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
         flash_attn,
         batch: args.batch_size,
         threads: args.threads,
+        drafting: args.drafting.as_deref().map(parse_word).transpose()?,
         ..Default::default()
     };
     let opts = LaunchOptions {

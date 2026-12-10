@@ -308,6 +308,8 @@ fn tuning_from(preset: &Value) -> Tuning {
     t.vram_reserve_mib = zero("vram_reserve_mib");
     t.pool_workers = zero("pool_workers");
     t.conversation_cache_mib = zero("conversation_cache_mib");
+    // speculative decoding (issue #135): PolyStrata's own words only; an empty control and "off" are the same start Plinth always made
+    t.drafting = preset.get("drafting").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "off").and_then(|s| s.parse().ok());
     t
 }
 
@@ -889,7 +891,7 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plinth_engines::CacheType;
+    use plinth_engines::{CacheType, Drafting};
 
     #[test]
     fn the_parameters_screen_options_become_the_launch_tuning_and_an_empty_one_adds_nothing() {
@@ -918,6 +920,12 @@ mod tests {
         // empty or null is no setting, never a zero
         let (_, o) = preset_from(&json!({"threads": "", "batch": null, "kv": "", "fa": "", "projector_on_cpu": ""}));
         assert_eq!(o.tuning, Tuning::default());
+        // speculative decoding: PolyStrata's own words, and off / empty / an unknown word are the same start Plinth always made
+        assert_eq!(preset_from(&json!({"drafting": "mtp"})).1.tuning.drafting, Some(Drafting::Mtp));
+        assert_eq!(preset_from(&json!({"drafting": "auto"})).1.tuning.drafting, Some(Drafting::Auto));
+        assert_eq!(preset_from(&json!({"drafting": "off"})).1.tuning.drafting, None);
+        assert_eq!(preset_from(&json!({"drafting": ""})).1.tuning.drafting, None);
+        assert_eq!(preset_from(&json!({"drafting": "dflash2"})).1.tuning.drafting, None);
     }
 
     #[test]

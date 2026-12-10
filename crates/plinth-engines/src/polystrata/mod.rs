@@ -331,12 +331,49 @@ fn resolve_tokenizer(dir: &Path) -> Option<PathBuf> {
     [dir.join("tokenizer").join("tokenizer"), dir.join("tokenizer")].into_iter().find(|p| p.join("tokenizer.json").is_file())
 }
 
-pub(crate) fn engine_args(shard1: &Path, ctx: u32, t: &control::EngineTuning, extra: &[String]) -> Vec<String> {
+pub(crate) fn engine_args(shard1: &Path, ctx: u32, t: &control::EngineTuning, draft_vocab: Option<&Path>, extra: &[String]) -> Vec<String> {
     let mut a = vec!["--model".to_string(), shard1.to_string_lossy().into_owned(), "--max-context".into(), ctx.to_string()];
     a.extend(["--threads", &t.threads.to_string(), "--vram-reserve-mib", &t.vram_reserve_mib.to_string(), "--kv", t.kv, "--conversation-cache-mib", &t.conversation_cache_mib.to_string()].map(String::from));
+    // the MTP draft head's token subset and 4-bit head (issue #135), only when the control folder ships the vocabulary: the flags
+    // are Plinth's own, so they come before the person's arguments
+    if let Some(vocab) = draft_vocab {
+        a.extend(["--draft-vocab-file".to_string(), vocab.to_string_lossy().into_owned(), "--draft-head-q4".to_string()]);
+    }
     // the person's own extra arguments, last and verbatim (validated in the plan)
     a.extend(extra.iter().cloned());
     a
+}
+
+/// The plan's sentence for a speculative-decoding choice; `None` for [`Drafting::Off`], which adds no step at all (the start is the one
+/// Plinth always made). `vocab` says whether PolyStrata's draft vocabulary file was found in its control folder.
+fn drafting_step(drafting: Drafting, vocab: bool) -> Option<String> {
+    match drafting {
+        Drafting::Off => None,
+        Drafting::Auto => Some("Speculative decoding: automatic, the engine itself decides (PolyStrata drafts with the model's own MTP layer when its weights have one).".into()),
+        Drafting::Mtp if vocab => Some("Speculative decoding: the model's own MTP layer, with the draft vocabulary PolyStrata ships and its 4-bit draft head (about 117 MiB of video memory).".into()),
+        Drafting::Mtp => Some("Speculative decoding: the model's own MTP layer; PolyStrata's draft vocabulary file is not in its control folder, so the engine keeps its full-vocabulary draft head.".into()),
+    }
+}
+
+/// A plan warning when `mtp` was chosen but the control folder has no `data/draft_vocab.bin`: the engine still runs the MTP, only without
+/// the vocabulary and the 4-bit head Plinth would have passed. Nothing is downloaded (issue #135).
+fn drafting_vocab_warning(drafting: Drafting, vocab: bool) -> Option<String> {
+    (drafting == Drafting::Mtp && !vocab).then(|| "PolyStrata's control folder has no data/draft_vocab.bin, so this start adds no --draft-vocab-file or --draft-head-q4: the MTP drafts from the engine's full vocabulary, which uses a little more video memory. Plinth does not download the file; a newer PolyStrata control package brings it.".into())
+}
+
+/// A plan warning when the model's MTP weights are the old ones, or Plinth cannot tell which they are. Never a refusal: the engine
+/// decides whether drafting starts, and the person can upgrade the weights first (`plinth models mtp-upgrade`).
+fn mtp_weight_warning(lib: &Library, shard1: &Path) -> Option<String> {
+    mtp_state_warning(crate::mtp::check(lib, shard1).ok()?.state)
+}
+
+/// [`mtp_weight_warning`] for one state, separated so the wording of every state is testable without a pinned 13-40 GB shard.
+fn mtp_state_warning(state: crate::mtp::State) -> Option<String> {
+    match state {
+        crate::mtp::State::Old => Some("This model file holds the old MTP weights (official update of 2026-12-07). Drafting still starts if you chose it; `plinth models mtp-upgrade` replaces them through the small pinned patch, and is worth doing before comparing speeds.".into()),
+        crate::mtp::State::Unknown => Some("Plinth has no SHA-256 for this model file yet, so it cannot tell whether its MTP weights are the new ones. The start is not blocked; `plinth models mtp-check --hash` reads the file once and says.".into()),
+        crate::mtp::State::UpToDate | crate::mtp::State::NotOurs => None,
+    }
 }
 
 /// What this start does with the model's pictures, from the one pairing Plinth made ([`crate::vision::resolve`]): the reader in the
@@ -475,7 +512,7 @@ impl EngineAdapter for PolyStrataAdapter {
         check_extra_args_for(EngineId::Polystrata, false, &opts.extra_args).map_err(Error::Unsupported)?;
         qwen4::require_gguf("PolyStrata", model).map_err(|why| Error::Unsupported(why))?;
         let build = self.pick_build(opts)?;
-        PyEnv::from_build(&build)?;
+        let env = PyEnv::from_build(&build)?;
         let mut steps = vec!["Read the GGUF files where they are stored; nothing is copied or moved.".to_string()];
         let mut warnings: Vec<String> = qwen4::gguf_warnings("PolyStrata", model);
         warnings.extend(qwen4::content_warnings(&self.library, "PolyStrata", model));
@@ -502,6 +539,21 @@ impl EngineAdapter for PolyStrataAdapter {
         // is given no argument for it (its control server leaves `--vision` out for PolyStrata)
         let vision = vision_decision(&build, &pairing);
         steps.push(vision.sentence());
+        // speculative decoding (issue #135): a step and the MTP weights warning, never a refusal. The vocabulary is looked up here so the
+        // plan says whether this start will pass it; the launch looks again, since the folder may change in between.
+        let drafting = opts.tuning.drafting.unwrap_or_default();
+        let vocab = drafting == Drafting::Mtp && control::draft_vocab_file(&env.control_dir).is_some();
+        if let Some(s) = drafting_step(drafting, vocab) {
+            steps.push(s);
+        }
+        if let Some(w) = drafting_vocab_warning(drafting, vocab) {
+            warnings.push(w);
+        }
+        if drafting != Drafting::Off {
+            if let Some(w) = mtp_weight_warning(&self.library, model.first()) {
+                warnings.push(w);
+            }
+        }
         // the plan's projector becomes an explicit choice, so the prepare and the launch use the very file this plan showed
         let mut plan_options = opts.clone();
         plan_options.mmproj = Some(match pairing.file.clone() {
@@ -574,12 +626,17 @@ impl EngineAdapter for PolyStrataAdapter {
         let t = control::EngineTuning::for_engine(EngineId::Polystrata, &prepared.options, hw);
         let ctx = control::engine_context(preset.id, &prepared.options, &prepared.model, hw, &t);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
+        // speculative decoding (issue #135): PolyStrata's control server turns `off` into `--no-draft` and leaves `auto` / `mtp` to the
+        // engine. The draft vocabulary and the 4-bit draft head are this start's own arguments, only for `mtp` and only when the control
+        // folder ships the file.
+        let drafting = prepared.options.tuning.drafting.unwrap_or_default();
+        let draft_vocab = (drafting == Drafting::Mtp).then(|| control::draft_vocab_file(&env.control_dir)).flatten();
         // the reader's `model` is the GGUF shard the engine reads (shard 1); PolyStrata's control server adds no `--vision` of its
         // own for this engine, so the section is the whole of it
         let section = control::VisionSection::of_prepared(prepared, prepared.model.first().to_path_buf());
         let cfg = ControlConfig {
             exe: prepared.build.server_exe.clone(),
-            args: engine_args(prepared.model.first(), ctx, &t, &prepared.options.extra_args),
+            args: engine_args(prepared.model.first(), ctx, &t, draft_vocab.as_deref(), &prepared.options.extra_args),
             tokenizer: prepared.artifacts["tokenizer"].clone(),
             model_name: alias.clone(),
             family_model_name: None,
@@ -589,22 +646,33 @@ impl EngineAdapter for PolyStrataAdapter {
             lib_dirs: vec![prepared.build.bin_dir.clone()],
             log_name: "strata-poly.log",
             mtp_flag: false,
+            drafting,
         };
         control::control_spec(EngineId::Polystrata, &env, &cfg, prepared.port, alias)
     }
 
     fn launch_notes(&self, prepared: &Prepared, _hw: &HardwareFacts) -> Vec<String> {
+        let mut notes = Vec::new();
+        match prepared.options.tuning.drafting.unwrap_or_default() {
+            Drafting::Off => {}
+            Drafting::Auto => notes.push("Speculative decoding is automatic: the engine uses the model's own MTP layer when its weights have one, and nothing extra is loaded otherwise.".into()),
+            Drafting::Mtp => notes.push(match PyEnv::from_build(&prepared.build).ok().and_then(|e| control::draft_vocab_file(&e.control_dir)) {
+                Some(v) => format!("Speculative decoding: the model's own MTP layer, with {} and --draft-head-q4.", v.display()),
+                None => "Speculative decoding: the model's own MTP layer (PolyStrata's control folder has no data/draft_vocab.bin, so the draft vocabulary and the 4-bit draft head are not added).".into(),
+            }),
+        }
         if !prepared.artifacts.contains_key(control::VISION_PROJECTOR) {
-            return Vec::new();
+            return notes;
         }
         match vision_files(prepared) {
-            Some((projector, reader)) => vec![format!(
+            Some((projector, reader)) => notes.push(format!(
                 "Images are on: {} reads the vision projector {} on the CPU, so it takes no video memory; the first picture of a conversation takes a moment longer than a text-only turn.",
                 reader.file_name().and_then(|n| n.to_str()).unwrap_or("the picture reader"),
                 projector.display()
-            )],
-            None => vec!["Images are off for this start: the vision projector or the picture reader was removed between the plan and the launch. Load it again to run with pictures.".into()],
+            )),
+            None => notes.push("Images are off for this start: the vision projector or the picture reader was removed between the plan and the launch. Load it again to run with pictures.".into()),
         }
+        notes
     }
 }
 
@@ -615,15 +683,51 @@ mod tests {
     #[test]
     fn engine_arguments_are_the_verified_ones_when_nothing_is_tuned() {
         let t = control::EngineTuning { kv: "fp16", kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
-        let j = engine_args(Path::new("s1.gguf"), 1536, &t, &[]).join(" ");
+        let j = engine_args(Path::new("s1.gguf"), 1536, &t, None, &[]).join(" ");
         assert_eq!(j, "--model s1.gguf --max-context 1536 --threads 8 --vram-reserve-mib 1536 --kv fp16 --conversation-cache-mib 0");
     }
 
     #[test]
     fn extra_arguments_are_appended_after_plinths_own() {
         let t = control::EngineTuning { kv: "fp16", kv_bytes: 2.0, threads: 8, vram_reserve_mib: 1536, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
-        let j = engine_args(Path::new("s1.gguf"), 1536, &t, &["--seed".into(), "7".into()]).join(" ");
+        let j = engine_args(Path::new("s1.gguf"), 1536, &t, None, &["--seed".into(), "7".into()]).join(" ");
         assert!(j.ends_with("--conversation-cache-mib 0 --seed 7"), "{j}");
+    }
+
+    #[test]
+    fn an_mtp_start_adds_the_draft_vocabulary_and_the_q4_head_before_the_persons_arguments() {
+        let t = control::EngineTuning { kv: "fp16", kv_bytes: 2.0, threads: 8, vram_reserve_mib: 512, conversation_cache_mib: 0, ram_keep_gib: 8, pool_workers: 0, prefill: 256 };
+        let vocab = Path::new(r"D:\ctl\data\draft_vocab.bin");
+        let j = engine_args(Path::new("s1.gguf"), 1536, &t, Some(vocab), &["--seed".into(), "7".into()]).join(" ");
+        assert!(j.contains(r"--draft-vocab-file D:\ctl\data\draft_vocab.bin --draft-head-q4"), "{j}");
+        assert!(j.ends_with("--draft-head-q4 --seed 7"), "the person's arguments stay last: {j}");
+        // a start without the vocabulary file adds neither flag, and is the same command as before the choice existed
+        let without = engine_args(Path::new("s1.gguf"), 1536, &t, None, &[]).join(" ");
+        assert!(!without.contains("--draft"), "{without}");
+    }
+
+    #[test]
+    fn the_plan_says_what_drafting_does_and_warns_only_when_the_vocabulary_is_missing() {
+        // off adds no step and no warning: the plan of a start that chooses nothing does not change
+        assert_eq!(drafting_step(Drafting::Off, false), None);
+        assert_eq!(drafting_vocab_warning(Drafting::Off, false), None);
+        // auto leaves the choice to the engine and needs no vocabulary
+        assert!(drafting_step(Drafting::Auto, false).unwrap().contains("automatic"));
+        assert_eq!(drafting_vocab_warning(Drafting::Auto, false), None);
+        // mtp with the file names it; without it the engine still drafts, and the plan says what is not added
+        assert!(drafting_step(Drafting::Mtp, true).unwrap().contains("draft vocabulary"));
+        assert_eq!(drafting_vocab_warning(Drafting::Mtp, true), None);
+        assert!(drafting_vocab_warning(Drafting::Mtp, false).unwrap().contains("no data/draft_vocab.bin"));
+        assert!(drafting_step(Drafting::Mtp, false).unwrap().contains("full-vocabulary draft head"));
+    }
+
+    #[test]
+    fn old_or_unrecorded_mtp_weights_are_a_warning_never_a_refusal() {
+        use crate::mtp::State;
+        assert!(mtp_state_warning(State::Old).unwrap().contains("mtp-upgrade"));
+        assert!(mtp_state_warning(State::Unknown).unwrap().contains("mtp-check --hash"));
+        assert_eq!(mtp_state_warning(State::UpToDate), None);
+        assert_eq!(mtp_state_warning(State::NotOurs), None);
     }
 
     #[test]
@@ -728,7 +832,7 @@ mod tests {
             assert!(!s.contains("llama.cpp") && !s.contains("does not take image input"), "{s}");
         }
         // and the engine's own arguments say nothing about pictures
-        let args = engine_args(m.first(), 1536, &control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &HardwareFacts::default()), &[]);
+        let args = engine_args(m.first(), 1536, &control::EngineTuning::for_engine(EngineId::Polystrata, &LaunchOptions::default(), &HardwareFacts::default()), None, &[]);
         assert!(!args.iter().any(|a| a.starts_with("--vision")), "{args:?}");
     }
 

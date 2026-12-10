@@ -226,6 +226,16 @@ pub fn check_vision_at_prepare(
     }
 }
 
+/// The draft vocabulary PolyStrata's control folder ships (`terminal/data/draft_vocab.bin`, a raw little-endian list of int32
+/// token ids the MTP draft head may propose; docs/models/qwen4.md in the PolyStrata tree). `control_dir` is the build's
+/// `terminal` folder ([`PyEnv::control_dir`]), so the file is `data/draft_vocab.bin` inside it. `None` when the folder has none (an
+/// older or hand-made control tree): the start then keeps the engine's own full-vocabulary draft head, and nothing is downloaded
+/// (issue #135).
+pub fn draft_vocab_file(control_dir: &Path) -> Option<PathBuf> {
+    let file = control_dir.join("data").join("draft_vocab.bin");
+    file.is_file().then_some(file)
+}
+
 /// Everything that goes into `strata-run.json` besides host and port.
 pub struct ControlConfig {
     pub exe: PathBuf,
@@ -249,6 +259,10 @@ pub struct ControlConfig {
     pub log_name: &'static str,
     /// The GGUF route sets `mtp: false` as well.
     pub mtp_flag: bool,
+    /// The engine's `"drafting"` word and, through [`Drafting::qwen4_mtp_mode`], the run config's `"qwen4_mtp_mode"`. `Off` (the
+    /// default) writes the two words Plinth always wrote, so a start that chooses nothing is byte for byte the start it made before
+    /// this choice existed. Only PolyStrata reads it today; every other route builds it as [`Drafting::Off`].
+    pub drafting: Drafting,
 }
 
 fn p(path: &Path) -> String {
@@ -272,8 +286,8 @@ pub fn run_config_json(c: &ControlConfig, port: u16) -> String {
         "backend": "cuda",
         "host": "127.0.0.1",
         "port": port,
-        "drafting": "off",
-        "qwen4_mtp_mode": "off",
+        "drafting": c.drafting.as_str(),
+        "qwen4_mtp_mode": c.drafting.qwen4_mtp_mode(),
         "thinking": "off",
         "log": format!("{RUN_DIR}{}{}", run_sep(), c.log_name),
         "lib_dirs": c.lib_dirs.iter().map(|d| p(d)).collect::<Vec<_>>(),
@@ -494,6 +508,96 @@ pub fn engine_context(preset: PresetId, opts: &LaunchOptions, model: &ModelFiles
 mod tests {
     use super::*;
 
+    /// The JSON text a start with `drafting: off` made before the choice existed, word for word: keys are sorted by
+    /// serde_json's map, and the run folder is [`RUN_DIR`] until the supervisor fills it in.
+    const GOLDEN_OFF: &str = r#"{
+  "arch": "qwen4exp",
+  "args": [
+    "--model",
+    "s1.gguf",
+    "--max-context",
+    "1536"
+  ],
+  "backend": "cuda",
+  "cwd": "{run_dir}",
+  "drafting": "off",
+  "exe": "D:\\e\\strata-poly.exe",
+  "host": "127.0.0.1",
+  "lib_dirs": [
+    "D:\\e"
+  ],
+  "log": "{run_dir}{sep}strata-poly.log",
+  "model_name": "qwen4",
+  "open_browser": false,
+  "port": 4242,
+  "qwen4_mtp_mode": "off",
+  "thinking": "off",
+  "tokenizer": "D:\\t"
+}"#;
+
+    fn poly_config(drafting: Drafting) -> ControlConfig {
+        ControlConfig {
+            exe: PathBuf::from(r"D:\e\strata-poly.exe"),
+            args: vec!["--model".into(), "s1.gguf".into(), "--max-context".into(), "1536".into()],
+            tokenizer: PathBuf::from(r"D:\t"),
+            model_name: "qwen4".into(),
+            family_model_name: None,
+            components_dir: None,
+            vision: None,
+            arch: "qwen4exp",
+            lib_dirs: vec![PathBuf::from(r"D:\e")],
+            log_name: "strata-poly.log",
+            mtp_flag: false,
+            drafting,
+        }
+    }
+
+    #[test]
+    fn drafting_off_is_the_same_run_config_byte_for_byte() {
+        // issue #135: a start that chooses nothing keeps the exact file Plinth wrote before the choice existed, so the request
+        // `drafting: off` is still the one the PolyStrata control server turns into `--no-draft`
+        let got = run_config_json(&poly_config(Drafting::Off), 4242);
+        // the golden text is JSON, so a Windows separator is two characters in it (`\\`) and a POSIX one is `/`
+        let sep = if run_sep() == "\\" { "\\\\" } else { "/" };
+        let want = GOLDEN_OFF.replace("{run_dir}", RUN_DIR).replace("{sep}", sep);
+        assert_eq!(got, want);
+        // and the two words are the ones the control server reads
+        let v: serde_json::Value = serde_json::from_str(&got).unwrap();
+        assert_eq!((v["drafting"].as_str(), v["qwen4_mtp_mode"].as_str()), (Some("off"), Some("off")));
+    }
+
+    #[test]
+    fn drafting_values_are_the_engines_words_and_only_those_are_accepted() {
+        let json = |d| serde_json::from_str::<serde_json::Value>(&run_config_json(&poly_config(d), 1)).unwrap();
+        assert_eq!((json(Drafting::Auto)["drafting"].as_str(), json(Drafting::Auto)["qwen4_mtp_mode"].as_str()), (Some("auto"), Some("auto")));
+        assert_eq!((json(Drafting::Mtp)["drafting"].as_str(), json(Drafting::Mtp)["qwen4_mtp_mode"].as_str()), (Some("mtp"), Some("on")));
+        // every value the type has is one PolyStrata's control server reads (off | auto | mtp); `dflash2` needs a drafter pack
+        // Plinth does not manage, so it is not a choice at all, and an unknown word is refused rather than written
+        for d in Drafting::ALL {
+            assert!(["off", "auto", "mtp"].contains(&d.as_str()));
+            assert_eq!(d.as_str().parse::<Drafting>().unwrap(), d);
+        }
+        assert!("dflash2".parse::<Drafting>().is_err());
+        assert!("on".parse::<Drafting>().is_err());
+        assert!(serde_json::from_str::<Tuning>(r#"{"drafting":"dflash2"}"#).is_err());
+        assert_eq!(serde_json::from_str::<Tuning>(r#"{"drafting":"mtp"}"#).unwrap().drafting, Some(Drafting::Mtp));
+    }
+
+    #[test]
+    fn the_draft_vocabulary_is_the_control_folders_own_copy_or_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let ctl = t.path().join("terminal");
+        assert!(draft_vocab_file(&ctl).is_none(), "a folder without data/draft_vocab.bin adds no flag");
+        std::fs::create_dir_all(ctl.join("data")).unwrap();
+        std::fs::write(ctl.join("data").join("draft_vocab.bin"), b"ids").unwrap();
+        assert_eq!(draft_vocab_file(&ctl), Some(ctl.join("data").join("draft_vocab.bin")));
+        // the file is looked for under the control folder (`terminal`), never downloaded or looked up elsewhere
+        let other = t.path().join("elsewhere");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("draft_vocab.bin"), b"ids").unwrap();
+        assert!(draft_vocab_file(&other).is_none());
+    }
+
     #[test]
     fn run_config_has_the_keys_the_control_server_reads() {
         let c = ControlConfig {
@@ -508,6 +612,7 @@ mod tests {
             lib_dirs: vec![PathBuf::from(r"D:\e")],
             log_name: "strata.log",
             mtp_flag: true,
+            drafting: Drafting::Off,
         };
         let v: serde_json::Value = serde_json::from_str(&run_config_json(&c, 4242)).unwrap();
         assert_eq!(v["port"], 4242);
@@ -548,6 +653,7 @@ mod tests {
             lib_dirs: vec![PathBuf::from(r"D:\e")],
             log_name: "strata.log",
             mtp_flag: true,
+            drafting: Drafting::Off,
         };
         let v: serde_json::Value = serde_json::from_str(&run_config_json(&c, 4242)).unwrap();
         // the build the server derives from the name, with Plinth's alias kept as the name clients can use
@@ -590,6 +696,7 @@ mod tests {
             lib_dirs: vec![],
             log_name: "strata-poly.log",
             mtp_flag: false,
+            drafting: Drafting::Off,
         };
         let s = control_spec(EngineId::Polystrata, &env, &c, 5555, "alias".into());
         assert_eq!(s.command, PathBuf::from("py.exe"));
