@@ -159,7 +159,12 @@ impl Mock {
             .and_then(|v| v["mount"].as_str().map(|s| format!("{}Plinth", s)))
             .unwrap_or_else(|| "D:\\Plinth".into());
         let mut settings = json!({
+            // The storage card (issue #125): one known root to begin with, and the data folder the settings live in.
+            "library_roots": [best.clone()],
             "library_root": best,
+            "library_root_chosen": true,
+            "data_dir": dir.to_string_lossy(),
+            "data_dir_env": std::env::var_os("PLINTH_DATA_DIR").is_some(),
             "endpoints": ["https://hf-mirror.com", "https://huggingface.co"],
             "modelscope_endpoints": [],
             "source_order": "huggingface_only",

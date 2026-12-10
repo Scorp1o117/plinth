@@ -81,6 +81,12 @@ export const api = {
   catalogRefresh: () => call('catalog_refresh'),
   settings: () => call('settings_get'),
   setSettings: (patch) => call('settings_set', { patch }),
+  // Settings → Storage (issue #125): the known library roots, what a move would take, and the move itself
+  libraryRootAdd: (path) => call('library_root_add', { path }),
+  libraryRootPlan: (path) => call('library_root_plan', { path }),
+  libraryRootActivate: (path, mode) => call('library_root_activate', { path, mode }),
+  libraryMoveCancel: () => call('library_move_cancel'),
+  libraryMoveStatus: () => call('library_move_status'),
   logs: (n = 200) => call('logs_tail', { n }),
   // What the composer may attach (issue #239): whether the running model can see, from the same facts the library card shows.
   chatCapabilities: () => call('chat_capabilities'),

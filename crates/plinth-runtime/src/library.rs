@@ -115,6 +115,13 @@ fn check_segment(what: &str, s: &str) -> Result<()> {
 mod remove;
 pub use remove::{RemovalFile, RemovalOutcome, RemovalPlan};
 
+pub mod migrate;
+pub use migrate::{
+    move_library, plan_move, plan_move_with, leftover_staging, partial_downloads, partial_names, external_imports, CancelToken,
+    CollectMoveSink, ExternalImport, FnMoveSink, MoveError, MoveOptions, MoveOutcome, MovePlan, MoveProgress, MoveSink, MoveState,
+    NullMoveSink, LAYOUT_DIRS, STAGING_SUFFIX,
+};
+
 impl Library {
     /// Open (and create the directory skeleton of) a library root.
     pub fn open(root: impl Into<PathBuf>) -> Result<Library> {
@@ -192,6 +199,17 @@ impl Library {
     /// Hold this while mutating the store (import, gc). The library's handles share it within the process.
     pub fn lock_store(&self) -> MutexGuard<'_, ()> {
         self.activity.store.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Hold this for the length of a library move: the store cannot be written while the files move, and no download can
+    /// register (its start waits on this set). A check made inside the guard therefore sees every download that is running
+    /// now and holds out every one that would start later, which is what makes the move's own check race-safe.
+    pub fn lock_move(&self) -> MoveLock<'_> {
+        // The same order every other path uses: the store first, then the download set. Nothing takes them the other way
+        // round; a download takes the set only to register and releases it before it writes.
+        let store = self.activity.store.lock().unwrap_or_else(|p| p.into_inner());
+        let downloads = self.activity.downloads.lock().unwrap_or_else(|p| p.into_inner());
+        MoveLock { _store: store, downloads }
     }
 
     pub(crate) fn active_downloads(&self) -> MutexGuard<'_, HashSet<String>> {
@@ -340,6 +358,27 @@ pub fn folder_files(model_dir: &Path) -> Vec<FolderFile> {
 /// Read-only, and bounded like [`folder_files`] (six folders down).
 pub fn pack_companions(dir: &Path) -> Vec<String> {
     folder_files(dir).into_iter().map(|f| f.path).filter(|p| plinth_core::native::is_sidecar(p)).collect()
+}
+
+/// A folder as a person reads it: the absolute path when the folder is there (a relative path, a `.` or a link is
+/// resolved), and Windows' `\\?\` prefix dropped. A path that does not resolve is returned as it was given.
+/// The library handed to a move: what it holds, and the downloads that are running while it is held.
+pub struct MoveLock<'a> {
+    _store: MutexGuard<'a, ()>,
+    downloads: MutexGuard<'a, HashSet<String>>,
+}
+
+impl MoveLock<'_> {
+    /// The downloads that registered before this guard: the move refuses while there is one.
+    pub fn active_downloads(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.downloads.iter().cloned().collect();
+        v.sort();
+        v
+    }
+}
+
+pub fn resolved_display(p: &Path) -> PathBuf {
+    strip_verbatim(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
 }
 
 /// `canonicalize` returns `\\?\D:\...` on Windows; drop the prefix for display and for stored paths.
@@ -551,6 +590,31 @@ mod tests {
         // A source the user moved or deleted is not listed: nothing is offered that cannot be read.
         fs::remove_file(src.join("m.gguf")).unwrap();
         assert!(folder_files(&rep.model_dir).iter().all(|f| f.path != "m.gguf"));
+    }
+
+    /// A move holds the library's download set for its length: a download that registered before it is visible inside
+    /// the guard (so the move can refuse), and one that would register afterwards waits until the move lets go. That is
+    /// what makes the move's own check race-safe rather than a check of a set that can change a moment later.
+    #[test]
+    fn a_move_lock_sees_the_downloads_that_started_and_holds_out_the_next_one() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Arc::new(Library::open(d.path().join("lib")).unwrap());
+        lib.active_downloads().insert("key-before".into());
+        let lock = lib.lock_move();
+        assert_eq!(lock.active_downloads(), vec!["key-before".to_string()], "a download already running is seen");
+        // A download that starts while the move holds the set blocks on it, so the move cannot miss it: it is either in
+        // the set the move checked or it waits for the move to finish.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = lib.clone();
+        let t = std::thread::spawn(move || {
+            second.active_downloads().insert("key-during".into());
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the guard held the set");
+        drop(lock);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the registration goes through once the move lets go");
+        t.join().unwrap();
+        assert!(lib.active_downloads().contains("key-during"));
     }
 
     #[test]

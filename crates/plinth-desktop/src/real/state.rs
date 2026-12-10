@@ -13,7 +13,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -187,13 +187,107 @@ pub struct App {
     pub http: reqwest::Client,
     /// Set once Quit was chosen, so the exit handler does not keep the app alive.
     pub quitting: AtomicBool,
+    /// Set while the model library is being moved: no download, conversion, install, import or cleanup may start, because
+    /// it would write into the folder whose files are moving. Checked in the same lock a task is registered in, so the
+    /// check and the registration cannot interleave (issue #125, follow-up).
+    pub library_moving: AtomicBool,
+    /// The imports, removals and cleanups running now (the commands that write without a task entry). A move waits for
+    /// none, and they are refused while it runs; `library_writer_gate` is the lock both transitions are made under.
+    pub library_writers: AtomicUsize,
+    pub library_writer_gate: Mutex<()>,
     /// The engine update screen: whether an update is running, its progress and the last result.
     pub eng_update: Mutex<super::engupd::Status>,
+}
+
+/// The gate a library move holds until it ends, however it ends: while it lives no new task may start.
+pub struct MoveStart(Arc<App>);
+
+impl Drop for MoveStart {
+    fn drop(&mut self) {
+        self.0.library_moving.store(false, Ordering::SeqCst);
+    }
+}
+
+/// One library writer (an import, a removal, a cleanup) that runs outside the task table.
+pub struct WriteStart(Arc<App>);
+
+impl Drop for WriteStart {
+    fn drop(&mut self) {
+        self.0.library_writers.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl App {
     pub fn next_id(&self, prefix: &str) -> String {
         format!("{prefix}-{}", self.seq.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    /// The tasks and engine updates still running: what a move would have to overtake. Empty when nothing is writing.
+    pub fn running_tasks(&self) -> Vec<String> {
+        let tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        self.writers(&tasks)
+    }
+
+    /// The ids of the tasks still running, plus the engine update's task when one is running. Called with the task lock
+    /// held so it sees the same set a registration would.
+    fn writers(&self, tasks: &HashMap<String, Arc<TaskCtl>>) -> Vec<String> {
+        let mut names: Vec<String> = tasks.iter().filter(|(_, c)| !c.done.load(Ordering::SeqCst)).map(|(id, _)| id.clone()).collect();
+        let eng = self.eng_update.lock().unwrap_or_else(|p| p.into_inner());
+        if eng.busy {
+            names.push(eng.progress.as_ref().and_then(|p| p["task_id"].as_str()).map(str::to_string).unwrap_or_else(|| "engupd".to_string()));
+        }
+        drop(eng);
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Take the move gate: refuse while any download, conversion, install or engine update is running (naming them), and
+    /// hold new ones out until the guard drops. The check and the flag are set under the lock every task registration
+    /// takes, so a task either started before the move and is named, or cannot start until it is over.
+    pub fn begin_move(self: &Arc<Self>) -> Result<MoveStart, String> {
+        {
+            // The writer gate serialises the two transitions: a writer is either counted before this check (and named
+            // below) or refused once the flag is set, and never slips in between.
+            let _gate = self.library_writer_gate.lock().unwrap_or_else(|p| p.into_inner());
+            if self.library_moving.load(Ordering::SeqCst) {
+                return Err(super::errors::err(Code::LibMoveInProgress, &[]));
+            }
+            let tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+            let writers = self.writers(&tasks);
+            if !writers.is_empty() {
+                return Err(super::errors::err(Code::LibMoveWriting, &[("tasks", json!(writers))]));
+            }
+            if self.library_writers.load(Ordering::SeqCst) > 0 {
+                return Err(super::errors::err(Code::LibMoveWritingOther, &[]));
+            }
+            self.library_moving.store(true, Ordering::SeqCst);
+        }
+        Ok(MoveStart(self.clone()))
+    }
+
+    /// Hold this while a command writes into the library without a task entry (an import, a removal, a cleanup): refused
+    /// while the library moves, and a move is refused while it runs. Released when it drops, however it ends.
+    pub fn begin_write(self: &Arc<Self>) -> Result<WriteStart, String> {
+        let _gate = self.library_writer_gate.lock().unwrap_or_else(|p| p.into_inner());
+        if self.library_moving.load(Ordering::SeqCst) {
+            return Err(super::errors::err(Code::LibMoveInProgress, &[]));
+        }
+        self.library_writers.fetch_add(1, Ordering::SeqCst);
+        Ok(WriteStart(self.clone()))
+    }
+
+    /// Register a task where the move gate can see it. Refused while the library is moving, in the same lock the gate
+    /// takes, so a task cannot slip in between the gate's check and its own registration.
+    pub fn register_task(&self, prefix: &str) -> Result<(String, Arc<TaskCtl>), String> {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        if self.library_moving.load(Ordering::SeqCst) {
+            return Err(super::errors::err(Code::LibMoveInProgress, &[]));
+        }
+        let id = format!("{prefix}-{}", self.seq.fetch_add(1, Ordering::SeqCst) + 1);
+        let ctl = Arc::new(TaskCtl::default());
+        tasks.insert(id.clone(), ctl.clone());
+        Ok((id, ctl))
     }
 
     pub fn log(&self, app: &AppHandle, level: &'static str, source: &'static str, text: impl Into<String>) {
@@ -390,7 +484,82 @@ impl App {
             catalog: Mutex::new(Arc::new(super::hubmap::load_catalog(dir))),
             http: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().expect("http client"),
             quitting: AtomicBool::new(false),
+            library_moving: AtomicBool::new(false),
+            library_writers: AtomicUsize::new(0),
+            library_writer_gate: Mutex::new(()),
             eng_update: Mutex::new(super::engupd::Status::default()),
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    /// Issue #125: a move may not start while a task (a download, a conversion, an install) is writing into the library,
+    /// and the refusal names the task. Once the move runs, no new task starts; both checks are in the one lock a task is
+    /// registered in, so neither can slip past the other.
+    #[test]
+    fn a_move_is_refused_while_a_task_runs_and_new_tasks_wait_for_it() {
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        let (task, ctl) = app.register_task("task").unwrap();
+        let err = app.begin_move().err().expect("a running task refuses the move");
+        assert!(err.contains(&task), "the refusal names the task: {err}");
+        assert!(err.contains("lib_move_writing"), "and carries a code the screen words: {err}");
+        assert!(!app.library_moving.load(Ordering::SeqCst), "a refused move leaves the gate open");
+        // The task finishes: the move may start now, and a new task waits until it is over.
+        ctl.done.store(true, Ordering::SeqCst);
+        assert!(app.running_tasks().is_empty());
+        let gate = app.begin_move().unwrap();
+        let err = app.register_task("task").err().expect("a move refuses a new task");
+        assert!(err.contains("lib_move_in_progress"), "a task started during a move is refused: {err}");
+        drop(gate);
+        let (after, after_ctl) = app.register_task("task").expect("a task starts again once the move is over");
+        after_ctl.done.store(true, Ordering::SeqCst);
+        assert!(app.begin_move().is_ok(), "the gate is free again too, with that task finished");
+        assert_eq!(after, "task-2", "the refused registration used no id");
+        assert!(!app.library_moving.load(Ordering::SeqCst));
+    }
+
+    /// An import, a removal or a cleanup writes into the library without a task entry: it is refused while the library
+    /// moves, and a move is refused while one runs. Both are transitions under the same writer gate.
+    #[test]
+    fn an_import_is_a_writer_too() {
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        let write = app.begin_write().unwrap();
+        let err = app.begin_move().err().expect("an import refuses the move");
+        assert!(err.contains("lib_move_writing_other"), "{err}");
+        drop(write);
+        let gate = app.begin_move().unwrap();
+        let err = app.begin_write().err().expect("a move refuses an import");
+        assert!(err.contains("lib_move_in_progress"), "{err}");
+        drop(gate);
+        assert!(app.begin_write().is_ok(), "and the import starts again once the move is over");
+    }
+
+    /// An engine update writes into `engines/`: it is refused while the library moves, and a move is refused while it runs,
+    /// naming its task.
+    #[test]
+    fn an_engine_update_is_a_writer_too() {
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        {
+            let mut g = app.eng_update.lock().unwrap();
+            g.busy = true;
+            g.progress = Some(json!({ "task_id": "engupd-4" }));
+        }
+        assert_eq!(app.running_tasks(), vec!["engupd-4".to_string()]);
+        let err = app.begin_move().err().expect("a running update refuses the move");
+        assert!(err.contains("engupd-4"), "{err}");
+        assert!(err.contains("lib_move_writing"), "{err}");
+        // While a move runs, the update's own gate refuses with the move's code.
+        app.eng_update.lock().unwrap().busy = false;
+        let gate = app.begin_move().unwrap();
+        let coded = super::super::engupd::begin(&app).err().expect("a move refuses the update");
+        assert_eq!(coded.code, Code::LibMoveInProgress);
+        drop(gate);
+        assert!(super::super::engupd::begin(&app).is_ok());
     }
 }

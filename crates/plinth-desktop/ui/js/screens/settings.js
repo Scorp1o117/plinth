@@ -1,7 +1,7 @@
 // Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
-import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, bytesExact, later, confirmDialog, driveLetter } from '../util.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter } from '../util.js';
 import { S, refresh, notify, refreshRemote } from '../store.js';
-import { api } from '../api.js';
+import { api, listen } from '../api.js';
 import { GUIDES, URL_, KEY_, remoteGuide, maskKeys } from '../onboarding.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
 import { t, th, ta, lz, raw, msgText, getLang } from '../i18n.js';
@@ -13,6 +13,18 @@ import { cliPathState } from '../clipath.js';
 
 const el = () => $('[data-view=settings]');
 const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', notesOpen: false };
+// Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
+const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
+
+/** The active root as the backend reports it, or the effective path when no known row matches it yet. */
+const activeRoot = () => (S.settings?.library_roots_info || []).find((r) => r.active) || null;
+const activePath = () => { const r = activeRoot(); return r?.resolved || r?.path || S.settings?.library_root || ''; };
+/** One folder, however it is spelled for display (trailing separators, Windows case). */
+const samePath = (a, b) => {
+  const k = (p) => String(p || '').trim().replace(/[\\/]+$/, '').replaceAll('/', '\\').toLowerCase();
+  return k(a) === k(b);
+};
+
 // the update card shows this many lines of the release notes before it offers to expand them
 const NOTES_MAX = 8;
 
@@ -349,6 +361,100 @@ async function remoteSwitch(box) {
   T.busy = null; T.show.management = false; render();
 }
 
+function storageCard() {
+  const s = S.settings || {};
+  const rows = s.library_roots_info || [];
+  const act = activeRoot();
+  const cur = activePath();
+  const mv = MOVE.run && MOVE.run.state === 'running' ? MOVE.run : null;
+  return `<section class="card" id="sec-storage" aria-labelledby="h-storage">
+    <header><h2 class="t-card" id="h-storage">${t('storage.title')}</h2>${act && act.free_bytes ? `<span class="badge mist">${th('storage.free_on', { size: bytesExact(act.free_bytes) })}</span>` : ''}</header>
+    <p class="t-meta">${t('storage.intro')}</p>
+    <div class="api-pill">${ico('folder')}<div class="grow"><span class="t-meta">${t('storage.current')}</span><code id="storage-current">${esc(cur)}</code></div>
+      <button class="btn btn-pebble sm" data-action="storage-open" ${cur ? '' : 'aria-disabled="true"'}>${ico('folder', true)}<span>${t('storage.open_folder')}</span></button></div>
+    <p class="lbl">${t('storage.known_folders')}</p>
+    <ul class="items" id="storage-roots">${rows.length ? rows.map((r) => `<li><span class="grow"><span class="t-item mono">${esc(r.resolved || r.path)}</span><span class="t-meta">${r.exists ? (r.free_bytes ? th('storage.free_of', { free: bytesExact(r.free_bytes), total: bytesExact(r.total_bytes) }) : t('storage.folder_here')) : t('storage.missing')}</span>${r.resolved && !samePath(r.resolved, r.path) ? `<span class="t-meta">${th('storage.stored_as', { path: r.path })}</span>` : ''}</span>${r.active ? `<span class="badge sage">${t('storage.in_use')}</span>` : `<button class="btn btn-outline sm" data-action="storage-use" data-path="${esc(r.path)}">${t('storage.use_this')}</button>`}</li>`).join('') : `<li><span class="t-meta">${t('storage.no_known_folders')}</span></li>`}</ul>
+    <p class="t-meta">${t('storage.old_root_stays')}</p>
+    <div class="chips"><button class="btn btn-ghost sm" data-action="storage-add" ${MOVE.adding ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('storage.add_folder')}</button></div>
+    ${mv ? `<div class="imp-prog"><div class="bar" id="mv-bar" data-p="${Math.max(0, Math.min(1, mv.pct || 0)).toFixed(3)}" role="progressbar" aria-valuenow="${Math.round((mv.pct || 0) * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('storage.move_progress')}"><i></i></div><p class="t-meta" id="mv-note">${moveNote(mv)}</p></div>
+    <div class="chips"><button class="btn btn-ghost sm" data-action="storage-move-cancel">${t('storage.cancel_move')}</button></div>` : ''}
+    <p class="t-meta">${th('storage.data_dir_note', { data_dir: s.data_dir || '' })}</p>
+    ${s.data_dir_env ? `<div class="notice">${ico('info')}<span>${t('storage.data_dir_env')}</span></div>` : ''}
+  </section>`;
+}
+
+/** "Copying models/x · 3 of 12 files" while a move runs. */
+function moveNote(mv) {
+  const name = mv.label ? esc(mv.label) : '';
+  const files = th('storage.move_files', { done: raw(mv.files_done || 0), total: raw(mv.files_total || 0) });
+  return name ? `${name} · ${files}` : files;
+}
+
+/** A move the numbers or the library itself do not allow: no space, something writing, a download unfinished, or a
+ *  model that uses files outside the library. The dialog disables the choice and says which; the command checks again. */
+function moveBlocked(p) {
+  return !!p && (!p.fits || (p.writing || []).length > 0 || p.writers > 0 || (p.parts || []).length > 0 || (p.external || []).length > 0);
+}
+
+/** The two choices a new root offers, with the numbers a move would take. Held in `MOVE` so the plan can arrive later. */
+function choiceBody(path) {
+  const p = MOVE.plan;
+  const plan = p
+    ? (p.same_volume ? th('storage.plan_same_volume', { files: raw(p.files), size: bytesExact(p.bytes) }) : th('storage.plan_copy', { files: raw(p.files), size: bytesExact(p.bytes), free: bytesExact(p.free_bytes) }))
+    : (MOVE.busy ? t('storage.plan_reading') : '');
+  const writing = (p?.writing || []).join(', ');
+  const parts = (p?.parts || []).join(', ');
+  const external = (p?.external || []).map((e) => e.model).join(', ');
+  const externalFiles = (p?.external || []).flatMap((e) => e.files || []);
+  const off = (p && !p.fits) || MOVE.errCode === 'lib_move_target_not_empty' || MOVE.errCode === 'lib_move_source_missing' || moveBlocked(p);
+  return `<div class="stack-sm">
+    <p class="t-meta mono">${esc(path)}</p>
+    ${plan ? `<p class="t-meta" id="storage-plan">${esc(plan)}</p>` : ''}
+    ${p && !p.fits ? `<div class="notice" id="storage-nospace">${ico('warning')}<span>${th('storage.plan_no_space', { needed: bytesExact(p.bytes), free: bytesExact(p.free_bytes) })}</span></div>` : ''}
+    ${writing ? `<div class="notice" id="storage-writing">${ico('info')}<span>${th('storage.plan_writing', { tasks: writing })}</span></div>` : ''}
+    ${p?.writers > 0 ? `<div class="notice" id="storage-writers">${ico('info')}<span>${t('storage.plan_writers')}</span></div>` : ''}
+    ${parts ? `<div class="notice" id="storage-parts">${ico('warning')}<span>${th('storage.plan_parts', { files: parts })}</span></div>` : ''}
+    ${external ? `<div class="notice" id="storage-external">${ico('warning')}<span>${th('storage.plan_external', { models: external })}</span></div>` : ''}
+    ${externalFiles.length ? `<p class="t-meta" id="storage-external-files">${esc(th('storage.plan_external_files', { files: externalFiles.slice(0, 4).join(', ') + (externalFiles.length > 4 ? ', …' : '') }))}</p>` : ''}
+    ${MOVE.errCode === 'lib_move_target_not_empty' || MOVE.errCode === 'lib_move_source_missing' ? `<div class="notice" id="storage-move-off">${ico('info')}<span>${t('storage.move_not_offered')}</span></div>` : MOVE.err ? `<div class="notice" role="alert">${ico('error')}<span>${esc(MOVE.err)}</span></div>` : ''}
+    <button class="btn btn-outline" data-action="storage-path-only">${ico('folder', true)}<span>${t('storage.only_change_path')}</span></button>
+    <p class="t-meta">${t('storage.only_change_path_note')}</p>
+    <button class="btn btn-primary" data-action="storage-move" ${off ? 'aria-disabled="true"' : ''}>${ico('disk', true)}<span>${t('storage.move_models')}</span></button>
+    <p class="t-meta">${t('storage.move_models_note')}</p>
+    <p class="t-meta">${t('storage.old_root_kept')}</p>
+  </div>`;
+}
+
+function openMoveChoice(path) {
+  if (samePath(path, activePath())) return;
+  MOVE.target = path; MOVE.plan = null; MOVE.err = null; MOVE.errCode = null; MOVE.busy = true;
+  const paint = () => infoDialog({ title: th('storage.choose_title', { path }), body: choiceBody(path), buttons: [] });
+  paint();
+  api.libraryRootPlan(path)
+    .then((p) => { MOVE.plan = p; MOVE.busy = false; if (document.getElementById('dlg-info')?.open) paint(); })
+    .catch((e) => { MOVE.err = e.message || String(e); MOVE.errCode = e.code || null; MOVE.busy = false; if (document.getElementById('dlg-info')?.open) paint(); });
+}
+
+/** A move reports itself as events: the bar follows them, and the end redraws the card from the saved settings. */
+listen('library://move', (p) => {
+  MOVE.run = p;
+  if (p.state === 'running') {
+    const bar = document.getElementById('mv-bar');
+    if (bar && patchBar(bar, p.pct || 0)) {
+      patchText(document.getElementById('mv-note'), moveNote(p));
+      return;
+    }
+    notify('move');
+    return;
+  }
+  const done = p.state === 'done', cancelled = p.state === 'cancelled';
+  MOVE.run = null; MOVE.target = null; MOVE.plan = null; MOVE.err = null; MOVE.errCode = null;
+  if (done) { toast(t('storage.move_done')); refresh(['settings', 'library', 'engines']).catch(() => {}); }
+  else if (cancelled) toast(t('storage.move_cancelled'), 'info');
+  else toast(p.message ? msgText(p.message) : t('storage.move_failed'), 'error');
+  notify('move');
+});
+
 function cacheCard() {
   const s = S.settings || {}, sc = T.scan;
   const vols = S.hw?.volumes || [];
@@ -356,7 +462,6 @@ function cacheCard() {
   const here = vols.find((v) => root.toUpperCase().startsWith(v.mount.toUpperCase().slice(0, 2)));
   return `<section class="card" id="sec-cache" aria-labelledby="h-cache">
     <header><h2 class="t-card" id="h-cache">${t('settings.disk_and_cache')}</h2><span class="badge mist">${here ? th('settings.free', { slice: driveLetter(here.mount), free_gb: raw(fmtGb(here.free_gb)) }) : ''}</span></header>
-    <p class="t-meta">${th('settings.the_model_library_is_in', { root })}</p>
     ${sc ? `<dl class="stat-grid" id="cache-stats">
       <div class="stat"><span class="t-meta">${t('settings.cache_files_that_no_model')}</span><b>${th('settings.other_can_be_freed', { count: raw(sc.blobs.count), e9: raw(fmtGb(sc.blobs.reclaim_bytes / 1e9)) })}</div>
       <div class="stat"><span class="t-meta">${t('settings.unfinished_or_unrecorded_conversion')}</span><b>${th('settings.other_can_be_freed', { count: raw(sc.derived.count), e9: raw(fmtGb(sc.derived.reclaim_bytes / 1e9)) })}</div>
@@ -474,7 +579,7 @@ export function render() {
   </div>
   ${legacyBanner()}
   <div class="grid g-2 settings-cols">
-    <div class="stack" id="settings-col-a">${updateCard()}${cliCard()}${snippetCard()}${engUpdCard()}${engineCard()}${cacheCard()}</div>
+    <div class="stack" id="settings-col-a">${updateCard()}${cliCard()}${snippetCard()}${engUpdCard()}${engineCard()}${storageCard()}${cacheCard()}</div>
     <div class="stack" id="settings-col-b">${startupCard()}${networkCard()}${autoLoadCard()}${diagCard()}</div>
     ${advancedCard().replace('<section class="card"', '<section class="card span-all"')}
   </div>`;
@@ -496,7 +601,7 @@ export function update(what) {
     const bar = document.getElementById('lin-dl-bar');
     if (bar && patchBar(bar, S.linux.pct)) return;
   }
-  if (what === 'remote' || ['update', 'linux', 'refresh', 'legacy', 'import', 'hub'].includes(what)) {
+  if (what === 'remote' || ['update', 'linux', 'refresh', 'legacy', 'import', 'hub', 'move'].includes(what)) {
     // Do not rebuild the page under a field the user is typing in.
     const a = document.activeElement;
     if (a && el().contains(a) && /^(INPUT|TEXTAREA)$/.test(a.tagName) && a.type !== 'checkbox' && a.type !== 'radio') return;
@@ -619,6 +724,51 @@ export const actions = {
     try { T.fw = await api.firewallOpen(true); toast(T.fw.rule_exists ? t('settings.port_is_allowed') : t('settings.couldnt_add_the_rule'), T.fw.rule_exists ? 'success' : 'warning'); }
     catch (e) { T.fw = { ...(f || {}), error: undefined, loading: false }; toast(e.message || String(e), 'error'); }
     paintFw();
+  },
+  async 'storage-open'() {
+    const p = activePath();
+    if (!p) return;
+    try { await api.reveal(p); } catch (e) { toast(e.message || String(e), 'error'); }
+  },
+  async 'storage-add'(b) {
+    if (MOVE.adding) return;
+    MOVE.adding = true; render();
+    try {
+      const dir = await api.pickFolder();
+      if (dir) { S.settings = await api.libraryRootAdd(dir); toast(t('storage.added_folder'), 'success'); }
+    } catch (e) { toast(e.message || String(e), 'error'); }
+    MOVE.adding = false; render();
+  },
+  'storage-use'(b) { openMoveChoice(b.dataset.path); },
+  async 'storage-path-only'(b) {
+    const path = MOVE.target;
+    if (!path) return bad(b, t('storage.no_target'));
+    closeDlg(document.getElementById('dlg-info'));
+    try {
+      const r = await api.libraryRootActivate(path, 'path');
+      S.settings = r.settings;
+      await refresh(['library', 'engines']).catch(() => {});
+      toast(t('storage.path_changed'), 'success');
+    } catch (e) { toast(e.message || String(e), 'error'); }
+    render();
+  },
+  async 'storage-move'(b) {
+    const path = MOVE.target;
+    if (!path) return bad(b, t('storage.no_target'));
+    if (MOVE.plan && !MOVE.plan.fits) return bad(b, t('storage.move_no_space'));
+    if (moveBlocked(MOVE.plan)) return bad(b, t('storage.move_unavailable'));
+    if (MOVE.errCode === 'lib_move_target_not_empty' || MOVE.errCode === 'lib_move_source_missing') return bad(b, t('storage.move_not_offered'));
+    closeDlg(document.getElementById('dlg-info'));
+    try {
+      const r = await api.libraryRootActivate(path, 'move');
+      S.settings = r.settings;
+      MOVE.run = r.move && r.move.state === 'running' ? r.move : { state: 'running', pct: 0, files_done: 0, files_total: 0, label: '' };
+      toast(t('storage.move_started'), 'disk');
+    } catch (e) { toast(e.message || String(e), 'error'); }
+    render();
+  },
+  async 'storage-move-cancel'() {
+    try { await api.libraryMoveCancel(); toast(t('storage.cancelling'), 'info'); } catch (e) { toast(e.message || String(e), 'error'); }
   },
   async 'cache-scan'() { T.scanning = true; T.cleaned = null; render(); try { T.scan = await api.cacheScan(); } catch (e) { toast(e.message, 'error'); } T.scanning = false; render(); },
   'cache-clean'() {

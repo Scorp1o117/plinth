@@ -473,7 +473,118 @@ pub fn gateway_status(m: M<'_>) -> Value {
 pub fn settings_get(m: M<'_>) -> Value {
     let mut s = m.inner.lock().unwrap().settings.clone();
     s["ui_language_effective"] = json!(crate::i18n::lang());
+    s["library_roots_info"] = roots_info(&s);
+    s["library_move"] = Value::Null;
     s
+}
+
+/// The known roots of the demo backend, shaped like the real `Settings → Storage` card reads them (issue #125).
+fn roots_info(s: &Value) -> Value {
+    let active = s["library_root"].as_str().unwrap_or("");
+    let roots: Vec<String> = s["library_roots"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    Value::Array(
+        roots
+            .iter()
+            .map(|r| {
+                let exists = Path::new(r).is_dir();
+                let resolved = std::fs::canonicalize(r)
+                    .map(|c| {
+                        let s = c.to_string_lossy().into_owned();
+                        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+                    })
+                    .unwrap_or_else(|_| r.clone());
+                let (free, total) = if exists {
+                    (fs4::available_space(Path::new(r)).unwrap_or(0), fs4::total_space(Path::new(r)).unwrap_or(0))
+                } else {
+                    (0, 0)
+                };
+                json!({ "path": r, "resolved": resolved, "active": r.eq_ignore_ascii_case(active), "exists": exists, "free_bytes": free, "total_bytes": total })
+            })
+            .collect(),
+    )
+}
+
+/// `Settings → Storage`: add a folder to the known roots without switching to it. The demo backend creates it, so the
+/// card can show a real free-space figure the way the real one does.
+#[tauri::command]
+pub fn library_root_add(m: M<'_>, req: LibPathReq) -> Value {
+    let p = req.path.trim().to_string();
+    if !p.is_empty() {
+        let _ = std::fs::create_dir_all(&p);
+    }
+    add_root(&m, &p);
+    m.save_settings();
+    settings_get(m)
+}
+
+/// What the demo backend would move: its own list of models, and the free space of the folder the person picked.
+#[tauri::command]
+pub fn library_root_plan(m: M<'_>, req: LibPathReq) -> Value {
+    let g = m.inner.lock().unwrap();
+    let files: u64 = g.library.iter().map(|l| l.files.len() as u64).sum();
+    let bytes: u64 = g.library.iter().map(|l| (l.size_gb * 1e9) as u64).sum();
+    let probe = Path::new(req.path.trim());
+    let free = if probe.exists() { fs4::available_space(probe).unwrap_or(0) } else { 0 };
+    json!({
+        "source": g.settings["library_root"], "target": req.path.trim(), "dirs": ["store", "models", "engines", "derived", "runs", "downloads"],
+        "files": files, "bytes": bytes, "free_bytes": free, "same_volume": false, "fits": free >= bytes,
+        // The demo backend has no live tasks, no partial downloads and no in-place imports to name (issue #125).
+        "writing": [], "writers": 0, "parts": [], "external": []
+    })
+}
+
+/// Make a known root active, or (mode `move`) switch to it after a move the demo backend does not really do: it sends the
+/// same done event the real one sends, so the card's states can be walked.
+#[tauri::command]
+pub fn library_root_activate(app: AppHandle, m: M<'_>, req: LibActivateReq) -> Value {
+    let p = req.path.trim().to_string();
+    {
+        let _ = std::fs::create_dir_all(&p);
+        add_root(&m, &p);
+        let mut g = m.inner.lock().unwrap();
+        g.settings["library_root"] = json!(p);
+        g.settings["library_root_chosen"] = json!(true);
+    }
+    m.save_settings();
+    let moved = req.mode == "move";
+    if moved {
+        let _ = app.emit("library://move", json!({ "state": "done", "pct": 1.0, "files_done": 0, "files_total": 0, "bytes_done": 0, "bytes_total": 0, "label": "" }));
+    }
+    json!({ "settings": settings_get(m), "move": if moved { json!({ "state": "done", "pct": 1.0 }) } else { Value::Null } })
+}
+
+fn add_root(m: &M<'_>, p: &str) {
+    if p.is_empty() {
+        return;
+    }
+    let mut g = m.inner.lock().unwrap();
+    let mut roots = g.settings["library_roots"].as_array().cloned().unwrap_or_default();
+    if !roots.iter().any(|v| v.as_str().is_some_and(|r| r.eq_ignore_ascii_case(p))) {
+        roots.push(json!(p));
+    }
+    g.settings["library_roots"] = Value::Array(roots);
+}
+
+#[tauri::command]
+pub fn library_move_cancel() -> Value {
+    Value::Null
+}
+
+#[tauri::command]
+pub fn library_move_status() -> Value {
+    Value::Null
+}
+
+#[derive(Deserialize)]
+pub struct LibPathReq {
+    path: String,
+}
+
+#[derive(Deserialize)]
+pub struct LibActivateReq {
+    path: String,
+    #[serde(default)]
+    mode: String,
 }
 
 fn merge(a: &mut Value, b: &Value) {
@@ -524,6 +635,16 @@ pub fn settings_set(app: AppHandle, m: M<'_>, req: SettingsReq) -> Value {
             }
         }
         merge(&mut s, &patch);
+        // A library path set from another screen (onboarding, Prepare) is the active root and one of the known roots,
+        // exactly as the real settings file records it (issue #125).
+        if let Some(root) = patch.get("library_root").and_then(|v| v.as_str()).map(str::to_string) {
+            let mut roots = s["library_roots"].as_array().cloned().unwrap_or_default();
+            if !roots.iter().any(|v| v.as_str().is_some_and(|r| r.eq_ignore_ascii_case(&root))) {
+                roots.push(json!(root));
+            }
+            s["library_roots"] = Value::Array(roots);
+            s["library_root_chosen"] = json!(true);
+        }
         g.settings = s.clone();
         s
     };
