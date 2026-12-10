@@ -1412,6 +1412,10 @@ mod tests {
         );
         assert_eq!(e.coded().params["files"], serde_json::json!(1));
         assert!(e.to_string().contains("already in the library"), "{e}");
+        // The sentence counts the model's own files; it never claims that every one of them differs (only the whole model
+        // is known not to match the folder picked).
+        let said = e.coded().english();
+        assert!(said.contains("holds 1 file") && said.contains("does not match the folder you picked"), "{said}");
         // neither the library nor the person's folder changed
         assert!(first.model_dir.join("a-Q4_K_M.gguf").is_file());
         assert_eq!(fs::read(a.join("a-Q4_K_M.gguf")).unwrap(), b"the first model");
