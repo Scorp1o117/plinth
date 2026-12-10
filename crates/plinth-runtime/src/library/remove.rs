@@ -20,7 +20,7 @@ use plinth_core::manifest::Variant;
 use plinth_core::msg::{Code, Coded};
 use serde::{Deserialize, Serialize};
 
-use super::{import_sidecar, strip_verbatim, Library, MANIFEST_FILE};
+use super::{forget_folder, import_sidecar, strip_verbatim, Library, MANIFEST_FILE};
 use crate::error::{Error, IoContext, Result};
 use crate::filelock::{self, FileIdentity, LockError, LockKind};
 use crate::recycle::Recycler;
@@ -163,6 +163,8 @@ impl Library {
         }
         // Plinth's record: the model folder (manifest, sidecar and the links), then the blobs no manifest references.
         remove_tree(&plan.model_dir)?;
+        // A listing kept for this folder (see folder_index) must not be served after it is gone.
+        forget_folder(self.root(), &plan.model_dir);
         // the repository folder of an import is Plinth's own too: it goes when it holds no other revision
         if let Some(repo_dir) = plan.model_dir.parent() {
             if repo_dir.starts_with(self.models_dir()) {

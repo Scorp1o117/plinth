@@ -45,8 +45,9 @@ export function render() {
   ${hfNotices()}
   <div class="grid g-7-5">
     <section class="card" aria-labelledby="h-lib">
-      <header><h2 class="t-card" id="h-lib">${t('assets.model_library')}</h2><span class="badge mist">${t('assets.other', { library: S.library.length, total: fmtGb(total) })}</span><button class="btn btn-ghost sm" data-action="hf-check">${ico('refresh', true)}${t('assets.check_for_new_model_versions')}</button></header>
+      <header><h2 class="t-card" id="h-lib">${t('assets.model_library')}</h2><span class="badge mist">${S.libraryIndexing ? t('assets.indexing_the_library') : t('assets.other', { library: S.library.length, total: fmtGb(total) })}</span><button class="btn btn-ghost sm" data-action="hf-check">${ico('refresh', true)}${t('assets.check_for_new_model_versions')}</button></header>
       ${S.library.length ? `<ul class="items lib-list">${S.library.map(libraryRow).join('')}</ul>`
+      : S.libraryIndexing ? `<div class="loading-row" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="t-item">${t('assets.indexing_the_library')}</span></div>`
       : `<div class="empty"><p class="t-item">${t('assets.the_library_is_empty')}</p><p class="t-meta">${t('assets.download_one_on_the_models')}</p><div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="models">${ico('discover', true)}${t('common.choose_a_model')}</button></div></div>`}
     </section>
     <div class="stack">
@@ -65,7 +66,7 @@ export function render() {
   applyVars(el());
 }
 
-export function update(what) { if (what === 'refresh' || what === 'current' || what === 'hub') render(); }
+export function update(what) { if (what === 'refresh' || what === 'current' || what === 'hub' || what === 'library') render(); }
 
 const gbs = (n) => (n > 0 && n < 1_000_000 ? t('assets.under_1_mb') : fmtGb((n || 0) / 1e9));
 

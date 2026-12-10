@@ -21,7 +21,7 @@ use plinth_core::Error as CoreError;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    guess_quant, guess_role, import_sidecar, rel_to_string, strip_verbatim, ImportPlacement, ImportSidecar, ImportedFile, ImportReport, Library,
+    forget_folder, guess_quant, guess_role, import_sidecar, rel_to_string, strip_verbatim, ImportPlacement, ImportSidecar, ImportedFile, ImportReport, Library,
     ReferencedFile, IMPORT_SIDECAR, MANIFEST_FILE,
 };
 use crate::digests;
@@ -266,6 +266,8 @@ impl Library {
         };
         let data = serde_json::to_vec_pretty(&sidecar).map_err(|source| Error::Json { path: sidecar_path.clone(), source })?;
         fs::write(&sidecar_path, data).at(&sidecar_path)?;
+        // The folder is complete now: a listing kept for it (see folder_index) would miss the files just written.
+        forget_folder(&self.root, &model_dir);
 
         sink.emit(&TaskProgress {
             task_id,

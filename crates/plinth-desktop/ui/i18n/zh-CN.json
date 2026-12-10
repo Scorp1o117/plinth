@@ -78,6 +78,7 @@
   "assets.fingerprint_pending": "指纹待计算",
   "assets.fingerprint_verified": "指纹已核对",
   "assets.import_in_place": "导入（原地）",
+  "assets.indexing_the_library": "正在索引模型仓库…",
   "assets.library_location_you_can_change": "仓库位置：<code class=\"mono\">{root}</code>。可以在“准备”页换位置，也可以在“设置”的“存储”里换",
   "assets.model_library": "模型仓库",
   "assets.models_youve_downloaded_or_imported": "这里是已经下载或导入的模型。相同内容的文件只保存一份，其余用硬链接指过去。",

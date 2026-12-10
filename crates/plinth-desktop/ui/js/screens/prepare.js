@@ -393,7 +393,9 @@ export function update(what) {
     if (S.planRead && patchRun(el(), S.run, S.planRead)) return;
     render();
   }
-  else if (what === 'current' || what === 'refresh') render();
+  // The library arrived after this page was drawn (issue #137): a selection whose row was not known yet is known now, and
+  // the plan key carries the library's size, so the page (and its plan) is made again.
+  else if (what === 'current' || what === 'refresh' || what === 'library') render();
 }
 
 export const actions = {

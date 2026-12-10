@@ -299,6 +299,8 @@ async function boot() {
     if (what === 'chat' && current !== 'chat') return;
     SCREENS[current]?.update ? SCREENS[current].update(what) : SCREENS[current]?.render(what);
   });
+  // The pill is drawn from the instance and the gateway alone, which are in by now. The library is still being read in the
+  // background (issue #137): the screens that show it draw their indexing state until 'library' arrives.
   renderStatus();
   window.addEventListener('hashchange', () => route(false));
   route(true);
