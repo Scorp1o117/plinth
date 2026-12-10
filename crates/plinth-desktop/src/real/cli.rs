@@ -8,6 +8,11 @@
 //! The switch edits only the user's PATH (`HKCU\Environment`, `Path`, keeping its registry type) and tells running programs
 //! with `WM_SETTINGCHANGE`. It is off by default and never touches the machine PATH.
 //!
+//! The AppImage is the one place the switch must not be offered: the command line is found at `$APPDIR/usr/lib/Plinth/plinth`,
+//! and `$APPDIR` is a temporary mount that is gone when the app exits, so an entry pointing at it would be dead in the next
+//! terminal. [`in_appimage`] names that case, [`info`] reports it as `appimage`, and Settings shows a note about the `.deb`
+//! instead of the switch.
+//!
 //! **Ownership.** The app takes back only what it added. `HKCU\Software\SC117\Plinth\CliPathEntry` holds the exact text of the
 //! entry the app appended to the PATH; no record means the app owns nothing. The order is fixed:
 //!
@@ -51,6 +56,31 @@ const PACKAGE_CLI: &str = "lib/Plinth";
 /// The package root the app runs from, when it runs from inside an AppImage: its `AppRun` exports `$APPDIR` (the mount point).
 fn appimage_dir() -> Option<PathBuf> {
     std::env::var_os("APPDIR").map(PathBuf::from).filter(|d| d.is_absolute())
+}
+
+/// The file the app was started from, when the AppImage runtime started it: `$APPIMAGE` names the `.AppImage` and sits beside
+/// `$APPDIR` in the environment.
+fn appimage_file() -> Option<PathBuf> {
+    std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|f| f.is_absolute())
+}
+
+/// Whether `app` is under an AppImage mount: the runtime mounts the package at `/tmp/.mount_<name><random>/` and runs
+/// `<mount>/usr/bin/plinth-desktop`, so one folder of the path is named `.mount_...`.
+fn under_appimage_mount(app: &Path) -> bool {
+    app.components().any(|c| c.as_os_str().to_string_lossy().starts_with(".mount_"))
+}
+
+/// Whether the app runs from inside an AppImage, where the command line it finds lives on a mount that disappears on exit:
+/// `$APPDIR`/`$APPIMAGE` name the package, or the executable is under the temporary mount. A developer build, the Windows
+/// setup, the `.deb`'s `/usr/bin` and an extracted `squashfs-root` tree are all folders that stay, so none of them is this.
+fn in_appimage(app: &Path, appdir: Option<&Path>, appimage: Option<&Path>) -> bool {
+    appdir.is_some() || appimage.is_some() || under_appimage_mount(app)
+}
+
+/// [`in_appimage`] for this process: what the environment says about the package it runs from, and where its executable is.
+fn running_from_appimage() -> bool {
+    let app = std::env::current_exe().unwrap_or_default();
+    in_appimage(&app, appimage_dir().as_deref(), appimage_file().as_deref())
 }
 
 /// Where the bundled command line may be, in the order it is looked for. The folder next to the app comes first, so a real
@@ -345,6 +375,8 @@ fn info() -> Value {
         "dir": dir,
         "on_path": on_path,
         "added_by_plinth": added,
+        // this run is the AppImage: the folder above is a temporary mount, so Settings offers a note instead of the PATH switch
+        "appimage": running_from_appimage(),
         // what to type once the PATH switch is on (or with the full path when it is off)
         "command": "plinth",
     })
@@ -429,6 +461,29 @@ mod tests {
 
         // a development build with no command line anywhere is still reported missing
         assert_eq!(find_cli(&root.join("empty"), Some(&root.join("no-mount"))), None);
+    }
+
+    /// The AppImage is the one run where the PATH switch must not offer itself (the follow-up to issue #87): `$APPDIR` and
+    /// `$APPIMAGE` name the package, and the executable sits under the runtime's `/tmp/.mount_...` mount, which is gone when
+    /// the app exits. The Windows setup, the `.deb`'s `/usr/bin` and a developer build are real folders and keep the switch.
+    #[test]
+    fn only_a_run_inside_the_appimage_is_named_as_the_appimage() {
+        let mount = Path::new("/tmp/.mount_Plinth1a2b3c");
+        let app = mount.join("usr").join("bin").join("plinth-desktop");
+        let file = Path::new("/home/someone/Downloads/Plinth_0.1.5_amd64.AppImage");
+        assert!(in_appimage(&app, Some(mount), Some(file)), "the AppRun mount and the runtime's file");
+        // either variable alone is enough: $APPDIR comes from AppRun, $APPIMAGE from the runtime itself
+        assert!(in_appimage(Path::new("/usr/bin/plinth-desktop"), Some(mount), None));
+        assert!(in_appimage(Path::new("/usr/bin/plinth-desktop"), None, Some(file)));
+        assert!(in_appimage(&app, None, None), "the mount in the executable's own path is enough");
+
+        // a real installation keeps the switch
+        assert!(!in_appimage(Path::new("/usr/bin"), None, None), "the .deb");
+        assert!(!in_appimage(Path::new(r"C:\Users\someone\AppData\Local\Plinth"), None, None), "the Windows install folder");
+        assert!(!in_appimage(Path::new("/home/someone/plinth/target/debug"), None, None), "a developer build");
+        // an extracted tree is a folder that stays, and a longer name that merely contains `.mount_` is nobody's mount
+        assert!(!in_appimage(Path::new("/home/someone/squashfs-root/usr/bin"), None, None));
+        assert!(!in_appimage(Path::new("/home/someone/my.mount_notes/usr/bin"), None, None));
     }
 
     #[test]

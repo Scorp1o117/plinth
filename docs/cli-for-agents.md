@@ -42,6 +42,11 @@ writes the PATH, and turning the switch off, or uninstalling, removes only that 
 stays, even when it names the same folder, and every other entry keeps its place. The `.deb` needs no switch: `/usr/bin`
 is already searched.
 
+Inside an AppImage there is no switch at all, only a note that says why: the copy the app finds at
+`$APPDIR/usr/lib/Plinth/plinth` lives on a temporary mount that is gone when the app exits, so a PATH entry would name a
+folder that no longer exists. Use the `.deb` for a `plinth` on the PATH, or extract the AppImage as above and call the
+extracted path.
+
 The CLI and the desktop app are one installation, not two. They read and write the same `settings.json` in the Plinth
 data folder (`%APPDATA%\Plinth` on Windows; `$XDG_CONFIG_HOME/Plinth`, else `~/.config/Plinth`, on Linux; `PLINTH_DATA_DIR`
 moves both to another folder, for tests and throw-away profiles), and they keep the Hugging Face token and the remote keys
