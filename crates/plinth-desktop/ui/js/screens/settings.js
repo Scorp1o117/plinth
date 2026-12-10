@@ -279,12 +279,14 @@ const SAFETY = () => `<p class="t-meta remote-safety">${ico('lock', true)}<span>
 
 function remoteBlock() {
   const r = S.remote, on = !!r?.enabled, mg = !!r?.management_remote;
+  // 0.1.7: the key switch is the LAN block of the status; `require_key` at the top level is what older builds sent.
+  const keyOn = !!(r?.lan ? r.lan.require_key : r?.require_key);
   const busy = T.busy;
   // What is really reachable (`live_remote`, `listening`), not only what the switch says: a change that could not be saved or applied
   // leaves the gateway refusing other devices or closed, and the page must say so.
   const live = !!r?.live_remote, shut = !!r && r.listening === false;
   const pill = !r ? '' : shut ? rpill('rose', t('settings.remote_pill_closed'), 'warning')
-    : live ? (on ? rpill('sand', t('settings.open_to_the_local_network'), 'globe') : rpill('rose', t('settings.remote_pill_still_open'), 'warning'))
+    : live ? (on ? (keyOn ? rpill('sand', t('settings.open_to_the_local_network'), 'globe') : rpill('rose', t('settings.lan_on_without_key'), 'warning')) : rpill('rose', t('settings.remote_pill_still_open'), 'warning'))
     : (on ? rpill('rose', t('settings.remote_pill_unreachable'), 'warning') : rpill('mist', t('settings.only_this_pc_can_use'), 'lock'));
   const note = (kind) => `<div class="notice caution" id="remote-live-note">${ico('warning')}<div class="grow"><p class="t-item">${t(`settings.remote_note_${kind}_title`)}</p><p class="t-meta">${t(`settings.remote_note_${kind}_body`)}</p></div></div>`;
   const liveNote = !r ? '' : shut ? note('closed') : (on && !live) ? note('on_not_live') : (!on && live) ? note('off_but_live') : '';
@@ -304,19 +306,48 @@ function remoteBlock() {
     ? `<ul class="items remote-urls" aria-label="${ta('settings.local_network_address')}">${rec.map((a, i) => li(a, urlOf(a, i))).join('')}</ul>`
     : `<div class="empty"><p class="t-item">${t('settings.no_local_network_address_found')}</p><p class="t-meta">${t('settings.this_pc_doesnt_seem_to')}</p></div>`;
   const more = other.length ? `<details class="remote-more"><summary class="t-meta">${t('settings.addresses_on_other_adapters_usually', { other: other.length })}</summary><ul class="items">${other.map((a) => li(a, `http://${a.ip}:${r.port}/v1`)).join('')}</ul></details>` : '';
-  return `<div class="remote stack-sm" id="remote">${head}${sw1}
-    <div class="notice caution" id="remote-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.data_on_the_local_network')}</p><p class="t-meta">${t('settings.other_people_on_the_same')}</p></div></div>
-    ${SAFETY()}
-    ${busy === 'remote' ? `<p class="t-meta loading-row">${ico('loader').replace('class="icon', 'class="icon spin')}${t('settings.reopening_the_unified_api')}</p>` : ''}
-    <div class="field"><span class="lbl">${t('settings.address_for_other_devices')} ${hint('lan', '?')}<button class="btn btn-ghost sm" data-action="remote-refresh">${ico('refresh', true)}${t('common.refresh')}</button></span>${urls}${more}
-      <span class="hint">${r.bound ? `${t('settings.plinth_is_listening_on')} <span class="mono">${esc(r.bound)}</span>${t('common.text')}` : ''}${t('settings.if_you_use_it_on')} <span class="mono">${esc(r.loopback_url)}</span>${t('settings.and_include_the_key_too')}</span></div>
-    ${keyRow('access', t('settings.access_key'), 'accesskey')}
-    <div class="field fw" id="rk-fw">${fwHtml()}</div>
-    <div class="rule"><h3 class="t-section" id="h-mgmt">${t('settings.remote_management')}</h3>${mg ? rpill('rose', t('settings.other_devices_can_control_the'), 'warning') : rpill('mist', t('common.close'), 'lock')}</div>
+  // 0.1.7: the gateway's own page, reachable from the same addresses (no key needed in no-key mode).
+  const adminUrl = r.admin_url || r.admin_urls?.[0] || `http://127.0.0.1:${r.port}/admin`;
+  const adminRow = `<li>${ico('api', true)}<span class="grow"><span class="t-meta">${t('settings.admin_page')} ${hint('lan', '?')}</span><code class="mono">${esc(adminUrl)}</code></span><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(adminUrl)}">${ico('copy', true)}<span>${t('common.copy')}</span></button></li>`;
+  const clients = Array.isArray(r.clients) ? r.clients : [];
+  const clientList = clients.length
+    ? `<ul class="items remote-urls" aria-label="${ta('settings.connected_devices')}">${clients.slice(0, 12).map((c) => `<li>${ico('monitor', true)}<span class="grow"><code class="mono">${esc(c.ip)}</code><span class="t-meta">${esc(th('settings.device_row', { ip: c.ip, n: c.requests, when: agoText(c.last_seen_secs) }))}${c.last_path ? ` · <span class="mono">${esc(c.last_path)}</span>` : ''}</span></span></li>`).join('')}</ul>`
+    : `<p class="t-meta">${t('settings.no_devices_connected')}</p>`;
+  const warn = keyOn
+    ? `<div class="notice caution" id="remote-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.data_on_the_local_network')}</p><p class="t-meta">${t('settings.other_people_on_the_same')}</p></div></div>`
+    : `<div class="notice caution" id="remote-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.lan_no_key_warning_title')}</p><p class="t-meta">${t('settings.lan_no_key_warning_body')}</p></div></div>`;
+  const keySwitch = `<div class="notice" id="lan-key-note">${ico(keyOn ? 'lock' : 'warning', true)}<div class="grow"><p class="t-item">${keyOn ? t('settings.lan_key_required_now') : t('settings.lan_key_not_required')}</p><p class="t-meta">${t('settings.lan_require_key_hint')}</p></div></div>
+    <label class="switch"><input type="checkbox" data-r="lan_key" ${keyOn ? 'checked' : ''} ${busy ? 'disabled' : ''}><span class="track"></span><span>${t('settings.lan_require_key')}${hint('accesskey', '?')}</span></label>`;
+  const mgmtBlock = keyOn
+    ? `<div class="rule"><h3 class="t-section" id="h-mgmt">${t('settings.remote_management')}</h3>${mg ? rpill('rose', t('settings.other_devices_can_control_the'), 'warning') : rpill('mist', t('common.close'), 'lock')}</div>
     <label class="switch"><input type="checkbox" data-r="management" ${mg ? 'checked' : ''} ${busy ? 'disabled' : ''}><span class="track"></span><span>${t('settings.allow_other_devices_to_load')}</span></label>
     <p class="t-meta">${t('settings.off_by_default_when_on')}</p>
-    ${mg ? `<div class="notice caution" id="mgmt-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.the_admin_key_is_like')}</p><p class="t-meta">${t('settings.whoever_has_it_can_take')}</p></div></div>${keyRow('management', t('settings.admin_key'), 'accesskey')}<p class="t-meta">${t('settings.the_admin_key_is_not_a_chat_key')}</p>` : ''}
+    ${mg ? `<div class="notice caution" id="mgmt-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.the_admin_key_is_like')}</p><p class="t-meta">${t('settings.whoever_has_it_can_take')}</p></div></div>${keyRow('management', t('settings.admin_key'), 'accesskey')}<p class="t-meta">${t('settings.the_admin_key_is_not_a_chat_key')}</p>` : ''}`
+    : `<div class="rule"><h3 class="t-section" id="h-mgmt">${t('settings.remote_management')}</h3>${rpill('rose', t('settings.other_devices_can_control_the'), 'warning')}</div>
+    <p class="t-meta">${t('settings.lan_no_key_warning_body')}</p>`;
+  return `<div class="remote stack-sm" id="remote">${head}${sw1}
+    ${warn}
+    ${SAFETY()}
+    ${busy === 'remote' ? `<p class="t-meta loading-row">${ico('loader').replace('class="icon', 'class="icon spin')}${t('settings.reopening_the_unified_api')}</p>` : ''}
+    ${keySwitch}
+    <div class="field"><span class="lbl">${t('settings.address_for_other_devices')} ${hint('lan', '?')}<button class="btn btn-ghost sm" data-action="remote-refresh">${ico('refresh', true)}${t('common.refresh')}</button></span>${urls}${more}
+      <ul class="items remote-urls" aria-label="${ta('settings.admin_page')}">${adminRow}</ul>
+      <span class="hint">${r.bound ? `${t('settings.plinth_is_listening_on')} <span class="mono">${esc(r.bound)}</span>${t('common.text')}` : ''}${keyOn ? `${t('settings.if_you_use_it_on')} <span class="mono">${esc(r.loopback_url)}</span>${t('settings.and_include_the_key_too')}` : t('settings.admin_page_hint')}</span></div>
+    ${keyOn ? keyRow('access', t('settings.access_key'), 'accesskey') : ''}
+    <div class="field fw" id="rk-fw">${fwHtml()}</div>
+    ${mgmtBlock}
+    <h3 class="t-section">${t('settings.connected_devices')}</h3>
+    ${clientList}
   </div>`;
+}
+
+/** "just now" / "4 min ago" for a client row, from `last_seen_secs`. */
+function agoText(secs) {
+  const s = Math.max(0, Math.floor(Number(secs) || 0));
+  if (s < 60) return t('settings.just_now');
+  if (s < 3600) return th('settings.minutes_ago', { n: Math.floor(s / 60) });
+  if (s < 86400) return th('settings.hours_ago', { n: Math.floor(s / 3600) });
+  return th('settings.days_ago', { n: Math.floor(s / 86400) });
 }
 
 async function loadFw(force = false) {
@@ -344,6 +375,14 @@ async function remoteApply(fn, doneMsg) {
 
 async function remoteSwitch(box) {
   const want = box.checked;
+  if (box.dataset.r === 'lan_key') {
+    if (!want && !(await confirmDialog({ title: t('settings.turn_off_key_confirm_title'), body: t('settings.turn_off_key_confirm_body'), ok: t('settings.turn_off_key_confirm_ok'), cancel: t('settings.not_now'), danger: true }))) { box.checked = true; return; }
+    T.busy = 'lan_key'; render();
+    try { await api.remoteLanKey(want, true); await refreshRemote(); toast(want ? t('settings.lan_key_turned_on') : t('settings.lan_key_turned_off'), want ? 'success' : 'warning'); }
+    catch (e) { toast(e.message || String(e), 'error'); await refreshRemote().catch(() => {}); }
+    T.busy = null; T.fw = undefined; render();
+    return;
+  }
   if (box.dataset.r === 'remote') {
     if (want) {
       if (!(await confirmDialog({ title: t('settings.let_other_devices_on_the'), body: ENABLE_BODY(), ok: t('settings.turn_on_and_generate_a'), cancel: t('settings.not_now') }))) { box.checked = false; return; }

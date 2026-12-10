@@ -12,13 +12,14 @@ use super::{
 };
 use plinth_core::msg::Code;
 use plinth_engines::{
-    gateway::{security::SecurityConfig, Gateway, GatewayConfig},
+    gateway::{security::SecurityConfig, AdminActions, AdminFut, Gateway, GatewayConfig},
     host::EngineHost,
     net::{self, FirewallCommand},
+    types::EngineId,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{net::{IpAddr, SocketAddr}, sync::Arc};
+use std::{net::{IpAddr, SocketAddr}, sync::{Arc, Weak}};
 use tauri::{AppHandle, State};
 
 type A<'a> = State<'a, Arc<App>>;
@@ -63,6 +64,88 @@ fn addr_json(a: &net::LanAddress) -> Value {
     json!({ "ip": a.ip.to_string(), "adapter": a.adapter, "description": a.description, "recommended": a.recommended(), "default_route": a.default_route, "virtual": a.likely_virtual, "link_local": a.link_local })
 }
 
+/// The admin page's URL for each address worth showing, plus this PC. The page is served by the gateway itself.
+fn admin_urls(shown: &[&net::LanAddress], port: u16) -> Vec<String> {
+    let mut v: Vec<String> = shown.iter().map(|a| format!("http://{}:{port}/admin", a.ip)).collect();
+    v.push(format!("http://127.0.0.1:{port}/admin"));
+    v
+}
+
+/// Who has used the gateway (IP, requests, last request), from the gateway's own registry.
+async fn clients_of(app: &Arc<App>) -> Value {
+    let g = app.slot.lock().await;
+    match &*g {
+        Slot::Host(h) => h.gateway.clients(),
+        Slot::Pending(gw) => gw.clients(),
+        _ => json!([]),
+    }
+}
+
+/// The program settings the `/admin` page shows read-only: no key, token or password is ever part of it.
+struct DesktopAdmin {
+    app: Weak<App>,
+}
+
+impl AdminActions for DesktopAdmin {
+    fn program_settings(&self) -> Value {
+        let Some(app) = self.app.upgrade() else { return Value::Null };
+        let s = app.settings();
+        let lib = s.active_library.as_ref().map(|p| plinth_engines::library::Library::new(p));
+        let engines: Vec<Value> = EngineId::ALL
+            .iter()
+            .map(|e| {
+                json!({
+                    "id": e.as_str(),
+                    "label": e.label(),
+                    "installed": lib.as_ref().is_some_and(|l| !plinth_engines::engine_build::installed_builds(l, *e).is_empty()),
+                })
+            })
+            .collect();
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "library": s.active_library.as_ref().map(|p| p.display().to_string()),
+            "engines": engines,
+            "proxy": s.proxy,
+            // The update check lives in the app's own updater; the page shows the version and does not start one.
+            "update_check": "in_app",
+        })
+    }
+
+    fn set_lan<'a>(&'a self, enabled: bool, require_key: bool) -> AdminFut<'a, std::result::Result<Value, String>> {
+        Box::pin(async move {
+            let app = self.app.upgrade().ok_or_else(|| "the Plinth app is not running".to_string())?;
+            let _gate = app.settings_gate.lock().await;
+            let mut s = app.settings();
+            let unchanged = enabled == s.lan.enabled && (!enabled || require_key == s.lan.require_key);
+            if unchanged {
+                return Ok(lan_json(&s));
+            }
+            s.enable_lan(enabled, require_key).map_err(|e| super::errors::from_runtime(&e).plain())?;
+            if !enabled {
+                // refuse first, so no outcome leaves the gateway open for what was turned off
+                with_slot_gateway(&app.slot, |gw| gw.refuse_remote()).await;
+            }
+            rebind_gateway(&app, &s).await?;
+            if let Err(f) = save_or_close(&app.store, &app.settings, &app.slot, s.clone()).await {
+                return Err(save_failed(f));
+            }
+            Ok(lan_json(&s))
+        })
+    }
+}
+
+fn lan_json(s: &plinth_runtime::Settings) -> Value {
+    json!({
+        "lan": { "enabled": s.lan.enabled, "require_key": s.lan.enabled && s.lan.require_key },
+        "saved": true,
+    })
+}
+
+/// The `/admin` page's hook into this app. Attached to every gateway the app opens.
+pub(crate) fn desktop_admin(app: &Arc<App>) -> Arc<dyn AdminActions> {
+    Arc::new(DesktopAdmin { app: Arc::downgrade(app) })
+}
+
 /// Everything the settings page shows, without a key.
 pub async fn status(app: &Arc<App>) -> Value {
     let s = app.settings();
@@ -78,7 +161,9 @@ pub async fn status(app: &Arc<App>) -> Value {
             _ => (None, false, false, false),
         }
     };
-    let shown: Vec<&net::LanAddress> = addrs.iter().filter(|a| a.recommended()).collect();
+    // The addresses the gateway accepts as private LAN sources: a Tailscale/CGNAT or VPN benchmark address is refused
+    // there, so it is not offered as a URL either.
+    let shown: Vec<&net::LanAddress> = addrs.iter().filter(|a| a.recommended()).filter(|a| plinth_engines::gateway::security::is_private_lan(IpAddr::V4(a.ip))).collect();
     let urls: Vec<String> = net::base_urls(&shown.iter().map(|a| (*a).clone()).collect::<Vec<_>>(), port);
     json!({
         "enabled": r.enabled,
@@ -101,6 +186,11 @@ pub async fn status(app: &Arc<App>) -> Value {
         "addresses": addrs.iter().map(addr_json).collect::<Vec<_>>(),
         "urls": urls,
         "loopback_url": format!("http://127.0.0.1:{port}/v1"),
+        // 0.1.7: the LAN mode, its key switch, the admin page and who has connected.
+        "lan": { "enabled": r.enabled, "require_key": r.enabled && s.lan.require_key },
+        "admin_urls": admin_urls(&shown, port),
+        "admin_url": admin_urls(&shown, port).first().cloned().unwrap_or_else(|| format!("http://127.0.0.1:{port}/admin")),
+        "clients": clients_of(app).await,
     })
 }
 
@@ -130,6 +220,8 @@ fn with_gateway<T>(slot: &Slot, f: impl FnOnce(&Gateway) -> T) -> Option<T> {
 /// The settings of a gateway that is closed: this PC only, no remote management. Keys stay (they are not exposed).
 pub(crate) fn closed(s: &plinth_runtime::Settings) -> plinth_runtime::Settings {
     let mut c = s.clone();
+    c.lan.enabled = false;
+    c.lan.require_key = false;
     c.remote.enabled = false;
     c.remote.management_remote = false;
     c.remote.listen = plinth_runtime::settings::DEFAULT_REMOTE_LISTEN.into();
@@ -186,7 +278,7 @@ fn save_failed((e, closing): (plinth_runtime::Error, Result<(), String>)) -> Str
 
 /// Makes the new keys and flags live on the running gateway and writes them to `settings.json`. The caller holds the gate.
 async fn apply_security(app: &Arc<App>, s: plinth_runtime::Settings) -> R<()> {
-    let sec = SecurityConfig::from_settings(&s.remote).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))?;
+    let sec = SecurityConfig::from_settings(&s).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))?;
     {
         let g = app.slot.lock().await;
         match with_gateway(&g, |gw| gw.set_security(sec)) {
@@ -241,6 +333,7 @@ async fn restart_gateway(app: &Arc<App>, handle: &AppHandle, s: &plinth_runtime:
         for _ in 0..10 {
             match Gateway::start(want.clone()).await {
                 Ok(gw) => {
+                    gw.set_admin_actions(Some(desktop_admin(app)));
                     *g = Slot::Pending(gw);
                     last = None;
                     break;
@@ -256,7 +349,10 @@ async fn restart_gateway(app: &Arc<App>, handle: &AppHandle, s: &plinth_runtime:
             // switch off, and a gateway that cannot be moved must not come back open to the network.
             let back = gateway_config(&closed(&app.settings())).unwrap_or_default();
             *g = match Gateway::start(back).await {
-                Ok(gw) => Slot::Pending(gw),
+                Ok(gw) => {
+                    gw.set_admin_actions(Some(desktop_admin(app)));
+                    Slot::Pending(gw)
+                }
                 Err(_) => Slot::Failed,
             };
             drop(g);
@@ -328,14 +424,22 @@ pub async fn remote_enable(handle: AppHandle, app: A<'_>, req: ConfirmReq) -> R<
         drop(gate);
         return Ok(status(app).await);
     }
-    let generated = s.enable_remote(Some(IpAddr::from([0, 0, 0, 0]))).map_err(|e| super::errors::from_runtime(&e).plain())?;
+    // 0.1.7 owner decision: the LAN switch opens the gateway to private LAN addresses with no key. "Require a key" is
+    // the separate switch (remote_lan_key); the access key is still there so turning it on needs no extra step.
+    s.enable_lan(true, false).map_err(|e| super::errors::from_runtime(&e).plain())?;
+    if s.remote.access_key.is_none() {
+        if let Ok(k) = plinth_runtime::settings::generate_access_key() {
+            s.remote.access_key = Some(k);
+        }
+    }
+    let generated = false;
     apply_remote(app, &handle, &s).await?;
     if let Err(f) = save_or_close(&app.store, &app.settings, &app.slot, s).await {
         app.log(&handle, "error", "gateway", "The remote-access setting could not be saved, so the unified API was closed to this computer only");
         return Err(save_failed(f));
     }
     drop(gate);
-    app.log(&handle, "info", "gateway", "Remote access is on: devices on the local network can use the unified API with the access key");
+    app.log(&handle, "warn", "gateway", "LAN access is on without a key: devices on the local network can use the unified API and the admin page");
     if !app.store.remote_confirmed() {
         app.log(&handle, "warn", "gateway", "Remote access is on for this session, but the confirmation could not be written to the settings folder, so it will be off after a restart");
     }
@@ -354,9 +458,7 @@ pub async fn remote_disable(handle: AppHandle, app: A<'_>) -> R<Value> {
         drop(gate);
         return Ok(status(app).await);
     }
-    s.remote.enabled = false;
-    s.remote.management_remote = false;
-    s.remote.listen = plinth_runtime::settings::DEFAULT_REMOTE_LISTEN.into();
+    s.enable_lan(false, false).map_err(|e| super::errors::from_runtime(&e).plain())?;
     // The revoke comes first and does not depend on anything else working: other devices are refused from now on, then the off
     // state is written down (on failure `save_or_close` also moves the gateway or closes it), and only then is the gateway moved.
     // A failed move keeps the refusal, so no outcome leaves the gateway open for what the user turned off.
@@ -371,6 +473,46 @@ pub async fn remote_disable(handle: AppHandle, app: A<'_>) -> R<Value> {
     }
     drop(gate);
     app.log(&handle, "info", "gateway", "Remote access is off: the unified API is open to this computer only");
+    Ok(status(app).await)
+}
+
+#[derive(Deserialize)]
+pub struct LanKeyReq {
+    enabled: bool,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// The "require a key" switch of the LAN mode. Turning it off (admitting the LAN with no key) is the risky direction and
+/// needs a confirmation, like the LAN switch itself.
+#[tauri::command]
+pub async fn remote_lan_key(handle: AppHandle, app: A<'_>, req: LanKeyReq) -> R<Value> {
+    let app = app.inner();
+    if !req.enabled && !req.confirm {
+        return Err(needs_confirm());
+    }
+    let gate = app.settings_gate.lock().await;
+    let mut s = app.settings();
+    if !s.remote.enabled {
+        drop(gate);
+        return Err(err(Code::RemoteTurnOnFirst, &[]));
+    }
+    if s.lan.require_key == req.enabled {
+        drop(gate);
+        return Ok(status(app).await);
+    }
+    s.enable_lan(true, req.enabled).map_err(|e| super::errors::from_runtime(&e).plain())?;
+    apply_security(app, s.clone()).await?;
+    if let Err(f) = save_or_close(&app.store, &app.settings, &app.slot, s.clone()).await {
+        app.log(&handle, "error", "gateway", "The key switch could not be saved, so the unified API was closed to this computer only");
+        return Err(save_failed(f));
+    }
+    drop(gate);
+    if req.enabled {
+        app.log(&handle, "info", "gateway", "The LAN mode now requires a key: chat clients use the access key, the management API the management key");
+    } else {
+        app.log(&handle, "warn", "gateway", "The LAN mode no longer requires a key: anyone on the local network can use the gateway");
+    }
     Ok(status(app).await)
 }
 
