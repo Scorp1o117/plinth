@@ -1169,7 +1169,7 @@ fn the_agent_doc_places_the_command_on_linux_too() {
     let linux = doc.split("**Linux.**").nth(1).expect("the page has a Linux section");
     let linux = linux.split("The desktop app shows the same path").next().expect("the Linux section ends before the shared paragraph");
     assert!(linux.contains("/usr/bin/plinth"), "the .deb install path is named");
-    assert!(linux.contains("squashfs-root/usr/lib/Plinth/plinth"), "the AppImage copy is named where the package puts it");
+    assert!(linux.contains("squashfs-root/usr/bin/plinth"), "the AppImage copy is named where the package puts it");
     assert!(!linux.contains("plinth.exe"), "the Linux section hands a Linux reader no Windows file name: {linux}");
     assert!(doc.contains("$XDG_CONFIG_HOME/Plinth"), "the Linux data folder is named");
     assert!(doc.contains("~/.config/Plinth"), "the fallback data folder is named");

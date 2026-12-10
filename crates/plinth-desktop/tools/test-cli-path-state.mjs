@@ -28,8 +28,8 @@ I.setCatalogs({ 'zh-CN': zh, en });
 const APPIMAGE_MOUNT = '/tmp/.mount_Plinth1a2b3c';
 const appimage = {
   installed: true,
-  path: `${APPIMAGE_MOUNT}/usr/lib/Plinth/plinth`,
-  dir: `${APPIMAGE_MOUNT}/usr/lib/Plinth`,
+  path: `${APPIMAGE_MOUNT}/usr/bin/plinth`,
+  dir: `${APPIMAGE_MOUNT}/usr/bin`,
   on_path: false,
   added_by_plinth: false,
   appimage: true,

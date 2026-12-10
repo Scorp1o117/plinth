@@ -47,8 +47,28 @@
 # System libraries are the Tauri 2 Linux prerequisites for the locked CLI: WebKitGTK 4.1 and
 # libsoup 3 (the webview), GTK 3, libappindicator (the tray icon), librsvg (bundler icon
 # rendering) and patchelf (AppImage). `fakeroot` is not listed: recent dpkg-deb builds as root
-# without it, and the runner user is uid 0 by sudo. The deb's runtime dependencies are declared
-# by the bundler from the linked libraries, not by this apt line.
+# without it, and the runner user is uid 0 by sudo. `libegl1`, `libgl1`, `libglvnd0` and
+# `libglx0` are installed for their files only: the AppImage stages the GLVND dispatch libraries
+# from them, which linuxdeploy deliberately leaves out (see the staging step below).
+#
+# The deb's runtime dependencies are declared in tauri.linux.json, not read off the apt line or
+# off the linked libraries: the bundler's autodetection named `libgtk-3-0`, which has no candidate
+# on Ubuntu 24.04 (the t64 transition renamed it to `libgtk-3-0t64`), so `apt install` failed there
+# outright (smoke 017). The declared list keeps `libappindicator3-1` and `libwebkit2gtk-4.1-0`
+# (both from the linked libraries and both installable) and accepts either GTK 3 package name.
+# tauri-cli 2.13 appends its own list *after* the declared one and has no switch to stop it
+# (`src/interface/rust.rs` pushes `libappindicator3-1`, `libwebkit2gtk-4.1-0` and the bare
+# `libgtk-3-0`), so the workflow rewrites `DEBIAN/control` after the build. The config stays the
+# single source of truth and the package stays a plain unsigned deb (only the control file is
+# rewritten; the data archive and its md5sums are untouched).
+#
+# The two package fixes this file guards, both found by the 0.1.7 smoke test on Ubuntu 24.04:
+#   * the deb installs on a distro where GTK 3 is only `libgtk-3-0t64` (depends, checked below);
+#   * the AppImage carries the `plinth` command line at `usr/bin/plinth`, where the AppRun binary
+#     puts `$APPDIR/usr/bin` first on PATH, and bundles `libEGL.so.1` with `libGL.so.1`,
+#     `libGLdispatch.so.0` and `libGLX.so.0`, so it starts on a host without `libegl1` instead of
+#     dying in the loader. The command line is NOT staged at `usr/lib/Plinth/plinth` any more:
+#     the deb already puts it in `/usr/bin`, and the AppImage had a second 24 MB copy there.
 name: Linux packages (deb / AppImage)
 
 on:
@@ -104,6 +124,10 @@ jobs:
             libsoup-3.0-dev \
             libappindicator3-dev \
             librsvg2-dev \
+            libegl1 \
+            libgl1 \
+            libglvnd0 \
+            libglx0 \
             patchelf \
             build-essential \
             libssl-dev
@@ -112,10 +136,25 @@ jobs:
       - name: Build the plinth command line and stage it next to the app
         run: |
           cargo build --release -p plinth-cli
-          mkdir -p target/cli-stage
+          mkdir -p target/cli-stage target/gl-stage
           cp target/release/plinth target/cli-stage/plinth
           chmod +x target/cli-stage/plinth
           target/cli-stage/plinth --help | head -n 5
+
+      # linuxdeploy excludes the vendor-neutral GL/EGL/GLX dispatch libraries on purpose, so the
+      # AppImage used to abort in the loader on a host without libegl1 (`libEGL.so.1: cannot open
+      # shared object file`, smoke 017). They are small (about 1.2 MB together), MIT-licensed
+      # (licenses/libglvnd-MIT.txt ships in the package) and load the driver's own vendor library
+      # at runtime, so bundling them pins no GPU vendor. The AppImage's AppRun puts
+      # `$APPDIR/usr/lib` first on LD_LIBRARY_PATH; the deb keeps depending on the system packages.
+      - name: Stage the GLVND dispatch libraries the AppImage needs
+        run: |
+          for lib in libEGL.so.1 libGL.so.1 libGLdispatch.so.0 libGLX.so.0; do
+            src="/usr/lib/x86_64-linux-gnu/$lib"
+            test -e "$src" || { echo "::error::missing $src"; exit 1; }
+            cp -L "$src" "target/gl-stage/$lib"
+          done
+          ls -l target/gl-stage
 
       - name: Install the Tauri CLI from the lockfile
         working-directory: crates/plinth-desktop
@@ -127,10 +166,96 @@ jobs:
         working-directory: crates/plinth-desktop
         run: ./node_modules/.bin/tauri build --bundles deb,appimage --config tauri.linux.json
 
-      - name: Show what was built
+      # tauri-cli 2.13 appends its own autodetected dependencies after bundle.linux.deb.depends
+      # (src/interface/rust.rs pushes libappindicator3-1, libwebkit2gtk-4.1-0 and, unconditionally,
+      # the bare `libgtk-3-0`), and there is no config switch for it. On Ubuntu 24.04 that bare name
+      # has no candidate (the t64 transition), so the control file is rewritten to exactly the list
+      # tauri.linux.json declares. Only DEBIAN/control changes; the data archive and its md5sums stay
+      # as they are, --root-owner-group keeps root:root ownership, and nothing is signed or added to
+      # the manifest scheme.
+      - name: Rewrite the deb's Depends to the declared list
         run: |
-          ls -lh target/release/bundle/deb target/release/bundle/appimage
-          dpkg-deb --contents target/release/bundle/deb/*.deb | grep -E "usr/bin|usr/share/applications|usr/share/icons" | head -n 20
+          set -euo pipefail
+          deb=$(ls target/release/bundle/deb/*.deb)
+          work=$(mktemp -d)
+          dpkg-deb -R "$deb" "$work/pkg"
+          depends=$(node -p "require('./crates/plinth-desktop/tauri.linux.json').bundle.linux.deb.depends.join(', ')")
+          sed -i -E "s@^Depends:.*@Depends: $depends@" "$work/pkg/DEBIAN/control"
+          test "$(grep -c '^Depends:' "$work/pkg/DEBIAN/control")" = 1
+          dpkg-deb --root-owner-group -b "$work/pkg" "$work/$(basename "$deb")"
+          mv "$work/$(basename "$deb")" "$deb"
+          dpkg-deb -f "$deb" Depends
+
+      # Regression checks for the three package bugs smoke 017 found on Ubuntu 24.04. They read
+      # the bundles that were just built; nothing here signs, publishes or installs anything
+      # (apt only simulates).
+      - name: Verify the bundles
+        run: |
+          set -euo pipefail
+          deb=$(ls "$PWD"/target/release/bundle/deb/*.deb)
+          appimage=$(ls "$PWD"/target/release/bundle/appimage/*.AppImage)
+          version=$(node -p "require('./crates/plinth-desktop/tauri.conf.json').version")
+
+          echo "== deb: $deb"
+          ls -lh "$deb" "$appimage"
+          expected=$(node -p "require('./crates/plinth-desktop/tauri.linux.json').bundle.linux.deb.depends.join(', ')")
+          depends=$(dpkg-deb -f "$deb" Depends)
+          echo "Depends: $depends"
+          test "$depends" = "$expected" \
+            || { echo "::error::the deb's Depends is '$depends', expected '$expected' (a bare libgtk-3-0 is unsatisfiable on Ubuntu 24.04)"; exit 1; }
+          contents=$(dpkg-deb -c "$deb" | awk '{print $NF}' | sed 's@^\./@@')
+          printf '%s\n' "$contents" | grep -E "usr/bin|usr/share/applications" || true
+          printf '%s\n' "$contents" | grep -qx "usr/bin/plinth" \
+            || { echo "::error::the deb lost /usr/bin/plinth"; exit 1; }
+
+          # The same check the smoke ran, and the one that matters to a person on Ubuntu 24.04:
+          # apt must be able to resolve the declared dependencies.
+          apt-get install --simulate "$deb" > /tmp/apt-simulate.txt || {
+            cat /tmp/apt-simulate.txt
+            echo "::error::apt cannot satisfy the deb's dependencies"
+            exit 1
+          }
+          tail -n 12 /tmp/apt-simulate.txt
+
+          echo "== appimage: $appimage"
+          work=$(mktemp -d)
+          ( cd "$work" && "$appimage" --appimage-extract >/dev/null )
+          root="$work/squashfs-root"
+
+          # The command line ships where the AppRun binary puts $APPDIR/usr/bin on PATH.
+          test -x "$root/usr/bin/plinth" \
+            || { echo "::error::the AppImage does not carry usr/bin/plinth"; exit 1; }
+          got=$("$root/usr/bin/plinth" --version)
+          test "$got" = "plinth $version" \
+            || { echo "::error::the bundled command line reports '$got', expected 'plinth $version'"; exit 1; }
+
+          # The EGL/GL dispatch libraries are bundled and the desktop binary resolves them there.
+          for lib in libEGL.so.1 libGL.so.1 libGLdispatch.so.0 libGLX.so.0; do
+            test -f "$root/usr/lib/$lib" \
+              || { echo "::error::the AppImage does not bundle usr/lib/$lib"; exit 1; }
+          done
+          ldd_out=$(LD_LIBRARY_PATH="$root/usr/lib" ldd "$root/usr/bin/plinth-desktop")
+          if printf '%s\n' "$ldd_out" | grep -q "not found"; then
+            printf '%s\n' "$ldd_out"
+            echo "::error::the AppImage's desktop binary still has unresolved libraries"
+            exit 1
+          fi
+          case "$ldd_out" in
+            *"$root/usr/lib/libEGL.so.1"*) ;;
+            *) printf '%s\n' "$ldd_out"; echo "::error::libEGL.so.1 does not resolve to the bundled copy"; exit 1 ;;
+          esac
+
+          # Read the real AppRun environment without a display: the AppRun binary execs
+          # $APPDIR/usr/bin/plinth-desktop, so put a probe there and run plinth from that PATH.
+          mv "$root/usr/bin/plinth-desktop" "$root/usr/bin/plinth-desktop.real"
+          printf '%s\n' '#!/bin/sh' 'echo "PATH=$PATH"' 'command -v plinth' 'plinth --version' > "$root/usr/bin/plinth-desktop"
+          chmod +x "$root/usr/bin/plinth-desktop"
+          probe=$(APPDIR="$root" "$root/AppRun")
+          printf '%s\n' "$probe"
+          printf '%s\n' "$probe" | grep -qx "plinth $version" \
+            || { echo "::error::plinth --version does not work in the AppImage's AppRun environment"; exit 1; }
+
+          echo "== the deb and the AppImage pass the 0.1.7 packaging checks"
 
       - name: Upload the deb and the AppImage
         uses: actions/upload-artifact@v4

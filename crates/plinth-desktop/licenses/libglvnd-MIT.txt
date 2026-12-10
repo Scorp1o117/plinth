@@ -1,0 +1,30 @@
+libglvnd (libEGL.so.1, libGL.so.1, libGLX.so.0, libGLdispatch.so.0) — MIT License
+Upstream: https://gitlab.freedesktop.org/glvnd/libglvnd
+
+The AppImage bundles the vendor-neutral GL/EGL/GLX dispatch libraries from libglvnd, taken unmodified from the
+Ubuntu 24.04 build of the distribution packages libegl1, libgl1, libglx0 and libglvnd0. They are copied into the
+package at usr/lib so the desktop app starts on a host that has no libegl1 installed (see
+.github/workflows/linux-package.yml). The libraries load the graphics driver's own vendor library at runtime, so the
+bundled files stay distribution-neutral. The .deb does not bundle them: it depends on the system packages instead.
+
+Copyright (c) 2013-2017 NVIDIA Corporation
+Copyright (c) 2007-2013 VMware, Inc.
+Copyright (c) 2010 Intel Corporation
+Copyright (c) 2010 Francisco Jerez
+Copyright (c) 2007-2012 The Khronos Group Inc.
+Copyright (c) 1999-2006 Brian Paul
+Copyright (c) 2010 LunarG Inc.
+Copyright (c) 2009 Dave Gamble
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
