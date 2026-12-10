@@ -858,6 +858,10 @@ impl PolyStrataAdapter {
             family_model_name: None,
             components_dir: None,
             vision: section,
+            // PolyStrata's control server takes its cards from the `--layer-split` arguments and the visibility binding Plinth sets
+            // on the launch, never from a run config `"gpu"` list: its owner's config has neither key
+            gpu: Vec::new(),
+            layer_split: None,
             arch: "qwen4exp",
             lib_dirs: vec![prepared.build.bin_dir.clone()],
             log_name: "strata-poly.log",

@@ -253,6 +253,15 @@ pub struct ControlConfig {
     pub components_dir: Option<PathBuf>,
     /// The picture reader, when this start reads images (Strata's GGUF route, PolyStrata).
     pub vision: Option<VisionSection>,
+    /// The cards the control server should let the engine see, in its own `"gpu"` list (nvidia-smi/PCI order): the same set the
+    /// launch binds with `CUDA_VISIBLE_DEVICES`, and the keys of the owner's own `START-Strata-*.bat` run config
+    /// (`"gpu": [0,1]`, `"layer_split": "auto"`, with no `--gpu`/`--layer-split` in its `args`). Empty when the launch names one card
+    /// with the engine's own flag, as it always has.
+    pub gpu: Vec<usize>,
+    /// The control server's `"layer_split"` value (`"auto"`) when this launch spreads the model over the cards in [`gpu`](Self::gpu).
+    /// The control adds `--layer-split auto` itself when the run config asks for it **and** the arguments do not carry it (0.1.77,
+    /// `serve/server.py`: `if layer_split_of(cfg) and "--layer-split" not in args`), so writing both is one answer, not two.
+    pub layer_split: Option<&'static str>,
     /// `qwen4exp_q4_lite` for Strata (both routes), `qwen4exp` for PolyStrata.
     pub arch: &'static str,
     pub lib_dirs: Vec<PathBuf>,
@@ -302,6 +311,13 @@ pub fn run_config_json(c: &ControlConfig, port: u16) -> String {
         // the server reads the build from this name and keeps `--vision` only for a build it knows
         cfg["model_name"] = json!(family);
         cfg["aliases"] = json!([c.model_name]);
+    }
+    if !c.gpu.is_empty() {
+        // the owner's own run config names the cards here, and the control server sets CUDA_DEVICE_ORDER/CUDA_VISIBLE_DEVICES from it
+        cfg["gpu"] = json!(c.gpu);
+    }
+    if let Some(split) = c.layer_split {
+        cfg["layer_split"] = json!(split);
     }
     if let Some(v) = &c.vision {
         cfg["vision"] = json!({
@@ -563,6 +579,8 @@ mod tests {
             family_model_name: None,
             components_dir: None,
             vision: None,
+            gpu: Vec::new(),
+            layer_split: None,
             arch: "qwen4exp",
             lib_dirs: vec![PathBuf::from(r"D:\e")],
             log_name: "strata-poly.log",
@@ -648,6 +666,8 @@ mod tests {
             family_model_name: None,
             components_dir: None,
             vision: None,
+            gpu: Vec::new(),
+            layer_split: None,
             arch: "qwen4exp_q4_lite",
             lib_dirs: vec![PathBuf::from(r"D:\e")],
             log_name: "strata.log",
@@ -680,6 +700,37 @@ mod tests {
     }
 
     #[test]
+    fn a_multi_card_run_config_names_the_cards_and_the_split_the_owner_s_own_config_names() {
+        // `G:\Strata\START-Strata-UD-Abliterated-IQ4_XS.bat` runs a run config with `"gpu": [0, 1]` and `"layer_split": "auto"` and no
+        // `--gpu`/`--layer-split` in its `args`: the control server sets CUDA_DEVICE_ORDER/CUDA_VISIBLE_DEVICES from `gpu` and adds
+        // `--layer-split auto` because the arguments do not carry it. Plinth writes both keys and the arguments, which is one answer.
+        let c = ControlConfig {
+            exe: PathBuf::from(r"D:\e\strata.exe"),
+            args: vec!["--pack".into(), "p".into(), "--layer-split".into(), "auto".into(), "--gpu".into(), "0,1".into()],
+            tokenizer: PathBuf::from(r"D:\t"),
+            model_name: "m".into(),
+            family_model_name: None,
+            components_dir: None,
+            vision: None,
+            gpu: vec![0, 1],
+            layer_split: Some("auto"),
+            arch: "qwen4exp_q4_lite",
+            lib_dirs: vec![PathBuf::from(r"D:\e")],
+            log_name: "strata.log",
+            mtp_flag: true,
+            drafting: Drafting::Off,
+        };
+        let v: serde_json::Value = serde_json::from_str(&run_config_json(&c, 4242)).unwrap();
+        assert_eq!(v["gpu"], serde_json::json!([0, 1]), "the card list is the owner's own key: {v}");
+        assert_eq!(v["layer_split"], "auto", "{v}");
+        assert_eq!(v["args"], serde_json::json!(["--pack", "p", "--layer-split", "auto", "--gpu", "0,1"]), "one answer, not two: {v}");
+        // a one-card start writes neither key, so an older control sees the file it has always seen
+        let one = ControlConfig { gpu: Vec::new(), layer_split: None, ..c };
+        let v: serde_json::Value = serde_json::from_str(&run_config_json(&one, 4242)).unwrap();
+        assert!(v.get("gpu").is_none() && v.get("layer_split").is_none(), "{v}");
+    }
+
+    #[test]
     fn a_vision_section_is_the_one_the_control_server_reads_and_the_family_name_carries_the_alias() {
         let c = ControlConfig {
             exe: PathBuf::from(r"D:\e\strata.exe"),
@@ -689,6 +740,8 @@ mod tests {
             family_model_name: Some("qwen4-35b-a3b-ud-q4_k_xl".into()),
             components_dir: None,
             vision: Some(VisionSection::cpu(PathBuf::from(r"D:\e\strata-vision.exe"), PathBuf::from(r"D:\m\mmproj-F16.gguf"), PathBuf::from(r"D:\lib\trunk40.gguf"), 8)),
+            gpu: Vec::new(),
+            layer_split: None,
             arch: "qwen4exp_q4_lite",
             lib_dirs: vec![PathBuf::from(r"D:\e")],
             log_name: "strata.log",
@@ -732,6 +785,8 @@ mod tests {
             family_model_name: None,
             components_dir: None,
             vision: None,
+            gpu: Vec::new(),
+            layer_split: None,
             arch: "qwen4exp",
             lib_dirs: vec![],
             log_name: "strata-poly.log",

@@ -1328,6 +1328,18 @@ impl EngineAdapter for StrataAdapter {
                 ));
             }
         }
+        // the split flag is not in this build's `--help`, so a real start asks the build itself whether it takes `--layer-split auto`
+        // (the owner's two-card GGUF start needs it). A preview runs no program: until a start has written that answer down, its line
+        // is the one-card launch
+        if !qwen4::is_strata_native(prepared.model.first()) && matches!(devices.supported, crate::gpuplan::Supported::ListSelectsOne { .. }) {
+            let exe = gguf_exe(prepared);
+            if crate::multigpu::known_split_in(&prepared.build.root, &exe).is_none() {
+                probes.push(format!(
+                    "a real start runs `{} --serve --layer-split bogus` (a fraction of a second, no model and no server) to learn whether this build takes `--layer-split auto`, which its `--help` never prints; when it does, the model is spread over every card of the set and the context and the estimate are the cards'; this preview runs nothing and shows the one-card launch it can decide without asking",
+                    exe.display()
+                ));
+            }
+        }
         LaunchPreview { plan: devices, spec: self.spec_of(prepared, preset, hw, false), probes }
     }
 
@@ -1376,6 +1388,9 @@ impl StrataAdapter {
                 family_model_name: vision_file.as_ref().and(prepared.artifacts.get(control::CONTROL_FAMILY_NAME)).map(|n| n.to_string_lossy().into_owned()),
                 components_dir: vision_file.as_ref().and(prepared.artifacts.get(control::CONTROL_COMPONENTS)).cloned(),
                 vision: None,
+                // the native route names its one card with `--device`, as it always has
+                gpu: Vec::new(),
+                layer_split: None,
                 arch: "qwen4exp_q4_lite",
                 lib_dirs: vec![engine_dir],
                 log_name: "strata.log",
@@ -1384,6 +1399,14 @@ impl StrataAdapter {
             }
         } else {
             let gguf_exe = gguf_exe(prepared);
+            // the control server's own two keys, exactly as the owner's run config carries them (`"gpu": [0,1]`,
+            // `"layer_split": "auto"`): only for a launch that really spreads, so a control that reads them sets the same
+            // CUDA_VISIBLE_DEVICES and appends the same `--layer-split auto` the arguments already name
+            let split_cards: Vec<usize> = match device.supported {
+                crate::gpuplan::Supported::ListAndSplit { .. } if device.effective.is_multi() => hw.vendor_indices(&device.effective),
+                _ => Vec::new(),
+            };
+            let layer_split = (!split_cards.is_empty()).then_some("auto");
             // the reader's `model` is the trunk the engine reads as its text model, as Strata's setup writes it; the section itself is
             // dropped when either of its files is gone (see `VisionSection::of_prepared`)
             let section = control::VisionSection::of_prepared(prepared, prepared.artifacts["trunk"].clone());
@@ -1397,6 +1420,8 @@ impl StrataAdapter {
                 family_model_name: section.as_ref().and(qwen4::gguf_family_model_name(&prepared.model)).map(String::from),
                 components_dir: None,
                 vision: section,
+                gpu: split_cards,
+                layer_split,
                 arch: "qwen4exp_q4_lite",
                 lib_dirs: vec![engine_dir],
                 log_name: "strata.log",
@@ -1404,7 +1429,11 @@ impl StrataAdapter {
                 drafting: Drafting::Off,
             }
         };
-        control::control_spec(EngineId::Strata, &env, &cfg, prepared.port, alias)
+        let mut spec = control::control_spec(EngineId::Strata, &env, &cfg, prepared.port, alias);
+        // the cards the plan bound (`CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER`): the engine is inherited from this process, so the
+        // set the plan sized its context from is exactly the set the engine sees
+        spec.env.extend(device.env.iter().cloned());
+        spec
     }
 
     /// What this start does with the model's pictures (the vision half of [`EngineAdapter::launch_notes`]).
@@ -1463,11 +1492,13 @@ fn gguf_exe_of(build: &InstalledBuild) -> PathBuf {
 /// that spreads the model, and a real launch with `--gpu 0,1` ran on **card 0 alone**: its log named GPU 0, card 1 stayed at its
 /// baseline, and the many-card context it had been sized for (560128) could not exist on the one card that loaded. So a `--gpu` list
 /// **selects** cards, it does not prove a split: this route names one card and sizes every figure from it. Only a build that also
-/// documents `--layer-split auto` gets a spread, and the Go route's documented split pair gets its own flags. The native route's
-/// `--device` names one card. A build that could not be asked, or whose help does not say how several cards are given, is started on
-/// one card with a note that says so; a build that documents no device flag at all is left to pick its own cards, and the figure is
-/// then **unknown**, never the request's sum. Nothing here refuses a start. `ask` is `false` for a preview, which runs no program of
-/// the engine and reads what a start already wrote down.
+/// documents `--layer-split auto` gets a spread, and the Go route's documented split pair gets its own flags. The GGUF engine of
+/// 0.1.77 is the exception a help cannot show: it **takes** `--layer-split auto` although it never prints the flag, so a real start
+/// asks the build itself (the split probe below), and a build that answers yes is spread over the cards of the request, bound with
+/// `CUDA_VISIBLE_DEVICES`. The native route's `--device` names one card. A build that could not be asked, or whose help does not say
+/// how several cards are given, is started on one card with a note that says so; a build that documents no device flag at all is left
+/// to pick its own cards, and the figure is then **unknown**, never the request's sum. Nothing here refuses a start. `ask` is `false`
+/// for a preview, which runs no program of the engine and reads what a start already wrote down.
 fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFacts, native: bool, ask: bool) -> crate::gpuplan::GpuPlan {
     use crate::gpuplan::{GpuPlan, Supported};
     use crate::hardware::{Devices, GpuSet};
@@ -1483,6 +1514,20 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
     let answered = help.as_ref();
     let help_arg = if ask { Help::Asked(answered) } else { answered.map_or(Help::NotRun, |h| Help::Asked(Some(h))) };
     let policy = multigpu::policy(route, help_arg);
+    // Strata's GGUF engine takes `--layer-split auto` although its `--help` never prints the flag (0.1.77; evidence in
+    // `docs/evidence/strata-0.1.77-layer-split.md` of the strata-multigpu worktree): a real `--gpu 0,1` launch loaded on card 0 alone,
+    // while the same build with `--layer-split auto` prints `layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)`. The build
+    // itself is asked, once per build, with the smallest argument set that reaches the split parser and loads no model.
+    let split = match (&policy, native) {
+        (Policy::ListSelectsOne { .. }, false) => {
+            if ask {
+                multigpu::read_split_in(&build.root, &exe)
+            } else {
+                multigpu::known_split_in(&build.root, &exe)
+            }
+        }
+        _ => None,
+    };
     let flag_of = |flag: &str| -> Option<ValueForm> {
         let h = answered?;
         match flag {
@@ -1511,9 +1556,40 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
             GpuPlan::cards(requested.clone(), supported.clone(), cards.clone(), DeviceArgs::list(flag, &[], &numbers, ValueForm::Repeated).args)
         }
         Policy::OneDevice { flag } => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), DeviceArgs::one(flag, &one_number).args),
+        // the help names a list of cards and no spread, but the build itself accepts `--layer-split auto`: the list names the chosen
+        // cards, the split spreads the model over them, and every figure (context, offload, estimate) is theirs. This is the owner's
+        // own two-card start (`"gpu": [0,1]`, `"layer_split": "auto"`), reached here through the engine's own flags.
+        Policy::ListSelectsOne { flag } if split == Some(true) => {
+            let form = flag_of(flag).unwrap_or(ValueForm::Comma);
+            let listable = numbers.len() == cards.len();
+            if cards.is_multi() && listable {
+                let mut args = vec!["--layer-split".to_string(), "auto".to_string()];
+                // the list flag names the chosen cards when its help shows a list form (its `--gpu` sets CUDA_VISIBLE_DEVICES inside
+                // the engine). A flag documented for one card is left out: the environment binding is then what the engine sees.
+                if form.takes_several() {
+                    args.extend(DeviceArgs::list(flag, &[], &numbers, form).args);
+                }
+                GpuPlan::cards(requested.clone(), Supported::ListAndSplit { flag, form }, cards.clone(), args)
+                    .with_env(GpuPlan::cuda_visibility(&hw.vendor_indices(&cards)))
+            } else if cards.is_multi() {
+                // the chosen cards cannot all be named to this build: one card, and a note that says why, rather than a spread of
+                // cards Plinth cannot confirm the engine sees
+                GpuPlan::one_of(requested.clone(), Supported::ListAndSplit { flag, form }, best.unwrap_or(0), DeviceArgs::one(flag, &one_number).args).with_note(format!(
+                    "This build takes `--layer-split auto`, and you asked for {} cards, but Plinth cannot name every one of them to it, so this \
+                     launch starts on {} and cards {} stay idle; nothing is refused.",
+                    cards.len(),
+                    one.names(hw).join(" + "),
+                    cards.without(best.unwrap_or(0)).names(hw).join(", ")
+                ))
+            } else {
+                // one card: there is nothing to spread, and the engine's own flag names the card whose figures were read
+                GpuPlan::one_of(requested.clone(), Supported::ListAndSplit { flag, form }, best.unwrap_or(0), DeviceArgs::one(flag, &one_number).args)
+            }
+        }
         // a list of cards and nothing that spreads the model over them: the list selects the cards the engine may see, and the model
         // stays on one. The real Strata 0.1.77 ran on card 0 alone with `--gpu 0,1` (its log named GPU 0, card 1 idle), so this
-        // launch names one card, and every figure (the context, the offload, the estimate) is that card's.
+        // launch names one card, and every figure (the context, the offload, the estimate) is that card's. When the build was asked
+        // and said it does not take `--layer-split`, the note says that too: the probe was run, and this is its answer.
         Policy::ListSelectsOne { flag } => {
             let idle = cards.without(best.unwrap_or(0)).names(hw);
             let idle = match idle.len() {
@@ -1525,10 +1601,15 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
                 "This build's `--help` documents a list in `{}`, but nothing that spreads the model over the cards it names: a real \
                  launch of Strata 0.1.77 with `--gpu 0,1` loaded on card 0 alone (its log named GPU 0, and card 1 stayed idle), so a \
                  large context sized for the pair could not be held. This launch names one card ({}) and sizes the context and the \
-                 estimate from it{}.",
+                 estimate from it{}.{}",
                 flag,
                 one.names(hw).join(" + "),
-                idle
+                idle,
+                match split {
+                    Some(false) => " The build itself was asked about `--layer-split` and answered that it does not take it, so there is nothing more to pass.",
+                    None if ask => " Plinth also asked the build whether it takes `--layer-split`, and its answer was neither a yes nor a no.",
+                    _ => "",
+                }
             ))
         }
         // the Strata routes document no blind spread (PolyStrata's `--layer-split auto` is its own): one card, said plainly
@@ -1549,11 +1630,17 @@ fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFac
         Policy::Unknown => GpuPlan::one_of(requested.clone(), supported.clone(), best.unwrap_or(0), DeviceArgs::one(if native { "--device" } else { "--gpu" }, &one_number).args)
             .with_note(format!("A real start reads this build's own `--help` and names the cards it documents; this preview runs nothing, so the line shows the one-card form ({}). Cards {} are not left out by choice.", one.names(hw).join(" + "), cards.without(best.unwrap_or(0)).names(hw).join(", "))),
     };
-    if plan.effective.is_multi() && matches!(plan.supported, Supported::DeviceList { .. } | Supported::RepeatedDevice { .. } | Supported::TensorSplit) {
+    if plan.effective.is_multi()
+        && matches!(plan.supported, Supported::DeviceList { .. } | Supported::RepeatedDevice { .. } | Supported::TensorSplit | Supported::ListAndSplit { .. })
+    {
         let n = plan.effective.len();
         let names = plan.effective.names(hw).join(" + ");
         let why = match &plan.supported {
             Supported::TensorSplit => "in proportion to their video memory (the `--layer-split auto --tensor-split` this build documents)",
+            Supported::ListAndSplit { .. } => {
+                "with `--layer-split auto`: the build accepts it although its `--help` never prints it (Plinth asked the build), and the \
+                 cards are bound with CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER so the engine sees exactly them"
+            }
             _ => "by the flag this build's `--help` documents",
         };
         plan = plan.with_note(format!("The model is spread over {n} cards ({names}), {why}."));
@@ -1677,10 +1764,132 @@ mod tests {
         HardwareFacts { gpus: vec![card("RTX 4060", 8192, 7000, (8, 9)), card("RTX 5080", 16303, 15000, (12, 0))], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) }
     }
 
-    /// The dual-GPU acceptance evidence, as a test: Strata `0.1.77` documents `--gpu LIST` and nothing that spreads the model, and a
-    /// real launch with `--gpu 0,1` loaded on **card 0 alone** (its log named GPU 0, card 1 stayed at its baseline, and the 560128
-    /// token context sized for the pair could not exist on the one card that loaded). A list selects cards; it is not a split. So the
-    /// plan names one card, and its video memory — and therefore the context — is that card's, never the pair's.
+    /// Three NVIDIA cards of one architecture, in the probe's order.
+    fn three_flat_cards() -> HardwareFacts {
+        use crate::hardware::{GpuFacts, GpuVendor};
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
+        HardwareFacts {
+            gpus: vec![card("card A", 8192, 7000), card("card B", 12288, 11000), card("card C", 16303, 15000)],
+            ram_total_bytes: 64 << 30,
+            ram_free_bytes: Some(48 << 30),
+        }
+    }
+
+    /// The GGUF route's real `--help` (`strata.exe` 0.1.77): `--gpu LIST` and no `--layer-split` on a line of its own.
+    fn gguf_help_of_0_1_77(exe: &Path) {
+        crate::multigpu::remember_help(
+            exe,
+            crate::multigpu::parse_help(
+                "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every
+                       visible one); sets CUDA_VISIBLE_DEVICES/CUDA_DEVICE_ORDER inside the engine,
+  --trim-stage-weights an explicit --layer-split: each GPU loads only its own layers' dense weights
+",
+            ),
+        );
+    }
+
+    /// The dual-GPU acceptance's other half: the same 0.1.77 build **takes** `--layer-split auto` although its `--help` never prints
+    /// it (the build's own answer to `--serve --layer-split bogus`, written down by a start). Then a two-card Strata GGUF start names
+    /// both cards, passes the split, binds the pair with `CUDA_VISIBLE_DEVICES`, and sizes the context and the estimate from the pair —
+    /// exactly the owner's own two-card start (`"gpu": [0, 1]`, `"layer_split": "auto"`, K=39).
+    #[test]
+    fn a_strata_gguf_build_that_takes_the_undocumented_layer_split_spreads_over_the_cards_it_was_given() {
+        use crate::hardware::{Devices, GpuVendor};
+        let t = tempfile::tempdir().unwrap();
+        let b = sample_build(t.path(), Backend::Cuda12, "strata.exe");
+        let hw = two_card_pc();
+        gguf_help_of_0_1_77(&b.server_exe);
+        // until the build was asked, the help alone cannot promise a split: one card
+        let before = device_plan(&b, &LaunchOptions::default(), &hw, false, false);
+        assert_eq!(before.effective.indices, [1], "{before:?}");
+        // the build itself answered that it takes the flag (`layer split across 2 GPUs` / the grammar line)
+        crate::multigpu::remember_split(&b.server_exe, true);
+        let plan = device_plan(&b, &LaunchOptions::default(), &hw, false, false);
+        assert_eq!(plan.supported.as_str(), "list_and_split", "{plan:?}");
+        assert_eq!(plan.effective.indices, [0, 1], "both cards are the effective set: {plan:?}");
+        assert_eq!(plan.args, ["--layer-split", "auto", "--gpu", "0,1"], "{plan:?}");
+        assert_eq!(
+            plan.env,
+            [("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()), ("CUDA_VISIBLE_DEVICES".to_string(), "0,1".to_string())],
+            "the engine is bound to exactly the cards the figures were read from: {plan:?}"
+        );
+        assert_eq!(plan.memory(&hw), crate::gpuplan::GpuMemory::Known { total_mib: 8_192 + 16_303, free_mib: Some(7_000 + 15_000) });
+        assert_eq!(plan.estimate_set(&hw).indices, [0, 1], "the estimate is the pair's, never one card's: {plan:?}");
+        assert!(plan.notes.iter().any(|n| n.contains("--layer-split auto") && n.contains("CUDA_VISIBLE_DEVICES")), "{:?}", plan.notes);
+        // the command line the plan hands the engine carries both, so an `--gpu 0,1` on its own can never be the launch again
+        let j = gguf_args(Path::new("pk"), Path::new("t.gguf"), Path::new("s2.gguf"), Path::new("prof.bin"), 1024, &plan.args, &verified(), false, &[]).join(" ");
+        assert!(j.contains("--layer-split auto --gpu 0,1 --kv"), "{j}");
+        // a preview and a start read the same written-down answers and decide the same two-card launch
+        let launch = device_plan(&b, &LaunchOptions::default(), &hw, false, true);
+        let preview = device_plan(&b, &LaunchOptions::default(), &hw, false, false);
+        assert_eq!(launch.args, plan.args, "{launch:?}");
+        assert_eq!(launch.env, plan.env, "the preview shows the device binding: {launch:?}");
+        assert_eq!(preview.args, launch.args);
+        // the pair's free memory sizes a context no single card could hold (the acceptance's 560128 on one card was the bug)
+        let model = ModelFiles {
+            name: "m".into(),
+            shards: vec![PathBuf::from("m.gguf")],
+            total_bytes: 15_000 << 20,
+            facts: crate::gguf::GgufFacts {
+                architecture: Some("qwen4exp".into()),
+                block_count: Some(8),
+                context_length: Some(600_000),
+                head_count: Some(8),
+                head_count_kv: Some(2),
+                key_length: Some(64),
+                ..Default::default()
+            },
+            companions: vec![],
+        };
+        let tuning = control::EngineTuning::for_engine(EngineId::Strata, &LaunchOptions::default(), &hw);
+        let one = crate::gpuplan::GpuPlan::one_of(Devices::Auto, crate::gpuplan::Supported::OneDevice { flag: "--gpu" }, 1, vec![]);
+        let ctx_one = control::engine_context_on(crate::types::PresetId::Balanced, &LaunchOptions::default(), &model, &hw, &tuning, Some(GpuVendor::Nvidia), Some(&one));
+        let ctx_pair = control::engine_context_on(crate::types::PresetId::Balanced, &LaunchOptions::default(), &model, &hw, &tuning, Some(GpuVendor::Nvidia), Some(&plan));
+        assert_eq!(ctx_one, control::VERIFIED_CONTEXT, "one card's free memory holds only the verified floor: {ctx_one}");
+        assert!(ctx_pair > 100_000, "the pair's free memory is what the two-card context is sized from: {ctx_pair}");
+    }
+
+    /// A build that answered **no**: the same one-card launch as #148, with a note that names the build's own answer rather than only
+    /// its help.
+    #[test]
+    fn a_strata_gguf_build_that_answers_no_split_stays_on_one_card_and_says_so() {
+        let t = tempfile::tempdir().unwrap();
+        let b = sample_build(t.path(), Backend::Cuda12, "strata.exe");
+        let hw = two_card_pc();
+        gguf_help_of_0_1_77(&b.server_exe);
+        crate::multigpu::remember_split(&b.server_exe, false);
+        let plan = device_plan(&b, &LaunchOptions::default(), &hw, false, false);
+        assert_eq!(plan.supported.as_str(), "list_selects_one", "{plan:?}");
+        assert_eq!(plan.args, ["--gpu", "1"], "{plan:?}");
+        assert_eq!(plan.effective.indices, [1]);
+        assert!(plan.env.is_empty(), "one card needs no binding: {plan:?}");
+        assert!(plan.notes.iter().any(|n| n.contains("does not take it")), "the note carries the build's own answer: {:?}", plan.notes);
+    }
+
+    /// Two of three cards chosen on a build that takes the split: the pair is named, the pair is bound, and the third card is in
+    /// neither the arguments nor the figure.
+    #[test]
+    fn a_split_over_a_strict_subset_of_three_cards_names_binds_and_sizes_only_the_chosen_pair() {
+        use crate::hardware::Devices;
+        let t = tempfile::tempdir().unwrap();
+        let b = sample_build(t.path(), Backend::Cuda12, "strata.exe");
+        let hw = three_flat_cards();
+        gguf_help_of_0_1_77(&b.server_exe);
+        crate::multigpu::remember_split(&b.server_exe, true);
+        let opts = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cards(vec![0, 2])), ..Default::default() }, ..Default::default() };
+        let plan = device_plan(&b, &opts, &hw, false, false);
+        assert_eq!(plan.effective.indices, [0, 2], "{plan:?}");
+        assert_eq!(plan.args, ["--layer-split", "auto", "--gpu", "0,2"], "{plan:?}");
+        assert_eq!(plan.env.last().map(|(_, v)| v.as_str()), Some("0,2"), "the third card is invisible to the engine: {plan:?}");
+        assert!(!plan.args.iter().any(|a| a == "1" || a.contains(",1")), "the card that was not chosen is in no argument: {plan:?}");
+        assert_eq!(plan.memory(&hw), crate::gpuplan::GpuMemory::Known { total_mib: 8_192 + 16_303, free_mib: Some(7_000 + 15_000) });
+    }
+
+    /// The dual-GPU acceptance evidence for a build that answers no (or could not be asked), as a test: Strata `0.1.77` documents
+    /// `--gpu LIST` and nothing that spreads the model, and a real launch with `--gpu 0,1` loaded on **card 0 alone** (its log named
+    /// GPU 0, card 1 stayed at its baseline, and the 560128 token context sized for the pair could not exist on the one card that
+    /// loaded). A list selects cards; it is not a split. So the plan names one card, and its video memory — and therefore the context —
+    /// is that card's, never the pair's.
     #[test]
     fn a_strata_gguf_gpu_list_that_documents_no_split_names_one_card_and_sizes_from_it() {
         use crate::hardware::{Devices, GpuVendor};
