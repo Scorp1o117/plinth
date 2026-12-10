@@ -13,9 +13,9 @@
 
 [![最新版本](https://img.shields.io/github/v/release/Scorp1o117/plinth?label=%E7%89%88%E6%9C%AC&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases/latest) [![总下载量](https://img.shields.io/github/downloads/Scorp1o117/plinth/total?label=%E4%B8%8B%E8%BD%BD&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases) [![许可证](https://img.shields.io/github/license/Scorp1o117/plinth?label=%E8%AE%B8%E5%8F%AF%E8%AF%81&color=1C1D1E)](LICENSE) [![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20%7C%20Linux-1C1D1E)](#系统要求与现阶段说明) [![主页](https://img.shields.io/badge/%E4%B8%BB%E9%A1%B5-plinth.sc117.org-1C1D1E)](https://plinth.sc117.org/)
 
-### [下载 v0.1.6（Windows x64）](https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_x64-setup.exe) · [Linux x86_64：.deb](https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_amd64.deb) · [Linux x86_64：AppImage](https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_amd64.AppImage)
+### [下载 v0.1.7（Windows x64）](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_x64-setup.exe) · [Linux x86_64：.deb](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.deb) · [Linux x86_64：AppImage](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.AppImage)
 
-Windows x64 安装包 · Linux x86_64（Ubuntu 24.04+、Debian 13+；AppImage 直接运行需要 FUSE） · [发布页](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.6) · <sub>SHA-256 在发布页里</sub>
+Windows x64 安装包 · Linux x86_64（Ubuntu 24.04+、Debian 13+；AppImage 直接运行需要 FUSE） · [发布页](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.7) · <sub>SHA-256 在发布页里</sub>
 
 [主页](https://plinth.sc117.org/) · [Releases](https://github.com/Scorp1o117/plinth/releases) · [报告问题](https://github.com/Scorp1o117/plinth/issues/new/choose)
 
@@ -27,6 +27,17 @@ Windows x64 安装包 · Linux x86_64（Ubuntu 24.04+、Debian 13+；AppImage �
 </div>
 
 Plinth 是一个桌面应用加命令行，同时支持 Windows 10/11 x64 与 Linux x86_64（Ubuntu 24.04+、Debian 13+）：检测你的硬件，不用先下载整个模型就能判断 Hugging Face 上的模型能不能跑，下载文件，启动推理引擎，并给所有软件一个固定的本地地址 `http://127.0.0.1:17870/v1`（兼容 OpenAI，也兼容 Anthropic Messages，Claude Code 这类工具可以直接用）。Windows 安装包按当前用户安装，不需要管理员权限；Linux 的 deb 用 `apt` 系统级安装。界面支持简体中文和英文。
+
+## 0.1.7 新增内容
+
+0.1.7 是五件事：引擎真正能用的显卡、你自己选并且能搬动的模型库、重新加载页面也不会丢的下载、由请求来切换模型，以及不用密钥的局域网访问。完整的发布说明（含量过的数字和限制）在 [docs/release-notes-0.1.7.md](docs/release-notes-0.1.7.md)。
+
+- **引擎真正能用的每一张显卡（#142）。** 一次启动现在分请求的、支持的和有效的三个集合，上下文、llama.cpp 的卸载、显存估算和适配检查都跟着有效集合走。llama.cpp 会铺到给它的每一张卡；PolyStrata 在自选集合覆盖所有合适的卡时拿到 `--layer-split auto`，真正只选一部分时用 `CUDA_VISIBLE_DEVICES` 绑定；Strata 0.1.77 的 `--gpu LIST` 只是选卡，所以除非该构建也写了拆分参数，Plinth 只点名一张卡。原生 `.strata` 路线和 Basalt 仍只用一张卡；单卡启动是写明了的退路，会写清哪张卡在跑，绝不因此拒绝。双卡验收是在 llama.cpp、Strata GGUF 路线和 PolyStrata 上跑的。
+- **自己选的模型库，还能搬（#125）。** 设置 › 存储里能看到当前模型库和所有已知根目录、添加新文件夹，并且把两种含义摆清楚：只改路径，或者搬动模型——同一个卷上直接改名，换卷时按 SHA-256 复制且硬链接仍保持为链接，失败从暂存目录整个回滚；有下载、转换、引擎安装或 MTP 任务在跑、或者还剩没下完的 `.part` 文件时会拦下搬动。
+- **重新加载也不会丢的下载（#130）。** 正在跑的下载会带着每次运行的快照回来，顶栏有「正在下载 NN%」入口；残留的半截文件只读列出。
+- **一次一个模型，由请求来切换（#240）。** `/v1` 可以点名另一个模型：先停掉正在跑的、再加载被点名的，一次只切一个；在飞的请求拿到 `409 switch_busy`，不会被杀掉。
+- **不用密钥的局域网访问与 `/admin`（#134）。** 一个开关，默认关闭，打开后私有局域网地址不需要密钥就能用 `/v1` 和 `/plinth/v1`；打开「要求密钥」回到 0.1.6 的规则。网关自带 `/admin` 管理页面。这是便利模式，不是安全功能。
+- **0.1.7 里还有：** 重新导入模型库已经持有的文件夹就是同一个模型、文件不同时可以替换（#145）；PolyStrata 的投机解码默认自动，文件自带 MTP 就走 MTP；自选或已经装好的引擎文件夹会被找到并写明原因；聊天可以附加图片和文本文件（#131）；ModelScope 放在设置里按顺序尝试（#80 第二阶段）；Linux 安装可以在应用内更新（#133）。
 
 ## 为什么用 Plinth
 
@@ -69,23 +80,23 @@ Plinth 是一个桌面应用加命令行，同时支持 Windows 10/11 x64 与 Li
 
 ## 快速开始
 
-1. **安装。** 下载 [Plinth_0.1.6_x64-setup.exe](https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_x64-setup.exe) 并运行。它装在当前用户的 `%LOCALAPPDATA%\Plinth`，不会弹管理员权限。安装包还没有 Windows 代码签名，SmartScreen 会提示：先核对发布页上的 SHA-256，再点「更多信息 → 仍要运行」。
+1. **安装。** 下载 [Plinth_0.1.7_x64-setup.exe](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_x64-setup.exe) 并运行。它装在当前用户的 `%LOCALAPPDATA%\Plinth`，不会弹管理员权限。安装包还没有 Windows 代码签名，SmartScreen 会提示：先核对发布页上的 SHA-256，再点「更多信息 → 仍要运行」。
 2. **挑模型。** 打开「模型」搜索 Hugging Face，或者指着已有的模型文件夹导入。Plinth 只读文件头就会告诉你这台电脑能不能跑，再决定下不下；第一次打开时向导也会按这台电脑的档位推荐一个入门模型。
 3. **启动并接入。** 在「工作台」按启动。Plinth 会下载这张显卡对应的引擎包、校验、启动，然后给出固定地址。把这个地址填进任何软件，或者直接用下面的片段。
 
 ### 在 Linux 上（x86_64）
 
-0.1.6 的 Linux 包在固定的 `ubuntu-24.04` runner 上构建：**.deb** 面向 Debian / Ubuntu 及其衍生发行版，**AppImage** 面向其他发行版。直达下载：[`Plinth_0.1.6_amd64.deb`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_amd64.deb) · [`Plinth_0.1.6_amd64.AppImage`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_amd64.AppImage)。
+0.1.7 的 Linux 包在固定的 `ubuntu-24.04` runner 上构建：**.deb** 面向 Debian / Ubuntu 及其衍生发行版，**AppImage** 面向其他发行版。直达下载：[`Plinth_0.1.7_amd64.deb`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.deb) · [`Plinth_0.1.7_amd64.AppImage`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.AppImage)。
 
 ```bash
-sudo apt install ./Plinth_0.1.6_amd64.deb   # 会装上运行时依赖，包括 WebKitGTK
+sudo apt install ./Plinth_0.1.7_amd64.deb   # 会装上运行时依赖，包括 WebKitGTK
 ```
 
 ```bash
-chmod +x Plinth_0.1.6_amd64.AppImage && ./Plinth_0.1.6_amd64.AppImage
+chmod +x Plinth_0.1.7_amd64.AppImage && ./Plinth_0.1.7_amd64.AppImage
 ```
 
-两个包都要求 glibc 2.39 或更新——Ubuntu 24.04+ 或 Debian 13+；Debian 12 及更早跑不了这个构建。deb 里声明了 WebKitGTK 4.1 的运行时库（`libwebkit2gtk-4.1-0`，以及 GTK 3 与 libsoup 3），GTK 3 写成 `libgtk-3-0t64 | libgtk-3-0`，所以 Ubuntu 24.04（那里的包名是 `libgtk-3-0t64`）和老名字的发行版 `apt` 都能解析；AppImage 自带所需库，包括与显卡厂商无关的 GL/EGL 分发库 `libEGL.so.1`、`libGL.so.1`、`libGLX.so.0`、`libGLdispatch.so.0`，所以 host 没装 `libegl1` 也能启动，但在系统库版本差得远的发行版上仍可能起不来。系统没有 FUSE 时 AppImage 没法直接挂载运行：用 `./Plinth_0.1.6_amd64.AppImage --appimage-extract-and-run`，或者 `--appimage-extract` 后跑 `squashfs-root/AppRun`。引擎目录带 Linux 包了（llama.cpp、Strata、PolyStrata 和 Basalt 的 CUDA 版），显卡从 `/sys/class/drm` 读。
+两个包都要求 glibc 2.39 或更新——Ubuntu 24.04+ 或 Debian 13+；Debian 12 及更早跑不了这个构建。deb 里声明了 WebKitGTK 4.1 的运行时库（`libwebkit2gtk-4.1-0`，以及 GTK 3 与 libsoup 3），GTK 3 写成 `libgtk-3-0t64 | libgtk-3-0`，所以 Ubuntu 24.04（那里的包名是 `libgtk-3-0t64`）和老名字的发行版 `apt` 都能解析；AppImage 自带所需库，包括与显卡厂商无关的 GL/EGL 分发库 `libEGL.so.1`、`libGL.so.1`、`libGLX.so.0`、`libGLdispatch.so.0`，所以 host 没装 `libegl1` 也能启动，但在系统库版本差得远的发行版上仍可能起不来。AppImage 也把命令行放在 `usr/bin/plinth`，在应用及其子进程看到的 PATH 里排在最前，所以在它的环境里 `plinth --version` 可以直接用；deb 把同一个命令装在 `/usr/bin/plinth`。系统没有 FUSE 时 AppImage 没法直接挂载运行：用 `./Plinth_0.1.7_amd64.AppImage --appimage-extract-and-run`，或者 `--appimage-extract` 后跑 `squashfs-root/AppRun`。引擎目录带 Linux 包了（llama.cpp、Strata、PolyStrata 和 Basalt 的 CUDA 版），显卡从 `/sys/class/drm` 读。
 
 已经验证过的：在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上——release 构建、`plinth hw` 硬件识别、llama.cpp CUDA 冒烟（6/6）、deb 安装加桌面首屏、AppImage 解包加桌面。其他发行版和裸机 Linux 还没跑过，Strata/Basalt 在 Linux 上启动仍按「新功能」看待。这些包没有签名。从 0.1.7 起应用自己更新它们：AppImage 下载新版本、核对 `latest.json` 里的 SHA-256 和文件大小后替换自身，不需要 root；deb 安装会下载新包并显示 `sudo apt install ./Plinth_<version>_amd64.deb` 命令给你执行（Plinth 不会运行 `sudo`）。Windows 上仍以安装包为正式支持的路径。细节与限制见 [docs/linux-updates.md](docs/linux-updates.md)。
 

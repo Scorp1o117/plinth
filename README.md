@@ -13,9 +13,9 @@
 
 [![Latest release](https://img.shields.io/github/v/release/Scorp1o117/plinth?label=release&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases/latest) [![Total downloads](https://img.shields.io/github/downloads/Scorp1o117/plinth/total?label=downloads&color=1C1D1E)](https://github.com/Scorp1o117/plinth/releases) [![License](https://img.shields.io/github/license/Scorp1o117/plinth?label=license&color=1C1D1E)](LICENSE) [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-1C1D1E)](#requirements-and-limits) [![Website](https://img.shields.io/badge/website-plinth.sc117.org-1C1D1E)](https://plinth.sc117.org/)
 
-### [Download v0.1.6 for Windows x64](https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_x64-setup.exe) · [Linux x86_64: .deb](https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_amd64.deb) · [Linux x86_64: AppImage](https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_amd64.AppImage)
+### [Download v0.1.7 for Windows x64](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_x64-setup.exe) · [Linux x86_64: .deb](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.deb) · [Linux x86_64: AppImage](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.AppImage)
 
-Windows x64 installer · Linux x86_64 (Ubuntu 24.04+, Debian 13+; the AppImage needs FUSE to run directly) · [release page](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.6) · <sub>SHA-256 in the release</sub>
+Windows x64 installer · Linux x86_64 (Ubuntu 24.04+, Debian 13+; the AppImage needs FUSE to run directly) · [release page](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.7) · <sub>SHA-256 in the release</sub>
 
 [Website](https://plinth.sc117.org/) · [Releases](https://github.com/Scorp1o117/plinth/releases) · [Report an issue](https://github.com/Scorp1o117/plinth/issues/new/choose)
 
@@ -27,6 +27,17 @@ Windows x64 installer · Linux x86_64 (Ubuntu 24.04+, Debian 13+; the AppImage n
 </div>
 
 Plinth is a desktop app and command line for Windows 10/11 x64 and Linux x86_64 (Ubuntu 24.04+, Debian 13+) that runs local language models for you. It checks your hardware, judges whether a Hugging Face model will run on it (without downloading the whole model first), downloads the files, starts an inference engine, and gives every other app one fixed local address: `http://127.0.0.1:17870/v1` (OpenAI-compatible, and Anthropic Messages for tools such as Claude Code). The Windows installer is per-user and needs no administrator rights; on Linux the deb installs system-wide with `apt`. It ships an interface in English and Simplified Chinese.
+
+## What's new in 0.1.7
+
+0.1.7 is five things: the cards the engine can really use, a library folder you choose and can move, downloads that outlive a reload, a model switched by a request, and LAN access that needs no key. The full notes, with the measured numbers and the limits, are in [docs/release-notes-0.1.7.md](docs/release-notes-0.1.7.md).
+
+- **Every card the engine can really use (#142).** A launch now has a requested, a supported and an effective set of cards, and the context, llama.cpp's offload, the memory estimate and the fit check follow the effective set. llama.cpp spreads over the cards it is given; PolyStrata spreads with `--layer-split auto` when the chosen set covers every suitable card, and a strict subset is bound with `CUDA_VISIBLE_DEVICES`; Strata 0.1.77's `--gpu LIST` only selects cards, so Plinth names one card unless that build also documents a split. The native `.strata` route and Basalt stay on one card, and a single-card start is a stated fallback that names the card, never a refusal. The two-card acceptance ran llama.cpp, the Strata GGUF route and PolyStrata.
+- **A library folder you choose, and can move (#125).** Settings › Storage shows the library in use and every known root, adds a new folder, and offers the two meanings explicitly: only change the path, or move the models — a rename on one volume, a SHA-256-verified copy with hard links kept on another, rolled back whole from staging on failure, and gated while a download, conversion, engine install or MTP task runs or an unfinished `.part` file is left.
+- **Downloads that survive a reload (#130).** A running download comes back from a per-run snapshot with a top-bar "Downloading NN%" entry, and leftover partials are listed read-only.
+- **A model switched by a request (#240).** `/v1` may name another model: the running one is stopped and the named one loaded, one switch at a time, and a request in flight gets `409 switch_busy` instead of being killed.
+- **LAN access without a key, and `/admin` (#134).** One switch, off by default, opens `/v1` and `/plinth/v1` to private LAN addresses with no key; "Require a key" restores the 0.1.6 rules. The gateway serves its own `/admin` management page. It is a convenience mode, not a security feature.
+- **Also in 0.1.7:** re-importing a folder the library already holds is the same model, and a different one can be replaced (#145); PolyStrata drafting is automatic, with MTP when the file carries it; a chosen or already-installed engine folder is found and listed with its reason; chat accepts pictures and text files (#131); ModelScope sits behind a settings order (#80, second stage); a Linux install updates from the app (#133).
 
 ## Why Plinth
 
@@ -69,23 +80,23 @@ Also: optional LAN sharing with an admin page (off by default; no key needed on 
 
 ## Quick start
 
-1. **Install.** Download [Plinth_0.1.6_x64-setup.exe](https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_x64-setup.exe) and run it. It installs for the current user in `%LOCALAPPDATA%\Plinth`, so there is no administrator prompt. The installer has no Windows code signature yet, so SmartScreen will warn: compare the SHA-256 in the release, then choose **More info → Run anyway**.
+1. **Install.** Download [Plinth_0.1.7_x64-setup.exe](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_x64-setup.exe) and run it. It installs for the current user in `%LOCALAPPDATA%\Plinth`, so there is no administrator prompt. The installer has no Windows code signature yet, so SmartScreen will warn: compare the SHA-256 in the release, then choose **More info → Run anyway**.
 2. **Pick a model.** Open **Models** and search Hugging Face, or point Plinth at a folder you already have. Plinth reads the headers and tells you whether it fits before anything is downloaded; the first-run wizard offers a model for this PC's class if you would rather be led through it.
 3. **Start it and connect.** Press start in **Studio**. Plinth downloads the engine build for this card, verifies it, starts it and serves the fixed address. Copy that address into any app, or use the snippets below.
 
 ### On Linux (x86_64)
 
-0.1.6 ships Linux packages built on the pinned `ubuntu-24.04` runner: the **deb** for Debian/Ubuntu and derivatives, and the **AppImage** for everything else. Direct download: [`Plinth_0.1.6_amd64.deb`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_amd64.deb) · [`Plinth_0.1.6_amd64.AppImage`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_amd64.AppImage).
+0.1.7 ships Linux packages built on the pinned `ubuntu-24.04` runner: the **deb** for Debian/Ubuntu and derivatives, and the **AppImage** for everything else. Direct download: [`Plinth_0.1.7_amd64.deb`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.deb) · [`Plinth_0.1.7_amd64.AppImage`](https://github.com/Scorp1o117/plinth/releases/download/v0.1.7/Plinth_0.1.7_amd64.AppImage).
 
 ```bash
-sudo apt install ./Plinth_0.1.6_amd64.deb   # pulls in the runtime dependencies, WebKitGTK among them
+sudo apt install ./Plinth_0.1.7_amd64.deb   # pulls in the runtime dependencies, WebKitGTK among them
 ```
 
 ```bash
-chmod +x Plinth_0.1.6_amd64.AppImage && ./Plinth_0.1.6_amd64.AppImage
+chmod +x Plinth_0.1.7_amd64.AppImage && ./Plinth_0.1.7_amd64.AppImage
 ```
 
-Both packages need glibc 2.39 or newer — Ubuntu 24.04+ or Debian 13+; Debian 12 and older will not run this build. The deb declares the WebKitGTK 4.1 runtime (`libwebkit2gtk-4.1-0`, with GTK 3 and libsoup 3) and names GTK 3 as `libgtk-3-0t64 | libgtk-3-0`, so `apt` resolves it on Ubuntu 24.04 (where the package is `libgtk-3-0t64`) and on the older name; the AppImage bundles what it needs, including the vendor-neutral GL/EGL dispatch libraries `libEGL.so.1`, `libGL.so.1`, `libGLX.so.0` and `libGLdispatch.so.0`, so a host without `libegl1` still starts it, but it may still not start on a distribution whose system libraries are much older or newer. On a system without FUSE the AppImage cannot mount directly: run `./Plinth_0.1.6_amd64.AppImage --appimage-extract-and-run`, or `--appimage-extract` and then `squashfs-root/AppRun`. The engine catalogs carry Linux packages (llama.cpp, Strata, PolyStrata and Basalt CUDA builds), and GPU detection reads `/sys/class/drm`.
+Both packages need glibc 2.39 or newer — Ubuntu 24.04+ or Debian 13+; Debian 12 and older will not run this build. The deb declares the WebKitGTK 4.1 runtime (`libwebkit2gtk-4.1-0`, with GTK 3 and libsoup 3) and names GTK 3 as `libgtk-3-0t64 | libgtk-3-0`, so `apt` resolves it on Ubuntu 24.04 (where the package is `libgtk-3-0t64`) and on the older name; the AppImage bundles what it needs, including the vendor-neutral GL/EGL dispatch libraries `libEGL.so.1`, `libGL.so.1`, `libGLX.so.0` and `libGLdispatch.so.0`, so a host without `libegl1` still starts it, but it may still not start on a distribution whose system libraries are much older or newer. The AppImage also carries the command line at `usr/bin/plinth`, first on the PATH the app and the processes it starts see, so `plinth --version` works from its environment; the deb installs the same command at `/usr/bin/plinth`. On a system without FUSE the AppImage cannot mount directly: run `./Plinth_0.1.7_amd64.AppImage --appimage-extract-and-run`, or `--appimage-extract` and then `squashfs-root/AppRun`. The engine catalogs carry Linux packages (llama.cpp, Strata, PolyStrata and Basalt CUDA builds), and GPU detection reads `/sys/class/drm`.
 
 What was verified: on Ubuntu 24.04 under WSL2 with an RTX 4080 SUPER — the release build, `plinth hw` hardware detection, a llama.cpp CUDA smoke run (6/6), the deb install plus the GUI's first screen, and the AppImage extracted plus GUI. Other distributions and bare-metal Linux have not been exercised yet, and starting Strata and Basalt on Linux is still best-effort. The packages are unsigned. From 0.1.7 the app updates them itself: an AppImage downloads the next release, checks the SHA-256 and the size from `latest.json`, and replaces itself without root; a `.deb` install downloads the new package and shows the `sudo apt install ./Plinth_<version>_amd64.deb` command for you to run (Plinth never runs `sudo`). On Windows the installer remains the supported path. Details and limits: [docs/linux-updates.md](docs/linux-updates.md).
 
@@ -253,7 +264,7 @@ The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`
 ## Requirements and limits
 
 - **Windows 10/11 x64 and Ubuntu 24.04 x86_64 are tested; other distributions, and bare-metal Linux, have not been exercised yet**, and there is no macOS build. Linux needs glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+; Debian 12 and older will not run this build). An NVIDIA CUDA card is recommended; AMD, Intel and the processor alone run through llama.cpp and the engines' own packages.
-- **The installer is not code-signed.** Windows SmartScreen warns on first run; verify the SHA-256 before you continue. The Linux packages are unsigned too. App updates carry a separate updater signature (Windows only for now; the in-app updater does not cover Linux yet), and engine updates only install builds whose checksum is pinned in Plinth or published by GitHub's own API.
+- **The installer is not code-signed.** Windows SmartScreen warns on first run; verify the SHA-256 before you continue. The Linux packages are unsigned too. On Windows, app updates carry a separate updater signature; from 0.1.7 a Linux install updates in the app as well — the AppImage checks the SHA-256 and size from `latest.json` and replaces itself, and a deb is downloaded with the `sudo apt install` command shown (Plinth never runs `sudo`). Engine updates only install builds whose checksum is pinned in Plinth or published by GitHub's own API.
 - **Engines are downloaded on demand, never bundled.** The specialist engines were verified on one model family, on one PC; another model is offered with a warning and the engine decides. A GGUF on Basalt is converted first (about 37 GB, only after you agree, and slower than a native pack), and a Strata conversion today is about 25 GB and about 60 minutes.
 - **PolyStrata maps about 11.5 GB of per-layer table into RAM.** With less free memory than the verified run had it pages from disk, so loading is slower; Plinth warns rather than refusing.
 - **Estimates are estimates.** Video memory, loading progress and non-live speed are worked out from this PC and the file headers, and the interface marks them as such. Downloads cannot be speed-limited yet.
