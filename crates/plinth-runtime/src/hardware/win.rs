@@ -127,6 +127,8 @@ pub fn display_adapters() -> Vec<GpuInfo> {
             vram_free_mib: None,
             driver_version: k.get_value("DriverVersion").ok(),
             compute_capability: None,
+            pci_bus_id: None,
+            uuid: None,
             source: GpuSource::Registry,
         });
     }

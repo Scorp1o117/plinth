@@ -68,6 +68,13 @@ fn probe_fills_the_basic_fields_on_linux() {
     assert!(p.cpu.as_ref().unwrap().logical_cores >= 1);
     assert!(!p.volumes.is_empty(), "the root volume");
     assert!(p.os.is_some(), "os-release");
+    // One entry per PCI slot: nvidia-smi and sysfs describe the same card, and the profile lists it once.
+    let mut slots = std::collections::HashSet::new();
+    for g in &p.gpus {
+        if let Some(slot) = g.pci_bus_id.as_deref().and_then(plinth_runtime::hardware::normalize_pci_bus_id) {
+            assert!(slots.insert(slot.clone()), "two profile entries for PCI slot {slot}: {g:?}");
+        }
+    }
     let json = serde_json::to_string(&p).unwrap();
     let back: HardwareProfile = serde_json::from_str(&json).unwrap();
     assert_eq!(back, p);

@@ -1,7 +1,9 @@
-# plinth.exe for agents and scripts
+# The plinth command for agents and scripts
 
-`plinth.exe` is meant to be driven by Claude Code, Codex, Kiro, shell scripts and people alike. This page is the
-contract: what every command prints, how it fails, what it may write, and which guards it keeps.
+`plinth` is meant to be driven by Claude Code, Codex, Kiro, shell scripts and people alike. This page is the
+contract: what every command prints, how it fails, what it may write, and which guards it keeps. Windows calls the
+program `plinth.exe`; on Linux it is `plinth`, installed by the `.deb` as `/usr/bin/plinth`. Both are the same
+command with the same flags and the same `--json` shapes.
 
 - **No MCP server.** The CLI is the interface; the gateway it starts speaks the OpenAI and Anthropic HTTP APIs.
 - **One command reads stdin, and only to confirm.** `plinth library remove` asks `[y/N]` on a terminal unless `--yes`
@@ -11,11 +13,12 @@ contract: what every command prints, how it fails, what it may write, and which 
 
 Short version for an agent: [`skills/plinth-cli/SKILL.md`](../skills/plinth-cli/SKILL.md).
 
-## Where plinth.exe is
+## Where the plinth command is
 
-The Plinth setup installs `plinth.exe` next to the app, in the per-user install folder (`%LOCALAPPDATA%\Plinth` unless the
-person chose another folder). Nothing is added to the PATH by default, so an agent should not rely on typing `plinth`.
-Find the program in this order and keep the first hit:
+The Plinth installer puts the command next to the app. Find it in this order and keep the first hit.
+
+**Windows.** `plinth.exe` in the per-user install folder (`%LOCALAPPDATA%\Plinth` unless the person chose another
+folder). Nothing is added to the PATH by default, so an agent should not rely on typing `plinth`.
 
 1. `plinth` itself, when `Get-Command plinth` finds it (the person turned on **Settings, Command line, "Add plinth to my PATH"**, or put it there).
 2. The install folder the setup recorded: `(Get-ItemProperty 'HKCU:\Software\SC117\Plinth').'(default)'`, then `\plinth.exe`.
@@ -23,18 +26,30 @@ Find the program in this order and keep the first hit:
 3. Windows' own list of programs: `InstallLocation` under `HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Plinth` (it is quoted).
 4. The default `%LOCALAPPDATA%\Plinth\plinth.exe`.
 
-The desktop app shows the same path in Settings, Command line, with a copy button. Then call it by the full path:
-`& $plinth hw --json`. The "Add plinth to my PATH" switch edits only the user's PATH (`HKCU\Environment`), is off by default, and
-uninstalling Plinth removes the entry again if the app added it. The app records the exact entry it appended
-(`HKCU\Software\SC117\Plinth\CliPathEntry`) before it writes the PATH, and turning the switch off, or uninstalling, removes only that
-entry: an entry you put there yourself stays, even when it names the same folder, and every other entry keeps its place.
+**Linux.** The `.deb` installs `/usr/bin/plinth`, which is on the PATH already; the AppImage carries the same binary
+inside the package (next to the app, under `usr/bin`) and does not put it on the PATH.
 
-The CLI and the desktop app are one installation, not two. They read and write the same `%APPDATA%\Plinth\settings.json`
-(library folders, mirrors, proxy, gateway port, remote switch) and use the same Credential Manager entries for the Hugging Face
-token and the remote keys; `PLINTH_DATA_DIR` moves both to another folder (tests and throw-away profiles). While the desktop app
-is open, its gateway answers on the port in that file (17870 by default), so `plinth status --json` shows the app's gateway and
-its model (`running: true`), and `plinth stop --model-only` unloads the app's model. `plinth stop` without `--model-only` refuses
-for a gateway the desktop app hosts (it says so, exit 1): the command line does not close the app.
+1. `command -v plinth` (the `.deb`, or a copy the person put on the PATH).
+2. `/usr/bin/plinth` from the `.deb`.
+3. Inside an AppImage: extract it once (`./Plinth_<version>_amd64.AppImage --appimage-extract`) and run
+   `squashfs-root/usr/lib/Plinth/plinth`. The AppImage itself runs the desktop app, not the command line.
+
+The desktop app shows the same path in Settings, Command line, with a copy button. Then call it by the full path:
+`& $plinth hw --json` on Windows, `/usr/bin/plinth hw --json` on Linux. On Windows the "Add plinth to my PATH" switch
+edits only the user's PATH (`HKCU\Environment`), is off by default, and uninstalling Plinth removes the entry again if
+the app added it. The app records the exact entry it appended (`HKCU\Software\SC117\Plinth\CliPathEntry`) before it
+writes the PATH, and turning the switch off, or uninstalling, removes only that entry: an entry you put there yourself
+stays, even when it names the same folder, and every other entry keeps its place. The `.deb` needs no switch: `/usr/bin`
+is already searched.
+
+The CLI and the desktop app are one installation, not two. They read and write the same `settings.json` in the Plinth
+data folder (`%APPDATA%\Plinth` on Windows; `$XDG_CONFIG_HOME/Plinth`, else `~/.config/Plinth`, on Linux; `PLINTH_DATA_DIR`
+moves both to another folder, for tests and throw-away profiles), and they keep the Hugging Face token and the remote keys
+in the same place: the Windows Credential Manager, or the user-only secret files in the data folder on Linux. While the
+desktop app is open, its gateway answers on the port in that file (17870 by default), so `plinth status --json` shows the
+app's gateway and its model (`running: true`), and `plinth stop --model-only` unloads the app's model. `plinth stop`
+without `--model-only` refuses for a gateway the desktop app hosts (it says so, exit 1): the command line does not close
+the app.
 
 With no flags the command line also picks up the app's choices, so an agent can run it as it is:
 
@@ -48,7 +63,8 @@ With no flags the command line also picks up the app's choices, so an agent can 
   a loopback one: a LAN address saved for remote access is never opened by a command that did not ask for it (pass `--listen` and an access
   key for that). `--listen` and `--url` always win.
 
-While the app's gateway is up on that port, `plinth run` and `plinth serve` cannot start there (the address is taken, OS error 10048). Pass
+While the app's gateway is up on that port, `plinth run` and `plinth serve` cannot start there (the address is taken; the
+operating system reports it as already in use). Pass
 `--listen 127.0.0.1:<other port>` to get a second gateway, or talk to the app's gateway (`plinth status --json` shows its address).
 ## The five rules
 
@@ -155,7 +171,7 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `bench results` (before) | `{results:[...]}` | nothing | no | |
 | `metrics live` (before) | one sample per line | nothing | until Ctrl+C or `--count N` | |
 | `metrics history` (before) | `{kind,rows:[...]}` | nothing | no | exit 3 if there is no history |
-| `library remove ID [--delete-source] [--yes]` | the plan (what goes, what stays, the space), then the outcome | the model folder (manifest, sidecar and the links Plinth made) and the store blobs no manifest references; with `--delete-source`, the manifest's own source files go to the Windows Recycle Bin | the plan is cheap; deleting is a few renames | `ID` is `<owner>/<repo>@<revision>` as the library lists it, `<owner>/<repo>/<revision>`, or a file id from that folder. A model that is loading or running is refused (exit 4, stop it first). Without `--yes` it asks on a terminal and refuses elsewhere (exit 2). `--delete-source` is off by default, lists the exact files and their total, and moves them to the Recycle Bin one at a time: a file the bin cannot take stops the removal and is named (`lib_recycle_failed`), and nothing is ever deleted for good. Only the sources the manifest records are touched, never the rest of the folder and never a file another model imports; blobs another manifest references stay. The app's saved current model and tutorial choice are cleared when they name it (`cleared` lists them) |
+| `library remove ID [--delete-source] [--yes]` | the plan (what goes, what stays, the space), then the outcome | the model folder (manifest, sidecar and the links Plinth made) and the store blobs no manifest references; with `--delete-source`, the manifest's own source files go to the system trash (the Recycle Bin on Windows, the freedesktop trash on Linux) | the plan is cheap; deleting is a few renames | `ID` is `<owner>/<repo>@<revision>` as the library lists it, `<owner>/<repo>/<revision>`, or a file id from that folder. A model that is loading or running is refused (exit 4, stop it first). Without `--yes` it asks on a terminal and refuses elsewhere (exit 2). `--delete-source` is off by default, lists the exact files and their total, and moves them to the trash one at a time: a file the trash cannot take stops the removal and is named (`lib_recycle_failed`), and nothing is ever deleted for good. Only the sources the manifest records are touched, never the rest of the folder and never a file another model imports; blobs another manifest references stay. The app's saved current model and tutorial choice are cleared when they name it (`cleared` lists them) |
 | `download REPO FILE` | `{...}` events on stderr, result on stdout | **downloads** the file (size of the model) into the library store | yes | `--dry-run` asks the size and checks the guards, writes nothing |
 | `library import FOLDER [--all] [--only NAME ...]` | the scan (one entry per model the folder holds) and, with a choice, the import reports | hardlinks into the library | big folders | never copies, never modifies the folder. A folder that holds weights itself is one model, as before. A parent folder that holds several models is listed first (name, file count, size, format): import every one with `--all`, or pick with `--only <name>` (the candidate id `local/<folder>`, its folder name or its path below FOLDER; repeatable). With no flag and several models it lists them and imports nothing (exit 0); `--all` together with `--only` is a usage error (64), and so is a name that matches no candidate. A folder with more than 20,000 files is refused with `import_too_big` (exit 1) instead of being walked |
 | `quickstart REPO` | events (below) | downloads at most `--max-gb` (default 2) and a run folder | minutes | `--dry-run` probes and checks the guards |
@@ -165,7 +181,8 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 
 ## Recipes
 
-Each recipe uses `--json`; read the exit code first.
+Each recipe uses `--json`; read the exit code first. The example paths are Windows (`D:\Plinth`); on Linux the same
+flags take a `/`-style folder, for example `--library ~/Plinth`.
 
 **Probe this PC.**
 
@@ -192,7 +209,7 @@ and `model` from it; keep the process running (start it in the background).
     curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/json" \
          -d '{"model":"<ready.model>","messages":[{"role":"user","content":"Say hi"}]}'
 
-`plinth run MODEL --dry-run --json` prints the engine command line and the plan and starts nothing, and writes nothing: no build is imported, no engine program is run, no hardware probe is started (`nvidia-smi` is never started: the memory comes from the operating system and the graphics card from NVIDIA's driver library inside the same process), no model file is read to hash it, no digest is recorded and nothing is converted. It always carries `"dry_run": true`, `"writes_nothing": true`, `ready`, `steps`, `derived` (what would be converted: `state`, `needs_bytes`, `needs_exact`, `already_written_bytes`), `inputs` (`hashed`: whether the model files were read before), `estimate` (`bytes`, `exact`), `import` (the build a start would import, when the library has none) and `not_ready` (why there is no command). `hardware` says what the preview read without a program (`preview`, `started_a_program`, `gpu_read`, `gpus`, `ram_total_bytes`, `ram_free_bytes`), which library the card came from (`nvml_path`: the full path the driver's own `nvml.dll` was loaded from, `null` when none answered — it is never loaded by its bare name, so a file named `nvml.dll` next to the program or in the working directory is not used), which facts it left out (`unknown`, in words) and which probe a real start runs for them (`probed_by_a_real_start`); a fact that was not read is absent rather than guessed, so on a PC whose NVIDIA driver library does not answer the shown command line is the one for a start that finds no card, and the text says so on a `! not read here:` line. `command_line`, `bat` and `files` are filled only when `ready` is true, that is when the converted files are all there and the model files are known; otherwise they are `null` and the way to make them is `plinth engine prepare` (which asks for a write cap). `plinth serve --json`
+`plinth run MODEL --dry-run --json` prints the engine command line and the plan and starts nothing, and writes nothing: no build is imported, no engine program is run, no hardware probe is started (`nvidia-smi` is never started: the memory comes from the operating system and the graphics card from NVIDIA's driver library inside the same process), no model file is read to hash it, no digest is recorded and nothing is converted. It always carries `"dry_run": true`, `"writes_nothing": true`, `ready`, `steps`, `derived` (what would be converted: `state`, `needs_bytes`, `needs_exact`, `already_written_bytes`), `inputs` (`hashed`: whether the model files were read before), `estimate` (`bytes`, `exact`), `import` (the build a start would import, when the library has none) and `not_ready` (why there is no command). `hardware` says what the preview read without a program (`preview`, `started_a_program`, `gpu_read`, `gpus`, `ram_total_bytes`, `ram_free_bytes`), which library the card came from (`nvml_path`: the full path the driver's own NVML library was loaded from — `nvml.dll` on Windows, `libnvidia-ml.so` on Linux — `null` when none answered; it is never loaded by its bare name, so a file with that name next to the program or in the working directory is not used), which facts it left out (`unknown`, in words) and which probe a real start runs for them (`probed_by_a_real_start`); a fact that was not read is absent rather than guessed, so on a PC whose NVIDIA driver library does not answer the shown command line is the one for a start that finds no card, and the text says so on a `! not read here:` line. `command_line`, `bat` and `files` are filled only when `ready` is true, that is when the converted files are all there and the model files are known; otherwise they are `null` and the way to make them is `plinth engine prepare` (which asks for a write cap). `plinth serve --json`
 starts the gateway with no model; a request that names a model with auto-load `allow` starts it.
 `plinth quickstart REPO --json` does probe, download, run, one chat, stop in one go (`--dry-run` first).
 
@@ -314,17 +331,18 @@ These hold for every command and cannot be switched off from the command line.
 
 ## The local management token
 
-Any program on this PC can open `127.0.0.1:17870`, so "the request came from loopback" does not show that the Windows user who
-runs Plinth sent it. The management API (`/plinth/v1/...`) therefore wants a secret that only this Windows user can read for
+Any program on this PC can open `127.0.0.1:17870`, so "the request came from loopback" does not show that the user who
+runs Plinth sent it. The management API (`/plinth/v1/...`) therefore wants a secret that only this user can read for
 every request that changes something.
 
 - **What it is.** 32 random bytes (base64url, 43 characters), created the first time the app, `plinth run`, `serve` or
-  `gateway` starts, and kept in **Windows Credential Manager** (target `Plinth/secret/local_management_token`, or under
-  `PLINTH_CRED_TARGET`), which only the signed-in Windows user can read. It is not in `settings.json` and no file holds it.
+  `gateway` starts, and kept in the platform's secret store: the **Windows Credential Manager** on Windows, the user-only
+  secret files in the Plinth data folder on Linux. The target is `Plinth/secret/local_management_token`, or the prefix in
+  `PLINTH_CRED_TARGET`, and only the signed-in user can read it. It is not in `settings.json`; on Windows no file holds it.
 - **Who proves it.** The desktop app and every CLI command that calls management (`stop`, `bench run`) read the token themselves
   and prove they know it. You do not pass it. The token never goes over the wire (see "How the proof works" below).
 - **What happens without a proof.** `401` with `error.code` `local_token_required` on every state-changing management route
-  (`POST`, `PUT`, `PATCH`, `DELETE`), including `shutdown` and `stop`. A gateway that has no token (Credential Manager could
+  (`POST`, `PUT`, `PATCH`, `DELETE`), including `shutdown` and `stop`. A gateway that has no token (the secret store could
   not give one) answers `503` there and still serves models and reads. Reads (`GET /plinth/v1/status`, `/models`, `/metrics`
   ...) stay open on loopback and do not show the token, a key or a path beyond what they showed before.
 - **Remote mode keeps its own rules for other devices.** The access key and the management key work as before for other devices
@@ -336,7 +354,7 @@ every request that changes something.
   chat web UI) gets `403 origin_not_allowed` on every management route, token or not. The inference routes (`/v1/...`) keep
   accepting local pages as before.
 - **When something else listens on the port.** If the program that answers cannot prove that it knows the token (another
-  Windows user took the port while Plinth was not running, or any other server), `stop` and `bench run` stop after the
+  user took the port while Plinth was not running, or any other server), `stop` and `bench run` stop after the
   challenge, send it nothing else (no key, no body), and fail with `error.code` `local_peer_unverified`: "Something else is
   listening on that port". Close that program or use the gateway port Plinth uses. A reply that is a redirect is treated the same
   way and is not followed.
@@ -354,10 +372,10 @@ every request that changes something.
   expired nonce, or a proof reused for another method, path, query or body gets `401`. All values are base64url without padding.
 - **Never printed.** Not by the CLI (not with `--json`, not in errors), not in the access log, not in diagnostics bundles (the
   value is on the redaction list, and a `token: ...` line is blanked too). It is never sent either.
-- **If you script against the API yourself** (not through `plinth`), read the token as the same Windows user, for example
-  with the Win32 `CredRead` call for the target above, and do the exchange above. Verify `server_proof` before you send
-  anything else, and do not follow redirects. Another Windows user, a service under another account or a sandbox without
-  access to your Credential Manager cannot, which is the point.
+- **If you script against the API yourself** (not through `plinth`), read the token as the same user, for example
+  with the Win32 `CredRead` call for the target above (or the secret file on Linux), and do the exchange above. Verify `server_proof` before you send
+  anything else, and do not follow redirects. Another user, a service under another account or a sandbox without
+  access to your secret store cannot, which is the point.
 
 ## Using the doc in tests
 

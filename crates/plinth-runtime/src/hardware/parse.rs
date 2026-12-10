@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::{GpuInfo, GpuSource, GpuVendor, MediaType, OsInfo};
+use super::{normalize_pci_bus_id, GpuInfo, GpuSource, GpuVendor, MediaType, OsInfo};
 
 /// Physical disks. Joined to volumes in Rust through the disk number of each volume
 /// (`DeviceId` of `Get-PhysicalDisk` equals the disk number on a plain, non-Storage-Spaces setup).
@@ -118,15 +118,15 @@ fn ends_with_digits_m(l: &str) -> bool {
     t.ends_with('m') && t.chars().rev().nth(1).is_some_and(|c| c.is_ascii_digit()) && t.contains("radeon")
 }
 
-/// `name, memory.total, memory.free, driver_version[, compute_cap]` with `noheader,nounits`.
-/// `with_compute_cap` says whether the query asked for the last field.
+/// `name, memory.total, memory.free, driver_version[, compute_cap], uuid, pci.bus_id` with
+/// `noheader,nounits`. `with_compute_cap` says whether the query asked for that field; `uuid` and
+/// `pci.bus_id` are always asked for, because they are what tells two sources' entries for one card apart.
 pub fn parse_nvidia_smi_csv(text: &str, with_compute_cap: bool) -> Result<Vec<GpuInfo>, String> {
     let mut out = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let fields: Vec<&str> = line.split(',').map(str::trim).collect();
         // The name may contain a comma; the fixed fields are counted from the right.
-        let tail = if with_compute_cap { 4 } else { 3 };
-        let has_cc = with_compute_cap;
+        let tail = if with_compute_cap { 6 } else { 5 };
         if fields.len() < tail + 1 {
             return Err(format!("unexpected line {line:?}"));
         }
@@ -135,6 +135,11 @@ pub fn parse_nvidia_smi_csv(text: &str, with_compute_cap: bool) -> Result<Vec<Gp
         let tailf = &fields[name_end..];
         let num = |t: &str| t.parse::<u64>().ok();
         let opt = |t: &str| (!t.is_empty() && !t.starts_with('[') && !t.eq_ignore_ascii_case("n/a")).then(|| t.to_string());
+        let (cc, uuid, bus) = if with_compute_cap {
+            (opt(tailf[3]), opt(tailf[4]), opt(tailf[5]))
+        } else {
+            (None, opt(tailf[3]), opt(tailf[4]))
+        };
         out.push(GpuInfo {
             vendor: GpuVendor::Nvidia,
             integrated: false,
@@ -144,7 +149,9 @@ pub fn parse_nvidia_smi_csv(text: &str, with_compute_cap: bool) -> Result<Vec<Gp
             vram_total_mib: num(tailf[0]),
             vram_free_mib: num(tailf[1]),
             driver_version: opt(tailf[2]),
-            compute_capability: if has_cc { opt(tailf[3]) } else { None },
+            compute_capability: cc,
+            pci_bus_id: bus.as_deref().and_then(normalize_pci_bus_id),
+            uuid,
             source: GpuSource::NvidiaSmi,
         });
     }
@@ -216,27 +223,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nvidia_smi_five_fields() {
-        let g = parse_nvidia_smi_csv("NVIDIA GeForce RTX 5070 Ti, 16303, 13714, 621.40, 12.0\r\n", true).unwrap();
+    fn nvidia_smi_with_compute_cap_uuid_and_bus_id() {
+        let g = parse_nvidia_smi_csv("NVIDIA GeForce RTX 5070 Ti, 16303, 13714, 621.40, 12.0, GPU-cc020599-45f5, 00000000:01:00.0\r\n", true).unwrap();
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].name, "NVIDIA GeForce RTX 5070 Ti");
         assert_eq!(g[0].vram_total_mib, Some(16303));
         assert_eq!(g[0].vram_free_mib, Some(13714));
         assert_eq!(g[0].driver_version.as_deref(), Some("621.40"));
         assert_eq!(g[0].compute_capability.as_deref(), Some("12.0"));
+        assert_eq!(g[0].uuid.as_deref(), Some("GPU-cc020599-45f5"));
+        assert_eq!(g[0].pci_bus_id.as_deref(), Some("0000:01:00.0"));
     }
 
     #[test]
     fn nvidia_smi_without_compute_cap_and_na_values() {
-        let g = parse_nvidia_smi_csv("Tesla T4, 15360, [N/A], 535.54\nQuadro, K, 4096, 100, 391.01\n", false).unwrap();
+        let g = parse_nvidia_smi_csv("Tesla T4, 15360, [N/A], 535.54, GPU-t4, 00000000:3B:00.0\nQuadro, K, 4096, 100, 391.01, [N/A], [N/A]\n", false).unwrap();
         assert_eq!(g[0].compute_capability, None);
         assert_eq!(g[0].vram_free_mib, None);
         assert_eq!(g[0].driver_version.as_deref(), Some("535.54"));
+        assert_eq!(g[0].uuid.as_deref(), Some("GPU-t4"));
+        assert_eq!(g[0].pci_bus_id.as_deref(), Some("0000:3b:00.0"));
         assert_eq!(g[1].name, "Quadro, K");
         assert_eq!(g[1].vram_total_mib, Some(4096));
         assert_eq!(g[1].driver_version.as_deref(), Some("391.01"));
+        assert!(g[1].uuid.is_none() && g[1].pci_bus_id.is_none(), "[N/A] is an absent identity, not a value");
         assert!(parse_nvidia_smi_csv("garbage", false).is_err());
-        assert!(parse_nvidia_smi_csv("a, 1, 2, 3", true).is_err());
+        assert!(parse_nvidia_smi_csv("a, 1, 2, 3, 4", true).is_err());
     }
 
     #[test]

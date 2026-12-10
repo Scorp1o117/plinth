@@ -8,7 +8,7 @@
 use plinth_core::msg::{Code, Coded};
 use serde::{Deserialize, Serialize};
 
-use super::{GpuVendor, HardwareProfile, MediaType};
+use super::{GpuVendor, HardwareProfile, MediaType, VolumeInfo};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -89,6 +89,26 @@ fn media_str(m: MediaType) -> &'static str {
     }
 }
 
+/// The one storage line for a volume. The wording is the platform's own: Windows names a volume by its drive
+/// letter, Unix by its mount point, and `Drive /` is not a sentence either of them says.
+#[cfg(windows)]
+fn storage_line(v: &VolumeInfo) -> Coded {
+    Coded::new(Code::HwDrive)
+        .with("mount", v.mount.chars().next().map(|c| c.to_ascii_uppercase().to_string()).unwrap_or_default())
+        .with("media", media_str(v.media_type))
+        .with("free", v.free_bytes)
+        .with("total", v.total_bytes)
+}
+
+#[cfg(not(windows))]
+fn storage_line(v: &VolumeInfo) -> Coded {
+    Coded::new(Code::HwVolume)
+        .with("mount", v.mount.clone())
+        .with("media", media_str(v.media_type))
+        .with("free", v.free_bytes)
+        .with("total", v.total_bytes)
+}
+
 impl HardwareSummary {
     pub fn describe(p: &HardwareProfile) -> HardwareSummary {
         let mut tips = Vec::new();
@@ -161,16 +181,7 @@ impl HardwareSummary {
         let storage = if fixed.is_empty() {
             vec![Coded::new(Code::HwStorageUnknown)]
         } else {
-            fixed
-                .iter()
-                .map(|v| {
-                    Coded::new(Code::HwDrive)
-                        .with("mount", v.mount.chars().next().map(|c| c.to_ascii_uppercase().to_string()).unwrap_or_default())
-                        .with("media", media_str(v.media_type))
-                        .with("free", v.free_bytes)
-                        .with("total", v.total_bytes)
-                })
-                .collect()
+            fixed.iter().map(|v| storage_line(v)).collect()
         };
         if let Some(best_disk) = fixed.iter().max_by_key(|v| v.free_bytes) {
             if best_disk.free_bytes < 50 * (1u64 << 30) {
@@ -210,6 +221,8 @@ mod tests {
                 vram_free_mib: None,
                 driver_version: None,
                 compute_capability: Some("8.9".into()),
+                pci_bus_id: None,
+                uuid: None,
                 source: GpuSource::NvidiaSmi,
             }],
             cuda_driver_version: Some("13.0".into()),
@@ -278,6 +291,8 @@ mod tests {
             vram_free_mib: None,
             driver_version: None,
             compute_capability: None,
+            pci_bus_id: None,
+            uuid: None,
             source: GpuSource::Registry,
         };
         p.gpus.insert(0, screen.clone());
@@ -306,5 +321,19 @@ mod tests {
         let mut q = profile(Some(8192), 32, GpuVendor::Amd, MediaType::Ssd);
         q.cuda_driver_version = None;
         assert!(codes(&HardwareSummary::describe(&q).tips).contains(&Code::HwTipNotNvidia));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_unix_volume_is_named_by_its_mount_point() {
+        let mut p = profile(Some(8192), 32, GpuVendor::Nvidia, MediaType::Nvme);
+        p.volumes[0].mount = "/".into();
+        p.volumes[0].free_bytes = 100 << 30;
+        p.volumes[0].total_bytes = 200 << 30;
+        let s = HardwareSummary::describe(&p);
+        assert_eq!(s.storage[0].code, Code::HwVolume, "no 'Drive /' on Linux");
+        assert_eq!(s.storage[0].params["mount"], "/");
+        // the Windows-only wording stays reachable in the catalog, but is not what a Linux profile uses
+        assert_ne!(s.storage[0].code, Code::HwDrive);
     }
 }

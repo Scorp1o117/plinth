@@ -22,7 +22,7 @@ pub struct RemoteArgs {
     #[arg(long, env = "PLINTH_ACCESS_KEY", hide_env_values = true)]
     pub access_key: Option<String>,
     /// Settings file that holds `remote.access_key` and the other remote options (default:
-    /// %APPDATA%\Plinth\settings.json, the file the desktop app uses). Also PLINTH_SETTINGS.
+    /// the settings.json the desktop app uses). Also PLINTH_SETTINGS.
     #[arg(long, env = "PLINTH_SETTINGS")]
     pub settings: Option<PathBuf>,
     /// Create an access key (32 random bytes, base64url) when the settings file has none, and store

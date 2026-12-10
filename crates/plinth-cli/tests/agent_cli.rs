@@ -1159,3 +1159,21 @@ fn engine_scan_add_remove_and_list_use_the_apps_own_setting() {
     assert_eq!(canonical(v["engine_scan"][0].as_str().unwrap()), canonical(s(&b)), "{v}");
     assert!(a.is_dir() && b.is_dir(), "no folder was touched");
 }
+
+/// The page an agent is told to read has to place the command on both platforms. It did not before issue #87: the title
+/// and every instruction were `plinth.exe`, and a Linux reader had no install path or data folder at all.
+#[test]
+fn the_agent_doc_places_the_command_on_linux_too() {
+    let doc = include_str!("../../../docs/cli-for-agents.md");
+    assert!(!doc.starts_with("# plinth.exe"), "the page is not titled after the Windows file name alone");
+    let linux = doc.split("**Linux.**").nth(1).expect("the page has a Linux section");
+    let linux = linux.split("The desktop app shows the same path").next().expect("the Linux section ends before the shared paragraph");
+    assert!(linux.contains("/usr/bin/plinth"), "the .deb install path is named");
+    assert!(linux.contains("squashfs-root/usr/lib/Plinth/plinth"), "the AppImage copy is named where the package puts it");
+    assert!(!linux.contains("plinth.exe"), "the Linux section hands a Linux reader no Windows file name: {linux}");
+    assert!(doc.contains("$XDG_CONFIG_HOME/Plinth"), "the Linux data folder is named");
+    assert!(doc.contains("~/.config/Plinth"), "the fallback data folder is named");
+    assert!(doc.contains("libnvidia-ml.so"), "the Linux NVML library is named next to nvml.dll");
+    // and the Windows instructions stay where they belong
+    assert!(doc.contains(r"%LOCALAPPDATA%\Plinth\plinth.exe"), "the Windows install folder is still documented");
+}

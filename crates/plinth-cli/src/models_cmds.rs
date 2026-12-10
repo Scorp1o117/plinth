@@ -181,7 +181,7 @@ pub enum ModelsCommand {
         command: ProfileCommand,
     },
     /// Will the model fit now? Uses the same check as auto-load; nothing is started. Exit 0 fits, 2 does not.
-    #[command(after_long_help = "Example:\n  plinth models fit Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf --library D:\\Plinth --json")]
+    #[command(after_long_help = "Example:\n  plinth models fit Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf --library . --json")]
     Fit {
         #[command(flatten)]
         lib: LibraryArgs,
@@ -193,7 +193,7 @@ pub enum ModelsCommand {
         context: Option<u32>,
     },
     /// Is this GGUF shard 1 the old MTP shard, and does a small patch upgrade it? Read-only.
-    #[command(after_long_help = "Example:\n  plinth models mtp-check --library D:\\Plinth\n  plinth models mtp-check Qwen4-35B-A3B-UD-Q4_K_XL/main/model-00001-of-00005.gguf --hash --json")]
+    #[command(after_long_help = "Example:\n  plinth models mtp-check --library .\n  plinth models mtp-check Qwen4-35B-A3B-UD-Q4_K_XL/main/model-00001-of-00005.gguf --hash --json")]
     MtpCheck {
         #[command(flatten)]
         lib: LibraryArgs,
@@ -204,7 +204,7 @@ pub enum ModelsCommand {
         hash: bool,
     },
     /// Upgrade an old shard 1 with the pinned BPDELTA1 patch: download it, verify it, patch, verify the result.
-    #[command(after_long_help = "Example:\n  plinth models mtp-upgrade Qwen4-35B-A3B-UD-Q4_K_XL/main/model-00001-of-00005.gguf --library D:\\Plinth\n  plinth models mtp-upgrade ... --in-place --yes")]
+    #[command(after_long_help = "Example:\n  plinth models mtp-upgrade Qwen4-35B-A3B-UD-Q4_K_XL/main/model-00001-of-00005.gguf --library .\n  plinth models mtp-upgrade ... --in-place --yes")]
     MtpUpgrade {
         #[command(flatten)]
         lib: LibraryArgs,

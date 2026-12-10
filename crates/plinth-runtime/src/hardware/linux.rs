@@ -2,7 +2,9 @@
 //!
 //! `nvidia-smi` remains the NVIDIA authority. For everything else (and for an NVIDIA card when
 //! `nvidia-smi` is missing) the profile reads `/sys/class/drm/card*`: the PCI vendor id names the
-//! vendor, `device` the chip, and `mem_info_vram_total` (amdgpu) repeats the memory size.
+//! vendor, `device` the chip, and `mem_info_vram_total` (amdgpu) repeats the memory size. The device's
+//! `uevent` names the PCI slot, which is what tells the probe that this card and an `nvidia-smi` entry
+//! describe the same card ([`crate::hardware::dedupe_gpus`]).
 //!
 //! Names: sysfs carries no marketing name, so an AMD card is named from its PCI device id table
 //! for the parts Plinth's engine packages cover; a part outside the table keeps a plain
@@ -18,7 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{GpuInfo, GpuSource, GpuVendor};
+use super::{normalize_pci_bus_id, GpuInfo, GpuSource, GpuVendor};
 
 /// A DRM card read from sysfs, before any tool fills in the free memory.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +28,8 @@ pub struct SysfsGpu {
     pub index: usize,
     pub vendor: GpuVendor,
     pub device_id: u16,
+    /// The PCI bus id the DRM card sits on (`0000:01:00.0`), when the device folder names it.
+    pub pci_bus_id: Option<String>,
     pub name: String,
     pub integrated: bool,
     pub vram_total_mib: Option<u64>,
@@ -69,7 +73,21 @@ fn read_card(index: usize, dir: &Path) -> Option<SysfsGpu> {
     // amdgpu exposes the VRAM size; i915 only exposes it per-client, so Intel stays unknown rather than 0.
     let vram_total_mib = std::fs::read_to_string(device.join("mem_info_vram_total")).ok().and_then(|s| s.trim().parse::<u64>().ok()).map(|b| b / (1024 * 1024));
     let (name, integrated) = marketing_name(vendor, device_id);
-    Some(SysfsGpu { index, vendor, device_id, name, integrated, vram_total_mib })
+    Some(SysfsGpu { index, vendor, device_id, pci_bus_id: pci_bus_id(&device), name, integrated, vram_total_mib })
+}
+
+/// The PCI slot of a DRM card. sysfs exposes it in the device's `uevent` (`PCI_SLOT_NAME=0000:01:00.0`); the
+/// `device` folder is also a symlink whose target ends in the same id, which is the fallback for a tree that has
+/// no `uevent` file. Anything else is not an identity: a card without one is listed and never merged by name.
+fn pci_bus_id(device: &Path) -> Option<String> {
+    let from_uevent = std::fs::read_to_string(device.join("uevent"))
+        .ok()
+        .and_then(|text| text.lines().find_map(|l| l.strip_prefix("PCI_SLOT_NAME=").map(str::to_string)))
+        .and_then(|id| normalize_pci_bus_id(&id));
+    from_uevent.or_else(|| {
+        let target = std::fs::read_link(device).ok()?;
+        target.file_name().and_then(|n| n.to_str()).and_then(normalize_pci_bus_id)
+    })
 }
 
 /// `0x744c` (with or without the `0x`) as a number; anything else is not a PCI id.
@@ -162,6 +180,8 @@ pub fn sysfs_gpus(root: &Path, rocm_free: &[(usize, Option<u64>)]) -> Vec<GpuInf
                 vram_free_mib: free,
                 driver_version: None,
                 compute_capability: None,
+                pci_bus_id: g.pci_bus_id,
+                uuid: None,
                 source: GpuSource::Sysfs,
             }
         })
@@ -189,6 +209,7 @@ mod tests {
     fn sysfs_cards_are_named_by_vendor_and_device() {
         let t = tempfile::tempdir().unwrap();
         card(t.path(), 0, "0x1002\n", "0x744c\n", Some(20_480 << 20)); // Navi 31
+        std::fs::write(t.path().join("class/drm/card0/device/uevent"), "DRIVER=amdgpu\nPCI_CLASS=30000\nPCI_SLOT_NAME=0000:03:00.0\n").unwrap();
         card(t.path(), 1, "0x8086\n", "0x7d55\n", None); // Intel device outside Arc table: integrated, plain name
         card(t.path(), 2, "0x10de\n", "0x2c02\n", None);
         card(t.path(), 3, "0x1234\n", "0x0001\n", None); // unknown vendor: not listed
@@ -198,8 +219,10 @@ mod tests {
         assert_eq!(gpus[0].vendor, GpuVendor::Amd);
         assert_eq!(gpus[0].name, "AMD Radeon RX 7900 XTX");
         assert_eq!(gpus[0].vram_total_mib, Some(20_480));
+        assert_eq!(gpus[0].pci_bus_id.as_deref(), Some("0000:03:00.0"), "the slot comes from sysfs' uevent");
         assert!(!gpus[0].integrated);
         assert_eq!(gpus[1].vendor, GpuVendor::Intel);
+        assert!(gpus[1].pci_bus_id.is_none(), "a card whose tree has no uevent or device link keeps no identity");
         assert!(gpus[1].name.starts_with("Intel Graphics (PCI"), "{}", gpus[1].name);
         assert!(gpus[1].integrated);
         assert_eq!(gpus[2].vendor, GpuVendor::Nvidia);
