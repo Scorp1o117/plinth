@@ -1481,6 +1481,60 @@ fn one_line(s: &str) -> String {
     l.chars().take(200).collect()
 }
 
+/// The failure line of one start-up probe: the probe's own answer, plus — when Windows refused to load the program, so it printed
+/// nothing — which of the build's known runtime files Windows could not find. A note only: the probe's result is unchanged, and
+/// nothing is refused here (the engine's own failure is what the start-up test reports; issue #124).
+fn probe_failure(engine: EngineId, build: &InstalledBuild, code: i32, out: &str, why: String) -> String {
+    #[cfg(not(windows))]
+    {
+        let _ = (engine, build, code, out);
+        why
+    }
+    #[cfg(windows)]
+    {
+        if out.trim().is_empty() {
+            if let Some(note) = loader_note(engine, build, code) {
+                return format!("{why}: {note}");
+            }
+        }
+        why
+    }
+}
+
+/// What Windows' loader said, in words. A program it refused reports only an exit code (`0xC0000135` a missing library,
+/// `0xC0000139` a missing entry point) and no name, so Plinth lists the runtime files the engine is known to load that are
+/// neither beside the executable, in the build's runtime folder, nor on `PATH` (which the start-up test puts the runtime folder
+/// in front of).
+#[cfg(windows)]
+fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<String> {
+    let (what, status) = match code as u32 {
+        0xC000_0135 => ("a library it loads", "0xC0000135"),
+        0xC000_0139 => ("a library it loads, or one of its entry points", "0xC0000139"),
+        _ => return None,
+    };
+    let known: &[&str] = match engine {
+        EngineId::Basalt => &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"],
+        EngineId::Strata | EngineId::Polystrata => &["cudart64_13.dll", "cudart64_12.dll", "cublas64_13.dll", "cublasLt64_13.dll"],
+        EngineId::LlamaCpp => &[],
+    };
+    let mut dirs: Vec<PathBuf> = vec![build.bin_dir.clone()];
+    if let Some(rt) = build.components.get("runtime_dir") {
+        dirs.push(rt.clone());
+    }
+    dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    let missing: Vec<&str> = known.iter().copied().filter(|dll| !dirs.iter().any(|d| d.join(dll).is_file())).collect();
+    let hint = match engine {
+        EngineId::Basalt => " Install the pinned CUDA 13 runtime with `plinth engine install --engine basalt --only basalt-cuda`, or put those DLLs beside basalt.exe.",
+        EngineId::Strata | EngineId::Polystrata => " These are the CUDA libraries of the engine package: install the engine again so its package is whole, or put the DLLs beside the executable.",
+        EngineId::LlamaCpp => " Install the build again, or put the libraries it needs beside the executable.",
+    };
+    Some(if missing.is_empty() {
+        format!("Windows could not start it because {what} is missing (the loader's {status}), and the loader does not say which one.{hint}")
+    } else {
+        format!("Windows could not start it because {what} is missing (the loader's {status}): {} is not beside {} nor on PATH.{hint}", missing.join(", "), build.server_exe.display())
+    })
+}
+
 fn step(sink: &dyn Progress, stage: &str, message: impl Into<String>) {
     sink.event(ProgressEvent { task: format!("update: {stage}"), done_bytes: 0, total_bytes: None, message: Some(message.into()) });
 }
@@ -1672,6 +1726,33 @@ mod tests {
         }
     }
 
+    /// Issue #124: a program Windows refused to load reports only an exit code, so the start-up test says which of the build's
+    /// known runtime files are not where Windows looks, and which pinned part provides them. The probe's own answer stays first.
+    #[cfg(windows)]
+    #[test]
+    fn a_loader_failure_is_named_with_the_runtime_files_that_are_missing() {
+        let t = tempfile::tempdir().unwrap();
+        let mut b = installed(EngineId::Basalt, "v0.7.1");
+        b.root = t.path().to_path_buf();
+        b.bin_dir = t.path().to_path_buf();
+        b.server_exe = t.path().join("basalt.exe");
+        let code = 0xC000_0135u32 as i32;
+        let note = loader_note(EngineId::Basalt, &b, code).expect("a loader failure");
+        assert!(note.contains("0xC0000135") && note.contains("basalt-cuda"), "{note}");
+        // an ordinary exit code is not a loader failure
+        assert!(loader_note(EngineId::Basalt, &b, 1).is_none());
+        // the probe's own words come first, and a probe that printed something keeps them as they are
+        let why = probe_failure(EngineId::Basalt, &b, code, "", "basalt did not list its flags (exit -1073741515)".into());
+        assert!(why.starts_with("basalt did not list its flags") && why.contains("0xC0000135"), "{why}");
+        assert_eq!(probe_failure(EngineId::Basalt, &b, code, "some output", "it said some output".into()), "it said some output");
+        // a runtime folder beside the build is where Windows looks, so nothing is called missing when the DLLs are there
+        for dll in ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"] {
+            std::fs::write(t.path().join(dll), b"dll").unwrap();
+        }
+        let note = loader_note(EngineId::Basalt, &b, code).expect("a loader failure");
+        assert!(note.contains("does not say which one") && !note.contains("not beside"), "{note}");
+    }
+
     #[test]
     fn the_strata_engine_is_the_q4_lite_cuda13_package_of_the_feed_with_the_checksums_of_the_api() {
         let (_t, u) = strata_updater();
@@ -1846,7 +1927,7 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
         let (ok, detail) = match r {
             Ok((code, out)) => match expect(code, &out) {
                 Ok(()) => (true, one_line(&out)),
-                Err(why) => (false, why),
+                Err(why) => (false, probe_failure(b.build.engine, b, code, &out, why)),
             },
             Err(e) => (false, e),
         };

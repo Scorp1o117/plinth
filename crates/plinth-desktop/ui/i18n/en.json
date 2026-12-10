@@ -1767,6 +1767,7 @@
   "studio.no_found_builds": "No build was found in these folders yet",
   "studio.in_your_library": "In your library",
   "studio.use_this_build": "Use this build",
+  "studio.found_not_usable": "Found, not yet usable",
   "studio.found_testing": "Testing…",
   "studio.found_added": "Added, and it passed its start-up test",
   "studio.found_failed": "That build did not pass its start-up test; the current build stays",

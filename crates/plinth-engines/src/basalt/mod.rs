@@ -530,6 +530,68 @@ fn converter_ok(dir: &Path) -> bool {
     CONVERTER_FILES.iter().all(|f| dir.join(f).is_file())
 }
 
+/// Where the serve tree sits, relative to the build, when the executable is at `exe_rel`: it is beside the executable's parent
+/// folder — `<build>/serve` for an official release (`bin/basalt.exe`) and `<build>/src/serve` for the pinned build
+/// (`src/bin/basalt.exe`) — never inside `bin/`. Both layouts keep it there and the engine reads its profiles and tools from that
+/// place, so a build whose tree is linked into `bin/` cannot serve.
+fn serve_tree_rel(exe_rel: &Path) -> PathBuf {
+    exe_rel.parent().and_then(Path::parent).unwrap_or(Path::new("")).join("serve")
+}
+
+/// The executable and the serve tree it reads, as the links an import makes: the tree and the `tools` and `data` beside it keep
+/// their own relative path in the build (see [`serve_tree_rel`]), exactly as the release zip and the pinned tree lay them out.
+fn exe_and_serve_items(r: &Path, exe_rel: &Path) -> Vec<LinkItem> {
+    let serve = serve_tree_rel(exe_rel);
+    vec![
+        LinkItem { from: r.join(exe_rel), to: exe_rel.to_path_buf() },
+        LinkItem { from: r.join(&serve), to: serve.clone() },
+        LinkItem { from: r.join(serve.with_file_name("tools")), to: serve.with_file_name("tools") },
+        LinkItem { from: r.join(serve.with_file_name("data")), to: serve.with_file_name("data") },
+    ]
+}
+
+/// The serve-tree folders that are not beside a build's executable: `serve`, `tools` and `data` are the Python tree and the
+/// profiles the engine reads, so a folder without them is not a whole build (the identity check already refuses a folder that
+/// never had them; this names the case in one sentence instead of an IO error).
+fn missing_serve_tree(root: &Path, exe_rel: &Path) -> Vec<String> {
+    let serve = serve_tree_rel(exe_rel);
+    ["serve", "tools", "data"].into_iter().filter(|d| !root.join(serve.with_file_name(d)).is_dir()).map(str::to_string).collect()
+}
+
+/// What a Basalt build's folder does not have, as plan warnings and never as a refusal (issue #124). Python and the converter are
+/// inputs of a *conversion* only, and the CUDA runtime is only needed when the engine's loader does not find the DLLs elsewhere;
+/// an official release zip carries none of the three. The pinned parts install with one command, and a start that cannot load
+/// reports the engine's own loader message.
+fn missing_part_warnings(build: &InstalledBuild) -> Vec<String> {
+    let mut out = Vec::new();
+    let has = |k: &str| build.components.contains_key(k);
+    if !has("runtime_dir") {
+        out.push(format!(
+            "Basalt {} records no CUDA 13 runtime folder, and its release zip carries no runtime DLLs: if Windows cannot start it (an error naming cudart64_13.dll, cublas64_13.dll, cublasLt64_13.dll or nvblas64_13.dll), install the pinned runtime with `plinth engine install --engine basalt --only basalt-cuda`, or put those DLLs beside basalt.exe.",
+            build.build.version
+        ));
+    }
+    let (py, conv) = (has("python"), has("converter_dir"));
+    if !py || !conv {
+        let lacking = match (py, conv) {
+            (false, false) => "a Python interpreter and a converter folder",
+            (false, true) => "a Python interpreter",
+            _ => "a converter folder",
+        };
+        let parts = match (py, conv) {
+            (false, false) => "`plinth engine install --engine basalt --only strata-control` (the Python) and `--only basalt-converter-071` (the converter)",
+            (false, true) => "`plinth engine install --engine basalt --only strata-control` (the Python)",
+            _ => "`plinth engine install --engine basalt --only basalt-converter-071` (the converter)",
+        };
+        out.push(format!(
+            "Basalt {} records no {lacking}, so Plinth cannot convert a GGUF file into a .basalt pack with this build; a native .basalt pack runs as it is. Install the pinned part{} with {parts}, then import this folder again (or give it with --python / --converter).",
+            build.build.version,
+            if py == conv { "s" } else { "" }
+        ));
+    }
+    out
+}
+
 /// `p` below the library root, else `p` itself: a shared component recorded relative so a moved library still works
 /// (the same rule `write_referenced` uses for `lib:` entries).
 fn components_rel(root: &Path, p: &Path) -> String {
@@ -640,8 +702,16 @@ impl BasaltAdapter {
         let (adapter, rq, mtp_plan, _) = pack_decisions(&build.build.version, model)?;
         let requant_on = !rq.is_empty();
         let mtp_on = mtp_plan.is_some();
-        let conv = build.components.get("converter_dir").ok_or_else(|| Error::Unsupported("The Basalt build records no converter folder.".into()))?;
-        let python = build.components.get("python").ok_or_else(|| Error::Unsupported("The Basalt build records no Python interpreter.".into()))?;
+        let conv = build.components.get("converter_dir").ok_or_else(|| {
+            Error::Unsupported(
+                "The Basalt build records no converter folder, so Plinth cannot convert a GGUF into the .basalt pack it runs (a native .basalt pack needs no converter). Install the pinned converter with `plinth engine install --engine basalt --only basalt-converter-071`, then import the build folder again with --converter.".into(),
+            )
+        })?;
+        let python = build.components.get("python").ok_or_else(|| {
+            Error::Unsupported(
+                "The Basalt build records no Python interpreter, so Plinth cannot run the converter that makes a .basalt pack from a GGUF (a native .basalt pack needs no Python). Install the pinned Python with `plinth engine install --engine basalt --only strata-control`, then import the build folder again with --python.".into(),
+            )
+        })?;
         let conv_s = conv.to_string_lossy().into_owned();
         let convert_py = conv.join("convert.py").to_string_lossy().into_owned();
         let shard1 = model.shards[0].to_string_lossy().into_owned();
@@ -892,7 +962,11 @@ impl BasaltAdapter {
     /// [`pack_inputs_with`] with the shard identities given. A model-less lookup asks once per accepted variant of the verified file
     /// set ([`qwen4::gguf_source_variants`]: shard 1 has two digests); everything else in the identity is the same.
     fn pack_inputs_from(&self, build: &InstalledBuild, code: &CodeDigests, mut sources: Vec<SourceInput>, model: Option<&ModelFiles>, projector: Option<&Path>) -> Result<Inputs> {
-        let conv = build.components.get("converter_dir").ok_or_else(|| Error::Unsupported("The Basalt build records no converter folder.".into()))?;
+        let conv = build.components.get("converter_dir").ok_or_else(|| {
+            Error::Unsupported(
+                "The Basalt build records no converter folder, so Plinth cannot convert a GGUF into the .basalt pack it runs (a native .basalt pack needs no converter). Install the pinned converter with `plinth engine install --engine basalt --only basalt-converter-071`, then import the build folder again with --converter.".into(),
+            )
+        })?;
         // the converter of v0.6.2 makes the pack that v0.7.0 refuses; a v0.7.0 build with it gets no conversion
         if !has_parallel_key(&build.build.version) && sha256_file(&conv.join("convert.py")).is_ok_and(|(s, _)| s == V062_CONVERT_PY_SHA256) {
             return Err(Error::Unsupported(format!(
@@ -1252,6 +1326,104 @@ struct Scanned {
     size: u64,
 }
 
+impl BasaltAdapter {
+    /// [`EngineAdapter::import`] with the release exe pins given: the pin table alone decides which official release a folder is
+    /// (size and SHA-256 of `bin/basalt.exe`), so a fixture can be imported with a test pin instead of a 272 MB stand-in. Nothing
+    /// else about the import decision differs, and a release build ships only the real pins.
+    fn import_with_pins(&self, found: &FoundBuild, pins: &[(&str, u64, &str)], sink: &dyn Progress) -> Result<InstalledBuild> {
+        // Which route recognised this folder? The pinned receipt route keeps its exact check and layout; an official
+        // release folder is recognised by its pinned exe hash (and, on the real scan, its `--version` answer).
+        let is_pinned = detect_build(&found.root).is_some();
+        let release = if is_pinned { None } else { detect_release_with(&found.root, &found.server_exe, pins) };
+        if !is_pinned && release.is_none() {
+            return Err(Error::Unsupported(format!(
+                "{} is neither the pinned Basalt {VERSION} build (BUILD-RECEIPT.json / executable hash) nor an official Basalt release (bin/basalt.exe SHA-256). Recognised releases: {}.",
+                found.root.display(),
+                pins.iter().map(|(v, _, _)| *v).collect::<Vec<_>>().join(", ")
+            )));
+        }
+        // Python, the converter and the CUDA runtime are not required here (issue #124). The converter and Python are inputs of
+        // a *conversion* (a GGUF into a `.basalt` pack), and an official release zip carries neither; the CUDA runtime is only
+        // needed when the engine's own loader does not find the DLLs elsewhere. A build that lacks them still imports: what it
+        // records is what was found, the plan warns about the rest, and a start that cannot load says so in the engine's own
+        // words. Only the identity above (the receipt, or the pinned release exe hash) decides whether this folder is a build.
+        let comp = |k: &str| found.components.get(k).cloned();
+        // The converter and runtime may be Plinth's own pinned components: record those by library-relative path so a
+        // moved library still finds them, exactly as a downloaded build records them.
+        let lib_converter = comp("converter_dir").and_then(|p| crate::install::basalt_converter_for(&self.library, &found.version).filter(|c| *c == p));
+        let lib_runtime = comp("runtime_dir").and_then(|p| crate::install::basalt_runtime_dir(&self.library).filter(|r| *r == p));
+        let r = &found.root;
+        // The executable and its serve tree are the layout the identity check recognised; a build that lacks one of the folders is
+        // refused here, in one sentence (a start could not run it), and a file a release merely ships beside them (the probe
+        // helper, the licence files) is linked only when it is there (issue #124: a missing optional file is not a reason to
+        // refuse a folder).
+        let (exe_rel, parts, version) = if is_pinned {
+            (
+                PathBuf::from("src/bin/basalt.exe"),
+                [("src/bin/basalt-probe.exe", r.join("src").join("bin").join("basalt-probe.exe")), ("src/LICENSE", r.join("src").join("LICENSE")), ("src/THIRD_PARTY_LICENSES", r.join("src").join("THIRD_PARTY_LICENSES"))],
+                VERSION.to_string(),
+            )
+        } else {
+            let found_rel = release.expect("checked above");
+            (
+                PathBuf::from("bin/basalt.exe"),
+                [("bin/basalt-probe.exe", r.join("bin").join("basalt-probe.exe")), ("LICENSE", r.join("LICENSE")), ("THIRD_PARTY_LICENSES", r.join("THIRD_PARTY_LICENSES"))],
+                found_rel.version,
+            )
+        };
+        let missing = missing_serve_tree(r, &exe_rel);
+        if !missing.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{} is not a whole Basalt build: {} beside {}. The serve tree is what the engine reads its profiles and tools from; nothing was imported.",
+                found.root.display(),
+                missing.join(", "),
+                exe_rel.display()
+            )));
+        }
+        let mut items = exe_and_serve_items(r, &exe_rel);
+        for (to, from) in parts {
+            if from.exists() {
+                items.push(LinkItem { from, to: PathBuf::from(to) });
+            }
+        }
+        if is_pinned {
+            items.push(LinkItem { from: r.join("BUILD-RECEIPT.json"), to: "BUILD-RECEIPT.json".into() });
+        }
+        let mut linked: Vec<(String, PathBuf)> = Vec::new();
+        let mut library_components: Vec<(String, PathBuf)> = Vec::new();
+        let root = self.library.root().to_path_buf();
+        if let Some(conv) = comp("converter_dir") {
+            match &lib_converter {
+                Some(_) => library_components.push(("converter_dir".into(), PathBuf::from(components_rel(&root, &conv)))),
+                None => {
+                    items.push(LinkItem { from: conv, to: "converter".into() });
+                    linked.push(("converter_dir".into(), "converter".into()));
+                }
+            }
+        }
+        if let Some(rt) = comp("runtime_dir") {
+            match &lib_runtime {
+                Some(_) => library_components.push(("runtime_dir".into(), PathBuf::from(components_rel(&root, &rt)))),
+                None => {
+                    items.push(LinkItem { from: rt, to: "runtime".into() });
+                    linked.push(("runtime_dir".into(), "runtime".into()));
+                }
+            }
+        }
+        let external_components: Vec<(String, PathBuf)> = comp("python").map(|py| vec![("python".into(), py)]).unwrap_or_default();
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Basalt, version, backend: Backend::Cuda13 },
+            commit: found.commit.clone(),
+            server_exe_rel: exe_rel.clone(),
+            linked_components: linked,
+            external_components,
+            library_components,
+            imported_from: found.root.clone(),
+        };
+        engine_build::import_build(&self.library, &meta, &items, sink)
+    }
+}
+
 impl EngineAdapter for BasaltAdapter {
     fn id(&self) -> EngineId {
         EngineId::Basalt
@@ -1325,90 +1497,8 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {
-        // Which route recognised this folder? The pinned receipt route keeps its exact check and layout; an official
-        // release folder is recognised by its pinned exe hash (and, on the real scan, its `--version` answer).
-        let is_pinned = detect_build(&found.root).is_some();
-        let release = if is_pinned { None } else { detect_release_at(&found.root, &found.server_exe) };
-        if !is_pinned && release.is_none() {
-            return Err(Error::Unsupported(format!(
-                "{} is neither the pinned Basalt {VERSION} build (BUILD-RECEIPT.json / executable hash) nor an official Basalt release (bin/basalt.exe SHA-256). Recognised releases: {}.",
-                found.root.display(),
-                RELEASE_EXE_PINS.iter().map(|(v, _, _)| *v).collect::<Vec<_>>().join(", ")
-            )));
-        }
-        for (k, what) in [("python", "Python interpreter"), ("converter_dir", "converter folder"), ("runtime_dir", "CUDA runtime folder")] {
-            if !found.components.contains_key(k) {
-                let missing = if found.missing.is_empty() { what.to_string() } else { found.missing.join("; ") };
-                return Err(Error::Unsupported(format!(
-                    "The Basalt build {} was found, but not its {what} ({missing}). Give it with --python / --converter, or install the pinned part with `plinth engine install --engine basalt --only <part>`.",
-                    found.root.display()
-                )));
-            }
-        }
-        // The converter and runtime may be Plinth's own pinned components: record those by library-relative path so a
-        // moved library still finds them, exactly as a downloaded build records them.
-        let lib_converter = crate::install::basalt_converter_for(&self.library, &found.version).filter(|p| *p == found.components["converter_dir"]);
-        let lib_runtime = crate::install::basalt_runtime_dir(&self.library).filter(|p| *p == found.components["runtime_dir"]);
-        let r = &found.root;
-        let (items, server_rel, version) = if is_pinned {
-            (
-                vec![
-                    LinkItem { from: r.join("src").join("bin").join("basalt.exe"), to: "src/bin/basalt.exe".into() },
-                    LinkItem { from: r.join("src").join("bin").join("basalt-probe.exe"), to: "src/bin/basalt-probe.exe".into() },
-                    LinkItem { from: r.join("src").join("serve"), to: "src/serve".into() },
-                    LinkItem { from: r.join("src").join("tools"), to: "src/tools".into() },
-                    LinkItem { from: r.join("src").join("data"), to: "src/data".into() },
-                    LinkItem { from: r.join("src").join("LICENSE"), to: "src/LICENSE".into() },
-                    LinkItem { from: r.join("src").join("THIRD_PARTY_LICENSES"), to: "src/THIRD_PARTY_LICENSES".into() },
-                    LinkItem { from: r.join("BUILD-RECEIPT.json"), to: "BUILD-RECEIPT.json".into() },
-                ],
-                PathBuf::from("src/bin/basalt.exe"),
-                VERSION.to_string(),
-            )
-        } else {
-            let found_rel = release.expect("checked above");
-            (
-                vec![
-                    LinkItem { from: r.join("bin").join("basalt.exe"), to: "bin/basalt.exe".into() },
-                    LinkItem { from: r.join("bin").join("basalt-probe.exe"), to: "bin/basalt-probe.exe".into() },
-                    LinkItem { from: r.join("serve"), to: "serve".into() },
-                    LinkItem { from: r.join("tools"), to: "tools".into() },
-                    LinkItem { from: r.join("data"), to: "data".into() },
-                    LinkItem { from: r.join("LICENSE"), to: "LICENSE".into() },
-                    LinkItem { from: r.join("THIRD_PARTY_LICENSES"), to: "THIRD_PARTY_LICENSES".into() },
-                ],
-                PathBuf::from("bin/basalt.exe"),
-                found_rel.version,
-            )
-        };
-        let mut items = items;
-        let mut linked: Vec<(String, PathBuf)> = Vec::new();
-        let mut library_components: Vec<(String, PathBuf)> = Vec::new();
-        let root = self.library.root().to_path_buf();
-        match &lib_converter {
-            Some(_) => library_components.push(("converter_dir".into(), PathBuf::from(components_rel(&root, &found.components["converter_dir"])))),
-            None => {
-                items.push(LinkItem { from: found.components["converter_dir"].clone(), to: "converter".into() });
-                linked.push(("converter_dir".into(), "converter".into()));
-            }
-        }
-        match &lib_runtime {
-            Some(_) => library_components.push(("runtime_dir".into(), PathBuf::from(components_rel(&root, &found.components["runtime_dir"])))),
-            None => {
-                items.push(LinkItem { from: found.components["runtime_dir"].clone(), to: "runtime".into() });
-                linked.push(("runtime_dir".into(), "runtime".into()));
-            }
-        }
-        let meta = BuildMeta {
-            build: BuildRef { engine: EngineId::Basalt, version, backend: Backend::Cuda13 },
-            commit: found.commit.clone(),
-            server_exe_rel: server_rel,
-            linked_components: linked,
-            external_components: vec![("python".into(), found.components["python"].clone())],
-            library_components,
-            imported_from: found.root.clone(),
-        };
-        engine_build::import_build(&self.library, &meta, &items, sink)
+        // The release exe pins are the identity rule; `import_with_pins` takes them so a test folder can use a fixture pin.
+        self.import_with_pins(found, RELEASE_EXE_PINS, sink)
     }
 
     fn installed(&self) -> Vec<InstalledBuild> {
@@ -1444,6 +1534,7 @@ impl EngineAdapter for BasaltAdapter {
             let build = self.pick_build(opts)?;
             let verified = native_pack::is_verified(&self.library, model);
             let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
+            warnings.extend(missing_part_warnings(&build));
             let steps = vec![
                 if verified {
                     format!("Run {} as it is (the published SHA-256 is checked; no conversion, and no GGUF file is read).", native_pack::MODEL_NAME)
@@ -1495,6 +1586,7 @@ impl EngineAdapter for BasaltAdapter {
         let mut steps = vec!["Basalt reads the converted pack; the GGUF files are not needed while it runs.".to_string()];
         let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
         warnings.extend(model_warnings);
+        warnings.extend(missing_part_warnings(&build));
         warnings.extend(qwen4::content_warnings(&self.library, "Basalt", model));
         warnings.extend(other_build);
         // pictures: the tower is a *converter* input (the pack's own `vision/mmproj` section), so the plan says what the pack becomes
@@ -2910,6 +3002,133 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert_eq!(std::fs::metadata(rel.join("bin/basalt.exe")).unwrap().len(), FIXTURE_PIN.1);
         assert!(detect_release_with(&rel, &rel.join("bin/basalt.exe"), &[FIXTURE_PIN]).is_none());
     }
+    /// The `FoundBuild` a scan of a fixture release folder gives: the release route's identity, and the parts the fixture does
+    /// not carry named as missing (which is exactly what the real scan of an extracted release zip reports).
+    fn found_release(dir: &Path) -> FoundBuild {
+        FoundBuild {
+            engine: EngineId::Basalt,
+            version: FIXTURE_PIN.0.to_string(),
+            backend: Backend::Cuda13,
+            root: dir.to_path_buf(),
+            server_exe: dir.join("bin/basalt.exe"),
+            commit: None,
+            origin: "a folder you added".into(),
+            size_bytes: 0,
+            components: BTreeMap::new(),
+            recognition: None,
+            missing: vec![
+                "Python interpreter (--python)".into(),
+                "converter folder (--converter; an official release zip carries none)".into(),
+                "CUDA 13 runtime libraries (cudart64_13.dll, cublas64_13.dll, cublasLt64_13.dll, nvblas64_13.dll beside basalt.exe)".into(),
+            ],
+        }
+    }
+
+    /// Issue #124: an official release zip carries no Python, no converter and no CUDA runtime, and Basalt serves without them.
+    /// Their absence is a warning at the plan and the engine's own answer at start, never a refusal of the folder.
+    #[test]
+    fn an_official_release_without_python_converter_or_runtime_is_imported() {
+        let t = tempfile::tempdir().unwrap();
+        let rel = t.path().join("basalt-v0.7.2-windows-x64");
+        release_layout(&rel, FIXTURE_EXE);
+        let ad = BasaltAdapter::new(Library::new(t.path().join("lib")));
+        let found = found_release(&rel);
+        assert!(!found.components.contains_key("python") && !found.components.contains_key("converter_dir") && !found.components.contains_key("runtime_dir"));
+        let b = ad.import_with_pins(&found, &[FIXTURE_PIN], &crate::adapter::NoProgress).expect("the release layout imports without those parts");
+        assert_eq!(b.build.version, "v0.7.2");
+        assert!(b.server_exe.ends_with("bin/basalt.exe") && b.server_exe.is_file());
+        // what the folder did not have is not recorded, and nothing is invented for it
+        for k in ["python", "converter_dir", "runtime_dir"] {
+            assert!(!b.components.contains_key(k), "{k}: {:?}", b.components);
+        }
+        // the hint to install the pinned parts stays, as warnings the plan shows
+        let w = missing_part_warnings(&b).join("\n");
+        assert!(w.contains("cudart64_13.dll") && w.contains("--only basalt-cuda"), "{w}");
+        assert!(w.contains("converter") && w.contains("--only basalt-converter-071"), "{w}");
+        assert!(w.contains("Python") && w.contains("--only strata-control"), "{w}");
+        // the imported build keeps the release zip's layout: the serve tree is beside `bin/`, at the path the engine reads it
+        // from (and where the release's own identity check looked), not linked into `bin/`
+        for rel in ["serve/__init__.py", "tools/model_file.py", "data/profiles/qwen4exp-40x256.prof"] {
+            assert!(b.root.join(rel).is_file(), "{rel} is not at that path in {}: the serve tree was linked somewhere else", b.root.display());
+        }
+        assert!(!b.root.join("bin").join("serve").exists(), "the serve tree belongs beside bin/, not inside it");
+        assert!(!b.root.join("bin").join("tools").exists() && !b.root.join("bin").join("data").exists(), "tools and data belong beside bin/ too");
+    }
+
+    /// The build's serve tree keeps the source folder's own relative path: `<build>/serve` and `<build>/tools` for an official
+    /// release (`bin/basalt.exe`), `<build>/src/serve` and `<build>/src/tools` for the pinned build (`src/bin/basalt.exe`). A
+    /// build that linked them into `bin/` (or `src/bin/`) imported without error and then could not serve, so the targets are
+    /// asserted here for both routes: the pinned one needs the real 272 MB executable to import, and this is the layout it makes.
+    #[test]
+    fn the_serve_tree_is_linked_beside_the_build_and_never_inside_bin() {
+        let r = Path::new("r");
+        let release = exe_and_serve_items(r, Path::new("bin/basalt.exe"));
+        let to: Vec<&Path> = release.iter().map(|i| i.to.as_path()).collect();
+        assert_eq!(to, [Path::new("bin/basalt.exe"), Path::new("serve"), Path::new("tools"), Path::new("data")]);
+        assert_eq!(release[1].from, Path::new("r/serve"));
+        let pinned = exe_and_serve_items(r, Path::new("src/bin/basalt.exe"));
+        let to: Vec<&Path> = pinned.iter().map(|i| i.to.as_path()).collect();
+        assert_eq!(to, [Path::new("src/bin/basalt.exe"), Path::new("src/serve"), Path::new("src/tools"), Path::new("src/data")]);
+        assert_eq!(pinned[1].from, Path::new("r/src/serve"));
+        // the folders a build is refused for are looked for where it links them
+        assert_eq!(serve_tree_rel(Path::new("bin/basalt.exe")), Path::new("serve"));
+        assert_eq!(serve_tree_rel(Path::new("src/bin/basalt.exe")), Path::new("src/serve"));
+        let t = tempfile::tempdir().unwrap();
+        let pinned_root = t.path().join("basalt");
+        assert_eq!(missing_serve_tree(&pinned_root, Path::new("src/bin/basalt.exe")), ["serve", "tools", "data"]);
+        std::fs::create_dir_all(pinned_root.join("src").join("serve")).unwrap();
+        std::fs::create_dir_all(pinned_root.join("src").join("tools")).unwrap();
+        assert_eq!(missing_serve_tree(&pinned_root, Path::new("src/bin/basalt.exe")), ["data"]);
+    }
+
+    /// The identity is not weakened: a folder whose exe is not a pinned release exe, or that has no exe at all, is refused — and a
+    /// release folder that lost a folder the engine serves from is refused with one sentence, not an IO error.
+    #[test]
+    fn a_release_folder_is_refused_only_for_its_identity_or_a_missing_serve_tree() {
+        let t = tempfile::tempdir().unwrap();
+        let ad = BasaltAdapter::new(Library::new(t.path().join("lib")));
+        let rel = t.path().join("basalt-v0.7.2-windows-x64");
+        release_layout(&rel, b"not the release exe");
+        let e = ad.import_with_pins(&found_release(&rel), &[FIXTURE_PIN], &crate::adapter::NoProgress).unwrap_err().to_string();
+        assert!(e.contains("neither the pinned Basalt") && e.contains("v0.7.2"), "{e}");
+        // the exe is gone: the same refusal (no executable is fatal)
+        std::fs::remove_file(rel.join("bin/basalt.exe")).unwrap();
+        let e = ad.import_with_pins(&found_release(&rel), &[FIXTURE_PIN], &crate::adapter::NoProgress).unwrap_err().to_string();
+        assert!(e.contains("neither the pinned Basalt"), "{e}");
+        // a build that lost a folder it serves from is named in one sentence (the release layout's own identity check already
+        // needs serve/, tools/model_file.py and the profile, so this guards the pinned route, whose receipt names only the exe)
+        std::fs::remove_dir_all(rel.join("tools")).unwrap();
+        assert_eq!(missing_serve_tree(&rel, Path::new("bin/basalt.exe")), ["tools"]);
+        assert!(missing_serve_tree(&t.path().join("empty"), Path::new("bin/basalt.exe")) == ["serve", "tools", "data"]);
+    }
+
+    /// When the scan *did* find a Python, a converter and a runtime next to the release, they are recorded as before (a
+    /// library-relative or absolute path), so the fix above takes nothing away from a complete folder.
+    #[test]
+    fn a_release_folder_with_its_parts_imports_with_them() {
+        let t = tempfile::tempdir().unwrap();
+        let rel = t.path().join("basalt-v0.7.2-windows-x64");
+        release_layout(&rel, FIXTURE_EXE);
+        let (conv, rt) = (t.path().join("converter-holder"), t.path().join("runtime-holder"));
+        std::fs::create_dir_all(&conv).unwrap();
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::write(conv.join("convert.py"), b"x").unwrap();
+        std::fs::write(rt.join("cudart64_13.dll"), b"dll").unwrap();
+        let py = t.path().join("python").join("python.exe");
+        std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+        std::fs::write(&py, b"py").unwrap();
+        let ad = BasaltAdapter::new(Library::new(t.path().join("lib")));
+        let mut found = found_release(&rel);
+        found.components = BTreeMap::from([("python".to_string(), py.clone()), ("converter_dir".to_string(), conv.clone()), ("runtime_dir".to_string(), rt.clone())]);
+        found.missing.clear();
+        let b = ad.import_with_pins(&found, &[FIXTURE_PIN], &crate::adapter::NoProgress).unwrap();
+        assert!(b.components["converter_dir"].join("convert.py").is_file(), "{:?}", b.components);
+        assert!(b.components["converter_dir"].starts_with(&b.root));
+        assert!(b.components["runtime_dir"].join("cudart64_13.dll").is_file(), "{:?}", b.components);
+        assert_eq!(b.components["python"], py, "a Python is used where it is: it cannot be linked");
+        assert!(missing_part_warnings(&b).is_empty(), "{:?}", missing_part_warnings(&b));
+    }
+
     #[test]
     fn the_pack_job_names_the_verify_rule_and_keeps_the_conversion_as_its_body() {
         let t = tempfile::tempdir().unwrap();

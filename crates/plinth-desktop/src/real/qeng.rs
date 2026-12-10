@@ -124,10 +124,14 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     let Ok(a) = make_with_scan(app, root, id, true) else { return json!({ "id": id.as_str(), "name": name, "role": role, "installed": false, "note": Value::Null, "size_mb": 0 }) };
     let sup = a.probe_support(facts);
     let installed = installed_for(a.as_ref(), facts);
-    let found: Vec<Value> = a.discover_existing_readonly().into_iter().filter(|f| !f.root.starts_with(root)).map(|f| {
+    // The builds, and the folders that hold an engine-shaped executable but are not (yet) usable, in one scan: a folder someone
+    // pointed Plinth at is listed with what to fix instead of being silently left out (issue #124).
+    let (builds, rejected) = a.discover_with_rejected();
+    let mut found: Vec<Value> = builds.into_iter().filter(|f| !f.root.starts_with(root)).map(|f| {
         let linked = installed.iter().any(|b| super::engine::same_found_executable(b, &f));
         super::engine::found_json(&f, linked)
     }).collect();
+    found.extend(rejected.into_iter().filter(|r| !r.root.starts_with(root)).map(|r| super::engine::rejected_json(&r)));
     let lib = EngLibrary::new(root);
     let plan = install::plan_install_for(&lib, id, facts).ok();
     let missing: u64 = plan.as_ref().map(|p| p.download_bytes()).unwrap_or(0);

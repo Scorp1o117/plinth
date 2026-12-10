@@ -222,6 +222,25 @@ pub struct FoundBuild {
     pub missing: Vec<String>,
 }
 
+/// A folder the scan found something engine-shaped in but does not accept as a build, with the reason in one sentence.
+///
+/// Listed as "found, not yet usable" so that a folder someone pointed Plinth at is never silently ignored (issue #124: an
+/// already-installed Strata folder that was simply missing from the list). Nothing here is a build: it has no version, nothing
+/// is imported from it and nothing is run. The folder may be a package of another component, an interrupted download, a
+/// different engine's program folder, or a Strata folder that holds the control server but no engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RejectedBuild {
+    pub engine: EngineId,
+    /// The folder the scan looked at: the one holding the executable, or the one holding the control server that names no engine.
+    pub root: PathBuf,
+    /// The executable that made the scan look there, when there is one.
+    pub exe: Option<PathBuf>,
+    /// Where it was found, in words ("a folder you added").
+    pub origin: String,
+    /// Why it is not usable, in one sentence a person can check (a missing file, a manifest that does not match its files).
+    pub reason: String,
+}
+
 /// A build Plinth can install: engine version plus the variant picked for the hardware.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BuildRef {
