@@ -41,7 +41,7 @@ commands that stay up (run, serve, gateway, quickstart, metrics live) print one 
 No command reads standard input. Commands that write a lot (download, engine install, engine update, engine prepare) \
 have --dry-run and keep the disk guards (PLINTH_MAX_NEW_BYTES, free space, no automatic conversion).\n\
 \n\
-Example:\n  plinth hw --json\n  plinth hub probe Qwen/Qwen3-0.6B-GGUF --json\n  plinth run D:\\Plinth\\models\\x\\y.gguf --library D:\\Plinth --json"
+Example:\n  plinth hw --json\n  plinth hub probe Qwen/Qwen3-0.6B-GGUF --json\n  plinth run models/x/y.gguf --library . --json"
 )]
 struct Cli {
     /// Print the result as one JSON object on stdout (`"schema": 1`), and errors as a JSON object on stderr. Also PLINTH_JSON=1.
@@ -54,7 +54,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// SHA-256 of files (streaming).
-    #[command(after_long_help = "Example:\n  plinth hash D:\\models\\a.gguf --json")]
+    #[command(after_long_help = "Example:\n  plinth hash models/a.gguf --json")]
     Hash { files: Vec<PathBuf> },
     /// Content-addressed store operations.
     Cas(CasArgs),
@@ -75,14 +75,14 @@ enum Command {
         command: engines::EngineCommand,
     },
     /// Run a model on an engine and serve it on the local gateway.
-    #[command(after_long_help = "Example:\n  plinth run D:\\Plinth\\models\\Qwen\\Qwen3-0.6B-GGUF\\main\\Qwen3-0.6B-Q8_0.gguf --library D:\\Plinth --json\n\
+    #[command(after_long_help = "Example:\n  plinth run models/Qwen3-0.6B-Q8_0.gguf --library . --json\n\
 Prints one {\"event\":\"ready\",...} line when the model answers, then runs until Ctrl+C or `plinth stop`.\n\
 Use --dry-run (alias --print-only) to see the command line without starting anything.")]
     Run(engines::RunArgs),
     /// Serve the local API gateway in front of an engine that is already running.
     Gateway(engines::GatewayArgs),
     /// Serve the gateway and the management API with no model loaded; a request for a model set to auto-load starts it.
-    #[command(after_long_help = "Example:\n  plinth serve --library D:\\Plinth --json\n\
+    #[command(after_long_help = "Example:\n  plinth serve --library . --json\n\
 Prints one {\"event\":\"ready\",...} line when the gateway answers, then runs until Ctrl+C or `plinth stop`.")]
     Serve(models_cmds::ServeArgs),
     /// The gateway that is running now: address, model, engine, pid, uptime (asks its management API on this PC).
@@ -115,7 +115,7 @@ Prints one {\"event\":\"ready\",...} line when the gateway answers, then runs un
     #[command(after_long_help = "Example:\n  plinth hw --json")]
     Hw,
     /// Download one file from Hugging Face into a library, resumable, verified.
-    #[command(after_long_help = "Example:\n  plinth download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --library D:\\Plinth --dry-run --json\n\
+    #[command(after_long_help = "Example:\n  plinth download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --library . --dry-run --json\n\
 --dry-run asks the endpoints for the size and SHA-256, checks free space and PLINTH_MAX_NEW_BYTES, and writes nothing.")]
     Download(runtime_cmds::DownloadArgs),
     /// Library operations.
@@ -124,7 +124,7 @@ Prints one {\"event\":\"ready\",...} line when the gateway answers, then runs un
         command: runtime_cmds::LibraryCommand,
     },
     /// Probe a GGUF repository, download its recommended file, run it on llama.cpp, chat once and stop.
-    #[command(after_long_help = "Example:\n  plinth quickstart Qwen/Qwen3-0.6B-GGUF --library D:\\Plinth --dry-run --json")]
+    #[command(after_long_help = "Example:\n  plinth quickstart Qwen/Qwen3-0.6B-GGUF --library . --dry-run --json")]
     Quickstart(hub::QuickstartArgs),
     /// Judge Hugging Face models without downloading them.
     Hub {

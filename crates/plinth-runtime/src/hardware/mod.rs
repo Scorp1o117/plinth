@@ -2,15 +2,19 @@
 //!
 //! Sources, in order of trust:
 //!
-//! * GPUs: `nvidia-smi --query-gpu` (name, VRAM total/free, driver, compute capability). Other
-//!   adapters (and NVIDIA ones when `nvidia-smi` is missing) come from the display class registry
-//!   key (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}`): name, driver and the
+//! * GPUs: `nvidia-smi --query-gpu` (name, VRAM total/free, driver, compute capability, UUID and PCI
+//!   bus id). Other adapters (and NVIDIA ones when `nvidia-smi` is missing) come from the display class
+//!   registry key (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}`): name, driver and the
 //!   64-bit `HardwareInformation.qwMemorySize`, plus the PnP device id that tells a card on the bus
 //!   from a display that only exists in software. Such a virtual display adapter is marked
 //!   (`GpuInfo::virtual_display`) rather than dropped, and [`select_primary_gpu`] never lets it stand
 //!   in for the card the memory estimate, the engine choice and the hardware card mean (issue #60).
 //!   WMI `AdapterRAM` caps at 4 GiB and WMI costs about a second on a cold start, DXGI needs COM; see
 //!   the crate README for this deviation.
+//! * GPUs on Linux: `nvidia-smi` as above, and `/sys/class/drm/card*` for every card the drivers expose
+//!   (PCI vendor/device ids, VRAM size where the driver reports it, the PCI bus id from `uevent`).
+//!   The two sources describe the same NVIDIA card, so [`dedupe_gpus`] keeps one entry per PCI bus id
+//!   (or UUID) and merges the facts each source has.
 //! * CUDA driver version: the header of plain `nvidia-smi` ("CUDA Version: 13.1", or "CUDA UMD
 //!   Version: 13.5" on newer drivers).
 //! * RAM and per-volume space: native Win32 calls (`GlobalMemoryStatusEx`, `GetDiskFreeSpaceEx`) on Windows;
@@ -22,8 +26,8 @@
 //!   directly (bus type NVMe, seek-penalty flag). Windows only for P0: on Unix the media type stays
 //!   `Unknown` (P1).
 //!
-//! On Unix the display-adapter registry list does not exist: NVIDIA cards come from `nvidia-smi`,
-//! everything else is `Unknown` for P0 (P1 adds the platform GPU probe).
+//! On Unix the display-adapter registry list does not exist: NVIDIA cards come from `nvidia-smi` and
+//! `/sys/class/drm`, and the two are merged into one entry per card.
 //!
 //! The slow sources (PowerShell and two `nvidia-smi` calls) run in parallel threads and each is
 //! killed after a deadline, so the whole probe stays under about two seconds.
@@ -114,12 +118,21 @@ pub struct GpuInfo {
     pub driver_version: Option<String>,
     /// CUDA compute capability, e.g. `12.0`. NVIDIA only, needs `nvidia-smi`.
     pub compute_capability: Option<String>,
+    /// The PCI bus id of the adapter, in the normalised form `0000:01:00.0`, when a source reports one.
+    /// `nvidia-smi` and sysfs (Linux) both do, which is how [`dedupe_gpus`] knows that two entries are
+    /// one card. A profile written before this field existed reads as `None`.
+    #[serde(default)]
+    pub pci_bus_id: Option<String>,
+    /// The card's own UUID, e.g. `GPU-cc020599-45f5-c57b-99e8-eedb57909d24`. `nvidia-smi` reports it; the
+    /// registry and sysfs do not. It is the identity used when no source gives a PCI bus id.
+    #[serde(default)]
+    pub uuid: Option<String>,
     pub source: GpuSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VolumeInfo {
-    /// Mount point, e.g. `D:\`.
+    /// Mount point: `D:\` on Windows, `/` on Unix.
     pub mount: String,
     pub label: Option<String>,
     pub filesystem: Option<String>,
@@ -193,7 +206,8 @@ impl HardwareProfile {
         let (native, raw) = raw;
         let NativeSystem { cpu, memory, os, adapters, mut volumes } = native;
 
-        // GPUs: nvidia-smi first, registry adapters for the rest.
+        // GPUs: nvidia-smi first, sysfs/registry adapters for the rest. An adapter another source already described is
+        // merged into that entry, so a card two sources can see (nvidia-smi + sysfs on Linux) is listed once.
         let mut gpus: Vec<GpuInfo> = Vec::new();
         match &raw.smi {
             Ok((csv, with_cc)) => match parse::parse_nvidia_smi_csv(csv, *with_cc) {
@@ -208,19 +222,26 @@ impl HardwareProfile {
         }
         let have_smi = !gpus.is_empty();
         let mut added = 0;
+        let mut merged = 0;
         for g in adapters {
-            // NVIDIA adapters are described better by nvidia-smi (free VRAM, compute capability).
-            if have_smi && g.vendor == GpuVendor::Nvidia {
+            let key = identity_key(&g);
+            if let Some(key) = key {
+                if let Some(at) = gpus.iter().position(|seen| identity_key(seen).as_deref() == Some(key.as_str())) {
+                    merge_adapter(&mut gpus[at], &g);
+                    merged += 1;
+                    continue;
+                }
+            } else if have_smi && g.vendor == GpuVendor::Nvidia {
+                // The same card without an identity to prove it: nvidia-smi already describes it better (free VRAM,
+                // compute capability), which is the rule this probe had before identities were read.
+                merged += 1;
                 continue;
             }
             gpus.push(g);
             added += 1;
         }
-        notes.push(note(
-            "gpus.registry",
-            if added > 0 { NoteLevel::Degraded } else { NoteLevel::Ok },
-            &format!("display adapters added {added} present adapter(s) (name, driver/VRAM size; free VRAM only where a tool reports it)"),
-        ));
+        let gpus = dedupe_gpus(gpus);
+        notes.push(adapters_note(added, merged));
 
         let cuda_driver_version = match &raw.smi_header {
             Ok(text) => match parse::parse_cuda_version(text) {
@@ -240,45 +261,53 @@ impl HardwareProfile {
         };
 
         // Volume media type: Get-PhysicalDisk joined through the disk number of each volume.
-        let disks = match &raw.storage {
-            Ok(json) => match parse::parse_storage(json) {
-                Ok(m) => Some(m),
+        #[cfg(windows)]
+        {
+            let disks = match &raw.storage {
+                Ok(json) => match parse::parse_storage(json) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        notes.push(note("volumes.media_type", NoteLevel::Degraded, &format!("Get-PhysicalDisk output not understood: {e}")));
+                        None
+                    }
+                },
                 Err(e) => {
-                    notes.push(note("volumes.media_type", NoteLevel::Degraded, &format!("Get-PhysicalDisk output not understood: {e}")));
+                    notes.push(note("volumes.media_type", NoteLevel::Degraded, &format!("Get-PhysicalDisk unavailable: {e}")));
                     None
                 }
-            },
-            Err(e) => {
-                notes.push(note("volumes.media_type", NoteLevel::Degraded, &format!("Get-PhysicalDisk unavailable: {e}")));
-                None
+            };
+            let (mut via_ps, mut via_ioctl) = (0, 0);
+            for v in &mut volumes {
+                let Some(letter) = v.mount.chars().next() else { continue };
+                if !v.fixed {
+                    continue;
+                }
+                let from_ps = disks
+                    .as_ref()
+                    .and_then(|m| native_disk_number(letter).and_then(|n| m.get(&n)));
+                if let Some(d) = from_ps {
+                    v.media_type = d.media_type;
+                    v.disk_model = d.model.clone();
+                    via_ps += 1;
+                } else if let Some((media, model)) = native_media(letter) {
+                    v.media_type = media;
+                    v.disk_model = model;
+                    via_ioctl += 1;
+                }
             }
-        };
-        let (mut via_ps, mut via_ioctl) = (0, 0);
-        for v in &mut volumes {
-            let Some(letter) = v.mount.chars().next() else { continue };
-            if !v.fixed {
-                continue;
-            }
-            let from_ps = disks
-                .as_ref()
-                .and_then(|m| native_disk_number(letter).and_then(|n| m.get(&n)));
-            if let Some(d) = from_ps {
-                v.media_type = d.media_type;
-                v.disk_model = d.model.clone();
-                via_ps += 1;
-            } else if let Some((media, model)) = native_media(letter) {
-                v.media_type = media;
-                v.disk_model = model;
-                via_ioctl += 1;
+            if !volumes.is_empty() {
+                let level = if via_ioctl > 0 { NoteLevel::Degraded } else if via_ps > 0 { NoteLevel::Ok } else { NoteLevel::Missing };
+                notes.push(note(
+                    "volumes.media_type",
+                    level,
+                    &format!("Get-PhysicalDisk for {via_ps} volume(s), storage IOCTL fallback for {via_ioctl}"),
+                ));
             }
         }
+        // Unix has no Get-PhysicalDisk or storage IOCTL: the media type stays honestly unknown rather than guessed.
+        #[cfg(not(windows))]
         if !volumes.is_empty() {
-            let level = if via_ioctl > 0 { NoteLevel::Degraded } else if via_ps > 0 { NoteLevel::Ok } else { NoteLevel::Missing };
-            notes.push(note(
-                "volumes.media_type",
-                level,
-                &format!("Get-PhysicalDisk for {via_ps} volume(s), storage IOCTL fallback for {via_ioctl}"),
-            ));
+            notes.push(note("volumes.media_type", NoteLevel::Missing, "the media type is not read on this platform yet, so it stays unknown"));
         }
 
         let mut profile = HardwareProfile {
@@ -318,6 +347,109 @@ impl HardwareProfile {
 /// [`HardwareProfile::best_gpu`] instead.
 pub fn select_primary_gpu(gpus: &[GpuInfo]) -> Option<&GpuInfo> {
     gpus.iter().max_by_key(|g| (!g.virtual_display, !g.integrated, g.vram_total_mib, std::cmp::Reverse(g.name.to_lowercase())))
+}
+
+/// A PCI bus id in the one form every source agrees on: `0000:01:00.0`.
+///
+/// `nvidia-smi` prints an 8-digit PCI domain (`00000000:01:00.0`) and sysfs names the device folder
+/// `0000:01:00.0`; both mean the same slot, so the domain is normalised to four digits and the whole id to
+/// lower case. Text that is not a bus id gives `None`, so an unreadable value never makes two different
+/// cards look like one.
+pub fn normalize_pci_bus_id(text: &str) -> Option<String> {
+    let t = text.trim().to_ascii_lowercase();
+    let (domain, rest) = t.split_once(':')?;
+    let (bus, rest) = rest.split_once(':')?;
+    let (device, function) = rest.split_once('.')?;
+    let domain = u32::from_str_radix(domain, 16).ok()?;
+    let bus = u8::from_str_radix(bus, 16).ok()?;
+    let device = u8::from_str_radix(device, 16).ok()?;
+    let function = u8::from_str_radix(function, 16).ok()?;
+    if domain > 0xffff || device > 0x1f || function > 7 {
+        return None;
+    }
+    Some(format!("{domain:04x}:{bus:02x}:{device:02x}.{function:x}"))
+}
+
+/// The identity of an adapter across sources: its PCI bus id, else its UUID, lower-cased.
+///
+/// Two entries with the same identity are the same card and [`dedupe_gpus`] keeps one of them. An adapter
+/// that carries neither is never merged with another, because a name and a memory size are not unique.
+fn identity_key(g: &GpuInfo) -> Option<String> {
+    if let Some(bus) = g.pci_bus_id.as_deref().and_then(normalize_pci_bus_id) {
+        return Some(format!("pci:{bus}"));
+    }
+    g.uuid
+        .as_deref()
+        .map(|u| u.trim().to_ascii_lowercase())
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("uuid:{u}"))
+}
+
+/// Fill what `into` does not know from `from`, keeping the facts the first source reported: the name
+/// `nvidia-smi` gives is the marketing name, and its free-VRAM figure is the live one.
+fn merge_adapter(into: &mut GpuInfo, from: &GpuInfo) {
+    if into.vram_total_mib.is_none() {
+        into.vram_total_mib = from.vram_total_mib;
+    }
+    if into.vram_free_mib.is_none() {
+        into.vram_free_mib = from.vram_free_mib;
+    }
+    if into.driver_version.is_none() {
+        into.driver_version = from.driver_version.clone();
+    }
+    if into.compute_capability.is_none() {
+        into.compute_capability = from.compute_capability.clone();
+    }
+    if into.pci_bus_id.is_none() {
+        into.pci_bus_id = from.pci_bus_id.as_deref().and_then(normalize_pci_bus_id);
+    }
+    if into.uuid.is_none() {
+        into.uuid = from.uuid.clone();
+    }
+}
+
+/// One entry per card, however many sources described it.
+///
+/// Entries with the same identity ([`identity_key`]: PCI bus id, else UUID) are merged in the order they
+/// arrived, so the first source's facts win and the rest only fill gaps. Two different cards stay two,
+/// even when they carry the same marketing name and the same memory size.
+pub fn dedupe_gpus(gpus: Vec<GpuInfo>) -> Vec<GpuInfo> {
+    let mut out: Vec<GpuInfo> = Vec::with_capacity(gpus.len());
+    for g in gpus {
+        let key = identity_key(&g);
+        let found = key.as_deref().and_then(|key| out.iter().position(|seen| identity_key(seen).as_deref() == Some(key)));
+        match found {
+            Some(at) => merge_adapter(&mut out[at], &g),
+            None => out.push(g),
+        }
+    }
+    out
+}
+
+/// The note that says how the non-`nvidia-smi` source contributed. The field name and the wording are the
+/// platform's own: there is no display-adapter registry on Linux, and no sysfs on Windows.
+#[cfg(windows)]
+fn adapters_note(added: usize, merged: usize) -> ProbeNote {
+    note(
+        "gpus.registry",
+        if added > 0 { NoteLevel::Degraded } else { NoteLevel::Ok },
+        &format!(
+            "display adapters added {added} present adapter(s); {merged} adapter(s) were already described by nvidia-smi \
+             (name, driver/VRAM size; free VRAM only where a tool reports it)"
+        ),
+    )
+}
+
+#[cfg(not(windows))]
+fn adapters_note(added: usize, merged: usize) -> ProbeNote {
+    note(
+        "gpus.sysfs",
+        if added > 0 { NoteLevel::Degraded } else { NoteLevel::Ok },
+        &format!(
+            "sysfs DRM adapters added {added} card(s); {merged} adapter(s) were already described by nvidia-smi \
+             (name from the PCI id, VRAM size where the driver exposes it; free VRAM only from rocm-smi)"
+        ),
+    )
 }
 
 /// The physical cores of this PC, or the logical processors when the system will not say. An engine's "all cores" is this
@@ -447,7 +579,7 @@ fn volumes_source() -> &'static str {
 }
 #[cfg(unix)]
 fn volumes_source() -> &'static str {
-    "the root volume (statvfs); per-volume enumeration is P1"
+    "the root volume (statvfs); other mounts are not listed yet"
 }
 #[cfg(not(any(windows, unix)))]
 fn volumes_source() -> &'static str {
@@ -617,8 +749,8 @@ fn run_nvidia_smi(args: &[&str]) -> Result<String, String> {
 
 /// `compute_cap` needs a recent driver; an older one rejects the field, so retry without it.
 fn query_nvidia_smi() -> Result<(String, bool), String> {
-    const FULL: &str = "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap";
-    const BASIC: &str = "--query-gpu=name,memory.total,memory.free,driver_version";
+    const FULL: &str = "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap,uuid,pci.bus_id";
+    const BASIC: &str = "--query-gpu=name,memory.total,memory.free,driver_version,uuid,pci.bus_id";
     match run_nvidia_smi(&[FULL, "--format=csv,noheader,nounits"]) {
         Ok(s) => Ok((s, true)),
         Err(e) if e.contains("exited with") => run_nvidia_smi(&[BASIC, "--format=csv,noheader,nounits"]).map(|s| (s, false)),
@@ -815,6 +947,8 @@ mod tests {
             vram_free_mib: None,
             driver_version: None,
             compute_capability: None,
+            pci_bus_id: None,
+            uuid: None,
             source: GpuSource::Registry,
         }
     }
@@ -920,12 +1054,117 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_written_before_the_field_existed_still_reads() {
+    fn a_pci_bus_id_is_normalised_to_the_form_both_sources_use() {
+        // nvidia-smi prints an 8-digit domain, sysfs names the folder with four
+        assert_eq!(normalize_pci_bus_id("00000000:01:00.0").as_deref(), Some("0000:01:00.0"));
+        assert_eq!(normalize_pci_bus_id("0000:01:00.0").as_deref(), Some("0000:01:00.0"));
+        assert_eq!(normalize_pci_bus_id("0000:3A:1F.7").as_deref(), Some("0000:3a:1f.7"));
+        // not a bus id: never turned into an identity that could merge two cards
+        assert_eq!(normalize_pci_bus_id("device"), None);
+        assert_eq!(normalize_pci_bus_id(""), None);
+        assert_eq!(normalize_pci_bus_id("0000:01:00"), None);
+    }
+
+    fn nvidia_smi_card(bus: Option<&str>, uuid: Option<&str>) -> GpuInfo {
+        GpuInfo {
+            name: "NVIDIA GeForce RTX 4080 SUPER".into(),
+            vendor: GpuVendor::Nvidia,
+            integrated: false,
+            virtual_display: false,
+            vram_total_mib: Some(32_760),
+            vram_free_mib: Some(30_736),
+            driver_version: Some("617.42".into()),
+            compute_capability: Some("8.9".into()),
+            pci_bus_id: bus.map(|b| normalize_pci_bus_id(b).unwrap()),
+            uuid: uuid.map(str::to_string),
+            source: GpuSource::NvidiaSmi,
+        }
+    }
+
+    fn sysfs_card(bus: Option<&str>) -> GpuInfo {
+        GpuInfo {
+            name: "NVIDIA (PCI 10de:2702)".into(),
+            vendor: GpuVendor::Nvidia,
+            integrated: false,
+            virtual_display: false,
+            vram_total_mib: Some(32_760),
+            vram_free_mib: None,
+            driver_version: None,
+            compute_capability: None,
+            pci_bus_id: bus.map(|b| normalize_pci_bus_id(b).unwrap()),
+            uuid: None,
+            source: GpuSource::Sysfs,
+        }
+    }
+
+    #[test]
+    fn one_card_seen_by_two_sources_is_listed_once_with_its_compute_capability() {
+        // the shape of issue #87: nvidia-smi and sysfs each see the GPU, and they spell the domain differently
+        let gpus = dedupe_gpus(vec![nvidia_smi_card(Some("00000000:01:00.0"), Some("GPU-cc02")), sysfs_card(Some("0000:01:00.0"))]);
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        let g = &gpus[0];
+        assert_eq!(g.name, "NVIDIA GeForce RTX 4080 SUPER", "the marketing name wins over the PCI name");
+        assert_eq!(g.compute_capability.as_deref(), Some("8.9"), "the fact only one source has is kept");
+        assert_eq!(g.vram_free_mib, Some(30_736));
+        assert_eq!(g.driver_version.as_deref(), Some("617.42"));
+        assert_eq!(g.pci_bus_id.as_deref(), Some("0000:01:00.0"));
+        assert_eq!(g.source, GpuSource::NvidiaSmi);
+        // the same card from the other side is merged too, whichever source came first
+        let reversed = dedupe_gpus(vec![sysfs_card(Some("0000:01:00.0")), nvidia_smi_card(Some("00000000:01:00.0"), None)]);
+        assert_eq!(reversed.len(), 1, "{reversed:?}");
+        assert_eq!(reversed[0].compute_capability.as_deref(), Some("8.9"));
+        assert_eq!(reversed[0].vram_free_mib, Some(30_736));
+    }
+
+    #[test]
+    fn the_uuid_is_the_identity_when_no_source_reports_a_bus_id() {
+        let smi = nvidia_smi_card(None, Some("GPU-cc020599"));
+        let mut second_source = sysfs_card(None);
+        second_source.uuid = Some("gpu-CC020599".into());
+        let gpus = dedupe_gpus(vec![smi, second_source]);
+        assert_eq!(gpus.len(), 1, "{gpus:?}");
+        assert_eq!(gpus[0].uuid.as_deref(), Some("GPU-cc020599"));
+        assert_eq!(gpus[0].compute_capability.as_deref(), Some("8.9"));
+    }
+
+    #[test]
+    fn two_different_cards_stay_two_even_when_they_look_alike() {
+        // a dual-GPU PC: the same model twice, on two slots, is two cards
+        let gpus = dedupe_gpus(vec![
+            nvidia_smi_card(Some("00000000:01:00.0"), Some("GPU-aa")),
+            nvidia_smi_card(Some("00000000:21:00.0"), Some("GPU-bb")),
+        ]);
+        assert_eq!(gpus.len(), 2, "{gpus:?}");
+        assert_eq!(gpus[0].pci_bus_id.as_deref(), Some("0000:01:00.0"));
+        assert_eq!(gpus[1].pci_bus_id.as_deref(), Some("0000:21:00.0"));
+        // and an adapter with no identity is never merged with another one
+        let mut anonymous = radeon();
+        anonymous.pci_bus_id = None;
+        let mut twin = radeon();
+        twin.pci_bus_id = None;
+        assert_eq!(dedupe_gpus(vec![anonymous, twin]).len(), 2);
+    }
+
+    #[test]
+    fn a_profile_written_before_the_identity_fields_existed_still_reads() {
         let json = r#"{"name":"AMD Radeon RX 7900 XT","vendor":"amd","integrated":false,"vram_total_mib":20480,
                        "vram_free_mib":null,"driver_version":null,"compute_capability":null,"source":"registry"}"#;
         let g: GpuInfo = serde_json::from_str(json).unwrap();
+        assert!(g.pci_bus_id.is_none() && g.uuid.is_none());
         assert!(!g.virtual_display);
         let round = serde_json::to_string(&g).unwrap();
         assert!(round.contains("\"virtual_display\":false"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_linux_notes_name_linux_sources_not_windows_ones() {
+        let note = adapters_note(1, 0);
+        assert_eq!(note.field, "gpus.sysfs", "there is no display-adapter registry on Linux");
+        assert!(note.detail.contains("sysfs"), "{}", note.detail);
+        for word in ["registry", "Get-PhysicalDisk", "Windows", "IOCTL"] {
+            assert!(!note.detail.contains(word), "the Linux note names {word}: {}", note.detail);
+        }
+        assert!(!volumes_source().contains("P1"), "a user-facing note does not carry a planning label: {}", volumes_source());
     }
 }

@@ -31,7 +31,7 @@ pub struct CheckArgs {
     /// Ask GitHub again even if the saved answer is younger than 24 hours.
     #[arg(long)]
     refresh: bool,
-    /// Read settings (GitHub mirror order, proxy) from this file instead of %APPDATA%\Plinth\settings.json.
+    /// Read settings (GitHub mirror order, proxy) from this file instead of the settings.json the desktop app uses.
     #[arg(long)]
     settings: Option<PathBuf>,
 }

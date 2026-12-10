@@ -246,6 +246,8 @@ codes! {
     HwGpuNone = "hw_gpu_none" [] Text;
     HwSuits = "hw_suits" ["class"] Text;
     HwDrive = "hw_drive" ["mount", "media", "free", "total"] Text;
+    // A Unix volume: its mount point is a `/`-style path, not a drive letter.
+    HwVolume = "hw_volume" ["mount", "media", "free", "total"] Text;
     HwStorageUnknown = "hw_storage_unknown" [] Text;
     HwTipNotNvidia = "hw_tip_not_nvidia" [] Text;
     HwTipNoCuda = "hw_tip_no_cuda" [] Text;

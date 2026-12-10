@@ -30,7 +30,7 @@ pub struct DownloadArgs {
     /// Endpoint to try, in order (repeatable). Default: settings, i.e. hf-mirror.com then huggingface.co.
     #[arg(long = "endpoint")]
     pub endpoints: Vec<String>,
-    /// Read settings from this file instead of %APPDATA%\Plinth\settings.json.
+    /// Read settings from this file instead of the settings.json the desktop app uses.
     #[arg(long)]
     pub settings: Option<PathBuf>,
     /// Expected SHA-256. Without it the CLI asks the endpoints (LFS files carry one).
@@ -119,8 +119,9 @@ pub fn hw() -> CliResult {
         println!("System: {} {} (build {})", os.name, os.version.as_deref().unwrap_or("?"), os.build.map(|b| b.to_string()).unwrap_or("?".into()));
     }
     for g in &p.gpus {
+        let id = g.pci_bus_id.as_deref().or(g.uuid.as_deref()).map(|id| format!(" id {id}")).unwrap_or_default();
         println!(
-            "GPU  {}  vram {} MiB (free {} MiB)  driver {}  cc {}  [{:?}]{}",
+            "GPU  {}  vram {} MiB (free {} MiB)  driver {}  cc {}  [{:?}]{}{}",
             g.name,
             g.vram_total_mib.map(|v| v.to_string()).unwrap_or("?".into()),
             g.vram_free_mib.map(|v| v.to_string()).unwrap_or("?".into()),
@@ -128,7 +129,9 @@ pub fn hw() -> CliResult {
             g.compute_capability.as_deref().unwrap_or("?"),
             g.source,
             // A virtual display adapter is listed (a diagnostics reader needs to see it) but never counted as a card.
-            if g.virtual_display { " (virtual display adapter)" } else { "" }
+            if g.virtual_display { " (virtual display adapter)" } else { "" },
+            // The identity two sources agree on, so two identical-looking cards still read as two different slots.
+            id
         );
     }
     for v in &p.volumes {
@@ -379,7 +382,7 @@ pub fn library(cmd: LibraryCommand) -> CliResult {
                     Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
                 };
                 let confirmed = confirm()? && (!delete_source || plan.sources.is_empty() || {
-                    eprint!("Send the listed source files to the Windows Recycle Bin? [y/N] ");
+                    eprint!("Send the listed source files to the Recycle Bin? [y/N] ");
                     confirm()?
                 });
                 if !confirmed {

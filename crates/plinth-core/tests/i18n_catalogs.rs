@@ -168,3 +168,83 @@ fn en_text(key: &str) -> String {
     let (_, en) = catalogs();
     en.get(key).unwrap().to_string()
 }
+
+/// The catalog keys the Linux build shows as they are: the hardware summary and its notes, the command-line
+/// install lines, and the engine-update notes. The same sentence is read on Windows and Linux, so none of them may
+/// name something only Windows has. The strings that are genuinely Windows-specific live in keys the Linux path does
+/// not reach (the firewall card, the startup switch) or are marked as such.
+#[test]
+fn the_messages_the_linux_build_shows_name_no_windows_only_thing() {
+    const LINUX_READABLE: &[&str] = &[
+        // hardware summary (plinth-runtime, hardware/summary.rs)
+        "msg.hw_cpu",
+        "msg.hw_cpu_threads",
+        "msg.hw_cpu_unknown",
+        "msg.hw_memory",
+        "msg.hw_memory_unknown",
+        "msg.hw_gpu",
+        "msg.hw_gpu_no_vram",
+        "msg.hw_gpu_integrated",
+        "msg.hw_gpu_none",
+        "msg.hw_headline_gpu",
+        "msg.hw_headline_ram",
+        "msg.hw_headline_class",
+        "msg.hw_suits",
+        "msg.hw_drive",
+        "msg.hw_volume",
+        "msg.hw_storage_unknown",
+        "msg.hw_tip_not_nvidia",
+        "msg.hw_tip_no_cuda",
+        "msg.hw_tip_ram_big",
+        "msg.hw_tip_ram_small",
+        "msg.hw_tip_disk_low",
+        "msg.hw_tip_hdd",
+        // install and engine notes
+        "msg.cli_not_installed",
+        "msg.cli_path_failed",
+        "msg.engine_choice_no_package",
+        "msg.engine_choice_unlisted",
+        "msg.engine_choice_fallback",
+        "msg.engine_note_llama",
+        "msg.engine_note_strata",
+        "msg.engine_note_polystrata",
+        "msg.engine_note_basalt",
+        "msg.smoke_no_server",
+        "settings.cli_title",
+        "settings.cli_intro",
+        "settings.cli_missing",
+        "settings.cli_location",
+        "settings.cli_try_short",
+        "settings.cli_try_full",
+        "settings.cli_add_to_path",
+        "settings.cli_add_to_path_hint",
+        "settings.cli_added",
+        "settings.cli_removed",
+        // engine-update notes
+        "engupd.gpus.strata",
+        "engupd.gpus.polystrata",
+        "engupd.gpus.basalt",
+        "engupd.derived.compatible",
+        "engupd.derived.small_rebuild",
+        "engupd.derived.needs_conversion",
+        "engupd.derived.kept_old",
+    ];
+    // A Windows-only word or path in one of these is what issue #87 fixes: the Linux build reads the same sentence.
+    const WINDOWS_ONLY: &[&str] = &["Windows", "plinth.exe", "llama-server.exe", "%APPDATA%", "%LOCALAPPDATA%", "AppData", "HKCU", "PowerShell"];
+    let (zh, en) = catalogs();
+    let mut bad = vec![];
+    for (lang, cat) in [("zh-CN", &zh), ("en", &en)] {
+        for key in LINUX_READABLE {
+            let Some(text) = cat.get(key) else {
+                bad.push(format!("{lang} {key}: missing"));
+                continue;
+            };
+            for word in WINDOWS_ONLY {
+                if text.contains(word) {
+                    bad.push(format!("{lang} {key}: names {word}: {text}"));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} Linux-readable message(s) still name Windows:\n{bad:#?}", bad.len());
+}
