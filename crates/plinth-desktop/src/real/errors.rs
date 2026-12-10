@@ -30,6 +30,8 @@ pub const GO_PARAMS: Next = ("act.go_params", "open_workspace");
 pub const GO_MODELS: Next = ("act.go_models", "choose_file");
 pub const SWITCH_LLAMACPP: Next = ("act.switch_llamacpp", "choose_file");
 pub const CHOOSE_PLE: Next = ("act.choose_ple", "choose_ple");
+/// Open the folder the model's own files are in (a native package's tokenizer folder and PLE table belong there).
+pub const OPEN_MODEL_FOLDER: Next = ("act.open_model_folder", "open_model_folder");
 pub const CHOOSE_SMALLER_FILE: Next = ("act.choose_smaller_file", "choose_file");
 pub const REPREPARE_RETRY: Next = ("act.reprepare", "retry");
 
@@ -55,6 +57,11 @@ pub fn default_next(code: Code) -> Vec<Next> {
         C::NotGguf => &[CHOOSE_OTHER_FILE],
         // No PLE table in the model's shards (issue #62): choose the file yourself, or use another engine.
         C::StrataNoPleSource => &[CHOOSE_PLE, SWITCH_LLAMACPP],
+        // A native package without its companions (issues #75, #94): open the model folder to add them, or choose the PLE
+        // file yourself. A companion selected as the model points at the folder that holds the pack.
+        C::StrataPleMissing => &[OPEN_MODEL_FOLDER, CHOOSE_PLE, OPEN_LOGS],
+        C::StrataTokenizerMissing => &[OPEN_MODEL_FOLDER, OPEN_LOGS],
+        C::StrataSidecarOnly | C::StrataSidecarChosen => &[OPEN_MODEL_FOLDER, CHOOSE_OTHER_MODEL],
         C::Unsupported => &[CHOOSE_OTHER_MODEL],
         C::AlreadyRunning => &[GO_WORKSPACE],
         C::GatewayFailed => &[OPEN_SETTINGS],

@@ -6,7 +6,7 @@
 //! from the prototype's `manifest.json`) and turns "this is some other model" into a plain-language
 //! answer instead of a crash inside the engine.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use plinth_core::fingerprint::SourceInput;
 
@@ -75,18 +75,18 @@ pub fn accepted_hash(i: usize, sha: &str) -> Option<&'static str> {
 /// SC117/Qwen4-35B-A3B-abliterated-Strata, revision 351f55eaa072: Compact pack, PLE Q4 table and
 /// the four tokenizer files the Strata control server converts.
 pub const NATIVE_PACK: Pinned = Pinned {
-    name: "Qwen4-35B-A3B-Compact-abliterated.strata",
+    name: plinth_core::native::PACK,
     size: 11_489_329_152,
     sha256: "38360e9a979b538e88f13b9225b635a2db817d5f8a2db7a6fbdb3d6922cb4e3b",
 };
 pub const NATIVE_PLE: Pinned = Pinned {
-    name: "Qwen4-35B-A3B-PLE-Q4.gguf",
+    name: plinth_core::native::PLE_FILES[0],
     size: 11_520_226_288,
     sha256: "2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60",
 };
 /// The Q8_0 per-layer embedding table of the Balanced pack. It has no pinned digest here (nothing downloads it by
 /// name yet), but the Hub layout must still know it is a companion table and not a model.
-pub const NATIVE_PLE_Q8_0_FILE: &str = "Qwen4-35B-A3B-PLE-Q8_0.gguf";
+pub const NATIVE_PLE_Q8_0_FILE: &str = plinth_core::native::PLE_FILES[1];
 
 /// The PLE table names a Strata native-pack tree may carry, lower-case: a Hub path is matched case-insensitively.
 /// This is the one place that names them; [`plinth_hub::repo::layout`] is given this list by its caller instead of
@@ -125,7 +125,7 @@ pub const NATIVE_TOKENIZER: [Pinned; 4] = [
 /// Size and SHA-256 are the file's own: Strata's table for it (`strata_control/qwen4_family.py`, `FILES["Qwen4-35B-A3B-Vision.strata"]`,
 /// control 0.1.77: 893,190,144 B) and the Hugging Face file at [`NATIVE_VISION_REVISION`].
 pub const NATIVE_VISION: Pinned = Pinned {
-    name: "Qwen4-35B-A3B-Vision.strata",
+    name: plinth_core::native::VISION_PACK,
     size: 893_190_144,
     sha256: "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0",
 };
@@ -457,6 +457,9 @@ pub fn hold_to_approved(approved: Option<&InputIdentity>, now: Option<&InputIden
 /// What the derived folder is named by is a different question (tokenizer + converter + control-package versions, see
 /// `StrataAdapter::tokenizer_inputs_for`); this identity only answers "which files did the user approve".
 pub fn native_input_identity(lib: &Library, model: &ModelFiles) -> crate::Result<InputIdentity> {
+    // A package without its companions has no identity of content to approve: the refusal names the missing file, where
+    // it was looked for and the fix (issues #75, #94) — never a bare `os error 2` from hashing a file that is not there.
+    native_requirement(model)?;
     let mut parts = Vec::new();
     let mut hashed = true;
     for (i, p) in model.shards.iter().enumerate() {
@@ -712,28 +715,333 @@ pub fn gguf_ple_source_with(model: &ModelFiles, chosen: Option<&Path>) -> crate:
     ))
 }
 
-/// What the Strata native route cannot do at all: `Err` names the missing file. The control server
-/// reads the pack, the PLE table next to it and the four tokenizer files.
-pub fn native_requirement(model: &ModelFiles) -> Result<(), String> {
-    let Some(pack) = model.shards.first() else {
-        return Err("The Strata native route needs a .strata pack file, and this model has none.".into());
-    };
-    if !is_strata_native(pack) {
-        return Err(format!("The Strata native route needs a .strata pack file, and {} is not one.", pack.display()));
-    }
-    let dir = pack.parent().unwrap_or(Path::new("."));
-    let ple = native_ple(model);
-    if !ple.is_file() {
-        return Err(format!("{} is missing: the Strata native route reads the PLE table next to the pack ({}, {}).", ple.display(), NATIVE_PLE.file_name(), mib(NATIVE_PLE.size)));
-    }
-    for pin in NATIVE_TOKENIZER.iter() {
-        let want = pin.file_name();
-        if !model.companions.iter().any(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some(want)) {
-            return Err(format!(
-                "{} is missing: the Strata control server reads the four tokenizer files of the pack (tokenizer/{want}).",
-                dir.join("tokenizer").join(want).display()
-            ));
+/// The folder a pack's record lives in: the library model folder that holds the pack — a download's
+/// `plinth.manifest.json` or an import's `plinth.import.json` — looked for up to [`RECORD_DEPTH`] folders above the
+/// file. `None` for a folder outside the library (a model the person points Plinth at directly).
+const RECORD_DEPTH: usize = 4;
+
+fn record_dir(dir: &Path) -> Option<PathBuf> {
+    let mut cur = Some(dir);
+    for _ in 0..=RECORD_DEPTH {
+        let d = cur?;
+        if d.join(plinth_runtime::library::MANIFEST_FILE).is_file() || plinth_runtime::library::import_sidecar(d).is_some() {
+            return Some(d.to_path_buf());
         }
+        cur = d.parent();
+    }
+    None
+}
+
+/// What a native Strata package holds and where each companion was looked for (issues #75 and #94): the answer the
+/// plan carries, the prepare screen's "open the model folder" action reads, and every missing-companion error names.
+///
+/// The package root is the **main pack's** folder, never the folder of whichever file was selected. A selection that
+/// names a companion (`MTP/Qwen4-35B-A3B-MTP-ptq-Q4.strata`, `Vision.strata`) therefore prepares the main pack beside
+/// it: the `.strata` siblings are compared by [`plinth_core::native::pack_role`], and the files Plinth registered for
+/// the model (its manifest's paths, its import's record) are what it looks at first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativePackage {
+    /// The folder the companions live in: the main pack's own folder.
+    pub root: PathBuf,
+    /// The main pack Plinth prepares.
+    pub pack: PathBuf,
+    /// The PLE table, when one is there.
+    pub ple: Option<PathBuf>,
+    /// The `tokenizer/` folder, when one holds all four files.
+    pub tokenizer: Option<PathBuf>,
+    /// Every file the PLE table was looked for at, in order.
+    pub ple_searched: Vec<PathBuf>,
+    /// Every folder the four tokenizer files were looked for in, in order.
+    pub tokenizer_searched: Vec<PathBuf>,
+    /// The file Plinth was given (the selection), which may be a companion of [`Self::pack`].
+    pub selected: PathBuf,
+    /// What the selected file is, by [`plinth_core::native::pack_role`].
+    pub selected_role: plinth_core::native::PackRole,
+}
+
+impl NativePackage {
+    /// Whether the selection named a companion and Plinth prepares the main pack beside it instead.
+    pub fn redirected(&self) -> bool {
+        self.selected != self.pack
+    }
+
+    /// The tokenizer files the package still lacks, by name (empty when the whole folder is there). A folder that holds
+    /// some of them names the rest: the one closest to complete is the folder the person is filling.
+    pub fn missing_tokenizer(&self) -> Vec<&'static str> {
+        if self.tokenizer.is_some() {
+            return Vec::new();
+        }
+        for dir in &self.tokenizer_searched {
+            if NATIVE_TOKENIZER.iter().any(|pin| dir.join(pin.file_name()).is_file()) {
+                return NATIVE_TOKENIZER.iter().filter(|pin| !dir.join(pin.file_name()).is_file()).map(|pin| pin.file_name()).collect();
+            }
+        }
+        NATIVE_TOKENIZER.iter().map(|pin| pin.file_name()).collect()
+    }
+
+    /// Where the PLE table was looked for, in one line for a message.
+    pub fn ple_searched_line(&self) -> String {
+        searched_line(&self.ple_searched)
+    }
+
+    /// Where the tokenizer files were looked for, in one line for a message.
+    pub fn tokenizer_searched_line(&self) -> String {
+        searched_line(&self.tokenizer_searched)
+    }
+}
+
+fn searched_line(paths: &[PathBuf]) -> String {
+    paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// The word a companion is named by in a message: `Vision` for the picture file, `MTP` for a draft layer.
+pub fn sidecar_kind(role: plinth_core::native::PackRole) -> &'static str {
+    match role {
+        plinth_core::native::PackRole::Vision => "Vision",
+        plinth_core::native::PackRole::Draft => "MTP",
+        plinth_core::native::PackRole::Main => "main",
+    }
+}
+
+fn strata_files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file() && is_strata_native(p)).collect())
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// The files below `dir`, up to `depth` folders down (the PLE table can sit in a `PLE/` folder of the package).
+/// Sorted, so the search is the same every time.
+fn files_below(dir: &Path, depth: u32, files: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut here: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    here.sort();
+    for p in here {
+        if p.is_file() {
+            files.push(p);
+        } else if depth > 0 && p.is_dir() {
+            files_below(&p, depth - 1, files);
+        }
+    }
+}
+
+/// The native package of a `.strata` selection: the main pack, its PLE table and its tokenizer folder, with every
+/// place searched recorded.
+///
+/// Order, for the pack itself:
+/// 1. the files Plinth registered for this model (its manifest's paths, its import's record, wherever in the model
+///    folder they are);
+/// 2. the folder of the selected file, then the folders above it (a companion in `MTP/` names the pack one level up);
+/// 3. the largest [`plinth_core::native::PackRole::Main`] pack, preferring the published name.
+///
+/// A package whose only pack is a companion is refused with a coded message naming what it is
+/// ([`plinth_core::msg::Code::StrataSidecarOnly`]), never prepared as a model of 0.38 GB.
+pub fn native_package(selected: &Path) -> crate::Result<NativePackage> {
+    use plinth_core::native::{self as nat, PackRole};
+
+    if !is_strata_native(selected) {
+        return Err(crate::Error::Unsupported(format!(
+            "The Strata native route needs a .strata pack file, and {} is not one.",
+            selected.display()
+        )));
+    }
+    let selected_role = nat::pack_role(&selected.to_string_lossy());
+    let given = selected.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+
+    // 1. what Plinth registered for this model: a downloaded pack's manifest, an import's record (referenced files
+    //    included). This is the whole package, whatever folders it spreads over.
+    let registered = given.is_absolute().then(|| record_dir(&given)).flatten().map(|root| {
+        let files: Vec<PathBuf> = plinth_runtime::library::folder_files(&root).into_iter().map(|f| f.absolute).collect();
+        (root, files)
+    });
+
+    // 2. every `.strata` file of the package
+    let mut packs: Vec<PathBuf> = registered
+        .as_ref()
+        .map(|(_, files)| files.iter().filter(|p| is_strata_native(p)).cloned().collect())
+        .unwrap_or_default();
+    if packs.is_empty() {
+        let mut dir = Some(given.clone());
+        for _ in 0..=RECORD_DEPTH {
+            let Some(d) = dir else { break };
+            let here = strata_files_in(&d);
+            let has_main = here.iter().any(|p| nat::pack_role(&p.to_string_lossy()) == PackRole::Main);
+            packs.extend(here);
+            if has_main {
+                break;
+            }
+            dir = d.parent().map(Path::to_path_buf);
+        }
+    }
+    packs.dedup();
+    // a pack that is not there at all (deleted, moved) is still the file the selection names: the model is not a companion
+    if packs.is_empty() && selected_role == PackRole::Main {
+        packs.push(selected.to_path_buf());
+    }
+
+    let role_of = |p: &PathBuf| nat::pack_role(&p.to_string_lossy());
+    let size_of = |p: &PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let main = packs
+        .iter()
+        .find(|p| p.as_path() == selected && role_of(p) == PackRole::Main)
+        .or_else(|| packs.iter().find(|p| role_of(p) == PackRole::Main && name(p) == nat::PACK))
+        .or_else(|| packs.iter().filter(|p| role_of(p) == PackRole::Main).max_by_key(|p| size_of(p)))
+        .cloned();
+    let Some(pack) = main else {
+        // A package of companions alone: Plinth says what they are and where the model is expected, never prepares one.
+        let mut params = serde_json::Map::new();
+        params.insert("file".into(), name(selected).into());
+        params.insert("kind".into(), sidecar_kind(selected_role).into());
+        params.insert("dir".into(), given.to_string_lossy().into_owned().into());
+        return Err(crate::Error::refused(
+            plinth_core::msg::Code::StrataSidecarOnly,
+            format!(
+                "{} is the {} companion of a Strata pack, not a model: it cannot be prepared on its own, and nothing is converted. Choose the main .strata pack of the package in {} (that is the model's file; this companion is then used beside it), or import the whole folder that holds it.",
+                selected.display(),
+                sidecar_kind(selected_role),
+                given.display()
+            ),
+            params,
+        ));
+    };
+    let root = pack.parent().map(Path::to_path_buf).unwrap_or_else(|| given.clone());
+    let registered_files: Vec<PathBuf> = registered.map(|(_, f)| f).unwrap_or_default();
+
+    // The PLE table: the registered paths first, then the package root, then the folders below it (the reported users
+    // keep it in `PLE/`), then the folder of the file that was selected.
+    let mut ple_searched: Vec<PathBuf> = Vec::new();
+    let see = |p: PathBuf, searched: &mut Vec<PathBuf>| {
+        if !searched.contains(&p) {
+            searched.push(p);
+        }
+    };
+    for target in nat::PLE_FILES.iter() {
+        for f in registered_files.iter().filter(|f| f.is_file() && nat::ple_file(&f.to_string_lossy()).is_some() && name(f).eq_ignore_ascii_case(target)) {
+            see(f.clone(), &mut ple_searched);
+        }
+    }
+    for target in nat::PLE_FILES.iter() {
+        see(root.join(target), &mut ple_searched);
+    }
+    // a folder named for the table (the reported `PLE/`), then any other folder below the package root
+    let table_dir = root.join("PLE");
+    for target in nat::PLE_FILES.iter() {
+        see(table_dir.join(target), &mut ple_searched);
+    }
+    let mut below = Vec::new();
+    files_below(&root, 2, &mut below);
+    below.retain(|f| f.parent() != Some(root.as_path()) && f.parent() != Some(table_dir.as_path()));
+    for target in nat::PLE_FILES.iter() {
+        for f in below.iter().filter(|f| f.is_file() && name(f).eq_ignore_ascii_case(target)) {
+            see(f.clone(), &mut ple_searched);
+        }
+    }
+    for target in nat::PLE_FILES.iter() {
+        see(given.join(target), &mut ple_searched);
+    }
+    let ple = ple_searched.iter().find(|p| p.is_file() && nat::ple_file(&p.to_string_lossy()).is_some()).cloned();
+
+    // The four tokenizer files: the registered paths first, then `<package root>\tokenizer\`, then the selected
+    // file's own folder (the same layers).
+    let mut tokenizer_searched: Vec<PathBuf> = Vec::new();
+    let hold_all = |dir: &Path| NATIVE_TOKENIZER.iter().all(|pin| dir.join(pin.file_name()).is_file());
+    for f in registered_files.iter().filter(|f| nat::is_tokenizer_path(&f.to_string_lossy())) {
+        if let Some(dir) = f.parent() {
+            if !tokenizer_searched.iter().any(|d| d == dir) {
+                tokenizer_searched.push(dir.to_path_buf());
+            }
+        }
+    }
+    for dir in [root.join(nat::TOKENIZER_DIR), given.join(nat::TOKENIZER_DIR)] {
+        if !tokenizer_searched.contains(&dir) {
+            tokenizer_searched.push(dir);
+        }
+    }
+    let tokenizer = tokenizer_searched.iter().find(|d| hold_all(d)).cloned();
+
+    Ok(NativePackage { root, pack, ple, tokenizer, ple_searched, tokenizer_searched, selected: selected.to_path_buf(), selected_role })
+}
+
+/// The file a native pack's PLE table is expected at, when the package search found none: the first name of the table,
+/// at the package root. Used for the message alone.
+fn ple_expected(pack: &NativePackage) -> PathBuf {
+    pack.root.join(NATIVE_PLE.file_name())
+}
+
+/// The coded refusal for a native package without its PLE table: the file expected, every place looked at, and the
+/// fixes (put the file there, choose the PLE file yourself, open the model folder).
+pub fn native_ple_missing(pack: &NativePackage) -> crate::Error {
+    let mut params = serde_json::Map::new();
+    params.insert("pack".into(), pack.pack.to_string_lossy().into_owned().into());
+    params.insert("pack_dir".into(), pack.root.to_string_lossy().into_owned().into());
+    params.insert("file".into(), NATIVE_PLE.file_name().into());
+    params.insert("searched".into(), pack.ple_searched_line().into());
+    params.insert("repo".into(), NATIVE_VISION_REPO.into());
+    crate::Error::refused(
+        plinth_core::msg::Code::StrataPleMissing,
+        format!(
+            "The PLE table ({} or {}) is missing: the Strata native route reads the per-layer token table from it (--ple-gguf), and without it the first layer's table is silently skipped, which changes every number. Nothing is converted. Plinth looked at: {}. Put the table in {} (it comes from the same Hugging Face repository as the pack, {}), or choose the PLE file yourself (--ple-gguf).",
+            NATIVE_PLE.file_name(),
+            NATIVE_PLE_Q8_0_FILE,
+            pack.ple_searched_line(),
+            ple_expected(pack).display(),
+            NATIVE_VISION_REPO
+        ),
+        params,
+    )
+}
+
+/// The coded refusal for a native package without its four tokenizer files: the folder they belong in, their names, and
+/// that they come from the same Hugging Face repository as the pack (issue #94).
+pub fn native_tokenizer_missing(pack: &NativePackage, missing: &[&'static str]) -> crate::Error {
+    let dir = pack.tokenizer.clone().unwrap_or_else(|| pack.root.join(plinth_core::native::TOKENIZER_DIR));
+    let mut params = serde_json::Map::new();
+    params.insert("pack".into(), pack.pack.to_string_lossy().into_owned().into());
+    params.insert("pack_dir".into(), pack.root.to_string_lossy().into_owned().into());
+    params.insert("tokenizer_dir".into(), dir.to_string_lossy().into_owned().into());
+    params.insert("files".into(), missing.join(", ").into());
+    params.insert("repo".into(), NATIVE_VISION_REPO.into());
+    crate::Error::refused(
+        plinth_core::msg::Code::StrataTokenizerMissing,
+        format!(
+            "{} {} missing from {}: the Strata control server converts the four tokenizer files of the pack ({}), and it reads them from that folder only. Nothing is converted. They come from the same Hugging Face repository as the pack ({}): download its tokenizer folder into {} - the four files belong in that folder, not beside the pack - and prepare again. Plinth looked in: {}.",
+            missing.join(", "),
+            if missing.len() == 1 { "is" } else { "are" },
+            dir.display(),
+            plinth_core::native::TOKENIZER_FILES.join(", "),
+            NATIVE_VISION_REPO,
+            dir.display(),
+            pack.tokenizer_searched_line()
+        ),
+        params,
+    )
+}
+
+/// What the Strata native route cannot do at all: the pack, the PLE table beside it and the four tokenizer files the
+/// control server reads. `Err` is a coded refusal that names the missing file, every place it was looked for and the
+/// fix (issues #75 and #94), never a bare `os error 2`.
+pub fn native_requirement(model: &ModelFiles) -> crate::Result<()> {
+    let Some(selected) = model.shards.first() else {
+        return Err(crate::Error::Unsupported("The Strata native route needs a .strata pack file, and this model has none.".into()));
+    };
+    if !is_strata_native(selected) {
+        return Err(crate::Error::Unsupported(format!("The Strata native route needs a .strata pack file, and {} is not one.", selected.display())));
+    }
+    let pack = native_package(selected)?;
+    // A model built by hand (a test, a caller outside the library) may name the table among its parts: that file counts.
+    let ple = pack.ple.clone().or_else(|| model.shards.iter().skip(1).find(|p| p.is_file()).cloned());
+    if ple.is_none() {
+        return Err(native_ple_missing(&pack));
+    }
+    let missing: Vec<&'static str> = pack
+        .missing_tokenizer()
+        .into_iter()
+        .filter(|name| !model.companions.iter().any(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some(*name)))
+        .collect();
+    if !missing.is_empty() {
+        return Err(native_tokenizer_missing(&pack, &missing));
     }
     Ok(())
 }
@@ -754,8 +1062,14 @@ pub fn native_warnings(model: &ModelFiles) -> Vec<String> {
             }
         }
     }
-    for (p, pin) in model.companions.iter().zip(NATIVE_TOKENIZER.iter()) {
-        if p.file_name().and_then(|n| n.to_str()) != Some(pin.file_name()) || std::fs::metadata(p).map(|m| m.len()).ok() != Some(pin.size) {
+    // the four tokenizer files by name, not by position: a folder missing one is still named the same way
+    for p in &model.companions {
+        let Some(file) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(pin) = NATIVE_TOKENIZER.iter().find(|pin| pin.file_name() == file) else {
+            details.push(format!("{} is not one of the four tokenizer files of the verified pack.", p.display()));
+            continue;
+        };
+        if std::fs::metadata(p).map(|m| m.len()).ok() != Some(pin.size) {
             details.push(format!("{} is not the tokenizer file of the verified pack ({}).", p.display(), pin.file_name()));
         }
     }
@@ -770,20 +1084,32 @@ pub fn native_warnings(model: &ModelFiles) -> Vec<String> {
     out
 }
 
-/// Where the tokenizer files of a native pack are expected: `<pack folder>/tokenizer/`.
+/// The native model of a `.strata` selection: the main pack, its PLE table when one is there and the tokenizer files
+/// that exist (issues #75 and #94).
+///
+/// A selection that names a companion (`MTP/...strata`, `Vision.strata`) is resolved to the main pack beside it
+/// ([`native_package`]), so the engine is never handed a draft layer. A missing companion is not an `os error 2` and not
+/// a half-built model either: the files that are there are what the model reads, and [`native_requirement`] names what is
+/// missing (with where it was looked for) before anything is converted.
 pub fn native_model(pack: &Path) -> crate::Result<ModelFiles> {
-    use crate::error::IoContext;
-    let dir = pack.parent().unwrap_or(Path::new("."));
-    let ple = dir.join(NATIVE_PLE.file_name());
-    let facts = crate::gguf::read_facts(&ple)?;
-    let pack_len = std::fs::metadata(pack).at(pack)?.len();
-    let ple_len = std::fs::metadata(&ple).at(&ple)?.len();
+    let pkg = native_package(pack)?;
+    let mut shards = vec![pkg.pack.clone()];
+    if let Some(ple) = &pkg.ple {
+        shards.push(ple.clone());
+    }
+    let companions: Vec<PathBuf> = pkg
+        .tokenizer
+        .as_ref()
+        .map(|dir| NATIVE_TOKENIZER.iter().map(|pin| dir.join(pin.file_name())).filter(|f| f.is_file()).collect())
+        .unwrap_or_default();
+    let facts = pkg.ple.as_ref().and_then(|ple| crate::gguf::read_facts(ple).ok()).unwrap_or_default();
+    let total_bytes: u64 = shards.iter().chain(companions.iter()).filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
     Ok(ModelFiles {
-        name: pack.file_stem().and_then(|s| s.to_str()).unwrap_or("strata-model").to_string(),
-        shards: vec![pack.to_path_buf(), ple],
-        total_bytes: pack_len + ple_len,
+        name: pkg.pack.file_stem().and_then(|s| s.to_str()).unwrap_or("strata-model").to_string(),
+        shards,
+        total_bytes,
         facts,
-        companions: NATIVE_TOKENIZER.iter().map(|p| dir.join("tokenizer").join(p.file_name())).collect(),
+        companions,
     })
 }
 
@@ -1015,6 +1341,7 @@ mod tests {
     use super::*;
     use crate::gguf::GgufFacts;
     use crate::hardware::{GpuFacts, GpuVendor};
+    use plinth_core::msg::HasCode;
     use std::path::PathBuf;
 
     fn model(arch: &str, shards: Vec<PathBuf>) -> ModelFiles {
@@ -1061,12 +1388,149 @@ mod tests {
         std::fs::write(&pack, b"x").unwrap();
         let m = ModelFiles { name: "m".into(), shards: vec![pack.clone()], total_bytes: 1, facts: Default::default(), companions: vec![] };
         let e = native_requirement(&m).unwrap_err();
-        assert!(e.contains("PLE") && e.contains(NATIVE_PLE.file_name()), "{e}");
+        assert_eq!(e.coded().code, plinth_core::msg::Code::StrataPleMissing, "{e}");
+        assert!(e.to_string().contains("PLE") && e.to_string().contains(NATIVE_PLE.file_name()), "{e}");
+        let c = e.coded();
+        assert_eq!(c.params["pack_dir"], serde_json::json!(t.path().to_string_lossy()), "the error says which folder to put it in");
+        assert!(c.params["searched"].as_str().is_some_and(|s| s.contains("PLE-Q4.gguf")), "and every place it looked at: {c:?}");
+        // the PLE table is there, the four tokenizer files are not: the message names the folder they belong in
         let ple = t.path().join(NATIVE_PLE.file_name());
         std::fs::write(&ple, b"x").unwrap();
         let m = ModelFiles { shards: vec![pack, ple], ..m };
         let e = native_requirement(&m).unwrap_err();
-        assert!(e.contains("tokenizer/") && e.contains("is missing"), "{e}");
+        assert_eq!(e.coded().code, plinth_core::msg::Code::StrataTokenizerMissing, "{e}");
+        let msg = e.to_string();
+        for name in plinth_core::native::TOKENIZER_FILES {
+            assert!(msg.contains(name), "the four files are listed: {msg}");
+        }
+        assert!(msg.contains("tokenizer"), "the folder is named: {msg}");
+        let c = e.coded();
+        assert!(c.params["tokenizer_dir"].as_str().is_some_and(|d| d.ends_with("tokenizer")), "{c:?}");
+        assert_eq!(c.params["files"], serde_json::json!(plinth_core::native::TOKENIZER_FILES.join(", ")));
+        // one of the four is there: the message names the three that are not, in the same folder
+        std::fs::create_dir_all(t.path().join("tokenizer")).unwrap();
+        std::fs::write(t.path().join("tokenizer").join(plinth_core::native::TOKENIZER_FILES[2]), b"{}").unwrap();
+        let e = native_requirement(&m).unwrap_err();
+        let only = [plinth_core::native::TOKENIZER_FILES[0], plinth_core::native::TOKENIZER_FILES[1], plinth_core::native::TOKENIZER_FILES[3]].join(", ");
+        assert_eq!(e.coded().params["files"], serde_json::json!(only), "{e}");
+        assert!(e.to_string().starts_with(&only), "the message opens with the files that are really missing: {e}");
+    }
+
+    /// A package root: the main pack, the PLE table in a `PLE/` folder (the reported layout), the four tokenizer files
+    /// and the two companions that are not models — an `MTP/` draft layer and a `Vision.strata` picture file.
+    fn native_package_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("Qwen4-35B-A3B-abliterated-Strata");
+        std::fs::create_dir_all(root.join("PLE")).unwrap();
+        std::fs::create_dir_all(root.join("MTP")).unwrap();
+        std::fs::create_dir_all(root.join("tokenizer")).unwrap();
+        let main = root.join(plinth_core::native::PACK);
+        std::fs::write(&main, b"the pack").unwrap();
+        std::fs::write(root.join("PLE").join(NATIVE_PLE.file_name()), b"the ple table").unwrap();
+        std::fs::write(root.join(plinth_core::native::VISION_PACK), b"the picture file").unwrap();
+        let mtp = root.join("MTP").join("Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata");
+        std::fs::write(&mtp, b"a 0.38 GB draft layer").unwrap();
+        for name in plinth_core::native::TOKENIZER_FILES {
+            std::fs::write(root.join("tokenizer").join(name), format!("tokenizer file {name}")).unwrap();
+        }
+        (t, main, mtp)
+    }
+
+    /// Issue #75: the MTP draft layer selected as the model prepares the main pack beside it, with the companions
+    /// resolved from the package root — the draft layer's own folder has no PLE table and no `tokenizer/`.
+    #[test]
+    fn the_mtp_draft_layer_selected_as_the_model_prepares_the_main_pack_beside_it() {
+        let (_t, main, mtp) = native_package_fixture();
+        let pkg = native_package(&mtp).unwrap();
+        assert_eq!(pkg.selected, mtp, "the selection is remembered ...");
+        assert_eq!(pkg.pack, main, "... but the main pack is what Plinth prepares");
+        assert!(pkg.redirected());
+        assert_eq!(pkg.selected_role, plinth_core::native::PackRole::Draft);
+        assert_eq!(pkg.root, main.parent().unwrap());
+        assert_eq!(pkg.ple.as_deref(), Some(pkg.root.join("PLE").join(NATIVE_PLE.file_name()).as_path()), "the table in PLE/ is found from the root");
+        assert!(pkg.missing_tokenizer().is_empty());
+        let model = native_model(&mtp).unwrap();
+        assert_eq!(model.shards[0], main);
+        assert_eq!(model.shards.len(), 2);
+        assert_eq!(model.companions.len(), 4);
+        assert_eq!(model.companions[0].parent(), Some(pkg.root.join("tokenizer").as_path()));
+        let expected: u64 = std::iter::once(&main)
+            .chain(std::iter::once(&model.shards[1]))
+            .map(|p| std::fs::metadata(p).unwrap().len())
+            .chain(plinth_core::native::TOKENIZER_FILES.iter().map(|n| std::fs::metadata(model.companions[0].parent().unwrap().join(n)).unwrap().len()))
+            .sum();
+        assert_eq!(model.total_bytes, expected, "every file that is there counts");
+        assert!(native_requirement(&model).is_ok(), "a complete package is prepared");
+        // the picture file is still the pack's companion, and the model's pictures are read from the package root
+        assert_eq!(native_vision(&model), Some(pkg.root.join(plinth_core::native::VISION_PACK)));
+    }
+
+    /// The package root wins over the folder of whichever file was selected: the same companion name in both places is
+    /// resolved beside the main pack.
+    #[test]
+    fn the_main_packs_root_wins_over_the_selected_files_folder() {
+        let (_t, main, mtp) = native_package_fixture();
+        // a second table, beside the draft layer as well: it is never the one Plinth hands the engine
+        let beside = mtp.parent().unwrap().join(NATIVE_PLE.file_name());
+        std::fs::write(&beside, b"another table").unwrap();
+        let pkg = native_package(&mtp).unwrap();
+        let want = main.parent().unwrap().join("PLE").join(NATIVE_PLE.file_name());
+        assert_eq!(pkg.ple.as_deref(), Some(want.as_path()), "the main pack's root wins: {:?}", pkg.ple_searched);
+        let model = native_model(&mtp).unwrap();
+        assert_eq!(model.shards[1], want);
+        assert_ne!(model.shards[1], beside);
+        // a selection of the main pack itself resolves the same package
+        let own = native_model(&main).unwrap();
+        assert_eq!(own.shards, model.shards);
+        assert!(!native_package(&main).unwrap().redirected());
+    }
+
+    /// A package whose only pack is a companion is refused with the file and the folder, never prepared as a model.
+    #[test]
+    fn a_package_of_companions_alone_refuses_the_selection_and_names_the_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("MTP");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mtp = dir.join("Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata");
+        std::fs::write(&mtp, b"draft").unwrap();
+        let e = native_model(&mtp).unwrap_err();
+        assert_eq!(e.coded().code, plinth_core::msg::Code::StrataSidecarOnly, "{e}");
+        let c = e.coded();
+        assert_eq!(c.params["kind"], serde_json::json!("MTP"));
+        assert_eq!(c.params["dir"], serde_json::json!(dir.to_string_lossy()));
+        // the Vision picture file alone says so too
+        let vision = t.path().join(plinth_core::native::VISION_PACK);
+        std::fs::write(&vision, b"pictures").unwrap();
+        assert_eq!(native_package(&vision).unwrap_err().coded().code, plinth_core::msg::Code::StrataSidecarOnly);
+    }
+
+    /// The names of a package's companions are written once (`plinth_core::native`), and the pinned table agrees with them:
+    /// the size and SHA-256 stay here, where the pins belong.
+    #[test]
+    fn the_pinned_companion_names_are_the_shared_ones() {
+        for (i, pin) in NATIVE_TOKENIZER.iter().enumerate() {
+            assert_eq!(pin.file_name(), plinth_core::native::TOKENIZER_FILES[i]);
+            assert!(pin.name.starts_with("tokenizer/"), "the control server reads them from that folder: {}", pin.name);
+        }
+        assert_eq!(NATIVE_PLE.file_name(), plinth_core::native::PLE_FILES[0]);
+        assert_eq!(NATIVE_PLE_Q8_0_FILE, plinth_core::native::PLE_FILES[1]);
+        assert_eq!(NATIVE_PACK.file_name(), plinth_core::native::PACK);
+        assert_eq!(NATIVE_VISION.file_name(), plinth_core::native::VISION_PACK);
+        assert_eq!(native_ple_files(), plinth_core::native::PLE_FILES.iter().map(|n| n.to_ascii_lowercase()).collect::<Vec<_>>());
+    }
+
+    /// A package without its companion files has no identity of content to approve: the coded refusal comes before anything
+    /// is hashed, so a plan cannot fail with a bare `os error 2` from a file that is not there (issue #94).
+    #[test]
+    fn a_package_without_its_tokenizer_files_has_no_identity_to_approve() {
+        let (_t, main, _mtp) = native_package_fixture();
+        let lib = crate::library::Library::new(main.parent().unwrap().join("lib"));
+        std::fs::remove_dir_all(main.parent().unwrap().join("tokenizer")).unwrap();
+        let model = native_model(&main).unwrap();
+        assert!(model.companions.is_empty());
+        let e = native_input_identity(&lib, &model).unwrap_err();
+        assert_eq!(e.coded().code, plinth_core::msg::Code::StrataTokenizerMissing, "{e}");
+        assert_eq!(e.coded().params["pack"], serde_json::json!(main.to_string_lossy()));
     }
 
     fn nv(name: &str, vram: u64, cc: (u32, u32), drv: &str) -> HardwareFacts {

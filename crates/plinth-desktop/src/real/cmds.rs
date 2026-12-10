@@ -569,7 +569,9 @@ pub struct PathReq {
     path: String,
 }
 
-/// Show a file in Explorer. Only paths under the data folder or the library are allowed.
+/// Show a file or open a folder in Explorer. Only paths under the data folder, the library, or a folder Plinth imported
+/// from are allowed: the last is where a native package's tokenizer folder belongs (the "open the model folder" action,
+/// issues #75 and #94), and it is Plinth's own record of where the model came from, never an arbitrary path.
 #[tauri::command]
 pub async fn reveal_path(handle: AppHandle, app: A<'_>, req: PathReq) -> R<()> {
     let p = std::path::PathBuf::from(&req.path);
@@ -577,7 +579,8 @@ pub async fn reveal_path(handle: AppHandle, app: A<'_>, req: PathReq) -> R<()> {
     let root = app.library_root().await;
     let canon = |x: &std::path::Path| std::fs::canonicalize(x).unwrap_or_else(|_| x.to_path_buf());
     let cp = canon(&p);
-    if !(cp.starts_with(canon(&data)) || cp.starts_with(canon(&root))) {
+    let imported = super::library::import_source_folders(&root).into_iter().any(|d| cp.starts_with(canon(&d)));
+    if !(cp.starts_with(canon(&data)) || cp.starts_with(canon(&root)) || imported) {
         return Err(super::errors::err(Code::RevealNotAllowed, &[]));
     }
     feedback::reveal(&handle, &req.path)

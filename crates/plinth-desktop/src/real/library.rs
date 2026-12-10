@@ -34,10 +34,17 @@ pub(super) fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64)>, depth:
     }
 }
 
-/// `mmproj` for a vision projector (it is not a model of its own), `model` for everything else.
+/// `mmproj` for a vision projector, `sidecar` for a pack's companion (`Vision.strata`, an `MTP/` draft layer), `model`
+/// for everything else. Neither of the first two is a model of its own (issues #75 and #94).
 pub(super) fn file_kind(name: &str) -> &'static str {
     let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
-    if base.starts_with("mmproj") { "mmproj" } else { "model" }
+    if base.starts_with("mmproj") {
+        "mmproj"
+    } else if plinth_core::native::is_sidecar(name) {
+        "sidecar"
+    } else {
+        "model"
+    }
 }
 
 pub(super) fn is_weights(name: &str) -> bool {
@@ -113,7 +120,14 @@ pub fn list(root: &Path) -> Vec<Value> {
                 }
                 // A file imported from another volume is not linked into the folder: the sidecar names where it stays.
                 let files = folder_files(&rev.path());
-                let weights: Vec<&FolderFile> = files.iter().filter(|f| is_weights(&f.path)).collect();
+                let all: Vec<&FolderFile> = files.iter().filter(|f| is_weights(&f.path)).collect();
+                // A native package's companions (its Vision picture file, an MTP draft layer) are not models of their own
+                // (issues #75 and #94): the row lists the pack. A folder that holds only companions keeps them listed, so
+                // the model is still visible and its plan can say what is missing.
+                let mut weights: Vec<&FolderFile> = all.iter().copied().filter(|f| !plinth_core::native::is_sidecar(&f.path)).collect();
+                if weights.is_empty() {
+                    weights = all;
+                }
                 if weights.is_empty() {
                     continue;
                 }
@@ -153,6 +167,16 @@ pub fn import_with_file(root: &Path, file: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The file Plinth prepares for a library selection: a native package's companion (the `MTP/` draft layer of issue #75,
+/// a `Vision.strata` picture file) is replaced by the main pack beside it, so the engine is never handed a 0.38 GB
+/// draft layer. A selection that already names the pack, or any other file, is returned as it is.
+fn prepared_file(path: PathBuf) -> PathBuf {
+    if !plinth_core::native::is_sidecar(&path.to_string_lossy()) {
+        return path;
+    }
+    plinth_engines::qwen4::native_package(&path).map(|p| p.pack).unwrap_or(path)
 }
 
 /// The first shard (or only file) of a model in the library: by file name, then by variant id or quantisation.
@@ -204,10 +228,10 @@ pub fn find_model_path(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
             })
             .or_else(|| if fl.is_empty() || exact_pack { None } else { candidates.iter().find(|f| pack_engine(&f.path).is_none() && f.path.to_ascii_lowercase().contains(&fl) && !f.path.to_ascii_lowercase().contains("mmproj")) });
         if let Some(p) = pick {
-            return Some(p.absolute.clone());
+            return Some(prepared_file(p.absolute.clone()));
         }
         if best.is_none() && !exact_pack {
-            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !f.path.to_ascii_lowercase().contains("mmproj") && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).map(|f| f.absolute.clone());
+            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !f.path.to_ascii_lowercase().contains("mmproj") && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).map(|f| prepared_file(f.absolute.clone()));
         }
     }
     best
@@ -258,9 +282,33 @@ fn candidates_json(candidates: &[plinth_runtime::ImportCandidate]) -> Vec<Value>
             json!({
                 "id": c.id, "rel": c.rel, "folder": c.folder, "format": c.format.as_str(), "family": c.family,
                 "file_count": c.file_count, "bytes": c.bytes, "size_gb": gb(c.bytes),
+                // What a native Strata package still lacks (issues #75, #94): the import goes ahead, the warning names the
+                // files and the folder they belong in.
+                "warnings": c.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(),
             })
         })
         .collect()
+}
+
+/// The folders Plinth itself imported from: each import's recorded source folder. They are the one place outside the
+/// library that Plinth opens for a person, for the prepare page's "open the model folder" action (issues #75, #94): the
+/// tokenizer folder and the PLE table belong in the package there.
+pub fn import_source_folders(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let models = root.join("models");
+    let Ok(owners) = std::fs::read_dir(&models) else { return out };
+    for o in owners.flatten().filter(|e| e.path().is_dir()) {
+        let Ok(repos) = std::fs::read_dir(o.path()) else { continue };
+        for r in repos.flatten().filter(|e| e.path().is_dir()) {
+            let Ok(revs) = std::fs::read_dir(r.path()) else { continue };
+            for rev in revs.flatten().filter(|e| e.path().is_dir()) {
+                if let Some(side) = plinth_runtime::library::import_sidecar(&rev.path()) {
+                    out.push(side.source_folder);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Import a folder the user already has. `confirm = false` scans only; `only` names the candidates to import (their
@@ -280,6 +328,16 @@ pub async fn import_folder(app: &Arc<App>, handle: &AppHandle, path: String, con
             u.plain()
         })?;
     if scan.candidates.is_empty() {
+        // A folder of pack companions alone (an `MTP/` draft layer, a `Vision.strata` picture file) holds no model: say what
+        // these files are and where the pack is, rather than "no weights in this folder" (issues #75, #94).
+        let companions = plinth_runtime::library::pack_companions(&src);
+        if !companions.is_empty() {
+            let names = companions.iter().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(", ");
+            return Err(errors::err(
+                Code::ImportStrataSidecarOnly,
+                &[("folder", json!(src.to_string_lossy())), ("files", json!(names))],
+            ));
+        }
         return Err(errors::err(Code::LibNoWeights, &[]));
     }
     let root = app.library_root().await;
@@ -384,8 +442,12 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     let files = entry["files"].as_array().cloned().unwrap_or_default();
     let lower = |f: &Value| f["name"].as_str().unwrap_or("").to_ascii_lowercase();
     let ggufs: Vec<&Value> = files.iter().filter(|f| { let n = lower(f); n.ends_with(".gguf") && !n.contains("mmproj") }).collect();
-    // A `.strata` or `.basalt` pack is the model itself: nothing else in the folder counts towards its size.
+    // A `.strata` or `.basalt` pack is the model itself: nothing else in the folder counts towards its size. A companion
+    // of a native package (the Vision picture file, an `MTP/` draft layer) is not a model, so the card names the pack
+    // beside it (issues #75 and #94).
     let packs: Vec<&Value> = files.iter().filter(|f| pack_engine(&lower(f)).is_some()).collect();
+    let mains: Vec<&Value> = packs.iter().copied().filter(|f| !plinth_core::native::is_sidecar(&lower(f))).collect();
+    let packs: Vec<&Value> = if mains.is_empty() { packs } else { mains };
     let native = !packs.is_empty();
     if ggufs.is_empty() && !native {
         return Err(errors::err(Code::LibNoGguf, &[]));
@@ -749,6 +811,83 @@ mod tests {
         assert_eq!(v[1]["id"], "local/Packed");
         assert_eq!(v[1]["format"], "basalt");
         assert_eq!(v[1]["file_count"], 1);
+    }
+
+    /// Issue #94: a Strata folder imported without its `tokenizer/` folder (and without the PLE table) is a warning in the
+    /// import preview, not a refusal — the person may add the files later. The same scan that names the files imports the
+    /// folder, and the warning names the folder the files belong in.
+    #[test]
+    fn a_strata_import_without_its_companions_warns_and_still_imports() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Qwen4-Strata");
+        write(&src.join(plinth_core::native::PACK), &[9u8; 4096]);
+        // the preview the import screen draws: the candidate carries what the package still lacks
+        let scan = plinth_runtime::scan_import(&src).unwrap();
+        let preview = candidates_json(&scan.candidates);
+        let warnings = preview[0]["warnings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(warnings.len(), 1, "{preview:?}");
+        assert_eq!(warnings[0]["code"], "import_strata_companions", "{preview:?}");
+        let files = warnings[0]["params"]["files"].as_str().unwrap_or_default();
+        assert!(files.contains(plinth_core::native::PLE_FILES[0]), "the PLE table is named: {files}");
+        for name in plinth_core::native::TOKENIZER_FILES {
+            assert!(files.contains(name), "the four tokenizer files are named: {files}");
+        }
+        assert_eq!(warnings[0]["params"]["folder"], json!(src.to_string_lossy()), "{preview:?}");
+
+        // the import goes ahead: fixing the package later is the point of the warning
+        let library = d.path().join("lib");
+        let lib = Library::open(&library).unwrap();
+        let report = lib.import_folder(&src, &plinth_runtime::progress::NullSink).unwrap();
+        assert!(report.model_dir.join(plinth_core::native::PACK).is_file());
+        // and the folder Plinth imported from is one it will open for the person (the missing files go there)
+        let sources = import_source_folders(&library);
+        assert_eq!(sources.len(), 1, "{sources:?}");
+        assert_eq!(std::fs::canonicalize(&sources[0]).unwrap(), std::fs::canonicalize(&src).unwrap());
+    }
+
+    /// Issue #75: a native Strata package is one model. The library row lists the pack, not its `MTP/` draft layer or its
+    /// `Vision.strata` picture file; the card names the pack; and a saved selection of the draft layer (`desktop-ui.json`
+    /// pointed at `MTP/Qwen4-...-MTP-ptq-*.strata`, 0.38 GB) is resolved to the main pack beside it — the file Plinth's
+    /// native package search hands the engine.
+    #[tokio::test]
+    async fn a_selection_of_the_mtp_companion_is_resolved_to_the_main_pack() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("Qwen4-Strata").join("imported");
+        let pack = plinth_core::native::PACK;
+        write(&rev.join(pack), &[9u8; 4096]);
+        write(&rev.join(plinth_core::native::PLE_FILES[0]), &[8u8; 512]);
+        write(&rev.join(plinth_core::native::VISION_PACK), &[7u8; 64]);
+        let draft = rev.join("MTP").join("Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata");
+        write(&draft, &[6u8; 38]);
+        for name in plinth_core::native::TOKENIZER_FILES {
+            write(&rev.join("tokenizer").join(name), b"{}");
+        }
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(library.clone());
+
+        // the library row: the pack and its PLE table, never the companions
+        let listed = list(&library);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let names: Vec<&str> = listed[0]["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(names, [pack, plinth_core::native::PLE_FILES[0]], "the companions are not model files: {names:?}");
+
+        // the card names the pack, not the draft layer
+        let card = local_card(&app, "local/Qwen4-Strata").await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(card["files"][0]["name"], pack, "{card}");
+        assert_eq!(card["files"][0]["verdict"]["engine"], "strata", "{card}");
+
+        // a saved selection of the draft layer prepares the main pack beside it
+        let found = find_model_path(&library, "local/Qwen4-Strata", "MTP/Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata").unwrap();
+        assert_eq!(found.file_name().unwrap().to_str().unwrap(), pack, "{found:?}");
+        let pkg = plinth_engines::qwen4::native_package(&draft).unwrap();
+        assert_eq!(pkg.pack, rev.join(pack));
+        assert_eq!(pkg.root, rev, "the companions resolve from the package root, not the draft layer's folder");
+        assert_eq!(pkg.ple.as_deref(), Some(rev.join(plinth_core::native::PLE_FILES[0]).as_path()));
+
+        // the import's recorded source folder is the one folder outside the library Plinth opens for a person
+        assert!(import_source_folders(&library).is_empty(), "nothing was imported through the library here");
     }
 
     /// The stall of issue #4: onboarding asks for the card of the folder it just imported, and the import of another

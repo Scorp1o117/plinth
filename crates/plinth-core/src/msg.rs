@@ -107,6 +107,17 @@ codes! {
     BasaltNativePackLink = "basalt_native_pack_link" ["repo", "file", "size", "sha256"] Text;
     BasaltPackUnverified = "basalt_pack_unverified" ["file", "size", "sha256"] Text;
     StrataNoPleSource = "strata_no_ple_source" ["model", "tensor", "file", "renamed"] WhatWhy;
+    // A native Strata package whose companions are not where Plinth looked (issues #75 and #94): the file that is
+    // missing, every place it was looked for, and the fix. `pack_dir` is the folder the files belong in, so the error
+    // can offer to open it.
+    StrataPleMissing = "strata_ple_missing" ["pack", "pack_dir", "file", "searched", "repo"] WhatWhy;
+    StrataTokenizerMissing = "strata_tokenizer_missing" ["pack", "pack_dir", "tokenizer_dir", "files", "searched", "repo"] WhatWhy;
+    // A companion pack (the Vision picture file or an MTP draft layer) was chosen as the model: name the main pack.
+    StrataSidecarChosen = "strata_sidecar_chosen" ["file", "kind", "pack", "pack_dir"] Text;
+    StrataSidecarOnly = "strata_sidecar_only" ["file", "kind", "dir"] WhatWhy;
+    // The import preview: a Strata folder that will import, but cannot run until its companions are added.
+    ImportStrataCompanions = "import_strata_companions" ["folder", "files"] Text;
+    ImportStrataSidecarOnly = "import_strata_sidecar_only" ["folder", "files"] Text;
     PlanInputChanged = "plan_input_changed" ["model"] WhatWhy;
     PlanInputsUnresolved = "plan_inputs_unresolved" ["model"] WhatWhy;
     ConvertMemoryLimitUnavailable = "convert_memory_limit_unavailable" ["detail"] WhatWhy;

@@ -6,8 +6,9 @@
 //! * [`manifest`]: declarative model variants and the fetch plan against a store.
 //! * [`fingerprint`]: build stamps that bind a derived artifact to its inputs.
 //!
-//! Two file names are read here because more than one crate pairs them: [`shard`] (the parts of a
-//! split GGUF) and [`projector`] (a vision model's `mmproj`).
+//! Three file names are read here because more than one crate pairs them: [`shard`] (the parts of a
+//! split GGUF), [`projector`] (a vision model's `mmproj`) and [`native`] (a native model pack and the
+//! companion files it reads beside it).
 
 pub mod cas;
 pub mod error;
@@ -15,6 +16,7 @@ pub mod fingerprint;
 pub mod hash;
 pub mod manifest;
 pub mod msg;
+pub mod native;
 pub mod origin;
 pub mod projector;
 pub mod redact;

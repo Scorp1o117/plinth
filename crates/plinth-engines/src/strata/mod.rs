@@ -726,7 +726,7 @@ impl EngineAdapter for StrataAdapter {
         if qwen4::is_strata_native(model.first()) {
             match qwen4::native_requirement(model) {
                 Ok(()) => qwen4::model_support(base, qwen4::native_warnings(model)),
-                Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why], warnings: qwen4::native_warnings(model) },
+                Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why.to_string()], warnings: qwen4::native_warnings(model) },
             }
         } else {
             match qwen4::require_gguf("Strata", model) {
@@ -900,10 +900,16 @@ impl EngineAdapter for StrataAdapter {
         // extra arguments are one argv list after Plinth's own; what this engine does not take stops the plan here
         check_extra_args_for(EngineId::Strata, route == Route::Native, &opts.extra_args).map_err(Error::Unsupported)?;
         let model_warnings = match route {
-            Route::Native => qwen4::native_requirement(model).map(|()| qwen4::native_warnings(model)),
-            Route::Gguf => qwen4::require_gguf("Strata", model).map(|()| qwen4::gguf_warnings("Strata", model)),
-        }
-        .map_err(|why| Error::Unsupported(why))?;
+            // a native pack's companions are a coded refusal that names the file and where it was looked for (issues #75, #94)
+            Route::Native => {
+                qwen4::native_requirement(model)?;
+                qwen4::native_warnings(model)
+            }
+            Route::Gguf => {
+                qwen4::require_gguf("Strata", model).map_err(Error::Unsupported)?;
+                qwen4::gguf_warnings("Strata", model)
+            }
+        };
         // The PLE source comes first: with none there is nothing to convert for, and the answer names the file.
         // A file the person chose themselves (issue #62) is validated here, before any build is picked.
         let ple = match route {

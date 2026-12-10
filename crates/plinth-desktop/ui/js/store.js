@@ -130,7 +130,10 @@ export function realFileName(card, f) {
 
 export const librarySelection = (cur) => cur && S.library.find((l) => l.repo === cur.repo
   && (cur.revision ? l.revision === cur.revision : !l.revision || l.engine)
-  && l.files.some((f) => f.name === cur.file));
+  && (l.files.some((f) => f.name === cur.file)
+    // A selection saved for a native pack's companion (`MTP/…strata`, `Vision.strata`) still belongs to that model: the
+    // library row lists the pack, and the backend prepares the main pack beside it (issues #75 and #94).
+    || (/\.strata$/i.test(cur.file || '') && l.files.some((f) => /\.strata$/i.test(f.name)))));
 
 export function selectedCard(cur) {
   if (!cur) return null;
