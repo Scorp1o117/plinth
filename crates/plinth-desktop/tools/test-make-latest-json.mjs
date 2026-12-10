@@ -3,7 +3,8 @@
 // Run:  node --test tools/test-make-latest-json.mjs      (from crates/plinth-desktop)
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -186,5 +187,80 @@ describe('make-latest-json.mjs', () => {
     const r = run(s, ['--version', '0.1.0-rc.5']);
     assert.equal(r.code, 1);
     assert.deepEqual(r.json, { old: true });
+  });
+});
+
+describe('the linux-x86_64 entries', () => {
+  // The Linux bundles are not signed: their entries carry the version, the release asset url, the sha256 and the size,
+  // and the app checks those two numbers itself (plinth_core::appupdate).
+  const linuxFiles = (dir, { appimage = '0.1.0-rc.5', deb = appimage, appimageName, debName } = {}) => {
+    const a = path.join(dir, appimageName ?? `Plinth_${appimage}_amd64.AppImage`);
+    const d = path.join(dir, debName ?? `Plinth_${deb}_amd64.deb`);
+    writeFileSync(a, 'not really an AppImage, but a file with a size');
+    writeFileSync(d, 'not really a deb');
+    return { appimage: a, deb: d };
+  };
+  const sha = (f) => createHash('sha256').update(readFileSync(f)).digest('hex');
+
+  test('both packages are written with version, release url, sha256 and size; the windows entry is unchanged', () => {
+    const s = scenario({ fileVersion: '0.1.0-rc.5' });
+    const l = linuxFiles(s.dir);
+    const r = run(s, ['--version', '0.1.0-rc.5', '--linux-appimage', l.appimage, '--linux-deb', l.deb]);
+    assert.equal(r.code, 0, r.out);
+    assert.doesNotMatch(r.out, /FAIL/);
+    const linux = r.json.platforms['linux-x86_64'];
+    assert.deepEqual(linux.appimage, {
+      version: '0.1.0-rc.5',
+      url: 'https://github.com/test-owner/test-repo/releases/download/v0.1.0-rc.5/Plinth_0.1.0-rc.5_amd64.AppImage',
+      sha256: sha(l.appimage),
+      size: statSync(l.appimage).size,
+    });
+    assert.deepEqual(linux.deb, {
+      version: '0.1.0-rc.5',
+      url: 'https://github.com/test-owner/test-repo/releases/download/v0.1.0-rc.5/Plinth_0.1.0-rc.5_amd64.deb',
+      sha256: sha(l.deb),
+      size: statSync(l.deb).size,
+    });
+    assert.equal(linux.appimage.sha256, createHash('sha256').update('not really an AppImage, but a file with a size').digest('hex'));
+    // the signed Windows entry is exactly what it was without the flags
+    const w = scenario({ fileVersion: '0.1.0-rc.5' });
+    const before = run(w, ['--version', '0.1.0-rc.5']);
+    assert.deepEqual(r.json.platforms['windows-x86_64'], before.json.platforms['windows-x86_64']);
+    assert.equal(r.json.version, before.json.version);
+  });
+  test('without the flags the manifest is the windows-only one it always was', () => {
+    const s = scenario({ fileVersion: '0.1.0-rc.5' });
+    const r = run(s, ['--version', '0.1.0-rc.5']);
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(Object.keys(r.json.platforms), ['windows-x86_64']);
+  });
+  test('one package only: the other entry is simply absent', () => {
+    const s = scenario({ fileVersion: '0.1.0-rc.5' });
+    const l = linuxFiles(s.dir);
+    const r = run(s, ['--version', '0.1.0-rc.5', '--linux-deb', l.deb]);
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(Object.keys(r.json.platforms['linux-x86_64']), ['deb']);
+  });
+  test('a deb whose file name version is not the manifest version: refused, nothing written', () => {
+    const s = scenario({ fileVersion: '0.1.0-rc.5' });
+    const l = linuxFiles(s.dir, { deb: '0.1.0-rc.4' });
+    const r = run(s, ['--version', '0.1.0-rc.5', '--linux-deb', l.deb]);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /FAIL\s+linux-x86_64 deb: the file name version is the manifest version/);
+    assert.equal(r.json, null, 'a refused manifest writes no file');
+  });
+  test('a file that is not <product>_<version>_amd64.<ext>: refused', () => {
+    const s = scenario({ fileVersion: '0.1.0-rc.5' });
+    const l = linuxFiles(s.dir, { appimageName: 'Plinth-0.1.0-rc.5.AppImage' });
+    const r = run(s, ['--version', '0.1.0-rc.5', '--linux-appimage', l.appimage]);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /FAIL\s+linux-x86_64 appimage: the file name carries a version/);
+    assert.equal(r.json, null);
+  });
+  test('a missing package file is an argument error (exit 2)', () => {
+    const s = scenario({ fileVersion: '0.1.0-rc.5' });
+    const r = run(s, ['--version', '0.1.0-rc.5', '--linux-appimage', path.join(s.dir, 'gone.AppImage')]);
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, /does not exist/);
   });
 });

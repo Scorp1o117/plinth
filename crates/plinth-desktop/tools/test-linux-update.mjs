@@ -64,10 +64,12 @@ test('the announced version offers a download for both packages, and a restart o
   assert.equal(a.sha256.length, 64, 'the sha256 from latest.json is shown');
   assert.equal(a.size, 1234);
 
-  const d = linuxView(withState(deb, { state: 'available', version: '0.1.7' }));
+  // The backend also sends the command while the .deb is only announced; it names a file that is not on disk yet.
+  const d = linuxView(withState(deb, { state: 'available', version: '0.1.7', command: 'sudo apt install ./Plinth_0.1.7_amd64.deb' }));
   assert.equal(d.show.download, true);
   assert.equal(d.show.relaunch, false);
   assert.equal(d.command, '', 'no command before the file is downloaded');
+  assert.equal(d.show.copy, false);
 });
 
 test('an AppImage that was replaced offers the restart and names the kept old copy', () => {

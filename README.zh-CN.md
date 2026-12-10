@@ -87,7 +87,7 @@ chmod +x Plinth_0.1.6_amd64.AppImage && ./Plinth_0.1.6_amd64.AppImage
 
 两个包都要求 glibc 2.39 或更新——Ubuntu 24.04+ 或 Debian 13+；Debian 12 及更早跑不了这个构建。deb 里声明了 WebKitGTK 4.1 的运行时库（`libwebkit2gtk-4.1-0`，以及 GTK 3 与 libsoup 3），`apt` 会装上；AppImage 自带了大部分所需库，但在系统库版本差得远的发行版上仍可能起不来。系统没有 FUSE 时 AppImage 没法直接挂载运行：用 `./Plinth_0.1.6_amd64.AppImage --appimage-extract-and-run`，或者 `--appimage-extract` 后跑 `squashfs-root/AppRun`。引擎目录带 Linux 包了（llama.cpp、Strata、PolyStrata 和 Basalt 的 CUDA 版），显卡从 `/sys/class/drm` 读。
 
-已经验证过的：在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上——release 构建、`plinth hw` 硬件识别、llama.cpp CUDA 冒烟（6/6）、deb 安装加桌面首屏、AppImage 解包加桌面。其他发行版和裸机 Linux 还没跑过，Strata/Basalt 在 Linux 上启动仍按「新功能」看待。这些包没有签名，应用内更新还不覆盖 Linux，Linux 版升级靠下载新包。Windows 上仍以安装包为正式支持的路径。
+已经验证过的：在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上——release 构建、`plinth hw` 硬件识别、llama.cpp CUDA 冒烟（6/6）、deb 安装加桌面首屏、AppImage 解包加桌面。其他发行版和裸机 Linux 还没跑过，Strata/Basalt 在 Linux 上启动仍按「新功能」看待。这些包没有签名。从 0.1.7 起应用自己更新它们：AppImage 下载新版本、核对 `latest.json` 里的 SHA-256 和文件大小后替换自身，不需要 root；deb 安装会下载新包并显示 `sudo apt install ./Plinth_<version>_amd64.deb` 命令给你执行（Plinth 不会运行 `sudo`）。Windows 上仍以安装包为正式支持的路径。细节与限制见 [docs/linux-updates.md](docs/linux-updates.md)。
 
 ### 接入你的软件
 
@@ -205,7 +205,7 @@ cargo build -p plinth-desktop --features custom-protocol # 带界面的调试版
 ## 系统要求与现阶段说明
 
 - **Windows 10/11 x64 与 Ubuntu 24.04 x86_64 是经测试的平台；其他发行版和裸机 Linux 还没跑过**，没有 macOS 构建。Linux 要求 glibc 2.39 或更新（Ubuntu 24.04+、Debian 13+；Debian 12 及更早跑不了这个构建）。推荐 NVIDIA CUDA 显卡；AMD、Intel 和只用 CPU 的机器通过 llama.cpp 和各引擎自己的包运行。
-- **安装包没有代码签名。** 第一次运行时 SmartScreen 会提示，请先核对 SHA-256 再继续。Linux 包同样没有签名。应用自更新另有一套签名（目前只覆盖 Windows；应用内更新还不覆盖 Linux），引擎更新只安装校验值内置在 Plinth 里、或由 GitHub 官方接口发布的版本。
+- **安装包没有代码签名。** 第一次运行时 SmartScreen 会提示，请先核对 SHA-256 再继续。Linux 包同样没有签名。应用自更新在 Windows 上另有一套签名；Linux 包没有签名，应用内更新靠 `latest.json` 经 HTTPS 提供的 SHA-256 加 GitHub 发布资源地址来校验（见 [docs/linux-updates.md](docs/linux-updates.md)）。引擎更新只安装校验值内置在 Plinth 里、或由 GitHub 官方接口发布的版本。
 - **引擎按需下载，不随安装包分发。** 三套专用引擎只在一个模型家族、一台电脑上真跑过；其他模型会先警告，由引擎决定。Basalt 上的 GGUF 要先转换（约 37 GB，你确认后才会开始，比原生包慢），Strata 目前的一次转换约 25 GB、约 60 分钟。
 - **PolyStrata 会把约 11.5 GB 的逐层表映射进内存。** 空闲内存比验证时少时它会从磁盘分页，加载会变慢；Plinth 只提示不拦启动。
 - **估算就是估算。** 显存、加载进度和非实时速度都是从这台电脑和文件头算出来的，界面上会标明。下载暂不支持限速。

@@ -37,10 +37,12 @@
 # and unused here; on Linux the `windows` bundle section is inert.
 #
 # No updater signing: `createUpdaterArtifacts` is false in tauri.linux.json, so the build needs
-# no signing key and CI holds none. The signed latest.json the Windows release publishes names
-# only the NSIS installer, so a Linux build checking it would be offered a Windows setup; the
-# Linux updater manifest (and the per-platform selection in the app) is deferred work. Do not
-# "fix" that by generating a key in CI.
+# no signing key and CI holds none. The Linux packages are not signed: the app reads their
+# entries from latest.json (appimage/deb with version, release url, sha256 and size) and checks
+# the sha256 and size itself, so no key is involved (docs/linux-updates.md). This workflow still
+# publishes nothing; the release generates the manifest with make-latest-json.mjs and passes the
+# two bundles with --linux-appimage/--linux-deb. Do not "fix" the unsigned packages by
+# generating a key in CI.
 #
 # System libraries are the Tauri 2 Linux prerequisites for the locked CLI: WebKitGTK 4.1 and
 # libsoup 3 (the webview), GTK 3, libappindicator (the tray icon), librsvg (bundler icon

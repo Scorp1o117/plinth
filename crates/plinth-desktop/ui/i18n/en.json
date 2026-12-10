@@ -1582,6 +1582,8 @@
   "settings.linux_idle": "Check for a newer release.",
   "settings.linux_kind_appimage": "an AppImage",
   "settings.linux_kind_deb": "a Debian package (.deb)",
+  "settings.linux_mode_auto": "Download automatically (an AppImage replaces itself and offers a restart; a .deb is left for you to install)",
+  "settings.linux_mode_remind": "Notify me and wait for my click",
   "settings.linux_no_elevation": "Plinth never runs sudo: installing the .deb is your command, and quitting Plinth is not required.",
   "settings.linux_old_kept": "The copy you ran before is kept as <code>{name}</code> until the next successful start.",
   "settings.linux_package_line": "This copy runs from {kind}, so that package is what an update replaces.",

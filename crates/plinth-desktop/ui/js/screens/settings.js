@@ -51,6 +51,8 @@ export function legacyBanner() {
  */
 function linuxUpdateCard(v) {
   const st = v.state;
+  const s = S.settings || {};
+  const src = updateAddressField(s.update_endpoint, S.linux, t('settings.update_address_placeholder'));
   const fail = st === 'error' || st === 'refused';
   const ok = st === 'up_to_date' || st === 'ready' || st === 'downloaded';
   const meta = [v.size ? bytesExact(v.size) : '', v.file].filter(Boolean).join(' · ');
@@ -66,6 +68,8 @@ function linuxUpdateCard(v) {
     ${v.command ? `<div class="field"><span class="lbl">${t('settings.linux_run_command')}</span><pre class="code" tabindex="0">${esc(v.command)}</pre><div class="chips"><button class="btn btn-outline sm" data-action="copy" data-copy="${esc(v.command)}">${ico('copy', true)}<span>${t('act.copy_command')}</span></button><button class="btn btn-ghost sm" data-action="linux-upd-folder">${ico('folder', true)}${t('act.open_downloads')}</button></div><p class="t-meta mono">${esc(v.folder)}</p></div>
       <p class="t-meta">${ico('info', true)}${t(v.elevationKey)}</p>` : ''}
     ${v.oldName ? `<p class="t-meta">${ico('check', true)}${th('settings.linux_old_kept', { name: v.oldName })}</p>` : ''}
+    <div class="field"><span class="lbl">${t('settings.update_mode')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.update_mode')}">${[['auto', t('settings.linux_mode_auto')], ['remind', t('settings.linux_mode_remind')]].map(([k, l]) => `<label><input type="radio" name="update_mode" value="${k}" ${(s.update_mode || 'auto') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
+    <div class="field"><label for="s-lin-upd-ep">${t('settings.update_address')} <span class="hint">${t('settings.every_update_package_must_pass')}</span></label><input class="input mono" id="s-lin-upd-ep" data-s="update_endpoint" value="${esc(src.value)}" placeholder="${esc(src.placeholder)}" spellcheck="false" autocomplete="off">${src.fromBuild ? `<span class="hint">${t('settings.update_address_from_build')}</span>` : ''}</div>
     <div class="chips">
       <button class="btn btn-outline sm" data-action="linux-upd-check" ${v.show.check ? '' : 'aria-disabled="true"'}>${ico('refresh', true)}${t('settings.check_for_updates')}</button>
       ${v.show.download ? `<button class="btn btn-primary sm" data-action="linux-upd-download">${ico('download', true)}${t('act.download_update')}</button>` : ''}

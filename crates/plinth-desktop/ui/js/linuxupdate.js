@@ -63,7 +63,9 @@ export function linuxView(s) {
   const reason = String(s.reason || '');
   const version = String(s.version || '');
   const pct = Math.max(0, Math.min(1, Number(s.pct) || 0));
-  const command = String(s.command || '').trim();
+  // The command belongs to the file that was downloaded: the status also carries it while the .deb is only announced,
+  // and showing it then would name a file that is not on disk yet.
+  const command = state === 'downloaded' ? String(s.command || '').trim() : '';
   const stateKey = state === 'refused' ? REASON_KEYS[reason] || 'settings.linux_failed' : STATE_KEYS[state] || 'settings.linux_failed';
   const oldName = baseName(s.old);
   return {

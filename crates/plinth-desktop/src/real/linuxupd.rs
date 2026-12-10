@@ -95,7 +95,9 @@ pub fn status(app: &App, h: &AppHandle) -> Value {
     s["kind"] = json!(kind.code());
     s["current"] = json!(h.package_info().version.to_string());
     s["mode"] = json!(super::updater::mode(app));
+    // `endpoint` is the name the shared address field of the card reads (js/updatesrc.js); it is the same manifest.
     s["manifest_url"] = json!(super::updater::endpoint(app).unwrap_or_default());
+    s["endpoint"] = s["manifest_url"].clone();
     // The honesty line the page shows: unsigned packages, sha256 from latest.json over HTTPS, GitHub release asset only.
     s["signed"] = json!(false);
     s["integrity"] = json!("sha256");

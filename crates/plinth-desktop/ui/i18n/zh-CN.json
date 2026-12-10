@@ -1582,6 +1582,8 @@
   "settings.linux_idle": "检查是否有新版本。",
   "settings.linux_kind_appimage": "AppImage",
   "settings.linux_kind_deb": "Debian 包（.deb）",
+  "settings.linux_mode_auto": "自动下载（AppImage 会替换自身并提供重启；deb 只下载，等你安装）",
+  "settings.linux_mode_remind": "只通知，等我操作",
   "settings.linux_no_elevation": "Plinth 不会运行 sudo：安装 .deb 由你执行命令，也不需要退出 Plinth。",
   "settings.linux_old_kept": "之前运行的副本会保留为 <code>{name}</code>，直到下次成功启动。",
   "settings.linux_package_line": "这个副本从{kind}运行，更新替换的就是这个包。",
