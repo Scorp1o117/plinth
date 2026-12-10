@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Plinth · 局域网管理 / LAN admin</title>
+<link rel="stylesheet" href="/admin/style.css">
+</head>
+<body>
+<a class="skip" href="#main" data-i18n="skip">跳到内容</a>
+<header class="top">
+  <div class="brand">
+    <span class="mark" aria-hidden="true">P</span>
+    <div>
+      <h1 data-i18n="title">局域网管理</h1>
+      <p class="meta" id="subtitle" data-i18n="subtitle">同一个 Plinth 网关，为局域网里的设备管理模型和设置</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span id="conn" class="pill" data-state="wait" data-i18n="connecting">连接中…</span>
+    <button id="lang" class="btn ghost" type="button" title="切换语言 / Switch language">EN</button>
+  </div>
+</header>
+
+<div id="keybar" class="notice keybar" hidden>
+  <div class="grow">
+    <p class="t-item" data-i18n="key_title">这个网关要求访问密钥</p>
+    <p class="t-meta" data-i18n="key_body">管理员打开了“要求密钥”。密钥只保存在这个浏览器标签页里，关闭后就忘掉。</p>
+  </div>
+  <form id="keyform" class="keyrow">
+    <input id="keyinput" type="password" autocomplete="off" spellcheck="false" data-i18n-attr="placeholder|key_placeholder" placeholder="访问密钥">
+    <button class="btn" type="submit" data-i18n="key_save">使用密钥</button>
+  </form>
+</div>
+
+<main id="main">
+  <section class="card" aria-labelledby="h-status">
+    <div class="rule">
+      <h2 id="h-status" data-i18n="status">状态</h2>
+      <span id="model-pill" class="pill" data-state="idle">—</span>
+    </div>
+    <dl class="facts">
+      <div><dt data-i18n="f_model">运行中的模型</dt><dd id="f-model">—</dd></div>
+      <div><dt data-i18n="f_port">端口</dt><dd id="f-port">—</dd></div>
+      <div><dt data-i18n="f_uptime">运行时间</dt><dd id="f-uptime">—</dd></div>
+      <div><dt data-i18n="f_clients">连接的设备</dt><dd id="f-clients">—</dd></div>
+      <div><dt data-i18n="f_bind">监听地址</dt><dd id="f-bind">—</dd></div>
+      <div><dt data-i18n="f_version">版本</dt><dd id="f-version">—</dd></div>
+    </dl>
+    <h3 data-i18n="recent">最近的请求</h3>
+    <pre id="log" class="log" aria-live="polite"></pre>
+  </section>
+
+  <section class="card" aria-labelledby="h-models">
+    <div class="rule">
+      <h2 id="h-models" data-i18n="models">模型</h2>
+      <button id="refresh" class="btn ghost" type="button" data-i18n="refresh">刷新</button>
+    </div>
+    <p class="t-meta" id="models-note" data-i18n="models_note">加载或切换会把当前模型换掉，正在生成的内容会被停止。</p>
+    <ul id="modellist" class="models"></ul>
+    <p id="models-empty" class="empty" hidden data-i18n="models_empty">这个模型库里还没有模型。</p>
+    <button id="stop" class="btn danger" type="button" data-i18n="stop">停止模型</button>
+    <p id="models-error" class="notice error" hidden></p>
+  </section>
+
+  <section class="card" aria-labelledby="h-net">
+    <div class="rule"><h2 id="h-net" data-i18n="lan">局域网访问</h2><span id="lan-pill" class="pill" data-state="idle">—</span></div>
+    <div id="lan-warning" class="notice caution" hidden>
+      <div class="grow">
+        <p class="t-item" data-i18n="lan_warn_title">局域网里的任何人都能控制模型和设置</p>
+        <p class="t-meta" data-i18n="lan_warn_body">当前是“无需密钥”模式：同一局域网内的设备只要能打开这个地址，就能加载、切换、停止模型和修改这里显示的设置。只在可信的局域网里使用；需要限制时打开“要求密钥”。</p>
+      </div>
+    </div>
+    <label class="switch">
+      <input id="lan-on" type="checkbox" disabled>
+      <span class="track" aria-hidden="true"></span>
+      <span data-i18n="lan_on">允许局域网里的设备使用</span>
+    </label>
+    <label class="switch">
+      <input id="lan-key" type="checkbox" disabled>
+      <span class="track" aria-hidden="true"></span>
+      <span data-i18n="lan_key">要求密钥（访问密钥 / 管理密钥）</span>
+    </label>
+    <p id="lan-note" class="t-meta"></p>
+    <h3 data-i18n="urls">地址</h3>
+    <ul id="urls" class="urls"></ul>
+    <h3 data-i18n="clients">连接的设备</h3>
+    <ul id="clients" class="clients"></ul>
+    <p id="clients-empty" class="empty" data-i18n="clients_empty">还没有其他设备连接过。</p>
+  </section>
+
+  <section class="card" aria-labelledby="h-settings">
+    <div class="rule"><h2 id="h-settings" data-i18n="program">程序设置</h2></div>
+    <dl class="facts">
+      <div><dt data-i18n="f_library">模型库</dt><dd id="f-library">—</dd></div>
+      <div><dt data-i18n="f_engines">引擎</dt><dd id="f-engines">—</dd></div>
+      <div><dt data-i18n="f_proxy">代理</dt><dd id="f-proxy">—</dd></div>
+    </dl>
+    <p class="t-meta" data-i18n="program_note">模型库位置、代理和更新检查在 Plinth 桌面应用的设置里修改；这个页面只读显示。这里改动的局域网开关会写回同一份设置。</p>
+    <p id="settings-error" class="notice error" hidden></p>
+  </section>
+</main>
+
+<footer>
+  <p class="t-meta" data-i18n="footer">Plinth 网关 · 仅限自己的局域网 · 页面不包含任何密钥</p>
+</footer>
+<script type="module" src="/admin/app.js"></script>
+</body>
+</html>

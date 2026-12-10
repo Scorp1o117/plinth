@@ -11,16 +11,22 @@
 //!   from other localhost ports, and every request that changes something needs a proof that the caller knows the Windows user's
 //!   local management token (header `x-plinth-local-proof`, answered from a challenge, see [`plinth_runtime::local_peer`]; the
 //!   token itself is never sent) also from this PC. Reading status stays open on loopback.
-//! * **Remote access** is an opt-in ([`SecurityConfig`], see [`security`]): the gateway may then
-//!   listen on `0.0.0.0` or one local interface address, every request needs the access key, and
-//!   the management API (`/plinth/v1/...`) stays loopback-only unless separately enabled with its own key.
+//! * **LAN mode** is an opt-in ([`SecurityConfig`], see [`security`]): the gateway listens on `0.0.0.0` and accepts
+//!   private LAN addresses. Without keys (the 0.1.7 default) they are admitted with no key at all; with keys the 0.1.6
+//!   rules apply and the management API stays loopback-only unless separately enabled with its own key. Public source
+//!   addresses are refused even when bound wide.
+//! * `/admin` is a small same-origin management page served by the gateway itself ([`admin`]). It needs no key in
+//!   no-key mode; in key mode it asks for one. Every request that changes something from a browser must also pass the
+//!   `Origin`/`Host` check below.
 //! * One JSONL access log line per request (client address, remote or local, how it was admitted),
 //!   without prompt or answer text, and one [`RequestRecord`](crate::metrics::RequestRecord) per
 //!   inference request for the performance monitor.
 
+pub mod admin;
 pub mod anthropic;
 pub mod security;
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
@@ -66,7 +72,7 @@ pub enum MessagesMode {
     Translate,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GatewayConfig {
     pub listen: SocketAddr,
     pub access_log: Option<PathBuf>,
@@ -80,11 +86,42 @@ pub struct GatewayConfig {
     /// ask for no thinking") writes the engine's own "no thinking" field; `false` (the default) leaves the decision to
     /// the request, so only a client that asks for it gets no reasoning. See [`crate::thinking`].
     pub api_thinking_off: bool,
+    /// What the `/admin` page may read and change about the program that hosts the gateway (the desktop app attaches
+    /// one; the CLI leaves it out and the page then shows "not available here"). See [`AdminActions`].
+    pub admin: Option<Arc<dyn AdminActions>>,
+}
+
+/// What the `/admin` page can ask the program that hosts the gateway. Only the desktop implements it; without one the
+/// page still shows the gateway's own status, models and LAN state read-only.
+pub trait AdminActions: Send + Sync {
+    /// The library path, engines, proxy and version, without secrets. `Value::Null` means "not available here".
+    fn program_settings(&self) -> Value {
+        Value::Null
+    }
+    /// Turns the LAN mode on or off (persisting it and moving the listener) and answers what is live now.
+    fn set_lan<'a>(&'a self, enabled: bool, require_key: bool) -> AdminFut<'a, std::result::Result<Value, String>>;
+}
+
+pub type AdminFut<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+impl std::fmt::Debug for GatewayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The admin hook has no useful debug form and may hold app state; the rest is what a test or a log reads.
+        f.debug_struct("GatewayConfig")
+            .field("listen", &self.listen)
+            .field("access_log", &self.access_log)
+            .field("messages_mode", &self.messages_mode)
+            .field("security", &self.security)
+            .field("local_token", &self.local_token.as_ref().map(|_| "<hidden>"))
+            .field("api_thinking_off", &self.api_thinking_off)
+            .field("admin", &self.admin.as_ref().map(|_| "<attached>"))
+            .finish()
+    }
 }
 
 impl Default for GatewayConfig {
     fn default() -> Self {
-        Self { listen: DEFAULT_ADDR.parse().unwrap(), access_log: None, messages_mode: MessagesMode::Auto, security: SecurityConfig::default(), local_token: None, api_thinking_off: false }
+        Self { listen: DEFAULT_ADDR.parse().unwrap(), access_log: None, messages_mode: MessagesMode::Auto, security: SecurityConfig::default(), local_token: None, api_thinking_off: false, admin: None }
     }
 }
 
@@ -93,7 +130,7 @@ impl GatewayConfig {
     /// `gateway_port`. Fails when remote mode is on without a key.
     pub fn from_settings(s: &plinth_runtime::Settings) -> Result<Self> {
         let ip = s.remote.listen_ip().map_err(|e| Error::Gateway(e.to_string()))?;
-        let security = SecurityConfig::from_settings(&s.remote)?;
+        let security = SecurityConfig::from_settings(s)?;
         Ok(Self { listen: SocketAddr::new(ip, s.gateway_port), security, api_thinking_off: s.api.thinking_off_by_default, ..Self::default() })
     }
 }
@@ -180,6 +217,69 @@ struct GwState {
     /// Inference requests being served now, and when the last one started or ended (for the idle timer).
     in_flight: AtomicU64,
     last_activity: Mutex<Instant>,
+    /// Who has been asking, for the app's Settings and the `/admin` page: address, first and last request, count.
+    clients: Mutex<HashMap<IpAddr, ClientInfo>>,
+    /// The last access log lines, held in memory (50) so the page can show them without reading a file.
+    recent: Mutex<VecDeque<String>>,
+    /// See [`GatewayConfig::admin`].
+    admin: RwLock<Option<Arc<dyn AdminActions>>>,
+}
+
+/// One client address that has used the gateway.
+#[derive(Debug, Clone)]
+pub struct ClientInfo {
+    pub ip: IpAddr,
+    pub remote: bool,
+    pub requests: u64,
+    pub first_seen: Instant,
+    pub last_seen: Instant,
+    pub last_path: String,
+}
+
+impl ClientInfo {
+    fn json(&self) -> Value {
+        json!({
+            "ip": self.ip.to_string(),
+            "remote": self.remote,
+            "requests": self.requests,
+            "last_seen_secs": self.last_seen.elapsed().as_secs(),
+            "last_path": self.last_path,
+        })
+    }
+}
+
+/// Bounds for what the state keeps: 256 client addresses and 50 log lines. A flood of addresses cannot grow memory.
+const MAX_CLIENTS: usize = 256;
+const MAX_RECENT_LINES: usize = 50;
+
+impl GwState {
+    fn note_client(&self, ip: IpAddr, remote: bool, path: &str) {
+        let mut m = self.clients.lock().unwrap();
+        if m.len() >= MAX_CLIENTS && !m.contains_key(&ip) {
+            // drop the least recently seen address
+            if let Some(oldest) = m.iter().min_by_key(|(_, c)| c.last_seen).map(|(k, _)| *k) {
+                m.remove(&oldest);
+            }
+        }
+        let e = m.entry(ip).or_insert_with(|| ClientInfo { ip, remote, requests: 0, first_seen: Instant::now(), last_seen: Instant::now(), last_path: String::new() });
+        e.requests += 1;
+        e.last_seen = Instant::now();
+        e.last_path = path.to_string();
+    }
+
+    fn push_line(&self, line: String) {
+        let mut r = self.recent.lock().unwrap();
+        if r.len() >= MAX_RECENT_LINES {
+            r.pop_front();
+        }
+        r.push_back(line);
+    }
+
+    fn clients_json(&self) -> Value {
+        let mut v: Vec<ClientInfo> = self.clients.lock().unwrap().values().cloned().collect();
+        v.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+        Value::Array(v.iter().map(ClientInfo::json).collect())
+    }
 }
 
 /// How busy the gateway is, see [Gateway::activity].
@@ -281,6 +381,9 @@ impl Gateway {
             challenges: plinth_runtime::local_peer::Challenges::default(),
             in_flight: AtomicU64::new(0),
             last_activity: Mutex::new(Instant::now()),
+            clients: Mutex::new(HashMap::new()),
+            recent: Mutex::new(VecDeque::new()),
+            admin: RwLock::new(cfg.admin.clone()),
         });
         let app = Router::new().fallback(handle).with_state(state.clone());
         let serving = spawn_serving(listener, app.clone())?;
@@ -526,6 +629,16 @@ impl Gateway {
         *self.state.shutdown_hook.write().unwrap() = hook;
     }
 
+    /// Every client address that has used the gateway, most recent first.
+    pub fn clients(&self) -> Value {
+        self.state.clients_json()
+    }
+
+    /// What the program behind the `/admin` page can do. See [`AdminActions`].
+    pub fn set_admin_actions(&self, a: Option<Arc<dyn AdminActions>>) {
+        *self.state.admin.write().unwrap() = a;
+    }
+
     /// Sets (or removes) the local management token after the gateway started. See [`GatewayConfig::local_token`].
     pub fn set_local_token(&self, t: Option<LocalToken>) {
         *self.state.local_token.write().unwrap() = t;
@@ -756,6 +869,7 @@ impl Drop for LogGuard {
             "remote": e.remote,
             "auth": e.auth,
         });
+        self.st.push_line(line.to_string());
         if let Some(f) = self.st.log.lock().unwrap().as_mut() {
             let _ = writeln!(f, "{line}");
         }
@@ -824,24 +938,80 @@ impl Stream for Guarded {
     }
 }
 
-fn is_local_host(h: &str) -> bool {
+/// The host part of a `Host` header or an origin's authority, without port and brackets, lower-case, without a trailing dot.
+fn host_name(h: &str) -> String {
+    let h = h.trim();
     let host = if let Some(rest) = h.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
         h.rsplit_once(':').map_or(h, |(a, b)| if b.chars().all(|c| c.is_ascii_digit()) { a } else { h })
     };
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "tauri.localhost")
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn allowed_origin(o: &str) -> bool {
-    let rest = o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")).or_else(|| o.strip_prefix("tauri://"));
-    rest.is_some_and(is_local_host)
+fn is_local_host(h: &str) -> bool {
+    matches!(host_name(h).as_str(), "127.0.0.1" | "localhost" | "::1" | "tauri.localhost")
+}
+
+/// This PC's own names on the network, besides its IP addresses: `COMPUTERNAME` and the mDNS/NetBIOS spellings a client
+/// may use (`mypc.local`, `mypc.lan`, `mypc.home.arpa`). An arbitrary host name is not accepted: that is what a DNS
+/// rebinding attack sends.
+fn is_pc_name(host: &str) -> bool {
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(name) = std::env::var(var) {
+            let n = name.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !n.is_empty() && (host == n || ["local", "lan", "home.arpa"].iter().any(|s| host == format!("{n}.{s}"))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when a `Host` header names this PC in a way a browser on the LAN legitimately could: loopback names, this PC's
+/// LAN addresses, or this PC's own name. Used to stop DNS rebinding also when no key is required.
+fn host_is_allowed(h: &str, sec: &SecurityConfig) -> bool {
+    if is_local_host(h) {
+        return true;
+    }
+    if !sec.remote {
+        return false;
+    }
+    let name = host_name(h);
+    let ip: Option<IpAddr> = name.parse().ok();
+    if let Some(ip) = ip {
+        return crate::net::is_local_address(ip) || security::is_private_lan(ip);
+    }
+    is_pc_name(&name)
+}
+
+/// The origin's host: `http://192.168.1.5:17870` → `192.168.1.5`.
+fn origin_host(o: &str) -> Option<&str> {
+    o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")).or_else(|| o.strip_prefix("tauri://"))
+}
+
+fn allowed_origin(o: &str, sec: &SecurityConfig) -> bool {
+    origin_host(o).is_some_and(|h| if sec.remote { host_is_allowed(h, sec) } else { is_local_host(h) })
 }
 
 /// The origins the app's own window has (Tauri on Windows serves the page from `http://tauri.localhost`, `https://` when
 /// configured so, `tauri://localhost` on other systems). Not any other localhost port.
 fn allowed_management_origin(o: &str) -> bool {
     matches!(o, "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost")
+}
+
+/// True when the browser's `Origin` is exactly the authority the request was sent to (`Origin: http://<Host>`), which is
+/// what the gateway's own `/admin` page sends. Another site cannot make a browser say that.
+fn same_origin(o: &str, host_header: &str) -> bool {
+    let Some(authority) = origin_host(o) else { return false };
+    let a = authority.trim_end_matches('/').to_ascii_lowercase();
+    let h = host_header.trim().to_ascii_lowercase();
+    if a == h {
+        return true;
+    }
+    // A default port is left out by one side only: `http://host` and `Host: host:80` are the same origin.
+    let port = if o.starts_with("https://") { "443" } else { "80" };
+    a == format!("{h}:{port}") || h == format!("{a}:{port}")
 }
 
 /// A request that is not a pure read. (`HEAD` and `OPTIONS` do not reach a route that changes anything.)
@@ -905,22 +1075,50 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
     let headers = req.headers().clone();
     // how this request was admitted: the rights it carries come from this, not from a global switch
     let mut admitted: Option<security::Auth> = None;
-    // The Host check protects a loopback-only gateway from DNS rebinding. A device on the network
-    // legitimately says Host: <this PC's address>, and it is stopped by the key instead.
+    // The Host check protects the gateway from DNS rebinding. A device on the network legitimately says
+    // Host: <this PC's address or name>.
     let from_this_pc = peer.ip().to_canonical().is_loopback();
-    if from_this_pc {
-        let host_ok = headers.get(header::HOST).and_then(|h| h.to_str().ok()).map(is_local_host).unwrap_or(false);
-        // In remote mode a request from this PC is held back by the key, unless it is exempt from it.
-        if !host_ok && (!sec.remote || sec.loopback_exempt) {
-            return openai_error(403, Coded::new(Code::LocalOnly), "requests must use a local address (127.0.0.1 or localhost)", "forbidden", &mut g);
+    // who is asking, for the app's Settings and the /admin page
+    st.note_client(peer.ip().to_canonical(), !from_this_pc, &path);
+    let host_header = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+    let host_ok = host_is_allowed(&host_header, &sec);
+    if from_this_pc && !host_ok && (!sec.remote || sec.loopback_exempt) {
+        return openai_error(403, Coded::new(Code::LocalOnly), "requests must use a local address (127.0.0.1 or localhost)", "forbidden", &mut g);
+    }
+    // LAN mode: a state-changing request from another device must name this PC, not whatever domain a rebinding page
+    // uses. Without this, a name that resolves to the LAN address would be a same-origin page to the browser.
+    if !from_this_pc && sec.remote && changes_state(&method) && !host_ok {
+        g.entry.auth = Some("denied");
+        return openai_error(403, Coded::new(Code::LocalOnly), "requests that change something must use this PC's address as Host", "forbidden", &mut g);
+    }
+    // The page itself: served without a key (in key mode it asks for one), same reachability rule as the API.
+    if admin::is_asset(&method, &path) {
+        if !from_this_pc && (!sec.remote || !security::is_private_lan(peer.ip())) {
+            g.entry.auth = Some("denied");
+            return openai_error(403, Coded::new(Code::RemoteDisabled), "this address may not use the Plinth gateway", "remote_disabled", &mut g);
         }
+        if !host_ok {
+            g.entry.auth = Some("denied");
+            return openai_error(403, Coded::new(Code::LocalOnly), "requests must use a local address (127.0.0.1, localhost, or this PC's LAN address)", "forbidden", &mut g);
+        }
+        g.entry.status = 200;
+        g.done = true;
+        return admin::serve(&path);
     }
     let origin = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()).map(String::from);
     let class = security::classify(&path);
+    // A same-origin request from the gateway's own /admin page: the Origin names exactly the Host it was sent to.
+    let from_admin_page = origin.as_deref().is_some_and(|o| same_origin(o, &host_header)) && host_ok && class == RouteClass::Management;
     if let Some(o) = &origin {
-        // Inference routes accept any page of this PC (a chat web UI on its own localhost port). The management API changes
-        // things, so only the app's own page may use it from a browser: a page served from another localhost port is not the app.
-        let ok = if class == RouteClass::Management { allowed_management_origin(o) } else { allowed_origin(o) };
+        // Inference routes accept any page of this PC (a chat web UI on its own localhost port) and, in LAN mode, a page
+        // served from this PC's LAN address. The management API changes things: the app's own page plus its /admin page.
+        let ok = if from_admin_page {
+            true
+        } else if class == RouteClass::Management {
+            allowed_management_origin(o)
+        } else {
+            allowed_origin(o, &sec)
+        };
         if !ok {
             return openai_error(403, Coded::new(Code::OriginNotAllowed), "this page is not allowed to use the local Plinth API", "forbidden", &mut g);
         }
@@ -1013,7 +1211,13 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
     // Anything that changes something through the management API needs the proof above from this PC too (any program on
     // the PC can reach 127.0.0.1, only this user's programs can read the token); a key is not a substitute. Another device
     // uses the management key (checked above) and needs no proof. Reading status stays open on this PC.
-    if method != Method::OPTIONS && class == RouteClass::Management && from_this_pc && changes_state(&method) && admitted != Some(security::Auth::LocalProof) {
+    if method != Method::OPTIONS
+        && class == RouteClass::Management
+        && from_this_pc
+        && changes_state(&method)
+        && admitted != Some(security::Auth::LocalProof)
+        && !(from_admin_page && (admitted.is_some_and(|a| a.is_management()) || sec.lan_without_key() || sec.loopback_exempt))
+    {
         if st.local_token.read().unwrap().is_none() {
             g.entry.auth = Some("denied");
             return openai_error(503, Coded::new(Code::NotImplementedHere).with("what", "changing anything through the management API (this program has no local management token)"), "changing anything through the management API is not available: this program has no local management token", "not_implemented", &mut g);
@@ -1021,8 +1225,13 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
         g.entry.auth = Some("failed");
         return openai_error(401, Coded::new(Code::LocalTokenRequired), &format!("this request changes something and needs proof that it comes from the Windows user who runs Plinth ({}); use the Plinth app or the plinth command of that user", plinth_runtime::local_peer::Reject::Missing.reason()), "unauthorized", &mut g);
     }
+    // A same-origin request from `/admin` that changed something: the log says how it was admitted.
+    if from_admin_page && changes_state(&method) && admitted.is_none_or(|a| !a.is_management()) {
+        admitted = Some(security::Auth::AdminPage);
+        g.entry.auth = Some(security::Auth::AdminPage.as_str());
+    }
 
-    let mut resp = route(&st, g, method, &path, &query, &headers, body, limit, admitted).await;
+    let mut resp = route(&st, g, method, &path, &query, &headers, body, limit, admitted, from_this_pc).await;
     if let Some(o) = origin {
         let h = resp.headers_mut();
         if let Ok(v) = HeaderValue::from_str(&o) {
@@ -1044,6 +1253,7 @@ async fn route(
     body: Body,
     max_body: usize,
     admitted: Option<security::Auth>,
+    from_this_pc: bool,
 ) -> Response {
     if method == Method::OPTIONS {
         g.entry.status = 204;
@@ -1061,7 +1271,7 @@ async fn route(
         return r;
     }
     if security::classify(path) == RouteClass::Management {
-        return management(st, g, &method, path, query, body, max_body).await;
+        return management(st, g, &method, path, query, body, max_body, admitted, from_this_pc).await;
     }
     let mut backend = st.backend.read().unwrap().clone();
     g.entry.backend_port = backend.as_ref().map(|b| b.port);
@@ -1365,7 +1575,64 @@ fn manage_error(g: &mut LogGuard, e: crate::manage::ManageError) -> Response {
     json_response(e.status, json!({"error": {"message": e.message, "type": e.code, "code": e.code, "params": e.params}}), g)
 }
 
-async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &str, query: &str, body: Body, max_body: usize) -> Response {
+/// The gateway's own state for the app's Settings and the `/admin` status section. No key is ever part of it.
+fn status_view(st: &Arc<GwState>, svc: Option<&MetricsService>, mg: Option<&dyn Management>) -> Value {
+    let sec = st.security.read().unwrap().clone();
+    json!({
+        "gateway": "ok",
+        "pid": std::process::id(),
+        "port": st.listen.read().unwrap().port(),
+        "uptime_secs": st.started.elapsed().as_secs(),
+        "listen": st.listen.read().unwrap().to_string(),
+        "backend": st.backend.read().unwrap().clone(),
+        "remote": { "enabled": sec.remote, "management_remote": sec.management_remote, "loopback_exempt": sec.loopback_exempt },
+        "lan": { "enabled": sec.remote, "require_key": sec.remote && sec.lan_require_key },
+        "clients": st.clients_json(),
+        "recent_log": st.recent.lock().unwrap().iter().cloned().collect::<Vec<_>>(),
+        "program": st.admin.read().unwrap().as_ref().map(|a| a.program_settings()).unwrap_or(Value::Null),
+        "model": svc.map(|m| m.model_status()),
+        "load": mg.map(|m| m.load_state()),
+    })
+}
+
+/// Addresses, clients and the LAN switches, for the `/admin` settings section and `POST /plinth/v1/net`.
+///
+/// `can_switch` says whether *this* caller's `POST` would go through, so the page never offers a switch that the
+/// gateway would refuse: a management admission (no-key LAN, or the management key), no-key LAN mode itself (a
+/// loopback client is admitted there too), or the loopback exemption. With the LAN mode off and nothing else on, a
+/// request from this PC still needs the local management token, which only the desktop app has, so the page shows the
+/// switches disabled and points at the app.
+fn net_view(st: &Arc<GwState>, admitted: Option<security::Auth>, from_this_pc: bool) -> Value {
+    let sec = st.security.read().unwrap().clone();
+    let can_switch = st.admin.read().unwrap().is_some()
+        && (admitted.is_some_and(|a| a.is_management()) || sec.lan_without_key() || (from_this_pc && sec.loopback_exempt));
+    let port = st.listen.read().unwrap().port();
+    // Only addresses the gateway would actually accept (a Tailscale/CGNAT `100.64/10` or a VPN benchmark address is
+    // refused as a public source, so it must not be offered as a URL).
+    let lan: Vec<IpAddr> = crate::net::lan_ipv4_addresses().into_iter().map(|a| IpAddr::V4(a.ip)).filter(|ip| security::is_private_lan(*ip)).collect();
+    let mut urls: Vec<String> = lan.iter().map(|ip| format!("http://{ip}:{port}/v1")).collect();
+    let mut admin_urls: Vec<String> = lan.iter().map(|ip| format!("http://{ip}:{port}/admin")).collect();
+    let loopback = format!("http://127.0.0.1:{port}");
+    if sec.remote {
+        urls.push(format!("{loopback}/v1"));
+        admin_urls.push(format!("{loopback}/admin"));
+    } else {
+        urls = vec![format!("{loopback}/v1")];
+        admin_urls = vec![format!("{loopback}/admin")];
+    }
+    json!({
+        "bind": st.listen.read().unwrap().to_string(),
+        "port": port,
+        "lan": { "enabled": sec.remote, "require_key": sec.remote && sec.lan_require_key },
+        "can_switch": can_switch,
+        "urls": urls,
+        "admin_urls": admin_urls,
+        "clients": st.clients_json(),
+        "program": st.admin.read().unwrap().as_ref().map(|a| a.program_settings()).unwrap_or(Value::Null),
+    })
+}
+
+async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &str, query: &str, body: Body, max_body: usize, admitted: Option<security::Auth>, from_this_pc: bool) -> Response {
     let sub = path.strip_prefix("/plinth/v1").unwrap_or("").trim_end_matches('/');
     let mg = st.management.read().unwrap().clone();
     let svc = st.metrics.read().unwrap().clone();
@@ -1374,18 +1641,29 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
     };
     match (method.as_str(), sub) {
         ("GET", "") | ("GET", "/status") => {
-            let sec = st.security.read().unwrap().clone();
-            let out = json!({
-                "gateway": "ok",
-                "pid": std::process::id(),
-                "uptime_secs": st.started.elapsed().as_secs(),
-                "listen": st.listen.read().unwrap().to_string(),
-                "backend": st.backend.read().unwrap().clone(),
-                "remote": { "enabled": sec.remote, "management_remote": sec.management_remote, "loopback_exempt": sec.loopback_exempt },
-                "model": svc.as_ref().map(|m| m.model_status()),
-                "load": match &mg { Some(m) => m.load_state(), None => Value::Null },
-            });
+            let out = status_view(st, svc.as_ref(), mg.as_deref());
             json_response(200, out, &mut g)
+        }
+        // What the /admin page needs about the listener, its addresses, its clients and the program behind it.
+        ("GET", "/net") => json_response(200, net_view(st, admitted, from_this_pc), &mut g),
+        ("POST", "/net") => {
+            let bytes = match axum::body::to_bytes(body, max_body).await {
+                Ok(b) => b,
+                Err(_) => return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", &mut g),
+            };
+            #[derive(serde::Deserialize)]
+            struct Ask { enabled: bool, #[serde(default)] require_key: bool }
+            let ask: Ask = match serde_json::from_slice(&bytes) {
+                Ok(a) => a,
+                Err(e) => return openai_error(400, Coded::new(Code::InvalidJson).with("detail", e.to_string()), &format!("the request body is not valid JSON: {e}"), "invalid_request", &mut g),
+            };
+            let Some(hook) = st.admin.read().unwrap().clone() else {
+                return openai_error(501, Coded::new(Code::NotImplementedHere).with("what", "switching the LAN mode from the admin page"), "switching the LAN mode from the admin page is not available in this mode; use the Plinth app", "not_implemented", &mut g);
+            };
+            match hook.set_lan(ask.enabled, ask.require_key).await {
+                Ok(v) => json_response(200, v, &mut g),
+                Err(e) => openai_error(400, Coded::new(Code::SettingsInvalid).with("detail", e.clone()), &e, "invalid_request", &mut g),
+            }
         }
         ("GET", "/models") => match mg {
             Some(m) => match m.list_models().await {
