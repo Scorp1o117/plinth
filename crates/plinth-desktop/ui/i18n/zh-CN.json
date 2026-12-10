@@ -899,7 +899,7 @@
   "msg.engine_error": "引擎报告了一个错误：{detail}",
   "msg.engine_hash_mismatch.what": "引擎文件没通过校验",
   "msg.engine_hash_mismatch.why": "{path} 的指纹和预期不一致，已丢弃。重试会重新下载",
-  "msg.engine_note_basalt": "专用引擎：用固定的 Basalt 官方版本，你确认后才会把模型转换成一个约 37 GB 的包。目前只验证过 Qwen4-35B-A3B",
+  "msg.engine_note_basalt": "专用引擎：已验证 v0.7.1，但不锁版本——其他版本或自行构建的 Basalt 也能直接导入或更新，Plinth 只校核来源与完整性，不兼容时展示引擎自己的报错；你确认后才会把模型转换成一个约 37 GB 的包。目前只验证过 Qwen4-35B-A3B 并支持 MTP 草稿模型",
   "msg.engine_scan_not_a_folder": "这不是一个文件夹：{path}",
   "msg.engine_found_none": "这个文件夹里找不到 {engine} 的构建：{path}",
   "msg.engine_note_llama": "通用引擎：直接读取 GGUF 文件，适合大多数模型",

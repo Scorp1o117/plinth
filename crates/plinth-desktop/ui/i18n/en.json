@@ -899,7 +899,7 @@
   "msg.engine_error": "The engine reported an error: {detail}",
   "msg.engine_hash_mismatch.what": "The engine file failed its check",
   "msg.engine_hash_mismatch.why": "The fingerprint of {path} does not match, so it was discarded. Retrying downloads it again.",
-  "msg.engine_note_basalt": "Specialist engine. It converts the model once into a pack of about 37 GB, and only after you agree. Verified with Qwen4-35B-A3B only.",
+  "msg.engine_note_basalt": "Specialist engine. Verified on v0.7.1, with no version lock: another version or your own Basalt build imports or updates the same way, Plinth checks the source and the integrity only, and an incompatible build shows the engine's own error. It converts the model once into a pack of about 37 GB, and only after you agree. Verified with Qwen4-35B-A3B with MTP draft support only.",
   "msg.engine_scan_not_a_folder": "That is not a folder: {path}",
   "msg.engine_found_none": "No {engine} build was found in that folder: {path}",
   "msg.engine_note_llama": "General engine. It reads GGUF files directly and suits most models.",
