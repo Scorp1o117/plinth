@@ -161,8 +161,12 @@ impl Mock {
         let mut settings = json!({
             "library_root": best,
             "endpoints": ["https://hf-mirror.com", "https://huggingface.co"],
+            "modelscope_endpoints": [],
+            "source_order": "huggingface_only",
+            "source_plan": [{"kind": "huggingface", "endpoint": "https://hf-mirror.com"}, {"kind": "huggingface", "endpoint": "https://huggingface.co"}],
             "proxy": "",
             "token_set": false,
+            "modelscope_token_set": false,
             "gateway_port": 17870,
             "version": env!("CARGO_PKG_VERSION"),
             "update_mode": "auto",

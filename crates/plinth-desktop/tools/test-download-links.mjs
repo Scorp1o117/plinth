@@ -90,3 +90,53 @@ test('the clipboard text is one address per line: model file first, no blanks an
   assert.equal(linksText(null), '');
   assert.equal(linksText(['  ' + links[0] + '  ']), links[0], 'trimmed, never copied with stray spaces');
 });
+
+const { modelscopeResolveUrl, planSource, planFirstSource, huggingFaceLinks } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+
+test('modelscope second stage: a ModelScope-first plan copies ModelScope addresses, model file first', () => {
+  const plan = {
+    repo: 'Qwen/Qwen3-0.6B-GGUF', revision: 'main', file: 'Qwen3-0.6B-Q4_K_M.gguf', source_order: 'modelscope_first',
+    source_plan: [{ kind: 'modelscope', endpoint: 'https://modelscope.cn' }, { kind: 'huggingface', endpoint: 'https://huggingface.co' }],
+    downloads: [{ name: 'Qwen3-0.6B-Q4_K_M.gguf' }, { name: 'tokenizer.json' }],
+  };
+  assert.equal(planSource(plan), 'modelscope');
+  assert.deepEqual(planFirstSource(plan), { kind: 'modelscope', endpoint: 'https://modelscope.cn' });
+  assert.deepEqual(downloadLinks(plan), [
+    'https://modelscope.cn/models/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf',
+    'https://modelscope.cn/models/Qwen/Qwen3-0.6B-GGUF/resolve/main/tokenizer.json',
+  ]);
+  // The Hugging Face fallback stays copyable beside it.
+  assert.deepEqual(huggingFaceLinks(plan), [
+    `${HF}/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf`,
+    `${HF}/Qwen/Qwen3-0.6B-GGUF/resolve/main/tokenizer.json`,
+  ]);
+  assert.equal(
+    modelscopeResolveUrl('Qwen/Qwen3 0.6B', 'main', '子目录/model #1.gguf'),
+    'https://modelscope.cn/models/Qwen/Qwen3%200.6B/resolve/main/%E5%AD%90%E7%9B%AE%E5%BD%95/model%20%231.gguf',
+  );
+});
+
+test('modelscope second stage: the default and native-pack plans never yield a ModelScope link', () => {
+  const base = { repo: 'o/r', revision: 'main', file: 'm.gguf', downloads: [{ name: 'm.gguf' }] };
+  for (const plan of [
+    base,
+    { ...base, source_order: 'huggingface_only', source_plan: [{ kind: 'huggingface', endpoint: 'https://huggingface.co' }] },
+    { ...base, source_order: 'huggingface_first', source_plan: [{ kind: 'huggingface', endpoint: 'https://huggingface.co' }, { kind: 'modelscope', endpoint: 'https://modelscope.cn' }] },
+    { ...base, source_order: 'huggingface_only', source_plan: [] },
+  ]) {
+    assert.equal(planSource(plan), 'huggingface');
+    assert.ok(downloadLinks(plan).every((u) => u.startsWith(`${HF}/o/r/resolve/main/`)), JSON.stringify(downloadLinks(plan)));
+  }
+  // ModelScope-only yields ModelScope links (the chosen source, honestly).
+  const msOnly = { ...base, source_order: 'modelscope_only', source_plan: [{ kind: 'modelscope', endpoint: 'https://modelscope.cn' }] };
+  assert.equal(planSource(msOnly), 'modelscope');
+  assert.equal(downloadLinks(msOnly)[0], 'https://modelscope.cn/models/o/r/resolve/main/m.gguf');
+  // A plan that claims ModelScope first but offers no ModelScope base never invents one.
+  const noBase = { ...base, source_order: 'modelscope_first', source_plan: [{ kind: 'huggingface', endpoint: 'https://huggingface.co' }] };
+  assert.equal(planSource(noBase), 'huggingface');
+  assert.equal(downloadLinks(noBase)[0], `${HF}/o/r/resolve/main/m.gguf`);
+  // A local plan still yields nothing on either source.
+  assert.deepEqual(downloadLinks({ ...msOnly, repo: 'local/x' }), []);
+  assert.equal(modelscopeResolveUrl('o/r', 'main', ''), null);
+  assert.equal(modelscopeResolveUrl('', 'main', 'm.gguf'), null);
+});

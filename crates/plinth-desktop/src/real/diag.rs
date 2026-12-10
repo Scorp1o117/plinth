@@ -55,7 +55,7 @@ pub fn track_secret(v: &str) {
 
 /// Remember every secret of these settings. Called whenever the settings are loaded or published.
 pub fn track_secrets(s: &plinth_runtime::Settings) {
-    for v in [&s.hf_token, &s.remote.access_key, &s.remote.management_key].into_iter().flatten() {
+    for v in [&s.hf_token, &s.modelscope_token, &s.remote.access_key, &s.remote.management_key].into_iter().flatten() {
         track_secret(v);
     }
 }
@@ -242,6 +242,9 @@ fn settings_for_bundle(file: Value, s: &plinth_runtime::Settings) -> Value {
     let mut v = if file.is_object() { file } else { json!({}) };
     if s.hf_token.is_some() {
         v["hf_token"] = json!("<redacted>");
+    }
+    if s.modelscope_token.is_some() {
+        v["modelscope_token"] = json!("<redacted>");
     }
     for (k, set) in [("access_key", s.remote.access_key.is_some()), ("management_key", s.remote.management_key.is_some())] {
         if set {
