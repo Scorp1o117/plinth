@@ -117,7 +117,7 @@ const I18N = {
     "engines.llama.badge": "兜底引擎",
     "engines.llama.short": "通用 GGUF 引擎，直接读取文件，覆盖绝大多数热门开源模型；Windows 上有 CPU、Vulkan 和 CUDA 12/13 版本，任何显卡都能跑，推荐顺序里的最后一项",
     "engines.strata.badge": "原生包",
-    "engines.strata.short": "原生打包推理引擎；Windows 有 NVIDIA CUDA 12/13、AMD HIP（RX 6000/7000/9000）和 Intel Arc Battlemage G31 的 SYCL 包，已验证 Qwen4-35B-A3B，转换需用户确认",
+    "engines.strata.short": "原生打包推理引擎；Windows 有 NVIDIA CUDA 12/13、AMD HIP（RX 6000/7000/9000）和 Intel Arc Battlemage G31 的 SYCL 包，已验证 Qwen4-35B-A3B，转换需用户确认；多卡机器上 GGUF 路线会去问构建本身并用 --layer-split auto 真的铺开，原生 .strata 包仍只用一张卡",
     "engines.polystrata.badge": "双分片",
     "engines.polystrata.short": "双分片直读引擎，直接把 GGUF 读进显存；Windows 有 NVIDIA CUDA 13 和 AMD HIP（RDNA 1-4 与核显）包，8 GB 显卡实测可跑，已验证 Qwen4-35B-A3B；映射 11.5 GB 的表，空闲内存紧张时从磁盘分页，Plinth 只提示不拦启动",
     "engines.basalt.badge": "Blackwell 原生包",
@@ -184,7 +184,7 @@ const I18N = {
     "limits.l3.meta": "建议先核对 SHA-256",
     "limits.l4.badge": "版本与协议",
     "limits.l4.title": "v0.1.7 已发布，Apache-2.0 开源",
-    "limits.l4.body": "0.1.7 已发布：Windows 安装包（17.1 MB，SHA-256 8e2362de…41b7f57c）、Linux .deb（19.2 MB）、AppImage（99.0 MB）都可从 Releases 页直接下载。这个版本带来引擎真正能用的显卡（llama.cpp 铺到有效集合里的每一张卡；Strata 0.1.77 的 --gpu LIST 只选卡，除非构建也写了拆分参数；PolyStrata 在被要求时铺开，选了单卡或构建不支持多卡时写清单卡退路；原生 .strata 路线与 Basalt 仍只用一张卡）、设置里可以选择并能搬动的模型库、重新加载页面也不丢的下载、由 /v1 请求切换模型、不需要密钥的局域网访问与 /admin、已导入文件夹的重新导入修复（#145）、默认自动并在文件带 MTP 时启用的 MTP，以及 Linux 应用内更新。Windows 安装包未做代码签名，首次运行会弹 SmartScreen；Linux 包未签名，校验值在发布页。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
+    "limits.l4.body": "0.1.7 已发布：Windows 安装包（17.1 MB，SHA-256 8e2362de…41b7f57c）、Linux .deb（19.2 MB）、AppImage（99.0 MB）都可从 Releases 页直接下载。这个版本带来引擎真正能用的显卡（llama.cpp 铺到有效集合里的每一张卡；Strata 0.1.77 的 GGUF 路线由 Plinth 自己问构建（--serve --layer-split bogus，不打开模型、不启动服务，因为 --help 从不打印这个参数），答案是有就用 --layer-split auto 把选中的卡铺开，运行配置写下 \"gpu\": [0,1] 和 \"layer_split\": \"auto\"；PolyStrata 在被要求时铺开，选了单卡或构建不支持多卡时写清单卡退路；原生 .strata 路线与 Basalt 仍只用一张卡）、设置里可以选择并能搬动的模型库、重新加载页面也不丢的下载、由 /v1 请求切换模型、不需要密钥的局域网访问与 /admin、已导入文件夹的重新导入修复（#145）、默认自动并在文件带 MTP 时启用的 MTP，以及 Linux 应用内更新。已知后续：双卡算出的上下文可能超过模型的训练窗口（引擎会警告），把上下文收进训练窗口或传 rope 缩放是后续工作。Windows 安装包未做代码签名，首次运行会弹 SmartScreen；Linux 包未签名，校验值在发布页。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
     "limits.l4.meta": "欢迎 Star 与反馈",
 
     "cta.badge": "v0.1.7 已发布",
@@ -280,7 +280,7 @@ const I18N = {
     "engines.llama.badge": "FALLBACK",
     "engines.llama.short": "General GGUF engine reading files directly for most popular open models; Windows builds for CPU, Vulkan and CUDA 12/13 run on any card; the last entry of the recommended order.",
     "engines.strata.badge": "NATIVE",
-    "engines.strata.short": "Native pack engine; Windows packages for NVIDIA CUDA 12/13, AMD HIP (RX 6000/7000/9000) and Intel Arc Battlemage G31 SYCL, verified on Qwen4-35B-A3B with explicit conversion consent.",
+    "engines.strata.short": "Native pack engine; Windows packages for NVIDIA CUDA 12/13, AMD HIP (RX 6000/7000/9000) and Intel Arc Battlemage G31 SYCL, verified on Qwen4-35B-A3B with explicit conversion consent; on a multi-card PC the GGUF route asks the build itself and really splits with --layer-split auto, while the native .strata pack stays on one card.",
     "engines.polystrata.badge": "DUAL-SHARD",
     "engines.polystrata.short": "Dual-shard direct engine that reads the GGUF files in place; Windows packages for NVIDIA CUDA 13 and AMD HIP (RDNA 1 to 4 and Strix Halo), measured on an 8 GB card, verified on Qwen4-35B-A3B; it maps an 11.5 GB table and pages it from disk when free RAM is short, and Plinth warns instead of refusing.",
     "engines.basalt.badge": "BLACKWELL NATIVE",
@@ -347,7 +347,7 @@ const I18N = {
     "limits.l3.meta": "Verify SHA-256 first",
     "limits.l4.badge": "STATUS & LICENSE",
     "limits.l4.title": "v0.1.7 released, Apache-2.0 open source",
-    "limits.l4.body": "0.1.7 is released: the Windows installer (17.1 MB, SHA-256 8e2362de…41b7f57c), the Linux .deb (19.2 MB) and AppImage (99.0 MB) all download straight from the release page. This version ships the cards the engine can really use (llama.cpp spreads over the effective set; Strata 0.1.77's --gpu LIST only selects cards unless the build also documents a split; PolyStrata spreads when asked; the native .strata route and Basalt stay on one card, with a single-card start as a stated fallback), a model library you choose and can move, downloads that survive a reload, a model switched by a /v1 request, LAN access without a key and its /admin page, the re-import repair (#145), automatic MTP, and Linux in-app updates. The Windows installer is not code-signed, so SmartScreen warns; the Linux packages are unsigned and their digests are on the release page. Full source is open under Apache-2.0 on GitHub.",
+    "limits.l4.body": "0.1.7 is released: the Windows installer (17.1 MB, SHA-256 8e2362de…41b7f57c), the Linux .deb (19.2 MB) and AppImage (99.0 MB) all download straight from the release page. This version ships the cards the engine can really use (llama.cpp spreads over the effective set; a Strata 0.1.77 GGUF build is asked itself — --serve --layer-split bogus, no model, no server, because --help never prints the flag — and a yes spreads the chosen cards with --layer-split auto, writing \"gpu\": [0,1] and \"layer_split\": \"auto\" into the run config; PolyStrata spreads when asked; the native .strata route and Basalt stay on one card, with a single-card start as a stated fallback), a model library you choose and can move, downloads that survive a reload, a model switched by a /v1 request, LAN access without a key and its /admin page, the re-import repair (#145), automatic MTP, and Linux in-app updates. Known follow-up: a two-card context can pass the model's trained window and the engine warns; capping it or passing rope scaling is later work. The Windows installer is not code-signed, so SmartScreen warns; the Linux packages are unsigned and their digests are on the release page. Full source is open under Apache-2.0 on GitHub.",
     "limits.l4.meta": "Star or open an issue",
 
     "cta.badge": "v0.1.7 released",
@@ -461,7 +461,7 @@ const ENGINE_DATA = {
     badgeClass: "pill-badge--mist",
     zh: {
       badge: "原生包",
-      desc: "原生打包推理引擎，目前在测试机 RTX 5070 Ti 16 GB 上保证兼容 Qwen4-35B-A3B（SC117 文件集）；其他模型也可自由尝试，启动前会提示仅在 Qwen4-35B-A3B 上验证过，能否运行由引擎决定，失败直接展示引擎报错，格式转换需用户确认空间与耗时",
+      desc: "原生打包推理引擎，目前在测试机 RTX 5070 Ti 16 GB 上保证兼容 Qwen4-35B-A3B（SC117 文件集）；双卡时 GGUF 路线会问构建本身接不接受 --layer-split（--help 从不打印它），答案是是就用 --layer-split auto 把层铺到选中的卡上，原生 .strata 包仍只用一张卡；其他模型也可自由尝试，启动前会提示仅在 Qwen4-35B-A3B 上验证过，能否运行由引擎决定，失败直接展示引擎报错，格式转换需用户确认空间与耗时",
       format: "Native 转换包",
       scope: "已验证 Qwen4-35B-A3B · 可试其他模型",
       update: "变更转换工具时提前提示",
@@ -469,7 +469,7 @@ const ENGINE_DATA = {
     },
     en: {
       badge: "NATIVE",
-      desc: "Native-pack inference engine verified on Qwen4-35B-A3B (SC117 file set) on an RTX 5070 Ti 16 GB PC. Other models can also be tried after a pre-launch notice; the engine decides whether it runs and its own error is surfaced on failure. Conversions require explicit user confirmation.",
+      desc: "Native-pack inference engine verified on Qwen4-35B-A3B (SC117 file set) on an RTX 5070 Ti 16 GB PC. On a multi-card PC the GGUF route asks the build itself whether it takes --layer-split (its --help never prints it), and a yes spreads the layers with --layer-split auto over the chosen cards; the native .strata pack still uses one card. Other models can also be tried after a pre-launch notice; the engine decides whether it runs and its own error is surfaced on failure. Conversions require explicit user confirmation.",
       format: "Native converted pack",
       scope: "Verified: Qwen4-35B-A3B · Others open",
       update: "Warns before reconversion",
