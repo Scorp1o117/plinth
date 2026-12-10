@@ -4,12 +4,26 @@
     "targets": ["deb", "appimage"],
     "createUpdaterArtifacts": false,
     "resources": {
-      "../../target/cli-stage/plinth": "plinth"
+      "licenses/libglvnd-MIT.txt": "licenses/libglvnd-MIT.txt"
     },
     "linux": {
       "deb": {
+        "depends": [
+          "libappindicator3-1",
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0t64 | libgtk-3-0"
+        ],
         "files": {
           "/usr/bin/plinth": "../../target/cli-stage/plinth"
+        }
+      },
+      "appimage": {
+        "files": {
+          "/usr/bin/plinth": "../../target/cli-stage/plinth",
+          "/usr/lib/libEGL.so.1": "../../target/gl-stage/libEGL.so.1",
+          "/usr/lib/libGL.so.1": "../../target/gl-stage/libGL.so.1",
+          "/usr/lib/libGLdispatch.so.0": "../../target/gl-stage/libGLdispatch.so.0",
+          "/usr/lib/libGLX.so.0": "../../target/gl-stage/libGLX.so.0"
         }
       }
     }

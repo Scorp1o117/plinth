@@ -27,12 +27,13 @@ folder). Nothing is added to the PATH by default, so an agent should not rely on
 4. The default `%LOCALAPPDATA%\Plinth\plinth.exe`.
 
 **Linux.** The `.deb` installs `/usr/bin/plinth`, which is on the PATH already; the AppImage carries the same binary
-inside the package at `usr/lib/Plinth/plinth` and does not put it on the PATH.
+inside the package at `usr/bin/plinth` and does not put it on the PATH (its `AppRun` puts `$APPDIR/usr/bin` on the
+PATH for the app and the processes it starts, but that mount is gone when the app exits).
 
 1. `command -v plinth` (the `.deb`, or a copy the person put on the PATH).
 2. `/usr/bin/plinth` from the `.deb`.
 3. Inside an AppImage: extract it once (`./Plinth_<version>_amd64.AppImage --appimage-extract`) and run
-   `squashfs-root/usr/lib/Plinth/plinth`. The AppImage itself runs the desktop app, not the command line.
+   `squashfs-root/usr/bin/plinth`. The AppImage itself runs the desktop app, not the command line.
 
 The desktop app shows the same path in Settings, Command line, with a copy button. Then call it by the full path:
 `& $plinth hw --json` on Windows, `/usr/bin/plinth hw --json` on Linux. On Windows the "Add plinth to my PATH" switch
@@ -43,7 +44,7 @@ stays, even when it names the same folder, and every other entry keeps its place
 is already searched.
 
 Inside an AppImage there is no switch at all, only a note that says why: the copy the app finds at
-`$APPDIR/usr/lib/Plinth/plinth` lives on a temporary mount that is gone when the app exits, so a PATH entry would name a
+`$APPDIR/usr/bin/plinth` lives on a temporary mount that is gone when the app exits, so a PATH entry would name a
 folder that no longer exists. Use the `.deb` for a `plinth` on the PATH, or extract the AppImage as above and call the
 extracted path.
 

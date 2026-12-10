@@ -1,14 +1,14 @@
 //! The command line that ships with the app: where the `plinth` binary is, and the "Add plinth to my PATH" switch.
 //!
 //! The setup puts `plinth.exe` (Linux: `plinth`) next to the app binary in the per-user install folder. On Linux the `.deb`
-//! installs the command line in `/usr/bin` beside the app, and the AppImage only carries it inside the package, at
-//! `usr/lib/Plinth/plinth` (under `$APPDIR` in the mount, or under `squashfs-root` after `--appimage-extract`), so
-//! [`cli_exe`] looks there too.
+//! installs the command line in `/usr/bin` beside the app, and the AppImage carries it there too (`usr/bin/plinth`, which its
+//! `AppRun` also puts first on PATH), so [`cli_exe`] finds it next to the app. Packages from 0.1.5 and 0.1.6 staged it at
+//! `usr/lib/Plinth/plinth` instead; [`cli_exe`] still looks there for those.
 //!
 //! The switch edits only the user's PATH (`HKCU\Environment`, `Path`, keeping its registry type) and tells running programs
 //! with `WM_SETTINGCHANGE`. It is off by default and never touches the machine PATH.
 //!
-//! The AppImage is the one place the switch must not be offered: the command line is found at `$APPDIR/usr/lib/Plinth/plinth`,
+//! The AppImage is the one place the switch must not be offered: the command line is found at `$APPDIR/usr/bin/plinth`,
 //! and `$APPDIR` is a temporary mount that is gone when the app exits, so an entry pointing at it would be dead in the next
 //! terminal. [`in_appimage`] names that case, [`info`] reports it as `appimage`, and Settings shows a note about the `.deb`
 //! instead of the switch.
@@ -49,8 +49,9 @@ fn app_dir() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))
 }
 
-/// Where the Linux packages keep the bundled command line, relative to the prefix the app runs from: `usr/lib/Plinth/plinth`.
-/// The `.deb` also installs a copy in `usr/bin`, next to the app; the AppImage carries only this one.
+/// Where the Linux packages up to 0.1.6 staged the bundled command line, relative to the prefix the app runs from:
+/// `usr/lib/Plinth/plinth`. The `.deb` always had a copy in `usr/bin`; from 0.1.7 the AppImage puts it in `usr/bin` too, so
+/// this is only a fallback for the older packages.
 const PACKAGE_CLI: &str = "lib/Plinth";
 
 /// The package root the app runs from, when it runs from inside an AppImage: its `AppRun` exports `$APPDIR` (the mount point).
@@ -84,10 +85,11 @@ fn running_from_appimage() -> bool {
 }
 
 /// Where the bundled command line may be, in the order it is looked for. The folder next to the app comes first, so a real
-/// installation (the Windows setup, the `.deb`'s `/usr/bin/plinth`, a developer build) always wins over a packaged copy. Then
-/// the two AppImage layouts: the mount `$APPDIR` that the package's `AppRun` exports (the app in `usr/bin`, the command line
-/// in `usr/lib/Plinth`), and the same tree after `--appimage-extract`, where the app is run from `squashfs-root/usr/bin` with
-/// no `$APPDIR` set and the command line is one prefix up, in `squashfs-root/usr/lib/Plinth`.
+/// installation (the Windows setup, the `.deb`'s `/usr/bin/plinth`, the AppImage's `usr/bin/plinth`, a developer build)
+/// always wins over a packaged copy. Then the older AppImage layouts: the mount `$APPDIR` that the package's `AppRun` exports
+/// (the app in `usr/bin`, the command line in `usr/lib/Plinth`), and the same tree after `--appimage-extract`, where the app
+/// is run from `squashfs-root/usr/bin` with no `$APPDIR` set and the command line is one prefix up, in
+/// `squashfs-root/usr/lib/Plinth`.
 fn cli_candidates(app: &Path, appdir: Option<&Path>) -> Vec<PathBuf> {
     let mut out = vec![app.join(CLI_FILE)];
     if let Some(root) = appdir {
@@ -420,9 +422,9 @@ mod tests {
         std::fs::write(path, b"").unwrap();
     }
 
-    /// Issue #87: the AppImage does not put the command line next to the app in `usr/bin`, it stages it in
-    /// `usr/lib/Plinth/plinth` (beside the app's resources). The discovery has to know both shapes of the package, and a real
-    /// installation still wins over a packaged copy.
+    /// Issue #87: the AppImage did not put the command line next to the app in `usr/bin`; up to 0.1.6 it staged it in
+    /// `usr/lib/Plinth/plinth` (beside the app's resources), and 0.1.7 puts it in `usr/bin`. The discovery has to know both
+    /// shapes of the package, and a real installation still wins over a packaged copy.
     #[test]
     fn the_command_line_is_found_next_to_the_app_and_in_the_packaged_layout() {
         let tmp = tempfile::tempdir().unwrap();
