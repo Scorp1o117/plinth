@@ -101,7 +101,7 @@ The log line about a successful automatic update was already made accurate in 0.
 
 ### Copy a download link (#80)
 
-*Placeholder: the first stage of #80 — copying or exporting the real download link of a file, with a suggested source — is not in `main` at the time these notes were written, so 0.1.6 does not include it. This section will be filled in from the commits when it lands: exactly what the action does and where it appears, and nothing about ModelScope or Thunder/迅雷, which have no adapter in this version.*
+The prepare page's file list now has a **Copy download links** action. It puts one URL per line on the clipboard — the Hugging Face resolve address of the model file first, then its companions in order (a split model's shards, its projector, or a native pack's PLE and `tokenizer/` files) — so the files can be fetched with a mirror or an external download manager and imported afterwards. The download settings carry a short note saying the same. There is no ModelScope adapter and no Thunder/迅雷 integration in this version, and no network probe or automatic source switching.
 
 ### Known limits
 
@@ -212,7 +212,7 @@ OpenAI 或 Anthropic 兼容的客户端以前没有办法要求「不要思考�
 
 ### 复制下载链接（#80）
 
-*占位：写这份说明时，`main` 里还没有 #80 的第一阶段——复制或导出文件的真实下载链接，以及来源建议——所以 0.1.6 不含它。等它落地后，这一节会按提交写清这个动作究竟做什么、出现在哪里；ModelScope 和迅雷在这个版本里没有适配器，这里不会提它们。*
+准备页的文件列表多了 **复制下载链接**：每行一个 URL，先是模型文件，再按顺序是它的伴生文件（分片、投影仪，或原生包的 PLE 与 `tokenizer/` 文件），可以拿镜像或外部下载器取下来后再导入。下载设置里有一句同样的说明。这个版本没有 ModelScope 适配器，也没有迅雷接入，不会探测网络或自动切源。
 
 ### 已知限制
 
