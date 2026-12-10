@@ -78,7 +78,7 @@ const emit = (p) => listeners['chat://delta'](p);
 
 // --- load the real modules from a temp copy (relative imports intact) ---------------------------
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-chat-'));
-for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js']) {
+for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'attachments.js']) {
   writeFileSync(path.join(dir, f), readFileSync(path.join(js, f), 'utf8'));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });
@@ -195,7 +195,8 @@ test('chat-clear action routes through clearChat (cancel then render)', async ()
     document.querySelector = orig;
   }
   assert.equal(rendered, true);
-  assert.deepEqual(calls, [['chat_cancel', { id: 'chat-6' }]]);
+  // the redraw also asks whether the running model can see (issue #239), which is not this test's subject
+  assert.deepEqual(calls.filter(([c]) => c !== 'chat_capabilities'), [['chat_cancel', { id: 'chat-6' }]]);
   assert.deepEqual(S.chat.messages, []);
 });
 

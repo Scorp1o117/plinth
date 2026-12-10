@@ -105,6 +105,16 @@
   "fillable": true
  },
  {
+  "name": "attach",
+  "group": "action",
+  "fillable": false
+ },
+ {
+  "name": "file",
+  "group": "action",
+  "fillable": true
+ },
+ {
   "name": "download",
   "group": "action",
   "fillable": false

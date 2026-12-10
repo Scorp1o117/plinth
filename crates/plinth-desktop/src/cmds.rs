@@ -605,6 +605,24 @@ pub fn chat_send(app: AppHandle, m: M<'_>, req: ChatReq) -> String {
     id
 }
 
+/// The mock's composer capability (issue #239): the demo instance is a native pack, so the demo page can attach a
+/// picture and the walkthrough scripts can stage a composer without a real engine. `mock_vision: false` in the mock's
+/// settings answers like a text-only model, which the proofs use for the "switch to a vision model" refusal.
+#[tauri::command]
+pub fn chat_capabilities(m: M<'_>) -> R<Value> {
+    let g = m.inner.lock().unwrap();
+    let inst = g.instance.clone();
+    let running = inst.state == "running";
+    let vision = running && g.settings["mock_vision"] != json!(false);
+    let text_only = json!({ "understands_images": false, "turned_off": false, "projector_present": false, "projector_fetchable": false, "kind": "projector", "projector": null });
+    Ok(json!({
+        "vision": vision,
+        "multimodal": if !running { Value::Null } else if vision { json!({ "understands_images": true, "turned_off": false, "projector_present": false, "projector_fetchable": false, "kind": "native_pack", "projector": null }) } else { text_only },
+        "model": inst.name,
+        "file": inst.file,
+    }))
+}
+
 #[derive(Deserialize)]
 pub struct IdReq {
     id: String,

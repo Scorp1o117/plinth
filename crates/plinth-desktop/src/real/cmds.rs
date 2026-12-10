@@ -510,6 +510,26 @@ pub fn chat_send(handle: AppHandle, app: A<'_>, req: ChatReq) -> String {
     id
 }
 
+/// What the chat composer may attach (issue #239): whether the running model can see (the same facts the library
+/// card and the prepare plan show), so the page can refuse a picture before it is read and name the model in the
+/// sentence. A stopped app has nothing to see with, so the answer is a plain "text only".
+#[tauri::command]
+pub async fn chat_capabilities(app: A<'_>) -> R<Value> {
+    let app = app.inner().clone();
+    let inst = app.instance.lock().unwrap().clone();
+    if inst.state != "running" {
+        return Ok(json!({ "vision": false, "multimodal": Value::Null, "model": inst.name, "file": inst.file }));
+    }
+    let mm = chat::vision_state(app, &inst).await;
+    let vision = mm.as_ref().is_some_and(plinth_engines::attachments::accepts_images);
+    Ok(json!({
+        "vision": vision,
+        "multimodal": mm.map(|s| serde_json::to_value(&s).unwrap_or(Value::Null)).unwrap_or(Value::Null),
+        "model": inst.name,
+        "file": inst.file,
+    }))
+}
+
 #[derive(Deserialize)]
 pub struct IdReq {
     id: String,

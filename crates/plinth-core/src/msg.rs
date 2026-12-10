@@ -417,6 +417,12 @@ codes! {
     ChatFailed = "chat_failed" ["status"] WhatWhy;
     ChatInterrupted = "chat_interrupted" [] WhatWhy;
     ChatNoLocalToken = "chat_no_local_token" [] WhatWhy;
+    // Attachments in the in-app chat (0.1.7): the composer refuses these before a request is sent, and the
+    // backend refuses them again, because the file bytes reach the request builder from the page.
+    ChatAttachmentCount = "chat_attachment_count" ["limit"] WhatWhy;
+    ChatAttachmentType = "chat_attachment_type" ["name"] WhatWhy;
+    ChatAttachmentSize = "chat_attachment_size" ["name", "size", "limit"] WhatWhy;
+    ChatVisionRequired = "chat_vision_required" ["model"] WhatWhy;
 
     MonitorBadRange = "monitor_bad_range" [] Text;
     MonitorNoRecords = "monitor_no_records" [] Text;

@@ -65,6 +65,10 @@ pub fn default_next(code: Code) -> Vec<Next> {
         C::Unsupported => &[CHOOSE_OTHER_MODEL],
         C::AlreadyRunning => &[GO_WORKSPACE],
         C::GatewayFailed => &[OPEN_SETTINGS],
+        // A picture attached to a text-only model (issue #239): the composer offers another model; the other
+        // attachment refusals are fixed in the composer itself, so they offer nothing.
+        C::ChatVisionRequired => &[CHOOSE_OTHER_MODEL],
+        C::ChatAttachmentCount | C::ChatAttachmentType | C::ChatAttachmentSize => &[],
         _ => &[OPEN_LOGS],
     };
     v.to_vec()

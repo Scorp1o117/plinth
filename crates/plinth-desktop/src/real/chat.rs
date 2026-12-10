@@ -3,9 +3,11 @@
 
 use super::{
     errors::{ui, UiErr, GO_LAUNCH, OPEN_LOGS, RETRY},
-    state::App,
+    library,
+    state::{App, Instance},
 };
-use plinth_core::msg::Code;
+use plinth_core::msg::{Code, HasCode};
+use plinth_engines::vision::MultimodalState;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Instant};
@@ -27,6 +29,29 @@ enum SendError {
 async fn send(http: &reqwest::Client, origin: &str, token: Option<&plinth_runtime::local_token::LocalToken>, body: &Value) -> Result<reqwest::Response, SendError> {
     let Some(token) = token else { return Err(SendError::NoToken) };
     plinth_runtime::local_peer::send_signed(http, origin, token, reqwest::Method::POST, "/v1/chat/completions", Some(body), |rq| rq).await.map_err(SendError::Peer)
+}
+
+/// The multimodal facts of the running model: whether it understands pictures and whether its launch gives the
+/// engine something to see them with. The same answer the library card and the prepare plan show (issue #73), read
+/// from the model's own file and its saved vision setting (the choice a launch would make, "off" included) — so the
+/// chat's "can this model see?" cannot drift from what the running engine was actually given. `None` when the model's
+/// file cannot be found: without facts, pictures are refused rather than guessed at.
+pub async fn vision_state(app: Arc<App>, inst: &Instance) -> Option<MultimodalState> {
+    if inst.repo.is_empty() || inst.file.is_empty() {
+        return None;
+    }
+    let root = app.library_root().await;
+    let (repo, file) = (inst.repo.clone(), inst.file.clone());
+    tokio::task::spawn_blocking(move || {
+        let path = library::find_model_path(&root, &repo, &file)?;
+        let lib = plinth_engines::Library::new(&root);
+        let id = super::hub::split_model_path(&root, &path).map(|t| t.2);
+        let choice = id.as_deref().and_then(|id| super::engine::mmproj_choice(&lib, id));
+        Some(plinth_engines::vision::multimodal_state(&path, choice.as_ref()))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The body of the chat request. Split out so a test can check it without a model.
@@ -107,6 +132,19 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
     if inst.state != "running" {
         return done_err(&h, &id, ui(Code::ChatNoModel, &[], &[GO_LAUNCH]));
     }
+    // Attachments (issue #239) before anything goes out: the page's attachment lists become the `content` parts the
+    // gateway passes through, and a picture on a model that cannot see it is refused here, with a sentence that says
+    // which model and what to do — never silently dropped.
+    let mm = vision_state(app.clone(), &inst).await;
+    let images = mm.as_ref().is_some_and(plinth_engines::attachments::accepts_images);
+    let messages = match plinth_engines::attachments::request_messages(&messages, images, &inst.name) {
+        Ok(m) => m,
+        Err(r) => {
+            let e = UiErr::of(r.coded());
+            app.log(&h, "error", "gateway", format!("The chat request was not sent: {}", e.english()));
+            return done_err(&h, &id, e);
+        }
+    };
     let addr = app.gateway_addr.lock().unwrap().clone();
     let body = chat_body(&inst.alias, &messages, &app.settings().chat);
     let started = Instant::now();
