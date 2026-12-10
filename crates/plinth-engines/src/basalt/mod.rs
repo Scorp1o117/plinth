@@ -1781,8 +1781,11 @@ impl EngineAdapter for BasaltAdapter {
     fn launch_notes(&self, prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
         // No guessed budget means no budget note: the engine sizes the resident set itself and
         // says what it kept in its own log (`the hottest N GiB are kept in RAM`).
-        let cards = basalt_cards(prepared, hw);
-        (!cards.note.is_empty()).then_some(cards.note).into_iter().collect()
+        basalt_plan(&prepared.build, &prepared.options, hw).notes
+    }
+
+    fn gpu_plan(&self, build: &InstalledBuild, _model: &ModelFiles, hw: &HardwareFacts, opts: &LaunchOptions) -> crate::gpuplan::GpuPlan {
+        basalt_plan(build, opts, hw)
     }
 
     fn warm_up(&self, spec: &LaunchSpec, timeout: std::time::Duration) -> Result<()> {
@@ -1936,38 +1939,40 @@ impl BasaltAdapter {
 
 }
 
-/// The graphics cards of one Basalt launch, and the sentence a plan shows about them.
-struct BasaltCards {
-    /// The engine's own numbers (`"gpu"`), in the probe's order.
-    numbers: Vec<usize>,
-    /// Why this card (or why one card), empty when there is nothing to say.
-    note: String,
-}
-
-/// Basalt's config names one card (`"gpu": "0"` was hardcoded): the person's [`crate::hardware::Devices`] choice, else every card that
-/// suits the build, decides which one it is. Several cards selected cannot all be named, so the launch starts on the first and the
-/// note says so plainly — the person starts the model, nothing is refused.
-fn basalt_cards(prepared: &Prepared, hw: &HardwareFacts) -> BasaltCards {
-    let (cards, cpu_ignored) = hw.launch_gpus(
-        prepared.options.tuning.devices.as_ref().unwrap_or(&crate::hardware::Devices::Auto),
-        Some(crate::hardware::GpuVendor::Nvidia),
-        prepared.options.force_cpu,
-        true,
-    );
-    let numbers = hw.vendor_indices(&cards);
-    let mut note = String::new();
+/// The graphics cards of one Basalt launch, and the sentences a plan shows about them (see [`crate::gpuplan`]).
+///
+/// Basalt's run config names **one** card (`"gpu": "0"` used to be hardcoded): the person's [`crate::hardware::Devices`] choice, else
+/// every card that suits the build, decides which one it is — and it is the **best** of them (architecture and compute, free video
+/// memory, the class of card), never the first in probe order, because nothing about the engine's own numbering says the probe's
+/// order is meaningful. A request for several cards cannot all be named, so the launch starts on that one card and the note says
+/// which cards stay idle; the estimate is that one card's, never the request's sum. Nothing is refused.
+fn basalt_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFacts) -> crate::gpuplan::GpuPlan {
+    use crate::gpuplan::{GpuPlan, Supported};
+    use crate::hardware::Devices;
+    let requested = options.tuning.devices.clone().unwrap_or(Devices::Auto);
+    // Basalt's config says which card by number; the build's own vendor is NVIDIA (its CUDA 13 runtime)
+    let vendor = crate::hardware::GpuVendor::Nvidia;
+    let (cards, cpu_ignored) = hw.launch_gpus(&requested, Some(vendor), options.force_cpu, true);
+    let supported = Supported::OneDevice { flag: "gpu" };
+    let user = crate::multigpu::user_device_args(&options.extra_args);
+    if cards.is_empty() {
+        return GpuPlan::cpu(requested, supported).with_user_args(hw, &user);
+    }
+    let best = hw.best_card(&cards, Some(vendor), Some(vendor)).or_else(|| hw.best_card(&cards, None, None)).unwrap_or(cards.indices[0]);
+    let number = hw.vendor_indices(&crate::hardware::GpuSet { indices: vec![best] }).first().copied().unwrap_or(0);
+    let mut plan = GpuPlan::one_of(requested.clone(), supported, best, Vec::new());
+    plan.notes.push(format!("Basalt's config names one graphics card (\"gpu\": \"{number}\"), so this launch uses {} and nothing else.", plan.effective.names(hw).join(" + ")));
     if cards.is_multi() {
-        note = format!(
-            "Basalt's config names one graphics card, so this launch starts on card {} ({}) and cards {} stay idle; nothing is refused. Choose a card in Parameters (or `--devices`) to use another one.",
-            numbers.first().copied().unwrap_or(0),
-            cards.names(hw).first().cloned().unwrap_or_default(),
-            numbers.iter().skip(1).map(usize::to_string).collect::<Vec<_>>().join(", ")
-        );
+        let idle = cards.without(best).names(hw).join(", ");
+        plan.notes.push(format!("Basalt cannot be told to use more than one card, so cards {idle} stay idle; nothing is refused. Choose a card in Parameters (or `--devices`) to use another one."));
     }
     if cpu_ignored {
-        note = format!("{note} Basalt runs on a graphics card only, so a CPU-only choice is not applied.").trim().to_string();
+        plan.notes.push("Basalt runs on a graphics card only, so a CPU-only choice is not applied.".into());
     }
-    BasaltCards { numbers, note }
+    if build.build.backend != crate::types::Backend::Cuda13 {
+        plan.notes.push(format!("Basalt's config names a card of its CUDA build; this {} build is started with the same number.", build.build.backend.label()));
+    }
+    plan.with_user_args(hw, &user)
 }
 
 impl BasaltAdapter {
@@ -2009,9 +2014,15 @@ impl BasaltAdapter {
             env,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: alias.clone() },
-            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version), vision_on(&prepared.options), basalt_cards(prepared, hw).numbers.first().copied().unwrap_or(0)) }],
+            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version), vision_on(&prepared.options), basalt_gpu_number(prepared, hw)) }],
         }
     }
+}
+
+/// The one card number Basalt's config names: the plan's effective card, as the engine's own number.
+fn basalt_gpu_number(prepared: &Prepared, hw: &HardwareFacts) -> usize {
+    let plan = basalt_plan(&prepared.build, &prepared.options, hw);
+    hw.vendor_indices(&plan.effective).first().copied().or_else(|| hw.vendor_indices(&plan.assumed).first().copied()).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -2054,6 +2065,42 @@ mod tests {
         assert_eq!(v["engine"]["mmap-experts"], true);
         assert_eq!(v["engine"]["resident-experts"], false);
         assert_eq!(v["server"]["port"], 4000);
+    }
+
+    #[test]
+    fn the_config_names_the_best_card_and_the_estimate_is_that_one_card() {
+        use crate::hardware::{Devices, GpuFacts, GpuVendor};
+        let t = tempfile::tempdir().unwrap();
+        let a = BasaltAdapter::new(Library::new(t.path()));
+        let exe = t.path().join("basalt.exe");
+        std::fs::write(&exe, b"basalt").unwrap();
+        let build = InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: VERSION.into(), backend: Backend::Cuda13 },
+            root: t.path().into(),
+            bin_dir: t.path().into(),
+            server_exe: exe,
+            mode: InstallMode::Hardlinked,
+            commit: None,
+            components: Default::default(),
+        };
+        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None };
+        let hw = HardwareFacts { gpus: vec![card("RTX 4060", 8192, 7000, (8, 9)), card("RTX 5080", 16303, 15000, (12, 0))], ram_total_bytes: 64 << 30, ram_free_bytes: Some(48 << 30) };
+        // one card in the config, the best of the request (the Blackwell one), and the figure is that card's, not the pair's
+        let plan = a.gpu_plan(&build, &dummy_model_file(t.path()), &hw, &LaunchOptions::default());
+        assert_eq!(plan.effective.indices, [1], "{plan:?}");
+        assert_eq!(plan.memory(&hw), crate::gpuplan::GpuMemory::Known { total_mib: 16_303, free_mib: Some(15_000) });
+        assert!(plan.notes.iter().any(|n| n.contains("names one graphics card")), "{:?}", plan.notes);
+        assert!(plan.notes.iter().any(|n| n.contains("stay idle")), "the other card is named: {:?}", plan.notes);
+        // a chosen card is the one the config names, even when it is the older one
+        let opts = LaunchOptions { tuning: Tuning { devices: Some(Devices::Cards(vec![0])), ..Default::default() }, ..Default::default() };
+        let plan = a.gpu_plan(&build, &dummy_model_file(t.path()), &hw, &opts);
+        assert_eq!(plan.effective.indices, [0], "{plan:?}");
+    }
+
+    fn dummy_model_file(dir: &Path) -> ModelFiles {
+        let p = dir.join("m.basalt");
+        std::fs::write(&p, b"pack").unwrap();
+        ModelFiles { name: "m".into(), shards: vec![p], total_bytes: 4, facts: Default::default(), companions: vec![] }
     }
 
     #[test]

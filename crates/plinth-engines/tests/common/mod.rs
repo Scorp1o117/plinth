@@ -353,10 +353,29 @@ pub fn dummy_model() -> ModelFiles {
 }
 
 impl EngineAdapter for FakeAdapter {
-    fn gpu_binding(&self, _build: &InstalledBuild, hw: &HardwareFacts, opts: &plinth_engines::LaunchOptions) -> GpuBinding {
-        // the cards the launch may use, the same set the fit check sized its estimate for
-        let set = hw.launch_gpus(opts.tuning.devices.as_ref().unwrap_or(&plinth_engines::Devices::Auto), None, false, false).0;
-        self.devices.as_ref().map_or(GpuBinding::Unneeded, |d| plinth_engines::devices::bind_cuda(d, hw, &set))
+    fn gpu_plan(&self, _build: &InstalledBuild, _model: &plinth_engines::ModelFiles, hw: &HardwareFacts, opts: &plinth_engines::LaunchOptions) -> plinth_engines::GpuPlan {
+        // the cards the launch asks for, with the fake build's `--list-devices` answer when a test gives one
+        use plinth_engines::gpuplan::{GpuPlan, Supported};
+        use plinth_engines::multigpu::ValueForm;
+        let requested = opts.tuning.devices.clone().unwrap_or(plinth_engines::Devices::Auto);
+        let set = hw.launch_gpus(&requested, None, false, false).0;
+        let supported = Supported::DeviceList { flag: "--device", form: ValueForm::Comma };
+        if set.is_empty() {
+            return GpuPlan::cpu(requested, supported);
+        }
+        let assumed = hw.best_card(&set, None, None).map_or(set.clone(), |c| plinth_engines::GpuSet { indices: vec![c] });
+        match self.devices.as_ref() {
+            Some(listed) => match plinth_engines::devices::bind_cuda(listed, hw, &set) {
+                GpuBinding::Devices(ids) => {
+                    let mut plan = GpuPlan::cards(requested, supported, set, vec![]);
+                    plan.binding = GpuBinding::Devices(ids);
+                    plan
+                }
+                GpuBinding::Unmappable(why) => GpuPlan::engine_chooses(requested, supported, why, assumed, vec![]),
+                GpuBinding::Unneeded => GpuPlan::cpu(requested, supported),
+            },
+            None => GpuPlan::cards(requested, supported, set, vec![]),
+        }
     }
     fn id(&self) -> EngineId {
         if let Some(e) = self.engine {

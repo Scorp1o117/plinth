@@ -658,6 +658,74 @@ async fn the_fit_route_estimates_the_tuning_that_will_start_and_refuses_a_bad_on
     assert_eq!(bad["error"]["type"], "invalid_model_settings", "{bad}");
 }
 
+/// Two NVIDIA cards on the PC, both reporting their free memory.
+fn two_gpu_pc() -> HardwareFacts {
+    use plinth_engines::{GpuFacts, GpuVendor};
+    let card = |name: &str, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16384, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
+    HardwareFacts { gpus: vec![card("Test GPU", 12000), card("Other GPU", 10000)], ..roomy_pc() }
+}
+
+/// The fit answer names the three sets (requested, supported, effective) and computes the figures from the effective one; an engine
+/// that picks its own cards has an **unknown** figure, warned about, and the report still fits (a refusal is for a confirmed no).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fit_route_reports_the_three_card_sets_and_marks_a_figure_it_cannot_confirm_unknown() {
+    let t = tempfile::tempdir().unwrap();
+    // the build lists both cards, in the probe's order: the requested set is the effective set, and the figure is their total
+    let r = rig_full(
+        t.path(),
+        "127.0.0.1:0",
+        SecurityConfig::default(),
+        0,
+        Some(EngineId::LlamaCpp),
+        plinth_engines::Backend::Cuda12,
+        Some(vec![device("CUDA0", "Test GPU"), device("CUDA1", "Other GPU")]),
+    )
+    .await;
+    let c = client();
+    r.m.set_hardware_override(Some(two_gpu_pc()));
+    let url = format!("{}/plinth/v1/models/fit", r.base);
+    let (s, v) = post(&c, url.clone(), &json!({"model": ALPHA, "engine": "llama_cpp"})).await;
+    assert_eq!(s, 200, "{v}");
+    let g = &v["report"]["gpus"];
+    assert_eq!((g["requested"].as_str(), g["supported"].as_str()), (Some("auto"), Some("device_list")), "{v}");
+    assert_eq!((g["cards"].as_u64(), g["single"].as_bool()), (Some(2), Some(false)), "{v}");
+    assert_eq!(g["effective"], json!([0, 1]), "{v}");
+    assert_eq!(g["effective_names"], json!(["Test GPU", "Other GPU"]), "{v}");
+    assert_eq!((g["memory_known"].as_bool(), g["total_mib"].as_u64(), g["free_mib"].as_u64()), (Some(true), Some(32768), Some(22000)), "{v}");
+    assert_eq!(v["report"]["free_vram_bytes"].as_u64(), Some(22000 << 20), "the free figure is the effective set's: {v}");
+    // one card chosen by hand: the effective set is that card, and the figure is its own
+    let (s, v) = post(&c, url, &json!({"model": ALPHA, "engine": "llama_cpp", "tuning": {"devices": [1]}})).await;
+    assert_eq!(s, 200, "{v}");
+    let g = &v["report"]["gpus"];
+    assert_eq!((g["requested"].as_str(), g["cards"].as_u64(), g["single"].as_bool()), (Some("1"), Some(1), Some(true)), "{v}");
+    assert_eq!(g["effective"], json!([1]), "{v}");
+    assert_eq!(g["free_mib"].as_u64(), Some(10000), "{v}");
+
+    // a build whose device list Plinth cannot match: it passes no device, the engine picks its own cards, and the figure is unknown
+    // with a warning — and the report still fits, because Plinth cannot confirm it either way
+    let t2 = tempfile::tempdir().unwrap();
+    let blind = rig_full(
+        t2.path(),
+        "127.0.0.1:0",
+        SecurityConfig::default(),
+        0,
+        Some(EngineId::LlamaCpp),
+        plinth_engines::Backend::Cuda12,
+        Some(vec![device("CUDA0", "Test GPU")]),
+    )
+    .await;
+    blind.m.set_hardware_override(Some(two_gpu_pc()));
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/fit", blind.base), &json!({"model": ALPHA, "engine": "llama_cpp"})).await;
+    assert_eq!(s, 200, "{v}");
+    let g = &v["report"]["gpus"];
+    assert_eq!(g["memory_known"].as_bool(), Some(false), "{v}");
+    assert!(g["unknown"].as_str().unwrap_or_default().contains("sees 1"), "{v}");
+    assert_eq!(g["effective"], json!([]), "no card is claimed: {v}");
+    assert_eq!(v["report"]["fits"].as_bool(), Some(true), "{v}");
+    assert!(v["report"]["unconfirmed"].as_array().is_some_and(|a| !a.is_empty()), "{v}");
+    assert_eq!(v["report"]["free_vram_bytes"].as_u64(), None, "no sum of the request is presented as the reading: {v}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_registered_basalt_pack_is_answered_for_basalt_and_never_read_as_a_gguf() {
     let t = tempfile::tempdir().unwrap();
@@ -1161,7 +1229,7 @@ fn put_unestimable(root: &std::path::Path, id: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn auto_load_refuses_with_its_own_code_for_a_missing_estimate_unreadable_memory_and_too_little_memory() {
+async fn auto_load_refuses_with_its_own_code_for_a_missing_estimate_and_too_little_memory_and_warns_for_an_unreadable_one() {
     let t = tempfile::tempdir().unwrap();
     let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
     put_unestimable(t.path(), GAMMA);
@@ -1175,11 +1243,12 @@ async fn auto_load_refuses_with_its_own_code_for_a_missing_estimate_unreadable_m
     assert_eq!((s, v["error"]["type"].as_str()), (422, Some("estimate_unavailable")), "{v}");
     assert!(r.h.supervisor.status().await.is_none() && r.h.running().is_none(), "nothing was started");
 
-    // the system will not say how much memory is free
+    // the system will not say how much memory is free: an unknown, warned about in the estimate, and the start goes ahead
+    // (a refusal is for a confirmed no, never for a reading the system would not give)
     r.m.set_hardware_override(Some(HardwareFacts { ram_free_bytes: None, ..roomy_pc() }));
     let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
-    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("memory_unreadable")), "{v}");
-    assert!(r.h.supervisor.status().await.is_none() && r.h.running().is_none(), "nothing was started");
+    assert_eq!(s, 200, "an unread free-RAM figure is a warning, never a refusal: {v}");
+    r.h.stop().await.unwrap();
 
     // not enough memory
     r.m.set_hardware_override(Some(HardwareFacts { ram_free_bytes: Some(200 << 20), ..roomy_pc() }));
@@ -1218,19 +1287,20 @@ async fn auto_load_of_a_gpu_start_needs_a_real_free_video_memory_reading_and_a_c
     let url = format!("{}/v1/chat/completions", r.base);
     let nothing_started = || r.h.running().is_none();
 
-    // the card is there but reports no free video memory: not "90% of the total", a refusal with its own code
+    // the card is there but reports no free video memory: not "90% of the total" and not a refusal either (Plinth cannot confirm
+    // the start fits, says so, and the engine decides), so it starts with the warning in its estimate
     r.m.set_hardware_override(Some(gpu_pc(None)));
     let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
-    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("vram_unreadable")), "{v}");
-    assert!(nothing_started() && r.h.supervisor.status().await.is_none(), "nothing was started");
+    assert_eq!(s, 200, "an unread free figure is a warning, never a refusal: {v}");
+    r.h.stop().await.unwrap();
 
-    // the hardware data names no card although the plan chose a GPU build: the comparison is not skipped
+    // the hardware data names no card although the plan chose a GPU build: a CUDA build with no NVIDIA card is a confirmed no
     r.m.set_hardware_override(Some(roomy_pc()));
     let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
     assert_eq!((s, v["error"]["type"].as_str()), (503, Some("vram_unreadable")), "{v}");
     assert!(nothing_started());
 
-    // a real reading that is too low
+    // a real reading that is too low is a confirmed no as well
     r.m.set_hardware_override(Some(gpu_pc(Some(50))));
     let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
     assert_eq!((s, v["error"]["type"].as_str()), (503, Some("not_enough_vram")), "{v}");
@@ -1256,18 +1326,21 @@ fn device(id: &str, name: &str) -> plinth_engines::devices::BackendDevice {
     plinth_engines::devices::BackendDevice { id: id.into(), name: name.into() }
 }
 
+/// The two halves of the same rule: a build whose device list Plinth cannot match is started with a warning (an unknown), and a
+/// build whose list is exactly the probe's runs on the card whose memory was read (the effective set).
 #[tokio::test(flavor = "multi_thread")]
-async fn auto_load_of_a_gpu_start_needs_the_probed_card_to_be_the_device_the_backend_will_use() {
+async fn auto_load_of_a_gpu_start_warns_when_the_probed_card_cannot_be_tied_to_a_device_and_runs_when_it_can() {
     let t = tempfile::tempdir().unwrap();
-    // the build sees two CUDA devices, the probe read one card
+    // the build sees two CUDA devices, the probe read one card: Plinth cannot tell which device is the card whose free memory it
+    // read, so the video memory figure is unknown — and the start goes ahead with that warning instead of being refused for an
+    // estimate Plinth could not read (the owner's rule: a refusal is for a confirmed no)
     let r = rig_full(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, None, plinth_engines::Backend::Cuda12, Some(vec![device("CUDA0", "Test GPU"), device("CUDA1", "Other GPU")])).await;
     let c = client();
     allow(&c, &r.base, ALPHA).await;
     r.m.set_hardware_override(Some(gpu_pc(Some(12000))));
     let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
-    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("vram_unreadable")), "{v}");
-    assert!(v["error"]["message"].as_str().unwrap_or("").contains("sees 2"), "{v}");
-    assert!(r.h.running().is_none() && r.h.supervisor.status().await.is_none(), "nothing was started");
+    assert_eq!(s, 200, "an unmappable device list is a warning, not a refusal: {v}");
+    r.h.stop().await.unwrap();
 
     // the build sees the one card the probe read: it starts
     let t2 = tempfile::tempdir().unwrap();
@@ -1294,10 +1367,11 @@ async fn auto_load_runs_the_processor_plan_when_the_estimate_chose_it_and_otherw
     let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
     assert_eq!(s, 200, "{v}");
     r.h.stop().await.unwrap();
-    // a card that is big enough but reports nothing is still refused: that plan is a GPU plan
+    // a card that is big enough but reports nothing: a GPU plan with an unread figure, which is a warning and starts
     r.m.set_hardware_override(Some(gpu_pc(None)));
     let (s, v) = post(&c, url, &chat("alpha")).await;
-    assert_eq!((s, v["error"]["type"].as_str()), (503, Some("vram_unreadable")), "{v}");
+    assert_eq!(s, 200, "an unread free figure is a warning, never a refusal: {v}");
+    r.h.stop().await.unwrap();
 }
 
 fn polystrata(h: &EngineHost, name: &str) -> Arc<FakeAdapter> {

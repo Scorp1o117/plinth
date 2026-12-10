@@ -30,9 +30,10 @@
 //!    for `/v1/embeddings`). First [`crate::fit::check`] compares the estimate (video memory and RAM for the chosen
 //!    engine and options, the PolyStrata RAM floor, preparation that would be needed) with what is free now and
 //!    refuses with `not_enough_vram`, `not_enough_ram`, `ram_floor`, `needs_preparation`, `estimate_unavailable` or
-//!    `engine_unavailable` and a sentence. Nothing starts then. A request never starts a model on a guess: with
-//!    no real estimate (`estimated: false`) it gets `estimate_unavailable` (422), and with no readable free-RAM
-//!    number `memory_unreadable` (503). The start itself repeats the engine's fixed RAM floor (PolyStrata,
+//!    `engine_unavailable` and a sentence. Nothing starts then. A request never starts a model with no estimate at all
+//!    (`estimated: false` gets `estimate_unavailable`, 422); an estimate Plinth could not **confirm** (an unread free-RAM or
+//!    free-video-memory figure, a device list it cannot match) is a warning in the report and the engine decides. The start
+//!    itself repeats the engine's fixed RAM floor (PolyStrata,
 //!    [`crate::POLYSTRATA_FREE_RAM_BYTES`]) under the host's lock, before the running model is touched.
 //! 6. The request waits up to [`AutoLoadConfig::timeout_secs`] (default 120) for the model to be ready, then it is
 //!    forwarded. At the timeout it gets `504 load_timeout`; **the load goes on in the background** and the next
@@ -443,17 +444,16 @@ async fn do_load(me: &Arc<Inner>, id: &str, embeddings: bool, replace: bool) -> 
     if report.cpu_fallback {
         launch.options.force_cpu = true;
     }
-    // A request must not start a model on a guess: without a real estimate or a readable free-RAM number there is
-    // no way to know it fits, and a model that does not fit can take the machine down with it.
+    // A model whose resources cannot be estimated at all is not started for a request (its file cannot be read as the engine's
+    // model — a confirmed no). An estimate the check merely could **not confirm** (a free-RAM or free-video-memory reading the
+    // system would not give, a device list that cannot be matched) is already a warning in the report, with `fits: true`: the
+    // engine decides, and a refusal is for a confirmed no.
     if !report.estimated {
         return Err(ManageError::new(
             422,
             Code::EstimateUnavailable,
             "Plinth could not estimate what this model needs, so it will not load it for a request. Load it once from the models page.",
         ));
-    }
-    if report.free_ram_bytes.is_none() {
-        return Err(ManageError::new(503, Code::MemoryUnreadable, "Plinth could not read how much memory is free, so it will not load a model for a request."));
     }
 
     // The estimate is done; a download's same-name replace may happen from here on, and the Host must not start the new file on the

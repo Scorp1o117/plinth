@@ -7,12 +7,12 @@
 //! thing.
 //!
 //! * A CUDA build is started with `CUDA_DEVICE_ORDER=PCI_BUS_ID` (the order `nvidia-smi` uses) and `--device CUDA<n>,CUDA<m>`, the
-//!   numbers of the probed cards of the launch's set, and only after the build's own `--list-devices` showed the same cards in the
-//!   same order as the probe.
+//!   numbers of the probed cards of the launch's **effective** set (see [`crate::gpuplan`]), and only after the build's own
+//!   `--list-devices` showed the same cards in the same order as the probe.
 //! * A Vulkan build is bound the same way when its `--list-devices` names exactly the probed cards, in the same order.
-//! * When the build's device list cannot be matched to the probe, [`GpuBinding::Unmappable`] says why, and a start that nobody is
-//!   watching (auto-load) is refused with `vram_unreadable`. A start from the desktop may go ahead with the existing warning, and
-//!   then gets no `--device`: with no device named the engine picks the cards itself.
+//! * When the build's device list cannot be matched to the probe, [`GpuBinding::Unmappable`] says why. The launch then gets no
+//!   `--device`, so the engine picks the cards itself: the plan's video memory is marked **unknown** (never the requested cards'
+//!   sum), the warning says so, and nothing is refused for it — a refusal is for a confirmed no (`crate::fit`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
