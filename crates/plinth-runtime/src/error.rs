@@ -65,10 +65,10 @@ pub enum Error {
     InsufficientSpace { dir: PathBuf, needed: u64, available: u64 },
 
     #[error(
-        "downloaded file does not match the expected sha256 (expected {expected}, got {actual}); \
-         moved to {quarantined}"
+        "downloaded file does not match the expected sha256 (expected {expected}, got {actual}){}; moved to {quarantined}",
+        origin.as_deref().map(|s| format!(" from {s}")).unwrap_or_default()
     )]
-    HashMismatch { expected: String, actual: String, quarantined: PathBuf },
+    HashMismatch { expected: String, actual: String, quarantined: PathBuf, origin: Option<String> },
 
     #[error("downloaded {actual} bytes but the server announced {expected}")]
     SizeMismatch { expected: u64, actual: u64 },
@@ -134,10 +134,16 @@ impl plinth_core::msg::HasCode for Error {
             Error::InsufficientSpace { dir, needed, available } => {
                 Coded::new(C::DiskSpaceLow).path("dir", dir).with("needed", *needed).with("available", *available)
             }
-            Error::HashMismatch { expected, actual, quarantined } => Coded::new(C::DownloadHashMismatch)
-                .with("expected", expected.clone())
-                .with("actual", actual.clone())
-                .path("quarantined", quarantined),
+            Error::HashMismatch { expected, actual, quarantined, origin } => {
+                let mut c = Coded::new(C::DownloadHashMismatch)
+                    .with("expected", expected.clone())
+                    .with("actual", actual.clone())
+                    .path("quarantined", quarantined);
+                if let Some(s) = origin {
+                    c = c.with("source", s.clone());
+                }
+                c
+            }
             Error::SizeMismatch { expected, actual } => Coded::new(C::DownloadSizeMismatch).with("expected", *expected).with("actual", *actual),
             Error::AllEndpointsFailed { attempts } => Coded::new(C::AllEndpointsFailed)
                 .with("attempts", attempts.join("; "))
@@ -183,7 +189,7 @@ mod code_tests {
             (Error::Settings(s()), C::SettingsInvalid),
             (Error::RemoteRevokeUnwritten(s()), C::RemoteRevokeUnwritten),
             (Error::InsufficientSpace { dir: p.clone(), needed: 2, available: 1 }, C::DiskSpaceLow),
-            (Error::HashMismatch { expected: s(), actual: s(), quarantined: p.clone() }, C::DownloadHashMismatch),
+            (Error::HashMismatch { expected: s(), actual: s(), quarantined: p.clone(), origin: Some(s()) }, C::DownloadHashMismatch),
             (Error::SizeMismatch { expected: 2, actual: 1 }, C::DownloadSizeMismatch),
             (Error::AllEndpointsFailed { attempts: vec![s()] }, C::AllEndpointsFailed),
             (Error::RemoteChanged(s()), C::RemoteChanged),

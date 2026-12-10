@@ -15,6 +15,9 @@ use tokio::net::{TcpListener, TcpStream};
 pub struct Mode {
     /// Answer every request with this status and no body.
     pub status: Option<u16>,
+    /// Answer ModelScope API requests (`/api/v1/models/…`) with this status: a listing that 404s or
+    /// 500s, while the file transfer itself still works. `None` is the good listing below.
+    pub ms_api_status: Option<u16>,
     /// Serve at most this many body bytes in total, then cut the connection and answer 503.
     pub budget: Option<usize>,
     /// Pause between 64 KiB pieces of a body.
@@ -26,6 +29,8 @@ pub struct Mode {
 #[derive(Default)]
 pub struct State {
     pub files: Mutex<HashMap<String, Vec<u8>>>,
+    /// ModelScope listings: `repo` -> files a `repo/files` answer carries (path, bytes).
+    pub ms_files: Mutex<HashMap<String, Vec<(String, Vec<u8>)>>>,
     pub mode: Mutex<Mode>,
     /// (path, Range header) of every request.
     pub log: Mutex<Vec<(String, Option<String>)>>,
@@ -63,6 +68,19 @@ impl TestServer {
     /// Serve `data` at `/{repo}/resolve/main/{file}`.
     pub fn put(&self, repo: &str, file: &str, data: Vec<u8>) {
         self.state.files.lock().unwrap().insert(format!("/{repo}/resolve/main/{file}"), data);
+    }
+
+    /// Serve `data` at the ModelScope address `/{base}/models/{repo}/resolve/main/{file}` — the
+    /// shape the ModelScope tests download through (the same bytes a Hugging Face `put` serves at
+    /// its own address, on a second server).
+    pub fn put_ms(&self, repo: &str, file: &str, data: Vec<u8>) {
+        self.state.files.lock().unwrap().insert(format!("/models/{repo}/resolve/main/{file}"), data);
+    }
+
+    /// One ModelScope `repo/files` listing entry: the file's path and the bytes it pretends to be.
+    /// The listing's digest is the bytes' real SHA-256 unless a test wants a lying one.
+    pub fn ms_put(&self, repo: &str, file: &str, data: Vec<u8>) {
+        self.state.ms_files.lock().unwrap().entry(repo.to_string()).or_default().push((file.to_string(), data));
     }
 
     pub fn set_mode(&self, f: impl FnOnce(&mut Mode)) {
@@ -206,6 +224,35 @@ async fn handle(mut sock: TcpStream, st: Arc<State>) {
     let redirect = st.redirects.lock().unwrap().get(&path).cloned();
     if let Some(to) = redirect {
         return respond(&mut sock, 302, &[("Location", to)], b"").await;
+    }
+
+    // ModelScope listing: GET /api/v1/models/{repo}/repo/files?Revision={rev}&Recursive=true
+    // The revision is the query string, which the fake server's path keeps (read_request does not
+    // split it). `main` must arrive here as `master` — ModelScope's name — because that mapping is
+    // part of what the tests prove; a listing asked for as `main` answers like the real service (404).
+    if method == "GET" && path.contains("/repo/files") {
+        if let Some(code) = mode.ms_api_status {
+            let body = serde_json::json!({"Code": code, "Success": false, "Message": "forced API failure"});
+            return respond(&mut sock, code, &[], serde_json::to_vec(&body).unwrap().as_slice()).await;
+        }
+        let no_q = path.split('?').next().unwrap_or("");
+        let repo = no_q
+            .trim_start_matches("/api/v1/models/")
+            .strip_suffix("/repo/files")
+            .unwrap_or("")
+            .to_string();
+        let rev_master = path.contains("Revision=master");
+        let entries = st.ms_files.lock().unwrap().get(&repo).cloned();
+        let Some(entries) = entries.filter(|_| rev_master) else {
+            let body = serde_json::json!({"Code": 10010205001i64, "Success": false, "Message": "record not found"});
+            return respond(&mut sock, 404, &[], serde_json::to_vec(&body).unwrap().as_slice()).await;
+        };
+        let files: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(p, d)| serde_json::json!({"Path": p, "Type": "blob", "Size": d.len(), "Sha256": sha256_hex(d), "IsLFS": true}))
+            .collect();
+        let body = serde_json::json!({"Code": 200, "Success": true, "Message": "success", "Data": {"Files": files}});
+        return respond(&mut sock, 200, &[("Content-Type", "application/json".into())], serde_json::to_vec(&body).unwrap().as_slice()).await;
     }
 
     // paths-info: POST /api/models/{repo}/paths-info/{rev}

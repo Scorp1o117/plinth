@@ -222,7 +222,7 @@ codes! {
     InvalidRequest = "invalid_request" ["detail"] WhatWhy;
     SettingsInvalid = "settings_invalid" ["detail"] WhatWhy;
     DiskSpaceLow = "disk_space_low" ["dir", "needed", "available"] WhatWhy;
-    DownloadHashMismatch = "download_hash_mismatch" ["expected", "actual", "quarantined"] WhatWhy;
+    DownloadHashMismatch = "download_hash_mismatch" ["expected", "actual", "quarantined", "source"] WhatWhy;
     DownloadSizeMismatch = "download_size_mismatch" ["expected", "actual"] WhatWhy;
     AllEndpointsFailed = "all_endpoints_failed" ["attempts", "last"] WhatWhy;
     RemoteChanged = "remote_changed" ["detail"] WhatWhy;
