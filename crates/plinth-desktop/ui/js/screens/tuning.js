@@ -33,8 +33,8 @@ async function ensure() {
     const f = fileOf(c, cur.file);
     T.probe = await api.probe(cur.repo).catch(() => null);
     T.vals = { ...defaults(c, f), ...(S.settings?.presets?.[cur.repo]?.[cur.file] || {}) };
-    // "off" and an empty control are the same choice: the engine is told to draft nothing, which is the start Plinth has always made
-    if (T.vals.drafting === 'off') T.vals.drafting = '';
+    // "off" is a real choice now (it passes --no-draft), so it is shown as itself; an empty control is Plinth's default, which is
+    // auto: the engine uses the model's own MTP when the file has it (issue #135)
     // A saved or recommended context this model cannot take (a preset from a longer model, a file that changed) opens at
     // the limit this model does take, so what the field shows is what the start command uses.
     const ctx = ctxClamp(T.vals.ctx, ctxMax(T.probe, T.vals.ctx));
@@ -65,13 +65,14 @@ export function argv() {
   if (llama && sup.projector_on_cpu && v.projector_on_cpu === 'on') a.push('--no-mmproj-offload');
   if (sup.threads && v.threads) a.push(llama ? '-t' : '--threads', v.threads);
   a.push('--host', '127.0.0.1', '--port', llama ? 18081 : 18082);
-  // PolyStrata's speculative decoding (issue #135): the control server adds --no-draft when nothing is asked for, and Plinth adds the MTP draft
-  // vocabulary and its 4-bit draft head when the control folder ships data/draft_vocab.bin (the engines list names the file it found).
+  // PolyStrata's speculative decoding (issue #135): Plinth adds no argument for auto (the default, and the engine's own behaviour), and
+  // the MTP draft vocabulary and its 4-bit draft head only when MTP was asked for and the control folder ships data/draft_vocab.bin (the
+  // engines list names the file it found). Only an explicit off passes --no-draft.
   const vocab = cur.engine === 'polystrata' && v.drafting === 'mtp' ? (S.engines || []).find((e) => e.id === 'polystrata')?.draft_vocab : null;
   if (vocab) a.push('--draft-vocab-file', `"${vocab}"`, '--draft-head-q4');
   // the person's own extra arguments, last and verbatim (one argv element each; the backend checks them again at the start)
   for (const x of v.extra_args || []) a.push(/^[^\s"]+$/.test(String(x)) ? String(x) : `"${String(x).replace(/"/g, '\\"')}"`);
-  if (cur.engine === 'polystrata' && v.drafting !== 'auto' && v.drafting !== 'mtp') a.push('--no-draft');
+  if (cur.engine === 'polystrata' && v.drafting === 'off') a.push('--no-draft');
   return a.join(' ');
 }
 
@@ -134,7 +135,8 @@ function tuningOf(v) {
   for (const [k, field] of Object.entries(nums)) {
     if (sup[k] && v[k] !== '' && v[k] != null) t[field] = Number(v[k]);
   }
-  // only PolyStrata has a drafter of its own, and only an explicit choice is saved (empty is off, Plinth's default)
+  // only PolyStrata has a drafter of its own, and only an explicit choice is saved: an empty control is Plinth's default (auto, the
+  // engine uses the model's MTP when the file has it), while off and mtp are the person's own decision and are kept as such
   if (sup.drafting && v.drafting) t.drafting = v.drafting;
   return t;
 }
@@ -227,7 +229,7 @@ export async function render() {
           : param('ngl', th('tuning.layers_on_the_gpu', { L: raw(Math.min(v.ngl, L)), L2: raw(L) }), t('tuning.more_is_faster_if_vram'), `<input id="p-ngl" type="range" min="0" max="${L}" step="1" value="${Math.min(v.ngl, L)}" data-p="ngl" ${d}>`, 'offload')}
         ${param('kv', t('tuning.chat_cache_precision'), whyOr('kv', t('tuning.f16_is_the_most_accurate')), `<select class="input" id="p-kv" data-p="kv" ${d}${off('kv')}><option value=""${v.kv === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option>${['f16', 'q8_0', 'q4_0'].map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv')}
         ${param('fa', 'Flash Attention', whyOr('fa', t('tuning.a_faster_computation_method_that')), `<select class="input" id="p-fa" data-p="fa" ${d}${off('fa')}><option value=""${v.fa === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.fa === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.fa === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`)}
-        ${has('drafting') ? param('drafting', t('tuning.speculative_decoding'), t('tuning.speculative_decoding_why'), `<select class="input" id="p-drafting" data-p="drafting" ${d}><option value=""${v.drafting === '' ? ' selected' : ''}>${t('tuning.off_plinths_default')}</option><option value="auto"${v.drafting === 'auto' ? ' selected' : ''}>${t('tuning.drafting_auto')}</option><option value="mtp"${v.drafting === 'mtp' ? ' selected' : ''}>${t('tuning.drafting_mtp')}</option></select>`) : ''}
+        ${has('drafting') ? param('drafting', t('tuning.speculative_decoding'), t('tuning.speculative_decoding_why'), `<select class="input" id="p-drafting" data-p="drafting" ${d}><option value=""${v.drafting === '' ? ' selected' : ''}>${t('tuning.drafting_auto_default')}</option><option value="mtp"${v.drafting === 'mtp' ? ' selected' : ''}>${t('tuning.drafting_mtp')}</option><option value="off"${v.drafting === 'off' ? ' selected' : ''}>${t('tuning.drafting_off')}</option></select>`) : ''}
         ${has('projector_on_cpu') ? param('projector_on_cpu', t('tuning.vision_projector_in_system_memory'), t('tuning.only_a_model_with_a_vision_projector_uses_it'), `<select class="input" id="p-projector_on_cpu" data-p="projector_on_cpu" ${d}><option value=""${v.projector_on_cpu === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.projector_on_cpu === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.projector_on_cpu === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`) : ''}
         ${param('batch', t('tuning.batch_size'), whyOr('batch', t('tuning.how_many_tokens_are_processed')), `<select class="input" id="p-batch" data-p="batch" ${d}${off('batch')}>${[['', t('tuning.plinths_default')], [128, 128], [256, 256], [512, 512], [1024, 1024], [2048, 2048]].map(([k, l]) => `<option value="${k}"${String(v.batch) === String(k) ? ' selected' : ''}>${l}</option>`).join('')}</select>`)}
         ${param('threads', t('tuning.cpu_threads'), whyOr('threads', t('tuning.the_part_kept_in_memory')), `<input class="input" id="p-threads" type="number" min="0" max="64" value="${esc(v.threads)}" placeholder="${ta('tuning.all_physical_cores')}" data-p="threads" ${d}${off('threads')}>`)}

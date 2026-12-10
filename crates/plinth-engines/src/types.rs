@@ -543,24 +543,27 @@ impl FromStr for CacheType {
 /// Speculative decoding for the engines that have a drafter of their own (PolyStrata's embedded MTP layer, issue #135).
 ///
 /// The words are the engine's: PolyStrata's control server reads `"drafting": "off" | "auto" | "mtp"` (its own
-/// `dflash2`, which needs a downloaded drafter pack Plinth does not manage, is not offered). `Off` is Plinth's default and the
-/// start it has always made: the control server is told to draft nothing. `Auto` leaves the choice to the engine. `Mtp` asks for
-/// the model's own MTP layer and, when the PolyStrata control folder ships `data/draft_vocab.bin`, adds its draft vocabulary and
-/// the 4-bit draft head.
+/// `dflash2`, which needs a downloaded drafter pack Plinth does not manage, is not offered) and its own default for the key is
+/// `auto`. `Auto` is Plinth's default too (owner's rule, 2026-12-10): the choice is not Plinth's to make, so the engine gets its
+/// own default and drafts with the model's MTP layer when the file carries one, and runs its normal path when it does not.
+/// `Mtp` asks for the model's own MTP layer and, when the PolyStrata control folder ships `data/draft_vocab.bin`, adds its draft
+/// vocabulary and the 4-bit draft head. `Off` is the only choice that tells the engine not to draft (`--no-draft`), and only a
+/// person can make it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Drafting {
-    /// No speculative decoding: the same start Plinth made before this choice existed.
-    #[default]
+    /// No speculative decoding: the engine is told to draft nothing (`--no-draft`). Only an explicit choice makes this start.
     Off,
-    /// The engine decides (PolyStrata runs its embedded MTP where the weights have it).
+    /// The engine's own behaviour, and Plinth's default: the model's own MTP layer where the weights have it, else the normal path.
+    #[default]
     Auto,
     /// The model's own MTP draft layer, with PolyStrata's draft vocabulary when the control folder has it.
     Mtp,
 }
 
 impl Drafting {
-    pub const ALL: [Drafting; 3] = [Drafting::Off, Drafting::Auto, Drafting::Mtp];
+    /// Every choice, in the order the parameters screen offers them: the default first, then the two explicit ones.
+    pub const ALL: [Drafting; 3] = [Drafting::Auto, Drafting::Mtp, Drafting::Off];
 
     /// The word PolyStrata's control server reads as `"drafting"`.
     pub fn as_str(self) -> &'static str {
@@ -636,8 +639,10 @@ pub struct Tuning {
     /// go to the card with the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projector_on_cpu: Option<bool>,
-    /// Speculative decoding (PolyStrata's `"drafting"`, issue #135). Unset is [`Drafting::Off`]: the start Plinth made before
-    /// this choice existed. Only PolyStrata has the option; every other engine says so in [`Tuning::ignored_warning`].
+    /// Speculative decoding (PolyStrata's `"drafting"`, issue #135). Unset is Plinth's default, [`Drafting::Auto`]: the engine's
+    /// own behaviour, which drafts with the model's own MTP layer where the file has one. Only an explicit [`Drafting::Off`]
+    /// makes Plinth tell the engine not to draft. Only PolyStrata has the option; every other engine says so in
+    /// [`Tuning::ignored_warning`] and keeps its run config as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafting: Option<Drafting>,
 }

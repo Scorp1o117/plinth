@@ -337,8 +337,10 @@ pub struct RunArgs {
     /// Use this installed build (for example v0.7.0) instead of the one Plinth would pick.
     #[arg(long)]
     build: Option<String>,
-    /// Speculative decoding on PolyStrata: off, auto or mtp. Omitted and off are the start Plinth always made; mtp uses the model's
-    /// own MTP layer and adds PolyStrata's draft vocabulary and 4-bit draft head when its control folder ships them (issue #135).
+    /// Speculative decoding on PolyStrata: auto (the default), mtp or off. Omitted is auto: the engine's own behaviour, which
+    /// uses the model's MTP when the file has it and runs its normal path when it does not, with nothing forced off. mtp asks
+    /// for the MTP explicitly and adds PolyStrata's draft vocabulary and 4-bit draft head when its control folder ships them;
+    /// off is the only choice that passes `--no-draft` (issue #135).
     #[arg(long, value_name = "off|auto|mtp")]
     drafting: Option<String>,
     /// Strata only: the PLE table file to pass as `--ple-gguf` when no shard of the model holds

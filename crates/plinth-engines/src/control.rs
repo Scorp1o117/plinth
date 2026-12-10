@@ -259,9 +259,11 @@ pub struct ControlConfig {
     pub log_name: &'static str,
     /// The GGUF route sets `mtp: false` as well.
     pub mtp_flag: bool,
-    /// The engine's `"drafting"` word and, through [`Drafting::qwen4_mtp_mode`], the run config's `"qwen4_mtp_mode"`. `Off` (the
-    /// default) writes the two words Plinth always wrote, so a start that chooses nothing is byte for byte the start it made before
-    /// this choice existed. Only PolyStrata reads it today; every other route builds it as [`Drafting::Off`].
+    /// The engine's `"drafting"` word and, through [`Drafting::qwen4_mtp_mode`], the run config's `"qwen4_mtp_mode"`. PolyStrata
+    /// passes the person's choice, and `Auto` (the engine's own default, and Plinth's) when nothing is set: the file then says
+    /// `auto` and never `off`, so the control server adds no `--no-draft` and the engine uses the model's own MTP layer when the
+    /// file has one. Only an explicit [`Drafting::Off`] writes the two `off` words that become `--no-draft`. Every other route
+    /// builds it as [`Drafting::Off`], the word those run configs have always carried.
     pub drafting: Drafting,
 }
 
@@ -508,8 +510,9 @@ pub fn engine_context(preset: PresetId, opts: &LaunchOptions, model: &ModelFiles
 mod tests {
     use super::*;
 
-    /// The JSON text a start with `drafting: off` made before the choice existed, word for word: keys are sorted by
-    /// serde_json's map, and the run folder is [`RUN_DIR`] until the supervisor fills it in.
+    /// The JSON text a start with `drafting: off` makes: keys are sorted by serde_json's map, and the run folder is [`RUN_DIR`]
+    /// until the supervisor fills it in. The `off` file is the one Plinth wrote before the choice existed; the default (`auto`) is
+    /// the same file with those two words changed.
     const GOLDEN_OFF: &str = r#"{
   "arch": "qwen4exp",
   "args": [
@@ -554,8 +557,9 @@ mod tests {
 
     #[test]
     fn drafting_off_is_the_same_run_config_byte_for_byte() {
-        // issue #135: a start that chooses nothing keeps the exact file Plinth wrote before the choice existed, so the request
-        // `drafting: off` is still the one the PolyStrata control server turns into `--no-draft`
+        // issue #135: a start that chooses off keeps the exact file Plinth wrote before the choice existed, so the request
+        // `drafting: off` is still the one the PolyStrata control server turns into `--no-draft`. Since 0.1.7 only an explicit
+        // choice makes it: the default is auto.
         let got = run_config_json(&poly_config(Drafting::Off), 4242);
         // the golden text is JSON, so a Windows separator is two characters in it (`\\`) and a POSIX one is `/`
         let sep = if run_sep() == "\\" { "\\\\" } else { "/" };
@@ -564,6 +568,26 @@ mod tests {
         // and the two words are the ones the control server reads
         let v: serde_json::Value = serde_json::from_str(&got).unwrap();
         assert_eq!((v["drafting"].as_str(), v["qwen4_mtp_mode"].as_str()), (Some("off"), Some("off")));
+    }
+
+    #[test]
+    fn the_default_start_asks_for_auto_and_never_forces_the_drafting_off() {
+        // the default choice is the engine's own (Drafting::Auto), and a tuning that sets nothing leaves it there
+        assert_eq!(Drafting::default(), Drafting::Auto);
+        assert_eq!(Tuning::default().drafting, None);
+        assert_eq!(Tuning::default().drafting.unwrap_or_default(), Drafting::Auto);
+        // so the run config of a start nobody tuned says auto, not off: the control server adds no --no-draft and leaves the
+        // model's own MTP layer on (issue #135, owner's rule of 2026-12-10)
+        let got = run_config_json(&poly_config(Drafting::default()), 4242);
+        let v: serde_json::Value = serde_json::from_str(&got).unwrap();
+        assert_eq!((v["drafting"].as_str(), v["qwen4_mtp_mode"].as_str()), (Some("auto"), Some("auto")));
+        // the same file Plinth wrote for the old hardcoded word differs in exactly those two keys, and there is no `mtp` key to
+        // take the layer out with
+        let off: serde_json::Value = serde_json::from_str(&run_config_json(&poly_config(Drafting::Off), 4242)).unwrap();
+        let changed: Vec<&str> = off.as_object().unwrap().iter().filter(|(k, val)| v.get(k.as_str()) != Some(val)).map(|(k, _)| k.as_str()).collect();
+        assert_eq!(changed, ["drafting", "qwen4_mtp_mode"], "only the two words differ from the off file");
+        assert!(v.get("mtp").is_none(), "nothing in the file turns the draft layer off: {v}");
+        assert!(!got.contains("--no-draft"), "{got}");
     }
 
     #[test]

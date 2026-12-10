@@ -344,15 +344,32 @@ pub(crate) fn engine_args(shard1: &Path, ctx: u32, t: &control::EngineTuning, dr
     a
 }
 
-/// The plan's sentence for a speculative-decoding choice; `None` for [`Drafting::Off`], which adds no step at all (the start is the one
-/// Plinth always made). `vocab` says whether PolyStrata's draft vocabulary file was found in its control folder.
-fn drafting_step(drafting: Drafting, vocab: bool) -> Option<String> {
+/// The plan's sentence for a speculative-decoding choice; `None` for [`Drafting::Off`], which adds no step at all (the start of a
+/// person who turned drafting off). `vocab` says whether PolyStrata's draft vocabulary file was found in its control folder;
+/// `mtp_layer` is the model file's own next-token block ([`mtp_layer`]), which is what the engine drafts with under `auto`.
+fn drafting_step(drafting: Drafting, vocab: bool, mtp_layer: Option<u64>) -> Option<String> {
     match drafting {
         Drafting::Off => None,
-        Drafting::Auto => Some("Speculative decoding: automatic, the engine itself decides (PolyStrata drafts with the model's own MTP layer when its weights have one).".into()),
+        // auto is Plinth's default and the engine's own: the plan says what it means for this file, not what Plinth decided
+        Drafting::Auto => Some(match mtp_layer {
+            Some(layer) => format!(
+                "Speculative decoding: automatic, Plinth's default. This model file carries its own MTP layer (blk.{layer}), so PolyStrata drafts with it; Plinth adds no argument for it and downloads nothing."
+            ),
+            None => "Speculative decoding: automatic, Plinth's default. This model file carries no MTP layer, so PolyStrata runs its normal path: no draft layer is loaded, the start is not blocked, and nothing is forced off.".into(),
+        }),
         Drafting::Mtp if vocab => Some("Speculative decoding: the model's own MTP layer, with the draft vocabulary PolyStrata ships and its 4-bit draft head (about 117 MiB of video memory).".into()),
         Drafting::Mtp => Some("Speculative decoding: the model's own MTP layer; PolyStrata's draft vocabulary file is not in its control folder, so the engine keeps its full-vocabulary draft head.".into()),
     }
+}
+
+/// The block of the model file that holds the model's own MTP (next-token) layer, when the file has one: the header says how many
+/// blocks at the end of `block_count` predict the next token (`<arch>.nextn_predict_layers`; Qwen4: one, `blk.40`), and those are
+/// the weights PolyStrata drafts with under `auto`. `None` when the file carries none (a GGUF converted with llama.cpp's
+/// `--no-mtp`, or a family without the layer): the engine then runs its normal path. This is the question `plinth models mtp-check`
+/// answers for the pinned tiers, read here from the file's own header so that any model file gets an answer.
+fn mtp_layer(facts: &crate::gguf::GgufFacts) -> Option<u64> {
+    let nextn = facts.nextn_predict_layers.filter(|n| *n > 0)?;
+    facts.block_count?.checked_sub(nextn)
 }
 
 /// A plan warning when `mtp` was chosen but the control folder has no `data/draft_vocab.bin`: the engine still runs the MTP, only without
@@ -370,7 +387,7 @@ fn mtp_weight_warning(lib: &Library, shard1: &Path) -> Option<String> {
 /// [`mtp_weight_warning`] for one state, separated so the wording of every state is testable without a pinned 13-40 GB shard.
 fn mtp_state_warning(state: crate::mtp::State) -> Option<String> {
     match state {
-        crate::mtp::State::Old => Some("This model file holds the old MTP weights (official update of 2026-12-07). Drafting still starts if you chose it; `plinth models mtp-upgrade` replaces them through the small pinned patch, and is worth doing before comparing speeds.".into()),
+        crate::mtp::State::Old => Some("This model file holds the old MTP weights (official update of 2026-12-07). Drafting still starts (Plinth asks the engine for it); `plinth models mtp-upgrade` replaces them through the small pinned patch, and is worth doing before comparing speeds.".into()),
         crate::mtp::State::Unknown => Some("Plinth has no SHA-256 for this model file yet, so it cannot tell whether its MTP weights are the new ones. The start is not blocked; `plinth models mtp-check --hash` reads the file once and says.".into()),
         crate::mtp::State::UpToDate | crate::mtp::State::NotOurs => None,
     }
@@ -540,10 +557,12 @@ impl EngineAdapter for PolyStrataAdapter {
         let vision = vision_decision(&build, &pairing);
         steps.push(vision.sentence());
         // speculative decoding (issue #135): a step and the MTP weights warning, never a refusal. The vocabulary is looked up here so the
-        // plan says whether this start will pass it; the launch looks again, since the folder may change in between.
+        // plan says whether this start will pass it; the launch looks again, since the folder may change in between. The model's own
+        // next-token block says what `auto` does with this file (the engine's default, and Plinth's since 0.1.7).
         let drafting = opts.tuning.drafting.unwrap_or_default();
+        let layer = mtp_layer(&model.facts);
         let vocab = drafting == Drafting::Mtp && control::draft_vocab_file(&env.control_dir).is_some();
-        if let Some(s) = drafting_step(drafting, vocab) {
+        if let Some(s) = drafting_step(drafting, vocab, layer) {
             steps.push(s);
         }
         if let Some(w) = drafting_vocab_warning(drafting, vocab) {
@@ -655,7 +674,12 @@ impl EngineAdapter for PolyStrataAdapter {
         let mut notes = Vec::new();
         match prepared.options.tuning.drafting.unwrap_or_default() {
             Drafting::Off => {}
-            Drafting::Auto => notes.push("Speculative decoding is automatic: the engine uses the model's own MTP layer when its weights have one, and nothing extra is loaded otherwise.".into()),
+            // auto is the engine's own behaviour: say what it means for this file, so nobody has to guess whether Plinth asked for a
+            // drafter or not (it did not: no flag is added either way)
+            Drafting::Auto => notes.push(match mtp_layer(&prepared.model.facts) {
+                Some(layer) => format!("Speculative decoding is automatic (Plinth's default): this model file carries its own MTP layer (blk.{layer}), so PolyStrata drafts with it; no argument is added for it and nothing is downloaded."),
+                None => "Speculative decoding is automatic (Plinth's default): this model file carries no MTP layer, so PolyStrata runs its normal path without drafting; nothing is forced off and nothing is downloaded.".into(),
+            }),
             Drafting::Mtp => notes.push(match PyEnv::from_build(&prepared.build).ok().and_then(|e| control::draft_vocab_file(&e.control_dir)) {
                 Some(v) => format!("Speculative decoding: the model's own MTP layer, with {} and --draft-head-q4.", v.display()),
                 None => "Speculative decoding: the model's own MTP layer (PolyStrata's control folder has no data/draft_vocab.bin, so the draft vocabulary and the 4-bit draft head are not added).".into(),
@@ -708,17 +732,33 @@ mod tests {
 
     #[test]
     fn the_plan_says_what_drafting_does_and_warns_only_when_the_vocabulary_is_missing() {
-        // off adds no step and no warning: the plan of a start that chooses nothing does not change
-        assert_eq!(drafting_step(Drafting::Off, false), None);
+        // off adds no step and no warning: a person who turned drafting off gets the plan of that start and nothing else
+        assert_eq!(drafting_step(Drafting::Off, false, Some(40)), None);
         assert_eq!(drafting_vocab_warning(Drafting::Off, false), None);
-        // auto leaves the choice to the engine and needs no vocabulary
-        assert!(drafting_step(Drafting::Auto, false).unwrap().contains("automatic"));
+        // auto is the default and the engine's own behaviour: the step says what this file's MTP block means (blk.40 with 41
+        // blocks and one next-token layer), and it needs no vocabulary and forces nothing off
+        let with_layer = drafting_step(Drafting::Auto, false, mtp_layer(&crate::gguf::GgufFacts { block_count: Some(41), nextn_predict_layers: Some(1), ..Default::default() })).unwrap();
+        assert!(with_layer.contains("automatic") && with_layer.contains("blk.40"), "{with_layer}");
         assert_eq!(drafting_vocab_warning(Drafting::Auto, false), None);
+        // a file without the MTP block (a GGUF converted with --no-mtp, or a family that has none) is said, never refused
+        let without = drafting_step(Drafting::Auto, false, mtp_layer(&crate::gguf::GgufFacts { block_count: Some(48), nextn_predict_layers: None, ..Default::default() })).unwrap();
+        assert!(without.contains("no MTP layer") && without.contains("not blocked") && without.contains("nothing is forced off"), "{without}");
         // mtp with the file names it; without it the engine still drafts, and the plan says what is not added
-        assert!(drafting_step(Drafting::Mtp, true).unwrap().contains("draft vocabulary"));
+        assert!(drafting_step(Drafting::Mtp, true, Some(40)).unwrap().contains("draft vocabulary"));
         assert_eq!(drafting_vocab_warning(Drafting::Mtp, true), None);
         assert!(drafting_vocab_warning(Drafting::Mtp, false).unwrap().contains("no data/draft_vocab.bin"));
-        assert!(drafting_step(Drafting::Mtp, false).unwrap().contains("full-vocabulary draft head"));
+        assert!(drafting_step(Drafting::Mtp, false, None).unwrap().contains("full-vocabulary draft head"));
+    }
+
+    #[test]
+    fn the_models_own_next_token_block_is_what_auto_finds_or_does_not() {
+        // a plain GGUF nextn_predict_layers and block_count make blk.<n>: Qwen4 has 41 blocks and one next-token layer, blk.40
+        assert_eq!(mtp_layer(&crate::gguf::GgufFacts { block_count: Some(41), nextn_predict_layers: Some(1), ..Default::default() }), Some(40));
+        // no next-token layer, no block count, or a count that is all there is: nothing to draft with, and no panic
+        assert_eq!(mtp_layer(&crate::gguf::GgufFacts { block_count: Some(41), nextn_predict_layers: None, ..Default::default() }), None);
+        assert_eq!(mtp_layer(&crate::gguf::GgufFacts { block_count: Some(41), nextn_predict_layers: Some(0), ..Default::default() }), None);
+        assert_eq!(mtp_layer(&crate::gguf::GgufFacts { block_count: None, nextn_predict_layers: Some(1), ..Default::default() }), None);
+        assert_eq!(mtp_layer(&crate::gguf::GgufFacts { block_count: Some(1), nextn_predict_layers: Some(1), ..Default::default() }), Some(0));
     }
 
     #[test]
@@ -802,10 +842,48 @@ mod tests {
     // ---- pictures: the same reader section as Strata's GGUF route, and no engine argument at all --------------------------
 
     fn set(t: &Path) -> ModelFiles {
+        set_with_nextn(t, None)
+    }
+
+    /// The two-shard set the tests start, with or without the model's own next-token layer in the header (`nextn_predict_layers`)
+    /// as a real file set has it: the plan reads that to say what `auto` does with this file.
+    fn set_with_nextn(t: &Path, nextn: Option<u32>) -> ModelFiles {
         let dir = t.join("model");
-        let first = crate::qwen4_tests::gguf_with(&dir, "set-00001-of-00002.gguf", &[], 1);
-        crate::qwen4_tests::gguf_with(&dir, "set-00002-of-00002.gguf", &[], 1);
-        ModelFiles::from_gguf(&first).unwrap()
+        let mut b = crate::gguf::testutil::Builder::new().str("general.architecture", "qwen4exp").u32("qwen4exp.block_count", 41).tensor("blk.0.attn_q.weight");
+        if let Some(n) = nextn {
+            b = b.u32("qwen4exp.nextn_predict_layers", n);
+        }
+        let mut bytes = b.build();
+        bytes.extend(vec![1u8; 32]);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("set-00001-of-00002.gguf"), &bytes).unwrap();
+        std::fs::write(dir.join("set-00002-of-00002.gguf"), &bytes).unwrap();
+        ModelFiles::from_gguf(&dir.join("set-00001-of-00002.gguf")).unwrap()
+    }
+
+    #[test]
+    fn a_start_nobody_tuned_asks_for_auto_and_says_what_the_models_layer_means() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        crate::qwen4_tests::poly_build(&lib, t.path());
+        let a = PolyStrataAdapter::new(lib.clone());
+        // the default tuning sets nothing, which PolyStrata reads as auto (the engine's own default). A file that carries the MTP
+        // block drafts with it, and the plan says so: no argument, no download, no refusal
+        let with_layer = set_with_nextn(&t.path().join("with"), Some(1));
+        let plan = a.plan(&with_layer, &LaunchOptions::default()).unwrap();
+        let step = plan.steps.iter().find(|s| s.starts_with("Speculative decoding")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(step.contains("automatic") && step.contains("blk.40"), "{step}");
+        assert!(step.contains("downloads nothing") && step.contains("no argument"), "{step}");
+        assert!(!plan.warnings.iter().any(|w| w.contains("draft_vocab.bin")), "the default adds no vocabulary flag: {:?}", plan.warnings);
+        // the same start on a file without the MTP block: the engine runs its normal path, and nothing is blocked or forced off
+        let plain = set(&t.path().join("plain"));
+        let plan = a.plan(&plain, &LaunchOptions::default()).unwrap();
+        let step = plan.steps.iter().find(|s| s.starts_with("Speculative decoding")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(step.contains("no MTP layer") && step.contains("not blocked") && step.contains("nothing is forced off"), "{step}");
+        // only an explicit off takes the step away: the default is never the off start
+        let off = LaunchOptions { tuning: Tuning { drafting: Some(Drafting::Off), ..Default::default() }, ..Default::default() };
+        let plan = a.plan(&plain, &off).unwrap();
+        assert!(!plan.steps.iter().any(|s| s.starts_with("Speculative decoding")), "{:?}", plan.steps);
     }
 
     #[test]
@@ -886,5 +964,45 @@ mod tests {
         let cfg: serde_json::Value = serde_json::from_str(&a.launch_spec(&prepared, &preset, &HardwareFacts::default()).files[0].contents).unwrap();
         assert!(cfg.get("vision").is_none(), "{cfg}");
         assert!(a.launch_notes(&prepared, &HardwareFacts::default()).iter().any(|n| n.contains("Images are off for this start")), "the report says why");
+    }
+
+    #[test]
+    fn the_default_launch_asks_for_auto_and_only_an_explicit_off_writes_off() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let build = crate::qwen4_tests::poly_build(&lib, t.path());
+        let a = PolyStrataAdapter::new(lib.clone());
+        let m = set_with_nextn(&t.path().join("model"), Some(1));
+        let tokenizer = t.path().join("tokenizer");
+        std::fs::create_dir_all(&tokenizer).unwrap();
+        std::fs::write(tokenizer.join("tokenizer.json"), b"{}").unwrap();
+        let prepared = |tuning: Tuning| Prepared {
+            engine: EngineId::Polystrata,
+            model: m.clone(),
+            options: LaunchOptions { tuning, ..Default::default() },
+            build: build.clone(),
+            port: 4242,
+            fingerprint: "f".into(),
+            artifacts: BTreeMap::from([("tokenizer".to_string(), tokenizer.clone())]),
+        };
+        let preset = a.presets().remove(0);
+        let cfg = |p: &Prepared| -> serde_json::Value { serde_json::from_str(&a.launch_spec(p, &preset, &HardwareFacts::default()).files[0].contents).unwrap() };
+        let args = |v: &serde_json::Value| -> Vec<String> { v["args"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect() };
+        // nothing tuned: auto (the engine's own default), and the arguments name no drafter and no --no-draft
+        let p = prepared(Tuning::default());
+        let v = cfg(&p);
+        assert_eq!((v["drafting"].as_str(), v["qwen4_mtp_mode"].as_str()), (Some("auto"), Some("auto")));
+        assert!(v.get("mtp").is_none(), "nothing turns the draft layer off: {v}");
+        assert!(!args(&v).iter().any(|x| x.contains("draft")), "{:?}", args(&v));
+        assert!(a.launch_notes(&p, &HardwareFacts::default()).iter().any(|n| n.contains("blk.40")), "the launch note says the layer is used");
+        // an explicit off is the only start that writes off (and the control server turns that into --no-draft)
+        let p = prepared(Tuning { drafting: Some(Drafting::Off), ..Default::default() });
+        let v = cfg(&p);
+        assert_eq!((v["drafting"].as_str(), v["qwen4_mtp_mode"].as_str()), (Some("off"), Some("off")));
+        assert!(!a.launch_notes(&p, &HardwareFacts::default()).iter().any(|n| n.starts_with("Speculative decoding")), "no note for a start with no drafting");
+        // an explicit mtp keeps the vocabulary and the 4-bit head when the control folder ships them
+        let p = prepared(Tuning { drafting: Some(Drafting::Mtp), ..Default::default() });
+        let v = cfg(&p);
+        assert_eq!((v["drafting"].as_str(), v["qwen4_mtp_mode"].as_str()), (Some("mtp"), Some("on")));
     }
 }
