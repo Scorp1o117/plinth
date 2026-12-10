@@ -1,6 +1,10 @@
 // Writes the updater manifest latest.json for a built setup and checks it against the public key in tauri.conf.json.
-// Usage: node tools/make-latest-json.mjs <setup.exe> [<out latest.json>] [--notes "text"] [--version <semver>] [--conf <tauri.conf.json>]
-//        [--linux-appimage <Plinth_<ver>_amd64.AppImage>] [--linux-deb <Plinth_<ver>_amd64.deb>]
+// Usage: node tools/make-latest-json.mjs <setup.exe> [<out latest.json>] [--notes "text" | --notes-file <file>] [--version <semver>]
+//        [--conf <tauri.conf.json>] [--linux-appimage <Plinth_<ver>_amd64.AppImage>] [--linux-deb <Plinth_<ver>_amd64.deb>]
+//
+// The notes are either the text after --notes or the UTF-8 content of the file after --notes-file (trimmed); one or the other, never
+// both, and both fill the same notes field. The file is what the release script uses: a real release's notes (docs/release-notes-0.1.7.md
+// is 60 KB) do not fit in one command-line argument on Windows.
 //
 // The Linux packages are not signed, so their entries carry no signature: each names the version, the GitHub release asset,
 // the sha256 and the byte size, and the app checks those two numbers itself (plinth_core::appupdate). The Windows entry is
@@ -28,7 +32,7 @@ import { fileURLToPath } from 'node:url';
 import { versionFromInstallerName, versionProblem } from './version-lib.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const usage = 'usage: node tools/make-latest-json.mjs <setup.exe> [out.json] [--notes "text"] [--version <semver>] [--conf <tauri.conf.json>] [--linux-appimage <file.AppImage>] [--linux-deb <file.deb>]';
+const usage = 'usage: node tools/make-latest-json.mjs <setup.exe> [out.json] [--notes "text" | --notes-file <file>] [--version <semver>] [--conf <tauri.conf.json>] [--linux-appimage <file.AppImage>] [--linux-deb <file.deb>]';
 const args = process.argv.slice(2);
 const flag = (name) => {
   const i = args.indexOf(name);
@@ -38,12 +42,20 @@ const flag = (name) => {
   return v;
 };
 const notesArg = flag('--notes');
+const notesFileArg = flag('--notes-file');
 const versionArg = flag('--version');
 const confArg = flag('--conf');
 const linuxAppimageArg = flag('--linux-appimage');
 const linuxDebArg = flag('--linux-deb');
 const [setup, outArg] = args;
 if (!setup || args.length > 2 || args.some((a) => a.startsWith('--'))) { console.error(usage); process.exit(2); }
+if (notesArg !== undefined && notesFileArg !== undefined) { console.error(`--notes and --notes-file both give the notes; use one\n${usage}`); process.exit(2); }
+// The notes file is read as UTF-8 and trimmed, the same as --notes is trimmed when the release script reads docs/release-notes-<version>.md.
+let notesFileText;
+if (notesFileArg !== undefined) {
+  try { notesFileText = readFileSync(notesFileArg, 'utf8').trim(); } catch (e) { console.error(`cannot read the notes file ${notesFileArg}: ${e.message}`); process.exit(2); }
+  if (!notesFileText) { console.error(`the notes file ${notesFileArg} is empty; latest.json needs notes (or give --notes)`); process.exit(2); }
+}
 const out = outArg || path.join(path.dirname(setup), 'latest.json');
 const confPath = confArg ? path.resolve(confArg) : path.join(here, '../tauri.conf.json');
 const conf = JSON.parse(readFileSync(confPath, 'utf8'));
@@ -60,7 +72,7 @@ const version = versionArg ?? nameVersion;
 if (!version) { console.error(`the installer name "${name}" does not look like ${conf.productName || 'Plinth'}_<version>_x64-setup.exe; give --version`); process.exit(2); }
 const bad = versionProblem(version);
 if (bad) { console.error(`version taken from the installer name: ${bad}`); process.exit(2); }
-const notes = notesArg ?? (version === '0.1.0' ? 'Plinth 0.1.0: first release.' : `Plinth ${version}`);
+const notes = notesArg ?? notesFileText ?? (version === '0.1.0' ? 'Plinth 0.1.0: first release.' : `Plinth ${version}`);
 let sig;
 try { sig = readFileSync(`${setup}.sig`, 'utf8').trim(); } catch (e) { console.error(`cannot read the signature file ${setup}.sig: ${e.message}`); process.exit(1); }
 // The version a Linux bundle file name carries: <productName>_<version>_amd64.AppImage / .deb (Tauri's bundler names them).

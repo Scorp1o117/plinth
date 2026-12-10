@@ -111,21 +111,39 @@ function build(args, env = {}) {
 const restored = () => watched.every((f) => Buffer.compare(readFileSync(path.join(repo, f)), original[f]) === 0) && git('status', '--porcelain').stdout.trim() === '';
 /** Line numbers that differ between what a fake tool saw and the original. */
 const changedLines = (tag, rel, orig) => { const a = lines(path.join(repo, 'target', `seen-${tag}`, path.basename(rel))), b = orig.toString('utf8').split('\n'); assert.equal(a.length, b.length); return a.map((l, i) => (l === b[i] ? null : l)).filter((l) => l !== null); };
+/** The version the fixture checkout carries (copied from this repo), so the plain build is checked against whatever release is current. */
+const checkoutVersion = () => JSON.parse(readFileSync(path.join(repo, 'crates/plinth-desktop/tauri.conf.json'), 'utf8')).version;
 
 describe('release-build.ps1 with fake cargo and fake tauri', () => {
-  test('plain build (no -Version): 0.1.0 everywhere, no file touched, no test wording', () => {
+  test('plain build (no -Version): the checkout version everywhere, no file touched, no test wording', () => {
+    const v = checkoutVersion();
     const r = build([], { FAKE_TAG: 'plain' });
     assert.equal(r.code, 0, r.out);
     for (const t of ['plain-cargo', 'plain-tauri']) for (const f of watched) assert.equal(changedLines(t, f, original[f]).length, 0, `${t} ${f}`);
-    assert.ok(existsSync(path.join(nsis, 'Plinth_0.1.0_x64-setup.exe')));
+    assert.ok(existsSync(path.join(nsis, `Plinth_${v}_x64-setup.exe`)));
     const m = JSON.parse(readFileSync(path.join(nsis, 'latest.json'), 'utf8'));
-    assert.equal(m.version, '0.1.0');
-    assert.equal(m.notes, 'Plinth 0.1.0');
+    assert.equal(m.version, v);
+    assert.equal(m.notes, `Plinth ${v}`);
     assert.ok(!existsSync(path.join(nsis, 'release-notes.md')));
     assert.ok(restored());
   });
 
   let rc4Sha;
+  test('notes from docs/release-notes-<version>.md go through a file under target\\: 60 KB, more than a command line carries, reach latest.json', () => {
+    // 0.1.7's notes are 60,424 bytes; as one --notes argument that was over the Windows limit, after the setup had been signed.
+    const v = checkoutVersion();
+    const notes = Array.from({ length: 900 }, (_, i) => `## Section ${i + 1}\n\n- a release note line for ${v}, number ${i + 1}\n- 第 ${i + 1} 条中文说明`).join('\n\n');
+    assert.ok(notes.length > 60000, `the notes are ${notes.length} bytes`);
+    put(`docs/release-notes-${v}.md`, notes);
+    const r = build([], { FAKE_TAG: 'notes-file' });
+    assert.equal(r.code, 0, r.out);
+    const m = JSON.parse(readFileSync(path.join(nsis, 'latest.json'), 'utf8'));
+    assert.equal(m.version, v);
+    assert.equal(m.notes, notes.trim());
+    assert.ok(!existsSync(path.join(repo, `target/latest-notes-${v}.txt`)), 'the temporary notes file is removed afterwards');
+    rmSync(path.join(repo, 'docs'), { recursive: true, force: true });
+    assert.ok(restored());
+  });
   test('-Version 0.1.0-rc.4 -TestRelease: the tools see the override, the outputs carry it, the repo is back as it was', () => {
     const r = build(['-Version', '0.1.0-rc.4', '-TestRelease'], { FAKE_TAG: 'rc4' });
     assert.equal(r.code, 0, r.out);
