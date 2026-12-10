@@ -1762,6 +1762,7 @@
   "studio.no_found_builds": "这些文件夹里还没有找到构建",
   "studio.in_your_library": "已加入",
   "studio.use_this_build": "用这个构建",
+  "studio.found_not_usable": "找到了，但还不能用",
   "studio.found_testing": "正在测试…",
   "studio.found_added": "已加入，并通过了启动测试",
   "studio.found_failed": "这个构建没能通过启动测试，当前构建保持不变",

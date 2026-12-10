@@ -90,6 +90,20 @@ pub trait EngineAdapter: Send + Sync {
     /// `llama-server --version`, which is how a llama.cpp build without a receipt gets its version).
     fn discover_existing_readonly(&self) -> Vec<FoundBuild>;
 
+    /// Folders that hold something that looks like this engine's executable (or its control server) but that
+    /// [`discover_existing`](Self::discover_existing) does not accept, each with the concrete reason. The list is shown as
+    /// "found, not yet usable" instead of leaving the folder silently out (issue #124); nothing here is imported or run. The
+    /// default is none, so an engine that does not report them is unchanged.
+    fn discover_rejected(&self) -> Vec<RejectedBuild> {
+        Vec::new()
+    }
+
+    /// The read-only scan and the folders it does not accept, for a page that lists both. Default: the two calls above, so an
+    /// engine that does not report rejected folders is unchanged; an engine whose scan is expensive overrides it with one pass.
+    fn discover_with_rejected(&self) -> (Vec<FoundBuild>, Vec<RejectedBuild>) {
+        (self.discover_existing_readonly(), self.discover_rejected())
+    }
+
     /// Added to the ADR: the build Plinth would install for this PC (pinned asset choice).
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef>;
 

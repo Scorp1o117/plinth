@@ -68,13 +68,40 @@ pub fn discover_python(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> 
 }
 
 /// The Strata control folder (`terminal`), found at the places the project puts it.
+///
+/// The folder is one of: the `terminal` tree of a source checkout (`serve/server.py` + `tools/`); the Terminal bundle the
+/// official installer unpacks into `<data>/terminal/<release>/` and links as `<data>/terminal/current/` (the bundle itself is
+/// the control tree: `bin\`, `serve\`, `tools\`, `python\`); or the control folder a scan root names directly.
 pub fn discover_strata_control(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
     let ok = |p: &Path| p.join("serve").join("server.py").is_file() && p.join("tools").join("strata_tokenizer.py").is_file();
     if let Some(p) = explicit {
         return ok(p).then(|| p.to_path_buf());
     }
     let d = data_dir(root);
-    [d.join("Strata").join("terminal"), root.join("Strata").join("terminal"), d.join("terminal"), root.join("terminal")].into_iter().find(|p| ok(p))
+    let mut cands: Vec<PathBuf> = vec![d.join("Strata").join("terminal"), root.join("Strata").join("terminal"), d.join("terminal"), root.join("terminal")];
+    // the Terminal bundle: `terminal\current` (the installer's junction) and, when that link could not be made, the newest
+    // `terminal\<release>` folder. Both are the control tree itself, so they are tried as they are.
+    for base in [d.join("Strata").join("terminal"), d.join("terminal"), root.join("terminal")] {
+        cands.push(base.join("current"));
+        cands.extend(newest_bundle(&base));
+    }
+    cands.into_iter().find(|p| ok(p))
+}
+
+/// The newest `<base>/<release>` folder of a Terminal install (the highest version a bundle folder name names), or an empty
+/// list. Only names that start with a digit count, so `current`, `partial` and a scratch folder are never mistaken for one.
+fn newest_bundle(base: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(base) else { return Vec::new() };
+    let mut found: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with(|c: char| c.is_ascii_digit()).then(|| (name, e.path()))
+        })
+        .collect();
+    found.sort_by(|a, b| crate::update::issues::compare_versions(&a.0, &b.0).unwrap_or(std::cmp::Ordering::Equal));
+    found.pop().map(|(_, p)| p).into_iter().collect()
 }
 
 /// `(product_version, control_version)` from the release file next to the control folder.

@@ -662,7 +662,18 @@ pub(super) fn found_json(f: &FoundBuild, linked: bool) -> Value {
         "backend": f.backend.label(), "root": f.root.display().to_string(),
         "exe": f.server_exe.display().to_string(), "origin": f.origin,
         "size_bytes": f.size_bytes, "commit": f.commit, "linked": linked,
-        "recognition": f.recognition, "missing": f.missing,
+        "recognition": f.recognition, "missing": f.missing, "usable": true,
+    })
+}
+
+/// A folder with something engine-shaped in it that the scan does not accept, as the engines page lists it: no version, nothing to
+/// use, and the reason in one sentence (issue #124). Never offered for import.
+pub(super) fn rejected_json(r: &plinth_engines::RejectedBuild) -> Value {
+    json!({
+        "engine": r.engine.as_str(), "name": r.engine.label(), "version": "", "backend": "",
+        "root": r.root.display().to_string(), "exe": r.exe.as_ref().map(|p| p.display().to_string()),
+        "origin": r.origin, "size_bytes": 0, "commit": Value::Null, "linked": false,
+        "recognition": Value::Null, "missing": Vec::<String>::new(), "usable": false, "reason": r.reason,
     })
 }
 
