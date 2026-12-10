@@ -22,8 +22,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
 /// How a flag takes its value(s), read from the help's own line for that flag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ValueForm {
     /// One value in one argument (`--device N`, `--main-gpu INDEX`).
     Single,
@@ -44,7 +47,8 @@ impl ValueForm {
 }
 
 /// How `--layer-split`'s value spreads the model over several cards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Split {
     /// The help documents `auto`: the engine spreads over the cards it sees. Plinth may pass `--layer-split auto`.
     Auto,
@@ -53,7 +57,8 @@ pub enum Split {
 }
 
 /// What an engine's `--help` documents, for the flags that decide how many cards a launch uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HelpFlags {
     /// `--device` (llama.cpp `-dev`, the native route `strata-q4-lite`), with the form of its value.
     pub device: Option<ValueForm>,
@@ -281,6 +286,10 @@ pub enum Policy {
     RepeatedDevice { flag: &'static str },
     /// The build takes one device number, and one only.
     OneDevice { flag: &'static str },
+    /// The build documents a list of cards but nothing that spreads the model over them: the list says which cards the engine may
+    /// see, and the model stays on one of them. `--gpu 0,1` on Strata `0.1.77` ran on card 0 alone (its log named GPU 0 and card
+    /// 1 stayed at its baseline for the whole run), so a list is **not** proof of a split.
+    ListSelectsOne { flag: &'static str },
     /// The build spreads over every device it sees once `enable` is added, and cannot be limited to a chosen subset.
     SpreadsAll { enable: &'static [&'static str] },
     /// The build spreads by weight over the devices named: `--layer-split auto` plus `--tensor-split`, weighted by video memory.
@@ -297,7 +306,7 @@ impl Policy {
     /// The flag (or config key) this policy names, for a note.
     pub fn flag(&self) -> Option<&'static str> {
         match self {
-            Policy::DeviceList { flag, .. } | Policy::RepeatedDevice { flag } | Policy::OneDevice { flag } => Some(flag),
+            Policy::DeviceList { flag, .. } | Policy::RepeatedDevice { flag } | Policy::OneDevice { flag } | Policy::ListSelectsOne { flag } => Some(flag),
             _ => None,
         }
     }
@@ -326,11 +335,15 @@ pub fn policy(route: Route, help: Help<'_>) -> Policy {
         Route::LlamaCpp => h.device.map_or(Policy::ChoosesItself, |f| form_of_list("--device", f, &[])),
         Route::StrataNative => h.device.map_or(Policy::ChoosesItself, |f| form_of_list("--device", f, &[])),
         Route::StrataGguf => {
-            // the real 0.1.56 GGUF engine: --gpu LIST, comma-separated PCI indices, default every visible card. A `--gpu` that
-            // names ONE card (the Go route) is not the whole answer: that build also documents the split pair, which spreads the
-            // model instead of pinning it, so the pair is read first and the one-card form is the last answer below.
+            // The real 0.1.77 GGUF engine documents `--gpu LIST` (comma-separated PCI indices) and nothing that spreads the model:
+            // a real launch with `--gpu 0,1` ran on card 0 alone (its log named GPU 0 and card 1 stayed at baseline), and with one
+            // card the context was the single-card 1536 instead of the 560128 sized for two. So a list flag only *selects* the cards
+            // this build may see; only a documented split flag spreads the model over them.
             if let Some(f) = h.gpu.filter(|f| f.takes_several()) {
-                return form_of_list("--gpu", f, &[]);
+                return match (h.layer_split, f) {
+                    (Some(Split::Auto), ValueForm::Comma) => Policy::DeviceList { flag: "--gpu", enable: &["--layer-split", "auto"] },
+                    _ => Policy::ListSelectsOne { flag: "--gpu" },
+                };
             }
             if let Some(f) = h.device.filter(|f| f.takes_several()) {
                 return form_of_list("--device", f, &[]);
@@ -507,12 +520,52 @@ pub fn user_args_conflict(args: &UserArgs) -> Option<String> {
 
 type Key = (PathBuf, u64, Option<SystemTime>);
 
+/// The answer a build's own `--help` gave, written down inside the build's library folder so that a **preview** can show the launch a
+/// start would make without starting a program. Written once per executable file (its path, size and modification time are part of
+/// the answer), and ignored when any of them has changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Answer {
+    /// The executable the answer was read from.
+    exe: PathBuf,
+    /// Its size when it was asked.
+    bytes: u64,
+    /// Nanoseconds since the Unix epoch, as the file's own metadata reports it (0 when the platform does not say).
+    modified_ns: u64,
+    flags: HelpFlags,
+}
+
+fn modified_ns(meta: &std::fs::Metadata) -> u64 {
+    meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos().min(u128::from(u64::MAX)) as u64)
+}
+
+/// `<build dir>/plinth-gpu-help-<exe file name>.json`, with the file name made safe for the filesystem.
+fn answer_path(build_dir: &Path, exe: &Path) -> PathBuf {
+    let name: String = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    build_dir.join(format!("plinth-gpu-help-{name}.json"))
+}
+
 /// What a start already read from this build's `--help`, when one has: never runs the engine. A preview, and a plan's note, use this
-/// so that they decide from what is known without starting a program.
-pub fn known_help(exe: &Path) -> Option<HelpFlags> {
+/// so that they decide from what is known without starting a program. The answer is looked for in this process first, then in the
+/// build's library folder (see [`Answer`]).
+pub fn known_help_in(build_dir: &Path, exe: &Path) -> Option<HelpFlags> {
     let meta = std::fs::metadata(exe).ok()?;
     let key: Key = (exe.to_path_buf(), meta.len(), meta.modified().ok());
-    cache().lock().unwrap().get(&key).copied()
+    if let Some(v) = cache().lock().unwrap().get(&key) {
+        return Some(*v);
+    }
+    let text = std::fs::read_to_string(answer_path(build_dir, exe)).ok()?;
+    let a: Answer = serde_json::from_str(&text).ok()?;
+    if a.exe != exe || a.bytes != meta.len() || a.modified_ns != modified_ns(&meta) {
+        return None;
+    }
+    cache().lock().unwrap().insert(key, a.flags);
+    Some(a.flags)
+}
+
+/// [`known_help_in`] with the answer looked for beside the executable (a test's build, or a caller with no library folder at hand).
+pub fn known_help(exe: &Path) -> Option<HelpFlags> {
+    exe.parent().and_then(|dir| known_help_in(dir, exe))
 }
 
 /// Test-only: remember what a build's `--help` says, so a test can drive the adapters' plans without running an engine. The file
@@ -529,16 +582,17 @@ fn cache() -> &'static Mutex<HashMap<Key, HelpFlags>> {
     C.get_or_init(Default::default)
 }
 
-/// Runs `<exe> --help` (a fraction of a second; no model is loaded and nothing is written) and reads the flags it documents.
+/// Runs `<exe> --help` (a fraction of a second; no model is loaded) and reads the flags it documents, writing the answer into the
+/// build's folder for a later preview.
 ///
 /// `None` when the engine could not be asked (it did not start, printed nothing, or did not answer in 30 seconds) — an unknown, never
 /// a "no". A good answer is remembered per file (path, size, modification time), so a start asks once per build.
-pub fn read_help(exe: &Path) -> Option<HelpFlags> {
+pub fn read_help_in(build_dir: &Path, exe: &Path) -> Option<HelpFlags> {
     let meta = std::fs::metadata(exe).ok()?;
-    let key: Key = (exe.to_path_buf(), meta.len(), meta.modified().ok());
-    if let Some(v) = cache().lock().unwrap().get(&key) {
-        return Some(*v);
+    if let Some(v) = known_help_in(build_dir, exe) {
+        return Some(v);
     }
+    let key: Key = (exe.to_path_buf(), meta.len(), meta.modified().ok());
     plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--help").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -594,7 +648,17 @@ pub fn read_help(exe: &Path) -> Option<HelpFlags> {
     }
     let flags = parse_help(&text);
     cache().lock().unwrap().insert(key, flags);
+    let answer = Answer { exe: exe.to_path_buf(), bytes: meta.len(), modified_ns: modified_ns(&meta), flags };
+    if let Ok(text) = serde_json::to_string(&answer) {
+        // best effort: a build folder that cannot be written (a read-only external install) only means the next preview asks again
+        let _ = std::fs::write(answer_path(build_dir, exe), text);
+    }
     Some(flags)
+}
+
+/// [`read_help_in`] with the answer written beside the executable (a build with no library folder at hand).
+pub fn read_help(exe: &Path) -> Option<HelpFlags> {
+    read_help_in(exe.parent().unwrap_or(Path::new(".")), exe)
 }
 
 #[cfg(test)]
@@ -704,7 +768,15 @@ usage: strata-q4-lite [options]
         assert_eq!(h.split_device, None, "and no --split-device: {h:?}");
         // `--trim-stage-weights  an explicit --layer-split: ...` is a description of another flag, not a documented --layer-split
         assert_eq!(h.layer_split, None, "a flag mentioned inside another flag's description is not documented: {h:?}");
-        assert_eq!(policy(Route::StrataGguf, Help::Asked(Some(&h))), Policy::DeviceList { flag: "--gpu", enable: &[] });
+        // 0.1.77 with `--gpu 0,1` ran on GPU 0 alone (see the dual-GPU acceptance): a list selects cards, it does not spread the
+        // model, so the policy is one card and not a device-list claim
+        assert_eq!(policy(Route::StrataGguf, Help::Asked(Some(&h))), Policy::ListSelectsOne { flag: "--gpu" });
+        // a build that *does* document `--layer-split auto` alongside the list gets the list and the spread: the list selects, the
+        // documented split spreads
+        let split = parse_help("  --gpu LIST           run on these GPUs, comma-separated PCI indices
+  --layer-split S      auto or a number of layers
+");
+        assert_eq!(policy(Route::StrataGguf, Help::Asked(Some(&split))), Policy::DeviceList { flag: "--gpu", enable: &["--layer-split", "auto"] });
     }
 
     #[test]

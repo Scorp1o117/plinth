@@ -17,7 +17,7 @@ use crate::adapter::{EngineAdapter, Progress, SideInputs};
 use crate::download::Downloader;
 use crate::error::{Error, IoContext, Result};
 use crate::gguf::GgufFacts;
-use crate::hardware::{GpuFacts, HardwareFacts};
+use crate::hardware::HardwareFacts;
 use crate::library::Library;
 use crate::supervisor::free_port;
 use crate::types::*;
@@ -61,7 +61,14 @@ impl LlamaCppAdapter {
 
     /// Plain-language lines describing what a launch will do (shown next to the command line).
     pub fn explain_launch(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> Vec<String> {
-        let r = resolve(prepared, preset.id, hw);
+        self.explain_launch_on(prepared, preset, hw, None)
+    }
+
+    /// [`explain_launch`](Self::explain_launch) for a launch whose cards are already decided: a preview passes the very plan its
+    /// command line was built from, so the context and the offload it names are the ones on that line (and never a request's sum
+    /// beside a one-card command line).
+    pub fn explain_launch_on(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, plan: Option<&crate::gpuplan::GpuPlan>) -> Vec<String> {
+        let r = crate::llama_cpp::resolve_on(prepared, preset.id, hw, plan);
         let mut v = vec![format!(
             "Preset \"{}\": remembers up to {} tokens of conversation (context).",
             preset.label, r.context
@@ -281,19 +288,29 @@ impl EngineAdapter for LlamaCppAdapter {
     fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
         let mut probes = Vec::new();
         let set = launch_cards(prepared.build.build.backend, hw, &prepared.options);
-        // A preview runs nothing, so it cannot ask this build's `--help` or list its devices. It shows the command line a real start
-        // would write when the single-device form is what Plinth can prove without running anything: one card, no `--device`.
+        // A preview runs nothing. It reads what a start already wrote down (the build's `--help` and its device list, both remembered
+        // per build file), so from then on its command line is the start's command line. With nothing written down it shows the launch
+        // it can prove without asking the build: one card, or every card of an `auto` request that the engine uses without `--device`.
         let plan = self.plan_with(&prepared.build, hw, &prepared.options, false);
         if prepared.build.build.backend != Backend::Cpu && !set.is_empty() {
-            probes.push(format!(
-                "a real start runs `{} --help` (a fraction of a second) and `--list-devices` to find which of them are the {} card{} Plinth read, then starts it with `--device CUDA<n>` and CUDA_DEVICE_ORDER=PCI_BUS_ID when they match, or names every card of the set when its help documents a device list; this preview runs nothing and shows the one-card form",
-                prepared.build.server_exe.display(),
-                set.len(),
-                if set.len() == 1 { "" } else { "s" }
-            ));
+            let need_help = crate::multigpu::known_help_in(&prepared.build.root, &prepared.build.server_exe).is_none();
+            let need_devices = crate::devices::known_devices_in(&prepared.build.root, &prepared.build.server_exe).is_none();
+            if need_help || need_devices {
+                let reads = match (need_help, need_devices) {
+                    (true, true) => "`--help` (a fraction of a second) and `--list-devices`",
+                    (true, false) => "`--help` (a fraction of a second)",
+                    _ => "`--list-devices`",
+                };
+                probes.push(format!(
+                    "a real start runs `{} {reads}` to read which graphics-card flags this build documents and how it numbers the {} card{} Plinth read, then names the cards with `--device CUDA<n>` when they match; this preview runs nothing, so it shows the launch it can decide without asking",
+                    prepared.build.server_exe.display(),
+                    set.len(),
+                    if set.len() == 1 { "" } else { "s" }
+                ));
+            }
         }
         let plan = if set.is_empty() { crate::gpuplan::GpuPlan::cpu(plan.requested.clone(), plan.supported.clone()) } else { plan };
-        LaunchPreview { spec: self.launch_spec_bound(prepared, preset, hw, &plan), probes }
+        LaunchPreview { spec: self.launch_spec_bound(prepared, preset, hw, &plan), plan, probes }
     }
 }
 
@@ -311,7 +328,7 @@ impl LlamaCppAdapter {
         let backend = build.build.backend;
         let requested = opts.tuning.devices.clone().unwrap_or(Devices::Auto);
         let (cards, _) = hw.launch_gpus(&requested, backend.gpu_vendor(), backend == Backend::Cpu || opts.force_cpu, false);
-        let help = if ask { multigpu::read_help(&build.server_exe) } else { multigpu::known_help(&build.server_exe) };
+        let help = if ask { multigpu::read_help_in(&build.root, &build.server_exe) } else { multigpu::known_help_in(&build.root, &build.server_exe) };
         let answered = help.as_ref();
         let help_arg = if ask { Help::Asked(answered) } else { answered.map_or(Help::NotRun, |h| Help::Asked(Some(h))) };
         let policy = multigpu::policy(Route::LlamaCpp, help_arg);
@@ -326,8 +343,33 @@ impl LlamaCppAdapter {
         let several = matches!(policy, Policy::DeviceList { .. } | Policy::RepeatedDevice { .. })
             || (matches!(policy, Policy::Unknown) && ask);
         let wanted = if several { cards.clone() } else { one.clone() };
-        // only a real start may run `--list-devices`; a preview says what it would find
-        let binding = if ask { crate::devices::bind_llama_build(backend, &build.server_exe, hw, &wanted) } else { crate::devices::GpuBinding::Unneeded };
+        // only a real start may run `--help`/`--list-devices`; a preview reads what a start already wrote down, and otherwise shows
+        // the launch it can prove without asking the build
+        let binding = if ask {
+            crate::devices::bind_llama_build(backend, &build.root, &build.server_exe, hw, &wanted)
+        } else if let Some(known) = crate::devices::known_binding(backend, &build.root, &build.server_exe, hw, &wanted) {
+            known
+        } else {
+            // Nothing was run and no start wrote this build's device list down yet. llama.cpp without `--device` uses **every**
+            // device it sees: that is exactly the request when the request covers every card that suits the build, so the preview
+            // is sized for that set — the same figures a start uses. A chosen subset cannot be named without the probe (the build's
+            // own device numbers are what `--list-devices` tells), so the preview shows the one card it can prove and says which
+            // cards a start would bind.
+            let suitable = hw.select_gpus(&Devices::Auto, backend.gpu_vendor());
+            let plan = if several && cards.indices == suitable.indices {
+                GpuPlan::cards(requested, supported, cards.clone(), vec![]).with_note(format!(
+                    "A real start runs this build's `--help` and `--list-devices` (both once per build file) and names the cards it matched with `--device CUDA<n>`; this preview runs nothing, so it passes no device. llama.cpp then uses every graphics card it sees, which is this set ({}), so the figures here are that set's.",
+                    cards.names(hw).join(" + ")
+                ))
+            } else {
+                GpuPlan::cards(requested, Supported::Unknown, one.clone(), vec![]).with_note(format!(
+                    "A real start runs this build's `--help` and `--list-devices` and names the cards you chose ({}) with `--device CUDA<n>`; this preview runs nothing and cannot tell this build's device numbers, so it shows one card ({}) and sizes for it. Nothing is refused.",
+                    cards.names(hw).join(" + "),
+                    one.names(hw).join(" + ")
+                ))
+            };
+            return plan.with_user_args(hw, &user);
+        };
         let plan = match binding {
             crate::devices::GpuBinding::Devices(ids) if ids.len() == wanted.len() => {
                 // the build listed the probed cards itself: this is the set that runs, named the way the build numbers it
@@ -345,12 +387,23 @@ impl LlamaCppAdapter {
                 }
                 plan
             }
+            crate::devices::GpuBinding::Devices(_) => {
+                // the build listed devices, but not the number this launch selected: nothing is named, and the engine's own choice
+                // is what runs (an unknown figure, never the request's sum)
+                GpuPlan::engine_chooses(
+                    requested,
+                    supported.clone(),
+                    "this build's device list does not name the cards Plinth selected, so the engine picks its own",
+                    one.clone(),
+                    vec![],
+                )
+            }
             crate::devices::GpuBinding::Unmappable(why) => {
                 // no device is passed: llama.cpp then uses every device it sees, which Plinth cannot read from the probe
                 GpuPlan::engine_chooses(requested, supported.clone(), &why, one.clone(), vec![])
                     .with_note("Nothing is refused: the engine picks its own cards, and the video memory is marked unknown rather than summed over the cards you asked for. Choose a card in Parameters, or name the devices yourself in the extra arguments.")
             }
-            crate::devices::GpuBinding::Unneeded if ask => {
+            crate::devices::GpuBinding::Unneeded => {
                 // the build answered `--help` and documents no device flag: it picks its own cards
                 GpuPlan::engine_chooses(
                     requested,
@@ -359,13 +412,6 @@ impl LlamaCppAdapter {
                     one.clone(),
                     vec![],
                 )
-            }
-            _ => {
-                // a preview: nothing was run, so the single-card form is what can be shown
-                GpuPlan::cards(requested, Supported::Unknown, one.clone(), vec![]).with_note(format!(
-                    "A real start reads this build's own `--help` and `--list-devices` (both once per build file) and names the cards that match the probe with `--device CUDA<n>`; this preview runs nothing and shows the one-card form ({}).",
-                    one.names(hw).join(" + ")
-                ))
             }
         };
         // a route that ends on one card, of a request for several: the plan says which card runs and which stay idle
@@ -1163,6 +1209,43 @@ mod tests {
         }
         assert_eq!(preview.spec.args, spec.args, "a preview shows the command line a start would use");
         assert!(preview.probes.is_empty(), "a CPU build is not probed: {:?}", preview.probes);
+    }
+
+    /// The dry-run finding, as a test: once a start has written down the build's `--help` and device list, the preview's command line
+    /// is the start's command line — same `--device`, same card order, same context — instead of a one-card line beside a two-card plan.
+    #[test]
+    fn a_preview_with_the_builds_written_down_answers_is_the_launch() {
+        use crate::devices::{remember_devices, BackendDevice};
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("build");
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = root.join("llama-server.exe");
+        std::fs::write(&exe, b"exe").unwrap();
+        crate::multigpu::remember_help(&exe, crate::multigpu::parse_help("-dev,  --device <dev1,dev2,..>          comma-separated list of devices to use for offloading (none = don't\n"));
+        remember_devices(
+            &exe,
+            vec![
+                BackendDevice { id: "CUDA0".into(), name: "RTX 4080 SUPER".into() },
+                BackendDevice { id: "CUDA1".into(), name: "RTX 4080 SUPER".into() },
+            ],
+        );
+        let mut p = prepared(small_dense_facts(), 12_000 * MIB, Backend::Cuda12, LaunchOptions::default());
+        p.build.root = root.clone();
+        p.build.bin_dir = root.clone();
+        p.build.server_exe = exe;
+        let card = || GpuFacts { name: "RTX 4080 SUPER".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 32_760, vram_free_mib: Some(31_000), compute_capability: Some((8, 9)), driver_version: Some("617.42".into()) };
+        let hw = HardwareFacts { gpus: vec![card(), card()], ram_total_bytes: 137 << 30, ram_free_bytes: Some(100 << 30) };
+        let lib = Library::new(t.path().join("lib"));
+        let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(lib.root()).unwrap());
+        let a = LlamaCppAdapter::new(lib, dl);
+        let preset = a.presets().into_iter().find(|x| x.id == PresetId::Balanced).unwrap();
+        let preview = a.launch_spec_preview(&p, &preset, &hw);
+        let launch = a.launch_spec(&p, &preset, &hw);
+        assert_eq!(preview.plan.effective.indices, [0, 1], "both cards are the effective set: {:?}", preview.plan);
+        assert!(preview.spec.args.windows(2).any(|w| w == ["--device", "CUDA0,CUDA1"]), "{:?}", preview.spec.args);
+        assert_eq!(preview.spec.args, launch.args, "the preview shows the launch's arguments");
+        assert_eq!(preview.spec.env, launch.env, "the preview shows the launch's environment");
+        assert!(preview.probes.is_empty(), "both answers are written down, so nothing is left to probe: {:?}", preview.probes);
     }
 
     #[test]

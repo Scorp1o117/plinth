@@ -19,11 +19,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
 use crate::hardware::{GpuSet, GpuVendor, HardwareFacts};
 use crate::types::Backend;
 
 /// One device line of `llama-server --list-devices`: `  CUDA0: NVIDIA GeForce RTX 5070 Ti (16275 MiB, 15037 MiB free)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendDevice {
     /// `CUDA0`, `Vulkan1`, ...
     pub id: String,
@@ -137,25 +139,41 @@ pub fn bind_cuda(listed: &[BackendDevice], hw: &HardwareFacts, set: &GpuSet) -> 
 
 /// The binding of a llama.cpp build: CPU needs none, a CUDA build is listed and matched, a Vulkan build is matched by name when
 /// its own device list is the probe's, any other backend cannot be matched at all.
-pub fn bind_llama_build(backend: Backend, server_exe: &Path, hw: &HardwareFacts, set: &GpuSet) -> GpuBinding {
+pub fn bind_llama_build(backend: Backend, build_dir: &Path, server_exe: &Path, hw: &HardwareFacts, set: &GpuSet) -> GpuBinding {
+    if set.is_empty() || backend == Backend::Cpu {
+        return GpuBinding::Unneeded;
+    }
+    match list_devices_in(build_dir, server_exe) {
+        Ok(listed) => bind_from(backend, &listed, hw, set),
+        Err(why) => GpuBinding::Unmappable(format!("Plinth could not list the graphics devices of this llama.cpp build ({why}), so it cannot tell which one is the card whose free video memory it read.")),
+    }
+}
+
+/// [`bind_llama_build`] from what a start already wrote down, without running anything: `None` when this build's device list has
+/// not been read yet. A **preview** uses it so that its command line is the one a start writes (the same `--device CUDA<n>` and the
+/// same figures), instead of a guess about the numbers llama.cpp gives its cards.
+pub fn known_binding(backend: Backend, build_dir: &Path, server_exe: &Path, hw: &HardwareFacts, set: &GpuSet) -> Option<GpuBinding> {
+    if set.is_empty() || backend == Backend::Cpu {
+        return Some(GpuBinding::Unneeded);
+    }
+    let listed = known_devices_in(build_dir, server_exe)?;
+    Some(bind_from(backend, &listed, hw, set))
+}
+
+/// What a build's own device list means for the probed cards (`bind_llama_build`'s answer once the list is known).
+pub fn bind_from(backend: Backend, listed: &[BackendDevice], hw: &HardwareFacts, set: &GpuSet) -> GpuBinding {
     if set.is_empty() {
         return GpuBinding::Unneeded;
     }
     let vendor = backend.gpu_vendor();
     match backend {
         Backend::Cpu => GpuBinding::Unneeded,
-        Backend::Cuda12 | Backend::Cuda13 => match list_devices(server_exe) {
-            Ok(listed) => bind_cuda(&listed, hw, set),
-            Err(why) => GpuBinding::Unmappable(format!("Plinth could not list the graphics devices of this llama.cpp build ({why}), so it cannot tell which one is the card whose free video memory it read.")),
-        },
-        Backend::Vulkan => match list_devices(server_exe) {
-            Ok(listed) => match vendor {
-                Some(v) => bind_backend(&listed, hw, set, "Vulkan", v),
-                None => GpuBinding::Unmappable(
-                    "A Vulkan build of llama.cpp numbers its devices in its own order and may also see cards Plinth does not read, so Plinth cannot tell which one is the card whose free video memory it read.".into(),
-                ),
-            },
-            Err(why) => GpuBinding::Unmappable(format!("Plinth could not list the graphics devices of this llama.cpp build ({why}), so it cannot tell which one is the card whose free video memory it read.")),
+        Backend::Cuda12 | Backend::Cuda13 => bind_cuda(listed, hw, set),
+        Backend::Vulkan => match vendor {
+            Some(v) => bind_backend(listed, hw, set, "Vulkan", v),
+            None => GpuBinding::Unmappable(
+                "A Vulkan build of llama.cpp numbers its devices in its own order and may also see cards Plinth does not read, so Plinth cannot tell which one is the card whose free video memory it read.".into(),
+            ),
         },
         // A HIP or SYCL package is not a llama.cpp build; nothing bundles one with llama.cpp, so this is unreachable from
         // the adapter and is answered the way an unmappable backend is rather than by panicking.
@@ -167,18 +185,67 @@ pub fn bind_llama_build(backend: Backend, server_exe: &Path, hw: &HardwareFacts,
 
 type Key = (PathBuf, u64, Option<SystemTime>);
 
+/// The device list a build printed, written down in the build's library folder so that a **preview** can name the same
+/// `--device CUDA<n>` a start does without running the build (`plinth-devices-<exe file name>.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DevicesAnswer {
+    exe: PathBuf,
+    bytes: u64,
+    /// Nanoseconds since the Unix epoch, as the file's own metadata reports it (0 when the platform does not say).
+    modified_ns: u64,
+    devices: Vec<BackendDevice>,
+}
+
+fn modified_ns(meta: &std::fs::Metadata) -> u64 {
+    meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos().min(u128::from(u64::MAX)) as u64)
+}
+
+/// `<build dir>/plinth-devices-<exe file name>.json`, with the file name made safe for the filesystem.
+fn answer_path(build_dir: &Path, server_exe: &Path) -> PathBuf {
+    let name: String = server_exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    build_dir.join(format!("plinth-devices-{name}.json"))
+}
+
+/// What a start already read from this build's `--list-devices`, when one has: never runs the build. Looked for in this process
+/// first, then in the build's library folder.
+pub fn known_devices_in(build_dir: &Path, server_exe: &Path) -> Option<Vec<BackendDevice>> {
+    let meta = std::fs::metadata(server_exe).ok()?;
+    let key: Key = (server_exe.to_path_buf(), meta.len(), meta.modified().ok());
+    if let Some(v) = cache().lock().unwrap().get(&key) {
+        return Some(v.clone());
+    }
+    let text = std::fs::read_to_string(answer_path(build_dir, server_exe)).ok()?;
+    let a: DevicesAnswer = serde_json::from_str(&text).ok()?;
+    if a.exe != server_exe || a.bytes != meta.len() || a.modified_ns != modified_ns(&meta) {
+        return None;
+    }
+    cache().lock().unwrap().insert(key, a.devices.clone());
+    Some(a.devices)
+}
+
 fn cache() -> &'static Mutex<HashMap<Key, Vec<BackendDevice>>> {
     static C: std::sync::OnceLock<Mutex<HashMap<Key, Vec<BackendDevice>>>> = std::sync::OnceLock::new();
     C.get_or_init(Default::default)
 }
 
-/// Runs `<server> --list-devices` (a few seconds at most, no model is loaded). A good answer is remembered per file.
-pub fn list_devices(server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
-    let meta = std::fs::metadata(server_exe).map_err(|e| format!("{}: {e}", server_exe.display()))?;
-    let key: Key = (server_exe.to_path_buf(), meta.len(), meta.modified().ok());
-    if let Some(v) = cache().lock().unwrap().get(&key) {
-        return Ok(v.clone());
+/// Test-only: remember what a build's `--list-devices` printed, so a test can drive a preview without running an engine. The file must
+/// exist (the cache is keyed by its path, size and modification time, exactly like a real answer).
+#[cfg(test)]
+pub(crate) fn remember_devices(server_exe: &Path, devices: Vec<BackendDevice>) {
+    if let Ok(meta) = std::fs::metadata(server_exe) {
+        cache().lock().unwrap().insert((server_exe.to_path_buf(), meta.len(), meta.modified().ok()), devices);
     }
+}
+
+/// Runs `<server> --list-devices` (a few seconds at most, no model is loaded) and writes the answer into the build's folder for a
+/// later preview. A good answer is remembered per file.
+pub fn list_devices_in(build_dir: &Path, server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
+    let meta = std::fs::metadata(server_exe).map_err(|e| format!("{}: {e}", server_exe.display()))?;
+    if let Some(v) = known_devices_in(build_dir, server_exe) {
+        return Ok(v);
+    }
+    let key: Key = (server_exe.to_path_buf(), meta.len(), meta.modified().ok());
     plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = std::process::Command::new(server_exe);
     cmd.arg("--list-devices").env(CUDA_ORDER.0, CUDA_ORDER.1).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -234,7 +301,17 @@ pub fn list_devices(server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
     }
     let devices = parse_list_devices(&text);
     cache().lock().unwrap().insert(key, devices.clone());
+    let answer = DevicesAnswer { exe: server_exe.to_path_buf(), bytes: meta.len(), modified_ns: modified_ns(&meta), devices: devices.clone() };
+    if let Ok(text) = serde_json::to_string(&answer) {
+        // best effort: a build folder that cannot be written (a read-only external install) only means the next preview asks again
+        let _ = std::fs::write(answer_path(build_dir, server_exe), text);
+    }
     Ok(devices)
+}
+
+/// [`list_devices_in`] with the answer written beside the executable (a build with no library folder at hand).
+pub fn list_devices(server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
+    list_devices_in(server_exe.parent().unwrap_or(Path::new(".")), server_exe)
 }
 
 #[cfg(test)]
@@ -315,18 +392,18 @@ mod tests {
         let h = hw(vec![card("NVIDIA GeForce RTX 5070 Ti", 16303)]);
         let set = all(&h);
         // this path lists devices only after running the build; a path that cannot be run is the existing "cannot be listed" answer
-        assert!(matches!(bind_llama_build(Backend::Vulkan, Path::new("D:/definitely/not/there/llama-server.exe"), &h, &set), GpuBinding::Unmappable(_)));
-        assert_eq!(bind_llama_build(Backend::Cpu, Path::new("x"), &h, &set), GpuBinding::Unneeded);
+        assert!(matches!(bind_llama_build(Backend::Vulkan, Path::new("."), Path::new("D:/definitely/not/there/llama-server.exe"), &h, &set), GpuBinding::Unmappable(_)));
+        assert_eq!(bind_llama_build(Backend::Cpu, Path::new("."), Path::new("x"), &h, &set), GpuBinding::Unneeded);
         // no probed card, or no card selected: nothing to bind (the fit check refuses a GPU start with no card on its own)
         let none = hw(vec![]);
-        assert_eq!(bind_llama_build(Backend::Cuda12, Path::new("x"), &none, &all(&none)), GpuBinding::Unneeded);
-        assert_eq!(bind_llama_build(Backend::Cuda12, Path::new("x"), &h, &GpuSet::default()), GpuBinding::Unneeded);
+        assert_eq!(bind_llama_build(Backend::Cuda12, Path::new("."), Path::new("x"), &none, &all(&none)), GpuBinding::Unneeded);
+        assert_eq!(bind_llama_build(Backend::Cuda12, Path::new("."), Path::new("x"), &h, &GpuSet::default()), GpuBinding::Unneeded);
     }
 
     #[test]
     fn a_build_that_cannot_be_run_cannot_be_mapped() {
         let h = hw(vec![card("NVIDIA GeForce RTX 5070 Ti", 16303)]);
         let set = all(&h);
-        assert!(matches!(bind_llama_build(Backend::Cuda12, Path::new("D:/definitely/not/there/llama-server.exe"), &h, &set), GpuBinding::Unmappable(_)));
+        assert!(matches!(bind_llama_build(Backend::Cuda12, Path::new("."), Path::new("D:/definitely/not/there/llama-server.exe"), &h, &set), GpuBinding::Unmappable(_)));
     }
 }
