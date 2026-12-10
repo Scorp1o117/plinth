@@ -45,7 +45,7 @@ Plinth is a desktop app and command line for Windows 10/11 x64 and Linux x86_64 
 </tr>
 </table>
 
-Also: optional LAN sharing with its own access key (off by default), zero telemetry, and a UI you can switch between Simplified Chinese and English at any time.
+Also: optional LAN sharing with an admin page (off by default; no key needed on your own network, a key if you want one), zero telemetry, and a UI you can switch between Simplified Chinese and English at any time.
 
 ## Screenshots
 
@@ -127,6 +127,46 @@ A reasoning model (Qwen3 and the templates like it) writes its thinking before t
 `"thinking": {"type": "disabled"}`. The gateway maps them to the field the running engine reads (llama.cpp's chat template);
 Strata, PolyStrata and Basalt decide reasoning when they start, so a request cannot change it there. `GET /health` says
 which of the two applies. Details in [`docs/cli-for-agents.md`](docs/cli-for-agents.md).
+
+## LAN access and the admin page (0.1.7)
+
+LAN access is still off by default. It is now one switch, and **it needs no key by default**: the owner's decision for
+0.1.7 is that managing and calling Plinth on your own network should be as simple as opening a URL. That is a deliberate
+convenience mode, not an oversight, and the app says so where the switch is.
+
+**Turn it on** in Settings → *Let other devices use it*. Then, from any device on the same private network:
+
+```text
+API:          http://<this PC's LAN IP>:17870/v1
+Admin page:  http://<this PC's LAN IP>:17870/admin
+```
+
+The app shows both addresses with copy buttons, plus who is connected (IP, last request). Which addresses are accepted:
+
+| Source | No-key LAN mode (default) | "Require a key" on (the 0.1.6 rules) |
+| --- | --- | --- |
+| `127.0.0.1` / `::1` | always, no key | access key for `/v1`, management key for `/plinth/v1` |
+| private LAN: `10/8`, `172.16/12`, `192.168/16`, IPv6 ULA `fc00::/7`, link-local `fe80::/10` | no key, `/v1` and `/plinth/v1` alike | access key for `/v1`; `/plinth/v1` only with remote management on and its own key |
+| anything else (a public address) | refused with 403 | refused with 403 |
+
+So even when the gateway is bound to `0.0.0.0`, a machine that is exposed to the internet does not serve it: only private
+source addresses are admitted. **Tailscale and other CGNAT addresses (`100.64/10`) are not in that set** and are refused
+too; the addresses both the app and `/admin` list are only ones the gateway accepts. State-changing requests
+(POST/PUT/PATCH/DELETE) must also carry this PC's address as `Host`, and a browser `Origin` must match it or the app's own
+origin; that is the DNS-rebinding/CSRF guard, which stays on in no-key mode. **If you put a reverse proxy in front, it must
+preserve the original `Host` header** or every state-changing request is refused.
+
+**The risk, in plain words:** with no key, anyone who can reach the address on your LAN can call the API, load, switch and
+stop models, and change the LAN switches on `/admin`. Use it on a network you trust (home, your own office), not on public
+Wi-Fi. Turn on *Require a key* for the 0.1.6 behaviour; the access key still lives in the operating system's credential
+store.
+
+The `/admin` page is served by the gateway itself, in Chinese and English, and works without a key in no-key mode; with
+keys required it asks for one and keeps it in that browser tab only. It shows status (running model, port, uptime,
+connected clients, the last request lines), the model list with load/switch/stop, the LAN switches, and the model library
+path, engines and proxy read-only (those are changed in the desktop app). It never shows a key, browses files or runs a
+shell. With the LAN mode **off**, the page is readable on this PC but its two switches are disabled: changing anything
+from a program on this PC still needs the local management token, which only the desktop app has.
 
 ## Engines
 
@@ -221,7 +261,7 @@ The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`
 ## Privacy and security
 
 - **Zero telemetry.** No analytics, no accounts, no crash reporting. Plinth talks to Hugging Face for models and to GitHub for updates, and to nothing else.
-- **Remote access is off by default.** Turned on, it listens on the local network over plain HTTP with its own access key: that is for a trusted LAN, and a VPN or another encrypted link is the answer across networks. Remote management and remote auto-load are separately off by default; switching models on a request is on by default, and only between models whose own auto-load is allowed.
+- **Remote access is off by default.** Turned on, it listens on the local network over plain HTTP. 0.1.7 opens it to private LAN addresses **without a key by default** (the convenience mode described above); "Require a key" restores the 0.1.6 access key and management key. Either way only private source addresses are admitted, and state-changing requests are checked against `Host`/`Origin`. A VPN or another encrypted link is still the answer across untrusted networks. Remote auto-load is separately off by default; switching models on a request is on by default, and only between models whose own auto-load is allowed.
 - **Secrets stay in the operating system's credential store, never in a settings file.** On Windows the Hugging Face token and the gateway keys live in Windows Credential Manager; on Linux they live in user-only files (mode 0600, in a 0700 folder) under the app's data folder. Older plaintext values are migrated and cleared on both.
 - **Feedback shows a preview first.** The diagnostic bundle is redacted for your keys and user folder, engine logs are not attached by default, and the browser opens only after you confirm.
 
