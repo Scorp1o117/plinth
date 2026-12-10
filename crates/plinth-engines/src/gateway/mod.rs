@@ -983,7 +983,10 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
             }
             Decision::Unauthorized => {
                 g.entry.auth = Some("failed");
-                let mut r = openai_error(401, Coded::new(Code::KeyRequired), "missing or invalid access key; send it as 'Authorization: Bearer <key>' (or the 'x-api-key' header)", "unauthorized", &mut g);
+                // the other class's key gets a message that says so (issue #121); everything else keeps the generic one
+                let msg = security::wrong_key_role(&sec, class, &headers)
+                    .map_or("missing or invalid access key; send it as 'Authorization: Bearer <key>' (or the 'x-api-key' header)", security::WrongKeyRole::message);
+                let mut r = openai_error(401, Coded::new(Code::KeyRequired), msg, "unauthorized", &mut g);
                 r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer realm=\"plinth\""));
                 return r;
             }

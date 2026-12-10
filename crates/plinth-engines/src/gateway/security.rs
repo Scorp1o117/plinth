@@ -182,6 +182,43 @@ pub fn presented_key(h: &HeaderMap) -> Option<&str> {
     h.get("x-api-key").and_then(|v| v.to_str().ok()).map(str::trim)
 }
 
+/// The key is of the *other* class than the route needs. Reported only so the 401 can name the mistake: the decision stays
+/// [`Decision::Unauthorized`] and the allow/deny rules do not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrongKeyRole {
+    /// The management key on a chat (inference) route.
+    ManagementKeyOnInference,
+    /// The access key on a management route, while a separate management key is configured.
+    AccessKeyOnManagement,
+}
+
+impl WrongKeyRole {
+    /// The words of the 401. Fixed text: the presented key is never part of it.
+    pub fn message(self) -> &'static str {
+        match self {
+            WrongKeyRole::ManagementKeyOnInference => "this is the management key, not the access key; chat clients (Open WebUI, Cherry Studio, ...) use the access key, and the management key only opens /plinth/v1 management routes",
+            WrongKeyRole::AccessKeyOnManagement => "this is the access key; the management API (/plinth/v1) needs the management key",
+        }
+    }
+}
+
+/// `Some` when the presented key is the other class's key: the management key on an inference route, or the access key on a
+/// management route while a management key is set. `None` for no key, a key that matches nothing, and the right key.
+///
+/// Callers use this only to pick the wording of a 401; it changes no decision, does not touch the failure limiter, and never
+/// returns or logs the key. Comparisons use [`keys_equal`], like [`decide`].
+pub fn wrong_key_role(cfg: &SecurityConfig, class: RouteClass, headers: &HeaderMap) -> Option<WrongKeyRole> {
+    let key = presented_key(headers)?;
+    match class {
+        RouteClass::Inference => cfg.management_key.as_deref().filter(|m| keys_equal(key, m)).map(|_| WrongKeyRole::ManagementKeyOnInference),
+        RouteClass::Management => {
+            // without a separate management key the access key opens management on this PC, so there is no other class to name
+            cfg.management_key.as_deref()?;
+            cfg.access_key.as_deref().filter(|a| keys_equal(key, a)).map(|_| WrongKeyRole::AccessKeyOnManagement)
+        }
+    }
+}
+
 /// Wrong keys per client address in the last minute.
 #[derive(Default)]
 pub struct FailureLimiter {
@@ -372,6 +409,47 @@ mod tests {
         }
         for a in [Auth::NotRequired, Auth::Exempt, Auth::Key] {
             assert!(!a.is_management(), "{a:?}");
+        }
+    }
+
+    /// The 401 can name the other class of key, but `decide` still says only `Unauthorized` and the allow/deny rules are the
+    /// same as before (issue #121: a management key in a chat client must not look like a plain typo).
+    #[test]
+    fn the_other_class_of_key_is_named_but_changes_no_decision() {
+        let mut cfg = SecurityConfig::remote_with_key(KEY);
+        cfg.management_remote = true;
+        cfg.management_key = Some(MKEY.into());
+        let lim = FailureLimiter::default();
+        let with = |k: &str| h(&[("authorization", &format!("Bearer {k}"))]);
+        // the management key on a chat route: the mistake the issue reported, with either header style
+        assert_eq!(wrong_key_role(&cfg, RouteClass::Inference, &with(MKEY)), Some(WrongKeyRole::ManagementKeyOnInference));
+        assert_eq!(wrong_key_role(&cfg, RouteClass::Inference, &h(&[("x-api-key", MKEY)])), Some(WrongKeyRole::ManagementKeyOnInference));
+        assert_eq!(d(&cfg, &lim, LAN, RouteClass::Inference, &with(MKEY)), Decision::Unauthorized);
+        // the access key on the management route, only while a separate management key is set
+        assert_eq!(wrong_key_role(&cfg, RouteClass::Management, &with(KEY)), Some(WrongKeyRole::AccessKeyOnManagement));
+        assert_eq!(d(&cfg, &lim, LAN, RouteClass::Management, &with(KEY)), Decision::Unauthorized);
+        // the right key for the route: no hint
+        assert_eq!(wrong_key_role(&cfg, RouteClass::Inference, &with(KEY)), None);
+        assert_eq!(wrong_key_role(&cfg, RouteClass::Management, &with(MKEY)), None);
+        // a key that matches nothing and no key at all: no hint, the generic message
+        for class in [RouteClass::Inference, RouteClass::Management] {
+            assert_eq!(wrong_key_role(&cfg, class, &with("not-a-key")), None, "{class:?}");
+            assert_eq!(wrong_key_role(&cfg, class, &h(&[])), None, "{class:?}");
+        }
+        // without a separate management key there is no other class to name: the access key opens management on this PC
+        let mut access_only = SecurityConfig::remote_with_key(KEY);
+        access_only.management_key = None;
+        assert_eq!(wrong_key_role(&access_only, RouteClass::Management, &with(KEY)), None);
+        assert_eq!(wrong_key_role(&access_only, RouteClass::Inference, &with(KEY)), None);
+        assert_eq!(wrong_key_role(&access_only, RouteClass::Inference, &with(MKEY)), None);
+        // each hint points at the interface the caller needs and never contains a key
+        for (role, hint, other) in [
+            (WrongKeyRole::ManagementKeyOnInference, "only opens /plinth/v1", MKEY),
+            (WrongKeyRole::AccessKeyOnManagement, "the management API (/plinth/v1) needs", KEY),
+        ] {
+            let m = role.message();
+            assert!(m.contains(hint), "{m}");
+            assert!(!m.contains(other) && !m.contains(KEY) && !m.contains(MKEY), "{m}");
         }
     }
 
