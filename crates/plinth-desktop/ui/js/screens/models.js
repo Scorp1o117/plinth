@@ -1,5 +1,5 @@
 // Models: find any Hugging Face model, see in plain words whether this PC can run it, pick a file, import your own.
-import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, closeDlg, errorBlock, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, patchBar, patchText, authorLabel, quantLabel, candidateRows, setCandidateTicks } from '../util.js';
+import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, closeDlg, errorBlock, errParts, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, patchBar, patchText, authorLabel, quantLabel, candidateRows, setCandidateTicks } from '../util.js';
 import { flip } from '../motion.js';
 import { S, librarySelection, setCurrent, live, refresh, realFileName } from '../store.js';
 import { ensureModels, idOf, rowOf, visionBadge, multimodalBadge, modelSettingsBlock } from '../hub.js';
@@ -189,6 +189,7 @@ function importHtml() {
     <p class="t-meta">${t('models.choose_the_folder_that_holds')}${hint('hardlink', t('common.what_is_a_hard_link'))}</p>
     <div class="input-row"><input class="input mono" id="imp-path" placeholder="${ta('common.d_models_some_model')}" value="${esc(i?.path || '')}" aria-label="${ta('models.model_folder_path')}" autocomplete="off"><button class="btn btn-outline" data-action="imp-pick">${ico('folder', true)}${t('models.choose_folder')}</button><button class="btn btn-primary" data-action="imp-scan">${ico('search', true)}${t('common.check')}</button></div>
     ${i?.error ? errorBlock({ what: t('common.this_folder_cant_be_used'), why: i.error, next: [{ label: t('models.choose_again'), action: 'imp-pick' }] }) : ''}
+    ${i?.conflict ? `<div class="err-block" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(i.conflict.what)}</p><p class="t-meta">${esc(i.conflict.why)}</p><div class="chips"><button class="btn btn-primary sm" data-action="imp-replace" ${S.importing ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('models.replace_existing')}</button><button class="btn btn-ghost sm" data-action="imp-conflict-back">${t('common.cancel')}</button></div></div></div>` : ''}
     ${total ? `<div class="imp-res">
       <div class="acts-row"><p class="t-item">${total === 1 ? t('models.one_model_in_this_folder') : th('models.models_in_this_folder', { n: raw(total) })}${i.guess_repo ? th('models.looks_like', { guess_repo: i.guess_repo }) : ''}</p>
         ${total > 1 ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
@@ -196,7 +197,7 @@ function importHtml() {
       ${i.depth_limited ? `<p class="t-meta">${ico('info', true)} ${t('models.scan_depth_limited')}</p>` : ''}
       <p class="t-meta">${esc(msgText(i.note))}</p>
       ${importBar(S.importing)}
-      <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !sel.length ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
+      <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${i.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !sel.length ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
   </section>`;
 }
 
@@ -446,13 +447,10 @@ export const actions = {
     try { await api.mtpNotNow(s.digest, true); M.mtp.set(b.dataset.path, { ...s, dismissed: true }); loadMtp(M.detail); }
     catch (e) { toast(e.message, 'error'); }
   },
-  async 'imp-add'() {
-    if (S.importing) return;
-    S.importing = { pct: 0, message: null }; draw();
-    try { M.imp = { ...(await api.importFolder(M.imp.path, true, M.imp.selected || [])), path: M.imp.path, selected: M.imp.selected || [] }; await import('../store.js').then((m) => m.refresh(['library'])); toast(t('models.added_to_the_model_library')); }
-    catch (e) { M.imp = { ...M.imp, error: e.message }; }
-    finally { S.importing = null; draw(); }
-  },
+  async 'imp-add'() { await doImport(false); },
+  // The conflict was shown with the model that is already there, and this is the person's explicit yes to replacing it.
+  async 'imp-replace'() { await doImport(true); },
+  'imp-conflict-back'() { M.imp = { ...M.imp, conflict: null }; draw(); },
   async 'imp-use'() {
     let c = null;
     for (const repo of [M.imp.repo, M.imp.local_repo, M.imp.guess_repo]) { if (repo && (c = await live(repo).catch(() => null))) break; }
@@ -460,6 +458,32 @@ export const actions = {
     else { toast(t('models.this_model_wasnt_found_search'), 'info'); }
   },
 };
+
+/**
+ * Import the ticked models. `replace` is the answer to a conflict (issue #145): the folder picked holds other files than
+ * the model already in the library, and the person chose to replace that entry. Same files are never a conflict: the
+ * backend refreshes the record and says so (`refreshed`), and the screen ends on a success message either way.
+ */
+async function doImport(replace) {
+  if (S.importing || !M.imp?.path) return;
+  S.importing = { pct: 0, message: null };
+  if (replace) M.imp = { ...M.imp, conflict: null };
+  draw();
+  try {
+    const r = await api.importFolder(M.imp.path, true, M.imp.selected || [], replace);
+    M.imp = { ...r, path: M.imp.path, selected: M.imp.selected || [], conflict: null, error: null };
+    await import('../store.js').then((m) => m.refresh(['library']));
+    toast(r.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library'));
+  } catch (e) {
+    // The id is already a model in the library with other files: name it, and let the person replace it or cancel.
+    if (e.code === 'import_conflict' || e.code === 'import_conflict_legacy') {
+      const p = errParts(e);
+      M.imp = { ...M.imp, error: null, conflict: { what: p.what, why: p.why } };
+    } else {
+      M.imp = { ...M.imp, error: e.message };
+    }
+  } finally { S.importing = null; draw(); }
+}
 
 /** The ticks of the import preview: the screen keeps which candidates will be imported (issue #39). */
 export function onChange(e) {

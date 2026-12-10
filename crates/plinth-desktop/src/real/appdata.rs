@@ -137,7 +137,7 @@ pub async fn import(app: &Arc<App>, h: &AppHandle, paths: Vec<String>) -> Result
             results.push(json!({ "path": p, "ok": false, "message": Coded::new(Code::LegacyNotListed).to_json() }));
             continue;
         }
-        match library::import_folder(app, h, p.clone(), true, vec![]).await {
+        match library::import_folder(app, h, p.clone(), true, vec![], false).await {
             Ok(v) => results.push(json!({ "path": p, "ok": true, "result": v })),
             Err(e) => results.push(json!({ "path": p, "ok": false, "message": e })),
         }

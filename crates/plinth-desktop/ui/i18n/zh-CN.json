@@ -2303,5 +2303,12 @@
   "app.downloading": "下载中",
   "app.downloading_pct": "下载中 {pct}%",
   "prepare.leftover_downloads": "磁盘上还有没下完的文件",
-  "prepare.leftover_downloads_hint": "重启后 Plinth 不能直接接管这些文件。重新下载同一个文件时，会从已经下好的部分继续"
+  "prepare.leftover_downloads_hint": "重启后 Plinth 不能直接接管这些文件。重新下载同一个文件时，会从已经下好的部分继续",
+  "msg.import_conflict.what": "模型库里已经有 {id}",
+  "msg.import_conflict.why": "它是从 {source} 导入的，其中有 {files} 个文件和你现在选的文件夹不一样。替换会先移除模型库里的那一条，再把现在选的文件夹导入进来；你自己文件夹里的文件不会被移动或改写",
+  "msg.import_conflict_legacy.what": "模型库里已经有 {id}",
+  "msg.import_conflict_legacy.why": "它的来源文件夹没有记录，因为它是早期版本的 Plinth 导入的；它有 {files} 个文件和你现在选的文件夹不一样。替换会先移除模型库里的那一条，再把现在选的文件夹导入进来；你自己文件夹里的文件不会被移动或改写",
+  "models.replace_existing": "替换模型库里的模型",
+  "models.already_in_library": "已在模型库中：已更新来源文件夹记录",
+  "msg.lib_note_refreshed": "模型库里已经有这个模型，文件完全相同，所以没有重新导入：只更新了它的来源文件夹记录（早期版本没有写这条记录）。你自己文件夹里的内容没有被移动或改写"
 }

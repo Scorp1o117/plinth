@@ -244,6 +244,11 @@ codes! {
     ImportNoHardlink = "import_no_hardlink" ["reason"] Text;
     ImportDone = "import_done" ["count"] Text;
     ImportTooBig = "import_too_big" ["path", "files"] Text;
+    // An import over a model the library already holds, made from other files (issue #145): the person is told which
+    // model is there and can replace it or cancel. The older version's import recorded no source folder, so its own
+    // message says why that name is missing.
+    ImportConflict = "import_conflict" ["id", "source", "files"] WhatWhy;
+    ImportConflictLegacy = "import_conflict_legacy" ["id", "files"] WhatWhy;
     HwHeadlineGpu = "hw_headline_gpu" ["name", "ram", "class"] Text;
     HwHeadlineRam = "hw_headline_ram" ["ram", "class"] Text;
     HwHeadlineClass = "hw_headline_class" ["class"] Text;
@@ -478,6 +483,7 @@ codes! {
     LibNoteSameDisk = "lib_note_same_disk" [] Text;
     LibNoteOtherDisk = "lib_note_other_disk" [] Text;
     LibNoteImported = "lib_note_imported" ["hard"] Text;
+    LibNoteRefreshed = "lib_note_refreshed" [] Text;
     LibRemoveRunning = "lib_remove_running" ["path"] Text;
     LibRecycleFailed = "lib_recycle_failed" ["path", "reason"] Text;
     LocalVerdictSmooth = "local_verdict_smooth" [] Text;

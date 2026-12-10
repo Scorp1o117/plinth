@@ -9,6 +9,7 @@
 //! A folder that holds weights directly is one model, exactly as it always was, and keeps its manifest id
 //! `local/<folder name>`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -21,7 +22,7 @@ use plinth_core::Error as CoreError;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    forget_folder, guess_quant, guess_role, import_sidecar, rel_to_string, strip_verbatim, ImportPlacement, ImportSidecar, ImportedFile, ImportReport, Library,
+    folder_files, forget_folder, guess_quant, guess_role, import_sidecar, rel_to_string, strip_verbatim, ImportPlacement, ImportSidecar, ImportedFile, ImportReport, Library,
     ReferencedFile, IMPORT_SIDECAR, MANIFEST_FILE,
 };
 use crate::digests;
@@ -43,14 +44,23 @@ impl Library {
     pub fn import_folder(&self, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
         let _guard = self.lock_store();
         let cas = self.open_cas()?;
-        self.import_inner(cas, src, sink)
+        self.import_inner(cas, src, OnConflict::Refuse, sink)
+    }
+
+    /// [`Library::import_folder`] for a person who was told which model is already in the library and chose to replace
+    /// it (issue #145). A folder with the same content is never replaced: its record is refreshed instead, so the same
+    /// call is safe to make twice.
+    pub fn import_folder_replacing(&self, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
+        let _guard = self.lock_store();
+        let cas = self.open_cas()?;
+        self.import_inner(cas, src, OnConflict::Replace, sink)
     }
 
     /// Like [`Library::import_folder`] with a caller-supplied store handle (tests use it to force the cross-volume
     /// path).
     pub fn import_folder_with(&self, cas: Cas, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
         let _guard = self.lock_store();
-        self.import_inner(cas, src, sink)
+        self.import_inner(cas, src, OnConflict::Refuse, sink)
     }
 
     /// The models a folder holds, without importing anything: one candidate per nearest folder that holds weights.
@@ -69,13 +79,21 @@ impl Library {
     pub fn import_selected(&self, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
         let _guard = self.lock_store();
         let cas = self.open_cas()?;
-        self.import_selected_inner(cas, src, keys, sink)
+        self.import_selected_inner(cas, src, keys, OnConflict::Refuse, sink)
+    }
+
+    /// [`Library::import_selected`] for a person who chose to replace a model that is already in the library with other
+    /// files (issue #145). Same content is never replaced: its record is refreshed instead.
+    pub fn import_selected_replacing(&self, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
+        let _guard = self.lock_store();
+        let cas = self.open_cas()?;
+        self.import_selected_inner(cas, src, keys, OnConflict::Replace, sink)
     }
 
     /// [`Library::import_selected`] with a caller-supplied store handle (tests).
     pub fn import_selected_with(&self, cas: Cas, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
         let _guard = self.lock_store();
-        self.import_selected_inner(cas, src, keys, sink)
+        self.import_selected_inner(cas, src, keys, OnConflict::Refuse, sink)
     }
 
     /// The canonical folder to import, refused when it is the library itself.
@@ -91,35 +109,28 @@ impl Library {
         Ok(src)
     }
 
-    fn import_inner(&self, mut cas: Cas, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
+    fn import_inner(&self, mut cas: Cas, src: &Path, on: OnConflict, sink: &dyn ProgressSink) -> Result<ImportReport> {
         let src = self.import_source(src)?;
         let target = whole_folder_target(&src)?;
-        self.import_one(&mut cas, &target, sink)
+        self.import_one(&mut cas, &target, on, sink)
     }
 
-    fn import_selected_inner(&self, mut cas: Cas, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
+    fn import_selected_inner(&self, mut cas: Cas, src: &Path, keys: &[String], on: OnConflict, sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
         let src = self.import_source(src)?;
         let scan = scan_import(&src)?;
         let picked = scan.pick(keys)?;
         let targets: Vec<_> = picked.iter().map(|c| c.target(&src)).collect();
         for target in &targets {
-            self.check_import_target(target)?;
+            self.check_import_target(target, on)?;
         }
         let mut out = Vec::with_capacity(targets.len());
         for target in targets {
-            out.push(self.import_one(&mut cas, &target, sink)?);
+            out.push(self.import_one(&mut cas, &target, on, sink)?);
         }
         Ok(out)
     }
 
-    fn check_import_target(&self, target: &ImportTarget) -> Result<()> {
-        let model_dir = self.model_dir("local", &target.repo, "imported")?;
-        let existing = import_sidecar(&model_dir);
-        if model_dir.join(MANIFEST_FILE).exists() && !existing.as_ref().is_some_and(|side| {
-            fs::canonicalize(&side.source_folder).ok().zip(fs::canonicalize(&target.dir).ok()).is_some_and(|(a, b)| a == b)
-        }) {
-            return Err(Error::InvalidRequest(format!("{} already belongs to another import", target.id)));
-        }
+    fn check_import_target(&self, target: &ImportTarget, on: OnConflict) -> Result<()> {
         if target.files.iter().any(|p| p.eq_ignore_ascii_case(MANIFEST_FILE) || p.eq_ignore_ascii_case(IMPORT_SIDECAR)) {
             return Err(Error::InvalidRequest(format!("{} contains a file name reserved for Plinth's import records", target.dir.display())));
         }
@@ -134,14 +145,79 @@ impl Library {
                 }
             }
         }
-        Ok(())
+        // The id is already a model in the library: the same files are fine (the record is refreshed, issue #145), and
+        // other files are refused unless this caller is the person who chose to replace them.
+        match self.existing_model(target)? {
+            Existing::None | Existing::Same => Ok(()),
+            Existing::Different(_) if on == OnConflict::Replace => Ok(()),
+            Existing::Different(conflict) => Err(conflict.into_error(target)),
+        }
+    }
+
+    /// What the library already holds under the id `target` imports as, decided by content and not by path (issue #145):
+    /// the same relative files, the same sizes, the same sha256. A model imported by an older version has a manifest and
+    /// no `.plinth-import.json`; one imported before the folder was moved or copied has a sidecar naming another path.
+    /// Neither is a reason to refuse the same bytes.
+    fn existing_model(&self, target: &ImportTarget) -> Result<Existing> {
+        let model_dir = self.model_dir("local", &target.repo, "imported")?;
+        let manifest_path = model_dir.join(MANIFEST_FILE);
+        if !manifest_path.exists() {
+            return Ok(Existing::None);
+        }
+        let sidecar = import_sidecar(&model_dir);
+        // A manifest that cannot be read is still a model that is there: it is treated as one made from other files.
+        let manifest = Variant::load(&manifest_path).ok();
+        let Some(manifest) = &manifest else {
+            return Ok(Existing::Different(Conflict::of(target, &model_dir, None, sidecar)));
+        };
+        if !same_files_by_size(target, manifest) {
+            return Ok(Existing::Different(Conflict::of(target, &model_dir, Some(manifest), sidecar)));
+        }
+        // The sizes and names are the same: only the bytes can tell a re-quantised file from the one that was imported.
+        // The digest Plinth recorded for the file is used where there is one, so re-picking a folder it imported before
+        // reads no file here.
+        for f in &manifest.files {
+            let abs = target.dir.join(f.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let sha256 = match digests::recorded(&self.root, &abs) {
+                Some(h) => h,
+                None => {
+                    let at = digests::stat(&abs);
+                    let (hash, size) = sha256_file(&abs)?;
+                    if size != f.size {
+                        return Ok(Existing::Different(Conflict::of(target, &model_dir, Some(manifest), sidecar)));
+                    }
+                    if let Some(at) = at {
+                        let _ = digests::record_at(&self.root, &abs, &hash, digests::Origin::Import, at);
+                    }
+                    hash
+                }
+            };
+            if sha256 != f.sha256 {
+                return Ok(Existing::Different(Conflict::of(target, &model_dir, Some(manifest), sidecar)));
+            }
+        }
+        Ok(Existing::Same)
     }
 
     /// One model: hash, link and record the files of `target`.
-    fn import_one(&self, cas: &mut Cas, target: &ImportTarget, sink: &dyn ProgressSink) -> Result<ImportReport> {
-        self.check_import_target(target)?;
+    fn import_one(&self, cas: &mut Cas, target: &ImportTarget, on: OnConflict, sink: &dyn ProgressSink) -> Result<ImportReport> {
+        self.check_import_target(target, on)?;
         let started = Instant::now();
         let model_dir = self.model_dir("local", &target.repo, "imported")?;
+        match self.existing_model(target)? {
+            Existing::None => {}
+            // The same model, picked again (a folder that was moved, renamed, or imported by an older Plinth, issue
+            // #145): nothing is hashed again and the manifest stays as it is; the record is written and links repaired.
+            Existing::Same => return self.refresh_import(cas, target, &model_dir, sink),
+            Existing::Different(conflict) => {
+                if on == OnConflict::Refuse {
+                    return Err(conflict.into_error(target));
+                }
+                // Replacing is the person's explicit choice: the model that is there goes through the library's own
+                // removal, so its links and its unreferenced blobs go with it (nothing in the user's folders is touched).
+                self.remove_model_locked(&format!("{}/imported", target.id), false, None, &crate::recycle::RecycleBin)?;
+            }
+        }
         fs::create_dir_all(&model_dir).at(&model_dir)?;
         let total_bytes: u64 = target
             .files
@@ -247,25 +323,7 @@ impl Library {
         };
         let manifest_path = model_dir.join(MANIFEST_FILE);
         variant.save(&manifest_path)?;
-
-        let referenced: Vec<&ImportedFile> = files.iter().filter(|f| f.placement == ImportPlacement::ReferencedInPlace).collect();
-        let sidecar_path = model_dir.join(IMPORT_SIDECAR);
-        let sidecar = ImportSidecar {
-            schema: 1,
-            source_folder: target.dir.clone(),
-            imported_unix: now_unix(),
-            referenced: referenced
-                .iter()
-                .map(|f| ReferencedFile {
-                    path: f.path.clone(),
-                    absolute: target.dir.join(f.path.replace('/', std::path::MAIN_SEPARATOR_STR)),
-                    size: f.size,
-                    sha256: f.sha256.clone(),
-                })
-                .collect(),
-        };
-        let data = serde_json::to_vec_pretty(&sidecar).map_err(|source| Error::Json { path: sidecar_path.clone(), source })?;
-        fs::write(&sidecar_path, data).at(&sidecar_path)?;
+        write_sidecar(&model_dir, target, &files)?;
         // The folder is complete now: a listing kept for it (see folder_index) would miss the files just written.
         forget_folder(&self.root, &model_dir);
 
@@ -293,13 +351,204 @@ impl Library {
             bytes_linked,
             bytes_referenced,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            refreshed: false,
+            files,
+        })
+    }
+
+    /// The same model, picked again (issue #145): the picked folder holds exactly the files the manifest records, so
+    /// nothing is imported and the manifest is kept. What is (re)written is the record of where the files are: a folder
+    /// that was moved, renamed or copied to another disk, or a model an older Plinth imported without
+    /// `.plinth-import.json` at all. A file whose link is gone is linked again, or referenced in place when it lives on
+    /// another volume.
+    fn refresh_import(&self, cas: &mut Cas, target: &ImportTarget, model_dir: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
+        let started = Instant::now();
+        let manifest_path = model_dir.join(MANIFEST_FILE);
+        let manifest = Variant::load(&manifest_path)?;
+        let task_id = format!("import:{}", target.id);
+        let total_bytes: u64 = manifest.files.iter().map(|f| f.size).sum();
+        let mut done_bytes = 0u64;
+        let mut files = Vec::with_capacity(manifest.files.len());
+        for (i, f) in manifest.files.iter().enumerate() {
+            let abs = target.dir.join(f.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let dest = model_dir.join(f.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            // The link the earlier import made, or one made again now; a file on another volume stays where the person
+            // keeps it, and one the earlier import only referenced is imported (linked) when its folder has moved to the
+            // library's own disk since.
+            let (placement, note) = refresh_placement(cas, target, &abs, &dest, f)?;
+            done_bytes += f.size;
+            sink.emit(&TaskProgress {
+                task_id: task_id.clone(),
+                kind: TaskKind::Import,
+                state: TaskState::Verifying,
+                label: format!("{} ({}/{})", f.path, i + 1, manifest.files.len()),
+                bytes_done: done_bytes,
+                bytes_total: total_bytes,
+                rate_bps: 0,
+                eta_secs: None,
+                endpoint: None,
+                message: note.clone(),
+            });
+            let linked = placement != ImportPlacement::ReferencedInPlace;
+            files.push(ImportedFile {
+                path: f.path.clone(),
+                size: f.size,
+                sha256: f.sha256.clone(),
+                role: f.role,
+                placement,
+                source_link_count: link_count(&abs),
+                store_blob: if linked { cas.blob_path(&f.sha256).ok() } else { None },
+                materialized: if linked { Some(dest) } else { None },
+                note,
+            });
+        }
+        write_sidecar(model_dir, target, &files)?;
+        forget_folder(&self.root, model_dir);
+        sink.emit(&TaskProgress {
+            task_id,
+            kind: TaskKind::Import,
+            state: TaskState::Done,
+            label: target.id.clone(),
+            bytes_done: total_bytes,
+            bytes_total: total_bytes,
+            rate_bps: 0,
+            eta_secs: None,
+            endpoint: None,
+            message: Some(Coded::new(Code::ImportDone).with("count", files.len())),
+        });
+        let bytes_linked = files.iter().filter(|f| f.placement != ImportPlacement::ReferencedInPlace).map(|f| f.size).sum();
+        let bytes_referenced = files.iter().filter(|f| f.placement == ImportPlacement::ReferencedInPlace).map(|f| f.size).sum();
+        Ok(ImportReport {
+            source: target.dir.clone(),
+            model_dir: model_dir.to_path_buf(),
+            manifest_path,
+            manifest_id: target.id.clone(),
+            bytes_total: total_bytes,
+            bytes_linked,
+            bytes_referenced,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            refreshed: true,
             files,
         })
     }
 }
 
+/// How one file of a refreshed import is held: the link the earlier import made (its bytes are the blob of the hash the
+/// manifest records, which the comparison proved the picked file holds), a link made now, or the file left where the
+/// person keeps it on another volume. A file the earlier import only referenced has no blob in the store; it is imported
+/// now, which links it once its folder is on the library's own disk.
+fn refresh_placement(cas: &mut Cas, target: &ImportTarget, abs: &Path, dest: &Path, f: &ManifestFile) -> Result<(ImportPlacement, Option<Coded>)> {
+    if let Ok(m) = fs::metadata(dest) {
+        if m.is_file() && m.len() == f.size {
+            return Ok((ImportPlacement::AlreadyInStore, None));
+        }
+        // A file of another size under the manifest's path is not the model this manifest records: it is replaced by the
+        // link the record names (the folder is Plinth's own, never the person's).
+        fs::remove_file(dest).at(dest)?;
+    }
+    match cas.materialize(&f.sha256, dest, CopyPolicy::forbid()) {
+        Ok(o) if o.placement == Placement::AlreadyPresent => Ok((ImportPlacement::AlreadyInStore, None)),
+        Ok(_) => Ok((ImportPlacement::Hardlinked, None)),
+        Err(CoreError::LinkFailed { reason, .. }) => Ok((ImportPlacement::ReferencedInPlace, Some(Coded::new(Code::ImportNoHardlink).with("reason", reason)))),
+        // No blob of it in the store: the earlier import kept the file where it is (another volume). Import it, which
+        // links it when the folder is on the library's disk and references it in place otherwise.
+        Err(CoreError::BlobMissing { .. }) => {
+            let opts = ImportOptions { copy: CopyPolicy::forbid(), expect_sha256: Some(f.sha256.clone()), manifest: Some(target.id.clone()) };
+            match cas.import(abs, &opts) {
+                Ok(o) if o.placement == Placement::AlreadyPresent => Ok((ImportPlacement::AlreadyInStore, None)),
+                Ok(_) => Ok((ImportPlacement::Hardlinked, None)),
+                Err(CoreError::LinkFailed { reason, .. }) => {
+                    Ok((ImportPlacement::ReferencedInPlace, Some(Coded::new(Code::ImportNoHardlink).with("reason", reason))))
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Write `.plinth-import.json`: the folder this import's files came from, when, and the files that stay there (another
+/// volume, referenced in place).
+fn write_sidecar(model_dir: &Path, target: &ImportTarget, files: &[ImportedFile]) -> Result<()> {
+    let referenced: Vec<&ImportedFile> = files.iter().filter(|f| f.placement == ImportPlacement::ReferencedInPlace).collect();
+    let sidecar_path = model_dir.join(IMPORT_SIDECAR);
+    let sidecar = ImportSidecar {
+        schema: 1,
+        source_folder: target.dir.clone(),
+        imported_unix: now_unix(),
+        referenced: referenced
+            .iter()
+            .map(|f| ReferencedFile {
+                path: f.path.clone(),
+                absolute: target.dir.join(f.path.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                size: f.size,
+                sha256: f.sha256.clone(),
+            })
+            .collect(),
+    };
+    let data = serde_json::to_vec_pretty(&sidecar).map_err(|source| Error::Json { path: sidecar_path.clone(), source })?;
+    fs::write(&sidecar_path, data).at(&sidecar_path)
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// What an import does when the id it targets already holds a model with other files. Replacing only ever happens when
+/// the caller says so: it is the person's choice, made after they were told which model is there (issue #145).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnConflict {
+    Refuse,
+    Replace,
+}
+
+/// What the library already holds under the id an import targets.
+enum Existing {
+    /// No model has this id.
+    None,
+    /// The picked folder holds exactly the files the manifest records, byte for byte.
+    Same,
+    /// A model made from another folder, with other files.
+    Different(Conflict),
+}
+
+/// The model that is already in the library, named for the person who has to choose (issue #145).
+struct Conflict {
+    id: String,
+    /// The folder the earlier import recorded; `None` when an older Plinth wrote the manifest and no sidecar.
+    source: Option<PathBuf>,
+    /// How many files the model that is there has.
+    files: usize,
+}
+
+impl Conflict {
+    /// The conflict of the model in `model_dir`; `manifest` is `None` when it could not be read.
+    fn of(target: &ImportTarget, model_dir: &Path, manifest: Option<&Variant>, sidecar: Option<ImportSidecar>) -> Conflict {
+        let files = manifest.map(|m| m.files.len()).unwrap_or_else(|| folder_files(model_dir).len());
+        Conflict { id: target.id.clone(), source: sidecar.map(|s| s.source_folder), files }
+    }
+
+    fn into_error(self, target: &ImportTarget) -> Error {
+        match self.source {
+            Some(from) => Error::ImportConflict { id: self.id, from, files: self.files, picked: target.dir.clone() },
+            None => Error::ImportConflictLegacy { id: self.id, files: self.files, picked: target.dir.clone() },
+        }
+    }
+}
+
+/// Whether the picked folder holds the same files the manifest records: the same relative paths and the same sizes.
+fn same_files_by_size(target: &ImportTarget, manifest: &Variant) -> bool {
+    if manifest.files.len() != target.files.len() {
+        return false;
+    }
+    let mut by_path: BTreeMap<String, u64> = BTreeMap::new();
+    for f in &manifest.files {
+        by_path.insert(f.path.to_lowercase(), f.size);
+    }
+    target.files.iter().all(|rel| {
+        let size = fs::metadata(target.dir.join(rel)).map(|m| m.len()).ok();
+        size.is_some() && by_path.get(&rel.to_lowercase()) == size.as_ref()
+    })
 }
 
 /// One model to import: the folder whose files they are, the id its manifest gets, and its files (relative paths
@@ -1083,6 +1332,130 @@ mod tests {
         assert_eq!(ids(&scan), ["local/Packed"]);
         assert_eq!(named(&scan, "local/Packed").format, ModelFormat::Basalt);
     }
+
+    /// Issue #145: a model an older Plinth imported has a manifest and no `.plinth-import.json`. Picking that folder
+    /// again is the same model, not "already belongs to another import": the import finishes, the sidecar names the
+    /// folder picked now, and the manifest is left as it was.
+    #[test]
+    fn a_folder_imported_without_a_sidecar_is_the_same_model_and_only_its_record_is_written() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let src = d.path().join("Galtransl-v4-4B-2601-GGUF");
+        write(&src.join("Galtransl-v4-4B-2601-Q4_K_M.gguf"), b"the weights");
+        write(&src.join("tokenizer.json"), b"{}");
+        let first = lib.import_folder(&src, &sink).unwrap();
+        // the state an older version left: the manifest, and no record of the folder it came from
+        fs::remove_file(first.model_dir.join(IMPORT_SIDECAR)).unwrap();
+        let manifest_before = fs::read(first.model_dir.join(MANIFEST_FILE)).unwrap();
+        let again = lib.import_folder(&src, &sink).unwrap();
+        assert!(again.refreshed, "the same files are accepted, never refused");
+        assert_eq!(again.manifest_id, "local/Galtransl-v4-4B-2601-GGUF");
+        assert_eq!(fs::read(again.model_dir.join(MANIFEST_FILE)).unwrap(), manifest_before, "the manifest is kept as it is");
+        let side: ImportSidecar = serde_json::from_slice(&fs::read(again.model_dir.join(IMPORT_SIDECAR)).unwrap()).unwrap();
+        assert_eq!(side.source_folder, strip_verbatim(fs::canonicalize(&src).unwrap()));
+        assert!(side.imported_unix > 0);
+        assert_eq!(again.files.len(), 2);
+        assert!(again.files.iter().all(|f| f.placement != ImportPlacement::ReferencedInPlace));
+    }
+
+    /// A folder that was copied to another disk (or renamed) holds the same model: the import is accepted and the
+    /// sidecar is refreshed to the folder picked now, so `.plinth-import.json` and the library agree again.
+    #[test]
+    fn the_same_model_picked_from_another_folder_refreshes_its_record_instead_of_refusing() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let a = d.path().join("elsewhere").join("Model");
+        write(&a.join("model-Q4_K_M.gguf"), b"the same bytes");
+        write(&a.join("tokenizer.json"), b"{}");
+        let first = lib.import_folder(&a, &sink).unwrap();
+        let manifest_before = fs::read(first.model_dir.join(MANIFEST_FILE)).unwrap();
+        let b = d.path().join("moved").join("Model");
+        for f in ["model-Q4_K_M.gguf", "tokenizer.json"] {
+            write(&b.join(f), &fs::read(a.join(f)).unwrap());
+        }
+        let again = lib.import_folder(&b, &sink).unwrap();
+        assert!(again.refreshed);
+        assert_eq!(fs::read(again.model_dir.join(MANIFEST_FILE)).unwrap(), manifest_before, "the manifest is kept as it is");
+        let side: ImportSidecar = serde_json::from_slice(&fs::read(again.model_dir.join(IMPORT_SIDECAR)).unwrap()).unwrap();
+        assert_eq!(side.source_folder, strip_verbatim(fs::canonicalize(&b).unwrap()), "the record names the folder picked now");
+        // the same call again changes nothing: the same content is never a conflict
+        assert!(lib.import_folder(&b, &sink).unwrap().refreshed);
+    }
+
+    /// Another model under the same id is a real conflict: refused with its own code unless the caller asked to replace
+    /// it, and a replacement goes through the library's removal, so no link or blob of the old model is left behind.
+    #[test]
+    fn a_folder_with_other_files_is_refused_by_default_and_replaced_only_when_asked() {
+        use plinth_core::msg::HasCode;
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let a = d.path().join("A/Model");
+        write(&a.join("a-Q4_K_M.gguf"), b"the first model");
+        let first = lib.import_folder(&a, &sink).unwrap();
+        let old_blob = lib.store_dir().join("sha256").join(&first.files[0].sha256[..2]).join(&first.files[0].sha256);
+        assert!(old_blob.is_file());
+        let b = d.path().join("B/Model");
+        write(&b.join("b-Q8_0.gguf"), b"another model");
+
+        let e = lib.import_folder(&b, &sink).unwrap_err();
+        assert_eq!(e.coded().code, Code::ImportConflict, "{e}");
+        assert!(e.coded().missing().is_empty(), "missing {:?}", e.coded().missing());
+        assert_eq!(e.coded().params["id"], serde_json::json!("local/Model"));
+        let named_source = e.coded().params["source"].as_str().expect("the message names the folder it came from").to_string();
+        assert_eq!(
+            strip_verbatim(fs::canonicalize(&named_source).unwrap()),
+            strip_verbatim(fs::canonicalize(&a).unwrap()),
+            "the refusing message names the folder the model came from"
+        );
+        assert_eq!(e.coded().params["files"], serde_json::json!(1));
+        assert!(e.to_string().contains("already in the library"), "{e}");
+        // neither the library nor the person's folder changed
+        assert!(first.model_dir.join("a-Q4_K_M.gguf").is_file());
+        assert_eq!(fs::read(a.join("a-Q4_K_M.gguf")).unwrap(), b"the first model");
+        assert!(!first.model_dir.join("b-Q8_0.gguf").exists());
+
+        // replacing is the explicit choice, and the old entry goes through the same removal `remove model` uses
+        let rep = lib.import_folder_replacing(&b, &sink).unwrap();
+        assert!(!rep.refreshed);
+        assert_eq!(rep.manifest_id, "local/Model");
+        assert!(rep.model_dir.join("b-Q8_0.gguf").is_file());
+        assert!(!rep.model_dir.join("a-Q4_K_M.gguf").exists(), "the old model folder is gone");
+        assert!(!old_blob.exists(), "the old model's blob is gone with it: no orphaned hardlink");
+        assert_eq!(fs::read(a.join("a-Q4_K_M.gguf")).unwrap(), b"the first model", "the person's own file is never touched");
+        let manifest = Variant::load(&rep.manifest_path).unwrap();
+        assert_eq!(manifest.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["b-Q8_0.gguf"]);
+        let side: ImportSidecar = serde_json::from_slice(&fs::read(rep.model_dir.join(IMPORT_SIDECAR)).unwrap()).unwrap();
+        assert_eq!(side.source_folder, strip_verbatim(fs::canonicalize(&b).unwrap()));
+        // and the new model's own bytes are in the store, referenced by it
+        let new_hash = &rep.files[0].sha256;
+        assert!(lib.store_dir().join("sha256").join(&new_hash[..2]).join(new_hash).is_file());
+    }
+
+    /// The same conflict for a model imported by an older Plinth: its message says the source folder was not recorded,
+    /// because there is no name to show.
+    #[test]
+    fn a_conflict_with_a_model_of_an_older_plinth_names_the_missing_record() {
+        use plinth_core::msg::HasCode;
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let a = d.path().join("A/Model");
+        write(&a.join("a.gguf"), b"first");
+        let first = lib.import_folder(&a, &sink).unwrap();
+        fs::remove_file(first.model_dir.join(IMPORT_SIDECAR)).unwrap();
+        let b = d.path().join("B/Model");
+        write(&b.join("b.gguf"), b"second");
+        let e = lib.import_folder(&b, &sink).unwrap_err();
+        assert_eq!(e.coded().code, Code::ImportConflictLegacy, "{e}");
+        assert!(e.coded().missing().is_empty(), "missing {:?}", e.coded().missing());
+        assert!(e.coded().params.get("source").is_none(), "there is no source folder to name");
+        assert!(e.to_string().contains("older Plinth"), "{e}");
+        // and the same choice replaces it
+        assert!(lib.import_folder_replacing(&b, &sink).is_ok());
+    }
 }
 
 /// Importing a chosen model from a folder on another volume, with a linker that never links: its files are hashed
@@ -1126,5 +1499,27 @@ mod cross_volume_tests {
         assert!(side.referenced[0].absolute.ends_with("keep-Q4_K_M.gguf"));
         assert!(!d.path().join("lib").join("models/local/Skip").exists());
         assert_eq!(fs::read(src.join("Keep/keep-Q4_K_M.gguf")).unwrap(), b"weights of the kept model");
+    }
+
+    /// Issue #145: a model that is referenced in place (its files are on another volume, so the store holds no blob of
+    /// them) is the same model when that folder is picked again. The record is refreshed, nothing is copied into the
+    /// store, and the files stay where the person keeps them.
+    #[test]
+    fn the_same_model_on_another_volume_is_accepted_again_and_stays_referenced() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("lib")).unwrap();
+        let src = d.path().join("elsewhere").join("Keep");
+        write(&src.join("keep-Q4_K_M.gguf"), b"weights on another volume");
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(NoLinks)).unwrap();
+        let first = lib.import_folder_with(cas, &src, &crate::progress::NullSink).unwrap();
+        assert_eq!(first.files[0].placement, ImportPlacement::ReferencedInPlace);
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(NoLinks)).unwrap();
+        let again = lib.import_folder_with(cas, &src, &crate::progress::NullSink).unwrap();
+        assert!(again.refreshed, "the same files are accepted, never refused");
+        assert_eq!(again.files[0].placement, ImportPlacement::ReferencedInPlace, "the files stay where they are");
+        assert!(!again.model_dir.join("keep-Q4_K_M.gguf").exists(), "no link is made for a file of another volume");
+        let side: ImportSidecar = serde_json::from_slice(&fs::read(again.model_dir.join(IMPORT_SIDECAR)).unwrap()).unwrap();
+        assert_eq!(side.referenced.len(), 1);
+        assert_eq!(side.source_folder, strip_verbatim(fs::canonicalize(&src).unwrap()));
     }
 }

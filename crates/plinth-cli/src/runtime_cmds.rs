@@ -73,6 +73,10 @@ pub enum LibraryCommand {
         /// Import only this model (its id, folder name or path below the folder; repeatable).
         #[arg(long = "only", value_name = "NAME")]
         only: Vec<String>,
+        /// Replace a model that is already in the library with other files. Without it the import is refused, naming the
+        /// model that is there (a folder with exactly the same files is never refused: its record is refreshed).
+        #[arg(long)]
+        replace: bool,
         /// Library root. Also read from PLINTH_LIBRARY; default: the library the Plinth app uses.
         #[arg(long, env = "PLINTH_LIBRARY")]
         library: Option<PathBuf>,
@@ -335,7 +339,7 @@ async fn download_dry_run(args: &DownloadArgs, cfg: &DownloaderConfig) -> CliRes
 
 pub fn library(cmd: LibraryCommand) -> CliResult {
     match cmd {
-        LibraryCommand::Import { folder, all, only, library } => {
+        LibraryCommand::Import { folder, all, only, replace, library } => {
             if all && !only.is_empty() {
                 return Err(out::usage("--all imports every model of the folder, --only picks some: pass one or the other"));
             }
@@ -347,7 +351,7 @@ pub fn library(cmd: LibraryCommand) -> CliResult {
                     return Err(out::usage("no named model was found in this folder"));
                 }
                 // No weights anywhere in the folder: the one-model call says what it always said about it.
-                return import_whole_folder(&lib, &folder);
+                return import_whole_folder(&lib, &folder, replace);
             }
             let keys: Vec<String> = if all {
                 scan.ids()
@@ -364,7 +368,7 @@ pub fn library(cmd: LibraryCommand) -> CliResult {
                 print_candidates(&folder, &scan);
                 return Ok(exit::OK);
             };
-            import_candidates(&lib, &folder, &scan, &keys)
+            import_candidates(&lib, &folder, &scan, &keys, replace)
         }
         LibraryCommand::Remove { id, delete_source, yes, library } => {
             let library = crate::defaults::library(&library)?;
@@ -494,9 +498,9 @@ fn import_progress() -> impl plinth_runtime::ProgressSink {
     })
 }
 
-fn import_whole_folder(lib: &Library, folder: &PathBuf) -> CliResult {
+fn import_whole_folder(lib: &Library, folder: &PathBuf, replace: bool) -> CliResult {
     let sink = import_progress();
-    let r = lib.import_folder(folder, &sink)?;
+    let r = if replace { lib.import_folder_replacing(folder, &sink)? } else { lib.import_folder(folder, &sink)? };
     if out::json() {
         out::print_json(serde_json::to_value(&r)?)?;
         return Ok(exit::OK);
@@ -505,9 +509,9 @@ fn import_whole_folder(lib: &Library, folder: &PathBuf) -> CliResult {
     Ok(exit::OK)
 }
 
-fn import_candidates(lib: &Library, folder: &PathBuf, scan: &plinth_runtime::ImportScan, keys: &[String]) -> CliResult {
+fn import_candidates(lib: &Library, folder: &PathBuf, scan: &plinth_runtime::ImportScan, keys: &[String], replace: bool) -> CliResult {
     let sink = import_progress();
-    let reports = lib.import_selected(folder, keys, &sink)?;
+    let reports = if replace { lib.import_selected_replacing(folder, keys, &sink)? } else { lib.import_selected(folder, keys, &sink)? };
     if out::json() {
         // One model from one folder: the report itself, as this command has always printed it.
         if scan.candidates.len() == 1 && reports.len() == 1 {
@@ -533,7 +537,11 @@ fn import_candidates(lib: &Library, folder: &PathBuf, scan: &plinth_runtime::Imp
 }
 
 fn print_report(r: &plinth_runtime::ImportReport, verbose: bool) {
-    println!("imported {}  ->  {}", r.source.display(), r.model_dir.display());
+    if r.refreshed {
+        println!("already in the library, record refreshed {}  ->  {}", r.source.display(), r.model_dir.display());
+    } else {
+        println!("imported {}  ->  {}", r.source.display(), r.model_dir.display());
+    }
     if verbose {
         for f in &r.files {
             let how = match f.placement {

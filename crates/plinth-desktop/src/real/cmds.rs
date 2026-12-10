@@ -127,13 +127,16 @@ pub struct ImportReq {
     /// The candidates to import (their ids from the scan); empty imports every one of them.
     #[serde(default)]
     only: Vec<String>,
+    /// The person was told which model is already in the library with other files, and chose to replace it (issue #145).
+    #[serde(default)]
+    replace: bool,
 }
 
 #[tauri::command]
 pub async fn library_import_folder(handle: AppHandle, app: A<'_>, req: ImportReq) -> R<Value> {
     // An import writes into the library without a task entry: a move waits for it, and it waits for a move.
     let _write = app.begin_write()?;
-    library::import_folder(app.inner(), &handle, req.path, req.confirm, req.only).await
+    library::import_folder(app.inner(), &handle, req.path, req.confirm, req.only, req.replace).await
 }
 
 #[derive(Deserialize)]
