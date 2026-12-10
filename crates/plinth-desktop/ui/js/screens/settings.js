@@ -136,6 +136,7 @@ function networkCard() {
     <header><h2 class="t-card" id="h-net">${t('settings.network')}</h2></header>
     <div class="stack-sm">
       <div class="field"><label for="s-ep">${t('settings.download_sources_tried_in_order')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-ep" rows="2" data-s="endpoints" spellcheck="false">${esc((s.endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.one_per_line_if_the')}</span></div>
+      <p class="t-meta" id="s-dl-note">${t('settings.a_mirror_first_then_import')}</p>
       <div class="field"><label for="s-proxy">${t('settings.network_proxy')} <span class="hint">${t('settings.optional_downloads_and_update_checks')}</span></label><input class="input mono" id="s-proxy" data-s="proxy" value="${esc(s.proxy || '')}" placeholder="http://127.0.0.1:7890" autocomplete="off"><span class="hint">${t('settings.proxy_format_hint')} <code>http://127.0.0.1:7890</code></span></div>
       ${tokenField()}
       <div class="field"><label for="s-limit">${t('settings.download_speed_limit')}</label><input class="input" id="s-limit" disabled value="${ta('settings.not_supported_yet')}"><span class="hint">${t('settings.the_download_engine_has_no')}</span></div>

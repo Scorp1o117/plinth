@@ -1,5 +1,6 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
-import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, ENGINE_NAME, quantLabel, mediaLabel, driveLetter } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter } from '../util.js';
+import { downloadLinks, linksText } from '../links.js';
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify } from '../store.js';
 import { idOf } from '../hub.js';
 import { api } from '../api.js';
@@ -159,6 +160,10 @@ function strataPackageBlock(plan) {
 
 export function planHtml(plan) {
   if (!plan) return '';
+  // The links of the plan's own files (issue #80): model file first, companions after it. Built from what the
+  // plan already carries (repo, revision, downloads), so nothing is probed or fetched for the button to work.
+  // A plan with no repository or no revision has no link, and then no button is drawn at all.
+  const links = downloadLinks(plan);
   return `<dl class="stat-grid">
     <div class="stat"><span class="t-meta">${t('common.to_download')}</span><b>${fmtGb(plan.download_gb)}</b></div>
     <div class="stat"><span class="t-meta">${t('prepare.reuse_as_is')}</span><b>${fmtGb(plan.reuse_gb)}</b></div>
@@ -169,6 +174,7 @@ export function planHtml(plan) {
   </dl>
   <ul class="items">${plan.downloads.map((d) => `<li>${ico(d.reuse ? 'link' : 'download', true)}<span class="grow"><span class="t-item mono">${esc(d.name)}</span><span class="t-meta">${d.reuse ? t('prepare.already_here_fingerprint_matches_reused') : t('prepare.needs_download')}</span></span><span class="badge ${d.reuse ? 'sage' : 'mist'}">${d.reuse ? t('common.reuse') : t('prepare.download')} · ${fmtGb(d.size_gb)}</span></li>`).join('')}
   ${plan.engine_install.needed ? `<li>${ico('engine-llama', true)}<span class="grow"><span class="t-item">${esc(plan.engine_install.label)}</span><span class="t-meta">${t('prepare.the_engine_that_runs_this')}${hint('engine', t('prepare.what_is_an_engine'))}</span></span><span class="badge mist">${t('prepare.download_mb', { size_mb: plan.engine_install.size_mb })}</span></li>` : ''}</ul>
+  ${links.length ? `<div class="chips"><button class="btn btn-outline sm" data-action="prep-copy-links">${ico('copy', true)}${t('prepare.copy_download_links')}</button></div>` : ''}
   ${plan.q4?.steps_detail?.length ? `<ul class="items">${plan.q4.steps_detail.map((s) => `<li>${ico('info', true)}<span class="t-meta">${esc(s)}</span></li>`).join('')}</ul>` : ''}
   ${multimodalHtml(plan)}
   ${noticesHtml(plan)}
@@ -411,6 +417,15 @@ export const actions = {
   },
   'prep-vision-later'() { P.visionFetch = 'later'; render(); },
   'prep-focus-loc'() { $('#loc')?.focus(); },
+  async 'prep-copy-links'() {
+    // The addresses of the plan's files, one per line, model file first (issue #80's cheap path): the user pastes
+    // them into a browser or a downloader, fetches through whatever works there, and adds the files back with
+    // "import local files". Nothing is requested here and no source is simulated.
+    const text = linksText(downloadLinks(P.plan));
+    if (!text) return;
+    await copyText(text);
+    toast(t('prepare.download_links_copied', { count: text.split('\n').length }));
+  },
   async 'prep-open-folder'() {
     // Open the folder the model's own files are in: the pack's folder, where the PLE table and the tokenizer/ folder
     // belong (issues #75 and #94). The backend only opens the library and the folders Plinth itself imported from.
