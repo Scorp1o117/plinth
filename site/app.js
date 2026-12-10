@@ -13,25 +13,25 @@ const CHECK_SVG =
   '<polyline points="20 6 9 17 4 12"/>' +
   "</svg>";
 
-/* The published 0.1.5 installer. The link and the checksum live here once; the hero shows the short form
+/* The published 0.1.6 installer. The link and the checksum live here once; the hero shows the short form
  * in mono and copies the whole digest, so the page and the copy button cannot drift apart. */
 const INSTALLER = {
-  url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_x64-setup.exe",
-  sha256: "f71db751fafe00c229dafb26ba7f667107bcb42c9840fc02c2378fea360a4ea6",
-  bytes: 17208189
+  url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_x64-setup.exe",
+  sha256: "bcca964766e7ff3fcfc6f1f6ac38492574857c1c08f0dbe5e3c88d7fea765fa2",
+  bytes: 17324095
 };
 
-/* The 0.1.5 Linux packages, linked from the hero and the Linux install block. */
+/* The 0.1.6 Linux packages, linked from the hero and the Linux install block. */
 const LINUX = {
   deb: {
-    url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_amd64.deb",
-    sha256: "e3e02f5f5626d1f1e17a34889b5e342a410c1c8b8dc887f0e90996cd16d16ff0",
-    bytes: 35413064
+    url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_amd64.deb",
+    sha256: "8ebd55371b9bb68e323672935cdd531598261bb5e11c215f1ad0fa3ab6899d87",
+    bytes: 35609060
   },
   appimage: {
-    url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.5/Plinth_0.1.5_amd64.AppImage",
-    sha256: "eb48ac3b09271ffda29f61ca19765ecfa41e1b5f5ca9e276b103fad50f7de94b",
-    bytes: 102730232
+    url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.6/Plinth_0.1.6_amd64.AppImage",
+    sha256: "e5e46bd991161f4540218ddad88ef4168011a74ed35d6188b12a974223417b22",
+    bytes: 102889976
   }
 };
 
@@ -48,14 +48,14 @@ const I18N = {
     "nav.requirements": "系统要求",
 
     "hero.slabHeadline": "本地大模型的一站式底座",
-    "hero.ctaPrimary": "下载 v0.1.5（Windows x64）",
-    "hero.ctaNote": "安装包 16.4 MB · Windows 10/11 x64",
+    "hero.ctaPrimary": "下载 v0.1.6（Windows x64）",
+    "hero.ctaNote": "安装包 16.5 MB · Windows 10/11 x64",
     "hero.ctaHashLabel": "SHA-256",
     "hero.ctaCopyHash": "复制 SHA-256",
-    "hero.ctaReleases": "查看 v0.1.5 发布页",
+    "hero.ctaReleases": "查看 v0.1.6 发布页",
     "hero.ctaLinux": "Linux 下载（deb / AppImage）",
     "hero.linuxNote": "Linux（Ubuntu 24.04+）",
-    "hero.badgeReleased": "已发布 · v0.1.5",
+    "hero.badgeReleased": "已发布 · v0.1.6",
     "hero.badgeZero": "零遥测 · 纯本地",
     "hero.title": "选好模型，交给 Plinth",
     "hero.lead": "在 Windows 与 Linux 上挑选任意 Hugging Face 模型，Plinth 仅读取文件头就能判断这台电脑能不能跑、推荐合适量化与推理引擎（也可自由切换与调参），随后断点续传校验下载、一键启动，并把稳定的本机接口统一交给所有聊天软件与编程 Agent",
@@ -65,14 +65,14 @@ const I18N = {
 
     "linux.title": "在 Linux 上安装",
     "linux.lead": ".deb 面向 Ubuntu / Debian 系，AppImage 不安装直接跑；两包都在下方，命令复制即可",
-    "linux.ctaDeb": ".deb · 33.8 MB",
-    "linux.ctaAppImage": "AppImage · 98.0 MB",
+    "linux.ctaDeb": ".deb · 34.0 MB",
+    "linux.ctaAppImage": "AppImage · 98.1 MB",
     "linux.debLabel": "Debian / Ubuntu 安装（装上 WebKitGTK 4.1 等运行时依赖）",
     "linux.appimageLabel": "不安装直接运行（需要 FUSE）",
     "linux.fuseLabel": "没有 FUSE 时解包后运行",
     "linux.fuseFallback": "仍起不来就先解包：",
     "linux.notes": "要求 Ubuntu 24.04+ 或 Debian 13+（glibc 2.39），deb 里声明了 WebKitGTK 4.1 运行时依赖、apt 会一并装好；包未签名，校验值在发布页，应用内更新不覆盖 Linux、升级请下新包。Linux 已在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上验证（构建、硬件识别、llama.cpp CUDA 冒烟、deb 安装与 AppImage 解包首屏），其他发行版与裸机未验，Strata/Basalt 启动仍按新功能看待。",
-    "linux.notesLink": "0.1.5 发布说明（Linux 一节）",
+    "linux.notesLink": "0.1.6 发布说明（Linux 一节）",
     "linux.readmeLink": "README 的 Linux 一节",
 
     "common.copy": "复制地址",
@@ -179,24 +179,24 @@ const I18N = {
     "limits.l2.body": "三套引擎在 Plinth 里只在一台 RTX 5070 Ti 16 GB 机器上真跑过 Qwen4-35B-A3B；AMD、Intel 和 CUDA 12 的安装包只做到下载、校验和解压，没有在对应显卡上跑过，界面会照实说明；其他模型也可尝试，启动前会提示仅验证过 Qwen4-35B-A3B，能否运行由引擎决定，失败直接展示引擎报错；手动启动没有固定内存或显存下限，网关自动加载仍按可用内存与显存估算；转换会检查磁盘空间，Basalt 首次约 37 GB 转换需用户明确同意后才开始",
     "limits.l2.meta": "其他模型可尝试 · 透传引擎报错",
     "limits.l3.badge": "SmartScreen 提示",
-    "limits.l3.title": "0.1.5 安装包未做代码签名，Linux 包也未签名",
+    "limits.l3.title": "0.1.6 安装包未做代码签名，Linux 包也未签名",
     "limits.l3.body": "Windows 安装包没有 Authenticode 代码签名，首次运行会弹 SmartScreen，请先对照 Releases 页面核对 SHA-256 哈希，确认一致后点击「更多信息 → 仍要运行」继续安装（应用自更新已具备独立签名保护）；Linux 的 .deb 与 AppImage 同样没有签名，发布页有它们的 SHA-256 可核对，应用内更新不覆盖 Linux 包，升级请下载新包",
     "limits.l3.meta": "建议先核对 SHA-256",
     "limits.l4.badge": "版本与协议",
-    "limits.l4.title": "v0.1.5 已发布，Apache-2.0 开源",
-    "limits.l4.body": "0.1.5 已发布：Windows 安装包（16.4 MB，SHA-256 f71db751…360a4ea6）、Linux .deb（33.8 MB）、AppImage（98.0 MB）都可从 Releases 页直接下载；Windows 安装包未做代码签名，首次运行会弹 SmartScreen，Linux 包未签名，应用内更新不覆盖 Linux 包；拒绝覆盖较新安装是从 0.1.2 就有的，更早的安装包仍会覆盖；英文安装页是在强制英文的编译变体上验的，不是真的英文 Windows。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
+    "limits.l4.title": "v0.1.6 已发布，Apache-2.0 开源",
+    "limits.l4.body": "0.1.6 已发布：Windows 安装包（16.5 MB，SHA-256 bcca9647…ea765fa2）、Linux .deb（34.0 MB）、AppImage（98.1 MB）都可从 Releases 页直接下载；Windows 安装包未做代码签名，首次运行会弹 SmartScreen，Linux 包未签名，应用内更新不覆盖 Linux 包；拒绝覆盖较新安装是从 0.1.2 就有的，更早的安装包仍会覆盖；英文安装页是在强制英文的编译变体上验的，不是真的英文 Windows。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
     "limits.l4.meta": "欢迎 Star 与反馈",
 
-    "cta.badge": "v0.1.5 已发布",
-    "cta.title": "Plinth 0.1.5 已经发布，下载安装或直接参与反馈",
+    "cta.badge": "v0.1.6 已发布",
+    "cta.title": "Plinth 0.1.6 已经发布，下载安装或直接参与反馈",
     "cta.desc": "Windows 与 Linux x86_64 安装包在 Releases 页可以直接下载，遇到兼容或使用问题也欢迎在 Issues 里告诉我们",
-    "cta.releases": "Releases（v0.1.5 已发布）",
+    "cta.releases": "Releases（v0.1.6 已发布）",
     "cta.star": "GitHub Star",
     "cta.issues": "提交问题 / 建议",
 
     "footer.meta": "Apache-2.0 开源协议 · Resource Han Rounded（SIL OFL 1.1）· 纯静态零遥测",
     "footer.issues": "问题反馈",
-    "footer.notes": "0.1.5 发布说明",
+    "footer.notes": "0.1.6 发布说明",
     "footer.cli": "Agent CLI 文档"
   },
   en: {
@@ -211,14 +211,14 @@ const I18N = {
     "nav.requirements": "Requirements",
 
     "hero.slabHeadline": "one base for every local engine.",
-    "hero.ctaPrimary": "Download v0.1.5 (Windows x64)",
-    "hero.ctaNote": "16.4 MB installer · Windows 10/11 x64",
+    "hero.ctaPrimary": "Download v0.1.6 (Windows x64)",
+    "hero.ctaNote": "16.5 MB installer · Windows 10/11 x64",
     "hero.ctaHashLabel": "SHA-256",
     "hero.ctaCopyHash": "Copy SHA-256",
-    "hero.ctaReleases": "v0.1.5 release page",
+    "hero.ctaReleases": "v0.1.6 release page",
     "hero.ctaLinux": "Linux download (deb / AppImage)",
     "hero.linuxNote": "Linux (Ubuntu 24.04+)",
-    "hero.badgeReleased": "Released · v0.1.5",
+    "hero.badgeReleased": "Released · v0.1.6",
     "hero.badgeZero": "Zero Telemetry · Local",
     "hero.title": "pick a model. plinth runs it.",
     "hero.lead": "Pick any Hugging Face model on Windows or Linux. Plinth inspects file headers to judge hardware fit before downloading, recommends a quant and engine you can override anytime, verifies every byte by SHA-256, and serves one fixed local API for all your chat apps and coding agents.",
@@ -228,14 +228,14 @@ const I18N = {
 
     "linux.title": "Install on Linux",
     "linux.lead": "The .deb is for Ubuntu and Debian derivatives; the AppImage runs without installing. Both packages are below — copy a command and go.",
-    "linux.ctaDeb": ".deb · 33.8 MB",
-    "linux.ctaAppImage": "AppImage · 98.0 MB",
+    "linux.ctaDeb": ".deb · 34.0 MB",
+    "linux.ctaAppImage": "AppImage · 98.1 MB",
     "linux.debLabel": "Debian / Ubuntu install (pulls in the WebKitGTK 4.1 runtime and friends)",
     "linux.appimageLabel": "Run without installing (needs FUSE)",
     "linux.fuseLabel": "No FUSE? Extract, then run",
     "linux.fuseFallback": "If that still will not start, extract first:",
     "linux.notes": "Needs Ubuntu 24.04+ or Debian 13+ (glibc 2.39); the deb declares its WebKitGTK 4.1 runtime dependencies and apt installs them with it. The packages are unsigned — digests are on the release page — and the in-app updater does not cover Linux, so update by downloading the new package. Linux was verified on Ubuntu 24.04 under WSL2 with an RTX 4080 SUPER (release build, hardware detection, llama.cpp CUDA smoke run, deb install and AppImage extract with the GUI); other distributions and bare-metal installs are not exercised yet, and Strata/Basalt starts on Linux are still best-effort.",
-    "linux.notesLink": "0.1.5 release notes (Linux section)",
+    "linux.notesLink": "0.1.6 release notes (Linux section)",
     "linux.readmeLink": "README: On Linux",
 
     "common.copy": "Copy URL",
@@ -331,7 +331,7 @@ const I18N = {
     "cli.c5": "Ships with skills/plinth-cli",
 
     "limits.title": "requirements & honest notes.",
-    "limits.desc": "Clear boundaries up front so you know exactly what 0.1.5 supports today.",
+    "limits.desc": "Clear boundaries up front so you know exactly what 0.1.6 supports today.",
     "limits.l1.badge": "PLATFORM",
     "limits.l1.title": "Windows x64 and Linux x86_64, NVIDIA CUDA recommended",
     "limits.l1.body": "Ships for Windows 10/11 x64 and Linux x86_64 (Ubuntu 24.04 or newer, .deb and AppImage); there is no macOS build yet. The Windows installer is per-user and needs no administrator rights. An NVIDIA CUDA GPU is recommended. Linux was verified on Ubuntu 24.04 (WSL2, RTX 4080 SUPER) and needs glibc 2.39 (Ubuntu 24.04+ / Debian 13+); Debian 12 or older will not run this build.",
@@ -342,24 +342,24 @@ const I18N = {
     "limits.l2.body": "In Plinth the three engines were really run on Qwen4-35B-A3B only, on one RTX 5070 Ti 16 GB PC; the AMD, Intel and CUDA 12 packages were downloaded, checked and unpacked here but not run on their cards, and the UI says so. Other models can also be tried: Plinth warns before launch, lets the engine decide, and surfaces its own error on failure. Manual starts have no fixed RAM or VRAM floor. Gateway auto-load still checks available memory against the estimate. Conversion checks disk space, and Basalt's ~37 GB first conversion waits for explicit consent.",
     "limits.l2.meta": "Other models allowed · Engine decides",
     "limits.l3.badge": "SMARTSCREEN",
-    "limits.l3.title": "0.1.5 installer is not code-signed; Linux packages are unsigned too",
+    "limits.l3.title": "0.1.6 installer is not code-signed; Linux packages are unsigned too",
     "limits.l3.body": "The Windows installer has no Authenticode signature, so SmartScreen will show a warning on first run. Verify the SHA-256 hash on the Release page, then choose More info -> Run anyway. App self-updates carry a separate updater signature. The Linux .deb and AppImage are unsigned as well, with their SHA-256 digests on the release page; the in-app updater does not cover Linux, so update by downloading the new package.",
     "limits.l3.meta": "Verify SHA-256 first",
     "limits.l4.badge": "STATUS & LICENSE",
-    "limits.l4.title": "v0.1.5 released, Apache-2.0 open source",
-    "limits.l4.body": "0.1.5 is released: the Windows installer (16.4 MB, SHA-256 f71db751…360a4ea6), the Linux .deb (33.8 MB) and AppImage (98.0 MB) all download straight from the release page. The Windows installer is not code-signed, so SmartScreen warns; the Linux packages are unsigned and the in-app updater does not cover them. Refusing to replace a newer install has applied since 0.1.2, so earlier setups still overwrite; the English installer pages were checked on a compiled variant forced to English, not on an English Windows. Full source is open under Apache-2.0 on GitHub.",
+    "limits.l4.title": "v0.1.6 released, Apache-2.0 open source",
+    "limits.l4.body": "0.1.6 is released: the Windows installer (16.5 MB, SHA-256 bcca9647…ea765fa2), the Linux .deb (34.0 MB) and AppImage (98.1 MB) all download straight from the release page. The Windows installer is not code-signed, so SmartScreen warns; the Linux packages are unsigned and the in-app updater does not cover them. Refusing to replace a newer install has applied since 0.1.2, so earlier setups still overwrite; the English installer pages were checked on a compiled variant forced to English, not on an English Windows. Full source is open under Apache-2.0 on GitHub.",
     "limits.l4.meta": "Star or open an issue",
 
-    "cta.badge": "v0.1.5 released",
-    "cta.title": "0.1.5 is out: download it, or tell us what to fix.",
+    "cta.badge": "v0.1.6 released",
+    "cta.title": "0.1.6 is out: download it, or tell us what to fix.",
     "cta.desc": "Windows and Linux x86_64 packages are on the release page. Compatibility and usage problems are welcome in Issues.",
-    "cta.releases": "Releases (v0.1.5 released)",
+    "cta.releases": "Releases (v0.1.6 released)",
     "cta.star": "Star on GitHub",
     "cta.issues": "Open an Issue",
 
     "footer.meta": "Apache-2.0 License · Resource Han Rounded (SIL OFL 1.1) · Pure static, zero telemetry",
     "footer.issues": "Issues",
-    "footer.notes": "0.1.5 Release Notes",
+    "footer.notes": "0.1.6 Release Notes",
     "footer.cli": "Agent CLI Docs"
   }
 };
