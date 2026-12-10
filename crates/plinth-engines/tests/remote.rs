@@ -188,10 +188,29 @@ async fn a_management_key_closes_management_to_the_access_key() {
     let (h, base) = host(t.path(), "127.0.0.1:0", sec).await;
     let _m = HostManager::attach_llama_cpp(&h);
     let c = client();
-    assert_eq!(c.get(format!("{base}/plinth/v1/status")).bearer_auth(KEY).send().await.unwrap().status(), 401);
+    // the 401 names the class of key that was used, keeps the stable code and the header, and never echoes a key (issue #121)
+    let r = c.get(format!("{base}/plinth/v1/status")).bearer_auth(KEY).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    assert!(r.headers().contains_key("www-authenticate"));
+    let v: Value = r.json().await.unwrap();
+    assert_eq!((v["error"]["code"].as_str(), v["error"]["type"].as_str()), (Some("key_required"), Some("unauthorized")), "{v}");
+    let m = v["error"]["message"].as_str().unwrap();
+    assert!(m.contains("this is the access key") && m.contains("the management API (/plinth/v1) needs the management key"), "{v}");
+    assert!(!v.to_string().contains(KEY) && !v.to_string().contains(MKEY), "{v}");
     assert_eq!(c.get(format!("{base}/plinth/v1/status")).bearer_auth(MKEY).send().await.unwrap().status(), 200);
-    // the management key does not open inference
-    assert_eq!(c.get(format!("{base}/v1/models")).bearer_auth(MKEY).send().await.unwrap().status(), 401);
+    // the management key does not open inference, and that 401 says which key this is
+    let r = c.get(format!("{base}/v1/models")).bearer_auth(MKEY).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    assert!(r.headers().contains_key("www-authenticate"));
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "key_required", "{v}");
+    let m = v["error"]["message"].as_str().unwrap();
+    assert!(m.contains("this is the management key, not the access key") && m.contains("/plinth/v1"), "{v}");
+    assert!(!v.to_string().contains(KEY) && !v.to_string().contains(MKEY), "{v}");
+    // a plain wrong key still gets the generic message and the same code
+    let v: Value = c.get(format!("{base}/v1/models")).bearer_auth("wrong-key-0123456789abcdef").send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["error"]["code"], "key_required", "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().starts_with("missing or invalid access key"), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

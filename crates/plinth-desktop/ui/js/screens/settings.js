@@ -237,7 +237,7 @@ function remoteBlock() {
     <div class="rule"><h3 class="t-section" id="h-mgmt">${t('settings.remote_management')}</h3>${mg ? rpill('rose', t('settings.other_devices_can_control_the'), 'warning') : rpill('mist', t('common.close'), 'lock')}</div>
     <label class="switch"><input type="checkbox" data-r="management" ${mg ? 'checked' : ''} ${busy ? 'disabled' : ''}><span class="track"></span><span>${t('settings.allow_other_devices_to_load')}</span></label>
     <p class="t-meta">${t('settings.off_by_default_when_on')}</p>
-    ${mg ? `<div class="notice caution" id="mgmt-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.the_admin_key_is_like')}</p><p class="t-meta">${t('settings.whoever_has_it_can_take')}</p></div></div>${keyRow('management', t('settings.admin_key'), 'accesskey')}` : ''}
+    ${mg ? `<div class="notice caution" id="mgmt-warn">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.the_admin_key_is_like')}</p><p class="t-meta">${t('settings.whoever_has_it_can_take')}</p></div></div>${keyRow('management', t('settings.admin_key'), 'accesskey')}<p class="t-meta">${t('settings.the_admin_key_is_not_a_chat_key')}</p>` : ''}
   </div>`;
 }
 
