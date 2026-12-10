@@ -136,6 +136,7 @@ pub fn run() {
             cmds::model_settings_set,
             cmds::logs_tail,
             cmds::chat_send,
+            cmds::chat_capabilities,
             cmds::chat_cancel,
             cmds::mtp_status,
             cmds::mtp_check,

@@ -8,7 +8,8 @@ export const S = {
   current: null,          // { repo, file, engine, revision? }
   run: null,              // active prepare: { task_id, plan, steps, error, mode, finished }
   planRead: null,         // a plan is reading a large model file: { file, part, parts, bytes_done, bytes_total, pct, message }
-  chat: { messages: [], busy: false, id: null, stats: null, early: [] },
+  // `attachments` is what the composer has staged (see screens/chat.js), `caps` the running model's vision facts.
+  chat: { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null },
   update: { state: 'idle' },   // the app's own update (settings screen, top bar chip)
   gh: null,                    // GitHub device sign-in: { state, user_code, verification_uri, ... }
   engineTask: null,            // an engine install started from the engine list: { engine, task_id, state, pct, message, error }

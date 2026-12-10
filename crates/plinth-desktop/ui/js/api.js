@@ -82,6 +82,8 @@ export const api = {
   settings: () => call('settings_get'),
   setSettings: (patch) => call('settings_set', { patch }),
   logs: (n = 200) => call('logs_tail', { n }),
+  // What the composer may attach (issue #239): whether the running model can see, from the same facts the library card shows.
+  chatCapabilities: () => call('chat_capabilities'),
   chat: (messages) => call('chat_send', { messages }),
   chatCancel: (id) => call('chat_cancel', { id }),
   // updates, housekeeping, feedback

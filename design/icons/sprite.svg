@@ -20,6 +20,8 @@
 <symbol id="i-engine-strata" viewBox="0 0 24 24"><path d="M12 3.5 20.5 8 12 12.5 3.5 8Z"/><path d="M3.5 12 12 16.5l8.5-4.5" fill="none"/><path d="M3.5 16 12 20.5l8.5-4.5" fill="none"/></symbol>
 <symbol id="i-engine-polystrata" viewBox="0 0 24 24"><path d="M3.5 8 10.5 4.5V17L3.5 20.5Z"/><path d="M13.5 7 20.5 3.5V16l-7 3.5Z"/></symbol>
 <symbol id="i-engine-basalt" viewBox="0 0 24 24"><path d="M12 2.8 19.5 7.1v9.8L12 21.2 4.5 16.9V7.1Z"/><path d="M12 8.6 15 10.3v3.4L12 15.4 9 13.7v-3.4Z" fill="none" class="k"/></symbol>
+<symbol id="i-attach" viewBox="0 0 24 24"><path d="M19.5 11.5 11.7 19.3a4.4 4.4 0 0 1-6.2-6.2l8.1-8.1a3 3 0 0 1 4.2 4.2l-8.1 8.1a1.7 1.7 0 0 1-2.4-2.4l7.3-7.3" fill="none"/></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><path d="M6.5 3.5h6.6l4.9 4.9v11.1a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 19.5v-14a1.5 1.5 0 0 1 1.5-1.5Z"/><path d="M13 3.6V9h5.4" fill="none"/></symbol>
 <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11" fill="none"/><path d="M7.5 10.5 12 15l4.5-4.5" fill="none"/><path d="M5 19.5h14" fill="none"/></symbol>
 <symbol id="i-mirror-switch" viewBox="0 0 24 24"><path d="M4 7h15.5" fill="none"/><path d="M16.5 4 19.5 7l-3 3" fill="none"/><path d="M20 17H4.5" fill="none"/><path d="M7.5 14 4.5 17l3 3" fill="none"/></symbol>
 <symbol id="i-resume" viewBox="0 0 24 24"><path d="M10.5 6.8v10.4a1 1 0 0 0 1.5.85l8-5.2a1 1 0 0 0 0-1.7l-8-5.2a1 1 0 0 0-1.5.85Z"/><path d="M5 5.5v13" fill="none"/></symbol>

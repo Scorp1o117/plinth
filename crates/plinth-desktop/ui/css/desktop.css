@@ -114,6 +114,26 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .chat-opts .chat-max { flex: 0 0 auto; }
 .chat-opts .chat-max .input { width: 12ch; }
 .msg .think { font: var(--type-meta); color: var(--color-secondary); opacity: var(--motion-hover-opacity); }
+/* attachments (issue #239): the composer's preview chips, the quiet line a text-only model shows, and the drop target.
+   The picture is drawn from the one `data:` URL the message keeps and sends — there is no second copy for a thumbnail. */
+.chat-card { position: relative; }
+.attach-list { display: flex; gap: var(--space-8); flex-wrap: wrap; list-style: none; padding: 0; margin: 0; }
+.attach-chip { display: flex; align-items: center; gap: var(--space-8); min-width: 0; max-width: 280px; padding: var(--space-4) var(--space-4) var(--space-4) var(--space-8); border-radius: var(--radius-full); background: var(--color-chip); }
+.attach-thumb { display: block; width: var(--space-34); height: var(--space-34); object-fit: cover; border-radius: var(--radius-full); background: var(--color-pebble); flex: none; }
+.attach-glyph { display: grid; place-items: center; flex: none; width: var(--space-34); height: var(--space-34); border-radius: var(--radius-full); background: var(--color-pebble); color: var(--color-secondary); }
+.attach-text { display: grid; gap: var(--space-2); min-width: 0; }
+.attach-name { font: var(--type-meta); color: var(--color-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attach-remove { flex: none; width: var(--space-22); height: var(--space-22); }
+.attach-error { display: flex; gap: var(--space-8); align-items: flex-start; font: var(--type-meta); color: var(--color-ink); }
+.attach-error .icon { flex: none; margin-top: var(--space-2); }
+.attach-hint { display: flex; gap: var(--space-8); align-items: center; }
+.attach-hint .icon { flex: none; }
+.attach-drop { display: none; }
+.chat-card.dropping .attach-drop { display: flex; gap: var(--space-8); align-items: center; justify-content: center; position: absolute; inset: var(--space-8); z-index: 1; border: var(--layout-outline-w) dashed var(--color-ink); border-radius: var(--radius-panel); background: var(--color-pebble); font: var(--type-body); color: var(--color-ink); pointer-events: none; }
+.msg-attach { display: flex; gap: var(--space-8); flex-wrap: wrap; align-items: flex-end; }
+.msg-attach-img { display: block; max-width: 100%; max-height: 240px; border-radius: var(--radius-panel); }
+.attach-file { max-width: 100%; }
+.attach-file .attach-name { color: inherit; }
 
 /* assets, logs, help */
 .lib-list .tail { display: grid; gap: var(--space-8); justify-items: end; flex: none; }

@@ -329,7 +329,8 @@ fn extra_args_from(preset: &Value) -> Result<Vec<String>, String> {
 }
 
 /// The vision setting a model has saved, as the launch options want it (`None` = use a projector from the folder if there is one).
-fn mmproj_choice(lib: &EngLibrary, id: &str) -> Option<MmprojChoice> {
+/// Also read by the chat's capability answer (issue #239), so a picture is refused when the launch really has no projector.
+pub(crate) fn mmproj_choice(lib: &EngLibrary, id: &str) -> Option<MmprojChoice> {
     match ModelStore::new(lib).get(id).ok()?.mmproj {
         MmprojSetting::Auto => None,
         MmprojSetting::Off => Some(MmprojChoice::Off),

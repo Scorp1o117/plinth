@@ -19,7 +19,8 @@
         "minHeight": 400,
         "center": true,
         "visible": false,
-        "decorations": true
+        "decorations": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {
