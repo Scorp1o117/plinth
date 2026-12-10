@@ -7,7 +7,7 @@ use super::{
 };
 use plinth_core::msg::{Code, Coded};
 use plinth_runtime::{
-    library::{folder_files, native_hub_commit, native_hub_manifest, FolderFile},
+    library::{folder_files, native_hub_commit, native_hub_manifest, FolderCap, FolderFile, FolderIndex},
     progress::FnSink,
     ImportPlacement, Library, TaskProgress, TaskState,
 };
@@ -91,9 +91,22 @@ pub fn matching_import(root: &Path, hub_files: &[(String, u64, Option<String>)])
 
 /// `<root>\models\<owner>\<repo>\<revision>\...` (downloads) and `models\local\<folder>\imported\...` (imports).
 pub fn list(root: &Path) -> Vec<Value> {
+    list_with_warnings(root).0
+}
+
+/// [`list`] with the folders whose listing was cut at the per-folder cap
+/// ([`plinth_runtime::library::FOLDER_MAX_FILES`]): a folder that holds a whole source tree beside the model is listed up to
+/// the cap and the model files first. The folders are returned so the caller can name them; the rows are what [`list`] returns.
+///
+/// The listing of each revision folder is kept between starts ([`FolderIndex`], `<library>/derived/.library-index.json`),
+/// so a second start reads the index instead of walking the tree (issue #137). An import and a removal forget their folder, so
+/// what they changed is listed at once.
+pub fn list_with_warnings(root: &Path) -> (Vec<Value>, Vec<FolderCap>) {
+    let mut index = FolderIndex::open(root);
+    let mut caps: Vec<FolderCap> = vec![];
     let models = root.join("models");
     let mut out = vec![];
-    let Ok(owners) = std::fs::read_dir(&models) else { return out };
+    let Ok(owners) = std::fs::read_dir(&models) else { return (out, caps) };
     for o in owners.flatten().filter(|e| e.path().is_dir()) {
         let owner = o.file_name().to_string_lossy().into_owned();
         let Ok(repos) = std::fs::read_dir(o.path()) else { continue };
@@ -119,7 +132,8 @@ pub fn list(root: &Path) -> Vec<Value> {
                     continue;
                 }
                 // A file imported from another volume is not linked into the folder: the sidecar names where it stays.
-                let files = folder_files(&rev.path());
+                let (files, capped) = index.listing(&rev.path());
+                caps.extend(capped);
                 let all: Vec<&FolderFile> = files.iter().filter(|f| is_weights(&f.path)).collect();
                 // A native package's companions (its Vision picture file, an MTP draft layer) are not models of their own
                 // (issues #75 and #94): the row lists the pack. A folder that holds only companions keeps them listed, so
@@ -150,7 +164,9 @@ pub fn list(root: &Path) -> Vec<Value> {
         }
     }
     out.sort_by_key(|v| std::cmp::Reverse(v["added_ms"].as_u64().unwrap_or(0)));
-    out
+    // A full run over every model folder: entries of folders that are no longer there (a removed model) are dropped.
+    let _ = index.save_full();
+    (out, caps)
 }
 
 /// The imported folder that holds a file with this name (an imported folder is always used before a Hub download).
@@ -959,5 +975,77 @@ mod tests {
         let found = find_model_path(&library, "local/Qwen3-0.6B-Q4_K_M", "Qwen3-0.6B-Q4_K_M.gguf").unwrap();
         assert!(found.starts_with(&library), "the link in the library is used: {}", found.display());
         assert_eq!(std::fs::read(&found).unwrap(), std::fs::read(src.join("Qwen3-0.6B-Q4_K_M.gguf")).unwrap());
+    }
+
+    /// Issue #137: one walk of a model folder is kept in `derived/.library-index.json`, and the next listing reads it instead
+    /// of walking again. The entry written here names a file that is not on disk, so a row that shows it can only have come
+    /// from the index.
+    #[test]
+    fn a_second_listing_of_an_unchanged_folder_comes_from_the_index() {
+        use plinth_runtime::library::folder_index::{INDEX_FILE, WALK_VERSION};
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("One-Q4_K_M").join("imported");
+        write(&rev.join("One-Q4_K_M.gguf"), &[7u8; 4096]);
+
+        let first = list(&library);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0]["files"][0]["name"], "One-Q4_K_M.gguf");
+        assert_eq!(first[0]["files"][0]["size_bytes"], 4096);
+        let index = library.join("derived").join(INDEX_FILE);
+        assert!(index.is_file(), "the walk was kept in {}", index.display());
+        assert!(!index.starts_with(library.join("models")), "the index is never written into the model folders");
+
+        // The folder has not changed since it was listed: its own stamp, and a file the folder does not hold.
+        let stamp = std::fs::metadata(&rev).unwrap();
+        let mtime_ns = stamp.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+        let mut revisions = serde_json::Map::new();
+        revisions.insert(
+            rev.to_string_lossy().into_owned(),
+            json!({ "mtime_ns": mtime_ns, "size": stamp.len(), "files": [ { "path": "cached-Q4_K_M.gguf", "size": 4242 } ] }),
+        );
+        std::fs::write(&index, json!({ "version": WALK_VERSION, "revisions": revisions }).to_string().as_bytes()).unwrap();
+
+        let second = list(&library);
+        assert_eq!(second[0]["files"][0]["name"], "cached-Q4_K_M.gguf", "the kept listing, not the folder: {second:?}");
+        assert_eq!(second[0]["files"][0]["size_bytes"], 4242);
+        std::fs::write(&index, json!({ "version": 0, "revisions": {} }).to_string().as_bytes()).unwrap();
+        assert_eq!(list(&library)[0]["files"][0]["name"], "One-Q4_K_M.gguf", "an index of another version is ignored and walked again");
+    }
+
+    /// A newly imported model is listed at once (the import forgets the folder's kept listing), not on the next start.
+    #[test]
+    fn a_new_import_is_listed_at_once() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let src = d.path().join("here").join("One-Q4_K_M");
+        write(&src.join("One-Q4_K_M.gguf"), &[7u8; 4096]);
+        assert!(list(&library).is_empty(), "the library is empty before the import");
+        Library::open(&library).unwrap().import_folder(&src, &plinth_runtime::progress::NullSink).unwrap();
+        let listed = list(&library);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0]["repo"], "local/One-Q4_K_M");
+        assert_eq!(listed[0]["files"][0]["name"], "One-Q4_K_M.gguf");
+    }
+
+    /// A whole source tree that an import dragged in beside the model is cut at the per-folder cap, the folder is named, and
+    /// the model's own weights are still listed (issue #137).
+    #[test]
+    fn a_folder_over_the_cap_still_lists_the_model() {
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let rev = library.join("models").join("local").join("One-Q4_K_M").join("imported");
+        write(&rev.join("One-Q4_K_M.gguf"), &[7u8; 4096]);
+        for i in 0..plinth_runtime::library::FOLDER_MAX_FILES + 2 {
+            write(&rev.join("src").join(format!("module{i:05}.rs")), b"fn main() {}\n");
+        }
+        let (rows, caps) = list_with_warnings(&library);
+        assert_eq!(rows.len(), 1, "the model is listed: {rows:?}");
+        let names: Vec<&str> = rows[0]["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
+        assert_eq!(names, ["One-Q4_K_M.gguf"], "its weights, not the source tree");
+        assert_eq!(caps.len(), 1, "one folder was cut: {caps:?}");
+        assert_eq!(caps[0].dir, rev.join("src"));
+        assert_eq!(caps[0].listed, plinth_runtime::library::FOLDER_MAX_FILES);
     }
 }

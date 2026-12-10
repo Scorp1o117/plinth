@@ -97,9 +97,26 @@ pub async fn catalog_refresh(app: A<'_>) -> R<Value> {
 }
 
 #[tauri::command]
-pub async fn library_list(app: A<'_>) -> R<Vec<Value>> {
+pub async fn library_list(app: A<'_>, handle: AppHandle) -> R<Vec<Value>> {
     let root = app.library_root().await;
-    tokio::task::spawn_blocking(move || library::list(&root)).await.map_err(|e| e.to_string())
+    // The scan runs on its own thread: it can take seconds on a large library, and the window is already drawn.
+    let (rows, capped) = tokio::task::spawn_blocking(move || library::list_with_warnings(&root)).await.map_err(|e| e.to_string())?;
+    // A folder whose listing was cut (a source tree imported beside a model) is named once per walk, so the row that lists only
+    // part of it has a visible reason (issue #137). Nothing else of the library listing changes shape.
+    for c in capped {
+        app.log(
+            &handle,
+            "warn",
+            "library",
+            format!(
+                "{} holds {} files directly: only {} are listed (the model files first). A folder this large beside a model is not part of it",
+                c.dir.display(),
+                c.files,
+                c.listed
+            ),
+        );
+    }
+    Ok(rows)
 }
 
 #[derive(Deserialize)]

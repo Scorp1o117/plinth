@@ -4,7 +4,7 @@
 //! <library>/store/            plinth-core CAS
 //! <library>/models/<owner>/<repo>/<revision>/plinth.manifest.json  + materialised file links
 //! <library>/engines/<engine>/<version>/
-//! <library>/derived/<fingerprint>/
+//! <library>/derived/<fingerprint>/       and .model-digests.json, .library-index.json (Plinth's own records)
 //! <library>/runs/<yyyymmdd-hhmmss>-<engine>/
 //! <library>/downloads/        .part + .part.json, and quarantine/
 //! ```
@@ -111,6 +111,9 @@ fn check_segment(what: &str, s: &str) -> Result<()> {
     }
     Ok(())
 }
+
+pub mod folder_index;
+pub use folder_index::{forget_folder, FolderIndex, INDEX_FILE};
 
 mod remove;
 pub use remove::{RemovalFile, RemovalOutcome, RemovalPlan};
@@ -309,32 +312,107 @@ pub fn import_sidecar(model_dir: &Path) -> Option<ImportSidecar> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// The most files one folder may list directly (issue #137). A model folder holds a handful of files; a folder that holds
+/// thousands of them beside the model is something else that was imported together with it (a source tree), and walking
+/// all of it on every start is what kept the app waiting. A folder over the cap keeps its model files ([`is_model_file`])
+/// and lists the rest up to the cap, so a real model folder is never cut down to a broken one.
+pub const FOLDER_MAX_FILES: usize = 1024;
+
+/// A folder whose listing was cut at [`FOLDER_MAX_FILES`]: where it is, how many files it holds directly, and how many of
+/// them are listed. The desktop names it in its log, so a person can see which folder is not a model folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderCap {
+    pub dir: PathBuf,
+    pub files: usize,
+    pub listed: usize,
+}
+
+/// Files a capped folder keeps first: the model itself (weights, a native pack's companion) and the small text files engines
+/// read beside it. Everything else fills the cap afterwards, so an imported source tree can never push the weights out.
+fn is_model_file(name: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let lower = base.to_ascii_lowercase();
+    is_weight_file(base)
+        || plinth_core::native::is_sidecar(base)
+        || guess_role(base) == Role::Tokenizer
+        || matches!(
+            lower.as_str(),
+            "config.json" | "generation_config.json" | "tokenizer_config.json" | "special_tokens_map.json" | "params.json"
+        )
+}
+
 /// The files of a model folder, however the import stored them: the links in the folder itself (hardlinked into the
 /// store, or downloaded), and the files the import recorded as referenced in place. Those stayed on the volume the
 /// user keeps them on, so only [`IMPORT_SIDECAR`] names them: the folder holds the manifest and the sidecar, no link.
 ///
 /// A referenced file that is gone from its source folder is left out, so a caller is only ever given files it can
 /// read now. `path` is relative to `model_dir`, forward slashes; the result is sorted by it.
+///
+/// Dot directories are not looked into (`.git`, `.cache` and the like are not a model folder's content), and a folder
+/// that lists more than [`FOLDER_MAX_FILES`] files directly is cut there (see [`folder_files_reported`]).
 pub fn folder_files(model_dir: &Path) -> Vec<FolderFile> {
-    fn walk(base: &Path, dir: &Path, out: &mut Vec<FolderFile>, depth: u32) {
+    folder_files_reported(model_dir).0
+}
+
+/// [`folder_files`] with the folders whose listing was cut at [`FOLDER_MAX_FILES`], so a caller can name them.
+pub fn folder_files_reported(model_dir: &Path) -> (Vec<FolderFile>, Vec<FolderCap>) {
+    let (mut out, caps) = walk_folder_files(model_dir);
+    referenced_files(model_dir, &mut out);
+    (out, caps)
+}
+
+/// The files directly in (and below) a model folder, dot directories skipped and each folder capped at [`FOLDER_MAX_FILES`].
+/// It does not read the import sidecar, so a caller that keeps this listing (see [`folder_index`]) can read the referenced
+/// files again on every use: those stayed on another volume and their source may be gone.
+pub(crate) fn walk_folder_files(model_dir: &Path) -> (Vec<FolderFile>, Vec<FolderCap>) {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<FolderFile>, caps: &mut Vec<FolderCap>, depth: u32) {
         let Ok(rd) = fs::read_dir(dir) else { return };
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut files: Vec<std::fs::DirEntry> = Vec::new();
         for e in rd.flatten() {
-            let p = e.path();
             let Ok(ft) = e.file_type() else { continue };
+            let is_dot = e.file_name().as_encoded_bytes().starts_with(b"."); // a dot is one ASCII byte in every encoding
             if ft.is_dir() {
-                if depth < 6 {
-                    walk(base, &p, out, depth + 1);
+                // A dot directory is a version-control store, a cache or a tool's own folder, not a file of the model.
+                if !is_dot && depth < 6 {
+                    dirs.push(e.path());
                 }
             } else if ft.is_file() {
-                let Ok(rel) = p.strip_prefix(base) else { continue };
-                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                out.push(FolderFile { path: rel_to_string(rel), absolute: p, size });
+                files.push(e);
             }
+        }
+        // One accidental source tree cannot dominate the walk: a folder this large is cut, and its model files are listed first.
+        let total = files.len();
+        if total > FOLDER_MAX_FILES {
+            // One key of each entry: a model file first (`false`), then by name, so the kept set is the same on every walk.
+            files.sort_by_cached_key(|e| {
+                let name = e.file_name();
+                (!is_model_file(&name.to_string_lossy()), name)
+            });
+            files.truncate(FOLDER_MAX_FILES);
+            caps.push(FolderCap { dir: dir.to_path_buf(), files: total, listed: FOLDER_MAX_FILES });
+        }
+        for e in files {
+            let p = e.path();
+            let Ok(rel) = p.strip_prefix(base) else { continue };
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push(FolderFile { path: rel_to_string(rel), absolute: p, size });
+        }
+        for d in dirs {
+            walk(base, &d, out, caps, depth + 1);
         }
     }
 
     let mut out = Vec::new();
-    walk(model_dir, model_dir, &mut out, 0);
+    let mut caps = Vec::new();
+    walk(model_dir, model_dir, &mut out, &mut caps, 0);
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    (out, caps)
+}
+
+/// The files an import recorded as referenced in place, added to `out` (and sorted again). `out` may come from a kept
+/// listing: the sidecar is read every time, so a source file that is gone is not listed (`folder_files`).
+pub(crate) fn referenced_files(model_dir: &Path, out: &mut Vec<FolderFile>) {
     if let Some(side) = import_sidecar(model_dir) {
         for r in side.referenced {
             if out.iter().any(|f| f.path == r.path) {
@@ -348,7 +426,6 @@ pub fn folder_files(model_dir: &Path) -> Vec<FolderFile> {
         }
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    out
 }
 
 
@@ -625,5 +702,85 @@ mod tests {
         let empty = d.path().join("empty");
         fs::create_dir_all(&empty).unwrap();
         assert!(lib.import_folder(&empty, &crate::progress::NullSink).is_err());
+    }
+
+    /// A dot directory is a version-control store, a cache or a tool's own folder, not a file of the model (issue #137): it
+    /// is not read, and a real folder beside it is listed as it always was.
+    #[test]
+    fn folder_files_does_not_look_into_dot_directories() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("One-Q4_K_M");
+        write(&dir.join("One-Q4_K_M.gguf"), b"weights");
+        write(&dir.join("tokenizer.json"), b"{}");
+        write(&dir.join("sub/config.json"), b"{}");
+        write(&dir.join(".git/objects/ab/cdef"), b"a whole repository");
+        write(&dir.join(".cache/huggingface/blob"), b"a cache");
+        write(&dir.join("sub/.cache/left-over.bin"), b"a cache too");
+        let paths: Vec<String> = folder_files(&dir).into_iter().map(|f| f.path).collect();
+        assert_eq!(paths, ["One-Q4_K_M.gguf", "sub/config.json", "tokenizer.json"], "{paths:?}");
+        assert!(!paths.iter().any(|p| p.contains(".git") || p.contains(".cache")), "{paths:?}");
+    }
+
+    /// One folder over [`FOLDER_MAX_FILES`] is cut there and named; its model files are listed first, so a source tree that an
+    /// import dragged in beside the weights can never push the weights out (issue #137).
+    #[test]
+    fn a_folder_over_the_cap_keeps_its_model_files_and_is_named() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("One-Q4_K_M");
+        // An accidentally imported source tree, right beside the model and in its own subfolder.
+        for i in 0..FOLDER_MAX_FILES + 6 {
+            write(&dir.join(format!("src/module{i:05}.rs")), b"fn main() {}\n");
+        }
+        // A name that sorts after every source file: only the model-file rule can keep it under a cut listing.
+        write(&dir.join("zzz-UD-Q4_K_XL.gguf"), &[1u8; 64]);
+        write(&dir.join("One-Q4_K_M.gguf"), &[2u8; 128]);
+        write(&dir.join("tokenizer.json"), b"{}");
+
+        let (files, caps) = folder_files_reported(&dir);
+        assert_eq!(caps.len(), 1, "one folder was cut, not the model folder itself: {caps:?}");
+        assert_eq!(caps[0].dir, dir.join("src"), "the warning names the source tree's folder");
+        // The weights and the tokenizer are at the model folder's own level; the cap cut the source folder only.
+        assert!(files.iter().any(|f| f.path == "One-Q4_K_M.gguf") && files.iter().any(|f| f.path == "zzz-UD-Q4_K_XL.gguf"));
+        assert!(files.iter().any(|f| f.path == "tokenizer.json"));
+        assert_eq!(caps[0].files, FOLDER_MAX_FILES + 6, "the folder holds {} files directly", caps[0].files);
+        let in_tree = files.iter().filter(|f| f.path.starts_with("src/")).count();
+        assert_eq!(in_tree, FOLDER_MAX_FILES, "the cap keeps {} of them", caps[0].files);
+        assert_eq!(folder_files(&dir).len(), files.len(), "plain folder_files applies the same rules");
+    }
+
+    /// The same cap at the model folder's own level still lists the weights first: a folder full of files that are not a model
+    /// is cut, and the model in it stays whole.
+    #[test]
+    fn the_model_folder_itself_keeps_its_weights_under_a_cut() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("One-Q4_K_M");
+        for i in 0..FOLDER_MAX_FILES + 3 {
+            write(&dir.join(format!("a{i:05}.txt")), b"not a model file");
+        }
+        write(&dir.join("zzz-UD-Q4_K_XL.gguf"), &[1u8; 64]);
+        let (files, caps) = folder_files_reported(&dir);
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].dir, dir, "the warning names the folder it cut");
+        assert_eq!(caps[0].files, FOLDER_MAX_FILES + 4);
+        assert_eq!(caps[0].listed, FOLDER_MAX_FILES);
+        assert_eq!(files.len(), FOLDER_MAX_FILES);
+        assert!(files.iter().any(|f| f.path == "zzz-UD-Q4_K_XL.gguf"), "the weight is listed, not one of the files cut: {:?}", files.last());
+    }
+
+    /// A real model folder — shards, a projector, the tokenizer and the manifest — is listed whole and reports no cut.
+    #[test]
+    fn a_real_model_folder_is_listed_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("One-Q4_K_M");
+        for i in 1..=10 {
+            write(&dir.join(format!("One-Q4_K_M-{i:05}-of-00010.gguf")), &[i as u8; 8]);
+        }
+        write(&dir.join("mmproj-F16.gguf"), &[3u8; 8]);
+        write(&dir.join("tokenizer.json"), b"{}");
+        write(&dir.join("config.json"), b"{}");
+        write(&dir.join("MTP/draft.strata"), b"draft");
+        let (files, caps) = folder_files_reported(&dir);
+        assert!(caps.is_empty(), "a model folder is not cut: {caps:?}");
+        assert_eq!(files.len(), 14, "{files:?}");
     }
 }

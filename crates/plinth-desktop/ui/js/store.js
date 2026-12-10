@@ -3,7 +3,7 @@ import { api, listen } from './api.js';
 
 export const S = {
   hw: null, settings: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
-  library: [], engines: [], logs: [], cards: new Map(),
+  library: [], libraryIndexing: true, libraryError: null, engines: [], logs: [], cards: new Map(),
   engineScan: { folders: [], env: [] }, // the engine folders the person added, and the builds found in them
   current: null,          // { repo, file, engine, revision? }
   run: null,              // active prepare: { task_id, plan, steps, error, mode, finished }
@@ -63,11 +63,31 @@ const subs = new Set();
 export const subscribe = (fn) => { subs.add(fn); return () => subs.delete(fn); };
 export const notify = (what) => subs.forEach((f) => f(what));
 
+// The library is read on its own (issue #137): it can take seconds on a large one (a recursive walk of every model folder),
+// and the first screen must not wait for it. `S.libraryIndexing` is the state the screens draw while it runs — never an empty
+// library, which reads as "no models". The last request wins when two overlap.
+let libRead = 0;
+async function readLibrary() {
+  const seq = ++libRead;
+  S.libraryIndexing = true;
+  let rows = null, error = null;
+  try { rows = await api.library(); } catch (e) { error = e; }
+  if (seq !== libRead) return false;
+  if (rows) { S.library = rows; S.libraryError = null; } else { S.libraryError = error; console.warn('library:', error?.message || error); }
+  S.libraryIndexing = false;
+  return true;
+}
+
+/** Start reading the library without waiting for it; `notify('library')` when it lands. */
+export async function loadLibrary() {
+  if (await readLibrary()) notify('library');
+}
+
 export async function refresh(parts = ['instance', 'gateway', 'library', 'engines', 'engine_scan', 'settings']) {
   const jobs = {
     instance: async () => { const r = await api.status(); S.instance = r.instance; S.launchSpec = r.launch_spec; },
     gateway: async () => { S.gateway = await api.gateway(); },
-    library: async () => { S.library = await api.library(); },
+    library: () => readLibrary(),
     engines: async () => { S.engines = await api.engines(); },
     engine_scan: async () => { S.engineScan = await api.engineScanList(); },
     settings: async () => { S.settings = await api.settings(); S.current = S.settings.current_model || S.current; },
@@ -271,7 +291,11 @@ export async function wire() {
 }
 
 export async function init() {
-  await refresh(['hw', 'instance', 'gateway', 'library', 'engines', 'engine_scan', 'settings']);
+  // The library is started, not awaited (issue #137): a large one takes seconds to walk, and the shell, the status pill and
+  // the first screen must be up before that. `loadLibrary` notifies 'library' when it lands, and the screens draw their
+  // indexing state until then.
+  await refresh(['hw', 'instance', 'gateway', 'engines', 'engine_scan', 'settings']);
+  loadLibrary();
   S.logs = await api.logs(300);
   api.updateStatus().then((s) => { S.update = s; notify('update'); }).catch(() => {});
   // Linux packages only; the demo backend has no such command, so the card stays the Windows-style one there.

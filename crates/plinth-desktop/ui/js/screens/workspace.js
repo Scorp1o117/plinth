@@ -343,7 +343,9 @@ export function render() {
     <section class="card" aria-labelledby="h-dedup">
       <header><h2 class="t-card" id="h-dedup">${t('studio.saved_by_deduplication')}</h2><span class="badge sage">${t('common.reuse')}</span></header>
       <div class="stack-sm"><p class="t-num">${fmtGb(saved)}</p><p class="t-meta">${t('studio.identical_files_are_stored_once')}${hint('hash', t('common.what_is_a_fingerprint'))}</p></div>
-      <div class="stack-sm pin-end"><div class="bar" data-p="${S.library.length ? 1 : 0}"><i></i></div><div class="split t-meta"><span>${t('studio.other_in_the_library', { library: S.library.length })}</span><span>${t('studio.total')} ${fmtGb(S.library.reduce((a, l) => a + l.size_gb, 0))}</span></div></div>
+      <div class="stack-sm pin-end"><div class="bar" data-p="${S.library.length ? 1 : 0}"><i></i></div><div class="split t-meta">${S.libraryIndexing
+        ? `<span>${t('assets.indexing_the_library')}</span>`
+        : `<span>${t('studio.other_in_the_library', { library: S.library.length })}</span><span>${t('studio.total')} ${fmtGb(S.library.reduce((a, l) => a + l.size_gb, 0))}</span>`}</div></div>
     </section>
   </div>
   ${benchRow()}

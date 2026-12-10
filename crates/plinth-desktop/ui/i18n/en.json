@@ -78,6 +78,7 @@
   "assets.fingerprint_pending": "Fingerprint pending",
   "assets.fingerprint_verified": "Fingerprint verified",
   "assets.import_in_place": "Import (in place)",
+  "assets.indexing_the_library": "Indexing the model library…",
   "assets.library_location_you_can_change": "Library location: <code class=\"mono\">{root}</code>. You can change it on the Prepare page, or in Settings, under Storage.",
   "assets.model_library": "Model library",
   "assets.models_youve_downloaded_or_imported": "Models you've downloaded or imported are here. Identical files are stored once, and the rest point to them with hard links.",

@@ -266,7 +266,9 @@ function wireMtp() {
 }
 export function render() { started = true; wireMtp(); ensureModels(); if (!M.list.length && !M.loading) load(); else draw(); }
 export function update(what) {
-  if (what === 'hub') {
+  // The library is read in the background (issue #137): when it lands, the pack line, the vision state and the per-file
+  // settings of the cards drawn before it are correct, so redraw the list and the open dialog.
+  if (what === 'hub' || what === 'library') {
     if (started) draw();
     const dlg = $('#dlg-model');
     if (dlg.open) { const open = $('#dlg-model details.how')?.open; drawDetail(); if (open) $('#dlg-model details.how').open = true; }
