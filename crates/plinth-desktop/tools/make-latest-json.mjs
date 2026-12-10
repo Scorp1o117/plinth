@@ -1,5 +1,11 @@
 // Writes the updater manifest latest.json for a built setup and checks it against the public key in tauri.conf.json.
 // Usage: node tools/make-latest-json.mjs <setup.exe> [<out latest.json>] [--notes "text"] [--version <semver>] [--conf <tauri.conf.json>]
+//        [--linux-appimage <Plinth_<ver>_amd64.AppImage>] [--linux-deb <Plinth_<ver>_amd64.deb>]
+//
+// The Linux packages are not signed, so their entries carry no signature: each names the version, the GitHub release asset,
+// the sha256 and the byte size, and the app checks those two numbers itself (plinth_core::appupdate). The Windows entry is
+// unchanged and stays the only signed one. Without the two Linux flags the manifest is exactly the Windows-only one it was,
+// so an older release process keeps working.
 // The signature is the content of <setup.exe>.sig (made by `tauri build`). The download URL is the release asset of tag v<version>
 // in PLINTH_REPO (release-config.env), and the manifest is served from
 // https://github.com/<repo>/releases/latest/download/latest.json (upload latest.json as an asset of the release).
@@ -14,14 +20,15 @@
 // (see scrub.mjs; set PLINTH_RAW_LOGS=1 to switch it off)
 import './clean-logs.mjs';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { versionFromInstallerName, versionProblem } from './version-lib.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const usage = 'usage: node tools/make-latest-json.mjs <setup.exe> [out.json] [--notes "text"] [--version <semver>] [--conf <tauri.conf.json>]';
+const usage = 'usage: node tools/make-latest-json.mjs <setup.exe> [out.json] [--notes "text"] [--version <semver>] [--conf <tauri.conf.json>] [--linux-appimage <file.AppImage>] [--linux-deb <file.deb>]';
 const args = process.argv.slice(2);
 const flag = (name) => {
   const i = args.indexOf(name);
@@ -33,6 +40,8 @@ const flag = (name) => {
 const notesArg = flag('--notes');
 const versionArg = flag('--version');
 const confArg = flag('--conf');
+const linuxAppimageArg = flag('--linux-appimage');
+const linuxDebArg = flag('--linux-deb');
 const [setup, outArg] = args;
 if (!setup || args.length > 2 || args.some((a) => a.startsWith('--'))) { console.error(usage); process.exit(2); }
 const out = outArg || path.join(path.dirname(setup), 'latest.json');
@@ -54,6 +63,30 @@ if (bad) { console.error(`version taken from the installer name: ${bad}`); proce
 const notes = notesArg ?? (version === '0.1.0' ? 'Plinth 0.1.0: first release.' : `Plinth ${version}`);
 let sig;
 try { sig = readFileSync(`${setup}.sig`, 'utf8').trim(); } catch (e) { console.error(`cannot read the signature file ${setup}.sig: ${e.message}`); process.exit(1); }
+// The version a Linux bundle file name carries: <productName>_<version>_amd64.AppImage / .deb (Tauri's bundler names them).
+const linuxFile = (file, ext) => {
+  const product = (conf.productName || 'Plinth').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const base = path.basename(file);
+  const m = new RegExp(`^${product}_(.+)_amd64\\.${ext}$`).exec(base);
+  return { base, version: m ? m[1] : null };
+};
+const linuxEntry = (file, ext) => {
+  const { base, version: fileVersion } = linuxFile(file, ext);
+  return {
+    base,
+    fileVersion,
+    url: `https://github.com/${repo}/releases/download/v${version}/${base}`,
+    sha256: createHash('sha256').update(readFileSync(file)).digest('hex'),
+    size: statSync(file).size,
+  };
+};
+const linux = {};
+for (const [key, file, ext] of [['appimage', linuxAppimageArg, 'AppImage'], ['deb', linuxDebArg, 'deb']]) {
+  if (file === undefined) continue;
+  if (!existsSync(file)) { console.error(`--linux-${key}: ${file} does not exist`); process.exit(2); }
+  linux[key] = linuxEntry(file, ext);
+}
+
 const manifest = {
   version,
   notes,
@@ -62,6 +95,12 @@ const manifest = {
     'windows-x86_64': { signature: sig, url: `https://github.com/${repo}/releases/download/v${version}/${name}` },
   },
 };
+if (Object.keys(linux).length) {
+  // linux-x86_64 holds one entry per package: the AppImage replaces itself, the .deb is only downloaded for `apt`.
+  manifest.platforms['linux-x86_64'] = Object.fromEntries(
+    Object.entries(linux).map(([k, e]) => [k, { version, url: e.url, sha256: e.sha256, size: e.size }]),
+  );
+}
 
 // ---- check before anything is written
 const results = [];
@@ -77,6 +116,15 @@ check('pub_date is an RFC 3339 time', /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(m
 check('windows-x86_64 entry has a signature and an https url', !!p && /^https:\/\//.test(p.url) && p.signature.length > 100);
 check('url is the release asset of tag v' + m.version, p.url === `https://github.com/${repo}/releases/download/v${m.version}/${name}`, p.url);
 check('manifest signature is the .sig file, byte for byte', p.signature === sig);
+for (const [key, e] of Object.entries(linux)) {
+  const entry = m.platforms['linux-x86_64']?.[key];
+  check(`linux-x86_64 ${key}: the file name carries a version`, !!e.fileVersion, e.base);
+  check(`linux-x86_64 ${key}: the file name version is the manifest version`, e.fileVersion === m.version, `${e.fileVersion} / ${m.version}`);
+  check(`linux-x86_64 ${key}: url is the release asset of tag v${m.version}`, entry?.url === e.url && /^https:\/\/github\.com\/.+\/releases\/download\/v/.test(entry.url), entry?.url);
+  check(`linux-x86_64 ${key}: sha256 is 64 lowercase hex`, /^[0-9a-f]{64}$/.test(entry?.sha256 || ''), entry?.sha256);
+  check(`linux-x86_64 ${key}: size is the file size`, entry?.size === e.size && e.size > 0, `${entry?.size} bytes`);
+}
+check('the windows entry still names the setup, whatever the linux flags say', m.platforms['windows-x86_64'].url === `https://github.com/${repo}/releases/download/v${m.version}/${name}`);
 const tmp = mkdtempSync(path.join(tmpdir(), 'latest-'));
 try {
   const sigCopy = path.join(tmp, `${name}.sig`);

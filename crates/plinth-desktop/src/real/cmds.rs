@@ -2,7 +2,7 @@
 //! (see ADR 0002 and the README). Errors are plain Chinese sentences; structured errors travel in task events.
 
 use super::{
-    appdata, cache, chat, diag, engine, feedback, hfupd, hubmap, hw, updater,
+    appdata, cache, chat, diag, engine, feedback, hfupd, hubmap, hw, linuxupd, updater,
     library::{self, local_card, local_probe},
     prepare::{self, PlanReq},
     remote,
@@ -576,6 +576,38 @@ pub struct UpdateDownloadReq {
 #[tauri::command]
 pub async fn update_download(handle: AppHandle, app: A<'_>, req: UpdateDownloadReq) -> R<Value> {
     updater::download(app.inner(), &handle, req.install).await
+}
+
+// ---- Linux package updates (0.1.7): the AppImage replaces itself; a .deb is only downloaded ---------------------------
+// The page draws these from ui/js/linuxupdate.js. Every decision (may this release be used, is it newer, did the sha256
+// match) is made in plinth_core::appupdate, not here.
+
+#[tauri::command]
+pub fn linux_update_status(handle: AppHandle, app: A<'_>) -> Value {
+    linuxupd::status(app.inner(), &handle)
+}
+
+/// A check asked for by a person: a failure comes back as an error, otherwise the fresh status is returned.
+#[tauri::command]
+pub async fn linux_update_check(handle: AppHandle, app: A<'_>) -> R<Value> {
+    linuxupd::check(app.inner(), &handle, true).await
+}
+
+#[tauri::command]
+pub async fn linux_update_download(handle: AppHandle, app: A<'_>) -> R<Value> {
+    linuxupd::download(app.inner(), &handle).await
+}
+
+/// Start the AppImage that replaced this one and quit. Only after a replacement went through.
+#[tauri::command]
+pub fn linux_update_relaunch(handle: AppHandle, app: A<'_>) -> R<()> {
+    linuxupd::relaunch(app.inner(), &handle)
+}
+
+/// Open the folder the downloaded `.deb` (or the AppImage) is in.
+#[tauri::command]
+pub fn linux_update_open_folder(handle: AppHandle) -> R<()> {
+    linuxupd::open_folder(&handle)
 }
 
 #[derive(Deserialize, Default)]

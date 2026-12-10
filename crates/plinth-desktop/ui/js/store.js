@@ -11,6 +11,7 @@ export const S = {
   // `attachments` is what the composer has staged (see screens/chat.js), `caps` the running model's vision facts.
   chat: { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null },
   update: { state: 'idle' },   // the app's own update (settings screen, top bar chip)
+  linux: null,                 // the Linux package update: { kind: 'appimage'|'deb'|'unmanaged', state, ... }
   gh: null,                    // GitHub device sign-in: { state, user_code, verification_uri, ... }
   engineTask: null,            // an engine install started from the engine list: { engine, task_id, state, pct, message, error }
   foundUse: null,              // a found build's start-up test: { root, engine, state, stage, started, steps, result, error }
@@ -235,6 +236,8 @@ export async function wire() {
   });
   await listen('update://state', (p) => { S.update = { ...S.update, ...p }; if (p.state !== 'downloading') delete S.update.pct; api.updateStatus().then((s) => { S.update = s; notify('update'); }).catch(() => {}); notify('update'); });
   await listen('update://progress', (p) => { S.update = { ...S.update, state: 'downloading', pct: p.pct, bytes_done: p.bytes_done, bytes_total: p.bytes_total }; notify('update'); });
+  await listen('linux_update://state', (p) => { S.linux = { ...(S.linux || {}), ...p }; if (p.state !== 'downloading') delete S.linux.pct; api.linuxUpdateStatus().then((s) => { S.linux = s; notify('linux'); }).catch(() => {}); notify('linux'); });
+  await listen('linux_update://progress', (p) => { if (!S.linux) return; S.linux = { ...S.linux, state: 'downloading', pct: p.pct, bytes_done: p.bytes_done, bytes_total: p.bytes_total }; notify('linux'); });
   await listen('found://state', (p) => {
     const f = S.foundUse;
     if (!f || f.state !== 'running' || f.root !== p.root) return;
@@ -271,6 +274,8 @@ export async function init() {
   await refresh(['hw', 'instance', 'gateway', 'library', 'engines', 'engine_scan', 'settings']);
   S.logs = await api.logs(300);
   api.updateStatus().then((s) => { S.update = s; notify('update'); }).catch(() => {});
+  // Linux packages only; the demo backend has no such command, so the card stays the Windows-style one there.
+  api.linuxUpdateStatus().then((s) => { S.linux = s; notify('linux'); }).catch(() => {});
   api.engineUpdateStatus().then((s) => { S.engUpdRun = { busy: !!s.busy, progress: s.progress, last: s.last }; notify('engupd'); }).catch(() => {});
   api.legacyNotice().then((n) => { S.legacy = n; notify('legacy'); }).catch(() => {});
   if (S.current?.repo) card(S.current.repo).then(() => notify('refresh')).catch(() => {}); // the live probe can take seconds; do not hold the first screen

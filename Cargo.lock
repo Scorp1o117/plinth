@@ -3079,6 +3079,7 @@ dependencies = [
  "fs4",
  "hex",
  "same-file",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

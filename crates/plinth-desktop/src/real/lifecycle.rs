@@ -1,7 +1,7 @@
 //! Start-up and background chores: start with Windows, start hidden in the tray, load the last model, and the periodic
 //! checks (app update, newer versions of downloaded models).
 
-use super::{engine, hfupd, library, qeng, state::App, updater};
+use super::{engine, hfupd, library, linuxupd, qeng, state::App, updater};
 use plinth_engines::adapter::EngineAdapter;
 use plinth_core::msg::Code;
 use serde_json::{json, Value};
@@ -101,7 +101,12 @@ async fn auto_load(app: &Arc<App>, h: &AppHandle) {
 
 /// Everything that runs once the window is up. Returns early (the process exits) when an update starts installing.
 pub async fn after_start(app: Arc<App>, h: AppHandle) {
-    if updater::install_pending(&app, &h).await {
+    // Linux packages update through their own flow (an AppImage replaces itself, a deb is only downloaded); the Windows
+    // installer path and its pending-package record do not exist there.
+    let linux = linuxupd::managed();
+    if linux {
+        linuxupd::finish_start(&app, &h);
+    } else if updater::install_pending(&app, &h).await {
         return;
     }
     super::migrate::import_models(&app, &h).await;
@@ -112,7 +117,11 @@ pub async fn after_start(app: Arc<App>, h: AppHandle) {
         let last = |k: &str| app.ui.lock().unwrap().get(k).and_then(|v| v.as_u64()).unwrap_or(0);
         let now = super::state::now_ms();
         if now.saturating_sub(last("update_last_check_ms")) >= DAY_MS || std::env::var_os("PLINTH_CHECK_ALWAYS").is_some() {
-            let _ = updater::check(&app, &h, false).await;
+            if linux {
+                let _ = linuxupd::check(&app, &h, false).await;
+            } else {
+                let _ = updater::check(&app, &h, false).await;
+            }
         }
         if flag(&app, "hf_update_check", true) && now.saturating_sub(last("hf_checked_ms")) >= DAY_MS {
             let _ = hfupd::check(&app, Some(&h)).await;
