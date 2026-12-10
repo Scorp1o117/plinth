@@ -7,6 +7,7 @@ export const S = {
   engineScan: { folders: [], env: [] }, // the engine folders the person added, and the builds found in them
   current: null,          // { repo, file, engine, revision? }
   run: null,              // active prepare: { task_id, plan, steps, error, mode, finished }
+  partials: [],           // `.part.json` leftovers of runs that no longer exist (task_active, issue #130); files only
   planRead: null,         // a plan is reading a large model file: { file, part, parts, bytes_done, bytes_total, pct, message }
   // `attachments` is what the composer has staged (see screens/chat.js), `caps` the running model's vision facts.
   chat: { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null },
@@ -212,6 +213,74 @@ export function newRun(task_id, plan, mode) {
   notify('run');
 }
 
+/** An active run as the backend describes it (`task_active`, issue #130), in the shape of `newRun`'s. */
+function runFromTask(t) {
+  const steps = Object.fromEntries(STEP_ORDER.map((k) => [k, { state: 'todo' }]));
+  for (const [k, v] of Object.entries(t.steps || {})) steps[k] = { ...steps[k], ...v };
+  return {
+    task_id: t.task_id,
+    plan: t.plan || {},
+    mode: t.mode || 'download_only',
+    steps,
+    error: null,
+    finished: false,
+    cancelled: false,
+    started: t.started_ms || Date.now(),
+  };
+}
+
+/** Binds a task the backend still has. The page's own run wins when it is the same task: its state is the newer one. */
+function bindTask(t) {
+  if (!t?.task_id) return false;
+  const before = S.run;
+  if (before?.task_id === t.task_id) return false;
+  S.run = runFromTask(t);
+  const p = S.run.plan || {};
+  // A page that has no model chosen yet takes the run's (a reload keeps S.current in the settings; this is the fallback).
+  // A pinned plan carries the commit as its revision; an unpinned one has none, and a selection has no revision then.
+  if (!S.current && p.repo) S.current = { repo: p.repo, file: p.file, engine: p.engine || t.engine, ...(/^[0-9a-f]{40}$/i.test(p.revision || '') ? { revision: p.revision } : {}) };
+  notify('run');
+  return true;
+}
+
+/**
+ * Asks the backend whether a prepare / download task is still going and binds to it (issue #130). A WebView reload
+ * throws `S.run` away while the backend keeps downloading: without this the page would drop every `task://progress`
+ * event of a task it no longer knows. The answer also carries the `.part.json` leftovers of runs that are gone, which
+ * the prepare page shows read-only — they are files, not tasks, and nothing here claims otherwise.
+ */
+export async function resumeRun() {
+  let answer;
+  try { answer = await api.taskActive(); } catch { return S.run; } // an older backend: the page keeps what it has
+  S.partials = answer?.partials || [];
+  const tasks = answer?.tasks || [];
+  const mine = S.run && !S.run.finished && !S.run.error && !S.run.cancelled ? tasks.find((t) => t.task_id === S.run.task_id) : null;
+  if (mine) {
+    // The run the page already has: take the backend's snapshot of it, which is newer than what survived the reload.
+    S.run = { ...runFromTask(mine), error: S.run.error, finished: S.run.finished, cancelled: S.run.cancelled };
+    notify('run');
+  } else if (tasks.length) {
+    bindTask(tasks[0]);
+  } else {
+    notify('partials');
+  }
+  return S.run;
+}
+
+// One `task_active` request at a time: the first event of a task the page does not know is enough to bind to it.
+let adopting = null;
+/** Binds a prepare task whose progress arrived before the page knew it (issue #130). */
+function adoptTask(task_id) {
+  if (adopting) return;
+  adopting = api.taskActive()
+    .then((answer) => {
+      const t = (answer?.tasks || []).find((x) => x.task_id === task_id);
+      if (t) bindTask(t);
+    })
+    .catch(() => {}) // nothing to adopt: the task is gone, and its events are not the page's
+    .finally(() => { adopting = null; });
+}
+
 /** One chat event applied to the pending reply (see the listener in wire()): the error, the streamed thinking and
  * answer text, the speed figures and the end mark. `done` (or an error) releases `busy`. */
 export function applyChat(p) {
@@ -244,7 +313,12 @@ export async function wire() {
     // a plan that is reading a model file before it can be approved: shown on the prepare screen while the plan is made
     if (p.kind === 'plan') { S.planRead = p.state === 'running' ? p : null; notify('plan'); return; }
     const r = S.run;
-    if (!r || r.task_id !== p.task_id) return;
+    if (!r || r.task_id !== p.task_id) {
+      // A reloaded page (or one that never saw the start) must not throw a task's progress away (issue #130): ask the
+      // backend for the run once and bind to it, instead of returning silently.
+      if (p.kind === 'prepare') adoptTask(p.task_id);
+      return;
+    }
     const st = r.steps[p.step];
     Object.assign(st, p);
     if (p.state === 'error') r.error = { ...p.error, step: p.step };
@@ -304,6 +378,9 @@ export async function init() {
   api.legacyNotice().then((n) => { S.legacy = n; notify('legacy'); }).catch(() => {});
   if (S.current?.repo) card(S.current.repo).then(() => notify('refresh')).catch(() => {}); // the live probe can take seconds; do not hold the first screen
   await wire();
+  // A reload drops the page's run state while the backend task keeps downloading: bind to it again (issue #130).
+  // After wire(), so the events that follow the snapshot are applied to the run this call brings back.
+  await resumeRun();
   syncMonitor();
   refreshRemote().then(() => notify('remote'));
 }

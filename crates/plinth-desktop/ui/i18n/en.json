@@ -2291,5 +2291,9 @@
   "settings.minutes_ago": "{n} min ago",
   "settings.hours_ago": "{n} h ago",
   "settings.days_ago": "{n} d ago",
-  "settings.lan_on_without_key": "Open to the LAN without a key"
+  "settings.lan_on_without_key": "Open to the LAN without a key",
+  "app.downloading": "Downloading",
+  "app.downloading_pct": "Downloading {pct}%",
+  "prepare.leftover_downloads": "Unfinished downloads left on disk",
+  "prepare.leftover_downloads_hint": "Plinth cannot take these over after a restart. Starting the same download again continues from the bytes already here."
 }

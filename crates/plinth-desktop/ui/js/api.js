@@ -51,6 +51,8 @@ export const api = {
   downloadStart: (repo, file, engine, library_root, confirm = false) => call('download_start', { repo, file, engine, library_root, confirm }),
   downloadPause: (task_id, paused) => call('download_pause', { task_id, paused }),
   downloadCancel: (task_id) => call('download_cancel', { task_id }),
+  // The prepare / download runs still going (issue #130): a reloaded page binds to one again instead of losing it.
+  taskActive: () => call('task_active'),
   engines: () => call('engine_list'),
   engineScanList: () => call('engine_scan_list'),
   engineScanAdd: (path) => call('engine_scan_add', { path }),

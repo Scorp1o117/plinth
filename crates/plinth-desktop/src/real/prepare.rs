@@ -23,7 +23,7 @@ use std::{
     sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub fn ev(h: &AppHandle, task: &str, step: &str, state: &str, extra: Value) {
     let mut p = json!({ "task_id": task, "kind": "prepare", "step": step, "state": state, "ts_ms": now_ms() });
@@ -31,6 +31,11 @@ pub fn ev(h: &AppHandle, task: &str, step: &str, state: &str, extra: Value) {
         for (k, v) in e {
             o.insert(k.clone(), v.clone());
         }
+    }
+    // A page that reloaded has no run state of its own any more: the latest event of each step is kept next to the task
+    // (issue #130), so `task_active` can hand the run back. Tasks this build never tracked (engine, MTP) just miss.
+    if let Some(app) = h.try_state::<std::sync::Arc<App>>() {
+        app.note_run_step(task, &p);
     }
     let _ = h.emit("task://progress", p);
 }
@@ -384,6 +389,21 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
     // Registered through the move gate: a library move that is running refuses this task instead of writing into the
     // folder whose files are moving (issue #125).
     let (task, ctl) = app.register_task("task")?;
+    // The run the page can find again after a reload (issue #130): the plan it started from, the files it downloads and
+    // the latest progress of each step. Nothing about how the run works changes here.
+    app.track_run(super::state::RunRec {
+        task_id: task.clone(),
+        mode: mode.to_string(),
+        plan: plan.json.clone(),
+        repo: plan.repo.clone(),
+        revision: plan.revision.clone(),
+        engine: plan.engine.clone(),
+        library_root: plan.library_root.clone(),
+        files: plan.files.iter().map(|f| f.0.clone()).collect(),
+        started_ms: now_ms(),
+        steps: Mutex::new(HashMap::new()),
+        ctl: ctl.clone(),
+    });
     let (app2, t, mode) = (app.clone(), task.clone(), mode.to_string());
     tauri::async_runtime::spawn(async move {
         // `done` is set however the future ends (return, early error, panic), so the task never stays "busy".

@@ -79,6 +79,19 @@ export function runBlock(run, ctl = true) {
   return html;
 }
 
+/**
+ * Leftover `.part.json` downloads (issue #130): files a stopped download left in `<library>/downloads`, with no task
+ * behind them any more. Read-only on purpose: the downloader resumes from such a file when the same file is downloaded
+ * again, so the page says that instead of offering a resume the backend cannot do.
+ */
+function partialsBlock() {
+  const list = S.partials || [];
+  if (!list.length) return '';
+  return `<div class="notice">${ico('info')}<div class="grow"><p class="t-item">${t('prepare.leftover_downloads')}</p><p class="t-meta">${t('prepare.leftover_downloads_hint')}</p>
+    <ul class="items">${list.map((p) => `<li>${ico('download', true)}<span class="grow"><span class="t-item mono">${esc(p.file || '')}</span><span class="t-meta">${esc(p.repo || '')}</span></span><span class="badge mist">${fmtGb((p.done || 0) / 1e9)} / ${fmtGb((p.size || 0) / 1e9)}</span></li>`).join('')}</ul>
+  </div></div>`;
+}
+
 export function stepNotes(run) {
   return `<ol class="step-notes">${STEPS.map(([k, label, note], i) => `<li class="${pillState(run?.steps[k]?.state)}"><span class="t-item">${i + 1}. ${label}</span><span class="t-meta">${note}</span></li>`).join('')}</ol>`;
 }
@@ -289,7 +302,7 @@ export async function render() {
   const busy = run && !run.finished && !run.error && !run.cancelled;
   if (!c) {
     el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">${t('prepare.eyebrow')}</p><h1 class="t-display" id="h-prepare" tabindex="-1">${t('common.prepare')}</h1></div></div>
-      <section class="card"><p class="t-item">${t('common.no_model_chosen_yet')}</p><p class="t-meta">${t('prepare.pick_one_on_the_models')}</p><div><button class="btn btn-primary" data-action="goto" data-to="models">${ico('discover', true)}${t('common.choose_a_model')}</button></div></section>`;
+      <section class="card"><p class="t-item">${t('common.no_model_chosen_yet')}</p><p class="t-meta">${t('prepare.pick_one_on_the_models')}</p><div><button class="btn btn-primary" data-action="goto" data-to="models">${ico('discover', true)}${t('common.choose_a_model')}</button></div>${partialsBlock()}</section>`;
     return;
   }
   if (!busy) {
@@ -342,6 +355,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
     <section class="card" aria-labelledby="h-prev">
       <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t('prepare.ready_to_start') : t('prepare.not_enough_space')}</span>` : ''}</header>
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
+      ${partialsBlock()}
       ${nativePackBlock(plan)}
       ${strataPackageBlock(plan)}
       ${S.planRead ? planReadBlock(S.planRead) : ''}
@@ -394,8 +408,9 @@ export function update(what) {
     render();
   }
   // The library arrived after this page was drawn (issue #137): a selection whose row was not known yet is known now, and
-  // the plan key carries the library's size, so the page (and its plan) is made again.
-  else if (what === 'current' || what === 'refresh' || what === 'library') render();
+  // the plan key carries the library's size, so the page (and its plan) is made again. `partials` is the leftover
+  // `.part.json` list the backend answered with (issue #130).
+  else if (what === 'current' || what === 'refresh' || what === 'library' || what === 'partials') render();
 }
 
 export const actions = {

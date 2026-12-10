@@ -2291,5 +2291,9 @@
   "settings.minutes_ago": "{n} 分钟前",
   "settings.hours_ago": "{n} 小时前",
   "settings.days_ago": "{n} 天前",
-  "settings.lan_on_without_key": "已对局域网开放，不需要密钥"
+  "settings.lan_on_without_key": "已对局域网开放，不需要密钥",
+  "app.downloading": "下载中",
+  "app.downloading_pct": "下载中 {pct}%",
+  "prepare.leftover_downloads": "磁盘上还有没下完的文件",
+  "prepare.leftover_downloads_hint": "重启后 Plinth 不能直接接管这些文件。重新下载同一个文件时，会从已经下好的部分继续"
 }

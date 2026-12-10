@@ -115,6 +115,8 @@ pub struct Inner {
     pub instance: Instance,
     pub plans: HashMap<String, Plan>,
     pub tasks: HashMap<String, Arc<TaskCtl>>,
+    /// The prepare runs still going, shaped like the real backend's `task_active` answer (issue #130).
+    pub runs: HashMap<String, Value>,
     pub logs: VecDeque<LogLine>,
     pub chat_cancel: HashSet<String>,
     pub seq: u64,
@@ -204,6 +206,7 @@ impl Mock {
                 instance: Instance::stopped(),
                 plans: HashMap::new(),
                 tasks: HashMap::new(),
+                runs: HashMap::new(),
                 logs: VecDeque::new(),
                 chat_cancel: HashSet::new(),
                 seq: 0,

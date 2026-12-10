@@ -294,6 +294,18 @@ fn spawn_prepare(app: AppHandle, m: &Arc<Mock>, plan_id: &str, mode: &str) -> R<
     let plan = m.inner.lock().unwrap().plans.get(plan_id).cloned().ok_or_else(|| err(Code::PlanExpired, &[]))?;
     let task = m.next_id("task");
     let ctl = Arc::new(TaskCtl::default());
+    // The run a reloaded page binds to again (issue #130), shaped like the real backend's `task_active` answer. The
+    // steps below are filled from the `task://progress` events in `run::ev`.
+    m.inner.lock().unwrap().runs.insert(
+        task.clone(),
+        json!({
+            "task_id": task, "kind": "prepare", "mode": mode, "plan": plan.json, "repo": plan.repo,
+            "revision": "", "engine": plan.engine, "library_root": plan.library_root,
+            "target_files": plan.json["downloads"], "started_ms": now_ms(),
+            "paused": false, "can_pause": false, "can_resume": false, "can_cancel": true,
+            "progress": {}, "steps": {},
+        }),
+    );
     m.inner.lock().unwrap().tasks.insert(task.clone(), ctl.clone());
     let (mm, t, mode) = (m.clone(), task.clone(), mode.to_string());
     tauri::async_runtime::spawn(async move { run::run_prepare(app, mm, t, plan, mode, ctl).await });
@@ -347,6 +359,28 @@ pub fn download_cancel(m: M<'_>, req: TaskReq) -> R<()> {
     t.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
     t.paused.store(false, std::sync::atomic::Ordering::SeqCst);
     Ok(())
+}
+
+/// The prepare runs still going, with their latest progress (issue #130): the demo backend's `task_active`. The real
+/// backend also lists `.part.json` leftovers; the mock has no downloads folder, so its `partials` stay empty.
+#[tauri::command]
+pub fn task_active(m: M<'_>) -> Value {
+    let g = m.inner.lock().unwrap();
+    let mut tasks: Vec<Value> = g.runs.values().cloned().collect();
+    for t in &mut tasks {
+        let id = t["task_id"].as_str().unwrap_or("").to_string();
+        let (paused, cancelled) = g.tasks.get(&id).map(|c| {
+            (c.paused.load(std::sync::atomic::Ordering::SeqCst), c.cancelled.load(std::sync::atomic::Ordering::SeqCst))
+        }).unwrap_or((false, false));
+        let state = t["steps"]["download"]["state"].as_str().unwrap_or("").to_string();
+        t["paused"] = json!(paused);
+        t["can_pause"] = json!(state == "running" && !paused);
+        t["can_resume"] = json!(state == "paused");
+        t["can_cancel"] = json!(!cancelled);
+        t["progress"] = t["steps"]["download"].clone();
+    }
+    tasks.sort_by_key(|t| std::cmp::Reverse(t["started_ms"].as_u64().unwrap_or(0)));
+    json!({ "tasks": tasks, "partials": [] })
 }
 
 #[tauri::command]
