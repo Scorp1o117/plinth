@@ -1,8 +1,12 @@
 //! The command line that ships with the app: where the `plinth` binary is, and the "Add plinth to my PATH" switch.
 //!
-//! The setup puts `plinth.exe` (Linux: `plinth`) next to the app binary in the per-user install folder. The switch edits only the
-//! user's PATH (`HKCU\Environment`, `Path`, keeping its registry type) and tells running programs with `WM_SETTINGCHANGE`.
-//! It is off by default and never touches the machine PATH.
+//! The setup puts `plinth.exe` (Linux: `plinth`) next to the app binary in the per-user install folder. On Linux the `.deb`
+//! installs the command line in `/usr/bin` beside the app, and the AppImage only carries it inside the package, at
+//! `usr/lib/Plinth/plinth` (under `$APPDIR` in the mount, or under `squashfs-root` after `--appimage-extract`), so
+//! [`cli_exe`] looks there too.
+//!
+//! The switch edits only the user's PATH (`HKCU\Environment`, `Path`, keeping its registry type) and tells running programs
+//! with `WM_SETTINGCHANGE`. It is off by default and never touches the machine PATH.
 //!
 //! **Ownership.** The app takes back only what it added. `HKCU\Software\SC117\Plinth\CliPathEntry` holds the exact text of the
 //! entry the app appended to the PATH; no record means the app owns nothing. The order is fixed:
@@ -35,14 +39,44 @@ const CLI_FILE: &str = "plinth.exe";
 #[cfg(not(windows))]
 const CLI_FILE: &str = "plinth";
 
-/// The folder the running app lives in (and where the setup put `plinth.exe`).
+/// The folder the running app lives in (and where the setup put `plinth.exe`; inside an AppImage, `$APPDIR/usr/bin`).
 fn app_dir() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))
 }
 
-/// The command line next to the app, when it is there.
+/// Where the Linux packages keep the bundled command line, relative to the prefix the app runs from: `usr/lib/Plinth/plinth`.
+/// The `.deb` also installs a copy in `usr/bin`, next to the app; the AppImage carries only this one.
+const PACKAGE_CLI: &str = "lib/Plinth";
+
+/// The package root the app runs from, when it runs from inside an AppImage: its `AppRun` exports `$APPDIR` (the mount point).
+fn appimage_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDIR").map(PathBuf::from).filter(|d| d.is_absolute())
+}
+
+/// Where the bundled command line may be, in the order it is looked for. The folder next to the app comes first, so a real
+/// installation (the Windows setup, the `.deb`'s `/usr/bin/plinth`, a developer build) always wins over a packaged copy. Then
+/// the two AppImage layouts: the mount `$APPDIR` that the package's `AppRun` exports (the app in `usr/bin`, the command line
+/// in `usr/lib/Plinth`), and the same tree after `--appimage-extract`, where the app is run from `squashfs-root/usr/bin` with
+/// no `$APPDIR` set and the command line is one prefix up, in `squashfs-root/usr/lib/Plinth`.
+fn cli_candidates(app: &Path, appdir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = vec![app.join(CLI_FILE)];
+    if let Some(root) = appdir {
+        out.push(root.join("usr").join(PACKAGE_CLI).join(CLI_FILE));
+    }
+    if let Some(usr) = app.parent() {
+        out.push(usr.join(PACKAGE_CLI).join(CLI_FILE));
+    }
+    out
+}
+
+/// The first candidate that is a file.
+fn find_cli(app: &Path, appdir: Option<&Path>) -> Option<PathBuf> {
+    cli_candidates(app, appdir).into_iter().find(|p| p.is_file())
+}
+
+/// The bundled command line, when it is there: next to the app, or in the package the AppImage carries it in (issue #87).
 pub fn cli_exe() -> Option<PathBuf> {
-    app_dir().map(|d| d.join(CLI_FILE)).filter(|p| p.is_file())
+    find_cli(&app_dir()?, appimage_dir().as_deref())
 }
 
 // ---- PATH text: pure, tested ----------------------------------------------------------------------------------------
@@ -348,6 +382,54 @@ mod tests {
     use std::io::{Error, ErrorKind};
 
     const DIR: &str = r"C:\Users\someone\AppData\Local\Plinth";
+
+    fn touch(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"").unwrap();
+    }
+
+    /// Issue #87: the AppImage does not put the command line next to the app in `usr/bin`, it stages it in
+    /// `usr/lib/Plinth/plinth` (beside the app's resources). The discovery has to know both shapes of the package, and a real
+    /// installation still wins over a packaged copy.
+    #[test]
+    fn the_command_line_is_found_next_to_the_app_and_in_the_packaged_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let packaged = |prefix: &Path| prefix.join("usr").join(PACKAGE_CLI).join(CLI_FILE);
+
+        // a real installation next to the app (the Windows install folder, the .deb's /usr/bin) is tried first, even when a
+        // packaged copy is there too
+        let install = root.join("Plinth");
+        let mount = root.join("mount");
+        touch(&install.join(CLI_FILE));
+        touch(&packaged(&mount));
+        assert_eq!(
+            cli_candidates(&install, Some(&mount)),
+            [install.join(CLI_FILE), packaged(&mount), root.join(PACKAGE_CLI).join(CLI_FILE)],
+            "next to the app, the $APPDIR mount, then the prefix above the app"
+        );
+        assert_eq!(find_cli(&install, Some(&mount)), Some(install.join(CLI_FILE)), "the real installation wins");
+
+        // an AppImage run through its AppRun: the app is in $APPDIR/usr/bin, the command line in $APPDIR/usr/lib/Plinth
+        let app = mount.join("usr").join("bin");
+        assert_eq!(find_cli(&app, Some(&mount)), Some(packaged(&mount)), "$APPDIR/usr/lib/Plinth/plinth");
+        assert_eq!(find_cli(&app, None), Some(packaged(&mount)), "the prefix above the app finds it without $APPDIR too");
+
+        // the same package after --appimage-extract: the app is squashfs-root/usr/bin/plinth-desktop and $APPDIR is not set
+        let extracted = root.join("squashfs-root");
+        touch(&extracted.join("usr").join("bin").join("plinth-desktop"));
+        touch(&packaged(&extracted));
+        let app = extracted.join("usr").join("bin");
+        assert_eq!(find_cli(&app, None), Some(packaged(&extracted)), "squashfs-root/usr/lib/Plinth/plinth");
+
+        // $APPDIR alone is enough when the app is not in the prefix (only the environment names the package)
+        let elsewhere = root.join("elsewhere");
+        assert_eq!(find_cli(&elsewhere, Some(&mount)), Some(packaged(&mount)), "the mount point names the package");
+        assert_eq!(find_cli(&elsewhere, None), None, "nothing is guessed from an unrelated folder");
+
+        // a development build with no command line anywhere is still reported missing
+        assert_eq!(find_cli(&root.join("empty"), Some(&root.join("no-mount"))), None);
+    }
 
     #[test]
     fn contains_ignores_case_quotes_slashes_and_trailing_backslash() {
