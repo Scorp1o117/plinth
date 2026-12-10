@@ -28,34 +28,48 @@ Plinth used to decide the graphics cards from the outside. A launch got one devi
 memory — the memory estimate read that one card, and a PC with two cards was refused by auto-load because Plinth "could
 not tell which one the engine would use". The engine was never asked what it can do with more than one card.
 
-- **Automatic means every suitable card.** `Devices: auto` (the default) selects every card that suits the build: every
-  card of the build's vendor, in the order the probe lists them. Nothing is chosen by memory size any more.
-- **Every figure a launch depends on is the set's total.** The memory estimate, the free video memory the context is
-  sized from and the offload decision use the summed figures of the selected cards, so two 16 GB cards are one 32 GB
-  place for the engine. If one card of the set does not report free memory, the figure is unknown rather than a partial
-  sum — the estimate never counts memory nobody checked. A two-card PC is no longer a reason to refuse a start.
-- **The flags come from the engine's own `--help`.** For the Strata GGUF route, Plinth runs the build's `--help` once
-  per build file and reads whether it documents `--layer-split`, `--split-device` and `--tensor-split`, and which form
-  their values take. A build that documents the split gets `--layer-split auto --split-device 0,1` (or one flag per
-  card), or `--layer-split auto --tensor-split <each card's memory>` when the help documents only that, and the plan
-  says the model is spread over those cards and why.
-- **A build that does not document them is started on one card, with a note — never refused.** The note names the card
-  it starts on, the cards that stay idle, and the flags to add to the extra arguments if the build has them. A build
-  whose `--help` did not answer at all gets the same single-card start and a note that says the build could not be
-  asked. A preview runs nothing: it writes the single-card form and says a real start reads the help.
-- **The native `.strata` route still takes one card, and says so.** PolyStrata and the native `strata-q4-lite` route
-  get `--device <n>`; the whole set is passed only when that build's own help documents `--device` taking more than one
-  number. Otherwise the launch starts on the first card of the set and the plan says plainly that this route takes one
-  card today, with the other cards idle. Parameters can name a different card.
+- **Automatic asks for every suitable card; the launch runs on the cards the engine will really use.** `Devices: auto`
+  (the default) still means every card that suits the build — every card of the build's vendor, in the order the probe
+  lists them, nothing chosen by memory size. That is the *requested* set. A launch has three: the requested set, the
+  *supported* set the build's own `--help` or config allows, and the *effective* set that really runs.
+- **Every figure follows the effective set.** The context, llama.cpp's offload, the memory estimate and the fit check
+  use the summed figures of the cards that will really run, and only then: two 16 GB cards are one 32 GB place for a
+  launch that spreads over both. When the engine picks its own cards the figure is unknown, said in the plan, never
+  the requested set's sum. If one card of the effective set does not report free memory, the figure is unknown rather
+  than a partial sum — the estimate never counts memory nobody checked. A two-card PC is still no reason to refuse a
+  start.
+- **llama.cpp uses both cards, and the numbers show it.** On 2 × RTX 4080 SUPER, `auto` and an explicit
+  `--devices 0,1` launch the same: `--device CUDA0,CUDA1 -c 65536`, both cards busy, 3008 tok/s prefill and 38.4 tok/s
+  decode. One card (`--devices 0`) is sized for that one card (a 32768 context), and a CPU choice gets `-ngl 0`.
+- **Strata 0.1.77's `--gpu LIST` selects cards, it does not split the model.** That build documents `--gpu LIST` and no
+  layer/split flag, and a real `--gpu 0,1` launch loaded on card 0 alone — card 1 stayed at its baseline. So Plinth
+  names one card for that build and sizes the context and the estimate from it (that launch got the single-card 1536
+  tokens), with a note naming the card that runs and the ones that stay idle. A build whose help also documents
+  `--layer-split auto` keeps the list and the split.
+- **PolyStrata spreads when it is told to, and `auto` really spreads.** PolyStrata 0.1.66 documents no device list; its
+  `--layer-split auto` spreads over every CUDA device the process sees, and on the same two cards it split layers
+  0–21 / 22–39 over both. A chosen set that covers every suitable card is the same request and now gets the same
+  `--layer-split auto` (that launch sized 296192 tokens of context for both cards), where naming the same two cards
+  used to fall back to one card and 1536 tokens. A strict subset — two cards of three — is bound with
+  `CUDA_VISIBLE_DEVICES` in the probe's order, so the engine's own spread covers exactly the chosen cards; plan tests
+  cover that path, and the acceptance PC has two cards, so it has not run there.
+- **One card is an explicit fallback, never a refusal.** A build or route that takes one card (the native `.strata`
+  route's `--device`, Basalt's config `gpu`, a build that documents no split) starts on the best card of the set — by
+  architecture, compatibility and free memory, not by probe order — and the note names that card and the cards that
+  stay idle, and Parameters (or `--devices`) can name another one. A build whose `--help` did not answer gets the same
+  one-card start with a note that says it could not be asked. Nothing is refused for a set Plinth could not confirm.
 - **`--devices auto|cpu|N[,N]`** on `plinth run`, and a **Graphics cards** control in Parameters with the same three
   choices: automatic, a chosen set of cards, or none (CPU; llama.cpp only, the Strata engines run on a card and say
-  when a CPU choice is not applied). The memory figures follow the choice.
+  when a CPU choice is not applied). The memory figures follow the effective set.
+- **The preview prints the launch's effective arguments.** `plinth run --dry-run` (and the app's command preview) reads
+  what a start already wrote down — the build's `--help` and its device list — and builds its command line from the
+  same plan as its explanation, so the printed `--device`/`-c`/`--gpu`/`--layer-split` arguments are the launch's. Only
+  a value a preview would still have to probe is named as something a real start would find out.
 - **The device numbering is checked, not assumed.** A CUDA build is started with `CUDA_DEVICE_ORDER=PCI_BUS_ID` and
   bound to the probed cards by the build's own device ids (`--device CUDA0,CUDA1`), and only after its
   `--list-devices` showed the same cards in the same order as the probe. A Vulkan build is bound the same way. When
-  the build's device list cannot be matched to the probe, a start nobody is watching (auto-load) is refused with
-  `vram_unreadable` instead of guessing, and a start from the desktop keeps the existing warning and gets no
-  `--device`, so the engine picks the cards itself.
+  the build's device list cannot be matched to the probe, no `--device` is passed and the plan says so: the engine
+  picks the cards, the video-memory figure is unknown rather than the requested sum, and nothing is refused.
 - **The rest of the knobs stay the engine's.** Threads, context, batch, mmap, KV type, Flash Attention, expert cache,
   parallel slots, reserve, device and split flags, draft/MTP: the audit table in `crates/plinth-engines/README.md`
   lists, per engine, which default Plinth passes, which it leaves alone, and the two conservative values that stay on
@@ -133,6 +147,22 @@ profile with `PLINTH_DATA_DIR`.
   keyed on each folder's mtime and size. An import or a removal forgets its folder, so new and removed models appear at
   once; the walk skips dot-directories and cuts a folder that lists an unreasonable number of files directly, naming
   the cut folders in the app log.
+
+### A model folder you already imported (#145)
+
+Picking a folder the library already holds could end in "local/<name> already belongs to another import": a model
+imported by 0.1.4 or earlier has no import record beside it, and a folder that was moved, renamed or copied to another
+disk no longer matched its record — so that folder could never be imported again.
+
+- **The same files are the same model.** The import now compares content — the same relative files, the same sizes, the
+  same SHA-256 (the digest Plinth already recorded, so a re-import it made before reads no bytes). It is not imported
+  twice: the existing entry is kept, its record is written for the folder picked now, and a link that is gone is made
+  again. That also repairs a model an older version imported without a record.
+- **Different files are a conflict you settle.** The dialog offers **Replace** or **Cancel**, and names the model, the
+  folder it came from and its file count (and says when an older Plinth recorded no source folder). Replacing removes
+  the old entry through the library's own removal path — no link or blob of it is left behind — and never moves or
+  changes the files in your own folders. Without that choice the refusal is unchanged, and
+  `plinth library import --replace` is the same choice from a script.
 
 ### Downloads that survive a reload (#130)
 
@@ -304,11 +334,12 @@ statements that cannot be settled without running against a blocked network.
 
 ### What is not in this version
 
-- **Multi-GPU was not run on real dual-GPU hardware.** The flags, the summed figures and the single-card fallbacks are
-  covered by unit tests and by previews; the path that ran on a real card is the one-card path. A dual-GPU start is
-  the first thing to verify after this release, and the plan note tells you which path the build took.
-- **The native `.strata` route (PolyStrata, `strata-q4-lite`) still uses one card.** It gets a whole set only when its
-  own help documents `--device` with several numbers; until then the plan says one card and the others stay idle.
+- **Multi-GPU was run on two cards, not three.** The acceptance was thirteen launches on 2 × RTX 4080 SUPER
+  (llama.cpp, Strata 0.1.77 GGUF, PolyStrata 0.1.66; automatic, one card, both cards, and CPU). A strict subset of
+  three or more cards is covered by plan tests only.
+- **The native `.strata` route and Basalt still use one card.** Neither was run with more than one card, and no
+  multi-GPU claim is made for them: the native route's `--device` and Basalt's config `gpu` name one card, so the plan
+  says which card runs and the others stay idle.
 - **No-key LAN access is a deliberate convenience mode, not a security feature.** Anyone who can reach the address can
   call the API and the admin page. Use it on a network you trust; *Require a key* restores the 0.1.6 rules.
 - **ModelScope is new and Hugging Face remains the default.** Not every Hugging Face repository exists on ModelScope
@@ -345,26 +376,37 @@ statements that cannot be settled without running against a blocked network.
 以前显卡是 Plinth 从外面定的：一次启动只给一个设备，永远给显存最大的那张卡；内存估算也只读那一张；一台两张卡的电脑会被自动加载
 拒绝，理由是 Plinth「说不清引擎会用哪一张」。Plinth 从来没有问过引擎自己拿多张卡能做什么。
 
-- **自动就是所有合适的卡。** `Devices: auto`（默认）选中所有适合这个构建的卡，也就是该构建厂商的每一张卡，按探测顺序排列。
-  不再按显存大小挑了。
-- **启动依赖的每个数字都是这组卡的总和。** 内存估算、用来定上下文的空闲显存、以及卸载（offload）的判断，都用所选卡的总和，所以
-  两张 16 GB 的卡对引擎来说就是一个 32 GB 的位置。如果组里有一张卡报不出空闲显存，这个数字就是未知，而不是一个部分和——估算不会
-  去算没人核实过的内存。两张卡的电脑不再是拒绝启动的理由。
-- **参数来自引擎自己的 `--help`。** Strata 的 GGUF 路线，每个构建文件跑一次 `--help`，看它是否写了 `--layer-split`、
-  `--split-device`、`--tensor-split`，以及它们的值是什么形式。写了分层参数的构建会拿到
-  `--layer-split auto --split-device 0,1`（或每张卡一个参数），只写了 `--tensor-split` 的拿到
-  `--layer-split auto --tensor-split <每张卡的显存>`，计划里会说明模型铺在哪几张卡上、为什么。
-- **没写这些参数的构建只在第一张卡上启动，并给一句说明——绝不拒绝。** 说明会写清楚它在哪张卡上启动、哪些卡闲着，如果这个构建支持，
-  还给出该往额外参数里加什么。`--help` 完全没有回应的构建也是同样的单卡启动，说明里写清楚问不到它。预览不运行任何程序：它写单卡形式，
-  并说明真正的启动会去读 help。
-- **原生 `.strata` 路线仍然只用一张卡，并且明说。** PolyStrata 和原生 `strata-q4-lite` 拿到 `--device <n>`；只有当那个构建
-  自己的 help 写了 `--device` 能接多个编号时，才传整组。否则就按组里第一张卡启动，计划里直说这条路线目前只吃一张卡、其余卡空着。
-  参数页可以另外指定一张卡。
+- **自动是「请求所有合适的卡」，真正跑的是引擎会用的那几张。** `Devices: auto`（默认）仍然是所有适合这个构建的卡，也就是该构建
+  厂商的每一张卡，按探测顺序排列，不再按显存大小挑。这是*请求*的集合。一次启动有三个集合：请求的、构建自己的 `--help` 或配置
+  允许的（*支持*的）、以及真正会跑的（*有效*的）。
+- **每个数字都跟着有效集合走。** 上下文、llama.cpp 的卸载（offload）、内存估算和适配检查，用的都是真正会跑的那几张卡的总和，也只在
+  那时才用：两张 16 GB 的卡对引擎来说是一个 32 GB 的位置，前提是这次启动真的铺在两张上。引擎自己挑卡时，这个数字是未知，计划里会写
+  出来，绝不会拿请求集合的总和顶替。有效集合里有一张卡报不出空闲显存时，数字是未知而不是一个部分和——估算不会去算没人核实过的内存。
+  两张卡的电脑仍然不是拒绝启动的理由。
+- **llama.cpp 真的用上两张卡，数字也看得出来。** 在 2 × RTX 4080 SUPER 上，`auto` 和明确的 `--devices 0,1` 是同一次启动：
+  `--device CUDA0,CUDA1 -c 65536`，两张卡都在跑，prefill 3008 tok/s、解码 38.4 tok/s。只选一张（`--devices 0`）就按那一张
+  算（32768 的上下文），选 CPU 则得到 `-ngl 0`。
+- **Strata 0.1.77 的 `--gpu LIST` 只是选卡，不铺模型。** 那个构建写了 `--gpu LIST`，却没有分层/拆分参数；真的跑一次
+  `--gpu 0,1`，模型只加载在 0 号卡上，1 号卡一直停在基线。所以对这类构建 Plinth 只点名一张卡，上下文和估算都按那张卡算
+  （那次启动拿到的是单卡的 1536 token），说明里写清楚哪张卡在跑、哪些闲着。如果构建的 help 也写了 `--layer-split auto`，
+  就保留整组加拆分。
+- **PolyStrata 被告知要铺时才铺，而且 `auto` 是真的铺。** PolyStrata 0.1.66 没有任何设备列表参数；它的 `--layer-split auto`
+  会铺到进程能看到的每一张 CUDA 卡上，在同一对卡上把 0–21 层和 22–39 层分给两张。自选的集合只要覆盖了所有合适的卡，就是同一个请求，
+  现在拿到同样的 `--layer-split auto`（那次启动为两张卡算出 296192 token 的上下文），而以前点同样两张卡只会退回单卡和 1536。
+  真正只选一部分（三张里选两张）时，用 `CUDA_VISIBLE_DEVICES` 按探测顺序绑定，让引擎自己的铺法正好只覆盖选中的卡；这条路只有计划
+  测试覆盖，验收机器只有两张卡，没在那里跑过。
+- **单卡是明确的退路，绝不拒绝。** 只吃一张卡的构建或路线（原生 `.strata` 的 `--device`、Basalt 配置里的 `gpu`、没写拆分参数的构建）
+  会在集合里最好的那张卡上启动——按架构、兼容性和空闲显存挑，不按探测顺序——说明里写清楚是哪张卡在跑、哪些闲着，参数页（或
+  `--devices`）可以另外指定一张。`--help` 完全没有回应的构建也是同样的单卡启动，并在说明里写清楚问不到它。Plinth 核实不了的集合
+  不会成为拒绝的理由。
 - **`--devices auto|cpu|N[,N]`**：`plinth run` 上就有，参数页对应一个**显卡**控件，同样是三个选择：自动、自选的一组卡、或不用卡
-  （CPU；只有 llama.cpp 支持，Strata 系引擎只在卡上跑，选了 CPU 会说没有生效）。内存数字跟着选择走。
+  （CPU；只有 llama.cpp 支持，Strata 系引擎只在卡上跑，选了 CPU 会说没有生效）。内存数字跟着有效集合走。
+- **预览打印的就是这次启动的有效参数。** `plinth run --dry-run`（以及应用里的命令预览）读取真正的启动已经记下来的东西——构建的
+  `--help` 和设备列表——并从和说明文字同一份计划生成命令行，所以打印出来的 `--device`/`-c`/`--gpu`/`--layer-split` 就是启动会用的。
+  只有真正启动才需要探测的值，会写成「真正的启动还会去查」。
 - **设备编号是核对过的，不是猜的。** CUDA 构建用 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 启动，先看它自己的 `--list-devices` 是否
-  和探测结果同样的卡、同样的顺序，再用它自己的设备编号（`--device CUDA0,CUDA1`）绑定；Vulkan 构建同理。对不上时，没人看着的启动
-  （自动加载）会用 `vram_unreadable` 拒绝，而不是自己猜；从桌面发起的启动保留原来的警告，并且不传 `--device`，让引擎自己挑卡。
+  和探测结果同样的卡、同样的顺序，再用它自己的设备编号（`--device CUDA0,CUDA1`）绑定；Vulkan 构建同理。对不上时不传
+  `--device`，计划里会说明：卡由引擎自己挑，显存数字是未知而不是请求集合的总和，而且不会因此拒绝。
 - **其余参数仍然是引擎自己的。** 线程、上下文、批大小、mmap、KV 类型、Flash Attention、专家缓存、并行槽、预留、device/分层参数、
   draft/MTP：`crates/plinth-engines/README.md` 里的审查表按引擎列出 Plinth 传了哪个默认值、哪些不动，以及 Strata GGUF 路线上
   保留的那两个保守值（`--prefill 256`、`--spec 2`）和保留的理由——那是那条路线量过的命令。
@@ -420,6 +462,18 @@ Plinth 以前往每个 Strata 系运行配置里写 `"drafting": "off"`，所以
   「正在索引模型库」状态，而不是一个看起来像「没有模型」的空列表；文件夹清单存在 `<library>/derived/.library-index.json`，
   按每个文件夹的 mtime 和大小做键。导入或删除会让对应文件夹的缓存失效，所以新模型和已删除的模型立刻就能看到；扫描会跳过点开头的
   目录，直接列了太多文件的文件夹会被截断（保留模型文件优先），被截断的文件夹会写进应用日志。
+
+### 已经导入过的模型文件夹（#145）
+
+选中一个模型库已经持有的文件夹，以前可能只得到一句「local/<名称> 已经属于另一个导入」：0.1.4 及更早版本导入的模型旁边没有
+记录文件，而被搬走、改名或复制到别的磁盘的文件夹也和它的记录对不上了——于是那个文件夹再也导入不进来。
+
+- **同样的文件就是同一个模型。** 导入现在按内容比较——同样的相对文件、同样的大小、同样的 SHA-256（用的是 Plinth 已经记下的
+  摘要，所以以前导入过一次的重新导入一个字节都不读）。它不会被导入第二遍：原来的条目保留，记录改写为现在选中的这个文件夹，丢失的
+  链接会重新建立。这也顺手修好了一个旧版本导入却没留下记录的模型。
+- **文件不同就是需要你决定的冲突。** 对话框给出**替换**或**取消**，并写明是哪个模型、它从哪个文件夹导入、有几个文件（旧版
+  Plinth 没记下源文件夹时也会说清楚）。替换会走模型库自己的移除路径拿掉旧条目——不会留下它的链接或 blob——也永远不会搬动或改动
+  你自己文件夹里的文件。不做这个选择时，拒绝的行为不变；脚本里用 `plinth library import --replace` 表达同一个选择。
 
 ### 重新加载也不会丢的下载（#130）
 
@@ -545,10 +599,10 @@ Windows 那张更新卡片在 Linux 上说不出任何真话：那里的包没�
 
 ### 这个版本没有的
 
-- **多卡没有在真的双卡机器上跑过。** 参数、合计数字和退回单卡的路径由单元测试和预览覆盖；在真卡上跑过的是单卡路径。双卡启动是发布
-  之后第一件要验证的事，计划说明会告诉你这个构建走了哪条路。
-- **原生 `.strata` 路线（PolyStrata、`strata-q4-lite`）仍然只用一张卡。** 只有当它自己的 help 写了 `--device` 能接多个编号时
-  才会用整组；在那之前，计划会写明一张卡，其余卡空着。
+- **多卡只在两张卡上跑过，没在三张卡上跑过。** 验收是在 2 × RTX 4080 SUPER 上做了十三次启动（llama.cpp、Strata 0.1.77 GGUF、
+  PolyStrata 0.1.66；自动、单卡、双卡，以及 CPU）。三张及以上卡里只选一部分的情况只有计划测试覆盖。
+- **原生 `.strata` 路线和 Basalt 仍然只用一张卡。** 这两条路线没有用多张卡跑过，也不做多卡声明：原生路线的 `--device` 和
+  Basalt 配置里的 `gpu` 只能写一张卡，所以计划会写明哪张卡在跑、其余卡空着。
 - **无密钥的局域网访问是刻意的方便模式，不是安全特性。** 能访问到那个地址的人都能调 API、都能用管理页。请只在信任的网络上使用；
   「要求密钥」会恢复 0.1.6 的规则。
 - **ModelScope 是新的，Hugging Face 仍是默认。** 不是每个 Hugging Face 仓库在 ModelScope 上都有同样的编号，ModelScope 的副本
