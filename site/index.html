@@ -524,7 +524,7 @@
                 <h3 class="engine-name">Strata</h3>
                 <span class="pill-badge pill-badge--mist" data-i18n="engines.strata.badge">原生包</span>
               </div>
-              <p class="engine-short" data-i18n="engines.strata.short">原生打包推理引擎；Windows 有 NVIDIA CUDA 12/13、AMD HIP（RX 6000/7000/9000）和 Intel Arc Battlemage G31 的 SYCL 包，已验证 Qwen4-35B-A3B，转换需用户确认</p>
+              <p class="engine-short" data-i18n="engines.strata.short">原生打包推理引擎；Windows 有 NVIDIA CUDA 12/13、AMD HIP（RX 6000/7000/9000）和 Intel Arc Battlemage G31 的 SYCL 包，已验证 Qwen4-35B-A3B，转换需用户确认；多卡机器上 GGUF 路线会去问构建本身并用 --layer-split auto 真的铺开，原生 .strata 包仍只用一张卡</p>
               <span class="engine-format mono">Native Pack · CUDA · HIP · SYCL</span>
             </button>
 
@@ -933,7 +933,7 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
               <span class="pill-badge pill-badge--sage" data-i18n="limits.l4.badge">版本与协议</span>
             </div>
             <h3 class="card-title" data-i18n="limits.l4.title">v0.1.7 已发布，Apache-2.0 开源</h3>
-            <p class="card-body" data-i18n="limits.l4.body">0.1.7 已发布：Windows 安装包（17.1 MB，SHA-256 8e2362de…41b7f57c）、Linux .deb（19.2 MB）、AppImage（99.0 MB）都可从 Releases 页直接下载。这个版本带来引擎真正能用的显卡（llama.cpp 铺到有效集合里的每一张卡；Strata 0.1.77 的 --gpu LIST 只选卡，除非构建也写了拆分参数；PolyStrata 在被要求时铺开，选了单卡或构建不支持多卡时写清单卡退路；原生 .strata 路线与 Basalt 仍只用一张卡）、设置里可以选择并能搬动的模型库、重新加载页面也不丢的下载、由 /v1 请求切换模型、不需要密钥的局域网访问与 /admin、已导入文件夹的重新导入修复（#145）、默认自动并在文件带 MTP 时启用的 MTP，以及 Linux 应用内更新。Windows 安装包未做代码签名，首次运行会弹 SmartScreen；Linux 包未签名，校验值在发布页。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue</p>
+            <p class="card-body" data-i18n="limits.l4.body">0.1.7 已发布：Windows 安装包（17.1 MB，SHA-256 8e2362de…41b7f57c）、Linux .deb（19.2 MB）、AppImage（99.0 MB）都可从 Releases 页直接下载。这个版本带来引擎真正能用的显卡（llama.cpp 铺到有效集合里的每一张卡；Strata 0.1.77 的 GGUF 路线由 Plinth 自己问构建（--serve --layer-split bogus，不打开模型、不启动服务，因为 --help 从不打印这个参数），答案是有就用 --layer-split auto 把选中的卡铺开，运行配置写下 "gpu": [0,1] 和 "layer_split": "auto"；PolyStrata 在被要求时铺开，选了单卡或构建不支持多卡时写清单卡退路；原生 .strata 路线与 Basalt 仍只用一张卡）、设置里可以选择并能搬动的模型库、重新加载页面也不丢的下载、由 /v1 请求切换模型、不需要密钥的局域网访问与 /admin、已导入文件夹的重新导入修复（#145）、默认自动并在文件带 MTP 时启用的 MTP，以及 Linux 应用内更新。已知后续：双卡算出的上下文可能超过模型的训练窗口（引擎会警告），把上下文收进训练窗口或传 rope 缩放是后续工作。Windows 安装包未做代码签名，首次运行会弹 SmartScreen；Linux 包未签名，校验值在发布页。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue</p>
             <div class="card-spacer"></div>
             <div class="card-footer">
               <span class="card-meta mono">Apache-2.0</span>

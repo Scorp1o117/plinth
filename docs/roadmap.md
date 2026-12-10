@@ -108,11 +108,13 @@ No model is bound to an engine any more, and the 0.1.5 feedback is finished.
 Every card the engine can use, a model library you can choose and move, downloads that outlive a reload,
 models switched by a request, and LAN access without a key.
 
-- **Multi-GPU (#142).** Automatic uses every card that suits the build, every figure a launch depends on is
-  the selected set's total, and the Strata GGUF route's `--layer-split auto --split-device` (or
-  `--tensor-split`) is read from the build's own `--help`; a build that does not document it, or cannot be
-  asked, is started on one card with a note and nothing is refused. The native `.strata` route still says
-  plainly that it takes one card. `--devices auto|cpu|N[,N]` and the Parameters screen expose the choice.
+- **Multi-GPU (#142, #155).** Automatic uses every card that suits the build, every figure a launch depends on is
+  the selected set's total, and the Strata GGUF route's `--layer-split auto` (or `--split-device`, or
+  `--tensor-split`) is read from the build's own `--help` — and, when the help hides the flag as Strata
+  0.1.77's does, from a side-effect-free probe the build itself answers (`--serve --layer-split bogus`, no model,
+  no server); a build that answers no or cannot be asked is started on one card with a note, and nothing is
+  refused. The native `.strata` route still says plainly that it takes one card. `--devices auto|cpu|N[,N]` and
+  the Parameters screen expose the choice.
 - **PolyStrata drafting (#135, #140).** Automatic is the default again: nothing turns the engine's drafting
   off, the model's own MTP (`blk.40`) is used when the file carries it, and only an explicit off writes
   `--no-draft`.

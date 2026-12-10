@@ -22,7 +22,7 @@ Ubuntu 24.04+ and Debian 13+; Debian 12 and older are not supported by this buil
 0.1.7 is five things: the cards the engine can actually use, a library folder you choose and can move, downloads that
 outlive a reload, a model switched by a request, and LAN access that needs no key.
 
-### Every graphics card the engine can use (#142)
+### Every graphics card the engine can use (#142, #155)
 
 Plinth used to decide the graphics cards from the outside. A launch got one device — always the card with the most
 memory — the memory estimate read that one card, and a PC with two cards was refused by auto-load because Plinth "could
@@ -41,11 +41,29 @@ not tell which one the engine would use". The engine was never asked what it can
 - **llama.cpp uses both cards, and the numbers show it.** On 2 × RTX 4080 SUPER, `auto` and an explicit
   `--devices 0,1` launch the same: `--device CUDA0,CUDA1 -c 65536`, both cards busy, 3008 tok/s prefill and 38.4 tok/s
   decode. One card (`--devices 0`) is sized for that one card (a 32768 context), and a CPU choice gets `-ngl 0`.
-- **Strata 0.1.77's `--gpu LIST` selects cards, it does not split the model.** That build documents `--gpu LIST` and no
-  layer/split flag, and a real `--gpu 0,1` launch loaded on card 0 alone — card 1 stayed at its baseline. So Plinth
-  names one card for that build and sizes the context and the estimate from it (that launch got the single-card 1536
-  tokens), with a note naming the card that runs and the ones that stay idle. A build whose help also documents
-  `--layer-split auto` keeps the list and the split.
+- **Strata 0.1.77's GGUF route really splits, and Plinth asks the build instead of trusting its `--help`.** That build
+  documents `--gpu LIST` and never prints `--layer-split`, and a `--gpu 0,1` launch alone loaded on card 0 (the 0.1.7
+  acceptance peaked at 26016 MiB there while card 1 stayed at its 3204 MiB baseline). But the build accepts the flag:
+  `strata.exe --serve --layer-split bogus` is the smallest set that reaches the split parser — no model is opened and no
+  server starts, it stops in argument validation — and the grammar line it prints lists `auto`, which Plinth reads as a
+  yes; `unknown argument: --layer-split` is a no and any other answer stays unknown. The answer is cached per build
+  (`plinth-gpu-split-<exe>.json`) beside the `--help` answer, so a start asks once and a preview reads it. A yes spreads
+  the chosen cards: `plinth run --engine strata --devices 0,1` passes `--max-context 563456 --layer-split auto
+  --gpu 0,1` and binds those cards with `CUDA_VISIBLE_DEVICES`/`CUDA_DEVICE_ORDER=PCI_BUS_ID` (a strict subset of three
+  or more is exactly the bound set), and the run config carries the owner's own keys, `"gpu": [0,1]` and
+  `"layer_split": "auto"`.
+- **The two-card Strata run is measured.** On 2 × RTX 4080 SUPER with Strata 0.1.77-cuda13 and Qwen4-35B-A3B
+  UD-Q4_K_XL the engine's own log says `layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)`, `layer split auto:
+  K=20`, and `CUDA1 holds its weights, session [20, 40) and the head`: layers 0–19 on CUDA0, 20–39 on CUDA1. Peaks
+  while serving were 17534/32760 MiB on GPU0 and 20643/32760 MiB on GPU1, against baselines of 2061 and 3204 MiB, at
+  about 159 tok/s decode, and `plinth stop` was clean. A no, a build that answers about another flag, or one that cannot
+  be asked keeps the honest one-card launch, and the note says which answer it got.
+- **Known follow-up: the pair-sized context is past the model's trained window.** The GGUF declares 1,048,576 tokens and
+  that is what Plinth caps at, while the engine treats 262144 as the trained window unless rope scaling is passed, so
+  `--max-context 563456` is larger than the model was trained for and the engine warns that positions past it rotate by
+  angles it never saw. The cards really hold the context (the engine loaded and served it), and keeping it inside the
+  trained window — or passing `--rope-scaling yarn --rope-scale 2.15` — is a separate Strata follow-up, not part of this
+  release; this version does neither and the warning stands.
 - **PolyStrata spreads when it is told to, and `auto` really spreads.** PolyStrata 0.1.66 documents no device list; its
   `--layer-split auto` spreads over every CUDA device the process sees, and on the same two cards it split layers
   0–21 / 22–39 over both. A chosen set that covers every suitable card is the same request and now gets the same
@@ -54,17 +72,20 @@ not tell which one the engine would use". The engine was never asked what it can
   `CUDA_VISIBLE_DEVICES` in the probe's order, so the engine's own spread covers exactly the chosen cards; plan tests
   cover that path, and the acceptance PC has two cards, so it has not run there.
 - **One card is an explicit fallback, never a refusal.** A build or route that takes one card (the native `.strata`
-  route's `--device`, Basalt's config `gpu`, a build that documents no split) starts on the best card of the set — by
-  architecture, compatibility and free memory, not by probe order — and the note names that card and the cards that
-  stay idle, and Parameters (or `--devices`) can name another one. A build whose `--help` did not answer gets the same
-  one-card start with a note that says it could not be asked. Nothing is refused for a set Plinth could not confirm.
+  route's `--device`, Basalt's config `gpu`, a build whose split probe answers no or cannot be asked) starts on the best
+  card of the set — by architecture, compatibility and free memory, not by probe order — and the note names that card
+  and the cards that stay idle, and Parameters (or `--devices`) can name another one. A `--help` that does not mention a
+  split is no longer taken as the answer: the Strata GGUF route asks the build itself, so the one-card start is what a
+  confirmed no gets, and the note says which answer it got. Nothing is refused for a set Plinth could not confirm.
 - **`--devices auto|cpu|N[,N]`** on `plinth run`, and a **Graphics cards** control in Parameters with the same three
   choices: automatic, a chosen set of cards, or none (CPU; llama.cpp only, the Strata engines run on a card and say
   when a CPU choice is not applied). The memory figures follow the effective set.
 - **The preview prints the launch's effective arguments.** `plinth run --dry-run` (and the app's command preview) reads
-  what a start already wrote down — the build's `--help` and its device list — and builds its command line from the
-  same plan as its explanation, so the printed `--device`/`-c`/`--gpu`/`--layer-split` arguments are the launch's. Only
-  a value a preview would still have to probe is named as something a real start would find out.
+  what a start already wrote down — the build's `--help`, its device list and the split probe's answer — and builds its
+  command line from the same plan as its explanation, so the printed `--device`/`-c`/`--gpu`/`--layer-split` arguments
+  are the launch's. Only a value a preview would still have to probe is named as something a real start would find out;
+  on a Strata build nothing has asked yet, the preview names the `--serve --layer-split bogus` probe and plans one card
+  until the answer is written down, and the next preview shows the split.
 - **The device numbering is checked, not assumed.** A CUDA build is started with `CUDA_DEVICE_ORDER=PCI_BUS_ID` and
   bound to the probed cards by the build's own device ids (`--device CUDA0,CUDA1`), and only after its
   `--list-devices` showed the same cards in the same order as the probe. A Vulkan build is bound the same way. When
@@ -335,8 +356,12 @@ statements that cannot be settled without running against a blocked network.
 ### What is not in this version
 
 - **Multi-GPU was run on two cards, not three.** The acceptance was thirteen launches on 2 × RTX 4080 SUPER
-  (llama.cpp, Strata 0.1.77 GGUF, PolyStrata 0.1.66; automatic, one card, both cards, and CPU). A strict subset of
-  three or more cards is covered by plan tests only.
+  (llama.cpp, Strata 0.1.77 GGUF, PolyStrata 0.1.66; automatic, one card, both cards, and CPU), and a later re-run of
+  the Strata GGUF route there split layers over both cards through the split probe. A strict subset of three or more
+  cards is covered by plan tests only.
+- **Strata's context can exceed the model's trained window.** On the two-card re-run the pair sized 563456 tokens while
+  the engine treats 262144 as trained unless rope scaling is passed, and it warns; capping the context to the trained
+  window or passing `--rope-scaling yarn --rope-scale 2.15` is a separate follow-up, not something 0.1.7 does.
 - **The native `.strata` route and Basalt still use one card.** Neither was run with more than one card, and no
   multi-GPU claim is made for them: the native route's `--device` and Basalt's config `gpu` name one card, so the plan
   says which card runs and the others stay idle.
@@ -371,14 +396,14 @@ statements that cannot be settled without running against a blocked network.
 
 0.1.7 是五件事：引擎真正能用的显卡、你自己选并且能搬动的模型库、重新加载页面也不会丢的下载、由请求来切换模型，以及不用密钥的局域网访问。
 
-### 引擎能用上的每一张显卡（#142）
+### 引擎能用上的每一张显卡（#142、#155）
 
 以前显卡是 Plinth 从外面定的：一次启动只给一个设备，永远给显存最大的那张卡；内存估算也只读那一张；一台两张卡的电脑会被自动加载
 拒绝，理由是 Plinth「说不清引擎会用哪一张」。Plinth 从来没有问过引擎自己拿多张卡能做什么。
 
 - **自动是「请求所有合适的卡」，真正跑的是引擎会用的那几张。** `Devices: auto`（默认）仍然是所有适合这个构建的卡，也就是该构建
-  厂商的每一张卡，按探测顺序排列，不再按显存大小挑。这是*请求*的集合。一次启动有三个集合：请求的、构建自己的 `--help` 或配置
-  允许的（*支持*的）、以及真正会跑的（*有效*的）。
+  厂商的每一张卡，按探测顺序排列，不再按显存大小挑。这是*请求*的集合。一次启动有三个集合：请求的、构建自己的 `--help`/配置或
+  拆分探测允许的（*支持*的）、以及真正会跑的（*有效*的）。
 - **每个数字都跟着有效集合走。** 上下文、llama.cpp 的卸载（offload）、内存估算和适配检查，用的都是真正会跑的那几张卡的总和，也只在
   那时才用：两张 16 GB 的卡对引擎来说是一个 32 GB 的位置，前提是这次启动真的铺在两张上。引擎自己挑卡时，这个数字是未知，计划里会写
   出来，绝不会拿请求集合的总和顶替。有效集合里有一张卡报不出空闲显存时，数字是未知而不是一个部分和——估算不会去算没人核实过的内存。
@@ -386,24 +411,38 @@ statements that cannot be settled without running against a blocked network.
 - **llama.cpp 真的用上两张卡，数字也看得出来。** 在 2 × RTX 4080 SUPER 上，`auto` 和明确的 `--devices 0,1` 是同一次启动：
   `--device CUDA0,CUDA1 -c 65536`，两张卡都在跑，prefill 3008 tok/s、解码 38.4 tok/s。只选一张（`--devices 0`）就按那一张
   算（32768 的上下文），选 CPU 则得到 `-ngl 0`。
-- **Strata 0.1.77 的 `--gpu LIST` 只是选卡，不铺模型。** 那个构建写了 `--gpu LIST`，却没有分层/拆分参数；真的跑一次
-  `--gpu 0,1`，模型只加载在 0 号卡上，1 号卡一直停在基线。所以对这类构建 Plinth 只点名一张卡，上下文和估算都按那张卡算
-  （那次启动拿到的是单卡的 1536 token），说明里写清楚哪张卡在跑、哪些闲着。如果构建的 help 也写了 `--layer-split auto`，
-  就保留整组加拆分。
+- **Strata 0.1.77 的 GGUF 路线真的铺开，而且 Plinth 去问构建本身，不再只信 `--help`。** 那个构建写了 `--gpu LIST`，却从不打印
+  `--layer-split`；只给 `--gpu 0,1` 的那次启动只加载在 0 号卡上（0.1.7 的验收里 0 号卡峰值 26016 MiB，1 号卡一直停在 3204 MiB
+  的基线）。但构建其实接受这个参数：`strata.exe --serve --layer-split bogus` 是能走到拆分解析器的最小组合——不打开模型、不启动
+  服务，停在参数校验——它打印的语法行里列了 `auto`，Plinth 把这读作「有」；`unknown argument: --layer-split` 是「没有」，其他
+  回答一律算未知。这个答案按构建缓存（`plinth-gpu-split-<exe>.json`），和 `--help` 的答案放在一起，所以一次启动只问一次，预览直接
+  读它。答案是「有」就把请求的卡铺开：`plinth run --engine strata --devices 0,1` 会传 `--max-context 563456 --layer-split auto
+  --gpu 0,1`，并用 `CUDA_VISIBLE_DEVICES`/`CUDA_DEVICE_ORDER=PCI_BUS_ID` 绑定这几张卡（三张以上里只选一部分时，绑定的正好是选中
+  的那几张）；运行配置还写下引擎自己的键，`"gpu": [0,1]` 和 `"layer_split": "auto"`。
+- **两张卡上的 Strata 是真跑过的。** 在 2 × RTX 4080 SUPER 上，用 Strata 0.1.77-cuda13 和 Qwen4-35B-A3B UD-Q4_K_XL，引擎自己的
+  日志写着 `layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)`、`layer split auto: K=20`，以及 `CUDA1 holds its
+  weights, session [20, 40) and the head`：0–19 层在 CUDA0，20–39 层在 CUDA1。服务期间峰值 GPU0 17534/32760 MiB、GPU1
+  20643/32760 MiB（基线分别是 2061 和 3204 MiB），解码约 159 tok/s，`plinth stop` 干净退出。回答是「没有」、答的是别的参数、
+  或者根本问不到的构建，照旧走写明的单卡启动，说明里写清楚拿到的是哪种回答。
+- **已知的后续：两张卡算出的上下文超过了模型的训练窗口。** GGUF 自己声明 1,048,576 token，Plinth 也只封顶到这里，而引擎在不传 rope
+  缩放时把 262144 当作训练窗口，所以 `--max-context 563456` 比模型训练过的还长，引擎会警告说超出部分的位置旋转角度是模型从没见过的。
+  两张卡确实放得下这个上下文（引擎加载并服务过），把它收进训练窗口——或者传 `--rope-scaling yarn --rope-scale 2.15`——是 Strata 的
+  另一项后续工作，不属于这次发布：这个版本两件都没做，警告照旧存在。
 - **PolyStrata 被告知要铺时才铺，而且 `auto` 是真的铺。** PolyStrata 0.1.66 没有任何设备列表参数；它的 `--layer-split auto`
   会铺到进程能看到的每一张 CUDA 卡上，在同一对卡上把 0–21 层和 22–39 层分给两张。自选的集合只要覆盖了所有合适的卡，就是同一个请求，
   现在拿到同样的 `--layer-split auto`（那次启动为两张卡算出 296192 token 的上下文），而以前点同样两张卡只会退回单卡和 1536。
   真正只选一部分（三张里选两张）时，用 `CUDA_VISIBLE_DEVICES` 按探测顺序绑定，让引擎自己的铺法正好只覆盖选中的卡；这条路只有计划
   测试覆盖，验收机器只有两张卡，没在那里跑过。
-- **单卡是明确的退路，绝不拒绝。** 只吃一张卡的构建或路线（原生 `.strata` 的 `--device`、Basalt 配置里的 `gpu`、没写拆分参数的构建）
-  会在集合里最好的那张卡上启动——按架构、兼容性和空闲显存挑，不按探测顺序——说明里写清楚是哪张卡在跑、哪些闲着，参数页（或
-  `--devices`）可以另外指定一张。`--help` 完全没有回应的构建也是同样的单卡启动，并在说明里写清楚问不到它。Plinth 核实不了的集合
-  不会成为拒绝的理由。
+- **单卡是明确的退路，绝不拒绝。** 只吃一张卡的构建或路线（原生 `.strata` 的 `--device`、Basalt 配置里的 `gpu`、拆分探测回答「没有」
+  或问不到的构建）会在集合里最好的那张卡上启动——按架构、兼容性和空闲显存挑，不按探测顺序——说明里写清楚是哪张卡在跑、哪些闲着，
+  参数页（或 `--devices`）可以另外指定一张。`--help` 没提拆分不再被当成答案：Strata 的 GGUF 路线会去问构建本身，所以单卡启动是
+  「明确没有」才得到的结果，说明里也会写清楚拿到的是哪种回答。Plinth 核实不了的集合不会成为拒绝的理由。
 - **`--devices auto|cpu|N[,N]`**：`plinth run` 上就有，参数页对应一个**显卡**控件，同样是三个选择：自动、自选的一组卡、或不用卡
   （CPU；只有 llama.cpp 支持，Strata 系引擎只在卡上跑，选了 CPU 会说没有生效）。内存数字跟着有效集合走。
 - **预览打印的就是这次启动的有效参数。** `plinth run --dry-run`（以及应用里的命令预览）读取真正的启动已经记下来的东西——构建的
-  `--help` 和设备列表——并从和说明文字同一份计划生成命令行，所以打印出来的 `--device`/`-c`/`--gpu`/`--layer-split` 就是启动会用的。
-  只有真正启动才需要探测的值，会写成「真正的启动还会去查」。
+  `--help`、设备列表和拆分探测的答案——并从和说明文字同一份计划生成命令行，所以打印出来的 `--device`/`-c`/`--gpu`/`--layer-split`
+  就是启动会用的。只有真正启动才需要探测的值，会写成「真正的启动还会去查」；Strata 的构建还没人问过时，预览会点名
+  `--serve --layer-split bogus` 这次探测，并在答案写下来之前按单卡计划，下一次预览才显示拆分。
 - **设备编号是核对过的，不是猜的。** CUDA 构建用 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 启动，先看它自己的 `--list-devices` 是否
   和探测结果同样的卡、同样的顺序，再用它自己的设备编号（`--device CUDA0,CUDA1`）绑定；Vulkan 构建同理。对不上时不传
   `--device`，计划里会说明：卡由引擎自己挑，显存数字是未知而不是请求集合的总和，而且不会因此拒绝。
@@ -600,7 +639,10 @@ Windows 那张更新卡片在 Linux 上说不出任何真话：那里的包没�
 ### 这个版本没有的
 
 - **多卡只在两张卡上跑过，没在三张卡上跑过。** 验收是在 2 × RTX 4080 SUPER 上做了十三次启动（llama.cpp、Strata 0.1.77 GGUF、
-  PolyStrata 0.1.66；自动、单卡、双卡，以及 CPU）。三张及以上卡里只选一部分的情况只有计划测试覆盖。
+  PolyStrata 0.1.66；自动、单卡、双卡，以及 CPU），之后在那里又重跑了一次 Strata GGUF 路线，通过拆分探测把层铺到两张卡上。
+  三张及以上卡里只选一部分的情况只有计划测试覆盖。
+- **Strata 的上下文可以超过模型的训练窗口。** 双卡重跑时两张卡算出 563456 token，而引擎在不传 rope 缩放时把 262144 当作训练窗口，
+  并会警告；把上下文收进训练窗口，或者传 `--rope-scaling yarn --rope-scale 2.15`，是另一项后续工作，0.1.7 两件都没做。
 - **原生 `.strata` 路线和 Basalt 仍然只用一张卡。** 这两条路线没有用多张卡跑过，也不做多卡声明：原生路线的 `--device` 和
   Basalt 配置里的 `gpu` 只能写一张卡，所以计划会写明哪张卡在跑、其余卡空着。
 - **无密钥的局域网访问是刻意的方便模式，不是安全特性。** 能访问到那个地址的人都能调 API、都能用管理页。请只在信任的网络上使用；
