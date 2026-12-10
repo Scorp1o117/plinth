@@ -118,6 +118,7 @@ pub fn run() {
             cmds::download_start,
             cmds::download_pause,
             cmds::download_cancel,
+            cmds::task_active,
             cmds::engine_list,
             cmds::engine_scan_list,
             cmds::engine_scan_add,

@@ -33,6 +33,18 @@ pub fn gib(bytes: u64) -> f64 {
     bytes as f64 / GIB
 }
 
+/// The `.part.json` files of a library's downloads folder: downloads that stopped somewhere and were never finished
+/// (issue #130). They are read only — the downloader resumes from them when the same file is downloaded again, but no
+/// task in this process can take one over, and the page must not pretend it can.
+fn partial_states(root: &std::path::Path) -> Vec<plinth_runtime::download::state::PartState> {
+    let Ok(dir) = std::fs::read_dir(root.join("downloads")) else { return vec![] };
+    dir.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".part.json"))
+        .filter_map(|p| plinth_runtime::download::state::PartState::load(&p))
+        .collect()
+}
+
 #[derive(Clone, Serialize)]
 pub struct LogLine {
     pub ts_ms: u64,
@@ -149,6 +161,65 @@ pub struct TaskCtl {
     pub done: AtomicBool,
 }
 
+/// A prepare / download run the page can find again after a reload (issue #130). The WebView's own run state only
+/// lives in memory, while the task keeps downloading in this process: the plan it started from and the latest
+/// `task://progress` event of each step are kept here, so `task_active` can hand the page back its run.
+/// The run itself is untouched: this is a snapshot taken from the events `prepare::ev` already emits.
+pub struct RunRec {
+    pub task_id: String,
+    /// `prepare_and_start`, `download_only` or `pack_only`.
+    pub mode: String,
+    /// The plan JSON the page showed (the same value `prepare_plan` answered), so the page can draw it again.
+    pub plan: Value,
+    pub repo: String,
+    pub revision: String,
+    pub engine: String,
+    pub library_root: PathBuf,
+    /// The repository-relative files the run downloads; a `.part.json` of one of them is not a leftover.
+    pub files: Vec<String>,
+    pub started_ms: u64,
+    /// step -> the last `task://progress` event of that step.
+    pub steps: Mutex<HashMap<String, Value>>,
+    pub ctl: Arc<TaskCtl>,
+}
+
+impl RunRec {
+    /// The snapshot the page resumes from: its own `S.run` shape, plus flat progress and what may be done to the task.
+    pub fn json(&self) -> Value {
+        let steps = self.steps.lock().unwrap().clone();
+        let dl = steps.get("download").cloned().unwrap_or(Value::Null);
+        let state = dl["state"].as_str().unwrap_or("");
+        let paused = self.ctl.paused.load(Ordering::SeqCst);
+        json!({
+            "task_id": self.task_id,
+            "kind": "prepare",
+            "mode": self.mode,
+            "plan": self.plan,
+            "repo": self.repo,
+            "revision": self.revision,
+            "engine": self.engine,
+            "library_root": self.library_root.display().to_string(),
+            "target_files": self.files,
+            "started_ms": self.started_ms,
+            "paused": paused,
+            "can_pause": state == "running" && !paused,
+            "can_resume": state == "paused",
+            "can_cancel": !self.ctl.cancelled.load(Ordering::SeqCst),
+            "progress": {
+                "state": dl["state"],
+                "bytes_done": dl["bytes_done"],
+                "bytes_total": dl["bytes_total"],
+                "pct": dl["pct"],
+                "rate_bps": dl["rate_bps"],
+                "eta_s": dl["eta_s"],
+                "file": dl["file"],
+                "endpoint": dl["endpoint"],
+            },
+            "steps": steps,
+        })
+    }
+}
+
 /// The engine host needs the gateway, which must be up before any library is chosen.
 pub enum Slot {
     /// Gateway listening, no engine host yet.
@@ -179,6 +250,8 @@ pub struct App {
     pub logs: Mutex<VecDeque<LogLine>>,
     pub plans: Mutex<HashMap<String, PlanRec>>,
     pub tasks: Mutex<HashMap<String, Arc<TaskCtl>>>,
+    /// The prepare / download runs still going: what a reloaded page binds to again (issue #130).
+    pub runs: Mutex<HashMap<String, Arc<RunRec>>>,
     pub chat_cancel: Mutex<HashSet<String>>,
     pub seq: AtomicU64,
     pub probes: Mutex<HashMap<String, (Instant, Arc<ProbeReport>, u64)>>,
@@ -288,6 +361,56 @@ impl App {
         let ctl = Arc::new(TaskCtl::default());
         tasks.insert(id.clone(), ctl.clone());
         Ok((id, ctl))
+    }
+
+    /// Remember a prepare / download run, so the page can find it again after a reload (issue #130).
+    pub fn track_run(&self, rec: RunRec) {
+        self.runs.lock().unwrap().insert(rec.task_id.clone(), Arc::new(rec));
+    }
+
+    /// Keep the latest progress event of each step of a tracked run (`prepare::ev` calls this for every event).
+    pub fn note_run_step(&self, task: &str, event: &Value) {
+        let Some(rec) = self.runs.lock().unwrap().get(task).cloned() else { return };
+        if let Some(step) = event["step"].as_str() {
+            rec.steps.lock().unwrap().insert(step.to_string(), event.clone());
+        }
+    }
+
+    /// What `task_active` answers: the runs still going (newest first), and the `.part.json` leftovers of runs that no
+    /// longer exist. A leftover is a file only: the downloader resumes from it when the same file is downloaded again,
+    /// but nothing in this process can take it over, and the page says so instead of pretending it can.
+    pub fn active_runs_json(&self) -> Value {
+        let mut g = self.runs.lock().unwrap();
+        g.retain(|_, r| !r.ctl.done.load(Ordering::SeqCst));
+        let mut tasks: Vec<Value> = g.values().map(|r| r.json()).collect();
+        tasks.sort_by_key(|t| std::cmp::Reverse(t["started_ms"].as_u64().unwrap_or(0)));
+        let live: Vec<(String, String)> = g.values().flat_map(|r| r.files.iter().map(move |f| (r.repo.clone(), f.clone()))).collect();
+        let mut roots: Vec<PathBuf> = g.values().map(|r| r.library_root.clone()).collect();
+        drop(g);
+        // Nothing running (the usual case after a restart): the library that is chosen now is where leftovers are.
+        if roots.is_empty() {
+            roots.extend(self.settings().active_library);
+        }
+        roots.sort();
+        roots.dedup();
+        let mut partials: Vec<Value> = vec![];
+        for root in roots {
+            for p in partial_states(&root) {
+                if live.iter().any(|(repo, file)| *repo == p.repo && *file == p.file) {
+                    continue;
+                }
+                partials.push(json!({
+                    "repo": p.repo,
+                    "file": p.file,
+                    "size": p.size,
+                    "done": p.done_total(),
+                    "updated_unix": p.updated_unix,
+                    "root": root.display().to_string(),
+                }));
+            }
+        }
+        partials.sort_by_key(|p| std::cmp::Reverse(p["updated_unix"].as_u64().unwrap_or(0)));
+        json!({ "tasks": tasks, "partials": partials })
     }
 
     pub fn log(&self, app: &AppHandle, level: &'static str, source: &'static str, text: impl Into<String>) {
@@ -479,6 +602,7 @@ impl App {
             logs: Mutex::new(VecDeque::new()),
             plans: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()),
+            runs: Mutex::new(HashMap::new()),
             chat_cancel: Mutex::new(HashSet::new()),
             seq: AtomicU64::new(0),
             probes: Mutex::new(HashMap::new()),
@@ -563,5 +687,107 @@ mod gate_tests {
         assert_eq!(coded.code, Code::LibMoveInProgress);
         drop(gate);
         assert!(super::super::engupd::begin(&app).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod task_active_tests {
+    use super::*;
+
+    fn run_rec(root: &std::path::Path, ctl: &Arc<TaskCtl>) -> RunRec {
+        RunRec {
+            task_id: "task-1".into(),
+            mode: "download_only".into(),
+            plan: json!({ "repo": "o/r", "file": "a.gguf", "engine": "llama_cpp" }),
+            repo: "o/r".into(),
+            revision: "main".into(),
+            engine: "llama_cpp".into(),
+            library_root: root.to_path_buf(),
+            files: vec!["a.gguf".into()],
+            started_ms: 5,
+            steps: Mutex::new(HashMap::new()),
+            ctl: ctl.clone(),
+        }
+    }
+
+    /// Issue #130: what `task_active` answers is exactly what the page binds to again — id, plan, step, bytes, rate,
+    /// and what may be done to the task (the same `TaskCtl` the pause and cancel commands write).
+    #[test]
+    fn a_running_task_comes_back_with_its_progress_and_controls() {
+        let d = tempfile::tempdir().unwrap();
+        let app = App::for_test(d.path());
+        let ctl = Arc::new(TaskCtl::default());
+        app.track_run(run_rec(d.path(), &ctl));
+        // an engine or MTP task this build never tracked: recording its event is a no-op, not a panic
+        app.note_run_step("task-other", &json!({ "step": "download", "state": "running" }));
+        app.note_run_step("task-1", &json!({ "step": "check", "state": "done" }));
+        app.note_run_step(
+            "task-1",
+            &json!({ "step": "download", "state": "running", "bytes_done": 42u64, "bytes_total": 100u64, "pct": 0.42, "rate_bps": 12u64, "file": "a.gguf" }),
+        );
+
+        let v = app.active_runs_json();
+        let t = &v["tasks"][0];
+        assert_eq!(t["task_id"], "task-1");
+        assert_eq!(t["mode"], "download_only");
+        assert_eq!(t["plan"]["repo"], "o/r");
+        assert_eq!(t["steps"]["check"]["state"], "done");
+        assert_eq!(t["steps"]["download"]["state"], "running");
+        assert_eq!(t["progress"]["bytes_done"], 42);
+        assert_eq!(t["progress"]["bytes_total"], 100);
+        assert_eq!(t["progress"]["rate_bps"], 12);
+        assert_eq!(t["progress"]["file"], "a.gguf");
+        assert_eq!(t["can_pause"], true);
+        assert_eq!(t["can_resume"], false);
+        assert_eq!(t["can_cancel"], true);
+        assert_eq!(t["target_files"][0], "a.gguf");
+
+        // paused: the same task, with resume offered instead of pause
+        ctl.paused.store(true, Ordering::SeqCst);
+        app.note_run_step("task-1", &json!({ "step": "download", "state": "paused", "pct": 0.42 }));
+        let v = app.active_runs_json();
+        assert_eq!(v["tasks"][0]["paused"], true);
+        assert_eq!(v["tasks"][0]["can_pause"], false);
+        assert_eq!(v["tasks"][0]["can_resume"], true);
+
+        // a task whose future has returned is no longer active, and its record does not linger
+        ctl.done.store(true, Ordering::SeqCst);
+        assert_eq!(app.active_runs_json()["tasks"].as_array().unwrap().len(), 0);
+        assert!(app.runs.lock().unwrap().is_empty());
+    }
+
+    /// Issue #130 item 4: a `.part.json` of a run that no longer exists is reported as a file (with the bytes it
+    /// already has), never as a task; the one a live run is still writing stays out of the list.
+    #[test]
+    fn leftover_part_states_are_reported_and_live_ones_are_not() {
+        let d = tempfile::tempdir().unwrap();
+        let downloads = d.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let app = App::for_test(d.path());
+        app.settings.lock().unwrap().active_library = Some(d.path().to_path_buf());
+        for (file, done) in [("gone.gguf", 4u64), ("a.gguf", 2u64)] {
+            let mut st = plinth_runtime::download::state::PartState::new("o/r", "main", file, 10, 10, None);
+            st.chunks[0] = done;
+            let (_, state_file) = plinth_runtime::download::state::part_paths(&downloads, "o/r", "main", file);
+            st.save(&state_file).unwrap();
+        }
+        let ctl = Arc::new(TaskCtl::default());
+        app.track_run(run_rec(d.path(), &ctl));
+        app.note_run_step("task-1", &json!({ "step": "download", "state": "running", "pct": 0.1 }));
+
+        let v = app.active_runs_json();
+        let partials = v["partials"].as_array().unwrap();
+        assert_eq!(partials.len(), 1, "the file the live run writes is not a leftover");
+        assert_eq!(partials[0]["file"], "gone.gguf");
+        assert_eq!(partials[0]["done"], 4);
+        assert_eq!(partials[0]["size"], 10);
+
+        // After a restart there is no run at all: both files are listed, from the library that is chosen now.
+        ctl.done.store(true, Ordering::SeqCst);
+        let v = app.active_runs_json();
+        assert_eq!(v["tasks"].as_array().unwrap().len(), 0);
+        let mut files: Vec<String> = v["partials"].as_array().unwrap().iter().map(|p| p["file"].as_str().unwrap_or("").to_string()).collect();
+        files.sort();
+        assert_eq!(files, vec!["a.gguf".to_string(), "gone.gguf".to_string()]);
     }
 }

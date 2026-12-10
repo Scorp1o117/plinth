@@ -29,6 +29,20 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, confirmed: bo
     }
     guard::check_run(&json!({ "confirm": np["confirm"] }), confirmed).map_err(|u| u.plain())?;
     let (task, ctl) = app.register_task("task")?;
+    // A reloaded page finds this pack task again too (issue #130): it is the same kind of long download.
+    app.track_run(super::state::RunRec {
+        task_id: task.clone(),
+        mode: "pack_only".into(),
+        plan: plan.json.clone(),
+        repo: plan.repo.clone(),
+        revision: plan.revision.clone(),
+        engine: plan.engine.clone(),
+        library_root: plan.library_root.clone(),
+        files: plan.files.iter().map(|f| f.0.clone()).collect(),
+        started_ms: super::state::now_ms(),
+        steps: std::sync::Mutex::new(std::collections::HashMap::new()),
+        ctl: ctl.clone(),
+    });
     let (a, h, t, c) = (app.clone(), handle, task.clone(), ctl.clone());
     tauri::async_runtime::spawn(async move {
         // `done` is set however the future ends (return, early error, panic), so the task never stays busy

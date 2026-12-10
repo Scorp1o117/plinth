@@ -23,6 +23,7 @@ import { t, th, ta, lz, raw, loadCatalogs, resolve, applyStatic, msgText } from 
 import { watchInput } from './compose.js';
 import { notesView, releaseUrl } from './updatenotes.js';
 import { badgeView } from './updatebadge.js';
+import { downloadBadgeView } from './downloadbadge.js';
 
 // Panels, by name. Which view and tab shows which panel is in js/routes.js.
 const SCREENS = { workspace, models, prepare, chat, tuning, assets, monitor, logs, settings, feedback, help };
@@ -104,6 +105,26 @@ function renderStatus() {
   if (lv && lv.textContent !== live) { lv.textContent = live; lv.hidden = !live; }
   $('#mock-chip').hidden = !S.gateway?.mock;
   renderUpdateBadge();
+  renderDownloadBadge();
+}
+
+/* ---------- download badge (issue #130) ----------
+// The same pill shape as the update badge (#79), for the prepare run: a run keeps downloading in the backend while the
+// page can be on any screen, and a reloaded page binds to it again (store.js `resumeRun`). The pill shows only while a
+// run is going, says how far its download is, and goes to the prepare page, which holds the details and the pause,
+// resume and cancel buttons. The pure mapping (which run shows, which words, which percent) is js/downloadbadge.js. */
+function renderDownloadBadge() {
+  const btn = $('#download-badge');
+  if (!btn) return;
+  const v = downloadBadgeView(S.run);
+  btn.hidden = !v.visible;
+  if (btn.hidden) return;
+  const label = Object.keys(v.labelParams).length ? th(v.labelKey, v.labelParams) : t(v.labelKey);
+  if (btn.dataset.label !== label) {
+    btn.dataset.label = label;
+    btn.innerHTML = ico('download', true) + '<span>' + esc(label) + '</span>';
+  }
+  btn.setAttribute('aria-label', label);
 }
 
 /* ---------- update badge (issue #79) ----------

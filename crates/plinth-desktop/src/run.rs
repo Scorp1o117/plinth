@@ -8,7 +8,7 @@ use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, Arc};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::sleep;
 
 fn ev(app: &AppHandle, task: &str, step: &str, state: &str, extra: Value) {
@@ -16,6 +16,17 @@ fn ev(app: &AppHandle, task: &str, step: &str, state: &str, extra: Value) {
     if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
         for (k, v) in e {
             o.insert(k.clone(), v.clone());
+        }
+    }
+    // The demo backend's `task_active` answer is kept here, from the same events the page gets (issue #130): a reloaded
+    // page asks for the run again instead of losing it.
+    if let Some(m) = app.try_state::<Arc<Mock>>() {
+        let done = extra["finished"] == json!(true) || state == "error" || state == "cancelled";
+        let mut g = m.inner.lock().unwrap();
+        if done {
+            g.runs.remove(task);
+        } else if let Some(run) = g.runs.get_mut(task) {
+            run["steps"][step] = p.clone();
         }
     }
     let _ = app.emit("task://progress", p);

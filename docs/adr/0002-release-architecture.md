@@ -152,7 +152,8 @@ trait EngineAdapter {
   `design/tokens/tokens.css`, icons from `design/icons`, brand from `design/brand`.
 * UI talks to Rust only through Tauri commands and events. Command names are `snake_case`,
   grouped by crate: `hardware_profile`, `hub_search`, `hub_probe`, `hub_compat`, `catalog_starters`,
-  `library_list`, `library_import_folder`, `download_start|pause|cancel`, `engine_list`,
+  `library_list`, `library_import_folder`, `download_start|pause|cancel`, `task_active` (the runs still going, so a
+  reloaded page can bind to one again), `engine_list`,
   `engine_install`, `prepare_plan`, `prepare_run`, `instance_start|stop|status`, `gateway_status`,
   `settings_get|set`, `logs_tail`. Events: `task://progress`, `instance://state`, `log://line`.
 * The shell first ships against a mock backend (fixtures that match the crates' types), then is

@@ -247,6 +247,16 @@ pub fn download_cancel(app: A<'_>, req: TaskReq) -> R<()> {
     Ok(())
 }
 
+/// The prepare / download runs that are still going, with their latest progress (issue #130). The page asks this when
+/// it starts and after a reload: a WebView reload loses the page's own run state, while the backend task keeps
+/// downloading. Each task carries its id, the plan, the step it is on, bytes done and total, rate, the file it is on,
+/// and whether it can be paused, resumed or cancelled. `partials` are `.part.json` leftovers of runs that no longer
+/// exist: files only, never a task the page could resume.
+#[tauri::command]
+pub fn task_active(app: A<'_>) -> Value {
+    app.active_runs_json()
+}
+
 #[tauri::command]
 pub async fn engine_list(app: A<'_>) -> R<Value> {
     let root = app.library_root().await;
