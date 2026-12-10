@@ -8,9 +8,9 @@ versions visible, so work that slips does not quietly disappear.
 version's scope at the top of "Planned". A deferred item moves to "Backlog" with the reason it waits; it is
 not deleted.
 
-- Current main: 0.1.5 features merged (`a53e88b`); release notes prepared, tag and release follow the merge
-- Next version: **0.1.5**
-- Release notes: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md) · [0.1.5](release-notes-0.1.5.md)
+- Current main: 0.1.6 features merged (`efa75c4`); release notes prepared, tag and release follow the merge
+- Next version: **0.1.6**
+- Release notes: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md) · [0.1.5](release-notes-0.1.5.md) · [0.1.6](release-notes-0.1.6.md)
 
 ## Shipped
 
@@ -75,9 +75,37 @@ Linux platform adaptation (first Linux release) plus the library, Studio and fee
   hardware detection that takes the real card instead of a virtual display adapter (#60).
 - **Update.** A top-right update badge with the new version's notes and the update buttons (#79).
 
+### 0.1.6 — [release notes](release-notes-0.1.6.md)
+
+No model is bound to an engine any more, and the 0.1.5 feedback is finished.
+
+- **Model and engine freedom (#107).** Any `.basalt` pack is planned, prepared and started, and an
+  unverified third-party pack is named by its file, size and recorded digest; the engine list keeps every
+  seat with `engine_choice_unlisted` instead of hiding an engine whose documentation does not list the
+  model's family; the Hub imports unpublished packs; download integrity checks are unchanged. Still
+  refused: a pack given to an engine that cannot read its format, a missing PLE table or tokenizer, a card
+  Basalt has no build for, and a download hash mismatch.
+- **Basalt on 16 GB cards (#108).** No `--resident-budget-gib` is guessed any more: the engine sizes its
+  resident set, and a failed start shows the engine's own `error:` line and its run folder instead of an
+  HTTP 503.
+- **Vision and projectors (#106, #111).** Cards say "projector available" or "no projector file" and no
+  projector path is `null`; one naming rule covers the spellings the ecosystem publishes.
+- **Feedback from 0.1.5 finished (#104 item 4, the rest of #104, #84).** Dialogs whose visibility rode on
+  an animation cannot go grey again; the search takes Chinese through an input method; image recognition
+  no longer reads `null`; thinking can be turned off per request (OpenAI and Anthropic fields — llama.cpp
+  honours it, the specialist engines decide at launch); downloaded rows name the model before the
+  quantisation.
+- **Linux (#87).** One entry per GPU by PCI bus id or UUID, Linux-readable notes that read the same on
+  Linux, and the `plinth` command found inside the AppImage.
+- **Native Strata packs (#75, #94).** PLE table and tokenizer resolve from the package root, Vision and MTP
+  companions are not models, missing companions are coded errors that name the folder to fill, and the
+  prepare page opens the model folder.
+- **Engine start-up test (#55).** Progress while a found build's test runs, and a test that keeps a
+  successful automatic update from logging a failed attempt.
+
 ## Planned
 
-Nothing is scoped beyond 0.1.5 yet. The next version's scope is written here when it is agreed.
+Nothing is scoped beyond 0.1.6 yet. The next version's scope is written here when it is agreed.
 
 ## Backlog (deferred; must not be forgotten)
 
@@ -86,14 +114,9 @@ Nothing is scoped beyond 0.1.5 yet. The next version's scope is written here whe
   table for later v0.7 builds. The goal is to ask the build itself — the way Strata capability probing
   replaced version checks in #33/#37 — and refuse only what it really cannot read. **Wait until the Basalt
   format is stable**; the table is still the safer answer while packs are tied to the build that made them.
-- **Progress while the engine start-up test runs** (#55): the button says the test is running (it can take
-  a minute on a real build) but there is no progress indicator. Left out of #55 deliberately.
 - **Pair table for later Basalt builds** (release-readiness, RC5.4): the v0.7.0/v0.7.1 pair table is reused
   for any later v0.7 build. Re-read it (or replace it with the capability probe above) when a new Basalt
   build ships.
-- **Misleading log line after a successful automatic update** (build-record rc4/rc5): the first start after
-  the update logs "An earlier start already tried to install this update without success…" although the
-  update worked. Wording only; not changed.
 - **Download speed limit** is not supported yet (0.1.0 known limits); Settings says so.
 - **Remote-access firewall elevation** was verified only up to the UAC confirmation dialog.
 - **Platform coverage**: AMD (HIP), Intel Arc (SYCL) and Pascal (CUDA 12) engine packs are verified for
@@ -103,8 +126,8 @@ Nothing is scoped beyond 0.1.5 yet. The next version's scope is written here whe
 - **Basalt temperature-0 determinism**: whether the same settings give the same answer with the MTP draft
   model on and off could not be shown on the test PC (the engine differs between fresh starts on its own).
 - **More download sources and external downloaders** (#80): ModelScope / domestic mirrors and external
-  downloaders (Thunder/迅雷 needs a compliance review first). Not in 0.1.5. The low-cost "export / copy the
-  download link" entry point is noted for evaluation in the next version.
+  downloaders (Thunder/迅雷 needs a compliance review first). Not in 0.1.6: the low-cost "export / copy the
+  download link" first stage has not landed yet, and there is still no adapter for either source.
 - **0.1.5 release acceptance checks** (carried over from the 0.1.5 checklist; record the result here when
   run): the installer proof on an empty profile and an in-place 0.1.2 → 0.1.5 upgrade keeping models and
   settings; the window proof at 125% and 175% display scaling — **done** in the 0.1.5 acceptance on build
