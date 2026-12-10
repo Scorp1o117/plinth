@@ -1518,6 +1518,7 @@
   "settings.cli_add_to_path": "把 plinth 加入我的 PATH",
   "settings.cli_add_to_path_hint": "只改当前用户的 PATH，新开的终端直接输入 plinth 就能用。卸载 Plinth 时会把这一项去掉",
   "settings.cli_added": "plinth 已加入你的 PATH，新开的终端就能找到",
+  "settings.cli_appimage_note": "这是 AppImage 版：plinth 在包内的临时挂载里，关掉 Plinth 就没了，所以不能加到 PATH。想要 PATH 上的 plinth 请安装 .deb",
   "settings.cli_intro": "本应用旁边装有 plinth 命令。脚本和 AI 助手用它运行模型，设置和模型库与本应用共用",
   "settings.cli_location": "程序位置",
   "settings.cli_missing": "本应用旁边没找到 plinth 命令（开发版，或文件被删了）。重新安装 Plinth 就会带上",

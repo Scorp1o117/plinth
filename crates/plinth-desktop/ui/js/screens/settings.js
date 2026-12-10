@@ -8,6 +8,7 @@ import { t, th, ta, lz, raw, msgText, getLang } from '../i18n.js';
 import { engUpdCard, engUpdActions, paintEngUpd } from '../engupd.js';
 import { updateAddressField } from '../updatesrc.js';
 import { notesView, releaseUrl } from '../updatenotes.js';
+import { cliPathState } from '../clipath.js';
 
 const el = () => $('[data-view=settings]');
 const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', notesOpen: false };
@@ -86,12 +87,15 @@ function startupCard() {
 function cliCard() {
   const c = T.cli;
   if (!c) return ''; // not loaded yet, or a build without the command-line commands (the demo backend): no card
-  const body = c.installed
+  const st = cliPathState(c);
+  const line = st.lineHasPath ? th(st.lineKey, { path: c.path }) : t(st.lineKey);
+  // inside an AppImage there is no switch: the copy the app found lives on a mount that is gone when the app exits
+  const found = st.installed
     ? `<p class="t-meta">${t('settings.cli_intro')}</p>
     <div class="api-pill">${ico('terminal')}<div class="grow"><span class="t-meta">${t('settings.cli_location')}</span><code id="cli-path">${esc(c.path)}</code></div><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(c.path)}">${ico('copy', true)}<span>${t('common.copy')}</span></button></div>
-    <label class="switch"><input type="checkbox" data-cli="path" ${c.on_path ? 'checked' : ''}><span class="track"></span><span>${t('settings.cli_add_to_path')}<span class="hint"> ${t('settings.cli_add_to_path_hint')}</span></span></label>
-    <p class="t-meta">${c.on_path ? t('settings.cli_try_short') : th('settings.cli_try_full', { path: c.path })}</p>`
-    : `<p class="t-meta">${t('settings.cli_missing')}</p>`;
+    ${st.switchShown ? `<label class="switch"><input type="checkbox" data-cli="path" ${c.on_path ? 'checked' : ''}><span class="track"></span><span>${t('settings.cli_add_to_path')}<span class="hint"> ${t('settings.cli_add_to_path_hint')}</span></span></label>` : ''}`
+    : '';
+  const body = `${found}<p class="t-meta">${line}</p>`;
   return `<section class="card" id="sec-cli" aria-labelledby="h-cli">
     <header><h2 class="t-card" id="h-cli">${t('settings.cli_title')}</h2></header>
     <div class="stack-sm">${body}</div>

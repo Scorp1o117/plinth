@@ -1518,6 +1518,7 @@
   "settings.cli_add_to_path": "Add plinth to my PATH",
   "settings.cli_add_to_path_hint": "Changes only your user PATH, so new terminals find plinth by name. Uninstalling Plinth takes the entry out again.",
   "settings.cli_added": "plinth is on your PATH. New terminals will find it.",
+  "settings.cli_appimage_note": "This is the AppImage: its plinth sits inside the package on a temporary mount, so it cannot go on your PATH. Install the .deb for a plinth command that stays on the PATH.",
   "settings.cli_intro": "The plinth command is installed next to this app. Scripts and AI agents use it to run models with the same settings and the same model library as the app.",
   "settings.cli_location": "Program",
   "settings.cli_missing": "The plinth command was not found next to this app (a development build, or the file was removed). Reinstall Plinth to get it.",
