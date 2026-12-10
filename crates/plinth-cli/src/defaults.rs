@@ -73,6 +73,12 @@ pub fn listen(given: Option<SocketAddr>) -> SocketAddr {
     given.unwrap_or_else(plinth_runtime::settings::default_gateway_listen)
 }
 
+/// Whether an API request that says nothing about reasoning gets no thinking, from the app's settings (`api`), the same
+/// switch the desktop app's Settings page shows. Off unless the person turned it on.
+pub fn api_thinking_off() -> bool {
+    plinth_runtime::settings::configured_api_thinking_off()
+}
+
 /// The gateway port `plinth net` checks: `--port`, else the app's saved one.
 pub fn port(given: Option<u16>) -> u16 {
     given.unwrap_or_else(plinth_runtime::settings::configured_gateway_port)

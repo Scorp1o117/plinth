@@ -340,7 +340,7 @@ pub async fn start_gateway(app: &Arc<App>) -> Slot {
     *app.gateway_addr.lock().unwrap() = format!("127.0.0.1:{port}");
     let cfg = match super::remote::gateway_config(&s) {
         Ok(c) => c,
-        Err(_) => GatewayConfig { listen: ([127, 0, 0, 1], port).into(), local_token: super::hub::local_token(), ..GatewayConfig::default() },
+        Err(_) => GatewayConfig { listen: ([127, 0, 0, 1], port).into(), local_token: super::hub::local_token(), api_thinking_off: s.api.thinking_off_by_default, ..GatewayConfig::default() },
     };
     match Gateway::start(cfg).await {
         Ok(g) => {

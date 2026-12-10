@@ -20,6 +20,7 @@ import * as hub from './hub.js';
 import { renderRail, RAIL } from './rail.js';
 import { TITLES, parse, hashOf } from './routes.js';
 import { t, th, ta, lz, raw, loadCatalogs, resolve, applyStatic, msgText } from './i18n.js';
+import { watchInput } from './compose.js';
 import { notesView, releaseUrl } from './updatenotes.js';
 import { badgeView } from './updatebadge.js';
 
@@ -226,7 +227,10 @@ document.addEventListener('click', (e) => {
   const order = document.getElementById('onb')?.open && onboarding.actions ? [onboarding.actions, ...registry] : registry;
   for (const r of order) if (r[el.dataset.action]) { r[el.dataset.action](el, e); return; }
 });
-document.addEventListener('input', (e) => { for (const s of Object.values(SCREENS)) s.onInput?.(e); onboarding.onInput?.(e); });
+const fanOutInput = (e) => { for (const s of Object.values(SCREENS)) s.onInput?.(e); onboarding.onInput?.(e); };
+// Nothing is committed while an input method is composing (js/compose.js): the half-typed pinyin of a Chinese
+// search must not be filtered, replaced or reordered, and the commit waits for compositionend (issue #104 item 1).
+watchInput(document, fanOutInput);
 document.addEventListener('change', (e) => { for (const s of Object.values(SCREENS)) s.onChange?.(e); onboarding.onChange?.(e); hub.onChange(e); });
 document.addEventListener('keydown', (e) => { for (const s of Object.values(SCREENS)) s.onKey?.(e); onboarding.onKey?.(e); });
 // A dialog opened with showModal() closes on backdrop click; Esc (cancel) goes the same way, on the entry path.

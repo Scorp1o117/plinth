@@ -172,6 +172,9 @@ impl Mock {
             "theme": "system",
             "telemetry": false,
             "onboarding": { "done": false, "step": 0, "choices": {} },
+            "chat": {},
+            // the unified API for outside clients: no thinking only when a request asks (issue #104 item 3)
+            "api": { "thinking_off_by_default": false },
             "mock_fail": ""
         });
         if let Ok(s) = std::fs::read_to_string(&settings_path) {

@@ -115,6 +115,12 @@ curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/js
      -d '{"model":"<model>","messages":[{"role":"user","content":"Say hi"}]}'
 ```
 
+A reasoning model (Qwen3 and the templates like it) writes its thinking before the answer. Ask for none with
+`"reasoning_effort": "none"`, or `"chat_template_kwargs": {"enable_thinking": false}`; Anthropic's `/v1/messages` takes
+`"thinking": {"type": "disabled"}`. The gateway maps them to the field the running engine reads (llama.cpp's chat template);
+Strata, PolyStrata and Basalt decide reasoning when they start, so a request cannot change it there. `GET /health` says
+which of the two applies. Details in [`docs/cli-for-agents.md`](docs/cli-for-agents.md).
+
 ## Engines
 
 All four engines are listed and start like any other; nothing is bundled in the installer. Each build is downloaded on demand for this PC's card and checked against its official SHA-256.

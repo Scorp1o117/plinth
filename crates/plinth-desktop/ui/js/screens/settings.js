@@ -138,6 +138,7 @@ function networkCard() {
       <div class="field"><label for="s-par">${t('settings.downloads_at_once')}</label><input class="input mono" id="s-par" type="number" min="1" max="16" data-dl="parallel_files" value="${s.downloads?.parallel_files ?? ''}" placeholder="2"><span class="hint">${t('settings.downloads_at_once_hint')}</span></div>
       <div class="field"><label for="s-rng">${t('settings.requests_per_file')}</label><input class="input mono" id="s-rng" type="number" min="1" max="32" data-dl="range_requests" value="${s.downloads?.range_requests ?? ''}" placeholder="4"><span class="hint">${t('settings.requests_per_file_hint')}</span></div>
       <div class="field"><label for="s-port">${t('settings.unified_api_port')}</label><input class="input mono" id="s-port" type="number" min="1024" max="65535" data-s="gateway_port" value="${s.gateway_port || 17870}"><span class="hint">${t('settings.if_you_change_it_update')}</span></div>
+      <label class="switch"><input type="checkbox" id="s-api-thinking" data-api="thinking_off_by_default" ${s.api?.thinking_off_by_default ? 'checked' : ''}><span class="track"></span><span>${t('settings.api_no_thinking')}<span class="hint"> ${t('settings.api_no_thinking_hint')}</span></span></label>
     </div>
     ${remoteBlock()}
   </section>`;
@@ -553,6 +554,8 @@ export async function onChange(e) {
   if (!el().contains(box) && !box.closest?.('[data-view=workspace]')) return;
   if (box.id === 'diag-engine-log') { T.diagEngine = box.checked; return; }
   if (box.dataset?.cli === 'path') return cliPathChange(box);
+  // The unified API's own default for reasoning: a request that says nothing gets no thinking (off by default).
+  if (box.dataset?.api) return patch({ api: { thinking_off_by_default: box.checked } });
   if (box.dataset?.dl) return downloadChange(box);
   if (box.dataset?.r) return remoteSwitch(box);
   if (box.dataset?.al && el().contains(box)) return autoChange(box);

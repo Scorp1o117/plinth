@@ -76,7 +76,9 @@ pub struct LibraryModel {
     pub api_name: String,
     /// A vision projector will be passed to llama.cpp for this model.
     pub vision: bool,
-    /// The projector's id (a path below `models/`), when `vision` is on.
+    /// The projector's id the screen names: its path below `models/`, else the id of the model folder that lists it (an
+    /// import from another volume keeps the weights and the projector where the user keeps them). A chosen projector whose
+    /// file is gone keeps the id it was saved under, so the setting can say which file is missing instead of `null`.
     pub mmproj: Option<String>,
     /// `folder` (found beside the model), `override` (chosen), `off` (turned off), `none` (there is none).
     pub mmproj_source: crate::vision::VisionSource,
@@ -246,9 +248,7 @@ fn enrich(lib: &Library, models: &mut [LibraryModel]) {
     use crate::modelmeta::{read_dir_entries, resolve_model_file, MmprojSetting, ModelMeta};
     use crate::types::MmprojChoice;
     use crate::vision::{self, VisionSource};
-    let root = lib.root().join("models");
     let mut folders: std::collections::HashMap<PathBuf, std::collections::BTreeMap<String, Result<ModelMeta, String>>> = Default::default();
-    let id_of = |p: &Path| p.strip_prefix(&root).ok().map(|r| r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"));
     for m in models.iter_mut() {
         // The settings of a model are saved in its own folder, and the model's bytes are where the folder lists them: an
         // import from another volume leaves the weights where the user keeps them.
@@ -273,27 +273,49 @@ fn enrich(lib: &Library, models: &mut [LibraryModel]) {
         if let Some(a) = meta.selected_default().and_then(|p| p.alias.clone()) {
             m.api_name = a;
         }
-        let choice = match &meta.mmproj {
-            MmprojSetting::Auto => None,
-            MmprojSetting::Off => Some(MmprojChoice::Off),
-            MmprojSetting::File { file } => resolve_model_file(lib, file).ok().map(MmprojChoice::File),
+        // The projector the launch pairs: the saved choice (a file that is gone stays a choice, see below), or the
+        // one beside the model. Only the file names are looked at here; the launch reads the projector's header.
+        let chosen = match &meta.mmproj {
+            MmprojSetting::File { file } => Some(file.clone()),
+            _ => None,
         };
-        // Only the file names are looked at here; the launch reads the projector's header.
-        let (file, source) = match &choice {
-            Some(MmprojChoice::Off) => (None, VisionSource::Off),
-            Some(MmprojChoice::File(p)) => (Some(p.clone()), VisionSource::Override),
-            None => match vision::sibling_mmproj(&path) {
+        let resolved = chosen.as_deref().and_then(|f| resolve_model_file(lib, f).ok());
+        let choice = match &meta.mmproj {
+            MmprojSetting::Off => Some(MmprojChoice::Off),
+            MmprojSetting::File { .. } => resolved.clone().map(MmprojChoice::File),
+            MmprojSetting::Auto => None,
+        };
+        let (file, source) = match &meta.mmproj {
+            MmprojSetting::Off => (None, VisionSource::Off),
+            // the chosen file, or the fact that it is gone: the row still says which file was chosen
+            MmprojSetting::File { .. } => (resolved.clone(), VisionSource::Override),
+            MmprojSetting::Auto => match vision::sibling_mmproj(&path) {
                 Some(p) => (Some(p), VisionSource::Folder),
                 None => (None, VisionSource::None),
             },
         };
         m.vision = file.is_some();
-        m.mmproj = file.as_deref().and_then(id_of);
+        // The id the screen names: the file's own id where the listing can give one (an import from another volume
+        // keeps the projector beside the weights, outside `<library>/models`, and `model_id_of_file` finds the folder
+        // that lists it), or, for a chosen projector that is not here any more, the id it was saved under. Never a
+        // `null`: the vision setting used to print "null (file not found)" for both cases (issue #104 item 2).
+        m.mmproj = match (&file, &chosen) {
+            (Some(p), _) => model_id_of_file(lib, p),
+            (None, Some(id)) => Some(id.clone()),
+            (None, None) => None,
+        };
         m.mmproj_source = source;
         // The multimodal state the card and the library row show: read from the file the launch reads (a
         // header only), with the saved choice applied exactly as the launch applies it (issue #73). A native
         // pack's state comes from its extension, and it never warns about a projector.
-        m.multimodal = Some(vision::multimodal_state(&path, choice.as_ref()));
+        let mut state = vision::multimodal_state(&path, choice.as_ref());
+        // A chosen projector that is not on this PC any more is not "the repository has none": the chosen file is
+        // a repository file, so the state offers to fetch it (issue #106's two answers, which the screens word apart).
+        if file.is_none() && chosen.as_deref().is_some_and(|id| plinth_core::projector::is_projector(id.rsplit('/').next().unwrap_or(id))) {
+            state.projector_fetchable = true;
+            state.understands_images = true;
+        }
+        m.multimodal = Some(state);
     }
 }
 
@@ -732,6 +754,12 @@ struct ResolvedParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vision::VisionSource;
+
+    /// A GGUF header a launch can read (the projector pairing and the card's state look at it).
+    fn header(architecture: &str) -> Vec<u8> {
+        crate::gguf::testutil::Builder::new().str("general.architecture", architecture).tensor("t").build()
+    }
 
     fn lib_with(files: &[(&str, usize)]) -> (tempfile::TempDir, Library) {
         let d = tempfile::tempdir().unwrap();
@@ -805,6 +833,8 @@ mod tests {
         let dir = imported_in_place(&d, "keep", &[("keep-Q4_K_M.gguf", 700), ("mmproj-keep.gguf", 5)]);
         // the folder holds no link to the weights: only the sidecar says where they are
         assert!(!dir.join("keep-Q4_K_M.gguf").exists());
+        // a real header on the projector: pairing it reads the file's own facts (its size in the listing stays the sidecar's)
+        std::fs::write(d.path().join("elsewhere/keep/mmproj-keep.gguf"), header("clip")).unwrap();
 
         // listed under the id of its folder, with the bytes it has, like every other model
         let l = list_library_models(&lib);
@@ -820,6 +850,64 @@ mod tests {
         // the projector the import left beside the weights is offered as an override (it is not a model of its own)
         assert_eq!(list_projectors(&lib), ["local/keep/imported/mmproj-keep.gguf"]);
         assert!(l[0].vision, "a projector sits beside the weights");
+        // and the row names it: the old listing asked the path for an id below `<library>/models`, which a projector kept
+        // beside imported weights is not, so the vision setting said "null (file not found)" (issue #104 item 2)
+        assert_eq!(l[0].mmproj.as_deref(), Some("local/keep/imported/mmproj-keep.gguf"), "the projector's id, never null");
+        assert_eq!((l[0].mmproj_source, l[0].multimodal.as_ref().map(|v| v.projector_present)), (VisionSource::Folder, Some(true)));
+        assert_eq!(l[0].multimodal.as_ref().unwrap().label(), "text_vision");
+    }
+
+    /// Turning image recognition on for a local model must name the projector beside it. The row used to keep the raw path
+    /// and strip `<library>/models` off it, which is nothing for a file the launch resolves elsewhere; the screen then drew
+    /// `null (file not found)` (issue #104 item 2).
+    #[test]
+    fn a_local_vision_model_names_the_projector_that_sits_beside_it() {
+        let (d, lib) = lib_with(&[
+            ("o/vis/main/vis-Q8_0.gguf", 700),
+            ("o/vis/main/mmproj-vis-F16.gguf", 5),
+            // a second projector, the worse one by preference: f16 wins over q8_0
+            ("o/vis/main/mmproj-vis-Q8_0.gguf", 4),
+        ]);
+        for (file, arch) in [("vis-Q8_0.gguf", "qwen3vl"), ("mmproj-vis-F16.gguf", "clip"), ("mmproj-vis-Q8_0.gguf", "clip")] {
+            std::fs::write(d.path().join("models/o/vis/main").join(file), header(arch)).unwrap();
+        }
+        let l = list_library_models(&lib);
+        assert_eq!(l.len(), 1);
+        let row = &l[0];
+        assert_eq!(row.mmproj.as_deref(), Some("o/vis/main/mmproj-vis-F16.gguf"));
+        assert_eq!((row.vision, row.mmproj_source), (true, VisionSource::Folder));
+        // the JSON a screen reads carries a string there, and the card's badge is "text + images"
+        let json = serde_json::to_value(row).unwrap();
+        assert_eq!(json["mmproj"], serde_json::json!("o/vis/main/mmproj-vis-F16.gguf"), "{json}");
+        assert_eq!(row.multimodal.as_ref().unwrap().label(), "text_vision");
+    }
+
+    /// A chosen projector whose file is gone (removed after it was saved) is not `null` and not "the repository has none":
+    /// the row keeps the id so the setting names the file, and the state asks to fetch it (issue #104 item 2).
+    #[test]
+    fn a_chosen_projector_that_is_not_here_keeps_its_id_and_asks_to_fetch_it() {
+        let (d, lib) = lib_with(&[
+            ("o/vis/main/vis-Q8_0.gguf", 700),
+            ("o/vis/main/mmproj-vis-F16.gguf", 5),
+        ]);
+        std::fs::write(d.path().join("models/o/vis/main/vis-Q8_0.gguf"), header("qwen3vl")).unwrap();
+        std::fs::write(d.path().join("models/o/vis/main/mmproj-vis-F16.gguf"), header("clip")).unwrap();
+        let id = "o/vis/main/vis-Q8_0.gguf";
+        let projector = "o/vis/main/mmproj-vis-F16.gguf";
+        {
+            let store = crate::modelmeta::ModelStore::new(&lib);
+            store.set_mmproj(id, crate::modelmeta::MmprojSetting::File { file: projector.into() }).unwrap();
+        }
+        // the file goes away; the saved choice stays (a launch warns and runs text only)
+        std::fs::remove_file(d.path().join("models/o/vis/main/mmproj-vis-F16.gguf")).unwrap();
+        let l = list_library_models(&lib);
+        let row = &l[0];
+        assert_eq!(row.mmproj.as_deref(), Some(projector), "the chosen file is named, not null");
+        assert_eq!((row.vision, row.mmproj_source), (false, VisionSource::Override));
+        let state = row.multimodal.as_ref().unwrap();
+        assert_eq!((state.projector_present, state.projector_fetchable), (false, true), "{state:?}");
+        assert_eq!(state.label(), "vision_projector_available", "the offer is to fetch it, not \"the repository has none\"");
+        assert_eq!(serde_json::to_value(row).unwrap()["mmproj"], serde_json::json!(projector));
     }
 
     #[test]

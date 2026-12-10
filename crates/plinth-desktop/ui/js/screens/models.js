@@ -8,6 +8,7 @@ import { packInLibrary, packLine, publishedPack } from '../nativepack.js';
 import { cardFamilyIcon } from '../modelfamily.js';
 import { currentPlan } from './prepare.js';
 import { api, listen } from '../api.js';
+import { imeKeystroke } from '../compose.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=models]');
@@ -477,4 +478,4 @@ async function scan() {
   try { const r = await api.importFolder(p, false); M.imp = { ...r, path: p, selected: (r.candidates || []).map((c) => c.id) }; } catch (e) { M.imp = { path: p, error: e.message }; bad($('#h-imp')?.closest('section')); }
   draw();
 }
-export function onKey(e) { if (e.key === 'Enter' && e.target.id === 'q') actions['models-search'](); if (e.key === 'Enter' && e.target.id === 'imp-path') actions['imp-scan'](); }
+export function onKey(e) { if (e.key === 'Enter' && imeKeystroke(e)) return; if (e.key === 'Enter' && e.target.id === 'q') actions['models-search'](); if (e.key === 'Enter' && e.target.id === 'imp-path') actions['imp-scan'](); }

@@ -16,7 +16,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.join(here, '..', 'ui');
 const load = async (rel) => import('data:text/javascript;base64,' + Buffer.from(readFileSync(path.join(ui, rel), 'utf8')).toString('base64'));
 
-const { visionState, visionTaskKey, visionBadgeHtml, projectorNote } = await load('js/visionstate.js');
+const { visionState, visionTaskKey, visionBadgeHtml, projectorNote, projectorName } = await load('js/visionstate.js');
 const I = await load('js/i18n.js');
 const zh = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
 const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
@@ -111,5 +111,18 @@ test('the card says which projector file comes with the download', () => {
     assert.ok(cat['models.projector_comes_with_the_download']?.includes('{name}'), 'name parameter');
     assert.ok(cat['models.projector_comes_with_the_download']?.includes('{size}'), 'size parameter');
     assert.ok(cat['models.projector_in_the_repository_comes_with_the_download'], 'the unnamed projector line');
+  }
+});
+
+test('a row that cannot name its projector never shows the word null', () => {
+  // issue #104 item 2: the vision setting printed "null (file not found)" because the row's id came from stripping the
+  // library path off a file the launch resolved elsewhere. The id is fixed in the backend; this is the screen's own guard.
+  assert.equal(projectorName('o/repo/main/mmproj-F16.gguf'), 'mmproj-F16.gguf');
+  for (const missing of [null, undefined, '']) assert.equal(projectorName(missing), '', String(missing));
+  // the two catalog sentences a missing chosen projector uses carry the file's name, and neither says null
+  for (const cat of [en, zh]) {
+    assert.ok(cat['hub.file_not_found']?.includes('{mmproj}'), 'the chosen entry names the file');
+    assert.ok(cat['hub.chosen_projector_not_here']?.includes('{mmproj}'), 'the hint names the file');
+    assert.doesNotMatch(cat['hub.chosen_projector_not_here'], /null/, 'no placeholder leaks the word null');
   }
 });
