@@ -266,9 +266,13 @@ pub fn prepare_plan(m: M<'_>, req: PlanReq) -> R<Value> {
         problems.push(mp(Code::PlanDiskLow, &[("drive", json!(letter.to_string())), ("free", json!((free * 1e9) as u64)), ("needed", json!((disk_needed * 1e9) as u64))]));
     }
     let id = m.next_id("plan");
+    // The same copy-download-link list the real backend makes from the plan's files (issue #80): built by the
+    // downloader's own URL function, model file first. The demo's repositories are real Hub ids, so the links are too.
+    let names: Vec<String> = downloads.iter().filter_map(|d| d["name"].as_str().map(String::from)).collect();
+    let links = plinth_runtime::download::links::download_links(&req.repo, "main", &names, names.first().map(String::as_str).unwrap_or_default()).unwrap_or_default();
     let pj = json!({
         "id": id, "repo": req.repo, "name": c.name, "file": f.name, "quant": f.quant, "engine": engine, "engine_name": ename,
-        "library_root": root, "downloads": downloads, "download_gb": download_gb, "reuse_gb": reuse_gb, "disk_needed_gb": disk_needed,
+        "library_root": root, "downloads": downloads, "links": links, "download_gb": download_gb, "reuse_gb": reuse_gb, "disk_needed_gb": disk_needed,
         "free_gb": free, "ok": problems.is_empty(), "problems": problems, "needs_convert": needs_convert, "verdict": f.verdict,
         "engine_install": { "needed": !installed, "label": elabel, "size_mb": emb },
         "steps": [

@@ -103,8 +103,10 @@ Nothing is scoped beyond 0.1.5 yet. The next version's scope is written here whe
 - **Basalt temperature-0 determinism**: whether the same settings give the same answer with the MTP draft
   model on and off could not be shown on the test PC (the engine differs between fresh starts on its own).
 - **More download sources and external downloaders** (#80): ModelScope / domestic mirrors and external
-  downloaders (Thunder/迅雷 needs a compliance review first). Not in 0.1.5. The low-cost "export / copy the
-  download link" entry point is noted for evaluation in the next version.
+  downloaders (Thunder/迅雷 needs a compliance review first). Not in 0.1.5. The low-cost entry point is in
+  `main` for 0.1.6: the prepare page's "copy download links" copies each file's Hugging Face address, one per
+  line, and the download settings say that a mirror plus "import local files" is the manual workaround. No
+  mirror is served by Plinth, so the ModelScope source is still open.
 - **0.1.5 release acceptance checks** (carried over from the 0.1.5 checklist; record the result here when
   run): the installer proof on an empty profile and an in-place 0.1.2 → 0.1.5 upgrade keeping models and
   settings; the window proof at 125% and 175% display scaling — **done** in the 0.1.5 acceptance on build

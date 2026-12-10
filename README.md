@@ -209,6 +209,7 @@ The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`
 - **Engines are downloaded on demand, never bundled.** The specialist engines were verified on one model family, on one PC; another model is offered with a warning and the engine decides. A GGUF on Basalt is converted first (about 37 GB, only after you agree, and slower than a native pack), and a Strata conversion today is about 25 GB and about 60 minutes.
 - **PolyStrata maps about 11.5 GB of per-layer table into RAM.** With less free memory than the verified run had it pages from disk, so loading is slower; Plinth warns rather than refusing.
 - **Estimates are estimates.** Video memory, loading progress and non-live speed are worked out from this PC and the file headers, and the interface marks them as such. Downloads cannot be speed-limited yet.
+- **Copying a download link is not a mirror.** The prepare page's **Copy download links** action puts each file's Hugging Face address on the clipboard, one per line with the model file first, so a browser or a download tool can fetch them; **Import local files** adds them afterwards. Plinth downloads from the sources in Settings, the action itself makes no request, and a ModelScope source is still open in issue #80.
 
 ## Privacy and security
 

@@ -202,10 +202,20 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     let problems: Vec<Value> = problems.iter().map(|c| c.to_json()).collect();
     let id = app.next_id("plan");
     let first = files.first().map(|f| f.0.clone()).unwrap_or_default();
+    // What "copy download link" puts on the clipboard (issue #80's low-cost path): the real Hugging Face address of
+    // every file this plan would fetch, the model file first, built by the downloader's own URL function. Nothing is
+    // requested here, a local folder has no Hub address, and no mirror is invented: a ModelScope source is not this.
+    let links = if req.repo.starts_with("local/") {
+        Vec::new()
+    } else {
+        let paths: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
+        let rev = req.revision.clone().unwrap_or_else(|| revision.clone());
+        plinth_runtime::download::links::download_links(&req.repo, &rev, &paths, &first).unwrap_or_default()
+    };
     let pj = json!({
         "id": id, "repo": req.repo, "name": name, "file": first, "quant": quant, "engine": "llama_cpp", "engine_name": "llama.cpp",
         "revision": req.revision,
-        "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(dl_bytes), "reuse_gb": gb(reuse_bytes),
+        "library_root": root.to_string_lossy(), "downloads": downloads, "links": links, "download_gb": gb(dl_bytes), "reuse_gb": gb(reuse_bytes),
         "disk_needed_gb": gb(needed), "free_gb": free.map(gb).unwrap_or(0.0), "ok": problems.is_empty(), "problems": problems,
         "needs_convert": false, "verdict": verdict, "confirm": big.json(),
         // The multimodal state (issue #73): whether the model understands images and whether its local files

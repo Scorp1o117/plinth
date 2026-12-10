@@ -12,6 +12,7 @@
 //! * Free space that must remain after a download (`space_reserve_bytes`, 512 MiB).
 //! * A hash mismatch moves the file to `downloads/quarantine/`. Nothing unverified enters the store.
 
+pub mod links;
 pub mod remote;
 pub mod state;
 
