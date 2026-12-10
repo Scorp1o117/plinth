@@ -27,7 +27,7 @@ folder). Nothing is added to the PATH by default, so an agent should not rely on
 4. The default `%LOCALAPPDATA%\Plinth\plinth.exe`.
 
 **Linux.** The `.deb` installs `/usr/bin/plinth`, which is on the PATH already; the AppImage carries the same binary
-inside the package (next to the app, under `usr/bin`) and does not put it on the PATH.
+inside the package at `usr/lib/Plinth/plinth` and does not put it on the PATH.
 
 1. `command -v plinth` (the `.deb`, or a copy the person put on the PATH).
 2. `/usr/bin/plinth` from the `.deb`.
