@@ -208,17 +208,21 @@ fn emit(app: &App, h: &AppHandle, payload: Value, last: bool) {
     let _ = h.emit("engupd://state", payload);
 }
 
-/// Taken for the length of an update or rollback; `None` when another one is running.
-fn begin(app: &App) -> Option<Arc<AtomicBool>> {
+/// Taken for the length of an update or rollback. The coded error says which: a library move is running (the update would
+/// write into the folder whose files are moving), or another update is (issue #125).
+pub(super) fn begin(app: &App) -> Result<Arc<AtomicBool>, Coded> {
+    if app.library_moving.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(Coded::new(Code::LibMoveInProgress));
+    }
     let mut g = app.eng_update.lock().unwrap();
     if g.busy {
-        return None;
+        return Err(Coded::new(Code::EngineUpdateBusy));
     }
     let c = Arc::new(AtomicBool::new(false));
     g.busy = true;
     g.cancel = Some(c.clone());
     g.progress = None;
-    Some(c)
+    Ok(c)
 }
 
 /// The engine an update or rollback request names.
@@ -401,7 +405,7 @@ pub async fn engine_update_run(handle: AppHandle, app: A<'_>, req: RunReq) -> R<
     let live = live_engine(&app, engine).await;
     check_confirmation(live.as_ref(), req.confirmed_generation).map_err(|u| u.plain())?;
     let if_running = if_running_for(req.confirmed_generation);
-    let Some(cancel) = begin(&app) else { return Err(UiErr::new(Coded::new(Code::EngineUpdateBusy), &[]).plain()) };
+    let cancel = begin(&app).map_err(|c| UiErr::of(c).plain())?;
     let task = app.next_id("engupd");
     let t2 = task.clone();
     tauri::async_runtime::spawn(async move {
@@ -480,9 +484,7 @@ pub async fn engine_rollback(handle: AppHandle, app: A<'_>, req: RollbackReq) ->
     // its lock when it stops it.
     let live = live_engine(&app, engine).await;
     check_confirmation(live.as_ref(), req.confirmed_generation).map_err(|u| u.plain())?;
-    if begin(&app).is_none() {
-        return Err(UiErr::new(Coded::new(Code::EngineUpdateBusy), &[]).plain());
-    }
+    begin(&app).map_err(|c| UiErr::of(c).plain())?;
     let out = rollback_run(&app, &handle, engine, live.is_some(), if_running_for(req.confirmed_generation)).await;
     let payload = match &out {
         Ok(v) => json!({ "kind": "rollback", "engine": engine.as_str(), "state": "rolled_back", "result": v, "ts_ms": now_ms() }),

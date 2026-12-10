@@ -18,7 +18,7 @@ use super::{
     engine,
     errors::{self, err, UiErr},
     settings,
-    state::App,
+    state::{App, MoveStart},
 };
 use plinth_core::msg::{Code, Coded, HasCode};
 use plinth_runtime::library::migrate::{self, CancelToken, MovePlan, MoveProgress, MoveSink, MoveState};
@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
 };
 use tauri::{AppHandle, Emitter, State};
 
@@ -173,6 +173,19 @@ fn move_payload(p: &MoveProgress) -> Value {
     v
 }
 
+/// The event a refused move sends: no byte was written, and the message names what has to be waited for or changed.
+fn failed(coded: &Coded) -> MoveProgress {
+    MoveProgress {
+        state: MoveState::Failed,
+        files_done: 0,
+        files_total: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        label: String::new(),
+        message: Some(coded.clone()),
+    }
+}
+
 /// A move whose copy has finished but whose settings change is still to come.
 fn running() -> bool {
     job().lock().unwrap().as_ref().is_some_and(|j| j.last.as_ref().is_none_or(|p| p.state == MoveState::Running))
@@ -210,11 +223,19 @@ pub async fn library_root_add(app: A<'_>, req: PathArg) -> R<Value> {
 pub async fn library_root_plan(app: A<'_>, req: PathArg) -> R<Value> {
     let target = folder(&req.path)?;
     let source = app.library_root().await;
+    let writing = app.running_tasks();
+    let writers = app.library_writers.load(Ordering::SeqCst);
     let plan = tokio::task::spawn_blocking(move || migrate::plan_move(&source, &target))
         .await
         .map_err(|e| errors::err(Code::InternalError, &[("detail", json!(e.to_string()))]))?
         .map_err(|e| errors::from_runtime(&e).plain())?;
-    Ok(plan_json(&plan))
+    let mut v = plan_json(&plan);
+    // What else would make a move refuse right now: the tasks still writing into the library (a live download or
+    // conversion), and the engine update. The screen disables the move and says why; the command checks again.
+    v["writing"] = json!(writing);
+    // An import, a removal or a cleanup running now: it has no task id, and it is refused while a move runs.
+    v["writers"] = json!(writers);
+    Ok(v)
 }
 
 fn plan_json(p: &MovePlan) -> Value {
@@ -227,6 +248,10 @@ fn plan_json(p: &MovePlan) -> Value {
         "free_bytes": p.free_bytes,
         "same_volume": p.same_volume,
         "fits": p.fits,
+        // An unfinished download stops a move, and so does a model whose import references files outside the root: the
+        // card names both instead of letting the move fail later.
+        "parts": p.parts,
+        "external": p.external,
     })
 }
 
@@ -251,13 +276,16 @@ pub async fn library_root_activate(handle: AppHandle, app: A<'_>, req: ActivateA
         if running() {
             return Err(blocked(Code::LibMoveBlockedBusy));
         }
+        // The gate: refuse while any download, conversion or install is running, and hold new ones out until the move
+        // ends. Taken before the plan, so the plan and the move see the same library.
+        let gate = app.begin_move()?;
         let (from, to) = (source.clone(), target.clone());
         let plan = tokio::task::spawn_blocking(move || migrate::plan_move(&from, &to))
             .await
             .map_err(|e| errors::err(Code::InternalError, &[("detail", json!(e.to_string()))]))?
             .map_err(|e| errors::from_runtime(&e).plain())?;
         plan.check_space().map_err(|e| errors::from_runtime(&e).plain())?;
-        start_move(app.inner().clone(), handle, plan)?;
+        start_move(app.inner().clone(), handle, plan, gate)?;
         return Ok(json!({ "settings": settings::get(app.inner()).await, "move": move_status() }));
     }
     // The new root gets the library layout now (a nested folder is created whole), then the settings say it is active.
@@ -314,7 +342,7 @@ pub fn library_move_status() -> Value {
 
 /// Starts the move on a background task: the copy runs on a blocking thread, the settings change after it, and everything
 /// the person needs to see is an event on [`MOVE_EVENT`].
-fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan) -> R<()> {
+fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart) -> R<()> {
     let cancel = CancelToken::default();
     {
         let mut g = job().lock().unwrap();
@@ -326,10 +354,38 @@ fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan) -> R<()> {
     let sink = EmitSink { handle: handle.clone() };
     let target = plan.target.clone();
     tauri::async_runtime::spawn(async move {
-        let work = plan.clone();
-        let res = tokio::task::spawn_blocking(move || migrate::move_library(&work, &sink, &cancel))
-            .await
-            .unwrap_or_else(|e| Err(plinth_runtime::Error::Internal(format!("the move task ended: {e}"))));
+        // The gate lives until the settings say the new root is the library: no task can start writing into either folder
+        // in between, and it is released however this task ends.
+        let _gate = gate;
+        let (work, source) = (plan.clone(), plan.source.clone());
+        let res = tokio::task::spawn_blocking(move || {
+            // The library's own locks, for the length of the copy: no download can register while they are held, and the
+            // store cannot be written. The check below is made inside them, so it sees every download that started before
+            // the move and holds out every one that would start after (issue #125).
+            let lib = match plinth_runtime::Library::open(&source) {
+                Ok(l) => l,
+                Err(e) => {
+                    let c = e.coded();
+                    sink.emit(&failed(&c));
+                    return Err(c);
+                }
+            };
+            let lock = lib.lock_move();
+            let parts = plinth_runtime::library::partial_names(&lib.downloads_dir());
+            let blocked = if !parts.is_empty() {
+                Some(Coded::new(Code::LibMoveUnfinished).with("files", json!(parts)))
+            } else {
+                let active = lock.active_downloads();
+                (!active.is_empty()).then(|| Coded::new(Code::LibMoveWriting).with("tasks", json!(active)))
+            };
+            if let Some(c) = blocked {
+                sink.emit(&failed(&c));
+                return Err(c);
+            }
+            migrate::move_library(&work, &sink, &cancel).map_err(|e| e.coded())
+        })
+        .await
+        .unwrap_or_else(|e| Err(Coded::new(Code::InternalError).with("detail", format!("the move task ended: {e}"))));
         match res {
             Ok(out) => {
                 if let Err(e) = app
@@ -357,11 +413,11 @@ fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan) -> R<()> {
                     app.log(&handle, "warn", "library", format!("The old folder could not be taken away after the move: {}. Its files are on the new root and whole; delete the folder yourself when you have checked.", dir.display()));
                 }
             }
-            Err(e) => {
+            Err(coded) => {
                 app.log(&handle, "error", "library", format!(
                     "The move to {} did not finish, and the library is still at its old root: {}",
                     target.display(),
-                    e.coded().english()
+                    coded.english()
                 ));
             }
         }

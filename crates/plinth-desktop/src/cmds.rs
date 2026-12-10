@@ -527,7 +527,9 @@ pub fn library_root_plan(m: M<'_>, req: LibPathReq) -> Value {
     let free = if probe.exists() { fs4::available_space(probe).unwrap_or(0) } else { 0 };
     json!({
         "source": g.settings["library_root"], "target": req.path.trim(), "dirs": ["store", "models", "engines", "derived", "runs", "downloads"],
-        "files": files, "bytes": bytes, "free_bytes": free, "same_volume": false, "fits": free >= bytes
+        "files": files, "bytes": bytes, "free_bytes": free, "same_volume": false, "fits": free >= bytes,
+        // The demo backend has no live tasks, no partial downloads and no in-place imports to name (issue #125).
+        "writing": [], "writers": 0, "parts": [], "external": []
     })
 }
 

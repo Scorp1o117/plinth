@@ -62,6 +62,13 @@ pub enum MoveError {
     /// change what it points at, so a move refuses and names it.
     #[error("{path} is a link, not a file or a folder: Plinth does not move links")]
     Link { path: PathBuf },
+    /// A download or a conversion is unfinished under the root: moving it now would strand the partial file.
+    #[error("these downloads are not finished: {files:?}; resume or cancel them first")]
+    Unfinished { files: Vec<String> },
+    /// A model imports files that live outside the root (an import from another volume references them in place):
+    /// a move would leave the model depending on the old folder, so it is refused instead.
+    #[error("these models use files that stay outside the library: {models:?}")]
+    ExternalModels { models: Vec<String> },
 }
 
 impl HasCode for MoveError {
@@ -73,6 +80,8 @@ impl HasCode for MoveError {
             MoveError::VerifyFailed { path } => Coded::new(Code::LibMoveVerifyFailed).path("path", path),
             MoveError::BadTarget { path } => Coded::new(Code::LibMoveBadTarget).path("path", path),
             MoveError::Link { path } => Coded::new(Code::LibMoveLink).path("path", path),
+            MoveError::Unfinished { files } => Coded::new(Code::LibMoveUnfinished).with("files", serde_json::json!(files)),
+            MoveError::ExternalModels { models } => Coded::new(Code::LibMoveExternal).with("models", serde_json::json!(models)),
         }
     }
 }
@@ -93,6 +102,14 @@ pub struct MovePlan {
     pub same_volume: bool,
     /// `false` when a copy cannot fit; the screen then offers only "change the path".
     pub fits: bool,
+    /// Unfinished downloads under the root (`downloads/**/*.part`). A move is refused while one is there: the partial
+    /// file belongs to a download that would not be where it resumes from any more.
+    #[serde(default)]
+    pub parts: Vec<String>,
+    /// Models whose import references files outside the root. Those files are not moved (they stay where the person
+    /// keeps them), so a move is refused while one exists: the library would keep depending on the old folder.
+    #[serde(default)]
+    pub external: Vec<ExternalImport>,
 }
 
 /// How a plan is made. Tests set the free space and force the copying path, since one machine has one volume.
@@ -243,7 +260,9 @@ pub fn plan_move_with(source: &Path, target: &Path, opts: MoveOptions) -> Result
     let (files, bytes) = measure(&source, &dirs)?;
     let same_volume = !opts.force_copy && on_one_volume(&source, &target);
     let free_bytes = if same_volume { 0 } else { opts.available_bytes.unwrap_or_else(|| available_at(&target)) };
-    Ok(MovePlan { source, target, dirs, files, bytes, free_bytes, same_volume, fits: same_volume || free_bytes >= bytes })
+    let parts = partial_names(&source.join("downloads"));
+    let external = external_imports(&source);
+    Ok(MovePlan { source, target, dirs, files, bytes, free_bytes, same_volume, fits: same_volume || free_bytes >= bytes, parts, external })
 }
 
 /// Move the library the plan describes. The plan is checked again first, so a target that filled up in the meantime, or
@@ -255,6 +274,16 @@ pub fn move_library(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) 
     }
     if plan.target.exists() && !is_empty(&plan.target) {
         return Err(MoveError::TargetNotEmpty { path: plan.target.clone() }.into());
+    }
+    // Both refusals are checked again here, not only when the plan was made: a download may have started, and a model
+    // may have been imported from another volume, between the screen showing the plan and the person approving it.
+    let files = partial_names(&plan.source.join("downloads"));
+    if !files.is_empty() {
+        return Err(MoveError::Unfinished { files }.into());
+    }
+    let external = external_imports(&plan.source);
+    if !external.is_empty() {
+        return Err(MoveError::ExternalModels { models: external.into_iter().map(|e| e.model).collect() }.into());
     }
     plan.check_space()?;
     let mut out = if plan.same_volume {
@@ -633,6 +662,95 @@ pub fn leftover_staging(target: &Path) -> Option<PathBuf> {
     s.is_dir().then_some(s)
 }
 
+/// The unfinished downloads under a library root: every `.part` file below `downloads/`, including the staging folders
+/// of a Hub model set. `quarantine/` is left out: a mismatched download was parked there and nothing writes to it, so it
+/// is not something a move can strand mid-write.
+pub fn partial_downloads(downloads: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                let quarantine = depth == 0 && p.file_name().is_some_and(|n| n == "quarantine");
+                if depth < 4 && !quarantine {
+                    walk(&p, out, depth + 1);
+                }
+            } else if ft.is_file() && p.to_string_lossy().ends_with(".part") {
+                out.push(p);
+            }
+        }
+    }
+    walk(downloads, &mut out, 0);
+    out.sort();
+    out
+}
+
+/// The names of the unfinished downloads, as a person reads them: the 16-hex key and `.part` dropped
+/// (`Qwen3-8B-Q4_K_M-00001-of-00002.gguf`), which is the sentence a refusal shows.
+pub fn partial_names(downloads: &Path) -> Vec<String> {
+    partial_downloads(downloads)
+        .iter()
+        .map(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = name.strip_suffix(".part").unwrap_or(&name);
+            match name.split_once('-') {
+                Some((key, rest)) if key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit()) => rest.to_string(),
+                _ => name.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// A model whose imported files are not in the library: the import sidecar names them by absolute path, on the volume the
+/// person keeps them on. A move copies the library root, so those files stay where they are; the model keeps working while
+/// that volume is there, and a move would leave it depending on the old folder. The move refuses while one exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalImport {
+    /// The model folder relative to the root, forward slashes (`models/local/M/imported`).
+    pub model: String,
+    /// The referenced files that exist now and are outside the root.
+    pub files: Vec<PathBuf>,
+}
+
+/// Every model under `<root>/models` whose import sidecar references at least one existing file outside the root.
+pub fn external_imports(root: &Path) -> Vec<ExternalImport> {
+    let root_key = canonical(root);
+    let mut out = Vec::new();
+    walk_sidecars(&root.join("models"), root, &root_key, &mut out, 0);
+    out.sort_by(|a, b| a.model.cmp(&b.model));
+    out
+}
+
+fn walk_sidecars(dir: &Path, root: &Path, root_key: &Path, out: &mut Vec<ExternalImport>, depth: u32) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let p = e.path();
+        let is_sidecar = p.file_name().is_some_and(|n| n == super::IMPORT_SIDECAR);
+        if is_sidecar {
+            let Some(side) = super::import_sidecar(dir) else { continue };
+            let files: Vec<PathBuf> = side
+                .referenced
+                .into_iter()
+                .map(|r| r.absolute)
+                .filter(|p| p.exists() && !canonical(p).starts_with(root_key))
+                .collect();
+            if !files.is_empty() {
+                let model = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy().replace('\\', "/");
+                out.push(ExternalImport { model, files });
+            }
+        } else if p.is_dir() {
+            walk_sidecars(&p, root, root_key, out, depth + 1);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,6 +907,90 @@ mod tests {
         let nothing = d.path().join("nothing");
         fs::create_dir_all(&nothing).unwrap();
         assert!(matches!(plan_move(&nothing, &d.path().join("x")), Err(Error::Move(MoveError::SourceMissing { .. }))));
+    }
+
+    /// A download that did not finish leaves a `.part` file under `downloads/`: a move would strand it, so the plan names
+    /// it and the move refuses before anything is written. A parked quarantine file and a finished state file are not
+    /// unfinished downloads.
+    #[test]
+    fn an_unfinished_download_stops_the_plan_and_the_move() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let downloads = src.join("downloads");
+        write(&downloads.join("0123456789abcdef-Qwen3-8B-Q4_K_M-00001-of-00002.gguf.part"), b"half");
+        write(&downloads.join("0123456789abcdef-other.gguf.part.json"), b"{}");
+        write(&downloads.join("quarantine").join("fedcba9876543210-bad.gguf.part"), b"parked");
+        write(&downloads.join("native-model-1").join("staged.gguf.part"), b"staged");
+        let names = partial_names(&downloads);
+        assert_eq!(names, ["Qwen3-8B-Q4_K_M-00001-of-00002.gguf", "staged.gguf"], "the key and .part are dropped, quarantine ignored");
+
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        assert_eq!(plan.parts, ["Qwen3-8B-Q4_K_M-00001-of-00002.gguf", "staged.gguf"]);
+        let err = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap_err();
+        match &err {
+            Error::Move(MoveError::Unfinished { files }) => assert_eq!(files, &plan.parts),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(err.coded().params["files"], serde_json::json!(plan.parts));
+        assert!(!target.exists() && leftover_staging(&target).is_none(), "nothing was written");
+
+        // Once the download is finished (or cancelled), the same plan goes through.
+        fs::remove_file(downloads.join("0123456789abcdef-Qwen3-8B-Q4_K_M-00001-of-00002.gguf.part")).unwrap();
+        fs::remove_file(downloads.join("native-model-1").join("staged.gguf.part")).unwrap();
+        assert!(move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).is_ok());
+    }
+
+    /// A model imported from another volume references its files in place: those bytes are outside the root and a move
+    /// does not take them. The plan lists the model, the move refuses it, and the referenced file is untouched.
+    #[test]
+    fn a_model_that_references_files_outside_the_root_stops_the_move() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let outside = d.path().join("elsewhere").join("Qwen3-8B-Q4_K_M.gguf");
+        write(&outside, b"weights that stay where they are");
+        let model = src.join("models").join("local").join("M").join("imported");
+        let side = super::super::ImportSidecar {
+            schema: 1,
+            source_folder: d.path().join("elsewhere"),
+            imported_unix: 1,
+            referenced: vec![super::super::ReferencedFile {
+                path: "Qwen3-8B-Q4_K_M.gguf".into(),
+                absolute: outside.clone(),
+                size: 34,
+                sha256: "0".repeat(64),
+            }],
+        };
+        write(&model.join(super::super::IMPORT_SIDECAR), &serde_json::to_vec(&side).unwrap());
+
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        assert_eq!(plan.external.len(), 1);
+        assert_eq!(plan.external[0].model, "models/local/M/imported");
+        assert_eq!(plan.external[0].files, vec![outside.clone()]);
+
+        let err = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap_err();
+        match &err {
+            Error::Move(MoveError::ExternalModels { models }) => assert_eq!(models, &["models/local/M/imported"]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(err.coded().params["models"], serde_json::json!(["models/local/M/imported"]));
+        assert!(!target.exists(), "nothing was moved");
+        assert_eq!(fs::read(&outside).unwrap(), b"weights that stay where they are", "the referenced file is never touched");
+        assert!(model.join(super::super::IMPORT_SIDECAR).is_file());
+
+        // A sidecar whose referenced file is inside the root is not an external import.
+        let inside = src.join("models").join("local").join("M").join("imported").join("local.gguf");
+        write(&inside, b"here");
+        let inside_side = super::super::ImportSidecar {
+            schema: 1,
+            source_folder: src.join("models"),
+            imported_unix: 1,
+            referenced: vec![super::super::ReferencedFile { path: "local.gguf".into(), absolute: inside, size: 4, sha256: "0".repeat(64) }],
+        };
+        write(&model.join(super::super::IMPORT_SIDECAR), &serde_json::to_vec(&inside_side).unwrap());
+        assert!(external_imports(&src).is_empty(), "a file inside the root moves with it");
+        assert!(plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap().external.is_empty());
     }
 
     /// The rename path is a list of folders: a cancel after the first one puts that folder back where it came from.

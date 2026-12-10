@@ -374,6 +374,7 @@ function storageCard() {
       <button class="btn btn-pebble sm" data-action="storage-open" ${cur ? '' : 'aria-disabled="true"'}>${ico('folder', true)}<span>${t('storage.open_folder')}</span></button></div>
     <p class="lbl">${t('storage.known_folders')}</p>
     <ul class="items" id="storage-roots">${rows.length ? rows.map((r) => `<li><span class="grow"><span class="t-item mono">${esc(r.resolved || r.path)}</span><span class="t-meta">${r.exists ? (r.free_bytes ? th('storage.free_of', { free: bytesExact(r.free_bytes), total: bytesExact(r.total_bytes) }) : t('storage.folder_here')) : t('storage.missing')}</span>${r.resolved && !samePath(r.resolved, r.path) ? `<span class="t-meta">${th('storage.stored_as', { path: r.path })}</span>` : ''}</span>${r.active ? `<span class="badge sage">${t('storage.in_use')}</span>` : `<button class="btn btn-outline sm" data-action="storage-use" data-path="${esc(r.path)}">${t('storage.use_this')}</button>`}</li>`).join('') : `<li><span class="t-meta">${t('storage.no_known_folders')}</span></li>`}</ul>
+    <p class="t-meta">${t('storage.old_root_stays')}</p>
     <div class="chips"><button class="btn btn-ghost sm" data-action="storage-add" ${MOVE.adding ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('storage.add_folder')}</button></div>
     ${mv ? `<div class="imp-prog"><div class="bar" id="mv-bar" data-p="${Math.max(0, Math.min(1, mv.pct || 0)).toFixed(3)}" role="progressbar" aria-valuenow="${Math.round((mv.pct || 0) * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('storage.move_progress')}"><i></i></div><p class="t-meta" id="mv-note">${moveNote(mv)}</p></div>
     <div class="chips"><button class="btn btn-ghost sm" data-action="storage-move-cancel">${t('storage.cancel_move')}</button></div>` : ''}
@@ -389,20 +390,36 @@ function moveNote(mv) {
   return name ? `${name} · ${files}` : files;
 }
 
+/** A move the numbers or the library itself do not allow: no space, something writing, a download unfinished, or a
+ *  model that uses files outside the library. The dialog disables the choice and says which; the command checks again. */
+function moveBlocked(p) {
+  return !!p && (!p.fits || (p.writing || []).length > 0 || p.writers > 0 || (p.parts || []).length > 0 || (p.external || []).length > 0);
+}
+
 /** The two choices a new root offers, with the numbers a move would take. Held in `MOVE` so the plan can arrive later. */
 function choiceBody(path) {
   const p = MOVE.plan;
   const plan = p
     ? (p.same_volume ? th('storage.plan_same_volume', { files: raw(p.files), size: bytesExact(p.bytes) }) : th('storage.plan_copy', { files: raw(p.files), size: bytesExact(p.bytes), free: bytesExact(p.free_bytes) }))
     : (MOVE.busy ? t('storage.plan_reading') : '');
+  const writing = (p?.writing || []).join(', ');
+  const parts = (p?.parts || []).join(', ');
+  const external = (p?.external || []).map((e) => e.model).join(', ');
+  const externalFiles = (p?.external || []).flatMap((e) => e.files || []);
+  const off = (p && !p.fits) || MOVE.errCode === 'lib_move_target_not_empty' || MOVE.errCode === 'lib_move_source_missing' || moveBlocked(p);
   return `<div class="stack-sm">
     <p class="t-meta mono">${esc(path)}</p>
     ${plan ? `<p class="t-meta" id="storage-plan">${esc(plan)}</p>` : ''}
     ${p && !p.fits ? `<div class="notice" id="storage-nospace">${ico('warning')}<span>${th('storage.plan_no_space', { needed: bytesExact(p.bytes), free: bytesExact(p.free_bytes) })}</span></div>` : ''}
+    ${writing ? `<div class="notice" id="storage-writing">${ico('info')}<span>${th('storage.plan_writing', { tasks: writing })}</span></div>` : ''}
+    ${p?.writers > 0 ? `<div class="notice" id="storage-writers">${ico('info')}<span>${t('storage.plan_writers')}</span></div>` : ''}
+    ${parts ? `<div class="notice" id="storage-parts">${ico('warning')}<span>${th('storage.plan_parts', { files: parts })}</span></div>` : ''}
+    ${external ? `<div class="notice" id="storage-external">${ico('warning')}<span>${th('storage.plan_external', { models: external })}</span></div>` : ''}
+    ${externalFiles.length ? `<p class="t-meta" id="storage-external-files">${esc(th('storage.plan_external_files', { files: externalFiles.slice(0, 4).join(', ') + (externalFiles.length > 4 ? ', …' : '') }))}</p>` : ''}
     ${MOVE.errCode === 'lib_move_target_not_empty' || MOVE.errCode === 'lib_move_source_missing' ? `<div class="notice" id="storage-move-off">${ico('info')}<span>${t('storage.move_not_offered')}</span></div>` : MOVE.err ? `<div class="notice" role="alert">${ico('error')}<span>${esc(MOVE.err)}</span></div>` : ''}
     <button class="btn btn-outline" data-action="storage-path-only">${ico('folder', true)}<span>${t('storage.only_change_path')}</span></button>
     <p class="t-meta">${t('storage.only_change_path_note')}</p>
-    <button class="btn btn-primary" data-action="storage-move" ${(p && !p.fits) || MOVE.errCode === 'lib_move_target_not_empty' || MOVE.errCode === 'lib_move_source_missing' ? 'aria-disabled="true"' : ''}>${ico('disk', true)}<span>${t('storage.move_models')}</span></button>
+    <button class="btn btn-primary" data-action="storage-move" ${off ? 'aria-disabled="true"' : ''}>${ico('disk', true)}<span>${t('storage.move_models')}</span></button>
     <p class="t-meta">${t('storage.move_models_note')}</p>
     <p class="t-meta">${t('storage.old_root_kept')}</p>
   </div>`;
@@ -739,6 +756,7 @@ export const actions = {
     const path = MOVE.target;
     if (!path) return bad(b, t('storage.no_target'));
     if (MOVE.plan && !MOVE.plan.fits) return bad(b, t('storage.move_no_space'));
+    if (moveBlocked(MOVE.plan)) return bad(b, t('storage.move_unavailable'));
     if (MOVE.errCode === 'lib_move_target_not_empty' || MOVE.errCode === 'lib_move_source_missing') return bad(b, t('storage.move_not_offered'));
     closeDlg(document.getElementById('dlg-info'));
     try {

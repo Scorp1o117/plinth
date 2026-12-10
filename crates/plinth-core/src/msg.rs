@@ -443,6 +443,13 @@ codes! {
     LibMoveLink = "lib_move_link" ["path"] Text;
     // A folder that cannot be resolved at all (a symlink that points at itself, a path the system cannot follow).
     LibFolderUnusable = "lib_folder_unusable" ["path"] WhatWhy;
+    // A move refused because something is still writing into the library, a download was left unfinished, or a model
+    // depends on files outside the root (issue #125, follow-up).
+    LibMoveWriting = "lib_move_writing" ["tasks"] WhatWhy;
+    LibMoveInProgress = "lib_move_in_progress" [] WhatWhy;
+    LibMoveWritingOther = "lib_move_writing_other" [] WhatWhy;
+    LibMoveUnfinished = "lib_move_unfinished" ["files"] WhatWhy;
+    LibMoveExternal = "lib_move_external" ["models"] WhatWhy;
     GatewayPortTaken = "gateway_port_taken" ["port"] WhatWhy;
     GatewayOpenFailed = "gateway_open_failed" ["detail"] WhatWhy;
     InternalState = "internal_state" [] WhatWhy;

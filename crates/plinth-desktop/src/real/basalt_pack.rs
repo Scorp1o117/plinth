@@ -28,9 +28,7 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, confirmed: bo
         return Err(err(Code::PlanExpired, &[]));
     }
     guard::check_run(&json!({ "confirm": np["confirm"] }), confirmed).map_err(|u| u.plain())?;
-    let task = app.next_id("task");
-    let ctl = Arc::new(TaskCtl::default());
-    app.tasks.lock().unwrap().insert(task.clone(), ctl.clone());
+    let (task, ctl) = app.register_task("task")?;
     let (a, h, t, c) = (app.clone(), handle, task.clone(), ctl.clone());
     tauri::async_runtime::spawn(async move {
         // `done` is set however the future ends (return, early error, panic), so the task never stays busy

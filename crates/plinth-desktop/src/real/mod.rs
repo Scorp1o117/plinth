@@ -38,7 +38,7 @@ mod window;
 use state::{App, Slot};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{atomic::AtomicBool, atomic::AtomicU64, Arc, Mutex},
+    sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize}, Arc, Mutex},
 };
 use tauri::{Manager, RunEvent, WindowEvent};
 
@@ -96,6 +96,9 @@ fn build_app() -> Arc<App> {
         // only the app's own gateway on this PC is called with it: no proxy, and no redirect is followed
         http: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().expect("http client"),
         quitting: AtomicBool::new(false),
+        library_moving: AtomicBool::new(false),
+        library_writers: AtomicUsize::new(0),
+        library_writer_gate: Mutex::new(()),
         eng_update: Mutex::new(engupd::Status::default()),
     });
     if let Some(text) = remote_note {

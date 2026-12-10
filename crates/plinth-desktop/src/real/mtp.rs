@@ -134,9 +134,7 @@ pub async fn mtp_check(handle: AppHandle, app: A<'_>, req: PathReq) -> R<Value> 
         return Err(ui(Code::Unsupported, &[("detail", json!("This file already has a recorded SHA-256; there is nothing to read."))], &[]).plain());
     }
     busy_guard(app.inner())?;
-    let task = app.next_id("mtp");
-    let ctl = Arc::new(TaskCtl::default());
-    app.tasks.lock().unwrap().insert(task.clone(), ctl.clone());
+    let (task, ctl) = app.register_task("mtp")?;
     let (h, t, c) = (handle.clone(), task.clone(), ctl.clone());
     tauri::async_runtime::spawn(async move {
         let _done = DoneOnDrop(c.clone());
@@ -211,9 +209,7 @@ pub async fn mtp_upgrade(handle: AppHandle, app: A<'_>, req: UpgradeReq) -> R<Va
         return Err(ui(Code::Unsupported, &[("detail", json!(why))], &[]).plain());
     }
     busy_guard(app.inner())?;
-    let task = app.next_id("mtp");
-    let ctl = Arc::new(TaskCtl::default());
-    app.tasks.lock().unwrap().insert(task.clone(), ctl.clone());
+    let (task, ctl) = app.register_task("mtp")?;
     let (h, t, c, a) = (handle.clone(), task.clone(), ctl.clone(), app.inner().clone());
     tauri::async_runtime::spawn(async move {
         let _done = DoneOnDrop(c.clone());

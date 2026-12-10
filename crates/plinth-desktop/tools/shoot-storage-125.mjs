@@ -41,8 +41,16 @@ mkdirSync(data, { recursive: true });
 // The mock reads settings.json from the profile at start, exactly as the real app does.
 writeFileSync(path.join(data, 'settings.json'), JSON.stringify({ ui_language: 'zh-CN', library_root: first, library_roots: [first], library_root_chosen: true }));
 
-const app = await launch({ port: 9361, data });
+const app = await launch({ port: 9371, data });
 const { page } = app;
+// WebView2 can reload the page once while it settles; a shot is not worth failing on that, so the early calls are retried.
+const ev = async (fn, arg) => {
+  try { return await page.evaluate(fn, arg); } catch (e) {
+    if (!/Execution context was destroyed/.test(e.message)) throw e;
+    await page.waitForTimeout(1500);
+    return page.evaluate(fn, arg);
+  }
+};
 let problems = 0;
 const check = (label, ok, detail = '') => {
   if (!ok) problems += 1;
@@ -51,22 +59,22 @@ const check = (label, ok, detail = '') => {
 try {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.waitForTimeout(2500);
-  await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+  await ev(() => { document.documentElement.dataset.theme = 'dark'; });
   await page.click('#onb [data-action="onb-skip"]').catch(() => {});
   await page.waitForTimeout(500);
 
   // Add the nested folder through the same command the card's "Add a folder" button uses, then make it the library by
   // only changing the path: the first folder stays in the list, with its files untouched.
-  await page.evaluate(async ([p, folder]) => {
+  await ev(async ([p, folder]) => {
     const pl = window.__plinth;
     await pl.api.importFolder(folder, true); // the demo library's one model, so the plan below has real numbers
     await pl.api.libraryRootAdd(p);
     const r = await pl.api.libraryRootActivate(p, 'path');
     pl.S.settings = r.settings; // the card redraws from the store, as the card's own button does
   }, [nested, src]);
-  await page.evaluate(() => { location.hash = '#/settings'; });
+  await ev(() => { location.hash = '#/settings'; });
   await page.waitForTimeout(1500);
-  await page.evaluate(() => { document.getElementById('sec-storage')?.scrollIntoView({ block: 'start' }); });
+  await ev(() => { document.getElementById('sec-storage')?.scrollIntoView({ block: 'start' }); });
   await page.waitForTimeout(400);
 
   await page.locator('#sec-storage').screenshot({ path: path.join(out, '01-storage-card-zh-CN-dark.png') });

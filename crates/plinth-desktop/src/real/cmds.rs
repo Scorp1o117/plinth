@@ -114,6 +114,8 @@ pub struct ImportReq {
 
 #[tauri::command]
 pub async fn library_import_folder(handle: AppHandle, app: A<'_>, req: ImportReq) -> R<Value> {
+    // An import writes into the library without a task entry: a move waits for it, and it waits for a move.
+    let _write = app.begin_write()?;
     library::import_folder(app.inner(), &handle, req.path, req.confirm, req.only).await
 }
 
@@ -135,6 +137,7 @@ pub async fn library_remove_plan(app: A<'_>, req: RemoveReq) -> R<Value> {
 /// Remove the model; with `delete_source` its source files go to the Recycle Bin first.
 #[tauri::command]
 pub async fn library_remove(app: A<'_>, req: RemoveReq) -> R<Value> {
+    let _write = app.begin_write()?;
     library::remove(app.inner(), req.id, req.delete_source, req.sources).await
 }
 
@@ -312,9 +315,7 @@ pub async fn engine_install(handle: AppHandle, app: A<'_>, req: EngineReq) -> R<
             .map_err(|u| u.plain())?;
         super::guard::check_run(&plan, req.confirm).map_err(|u| u.plain())?;
         let approved_bytes = plan["download_bytes"].as_u64().unwrap_or(0);
-        let task = app.next_id("engine");
-        let ctl = Arc::new(super::state::TaskCtl::default());
-        app.tasks.lock().unwrap().insert(task.clone(), ctl.clone());
+        let (task, ctl) = app.register_task("engine")?;
         let t = task.clone();
         tauri::async_runtime::spawn(async move {
             let _done = DoneOnDrop(ctl.clone());
@@ -322,10 +323,8 @@ pub async fn engine_install(handle: AppHandle, app: A<'_>, req: EngineReq) -> R<
         });
         return Ok(task);
     }
-    let task = app.next_id("engine");
+    let (task, ctl) = app.register_task("engine")?;
     let t = task.clone();
-    let ctl = Arc::new(super::state::TaskCtl::default());
-    app.tasks.lock().unwrap().insert(task.clone(), ctl.clone());
     tauri::async_runtime::spawn(async move {
         let _done = DoneOnDrop(ctl);
         let emit = |h: &AppHandle, state: &str, pct: f64, message: Value, error: Option<Value>| {
@@ -662,6 +661,7 @@ pub struct ConfirmReq {
 
 #[tauri::command]
 pub async fn cache_clean(handle: AppHandle, app: A<'_>, req: ConfirmReq) -> R<Value> {
+    let _write = app.begin_write()?;
     let v = cache::clean(app.inner(), req.confirm).await?;
     // Two numbers on purpose: the disk space freed, and what the disk budget really got back (only charged paths it deleted).
     let freed = v["freed_bytes"].as_u64().unwrap_or(0);
@@ -786,6 +786,7 @@ pub struct LegacyImportReq {
 
 #[tauri::command]
 pub async fn legacy_import(handle: AppHandle, app: A<'_>, req: LegacyImportReq) -> R<Value> {
+    let _write = app.begin_write()?;
     appdata::import(app.inner(), &handle, req.paths).await
 }
 

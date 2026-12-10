@@ -381,9 +381,9 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
     if !plan.library_root.is_dir() {
         return Err(err(Code::PlanRootGone, &[("path", json!(plan.library_root.display().to_string()))]));
     }
-    let task = app.next_id("task");
-    let ctl = Arc::new(TaskCtl::default());
-    app.tasks.lock().unwrap().insert(task.clone(), ctl.clone());
+    // Registered through the move gate: a library move that is running refuses this task instead of writing into the
+    // folder whose files are moving (issue #125).
+    let (task, ctl) = app.register_task("task")?;
     let (app2, t, mode) = (app.clone(), task.clone(), mode.to_string());
     tauri::async_runtime::spawn(async move {
         // `done` is set however the future ends (return, early error, panic), so the task never stays "busy".

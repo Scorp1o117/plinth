@@ -32,6 +32,6 @@ pub use settings::{EngineLimits, Settings, SettingsStore};
 pub use util::link_count;
 pub use library::{RemovalFile, RemovalOutcome, RemovalPlan};
 pub use library::{
-    move_library, plan_move, plan_move_with, CancelToken, CollectMoveSink, MoveError, MoveOptions, MoveOutcome, MovePlan,
-    MoveProgress, MoveSink, MoveState, NullMoveSink,
+    move_library, plan_move, plan_move_with, partial_downloads, partial_names, external_imports, CancelToken, CollectMoveSink,
+    ExternalImport, MoveError, MoveLock, MoveOptions, MoveOutcome, MovePlan, MoveProgress, MoveSink, MoveState, NullMoveSink,
 };
