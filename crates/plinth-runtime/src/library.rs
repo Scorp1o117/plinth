@@ -115,6 +115,12 @@ fn check_segment(what: &str, s: &str) -> Result<()> {
 mod remove;
 pub use remove::{RemovalFile, RemovalOutcome, RemovalPlan};
 
+pub mod migrate;
+pub use migrate::{
+    move_library, plan_move, plan_move_with, leftover_staging, CancelToken, CollectMoveSink, FnMoveSink, MoveError, MoveOptions,
+    MoveOutcome, MovePlan, MoveProgress, MoveSink, MoveState, NullMoveSink, LAYOUT_DIRS, STAGING_SUFFIX,
+};
+
 impl Library {
     /// Open (and create the directory skeleton of) a library root.
     pub fn open(root: impl Into<PathBuf>) -> Result<Library> {
@@ -340,6 +346,12 @@ pub fn folder_files(model_dir: &Path) -> Vec<FolderFile> {
 /// Read-only, and bounded like [`folder_files`] (six folders down).
 pub fn pack_companions(dir: &Path) -> Vec<String> {
     folder_files(dir).into_iter().map(|f| f.path).filter(|p| plinth_core::native::is_sidecar(p)).collect()
+}
+
+/// A folder as a person reads it: the absolute path when the folder is there (a relative path, a `.` or a link is
+/// resolved), and Windows' `\\?\` prefix dropped. A path that does not resolve is returned as it was given.
+pub fn resolved_display(p: &Path) -> PathBuf {
+    strip_verbatim(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
 }
 
 /// `canonicalize` returns `\\?\D:\...` on Windows; drop the prefix for display and for stored paths.

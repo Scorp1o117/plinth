@@ -391,6 +391,32 @@ impl fmt::Debug for Settings {
 }
 
 impl Settings {
+    /// Add a library root to the folders the person knows, unless it is there already (compared as [`dir_key`]: one
+    /// folder, however it is spelled). Returns whether it was added. The active root is not changed.
+    pub fn add_library_root(&mut self, root: &Path) -> bool {
+        if self.library_roots.iter().any(|r| dir_key(r) == dir_key(root)) {
+            return false;
+        }
+        self.library_roots.push(root.to_path_buf());
+        true
+    }
+
+    /// Make `root` the active library and return the root that was active before. Nothing is moved and nothing is
+    /// deleted: the old root stays in [`Settings::library_roots`], so the person can switch back and its files are
+    /// still there. [`dir_key`] decides whether the root is already known, and the spelling the person chose is kept.
+    pub fn activate_library(&mut self, root: &Path) -> Option<PathBuf> {
+        let previous = self.active_library.clone();
+        self.add_library_root(root);
+        self.active_library = Some(root.to_path_buf());
+        previous
+    }
+
+    /// The known root that is the same folder as `root`, with the spelling it is stored under.
+    pub fn known_library_root(&self, root: &Path) -> Option<&PathBuf> {
+        let key = dir_key(root);
+        self.library_roots.iter().find(|r| dir_key(r) == key)
+    }
+
     /// Normalise and check. Called on load and before every save.
     pub fn validate(&mut self) -> Result<()> {
         if self.gateway_port == 0 {
@@ -453,8 +479,17 @@ impl Settings {
         if self.source_order.needs_modelscope() && self.modelscope_endpoints.is_empty() {
             self.modelscope_endpoints = DEFAULT_MODELSCOPE_ENDPOINTS.iter().map(|s| s.to_string()).collect();
         }
+        // The known roots are one folder each, however they are spelled (a trailing separator, a short 8.3 name on
+        // Windows, a junction): the active root is one of them and is added when it is missing.
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for r in std::mem::take(&mut self.library_roots) {
+            if !roots.iter().any(|k| dir_key(k) == dir_key(&r)) {
+                roots.push(r);
+            }
+        }
+        self.library_roots = roots;
         if let Some(active) = &self.active_library {
-            if !self.library_roots.contains(active) {
+            if !self.library_roots.iter().any(|r| dir_key(r) == dir_key(active)) {
                 self.library_roots.push(active.clone());
             }
         }
@@ -1265,6 +1300,60 @@ mod tests {
         assert_eq!(back.library_roots, vec![dir.path().join("lib")]);
         assert_eq!(back.hf_token.as_deref(), Some("hf_secret"));
         assert!(!format!("{back:?}").contains("hf_secret"));
+    }
+
+    /// Issue #125: adding a root is one entry however the folder is spelled, and switching the active root is a settings
+    /// change only: no file moves, nothing is deleted, and the old root stays in the list so the person can switch back.
+    #[test]
+    fn a_library_root_is_added_once_and_switching_the_active_root_keeps_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("A");
+        let b = dir.path().join("B");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("model.bin"), b"bytes").unwrap();
+        let f = dir.path().join("settings.json");
+        let store = SettingsStore::at(f.clone());
+        let mut s = Settings::default();
+        assert!(s.add_library_root(&a));
+        assert!(!s.add_library_root(&a.join("..").join("A")), "the same folder through its parent is the same root");
+        assert!(!s.add_library_root(&PathBuf::from(format!("{}{}", a.display(), std::path::MAIN_SEPARATOR))));
+        assert_eq!(s.library_roots, vec![a.clone()]);
+        assert!(s.active_library.is_none(), "adding a root does not switch to it");
+        // select it, save, then switch: the old root stays known and its bytes are untouched
+        s.activate_library(&a);
+        store.save(&s).unwrap();
+        let mut back = store.load().unwrap();
+        assert_eq!(back.active_library, Some(a.clone()));
+        assert_eq!(back.library_roots, vec![a.clone()]);
+        assert_eq!(back.activate_library(&b), Some(a.clone()));
+        store.save(&back).unwrap();
+        let back = store.load().unwrap();
+        assert_eq!(back.active_library, Some(b.clone()));
+        assert_eq!(back.library_roots, vec![a.clone(), b.clone()]);
+        assert_eq!(std::fs::read(a.join("model.bin")).unwrap(), b"bytes", "switching the path moved nothing");
+        assert_eq!(std::fs::read_dir(&b).unwrap().count(), 0, "and wrote nothing into the new root");
+        assert_eq!(back.known_library_root(&a.join(".")), Some(&a), "the old root is found however it is spelled");
+    }
+
+    /// A library moved to another root (issue #125) still lists the old root, and the settings file keeps both: the move
+    /// changes the active root only after the copy was checked.
+    #[test]
+    fn a_moved_library_leaves_the_old_root_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("A"), dir.path().join("B"));
+        std::fs::create_dir_all(a.join("models")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("models").join("m.gguf"), b"w").unwrap();
+        let mut s = Settings::default();
+        s.activate_library(&a);
+        let plan = crate::library::plan_move_with(&a, &b, crate::library::MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        crate::library::move_library(&plan, &crate::library::NullMoveSink, &crate::library::CancelToken::default()).unwrap();
+        assert!(!a.join("models").exists() && b.join("models/m.gguf").is_file());
+        s.activate_library(&b);
+        s.validate().unwrap();
+        assert_eq!(s.active_library, Some(b.clone()));
+        assert_eq!(s.library_roots, vec![a.clone(), b.clone()], "the old root stays listed");
     }
 
     fn with_memory_store(dir: &tempfile::TempDir) -> (SettingsStore, Arc<crate::secrets::MemorySecrets>, PathBuf) {

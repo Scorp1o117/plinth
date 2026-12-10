@@ -4,6 +4,7 @@
 use super::{
     errors::{err, from_runtime},
     state::App,
+    storage,
 };
 use plinth_core::msg::Code;
 use serde_json::{json, Map, Value};
@@ -64,9 +65,17 @@ pub async fn get(app: &Arc<App>) -> Value {
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    out.insert("library_root".into(), json!(root.to_string_lossy()));
+    // The effective root, as an absolute resolved folder: the storage card shows the path the person will find in
+    // Explorer, not the spelling it happens to be stored under (#126). The stored spelling stays in settings.json and in
+    // `library_roots`.
+    out.insert("library_root".into(), json!(plinth_runtime::library::resolved_display(&root).to_string_lossy()));
     out.insert("library_root_chosen".into(), json!(explicit));
     out.insert("library_roots".into(), json!(s.library_roots.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>()));
+    // The storage card (issue #125): every known root with its free space, the move running now, and whether
+    // PLINTH_DATA_DIR is what decides the settings folder.
+    out.insert("library_roots_info".into(), storage::roots_view(&s, &root));
+    out.insert("library_move".into(), storage::move_status());
+    out.insert("data_dir_env".into(), json!(std::env::var_os("PLINTH_DATA_DIR").is_some()));
     out.insert("endpoints".into(), json!(s.endpoints));
     // The download source order and the ModelScope bases (issue #80): the plan the downloader will
     // walk, named base by base, so the settings screen and the prepare page show the same order the
@@ -240,7 +249,8 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             }
             "version" | "speed_limit_supported" | "max_new_bytes" => {}
             // Read-only or derived: ignore silently so the UI can send back what it got.
-            "token_set" | "modelscope_token_set" | "source_plan" | "library_root_chosen" | "library_roots" | "telemetry" | "data_dir" => {}
+            "token_set" | "modelscope_token_set" | "source_plan" | "library_root_chosen" | "library_roots" | "library_roots_info"
+            | "library_move" | "telemetry" | "data_dir" | "data_dir_env" => {}
             _ => {
                 ui_patch.insert(k, v);
             }

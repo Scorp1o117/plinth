@@ -91,6 +91,10 @@ pub enum Error {
     /// The disk budget (`PLINTH_MAX_NEW_BYTES`) refused or stopped a step. Shows as the budget's own sentence.
     #[error(transparent)]
     Budget(#[from] crate::budget::BudgetError),
+
+    /// A library move that was refused before it started, or whose copy did not check out.
+    #[error(transparent)]
+    Move(#[from] crate::MoveError),
 }
 
 impl From<crate::filelock::LockError> for Error {
@@ -153,6 +157,7 @@ impl plinth_core::msg::HasCode for Error {
             Error::Cancelled => Coded::new(C::DownloadCancelled),
             Error::Http(m) => Coded::new(C::HttpError).with("detail", m.clone()),
             Error::Budget(b) => b.coded(),
+            Error::Move(m) => m.coded(),
         }
     }
 }
@@ -200,6 +205,12 @@ mod code_tests {
             (Error::Budget(crate::budget::BudgetError::Exceeded { what: s(), needed: 2, used: 1, limit: 3, remaining: 1, ledger: s() }), C::BudgetExceeded),
             (Error::Budget(crate::budget::BudgetError::Overrun { what: s(), used: 1, limit: 3, ledger: s() }), C::BudgetOverrun),
             (Error::Budget(crate::budget::BudgetError::Ledger { path: s(), reason: s() }), C::BudgetLedger),
+            (Error::Move(crate::MoveError::SourceMissing { path: p.clone() }), C::LibMoveSourceMissing),
+            (Error::Move(crate::MoveError::TargetNotEmpty { path: p.clone() }), C::LibMoveTargetNotEmpty),
+            (Error::Move(crate::MoveError::Inside { from: p.clone(), to: p.clone() }), C::LibMoveInside),
+            (Error::Move(crate::MoveError::VerifyFailed { path: p.clone() }), C::LibMoveVerifyFailed),
+            (Error::Move(crate::MoveError::BadTarget { path: p.clone() }), C::LibMoveBadTarget),
+            (Error::Move(crate::MoveError::Link { path: p.clone() }), C::LibMoveLink),
         ];
         for (e, code) in &all {
             let c = e.coded();

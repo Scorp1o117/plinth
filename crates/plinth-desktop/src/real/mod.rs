@@ -30,6 +30,7 @@ mod qeng;
 mod remote;
 mod settings;
 mod state;
+mod storage;
 mod updater;
 mod urlcheck;
 mod window;
@@ -207,6 +208,11 @@ pub fn run() {
             cmds::gateway_status,
             cmds::settings_get,
             cmds::settings_set,
+            storage::library_root_add,
+            storage::library_root_plan,
+            storage::library_root_activate,
+            storage::library_move_cancel,
+            storage::library_move_status,
             cmds::model_settings_set,
             cmds::logs_tail,
             cmds::chat_send,

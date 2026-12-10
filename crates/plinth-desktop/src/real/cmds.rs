@@ -640,7 +640,10 @@ pub async fn reveal_path(handle: AppHandle, app: A<'_>, req: PathReq) -> R<()> {
     let canon = |x: &std::path::Path| std::fs::canonicalize(x).unwrap_or_else(|_| x.to_path_buf());
     let cp = canon(&p);
     let imported = super::library::import_source_folders(&root).into_iter().any(|d| cp.starts_with(canon(&d)));
-    if !(cp.starts_with(canon(&data)) || cp.starts_with(canon(&root)) || imported) {
+    // Every known root may be opened, not only the active one: the storage card lists the others so the person can look
+    // in them or switch back (issue #125).
+    let known = app.settings().library_roots.iter().any(|r| cp.starts_with(canon(r)));
+    if !(cp.starts_with(canon(&data)) || cp.starts_with(canon(&root)) || known || imported) {
         return Err(super::errors::err(Code::RevealNotAllowed, &[]));
     }
     feedback::reveal(&handle, &req.path)
