@@ -1,7 +1,10 @@
 //! Who may use the gateway (release plan item 9).
 //!
 //! * Default: nothing changes. The gateway listens on loopback and needs no key.
-//! * **Remote mode** (`SecurityConfig::remote`): every request needs the access key, as
+//! * **LAN mode** (`SecurityConfig::remote`): the gateway listens on `0.0.0.0` and accepts private LAN addresses.
+//!   Without `lan_require_key` (the 0.1.7 default the owner chose) they need no key at all; non-private source
+//!   addresses are refused either way, even when the socket is bound wide.
+//! * **Key mode** (`lan_require_key`): every request from another device needs the access key, as
 //!   `Authorization: Bearer <key>` or `x-api-key: <key>` (Anthropic clients). The key is compared in
 //!   constant time. Requests from this PC are exempt only when `loopback_exempt` is set.
 //! * Two classes of routes: **inference** (`/v1/...`, `/health`, `/plinth/status`) and
@@ -17,7 +20,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::http::{header, HeaderMap};
-use plinth_runtime::settings::RemoteSettings;
+use plinth_runtime::settings::Settings;
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
@@ -28,8 +31,10 @@ const MAX_TRACKED_IPS: usize = 4096;
 
 #[derive(Clone)]
 pub struct SecurityConfig {
-    /// Remote mode: keys are required.
+    /// LAN mode: the gateway is bound beyond loopback and accepts private LAN addresses.
     pub remote: bool,
+    /// LAN mode wants the keys of 0.1.6. False (the 0.1.7 default) admits private LAN clients without one.
+    pub lan_require_key: bool,
     pub access_key: Option<String>,
     /// Requests from this PC need no key even in remote mode.
     pub loopback_exempt: bool,
@@ -42,7 +47,7 @@ pub struct SecurityConfig {
 
 impl Default for SecurityConfig {
     fn default() -> Self {
-        Self { remote: false, access_key: None, loopback_exempt: false, management_remote: false, management_key: None, max_body_bytes: LOCAL_MAX_BODY, auth_failures_per_minute: 10 }
+        Self { remote: false, lan_require_key: true, access_key: None, loopback_exempt: false, management_remote: false, management_key: None, max_body_bytes: LOCAL_MAX_BODY, auth_failures_per_minute: 10 }
     }
 }
 
@@ -50,6 +55,7 @@ impl std::fmt::Debug for SecurityConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecurityConfig")
             .field("remote", &self.remote)
+            .field("lan_require_key", &self.lan_require_key)
             .field("access_key", &self.access_key.as_ref().map(|_| "<hidden>"))
             .field("loopback_exempt", &self.loopback_exempt)
             .field("management_remote", &self.management_remote)
@@ -67,11 +73,16 @@ impl SecurityConfig {
         Self { remote: true, access_key: Some(access_key.into()), max_body_bytes: plinth_runtime::settings::DEFAULT_REMOTE_MAX_BODY_MIB as usize * (1 << 20), ..Self::default() }
     }
 
-    /// Takes the gateway's security settings from the user's settings. Fails when remote mode is on
-    /// without a key (the settings page must generate one first: `Settings::enable_remote`).
-    pub fn from_settings(r: &RemoteSettings) -> Result<Self> {
+    /// Takes the gateway's security settings from the user's settings. Key mode fails when it is on without a key
+    /// (the settings page must generate one first: `Settings::enable_lan` or `Settings::enable_remote`).
+    ///
+    /// No-key LAN mode keeps whatever keys are there (they are only used after the switch is turned on) and never
+    /// fails for a missing one: that is the point of the mode.
+    pub fn from_settings(s: &Settings) -> Result<Self> {
+        let r = &s.remote;
         let c = Self {
             remote: r.enabled,
+            lan_require_key: !r.enabled || s.lan.require_key,
             access_key: r.access_key.clone(),
             loopback_exempt: r.loopback_exempt,
             management_remote: r.management_remote,
@@ -83,12 +94,17 @@ impl SecurityConfig {
         Ok(c)
     }
 
-    /// Remote mode refuses to start without a key (and management over the network without its own).
+    /// True when private LAN clients are admitted with no key at all (the convenience mode of 0.1.7).
+    pub fn lan_without_key(&self) -> bool {
+        self.remote && !self.lan_require_key
+    }
+
+    /// Key mode refuses to start without a key (and management over the network without its own).
     pub fn validate(&self) -> Result<()> {
-        if self.remote && self.access_key.as_deref().is_none_or(str::is_empty) {
-            return Err(Error::Gateway("remote access is on but there is no access key; generate one first (it is created when remote access is first enabled)".into()));
+        if self.remote && self.lan_require_key && self.access_key.as_deref().is_none_or(str::is_empty) {
+            return Err(Error::Gateway("remote access is on with keys required but there is no access key; generate one first (it is created when the LAN mode is first turned on with keys)".into()));
         }
-        if self.remote && self.management_remote {
+        if self.remote && self.lan_require_key && self.management_remote {
             match (&self.management_key, &self.access_key) {
                 (None, _) => return Err(Error::Gateway("remote management is on but there is no management key".into())),
                 (Some(m), Some(a)) if m == a => return Err(Error::Gateway("the management key must differ from the access key".into())),
@@ -120,8 +136,13 @@ pub fn classify(path: &str) -> RouteClass {
 /// How the request was admitted, for the access log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Auth {
-    /// Not in remote mode: no key needed (loopback only).
+    /// Not in LAN mode: no key needed (loopback only).
     NotRequired,
+    /// LAN mode without keys: a private address of the local network, admitted with no key.
+    LanNoKey,
+    /// The gateway's own `/admin` page: a same-origin request from a browser, allowed to change things without the
+    /// local management proof (the page cannot be another site's, since the browser sends its real `Origin`).
+    AdminPage,
     /// Remote mode, request from this PC, `loopback_exempt` is on.
     Exempt,
     /// A correct access key.
@@ -139,6 +160,8 @@ impl Auth {
     pub fn as_str(self) -> &'static str {
         match self {
             Auth::NotRequired => "not_required",
+            Auth::LanNoKey => "lan_no_key",
+            Auth::AdminPage => "admin_page",
             Auth::Exempt => "loopback_exempt",
             Auth::Key => "key",
             Auth::ManagementKey => "management_key",
@@ -149,7 +172,7 @@ impl Auth {
     /// The request itself passed management authentication. What the global `management_remote` switch says
     /// does not matter here: a request that presented the ordinary access key never has management rights.
     pub fn is_management(self) -> bool {
-        matches!(self, Auth::ManagementKey | Auth::LocalProof)
+        matches!(self, Auth::ManagementKey | Auth::LocalProof | Auth::LanNoKey | Auth::AdminPage)
     }
 }
 
@@ -260,13 +283,38 @@ impl FailureLimiter {
     }
 }
 
+/// True for an address of a private local network: 10/8, 172.16/12, 192.168/16, IPv6 ULA (`fc00::/7`) and link-local
+/// (`fe80::/10`). Loopback is not "private LAN" here; it is handled on its own. A request from anywhere else is refused
+/// even when the socket is bound to `0.0.0.0`, so the machine is not opened to the internet by accident.
+pub fn is_private_lan(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+        }
+        IpAddr::V6(v6) => {
+            // ULA fc00::/7 and link-local fe80::/10; IPv4-mapped addresses became IPv4 above.
+            (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 /// The access decision for one request. `peer` is the client address of the TCP connection.
 pub fn decide(cfg: &SecurityConfig, limiter: &FailureLimiter, peer: IpAddr, class: RouteClass, headers: &HeaderMap, now: Instant) -> Decision {
     let peer = peer.to_canonical();
     let from_other_device = !peer.is_loopback();
     if !cfg.remote {
-        // Not in remote mode the socket is loopback only, so this is a request from this PC.
+        // Not in LAN mode the socket is loopback only, so this is a request from this PC.
         return if from_other_device { Decision::Forbidden("remote_disabled") } else { Decision::Allow(Auth::NotRequired) };
+    }
+    // LAN mode: private addresses of the local network (and this PC) only. A public source gets 403 whatever keys say.
+    if from_other_device && !is_private_lan(peer) {
+        return Decision::Forbidden("public_address");
+    }
+    // No-key mode: private LAN clients need nothing, for inference and management alike. The admin page's own CSRF check
+    // (Origin/Host against this PC's LAN addresses) is applied by the gateway, not here.
+    if !cfg.lan_require_key {
+        return Decision::Allow(if from_other_device { Auth::LanNoKey } else { Auth::NotRequired });
     }
     if class == RouteClass::Management && from_other_device && !cfg.management_remote {
         return Decision::Forbidden("management_remote_disabled");
@@ -489,15 +537,101 @@ mod tests {
         let dbg = format!("{c:?}");
         assert!(!dbg.contains(KEY) && !dbg.contains(MKEY));
         let mut s = plinth_runtime::Settings::default();
-        assert!(SecurityConfig::from_settings(&s.remote).is_ok());
+        assert!(SecurityConfig::from_settings(&s).is_ok());
         s.remote.enabled = true;
-        assert!(SecurityConfig::from_settings(&s.remote).is_err(), "enabled without a key refuses");
+        s.lan.enabled = true;
+        s.lan.require_key = true;
+        assert!(SecurityConfig::from_settings(&s).is_err(), "key mode without a key refuses");
         s.enable_remote(None).unwrap();
-        let c = SecurityConfig::from_settings(&s.remote).unwrap();
+        let c = SecurityConfig::from_settings(&s).unwrap();
         assert!(c.remote && c.access_key.is_some());
         // Row 73 of the limits audit: a remote client may send the image a local client can (64 MiB, from the settings default).
         assert_eq!(c.max_body_bytes, plinth_runtime::settings::DEFAULT_REMOTE_MAX_BODY_MIB as usize * (1 << 20));
         assert_eq!(c.max_body_bytes, 64 << 20);
+    }
+
+    /// The owner's 0.1.7 decision: with LAN mode on and no key required, a private LAN client needs nothing, on both
+    /// route classes; a public source is refused even when the socket is bound wide; loopback always works.
+    #[test]
+    fn no_key_lan_mode_admits_private_addresses_and_refuses_the_public_internet() {
+        let cfg = SecurityConfig { remote: true, lan_require_key: false, ..Default::default() };
+        assert!(cfg.validate().is_ok(), "no key is not an error in no-key mode");
+        let lim = FailureLimiter::default();
+        for ip in ["127.0.0.1", "::1", "192.168.1.50", "192.168.0.2", "10.1.2.3", "172.16.5.6", "172.31.255.254", "fd00::1", "fe80::1"] {
+            for class in [RouteClass::Inference, RouteClass::Management] {
+                let want = if ip == "127.0.0.1" || ip == "::1" { Auth::NotRequired } else { Auth::LanNoKey };
+                assert_eq!(d(&cfg, &lim, ip, class, &h(&[])), Decision::Allow(want), "{ip} {class:?}");
+            }
+        }
+        for ip in ["8.8.8.8", "203.0.113.9", "172.32.0.1", "192.169.1.1", "11.0.0.1", "2001:4860:4860::8888"] {
+            for class in [RouteClass::Inference, RouteClass::Management] {
+                assert_eq!(d(&cfg, &lim, ip, class, &h(&[])), Decision::Forbidden("public_address"), "{ip} {class:?}");
+            }
+        }
+        // a key that is there is not needed, and a wrong one does not matter either: no key mode ignores keys
+        assert_eq!(d(&cfg, &lim, LAN, RouteClass::Inference, &h(&[("authorization", "Bearer wrong")])), Decision::Allow(Auth::LanNoKey));
+        // the no-key admission carries management rights (the page and its warning are about exactly this)
+        assert!(Auth::LanNoKey.is_management() && Auth::AdminPage.is_management());
+    }
+
+    /// Key mode: the 0.1.6 rules stay, and a public source is still refused before any key is looked at.
+    #[test]
+    fn key_mode_keeps_the_old_rules_and_still_refuses_public_sources() {
+        let cfg = SecurityConfig { remote: true, lan_require_key: true, management_remote: true, management_key: Some(MKEY.into()), ..SecurityConfig::remote_with_key(KEY) };
+        let lim = FailureLimiter::default();
+        let with = |k: &str| h(&[("authorization", &format!("Bearer {k}"))]);
+        assert_eq!(d(&cfg, &lim, LAN, RouteClass::Inference, &h(&[])), Decision::Unauthorized);
+        assert_eq!(d(&cfg, &lim, LAN, RouteClass::Inference, &with(KEY)), Decision::Allow(Auth::Key));
+        assert_eq!(d(&cfg, &lim, LAN, RouteClass::Management, &with(MKEY)), Decision::Allow(Auth::ManagementKey));
+        assert_eq!(d(&cfg, &lim, "8.8.8.8", RouteClass::Inference, &with(KEY)), Decision::Forbidden("public_address"));
+        // loopback in key mode: the key is required unless the exemption is on
+        assert_eq!(d(&cfg, &lim, "127.0.0.1", RouteClass::Inference, &h(&[])), Decision::Unauthorized);
+        let mut exempt = cfg.clone();
+        exempt.loopback_exempt = true;
+        assert_eq!(d(&exempt, &lim, "127.0.0.1", RouteClass::Inference, &h(&[])), Decision::Allow(Auth::Exempt));
+    }
+
+    #[test]
+    fn private_ranges_match_the_three_blocks_the_owner_named() {
+        for ip in ["10.0.0.1", "10.255.255.255", "172.16.0.1", "172.20.1.2", "172.31.0.9", "192.168.0.1", "192.168.255.255", "fd12:3456::1", "fe80::abcd"] {
+            assert!(is_private_lan(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["127.0.0.1", "172.15.255.255", "172.32.0.0", "192.167.255.255", "192.169.0.0", "9.255.255.255", "11.0.0.0", "0.0.0.0", "255.255.255.255", "2001:db8::1", "::ffff:8.8.8.8"] {
+            assert!(!is_private_lan(ip.parse().unwrap()), "{ip}");
+        }
+        // IPv4-mapped private addresses are seen as their IPv4 self
+        assert!(is_private_lan("::ffff:192.168.1.5".parse().unwrap()));
+    }
+
+    /// A settings file from 0.1.6 (remote on, keys required) stays in key mode; the 0.1.7 switch defaults to no key.
+    #[test]
+    fn settings_coherence_between_lan_and_remote() {
+        let mut old: plinth_runtime::Settings = serde_json::from_str(r#"{"remote": {"enabled": true, "listen": "0.0.0.0", "access_key": "old-key-0123456789abcdef"}}"#).unwrap();
+        old.validate().unwrap();
+        assert!(old.lan.enabled && old.lan.require_key, "{:?}", old.lan);
+        assert_eq!(SecurityConfig::from_settings(&old).unwrap().lan_require_key, true);
+
+        let mut fresh = plinth_runtime::Settings::default();
+        assert!(fresh.enable_lan(true, false).unwrap().is_none(), "no-key mode needs no key to show");
+        assert!(fresh.lan.enabled && !fresh.lan.require_key && fresh.remote.listen == "0.0.0.0");
+        let c = SecurityConfig::from_settings(&fresh).unwrap();
+        assert!(c.remote && !c.lan_require_key && c.lan_without_key());
+        assert!(c.access_key.is_none(), "no key was generated for a mode that does not use one");
+
+        // turning on key mode later generates one, and a `lan.key` written by hand moves into remote.access_key
+        let key = fresh.enable_lan(true, true).unwrap().unwrap_or_default();
+        assert_eq!(key.len(), 43);
+        let mut by_hand: plinth_runtime::Settings = serde_json::from_str(r#"{"lan": {"enabled": true, "require_key": true, "key": "hand-written-key-0123456789"}}"#).unwrap();
+        by_hand.validate().unwrap();
+        assert_eq!(by_hand.remote.access_key.as_deref(), Some("hand-written-key-0123456789"));
+        assert_eq!(by_hand.lan.key, None, "one copy, in remote.access_key, which the credential store keeps");
+
+        // off: this PC only, and the keys stay for the next time
+        let mut off = fresh.clone();
+        off.enable_lan(false, false).unwrap();
+        assert!(!off.lan.enabled && !off.remote.enabled && off.remote.listen == "127.0.0.1" && !off.remote.management_remote, "{:?}", off.lan);
+        assert!(off.remote.access_key.is_some());
+        assert!(!format!("{:?}", off.lan).contains("hand-written"), "Debug hides a lan key");
     }
 
     #[test]
