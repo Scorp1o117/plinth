@@ -311,6 +311,9 @@ pub struct Settings {
     pub gateway_port: u16,
     /// Opt-in access from other devices (release plan item 9). Off by default.
     pub remote: RemoteSettings,
+    /// The LAN mode of 0.1.7 (owner decision): on/off, and whether a key is still required. It is kept in step with
+    /// [`RemoteSettings`] by [`Settings::validate`] so there is one truth for the listener, the keys and the switch.
+    pub lan: LanSettings,
     /// UI language tag.
     pub language: String,
     /// Always off in the first release; there is no telemetry code.
@@ -350,6 +353,7 @@ impl Default for Settings {
             modelscope_token: None,
             gateway_port: DEFAULT_GATEWAY_PORT,
             remote: RemoteSettings::default(),
+            lan: LanSettings::default(),
             language: "zh-CN".into(),
             telemetry: false,
             chat: ChatSettings::default(),
@@ -378,6 +382,7 @@ impl fmt::Debug for Settings {
             .field("modelscope_token", &self.modelscope_token.as_ref().map(|_| "<hidden>"))
             .field("gateway_port", &self.gateway_port)
             .field("remote", &self.remote)
+            .field("lan", &self.lan)
             .field("language", &self.language)
             .field("telemetry", &self.telemetry)
             .field("chat", &self.chat)
@@ -493,6 +498,7 @@ impl Settings {
                 self.library_roots.push(active.clone());
             }
         }
+        self.sync_lan();
         self.remote.validate()?;
         if let Some(n) = self.chat.max_tokens {
             if !(1..=MAX_CHAT_TOKENS).contains(&n) {
@@ -565,15 +571,67 @@ impl Settings {
     /// Switches remote access on. Generates the inference key the first time (never replaces an
     /// existing one) and, when `listen` is given, sets the listen address. Returns true when a key
     /// was generated, so the caller can show it once.
+    ///
+    /// This is the pre-0.1.7 meaning of "remote access": keys required. New code turns the LAN mode on with
+    /// [`enable_lan`](Self::enable_lan), which needs no key unless asked for.
     pub fn enable_remote(&mut self, listen: Option<IpAddr>) -> Result<bool> {
         if let Some(ip) = listen {
             self.remote.listen = ip.to_string();
         }
+        self.lan.enabled = true;
+        self.lan.require_key = true;
         self.remote.enabled = true;
         let generated = self.remote.access_key.is_none();
         self.remote.ensure_keys()?;
         self.validate()?;
         Ok(generated)
+    }
+
+    /// Turns the LAN mode of 0.1.7 on or off. Off (the default) means loopback only. On binds `0.0.0.0` and accepts
+    /// private LAN addresses; with `require_key` false (the default the owner chose) they need no key, which is the
+    /// deliberate convenience mode the warning in the app and the admin page is about. Returns the access key to show
+    /// once when `require_key` is on, or `None` in no-key mode where the key is not needed.
+    pub fn enable_lan(&mut self, on: bool, require_key: bool) -> Result<Option<String>> {
+        self.lan.enabled = on;
+        self.lan.require_key = on && require_key;
+        // Set before `sync_lan`: its legacy rule reads `remote.enabled` as "a file from 0.1.6", which an explicit off is not.
+        self.remote.enabled = on;
+        if !on {
+            self.remote.management_remote = false;
+        }
+        self.sync_lan();
+        if on && self.lan.require_key {
+            if self.remote.access_key.is_none() {
+                self.remote.access_key = Some(generate_access_key()?);
+            }
+            self.validate()?;
+            return Ok(self.remote.access_key.clone());
+        }
+        self.validate()?;
+        Ok(None)
+    }
+
+    /// One truth for "LAN mode" and "remote access": the newer `lan` block decides when it says on, the older
+    /// `remote.enabled` still means the same thing and is read as "LAN on, keys required". A key written as
+    /// `lan.key` moves into `remote.access_key`, which is the field the rest of the program (and the credential store)
+    /// already keeps.
+    fn sync_lan(&mut self) {
+        if !self.lan.enabled && self.remote.enabled {
+            // A settings file from 0.1.6 and earlier (or a caller of the old switch): keys stay required.
+            self.lan.enabled = true;
+            self.lan.require_key = true;
+        }
+        if self.lan.enabled {
+            self.remote.enabled = true;
+            self.remote.listen = "0.0.0.0".into();
+            if let Some(k) = self.lan.key.take() {
+                self.remote.access_key = Some(k);
+            }
+        } else {
+            self.remote.enabled = false;
+            self.remote.management_remote = false;
+            self.remote.listen = DEFAULT_REMOTE_LISTEN.into();
+        }
     }
 }
 
@@ -620,6 +678,42 @@ pub struct DownloadSettings {
     /// `Range` requests per file. `None` = 4 (`plinth_runtime::download::DEFAULT_CHUNK_CONCURRENCY`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range_requests: Option<u32>,
+}
+
+/// The LAN mode of 0.1.7 (owner decision): reachable from private LAN addresses, optionally without a key.
+///
+/// Off by default. On by default *without* a key: that is the deliberate convenience mode the app and the admin page
+/// warn about, not an oversight. `require_key` restores the 0.1.6 rule (an access key for `/v1`, a management key for
+/// `/plinth/v1`), `key` is an optional access key accepted here and moved into `remote.access_key` on load.
+///
+/// Only private source addresses are accepted even when bound to `0.0.0.0` (10/8, 172.16/12, 192.168/16 and IPv6
+/// ULA/link-local), so a machine behind a router is not opened to the internet by accident.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LanSettings {
+    /// Devices on the local network may use the gateway.
+    pub enabled: bool,
+    /// They must send a key, as in 0.1.6. Off by default: the owner asked for no mandatory keys.
+    pub require_key: bool,
+    /// Optional access key for the key mode. Kept in `remote.access_key` after a load, so the credential store holds one copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+impl Default for LanSettings {
+    fn default() -> Self {
+        LanSettings { enabled: false, require_key: false, key: None }
+    }
+}
+
+impl fmt::Debug for LanSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LanSettings")
+            .field("enabled", &self.enabled)
+            .field("require_key", &self.require_key)
+            .field("key", &self.key.as_ref().map(|_| "<hidden>"))
+            .finish()
+    }
 }
 
 /// Remote gateway access (ADR 0002, "Gateway"). Everything defaults to the safe value: off,
@@ -1507,9 +1601,10 @@ mod tests {
         let store = SettingsStore::at(dir.path().join("s.json"));
         store.save(&s).unwrap();
         assert_eq!(store.load().unwrap().remote, s.remote);
+        // 0.1.7: LAN mode always binds 0.0.0.0, so the old `listen` text is not read any more
         s.remote.listen = "not-an-ip".into();
-        assert!(s.validate().is_err());
-        s.remote.listen = "127.0.0.1".into();
+        assert!(s.validate().is_ok());
+        assert_eq!(s.remote.listen, "0.0.0.0");
         s.remote.management_key = s.remote.access_key.clone();
         assert!(s.validate().is_err(), "the two keys must differ");
     }
