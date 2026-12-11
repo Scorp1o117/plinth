@@ -88,6 +88,7 @@ pub(crate) fn make_updater(app: &App, root: &Path) -> Result<Updater, UiErr> {
 fn trust_str(t: ChecksumTrust) -> &'static str {
     match t {
         ChecksumTrust::Pinned => "pinned",
+        ChecksumTrust::SignedManifest => "signed_manifest",
         ChecksumTrust::GithubOfficial => "github_official",
         ChecksumTrust::MirrorOnly => "mirror_only",
         ChecksumTrust::Missing => "missing",
@@ -167,7 +168,18 @@ pub(crate) async fn check_all(app: &Arc<App>, refresh: bool) -> Result<Value, St
         let u = make_updater(&a2, &root)?;
         let list = u.check_all(refresh);
         let engines: Vec<Value> = list.iter().map(|i| engine_json(&u, i)).collect();
-        Ok(json!({ "checked_ms": now_ms(), "engines": engines }))
+        // Where a checksum can come from when api.github.com does not answer: the signed engine list. Its state is part of
+        // the answer, so "could not check" is never a silent mystery (see docs/engine-manifest.md).
+        let signed = u.signed_manifest();
+        Ok(json!({
+            "checked_ms": now_ms(),
+            "engines": engines,
+            "signed_manifest": {
+                "via": signed.via,
+                "sequence": signed.doc.as_ref().map(|d| d.sequence),
+                "problem": signed.problem.as_ref().map(|p| p.sentence()),
+            },
+        }))
     })
     .await
     .map_err(|e| e.to_string())?

@@ -1,0 +1,79 @@
+{
+  "schema": 99,
+  "sequence": 7,
+  "generated_at": "2026-02-01T00:00:00Z",
+  "expires_at": "2099-01-01T00:00:00Z",
+  "next_keys": [],
+  "engines": {
+    "llama_cpp": {
+      "versions": [
+        {
+          "version": "b12971",
+          "release": "v1.1.1",
+          "assets": [
+            {
+              "name": "llama-b12971-bin-win-cpu-x64.zip",
+              "size": 25598807,
+              "sha256": "d9daaf3bbfdcc69f6dfe10ec47f7eb25b5f525d72e12e365f0dcc82dd71ec832"
+            },
+            {
+              "name": "llama-b12971-bin-win-cuda-13.5-x64.zip",
+              "size": 234761050,
+              "sha256": "b206d114385cfbf14ed059cae5a8c40e861dc20f4000ff5e17c70364f65513b9"
+            },
+            {
+              "name": "cudart-llama-bin-win-cuda-13.5-x64.zip",
+              "size": 426314199,
+              "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
+            }
+          ]
+        }
+      ]
+    },
+    "strata": {
+      "versions": [
+        {
+          "version": "0.1.77",
+          "release": "v0.2.29",
+          "assets": [
+            {
+              "name": "strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda13.tar.gz",
+              "size": 694765674,
+              "sha256": "01fadbf3d2e33d00c9a1be936c80a99563525a59e82b1d6fd6141341fc52b808"
+            }
+          ]
+        }
+      ]
+    },
+    "polystrata": {
+      "versions": [
+        {
+          "version": "0.1.66",
+          "release": "v0.2.20-poly.12",
+          "assets": [
+            {
+              "name": "strata-poly-windows-x64-7c16e2d38bef8f3b.zip",
+              "size": 91904813,
+              "sha256": "6d48242b2ca251f280530652bbd434c41aba64530e72db07faa653bbf57d762c"
+            }
+          ]
+        }
+      ]
+    },
+    "basalt": {
+      "versions": [
+        {
+          "version": "v0.7.1",
+          "release": "v0.7.1",
+          "assets": [
+            {
+              "name": "basalt-v0.7.1-windows-x64.zip",
+              "size": 113947537,
+              "sha256": "bc39b60e2929ca274f693b7c7a76e988698a052a37c36f90765d9bac1aebe65c"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

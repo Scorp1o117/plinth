@@ -372,6 +372,82 @@ fn update_installs_beside_the_old_build_tests_it_and_switches() {
     assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest);
 }
 
+/// The journey requirement: a mainland network reaches no `api.github.com` and no `github.com`, but a mirror serves
+/// the bytes. The build the *signed* engine list names is then a complete, trusted target — and the update installs it
+/// without ever asking GitHub for a checksum.
+#[test]
+fn an_update_from_the_signed_engine_list_installs_with_no_api_and_no_github() {
+    use plinth_engines::engine_manifest::{AssetEntry, Doc, EngineSection, SCHEMA, VersionSection};
+    let (_t, lib, fake) = setup(100);
+    fake.publish(200, "ok");
+    add_tiny_model(&lib);
+    let zip = fake_zip(200, "ok");
+    let doc = Doc {
+        schema: SCHEMA,
+        sequence: 3,
+        generated_at: "2026-01-01T00:00:00Z".into(),
+        expires_at: Some("2099-01-01T00:00:00Z".into()),
+        next_keys: vec![],
+        engines: [(
+            "llama_cpp".to_string(),
+            EngineSection {
+                versions: vec![VersionSection {
+                    version: "b200".into(),
+                    release: Some("v9.9.9".into()),
+                    assets: vec![AssetEntry { name: asset_name(200), size: zip.len() as u64, sha256: sha(&zip) }],
+                }],
+            },
+        )]
+        .into_iter()
+        .collect(),
+    };
+    // api.github.com and github.com do not answer; the mirror (the fake server) does, and carries the signed list
+    let dead = "http://127.0.0.1:9";
+    let mirrors = vec![fake.base.clone()];
+    let gh = GithubClient::new(&lib, &mirrors, None).unwrap().with_bases(dead, &fake.base).with_token(None);
+    let u = Updater::new(lib.clone(), &mirrors, None).unwrap().with_github(gh).with_signed_manifest(doc);
+
+    let i = u.check(EngineId::LlamaCpp, true);
+    assert_eq!(i.latest_version.as_deref(), Some("b200"), "the signed list answered the check: {:?}", i.problem);
+    assert_eq!(i.checksum_trust, Some(ChecksumTrust::SignedManifest));
+    assert!(i.update_available);
+
+    let rep = u.update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    assert_eq!(rep.checksum_trust, Some(ChecksumTrust::SignedManifest));
+    assert_eq!(active_version(&lib), "b200");
+    assert!(fake.dl_hits() >= 1, "the bytes came from the mirror");
+    // the install record says where the checksum came from
+    let j: serde_json::Value = serde_json::from_slice(&std::fs::read(lib.build_dir(EngineId::LlamaCpp, "b200-cpu").join("engine.json")).unwrap()).unwrap();
+    assert!(j["source"]["assets"][0]["trust"].as_str().is_some_and(|t| t == "signed_manifest"), "{j}");
+}
+
+/// Every source that was asked names itself when no checksum could be had: a mirror-only answer plus a silent
+/// `api.github.com` plus a signed list that does not carry the file is a sentence with three parts, not "can't verify".
+#[test]
+fn an_update_on_a_blocked_network_says_which_sources_it_asked_and_what_each_said() {
+    use plinth_engines::engine_manifest::{Doc, SCHEMA};
+    let (_t, lib, fake) = setup(100);
+    fake.publish(200, "ok");
+    // the metadata comes from the mirror but carries no digest, and api.github.com is a dead address
+    fake.st.lock().unwrap().no_digest = true;
+    let dead = "http://127.0.0.1:9";
+    let mirrors = vec![fake.base.clone()];
+    let gh = GithubClient::new(&lib, &mirrors, None).unwrap().with_bases(dead, &fake.base).with_token(None);
+    // a signed list that is valid but lists nothing
+    let empty = Doc { schema: SCHEMA, sequence: 1, generated_at: "2026-01-01T00:00:00Z".into(), expires_at: None, next_keys: vec![], engines: Default::default() };
+    let u = Updater::new(lib.clone(), &mirrors, None).unwrap().with_github(gh).with_signed_manifest(empty);
+    let rep = u.update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed);
+    assert_eq!(rep.failed_step.as_deref(), Some("verify"), "{}", rep.message);
+    let m = &rep.message;
+    assert!(m.contains("signed engine list") && m.contains("api.github.com"), "{m}");
+    assert!(m.contains(&asset_name(200)), "the file that could not be checked is named: {m}");
+    assert!(!m.contains("Can't verify"), "the old dead end is gone: {m}");
+    assert_eq!(active_version(&lib), "b100");
+    assert_eq!(fake.dl_hits(), 0, "nothing was downloaded");
+}
+
 #[test]
 fn update_with_a_small_model_loads_it_and_chats() {
     let (_t, lib, fake) = setup(100);

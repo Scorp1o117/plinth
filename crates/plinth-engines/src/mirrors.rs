@@ -145,11 +145,6 @@ impl EngineMirrors {
         }
         v
     }
-
-    /// The same for a list of official URLs (one asset's files, or several), each in its own order.
-    pub fn candidates_of<'a>(&self, official: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-        official.into_iter().flat_map(|u| self.candidates(u)).collect()
-    }
 }
 
 impl From<&[String]> for EngineMirrors {

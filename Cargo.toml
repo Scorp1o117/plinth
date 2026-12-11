@@ -24,7 +24,8 @@ hex = "0.4"
 thiserror = "2"
 same-file = "1"
 fs4 = { version = "1", features = ["sync"] }
-# Detached minisign signatures over the update manifest (the verification half of the updater key scheme).
+# Detached minisign signatures over the update manifest (the verification half of the updater key scheme), and over the
+# engine manifest (`plinth_core::appupdate::trust::verify_detached`, used by `plinth-engines`).
 minisign-verify = "0.3"
 tempfile = "3"
 clap = { version = "4", features = ["derive", "env"] }

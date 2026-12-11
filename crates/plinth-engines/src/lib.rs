@@ -32,6 +32,7 @@ pub mod devices;
 pub mod download;
 pub mod draft;
 pub mod engine_build;
+pub mod engine_manifest;
 pub mod assets;
 pub mod error;
 pub mod extract;
