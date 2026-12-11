@@ -1465,6 +1465,21 @@ impl BasaltAdapter {
             }
             linked.push((format!("{}{name}", engine_build::RUNTIME_DLL_KEY), to));
         }
+        // A release can ship libraries beside its executable that Plinth does not name (a C++ redistributable, a helper DLL),
+        // and the executable loads those from its own folder too. When the runtime folder is the executable's own folder, every
+        // other DLL in it is linked beside the build's executable as well — linked, never copied, and not recorded as a component
+        // (only the named CUDA ones are).
+        if let Some(rt) = comp("runtime_dir").filter(|rt| *rt == r.join(&exe_dir_rel)) {
+            for e in std::fs::read_dir(&rt).into_iter().flatten().flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !name.to_ascii_lowercase().ends_with(".dll") || found_dlls.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                    continue;
+                }
+                if e.path().is_file() {
+                    items.push(LinkItem { from: e.path(), to: exe_dir_rel.join(&name) });
+                }
+            }
+        }
         if let Some(rt) = comp("runtime_dir") {
             // The DLLs were either beside the executable already or somewhere else; in the first case the runtime folder the
             // build records is the executable's own (the files are linked above), and no second copy of it is made.
@@ -3290,6 +3305,9 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
             std::fs::write(rel.join("bin").join(dll), format!("{dll} bytes")).unwrap();
         }
         std::fs::write(rel.join("bin").join("basalt-vision.exe"), b"other file").unwrap();
+        // a library the release ships beside its executable that Plinth does not name (a redistributable): the executable loads
+        // it from its own folder, so the import has to bring it along
+        std::fs::write(rel.join("bin").join("msvcp140.dll"), b"redistributable").unwrap();
         let ad = BasaltAdapter::new(Library::new(t.path().join("lib")));
         let exe = rel.join("bin").join("basalt.exe");
         let scanned = ad.scan_release(&rel, &exe, false, &[FIXTURE_PIN]).expect("a build with three of the four DLLs is still a build");
@@ -3327,6 +3345,8 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
             assert_eq!(b.components[&format!("{}{dll}", engine_build::RUNTIME_DLL_KEY)], beside);
         }
         assert_eq!(b.components["runtime_dir"], b.bin_dir, "the executable's own folder is the runtime the build records");
+        assert_eq!(std::fs::read(b.bin_dir.join("msvcp140.dll")).unwrap(), b"redistributable", "a DLL the release ships beside its exe comes along, though Plinth does not name it");
+        assert!(!b.components.contains_key(&format!("{}msvcp140.dll", engine_build::RUNTIME_DLL_KEY)), "only the CUDA libraries it names are recorded as such");
         assert!(!b.root.join("runtime").exists(), "nothing is linked into a second runtime folder when the DLLs are beside the exe");
         // ... and the search path a spawned process is given starts with that folder, so the loader's first rule finds them
         let dirs = engine_build::dll_search_dirs(&b);
