@@ -19,7 +19,9 @@
 //!
 //! * **The contract never spawns or kills.** `launch` returns a [`LaunchSpec`]; Plinth starts exactly
 //!   that child (one job object / process group per instance) and kills it. An adapter or a manifest
-//!   therefore cannot run a second program behind Plinth's back.
+//!   therefore cannot run a second program behind Plinth's back. The one exception is a build probe:
+//!   [`Engine::device_set`] may call the [`ProbeRunner`] Plinth passed in, which runs the build under
+//!   Plinth's own executable-inside-build and timeout rules; `device_set_readonly` never does.
 //! * **The port is an argument.** `launch(prepared, preset, hw, port)`: one [`Prepared`] is launchable
 //!   twice, and a port retry never re-prepares. Today the port is chosen at prepare time
 //!   (`types::Prepared.port`, filled by every adapter's `prepare`/`prepared_readonly`).
@@ -49,8 +51,9 @@
 //!
 //! # Versioning and trust
 //!
-//! The contract is `plinth.engine/v1`. A manifest carries `schema: 1`, `contract`,
-//! `min_core_version` and `trust`. 0.2.0 loads built-in, signed descriptions only; a third-party
+//! The contract is `plinth.engine/v1`. A manifest carries `schema: 1`, `contract` and
+//! `min_core_version`; its [`ManifestTrust`] is set by the **loader** (compiled in, or a verified
+//! bundle), never read from the file. 0.2.0 loads built-in, signed descriptions only; a third-party
 //! manifest is a [`StructuralBlock`] with [`BlockCode::UntrustedManifest`], never a way to run a
 //! program. See [`check_manifest`] and [`EngineManifest::resolve`].
 
@@ -306,6 +309,18 @@ impl ManifestTrust {
     }
 }
 
+/// The trust of a manifest is **not** a field of the file. A file cannot claim to be built in.
+///
+/// The loader sets it from where the manifest came from: compiled into Plinth
+/// ([`ManifestTrust::BuiltIn`]) or read from a bundle whose signature it verified
+/// ([`ManifestTrust::Bundled`]). Anything read from an arbitrary path is
+/// [`ManifestTrust::External`] and is refused by [`check_manifest`].
+impl Default for ManifestTrust {
+    fn default() -> Self {
+        ManifestTrust::External
+    }
+}
+
 /// One installed engine build, as a signed description.
 ///
 /// The fields are exactly the ones the 0.1.9 instance file and a build listing need (§10.1 #7 of
@@ -341,6 +356,9 @@ pub struct EngineManifest {
     pub toolchain: String,
     /// `x86_64`, `aarch64`, ...; empty means unknown and never blocks.
     pub arch: String,
+    /// Set by the **loader** from where the manifest came from, never read from the file (a file
+    /// that writes `"trust": {"kind": "built_in"}` is still [`ManifestTrust::External`]).
+    #[serde(skip)]
     pub trust: ManifestTrust,
 }
 
@@ -372,6 +390,48 @@ impl EngineManifest {
             return Err(StructuralBlock::new(
                 BlockCode::NoMatchingBuild,
                 format!("The build folder of {} is gone ({}). Install the engine again or point the instance at another build; nothing was started.", self.engine_id, build_dir.display()),
+            ));
+        }
+        let build_dir = build_dir.canonicalize().map_err(|e| {
+            StructuralBlock::new(
+                BlockCode::NoMatchingBuild,
+                format!(
+                    "The build folder of {} cannot be resolved ({}: {e}). Nothing was started.",
+                    self.engine_id,
+                    build_dir.display()
+                ),
+            )
+        })?;
+        // A junction or symlink inside the library must not point the build outside it. A built-in
+        // test double may use an absolute folder (there is no library around it); a shipped manifest
+        // is library-relative and must resolve inside the library root.
+        if !self.build_dir.is_absolute() {
+            let library = library_root.canonicalize().map_err(|e| {
+                StructuralBlock::new(
+                    BlockCode::NoMatchingBuild,
+                    format!(
+                        "The library folder cannot be resolved ({}: {e}). Nothing was started.",
+                        library_root.display()
+                    ),
+                )
+            })?;
+            if !build_dir.starts_with(&library) {
+                return Err(StructuralBlock::new(
+                    BlockCode::InvalidManifest,
+                    format!("The build folder of {} resolves outside the library ({} is not below {}). Nothing was started.", self.engine_id, build_dir.display(), library.display()),
+                ));
+            }
+        }
+        let executable = executable.canonicalize().map_err(|e| {
+            StructuralBlock::new(
+                BlockCode::RequiredFileMissing,
+                format!("The engine program of {} is missing ({}: {e}). The build is incomplete; nothing was started.", self.engine_id, executable.display()),
+            )
+        })?;
+        if !executable.starts_with(&build_dir) {
+            return Err(StructuralBlock::new(
+                BlockCode::ExecutableOutsideBuild,
+                format!("The engine program of {} resolves outside its build folder ({} is not below {}). Nothing was started.", self.engine_id, executable.display(), build_dir.display()),
             ));
         }
         if !executable.is_file() {
@@ -608,7 +668,7 @@ pub fn check_manifest(
         return Err(StructuralBlock::new(
             BlockCode::MinCoreVersion,
             format!(
-                "{} needs Plinth {core} or newer (its description says {}) and this Plinth is {core}. The engine was not loaded; update Plinth to use it.",
+                "{} needs Plinth {} or newer, and this Plinth is {core}. The engine was not loaded; update Plinth to use it.",
                 manifest.engine_id, manifest.min_core_version
             ),
         ));
@@ -772,6 +832,36 @@ impl RunOn {
     }
 }
 
+/// Whether the build reads a model format, with `Unknown` kept apart from a proven `No`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Support {
+    Yes,
+    /// The build said it does not read this format (or answered its list without it). Structural.
+    No {
+        reason: String,
+    },
+    /// Plinth could not ask; the engine decides and the start is tried. Never a refusal.
+    Unknown {
+        why: String,
+    },
+}
+
+impl Support {
+    /// Only a proven `No` blocks.
+    pub fn blocks(&self) -> bool {
+        matches!(self, Support::No { .. })
+    }
+}
+
+/// The formats a build reads **as it is** (no conversion), or an honest unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum FormatSupport {
+    Known { formats: Vec<ModelFormat> },
+    Unknown { why: String },
+}
+
 /// What a build can read and what it reads besides the model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -779,8 +869,8 @@ pub struct Capabilities {
     /// [`crate::adapter::SideInputs`]; an engine that reads none is not blocked by them.
     pub side_inputs: SideInputs,
     pub extra_args: ExtraArgs,
-    /// The formats the build reads **as it is** (no conversion).
-    pub model_formats: Vec<ModelFormat>,
+    /// The formats the build reads as it is, or `Unknown` when it could not be asked.
+    pub model_formats: FormatSupport,
     /// The structural hardware answer; `Unknown` never refuses.
     pub can_run_on: RunOn,
 }
@@ -792,16 +882,27 @@ impl Capabilities {
         Self {
             side_inputs: SideInputs::NONE,
             extra_args: ExtraArgs::Accepted,
-            model_formats: Vec::new(),
+            model_formats: FormatSupport::Unknown {
+                why: "this adapter does not answer the format question".into(),
+            },
             can_run_on: RunOn::Unknown {
                 why: "this adapter does not answer the hardware question".into(),
             },
         }
     }
 
-    /// Does the engine read this model format as it is?
-    pub fn reads(&self, format: ModelFormat) -> bool {
-        self.model_formats.contains(&format)
+    /// Does the engine read this model format as it is? `Unknown` never blocks.
+    pub fn reads(&self, format: ModelFormat) -> Support {
+        match &self.model_formats {
+            FormatSupport::Known { formats } if formats.contains(&format) => Support::Yes,
+            FormatSupport::Known { .. } => Support::No {
+                reason: format!(
+                    "{} is not a format this build reads as it is",
+                    format.label()
+                ),
+            },
+            FormatSupport::Unknown { why } => Support::Unknown { why: why.clone() },
+        }
     }
 }
 
@@ -908,7 +1009,7 @@ pub struct Prepared {
 
 /// The exact child Plinth starts for one instance.
 ///
-/// This is the **only** thing an engine can ask to run. It carries an absolute program, an argv list
+/// This is the **only child** an engine can ask Plinth to start. It carries an absolute program, an argv list
 /// (no shell, no command string), per-child environment, a working directory, a loopback endpoint and
 /// small files written into the run folder. [`LaunchSpec::validate`] is the registry's last check
 /// before the spawn: the program must resolve inside the verified build folder, the port must be the
@@ -942,11 +1043,14 @@ impl LaunchSpec {
     /// * the endpoint's port is exactly `port` (the caller's, never an engine's own choice);
     /// * the health path is a path;
     /// * every file name is a plain name inside the run folder.
+    ///
+    /// Returns the **canonical program path**; the registry must spawn that path, not the
+    /// non-canonical `self.executable`, so the file that was checked is the file that is started.
     pub fn validate(
         &self,
         build_dir: &Path,
         port: u16,
-    ) -> std::result::Result<(), StructuralBlock> {
+    ) -> std::result::Result<PathBuf, StructuralBlock> {
         if !self.executable.is_absolute() {
             return Err(StructuralBlock::new(
                 BlockCode::InvalidLaunchSpec,
@@ -1026,7 +1130,7 @@ impl LaunchSpec {
                 ));
             }
         }
-        Ok(())
+        Ok(exe)
     }
 }
 
@@ -1045,16 +1149,18 @@ pub struct Warmup {
     pub max_tokens: u32,
 }
 
-/// One readiness answer.
+/// One readiness answer. It is exactly what the probe saw; it promises nothing about the warm-up or
+/// about the route being published — those are the supervisor's steps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Readiness {
-    /// The process runs, the model is loaded, the warm-up (when declared) passed.
+    /// The engine says it is ready (the readiness path answered successfully). This promises nothing
+    /// about the warm-up: the supervisor sends that separately before it publishes the route.
     Ready,
     /// The process runs and the model is still loading. Keep waiting until `ready_timeout`.
     Loading,
-    /// The engine answered with its own refusal (the warm-up request, a 503 with its message) or its
-    /// process is gone. `EngineError` keeps the engine's words, never a Plinth verdict.
+    /// The engine answered with its own refusal (a 503 with its message) or its process is gone.
+    /// `EngineError` keeps the engine's words, never a Plinth verdict.
     Refused(EngineError),
 }
 
@@ -1130,6 +1236,55 @@ pub struct StopPlan {
     pub deadline: Duration,
 }
 
+/// The one way an engine may ask its build a question (its `--help`, its device list, a probe).
+///
+/// The runner is **Plinth's code**, passed to the adapter when it is constructed; the engine never
+/// spawns anything itself. The runner enforces, for every request:
+///
+/// * `executable` is absolute and resolves inside `build_dir` (the same check
+///   [`LaunchSpec::validate`] makes for a start);
+/// * the arguments are an argv list (no shell, no command string);
+/// * the process ends within `timeout` (a timeout is [`ProbeResult::TimedOut`], never a panic);
+/// * `env` is the child's own environment; Plinth's environment is never changed.
+///
+/// A runner failure is an unknown answer, never a `No`. An adapter that cannot ask returns
+/// `FormatSupport::Unknown` / `RunOn::Unknown` / a `DeviceSet` with `effective: Unknown`.
+pub trait ProbeRunner: Send + Sync {
+    fn run(&self, request: &ProbeRequest) -> ProbeResult;
+}
+
+/// One question to the build, in the only form an adapter may ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeRequest {
+    /// The verified build folder; the executable must resolve inside it.
+    pub build_dir: PathBuf,
+    /// Absolute program inside `build_dir`.
+    pub executable: PathBuf,
+    /// One argv element each.
+    pub args: Vec<String>,
+    /// This child's environment only.
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<PathBuf>,
+    pub timeout: Duration,
+}
+
+/// What a build answered. `Failed` and `TimedOut` are unknown answers, never a `No`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProbeResult {
+    Output {
+        stdout: String,
+        stderr: String,
+        exit_code: Option<i32>,
+    },
+    TimedOut {
+        stderr: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
 // ---------------------------------------------------------------------------------------------
 // the trait
 // ---------------------------------------------------------------------------------------------
@@ -1137,7 +1292,8 @@ pub struct StopPlan {
 /// One engine, as the registry sees it. Implemented once per engine (or once by a built-in launcher).
 ///
 /// The trait is object safe: a registry holds `Arc<dyn Engine>` and may hold two for the same
-/// `engine_id` in one process. **Nothing here starts, signals, kills or waits for a process.**
+/// `engine_id` in one process. **Nothing here starts, signals, kills or waits for a process**, except
+/// through the [`ProbeRunner`] it was constructed with (see [`device_set`](Self::device_set)).
 pub trait Engine: Send + Sync {
     /// The signed description of the build (see [`check_manifest`]).
     fn manifest(&self) -> &EngineManifest;
@@ -1152,15 +1308,28 @@ pub trait Engine: Send + Sync {
     /// hardware. `RunOn::Unknown` never refuses; only `RunOn::No` is structural.
     fn capabilities(&self, build: &EngineBuild, hw: &HardwareFacts) -> Capabilities;
 
-    /// Which cards this launch would use, asked with the build's own programs. Diagnostics and
-    /// warnings only; never a gate.
+    /// Which cards this launch would use. Diagnostics and warnings only; never a gate.
+    ///
+    /// An adapter that has to ask its build (`--help`, `--list-devices`) does it through the
+    /// [`ProbeRunner`] it was constructed with; the runner starts the build, enforces the timeout and
+    /// the executable-inside-build rule, and returns an unknown on failure. This is the only place the
+    /// contract allows a build's own program to run, and Plinth runs it, not the adapter.
     fn device_set(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet;
 
-    /// The same answer without running any of the build's programs (a preview, a listing, a start the
-    /// person has not confirmed yet). The default is [`device_set`](Self::device_set); an adapter that
-    /// can run `--help`/`--list-devices` overrides it with the read-only cache.
-    fn device_set_readonly(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet {
-        self.device_set(prepared, hw)
+    /// The same answer **without running any of the build's programs** (a preview, a listing, a start
+    /// the person has not confirmed yet): what a start already wrote down, or `Unknown` with the reason.
+    /// The default returns `Unknown`; it never delegates to [`device_set`](Self::device_set).
+    fn device_set_readonly(&self, prepared: &Prepared, _hw: &HardwareFacts) -> DeviceSet {
+        let requested = prepared
+            .options
+            .tuning
+            .devices
+            .clone()
+            .unwrap_or(Devices::Auto);
+        DeviceSet::unknown(
+            requested,
+            "this adapter has no read-only device answer; no program was run",
+        )
     }
 
     /// Build the exact child for this instance on **the caller's port**.
@@ -1171,17 +1340,27 @@ pub trait Engine: Send + Sync {
     /// * `preset` is today's preset value; `hw` is what the device decision reads.
     /// * The person's extra arguments go **last**, verbatim, when
     ///   [`Capabilities::extra_args`] accepts them.
+    ///
+    /// A structural problem found while building the spec (a missing prepared artifact, an unusable
+    /// prepared value) is [`ContractError::Blocked`]; an engine-side failure is
+    /// [`ContractError::Failed`] with its own text. When this returns an error **no child is started**:
+    /// the supervisor releases the port reservation and keeps the error verbatim. This method must not
+    /// refuse on an estimate, a fit figure, a card or a model family.
     fn launch(
         &self,
         prepared: &Prepared,
         preset: &Preset,
         hw: &HardwareFacts,
         port: u16,
-    ) -> LaunchSpec;
+    ) -> ContractResult<LaunchSpec>;
 
-    /// One readiness read against the running child. `Loading` means keep waiting;
-    /// `Refused` carries the engine's own text. The returned [`Health`] also carries the path, the
-    /// readiness deadline and the warm-up the registry must send before publishing the instance.
+    /// One readiness read against the running child. `Loading` means keep waiting; `Ready` means the
+    /// engine's own readiness path answered and nothing more; `Refused` carries the engine's own text.
+    ///
+    /// The supervisor owns the rest of the start: it checks that the port belongs to this instance,
+    /// sends `warmup` (when declared), turns a warm-up refusal into [`Readiness::Refused`] with the
+    /// engine's words, and only then publishes the route. `health` itself starts nothing and publishes
+    /// nothing.
     fn health<'a>(&'a self, spec: &'a LaunchSpec) -> Fut<'a, Health>;
 
     /// The optional graceful stop. `None` means Plinth kills the process tree directly; the contract
@@ -1302,9 +1481,12 @@ mod tests {
 
         let mut newer_core = good.clone();
         newer_core.min_core_version = Version::parse("0.3.0").unwrap();
-        assert_eq!(
-            check_manifest(&newer_core, &core).unwrap_err().code,
-            BlockCode::MinCoreVersion
+        let block = check_manifest(&newer_core, &core).unwrap_err();
+        assert_eq!(block.code, BlockCode::MinCoreVersion);
+        assert!(
+            block.message.contains("0.3.0") && block.message.contains("0.2.0"),
+            "both versions are named: {}",
+            block.message
         );
 
         let mut external = good.clone();
@@ -1349,8 +1531,8 @@ mod tests {
         m.executable = PathBuf::from("fake-engine");
         let build = m.resolve(dir.path()).unwrap();
         assert_eq!(build.engine_id, m.engine_id);
-        assert_eq!(build.build_dir, build_dir);
-        assert_eq!(build.executable, exe);
+        assert_eq!(build.build_dir, build_dir.canonicalize().unwrap());
+        assert_eq!(build.executable, exe.canonicalize().unwrap());
         assert_eq!(build.backend, Backend::Cpu);
 
         let mut missing = m.clone();
@@ -1384,6 +1566,23 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_build_folder_that_resolves_outside_the_library_is_refused() {
+        let library = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let engines = library.path().join("engines").join("fake");
+        std::fs::create_dir_all(&engines).unwrap();
+        std::os::unix::fs::symlink(outside.path(), engines.join("0.0.0-cpu")).unwrap();
+        let mut m = manifest();
+        m.build_dir = PathBuf::from("engines/fake/0.0.0-cpu");
+        m.executable = PathBuf::from("fake-engine");
+        assert_eq!(
+            m.resolve(library.path()).unwrap_err().code,
+            BlockCode::InvalidManifest
+        );
+    }
+
     #[test]
     fn only_a_structural_no_blocks_a_start() {
         assert!(RunOn::No {
@@ -1401,13 +1600,18 @@ mod tests {
             extra_args: ExtraArgs::Refused {
                 why: "this control server rewrites its arguments".into(),
             },
-            model_formats: vec![ModelFormat::Gguf],
+            model_formats: FormatSupport::Known {
+                formats: vec![ModelFormat::Gguf],
+            },
             can_run_on: RunOn::Unknown {
                 why: "no probe".into(),
             },
         };
-        assert!(caps.reads(ModelFormat::Gguf));
-        assert!(!caps.reads(ModelFormat::BasaltPack));
+        assert!(matches!(caps.reads(ModelFormat::Gguf), Support::Yes));
+        assert!(matches!(
+            caps.reads(ModelFormat::BasaltPack),
+            Support::No { .. }
+        ));
         assert!(!caps.extra_args.accepted());
 
         let devices = DeviceSet::unknown(Devices::Auto, "the engine picks its own cards");
@@ -1442,7 +1646,8 @@ mod tests {
                 contents: "{}".into(),
             }],
         };
-        assert!(spec.validate(&build_dir, 12345).is_ok());
+        let canonical = spec.validate(&build_dir, 12345).unwrap();
+        assert_eq!(canonical, exe.canonicalize().unwrap());
 
         let mut wrong_port = spec.clone();
         wrong_port.endpoint.port = 1;
@@ -1522,13 +1727,94 @@ mod tests {
 
     #[test]
     fn one_manifest_round_trips_as_the_documented_json() {
-        let json = serde_json::to_value(manifest()).unwrap();
+        let mut json = serde_json::to_value(manifest()).unwrap();
         assert_eq!(json["schema"], SCHEMA);
         assert_eq!(json["contract"], "plinth.engine/v1");
         assert_eq!(json["engine_id"], "fake");
         assert_eq!(json["health_path"], "/health");
         assert_eq!(json["accepts_extra_args"], true);
-        let back: EngineManifest = serde_json::from_value(json).unwrap();
+        // Trust is loader state, never file data: it is not serialized and a file that claims
+        // `built_in` is still External when it is read.
+        assert!(json.get("trust").is_none());
+        let mut back: EngineManifest = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.trust, ManifestTrust::External);
+        assert_eq!(
+            check_manifest_here(&back).unwrap_err().code,
+            BlockCode::UntrustedManifest
+        );
+        json["trust"] = serde_json::json!({"kind": "built_in"});
+        let claimed: EngineManifest = serde_json::from_value(json).unwrap();
+        assert_eq!(claimed.trust, ManifestTrust::External);
+        back.trust = ManifestTrust::BuiltIn;
         assert_eq!(back, manifest());
+    }
+
+    #[test]
+    fn the_read_only_device_query_never_calls_the_probing_one() {
+        struct Minimal {
+            manifest: EngineManifest,
+        }
+        impl Engine for Minimal {
+            fn manifest(&self) -> &EngineManifest {
+                &self.manifest
+            }
+            fn capabilities(&self, _: &EngineBuild, _: &HardwareFacts) -> Capabilities {
+                Capabilities::unknown()
+            }
+            fn device_set(&self, _: &Prepared, _: &HardwareFacts) -> DeviceSet {
+                panic!("the read-only default must not call device_set");
+            }
+            fn launch(
+                &self,
+                _: &Prepared,
+                _: &Preset,
+                _: &HardwareFacts,
+                _: u16,
+            ) -> ContractResult<LaunchSpec> {
+                Err(ContractError::failed("not used in this test"))
+            }
+            fn health<'a>(&'a self, _: &'a LaunchSpec) -> Fut<'a, Health> {
+                Box::pin(async { Health::loading("/health") })
+            }
+            fn stop(&self, _: &LaunchSpec) -> Option<StopPlan> {
+                None
+            }
+        }
+
+        let engine = Minimal {
+            manifest: manifest(),
+        };
+        let prepared = Prepared {
+            build: EngineBuild {
+                engine_id: EngineKey::new("fake").unwrap(),
+                version: "0".into(),
+                backend: Backend::Cpu,
+                commit: None,
+                build_dir: PathBuf::from("/build"),
+                executable: PathBuf::from("/build/engine"),
+                toolchain: String::new(),
+                arch: String::new(),
+            },
+            model: ModelRef {
+                name: "m".into(),
+                format: ModelFormat::Gguf,
+                files: Vec::new(),
+                companions: Vec::new(),
+                total_bytes: 0,
+            },
+            options: LaunchOptions {
+                tuning: crate::types::Tuning {
+                    devices: Some(Devices::Auto),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            artifacts: BTreeMap::new(),
+            fingerprint: "f".into(),
+        };
+        let devices = engine.device_set_readonly(&prepared, &HardwareFacts::default());
+        assert_eq!(devices.requested, Devices::Auto);
+        assert_eq!(devices.effective, EffectiveDevices::Unknown);
+        assert!(devices.why.is_some());
     }
 }

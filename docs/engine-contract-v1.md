@@ -46,12 +46,12 @@ admission, the registry owns restart policy, and the estimator is display only.
 | # | Part | Exact shape (this skeleton) | Replaces today |
 | --- | --- | --- | --- |
 | 1 | describe | `Engine::describe(&EngineBuild) -> EngineDescription { engine_id, version, backend, commit, build_dir }`; no program run, no side effects | `BuildRef` + `InstalledBuild` (`types.rs:246-290`) read from `engine.json` (`engine_build.rs:77-130`) |
-| 2 | launch with port as argument | `Engine::launch(&Prepared, &Preset, &HardwareFacts, port: u16) -> LaunchSpec`; `Prepared` has **no port**; one `Prepared` launches any number of times | `Prepared.port` (`types.rs:927-940`) + `EngineAdapter::launch_spec` (`adapter.rs:222`) |
+| 2 | launch with port as argument | `Engine::launch(&Prepared, &Preset, &HardwareFacts, port: u16) -> ContractResult<LaunchSpec>`; `Prepared` has **no port**; one `Prepared` launches any number of times. An error starts no child: the supervisor releases the port reservation and keeps the error verbatim | `Prepared.port` (`types.rs:927-940`) + `EngineAdapter::launch_spec` (`adapter.rs:222`) |
 | 3 | health / readiness | `Engine::health(&LaunchSpec) -> Future<Health>`; `Health { state: Ready \| Loading \| Refused(EngineError), path, ready_timeout, warmup }` | `Endpoint.health_path` + the 250 ms `/health` poll (`supervisor.rs:387-427`) + `warm_up` (`adapter.rs:243-251`) |
 | 4 | stop | `Engine::stop(&LaunchSpec) -> Option<StopPlan { request, deadline }>`; `None` = Plinth kills the tree | `child.start_kill()` + `JobObject::terminate` (`supervisor.rs:696-780`, `job.rs:404`) |
-| 5 | device set | `Engine::device_set(&Prepared, &HardwareFacts) -> DeviceSet { requested, effective: Cards(Vec<usize>) \| Unknown, why }`, plus `device_set_readonly` | `EngineAdapter::gpu_plan` → `GpuPlan` (`adapter.rs:144`) |
-| 6 | capabilities | `Engine::capabilities(&EngineBuild, &HardwareFacts) -> Capabilities { side_inputs, extra_args: Accepted \| Refused, model_formats, can_run_on: Yes \| No(structural reason) \| Unknown }`; Unknown never refuses | `caps` (`Cap`, evidence, `plinth-caps.json`), `adapter.rs:29-67` `side_inputs`, argument checks |
-| 7 | manifest | `EngineManifest { schema: 1, contract, min_core_version, engine_id, version, backend, build_dir, executable, health_path, accepts_extra_args, toolchain, arch, trust }` | `engine.json` + `plinth-build-manifest.json` (`build_manifest.rs`), `BuildRef` |
+| 5 | device set | `Engine::device_set(&Prepared, &HardwareFacts) -> DeviceSet { requested, effective: Cards(Vec<usize>) \| Unknown, why }`, plus `device_set_readonly` (default `Unknown`, never runs a program) | `EngineAdapter::gpu_plan` → `GpuPlan` (`adapter.rs:144`) |
+| 6 | capabilities | `Engine::capabilities(&EngineBuild, &HardwareFacts) -> Capabilities { side_inputs, extra_args: Accepted \| Refused, model_formats: Known(list) \| Unknown, can_run_on: Yes \| No(structural reason) \| Unknown }`; `reads(format)` is `Yes \| No(reason) \| Unknown`, and only a proven No blocks | `caps` (`Cap`, evidence, `plinth-caps.json`), `adapter.rs:29-67` `side_inputs`, argument checks |
+| 7 | manifest | `EngineManifest { schema: 1, contract, min_core_version, engine_id, version, backend, build_dir, executable, health_path, accepts_extra_args, toolchain, arch }`; trust is set by the **loader**, never read from the file | `engine.json` + `plinth-build-manifest.json` (`build_manifest.rs`), `BuildRef` |
 
 **Out of scope for 0.1.9** (and therefore for this phase): preparation/conversions, the estimator and
 fit report, telemetry, queueing, restart/backoff, eviction, installation/update, UI, third-party
@@ -127,6 +127,14 @@ This is the security requirement and the isolation requirement in one.
   fixtures (`nvml.rs` tests under `#[cfg(all(test, windows))]`, desktop test helpers).
 * A stop is either a `StopPlan` (an HTTP request or one stdin line, performed by Plinth) or `None`
   (Plinth kills the tree). The contract never sends the request and never calls `kill`.
+* **Trust is loader state, not file data.** `EngineManifest.trust` is `#[serde(skip)]`: a JSON file that
+  writes `"trust": {"kind": "built_in"}` is still `ManifestTrust::External` when it is read, and is
+  refused. Only the loader — a compiled-in constant, or a bundle whose signature it verified — can set
+  `BuiltIn`/`Bundled`. This is also why an external file can never use an absolute build path.
+* **A build's own program may only be run through a `ProbeRunner`.** `device_set` is the one query that
+  may need `--help`/`--list-devices`; the adapter calls the runner it was constructed with, and the
+  runner (Plinth's code) enforces the absolute executable inside `build_dir`, an argv list, a timeout
+  and a per-child environment. `device_set_readonly` never calls it. There is no other probe path.
 
 The process mechanics already exist and stay where they are: `JobObject` (`job.rs:200-670`), the
 cleanup task that owns the child, the job and the model's locks from the spawn on
@@ -152,10 +160,11 @@ pub trait Engine: Send + Sync {
     fn device_set(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet;
     fn device_set_readonly(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet;
 
-    // 2. launch: the caller's port is an argument; `Prepared` has no port
-    fn launch(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, port: u16) -> LaunchSpec;
+    // 2. launch: the caller's port is an argument; `Prepared` has no port. An error starts no child.
+    fn launch(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, port: u16)
+        -> ContractResult<LaunchSpec>;
 
-    // 3. health: one readiness read; path, deadline and warm-up travel with the answer
+    // 3. health: one readiness read; path, deadline and the warm-up declaration travel with the answer
     fn health<'a>(&'a self, spec: &'a LaunchSpec) -> Fut<'a, Health>;
 
     // 4. stop: an optional graceful request; None = Plinth kills the tree
@@ -178,10 +187,12 @@ pub trait Engine: Send + Sync {
 | --- | --- | --- |
 | `ContractVersion` | `plinth.engine/v1` | Parsed, not stringly compared |
 | `EngineKey` | open engine identity (`llama_cpp`, `strata`, `polystrata`, `basalt`, `plinth_audio`, `fake`) | Validated; not the closed `EngineId` |
-| `EngineManifest` | signed build description | `schema: 1`, `contract`, `min_core_version`, trust |
+| `EngineManifest` | signed build description | `schema: 1`, `contract`, `min_core_version`; trust is loader state |
 | `EngineBuild` | the installed build | Projection of `InstalledBuild` with `EngineKey` |
 | `EngineDescription` | describe output | engine id, version, backend, commit, build dir |
-| `Capabilities` | what the build reads and can run on | `SideInputs`, `ExtraArgs`, formats, `RunOn` |
+| `Capabilities` | what the build reads and can run on | `SideInputs`, `ExtraArgs`, `FormatSupport`, `RunOn` |
+| `FormatSupport` / `Support` | what formats the build reads | `Known { formats }` or `Unknown`; `reads()` is `Yes`/`No`/`Unknown`, and only a proven `No` blocks |
+| `ProbeRunner` / `ProbeRequest` | the one way `device_set` may ask the build | Plinth runs it; executable-inside-build, timeout, argv, per-child env |
 | `DeviceSet` | requested/effective devices | diagnostics only; `Unknown` is honest |
 | `ModelRef` | the files an instance reads | `files[0]` is given to the engine; folders allowed |
 | `Prepared` | a port-free prepared launch | one value launches any number of times |
@@ -246,11 +257,13 @@ a start resolves the manifest against the library and fails structurally before 
 
 ```rust
 struct Capabilities {
-    side_inputs: SideInputs,          // projector / draft / PLE; reuse adapter.rs
-    extra_args: ExtraArgs,            // Accepted | Refused { why }
-    model_formats: Vec<ModelFormat>,  // formats read as they are
-    can_run_on: RunOn,                // Yes | No { reason } | Unknown { why }
+    side_inputs: SideInputs,            // projector / draft / PLE; reuse adapter.rs
+    extra_args: ExtraArgs,              // Accepted | Refused { why }
+    model_formats: FormatSupport,       // Known { formats } | Unknown { why }
+    can_run_on: RunOn,                  // Yes | No { reason } | Unknown { why }
 }
+
+fn reads(&self, format: ModelFormat) -> Support; // Yes | No { reason } | Unknown { why }
 ```
 
 Rules:
@@ -271,8 +284,10 @@ Rules:
 * **`extra_args`** is `Accepted` or `Refused { why }`; the person's own arguments go last and win
   (owner principle 4). The existing validator (`types.rs:1114-1230`) refuses an argument that would
   take over a Plinth-owned flag such as `--port`.
-* `model_formats` is the list the build reads **as it is**. A format the engine cannot read is
-  `BlockCode::IncompatibleFormat`; a conversion is an explicit prepare outside this contract.
+* **Formats are tri-state too.** `model_formats` is `FormatSupport::Known { formats }` or
+  `FormatSupport::Unknown { why }`; `reads(format)` answers `Support::Yes`, `Support::No { reason }`
+  or `Support::Unknown { why }`. Only a proven `No` is `BlockCode::IncompatibleFormat`; `Unknown`
+  warns and tries, and a conversion is an explicit prepare outside this contract.
 
 **v1 decision (open question Q3):** the gateway's route capabilities (chat / embeddings /
 audio.transcription / audio.speech) are not in §10.1 #6. For 0.1.9 the registry knows the engine kind
@@ -293,10 +308,14 @@ struct DeviceSet {
 
 * It is **diagnostics and warnings only**. Nothing computes an estimate from it, and nothing refuses a
   start because of it (§9 invariant 1; the design-gate decision).
-* `device_set` may run the build's own `--help`/`--list-devices` (today `multigpu::read_help_in`,
-  `devices::list_devices_in`); `device_set_readonly` must not, and instead reads what a start already
-  wrote down (`multigpu::known_help_in`, `devices::known_devices_in`, `devices.rs:212-225`) or returns
-  `Unknown` with the reason.
+* `device_set` may ask the build (`--help`, `--list-devices`), but only through the
+  [`ProbeRunner`](#2-the-contract-is-passive-it-never-spawns-or-kills) that Plinth passes to the
+  adapter: Plinth runs the program, enforces the timeout and the executable-inside-build rule, and
+  returns an unknown on failure. Today's code (`multigpu::read_help_in`, `devices::list_devices_in`)
+  is what the runner wraps.
+* `device_set_readonly` **never runs a program**. Its default returns
+  `DeviceSet::unknown(requested, why)`; an adapter that has a cached answer (what a start wrote down:
+  `multigpu::known_help_in`, `devices::known_devices_in`, `devices.rs:212-225`) returns that instead.
 * `effective` is the cards that will really run, in probe order, derived from the build's own answers,
   never a guess from `--help` alone (`multigpu.rs:1-30`). When the build cannot be matched to the
   probe, it is `Unknown`, not the requested sum (`devices.rs:37-56`).
@@ -324,12 +343,19 @@ Consequence today: a prepared plan is tied to one port; a port collision forces 
 instances cannot share a prepared value. The contract fixes the shape:
 
 ```rust
-fn launch(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, port: u16) -> LaunchSpec;
+fn launch(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, port: u16)
+    -> ContractResult<LaunchSpec>;
 ```
 
 `Prepared` holds build, model, options, artifacts and fingerprint — no port. `launch` is `&self` and
 `&Prepared`, so one value launches twice at two ports. The returned `LaunchSpec.endpoint.port` must be
-exactly `port`; `LaunchSpec::validate(build_dir, port)` enforces it.
+exactly `port`; `LaunchSpec::validate(build_dir, port)` enforces it and returns the **canonical
+program path**, which is the path the registry must spawn.
+
+A `launch` that fails (a missing prepared artifact, an unusable prepared value) returns
+`ContractError::Blocked` or `ContractError::Failed`; **no child is started**, the supervisor releases
+the port reservation, and the error is kept verbatim. This is not an estimate gate: memory, fit, cards
+and model family never produce an error here.
 
 ### 7.2 The spec
 
@@ -360,9 +386,11 @@ struct LaunchSpec {
 
 ### 7.3 Pre-spawn checks
 
-The contract's own structural checks are the build folder/program (`EngineManifest::resolve`), the
-model format (`Capabilities.model_formats` + the requested `ModelRef.format`), an untrusted or
-incompatible manifest, a `RunOn::No`, or a launch spec that fails `validate`. The model resolver in
+The contract's own structural checks are the build folder/program (`EngineManifest::resolve`, which
+canonicalizes the build folder and refuses a junction/relative path that resolves outside the library),
+the model format (`Capabilities.reads` + the requested `ModelRef.format`), an untrusted or
+incompatible manifest, a `RunOn::No`, or a launch spec that fails `validate` (which returns the
+canonical program path to spawn). The model resolver in
 the registry adds the model-side structural blocks (the file is missing, its content is not the
 recorded hash, the alias is taken, a previous cleanup is stuck — `docs/instances-v1.md` §1.3, §9
 invariant 5). Nothing about memory, fit, cards or family is a block.
@@ -376,20 +404,24 @@ struct Health {
     state: Ready | Loading | Refused(EngineError),
     path: String,                 // the manifest's health_path, on the instance's port
     ready_timeout: Duration,      // how long Loading may last (default 1800 s)
-    warmup: Option<Warmup>,       // path + max_tokens, sent by Plinth before Ready
+    warmup: Option<Warmup>,       // path + max_tokens; the supervisor sends it before publishing
 }
 ```
 
 * `Ready` and `Loading` are the poll's two answers; `Refused` carries the engine's own text
   (`EngineError { message, exit_code, log }`). A 503 while the model loads is `Loading`; a 503 with
-  the engine's refusal sentence (or a warm-up request refused) is `Refused`.
+  the engine's refusal sentence is `Refused`.
+* **`Ready` is exactly what the probe saw: the engine says it is ready.** It promises nothing about
+  the warm-up. The supervisor owns the rest: it checks that the port is this instance's, sends the
+  declared warm-up, and only then publishes the route. A warm-up refusal is `Refused(engine text)`, and
+  the route is never published.
 * Readiness and liveness are separate in the registry (`instances-v1.md` §4.5): the contract answers
   readiness; the job object/process group answers liveness. A process that is alive but wedged is not
   published as ready.
 * **The "answered /health but refuses the first request" case** is `warmup`. Basalt does exactly this:
   `/health` answers before the model is loaded and the first request returns its own 503/budget line
-  (`adapter.rs:243-251`, `host.rs:717-737`). The registry sends the declared warm-up and turns a
-  refusal into `Refused(engine text)`.
+  (`adapter.rs:243-251`, `host.rs:717-737`). The supervisor sends the declared warm-up and turns a
+  refusal into `Refused(engine text)`; the engine is stopped, not published.
 * The default deadline is today's `DEFAULT_READY_TIMEOUT` 1800 s (`supervisor.rs:124`); an engine may
   return a different one, but the registry's policy is the owner of the wait.
 
@@ -406,6 +438,11 @@ enum StopRequest { Http { method, path, body }, Stdin { line } }
 supervisor always kills) or `Some(StopPlan)` when there is one. **Plinth** performs the request, waits
 `deadline`, then kills the whole tree with the job object/process group. The contract never sends the
 request and never kills.
+
+`StopRequest::Stdin` requires the registry's runner to keep the child's stdin **piped**. Today the
+supervisor starts every engine with `Stdio::null()`; a `Stdin` plan is therefore not usable until the
+runner changes that. v1 provides `None` for the four engines and HTTP for the audio host; `Stdin` is
+reserved for an engine that needs it, and the registry must not return it without a piped stdin.
 
 The registry reports which path was used (graceful or kill) and keeps the engine's log. A stopped
 instance never touches another instance's tree; a `CleanupStuck` on one alias does not block another
@@ -433,7 +470,11 @@ The manifest is a JSON file (or an in-code value) with the repo convention `"sch
 | `health_path` | readiness path (`/health` today) |
 | `accepts_extra_args` | whether the person's own arguments are safe for this build |
 | `toolchain`, `arch` | `msvc`/`gnu`/`python`, `x86_64`/`aarch64`; empty = unknown, never blocks |
-| `trust` | `BuiltIn`, `BundledSigned { key_id }`, or `External` |
+
+`trust` is **not** in the file. It is a loader-side [`ManifestTrust`]: `BuiltIn` (compiled in),
+`Bundled { key_id }` (a bundle whose signature was verified) or `External` (default when a file is
+read). `check_manifest` refuses `External`. A file that writes a trust field is ignored by serde and
+still External.
 
 ### 10.2 Version rules
 
@@ -451,7 +492,8 @@ The manifest is a JSON file (or an in-code value) with the repo convention `"sch
 **0.2.0 loads built-in, signed descriptions only.** `ManifestTrust::External` is
 `UntrustedManifest`, full stop. `Bundled { key_id }` is allowed by the type; the signature scheme and
 key rotation are Q2. The built-in manifests are code constants in this release, covered by the
-application signature.
+application signature. Because trust is never read from the file, a manifest cannot promote itself:
+the loader sets it after it has the bytes in hand, and a built-in constant is the only other source.
 
 The three levels, and what actually ships:
 
@@ -545,6 +587,25 @@ per instance:
 **Rule for the migration:** an `Engine` value may own immutable configuration (library path, build
 list, downloader); it may not own an instance slot, an operation lock, a current run, a current port,
 a current backend or a current pid set. Everything in §12.1 moves to the registry keyed by alias.
+
+### 12.3 Requirements on the registry's runner
+
+These are the contract-side rules the registry must honour; they are listed here because they are not
+visible from the trait signature alone:
+
+* **Trust comes from the loader.** A manifest read from a file is `ManifestTrust::External` until the
+  loader sets `BuiltIn`/`Bundled` after verifying it. Never copy a trust value out of the JSON.
+* **A failed `launch` starts no child.** The runner releases the port reservation it made for the
+  attempt and carries the `ContractError` text unchanged.
+* **Spawn the canonical program `LaunchSpec::validate` returned**, not `LaunchSpec.executable`.
+* **`device_set` may probe only through the `ProbeRunner` passed to the adapter.** The runner owns the
+  executable-inside-build check, the timeout and the per-child environment. `device_set_readonly` must
+  never reach it.
+* **A `StopRequest::Stdin` plan needs a piped child stdin.** The current supervisor starts every engine
+  with `Stdio::null()` (`supervisor.rs:322`), so a `Stdin` plan is only usable after the runner keeps the
+  pipe. v1 engines return `None` or an HTTP request; treat `Stdin` as reserved until then.
+* **The warm-up is the registry's step.** `health` returns `Ready` from `/health` only; the route is
+  published after the declared warm-up succeeds, and a warm-up refusal is `Refused(engine text)`.
 
 ---
 
@@ -653,7 +714,7 @@ It fits without a new lifecycle because it is just another build with a manifest
 | --- | --- |
 | manifest | `engine_id: plinth_audio`, `version`, `backend: cpu`, a library-relative build dir + executable, `health_path: /health`, `accepts_extra_args` (the sidecar's own few), `toolchain`/`arch` |
 | describe | the same build facts; no program run |
-| capabilities | `model_formats: [SherpaOnnx]`; `side_inputs: NONE`; `can_run_on` Yes for the host arch; extra args Accepted/Refused by the sidecar's own parser |
+| capabilities | `model_formats: Known([SherpaOnnx])` (a proven No for GGUF/Strata/Basalt); `side_inputs: NONE`; `can_run_on` Yes for the host arch; extra args Accepted/Refused by the sidecar's own parser |
 | device_set | `Devices::Cpu`; `Cards([])` or `Unknown` if the sidecar ever uses a GPU, with the reason; never a gate |
 | launch | model folder as `ModelRef.files[0]`, the caller's port, the helper's args; no chat |
 | health | `/health`; a tiny decode is part of readiness, so no warm-up; `Ready` only when the model is loaded |
@@ -741,8 +802,8 @@ manifest loads (check_manifest_here)
   → describe(build): id, version, backend, commit, build_dir
   → capabilities(build, hw): formats, side inputs, extra args, can_run_on (Unknown never blocks)
   → device_set(prepared, hw) and device_set_readonly: requested/effective/why, no gate
-  → launch(prepared, preset, hw, port): the caller's port, absolute executable inside the build,
-    extra args last
+  → launch(prepared, preset, hw, port) -> Result: the caller's port, absolute executable inside the
+    build, extra args last; an error starts nothing and releases the port
   → a second launch from the SAME prepared at another port (no re-prepare, no mutation)
   → Plinth's part: start the LaunchSpec (this file emulates it with Command)
   → health(spec): Loading → Ready; a refusal is Refused(engine text)
@@ -756,10 +817,16 @@ Executable today against the fake helper:
 * the full shape above;
 * two instances from one `Prepared`, one stopped, the other still answers;
 * `Loading` then `Ready`, and an unhealthy engine's own sentence as `Refused`;
-* capabilities tri-state, extra-args refusal, device-set unknown, the public values serialize;
-* a manifest of another schema/contract/newer core/external trust is refused with a sentence,
-  `resolve` checks the folder/program/arch, and a `LaunchSpec` with a relative/outside program or the
-  wrong port is refused.
+* `/health` answers `Ready` while the warm-up is refused: the test sends the declared warm-up, gets the
+  engine's own 503 text, and never sets its publish flag;
+* a failed `launch` (a missing prepared program) is a `ContractError::Blocked` with
+  `RequiredFileMissing`, and no spec is produced;
+* capabilities tri-state (`Support::Yes`/`No`/`Unknown`), extra-args refusal, device-set unknown, the
+  public values serialize;
+* a manifest of another schema/contract/newer core/external trust is refused with a sentence (a JSON
+  file that claims `built_in` is still External), `resolve` checks the folder/program/arch and keeps a
+  relative build inside the library, `validate` returns the canonical program path, and a `LaunchSpec`
+  with a relative/outside program or the wrong port is refused.
 
 Outlined `#[ignore]` cases for phase 2:
 
@@ -811,6 +878,10 @@ instances and stop plans, without a GPU or a model.
 14. **Does `Prepared` remain serializable?**: the instance file stores the launch params, not the
     prepared value. If the registry caches prepared plans on disk, fingerprints and artifact paths must
     have their own schema.
+15. **`LaunchSpec.env` deny-list**: built-in adapters are trusted code in 0.2.0, so any key is allowed
+    for them. Before a third-party manifest can set env in 0.2.x, should the registry refuse `PATH`,
+    `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*` and similar loader/runtime variables? *v1: no deny-list;
+    the trust rule already keeps third-party manifests out.*
 
 ---
 
@@ -877,13 +948,13 @@ instances and stop plans, without a GPU or a model.
   "health_path": "/health",
   "accepts_extra_args": true,
   "toolchain": "msvc",
-  "arch": "x86_64",
-  "trust": { "kind": "built_in" }
+  "arch": "x86_64"
 }
 ```
 
-No executable outside `build_dir`, no command line, no env var, no URL. The launcher is Plinth's code;
-the manifest is the build description.
+No executable outside `build_dir`, no command line, no env var, no URL, **no trust field**. The trust
+is set by the loader after it knows where the bytes came from. The launcher is Plinth's code; the
+manifest is the build description.
 
 ## Appendix B: what "no behavior change" means in phase 1
 

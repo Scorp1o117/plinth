@@ -27,10 +27,10 @@ use crate::hardware::{Devices, HardwareFacts};
 use crate::types::{Backend, Endpoint, Preset};
 
 use super::{
-    Capabilities, DeviceSet, EffectiveDevices, Engine, EngineBuild, EngineDescription, EngineError,
-    EngineKey, EngineManifest, ExtraArgs, Fut, Health, LaunchSpec, ManifestTrust, ModelFormat,
-    Prepared, Readiness, RunOn, StopPlan, StopRequest, CONTRACT_VERSION, DEFAULT_READY_TIMEOUT,
-    SCHEMA,
+    BlockCode, Capabilities, ContractError, ContractResult, DeviceSet, EffectiveDevices, Engine,
+    EngineBuild, EngineDescription, EngineError, EngineKey, EngineManifest, ExtraArgs,
+    FormatSupport, Fut, Health, LaunchSpec, ManifestTrust, ModelFormat, Prepared, RunOn, StopPlan,
+    StopRequest, Warmup, CONTRACT_VERSION, SCHEMA,
 };
 
 /// The helper binary's file name, without the platform extension.
@@ -53,6 +53,11 @@ pub struct FakeConfig {
     pub can_run_on: RunOn,
     /// `Some`: `stop` returns a graceful request; `None`: Plinth kills the tree directly.
     pub graceful_stop: bool,
+    /// Declare a warm-up request. `/health` still answers `Ready`; the warm-up is a separate request
+    /// the supervisor sends, and `refuse_warmup` makes it return the engine's own refusal.
+    pub warmup: bool,
+    /// The sentence the warm-up request refuses with (its own text). `None` accepts the warm-up.
+    pub refuse_warmup: Option<String>,
 }
 
 impl Default for FakeConfig {
@@ -66,6 +71,8 @@ impl Default for FakeConfig {
             formats: vec![ModelFormat::Gguf, ModelFormat::SherpaOnnx],
             can_run_on: RunOn::Yes,
             graceful_stop: true,
+            warmup: false,
+            refuse_warmup: None,
         }
     }
 }
@@ -153,7 +160,9 @@ impl Engine for FakeEngine {
                     why: "the fake engine's arguments are fixed in this configuration".into(),
                 }
             },
-            model_formats: self.config.formats.clone(),
+            model_formats: FormatSupport::Known {
+                formats: self.config.formats.clone(),
+            },
             can_run_on: self.config.can_run_on.clone(),
         }
     }
@@ -181,7 +190,25 @@ impl Engine for FakeEngine {
         _preset: &Preset,
         _hw: &HardwareFacts,
         port: u16,
-    ) -> LaunchSpec {
+    ) -> ContractResult<LaunchSpec> {
+        if !prepared.build.build_dir.is_dir() {
+            return Err(ContractError::blocked(
+                BlockCode::NoMatchingBuild,
+                format!(
+                    "the fake build folder is gone ({}); nothing was started",
+                    prepared.build.build_dir.display()
+                ),
+            ));
+        }
+        if !prepared.build.executable.is_file() {
+            return Err(ContractError::blocked(
+                BlockCode::RequiredFileMissing,
+                format!(
+                    "the fake engine program is missing ({}); nothing was started",
+                    prepared.build.executable.display()
+                ),
+            ));
+        }
         let alias = prepared
             .options
             .alias
@@ -206,13 +233,20 @@ impl Engine for FakeEngine {
             args.push("--reason".into());
             args.push(reason.into());
         }
+        if self.config.warmup || self.config.refuse_warmup.is_some() {
+            args.push("--warmup".into());
+        }
+        if let Some(reason) = &self.config.refuse_warmup {
+            args.push("--refuse-warmup".into());
+            args.push(reason.clone());
+        }
         // The person's own arguments are last and verbatim, the same rule every real adapter keeps.
         // The `--` is this helper's own "stop parsing here" marker; a real engine's flags follow it.
         if self.config.accept_extra_args && !prepared.options.extra_args.is_empty() {
             args.push("--".into());
             args.extend(prepared.options.extra_args.iter().cloned());
         }
-        LaunchSpec {
+        Ok(LaunchSpec {
             engine_id: self.manifest.engine_id.clone(),
             executable: prepared.build.executable.clone(),
             args,
@@ -224,7 +258,7 @@ impl Engine for FakeEngine {
                 alias,
             },
             files: Vec::new(),
-        }
+        })
     }
 
     fn health<'a>(&'a self, spec: &'a LaunchSpec) -> Fut<'a, Health> {
@@ -246,12 +280,16 @@ impl Engine for FakeEngine {
                 }
             };
             match client.get(&url).send().await {
-                Ok(response) if response.status().is_success() => Health {
-                    state: Readiness::Ready,
-                    path,
-                    ready_timeout: DEFAULT_READY_TIMEOUT,
-                    warmup: None,
-                },
+                Ok(response) if response.status().is_success() => {
+                    let mut health = Health::ready(path);
+                    if self.config.warmup || self.config.refuse_warmup.is_some() {
+                        health = health.with_warmup(Warmup {
+                            path: "/v1/chat/completions".into(),
+                            max_tokens: 1,
+                        });
+                    }
+                    health
+                }
                 Ok(response) => {
                     // The helper's 503 carries its own sentence while unhealthy and a plain
                     // "starting" while loading. An engine that refuses with its own text is the

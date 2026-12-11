@@ -45,6 +45,7 @@ struct FakeState {
     chunks: usize,
     chat_text: String,
     audio_text: String,
+    refuse_warmup: Option<String>,
     started: Instant,
     in_flight: AtomicU64,
 }
@@ -68,6 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut chunks = 3usize;
     let mut chat_text = "Hello from the fake engine.".to_string();
     let mut audio_text = "fake transcript".to_string();
+    let mut refuse_warmup: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -108,6 +110,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 audio_text = value(i);
                 i += 2;
             }
+            // The warm-up declaration is the fake engine's, not the helper's: `/health` answers
+            // ready either way. `--refuse-warmup` makes the first real request return the text.
+            "--warmup" => i += 1,
+            "--refuse-warmup" => {
+                refuse_warmup = Some(value(i));
+                i += 2;
+            }
             other => {
                 eprintln!("plinth_fake_engine: unknown argument {other:?}");
                 std::process::exit(2);
@@ -135,6 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         chunks,
         chat_text,
         audio_text,
+        refuse_warmup,
         started: Instant::now(),
         in_flight: AtomicU64::new(0),
     });
@@ -195,6 +205,12 @@ async fn models(State(st): State<Arc<FakeState>>) -> Response {
 }
 
 async fn chat(State(st): State<Arc<FakeState>>, body: Bytes) -> Response {
+    if let Some(reason) = &st.refuse_warmup {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"error": {"message": reason, "type": "server_error"}}),
+        );
+    }
     let request: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
     let stream = request
         .get("stream")
