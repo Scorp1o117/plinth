@@ -337,7 +337,7 @@ fn is_model_file(name: &str) -> bool {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let lower = base.to_ascii_lowercase();
     is_weight_file(base)
-        || plinth_core::native::is_sidecar(base)
+        || plinth_core::native::is_companion(base)
         || guess_role(base) == Role::Tokenizer
         || matches!(
             lower.as_str(),
@@ -434,11 +434,12 @@ pub(crate) fn referenced_files(model_dir: &Path, out: &mut Vec<FolderFile>) {
 
 
 /// The pack companion files below `dir`, by relative path with forward slashes: a `Vision.strata` picture file, an
-/// `MTP/` draft layer. A folder that holds one of these and no model is not an empty folder — it holds the companions
-/// of a pack that is not there (issues #75 and #94), and the screen says so instead of "no weights in this folder".
-/// Read-only, and bounded like [`folder_files`] (six folders down).
+/// `MTP/` draft layer, a GGUF projector and a GGUF `*-MTP.gguf` draft (issue #163). A folder that holds one of these
+/// and no model is not an empty folder — it holds the companions of a model that is not there (issues #75 and #94),
+/// and the screen says so instead of "no weights in this folder". Read-only, and bounded like [`folder_files`] (six
+/// folders down).
 pub fn pack_companions(dir: &Path) -> Vec<String> {
-    folder_files(dir).into_iter().map(|f| f.path).filter(|p| plinth_core::native::is_sidecar(p)).collect()
+    folder_files(dir).into_iter().map(|f| f.path).filter(|p| plinth_core::native::is_companion(p)).collect()
 }
 
 /// A folder as a person reads it: the absolute path when the folder is there (a relative path, a `.` or a link is

@@ -400,7 +400,7 @@ export function render() {
   ${benchRow()}
   <div class="grid g-8-4">
     <section class="card" aria-labelledby="h-model">
-      <header><h2 class="t-card" id="h-model">${t('common.models')}</h2><button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${ico('folder', true)}${t('studio.see_downloaded')}</button></header>
+      <header><h2 class="t-card" id="h-model">${t('common.models')}</h2><span class="chips">${on ? `<button class="btn btn-outline sm" data-action="goto" data-to="models/downloaded">${ico('refresh', true)}${t('studio.switch_model')}</button>` : ''}<button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${ico('folder', true)}${t('studio.see_downloaded')}</button></span></header>
       ${c ? `<dl class="stat-grid">
         <div class="stat"><span class="t-meta">${t('common.models')}</span><b>${esc(c.name)}</b></div>
         <div class="stat"><span class="t-meta">${th('studio.file_quantization', { quant: raw(hint('quant', '?')) })}</span><b>${esc(f?.quant || '')} · ${fmtGb(f?.size_gb || 0)}</b></div>

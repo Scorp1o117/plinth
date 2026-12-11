@@ -79,6 +79,8 @@ test('choosing a GGUF from a pinned card keeps the commit for its download and l
   assert.deepEqual(calls, [
     ['settings_set', { patch: { current_model: selected } }],
     ['prepare_plan', { ...selected, library_root: 'fixture' }],
+    // Issue #163: the chosen file of a row is remembered before it becomes the current model.
+    ['settings_set', { patch: { library_files: { [id]: file } } }],
     ['settings_set', { patch: { current_model: selected } }],
     ['instance_start', { ...selected, preset: null, profile: null }],
   ]);

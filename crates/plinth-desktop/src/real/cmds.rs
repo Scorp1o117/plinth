@@ -413,6 +413,21 @@ pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
     Ok(())
 }
 
+/// Switch models while one runs (issue #163): stop it, then load the chosen file. The answer is the start's own
+/// result, so a refusal (`already_loading`, a missing file, a failed load) reaches the page as the coded error a manual
+/// start shows; progress arrives as `instance://state` events. `/v1` keeps its own rules: a request-driven load and this
+/// switch share the engine host's one-at-a-time operation lock.
+#[tauri::command]
+pub async fn instance_switch(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
+    if req.repo.is_empty() {
+        return Err(super::errors::err(Code::NoModelChosen, &[]));
+    }
+    let app = app.inner().clone();
+    engine::switch_instance(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, req.revision.as_deref())
+        .await
+        .map_err(|u| u.json().to_string())
+}
+
 #[tauri::command]
 pub fn instance_stop(handle: AppHandle, app: A<'_>) {
     let app = app.inner().clone();

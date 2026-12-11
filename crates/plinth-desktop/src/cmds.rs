@@ -101,6 +101,17 @@ pub fn library_list(m: M<'_>) -> Vec<LibEntry> {
     m.inner.lock().unwrap().library.clone()
 }
 
+/// The role of a file in its model family, as the real backend's `file_kind` names it (issue #163).
+fn mock_file_kind(name: &str) -> &'static str {
+    use plinth_core::native::{file_role, PackRole};
+    match file_role(name) {
+        PackRole::Vision => "mmproj",
+        PackRole::Draft => "draft",
+        PackRole::Ple => "ple",
+        PackRole::Main => "model",
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ImportReq {
     path: String,
@@ -150,8 +161,10 @@ pub fn library_import_folder(m: M<'_>, req: ImportReq) -> R<Value> {
         let mut g = m.inner.lock().unwrap();
         let id = format!("lib-{}", g.library.len() + 1);
         let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "imported-model".into());
-        let lf = files.iter().map(|f| LibFile { name: f.0.clone(), size_gb: f.1 as f64 / 1e9, hash_state: "unchecked" }).collect();
-        g.library.push(LibEntry { id, repo: guess.clone().unwrap_or_else(|| format!("local/{name}")), name, source: "import", path: req.path.clone(), files: lf, size_gb: total, added_ms: now_ms() });
+        let lf: Vec<LibFile> = files.iter().map(|f| LibFile { name: f.0.clone(), size_gb: f.1 as f64 / 1e9, hash_state: "unchecked", kind: mock_file_kind(&f.0) }).collect();
+        // The row's size is its model files only: a projector or a draft layer is attached, not part of the model (issue #163).
+        let size_gb: f64 = lf.iter().filter(|f| f.kind == "model").map(|f| f.size_gb).sum();
+        g.library.push(LibEntry { id, repo: guess.clone().unwrap_or_else(|| format!("local/{name}")), name, source: "import", path: req.path.clone(), files: lf, size_gb, added_ms: now_ms() });
     }
     Ok(json!({
         "path": req.path, "added": req.confirm, "total_gb": total, "same_volume": same_volume, "guess_repo": guess,
@@ -475,6 +488,20 @@ pub struct StartReq {
 
 #[tauri::command]
 pub fn instance_start(app: AppHandle, m: M<'_>, req: StartReq) -> R<()> {
+    if req.repo.is_empty() {
+        return Err(err(Code::NoModelChosen, &[]));
+    }
+    let mm = m.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = run::start_instance(&app, &mm, &req.repo, &req.file, &req.engine, req.preset).await;
+    });
+    Ok(())
+}
+
+/// Switch models while one runs (issue #163): the demo backend's start already stops the running instance, and the
+/// page sees the same `instance://state` events, so the Switch action can be walked through without a real engine.
+#[tauri::command]
+pub fn instance_switch(app: AppHandle, m: M<'_>, req: StartReq) -> R<()> {
     if req.repo.is_empty() {
         return Err(err(Code::NoModelChosen, &[]));
     }

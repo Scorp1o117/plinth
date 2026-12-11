@@ -29,6 +29,7 @@ pub mod convert;
 pub mod derived;
 pub mod devices;
 pub mod download;
+pub mod draft;
 pub mod engine_build;
 pub mod assets;
 pub mod error;

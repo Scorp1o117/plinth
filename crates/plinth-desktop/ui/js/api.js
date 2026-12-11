@@ -77,6 +77,9 @@ export const api = {
   mtpCancel: (task_id) => call('mtp_cancel', { task_id }),
   mtpNotNow: (digest, hide = true) => call('mtp_not_now', { digest, hide }),
   start: (repo, file, engine, preset, profile, revision) => call('instance_start', { repo, file, engine, preset: preset ?? null, profile: profile ?? null, revision }),
+  // Switch while a model runs (issue #163): the backend stops the engine, loads the chosen file and answers with the
+  // start's own coded error; progress arrives as instance://state events.
+  switchTo: (repo, file, engine, preset, profile, revision) => call('instance_switch', { repo, file, engine, preset: preset ?? null, profile: profile ?? null, revision }),
   stop: () => call('instance_stop'),
   status: () => call('instance_status'),
   gateway: () => call('gateway_status'),

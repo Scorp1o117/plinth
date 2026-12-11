@@ -129,6 +129,7 @@ pub fn run() {
             cmds::prepare_run,
             cmds::basalt_pack_run,
             cmds::instance_start,
+            cmds::instance_switch,
             cmds::instance_stop,
             cmds::instance_status,
             cmds::gateway_status,

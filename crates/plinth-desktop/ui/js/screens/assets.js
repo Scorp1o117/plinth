@@ -4,9 +4,9 @@ import { S, setCurrent, card } from '../store.js';
 import { api } from '../api.js';
 import { pick } from './models.js';
 import { hfNotices } from './workspace.js';
-import { ensureModels, rowOf, visionBadge, multimodalBadge, modelSettingsBlock } from '../hub.js';
+import { ensureModels, rowOf, visionBadge, multimodalBadge, modelSettingsBlock, defaultProfileFor } from '../hub.js';
 import { libraryFamilyIcon } from '../modelfamily.js';
-import { libraryIdentity } from '../modelidentity.js';
+import { libraryIdentity, quantOf } from '../modelidentity.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=assets]');
@@ -14,22 +14,79 @@ const el = () => $('[data-view=assets]');
 /** The removal dialog: the plan of the model picked last, the source checkbox and its second confirmation. */
 const RM = { plan: null, id: null, source: false, second: false, busy: false, error: null };
 
+/** The file picker (issue #163): the library row whose files are being chosen, the file picked, and whether the choice
+ *  switches the running engine (a live model is stopped first) or is simply prepared/used. */
+const FP = { lib: null, file: null, switching: false, busy: false, error: null };
+
+const isMain = (f) => (f?.kind || 'model') === 'model';
+const mainFiles = (l) => (l?.files || []).filter(isMain);
+const roleLabel = (f) => t(isMain(f) ? 'assets.file_role_model' : f.kind === 'draft' ? 'assets.file_role_draft' : f.kind === 'ple' ? 'assets.file_role_ple' : 'assets.file_role_vision');
+const roleIcon = (f) => (isMain(f) ? 'assets' : f.kind === 'draft' ? 'bolt' : f.kind === 'ple' ? 'cache' : 'eye');
+/** `name-00002-of-00005.gguf`: one part of a split model. A split is one model with one entry, never one per part. */
+const SHARD = /-(\d{5})-of-(\d{5})(?=\.[a-z0-9]+$)/i;
+
+/** The runnable entries of a row: one per model file, except a split, which is one entry (its first part, with the size
+ *  of every part). A later part without its first part is not offered on its own: a start reads the first part. */
+function mainEntries(l) {
+  const all = mainFiles(l);
+  const sizes = new Map();
+  for (const f of all) {
+    const m = f.name.match(SHARD);
+    if (m) sizes.set(f.name.slice(0, m.index), (sizes.get(f.name.slice(0, m.index)) || 0) + (Number(f.size_gb) || 0));
+  }
+  const out = [];
+  const seen = new Set();
+  for (const f of all) {
+    const m = f.name.match(SHARD);
+    if (!m) { out.push({ file: f, size: Number(f.size_gb) || 0, parts: 1 }); continue; }
+    if (m[1] !== '00001') continue;
+    const base = f.name.slice(0, m.index);
+    if (seen.has(base)) continue;
+    seen.add(base);
+    out.push({ file: f, size: sizes.get(base) || Number(f.size_gb) || 0, parts: Number(m[2]) });
+  }
+  return out;
+}
+
+/** The file a row prepares when the person has not picked one now: the saved choice for this row (desktop settings,
+ *  issue #163), then the model's current selection, then the row's first model entry. */
+function preferredFile(l) {
+  const entries = mainEntries(l);
+  if (!entries.length) return (l.files || [])[0] || null;
+  const saved = S.settings?.library_files?.[l.id];
+  const cur = S.current?.repo === l.repo && (!l.revision || S.current.revision === l.revision) ? S.current.file : null;
+  return (entries.find((e) => e.file.name === saved) || entries.find((e) => e.file.name === cur) || entries[0]).file;
+}
+
+/** The row whose model is the one loaded now (any of its files, a companion included). */
+function runningRow(l) {
+  return S.instance?.state === 'running' && S.instance.repo === l.repo && (l.files || []).some((f) => f.name === S.instance.file);
+}
+
 /** One library row: the model's own name first, the file or folder it is stored under second, and the
  *  quantization as a tag (issue #84). A folder named only after its quantization is not a model name. */
 function libraryRow(l) {
   const id = libraryIdentity(l, S.cards.get(l.repo)?.name || '');
   const quant = id.quant ? `<span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(id.quant)}</span>` : '';
-  const files = l.files.map((f) => `${esc(f.name)} · ${fmtGb(f.size_gb)} · ${f.hash_state === 'ok' ? t('assets.fingerprint_verified') : t('assets.fingerprint_pending')}${f.kind === 'mmproj' ? t('assets.vision_projector_file') : ''}`).join('<br>');
-  const perFile = l.files.filter((f) => f.kind !== 'mmproj').map((f) => {
+  const files = l.files.map((f) => {
+    const q = quantOf(f.name);
+    const role = roleLabel(f);
+    return `<li>${ico(roleIcon(f), true)}<span class="grow"><span class="t-item mono">${esc(f.name)}</span><span class="t-meta">${esc(role)}${q ? ` · ${esc(q)}` : ''} · ${fmtGb(f.size_gb)} · ${f.hash_state === 'ok' ? t('assets.fingerprint_verified') : t('assets.fingerprint_pending')}</span></span></li>`;
+  }).join('');
+  const perFile = l.files.filter(isMain).map((f) => {
     const row = rowOf(f.id);
     return `<span class="file-tags">${l.files.length > 1 ? `<span class="t-meta mono model-sub" title="${esc(f.name)}">${esc(f.name)}</span>` : ''}${multimodalBadge(row?.multimodal, null)}${visionBadge(row)}${row?.auto_load === 'allow' ? `<span class="badge mist plain">${ico('bolt', true)}${t('common.allow_auto_load')}</span>` : ''}</span>${modelSettingsBlock(f.id)}`;
   }).join('');
+  const here = runningRow(l);
+  // A running engine makes every row a switch, the running model's own row included: another file of the same family (a
+  // different quant) is a switch too, and the picker says what will be stopped (issue #163).
+  const live = S.instance?.state === 'running';
   return `<li><span class="thumb th-sand fam-thumb">${libraryFamilyIcon(l)}</span>
     <span class="grow"><span class="t-item model-name" title="${esc(id.name)}">${esc(id.name)}</span><span class="t-meta mono model-sub" title="${esc(l.path)}">${esc(id.secondary)}</span>
-    <span class="file-tags">${quant}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span></span>
-    <span class="t-meta">${files}</span>
+    <span class="file-tags">${quant}<span class="badge mist plain">${fmtGb(id.sizeGb || l.size_gb)}</span>${mainEntries(l).length > 1 ? `<span class="badge mist plain">${th('assets.file_count', { n: raw(mainEntries(l).length) })}</span>` : ''}</span>
+    <ul class="items file-roles">${files}</ul>
     ${perFile}</span>
-    <span class="tail"><span class="badge mist">${l.source === 'import' ? t('assets.import_in_place') : t('common.downloaded')}</span><button class="btn btn-outline sm" data-action="asset-use" data-id="${esc(l.id)}">${ico('start', true)}${t('common.use_it')}</button><button class="btn btn-ghost sm" data-action="asset-remove" data-id="${esc(l.id)}" aria-label="${ta('assets.remove_model')}">${ico('minus', true)}${t('common.remove')}</button></span></li>`;
+    <span class="tail"><span class="badge mist">${l.source === 'import' ? t('assets.import_in_place') : t('common.downloaded')}</span>${here ? `<span class="badge sage">${ico('check', true)}${t('assets.running_this')}</span>` : ''}<button class="btn btn-outline sm" data-action="asset-use" data-id="${esc(l.id)}">${ico(live ? 'refresh' : 'start', true)}${live ? t('assets.switch_to_this') : t('common.use_it')}</button><button class="btn btn-ghost sm" data-action="asset-remove" data-id="${esc(l.id)}" aria-label="${ta('assets.remove_model')}">${ico('minus', true)}${t('common.remove')}</button></span></li>`;
 }
 
 export function render() {
@@ -43,6 +100,7 @@ export function render() {
   </div>
   ${tabBar('models')}
   ${hfNotices()}
+  ${S.instance?.state === 'running' ? `<div class="notice" id="lib-switch-note">${ico('refresh')}<span class="grow">${th('assets.choose_another_model_to_switch', { name: S.instance.name || S.instance.repo })}</span></div>` : ''}
   <div class="grid g-7-5">
     <section class="card" aria-labelledby="h-lib">
       <header><h2 class="t-card" id="h-lib">${t('assets.model_library')}</h2><span class="badge mist">${S.libraryIndexing ? t('assets.indexing_the_library') : t('assets.other', { library: S.library.length, total: fmtGb(total) })}</span><button class="btn btn-ghost sm" data-action="hf-check">${ico('refresh', true)}${t('assets.check_for_new_model_versions')}</button></header>
@@ -66,7 +124,12 @@ export function render() {
   applyVars(el());
 }
 
-export function update(what) { if (what === 'refresh' || what === 'current' || what === 'hub' || what === 'library') render(); }
+export function update(what) {
+  if (what === 'refresh' || what === 'current' || what === 'hub' || what === 'library' || what === 'instance') render();
+  // A switch in flight (the picker is open while the backend stops and loads): keep its busy line and the page behind
+  // it current, so progress and the eventual error are seen where the choice was made (issue #163).
+  if (what === 'instance' && FP.lib && $('#dlg-file')?.open) drawFiles();
+}
 
 const gbs = (n) => (n > 0 && n < 1_000_000 ? t('assets.under_1_mb') : fmtGb((n || 0) / 1e9));
 
@@ -128,24 +191,127 @@ async function loadPlan() {
   }
 }
 
+/** The file picker's body: every model file (quant and size), then the family's companions with their role and size.
+ *  Shards of one split stay one entry (the first part is the one a start reads; the rest are listed under it). */
+function fileDlgHtml() {
+  const l = FP.lib;
+  if (!l) return '';
+  const main = mainEntries(l);
+  const extra = (l.files || []).filter((f) => !isMain(f));
+  const cur = FP.file?.name;
+  const row = (e) => {
+    const f = e.file;
+    const q = quantOf(f.name);
+    const sel = f.name === cur;
+    return `<button class="row${sel ? ' sel' : ''}" role="radio" aria-checked="${sel}" data-action="fp-file" data-file="${esc(f.name)}">
+      <span class="grow"><span class="t-item">${esc(q || f.name)}${e.parts > 1 ? t('models.other_2', { split: e.parts }) : ''}</span><span class="t-meta mono">${esc(f.name)}</span><span class="t-meta">${esc(roleLabel(f))} · ${fmtGb(e.size)}</span></span>
+      <span class="tail"><span class="t-item">${fmtGb(e.size)}</span>${sel ? `<span class="badge sage">${ico('check', true)}${t('common.selected')}</span>` : ''}</span></button>`;
+  };
+  return `<div class="in">
+    <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(l.repo)}</p><h2 class="t-section" id="df-t">${t('assets.choose_a_model_file')}</h2></div><button class="icon-btn" data-action="fp-close" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    ${FP.switching ? `<div class="notice" id="fp-switch-note">${ico('refresh')}<div class="grow"><p class="t-item">${th('assets.switch_stops_the_running', { name: S.instance.name || S.instance.repo })}</p><p class="t-meta">${t('assets.the_new_model_loads_after')}</p></div></div>` : ''}
+    ${FP.busy ? `<div class="notice" id="fp-busy" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="grow">${t('assets.switching_and_loading')}</span></div>` : ''}
+    <p class="t-meta">${t('assets.every_file_with_its_role')}</p>
+    <div class="file-list" role="radiogroup" aria-label="${ta('assets.model_files')}">${main.length ? main.map(row).join('') : `<p class="t-meta">${t('assets.no_model_file_here')}</p>`}</div>
+    ${extra.length ? `<h3 class="t-card">${t('assets.attached_files')}</h3><ul class="items file-roles">${extra.map((f) => `<li>${ico(roleIcon(f), true)}<span class="grow"><span class="t-item mono">${esc(f.name)}</span><span class="t-meta">${esc(roleLabel(f))}${quantOf(f.name) ? ` · ${esc(quantOf(f.name))}` : ''} · ${fmtGb(f.size_gb)}</span></span><span class="badge mist plain">${esc(roleLabel(f))}</span></li>`).join('')}</ul>` : ''}
+    ${FP.error ? errorBlock({ what: t('assets.the_switch_failed'), why: FP.error, next: [] }) : ''}
+    <div class="foot"><button class="btn btn-ghost" data-action="fp-close" ${FP.busy ? 'disabled' : ''}>${t('common.cancel')}</button><button class="btn btn-primary" data-action="fp-go" ${FP.busy || !FP.file ? 'aria-disabled="true"' : ''}>${ico(FP.switching ? 'refresh' : 'start', true)}${FP.switching ? t('assets.switch_now') : t('assets.use_this_file')}</button></div>
+  </div>`;
+}
+
+function drawFiles() {
+  const dlg = $('#dlg-file');
+  if (!dlg || !FP.lib) return;
+  dlg.innerHTML = fileDlgHtml();
+  applyVars(dlg);
+  openDlg(dlg);
+}
+
+/** Opens the picker for one row; `switching` says the choice replaces the running model. */
+export function chooseFiles(l, switching) {
+  FP.lib = l;
+  FP.file = preferredFile(l);
+  FP.switching = !!switching;
+  FP.busy = false;
+  FP.error = null;
+  drawFiles();
+}
+
+/** Persists the row's chosen file in the desktop settings, so the next "use" or switch opens with the same file. */
+async function rememberFile(l, name) {
+  const map = { ...(S.settings?.library_files || {}), [l.id]: name };
+  try {
+    const saved = await api.setSettings({ library_files: map });
+    if (saved && typeof saved === 'object') S.settings = saved;
+  } catch { /* the choice still applies now: the settings save is a convenience, never a refusal */ }
+}
+
+/** Prepares (or switches to) one file of a library row. A live engine is stopped by the backend first; the page then
+ *  shows the switch's own progress and error on the Studio's slab. */
+async function useFile(l, w, switching) {
+  if (!w) return;
+  await rememberFile(l, w.name);
+  const revision = l.revision;
+  const remembered = S.current?.repo === l.repo && S.current.file === w.name && S.current.revision === revision ? S.current.engine : null;
+  const engine = l.engine || remembered || (S.current?.repo === l.repo ? S.current.engine : null) || 'llama_cpp';
+  const sel = { repo: l.repo, file: w.name, engine, ...(revision ? { revision } : {}) };
+  if (switching) {
+    FP.busy = true;
+    FP.error = null;
+    drawFiles();
+    try {
+      const preset = S.settings?.presets?.[l.repo]?.[w.name] ?? null;
+      const profile = await defaultProfileFor(l.repo, w.name, engine, revision);
+      await setCurrent(sel);
+      await api.switchTo(l.repo, w.name, engine, preset, profile, revision);
+      closeDlg($('#dlg-file'));
+      go('workspace');
+      toast(t('assets.switched_to', { name: w.name }), 'success');
+    } catch (e) {
+      FP.busy = false;
+      FP.error = e.message;
+      drawFiles();
+    }
+    return;
+  }
+  closeDlg($('#dlg-file'));
+  if (revision) {
+    await setCurrent(sel);
+    go('workspace');
+    return;
+  }
+  try {
+    await card(l.repo);
+    await pick(l.repo, w.name, 'workspace');
+  } catch { toast(t('assets.plinth_couldnt_tell_which_model'), 'info'); go('models'); }
+}
+
 export const actions = {
   async 'hf-check'(b) {
     try { await api.hfCheck(); S.settings = await api.settings(); render(); toast((S.settings.hf_updates || []).length ? t('assets.some_models_have_been_updated') : t('assets.all_downloaded_models_are_up')); } catch (e) { toast(e.message, 'error'); }
   },
+  // Use or switch to a library model (issue #163). A row with several model files opens the picker, which lists every
+  // file with its role, size and quantization; a companion (a GGUF projector, an MTP draft layer) is never the model.
   async 'asset-use'(b) {
     const l = S.library.find((x) => x.id === b.dataset.id);
-    try {
-      // The model file of the entry, never its vision projector: a native pack is the only file, a GGUF folder may hold an mmproj.
-      const w = l.files.find((f) => f.kind !== 'mmproj') || l.files[0];
-      if (l.revision && w) {
-        const remembered = S.current?.repo === l.repo && S.current.file === w.name && S.current.revision === l.revision ? S.current.engine : null;
-        await setCurrent({ repo: l.repo, file: w.name, engine: l.engine || remembered || 'llama_cpp', revision: l.revision });
-        go('workspace');
-        return;
-      }
-      await card(l.repo);
-      await pick(l.repo, w?.name, 'workspace');
-    } catch { toast(t('assets.plinth_couldnt_tell_which_model'), 'info'); go('models'); }
+    if (!l) return;
+    const switching = S.instance?.state === 'running';
+    const main = mainEntries(l);
+    if (main.length > 1) { chooseFiles(l, switching); return; }
+    await useFile(l, main[0]?.file || preferredFile(l), switching);
+  },
+  'fp-file'(b) {
+    const f = (FP.lib?.files || []).find((x) => x.name === b.dataset.file);
+    if (!f) return;
+    FP.file = f;
+    FP.error = null;
+    drawFiles();
+    $(`#dlg-file [data-file="${CSS.escape(f.name)}"]`)?.focus();
+  },
+  'fp-close'() { if (!FP.busy) closeDlg($('#dlg-file')); },
+  async 'fp-go'() {
+    if (FP.busy || !FP.lib || !FP.file) return;
+    await useFile(FP.lib, FP.file, FP.switching);
   },
   'asset-remove'(b) {
     RM.id = b.dataset.id; RM.source = false; RM.second = false; RM.busy = false; RM.error = null;

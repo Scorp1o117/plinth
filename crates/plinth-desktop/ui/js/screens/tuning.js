@@ -40,7 +40,7 @@ const vramTotalGb = (v, rep) => {
 // Which of the four controls each engine really has (plinth-engines' Tuning::supported): a control an engine has no option for
 // is shown disabled with the reason, never as a switch that does nothing.
 const TUNING_OF = {
-  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, devices: true },
+  llama_cpp: { kv: true, fa: true, batch: true, threads: true, parallel: true, projector_on_cpu: true, drafting: true, devices: true },
   strata: { kv: true, vram_reserve_mib: true, ram_keep_gib: true, pool_workers: true, prefill: true, conversation_cache_mib: true, devices: true },
   polystrata: { kv: true, threads: true, vram_reserve_mib: true, conversation_cache_mib: true, drafting: true, devices: true },
   basalt: { devices: true },
@@ -98,6 +98,13 @@ export function argv() {
   // engines list names the file it found). Only an explicit off passes --no-draft.
   const vocab = cur.engine === 'polystrata' && v.drafting === 'mtp' ? (S.engines || []).find((e) => e.id === 'polystrata')?.draft_vocab : null;
   if (vocab) a.push('--draft-vocab-file', `"${vocab}"`, '--draft-head-q4');
+  // llama.cpp pairs the MTP draft layer of the model's own folder in Auto (issue #163): the preview shows the file the
+  // library row lists as the draft, and Off shows nothing. The backend makes the same choice at the start.
+  if (llama && sup.drafting && v.drafting !== 'off') {
+    const row = S.library.find((l) => l.repo === cur.repo && (l.files || []).some((f) => f.name === cur.file));
+    const draft = row?.files.find((f) => f.kind === 'draft' && /\.gguf$/i.test(f.name));
+    if (draft) a.push('-md', `"${draft.name}"`, '--spec-type', 'draft-mtp');
+  }
   // the person's own extra arguments, last and verbatim (one argv element each; the backend checks them again at the start)
   for (const x of v.extra_args || []) a.push(/^[^\s"]+$/.test(String(x)) ? String(x) : `"${String(x).replace(/"/g, '\\"')}"`);
   if (cur.engine === 'polystrata' && v.drafting === 'off') a.push('--no-draft');
@@ -293,7 +300,7 @@ export async function render() {
         ${has('devices') ? devicesControl(v, c, d) : ''}
         ${param('kv', t('tuning.chat_cache_precision'), whyOr('kv', t('tuning.f16_is_the_most_accurate')), `<select class="input" id="p-kv" data-p="kv" ${d}${off('kv')}><option value=""${v.kv === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option>${['f16', 'q8_0', 'q4_0'].map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, 'kv')}
         ${param('fa', 'Flash Attention', whyOr('fa', t('tuning.a_faster_computation_method_that')), `<select class="input" id="p-fa" data-p="fa" ${d}${off('fa')}><option value=""${v.fa === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.fa === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.fa === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`)}
-        ${has('drafting') ? param('drafting', t('tuning.speculative_decoding'), t('tuning.speculative_decoding_why'), `<select class="input" id="p-drafting" data-p="drafting" ${d}><option value=""${v.drafting === '' ? ' selected' : ''}>${t('tuning.drafting_auto_default')}</option><option value="mtp"${v.drafting === 'mtp' ? ' selected' : ''}>${t('tuning.drafting_mtp')}</option><option value="off"${v.drafting === 'off' ? ' selected' : ''}>${t('tuning.drafting_off')}</option></select>`) : ''}
+        ${has('drafting') ? param('drafting', t('tuning.speculative_decoding'), cur.engine === 'llama_cpp' ? t('tuning.mtp_drafting_why') : t('tuning.speculative_decoding_why'), `<select class="input" id="p-drafting" data-p="drafting" ${d}><option value=""${v.drafting === '' ? ' selected' : ''}>${t('tuning.drafting_auto_default')}</option>${cur.engine === 'llama_cpp' ? '' : `<option value="mtp"${v.drafting === 'mtp' ? ' selected' : ''}>${t('tuning.drafting_mtp')}</option>`}<option value="off"${v.drafting === 'off' ? ' selected' : ''}>${t('tuning.drafting_off')}</option></select>`) : ''}
         ${has('projector_on_cpu') ? param('projector_on_cpu', t('tuning.vision_projector_in_system_memory'), t('tuning.only_a_model_with_a_vision_projector_uses_it'), `<select class="input" id="p-projector_on_cpu" data-p="projector_on_cpu" ${d}><option value=""${v.projector_on_cpu === '' ? ' selected' : ''}>${t('tuning.plinths_default')}</option><option value="on"${v.projector_on_cpu === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.projector_on_cpu === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`) : ''}
         ${param('batch', t('tuning.batch_size'), whyOr('batch', t('tuning.how_many_tokens_are_processed')), `<select class="input" id="p-batch" data-p="batch" ${d}${off('batch')}>${[['', t('tuning.plinths_default')], [128, 128], [256, 256], [512, 512], [1024, 1024], [2048, 2048]].map(([k, l]) => `<option value="${k}"${String(v.batch) === String(k) ? ' selected' : ''}>${l}</option>`).join('')}</select>`)}
         ${param('threads', t('tuning.cpu_threads'), whyOr('threads', t('tuning.the_part_kept_in_memory')), `<input class="input" id="p-threads" type="number" min="0" max="64" value="${esc(v.threads)}" placeholder="${ta('tuning.all_physical_cores')}" data-p="threads" ${d}${off('threads')}>`)}

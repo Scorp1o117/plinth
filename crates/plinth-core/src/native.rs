@@ -46,6 +46,8 @@ pub enum PackRole {
     Vision,
     /// A draft layer (the MTP sidecars): a speculative-decoding companion, never the model.
     Draft,
+    /// A per-layer token table (a Strata package's PLE GGUF): data the engine reads beside the model, never the model.
+    Ple,
 }
 
 impl PackRole {
@@ -89,6 +91,51 @@ pub fn is_pack(name: &str) -> bool {
 /// [`PackRole::Main`]). A file that is not a pack at all is not a sidecar either.
 pub fn is_sidecar(name: &str) -> bool {
     is_pack(name) && pack_role(name).is_sidecar()
+}
+
+/// What a model file is within its family, from its name alone (issue #163).
+///
+/// One folder may hold several runnable files (quants, split shards) beside companions the engine reads *with* the
+/// model: a vision projector (`mmproj*.gguf`, a `Vision.strata` pack), a draft layer for speculative decoding
+/// (`*-MTP.gguf`, a `MTP/` `.strata` pack) and a Strata PLE table (`Qwen4-...-PLE-Q4.gguf`). The companions are never
+/// models of their own: the family is the main file or files, and the screen lists a companion under its role and size.
+///
+/// The GGUF rule is deliberately narrow: only a `.gguf` whose name uses a whole draft word (`mtp`, `draft`, `dflash`,
+/// `eagle`) is a draft layer; a repository that ships a full model called `...-MTP-...gguf` would be misread, which is
+/// why the import keeps a folder with no main file visible (see `plinth-runtime`'s scan) instead of dropping it.
+pub fn file_role(name: &str) -> PackRole {
+    if is_pack(name) {
+        return pack_role(name);
+    }
+    let n = last_segment(name).to_ascii_lowercase();
+    if n.ends_with(".gguf") && crate::projector::is_projector(&n) {
+        return PackRole::Vision;
+    }
+    if n.ends_with(".gguf") && ple_file(&n).is_some() {
+        return PackRole::Ple;
+    }
+    if n.ends_with(".gguf") && stem_words(&n).iter().any(|w| DRAFT_WORDS.contains(w)) {
+        return PackRole::Draft;
+    }
+    PackRole::Main
+}
+
+/// Whether a file is a companion of a model family rather than a model: a native package's `Vision`/`MTP` pack, a
+/// GGUF projector, a GGUF draft layer or a PLE table (see [`file_role`]).
+pub fn is_companion(name: &str) -> bool {
+    let n = last_segment(name).to_ascii_lowercase();
+    (is_pack(name) || n.ends_with(".gguf")) && file_role(name).is_sidecar()
+}
+
+/// Whether a `.gguf` is a draft (MTP) layer: the word in its name, as [`file_role`] reads it.
+pub fn is_gguf_draft(name: &str) -> bool {
+    let n = last_segment(name).to_ascii_lowercase();
+    n.ends_with(".gguf") && file_role(name) == PackRole::Draft
+}
+
+fn stem_words(file: &str) -> Vec<&str> {
+    let stem = file.rsplit_once('.').map(|(head, _)| head).unwrap_or(file);
+    stem.split(['-', '_', '.', ' ', '/', '\\']).filter(|w| !w.is_empty()).collect()
 }
 
 /// The index of `name` in [`PLE_FILES`], case-insensitively.
@@ -136,6 +183,30 @@ mod tests {
         assert!(!is_sidecar(PACK));
         assert!(!is_sidecar("m.gguf"), "a GGUF is not a pack, so never a pack's sidecar");
         assert!(is_pack("a.STRATA") && is_pack("b.basalt") && !is_pack("c.gguf"));
+    }
+
+    /// Issue #163: a GGUF draft layer and a GGUF projector are companions of the model family, not models of their
+    /// own; the main files (quants, split shards, a native pack) are the model.
+    #[test]
+    fn gguf_companions_are_not_models_and_the_main_files_are() {
+        assert_eq!(file_role("mtp-Qwen4-35B-A3B-Q8_0.gguf"), PackRole::Draft);
+        assert_eq!(file_role("Qwen4-35B-A3B-MTP-ptq-Q4.gguf"), PackRole::Draft);
+        assert_eq!(file_role("Qwen3-8B-Draft-F16.gguf"), PackRole::Draft);
+        assert_eq!(file_role("mmproj-Qwen4-F16.gguf"), PackRole::Vision);
+        assert_eq!(file_role("Qwen4-35B-A3B-PLE-Q4.gguf"), PackRole::Ple, "the PLE table is data beside the model");
+        assert!(is_companion("Qwen4-35B-A3B-PLE-Q4.gguf"));
+        assert_eq!(file_role("Qwen3.8-27B-Uncensored-vision-f16.gguf"), PackRole::Vision);
+        assert_eq!(file_role("Qwen4-35B-A3B-Vision.strata"), PackRole::Vision);
+        assert_eq!(file_role("MTP/Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata"), PackRole::Draft);
+        assert_eq!(file_role("Qwen3-8B-Q4_K_M.gguf"), PackRole::Main);
+        assert_eq!(file_role("Qwen3-8B-Q4_K_M-00001-of-00002.gguf"), PackRole::Main);
+        assert_eq!(file_role("qwen4-35b-a3b-Vision-Q4_K_XL.gguf"), PackRole::Main, "the weights of a vision model are the model");
+        assert_eq!(file_role("Qwen4-35B-A3B-Compact-abliterated.strata"), PackRole::Main);
+        assert!(is_companion("mtp-Qwen4-Q8_0.gguf"));
+        assert!(is_companion("mmproj-Qwen4-F16.gguf"));
+        assert!(!is_companion("Qwen3-8B-Q4_K_M.gguf"));
+        assert!(!is_companion("model.safetensors"), "only packs and GGUFs carry these companion names");
+        assert!(is_gguf_draft("model-draft.gguf") && !is_gguf_draft("model.gguf"));
     }
 
     /// The four tokenizer files and the PLE tables are named once, and matched the way a Hub path is (case-insensitive).

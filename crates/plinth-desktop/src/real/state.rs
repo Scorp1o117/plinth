@@ -245,6 +245,9 @@ pub struct App {
     pub gateway_error: Mutex<Option<Coded>>,
     pub gateway_addr: Mutex<String>,
     pub instance: Mutex<Instance>,
+    /// One explicit model switch at a time (issue #163): the action stops the running engine and loads the chosen
+    /// model under the same single-switch rule as `/v1`; a second request is refused while it runs.
+    pub switch_gate: tokio::sync::Mutex<()>,
     pub launch_spec: Mutex<Option<String>>,
     pub run_dir: Mutex<Option<PathBuf>>,
     pub logs: Mutex<VecDeque<LogLine>>,
@@ -597,6 +600,7 @@ impl App {
             gateway_error: Mutex::new(None),
             gateway_addr: Mutex::new(String::new()),
             instance: Mutex::new(Instance::stopped()),
+            switch_gate: tokio::sync::Mutex::new(()),
             launch_spec: Mutex::new(None),
             run_dir: Mutex::new(None),
             logs: Mutex::new(VecDeque::new()),
