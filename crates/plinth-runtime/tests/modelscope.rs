@@ -344,3 +344,38 @@ async fn the_default_order_never_touches_modelscope() {
     assert_eq!(out.source.as_deref(), Some("huggingface"));
     assert_eq!(ms.requests(), 0, "the default order must not consult ModelScope at all");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_selected_source_is_tried_first_even_when_the_settings_point_the_other_way() {
+    let bytes = data(2 * MIB + 9, 45);
+    let ms = ms_server("o/r", "m.gguf", bytes.clone()).await;
+    let hf = TestServer::start().await;
+    hf.put("o/r", "m.gguf", bytes.clone());
+    let d = tempfile::tempdir().unwrap();
+    let mut c = cfg();
+    c.endpoints = vec![hf.url.clone()];
+    c.modelscope_endpoints = vec![ms.url.clone()];
+    // The settings prefer Hugging Face, but the plan for this file chose ModelScope only after
+    // matching this exact digest there. The chosen source must be the one tried first.
+    c.source_order = SourceOrder::HuggingFaceFirst;
+    let dl = Downloader::new(library(&d), c, Arc::new(NullSink)).unwrap();
+    let mut r = request("o/r", "m.gguf", &bytes);
+    r.preferred_source = Some(SourceKind::ModelScope);
+    let out = dl.download(r).await.unwrap();
+    assert_eq!(out.endpoint.as_deref(), Some(ms.url.as_str()));
+    assert_eq!(out.source.as_deref(), Some("modelscope"));
+    assert_eq!(hf.served(), 0, "the plan's source was tried first and succeeded");
+
+    // And the other way: a ModelScope-first setting with Hugging Face chosen for the file.
+    let d2 = tempfile::tempdir().unwrap();
+    let mut c2 = cfg();
+    c2.endpoints = vec![hf.url.clone()];
+    c2.modelscope_endpoints = vec![ms.url.clone()];
+    c2.source_order = SourceOrder::ModelScopeFirst;
+    let dl2 = Downloader::new(library(&d2), c2, Arc::new(NullSink)).unwrap();
+    let mut r2 = request("o/r", "m.gguf", &bytes);
+    r2.preferred_source = Some(SourceKind::HuggingFace);
+    let out2 = dl2.download(r2).await.unwrap();
+    assert_eq!(out2.endpoint.as_deref(), Some(hf.url.as_str()));
+    assert_eq!(out2.source.as_deref(), Some("huggingface"));
+}

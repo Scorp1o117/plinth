@@ -187,6 +187,11 @@ pub struct DownloadRequest {
     /// SHA-256 (`lfs.oid`). With it the download is verified and deduplicated before it starts.
     pub expected_sha256: Option<String>,
     pub expected_size: Option<u64>,
+    /// The source a plan chose for this exact file (issue #80, third stage). When set, that source is
+    /// tried first and the rest of the configured order follows; the expected SHA-256 still decides
+    /// whether any of them may store the bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_source: Option<SourceKind>,
 }
 
 impl DownloadRequest {
@@ -197,6 +202,7 @@ impl DownloadRequest {
             file: file.into(),
             expected_sha256: None,
             expected_size: None,
+            preferred_source: None,
         }
     }
 
@@ -280,6 +286,7 @@ impl AssetRequest {
             file: self.name.clone(),
             expected_sha256: Some(self.sha256.clone()),
             expected_size: Some(self.size),
+            preferred_source: None,
         }
     }
 }
@@ -729,10 +736,18 @@ impl Job {
         // from the config's source plan (issue #80); for a pinned asset they are its complete URLs,
         // each wrapped as a Hugging Face "endpoint" of one — an asset has no registry, and its URL
         // shape is already complete (see `source_url`).
-        let plan: Vec<SourceEndpoint> = match &target {
+        let mut plan: Vec<SourceEndpoint> = match &target {
             Target::Store | Target::Staged { .. } => inner.cfg.source_plan(),
             Target::Asset { urls, .. } => urls.iter().map(|u| SourceEndpoint { kind: SourceKind::HuggingFace, endpoint: u.clone() }).collect(),
         };
+        // The plan may have chosen a different source for this file than the settings' first one
+        // (a ModelScope mirror that does not carry the exact commit, say). Stable sort: within the
+        // preferred source the configured order is kept, and the rest follows as a fallback.
+        if let Some(preferred) = req.preferred_source {
+            if matches!(target, Target::Store | Target::Staged { .. }) {
+                plan.sort_by_key(|s| s.kind != preferred);
+            }
+        }
         let endpoints: Vec<String> = plan.iter().map(|s| s.endpoint.clone()).collect();
         let mut failed: Vec<String> = Vec::new();
         // (source kind, bare base) of every endpoint tried so far, for the outcome and the mismatch note.
@@ -1795,6 +1810,7 @@ mod tests {
             file: "model.gguf".into(),
             expected_sha256: None,
             expected_size: None,
+            preferred_source: None,
         };
         let dest = lib.model_dir("owner", "repo", "main").unwrap().join("model.gguf");
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();

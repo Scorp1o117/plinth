@@ -36,7 +36,7 @@ impl Secret {
     pub fn new(s: impl Into<String>) -> Self {
         Secret(s.into())
     }
-    fn expose(&self) -> &str {
+    pub(crate) fn expose(&self) -> &str {
         &self.0
     }
 }
@@ -448,6 +448,50 @@ impl HfClient {
         };
         let (v, _) = self.get_json(&path, &what).await?;
         Ok(v)
+    }
+}
+
+impl crate::registry::RepoApi for HfClient {
+    fn source(&self) -> crate::source::RepoSource {
+        crate::source::RepoSource::HuggingFace
+    }
+
+    fn usage(&self) -> Usage {
+        HfClient::usage(self)
+    }
+
+    fn list_files<'a>(&'a self, repo: &'a str, rev: &'a str) -> crate::registry::BoxFuture<'a, Result<(Vec<RepoFile>, String)>> {
+        Box::pin(async move { HfClient::list_files(self, repo, rev).await })
+    }
+
+    fn model_info<'a>(&'a self, repo: &'a str, rev: &'a str) -> crate::registry::BoxFuture<'a, Result<crate::registry::RepoMeta>> {
+        Box::pin(async move {
+            let v = HfClient::model_info(self, repo, rev).await?;
+            Ok(crate::registry::repo_info_from_hf(&v))
+        })
+    }
+
+    fn get_file<'a>(&'a self, repo: &'a str, rev: &'a str, path: &'a str, max: u64) -> crate::registry::BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move { HfClient::get_file(self, repo, rev, path, max).await })
+    }
+
+    fn read_range<'a>(&'a self, repo: &'a str, rev: &'a str, path: &'a str, start: u64, len: u64) -> crate::registry::BoxFuture<'a, Result<RangeRead>> {
+        Box::pin(async move { HfClient::read_range(self, repo, rev, path, start, len).await })
+    }
+
+    fn quantized_variants<'a>(&'a self, repo: &'a str, limit: usize) -> crate::registry::BoxFuture<'a, Result<crate::discovery::QuantizedVariants>> {
+        Box::pin(async move { crate::discovery::quantized_variants(self, repo, limit).await })
+    }
+
+    fn search<'a>(&'a self, query: &'a str, limit: usize) -> crate::registry::BoxFuture<'a, Result<Vec<crate::discovery::ModelHit>>> {
+        Box::pin(async move { crate::discovery::search_gguf(self, query, limit).await })
+    }
+
+    fn resolve_revision<'a>(&'a self, repo: &'a str, rev: &'a str) -> crate::registry::BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let v = HfClient::model_info(self, repo, rev).await?;
+            Ok(v.get("sha").and_then(serde_json::Value::as_str).map(str::to_string))
+        })
     }
 }
 

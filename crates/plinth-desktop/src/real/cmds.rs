@@ -58,6 +58,9 @@ pub async fn hub_search(app: A<'_>, req: SearchReq) -> R<Vec<Value>> {
 pub struct RepoReq {
     repo: String,
     revision: Option<String>,
+    /// `huggingface` / `modelscope`, from the card the detail dialog opened.
+    #[serde(default)]
+    source: Option<String>,
 }
 
 #[tauri::command]
@@ -65,7 +68,7 @@ pub async fn hub_probe(app: A<'_>, req: RepoReq) -> R<Value> {
     if req.repo.starts_with("local/") {
         return local_probe(app.inner(), &req.repo).await;
     }
-    hubmap::probe_json(app.inner(), &req.repo, req.revision.as_deref()).await
+    hubmap::probe_json(app.inner(), &req.repo, req.revision.as_deref(), req.source.as_deref()).await
 }
 
 #[derive(Deserialize)]
@@ -184,11 +187,14 @@ pub struct PlanArgs {
     engine: Option<String>,
     library_root: Option<String>,
     revision: Option<String>,
+    /// `huggingface` / `modelscope`, when the card came from a registry search or a link.
+    #[serde(default)]
+    source: Option<String>,
 }
 
 impl From<PlanArgs> for PlanReq {
     fn from(a: PlanArgs) -> PlanReq {
-        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision }
+        PlanReq { repo: a.repo, file: a.file, engine: a.engine, library_root: a.library_root, revision: a.revision, source: a.source }
     }
 }
 

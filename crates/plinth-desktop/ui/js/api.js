@@ -38,7 +38,7 @@ export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload))
 export const api = {
   hardware: () => call('hardware_profile'),
   search: (query, sort = 'trending') => call('hub_search', { query, sort }),
-  probe: (repo, revision) => call('hub_probe', { repo, revision }),
+  probe: (repo, revision, source = null) => call('hub_probe', { repo, revision, source }),
   compat: (repo, file) => call('hub_compat', { repo, file }),
   starters: (vram_gb) => call('catalog_starters', { vram_gb: vram_gb ?? null }),
   library: () => call('library_list'),
@@ -48,7 +48,7 @@ export const api = {
   setModelSettings: (model, settings) => call('model_settings_set', { model, ...settings }),
   removePlan: (id, delete_source = false) => call('library_remove_plan', { id, delete_source }),
   removeModel: (id, delete_source = false, sources = []) => call('library_remove', { id, delete_source, sources }),
-  downloadStart: (repo, file, engine, library_root, confirm = false) => call('download_start', { repo, file, engine, library_root, confirm }),
+  downloadStart: (repo, file, engine, library_root, confirm = false, source = null) => call('download_start', { repo, file, engine, library_root, confirm, ...(source ? { source } : {}) }),
   downloadPause: (task_id, paused) => call('download_pause', { task_id, paused }),
   downloadCancel: (task_id) => call('download_cancel', { task_id }),
   // The prepare / download runs still going (issue #130): a reloaded page binds to one again instead of losing it.
@@ -66,7 +66,7 @@ export const api = {
   engineUpdateRun: (engine, confirmed_generation = null) => call('engine_update_run', { engine, confirmed_generation }),
   engineUpdateCancel: () => call('engine_update_cancel'),
   engineRollback: (engine, confirmed_generation = null) => call('engine_rollback', { engine, confirmed_generation }),
-  plan: (repo, file, engine, library_root, revision) => call('prepare_plan', { repo, file, engine, library_root, revision }),
+  plan: (repo, file, engine, library_root, revision, source = null) => call('prepare_plan', { repo, file, engine, library_root, revision, ...(source ? { source } : {}) }),
   run: (plan_id, mode = 'prepare_and_start', confirm = false) => call('prepare_run', { plan_id, mode, confirm }),
   basaltPack: (plan_id, confirm = false) => call('basalt_pack_run', { plan_id, confirm }),
   // MTP updates of a GGUF shard (item 112): cheap status, the one-time hash job, the plan, the upgrade and "Not now"

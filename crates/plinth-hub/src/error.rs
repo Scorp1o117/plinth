@@ -9,7 +9,7 @@ pub enum HubError {
     #[error("repository or file not found: {what}")]
     NotFound { what: String },
 
-    #[error("{what} needs a Hugging Face login (private or gated); add a token in settings")]
+    #[error("{what} needs a login (private or gated); add a token in settings")]
     AuthRequired { what: String },
 
     #[error("could not reach any endpoint for {what}: {attempts}")]

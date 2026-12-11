@@ -7,6 +7,8 @@ use std::time::Instant;
 use clap::{Args, Subcommand, ValueEnum};
 use plinth_hub::catalog::{self, Catalog, CatalogOptions};
 use plinth_hub::client::{HfClient, HubConfig, Secret, DEFAULT_ENDPOINTS};
+use plinth_hub::registry::RepoApi;
+use plinth_hub::{MsClient, MsConfig, RepoSource};
 use plinth_hub::estimate::{Hardware, KvType};
 use plinth_hub::probe::{self, AtOffload, AtRequest, ProbeOptions, ReadDepth};
 use plinth_hub::util::{human_bytes, split_repo_rev};
@@ -25,6 +27,32 @@ Read the report's `recommended_variant`, then `variants[].plan` for the memory i
     Catalog(CatalogArgs),
     /// Starter picks from a catalog.json for a PC.
     Starters(StartersArgs),
+    /// Search GGUF repositories on Hugging Face and/or ModelScope. Chinese queries work on both.
+    Search(SearchArgs),
+}
+
+#[derive(Args)]
+pub struct SearchArgs {
+    /// Free text, including Chinese.
+    pub query: String,
+    /// Which registry to search.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub source: SourceArg,
+    #[arg(long, default_value_t = 10)]
+    pub limit: usize,
+    /// `downloads` (default) or the registry's own default order.
+    #[arg(long, default_value = "downloads")]
+    pub sort: String,
+    #[command(flatten)]
+    pub net: NetArgs,
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq)]
+pub enum SourceArg {
+    /// Hugging Face first, then ModelScope.
+    Auto,
+    Hf,
+    Modelscope,
 }
 
 #[derive(Args, Clone)]
@@ -39,6 +67,10 @@ pub struct NetArgs {
     /// Maximum requests in flight.
     #[arg(long, default_value_t = 4)]
     pub concurrency: usize,
+    /// ModelScope base URL; repeat for several, tried in order. Default: modelscope.cn.
+    /// Also read from PLINTH_MODELSCOPE_ENDPOINTS (comma separated).
+    #[arg(long = "modelscope-endpoint")]
+    pub modelscope_endpoints: Vec<String>,
 }
 
 #[derive(Args, Clone)]
@@ -96,6 +128,10 @@ pub struct ProbeArgs {
     /// With --context: no GPU at all.
     #[arg(long)]
     pub cpu_only: bool,
+    /// Which registry holds this repository. `auto` follows the address (a modelscope: prefix or
+    /// modelscope.cn page), else Hugging Face.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub source: SourceArg,
     #[command(flatten)]
     pub net: NetArgs,
     #[command(flatten)]
@@ -137,8 +173,33 @@ pub fn run(cmd: HubCommand) -> Result<u8, Box<dyn std::error::Error>> {
             HubCommand::Probe(a) => probe_cmd(a).await,
             HubCommand::Catalog(a) => catalog_cmd(a).await,
             HubCommand::Starters(a) => starters_cmd(a),
+            HubCommand::Search(a) => search_cmd(a).await,
         }
     })
+}
+
+fn make_ms_client(n: &NetArgs) -> Result<MsClient, Box<dyn std::error::Error>> {
+    let mut eps = n.modelscope_endpoints.clone();
+    if eps.is_empty() {
+        if let Ok(v) = std::env::var("PLINTH_MODELSCOPE_ENDPOINTS") {
+            eps = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        }
+    }
+    if eps.is_empty() {
+        eps = vec![plinth_hub::modelscope::MODELSCOPE_ORIGIN.to_string()];
+    }
+    let mut token_origins = vec![plinth_hub::modelscope::MODELSCOPE_ORIGIN.to_string()];
+    token_origins.extend(eps.iter().cloned());
+    token_origins.sort();
+    token_origins.dedup();
+    let cfg = MsConfig {
+        endpoints: eps,
+        token: std::env::var("MODELSCOPE_API_TOKEN").ok().filter(|t| !t.is_empty()).map(Secret::new),
+        token_origins,
+        proxy: n.proxy.clone(),
+        ..MsConfig::default()
+    };
+    Ok(MsClient::new(cfg)?)
 }
 
 fn make_client(n: &NetArgs) -> Result<HfClient, Box<dyn std::error::Error>> {
@@ -237,8 +298,18 @@ fn parse_cc(s: &str) -> Option<(u32, u32)> {
 }
 
 async fn probe_cmd(a: ProbeArgs) -> Result<u8, Box<dyn std::error::Error>> {
-    let (repo, rev) = split_repo_rev(&a.repo)?;
-    let client = make_client(&a.net)?;
+    let address = plinth_hub::parse_repo_address(&a.repo)?;
+    let repo = address.repo;
+    let rev = address.revision;
+    let source = match a.source {
+        SourceArg::Auto => address.source.unwrap_or(RepoSource::HuggingFace),
+        SourceArg::Hf => RepoSource::HuggingFace,
+        SourceArg::Modelscope => RepoSource::ModelScope,
+    };
+    let client: std::sync::Arc<dyn RepoApi> = match source {
+        RepoSource::HuggingFace => std::sync::Arc::new(make_client(&a.net)?),
+        RepoSource::ModelScope => std::sync::Arc::new(make_ms_client(&a.net)?),
+    };
     let (hw, hw_notes) = detect_hardware(&a.hw);
     let mut opts = ProbeOptions::new(hw);
     opts.ple_files = plinth_engines::qwen4::native_ple_files();
@@ -262,7 +333,7 @@ async fn probe_cmd(a: ProbeArgs) -> Result<u8, Box<dyn std::error::Error>> {
         KvArg::Q4_0 => KvType::Q4_0,
     };
     let t = Instant::now();
-    let mut report = probe::probe(&client, &repo, &rev, &opts).await?;
+    let mut report = probe::probe_with(&client, &repo, &rev, &opts).await?;
     report.notes.extend(hw_notes);
     let json = serde_json::to_string_pretty(&report)?;
     let summary = probe::human_summary(&report);
@@ -288,6 +359,63 @@ async fn probe_cmd(a: ProbeArgs) -> Result<u8, Box<dyn std::error::Error>> {
         eprint!("{summary}");
     }
     eprintln!("  ({:.1}s)", t.elapsed().as_secs_f64());
+    Ok(0)
+}
+
+async fn search_cmd(a: SearchArgs) -> Result<u8, Box<dyn std::error::Error>> {
+    let limit = a.limit.clamp(1, 50);
+    let mut out_hits: Vec<serde_json::Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let kinds: Vec<RepoSource> = match a.source {
+        SourceArg::Hf => vec![RepoSource::HuggingFace],
+        SourceArg::Modelscope => vec![RepoSource::ModelScope],
+        SourceArg::Auto => vec![RepoSource::HuggingFace, RepoSource::ModelScope],
+    };
+    let mut first_err: Option<String> = None;
+    for kind in kinds {
+        let hits = match kind {
+            RepoSource::HuggingFace => {
+                let c = make_client(&a.net)?;
+                c.search(&a.query, limit).await.map_err(|e| e.to_string())
+            }
+            RepoSource::ModelScope => {
+                let c = make_ms_client(&a.net)?;
+                c.search(&a.query, limit).await.map_err(|e| e.to_string())
+            }
+        };
+        match hits {
+            Ok(hs) => {
+                for h in hs {
+                    if seen.insert(h.id.clone()) {
+                        let mut v = serde_json::to_value(&h)?;
+                        v["source"] = json!(kind.as_str());
+                        out_hits.push(v);
+                    }
+                }
+            }
+            Err(e) => {
+                if kind == RepoSource::HuggingFace {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if out_hits.is_empty() {
+        return Err(first_err.unwrap_or_else(|| format!("no GGUF repository matches {:?}", a.query)).into());
+    }
+    out_hits.truncate(limit);
+    if out::json() {
+        out::print_json(serde_json::Value::Array(out_hits))?;
+    } else {
+        for h in &out_hits {
+            println!(
+                "{}  {} downloads  [{}]",
+                h["id"].as_str().unwrap_or(""),
+                h["downloads"].as_u64().unwrap_or(0),
+                h["source"].as_str().unwrap_or("")
+            );
+        }
+    }
     Ok(0)
 }
 

@@ -13,6 +13,7 @@ use super::{
 };
 use plinth_core::msg::{Code, Coded};
 use plinth_hub::probe::Variant;
+use plinth_hub::{plan as hubplan, registry::RepoApi, RepoSource};
 use plinth_runtime::{
     progress::FnSink, DownloadHandle, DownloadPlacement, DownloadRequest, Downloader, DownloaderConfig, Library, TaskProgress, TaskState,
 };
@@ -78,6 +79,105 @@ pub struct PlanReq {
     pub engine: Option<String>,
     pub library_root: Option<String>,
     pub revision: Option<String>,
+    /// `huggingface` / `modelscope` from the screen, when the chosen card names its registry. A
+    /// `modelscope:` or `modelrepo:` address in `repo` does the same without this field.
+    pub source: Option<String>,
+}
+
+/// Which registry supplies each file of a plan, and whether a fallback happened.
+struct PlanSources {
+    authority: RepoSource,
+    endpoint: String,
+    explicit: bool,
+    /// The plan may not fall back to the other registry (an address or a ModelScope card named one).
+    locked: bool,
+    origins: HashMap<String, hubplan::FileOrigin>,
+    notes: Vec<Value>,
+}
+
+fn repo_source(kind: plinth_runtime::download::DownloadSourceKind) -> RepoSource {
+    match kind {
+        plinth_runtime::download::DownloadSourceKind::HuggingFace => RepoSource::HuggingFace,
+        plinth_runtime::download::DownloadSourceKind::ModelScope => RepoSource::ModelScope,
+    }
+}
+
+/// Build the per-file source map for a plan. The authority is the registry the report came from;
+/// the other registry's listing is read when the settings' order names it, and `plinth_hub::plan`
+/// refuses any file whose size or SHA-256 disagrees. A failed secondary listing is not an error:
+/// the authority still supplies every file, with the reason recorded.
+async fn plan_sources(app: &Arc<App>, rep: &plinth_hub::ProbeReport, explicit: Option<RepoSource>, address_named: bool) -> PlanSources {
+    let settings = app.settings();
+    let authority = rep.source;
+    let mut order: Vec<(RepoSource, String)> = settings
+        .source_plan()
+        .iter()
+        .map(|e| (repo_source(e.kind), e.endpoint.clone()))
+        .collect();
+    if !order.iter().any(|(k, _)| *k == authority) {
+        order.insert(0, (authority, rep.endpoint.clone()));
+    }
+    let mut listings: Vec<hubplan::SourceListing> = Vec::new();
+    let mut unavailable: Vec<(RepoSource, String)> = Vec::new();
+    let mut seen: Vec<RepoSource> = vec![authority];
+    for (kind, _base) in order.clone() {
+        if seen.contains(&kind) {
+            continue;
+        }
+        seen.push(kind);
+        let listed: std::result::Result<(Vec<plinth_hub::repo::RepoFile>, String), String> = match kind {
+            RepoSource::HuggingFace => match app.hub_client() {
+                Ok(c) => {
+                    let c: std::sync::Arc<dyn RepoApi> = c;
+                    c.list_files(&rep.repo, &rep.revision).await.map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e),
+            },
+            RepoSource::ModelScope => match app.ms_client() {
+                Ok(c) => {
+                    let c: std::sync::Arc<dyn RepoApi> = c;
+                    c.list_files(&rep.repo, &rep.revision).await.map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e),
+            },
+        };
+        match listed {
+            Ok((files, endpoint)) if !files.is_empty() => {
+                listings.push(hubplan::SourceListing::new(kind, endpoint, files));
+            }
+            Ok(_) => unavailable.push((kind, "listing_empty".into())),
+            Err(e) => unavailable.push((kind, format!("listing_failed: {e}"))),
+        }
+    }
+    let authority_listing = hubplan::SourceListing::new(authority, rep.endpoint.clone(), rep.repo_files.clone());
+    let chosen = hubplan::assign_file_sources(&authority_listing, &listings, &order);
+    let mut notes: std::collections::BTreeMap<String, (usize, Value)> = std::collections::BTreeMap::new();
+    for o in &chosen {
+        for f in &o.fallbacks {
+            let key = format!("{}>{}:{}", f.from.as_str(), f.to.as_str(), f.reason);
+            let e = notes.entry(key).or_insert_with(|| {
+                (0, json!({ "from": f.from.as_str(), "to": f.to.as_str(), "reason": f.reason, "files": 0 }))
+            });
+            e.0 += 1;
+            e.1["files"] = json!(e.0);
+        }
+    }
+    // A registry the order names but that could not be listed at all (its repo is absent, the
+    // revision differs, or the network refused) is named once, not left as a silent absence.
+    for (kind, reason) in unavailable {
+        let key = format!("{}>{}:{}", kind.as_str(), authority.as_str(), reason);
+        notes.entry(key).or_insert_with(|| {
+            (0, json!({ "from": kind.as_str(), "to": authority.as_str(), "reason": reason, "files": 0 }))
+        });
+    }
+    PlanSources {
+        authority,
+        endpoint: rep.endpoint.clone(),
+        explicit: explicit == Some(authority),
+        locked: address_named || explicit == Some(RepoSource::ModelScope),
+        origins: chosen.into_iter().map(|o| (o.path.clone(), o)).collect(),
+        notes: notes.into_values().map(|(_, v)| v).collect(),
+    }
 }
 
 pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Value, String> {
@@ -90,6 +190,26 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         None => app.library_root().await,
     };
     let facts = engine_facts(&hw);
+    // The address decides the registry before anything is probed: `modelscope:owner/name`, a
+    // modelscope.cn page or `modelrepo:` is ModelScope; a bare id is resolved by the settings, with
+    // Hugging Face as the identity authority. An invalid address is refused, never guessed at.
+    let mut address_named = false;
+    if !req.repo.starts_with("local/") {
+        let address = plinth_hub::parse_repo_address(&req.repo)
+            .map_err(|e| errors::coded_string(&Coded::new(Code::HubInput).with("detail", e)))?;
+        let asked = match req.source.as_deref().map(RepoSource::parse) {
+            Some(Some(s)) => Some(s),
+            Some(None) => return Err(errors::coded_string(&Coded::new(Code::HubInput).with("detail", format!("{:?} is not a model source (huggingface or modelscope)", req.source)))),
+            None => None,
+        };
+        let explicit = asked.or(address.source);
+        address_named = address.source.is_some() || asked.is_some_and(|s| s == RepoSource::ModelScope);
+        req.source = explicit.map(|s| s.as_str().to_string());
+        req.repo = address.repo;
+        if req.revision.is_none() && address.revision != "main" {
+            req.revision = Some(address.revision);
+        }
+    }
     // A downloaded Hub pack can be prepared offline; a pinned selection requires its own commit.
     if let Some(file) = req.file.as_deref() {
         if let Some(id) = native_hub::engine(file) {
@@ -103,21 +223,28 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             }
         }
     }
-    let (name, quant, files, verdict, revision, card) = if req.repo.starts_with("local/") {
+    let (name, quant, files, verdict, revision, card, source_info) = if req.repo.starts_with("local/") {
         let card = super::library::local_card(app, &req.repo).await?;
         let f = card["files"][0].clone();
         let size = (f["size_gb"].as_f64().unwrap_or(0.0) * 1e9) as u64;
-        (card["name"].as_str().unwrap_or("").to_string(), f["quant"].as_str().unwrap_or("").to_string(), vec![(f["name"].as_str().unwrap_or("").to_string(), size, None::<String>)], f["verdict"].clone(), "imported".to_string(), card)
+        (card["name"].as_str().unwrap_or("").to_string(), f["quant"].as_str().unwrap_or("").to_string(), vec![(f["name"].as_str().unwrap_or("").to_string(), size, None::<String>)], f["verdict"].clone(), "imported".to_string(), card, None)
     } else {
         // The plan preview is made from the quick read (the CLI's `--quick`): the file list, sizes and
         // LFS hashes come from the repository listing either way, so the plan is exact where it matters
         // and is not held up by full header reads of every shard (issue #76). A pinned selection keeps
         // the full read, whose requested variant is judged exactly.
+        let explicit_source = req.source.as_deref().and_then(RepoSource::parse);
         let (rep, _) = if req.revision.is_some() {
-            hubmap::probe_cached_revision(app, &req.repo, req.revision.as_deref().unwrap_or("main")).await?
+            hubmap::probe_cached_source(app, &req.repo, req.revision.as_deref().unwrap_or("main"), explicit_source).await?
         } else {
-            hubmap::probe_quick_revision(app, &req.repo, "main").await?
+            hubmap::probe_quick_source(app, &req.repo, "main", explicit_source).await?
         };
+        // A ModelScope report names the commit it listed; pinning to it is what keeps the plan and
+        // the download on the same revision even if the branch moves meanwhile.
+        if rep.source == RepoSource::ModelScope && req.revision.is_none() {
+            req.revision = Some(rep.revision.clone());
+        }
+        let source_info = plan_sources(app, &rep, explicit_source, address_named).await;
         let card = hubmap::card_from_probe(app, &root, &rep, &super::hw::hub_hardware(&hw), &facts)?;
         let file = req.file.as_deref().filter(|f| !f.is_empty()).unwrap_or_else(|| card["files"][card["recommended"].as_u64().unwrap_or(0) as usize]["name"].as_str().unwrap_or(""));
         if let Some(id) = native_hub::engine(file) {
@@ -128,12 +255,23 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             return plan_native_hub(app, &root, &hw, &facts, &rep, file, pack).await;
         }
         let pinned = req.revision.is_some();
-        let (v, revision) = gguf_selection(&rep, file, pinned)?;
+        let (v, revision) = if rep.source == RepoSource::ModelScope {
+            if plinth_hub::probe::is_commit(&rep.revision) {
+                gguf_selection(&rep, file, true)?
+            } else {
+                // A ModelScope deployment that named no commit (an old base): the files are still
+                // identified by their published SHA-256, and the revision is the one that was listed.
+                let v = pick_variant(&rep.variants, file, rep.recommended_variant.as_deref()).ok_or_else(|| err(Code::PlanNoComplete, &[]))?;
+                (v, rep.revision.clone())
+            }
+        } else {
+            gguf_selection(&rep, file, pinned)?
+        };
         let verdict = card["files"].as_array().and_then(|a| a.iter().find(|f| f["variant_id"] == v.id.as_str())).map(|f| f["verdict"].clone()).unwrap_or(Value::Null);
         let files = v.files.iter().map(|f| (f.path.clone(), f.size, f.sha256.clone())).collect::<Vec<_>>();
         // Keep local reuse for ordinary selections. A pinned download uses the content store instead.
         if let Some(local) = (!pinned).then(|| super::library::matching_import(&root, &files)).flatten() {
-            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None })).await?;
+            let mut j = Box::pin(plan(app, h, PlanReq { repo: local.clone(), file: None, engine: req.engine.clone(), library_root: req.library_root.clone(), revision: None, source: None })).await?;
             j["preferred_local"] = json!(local);
             j["hub_repo"] = json!(req.repo);
             return Ok(j);
@@ -142,7 +280,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             req.revision = Some(revision.clone());
             req.file = Some(v.files[0].path.clone());
         }
-        (card["name"].as_str().unwrap_or("").to_string(), v.quant.clone().unwrap_or_else(|| v.id.clone()), files, verdict, revision, card)
+        (card["name"].as_str().unwrap_or("").to_string(), v.quant.clone().unwrap_or_else(|| v.id.clone()), files, verdict, revision, card, Some(source_info))
     };
     // A vision model's projector, when this repository ships one and the chosen files do not already carry
     // it, joins the plan's downloads (issue #73): the prepare page offers the fetch, and accepting goes
@@ -189,7 +327,17 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         } else {
             dl_bytes += size;
         }
-        downloads.push(json!({ "name": path, "size_gb": gb(*size), "reuse": reuse }));
+        let origin = source_info.as_ref().and_then(|s| s.origins.get(path));
+        let fallback = origin.and_then(|o| o.fallbacks.first()).map(|f| json!({
+            "from": f.from.as_str(), "to": f.to.as_str(), "reason": f.reason
+        }));
+        downloads.push(json!({
+            "name": path, "size_gb": gb(*size), "reuse": reuse,
+            "source": origin.map(|o| o.source.as_str()).unwrap_or(RepoSource::HuggingFace.as_str()),
+            "source_endpoint": origin.map(|o| o.endpoint.clone()).unwrap_or_default(),
+            "identity": origin.map(|o| o.identity.as_str()).unwrap_or(RepoSource::HuggingFace.as_str()),
+            "fallback": fallback,
+        }));
     }
     let engine_dl: u64 = if bi.installed || bi.found_existing.is_some() { 0 } else { bi.size_mb * 1_000_000 };
     let needed = dl_bytes + engine_dl;
@@ -214,6 +362,16 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
         // one as the current source and offers copy-links for the chosen source.
         "source_order": source_fields(app, false)["source_order"].clone(),
         "source_plan": source_fields(app, false)["source_plan"].clone(),
+        // The identity authority of this plan and, per file, the registry that will supply it. A
+        // fallback is never silent: `source_notes` groups the reasons and `downloads[i].fallback`
+        // names the file's own.
+        "source_authority": source_info.as_ref().map(|s| s.authority.as_str()).unwrap_or("huggingface"),
+        "source_authority_endpoint": source_info.as_ref().map(|s| s.endpoint.clone()).unwrap_or_default(),
+        "source_explicit": source_info.as_ref().map(|s| s.explicit).unwrap_or(false),
+        // An explicit address is honoured exactly: the download may not wander to the other
+        // registry, whichever one the person named.
+        "source_locked": source_info.as_ref().is_some_and(|s| s.locked),
+        "source_notes": source_info.as_ref().map(|s| s.notes.clone()).unwrap_or_default(),
         "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(dl_bytes), "reuse_gb": gb(reuse_bytes),
         "disk_needed_gb": gb(needed), "free_gb": free.map(gb).unwrap_or(0.0), "ok": problems.is_empty(), "problems": problems,
         "needs_convert": false, "verdict": verdict, "confirm": big.json(),
@@ -303,6 +461,14 @@ fn check_pack_engine(req: &PlanReq, id: plinth_engines::EngineId, file: &str) ->
 }
 
 async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::HardwareProfile, facts: &plinth_engines::HardwareFacts, rep: &plinth_hub::ProbeReport, file: &str, pack: native_hub::Pack<'_>) -> Result<Value, String> {
+    // Native packs and engine builds stay Hugging Face/GitHub downloads: ModelScope is a model-file
+    // source only. Refusing here beats downloading a pack whose companion set is not on ModelScope.
+    if rep.source == RepoSource::ModelScope {
+        return Err(errors::coded_string(&Coded::new(Code::HubInput).with(
+            "detail",
+            "native packs (.strata/.basalt) are downloaded from Hugging Face only; choose the same model on Hugging Face for its pack",
+        )));
+    }
     let id = pack.engine;
     if id == plinth_engines::EngineId::Strata {
         native_hub::inspect_strata(app, &rep.repo, &rep.revision, file).await?;
@@ -337,6 +503,7 @@ async fn plan_native_hub(app: &Arc<App>, root: &Path, hw: &plinth_runtime::Hardw
         "revision": rep.revision, "name": rep.repo.rsplit('/').next().unwrap_or(&rep.repo),
         // Native packs stay Hugging Face downloads (issue #80): no ModelScope source is offered.
         "source_order": "huggingface_only", "source_plan": [],
+        "source_authority": "huggingface", "source_authority_endpoint": rep.endpoint.clone(), "source_explicit": false, "source_locked": false, "source_notes": [],
         "library_root": root.to_string_lossy(), "downloads": downloads, "download_gb": gb(fetch), "reuse_gb": gb(reuse),
         "disk_needed_gb": gb(fetch + engine_bytes + write), "free_gb": free.map(gb).unwrap_or(0.0),
         "native_download": { "engine_bytes": engine_bytes, "start_confirm": start_big.json(), "start_problems": start_problems },
@@ -508,7 +675,19 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     } else { None };
     let mut outcomes = Vec::new();
     if !local && !to_fetch.is_empty() {
-        let settings = app.settings();
+        let mut settings = app.settings();
+        // A plan made from an explicit ModelScope address must never fall back to a Hugging Face
+        // repository of the same name, even when the settings' ordinary order starts there.
+        if plan.json["source_locked"] == json!(true) {
+            if plan.json["source_authority"].as_str() == Some("modelscope") {
+                settings.source_order = plinth_runtime::download::SourceOrder::ModelScopeOnly;
+                if let Some(ep) = plan.json["source_authority_endpoint"].as_str().filter(|e| !e.is_empty()) {
+                    settings.modelscope_endpoints = vec![ep.to_string()];
+                }
+            } else {
+                settings.source_order = plinth_runtime::download::SourceOrder::HuggingFaceOnly;
+            }
+        }
         let agg = Arc::new(Mutex::new(Agg { per: HashMap::new() }));
         let first_endpoint = Arc::new(Mutex::new(None::<String>));
         let sink = {
@@ -559,8 +738,13 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
             }
         };
         let mut handles: Vec<(String, DownloadHandle)> = vec![];
-        for (_, (path, size, sha)) in &to_fetch {
-            let req = download_request(&plan.repo, &plan.revision, path, *size, sha.clone());
+        for (idx, (path, size, sha)) in &to_fetch {
+            let preferred = match plan.json["downloads"][*idx]["source"].as_str() {
+                Some("modelscope") => Some(plinth_runtime::download::DownloadSourceKind::ModelScope),
+                Some("huggingface") => Some(plinth_runtime::download::DownloadSourceKind::HuggingFace),
+                _ => None,
+            };
+            let req = download_request(&plan.repo, &plan.revision, path, *size, sha.clone(), preferred);
             let started = match &stage { Some(dir) => dl.start_staged(req, dir), None => dl.start(req) };
             match started {
                 Ok(hd) => handles.push((path.clone(), hd)),
@@ -690,8 +874,15 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
     }
 }
 
-pub(super) fn download_request(repo: &str, revision: &str, file: &str, size: u64, sha256: Option<String>) -> DownloadRequest {
-    DownloadRequest { repo: repo.into(), revision: revision.into(), file: file.into(), expected_sha256: sha256, expected_size: Some(size) }
+pub(super) fn download_request(
+    repo: &str,
+    revision: &str,
+    file: &str,
+    size: u64,
+    sha256: Option<String>,
+    preferred_source: Option<plinth_runtime::download::DownloadSourceKind>,
+) -> DownloadRequest {
+    DownloadRequest { repo: repo.into(), revision: revision.into(), file: file.into(), expected_sha256: sha256, expected_size: Some(size), preferred_source }
 }
 
 fn key_of(plan: &PlanRec, file: &str) -> String {
