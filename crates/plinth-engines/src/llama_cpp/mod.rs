@@ -4,6 +4,7 @@
 //! machine with build b12971 (see `README.md`): `-np 1`, `-ot per_layer_token_embd=CPU`, small
 //! batches, explicit context, partial GPU offload, MoE experts kept on the CPU.
 
+pub mod bridge;
 pub mod builds;
 pub mod catalog;
 

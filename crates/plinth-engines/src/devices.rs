@@ -238,14 +238,26 @@ pub(crate) fn remember_devices(server_exe: &Path, devices: Vec<BackendDevice>) {
     }
 }
 
+/// Records a `--list-devices` answer read through a [`crate::contract::ProbeRunner`], so that the
+/// preview path (which runs nothing) can name the same devices. The answer is also written into the
+/// build folder; a read-only build folder only means the next process asks again.
+pub(crate) fn remember_devices_answer(build_dir: &Path, server_exe: &Path, devices: Vec<BackendDevice>) {
+    if let Ok(meta) = std::fs::metadata(server_exe) {
+        cache().lock().unwrap().insert((server_exe.to_path_buf(), meta.len(), meta.modified().ok()), devices.clone());
+        let answer = DevicesAnswer { exe: server_exe.to_path_buf(), bytes: meta.len(), modified_ns: modified_ns(&meta), devices };
+        if let Ok(text) = serde_json::to_string(&answer) {
+            let _ = std::fs::write(answer_path(build_dir, server_exe), text);
+        }
+    }
+}
+
 /// Runs `<server> --list-devices` (a few seconds at most, no model is loaded) and writes the answer into the build's folder for a
 /// later preview. A good answer is remembered per file.
 pub fn list_devices_in(build_dir: &Path, server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
-    let meta = std::fs::metadata(server_exe).map_err(|e| format!("{}: {e}", server_exe.display()))?;
+    std::fs::metadata(server_exe).map_err(|e| format!("{}: {e}", server_exe.display()))?;
     if let Some(v) = known_devices_in(build_dir, server_exe) {
         return Ok(v);
     }
-    let key: Key = (server_exe.to_path_buf(), meta.len(), meta.modified().ok());
     plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = std::process::Command::new(server_exe);
     cmd.arg("--list-devices").env(CUDA_ORDER.0, CUDA_ORDER.1).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -300,12 +312,7 @@ pub fn list_devices_in(build_dir: &Path, server_exe: &Path) -> Result<Vec<Backen
         return Err(format!("it exited with {status}"));
     }
     let devices = parse_list_devices(&text);
-    cache().lock().unwrap().insert(key, devices.clone());
-    let answer = DevicesAnswer { exe: server_exe.to_path_buf(), bytes: meta.len(), modified_ns: modified_ns(&meta), devices: devices.clone() };
-    if let Ok(text) = serde_json::to_string(&answer) {
-        // best effort: a build folder that cannot be written (a read-only external install) only means the next preview asks again
-        let _ = std::fs::write(answer_path(build_dir, server_exe), text);
-    }
+    remember_devices_answer(build_dir, server_exe, devices.clone());
     Ok(devices)
 }
 
