@@ -4,7 +4,15 @@ import { test } from 'node:test';
 test('a saved native variant uses its own revision and engine even with a different live card', async () => {
   const calls = [];
   globalThis.document = { addEventListener() {} };
-  globalThis.window = { addEventListener() {}, __TAURI__: { core: { invoke: async (cmd, args) => { calls.push([cmd, args.req]); } } } };
+  // The real bridge has both directions: screens/settings.js registers `listen('library://move')` at import time
+  // (Settings > Storage, #129), so the stub needs the event bridge beside `invoke` or importing the UI throws.
+  globalThis.window = {
+    addEventListener() {},
+    __TAURI__: {
+      core: { invoke: async (cmd, args) => { calls.push([cmd, args.req]); } },
+      event: { listen: async () => () => {} },
+    },
+  };
   const { S, selectedCard, librarySelection, setCurrent } = await import('../ui/js/store.js');
   const { api } = await import('../ui/js/api.js');
   const repo = 'test/mixed';

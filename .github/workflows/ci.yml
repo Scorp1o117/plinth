@@ -1,8 +1,12 @@
-# Plinth CI: one Windows job, one cargo command.
+# Plinth CI: two Windows jobs — the cargo one, and the desktop UI's node tests.
 #
 # Why it is this small:
 #   - A pull request should not be able to break the library build or its unit tests on the
-#     platform the product ships for. That is all this file checks.
+#     platform the product ships for. That is what the first job checks.
+#   - The second job (`UI tests (node)`) runs the desktop UI's own node tests. Nothing ran them but
+#     a developer's machine, so three of them had rotted on `main` unnoticed: two on changes to the
+#     UI code, one on a stylesheet that only exists after a build. They need no cargo, no Tauri build
+#     and no webview: plain ES modules under `node --test`, about 10 s.
 #   - No `cargo fmt --check`. The tree is not rustfmt-clean today, so the gate would fail every
 #     pull request for reasons unrelated to the change. A formatting pass belongs in its own
 #     pull request, not in a CI file.
@@ -75,3 +79,26 @@ jobs:
       # the full check against the rendered setup runs with the build (see the pull request).
       - name: Check the installer's language strings
         run: node crates/plinth-desktop/tools/check-installer-strings.mjs
+
+  ui-tests:
+    name: UI tests (node)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # The desktop UI is plain ES modules with no build step and no npm dependency: the suite runs against the
+      # real `ui/js` modules (each test copies them to a temp dir and stubs `window.__TAURI__`), reads the real
+      # catalogs and CSS, and needs no cargo, no Tauri build, no webview and no network. It takes about 10 s.
+      #
+      # No setup-node: the runner already ships the Node the suite needs — it uses only `node --test` and ES
+      # modules (it was checked on Node 20, older than what the runner has).
+      #
+      # `shell: bash`: on Windows the default pwsh does not expand `test-*.mjs`, and a `node` that does not glob
+      # its own arguments would then look for a file literally named `test-*.mjs`. bash expands it into the file
+      # list, which is the same list the suite is run with by hand (see CONTRIBUTING.md).
+      - name: UI node tests
+        shell: bash
+        working-directory: crates/plinth-desktop
+        run: node --test tools/test-*.mjs

@@ -61,6 +61,16 @@ build — so it can be green even when your change needs more than it covers. In
 that start an engine, download a model, bind a port or need a GPU are not in CI: run the ones
 that cover your change by hand and say so in the pull request.
 
+CI also runs the desktop UI's node tests, which need no cargo and no build (about 10 seconds). From
+`crates/plinth-desktop`, the same command it runs:
+
+```powershell
+node --test tools/test-*.mjs
+```
+
+One file of that suite, `tools/test-release-build-e2e.mjs`, builds a throwaway release fixture and
+needs `pwsh`; it is a Windows test, and the Linux job in `ci-linux.yml` runs the rest.
+
 ## The interface speaks two languages
 
 Every user-facing string lives in `crates/plinth-desktop/ui/i18n/en.json` and `zh-CN.json`; the
