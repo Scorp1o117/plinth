@@ -1205,6 +1205,17 @@ pub mod extra_args {
     /// The flags the PolyStrata engine program itself takes (`polystrata::engine_args`).
     const POLYSTRATA_OWNED: &[&str] = &["--model", "--max-context", "--max-ctx", "--device", "--gpu"];
 
+    /// Whether the person's own extra arguments name the thinking level the engine takes at start: `--reasoning-effort
+    /// <level>`, or the `--reasoning-effort=<level>` spelling.
+    ///
+    /// Plinth never passes this flag itself (issue #194). For the Strata family the flag is not an engine option at all: the
+    /// control server takes it out of the engine's arguments and uses it as its run config's `reasoning_effort` key
+    /// (`serve/server_parts/http_api.py`, `lift_reasoning_effort_arg`, control 0.1.77). So a start that finds it here has
+    /// already been told the level by the person, and writes none of its own — one answer, and never a second flag.
+    pub fn names_reasoning_effort(args: &[String]) -> bool {
+        args.iter().any(|a| a == "--reasoning-effort" || a.starts_with("--reasoning-effort="))
+    }
+
     /// `flag` in `owned`'s sense: an `--flag=value` element counts as the flag.
     fn owns(owned: &[&str], flag: &str) -> bool {
         owned.iter().any(|o| flag == *o || flag.strip_prefix(o).is_some_and(|rest| rest.starts_with('=')))
@@ -1293,6 +1304,17 @@ mod tests {
         }
         // an ordinary flag and value, and a path, pass
         assert!(validate_extra_args(&["--temp".into(), "0.7".into(), "-n".into(), "512".into(), r"D:\logs\a.log".into()]).is_ok());
+    }
+
+    #[test]
+    fn the_persons_own_thinking_level_is_recognized_in_both_spellings() {
+        // issue #194: a start that sees one of these writes no level of its own
+        for args in [&["--reasoning-effort", "none"][..], &["--reasoning-effort=high"][..], &["--seed", "7", "--reasoning-effort", "low"][..]] {
+            assert!(extra_args::names_reasoning_effort(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()), "{args:?}");
+        }
+        for args in [&[][..], &["--reasoning-budget", "512"][..], &["--reasoning-efforts", "none"][..], &["--temperature", "0.7"][..]] {
+            assert!(!extra_args::names_reasoning_effort(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()), "{args:?}");
+        }
     }
 
     #[test]

@@ -18,7 +18,8 @@
 //! The most specific field wins, in that order: a client that spells out `chat_template_kwargs` is never second-guessed
 //! by a `reasoning_effort` next to it. Nothing in the request means the engine's own default stands, unless the person
 //! set the API default in Settings ("API requests: no thinking unless asked", off by default), which [`apply`]'s
-//! `default_off` carries.
+//! `default_off` carries for one request and which a start also carries into the engines that fix it at launch
+//! (issue #194, see below).
 //!
 //! # What each engine reads
 //!
@@ -28,14 +29,23 @@
 //!   this field (`crates/plinth-desktop/src/real/chat.rs`).
 //! * **The Strata family** (Strata, PolyStrata): the control server reads both API fields per request —
 //!   `chat_template_kwargs.enable_thinking` and `reasoning_effort` in `terminal/serve/frontend.py` (OpenAI chat
-//!   completions; the `effort_kwargs`/`_answers_in_call_order` path), and its run config's level (Plinth writes
-//!   `"thinking": "off"`) is only applied to a request that names neither field (`Service.with_shared` in
-//!   `serve/server.py`). So a request can turn reasoning off *and* on. Plinth writes both fields, consistently: the
-//!   template switch, and `reasoning_effort: "none"` beside it when reasoning is off (an engine's own reading of
-//!   `"off"`/`"minimal"`/`"disabled"`). When reasoning is on, a loose effort that the engine maps to "off" is removed
-//!   rather than left contradicting the template switch.
-//! * **Basalt**: this engine decides reasoning when it starts (from its pack), not per request, so the gateway writes
-//!   nothing into its bodies and [`Applied::LaunchOnly`] says so.
+//!   completions; the `effort_kwargs`/`_answers_in_call_order` path), and its run config's level is only applied to a request
+//!   that names neither field (`Service.with_shared` in `serve/server.py`). So a request can turn reasoning off *and* on.
+//!   Plinth writes both fields, consistently: the template switch, and `reasoning_effort: "none"` beside it when reasoning is
+//!   off (an engine's own reading of `"off"`/`"minimal"`/`"disabled"`). When reasoning is on, a loose effort that the engine
+//!   maps to "off" is removed rather than left contradicting the template switch.
+//!
+//!   The run config's level is a **start's** answer, and it follows the same Settings switch (issue #194): while "API
+//!   requests: no thinking unless asked" is on, the run config carries `reasoning_effort: "none"` (beside the plain
+//!   `thinking: "off"` older controls read), so a client that names nothing gets no thinking even when it reaches the engine
+//!   without a gateway; with the switch off the key is not written and the engine's own default stands. It used to be a
+//!   hard-coded `"off"` no switch could change, dead on the PolyStrata control, which reads only `reasoning_effort`
+//!   ([`crate::control::run_config_json`]).
+//! * **Basalt**: this engine's server reads the same API fields per request as the Strata family, but Plinth's gateway still writes
+//!   nothing into a Basalt body ([`ThinkingRoute::LaunchOnly`]): what a request that names no level gets is the start's model entry
+//!   `reasoning-effort` (`serve/config.py`, `serve/service.py`; [`crate::basalt`]), written while the Settings switch is on. So the
+//!   switch works for Basalt without a field any pack's dialect might read differently, and a request that names its own effort or
+//!   thinking switch still wins (`Service.thinking_kwargs` applies the entry's level only when the request named none).
 
 use serde_json::{Map, Value};
 
@@ -56,7 +66,9 @@ pub enum ThinkingRoute {
     /// The server reads the switch per request: it hands `chat_template_kwargs` to the model's own chat template
     /// (llama.cpp) or maps it itself (the Strata family's control server).
     ChatTemplate,
-    /// The engine's server has no per-request switch: the launch decides (a Basalt pack).
+    /// The engine's server has no per-request switch Plinth's gateway writes to: the launch decides. Basalt reads the API fields per
+    /// request, but Plinth sets the level a request that names none gets at launch (the model entry's `reasoning-effort`, from the
+    /// same Settings switch, issue #194), and writes nothing into a body.
     LaunchOnly,
 }
 

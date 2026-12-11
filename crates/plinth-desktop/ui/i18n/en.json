@@ -1585,7 +1585,7 @@
   "settings.api_address": "API address",
   "settings.api_address_api_key_model": "API address: {url}\nAPI key: {KEY_}\nModel: ",
   "settings.api_no_thinking": "API requests ask for no thinking",
-  "settings.api_no_thinking_hint": "a request that says nothing about reasoning gets no thinking; one that asks for thinking still gets it",
+  "settings.api_no_thinking_hint": "a request that says nothing about reasoning gets no thinking; one that asks for thinking still gets it. llama.cpp reads it on every request; Strata, PolyStrata and Basalt read it when the engine starts, so restart the engine after changing it",
   "settings.appearance": "Appearance",
   "settings.asked_only_this_once": "Asked only this once",
   "settings.auto_load_settings_saved": "Auto-load settings saved",

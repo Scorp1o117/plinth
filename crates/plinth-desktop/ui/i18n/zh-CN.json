@@ -1585,7 +1585,7 @@
   "settings.api_address": "API 地址",
   "settings.api_address_api_key_model": "API 地址：{url}\nAPI 密钥：{KEY_}\n模型：",
   "settings.api_no_thinking": "API 请求默认不思考",
-  "settings.api_no_thinking_hint": "没提思考的请求直接回答；明确要求思考的请求仍然思考",
+  "settings.api_no_thinking_hint": "没提思考的请求直接回答；明确要求思考的请求仍然思考。llama.cpp 按每个请求生效；Strata / PolyStrata / Basalt 在启动时定，改完要重新启动引擎",
   "settings.appearance": "外观",
   "settings.asked_only_this_once": "只问这一次",
   "settings.auto_load_settings_saved": "自动加载设置已保存",

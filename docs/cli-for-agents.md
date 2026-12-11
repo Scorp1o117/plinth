@@ -267,9 +267,14 @@ What each engine can honour:
 - **llama.cpp** — yes, per request: the gateway writes `"chat_template_kwargs": {"enable_thinking": false}` (merged with
   any the client sent), which llama.cpp hands to the model's Jinja chat template; the same field Plinth's own chat sends.
   A template without such a switch ignores the key, so the answer simply still has reasoning.
-- **Strata, PolyStrata, Basalt** — not per request: these engines decide reasoning when they start (the Strata control
-  server reads `thinking` from its run config, which Plinth writes as `off`), so the gateway writes nothing into their
-  bodies and the request is forwarded as written.
+- **Strata, PolyStrata** — yes, per request: their control server reads `chat_template_kwargs.enable_thinking` and
+  `reasoning_effort` itself, and the gateway writes both, saying the same thing (an engine's own reading of `none` beside the
+  template switch); a request that asks for thinking gets `enable_thinking: true`, and a loose `reasoning_effort` the server
+  maps to "off" is removed rather than left contradicting it. The level in the start's run config (`reasoning_effort: "none"`,
+  below) only applies to a request that names neither field.
+- **Basalt** — at start, not per request: the gateway writes nothing into a Basalt body. What a request that names no level gets
+  is the model entry's `reasoning-effort` in the config `plinth run` writes for the start (`none` while the switch below is on,
+  absent while it is off, so the pack's own template decides); a request that names its own effort or thinking switch keeps it.
 
 `GET /health` says what the gateway in front of the running engine does: `{"thinking": {"per_request": true|false,
 "off_by_default": true|false}}`.
@@ -277,8 +282,12 @@ What each engine can honour:
 **Settings, `api`.** The desktop app's Settings page has one switch for outside clients, off by default: *API requests ask
 for no thinking*. Off (the default), only a request that asks gets no reasoning. On, every request that says nothing gets
 no thinking too; a request that asks for thinking still gets it. It is the `api` object of `settings.json`
-(`{"api": {"thinking_off_by_default": true}}`), it needs no restart (a running gateway reads it on the next request), and
-`plinth run`, `plinth serve` and `plinth gateway` read it from the same file.
+(`{"api": {"thinking_off_by_default": true}}`), it needs no gateway restart (a running gateway reads it on the next request),
+and `plinth run`, `plinth serve` and `plinth gateway` read it from the same file. A **start** reads it too: with the switch on,
+the Strata family's run config carries `reasoning_effort: "none"` (beside `thinking: "off"`, which older controls read) and
+Basalt's model entry carries `reasoning-effort: "none"`; with it off neither key is written and the engine's own default
+stands. So for Strata, PolyStrata and Basalt the switch also takes effect at the next **start**, and a level the person typed
+in the extra arguments (`--reasoning-effort <level>`) is never overruled or duplicated: Plinth then writes no level of its own.
 
 `plinth run MODEL --dry-run --json` prints the engine command line and the plan and starts nothing, and writes nothing: no build is imported, no engine program is run, no hardware probe is started (`nvidia-smi` is never started: the memory comes from the operating system and the graphics card from NVIDIA's driver library inside the same process), no model file is read to hash it, no digest is recorded and nothing is converted. It always carries `"dry_run": true`, `"writes_nothing": true`, `ready`, `steps`, `derived` (what would be converted: `state`, `needs_bytes`, `needs_exact`, `already_written_bytes`), `inputs` (`hashed`: whether the model files were read before), `estimate` (`bytes`, `exact`), `import` (the build a start would import, when the library has none) and `not_ready` (why there is no command). `hardware` says what the preview read without a program (`preview`, `started_a_program`, `gpu_read`, `gpus`, `ram_total_bytes`, `ram_free_bytes`), which library the card came from (`nvml_path`: the full path the driver's own NVML library was loaded from — `nvml.dll` on Windows, `libnvidia-ml.so` on Linux — `null` when none answered; it is never loaded by its bare name, so a file with that name next to the program or in the working directory is not used), which facts it left out (`unknown`, in words) and which probe a real start runs for them (`probed_by_a_real_start`); a fact that was not read is absent rather than guessed, so on a PC whose NVIDIA driver library does not answer the shown command line is the one for a start that finds no card, and the text says so on a `! not read here:` line. `command_line`, `bat` and `files` are filled only when `ready` is true, that is when the converted files are all there and the model files are known; otherwise they are `null` and the way to make them is `plinth engine prepare` (which asks for a write cap). `plinth serve --json`
 starts the gateway with no model; a request that names a model with auto-load `allow` starts it, and a request that names another
