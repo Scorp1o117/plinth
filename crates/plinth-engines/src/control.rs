@@ -71,7 +71,9 @@ pub fn discover_python(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> 
 ///
 /// The folder is one of: the `terminal` tree of a source checkout (`serve/server.py` + `tools/`); the Terminal bundle the
 /// official installer unpacks into `<data>/terminal/<release>/` and links as `<data>/terminal/current/` (the bundle itself is
-/// the control tree: `bin\`, `serve\`, `tools\`, `python\`); or the control folder a scan root names directly.
+/// the control tree: `bin\`, `serve\`, `tools\`, `python\`); the control folder a scan root names directly; or the `control\`
+/// folder of the Strata desktop app's own install (the 0.2.29 setup installs `strata-desktop.exe` beside `control\`, `harness\`,
+/// `host\` and `node\`, and that `control\` is the same bundle, issue #124).
 pub fn discover_strata_control(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
     let ok = |p: &Path| p.join("serve").join("server.py").is_file() && p.join("tools").join("strata_tokenizer.py").is_file();
     if let Some(p) = explicit {
@@ -85,6 +87,9 @@ pub fn discover_strata_control(root: &Path, explicit: Option<&Path>) -> Option<P
         cands.push(base.join("current"));
         cands.extend(newest_bundle(&base));
     }
+    // the desktop app's own install folder keeps its control bundle at `control\`, not under `terminal\`
+    cands.push(root.join("control"));
+    cands.push(d.join("control"));
     cands.into_iter().find(|p| ok(p))
 }
 
