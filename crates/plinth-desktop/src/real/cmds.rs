@@ -2,7 +2,7 @@
 //! (see ADR 0002 and the README). Errors are plain Chinese sentences; structured errors travel in task events.
 
 use super::{
-    appdata, cache, chat, diag, engine, feedback, hfupd, hubmap, hw, linuxupd, updater,
+    appdata, cache, chat, diag, engine, feedback, hfupd, hubmap, hw, instances, linuxupd, updater,
     library::{self, local_card, local_probe},
     prepare::{self, PlanReq},
     remote,
@@ -437,6 +437,110 @@ pub fn instance_stop(handle: AppHandle, app: A<'_>) {
 #[tauri::command]
 pub fn instance_status(app: A<'_>) -> Value {
     json!({ "instance": app.instance.lock().unwrap().clone(), "launch_spec": app.launch_spec.lock().unwrap().clone() })
+}
+
+// ---------------------------------------------------------------------------------------------
+// the 0.1.9 instance definitions (docs/instances-v1.md sections 2.3, 4.6 and 6.3)
+//
+// These answer with the same codes the `/plinth/v1/instances` routes answer, so one refusal is one message in the
+// screen: `instance_alias_conflict`, `instance_running`, `instance_unknown`, `instance_unreadable`,
+// `instance_invalid` (which is also what a record with no build selected gets), `instance_model_mismatch`. The
+// lifecycle commands carry the plural prefix because the 0.1.7 workspace above already owns `instance_start` and
+// `instance_stop`, and a command name is one global string.
+//
+// `routing: false` in `instances_list` (the host's switch, `instances::host_instance_routing`) means `/v1` still
+// serves the single-model flow: the screen shows the definitions and their state, and says the unified API does not
+// route them yet.
+
+/// Every instance definition of the library with its live state, the last exit, its run folder and the store's notes.
+#[tauri::command]
+pub async fn instances_list(handle: AppHandle, app: A<'_>) -> R<Value> {
+    let app = app.inner().clone();
+    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    instances::list(&layer).await.map_err(|u| u.plain())
+}
+
+#[derive(Deserialize)]
+pub struct InstanceCreateReq {
+    /// The instance record (§1.2), as the screen's form builds it or as `instances_list` reported it.
+    instance: Value,
+}
+
+/// Create a definition. It is never started here: starting is a separate command, exactly as `/models/load` and
+/// `/models/fit` are separate.
+#[tauri::command]
+pub async fn instance_create(handle: AppHandle, app: A<'_>, req: InstanceCreateReq) -> R<Value> {
+    let app = app.inner().clone();
+    // A definition is a file under `instances/`: it is refused while the library itself is being moved, and a move
+    // waits for it to be written (the same writer gate every import and removal takes).
+    let _write = app.begin_write()?;
+    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let out = instances::create(&layer, req.instance).await.map_err(|u| u.plain())?;
+    app.log(&handle, "info", "instances", format!("Instance {} created; the library holds {} definition(s)", out["instance"]["alias"].as_str().unwrap_or("?"), layer.store.aliases().len()));
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct AliasReq {
+    alias: String,
+}
+
+/// Remove a stopped definition. Refused with `instance_running` while it runs: Plinth never stops an instance in
+/// order to delete it.
+#[tauri::command]
+pub async fn instance_remove(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
+    let app = app.inner().clone();
+    let _write = app.begin_write()?;
+    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let out = instances::remove(&layer, &req.alias).await.map_err(|u| u.plain())?;
+    app.log(&handle, "info", "instances", format!("Instance {} removed", req.alias));
+    Ok(out)
+}
+
+/// Start one instance. Idempotent: one that already runs answers with its state and nothing is started twice.
+#[tauri::command]
+pub async fn instances_start(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
+    let app = app.inner().clone();
+    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let out = instances::start(&layer, &req.alias).await.map_err(|u| u.plain())?;
+    app.log(&handle, "info", "instances", format!("Instance {} is {}", req.alias, out["state"].as_str().unwrap_or("?")));
+    Ok(out)
+}
+
+/// Stop one instance and wait for its processes to empty (the port and the model's files are free afterwards).
+#[tauri::command]
+pub async fn instances_stop(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
+    let app = app.inner().clone();
+    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let out = instances::stop(&layer, &req.alias).await.map_err(|u| u.plain())?;
+    app.log(&handle, "info", "instances", format!("Instance {} is {}", req.alias, out["state"].as_str().unwrap_or("?")));
+    Ok(out)
+}
+
+/// Stop then start, reported as two operations (§2.2: there is no `restarting` state).
+#[tauri::command]
+pub async fn instances_restart(handle: AppHandle, app: A<'_>, req: AliasReq) -> R<Value> {
+    let app = app.inner().clone();
+    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let out = instances::restart(&layer, &req.alias).await.map_err(|u| u.plain())?;
+    app.log(&handle, "info", "instances", format!("Instance {} restarted; it is {}", req.alias, out["state"].as_str().unwrap_or("?")));
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct InstanceLogsReq {
+    alias: String,
+    /// How many lines of the run folder's own log; 0 means the default of 80 (§2.5).
+    #[serde(default)]
+    lines: usize,
+}
+
+/// The tail of an instance's last run plus the folder itself, so the screen can offer the whole file.
+#[tauri::command]
+pub async fn instance_logs(handle: AppHandle, app: A<'_>, req: InstanceLogsReq) -> R<Value> {
+    let app = app.inner().clone();
+    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    instances::logs(&layer, &req.alias, req.lines).await.map_err(|u| u.plain())
 }
 
 #[tauri::command]

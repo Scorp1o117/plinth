@@ -168,6 +168,12 @@ pub async fn ensure_host(app: &Arc<App>, handle: &AppHandle, root: &Path) -> Res
                 *g = Slot::Host(h);
                 return Err(UiErr::new(Coded::new(Code::LibMoveBlockedRunning), &[GO_WORKSPACE]));
             }
+            // The 0.1.9 instances own child processes and ports too (docs/instances-v1.md section 2.3): a library change
+            // waits for every one of them to be stopped, so a running instance is never taken away from its model files.
+            if super::instances::busy(app).await {
+                *g = Slot::Host(h);
+                return Err(UiErr::new(Coded::new(Code::LibMoveBlockedRunning), &[GO_WORKSPACE]));
+            }
             match Arc::try_unwrap(h) {
                 Ok(old) => {
                     old.metrics.shutdown();
@@ -197,7 +203,28 @@ fn on_new_host(app: &Arc<App>, handle: &AppHandle, h: &Arc<EngineHost>) {
     spawn_event_pump(app.clone(), handle.clone(), h.events());
     super::monitor::spawn_pump(app.clone(), handle.clone(), h.metrics.subscribe(), h.running_watch());
     let factory = management_factory(app.clone(), h.library.root().to_path_buf());
-    plinth_engines::manage::HostManager::attach(h, factory);
+    let manager = plinth_engines::manage::HostManager::attach(h, factory);
+    // The 0.1.9 instance host (docs/instances-v1.md sections 2.3, 4.6 and 6.3) comes with the engine host of this
+    // library: the definitions under `<library>/instances`, the eager 0.1.x migration (once, idempotently, `default`
+    // only when no instance exists) and the registry the instances screen drives. The `HostManager` above is the
+    // launcher a start goes through. The gateway routes `/v1` by instance only when this host's switch says so
+    // (`instances::host_instance_routing`, off in this release), so the 0.1.7 workspace flow is untouched.
+    let inst = super::instances::bind(app, h, manager, &super::settings::data_dir());
+    let (level, text) = inst.migration.log_line();
+    app.log(handle, level, "instances", text);
+    if let Some(refused) = &inst.refused {
+        app.log(handle, "warn", "instances", format!("Instances: the library is another Plinth process's gateway ({}); this app keeps the single-model flow and lists the definitions only", refused.english()));
+    }
+    app.log(
+        handle,
+        "info",
+        "instances",
+        if inst.routing {
+            format!("Instances: {} definition(s) in {}; the unified API routes /v1 by instance", inst.store.aliases().len(), inst.store.dir().display())
+        } else {
+            format!("Instances: {} definition(s) in {}; the unified API keeps the single-model flow (the instances screen comes next)", inst.store.aliases().len(), inst.store.dir().display())
+        },
+    );
 }
 
 /// The factory the management API and auto-load build adapters through: every engine, built the way a person's own
@@ -724,6 +751,16 @@ pub async fn switch_instance(
 
 /// Quit: stop the engine and close the gateway before the process goes.
 pub async fn shutdown(app: &Arc<App>, handle: &AppHandle) {
+    // Every instance this process started is stopped first, each with its own wait for its tree to empty
+    // (docs/instances-v1.md section 2.3: Plinth exiting stops every instance, and one stuck cleanup never delays
+    // another's stop). The layer is taken away so no command can start one mid-quit.
+    let instances = app.instances.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(inst) = &instances {
+        // Each runner takes its own tree down; the cap is the same safety valve the engine stop has, because the kernel
+        // takes what is left when this process ends (the job object's kill-on-close, section 2.6).
+        let _ = tokio::time::timeout(Duration::from_secs(20), inst.registry.shutdown()).await;
+    }
+    drop(instances);
     let slot = tokio::time::timeout(Duration::from_secs(3), app.slot.lock()).await;
     if let Ok(mut g) = slot {
         if let Slot::Host(h) = std::mem::replace(&mut *g, Slot::Empty) {
