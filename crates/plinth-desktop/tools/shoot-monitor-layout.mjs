@@ -65,11 +65,11 @@ try {
   await page.waitForTimeout(2500);
   await go('monitor'); await page.waitForTimeout(1500);
   await audit('monitor-live'); await shotT('real-monitor-live');
-  await go('monitor/hist'); await page.waitForTimeout(2000);
-  await audit('monitor-hist'); await shotT('real-monitor-hist');
+  await go('monitor/logs'); await page.waitForTimeout(2000);
+  await audit('monitor-logs-history'); await shotT('real-monitor-logs-history');
   await go('workspace'); await page.waitForTimeout(800);
   await audit('workspace-running'); await shotT('real-workspace-running');
-  await go('workspace/tuning'); await audit('tuning-running'); await shotT('real-workspace-tuning-running');
+  await go('prepare/config'); await audit('prepare-config-running'); await shotT('real-prepare-config-running');
   await go('monitor/logs'); await page.waitForTimeout(800); await audit('monitor-logs'); await shotT('real-monitor-logs');
   await page.setViewportSize({ width: 1600, height: 900 }); await page.waitForTimeout(300);
   await go('workspace'); await page.waitForTimeout(800); await audit('workspace-running-1600x900'); await shotT('real-workspace-running-1600x900');

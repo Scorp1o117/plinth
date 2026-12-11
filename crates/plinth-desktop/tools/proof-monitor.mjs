@@ -77,7 +77,7 @@ try {
   const idleSnap = await inv('metrics_snapshot');
   check('metrics available with no model (host built at start because a library is set)', idleSnap.available === true && idleSnap.model.state === 'idle', `state=${idleSnap.model.state} gpu=${idleSnap.sample?.gpus?.[0]?.name}`);
   check('15-minute series has samples', idleSnap.series.ts.length >= 1, `${idleSnap.series.ts.length} samples`);
-  await go('monitor/hist'); await page.waitForTimeout(1200);
+  await go('monitor/logs'); await page.waitForTimeout(1200);
   await shot('01b-monitor-history-empty');
   check('empty history says so in plain words', (await page.evaluate(() => document.querySelector('#m-hist .empty')?.innerText || '')).includes('没有请求'), await page.evaluate(() => document.querySelector('#m-hist .empty')?.innerText.replace(/\s+/g, ' ')));
   await go('monitor/live');
@@ -142,7 +142,7 @@ try {
   const snap = await inv('metrics_snapshot');
   check('speed numbers present after chats', snap.model.last_speed?.decode_tps != null && snap.model.avg_speed?.decode_tps != null, `last decode ${snap.model.last_speed?.decode_tps?.toFixed?.(1)} avg ${snap.model.avg_speed?.decode_tps?.toFixed?.(1)} tok/s`);
   check('context shown', snap.model.ctx_max != null, `ctx ${snap.model.ctx_used}/${snap.model.ctx_max} (${snap.model.ctx_source})`);
-  await go('monitor/hist'); await page.waitForTimeout(1500);
+  await go('monitor/logs'); await page.waitForTimeout(1500);
   await shot('09-monitor-history');
   const hist = await inv('metrics_history', { req: { range: '1h', model: null } });
   check('history has the requests', hist.requests.length >= 5, `${hist.requests.length} rows, summary ${JSON.stringify(hist.summary)}`);
@@ -258,7 +258,7 @@ try {
   // the history now has a remote row
   const h2 = await inv('metrics_history', { req: { range: '1h', model: null } });
   check('requests from the LAN address are marked as other-device', h2.summary.remote >= 1, `remote=${h2.summary.remote} of ${h2.summary.requests}`);
-  await go('monitor'); await go('monitor/hist'); await page.waitForTimeout(1500);
+  await go('monitor'); await go('monitor/logs'); await page.waitForTimeout(1500);
   await shot('17-monitor-history-remote-rows');
 
   // guides carry the LAN address and key

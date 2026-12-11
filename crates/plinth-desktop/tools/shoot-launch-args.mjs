@@ -26,7 +26,7 @@ try {
   await page.waitForTimeout(600);
 
   // pick the demo model so Parameters has a model (same route the other shoots take)
-  await page.evaluate(() => { location.hash = '#/models'; });
+  await page.evaluate(() => { location.hash = '#/models/find'; });
   await page.waitForTimeout(900);
   await page.fill('#q', 'Qwen2.5-0.5B').catch(() => {});
   await page.click('[data-action="models-search"]').catch(() => {});
@@ -34,7 +34,7 @@ try {
   await page.click('[data-action="model-use"] >> nth=0').catch(() => {});
   await page.waitForTimeout(800);
 
-  await page.evaluate(() => { location.hash = '#/workspace/tuning'; });
+  await page.evaluate(() => { location.hash = '#/prepare/config'; });
   await page.waitForTimeout(1200);
 
   // type extra arguments: the field + the launch-command preview must show them

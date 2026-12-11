@@ -151,7 +151,7 @@ try {
   await p2.waitForTimeout(3000);
   const worded = {};
   for (const l of ['zh-CN', 'en']) {
-    await p2.evaluate(async (l) => { const m = await import('./js/main.js'); await m.changeLanguage(l); location.hash = '#/workspace/tuning'; }, l);
+    await p2.evaluate(async (l) => { const m = await import('./js/main.js'); await m.changeLanguage(l); location.hash = '#/prepare/config'; }, l);
     for (let i = 0; i < 10; i++) {
       await p2.waitForTimeout(2000);
       const t = await p2.evaluate(() => document.querySelector('[data-view]:not([hidden])')?.innerText.replace(/\s+/g, ' ') || '');

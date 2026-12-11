@@ -29,7 +29,7 @@ try {
   await page.waitForTimeout(600);
 
   // Pick the multi-engine demo model; it lands on the prepare page with a settled plan.
-  await page.evaluate(() => { location.hash = '#/models'; });
+  await page.evaluate(() => { location.hash = '#/models/find'; });
   await page.waitForTimeout(1200);
   await page.fill('#q', 'SC117/Qwen4-35B-A3B-abliterated').catch(() => {});
   await page.click('[data-action="models-search"]').catch(() => {});

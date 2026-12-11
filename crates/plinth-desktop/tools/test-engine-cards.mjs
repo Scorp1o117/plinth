@@ -1,4 +1,4 @@
-// 0.1.8: the Studio engine list is one compact card per engine — name, state, one summary line and (when it is not
+// 0.1.8: the Engines page list is one compact card per engine — name, state, one summary line and (when it is not
 // installed) its own install button with a one-line plan. The full note, the reason the engine is in the order and the
 // package list live behind the card's Details disclosure; there is no second "Install <engine>" block below the list.
 // Run: node --test tools/test-engine-cards.mjs
@@ -60,7 +60,7 @@ i18n.setLanguage('zh-CN');
 const { t } = i18n;
 const store = await import(file('store.js'));
 const hub = await import(file('hub.js'));
-const workspace = await import(file(path.join('screens', 'workspace.js')));
+const engines = await import(file(path.join('screens', 'engines.js')));
 const { S } = store;
 const { H } = hub;
 
@@ -107,7 +107,7 @@ const visiblePart = (html) => html.replace(/<details[\s\S]*?<\/details>/g, '');
 
 test('one card per engine: the name, state and one summary line; the note and the reason are behind Details', () => {
   setup();
-  workspace.render();
+  engines.render();
   const html = viewEl.innerHTML;
   const seen = visiblePart(html);
   assert.equal((html.match(/class="row eng-card/g) || []).length, 3, 'one card per engine, no second install block');
@@ -125,7 +125,7 @@ test('one card per engine: the name, state and one summary line; the note and th
 
 test('an uninstalled engine has its own install button and one plan line; installed ones do not repeat it', () => {
   setup();
-  workspace.render();
+  engines.render();
   const html = viewEl.innerHTML;
   assert.equal((html.match(/data-action="eng-install"/g) || []).length, 1, 'only the uninstalled engine offers Install');
   assert.match(visiblePart(html), /2 个安装包 · 2\.41 GB/, 'the plan is one line: package count and size');
@@ -143,4 +143,24 @@ test('the summaries stay one-liners in both languages; the notes keep the verifi
   assert.match(zh['msg.engine_note_basalt'], /v0\.7\.1/, 'the Basalt note keeps the verified version');
   assert.match(zh['msg.engine_note_basalt'], /不锁版本/, 'the Basalt note keeps "no version lock"');
   assert.match(en['msg.engine_note_basalt'], /v0\.7\.1/, 'the English Basalt note keeps the verified version');
+});
+
+test('the current-engine hero does not call a failed start “in use”', () => {
+  setup();
+  S.instance = { state: 'error', engine: 'strata' };
+  engines.render();
+  let html = viewEl.innerHTML;
+  assert.ok(html.includes(t('engines.state_error')), 'a failed start says Start failed');
+  assert.ok(!html.includes(`<span class="badge sage">${t('engines.running_now')}</span>`), 'a failed start is not In use');
+
+  setup();
+  S.instance = { state: 'running', engine: 'strata' };
+  engines.render();
+  html = viewEl.innerHTML;
+  assert.ok(html.includes(t('engines.running_now')), 'the live engine is In use');
+
+  setup();
+  engines.render();
+  html = viewEl.innerHTML;
+  assert.ok(html.includes(t('engines.selected_for_model')), 'a stopped selected engine stays a selection');
 });
