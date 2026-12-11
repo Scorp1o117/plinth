@@ -13,25 +13,25 @@ const CHECK_SVG =
   '<polyline points="20 6 9 17 4 12"/>' +
   "</svg>";
 
-/* The published 0.1.9 installer. The link and the checksum live here once; the hero shows the short form
+/* The published 0.1.8 installer. The link and the checksum live here once; the hero shows the short form
  * in mono and copies the whole digest, so the page and the copy button cannot drift apart. */
 const INSTALLER = {
-  url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.9/Plinth_0.1.9_x64-setup.exe",
-  sha256: "72c092ead547711635b537bb6f53f0f353d151058b762bea73709e3e38fa8faf",
-  bytes: 19667385
+  url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.8/Plinth_0.1.8_x64-setup.exe",
+  sha256: "729b5b3df49eb04d50273daeef078324977a17d4e843cb7b887f44e12c3649b7",
+  bytes: 18481053
 };
 
-/* The 0.1.9 Linux packages, linked from the hero and the Linux install block. */
+/* The 0.1.8 Linux packages, linked from the hero and the Linux install block. */
 const LINUX = {
   deb: {
-    url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.9/Plinth_0.1.9_amd64.deb",
-    sha256: "eee563791cd3302d01710e11c5c76ab9c189c54ce07ef4f5a88fe66e66cc549a",
-    bytes: 21948678
+    url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.8/Plinth_0.1.8_amd64.deb",
+    sha256: "de3a77a95bca7aab66c40d6f26f181de4745e3ec3969efe39625967a543d5354",
+    bytes: 20850882
   },
   appimage: {
-    url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.9/Plinth_0.1.9_amd64.AppImage",
-    sha256: "624bd3d1804a9c8c964e24b52c94153c7d9a801587bb6475159765dfa12e2985",
-    bytes: 105990648
+    url: "https://github.com/Scorp1o117/plinth/releases/download/v0.1.8/Plinth_0.1.8_amd64.AppImage",
+    sha256: "609929406da4e0501caf32f0c39df64969df6fe2514fb36888e931168fad2809",
+    bytes: 104622584
   }
 };
 
@@ -48,14 +48,14 @@ const I18N = {
     "nav.requirements": "系统要求",
 
     "hero.slabHeadline": "本地大模型的一站式底座",
-    "hero.ctaPrimary": "下载 v0.1.9（Windows x64）",
-    "hero.ctaNote": "安装包 18.8 MB · Windows 10/11 x64",
+    "hero.ctaPrimary": "下载 v0.1.8（Windows x64）",
+    "hero.ctaNote": "安装包 17.6 MB · Windows 10/11 x64",
     "hero.ctaHashLabel": "SHA-256",
     "hero.ctaCopyHash": "复制 SHA-256",
-    "hero.ctaReleases": "查看 v0.1.9 发布页",
+    "hero.ctaReleases": "查看 v0.1.8 发布页",
     "hero.ctaLinux": "Linux 下载（deb / AppImage）",
     "hero.linuxNote": "Linux（Ubuntu 24.04+）",
-    "hero.badgeReleased": "已发布 · v0.1.9",
+    "hero.badgeReleased": "已发布 · v0.1.8",
     "hero.badgeZero": "零遥测 · 纯本地",
     "hero.title": "选好模型，交给 Plinth",
     "hero.lead": "在 Windows 与 Linux 上挑选任意 Hugging Face 模型，Plinth 仅读取文件头就能判断这台电脑能不能跑、推荐合适量化与推理引擎（也可自由切换与调参），随后断点续传校验下载、一键启动，并把稳定的本机接口统一交给所有聊天软件与编程 Agent",
@@ -65,14 +65,14 @@ const I18N = {
 
     "linux.title": "在 Linux 上安装",
     "linux.lead": ".deb 面向 Ubuntu / Debian 系，AppImage 不安装直接跑；两包都在下方，命令复制即可",
-    "linux.ctaDeb": ".deb · 20.9 MB",
-    "linux.ctaAppImage": "AppImage · 101.1 MB",
+    "linux.ctaDeb": ".deb · 19.9 MB",
+    "linux.ctaAppImage": "AppImage · 99.8 MB",
     "linux.debLabel": "Debian / Ubuntu 安装（装上 WebKitGTK 4.1 等运行时依赖）",
     "linux.appimageLabel": "不安装直接运行（需要 FUSE）",
     "linux.fuseLabel": "没有 FUSE 时解包后运行",
     "linux.fuseFallback": "仍起不来就先解包：",
-    "linux.notes": "要求 Ubuntu 24.04+ 或 Debian 13+（glibc 2.39）；deb 里声明了 WebKitGTK 4.1 运行时依赖，GTK 3 写成 libgtk-3-0t64 | libgtk-3-0，所以 Ubuntu 24.04 上 apt 能正常解析并安装。AppImage 自带与显卡厂商无关的 GL/EGL 分发库（libEGL、libGL、libGLX、libGLdispatch），host 没装 libegl1 也能启动，并带上 usr/bin/plinth，在它的环境里 plinth --version 可以直接用。包本身没有签名，SHA-256 是完整性校验，校验值在发布页。从 0.1.7 起也能在应用内更新：AppImage 核对 latest.json 里的 SHA-256 与大小后替换自身，deb 只下载新包并给出 sudo apt install 命令（Plinth 不会运行 sudo）。更新清单旁的 latest.json.minisig 是清单签名，公钥发布在 https://plinth.sc117.org/updates/latest.json.pub，应用用它核对清单签名。Linux 已在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上验证（构建、硬件识别、llama.cpp CUDA 冒烟、deb 安装与 AppImage 解包首屏），其他发行版与裸机未验，Strata/Basalt 启动仍按新功能看待。",
-    "linux.notesLink": "0.1.9 发布说明",
+    "linux.notes": "要求 Ubuntu 24.04+ 或 Debian 13+（glibc 2.39）；deb 里声明了 WebKitGTK 4.1 运行时依赖，GTK 3 写成 libgtk-3-0t64 | libgtk-3-0，所以 Ubuntu 24.04 上 apt 能正常解析并安装。AppImage 自带与显卡厂商无关的 GL/EGL 分发库（libEGL、libGL、libGLX、libGLdispatch），host 没装 libegl1 也能启动，并带上 usr/bin/plinth，在它的环境里 plinth --version 可以直接用。包未签名，校验值在发布页。从 0.1.7 起也能在应用内更新：AppImage 核对 latest.json 里的 SHA-256 与大小后替换自身（清单旁的 latest.json.minisig 是清单签名；发布密钥还没公布，所以这个构建仍接受未签名清单），deb 只下载新包并给出 sudo apt install 命令（Plinth 不会运行 sudo）。Linux 已在 WSL2 的 Ubuntu 24.04 + RTX 4080 SUPER 上验证（构建、硬件识别、llama.cpp CUDA 冒烟、deb 安装与 AppImage 解包首屏），其他发行版与裸机未验，Strata/Basalt 启动仍按新功能看待。",
+    "linux.notesLink": "0.1.8 发布说明",
     "linux.readmeLink": "README 的 Linux 一节",
 
     "common.copy": "复制地址",
@@ -179,28 +179,28 @@ const I18N = {
     "limits.l2.body": "三套引擎在 Plinth 里只在一台 RTX 5070 Ti 16 GB 机器上真跑过 Qwen4-35B-A3B；AMD、Intel 和 CUDA 12 的安装包只做到下载、校验和解压，没有在对应显卡上跑过，界面会照实说明；其他模型也可尝试，启动前会提示仅验证过 Qwen4-35B-A3B，能否运行由引擎决定，失败直接展示引擎报错；手动启动没有固定内存或显存下限，网关自动加载仍按可用内存与显存估算；转换会检查磁盘空间，Basalt 首次约 37 GB 转换需用户明确同意后才开始",
     "limits.l2.meta": "其他模型可尝试 · 透传引擎报错",
     "limits.l3.badge": "SmartScreen 提示",
-    "limits.l3.title": "0.1.9 安装包未做代码签名，Linux 包也未签名",
-    "limits.l3.body": "Windows 安装包没有 Authenticode 代码签名，首次运行会弹 SmartScreen，请先对照 Releases 页面核对安装包的 SHA-256 哈希，这个哈希就是完整性校验，确认一致后点击「更多信息 → 仍要运行」继续安装（Windows 的应用自更新带独立的更新包签名）；Linux 的 .deb 与 AppImage 同样没有签名，发布页有它们的 SHA-256 可核对。从 0.1.7 起 Linux 也能在应用内更新：AppImage 核对 latest.json 里的 SHA-256 与大小后替换自身，deb 只下载新包并给出 sudo apt install 命令（Plinth 不会运行 sudo）。更新器用 minisign 校验更新清单 latest.json，公钥发布在 https://plinth.sc117.org/updates/latest.json.pub，签名和清单一起发在更新通道上，签名对不上就停下；包本身仍未签名，所以 SHA-256 仍是安装文件的完整性校验。",
+    "limits.l3.title": "0.1.8 安装包未做代码签名，Linux 包也未签名",
+    "limits.l3.body": "Windows 安装包没有 Authenticode 代码签名，首次运行会弹 SmartScreen，请先对照 Releases 页面核对 SHA-256 哈希，确认一致后点击「更多信息 → 仍要运行」继续安装（Windows 的应用自更新带独立的更新包签名）；Linux 的 .deb 与 AppImage 同样没有签名，发布页有它们的 SHA-256 可核对。从 0.1.7 起 Linux 也能在应用内更新：AppImage 核对 latest.json 里的 SHA-256 与大小后替换自身，deb 只下载新包并给出 sudo apt install 命令（Plinth 不会运行 sudo）。0.1.8 的更新器会校验 latest.json.minisig，但发布密钥尚未公布，所以这个构建仍接受未签名清单，并在更新卡片里说明。",
     "limits.l3.meta": "建议先核对 SHA-256",
     "limits.l4.badge": "版本与协议",
-    "limits.l4.title": "v0.1.9 已发布，Apache-2.0 开源",
-    "limits.l4.body": "0.1.9 已发布：Windows 安装包（18.8 MB，SHA-256 72c092ea…38fa8faf）、Linux .deb（20.9 MB）、AppImage（101.1 MB）都可从 Releases 页直接下载。这个版本只改了一件形状上的事：引擎实例变成一份放在模型库里的定义——<library>/instances/<alias>.json（schema 1）写别名、模型哈希（sha256，不是路径）、启动参数、auto_load、keep_warm、restart 和 queue，一个实例一个文件，两次启动不会互相改写同一条记录；两份定义可以同时跑在一个网关后面，用 plinth serve --instances 启动的网关按请求里的 model 分流 /v1，/i/<alias>/v1 由路径定住实例，/v1/models 只列出真能路由的 ID，不认识的名字回 404 model_not_found 并列出已知 ID 而不是去猜；plinth instance list|show|create|remove|start|stop|restart|logs|migrate 负责写定义和启停。running 要依次拿到健康回答、内核证实的端口归属和引擎要求时的预热，证不了的端口重试一次后失败（instance_port_unowned）；主动停止先走引擎自己的方案，然后才收进程树、释放端口和模型的文件锁；崩溃会留下引擎自己最后那行错误和退出码，restart.mode 默认 no，选 on_failure 时按 5/20/60 秒退避重启同一次启动。记录里写的是哈希，换掉的文件在子进程出现之前就是 instance_model_mismatch。0.1.7 的安装在更新后的第一次启动迁移成 <library>/instances/default.json，先把 settings.json、desktop-ui.json 和 autoload.json 复制进备份目录，0.1.x 的文件一个都不改不搬不删，旧路由照常驱动 default。运行管理页面（#/instances）列出每份定义，能启动、停止、重启一个，并给出日志尾部和运行目录，但还不能创建和删除；桌面端的聊天仍然服务工作区的模型，从页面启动的实例监听自己的回环端口。顺带修好：llama.cpp 构建现在也能被 installed_builds、plinth instance create 和迁移看到（#179），启动会绑定记录点名的卡。没有 macOS 构建。已知限制：一张很小的 CUDA 上下文可能留在 0 号卡上；这个版本只有 llama.cpp 走引擎契约，别的引擎的实例以 engine_unavailable 拒绝；这个版本是按两个实例做的、也是按两个实例测的，没有实例间的调度，也不会按显存估算拒绝启动；页面里不能创建也不能删除；桌面端自己的聊天还没有接到实例上；签名引擎清单尚未发布、内置的是测试密钥。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
+    "limits.l4.title": "v0.1.8 已发布，Apache-2.0 开源",
+    "limits.l4.body": "0.1.8 已发布：Windows 安装包（17.6 MB，SHA-256 729b5b3d…12c3649b）、Linux .deb（19.9 MB）、AppImage（99.8 MB）都可从 Releases 页直接下载。这个版本把桌面外壳改成围绕要管理的对象来组织（引擎卡片更紧凑，分段控件的滑块只移动自己）；模型库和 Studio 把同一个文件夹里的文件归成模型家族，可以显式切换模型，MTP 有 Auto/Off，现在也驱动 llama.cpp；更新通道按顺序尝试来源，下载地址可走镜像，并用 minisign 校验 latest.json（签名不对就停下；发布密钥还没公布，所以这个构建仍接受未签名清单并在卡片里说明）；引擎的每个文件都走已配置的镜像，GitHub API 到不了时由签名引擎清单提供校验值（清单尚未发布，在那之前仍回落到原来的方式）；ModelScope 成为完整的模型来源（搜索、探测、计划、显式地址），Hugging Face 在能回答时仍是身份权威；新增网络检查，逐项写明每个来源并给出建议顺序；网关的 /admin 页面用管理密钥登录，能改设置、切模型、检查/更新/回滚引擎，每个动作记一条审计。修复：启动失败后不再锁住引擎选择（#144）、找到的 Basalt 构建保留自己的 CUDA DLL、Strata 桌面安装会被列出（#124）、没有逐层表的模型不再被拒绝（#165）、Smart App Control 的说明写明它没有允许列表，引擎被拦时的报错点名 Windows 策略而不是 os error 4551（#172、#175）、同一个数据目录只跑一个 Plinth，第二次启动会把第一个窗口叫到前面（#179）、「默认不思考」开关真正进入启动并在保存后保留（#194、#211）、plinth hw 先问存储栈而 plinth net 写明桌面程序（#208）、PolyStrata 有 nvfp4 对话缓存（#216）。没有 macOS 构建。已知限制：双卡 Strata 的上下文仍可能超出训练窗口（rope 缩放是后续工作）；nvfp4 只给 PolyStrata，没有 MXFP8 缓存选项，#216 只做了代码测试、没有真机运行；单实例锁只在 Windows 生效，Linux 上第二次启动仍是原来的行为；签名引擎清单还没有发布、内置的是测试密钥，应用更新清单的发布密钥也还没公布，所以这个构建仍接受未签名清单并在更新卡片里说明。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
     "limits.l4.meta": "欢迎 Star 与反馈",
     "limits.l5.badge": "应用控制策略",
     "limits.l5.title": "智能应用控制会拦下未签名的引擎",
     "limits.l5.body": "引擎二进制没有 Authenticode 签名，Windows 的安全策略（智能应用控制开着或在评估模式里、WDAC 或 AppLocker 策略，或把下载当成病毒的杀毒软件）会拒绝为它创建进程，日志里的「应用程序控制策略已阻止此文件」和 os error 4551 说的就是这件事：被拦的是引擎文件，不是模型、下载或者 Plinth。Plinth 现在会在报错里直接说明并给出被拦的路径，启动前也在引擎卡片和准备页提示。处理方式任选一种：到「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制」关掉它（关掉后不重装 Windows 就打不开，评估模式是中间的选项）；如果你管理 WDAC（App Control for Business）或 AppLocker 策略，在那条策略里给引擎目录加一条允许规则——智能应用控制本身没有允许列表，只有开、评估、关三种状态，家庭版 Windows 也没有策略编辑器，所以对它没有可以加规则的地方；或者把模型库换到策略不覆盖的盘上。",
     "limits.l5.meta": "报错会直接说明原因",
 
-    "cta.badge": "v0.1.9 已发布",
-    "cta.title": "Plinth 0.1.9 已经发布，下载安装或直接参与反馈",
+    "cta.badge": "v0.1.8 已发布",
+    "cta.title": "Plinth 0.1.8 已经发布，下载安装或直接参与反馈",
     "cta.desc": "Windows 与 Linux x86_64 安装包在 Releases 页可以直接下载，遇到兼容或使用问题也欢迎在 Issues 里告诉我们",
-    "cta.releases": "Releases（v0.1.9 已发布）",
+    "cta.releases": "Releases（v0.1.8 已发布）",
     "cta.star": "GitHub Star",
     "cta.issues": "提交问题 / 建议",
 
     "footer.meta": "Apache-2.0 开源协议 · Resource Han Rounded（SIL OFL 1.1）· 纯静态零遥测",
     "footer.issues": "问题反馈",
-    "footer.notes": "0.1.9 发布说明",
+    "footer.notes": "0.1.8 发布说明",
     "footer.cli": "Agent CLI 文档"
   },
   en: {
@@ -215,14 +215,14 @@ const I18N = {
     "nav.requirements": "Requirements",
 
     "hero.slabHeadline": "one base for every local engine.",
-    "hero.ctaPrimary": "Download v0.1.9 (Windows x64)",
-    "hero.ctaNote": "18.8 MB installer · Windows 10/11 x64",
+    "hero.ctaPrimary": "Download v0.1.8 (Windows x64)",
+    "hero.ctaNote": "17.6 MB installer · Windows 10/11 x64",
     "hero.ctaHashLabel": "SHA-256",
     "hero.ctaCopyHash": "Copy SHA-256",
-    "hero.ctaReleases": "v0.1.9 release page",
+    "hero.ctaReleases": "v0.1.8 release page",
     "hero.ctaLinux": "Linux download (deb / AppImage)",
     "hero.linuxNote": "Linux (Ubuntu 24.04+)",
-    "hero.badgeReleased": "Released · v0.1.9",
+    "hero.badgeReleased": "Released · v0.1.8",
     "hero.badgeZero": "Zero Telemetry · Local",
     "hero.title": "pick a model. plinth runs it.",
     "hero.lead": "Pick any Hugging Face model on Windows or Linux. Plinth inspects file headers to judge hardware fit before downloading, recommends a quant and engine you can override anytime, verifies every byte by SHA-256, and serves one fixed local API for all your chat apps and coding agents.",
@@ -232,14 +232,14 @@ const I18N = {
 
     "linux.title": "Install on Linux",
     "linux.lead": "The .deb is for Ubuntu and Debian derivatives; the AppImage runs without installing. Both packages are below — copy a command and go.",
-    "linux.ctaDeb": ".deb · 20.9 MB",
-    "linux.ctaAppImage": "AppImage · 101.1 MB",
+    "linux.ctaDeb": ".deb · 19.9 MB",
+    "linux.ctaAppImage": "AppImage · 99.8 MB",
     "linux.debLabel": "Debian / Ubuntu install (pulls in the WebKitGTK 4.1 runtime and friends)",
     "linux.appimageLabel": "Run without installing (needs FUSE)",
     "linux.fuseLabel": "No FUSE? Extract, then run",
     "linux.fuseFallback": "If that still will not start, extract first:",
-    "linux.notes": "Needs Ubuntu 24.04+ or Debian 13+ (glibc 2.39); the deb declares its WebKitGTK 4.1 runtime dependencies and names GTK 3 as libgtk-3-0t64 | libgtk-3-0, so apt resolves it on Ubuntu 24.04. The AppImage bundles the vendor-neutral GL/EGL dispatch libraries (libEGL, libGL, libGLX, libGLdispatch), so a host without libegl1 still starts it, and it carries usr/bin/plinth, so plinth --version works from its environment. The packages themselves are unsigned and the SHA-256 is the integrity check — digests are on the release page. From 0.1.7 Linux updates in the app too: the AppImage checks the SHA-256 and size in latest.json and replaces itself, and a deb is only downloaded with the sudo apt install command shown (Plinth never runs sudo). The manifest's detached latest.json.minisig is verified against the public key published at https://plinth.sc117.org/updates/latest.json.pub. Linux was verified on Ubuntu 24.04 under WSL2 with an RTX 4080 SUPER (release build, hardware detection, llama.cpp CUDA smoke run, deb install and AppImage extract with the GUI); other distributions and bare-metal installs are not exercised yet, and Strata/Basalt starts on Linux are still best-effort.",
-    "linux.notesLink": "0.1.9 release notes",
+    "linux.notes": "Needs Ubuntu 24.04+ or Debian 13+ (glibc 2.39); the deb declares its WebKitGTK 4.1 runtime dependencies and names GTK 3 as libgtk-3-0t64 | libgtk-3-0, so apt resolves it on Ubuntu 24.04. The AppImage bundles the vendor-neutral GL/EGL dispatch libraries (libEGL, libGL, libGLX, libGLdispatch), so a host without libegl1 still starts it, and it carries usr/bin/plinth, so plinth --version works from its environment. The packages are unsigned — digests are on the release page. From 0.1.7 Linux updates in the app too: the AppImage checks the SHA-256 and size in latest.json and replaces itself (latest.json.minisig sits beside it; the release key that would make the check required is not published yet, so this build still accepts the unsigned manifest), and a deb is only downloaded with the sudo apt install command shown (Plinth never runs sudo). Linux was verified on Ubuntu 24.04 under WSL2 with an RTX 4080 SUPER (release build, hardware detection, llama.cpp CUDA smoke run, deb install and AppImage extract with the GUI); other distributions and bare-metal installs are not exercised yet, and Strata/Basalt starts on Linux are still best-effort.",
+    "linux.notesLink": "0.1.8 release notes",
     "linux.readmeLink": "README: On Linux",
 
     "common.copy": "Copy URL",
@@ -335,7 +335,7 @@ const I18N = {
     "cli.c5": "Ships with skills/plinth-cli",
 
     "limits.title": "requirements & honest notes.",
-    "limits.desc": "Clear boundaries up front so you know exactly what 0.1.9 supports today.",
+    "limits.desc": "Clear boundaries up front so you know exactly what 0.1.8 supports today.",
     "limits.l1.badge": "PLATFORM",
     "limits.l1.title": "Windows x64 and Linux x86_64, NVIDIA CUDA recommended",
     "limits.l1.body": "Ships for Windows 10/11 x64 and Linux x86_64 (Ubuntu 24.04 or newer, .deb and AppImage); there is no macOS build yet. The Windows installer is per-user and needs no administrator rights. An NVIDIA CUDA GPU is recommended. Linux was verified on Ubuntu 24.04 (WSL2, RTX 4080 SUPER) and needs glibc 2.39 (Ubuntu 24.04+ / Debian 13+); Debian 12 or older will not run this build.",
@@ -346,28 +346,28 @@ const I18N = {
     "limits.l2.body": "In Plinth the three engines were really run on Qwen4-35B-A3B only, on one RTX 5070 Ti 16 GB PC; the AMD, Intel and CUDA 12 packages were downloaded, checked and unpacked here but not run on their cards, and the UI says so. Other models can also be tried: Plinth warns before launch, lets the engine decide, and surfaces its own error on failure. Manual starts have no fixed RAM or VRAM floor. Gateway auto-load still checks available memory against the estimate. Conversion checks disk space, and Basalt's ~37 GB first conversion waits for explicit consent.",
     "limits.l2.meta": "Other models allowed · Engine decides",
     "limits.l3.badge": "SMARTSCREEN",
-    "limits.l3.title": "0.1.9 installer is not code-signed; Linux packages are unsigned too",
-    "limits.l3.body": "The Windows installer has no Authenticode signature, so SmartScreen will show a warning on first run. Verify the SHA-256 of the file against the release page — that digest is the integrity check — then choose More info -> Run anyway. Windows app updates carry a separate package signature. The Linux .deb and AppImage are unsigned as well, with their SHA-256 digests on the release page. From 0.1.7 Linux updates in the app too: the AppImage checks the SHA-256 and size in latest.json and replaces itself, and a deb is downloaded with the sudo apt install command shown (Plinth never runs sudo). The updater verifies the manifest latest.json against its detached latest.json.minisig with the public key published at https://plinth.sc117.org/updates/latest.json.pub, and the channel publishes the manifest, its signature and the key together; a signature that does not verify stops the update. The packages themselves are still unsigned, so the SHA-256 stays the integrity check.",
+    "limits.l3.title": "0.1.8 installer is not code-signed; Linux packages are unsigned too",
+    "limits.l3.body": "The Windows installer has no Authenticode signature, so SmartScreen will show a warning on first run. Verify the SHA-256 hash on the Release page, then choose More info -> Run anyway. Windows app updates carry a separate package signature. The Linux .deb and AppImage are unsigned as well, with their SHA-256 digests on the release page. From 0.1.7 Linux updates in the app too: the AppImage checks the SHA-256 and size in latest.json and replaces itself, and a deb is downloaded with the sudo apt install command shown (Plinth never runs sudo). The 0.1.8 updater checks latest.json.minisig, but the release key is not published yet, so this build still accepts the unsigned manifest and says so on the update card.",
     "limits.l3.meta": "Verify SHA-256 first",
     "limits.l4.badge": "STATUS & LICENSE",
-    "limits.l4.title": "v0.1.9 released, Apache-2.0 open source",
-    "limits.l4.body": "0.1.9 is released: the Windows installer (18.8 MB, SHA-256 72c092ea…38fa8faf), the Linux .deb (20.9 MB) and AppImage (101.1 MB) all download straight from the release page. This version changes one shape: an engine instance becomes a definition in the model library — <library>/instances/<alias>.json (schema 1) holds the alias, the model's sha256 (not a path), the launch parameters, auto_load, keep_warm, restart and queue, one file per instance so two starts never rewrite one record; two definitions run at once behind one gateway, and a gateway started with plinth serve --instances routes /v1 by the request's model, fixes an instance by path under /i/<alias>/v1, lists in /v1/models exactly the IDs that route, and answers an unknown name with 404 model_not_found and the known IDs instead of a guess; plinth instance list|show|create|remove|start|stop|restart|logs|migrate writes and drives them. running is published only after the health answer, the port ownership the kernel reports and the engine's warmup; an unproven port is retried once and then fails (instance_port_unowned). A stop follows the engine's own plan before the tree, the port and the model's file locks; a crash keeps the engine's own last line and exit code, and restart.mode (default no) can restart the same launch with 5/20/60-second backoff. The record names a sha256, so a replaced file is instance_model_mismatch before any child exists. A 0.1.7 install migrates once into <library>/instances/default.json after copying settings.json, desktop-ui.json and autoload.json into a backup folder; no 0.1.x file is edited, moved or deleted, and the 0.1.7 routes drive default. The Instances page (#/instances) lists every definition, starts, stops and restarts one and shows the log tail and the run folder, but cannot create or remove; the desktop chat still serves the workspace model, and an instance started from the page listens on its own loopback port. Fixed: installed_builds, plinth instance create and the migration now find a llama.cpp build (#179), and a start binds the cards its record names. There is no macOS build. Known limits: a small CUDA context can stay on device 0; only llama.cpp is served through the engine contract, so an instance of another engine is refused with engine_unavailable; two instances are what this version is built and tested for, with no scheduling between instances and no refusal on a memory estimate; the page cannot create or remove a definition; the desktop's own chat is not routed to instances yet; the signed engine list is not published and its compiled-in key is a test key. Full source is open under Apache-2.0 on GitHub.",
+    "limits.l4.title": "v0.1.8 released, Apache-2.0 open source",
+    "limits.l4.body": "0.1.8 is released: the Windows installer (17.6 MB, SHA-256 729b5b3d…12c3649b), the Linux .deb (19.9 MB) and AppImage (99.8 MB) all download straight from the release page. This version reshapes the desktop shell around the objects you manage (one compact engine card, and a segmented control whose pill moves only itself); the library and Studio group a folder's files into model families, switch models explicitly, and offer MTP Auto/Off, which now drives llama.cpp too; the update channel tries its sources in order with mirror-safe package URLs and a minisign check over latest.json that stops on a bad signature (the release key is not published yet, so this build still accepts the unsigned manifest and says so); every engine file is fetched through the configured mirrors, and a signed engine list supplies checksums where api.github.com cannot be reached (the list is not published yet; until then the fallback is unchanged); ModelScope is a full model source (search, probe, plan, explicit address) while Hugging Face stays the identity authority where it answers; a network check names every source and suggests an order; and the gateway's /admin page signs in with the management key to edit settings, switch models and check, update or roll back engines, with one audit line per action. Fixed: a failed start no longer locks engine selection (#144), a found Basalt build keeps its CUDA DLLs and Strata desktop installs are listed (#124), a model without a per-layer table is no longer refused (#165), the Smart App Control FAQ says it has no allowlist and the engine-blocked error names the Windows policy instead of os error 4551 (#172, #175), one Plinth per data folder with a second start bringing the first window forward (#179), the no-thinking switch reaches a start and survives a save (#194, #211), plinth hw asks the storage stack first and plinth net names the desktop program (#208), and PolyStrata gets an nvfp4 conversation memory (#216). There is no macOS build. Known limits: a two-card Strata context can still pass the trained window (rope scaling is later work); nvfp4 is PolyStrata only, there is no MXFP8 cache option, and #216 was tested in code, not on real hardware; the single-instance lock is Windows-only, so a second start on Linux behaves as before; the signed engine list is not published and its compiled-in key is a test key, and the update manifest's release key is not published either, so this build still accepts the unsigned manifest and says so. Full source is open under Apache-2.0 on GitHub.",
     "limits.l4.meta": "Star or open an issue",
     "limits.l5.badge": "APP CONTROL POLICY",
     "limits.l5.title": "Smart App Control blocks unsigned engines",
     "limits.l5.body": "The engine binaries carry no Authenticode signature, so Windows' security policy (Smart App Control on or in evaluation mode, a WDAC or AppLocker policy, or an antivirus that quarantined the download) refuses to create the process: \"this file has been blocked by your application control policy\" and os error 4551 are about the engine file, not about the model, the download or Plinth. Plinth now says that in the error and names the blocked path, and warns on the engine card and the prepare page before a start. Fix it with any one of: turn Smart App Control off in Windows Security, App & browser control (Windows cannot turn it back on without reinstalling; evaluation mode is the middle setting); if you administer a WDAC (App Control for Business) or AppLocker policy, add an allow rule for the engine folder in that policy; Smart App Control has no allowlist (only on, evaluation and off) and family editions of Windows have no policy editor, so no such rule applies to it; or move the model library to a drive that policy does not cover.",
     "limits.l5.meta": "The error names the cause",
 
-    "cta.badge": "v0.1.9 released",
-    "cta.title": "0.1.9 is out: download it, or tell us what to fix.",
+    "cta.badge": "v0.1.8 released",
+    "cta.title": "0.1.8 is out: download it, or tell us what to fix.",
     "cta.desc": "Windows and Linux x86_64 packages are on the release page. Compatibility and usage problems are welcome in Issues.",
-    "cta.releases": "Releases (v0.1.9 released)",
+    "cta.releases": "Releases (v0.1.8 released)",
     "cta.star": "Star on GitHub",
     "cta.issues": "Open an Issue",
 
     "footer.meta": "Apache-2.0 License · Resource Han Rounded (SIL OFL 1.1) · Pure static, zero telemetry",
     "footer.issues": "Issues",
-    "footer.notes": "0.1.9 Release Notes",
+    "footer.notes": "0.1.8 Release Notes",
     "footer.cli": "Agent CLI Docs"
   }
 };
