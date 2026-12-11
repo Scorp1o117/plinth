@@ -7,19 +7,20 @@
 
 use std::sync::Arc;
 
+use plinth_core::msg::Code;
 use plinth_engines::{
     basalt::BasaltAdapter,
     download::{Downloader, RuntimeDownloader},
     gguf::GgufFacts,
     llama_cpp::LlamaCppAdapter,
     polystrata::PolyStrataAdapter,
-    recommend::{self, ModelShape},
+    recommend::{self, EngineChoice, ModelShape},
     strata::StrataAdapter,
-    EngineAdapter, EngineId, GpuFacts, GpuVendor, HardwareFacts, Library, ModelFiles, Support,
+    EngineAdapter, EngineId, GpuFacts, GpuVendor, HardwareFacts, Library, ModelFiles, Support, SupportLevel,
 };
 
-/// What `probe_model` answers for each engine, from the real adapters, in a library with nothing installed.
-fn order(hw: &HardwareFacts, model: &ModelFiles) -> Vec<&'static str> {
+/// What the real adapters answer for this model on this PC, best first: each engine, its seat's reason and its support.
+fn choices(hw: &HardwareFacts, model: &ModelFiles) -> Vec<EngineChoice> {
     let lib = Library::new(tempfile::tempdir().expect("a temp library").keep());
     let dl: Arc<dyn Downloader> = Arc::new(RuntimeDownloader::new(lib.root()).expect("a downloader"));
     let of = |id: EngineId| -> Option<Arc<dyn EngineAdapter>> {
@@ -30,7 +31,12 @@ fn order(hw: &HardwareFacts, model: &ModelFiles) -> Vec<&'static str> {
             EngineId::Basalt => Some(Arc::new(BasaltAdapter::new(lib.clone()))),
         }
     };
-    recommend::engine_order_with(hw, model, &of).iter().map(|c| c.engine.as_str()).collect()
+    recommend::engine_order_with(hw, model, &of)
+}
+
+/// What `probe_model` answers for each engine, from the real adapters, in a library with nothing installed.
+fn order(hw: &HardwareFacts, model: &ModelFiles) -> Vec<&'static str> {
+    choices(hw, model).iter().map(|c| c.engine.as_str()).collect()
 }
 
 fn gpu(name: &str, vendor: GpuVendor, vram_mib: u64, cc: Option<(u32, u32)>) -> GpuFacts {
@@ -122,17 +128,48 @@ fn an_unknown_compute_capability_is_not_blackwell() {
     assert!(!order.contains(&"basalt"));
 }
 
+/// The standing policy, since #107 ("A model is not bound to an engine"): an engine is offered for a model by what its own
+/// package can run, never by the model's identity or family. A plain GGUF of a family no specialist documents is therefore
+/// offered to every engine that reads a GGUF on this card; llama.cpp leads only because it reads the file without a
+/// conversion, and each specialist stays listed with `engine_choice_unlisted` as its reason.
 #[test]
-fn a_generic_gguf_is_llama_cpp_only_on_any_card() {
+fn a_generic_gguf_is_offered_to_every_gguf_engine_on_any_card() {
     let (_t, m) = model("m", "llama");
-    for g in [
-        gpu("NVIDIA GeForce RTX 5070 Ti", GpuVendor::Nvidia, 16_303, Some((12, 0))),
-        gpu("NVIDIA GeForce RTX 4090", GpuVendor::Nvidia, 24_563, Some((8, 9))),
-        gpu("AMD Radeon RX 7900 XTX", GpuVendor::Amd, 24_576, None),
-        gpu("Intel(R) Arc(TM) B580 Graphics", GpuVendor::Intel, 12_288, None),
-    ] {
-        let hw = facts(g);
-        assert_eq!(order(&hw, &m), ["llama_cpp"], "no specialist lists this family");
+    // the same file set of a family every specialist documents, for the "nothing was taken away" half of the test
+    let (_u, documented) = model("m", "qwen4exp");
+    let cases: &[(&str, GpuFacts, &[&str], &[&str])] = &[
+        (
+            "RTX 5070 Ti",
+            gpu("NVIDIA GeForce RTX 5070 Ti", GpuVendor::Nvidia, 16_303, Some((12, 0))),
+            &["llama_cpp", "polystrata", "strata", "basalt"],
+            &["polystrata", "strata", "basalt", "llama_cpp"],
+        ),
+        ("RTX 4090", gpu("NVIDIA GeForce RTX 4090", GpuVendor::Nvidia, 24_563, Some((8, 9))), &["llama_cpp", "polystrata", "strata"], &["polystrata", "strata", "llama_cpp"]),
+        ("RX 7900 XTX", gpu("AMD Radeon RX 7900 XTX", GpuVendor::Amd, 24_576, None), &["llama_cpp", "strata", "polystrata"], &["strata", "polystrata", "llama_cpp"]),
+        ("Arc B580", gpu("Intel(R) Arc(TM) B580 Graphics", GpuVendor::Intel, 12_288, None), &["llama_cpp", "strata"], &["llama_cpp", "strata"]),
+    ];
+    for (card, g, want, want_documented) in cases {
+        let hw = facts(g.clone());
+        let offered = choices(&hw, &m);
+        let names: Vec<&str> = offered.iter().map(|c| c.engine.as_str()).collect();
+        assert_eq!(names, *want, "{card}: a family the specialist does not document does not remove it");
+        // llama.cpp leads, and says why: it reads the GGUF in place, where the specialists would convert it
+        assert_eq!(offered[0].engine, EngineId::LlamaCpp, "{card}");
+        assert_eq!(offered[0].reason.code, Code::EngineChoiceFallback, "{card}: llama.cpp leads because it reads the file without a conversion");
+        // every other engine is still offered, with the reason it is not the first: the family is not one it documents
+        for c in &offered[1..] {
+            assert_ne!(c.support.level, SupportLevel::Unsupported, "{card}: {} is still offerable: {:?}", c.engine.as_str(), c.support.reasons);
+            assert_eq!(c.reason.code, Code::EngineChoiceUnlisted, "{card}: {} keeps its seat with the unlisted reason", c.engine.as_str());
+        }
+        // the card offers a documented family of the same shape the same engines: only the leader moved, so no engine was
+        // refused for the model's identity
+        let documented_order: Vec<&str> = choices(&hw, &documented).iter().map(|c| c.engine.as_str()).collect();
+        assert_eq!(documented_order, *want_documented, "{card}");
+        let mut mine = names.clone();
+        let mut theirs = documented_order.clone();
+        mine.sort_unstable();
+        theirs.sort_unstable();
+        assert_eq!(mine, theirs, "{card}: the same engines are offered either way");
     }
 }
 

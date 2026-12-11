@@ -251,21 +251,29 @@ fn install_old_basalt(lib: &Library) {
 }
 
 /// A model that is exactly the verified file set, by size (the files hold nothing; nothing reads them here).
-fn pinned_model(lib: &Library, dir: &Path) -> ModelFiles {
-    let shards: Vec<PathBuf> = plinth_engines::qwen4::GGUF_SHARDS
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let f = dir.join(format!("pinned-{i}.gguf"));
-            std::fs::File::create(&f).unwrap().set_len(p.size).unwrap();
-            f
-        })
-        .collect();
+///
+/// `None` when this machine has no room for stand-ins of the pinned sizes: the two parts are 36.2 GB together, so a volume
+/// with less scratch than that fails the `set_len` instead of skipping. The caller says so and passes, as `basalt`'s own
+/// `pinned_model` does.
+fn pinned_model(lib: &Library, dir: &Path) -> Option<ModelFiles> {
+    let mut shards: Vec<PathBuf> = Vec::new();
+    for (i, p) in plinth_engines::qwen4::GGUF_SHARDS.iter().enumerate() {
+        let f = dir.join(format!("pinned-{i}.gguf"));
+        let file = std::fs::File::create(&f).unwrap();
+        if let Err(e) = file.set_len(p.size) {
+            if e.kind() == std::io::ErrorKind::StorageFull {
+                eprintln!("no room for a {} byte stand-in ({e}): skipped, this test needs about 37 GB of scratch", p.size);
+                return None;
+            }
+            panic!("{}: {e}", f.display());
+        }
+        shards.push(f);
+    }
     // the published hashes as a download records them for these versions of the files, so the content counts as shown
     for (f, p) in shards.iter().zip(plinth_engines::qwen4::GGUF_SHARDS.iter()) {
         plinth_engines::model_digest::record(lib, f, p.sha256, plinth_engines::model_digest::Origin::Download).unwrap();
     }
-    ModelFiles { name: "m".into(), shards, total_bytes: 0, facts: Default::default(), companions: vec![] }
+    Some(ModelFiles { name: "m".into(), shards, total_bytes: 0, facts: Default::default(), companions: vec![] })
 }
 
 fn setup() -> (tempfile::TempDir, Library, Fake) {
@@ -462,7 +470,8 @@ fn a_converted_pack_made_by_the_old_basalt_needs_conversion_for_the_new_release_
     assert_eq!(builds[0].build.version, "v0.7.2");
     assert!(!ad.pack_status(&builds[0]).unwrap().1.usable());
     assert!(ad.pack_status(&builds[1]).unwrap().1.usable(), "the old pack still belongs to the old build");
-    assert_eq!(ad.pick_build_for(&LaunchOptions::default(), &pinned_model(&lib, _t.path())).unwrap().0.build.version, "v0.6.2");
+    let Some(model) = pinned_model(&lib, _t.path()) else { return };
+    assert_eq!(ad.pick_build_for(&LaunchOptions::default(), &model).unwrap().0.build.version, "v0.6.2");
 }
 #[test]
 fn a_release_whose_name_and_size_disagree_with_the_pinned_one_is_refused() {
