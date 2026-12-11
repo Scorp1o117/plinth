@@ -103,7 +103,18 @@ pub fn serve(args: ServeArgs) -> Res<u8> {
         // the routing map, and the launcher that turns a definition into a launch. Without `--instances` nothing of this
         // is built and the gateway serves the 0.1.7 single-model flow exactly as before.
         let attached = if args.instances {
-            Some(plinth_engines::instances::attach(&host.gateway, &host.library, manager.clone(), None, false))
+            // One gateway per library (docs/instances-v1.md section 8): the library's `.gateway.lock` comes
+            // first, before the migration writes anything. A second process told to listen on another port
+            // is refused here, naming the gateway that already serves this library; nothing was started.
+            match plinth_engines::instances::attach(&host.gateway, &host.library, manager.clone(), None, false) {
+                Ok(a) => {
+                    if let Some(note) = a.lock.reclaimed_note() {
+                        out::note(note);
+                    }
+                    Some(a)
+                }
+                Err(e) => return Err(err(e)),
+            }
         } else {
             None
         };

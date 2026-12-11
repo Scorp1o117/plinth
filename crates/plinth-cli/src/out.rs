@@ -235,6 +235,10 @@ pub fn exit_for(code: Code) -> u8 {
         CorruptBlob | CoreHashMismatch | EngineHashMismatch | DownloadHashMismatch | DownloadSizeMismatch | BudgetExceeded | DiskFull => exit::CHECK_FAILED,
         // a check refused before anything started: the definition is not usable, or the alias is claimed twice
         InstanceUnreadable | InstanceInvalid | InstanceAliasConflict => exit::CHECK_FAILED,
+        // one gateway per library (docs/instances-v1.md section 8): another process already serves this library, so
+        // this one did not become its gateway and started nothing. A plain error (1), like a gateway that cannot
+        // be asked.
+        GatewayLocked => exit::ERROR,
         _ => exit::ERROR,
     }
 }

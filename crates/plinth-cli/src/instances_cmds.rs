@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use plinth_core::msg::{Code, Coded};
+use plinth_engines::instances::gateway_lock::{self, GatewayHolder, Probe};
 use plinth_engines::instances::{
     migrate_default, validate_alias, AutoLoad, EngineRef, Instance, InstanceStore, KeepWarm, LaunchParams, ModelRef, MigrationOutcome,
 };
@@ -206,8 +207,9 @@ fn runtime() -> Res<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
 }
 
-/// `http://127.0.0.1:<port>`: the gateway of this PC, from the same shared settings `plinth status`
-/// and `plinth stop` use (the app's saved `gateway_port`, 17870 unless changed there).
+/// `http://127.0.0.1:<port>`: the address `plinth status` and `plinth stop` use, from the same shared settings
+/// (the app's saved `gateway_port`, 17870 unless changed there). It is *one* of the two proofs of section 8 —
+/// the other is the library's own lock, see [`gateway_of`].
 fn gateway_base() -> Res<String> {
     local_base(&plinth_runtime::settings::default_gateway_url())
 }
@@ -257,32 +259,122 @@ fn no_registry(base: &str) -> Box<dyn std::error::Error> {
     refusal(Coded::new(Code::NotImplementedHere).with("what", "instance definitions"), message, exit::ERROR)
 }
 
-/// What a gateway on this PC answers about instances (section 7: everything goes through it when it runs).
-enum Served {
+/// What answers on the address that was asked.
+enum Answer {
     /// The gateway serves the registry; the value is its `instances` array.
-    Gateway(Value),
+    Registry(Value),
     /// A gateway answers, but this one has no instance registry.
     NoRegistry,
-    /// Nothing answers at the address.
-    Down,
+    /// Nothing answers at that address.
+    Nothing,
 }
 
-async fn served(c: &reqwest::Client, base: &str) -> Res<Served> {
-    match read(c, base, "/plinth/v1/instances").await {
+/// The library's gateway, as the two proofs of section 8 find it: the library's own `.gateway.lock` (which says
+/// *this* library has a gateway, whatever port it listens on) and the configured port (which says something
+/// answers). They are kept apart on purpose: a gateway answering on the port for another library is not this
+/// library's gateway, and the lock is what decides.
+struct Found {
+    /// The address that was asked: the holder's own port when the lock is held, else the configured one.
+    base: String,
+    /// The lock's holder when the lock is held — this library has a gateway. `None` when no process is one.
+    holder: Option<GatewayHolder>,
+    /// Which proof said "a gateway runs", for the person and for `--json`: `lock` (the library's lock is
+    /// held), `port` (only the port answered: a gateway that does not serve this library), `none`.
+    told_by: &'static str,
+    /// What the address answered.
+    answer: Answer,
+}
+
+impl Found {
+    /// The live rows, only when this library's own gateway serves them.
+    fn rows(&self) -> Option<&Value> {
+        match (&self.answer, self.holder.is_some()) {
+            (Answer::Registry(v), true) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// A process holds this library's lock but answers no instance registry: a mode this build does not
+    /// start, and one the command line never writes behind.
+    fn locked_without_registry(&self) -> bool {
+        self.holder.is_some() && matches!(self.answer, Answer::NoRegistry)
+    }
+
+    /// The same answer for `--json`, including which proof said it.
+    fn describe(&self) -> Value {
+        json!({
+            "running": self.holder.is_some(),
+            "told_by": self.told_by,
+            "pid": self.holder.as_ref().map(|h| json!(h.pid)).unwrap_or(Value::Null),
+            "port": self.holder.as_ref().and_then(|h| h.gateway_port).map(|p| json!(p)).unwrap_or(Value::Null),
+            "url": self.base,
+            "port_answers": !matches!(self.answer, Answer::Nothing),
+        })
+    }
+}
+
+/// Is a gateway running for *this library*? Section 8: the lock first, the port second, and the answer says
+/// which one told it. A lock held by a process whose port does not answer is a refusal, not an invitation to
+/// write behind its back; a port that answers while the lock is free belongs to a gateway that serves another
+/// library, and this library's definitions are then the command line's to write.
+async fn gateway_of(c: &reqwest::Client, lib: &Library) -> Res<Found> {
+    let configured = gateway_base()?;
+    let lock_path = gateway_lock::path(lib);
+    let holder = match gateway_lock::probe(lib) {
+        Ok(Probe::Held(h)) => h,
+        Ok(Probe::Free) => None,
+        Err(e) => {
+            let message = format!("cannot read {} to see whether a gateway serves this library: {e}", lock_path.display());
+            return Err(refusal(Coded::new(Code::GatewayUnreachable).with("detail", message.clone()), message, exit::ERROR));
+        }
+    };
+    // the holder's own port, when it wrote one: that is where the running gateway answers, however this process
+    // was configured (`settings.json`` gateway_port` says something answers, not what serves this library)
+    let base = match holder.as_ref().and_then(|h| h.gateway_port) {
+        Some(port) => gateway_lock::url_of(port),
+        None => configured.clone(),
+    };
+    let answer = match read(c, &base, "/plinth/v1/instances").await {
         Ok(r) => {
             let code = r.status();
             let body: Value = r.json().await.unwrap_or(Value::Null);
             if code.is_success() {
-                Ok(Served::Gateway(body["instances"].clone()))
+                Answer::Registry(body["instances"].clone())
             } else if code.as_u16() == 404 {
-                Ok(Served::NoRegistry)
+                Answer::NoRegistry
             } else {
-                Err(out::api_error(code.as_u16(), &body, "the gateway refused the instance listing"))
+                return Err(out::api_error(code.as_u16(), &body, "the gateway refused the instance listing"));
             }
         }
-        Err(PeerError::Transport(e)) if down(&e) => Ok(Served::Down),
-        Err(e) => Err(peer_error(e)),
+        Err(PeerError::Transport(e)) if down(&e) => Answer::Nothing,
+        Err(e) => return Err(peer_error(e)),
+    };
+    let told_by = if holder.is_some() {
+        "lock"
+    } else if matches!(answer, Answer::Registry(_) | Answer::NoRegistry) {
+        "port"
+    } else {
+        "none"
+    };
+    if let Some(h) = &holder {
+        if matches!(answer, Answer::Nothing) {
+            let who = match h.gateway_port {
+                Some(_) => format!("a Plinth process (pid {})", h.pid),
+                None => "a Plinth process".to_string(),
+            };
+            let message = format!(
+                "{who} holds {}, so it is this library's gateway, but nothing answers at {base}. Nothing was written behind its back: wait for it to finish starting, or stop it and ask again.",
+                lock_path.display()
+            );
+            return Err(refusal(Coded::new(Code::GatewayUnreachable).with("detail", message.clone()), message, exit::ERROR));
+        }
+    } else if !matches!(answer, Answer::Nothing) {
+        out::note(format!(
+            "no process holds {}, so no gateway serves this library; the gateway that answers on {base} is not this library's own. The lock, not the port, decides (docs/instances-v1.md section 8).",
+            lock_path.display()
+        ));
     }
+    Ok(Found { base, holder, told_by, answer })
 }
 
 fn live_of<'a>(live: &'a Value, alias: &str) -> Option<&'a Value> {
@@ -401,14 +493,14 @@ fn live_row(v: &Value) -> Value {
 fn list(args: LibArgs) -> Res<u8> {
     let lib = args.open()?;
     let store = InstanceStore::new(&lib);
-    let base = gateway_base()?;
     let rt = runtime()?;
     rt.block_on(async move {
         let c = client(Duration::from_secs(15))?;
-        let live = match served(&c, &base).await? {
-            Served::Gateway(rows) => rows,
-            _ => Value::Null,
-        };
+        // Section 8: the rows are the ones this library's own gateway serves. `gateway.describe()` says
+        // whether the lock or the port found it, so a person whose port answers for another library is
+        // not left guessing why every row says `stopped`.
+        let found = gateway_of(&c, &lib).await?;
+        let live = found.rows().cloned().unwrap_or(Value::Null);
         let listed = store.list();
         let mut rows: Vec<Value> = Vec::new();
         for def in &listed.instances {
@@ -419,7 +511,7 @@ fn list(args: LibArgs) -> Res<u8> {
         }
         rows.sort_by(|a, b| a["alias"].as_str().unwrap_or("").cmp(b["alias"].as_str().unwrap_or("")));
         if out::json() {
-            out::print_json(json!({ "instances": rows }))?;
+            out::print_json(json!({ "instances": rows, "gateway": found.describe() }))?;
             return Ok(exit::OK);
         }
         if rows.is_empty() {
@@ -448,14 +540,11 @@ fn show(alias: &str, args: LibArgs) -> Res<u8> {
     validate_alias(alias).map_err(|reason| out::usage(format!("the instance alias {reason}")))?;
     let lib = args.open()?;
     let def = InstanceStore::new(&lib).get(alias).map_err(manage_err)?;
-    let base = gateway_base()?;
     let rt = runtime()?;
     rt.block_on(async move {
         let c = client(Duration::from_secs(15))?;
-        let live = match served(&c, &base).await? {
-            Served::Gateway(rows) => live_of(&rows, &def.alias).cloned(),
-            _ => None,
-        };
+        let found = gateway_of(&c, &lib).await?;
+        let live = found.rows().and_then(|rows| live_of(rows, &def.alias).cloned());
         let row = with_timing(instance_row(&def, live.as_ref()), None);
         if out::json() {
             out::print_json(row)?;
@@ -528,47 +617,47 @@ fn create(a: CreateArgs) -> Res<u8> {
         (Some(_), Some(_)) => unreachable!("checked above"),
     };
     let store = InstanceStore::new(&lib);
-    let base = gateway_base()?;
     let rt = runtime()?;
     rt.block_on(async move {
         let c = client(Duration::from_secs(60))?;
-        let (row, written_by) = match served(&c, &base).await? {
-            Served::Gateway(_) => {
-                // Read-your-writes (section 4.1): the gateway answers 201 only after the routing map
-                // names the new alias, so a request issued after this returns is routed, never 404.
-                let r = match send_signed(&c, &base, reqwest::Method::POST, "/plinth/v1/instances".to_string(), Some(&json!(def))).await {
-                    Ok(r) => r,
-                    Err(e) => return Err(peer_error(e)),
-                };
-                let code = r.status();
-                let body: Value = r.json().await.unwrap_or(Value::Null);
-                if !code.is_success() {
-                    return Err(out::api_error(code.as_u16(), &body, "the gateway refused the definition"));
-                }
-                let created: Instance = serde_json::from_value(body).unwrap_or_else(|_| def.clone());
-                (instance_row(&created, None), "gateway")
+        let found = gateway_of(&c, &lib).await?;
+        let base = found.base.clone();
+        let (row, written_by) = if found.rows().is_some() {
+            // Read-your-writes (section 4.1): the gateway answers 201 only after the routing map
+            // names the new alias, so a request issued after this returns is routed, never 404.
+            let r = match send_signed(&c, &base, reqwest::Method::POST, "/plinth/v1/instances".to_string(), Some(&json!(def))).await {
+                Ok(r) => r,
+                Err(e) => return Err(peer_error(e)),
+            };
+            let code = r.status();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            if !code.is_success() {
+                return Err(out::api_error(code.as_u16(), &body, "the gateway refused the definition"));
             }
-            Served::NoRegistry => return Err(no_registry(&base)),
-            Served::Down => {
-                // No gateway holds this library, so the command line is the writer (section 8). The
-                // next gateway start loads the file before its first request. Create never edits an
-                // existing definition: a changed definition is `remove` then `create` (section 4.6),
-                // and the refusal uses the same `instance_alias_conflict` words as the route's.
-                if store.exists(&def.alias) {
-                    let message = format!("the name {:?} is already used by instance {:?}; choose a different name", def.alias, def.alias);
-                    return Err(refusal(
-                        Coded::new(Code::InstanceAliasConflict).with("alias", def.alias.clone()).with("other", def.alias.clone()),
-                        message,
-                        exit::CHECK_FAILED,
-                    ));
-                }
-                store.put(&def).map_err(manage_err)?;
-                out::note(format!(
-                    "no gateway answers at {base}, so nothing routes yet: the next gateway start loads {}",
-                    store.path(&def.alias).map(|p| p.display().to_string()).unwrap_or_else(|_| def.alias.clone())
+            let created: Instance = serde_json::from_value(body).unwrap_or_else(|_| def.clone());
+            (instance_row(&created, None), "gateway")
+        } else if found.locked_without_registry() {
+            return Err(no_registry(&base));
+        } else {
+            // No gateway holds this library, so the command line is the writer (section 8). The
+            // next gateway start loads the file before its first request. Create never edits an
+            // existing definition: a changed definition is `remove` then `create` (section 4.6),
+            // and the refusal uses the same `instance_alias_conflict` words as the route's.
+            if store.exists(&def.alias) {
+                let message = format!("the name {:?} is already used by instance {:?}; choose a different name", def.alias, def.alias);
+                return Err(refusal(
+                    Coded::new(Code::InstanceAliasConflict).with("alias", def.alias.clone()).with("other", def.alias.clone()),
+                    message,
+                    exit::CHECK_FAILED,
                 ));
-                (instance_row(&def, None), "cli")
             }
+            store.put(&def).map_err(manage_err)?;
+            out::note(format!(
+                "no gateway holds {} (and nothing answers at {base}), so nothing routes yet: the next gateway start loads {}",
+                gateway_lock::path(&lib).display(),
+                store.path(&def.alias).map(|p| p.display().to_string()).unwrap_or_else(|_| def.alias.clone())
+            ));
+            (instance_row(&def, None), "cli")
         };
         if out::json() {
             let mut out_row = row;
@@ -690,38 +779,40 @@ fn remove(alias: &str, args: LibArgs) -> Res<u8> {
     validate_alias(alias).map_err(|reason| out::usage(format!("the instance alias {reason}")))?;
     let lib = args.open()?;
     let store = InstanceStore::new(&lib);
-    let base = gateway_base()?;
     let rt = runtime()?;
     rt.block_on(async move {
         let c = client(Duration::from_secs(60))?;
+        let found = gateway_of(&c, &lib).await?;
+        let base = found.base.clone();
         let target = format!("/plinth/v1/instances/{alias}");
-        match served(&c, &base).await? {
-            Served::Gateway(_) => {
-                // 200 only once the record and its ids are gone from the routing map (section 4.6);
-                // 409 `instance_running` while it runs — Plinth never stops one to delete it.
-                let r = match send_signed(&c, &base, reqwest::Method::DELETE, target, None).await {
-                    Ok(r) => r,
-                    Err(e) => return Err(peer_error(e)),
-                };
-                let code = r.status();
-                let body: Value = r.json().await.unwrap_or(Value::Null);
-                if !code.is_success() {
-                    return Err(out::api_error(code.as_u16(), &body, "the gateway refused the removal"));
-                }
-                removed_json(alias, "gateway")
+        if found.rows().is_some() {
+            // 200 only once the record and its ids are gone from the routing map (section 4.6);
+            // 409 `instance_running` while it runs — Plinth never stops one to delete it.
+            let r = match send_signed(&c, &base, reqwest::Method::DELETE, target, None).await {
+                Ok(r) => r,
+                Err(e) => return Err(peer_error(e)),
+            };
+            let code = r.status();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            if !code.is_success() {
+                return Err(out::api_error(code.as_u16(), &body, "the gateway refused the removal"));
             }
-            Served::NoRegistry => return Err(no_registry(&base)),
-            Served::Down => {
-                // Nothing holds the library, so nothing can be running from it; the file is the whole state.
-                store.get(alias).map_err(manage_err)?;
-                let gone = store.remove(alias).map_err(manage_err)?;
-                if !gone {
-                    let message = format!("there is no instance called {alias:?} in {}", store.dir().display());
-                    return Err(refusal(Coded::new(Code::InstanceUnknown).with("alias", alias), message, exit::MISSING));
-                }
-                out::note(format!("no gateway answers at {base}: the definition is removed and nothing was routing it"));
-                removed_json(alias, "cli")
+            removed_json(alias, "gateway")
+        } else if found.locked_without_registry() {
+            Err(no_registry(&base))
+        } else {
+            // Nothing holds the library, so nothing can be running from it; the file is the whole state.
+            store.get(alias).map_err(manage_err)?;
+            let gone = store.remove(alias).map_err(manage_err)?;
+            if !gone {
+                let message = format!("there is no instance called {alias:?} in {}", store.dir().display());
+                return Err(refusal(Coded::new(Code::InstanceUnknown).with("alias", alias), message, exit::MISSING));
             }
+            out::note(format!(
+                "no gateway holds {} (and nothing answers at {base}): the definition is removed and nothing was routing it",
+                gateway_lock::path(&lib).display()
+            ));
+            removed_json(alias, "cli")
         }
     })
 }
@@ -759,17 +850,22 @@ fn drive(what: Driven, alias: &str, wait_secs: u64, args: LibArgs) -> Res<u8> {
     if wait_secs == 0 {
         return Err(out::usage("--wait-secs must be at least 1"));
     }
-    // The library is read so a wrong `--library` is refused before the gateway is asked, and so
-    // `--json` carries `library_used`; the gateway is the one that acts.
-    let _ = args.open()?;
-    let base = gateway_base()?;
+    // The library is read so a wrong `--library` is refused before the gateway is asked, and so the
+    // library's own lock can say whether a gateway serves it at all (section 8); the gateway is the one
+    // that acts.
+    let lib = args.open()?;
     let rt = runtime()?;
     rt.block_on(async move {
         let c = client(Duration::from_secs(wait_secs))?;
-        match served(&c, &base).await? {
-            Served::Down => return Err(nothing_running(&base)),
-            Served::NoRegistry => return Err(no_registry(&base)),
-            Served::Gateway(_) => {}
+        let found = gateway_of(&c, &lib).await?;
+        let base = found.base.clone();
+        if found.locked_without_registry() {
+            return Err(no_registry(&base));
+        }
+        if found.rows().is_none() {
+            // No process holds this library's lock, so no engine of this library runs anywhere: start
+            // nothing from here (the gateway process owns the instance processes, section 2.3).
+            return Err(nothing_running(&base));
         }
         let target = format!("/plinth/v1/instances/{alias}/{}", what.word());
         let t = Instant::now();
@@ -832,12 +928,12 @@ fn logs(alias: &str, lines: usize, args: LibArgs) -> Res<u8> {
     let lines = lines.clamp(1, 10_000);
     let lib = args.open()?;
     let store = InstanceStore::new(&lib);
-    let base = gateway_base()?;
     let rt = runtime()?;
     rt.block_on(async move {
         let c = client(Duration::from_secs(30))?;
-        let (run_dir, tail, source) = match served(&c, &base).await? {
-            Served::Gateway(_) => {
+        let found = gateway_of(&c, &lib).await?;
+        let base = found.base.clone();
+        let (run_dir, tail, source) = if found.rows().is_some() {
                 // The gateway knows which run is current (section 7), and reads its folder itself.
                 let r = match read(&c, &base, &format!("/plinth/v1/instances/{alias}/logs?lines={lines}")).await {
                     Ok(r) => r,
@@ -848,25 +944,27 @@ fn logs(alias: &str, lines: usize, args: LibArgs) -> Res<u8> {
                 if !code.is_success() {
                     return Err(out::api_error(code.as_u16(), &body, "the gateway refused the log tail"));
                 }
-                let run_dir = body["run_dir"].as_str().map(str::to_string);
-                (run_dir, body["tail"].as_str().unwrap_or_default().to_string(), "gateway")
+            let run_dir = body["run_dir"].as_str().map(str::to_string);
+            (run_dir, body["tail"].as_str().unwrap_or_default().to_string(), "gateway")
+        } else {
+            // No gateway of this library to say which run is current: the record's own `last_run.run_dir`
+            // is the last start, and its log files are on disk. Say plainly that nothing runs.
+            let def = store.get(alias).map_err(manage_err)?;
+            let Some(last) = &def.last_run else {
+                let message = format!("instance {alias:?} has never run, so there is no run folder and no log to read");
+                return Err(refusal(Coded::new(Code::InstanceNotRunning).with("alias", alias), message, exit::MISSING));
+            };
+            let dir = lib.root().join(&last.run_dir);
+            let tail = supervisor::log_tail(&dir, lines);
+            if found.locked_without_registry() {
+                out::note(format!("the gateway at {base} holds this library's lock but serves no instance definitions; this is the log of the last run"));
+            } else {
+                out::note(format!(
+                    "nothing is running: no process holds {}, so this is the log of the last run",
+                    gateway_lock::path(&lib).display()
+                ));
             }
-            other => {
-                // No gateway to say which run is current: the record's own `last_run.run_dir` is the
-                // last start, and its log files are on disk. Say plainly that nothing runs.
-                let def = store.get(alias).map_err(manage_err)?;
-                let Some(last) = &def.last_run else {
-                    let message = format!("instance {alias:?} has never run, so there is no run folder and no log to read");
-                    return Err(refusal(Coded::new(Code::InstanceNotRunning).with("alias", alias), message, exit::MISSING));
-                };
-                let dir = lib.root().join(&last.run_dir);
-                let tail = supervisor::log_tail(&dir, lines);
-                match other {
-                    Served::Down => out::note(format!("nothing is running: no gateway answers at {base}; this is the log of the last run")),
-                    _ => out::note(format!("the gateway at {base} serves no instance definitions; this is the log of the last run")),
-                }
-                (Some(dir.to_string_lossy().replace('\\', "/")), tail, "disk")
-            }
+            (Some(dir.to_string_lossy().replace('\\', "/")), tail, "disk")
         };
         if out::json() {
             out::print_json(json!({ "alias": alias, "lines": lines, "run_dir": run_dir, "tail": tail, "source": source }))?;
@@ -892,34 +990,36 @@ fn logs(alias: &str, lines: usize, args: LibArgs) -> Res<u8> {
 
 fn migrate(no_hash: bool, args: LibArgs) -> Res<u8> {
     let lib = args.open()?;
-    let base = gateway_base()?;
     let rt = runtime()?;
     rt.block_on(async move {
         let c = client(Duration::from_secs(600))?;
-        let (answer, written_by) = match served(&c, &base).await? {
-            Served::Gateway(_) => {
-                // While a gateway holds the library, the migration is a command to it: it writes and
-                // rebuilds the routing map before it answers (sections 4.1, 8).
-                let r = match send_signed(&c, &base, reqwest::Method::POST, "/plinth/v1/instances/migrate".to_string(), Some(&json!({ "no_hash": no_hash }))).await {
-                    Ok(r) => r,
-                    Err(e) => return Err(peer_error(e)),
-                };
-                let code = r.status();
-                let body: Value = r.json().await.unwrap_or(Value::Null);
-                if !code.is_success() {
-                    return Err(out::api_error(code.as_u16(), &body, "the gateway refused the migration"));
-                }
-                (body, "gateway")
+        let found = gateway_of(&c, &lib).await?;
+        let base = found.base.clone();
+        let (answer, written_by) = if found.rows().is_some() {
+            // While a gateway holds the library, the migration is a command to it: it writes and
+            // rebuilds the routing map before it answers (sections 4.1, 8).
+            let r = match send_signed(&c, &base, reqwest::Method::POST, "/plinth/v1/instances/migrate".to_string(), Some(&json!({ "no_hash": no_hash }))).await {
+                Ok(r) => r,
+                Err(e) => return Err(peer_error(e)),
+            };
+            let code = r.status();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            if !code.is_success() {
+                return Err(out::api_error(code.as_u16(), &body, "the gateway refused the migration"));
             }
-            Served::NoRegistry => return Err(no_registry(&base)),
-            Served::Down => {
-                let outcome = migrate_default(&lib, None, no_hash).map_err(manage_err)?;
-                let answer = migration_json(&outcome);
-                if outcome.created() {
-                    out::note(format!("no gateway answers at {base}, so nothing routes yet: the next gateway start loads instances/default.json"));
-                }
-                (answer, "cli")
+            (body, "gateway")
+        } else if found.locked_without_registry() {
+            return Err(no_registry(&base));
+        } else {
+            let outcome = migrate_default(&lib, None, no_hash).map_err(manage_err)?;
+            let answer = migration_json(&outcome);
+            if outcome.created() {
+                out::note(format!(
+                    "no gateway holds {} (and nothing answers at {base}), so nothing routes yet: the next gateway start loads instances/default.json",
+                    gateway_lock::path(&lib).display()
+                ));
             }
+            (answer, "cli")
         };
         if out::json() {
             let mut v = answer;

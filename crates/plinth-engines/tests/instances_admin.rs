@@ -105,6 +105,8 @@ impl InstanceLauncher for FakeLauncher {
 struct Rig {
     base: String,
     reg: InstanceRegistry,
+    /// The library's gateway lock, held for as long as this rig's gateway serves it (section 8).
+    _lock: plinth_engines::instances::GatewayLock,
     _dir: tempfile::TempDir,
 }
 
@@ -130,7 +132,8 @@ async fn rig(defs: &[Instance]) -> Rig {
     // A data folder of its own: the test never reads or writes the real %APPDATA%\Plinth.
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let attached = attach(&gw, &lib, Arc::new(FakeLauncher { dir: dir.path().to_path_buf() }), Some(&data), true);
+    let attached = attach(&gw, &lib, Arc::new(FakeLauncher { dir: dir.path().to_path_buf() }), Some(&data), true)
+        .expect("the library is not served by another gateway");
     assert!(
         matches!(&attached.migration, Ok(m) if !m.created()),
         "a library with no models and no desktop selection migrates nothing"
@@ -138,7 +141,7 @@ async fn rig(defs: &[Instance]) -> Rig {
     let base = format!("http://{}", gw.addr());
     // The gateway's accept loop holds its state; the test's lifetime owns it.
     std::mem::forget(gw);
-    Rig { base, reg: attached.registry, _dir: dir }
+    Rig { base, reg: attached.registry, _lock: attached.lock, _dir: dir }
 }
 
 fn client() -> reqwest::Client {
@@ -364,7 +367,8 @@ async fn the_migration_runs_once_at_attach_and_copies_the_old_files_first() {
 
     let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
     // `no_hash`: a 30 GB model is not hashed at a gateway start (section 6.2); the first start fills it in.
-    let first = attach(&gw, &lib, Arc::new(FakeLauncher { dir: dir.path().to_path_buf() }), Some(&data), true);
+    let first = attach(&gw, &lib, Arc::new(FakeLauncher { dir: dir.path().to_path_buf() }), Some(&data), true)
+        .expect("the first gateway takes the library's lock");
     let MigrationOutcome::Created { instance, backup_dir, .. } = first.migration.expect("the migration ran eagerly") else {
         panic!("a 0.1.x selection must migrate to `default`");
     };
@@ -381,8 +385,12 @@ async fn the_migration_runs_once_at_attach_and_copies_the_old_files_first() {
     let written = std::fs::read(first.store.dir().join("default.json")).unwrap();
 
     // A second start of the gateway writes nothing at all: `default.json`'s presence is the whole test.
+    // Section 8 first: while the first gateway holds the library's lock, a second one is refused, so the
+    // first one lets it go here — the clean stop that ends a gateway.
+    drop(first.lock);
     let gw2 = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
-    let second = attach(&gw2, &lib, Arc::new(FakeLauncher { dir: dir.path().to_path_buf() }), Some(&data), true);
+    let second = attach(&gw2, &lib, Arc::new(FakeLauncher { dir: dir.path().to_path_buf() }), Some(&data), true)
+        .expect("the library's lock was released by the clean stop");
     assert!(
         matches!(second.migration, Ok(MigrationOutcome::AlreadyExists { .. })),
         "a second migration must write nothing"

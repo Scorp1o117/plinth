@@ -216,6 +216,11 @@ codes! {
     // crashed engine's own last line verbatim in `detail`, never a Plinth reading of it.
     InstancePortUnowned = "instance_port_unowned" ["port", "pid"] Text;
     InstanceRestartExhausted = "instance_restart_exhausted" ["detail"] Text;
+    // ---- one gateway per library (docs/instances-v1.md section 8): the library-level lock's refusal. A
+    // process that wanted to be the gateway for a library another process already serves answers this and
+    // starts nothing. `pid` and `gateway_port` are the *holder's*, read from `<library>/instances/.gateway.lock`
+    // (0 when its text could not be read yet); the lock itself, never that text, is the proof.
+    GatewayLocked = "gateway_locked" ["pid", "gateway_port"] Text;
     // ---- gateway routing and queueing (docs/instances-v1.md sections 4, 5): the answer a request
     // gets when the instance it names is stopped, failed, starting, stopping or busy. `model_not_found`
     // above also carries `known` (every routed id) from the gateway's 404; `known` is display-only here

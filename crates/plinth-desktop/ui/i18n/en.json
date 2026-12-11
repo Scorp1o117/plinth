@@ -964,6 +964,7 @@
   "msg.firewall_run_failed": "Could not run netsh: {detail}",
   "msg.gateway_failed.what": "The unified API could not start",
   "msg.gateway_failed.why": "{detail}",
+  "msg.gateway_locked": "Another Plinth process (pid {pid}) is already the gateway for this library on port {gateway_port}; this one did not start a second gateway, so ask the running one instead (the `plinth instance …` commands do).",
   "msg.gateway_not_open": "The unified API is not open, so this feature is not available.",
   "msg.gateway_open_failed.what": "The unified API is not open, so a model cannot start",
   "msg.gateway_open_failed.why": "The unified API could not open: {detail}. Choose another port in Settings, restart Plinth, then try again.",

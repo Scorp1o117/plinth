@@ -929,7 +929,11 @@ Design points:
   current.
 * **`create` never starts anything.** It validates (alias syntax, conflict, model resolvable, engine build present) and
   writes the definition (through the gateway when one runs); starting is a separate, explicit command — the same split
-  as `models load` vs `models fit`.
+  as `models load` vs `models fit`. **An installed engine build is a requirement of `create`**, because what it writes is
+  something it means to run: a library with no build of the named engine refuses at create time with `no_build` and exit 2.
+  The all-null engine triple (§1.2, §6.2) still exists and stays valid — but only for a record the **migration** wrote when
+  it found no build; a `start` on such a record is the structural "no installed build" block (§9), never a create-time
+  error, and no build is invented for it.
 * **`--json` for every command.** One object on stdout with `"schema": 1` through `out::with_schema`
   (`crates/plinth-cli/src/out.rs:65`), errors as `{"schema":1,"error":{"code","params","message"}}` on stderr
   (`out.rs`), and a command that waits prints `{"event":"progress"|"note"}` lines. Same contract as every other command
@@ -1019,6 +1023,28 @@ lifetime:
   `stop`) **ask the running gateway** at that port through the management API, verifying with the local peer proof
   (`local_peer.rs`, `instance.rs` `send_signed`). §2.3 already said the gateway process owns the processes; this is the
   lock that makes it true instead of assumed;
+* **the lock file, and what a second process prints.** The file is `<library>/instances/.gateway.lock` (§1.1); the holder
+  writes `{"schema":1,"pid":…,"started_at":…,"gateway_port":…}` into it for diagnostics and so a person can find the
+  running gateway, and the CLI's commands reach it at that recorded port, which is how the refusal points at the right
+  one when the two processes were configured with different `gateway_port` values. The refusal is `409 gateway_locked`
+  (§4.6) and one sentence: *"another Plinth process (pid 4812) is already the gateway for the library …: it holds
+  …/instances/.gateway.lock, and its gateway listens on http://127.0.0.1:17870. … Ask that gateway instead (the `plinth
+  instance …` commands do), or stop it first with `plinth stop`."* When the holder has not written its pid and port yet
+  (or the text cannot be read), the sentence says that instead of guessing them. A gateway that ends **without**
+  releasing the lock — a crash, a kill — leaves that text behind; the next start finds the lock **free** (the kernel
+  dropped it with the process), reclaims it at once and says so: *"… still named the gateway of pid 4812 on port 17870,
+  yet no process holds its lock any more: that gateway ended without releasing it, so this one reclaimed it. The lock, not
+  the pid written in the file, is the proof — a pid can be reused."* No process is ever asked whether the pid in the file
+  is alive, and nothing waits for one. A clean stop leaves neither a lock nor a text to reclaim, so the next start is
+  simply a start;
+* **"is a gateway running?" is the lock plus the port, and the answer says which one said it.** `plinth instance list
+  --json` carries `"gateway": {"running": true, "told_by": "lock", "pid": 4812, "port": 17870,
+  "url": "http://127.0.0.1:17870", "port_answers": true}`. `told_by: "lock"` means this library's lock is held — this
+  library has a gateway, on whatever port it listens, and its reported state is the one that counts; `"port"` means only
+  the configured port answered, which is a gateway serving *another* library, not this one, and it decides nothing here
+  (`running` is then `false` and the command writes a definition itself, saying so); `"none"` means neither answered. A
+  lock that is held while nothing answers at its port is a refusal with the cause named, never a licence to write behind
+  the holder's back;
 * it holds when the two ports differ, which is the case a port check misses, and it holds across the CLI, `plinth run`
   and the desktop app, which is the case that matters. **The lock also decides who writes a definition:** while a
   gateway holds it, definitions are written only *through* that gateway — `plinth instance create|remove|migrate` are
@@ -1039,6 +1065,18 @@ gateway on a temporary library, no engine started — `create` writes a definiti
 | `external_edit_visible_before_next_request` | hand-editing a record's `model_alias` under a running gateway: the ID the file now declares is listed and routable on the **next** request, and the ID it no longer declares is neither |
 | `mid_write_file_keeps_old_map` | a record truncated to half its JSON, or caught between the `.tmp` write and the `replace_file`: the previous map keeps serving, `/v1/models` and routing still agree on the old content, the file is reported as unreadable (§1.5), no request is answered from the half-written record, and completing the write swaps the new map in one step |
 | `unparsable_record_leaves_others_routable` | one unparsable file keeps every other alias listed and routable, and the map version does not change until that file parses |
+
+The library lock's own tests are smaller and live next to the code — `crates/plinth-engines/tests/instances_gateway_lock.rs`
+(the lock itself, in one process, with two handles of the same file) and `crates/plinth-cli/tests/instances_cli.rs` (real
+`plinth serve --instances` processes over one throw-away library):
+
+| Test | What it proves |
+| --- | --- |
+| `a_second_gateway_on_another_port_refuses_and_the_first_keeps_serving` | two gateways over one library with **different** ports: the second exits with `gateway_locked` and a sentence naming the first's address, starts nothing and leaves nothing listening; the first keeps listing and routing, and `list --json` says `told_by: "lock"` |
+| `a_crashed_gateway_is_reclaimed_with_a_message_and_the_next_start_serves` | a gateway that was killed leaves its text and a free lock: the next start reclaims it at once (no hang, no pid guessed alive), says which gateway it took over, and serves the definitions that were already there |
+| `a_clean_stop_releases_the_lock_so_the_next_start_succeeds` | a clean stop releases the lock and leaves no text to reclaim: the next start is not a reclaim and serves the same library |
+| `lock_contention_leaves_the_instance_files_alone` | the definitions are byte-for-byte the ones that were there before three refused starts, no `.tmp` file is left, and the library still serves what it served |
+| `a_gateway_answering_for_another_library_does_not_serve_this_one` | the port answers for another library while this library's lock is free: `list` reports `told_by: "port"` and `running: false`, `create` writes the definition itself with a note saying why, `start` asks nobody, and the other library's gateway is untouched |
 
 **Failure containment, stated as behaviour:**
 

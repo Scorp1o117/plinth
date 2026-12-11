@@ -107,7 +107,7 @@ struct Rig {
     data: PathBuf,
     /// The port the CLI finds in `<data>/settings.json`; a gateway listens there in `with_gateway`.
     port: u16,
-    _tmp: tempfile::TempDir,
+    _tmp: Arc<tempfile::TempDir>,
 }
 
 impl Rig {
@@ -141,7 +141,19 @@ impl Rig {
         std::fs::create_dir_all(&data).unwrap();
         let port = free_port();
         std::fs::write(data.join("settings.json"), json!({ "schema": 1, "gateway_port": port }).to_string()).unwrap();
-        Rig { lib, data, port, _tmp: tmp }
+        Rig { lib, data, port, _tmp: Arc::new(tmp) }
+    }
+
+    /// **The same library, and a data folder of its own whose `settings.json` names a different port**: exactly
+    /// the shape of two Plinth processes told to listen on two ports for one library — the case section 8's
+    /// library lock covers and a port check misses.
+    fn same_library_other_port(&self) -> Rig {
+        let data = self._tmp.path().join(format!("data-{}", free_port()));
+        std::fs::create_dir_all(&data).unwrap();
+        let port = free_port();
+        assert_ne!(port, self.port, "the second process listens on a port of its own");
+        std::fs::write(data.join("settings.json"), json!({ "schema": 1, "gateway_port": port }).to_string()).unwrap();
+        Rig { lib: self.lib.clone(), data, port, _tmp: Arc::clone(&self._tmp) }
     }
 
     /// The same library, with a real gateway on `port` serving its instances through the registry and a
@@ -163,7 +175,8 @@ impl Rig {
                 })
                 .await
                 .expect("the gateway listens on the test's port");
-                let attached = attach(&gw, &lib, Arc::new(FakeLauncher { dir }), Some(&data), true);
+                let attached = attach(&gw, &lib, Arc::new(FakeLauncher { dir }), Some(&data), true)
+                    .expect("the first gateway takes the library's .gateway.lock");
                 assert!(!attached.migration.as_ref().unwrap().created(), "the test library has no 0.1.x selection to migrate");
                 tx.send(()).unwrap();
                 // the gateway's own accept loop keeps running on this runtime for the rest of the test
@@ -628,35 +641,361 @@ fn a_definition_written_without_a_gateway_is_loaded_by_the_next_gateway_start() 
     drop(serve);
 }
 
-/// `plinth serve --instances` as a real child process on the rig's port and library; killed when the
-/// value is dropped, so a failed assertion never leaves a gateway behind.
-struct Serve(std::process::Child);
+/// `plinth serve --instances` as a real child process on the rig's port and library. Its stdout is read on a
+/// thread for as long as it lives, so a note it prints *after* the ready event (a reclaimed lock, the stop
+/// events) stays readable and the child never writes into a closed pipe. Killed when the value is dropped, so
+/// a failed assertion never leaves a gateway behind.
+struct Serve {
+    child: std::process::Child,
+    lines: Arc<std::sync::Mutex<Vec<String>>>,
+}
 
-impl Drop for Serve {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+impl Serve {
+    /// The child's pid: what the library's lock file must name while it serves.
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Everything the child has printed so far: its events (stdout) and its notes (stderr, where a note goes in
+    /// `--json` mode).
+    fn out(&self) -> String {
+        self.lines.lock().unwrap().join("\n")
+    }
+
+    /// Ends the process the way a crash does: no clean-stop path, no release of the lock's text.
+    fn kill_now(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Waits for the child to end by itself (a clean `plinth stop`), with a bound so a stuck gateway fails
+    /// the test instead of hanging it.
+    fn wait_exit(&mut self) -> i32 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            match self.child.try_wait().expect("ask after the child") {
+                Some(status) => return status.code().unwrap_or(-1),
+                None if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                None => panic!("`plinth serve` did not end within 60 s"),
+            }
+        }
     }
 }
 
-fn serve_in_background(rig: &Rig) -> Serve {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The `serve --instances` command line of one rig, with its own data folder.
+fn serve_command(rig: &Rig) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_plinth"));
     c.args(["serve", "--instances", "--library", rig.lib.to_str().unwrap(), "--listen", &format!("127.0.0.1:{}", rig.port), "--json"]);
     for k in ["PLINTH_JSON", "PLINTH_MAX_NEW_BYTES", "PLINTH_LIBRARY", "PLINTH_MANAGEMENT_KEY", "PLINTH_ENGINE_SCAN", "PLINTH_CRED_TARGET"] {
         c.env_remove(k);
     }
-    c.env("PLINTH_DATA_DIR", &rig.data).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    c.env("PLINTH_DATA_DIR", &rig.data);
+    c
+}
+
+/// Starts `plinth serve --instances` and waits for its `ready` event; panics when it ends first, with
+/// everything it printed.
+fn serve_in_background(rig: &Rig) -> Serve {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    let mut c = serve_command(rig);
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().expect("start plinth serve");
     let out = child.stdout.take().unwrap();
-    for line in BufReader::new(out).lines() {
-        let line = line.unwrap_or_default();
-        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-            if v["event"] == "ready" {
-                return Serve(child);
+    let err = child.stderr.take().unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    // both streams are read for as long as the child lives: a note printed after the ready event (a reclaimed
+    // lock, the stop events) stays readable, and the child never writes into a closed pipe
+    let seen = Arc::clone(&lines);
+    std::thread::spawn(move || {
+        for line in BufReader::new(err).lines() {
+            seen.lock().unwrap().push(line.unwrap_or_default());
+        }
+    });
+    let seen = Arc::clone(&lines);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines() {
+            let line = line.unwrap_or_default();
+            let ready = serde_json::from_str::<Value>(&line).is_ok_and(|v| v["event"] == "ready");
+            seen.lock().unwrap().push(line);
+            if ready {
+                let _ = tx.send(());
+            }
+        }
+    });
+    match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(()) => Serve { child, lines },
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("plinth serve ended without a ready event: {}", lines.lock().unwrap().join("\n"));
+        }
+    }
+}
+
+/// One `plinth serve --instances` run that is expected to *end* by itself (a refusal, which leaves nothing
+/// up), with a bound so a refusal that hangs fails the test instead of hanging it.
+fn serve_once(rig: &Rig) -> Out {
+    use std::process::Stdio;
+    let mut c = serve_command(rig);
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().expect("start plinth serve");
+    // both pipes are read on threads, so a full one can never block the child it is judged by
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let a = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = out.read_to_string(&mut buf);
+        buf
+    });
+    let b = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = err.read_to_string(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let code = loop {
+        match child.try_wait().expect("ask after plinth serve") {
+            Some(status) => break status.code().unwrap_or(-1),
+            None if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("a refused `plinth serve` did not end within 60 s");
+            }
+        }
+    };
+    Out { code, stdout: a.join().unwrap_or_default(), stderr: b.join().unwrap_or_default() }
+}
+
+/// `plinth stop --json` on the rig's port: the whole gateway, not `--model-only`.
+fn stop_gateway(rig: &Rig) -> Out {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_plinth"));
+    c.args(["stop", "--json"]);
+    for k in ["PLINTH_JSON", "PLINTH_MAX_NEW_BYTES", "PLINTH_LIBRARY", "PLINTH_MANAGEMENT_KEY", "PLINTH_ENGINE_SCAN", "PLINTH_CRED_TARGET"] {
+        c.env_remove(k);
+    }
+    c.env("PLINTH_DATA_DIR", &rig.data);
+    let o = c.output().expect("start plinth stop");
+    Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
+}
+
+/// Every file of `<library>/instances` and its bytes, except the two lock files (the gateway lock's text is
+/// not a definition and is *meant* to change while gateways come and go).
+fn definition_files(lib: &Path) -> BTreeMap<String, Vec<u8>> {
+    let dir = lib.join("instances");
+    let mut v = BTreeMap::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !e.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(e.path()) {
+                v.insert(name, bytes);
             }
         }
     }
-    panic!("plinth serve ended without a ready event");
+    v
+}
+
+
+// ------------------------------------------------------------------------------------------------ one gateway per library (section 8)
+
+/// The library's gateway lock, as the test process reads it: the same file the CLI reads.
+fn gateway_lock_file(lib: &Path) -> PathBuf {
+    lib.join("instances").join(".gateway.lock")
+}
+
+/// Who holds the library's lock right now, from the test's own point of view (`plinth_engines`' reader: it
+/// never becomes the gateway).
+fn gateway_holder(lib: &Path) -> Option<plinth_engines::instances::gateway_lock::GatewayHolder> {
+    plinth_engines::instances::gateway_lock::holder(&Library::new(lib))
+}
+
+fn gateway_runs(lib: &Path) -> bool {
+    matches!(
+        plinth_engines::instances::gateway_lock::probe(&Library::new(lib)),
+        Ok(plinth_engines::instances::gateway_lock::Probe::Held(_))
+    )
+}
+
+fn wait_until_lock_free(lib: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while gateway_runs(lib) {
+        assert!(std::time::Instant::now() < deadline, "the killed gateway still holds {}", gateway_lock_file(lib).display());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Section 8's hard case: a second `plinth serve --instances` for the **same library** told to listen on a
+/// **different port** must refuse with `gateway_locked` and point at the running gateway — and the first one
+/// must keep serving, with the definitions exactly where they were.
+#[test]
+fn a_second_gateway_on_another_port_refuses_and_the_first_keeps_serving() {
+    let rig = Rig::new().with_gateway();
+    // a real gateway serves this library: its lock names its pid and its port
+    let holder = gateway_holder(&rig.lib).expect("the running gateway wrote its pid and port into the lock file");
+    assert_eq!(holder.gateway_port, Some(rig.port), "the lock names the port the gateway listens on");
+    assert_eq!(instance(&rig, &["create", "coder", "--model", "owner/repo/rev/model.gguf"]).code, 0);
+
+    // the second process: the same library, its own data folder, and a port of its own
+    let second = rig.same_library_other_port();
+    let o = serve_once(&second);
+    assert_ne!(o.code, 0, "a second gateway for one library is refused: {}{}", o.stdout, o.stderr);
+    let refused = format!("{}{}", o.stdout, o.stderr);
+    assert!(refused.contains("gateway_locked"), "the documented code, as the CLI reports it: {refused}");
+    // it points at the running one, with *its* port — not with the port this second process was told to use
+    assert!(
+        refused.contains(&format!("http://127.0.0.1:{}", rig.port)),
+        "the refusal names the running gateway at port {}: {refused}",
+        rig.port
+    );
+    assert!(
+        !refused.contains(&format!("http://127.0.0.1:{}", second.port)),
+        "it does not point at the port the second process wanted: {refused}"
+    );
+    assert!(refused.contains("already the gateway for the library"), "{refused}");
+    // nothing of the second one listens, and it never became the library's gateway
+    assert!(TcpStream::connect(("127.0.0.1", second.port)).is_err(), "the refused gateway left nothing listening");
+    assert_eq!(gateway_holder(&rig.lib).and_then(|h| h.gateway_port), Some(rig.port), "the first gateway kept the lock");
+
+    // the first one keeps serving: a request is answered, and `list` says the lock found it
+    let ids = model_ids(rig.port);
+    assert!(ids.iter().any(|i| i == "coder"), "the first gateway still lists and routes: {ids:?}");
+    let listed = instance(&rig, &["list"]).json();
+    assert_eq!(listed["gateway"]["running"], true, "{listed}");
+    assert_eq!(listed["gateway"]["told_by"], "lock", "the lock is what says a gateway runs: {listed}");
+    assert_eq!(listed["gateway"]["port"], rig.port, "{listed}");
+    let row = listed["instances"].as_array().unwrap().iter().find(|r| r["alias"] == "coder").cloned().expect("coder is listed");
+    assert_eq!(row["state"], "stopped", "and its live state comes from this library's own gateway: {row}");
+}
+
+/// A gateway that **crashed** leaves its text behind and its lock free. The next start reclaims it at once, says
+/// which gateway it took over, and serves — and never waits for a pid that is not there.
+#[test]
+fn a_crashed_gateway_is_reclaimed_with_a_message_and_the_next_start_serves() {
+    let rig = Rig::new();
+    assert_eq!(instance(&rig, &["create", "coder", "--model", "owner/repo/rev/model.gguf"]).code, 0);
+    let mut crashed = serve_in_background(&rig);
+    let dead_pid = crashed.pid();
+    assert_eq!(gateway_holder(&rig.lib).map(|h| h.pid), Some(dead_pid), "the lock names the gateway that serves");
+    // a real crash: the process is terminated, so nothing runs its clean-stop path
+    crashed.kill_now();
+    drop(crashed);
+    wait_until_lock_free(&rig.lib);
+    let leftover = gateway_holder(&rig.lib).expect("a crashed gateway's text stays in the file");
+    assert_eq!(leftover.pid, dead_pid, "the file still names the gateway that is gone: {leftover:?}");
+    assert_eq!(leftover.gateway_port, Some(rig.port));
+
+    // the next start: no hang, a message, and it serves
+    let next = serve_in_background(&rig);
+    let out = next.out();
+    assert!(out.contains("no process holds its lock any more"), "the reclaim is said out loud: {out}");
+    assert!(out.contains(&format!("pid {dead_pid}")), "it names the crashed gateway: {out}");
+    assert_eq!(gateway_holder(&rig.lib).map(|h| h.pid), Some(next.pid()), "the new gateway took the lock over");
+    // and the library it took over still works
+    let ids = model_ids(rig.port);
+    assert!(ids.iter().any(|i| i == "coder"), "the definition written before the crash is listed: {ids:?}");
+}
+
+/// A **clean** stop releases the lock, so the next start is no reclaim and no refusal — the same library, the same
+/// port, one gateway after the other.
+#[test]
+fn a_clean_stop_releases_the_lock_so_the_next_start_succeeds() {
+    let rig = Rig::new();
+    assert_eq!(instance(&rig, &["create", "coder", "--model", "owner/repo/rev/model.gguf"]).code, 0);
+    let mut first = serve_in_background(&rig);
+    let o = stop_gateway(&rig);
+    assert_eq!(o.code, 0, "`plinth stop` ends the gateway: {}{}", o.stdout, o.stderr);
+    assert_eq!(first.wait_exit(), 0, "the gateway ends cleanly");
+    assert!(!gateway_runs(&rig.lib), "a clean stop releases the lock");
+    assert_eq!(gateway_holder(&rig.lib), None, "and leaves no holder for the next start to reclaim");
+
+    // the next start: no reclaim note, and the definition is served
+    let second = serve_in_background(&rig);
+    let out = second.out();
+    assert!(!out.contains("no process holds its lock any more"), "a clean handover is not a crash: {out}");
+    let ids = model_ids(rig.port);
+    assert!(ids.iter().any(|i| i == "coder"), "the next gateway serves the same library: {ids:?}");
+    assert_eq!(gateway_holder(&rig.lib).map(|h| h.pid), Some(second.pid()));
+}
+
+/// Lock contention is about *who serves*, not about the files: a refused second gateway changes no definition,
+/// leaves no half-written file, and the records the running gateway serves are exactly the ones on disk.
+#[test]
+fn lock_contention_leaves_the_instance_files_alone() {
+    let rig = Rig::new().with_gateway();
+    assert_eq!(instance(&rig, &["create", "default", "--model", "owner/repo/rev/model.gguf"]).code, 0);
+    assert_eq!(instance(&rig, &["create", "coder", "--model", "owner/repo/rev/model.gguf", "--model-alias", "coder-1.7B"]).code, 0);
+    let before = definition_files(&rig.lib);
+    assert_eq!(before.len(), 2, "two definitions on disk: {before:?}");
+
+    // three refused starts in a row: a second process, its own port, the same library
+    let second = rig.same_library_other_port();
+    for _ in 0..3 {
+        let o = serve_once(&second);
+        assert_ne!(o.code, 0, "every attempt is refused: {}{}", o.stdout, o.stderr);
+    }
+    let after = definition_files(&rig.lib);
+    assert_eq!(before, after, "no definition was written, rewritten or removed by the contention");
+    assert!(
+        !std::fs::read_dir(rig.lib.join("instances")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".tmp")),
+        "no half-written .tmp file is left behind"
+    );
+    // and the library still serves what it served
+    let listed = instance(&rig, &["list"]).json();
+    let rows = listed["instances"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{listed}");
+    assert_eq!(listed["gateway"]["told_by"], "lock", "{listed}");
+    let ids = model_ids(rig.port);
+    for id in ["default", "coder", "coder-1.7B"] {
+        assert!(ids.iter().any(|i| i == id), "{id} is still routed: {ids:?}");
+    }
+}
+
+/// The two proofs are kept apart (section 8): a gateway that answers on the configured port while this library's
+/// own lock is free is serving **another** library, so it is not this library's gateway. `list` says which proof
+/// said what, `create` writes the definition itself and says why, and `start` does not ask a stranger to start it.
+#[test]
+fn a_gateway_answering_for_another_library_does_not_serve_this_one() {
+    // library A, served by a real gateway that holds *its* lock
+    let served = Rig::new().with_gateway();
+    let ids = model_ids(served.port);
+
+    // library B: a library of its own, and a settings.json that names the *same* port — the desktop app's port is
+    // one per PC, so two libraries share it, but only one of them can be the gateway's library
+    let mut other = Rig::new();
+    other.port = served.port;
+    std::fs::write(other.data.join("settings.json"), json!({ "schema": 1, "gateway_port": served.port }).to_string()).unwrap();
+
+    // nothing holds library B's lock, so `list` reports the port's answer and the lock's absence as two proofs
+    let listed = instance(&other, &["list"]).json();
+    assert_eq!(listed["gateway"]["told_by"], "port", "only the port answered: {listed}");
+    assert_eq!(listed["gateway"]["running"], false, "the answering gateway is not this library's: {listed}");
+    assert_eq!(listed["gateway"]["port_answers"], true, "{listed}");
+    assert_eq!(listed["instances"].as_array().unwrap().len(), 0, "library B has no definitions yet: {listed}");
+
+    // create writes the file itself, and says that a gateway answered for another library
+    let o = instance(&other, &["create", "coder", "--model", "owner/repo/rev/model.gguf"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.json()["written_by"], "cli", "{}", o.stdout);
+    assert!(o.stderr.contains("is not this library's own"), "the note says which proof said what: {}", o.stderr);
+    assert!(o.stderr.contains("nothing routes yet"), "{}", o.stderr);
+
+    // start asks the gateway that owns the processes; a stranger for another library is not asked
+    let o = instance(&other, &["start", "coder"]);
+    assert_eq!(o.code, 3, "nothing serves this library: {}{}", o.stdout, o.stderr);
+    assert_eq!(o.error()["error"]["code"], "gateway_unreachable", "{}", o.stderr);
+    // and library A is exactly as it was
+    assert_eq!(model_ids(served.port), ids, "the other library's gateway was not disturbed");
 }
