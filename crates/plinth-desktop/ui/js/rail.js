@@ -5,6 +5,7 @@ import { glideRail } from './motion.js';
 // Icons are checked by design/mockups/tools/check-icons.mjs, but only literal names: keep them literal here.
 export const RAIL = [
   { id: 'workspace', icon: 'studio', label: lz('common.studio') },
+  { id: 'instances', icon: 'terminal', label: lz('common.instances') },
   { id: 'models', icon: 'discover', label: lz('common.models') },
   { id: 'engines', icon: 'cpu', label: lz('common.engines') },
   { id: 'chat', icon: 'chat', label: lz('common.chat') },

@@ -19,6 +19,10 @@ export const S = {
   legacy: null,                // the earlier-Plinth notice
   mon: { available: null, sample: null, model: null, series: { ts: [], vram: [], ram: [], util: [], temp: [], power: [] }, recent: [], paused: false },
   engUpd: null,                // engine update check: { checked_ms, engines: [...] }, null until asked
+  // 运行管理 (the instances screen, 0.1.9): what `instances_list` answered, one alias' log panel, and the operation in
+  // flight. Read when the page opens and after every operation — never on boot, so a host that is not up yet (or a
+  // build without the commands) still starts the app.
+  instances: { rows: [], library: '', routing: false, refused: null, migration: null, loaded: false, reading: false, busy: null, error: null, opError: null, logs: null },
   engUpdRun: { busy: false, progress: null, last: null },   // an engine update or rollback (engupd://state)
   remote: null,                // remote access status (no keys)
   remoteKeys: null,            // { access_key, management_key }, fetched only while remote access is on
@@ -92,6 +96,7 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
     engines: async () => { S.engines = await api.engines(); },
     engine_scan: async () => { S.engineScan = await api.engineScanList(); },
     settings: async () => { S.settings = await api.settings(); S.current = S.settings.current_model || S.current; },
+    instances: () => loadInstances(),
     hw: async () => { S.hw = await api.hardware(); },
   };
   // A part with no job is a caller typo, not a failure (issue #83): warn and skip it, so the parts that do exist still
@@ -102,6 +107,43 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
   if (!known.length) return;
   await Promise.all(known.map((p) => jobs[p]()));
   notify('refresh');
+}
+
+/**
+ * The instance definitions of the library (`instances_list`): every record with its live state, the last exit and the
+ * store's own notes, plus whether `/v1` routes them and what the eager migration did. A failure is kept on the state
+ * (`error`), never thrown at the page that asked: the page words it and offers the next step.
+ */
+export async function loadInstances() {
+  const i = S.instances;
+  try {
+    const r = await api.instancesList();
+    i.rows = r?.instances || [];
+    i.routing = !!r?.routing;
+    i.refused = r?.refused || null;
+    i.migration = r?.migration || null;
+    i.library = r?.library || '';
+    i.error = null;
+  } catch (e) {
+    i.error = e?.coded || { code: null };
+  }
+  i.loaded = true;
+  notify('instances');
+  return i;
+}
+
+/** One alias' log panel (`instance_logs`): the tail of its last run and the run folder, so the whole file is one click away. */
+export async function loadInstanceLogs(alias, lines = 0) {
+  const logs = S.instances.logs;
+  if (!logs || logs.alias !== alias) return null;
+  try {
+    const r = await api.instanceLogs(alias, lines);
+    S.instances.logs = { alias, loading: false, tail: r?.tail || '', run_dir: r?.run_dir || null, lines: r?.lines || 0, error: null };
+  } catch (e) {
+    S.instances.logs = { alias, loading: false, tail: '', run_dir: null, error: e?.coded || { code: null } };
+  }
+  notify('instlog');
+  return S.instances.logs;
 }
 
 export async function card(repo) {

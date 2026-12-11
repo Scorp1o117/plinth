@@ -6,8 +6,8 @@ import { launch } from './drive.mjs';
 // --lang en | zh-CN: the same checks with the interface in that language (default zh-CN). The labels are the ones in the glossary.
 const lang = process.argv.includes('--lang') ? process.argv[process.argv.indexOf('--lang') + 1] : 'zh-CN';
 const L = lang === 'en'
-  ? { rail: 'Studio,Models,Engines,Chat,Monitor,Settings,Help', studio: 'Studio', models: 'Models', engines: 'Engines', monitor: 'Monitor', help: 'Help', runOptions: 'Run options', prepare: 'Prepare', stale: ['“Parameters” page', '“Assets” page', '“Logs” page', '“Feedback” page', 'Assets page', 'Logs page', 'Feedback page'] }
-  : { rail: '工作台,模型,引擎,对话,监控,设置,帮助与反馈', studio: '工作台', models: '模型', engines: '引擎', monitor: '监控', help: '帮助与反馈', runOptions: '运行选项', prepare: '准备', stale: ['“参数”页', '参数页', '“资产”页', '资产页', '“日志”页', '日志页', '“反馈”页', '反馈页'] };
+  ? { rail: 'Studio,Instances,Models,Engines,Chat,Monitor,Settings,Help', studio: 'Studio', instances: 'Instances', models: 'Models', engines: 'Engines', monitor: 'Monitor', help: 'Help', runOptions: 'Run options', prepare: 'Prepare', stale: ['“Parameters” page', '“Assets” page', '“Logs” page', '“Feedback” page', 'Assets page', 'Logs page', 'Feedback page'] }
+  : { rail: '工作台,运行管理,模型,引擎,对话,监控,设置,帮助与反馈', studio: '工作台', instances: '运行管理', models: '模型', engines: '引擎', monitor: '监控', help: '帮助与反馈', runOptions: '运行选项', prepare: '准备', stale: ['“参数”页', '参数页', '“资产”页', '资产页', '“日志”页', '日志页', '“反馈”页', '反馈页'] };
 const app = await launch({ port: 9295 });
 const { page } = app;
 const results = [];
@@ -50,7 +50,7 @@ try {
   await page.waitForTimeout(400);
 
   const w0 = await where();
-  check('the rail has the object-first entries, in order', w0.rail === 'workspace,models,engines,chat,monitor,settings,help', w0.rail);
+  check('the rail has the object-first entries, in order', w0.rail === 'workspace,instances,models,engines,chat,monitor,settings,help', w0.rail);
   const labels = await page.evaluate(() => [...document.querySelectorAll('.rail-item span')].map((s) => s.textContent).join(','));
   check('rail labels', labels === L.rail, labels);
 
@@ -69,6 +69,25 @@ try {
   // new addresses and defaults
   await expect('#/workspace', '#/workspace', { nav: 'workspace', panels: 'workspace', tab: '', h1: L.studio, viewTabs: 0 });
   await expect('#/engines', '#/engines', { nav: 'engines', panels: 'engines', tab: '', h1: L.engines, viewTabs: 0 });
+  await expect('#/instances', '#/instances', { nav: 'instances', panels: 'instances', tab: '', h1: L.instances, viewTabs: 0 });
+  // 运行管理 (0.1.9): the two cards the page is built from, the unified API address the gateway serves, and — whatever
+  // the backend answered — words on screen instead of a raw { code, params } object (the demo backend has no instance
+  // commands yet, so this is the state it shows there).
+  const ins = await page.evaluate(() => {
+    const view = document.querySelector('[data-view=instances]');
+    const text = view?.innerText || '';
+    return {
+      list: document.getElementById('h-inslist')?.textContent || '',
+      api: document.getElementById('h-insapi')?.textContent || '',
+      address: view?.querySelector('.keybox')?.textContent || '',
+      raw: /instance_[a-z_]+|\{\s*"code"/.test(text),
+      routing: view?.querySelector('.ins-routing')?.dataset.routing || '',
+    };
+  });
+  check('the instances page draws its list card and its unified API card', !!ins.list && !!ins.api, JSON.stringify(ins));
+  check('...the API card names the loopback /v1 address the gateway serves', /^http:\/\/127\.0\.0\.1:\d+\/v1$/.test(ins.address), ins.address);
+  check('...and no raw error object or code reaches the page', !ins.raw, ins.address);
+  check('...and it says whether /v1 routes the instances yet', ['on', 'off'].includes(ins.routing), ins.routing);
   await expect('#/models defaults to my models', '#/models', { nav: 'models', panels: 'assets', tab: 'vt-models-downloaded', h1: L.models });
   const importOpen = await page.$('[data-action="import-open"]');
   check('the empty library keeps an import action', !!importOpen);

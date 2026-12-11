@@ -93,6 +93,14 @@ export const api = {
   libraryMoveCancel: () => call('library_move_cancel'),
   libraryMoveStatus: () => call('library_move_status'),
   logs: (n = 200) => call('logs_tail', { n }),
+  // The 0.1.9 instance definitions (docs/instances-v1.md §4.6): the ones under `<library>/instances`, their live state,
+  // the run folder's log, and one alias' lifecycle. The plural prefix belongs to the definitions — `start`/`stop` above
+  // are still the 0.1.7 workspace's single instance, whose command names this release must not move.
+  instancesList: () => call('instances_list'),
+  instanceLogs: (alias, lines = 0) => call('instance_logs', { alias, lines }),
+  instancesStart: (alias) => call('instances_start', { alias }),
+  instancesStop: (alias) => call('instances_stop', { alias }),
+  instancesRestart: (alias) => call('instances_restart', { alias }),
   // What the composer may attach (issue #239): whether the running model can see, from the same facts the library card shows.
   chatCapabilities: () => call('chat_capabilities'),
   chat: (messages) => call('chat_send', { messages }),

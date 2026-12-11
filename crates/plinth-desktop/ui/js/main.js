@@ -5,6 +5,7 @@ import { S, init, refresh, subscribe, running } from './store.js';
 import { inTauri, api } from './api.js';
 import { TERMS } from './glossary.js';
 import * as workspace from './screens/workspace.js';
+import * as instances from './screens/instances.js';
 import * as models from './screens/models.js';
 import * as engines from './screens/engines.js';
 import * as prepare from './screens/prepare.js';
@@ -26,7 +27,7 @@ import { badgeView } from './updatebadge.js';
 import { downloadBadgeView } from './downloadbadge.js';
 
 // Panels, by name. Which view and tab shows which panel is in js/routes.js.
-const SCREENS = { workspace, models, engines, prepare, chat, tuning, assets, monitor, settings, feedback, help };
+const SCREENS = { workspace, instances, models, engines, prepare, chat, tuning, assets, monitor, settings, feedback, help };
 const q = new URLSearchParams(location.search);
 export const STILL = q.has('still');
 let current = null; // the panel on screen (see js/routes.js): a screen module's name
@@ -199,7 +200,7 @@ export const ACTIONS = {
   },
   async 'refresh-all'(el) {
     const i = el.querySelector('svg'); i.classList.add('spin');
-    await refresh(['hw', 'instance', 'gateway', 'library', 'engines', 'settings']).catch(() => {});
+    await refresh(['hw', 'instance', 'gateway', 'library', 'engines', 'instances', 'settings']).catch(() => {});
     later(() => { i.classList.remove('spin'); toast(t('app.status_refreshed'), 'refresh'); }, 500);
   },
   'upd-badge'() {
