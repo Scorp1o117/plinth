@@ -130,6 +130,17 @@ export async function copyButton(btn, text, label = lz('common.copied')) {
 }
 
 /**
+ * A quiet line for the engine cards and the prepare page when this PC's Windows application control policy would refuse the
+ * unsigned engine binaries (issue #172: Smart App Control, or a WDAC/AppLocker policy). It says what the policy does and what
+ * the person can do about it, and it is never a refusal. `settings` is `S.settings`: empty when the policy is off or the probe
+ * could not tell, so nothing is warned about on a guess.
+ */
+export function appControlNotice(settings) {
+  if (!settings?.app_control?.blocks_unsigned) return '';
+  return `<div class="notice caution" role="status">${ico('warning')}<div class="grow"><p class="t-item">${esc(msgText({ code: 'app_control_blocks_engines' }))}</p></div></div>`;
+}
+
+/**
  * What an error says, as two lines. `e` is a coded error ({ code, params, cause? }, from the backend or an Error made by api.js)
  * or a block the UI made itself ({ what, why }). A cause comes first: it is what went wrong underneath.
  */

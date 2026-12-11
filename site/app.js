@@ -186,6 +186,10 @@ const I18N = {
     "limits.l4.title": "v0.1.7 已发布，Apache-2.0 开源",
     "limits.l4.body": "0.1.7 已发布：Windows 安装包（17.1 MB，SHA-256 b767cbb6…2af42401）、Linux .deb（19.3 MB）、AppImage（99.1 MB）都可从 Releases 页直接下载。这个版本带来引擎真正能用的显卡（llama.cpp 铺到有效集合里的每一张卡；Strata 0.1.77 的 GGUF 路线由 Plinth 自己问构建（--serve --layer-split bogus，不打开模型、不启动服务，因为 --help 从不打印这个参数），答案是有就用 --layer-split auto 把选中的卡铺开，运行配置写下 \"gpu\": [0,1] 和 \"layer_split\": \"auto\"；PolyStrata 在被要求时铺开，选了单卡或构建不支持多卡时写清单卡退路；原生 .strata 路线与 Basalt 仍只用一张卡）、设置里可以选择并能搬动的模型库、重新加载页面也不丢的下载、由 /v1 请求切换模型、不需要密钥的局域网访问与 /admin、已导入文件夹的重新导入修复（#145）、默认自动并在文件带 MTP 时启用的 MTP，以及 Linux 应用内更新。已知后续：双卡算出的上下文可能超过模型的训练窗口（引擎会警告），把上下文收进训练窗口或传 rope 缩放是后续工作。Windows 安装包未做代码签名，首次运行会弹 SmartScreen；Linux 包未签名，校验值在发布页。全部源码在 GitHub 以 Apache-2.0 协议开放，欢迎审阅、自行编译或提 Issue",
     "limits.l4.meta": "欢迎 Star 与反馈",
+    "limits.l5.badge": "应用控制策略",
+    "limits.l5.title": "智能应用控制会拦下未签名的引擎",
+    "limits.l5.body": "引擎二进制没有 Authenticode 签名，开着智能应用控制（或 WDAC、AppLocker 策略）的机器上，Windows 会拒绝为它创建进程，日志里的「应用程序控制策略已阻止此文件」和 os error 4551 说的就是这件事：被拦的是引擎文件，不是模型、下载或者 Plinth。Plinth 现在会在报错里直接说明并给出被拦的路径，启动前也在引擎卡片和准备页提示。处理方式任选一种：到「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制」关掉它（关掉后不重装 Windows 就打不开，评估模式是中间的选项）、在拦截它的策略里给引擎目录加一条允许规则，或者把模型库换到策略不覆盖的盘上。",
+    "limits.l5.meta": "报错会直接说明原因",
 
     "cta.badge": "v0.1.7 已发布",
     "cta.title": "Plinth 0.1.7 已经发布，下载安装或直接参与反馈",
@@ -349,6 +353,10 @@ const I18N = {
     "limits.l4.title": "v0.1.7 released, Apache-2.0 open source",
     "limits.l4.body": "0.1.7 is released: the Windows installer (17.1 MB, SHA-256 b767cbb6…2af42401), the Linux .deb (19.3 MB) and AppImage (99.1 MB) all download straight from the release page. This version ships the cards the engine can really use (llama.cpp spreads over the effective set; a Strata 0.1.77 GGUF build is asked itself — --serve --layer-split bogus, no model, no server, because --help never prints the flag — and a yes spreads the chosen cards with --layer-split auto, writing \"gpu\": [0,1] and \"layer_split\": \"auto\" into the run config; PolyStrata spreads when asked; the native .strata route and Basalt stay on one card, with a single-card start as a stated fallback), a model library you choose and can move, downloads that survive a reload, a model switched by a /v1 request, LAN access without a key and its /admin page, the re-import repair (#145), automatic MTP, and Linux in-app updates. Known follow-up: a two-card context can pass the model's trained window and the engine warns; capping it or passing rope scaling is later work. The Windows installer is not code-signed, so SmartScreen warns; the Linux packages are unsigned and their digests are on the release page. Full source is open under Apache-2.0 on GitHub.",
     "limits.l4.meta": "Star or open an issue",
+    "limits.l5.badge": "APP CONTROL POLICY",
+    "limits.l5.title": "Smart App Control blocks unsigned engines",
+    "limits.l5.body": "The engine binaries carry no Authenticode signature, so on a PC with Smart App Control on (or a WDAC or AppLocker policy) Windows refuses to create the process: \"this file has been blocked by your application control policy\" and os error 4551 are about the engine file, not about the model, the download or Plinth. Plinth now says that in the error and names the blocked path, and warns on the engine card and the prepare page before a start. Fix it with any one of: turn Smart App Control off in Windows Security, App & browser control (Windows cannot turn it back on without reinstalling; evaluation mode is the middle setting); allow the engine folder in the policy that blocks it; or move the model library to a drive that policy does not cover.",
+    "limits.l5.meta": "The error names the cause",
 
     "cta.badge": "v0.1.7 released",
     "cta.title": "0.1.7 is out: download it, or tell us what to fix.",

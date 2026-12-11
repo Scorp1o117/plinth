@@ -56,6 +56,15 @@ pub enum Error {
     #[error("the engine did not start: {reason}\n--- last log lines ---\n{log_tail}")]
     StartFailed { reason: String, log_tail: String, run_dir: Option<PathBuf> },
 
+    /// Windows' application control policy (Smart App Control, WDAC, AppLocker) refused the engine binary, which is not
+    /// signed — not Plinth, not the model and not the build (issue #172). `path` is the executable Windows would not create
+    /// a process for; `detail` keeps Windows' own words for the log, never for the sentence a person reads.
+    #[error(
+        "Windows' application control policy blocked {path}: {detail} The engine is an unsigned build, so this PC will \
+         refuse it until the policy allows it (see the app's FAQ on Smart App Control)."
+    )]
+    AppControlBlocked { path: PathBuf, detail: String },
+
     #[error("cancelled")]
     Cancelled,
 
@@ -93,6 +102,20 @@ impl From<plinth_runtime::filelock::LockError> for Error {
 }
 
 impl Error {
+    /// A start whose process could not be created. A refusal by Windows' application control policy is its own error
+    /// ([`Error::AppControlBlocked`]): the person is told that their policy blocked an unsigned engine and what to do, not
+    /// handed `os error 4551`. Every other failure stays the start failure it was.
+    pub fn start_spawn(command: &Path, run_dir: &Path, source: std::io::Error) -> Error {
+        if crate::appcontrol::is_policy_block(&source) {
+            return Error::AppControlBlocked { path: command.to_path_buf(), detail: source.to_string() };
+        }
+        Error::StartFailed {
+            reason: format!("could not start {}: {source}", command.display()),
+            log_tail: String::new(),
+            run_dir: Some(run_dir.to_path_buf()),
+        }
+    }
+
     /// 409: a start that must not replace the running model found one.
     pub fn another_model_running(alias: &str) -> Self {
         let mut params = serde_json::Map::new();
@@ -202,6 +225,7 @@ impl plinth_core::msg::HasCode for Error {
             }
             Error::Archive { archive, reason } => Coded::new(Code::ArchiveUnreadable).path("archive", archive).with("reason", reason.clone()),
             Error::AlreadyRunning { id } => Coded::new(Code::AlreadyRunning).with("id", id.clone()),
+            Error::AppControlBlocked { path, .. } => Coded::new(Code::StartBlockedByAppControl).path("path", path),
             Error::StartFailed { reason, log_tail, run_dir } => {
                 if is_old_pack_refusal(reason) || is_old_pack_refusal(log_tail) {
                     return Coded::new(Code::StartPackTooOld);
@@ -305,6 +329,38 @@ mod code_tests {
     }
 
     #[test]
+    fn a_policy_blocked_engine_is_its_own_error_and_an_ordinary_spawn_failure_is_not() {
+        // issue #172: CreateProcess refused the unsigned engine with ERROR_APPLICATION_CONTROL_POLICY_BLOCKED (4551)
+        let exe = PathBuf::from(r"D:\Plinth\engines\llama_cpp\b12971-cuda13\llama-server.exe");
+        let run = PathBuf::from(r"D:\Plinth\runs\20261211-032555-llama_cpp");
+        let e = Error::start_spawn(&exe, &run, std::io::Error::from_raw_os_error(4551));
+        let c = e.coded();
+        assert_eq!(c.code, Code::StartBlockedByAppControl);
+        assert_eq!(c.params["path"], exe.to_string_lossy().to_string());
+        assert!(c.missing().is_empty(), "missing {:?}", c.missing());
+        // the sentence a person reads names the policy and what to do, and is not the numeric code
+        let en = c.english();
+        assert!(en.contains("application control policy") && en.contains("unsigned"), "{en}");
+        assert!(!en.contains("os error"), "the number is for the log, not for the page: {en}");
+        // Windows' own words stay in the text the log and the issue report carry
+        assert!(e.to_string().contains(&exe.to_string_lossy().to_string()), "{e}");
+        // a start that failed for any other reason is still the generic start failure, with its run folder
+        let e = Error::start_spawn(&exe, &run, std::io::Error::from_raw_os_error(2));
+        match &e {
+            Error::StartFailed { reason, run_dir, log_tail } => {
+                assert!(reason.contains("could not start") && reason.contains(&exe.to_string_lossy().to_string()), "{reason}");
+                assert!(log_tail.is_empty());
+                assert_eq!(run_dir.as_deref(), Some(run.as_path()));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(e.coded().code, Code::StartFailed);
+        // and a policy refusal that only survives as text (a log line) is recognised the same way
+        let e = Error::start_spawn(&exe, &run, std::io::Error::other("应用程序控制策略已阻止此文件。 (os error 4551)"));
+        assert_eq!(e.coded().code, Code::StartBlockedByAppControl);
+    }
+
+    #[test]
     fn every_variant_gives_a_complete_message() {
         let p = PathBuf::from("D:\\lib");
         let s = || "x".to_string();
@@ -321,6 +377,7 @@ mod code_tests {
             Error::AlreadyRunning { id: s() },
             Error::StartFailed { reason: s(), log_tail: s(), run_dir: None },
             Error::StartFailed { reason: s(), log_tail: "out of memory".into(), run_dir: Some(p.clone()) },
+            Error::AppControlBlocked { path: p.clone(), detail: s() },
             Error::Cancelled,
             Error::NotRunning,
             Error::Gateway(s()),

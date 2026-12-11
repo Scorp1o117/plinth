@@ -940,6 +940,25 @@ plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json</code></pre>
               <span class="card-meta" data-i18n="limits.l4.meta">欢迎 Star 与反馈</span>
             </div>
           </article>
+
+          <article class="pebble-card">
+            <div class="card-head">
+              <div class="card-icon card-icon--mist" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+                  <polyline points="9 12 11 14 15 10" />
+                </svg>
+              </div>
+              <span class="pill-badge pill-badge--mist" data-i18n="limits.l5.badge">应用控制策略</span>
+            </div>
+            <h3 class="card-title" data-i18n="limits.l5.title">智能应用控制会拦下未签名的引擎</h3>
+            <p class="card-body" data-i18n="limits.l5.body">引擎二进制没有 Authenticode 签名，开着智能应用控制（或 WDAC、AppLocker 策略）的机器上，Windows 会拒绝为它创建进程，日志里的「应用程序控制策略已阻止此文件」和 os error 4551 说的就是这件事：被拦的是引擎文件，不是模型、下载或者 Plinth。Plinth 现在会在报错里直接说明并给出被拦的路径，启动前也在引擎卡片和准备页提示。处理方式任选一种：到「Windows 安全中心 → 应用和浏览器控制 → 智能应用控制」关掉它（关掉后不重装 Windows 就打不开，评估模式是中间的选项）、在拦截它的策略里给引擎目录加一条允许规则，或者把模型库换到策略不覆盖的盘上。</p>
+            <div class="card-spacer"></div>
+            <div class="card-footer">
+              <span class="card-meta" data-i18n="limits.l5.meta">报错会直接说明原因</span>
+              <span class="card-meta mono">os error 4551</span>
+            </div>
+          </article>
         </div>
       </div>
     </section>
