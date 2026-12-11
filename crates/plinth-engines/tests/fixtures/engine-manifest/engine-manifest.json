@@ -25,6 +25,36 @@
               "name": "cudart-llama-bin-win-cuda-13.5-x64.zip",
               "size": 426314199,
               "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
+            },
+            {
+              "name": "llama-b12971-bin-ubuntu-cuda-12.8-x64.tar.gz",
+              "size": 229752950,
+              "sha256": "52d82ecaae1a12e834ed4f409d9017acfc99b7dd00e12da8798425bcca79a20f"
+            },
+            {
+              "name": "cudart-llama-b12971-bin-ubuntu-cuda-12.8-x64.tar.gz",
+              "size": 594379393,
+              "sha256": "ddcbe3667ccd92f1d518d4d67d6d5247e5dc5342c0df260bad10db5bd0abe238"
+            },
+            {
+              "name": "llama-b12971-bin-ubuntu-cuda-13.5-x64.tar.gz",
+              "size": 233663783,
+              "sha256": "567516668d98a7d4bc2590d1df0be4cc795414ffebabdb7e88bf5c59d7e89e1a"
+            },
+            {
+              "name": "cudart-llama-b12971-bin-ubuntu-cuda-13.5-x64.tar.gz",
+              "size": 444080248,
+              "sha256": "92400f2da22e8cb60f02f1ab6dfdb4ad3915e73832e5ec10eb370297934ad9bb"
+            },
+            {
+              "name": "llama-b12971-bin-ubuntu-x64.tar.gz",
+              "size": 23770820,
+              "sha256": "2a0c28bcf11fcd21335c6eac7d079e9072e40ca47e05bd67d7908cec28bdc1ab"
+            },
+            {
+              "name": "llama-b12971-bin-ubuntu-vulkan-x64.tar.gz",
+              "size": 36504629,
+              "sha256": "d9de39230b12ccd7b698302b7ff9846c2f0f5f8b72527463b07e067cf1dc44fc"
             }
           ]
         }

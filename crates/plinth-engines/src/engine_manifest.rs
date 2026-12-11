@@ -598,13 +598,18 @@ mod tests {
 
     #[test]
     fn the_fixture_carries_the_pins_plinth_itself_has() {
-        // the format can carry exactly what the compiled-in pins carry, which is what makes it a pin channel
+        // the format can carry exactly what the compiled-in pins carry, which is what makes it a pin channel — on both
+        // platforms, because one document names the files of both
+        use crate::platform::HostPlatform;
         let doc = Doc::parse(&fixture("engine-manifest.json")).unwrap();
-        let pin = crate::llama_cpp::catalog::assets(crate::types::Backend::Cuda13);
-        for a in pin {
-            let listed = doc.asset(EngineId::LlamaCpp, a.file).unwrap_or_else(|| panic!("{} is not in the fixture", a.file)).1;
-            assert_eq!(listed.sha256(), a.sha256, "{}", a.file);
-            assert_eq!(listed.size, a.size, "{}", a.file);
+        for platform in [HostPlatform::Windows, HostPlatform::Linux] {
+            for backend in [crate::types::Backend::Cpu, crate::types::Backend::Cuda13] {
+                for a in crate::llama_cpp::catalog::assets_for(backend, platform) {
+                    let listed = doc.asset(EngineId::LlamaCpp, a.file).unwrap_or_else(|| panic!("{} is not in the fixture", a.file)).1;
+                    assert_eq!(listed.sha256(), a.sha256, "{}", a.file);
+                    assert_eq!(listed.size, a.size, "{}", a.file);
+                }
+            }
         }
         let strata = doc.asset(EngineId::Strata, crate::assets::STRATA_ENGINE_CUDA13.name).unwrap().1;
         assert_eq!(strata.sha256(), crate::assets::STRATA_ENGINE_CUDA13.sha256);
