@@ -506,6 +506,23 @@ pub struct MtpInfoReq {
     revision: Option<String>,
 }
 
+/// The library row `model_mtp_info` reads for this model: the entry of `revision`, or — with no revision — the row of
+/// the model as it is imported/selected now (the one that carries no commit), then any entry of that repository. This
+/// is the same rule the UI's `draftFiles` follows, so the draft and the MTP facts come from the same folder.
+pub(super) fn draft_row(root: &Path, repo: &str, revision: Option<&str>) -> Option<Value> {
+    let mut rows: Vec<Value> = list(root).into_iter().filter(|e| e["repo"] == repo).collect();
+    match revision {
+        Some(rev) => rows.into_iter().find(|e| e["revision"].as_str() == Some(rev)),
+        None => {
+            let at = rows.iter().position(|e| e.get("revision").is_none());
+            match at {
+                Some(i) => Some(rows.swap_remove(i)),
+                None => rows.into_iter().next(),
+            }
+        }
+    }
+}
+
 /// What the Parameters and Prepare pages need for "speculative decoding" (issue #163): whether this model file's GGUF
 /// header declares next-token (MTP) layers, and the MTP draft component the library holds beside it. Reads one header
 /// and the cached library listing; nothing is downloaded and no engine runs.
@@ -515,13 +532,9 @@ pub async fn model_mtp_info(app: tauri::State<'_, Arc<App>>, req: MtpInfoReq) ->
     let r2 = root.clone();
     let repo = req.repo.clone();
     let rev = req.revision.clone();
-    let entry = tokio::task::spawn_blocking(move || {
-        list(&r2).into_iter().find(|e| {
-            e["repo"] == repo.as_str() && rev.as_deref().is_none_or(|r| e["revision"].as_str() == Some(r))
-        })
-    })
-    .await
-    .map_err(|e| errors::err(Code::InternalError, &[("detail", json!(e.to_string()))]))?;
+    let entry = tokio::task::spawn_blocking(move || draft_row(&r2, &repo, rev.as_deref()))
+        .await
+        .map_err(|e| errors::err(Code::InternalError, &[("detail", json!(e.to_string()))]))?;
     let draft = entry.as_ref().and_then(|e| e["mtp_draft"].as_str()).map(|name| {
         json!({
             "name": name,
@@ -554,7 +567,8 @@ pub async fn model_mtp_info(app: tauri::State<'_, Arc<App>>, req: MtpInfoReq) ->
 }
 
 /// A card for something that only exists on this PC (`local/<folder>`): a rough verdict from file size and hardware.
-pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {    let root = app.library_root().await;
+pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
+    let root = app.library_root().await;
     let entry = list(&root).into_iter().find(|e| e["repo"] == repo).ok_or_else(|| errors::err(Code::LibNotInLibrary, &[("repo", json!(repo))]))?;
     let hw = hub_hardware(&*app.hardware().await);
     let files = entry["files"].as_array().cloned().unwrap_or_default();
@@ -850,6 +864,36 @@ mod tests {
         for file in ["", "Qwen4-MTP-Q8_0.gguf", "MTP/Qwen4-MTP-Q8_0.gguf"] {
             assert_eq!(find_model_path(&library, "local/Qwen4", file), Some(base.clone()), "file {file:?}");
         }
+    }
+
+    /// Issue #163 review: with no revision the row is the model as it is now — the entry without a commit — never a
+    /// pinned entry of the same repository; with a revision it is that commit's row. The UI's `draftFiles` follows the
+    /// same rule, so the MTP draft and the MTP facts come from the folder the person is looking at.
+    #[test]
+    fn the_mtp_info_row_without_a_revision_is_the_unpinned_entry() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let library = d.path().join("lib");
+        let pinned = "a".repeat(40);
+        let unpinned = library.join("models").join("local").join("Qwen4").join("imported");
+        write(&unpinned.join("Qwen4-UD-Q4_K_XL.gguf"), &minimal_gguf());
+        write(&unpinned.join("MTP").join("Qwen4-MTP-Q8_0.gguf"), &minimal_gguf());
+        let commit = library.join("models").join("local").join("Qwen4").join(&pinned);
+        write(&commit.join("Qwen4-Q4_K_M.gguf"), &minimal_gguf());
+        write(&commit.join("MTP").join("Qwen4-MTP-Q4_K_M.gguf"), &minimal_gguf());
+
+        let row = draft_row(&library, "local/Qwen4", None).expect("an entry");
+        assert!(row.get("revision").is_none(), "the unpinned row: {row}");
+        assert_eq!(row["mtp_draft"], "MTP/Qwen4-MTP-Q8_0.gguf", "{row}");
+        assert_eq!(row["files"][0]["name"], "Qwen4-UD-Q4_K_XL.gguf", "{row}");
+
+        let row = draft_row(&library, "local/Qwen4", Some(&pinned)).expect("the commit's entry");
+        assert_eq!(row["revision"], json!(pinned), "{row}");
+        assert_eq!(row["mtp_draft"], "MTP/Qwen4-MTP-Q4_K_M.gguf", "{row}");
+        assert_eq!(row["files"][0]["name"], "Qwen4-Q4_K_M.gguf", "{row}");
+
+        // a revision that is not here is no row (the caller then reads no draft and no MTP facts), never another commit's
+        assert!(draft_row(&library, "local/Qwen4", Some("b".repeat(40).as_str())).is_none());
     }
 
     /// A folder whose name has a space is an ordinary model of this PC: the card of `local/Qwen3 8B` is built from its files, with

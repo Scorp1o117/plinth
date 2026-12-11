@@ -142,6 +142,16 @@ try {
   });
   await page.waitForTimeout(600);
   await page.screenshot({ path: `${shots}/parameters-speculative-decoding.png` });
+
+  // Prepare page: the same choice, and "automatic" tells the truth for a file that is already here (review item 6).
+  await page.evaluate(() => { location.hash = '#/prepare'; });
+  for (let i = 0; i < 60 && (await page.locator('#drafting').count()) === 0; i++) await sleep(400);
+  await page.selectOption('#draft_file', '');
+  for (let i = 0; i < 30 && (await page.locator('#draft_file').count()) === 0; i++) await sleep(300);
+  await page.selectOption('#drafting', '');
+  await sleep(900);
+  const prepState = await page.locator('#draft-state').innerText().catch(() => '');
+  check('Prepare says what automatic will do with this file that is already here', /declares 1 next-token \(MTP\) layer/.test(prepState) && !/once the files are here/i.test(prepState), prepState);
 } finally {
   const errors = logs.filter((l) => /\[error\]|pageerror/i.test(l));
   if (errors.length) console.log(errors.join('\n'));

@@ -15,7 +15,7 @@ const el = () => $('[data-view=prepare]');
 // The buttons a coded failure of this page can offer (see `errors::default_next` and `plan_q4`): the next step for a
 // native package whose companions are missing is opening the model folder (issues #75 and #94).
 export const PLAN_ERROR_ACTIONS = { retry: 'prep-retry', retry_launch: 'prep-retry', open_settings: 'open-settings', open_logs: 'open-logs', choose_location: 'prep-focus-loc', choose_file: 'choose-file', choose_ple: 'prep-choose-ple', open_model_folder: 'prep-open-folder' };
-const P = { plan: null, key: '', flight: null, token: 0, loading: false, err: null, errObj: null, errKey: '', root: null, visionFetch: null };
+const P = { plan: null, key: '', flight: null, token: 0, loading: false, err: null, errObj: null, errKey: '', root: null, visionFetch: null, mtpKey: '', mtp: undefined };
 const paramsOf = (...errs) => errs.find((e) => e?.params)?.params || {};
 /** The folder the prepare page's "open the model folder" action opens (issues #75 and #94): the plan's native package
  *  first, then the folder the last coded failure named — the plan's error, then the run's. */
@@ -299,6 +299,7 @@ export async function render() {
   const libRow = librarySelection(cur);
   const c = selectedCard(cur) || (libRow ? { name: libRow.name, repo: libRow.repo, engines: ['basalt'], files: libRow.files } : null);
   const f = c && fileOf(c, cur.file);
+  ensureDraftInfo(cur);
   const run = S.run;
   const busy = run && !run.finished && !run.error && !run.cancelled;
   if (!c) {
@@ -321,6 +322,30 @@ export async function render() {
   drawPlanPage(c, f, cur, run, busy, busy ? run.plan : P.plan);
 }
 
+/** What the "automatic" line may claim about the file (issue #163 review): the header's own answer once it is read,
+ *  `null` while it is being read, and `undefined` only when there is no file to read (the neutral text then says Plinth
+ *  reads the header at the start). A fetched answer without a header is that same neutral case. */
+function draftInfo(cur) {
+  const key = `${cur.repo}|${cur.file}|${cur.revision || ''}|${cur.engine}`;
+  if (P.mtpKey !== key) return null;
+  if (P.mtp === undefined) return null;
+  if (P.mtp === null || P.mtp.mtp_layers == null) return undefined;
+  return P.mtp;
+}
+
+/** Reads the model file's own MTP facts once per model file and engine, the way the Parameters page does; the header
+ *  of a file that is not here yet is not read, so nothing is downloaded and no new command is added. */
+function ensureDraftInfo(cur) {
+  if (!cur || cur.engine !== 'llama_cpp') return;
+  const key = `${cur.repo}|${cur.file}|${cur.revision || ''}|${cur.engine}`;
+  if (P.mtpKey === key) return;
+  P.mtpKey = key;
+  P.mtp = undefined;
+  api.modelMtpInfo(cur.repo, cur.file, cur.revision)
+    .then((m) => { if (P.mtpKey === key) { P.mtp = m; render(); } })
+    .catch(() => { if (P.mtpKey === key) P.mtp = null; });
+}
+
 /** Speculative decoding on the Prepare page (issue #163): the same choice the Parameters page keeps, so it can be made
  *  before the first start. The engines that have no drafter of their own get no control. */
 function draftField(cur, busy) {
@@ -328,7 +353,7 @@ function draftField(cur, busy) {
   const llama = cur.engine === 'llama_cpp';
   const saved = savedDrafting(S.settings, cur.repo, cur.file);
   const files = llama ? draftFiles(S.library, cur.repo, cur.revision) : [];
-  const state = draftState(cur.engine, saved.drafting, llama ? saved.draft_file : '', undefined);
+  const state = draftState(cur.engine, saved.drafting, llama ? saved.draft_file : '', llama ? draftInfo(cur) : undefined);
   const label = llama
     ? { '': t('tuning.drafting_llama_auto'), mtp: t('tuning.drafting_llama_mtp'), off: t('tuning.drafting_llama_off') }
     : { '': t('tuning.drafting_auto_default'), mtp: t('tuning.drafting_mtp'), off: t('tuning.drafting_off') };

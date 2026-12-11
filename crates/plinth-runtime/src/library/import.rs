@@ -813,7 +813,8 @@ fn mtp_name_warnings(candidate: &ImportCandidate, dir: &Path) -> Vec<Coded> {
     vec![Coded::new(Code::ImportMtpNameUncertain).with("files", looks_like.join(", "))]
 }
 
-/// `name-00002-of-00005.gguf` -> (index, count, "name"): the shards of one split GGUF model.///
+/// `name-00002-of-00005.gguf` -> (index, count, "name"): the shards of one split GGUF model.
+///
 /// One parser for every crate (`plinth_core::shard::parse_shard_name`), downloader suffixes
 /// included: a renamed copy (`...-00002-of-00002-2.gguf`, issue #81) is still that part.
 pub fn shard_of(file_name: &str) -> Option<(u32, u32, &str)> {

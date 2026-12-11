@@ -12,8 +12,10 @@ import { fileChoices, firstChoice, defaultFile, weightFiles } from './modelfiles
 import { libraryIdentity } from './modelidentity.js';
 import { t, th, ta, raw, msgText } from './i18n.js';
 
-/** The switch machine: `idle` | `confirm` | `stopping` | `starting` | `done` | `error`. One at a time. */
-export const SW = { state: 'idle', from: null, to: null, sel: null, error: null };
+/** The switch machine: `idle` | `confirm` | `stopping` | `starting` | `done` | `error`. One at a time. `phase` says
+ *  which half a failure belongs to: `stop` (the old model may still be running; nothing was started) or `start` (the
+ *  old model is confirmed stopped and the new one failed to load). */
+export const SW = { state: 'idle', phase: 'stop', from: null, to: null, sel: null, error: null };
 export const switchBusy = () => SW.state === 'stopping' || SW.state === 'starting';
 
 /** The chooser's own state: the entry, the file ticked, and where "use" goes when the model is not running. */
@@ -91,25 +93,49 @@ async function selectionFor(l, f) {
   return { repo: l.repo, file: fileName, engine };
 }
 
-/** Uses one file of a library entry: asks about a running model, else selects it and goes to `then`. */
-export async function useLibraryEntry(l, file, then = 'prepare') {
-  if (!l) return false;
+/** Whether `sel` is exactly the model the engine has loaded: same repository, file and engine, and the same commit
+ *  (`S.current.revision` is the revision the running model was started from). Clicking "use" on that model must not
+ *  stop and restart it. An instance that is merely `starting` or `stopping` is not a confirmed running one. */
+function alreadyRunning(sel) {
+  const i = S.instance || {};
+  if (i.state !== 'running' || !sel) return false;
+  return i.repo === sel.repo
+    && i.file === sel.file
+    && i.engine === sel.engine
+    && (S.current?.revision || null) === (sel.revision || null);
+}
+
+/** Uses one library file: the same selection only navigates (nothing is stopped or started); another model with an
+ *  engine loaded asks for the switch first; otherwise it is selected and `then` opens. */
+async function useEntry(l, f, then) {
   if (switchBusy()) {
     toast(t('modeluse.switch_running'), 'info');
     return false;
   }
-  const f = (file ? (l.files || []).find((x) => x.name === file) : null) || defaultFile(l);
-  if (!f) return false;
+  const sel = await selectionFor(l, f);
+  if (!sel) return false;
   if (instanceBusy()) {
-    openSwitch(l, f, then);
+    if (alreadyRunning(sel)) {
+      // The model is already loaded: "use" means go to it, never a stop and start.
+      await remember(l, f);
+      if (then) go(then);
+      return true;
+    }
+    openSwitch(l, f, then, sel);
     return true;
   }
   await remember(l, f);
-  const sel = await selectionFor(l, f);
-  if (!sel) return false;
   await setCurrent(sel);
   if (then) go(then);
   return true;
+}
+
+/** Uses one file of a library entry: asks about a running model, else selects it and goes to `then`. */
+export async function useLibraryEntry(l, file, then = 'prepare') {
+  if (!l) return false;
+  const f = (file ? (l.files || []).find((x) => x.name === file) : null) || defaultFile(l);
+  if (!f) return false;
+  return useEntry(l, f, then);
 }
 
 /* ---------- switching while a model runs ---------- */
@@ -137,11 +163,12 @@ function toOf() {
 }
 
 /** The confirmation and the progress of "stop A, load B", in one dialog. */
-function openSwitch(l, file, then) {
+function openSwitch(l, file, then, sel = null) {
   if (switchBusy()) return;
   SW.state = 'confirm';
+  SW.phase = 'stop';
   SW.error = null;
-  SW.sel = null;
+  SW.sel = sel;
   SW.from = fromOf();
   SW.to = { lib: l, file, then: then || 'workspace' };
   drawSwitch();
@@ -172,7 +199,7 @@ function switchHtml() {
       </ul>
       ${notice}
       ${failed ? errorBlock({ what: t('modeluse.switch_failed_title'), why: SW.error || t('modeluse.start_failed'), next: [] }) : ''}
-      <p class="t-meta">${failed ? t('modeluse.a_is_stopped') : t('modeluse.one_at_a_time')}</p>
+      <p class="t-meta">${failed ? t(SW.phase === 'stop' ? 'modeluse.a_still_running' : 'modeluse.a_is_stopped') : t('modeluse.one_at_a_time')}</p>
     </div>
     <div class="foot">
       <button class="btn btn-ghost" data-action="switch-cancel" ${busy ? 'aria-disabled="true"' : ''}>${t('common.cancel')}</button>
@@ -239,14 +266,19 @@ async function startOnly() {
   drawSwitch();
   toast(t('modeluse.switched_to', { name: SW.to?.lib?.name || sel.repo }), 'success');
   closeDlg($('#dlg-switch'));
-  go(SW.to?.then || 'workspace');
+  // The model is running now: Studio is the page that shows it. `then` belongs to the no-switch path (prepare).
+  go('workspace');
 }
 
 async function stopThenStart() {
   const to = SW.to;
   if (!to) return;
   SW.state = 'stopping';
+  SW.phase = 'stop';
   SW.error = null;
+  // A target from the confirmation is not yet a selection: only a confirmed stop makes it one, and a failure before
+  // that must retry the whole path instead of starting something half-selected.
+  SW.sel = null;
   drawSwitch();
   try {
     await remember(to.lib, to.file);
@@ -255,18 +287,24 @@ async function stopThenStart() {
       const stopped = await waitState(['stopped'], 600);
       if (stopped !== 'stopped') return fail(t('modeluse.stop_timeout'));
     }
+    // The old model is confirmed stopped (or was not running): a start failure now belongs to the new one.
+    SW.phase = 'start';
     const sel = await selectionFor(to.lib, to.file);
     if (!sel) return fail(t('modeluse.cannot_select'));
     SW.sel = sel;
     await setCurrent(sel);
     await startOnly();
   } catch (e) {
+    // A stop that threw leaves the phase at `stop`: the old model may still be running and nothing was started.
     fail(e.message);
   }
 }
 
 async function retrySwitch() {
-  if (SW.state !== 'error' || !SW.sel) return;
+  if (SW.state !== 'error') return;
+  // A stop-phase failure (or a start with no selection yet) redoes the whole path: the old model is asked to stop
+  // again, then the new one is selected and started. Only a confirmed stop retries the start alone.
+  if (SW.phase === 'stop' || !SW.sel) return stopThenStart();
   await startOnly();
 }
 
@@ -301,13 +339,7 @@ export const actions = {
     if (!l) return;
     const f = (l.files || []).find((x) => x.name === file) || defaultFile(l);
     if (!f) return;
-    if (switchBusy()) { toast(t('modeluse.switch_running'), 'info'); return; }
-    if (instanceBusy()) { openSwitch(l, f, then); return; }
-    await remember(l, f);
-    const sel = await selectionFor(l, f);
-    if (!sel) return;
-    await setCurrent(sel);
-    if (then) go(then);
+    await useEntry(l, f, then);
   },
   'switch-go'() { if (SW.state === 'confirm') return stopThenStart(); },
   'switch-cancel'() { if (!switchBusy()) closeDlg($('#dlg-switch')); },

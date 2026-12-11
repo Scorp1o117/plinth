@@ -131,6 +131,7 @@ function setup(lib, state = 'stopped') {
     : { state };
   pending = [];
   modeluse.SW.state = 'idle';
+  modeluse.SW.phase = 'stop';
   modeluse.SW.error = null;
   modeluse.SW.sel = null;
   globalThis.location.hash = '#/assets';
@@ -173,26 +174,48 @@ test('one weight file: "use" stays one click, with no extra question and no reme
   assert.equal(startCalls().length, 0, 'a stopped model is not started from the library page');
 });
 
-test('a running model is switched only after a confirmation, in the order stop, wait, select, start', async () => {
-  setup([one], 'running');
-  await assets.actions['asset-use']({ dataset: { id: one.id } });
+test('a running model is switched only after a confirmation: choose the file, stop, wait, select, start, land in Studio', async () => {
+  setup([two], 'running');
+  // the running model is the Q4 file; the chooser recommends the Q8 one, so "use it" asks about the switch
+  S.instance = { ...S.instance, repo: two.repo, file: 'Qwen4-Q4_K_M.gguf', engine: 'llama_cpp', name: 'Qwen4 Q4 (running)' };
+  instance = { ...instance, ...S.instance };
+  S.current = { repo: two.repo, file: 'Qwen4-Q4_K_M.gguf', engine: 'llama_cpp' };
+  await assets.actions['asset-use']({ dataset: { id: two.id } });
+  assert.equal(dlgEl('dlg-files').open, true, 'the chooser comes first');
+  await modeluse.actions['file-use']();
   assert.equal(dlgEl('dlg-switch').open, true, 'the switch confirmation is up');
   assert.equal(modeluse.SW.state, 'confirm');
   assert.equal(startCalls().length, 0, 'nothing is started before the yes');
   const html = dlgEl('dlg-switch').innerHTML;
-  assert.ok(html.includes('Qwen3 (running)') && html.includes('Qwen4'), `both models are named: ${html}`);
+  assert.ok(html.includes('Qwen4 Q4 (running)') && html.includes('Qwen4'), `both models are named: ${html}`);
   assert.match(html, /data-action="switch-go"/);
 
   await modeluse.actions['switch-go']();
   const stop = at('instance_stop');
-  const select = at('settings_set', (r) => r?.patch?.current_model?.file === 'Qwen3-Q4_K_M.gguf');
-  const start = at('instance_start', (r) => r?.file === 'Qwen3-Q4_K_M.gguf');
+  const select = at('settings_set', (r) => r?.patch?.current_model?.file === 'Qwen4-Q8_0.gguf');
+  const start = at('instance_start', (r) => r?.file === 'Qwen4-Q8_0.gguf');
   assert.ok(stop >= 0 && select > stop && start > select, `order was ${JSON.stringify(calls.map((c) => c[0]))}`);
   assert.equal(modeluse.SW.state, 'done');
   assert.equal(dlgEl('dlg-switch').open, false, 'the dialog closes on a finished switch');
+  // the switch came from a "use" whose `then` is prepare, and the new model is running: Studio, not Prepare.
   assert.equal(globalThis.location.hash, '#/workspace');
   // the old model was stopped before the new one was selected: no moment where two are "current"
   assert.equal(calls[select][1].patch.current_model.engine, 'llama_cpp');
+});
+
+test('"use" on the model that is already running starts nothing and never asks about a switch', async () => {
+  setup([two], 'running');
+  // the engine holds exactly the file the chooser will tick (the recommended Q8)
+  S.instance = { ...S.instance, repo: two.repo, file: 'Qwen4-Q8_0.gguf', engine: 'llama_cpp', name: 'Qwen4 Q8 (running)' };
+  instance = { ...instance, ...S.instance };
+  S.current = { repo: two.repo, file: 'Qwen4-Q8_0.gguf', engine: 'llama_cpp' };
+  await assets.actions['asset-use']({ dataset: { id: two.id } });
+  assert.equal(dlgEl('dlg-files').open, true);
+  await modeluse.actions['file-use']();
+  assert.equal(dlgEl('dlg-switch').open, false, 'no switch question for the loaded model');
+  assert.equal(calls.filter(([c]) => c === 'instance_stop' || c === 'instance_start').length, 0, 'nothing was stopped or started');
+  assert.equal(S.instance.state, 'running', 'it keeps running');
+  assert.equal(globalThis.location.hash, '#/prepare', 'the requested page opens, as with any other selection');
 });
 
 test('one switch at a time: a second "use" is refused while the first is still stopping or starting', async () => {
@@ -220,16 +243,47 @@ test('a failed start leaves the old model stopped, says why, and only a retry st
   })(globalThis.window.__TAURI__.core.invoke);
   await modeluse.actions['switch-go']();
   assert.equal(modeluse.SW.state, 'error');
+  assert.equal(modeluse.SW.phase, 'start', 'the stop was confirmed; the new model is what failed');
   assert.equal(S.instance.state, 'error', 'never a fake running');
   assert.equal(modeluse.SW.error, 'the engine ran out of memory', 'the reason is kept');
   assert.equal(dlgEl('dlg-switch').open, true, 'the dialog stays up with the reason');
   assert.ok(dlgEl('dlg-switch').innerHTML.includes('the engine ran out of memory'));
   assert.match(dlgEl('dlg-switch').innerHTML, /data-action="switch-retry"/);
 
-  // the retry starts the same model again, with the same file
+  assert.ok(dlgEl('dlg-switch').innerHTML.includes('modeluse.a_is_stopped'), 'the dialog says the old model is stopped');
+
+  // the retry starts the same model again, with the same file, and lands on the running model's page
   const before = startCalls().length;
   failStart = false;
   await modeluse.actions['switch-retry']();
   assert.equal(startCalls().length, before + 1);
   assert.equal(modeluse.SW.state, 'done');
+});
+
+test('a stop that fails says the old model may still be running, and a retry asks it to stop again first', async () => {
+  setup([one], 'running');
+  await assets.actions['asset-use']({ dataset: { id: one.id } });
+  // the first stop throws: the old engine may still be running and nothing was started
+  let failStop = true;
+  globalThis.window.__TAURI__.core.invoke = ((inner) => async (cmd, args) => {
+    if (cmd === 'instance_stop' && failStop) {
+      calls.push([cmd, args?.req]);
+      throw new Error('the engine did not close');
+    }
+    return inner(cmd, args);
+  })(globalThis.window.__TAURI__.core.invoke);
+  await modeluse.actions['switch-go']();
+  assert.equal(modeluse.SW.state, 'error');
+  assert.equal(modeluse.SW.phase, 'stop', 'the switch failed while stopping');
+  assert.equal(S.instance.state, 'running', 'the old model was never stopped');
+  assert.equal(startCalls().length, 0, 'nothing was started');
+  assert.ok(dlgEl('dlg-switch').innerHTML.includes('modeluse.a_still_running'), 'the dialog says it may still be running');
+  assert.doesNotMatch(dlgEl('dlg-switch').innerHTML, /modeluse\.a_is_stopped/);
+
+  // the retry redoes the whole path: stop again, then select and start
+  failStop = false;
+  await modeluse.actions['switch-retry']();
+  assert.equal(modeluse.SW.state, 'done');
+  assert.ok(calls.filter(([c]) => c === 'instance_stop').length >= 2, 'the retry asked it to stop again');
+  assert.equal(globalThis.location.hash, '#/workspace');
 });
