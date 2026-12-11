@@ -59,7 +59,14 @@ CI (`.github/workflows/ci.yml`) runs one command on Windows:
 — no `cargo fmt --check` (the tree is not rustfmt-clean yet), no clippy, no desktop or installer
 build — so it can be green even when your change needs more than it covers. Integration tests
 that start an engine, download a model, bind a port or need a GPU are not in CI: run the ones
-that cover your change by hand and say so in the pull request.
+that cover your change by hand and say so in the pull request. One integration test is the
+exception — `crates/plinth-engines/tests/engine_order.rs` builds the real adapters over a temp
+library, passes the card in as `HardwareFacts` and reads no model bytes, so both the Windows job
+and the Linux one in `ci-linux.yml` run it by name:
+
+```powershell
+cargo test -p plinth-engines --test engine_order
+```
 
 CI also runs the desktop UI's node tests, which need no cargo and no build (about 10 seconds). From
 `crates/plinth-desktop`, the same command it runs:

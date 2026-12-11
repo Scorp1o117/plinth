@@ -13,6 +13,11 @@
 #     own to excuse it from the list.
 #   - Python 3.12 for the tokenizer conversion tests, passed the same way as the Windows job
 #     (`PLINTH_TEST_PYTHON` = the absolute path setup-python writes).
+#   - `crates/plinth-engines/tests/engine_order.rs`, by name, the same step as the Windows job
+#     runs. It is the one integration test that needs none of the heavy things: in-process, a
+#     temp library, the card passed in as `HardwareFacts`, no model bytes, no port and no engine
+#     binary. `--lib` above does not select it; the rest of `tests/` still starts engines,
+#     downloads models or binds ports and is run by hand (see CONTRIBUTING.md).
 #   - No `cargo fmt --check`, no clippy: the tree is not clean today, and a formatting/clippy
 #     gate belongs in its own pull request (see ci.yml).
 #   - The desktop UI's node tests, which ci.yml runs on Windows. Everything in that suite is
@@ -61,6 +66,12 @@ jobs:
         env:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-core -p plinth-runtime -p plinth-engines -p plinth-cli -p plinth-hub --lib
+
+      # The same file the Windows job runs, for the same reason and with the same "no engine, no model
+      # bytes, no port, no GPU" shape: the adapters are built in-process over a temp library. `--lib`
+      # above skips it because it lives in `tests/`, not because it needs a runner feature.
+      - name: Engine order integration test (in-process, no engine or model, Linux)
+        run: cargo test -p plinth-engines --test engine_order
 
   ui-tests:
     name: UI tests (node, Linux)

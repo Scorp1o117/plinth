@@ -18,8 +18,11 @@
 #     NSIS, no desktop build and no Windows-only API: it reads the installer template's strings
 #     and fails on a placeholder that the compiled setup would show to the user.
 #   - `--lib` is the filter: it runs the unit tests inside the library targets and leaves out
-#     the integration tests and the proof scripts that start engines, download models or bind
-#     ports. Those are run by hand (see CONTRIBUTING.md), not on a shared runner.
+#     the integration tests and the proof scripts. Most of those start engines, download models
+#     or bind ports and are run by hand (see CONTRIBUTING.md). One does not: `engine_order` builds
+#     the real adapters over a temp library, passes the card in itself and reads no model bytes,
+#     so it has a step of its own below and does run on the runner. It had no step before, and a
+#     case of it sat red on `main` until #174 found it (fixed in #176).
 #   - `plinth-cli` has no `[lib]` target, so `--lib` selects nothing from it today. It stays in
 #     the list so the command does not have to change if the command line grows a library.
 #
@@ -68,6 +71,14 @@ jobs:
         env:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-runtime -p plinth-engines -p plinth-cli --lib
+
+      # It is an integration test, so `--lib` above does not select it, but it is not one of the heavy
+      # kind: no engine binary, no model bytes, no port, no network and no GPU. The test writes a few
+      # bytes to a temp folder, builds the four real adapters over a temp library and passes the card
+      # in as `HardwareFacts`, so the whole file runs in about 20 ms. There is no `PLINTH_TEST_PYTHON`
+      # here on purpose: nothing in this file starts Python.
+      - name: Engine order integration test (in-process, no engine or model)
+        run: cargo test -p plinth-engines --test engine_order
 
       # A check, not a build: it makes sure the desktop crate still compiles against the library
       # crates (a dependency bump or an API change in them can break it without breaking their tests).
