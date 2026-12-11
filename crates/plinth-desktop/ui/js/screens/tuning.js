@@ -2,7 +2,7 @@
 import { $, esc, ico, toast, bad, go, tabBar, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxCommit } from '../ctxlen.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
-import { S, cardOf, fileOf, setCurrent, notify } from '../store.js';
+import { S, cardOf, fileOf, setCurrent, instanceBusy, notify } from '../store.js';
 import { H, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, idOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
@@ -105,7 +105,7 @@ export function argv() {
 }
 
 const dirty = () => JSON.stringify(T.vals) !== T.saved;
-const locked = () => S.instance.state !== 'stopped';
+const locked = () => instanceBusy();
 
 /* ---------- saved launch profiles ---------- */
 // A profile is a named set of launch options kept in the model's own folder (plinth.model.json): engine, preset, context

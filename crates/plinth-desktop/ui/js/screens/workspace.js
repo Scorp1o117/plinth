@@ -1,6 +1,6 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
 import { $, esc, ico, toast, bad, go, tabBar, fmtGb, gb, ringHtml, legendHtml, verdictBadge, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, fmtTps, setVar } from '../util.js';
-import { S, selectedCard, librarySelection, fileOf, setCurrent, running, notify, refresh } from '../store.js';
+import { S, selectedCard, librarySelection, fileOf, setCurrent, running, instanceBusy, notify, refresh } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { engUpdNote, smokeHtml } from '../engupd.js';
 import { foundTestView } from '../foundtest.js';
@@ -37,7 +37,7 @@ function meta(h) {
 function engineRows() {
   const cur = S.current, c = selectedCard(cur);
   if (!c) return `<p class="t-meta">${t('studio.once_you_pick_a_model')}</p>`;
-  const lock = S.instance.state !== 'stopped';
+  const lock = instanceBusy();
   return c.engines.map((id) => {
     const e = S.engines.find((x) => x.id === id);
     if (!e) return '';
@@ -124,7 +124,7 @@ function engineFolders() {
   return `<div class="eng-folders">
     ${sc.folders?.length ? `<ul class="items">${sc.folders.map((p) => `<li>${ico('folder', true)}<span class="grow"><span class="t-item mono">${esc(p)}</span></span><button class="btn btn-ghost sm" data-action="scan-remove" data-path="${esc(p)}">${ico('close', true)}${t('studio.remove_engine_folder')}</button></li>`).join('')}</ul>` : `<p class="t-meta">${t('studio.no_engine_folders')}</p>`}
     ${sc.env?.length ? `<p class="t-meta">${t('studio.engine_folders_env')} ${sc.env.map(esc).join(' · ')}</p>` : ''}
-    <div><button class="btn btn-outline sm" data-action="scan-add" ${S.instance.state !== 'stopped' ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('studio.add_engine_folder')}</button></div>
+    <div><button class="btn btn-outline sm" data-action="scan-add" ${instanceBusy() ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('studio.add_engine_folder')}</button></div>
     <h3 class="t-item">${t('studio.found_on_this_pc')}</h3>
     ${rows ? `<ul class="items eng-found">${rows}</ul>` : `<p class="t-meta">${t('studio.no_found_builds')}</p>`}
   </div>`;
@@ -452,7 +452,7 @@ export const actions = {
     try { await api.start(cur.repo, cur.file, next, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, next, cur.revision), cur.revision); } catch (e) { bad(btn, e.message); }
   },
   async 'select-engine'(btn) {
-    if (S.instance.state !== 'stopped') return bad(btn, t('studio.stop_the_current_instance_first'));
+    if (instanceBusy()) return bad(btn, t('studio.stop_the_current_instance_first'));
     const id = btn.dataset.eng, e = S.engines.find((x) => x.id === id);
     if (e?.support?.level === 'unsupported') return bad(btn, e.support.reasons?.[0] || t('studio.this_pc_cant_run_this'));
     await setCurrent({ ...S.current, engine: id });
