@@ -43,7 +43,7 @@ test('a saved setting wins over the build address', () => {
 
 // ---- what the card says about the new version (js/updatenotes.js)
 const notesSource = readFileSync(path.join(ui, 'js/updatenotes.js'), 'utf8');
-const { notesIsPlaceholder, shownNotes, notesLines, notesView, releaseUrl } = await import('data:text/javascript;base64,' + Buffer.from(notesSource).toString('base64'));
+const { notesIsPlaceholder, shownNotes, notesLines, notesView, notesHtml, releaseUrl } = await import('data:text/javascript;base64,' + Buffer.from(notesSource).toString('base64'));
 const tag = 'https://github.com/Scorp1o117/plinth/releases/tag/v0.2.0';
 
 test('the old placeholder notes are not shown as an introduction', () => {
@@ -98,4 +98,15 @@ test('the release page comes from the status, else from the kept package; only h
   assert.equal(releaseUrl({ release_url: 'javascript:alert(1)' }), '');
   assert.equal(releaseUrl({}), '');
   assert.equal(releaseUrl(null), '');
+});
+
+test('Markdown notes are shown as a small safe subset, not as raw markers', () => {
+  const html = notesHtml('### ModelScope becomes a real source\n- **Bold** and `code`\n<script>alert(1)</script>\n[link](https://example.org/x)');
+  assert.match(html, /<strong>ModelScope becomes a real source<\/strong>/);
+  assert.match(html, /• <strong>Bold<\/strong> and <code>code<\/code>/);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /link/);
+  assert.doesNotMatch(html, /\]\(https:/);
+  assert.match(html, /<br>/);
 });
