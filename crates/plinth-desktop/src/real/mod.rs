@@ -159,6 +159,14 @@ pub fn run() {
     if std::env::args().any(|a| a == "--remove-cli-path") {
         std::process::exit(cli::remove_on_uninstall());
     }
+    // One Plinth per data folder (src/single_instance.rs, issue #179). A second start on the same folder - the shortcut
+    // double-clicked while the first one sits in the tray - is answered here and returns at once: it reads no settings, runs
+    // no migration, opens no credential store, starts no webview and no gateway on the port the first one holds. The lock
+    // stays taken until this function returns, i.e. until the event loop is over.
+    let instance = crate::single_instance::start(&settings::data_dir());
+    if instance.is_second() {
+        return;
+    }
     let app_state = build_app();
     cli::follow_install_folder();
     let setup_state = app_state.clone();
@@ -283,6 +291,16 @@ pub fn run() {
         })
         .setup(move |app| {
             let quit_state = setup_state.clone();
+            // What a second start of Plinth does to this one: bring the window back from the tray (or from behind another
+            // window) and say so in the log, so the owner can see the second launch was folded into this one.
+            crate::single_instance::watch({
+                let h = app.handle().clone();
+                let st = setup_state.clone();
+                move || {
+                    crate::show_window_rt(&h);
+                    st.log(&h, "info", "startup", "Another Plinth was started; this window came back to the front");
+                }
+            });
             settings::apply_language_at_start(&setup_state);
             crate::build_tray(app, move |h| quit(&quit_state, h))?;
             // The first size and the minimum come from this monitor's work area (issue #27), before the window is shown: a
