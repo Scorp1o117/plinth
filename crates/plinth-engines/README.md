@@ -265,6 +265,58 @@ factory; without it these routes answer 501):
 
 Only llama.cpp can be loaded through it in this version (the Qwen4 engines need their own setup).
 
+### The managed Web UI (`/admin`, 0.1.8)
+
+`GET /admin` is served by the gateway itself: plain HTML, CSS and two ES modules (`web/admin`), no build step, no
+third-party code, no framework. It completes what 0.1.7 started: the dashboard, the model library and the program's
+settings, all protected by the management key.
+
+**Sign-in and sessions.** `POST /plinth/v1/admin/login` takes `{"key": "<management key>"}` (a gateway that only has an
+access key accepts that one too) and answers with an `HttpOnly`, `SameSite=Strict`, `Path=/` session cookie (`Secure`
+added when the browser reached the page over HTTPS through a reverse proxy on this PC) and a CSRF token in the body. The
+browser never stores the key: nothing is written to `localStorage` or `sessionStorage`, and the key is never logged, echoed
+in an error, or part of any answer. Sessions are 32 random bytes, compared in constant time, live in this process only
+(8 h idle / 12 h at most by default, `GatewayConfig::session_timings` for tests), and a restart forgets them. A new
+management key ends every session. Wrong keys are limited per client address (5 in 5 minutes, then a 5-minute lockout with
+`Retry-After`).
+
+**CSRF.** Every request that changes something through a session must carry `x-plinth-csrf` with the token the login
+answer handed out; the gateway compares it in constant time, and the page sends nothing else. A foreign `Origin` is refused
+first (the `Origin`/`Host` rules in the security section above); the token is the lock that holds for a request that carries
+no `Origin` at all. `OPTIONS` and `GET` need no token. The Bearer management key still works for scripts with no token at
+all, and the local management proof (the desktop app, the CLI) is unchanged.
+
+**No-key LAN mode.** When the owner turns the LAN switch on without keys (the 0.1.7 convenience mode), the page needs no
+sign-in and the management API stays as open to private LAN addresses as it was; the page says so in a warning. Sessions
+do not close that mode.
+
+| route | answer |
+|---|---|
+| `GET /plinth/v1/admin/session` | `{authenticated, method, csrf_token?, expires_in, login_available, key_required, no_key_lan, management_key_set, ...}` (never a key) |
+| `POST /plinth/v1/admin/login` | the session cookie + `{authenticated, csrf_token, expires_in}`; 401 wrong key, 429 limited, 403 not the page's own origin, 503 no key to sign in with |
+| `POST /plinth/v1/admin/logout` | forgets the session, clears the cookie |
+| `GET /plinth/v1/admin/settings` | the editable settings, secrets masked to `{"set": true\|false}` |
+| `POST /plinth/v1/admin/settings` | a validated patch (below); 400 `settings_invalid` with `{"field", "why"}` |
+| `GET /plinth/v1/admin/engines` | the engines with their installed builds and the last update check |
+| `POST /plinth/v1/admin/engines` | `{"id", "action": "check"\|"update"\|"rollback", "confirm"?}` |
+| `GET /plinth/v1/admin/audit?limit=100` | `{entries: [{id, ts, action, model, remote, actor, ok, detail}], count}` |
+| `GET /plinth/v1/status` | now also `version`, `gpu` (cards, VRAM used/total, utilisation, RAM), `sessions`, `audit_entries`; `model` carries the engine, context used/max and the speeds |
+
+The dashboard shows the service state, the loaded model and engine, the cards with their memory, context occupancy and
+prefill/decode speed, the LAN address and state, the last requests and what changed. The models card lists the library and
+loads, switches or stops a model with the engine the person picks (the same rules as `/v1`), with progress and the engine's
+error. The settings form edits the library folder (an existing folder; nothing is moved), the engine used for new loads,
+the proxy, the model source order with its addresses, the GitHub mirrors, the LAN switch with its port and remote
+management, the update mode and address, the interface language, and the write-only secrets (HF token, ModelScope token,
+management key). The gateway validates every field before the program sees it (`admin_settings::validate_patch`) and the
+program validates again with its own rules; an error names the field and never repeats the value. The audit log records
+time, action, model, client address and how the caller was admitted (session, management key, local proof, no-key LAN).
+
+The whole page is worded in zh-CN and en from `web/admin/state.mjs`; `node crates/plinth-engines/tests/admin_state.mjs`
+tests the mapping, the settings patch and the checks without a browser, `tests/admin_web.rs` tests the real gateway (login,
+rate limit, CSRF, expiry, settings validation, secrets, model switch, audit), and `web/admin/shot.mjs` regenerates the
+screenshots in `docs/evidence/admin-web/` (1600 px and 390 px, both languages).
+
 **Network helpers** (`net` module): `lan_ipv4_addresses()` (up adapters with an IPv4 address, real
 ones with a default gateway first; Hyper-V, WSL, VPN-like and proxy TUN adapters are marked
 `likely_virtual`), `base_urls`, `is_local_address`, `check_firewall(port, program)` (read-only: reads
