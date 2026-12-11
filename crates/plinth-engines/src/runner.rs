@@ -2082,8 +2082,8 @@ async fn restart_after_crash(
     }
     let max = args.restart.max_attempts;
     while used < max {
-        let backoff = backoff_for(&args.restart, used);
         used += 1;
+        let backoff = backoff_for(&args.restart, used);
         handle_log(
             handle,
             args.generation,

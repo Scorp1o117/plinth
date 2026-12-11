@@ -239,6 +239,25 @@ async fn wait_until(mut check: impl FnMut() -> bool, within: Duration, what: &st
     }
 }
 
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .creation_flags(0x0800_0000)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn create_refuses_duplicates_and_remove_refuses_a_running_instance() {
     let dir = tempfile::tempdir().unwrap();
@@ -512,6 +531,95 @@ async fn stop_waits_for_a_start_inside_launch_preparation_and_stops_the_publish(
         reg.runner_handle("coder").await.expect("coder's runner").view().state,
         RunnerState::Stopped
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_is_refused_while_a_crash_restart_is_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let ports = Arc::new(PortRegistry::new());
+    let reg = registry(dir.path(), ports);
+
+    // Give coder a two-second crash restart backoff. The registry refresh is part of the normal
+    // file-watching path: the definition on disk is the same definition the start later reads.
+    let mut def = reg.store().get("coder").expect("coder's definition");
+    def.restart = plinth_engines::instances::RestartPolicy {
+        mode: plinth_engines::instances::RestartMode::OnFailure,
+        max_attempts: 1,
+        backoff_secs: vec![2],
+    };
+    reg.store().put(&def).expect("write the restart policy");
+    assert!(reg.refresh().await, "the edited definition is picked up");
+    assert_eq!(
+        reg.get("coder").await.expect("coder").definition.restart.backoff_secs,
+        vec![2],
+        "the running entry reads the edited restart policy"
+    );
+
+    let concrete = FakeEngine::new(helper());
+    let engine: Arc<dyn Engine> = Arc::new(FakeEngine::new(helper()));
+    let prepared = prepared_for(&concrete, dir.path(), "coder");
+    let out = start_alias(&reg, &engine, &prepared, dir.path(), "coder").await;
+    assert!(out.published, "coder publishes: {:?}", out.error);
+    let handle = reg.runner_handle("coder").await.expect("coder's runner");
+    let pid1 = handle.view().pid.expect("the first launch's pid");
+
+    kill_pid(pid1);
+    wait_until(
+        || handle.view().state == RunnerState::Failed,
+        Duration::from_secs(10),
+        "the crash to be recorded",
+    )
+    .await;
+    let run1 = handle.view().run_dir.clone().expect("the crashed launch's run folder");
+    wait_until(
+        || std::fs::read_to_string(run1.join("stderr.log"))
+            .unwrap_or_default()
+            .contains("restart attempt 1 of 1 after 2s"),
+        Duration::from_secs(5),
+        "the first restart to use the configured first backoff",
+    )
+    .await;
+
+    let removal = reg.remove("coder").await;
+    if removal.is_ok() {
+        // The watcher still owns the launch even though the registry entry is gone. Prove that
+        // it can relaunch detached, then kill the detached child so the failing regression does
+        // not leak it.
+        wait_until(
+            || handle.view().pid.is_some_and(|pid| pid != pid1),
+            Duration::from_secs(5),
+            "the pending crash restart to relaunch detached",
+        )
+        .await;
+        if let Some(pid) = handle.view().pid {
+            kill_pid(pid);
+        }
+        panic!("remove succeeded while a crash restart was still pending");
+    }
+
+    let removal = removal.expect_err("remove must refuse while a crash restart is pending");
+    assert_eq!(removal.status, 409);
+    assert_eq!(removal.code, "instance_running");
+    assert!(reg.runner_handle("coder").await.is_some(), "the entry was not removed");
+    assert!(reg.store().exists("coder"), "the definition file was not removed");
+
+    // Let the pending restart spawn, then kill it. The restart cap is already used, so its own
+    // watcher records the exit and cleans the launch up without leaking the child.
+    wait_until(
+        || handle.view().pid.is_some_and(|pid| pid != pid1),
+        Duration::from_secs(10),
+        "the pending crash restart to spawn",
+    )
+    .await;
+    if let Some(pid) = handle.view().pid {
+        kill_pid(pid);
+    }
+    wait_until(
+        || handle.view().pid.is_none(),
+        Duration::from_secs(10),
+        "the capped restart to clean up",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

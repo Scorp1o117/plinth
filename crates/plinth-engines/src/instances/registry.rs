@@ -796,6 +796,7 @@ impl Entry {
     fn busy(&self) -> bool {
         let v = self.runner.view();
         v.cleanup_stuck
+            || v.pid.is_some()
             || matches!(
                 v.state,
                 RunnerState::Running | RunnerState::Starting | RunnerState::Stopping
@@ -1005,22 +1006,28 @@ impl InstanceRegistry {
                 .with("state", "starting".to_string()));
             }
         };
-        let state = entry.runner.view().state;
-        if matches!(
-            state,
-            RunnerState::Running | RunnerState::Starting | RunnerState::Stopping
-        ) {
-            return Err(mem_err(
-                409,
-                Code::InstanceRunning,
+        let view = entry.runner.view();
+        if entry.busy() {
+            let state = view.state;
+            let detail = if matches!(
+                state,
+                RunnerState::Running | RunnerState::Starting | RunnerState::Stopping
+            ) {
                 format!(
                     "instance {:?} is {state}; stop it before removing it (Plinth never stops an instance to delete it)",
                     entry.definition().alias,
                     state = state.as_str()
-                ),
-            )
-            .with("alias", entry.definition().alias)
-            .with("state", state.as_str().to_string()));
+                )
+            } else {
+                format!(
+                    "instance {:?} is {state} but its launch cleanup or crash restart is still in progress; wait for that lifecycle work to finish before removing it (Plinth never stops an instance to delete it)",
+                    entry.definition().alias,
+                    state = state.as_str()
+                )
+            };
+            return Err(mem_err(409, Code::InstanceRunning, detail)
+                .with("alias", entry.definition().alias)
+                .with("state", state.as_str().to_string()));
         }
         entry.queue.fail_all(QueueRefusal::Stopping);
         self.inner.store.remove(&entry.definition().alias)?;
