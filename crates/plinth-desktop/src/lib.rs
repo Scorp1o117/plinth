@@ -142,6 +142,7 @@ pub fn run() {
             cmds::metrics_history,
             cmds::settings_get,
             cmds::settings_set,
+            cmds::network_diagnose,
             cmds::library_root_add,
             cmds::library_root_plan,
             cmds::library_root_activate,

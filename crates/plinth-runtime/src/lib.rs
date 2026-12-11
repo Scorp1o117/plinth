@@ -15,6 +15,7 @@ pub mod hardware;
 pub mod library;
 pub mod local_peer;
 pub mod local_token;
+pub mod netdiag;
 pub mod progress;
 pub mod recycle;
 pub mod secrets;

@@ -1,0 +1,27 @@
+PASS  the check lists the model, engine and update sources  -- 8 rows
+PASS  hf-mirror answers and huggingface.co does not  -- [{"name":"hf-mirror.com","state":"ok","url":"https://hf-mirror.com"},{"name":"huggingface.co","state":"blocked","url":"https://huggingface.co"},{"name":"modelscope.cn","state":"ok","url":"https://modelscope.cn"},{"name":"api.github.com","state":"blocked","url":"https://api.github.com"},{"name":"github.com","state":"blocked","url":"https://github.com/Scorp1o117/plinth/releases/latest"},{"name":"gh-proxy.com","state":"ok","url":"https://gh-proxy.com"},{"name":"github.com","state":"blocked","url":"https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json"},{"name":"plinth.sc117.org","state":"blocked","url":"https://plinth.sc117.org/updates/latest.json"}]
+PASS  the GitHub mirror answers while api.github.com and github.com do not  -- [{"name":"hf-mirror.com","state":"ok","url":"https://hf-mirror.com"},{"name":"huggingface.co","state":"blocked","url":"https://huggingface.co"},{"name":"modelscope.cn","state":"ok","url":"https://modelscope.cn"},{"name":"api.github.com","state":"blocked","url":"https://api.github.com"},{"name":"github.com","state":"blocked","url":"https://github.com/Scorp1o117/plinth/releases/latest"},{"name":"gh-proxy.com","state":"ok","url":"https://gh-proxy.com"},{"name":"github.com","state":"blocked","url":"https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json"},{"name":"plinth.sc117.org","state":"blocked","url":"https://plinth.sc117.org/updates/latest.json"}]
+PASS  both update manifests are shown as unreachable  -- [{"name":"hf-mirror.com","state":"ok","url":"https://hf-mirror.com"},{"name":"huggingface.co","state":"blocked","url":"https://huggingface.co"},{"name":"modelscope.cn","state":"ok","url":"https://modelscope.cn"},{"name":"api.github.com","state":"blocked","url":"https://api.github.com"},{"name":"github.com","state":"blocked","url":"https://github.com/Scorp1o117/plinth/releases/latest"},{"name":"gh-proxy.com","state":"ok","url":"https://gh-proxy.com"},{"name":"github.com","state":"blocked","url":"https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json"},{"name":"plinth.sc117.org","state":"blocked","url":"https://plinth.sc117.org/updates/latest.json"}]
+PASS  the summary names the mirror and the manual update  -- 模型来源可用：hf-mirror.com · modelscope.cn | GitHub 直连没有响应，但配置的 GitHub 镜像可用：安装和更新引擎仍会走镜像 | 软件更新的来源没有响应：可以按下面的办法手动更新 Plinth
+PASS  the manual way offered is the hand update  --  不通时还能怎么做 |  | 这些办法不需要连上任何来源：文件可以从别处拷来，链接可以用别的工具下载 |  | 手动更新 Plinth
+PASS  the GitHub mirror list is editable here (manual priority)  -- https://gh-proxy.com
+PASS  the order radios and the order source line are on the page  -- 顺序来源：默认
+PASS  at 1024 there is no sideways scroll  -- {"overflow":0,"card":881,"win":1024}
+PASS  no page error on the Chinese run
+PASS  with Hugging Face unreachable the check suggests another order  -- 建议的来源顺序 |  | 现在: 仅 Hugging Face → ModelScope 优先 |  | 模型来源：hf-mirror.com · huggingface.co |  | ModelScope：modelscope.cn |  | GitHub 镜像：gh-proxy.com |  | 只有你点下面的按钮才会改；改完会记成你确认过的选择，以后再检测也不会替你换回去 |  | 用这个顺序 | 保持现在的顺序
+PASS  the suggestion says it changes nothing until clicked
+PASS  applying the suggestion saves modelscope_first  -- {"order":"modelscope_first","source":"顺序来源：网络诊断建议（你确认过）"}
+PASS  the applied order is recorded as the confirmed choice  -- 顺序来源：网络诊断建议（你确认过）
+PASS  the suggestion block is gone once it is the order  --  现在的顺序能用，不需要改动
+PASS  a hand-edited mirror list is recorded as the person's own choice  -- {"source":"顺序来源：手动设置","mirrors":"https://gh-proxy.com\nhttps://mirror.example"}
+PASS  no page error on the suggestion run
+PASS  all sources down offers every manual way, not a dead end  -- ["import_model","copy_link","engine_import","manual_update"]
+PASS  the all-offline summary says the ways below need no network  --  不通时还能怎么做 |  | 这些办法不需要连上任何来源：文件可以从别处拷来，链接可以用别的工具下载 |  | 导入本地模型文件 | 复制下载链接 | 手动安装引擎 | 手动更新 Plinth
+PASS  the English page words the states and hints in English  --  Network check |  | Tries every source Plinth uses: models, engines and app updates. It only reads - no setting is changed here. |  | Run the check | Checked 12/11/2026, 23:44:35
+PASS  at 1024 in English there is no sideways scroll  -- 0
+PASS  the welcome page shows the first-run check (zh-CN)  -- 第一次启动的网络检测 |  | 模型来源能连上；GitHub 和软件更新来源没有响应，装引擎和更新时可以走镜像，或到设置里看手动办法 |  | 用建议的顺序 | 先这样 |  | 随时可以在“设置 › 网络”里重新检测或手动排顺序
+PASS  the first-run line offers the suggested order (zh-CN)  -- true
+PASS  the welcome page shows the first-run check (en)  -- First-start network check |  | Model sources answer; GitHub and the update source do not. Mirrors, or the manual ways in Settings, cover those. |  | Use the suggested order | Keep it for now |  | You can run the check again, or set the order by hand, in Settings - Network.
+PASS  the first-run line offers the suggested order (en)  -- true
+
+25/25 passed

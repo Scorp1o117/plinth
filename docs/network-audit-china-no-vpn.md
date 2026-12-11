@@ -249,6 +249,12 @@ This is the exact point where "no VPN" and "no checksum from a mirror" collide.
 
 ## 5. Network UX
 
+> **0.1.8 update.** This section's findings were addressed by the P0-D change: a first-start reachability check, a
+> per-source network check in Settings with a suggested order, the GitHub mirror list in Settings, and the manual
+> paths when nothing answers. What it probes, what it suggests and what it never writes is in
+> [`network-check.md`](network-check.md); the pictures and the limits of the proof are in
+> `docs/evidence/network-ux-018/README.md`. The text below is the state of `a296942`, kept as written.
+
 - **First start.** Onboarding is eight steps (`crates/plinth-desktop/ui/js/onboarding.js`); step 2 asks for a model
   from the catalog. There is no reachability check, no "which sources can this PC reach", and no offer to switch the
   order. The bundled catalog (`plinth-hub/data/catalog.json`, loaded by `hubmap::load_catalog()`) means browsing works
