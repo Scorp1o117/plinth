@@ -1,9 +1,14 @@
-//! What the desktop shows next to the remote switch: this PC's LAN addresses, and whether Windows
-//! Firewall lets the gateway port in.
+//! What the desktop shows next to the remote switch, and what `plinth net` reports: this PC's LAN
+//! addresses, and whether Windows Firewall lets the gateway port in.
 //!
 //! Nothing here changes the firewall. [`check_firewall`] only reads it, and
 //! [`firewall_add_rule_command`] only *builds* the `netsh` command; the desktop runs it elevated
 //! after the user confirms.
+//!
+//! The Windows Firewall half is Windows-only by nature. On Linux there is no `netsh` to run and no
+//! rule list a standard user can read, so [`net_report`] answers with Linux-native probes (`ip`,
+//! `/etc/resolv.conf` or `resolvectl`, a real TCP/HTTP check of the gateway port) and says
+//! `unsupported_on_this_platform` where it cannot know, rather than printing a Windows command.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
@@ -38,11 +43,26 @@ pub fn looks_virtual(name: &str) -> bool {
     ["vethernet", "hyper-v", "vmware", "virtualbox", "vbox", "wsl", "docker", "bluetooth", "loopback", "pseudo", "tap-windows", "vpn", "virtual", "mihomo", "clash", "wintun"].iter().any(|k| n.contains(k))
 }
 
+/// Why a probe could not answer, and the code the report carries: `missing_tool` when the program (or
+/// file) is not installed, `probe_failed` when it ran and gave no usable answer, or
+/// `unsupported_on_this_platform` when this platform has no such probe at all.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeFailure {
+    pub code: &'static str,
+    pub detail: String,
+}
+
 /// Up, non-loopback IPv4 addresses, the ones on a real adapter with a default gateway first.
 pub fn lan_ipv4_addresses() -> Vec<LanAddress> {
-    let mut v = platform::adapters();
+    probe_addresses().0
+}
+
+/// The same list with the reason it is empty, when the platform's probe could not run: an empty list
+/// alone would read as "this PC has no LAN address" rather than "the tool that would say is missing".
+fn probe_addresses() -> (Vec<LanAddress>, Option<ProbeFailure>) {
+    let (mut v, detail) = platform::adapters();
     v.sort_by_key(|a| (!a.recommended(), !a.default_route, a.ip));
-    v
+    (v, detail)
 }
 
 /// Gateway URLs for the addresses: `http://192.168.1.20:17870/v1`.
@@ -54,7 +74,7 @@ pub fn base_urls(addrs: &[LanAddress], port: u16) -> Vec<String> {
 /// listen address typed by the user can be checked before binding.
 pub fn is_local_address(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || platform::adapters().iter().any(|a| a.ip == v4),
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || platform::adapters().0.iter().any(|a| a.ip == v4),
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
     }
 }
@@ -82,7 +102,9 @@ mod platform {
         String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
     }
 
-    pub fn adapters() -> Vec<LanAddress> {
+    /// The IPv4 addresses of the up adapters, read through Windows' own IP Helper API. `None` detail:
+    /// the API answered (an empty list on a machine with no adapter is a real answer, not a failure).
+    pub fn adapters() -> (Vec<LanAddress>, Option<ProbeFailure>) {
         let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         let mut size = 16 * 1024u32;
         let mut buf: Vec<u64> = Vec::new();
@@ -96,7 +118,7 @@ mod platform {
                     break;
                 }
                 if r != 111 {
-                    return Vec::new();
+                    return (Vec::new(), None);
                 }
             }
             let mut out = Vec::new();
@@ -129,7 +151,7 @@ mod platform {
                 }
                 a = ad.Next;
             }
-            out
+            (out, None)
         }
     }
 }
@@ -137,45 +159,99 @@ mod platform {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
-    /// Linux: the IPv4 addresses of `/proc/net/fib_trie` are the routing table's view of this host, not its
-    /// interfaces. The interface list comes from `ip -o addr` when `iproute2` is present (the usual case),
-    /// parsed with the same shape the Windows probe returns; without it there is no answer for P0 rather
-    /// than a wrong one. Adapter/description carry the interface name; the default-route flag is answered
-    /// from `/proc/net/route` (the interface of the `00000000` destination).
-    pub fn adapters() -> Vec<LanAddress> {
-        let out = std::process::Command::new("ip")
-            .args(["-o", "addr", "show", "scope", "global"])
+    use std::io;
+
+    /// The program the address probe runs (`iproute2`), named in the report so a failure says what is missing.
+    pub const SOURCE: &str = "ip";
+
+    /// One run of a program: `ok` is its exit status, `text` is what it wrote to stdout.
+    pub struct Output {
+        ok: bool,
+        status: String,
+        text: String,
+    }
+
+    fn run(program: &str, args: &[&str]) -> io::Result<Output> {
+        let out = std::process::Command::new(program)
+            .args(args)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .output();
-        let Ok(out) = out else { return Vec::new() };
-        if !out.status.success() { return Vec::new(); }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let default_iface = default_route_iface();
+            .output()?;
+        Ok(Output { ok: out.status.success(), status: out.status.to_string(), text: String::from_utf8_lossy(&out.stdout).into_owned() })
+    }
+
+    /// `tool` is an executable on PATH (a symlink or a file with an execute bit).
+    fn on_path(tool: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(path) = std::env::var_os("PATH") else { return false };
+        std::env::split_paths(&path).any(|dir| {
+            let file = dir.join(tool);
+            std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+    }
+
+    /// Linux: the IPv4 addresses of `/proc/net/fib_trie` are the routing table's view of this host, not its
+    /// interfaces. The interface list comes from `ip -o addr` when `iproute2` is present (the usual case),
+    /// parsed with the same shape the Windows probe returns; without it the report says the tool is missing
+    /// rather than answering with an empty list that would read as "no LAN address". Adapter/description
+    /// carry the interface name; the default-route flag is answered from `/proc/net/route` (the interface
+    /// of the `00000000` destination), which needs no tool.
+    pub fn adapters() -> (Vec<LanAddress>, Option<ProbeFailure>) {
+        let out = run("ip", &["-o", "addr", "show"]);
+        adapters_from(out, default_route_iface().as_deref())
+    }
+
+    /// The parse, split from the call so a fixture and a missing tool are tested without a network.
+    pub fn adapters_from(out: io::Result<Output>, default_iface: Option<&str>) -> (Vec<LanAddress>, Option<ProbeFailure>) {
+        match out {
+            Ok(o) if !o.ok => (
+                Vec::new(),
+                Some(ProbeFailure { code: "probe_failed", detail: format!("`ip -o addr show` exited with {}: iproute2 is installed but its address listing failed.", o.status) }),
+            ),
+            Ok(o) => (parse_ip_addr(&o.text, default_iface), None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (
+                Vec::new(),
+                Some(ProbeFailure {
+                    code: "missing_tool",
+                    detail: "`ip` was not found on PATH: iproute2 is not installed (Debian/Ubuntu: sudo apt install iproute2; Fedora: sudo dnf install iproute).".to_string(),
+                }),
+            ),
+            Err(e) => (Vec::new(), Some(ProbeFailure { code: "probe_failed", detail: format!("`ip` could not be run: {e}") })),
+        }
+    }
+
+    /// Parses `ip -o addr show` (one address per line) into the shape the Windows probe returns. An
+    /// address on `lo` is skipped: loopback is not something another device can use. Link-local
+    /// addresses are kept and flagged, exactly as the Windows path does, so the caller can rank them.
+    pub fn parse_ip_addr(text: &str, default_iface: Option<&str>) -> Vec<LanAddress> {
         let mut v = Vec::new();
         for line in text.lines() {
-            // `2: eth0    inet 192.168.1.20/24 brd ... scope global ...`
+            // `6: eth3    inet 192.168.1.152/24 brd 192.168.1.255 scope global noprefixroute eth3\ ...`
             let mut fields = line.split_whitespace();
-            let _idx = fields.next();
+            let _index = fields.next();
             let iface = fields.next().unwrap_or("").trim_end_matches(':');
             let kind = fields.next().unwrap_or("");
             let addr = fields.next().unwrap_or("");
-            if kind != "inet" || iface == "lo" { continue; }
+            if kind != "inet" || iface.is_empty() || iface == "lo" {
+                continue;
+            }
             let Some(ip_str) = addr.split('/').next() else { continue };
             let Ok(ip) = ip_str.parse::<Ipv4Addr>() else { continue };
-            if ip.is_loopback() || ip.is_unspecified() { continue; }
-            let virt = looks_virtual(iface);
+            if ip.is_loopback() || ip.is_unspecified() {
+                continue;
+            }
             v.push(LanAddress {
                 ip,
                 adapter: iface.to_string(),
                 description: iface.to_string(),
-                default_route: default_iface.as_deref() == Some(iface),
-                likely_virtual: virt,
+                default_route: default_iface == Some(iface),
+                likely_virtual: looks_virtual(iface),
                 link_local: ip.is_link_local(),
             });
         }
         v
     }
+
     fn default_route_iface() -> Option<String> {
         let text = std::fs::read_to_string("/proc/net/route").ok()?;
         for line in text.lines().skip(1) {
@@ -188,13 +264,108 @@ mod platform {
         }
         None
     }
+
+    /// The DNS resolvers this PC uses: `resolvectl dns` when systemd-resolved answers, `/etc/resolv.conf`
+    /// otherwise. `resolvectl` can be installed while no daemon runs (WSL, containers), which is the
+    /// second case; when neither answers the report names both instead of inventing a resolver.
+    pub fn dns() -> DnsReport {
+        let resolvectl = if on_path("resolvectl") { Some(run("resolvectl", &["dns"]).map(|o| o.text)) } else { None };
+        let resolv_conf = std::fs::read_to_string("/etc/resolv.conf");
+        dns_from(resolvectl, resolv_conf)
+    }
+
+    /// The DNS parse, split from the calls so a fixture, a stopped systemd-resolved and a missing
+    /// `resolvectl` are all tested without touching this PC's network.
+    pub fn dns_from(resolvectl: Option<io::Result<String>>, resolv_conf: io::Result<String>) -> DnsReport {
+        let mut why: Vec<String> = Vec::new();
+        let resolvectl_installed = resolvectl.is_some();
+        match resolvectl {
+            Some(Ok(text)) => {
+                let nameservers = parse_resolvectl_dns(&text);
+                if !nameservers.is_empty() {
+                    return DnsReport { source: "resolvectl".into(), nameservers, ok: true, code: None, detail: None };
+                }
+                why.push("`resolvectl dns` named no nameserver (systemd-resolved is not running)".into());
+            }
+            Some(Err(e)) => why.push(format!("`resolvectl dns` could not be run: {e}")),
+            None => why.push("`resolvectl` was not found on PATH (systemd-resolved is not installed)".into()),
+        }
+        match resolv_conf {
+            Ok(text) => {
+                let nameservers = parse_resolv_conf(&text);
+                if !nameservers.is_empty() {
+                    return DnsReport { source: "resolv.conf".into(), nameservers, ok: true, code: None, detail: None };
+                }
+                why.push("`/etc/resolv.conf` names no nameserver".into());
+                DnsReport { source: "resolv.conf".into(), nameservers: Vec::new(), ok: false, code: Some("probe_failed".into()), detail: Some(why.join("; ")) }
+            }
+            Err(e) => {
+                why.push(format!("`/etc/resolv.conf` could not be read: {e}"));
+                let code = if resolvectl_installed { "probe_failed" } else { "missing_tool" };
+                DnsReport { source: "none".into(), nameservers: Vec::new(), ok: false, code: Some(code.into()), detail: Some(why.join("; ")) }
+            }
+        }
+    }
+
+    /// `resolvectl dns`: `Global: 1.1.1.1` and `Link 2 (wlan0): 192.168.1.1 8.8.8.8` lines. Only tokens that
+    /// parse as an address are kept, so a daemon's error text cannot pass for a resolver.
+    pub fn parse_resolvectl_dns(text: &str) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let Some((_, tail)) = line.split_once(':') else { continue };
+            for token in tail.split_whitespace() {
+                if token.parse::<IpAddr>().is_ok() && !v.iter().any(|s| s == token) {
+                    v.push(token.to_string());
+                }
+            }
+        }
+        v
+    }
+
+    /// `nameserver 10.255.255.254` lines of `/etc/resolv.conf`.
+    pub fn parse_resolv_conf(text: &str) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let line = line.trim_start();
+            if line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            if fields.next() != Some("nameserver") {
+                continue;
+            }
+            let Some(token) = fields.next() else { continue };
+            if token.parse::<IpAddr>().is_ok() && !v.iter().any(|s| s == token) {
+                v.push(token.to_string());
+            }
+        }
+        v
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use super::*;
-    pub fn adapters() -> Vec<LanAddress> {
-        Vec::new()
+    pub const SOURCE: &str = "none";
+
+    pub fn adapters() -> (Vec<LanAddress>, Option<ProbeFailure>) {
+        (
+            Vec::new(),
+            Some(ProbeFailure {
+                code: "unsupported_on_this_platform",
+                detail: "this platform has no LAN address probe: Plinth reads addresses with the Windows IP Helper API or `ip` on Linux.".to_string(),
+            }),
+        )
+    }
+
+    pub fn dns() -> DnsReport {
+        DnsReport {
+            source: "none".into(),
+            nameservers: Vec::new(),
+            ok: false,
+            code: Some("unsupported_on_this_platform".into()),
+            detail: Some("this platform has no DNS probe: Plinth reads /etc/resolv.conf or resolvectl on Linux.".into()),
+        }
     }
 }
 
@@ -439,6 +610,193 @@ fn query_firewall(_port: u16) -> Option<Vec<FirewallRule>> {
     None
 }
 
+// ---------------------------------------------------------------------------------------------
+// `plinth net`: one platform-aware report
+
+/// How this PC's LAN addresses were read, and why the list is empty when it is. On Windows the
+/// addresses come from the IP Helper API and the report keeps the shape it has always had, so this
+/// field is Linux-only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AddressProbe {
+    pub source: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// The DNS resolvers this PC uses, and where that answer came from (`resolvectl`, `resolv.conf` or
+/// `none`). A resolver that could not be read is named, never guessed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DnsReport {
+    pub source: String,
+    pub nameservers: Vec<String>,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// A real check of the gateway port: one TCP connection and one HTTP request, not a claim. Any HTTP
+/// status proves something answers (`401` means the gateway is up and asks for a key); a refused
+/// connection is reported as such.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GatewayProbe {
+    /// `127.0.0.1:<port>`
+    pub address: String,
+    /// A TCP connection to the port was made.
+    pub tcp: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// The firewall half of the report. Windows keeps the object it always had (the desktop network card
+/// reads it); on any other platform nothing can be read, and that is said plainly instead of printing
+/// a `netsh` command that does not exist there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FirewallReport {
+    Windows(FirewallStatus),
+    Unsupported(UnsupportedFirewall),
+}
+
+/// `unsupported_on_this_platform`: this platform has no Windows Firewall to read. `checked` and
+/// `rule_exists` stay in the object (false) so a reader of the Windows shape sees "could not check",
+/// never "open".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnsupportedFirewall {
+    pub port: u16,
+    pub checked: bool,
+    pub rule_exists: bool,
+    pub matching_rules: Vec<FirewallRule>,
+    pub supported: bool,
+    pub platform: String,
+    pub code: String,
+    pub detail: String,
+}
+
+/// Everything `plinth net` answers about this PC and the gateway port, ready to serialize. The Windows
+/// object is `addresses` + `urls` + `firewall` as it always was; on Linux the report adds its platform
+/// and the probes it ran (`addresses_probe`, `dns`, `gateway`), so a field that could not be obtained is
+/// explicit instead of made up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetReport {
+    pub addresses: Vec<LanAddress>,
+    pub urls: Vec<String>,
+    pub firewall: FirewallReport,
+    /// `linux` (or `other`) on the platforms whose probes are added here; absent on Windows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addresses_probe: Option<AddressProbe>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<GatewayProbe>,
+}
+
+/// What `plinth net` reports for `port` on this platform. Runs the probes once: the same list is printed
+/// and serialized.
+pub fn net_report(port: u16, program: Option<&Path>) -> NetReport {
+    let (addresses, address_failure) = probe_addresses();
+    let shown: Vec<LanAddress> = addresses.iter().filter(|a| a.recommended()).cloned().collect();
+    let urls = base_urls(&shown, port);
+    let firewall = firewall_report(port, program);
+    #[cfg(windows)]
+    {
+        let _ = address_failure;
+        NetReport { addresses, urls, firewall, platform: None, addresses_probe: None, dns: None, gateway: None }
+    }
+    #[cfg(not(windows))]
+    {
+        let source = platform::SOURCE;
+        let addresses_probe = Some(AddressProbe {
+            source: source.to_string(),
+            ok: address_failure.is_none(),
+            code: address_failure.as_ref().map(|f| f.code.to_string()),
+            detail: address_failure.map(|f| f.detail),
+        });
+        NetReport {
+            addresses,
+            urls,
+            firewall,
+            platform: Some(crate::platform::HostPlatform::host().word().to_string()),
+            addresses_probe,
+            dns: Some(platform::dns()),
+            gateway: Some(gateway_probe(port, std::time::Duration::from_millis(750))),
+        }
+    }
+}
+
+/// The firewall state of `port` on this platform: the real Windows Firewall read on Windows, and
+/// `unsupported_on_this_platform` elsewhere rather than a `netsh` command nobody there can run.
+pub fn firewall_report(port: u16, program: Option<&Path>) -> FirewallReport {
+    firewall_report_from(port, program, firewall_rules(port))
+}
+
+/// [`firewall_report`] over rules the caller already has, or has made up in a test. Rules are a Windows
+/// concept: on any other platform they are ignored and the unsupported answer is returned.
+pub fn firewall_report_from(port: u16, program: Option<&Path>, rules: Option<Vec<FirewallRule>>) -> FirewallReport {
+    #[cfg(windows)]
+    {
+        FirewallReport::Windows(firewall_status(port, program, rules))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (program, rules);
+        FirewallReport::Unsupported(unsupported_firewall(port))
+    }
+}
+
+/// The honest Linux answer about the gateway port's firewall: this platform has no Windows Firewall and
+/// a standard user cannot read `ufw`, `firewalld` or `nftables` rules, so no state is claimed. It names
+/// what to do instead, and never a Windows command.
+pub fn unsupported_firewall(port: u16) -> UnsupportedFirewall {
+    UnsupportedFirewall {
+        port,
+        checked: false,
+        rule_exists: false,
+        matching_rules: Vec::new(),
+        supported: false,
+        platform: crate::platform::HostPlatform::host().word().to_string(),
+        code: "unsupported_on_this_platform".to_string(),
+        detail: format!(
+            "this platform has no Windows Firewall, and reading the Linux firewall (ufw, firewalld, nftables) needs root, \
+             so Plinth claims no firewall state. If other devices cannot connect, allow TCP {port} in this PC's firewall yourself."
+        ),
+    }
+}
+
+/// One TCP connection and one HTTP `GET /health` to `127.0.0.1:<port>`: what actually answers there, not
+/// what a rule list says. Short timeouts keep `plinth net` quick when nothing is running.
+pub fn gateway_probe(port: u16, timeout: std::time::Duration) -> GatewayProbe {
+    use std::io::{BufRead, BufReader, Write};
+    let address = format!("127.0.0.1:{port}");
+    let mut stream = match std::net::TcpStream::connect_timeout(&std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port), timeout) {
+        Ok(s) => s,
+        Err(e) => return GatewayProbe { address, tcp: false, http_status: None, detail: Some(e.to_string()) },
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let request = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: plinth-net\r\nConnection: close\r\n\r\n";
+    if let Err(e) = stream.write_all(request) {
+        return GatewayProbe { address, tcp: true, http_status: None, detail: Some(format!("TCP opened but the request could not be sent: {e}")) };
+    }
+    let mut line = String::new();
+    match BufReader::new(stream).read_line(&mut line) {
+        Ok(0) => GatewayProbe { address, tcp: true, http_status: None, detail: Some("TCP opened but the connection closed with no HTTP answer".into()) },
+        Ok(_) => {
+            let status = line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok());
+            let detail = status.is_none().then(|| format!("TCP opened but the answer was not an HTTP status line: {}", line.trim()));
+            GatewayProbe { address, tcp: true, http_status: status, detail }
+        }
+        Err(e) => GatewayProbe { address, tcp: true, http_status: None, detail: Some(format!("TCP opened but no HTTP answer: {e}")) },
+    }
+}
+
 pub fn parse_rules_json(text: &str) -> Option<Vec<FirewallRule>> {
     let t = text.trim().trim_start_matches('\u{feff}');
     if t.is_empty() {
@@ -550,5 +908,152 @@ mod tests {
         for x in &a {
             assert!(is_local_address(IpAddr::V4(x.ip)));
         }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // The platform gate: Windows Firewall commands stay on Windows, and Linux says what it cannot
+    // know instead of printing one.
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_linux_report_is_unsupported_for_the_firewall_and_never_names_netsh() {
+        // The rules a Windows query would return are a Windows concept: on Linux they are ignored and
+        // the answer is the explicit unsupported object.
+        let rule = FirewallRule { name: rule_name(17870), profile: "Private".into(), program: "Any".into(), local_port: "17870".into() };
+        let r = firewall_report_from(17870, None, Some(vec![rule]));
+        let FirewallReport::Unsupported(u) = &r else { panic!("Linux must not report a Windows Firewall: {r:?}") };
+        assert_eq!(u.port, 17870);
+        assert!(!u.supported && !u.checked && !u.rule_exists);
+        assert_eq!(u.code, "unsupported_on_this_platform");
+        assert_eq!(u.platform, crate::platform::HostPlatform::host().word());
+        assert!(u.detail.contains("TCP 17870"), "the detail names the port: {}", u.detail);
+        // The whole report, serialized the way `plinth net --json` writes it: no Windows command in it.
+        let report = net_report(17870, None);
+        let text = serde_json::to_string(&report).unwrap();
+        for forbidden in ["netsh", "Get-Net", "PowerShell", "PowerShell", "HKEY"] {
+            assert!(!text.contains(forbidden), "{forbidden} must not reach Linux: {text}");
+        }
+        assert_eq!(report.platform.as_deref(), Some(crate::platform::HostPlatform::host().word()));
+        assert!(report.addresses_probe.is_some(), "the address probe says how it read (or failed to read) the list");
+        assert!(report.dns.is_some());
+        assert!(report.gateway.is_some());
+    }
+    
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_its_report_shape() {
+        let rule = FirewallRule { name: rule_name(17870), profile: "Private".into(), program: "Any".into(), local_port: "17870".into() };
+        let r = firewall_report_from(17870, None, Some(vec![rule]));
+        let FirewallReport::Windows(s) = &r else { panic!("Windows must report the Windows Firewall: {r:?}") };
+        assert!(s.checked && s.rule_exists);
+        assert!(s.add_rule.command_line.starts_with("netsh "));
+        let report = net_report(17870, None);
+        let json = serde_json::to_value(&report).unwrap();
+        // exactly the keys it always had
+        let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["addresses", "firewall", "urls"], "Windows JSON keeps its shape: {json}");
+        assert!(json["firewall"]["add_rule"]["command_line"].as_str().is_some_and(|c| c.starts_with("netsh ")));
+    }
+
+    #[test]
+    fn the_gateway_probe_opens_a_real_connection_and_says_so() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(s.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = request.read_line(&mut first);
+            assert!(first.starts_with("GET /health "), "{first}");
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        });
+        let p = gateway_probe(port, std::time::Duration::from_secs(2));
+        assert!(p.tcp, "{p:?}");
+        assert_eq!(p.http_status, Some(200), "{p:?}");
+        assert_eq!(p.address, format!("127.0.0.1:{port}"));
+        assert!(p.detail.is_none(), "{p:?}");
+        server.join().unwrap();
+        // the listener is gone: a real check says nothing answers, it does not guess
+        let p = gateway_probe(port, std::time::Duration::from_millis(500));
+        assert!(!p.tcp && p.http_status.is_none(), "{p:?}");
+        assert!(p.detail.is_some());
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Linux fixtures: the parse of a real `ip -o addr show` and `/etc/resolv.conf`, and the answer when
+    // iproute2 or resolvectl is not installed.
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ip_output_is_parsed_into_the_windows_shape() {
+        // taken from `ip -o addr show` in the Plinth-Linux WSL distro (WSL's own 10.255.255.254 on lo is skipped)
+        let text = "\
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n\
+1: lo    inet 10.255.255.254/32 brd 10.255.255.254 scope global lo\\       valid_lft forever preferred_lft forever\n\
+1: lo    inet6 ::1/128 scope host \\       valid_lft forever preferred_lft forever\n\
+2: eth0    inet 198.18.0.1/30 brd 198.18.0.3 scope global noprefixroute eth0\\       valid_lft forever preferred_lft forever\n\
+5: eth2    inet 100.119.28.90/32 brd 100.119.28.90 scope global noprefixroute eth2\\       valid_lft forever preferred_lft forever\n\
+6: eth3    inet 192.168.1.152/24 brd 192.168.1.255 scope global noprefixroute eth3\\       valid_lft forever preferred_lft forever\n\
+6: eth3    inet6 fe80::189b:4dee:8302:4d44/64 scope link nodad noprefixroute \\       valid_lft forever preferred_lft forever\n";
+        let v = super::platform::parse_ip_addr(text, Some("eth0"));
+        let ips: Vec<_> = v.iter().map(|a| (a.ip.to_string(), a.adapter.as_str(), a.default_route, a.link_local)).collect();
+        assert_eq!(ips, [("198.18.0.1".to_string(), "eth0", true, false), ("100.119.28.90".to_string(), "eth2", false, false), ("192.168.1.152".to_string(), "eth3", false, false)]);
+        assert!(v.iter().all(|a| a.description == a.adapter), "the interface name is the description on Linux");
+        // a link-local address is kept and flagged (a rule can reach it, another device usually cannot)
+        let ll = super::platform::parse_ip_addr("2: eth0    inet 169.254.10.20/16 brd 169.254.10.255 scope link", None);
+        assert_eq!(ll.len(), 1);
+        assert!(ll[0].link_local && !ll[0].recommended());
+        assert!(super::platform::parse_ip_addr("garbage", None).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_iproute2_the_report_says_the_package_is_missing_instead_of_listing_nothing() {
+        // what a spawn of `ip` answers when the package is not installed (the smoke image case)
+        let (addresses, failure) = super::platform::adapters_from(Err(std::io::Error::from(std::io::ErrorKind::NotFound)), Some("eth0"));
+        assert!(addresses.is_empty());
+        let f = failure.expect("the missing tool is named");
+        assert_eq!(f.code, "missing_tool");
+        assert!(f.detail.contains("iproute2"), "{}", f.detail);
+        assert!(f.detail.contains("`ip` was not found on PATH"), "{}", f.detail);
+        // the JSON of a report with no `ip` still says why it is empty
+        let probe = AddressProbe { source: super::platform::SOURCE.to_string(), ok: false, code: Some(f.code.to_string()), detail: Some(f.detail.clone()) };
+        let json = serde_json::to_value(&probe).unwrap();
+        assert_eq!(json["ok"], serde_json::json!(false));
+        assert_eq!(json["code"], serde_json::json!("missing_tool"));
+        assert!(json["detail"].as_str().unwrap().contains("iproute2"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dns_prefers_resolvectl_then_resolv_conf_and_names_both_when_neither_answers() {
+        // systemd-resolved answers: its view wins, the link name is not a resolver
+        let resolvectl = "Global: 1.1.1.1\nLink 2 (wlan0): 192.168.1.1 8.8.8.8\nLink 3 (eth0): 192.168.1.1\nFailed to get global DNS configuration: No such file or directory\n";
+        let d = super::platform::dns_from(Some(Ok(resolvectl.to_string())), Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        assert_eq!(d.source, "resolvectl");
+        assert_eq!(d.nameservers, ["1.1.1.1", "192.168.1.1", "8.8.8.8"]);
+        assert!(d.ok && d.code.is_none());
+        // resolvectl installed but no daemon (WSL): /etc/resolv.conf answers
+        let conf = "# This file was automatically generated by WSL\nnameserver 10.255.255.254\nsearch tail99ffdb.ts.net\n";
+        let d = super::platform::dns_from(Some(Err(std::io::Error::other("sd_bus_open_system: No such file or directory"))), Ok(conf.to_string()));
+        assert_eq!(d.source, "resolv.conf");
+        assert_eq!(d.nameservers, ["10.255.255.254"]);
+        assert!(d.ok, "{d:?}");
+        // resolvectl not installed and no resolv.conf: missing_tool, naming both
+        let d = super::platform::dns_from(None, Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        assert!(!d.ok);
+        assert_eq!(d.source, "none");
+        assert_eq!(d.code.as_deref(), Some("missing_tool"));
+        let detail = d.detail.unwrap();
+        assert!(detail.contains("resolvectl")
+            && detail.contains("/etc/resolv.conf"),
+            "{detail}"
+        );
+        // a resolv.conf with no nameserver line is a failed probe, not a missing tool
+        let d = super::platform::dns_from(Some(Err(std::io::Error::other("no daemon"))), Ok("# empty\n".to_string()));
+        assert!(!d.ok);
+        assert_eq!(d.code.as_deref(), Some("probe_failed"));
+        assert!(d.detail.unwrap().contains("names no nameserver"));
     }
 }

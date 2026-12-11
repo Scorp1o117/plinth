@@ -119,7 +119,8 @@ and only return once it has rebuilt its routing map; with no gateway they write 
         #[command(subcommand)]
         command: metrics_cmds::MetricsCommand,
     },
-    /// This PC's LAN addresses and the Windows Firewall rule for the gateway port (read-only).
+    /// This PC's LAN addresses and the firewall state of the gateway port (read-only): Windows Firewall on
+    /// Windows; on Linux, DNS and a real TCP/HTTP check of the port, with the firewall reported as unsupported.
     Net(remote::NetArgs),
     /// Probe this PC: CPU, RAM, GPUs, volumes.
     #[command(after_long_help = "Example:\n  plinth hw --json")]

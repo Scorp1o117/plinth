@@ -243,7 +243,15 @@ engine themselves, and `logs` reads the last run's folder.
 **Probe this PC.**
 
     plinth hw --json                       # exit 0; cpu, memory, gpus[], volumes[] (free bytes per drive)
-    plinth net --json                      # LAN addresses and the firewall state
+    plinth net --json                      # LAN addresses, DNS, a TCP/HTTP check of the gateway port, and the firewall state where it can be read
+
+`plinth net` reports `addresses`, `urls` and `firewall` on both platforms. On Windows `firewall` is the Windows
+Firewall state (and the `netsh` command that adds the rule). On Linux there is no `netsh` and no rule list a standard
+user can read, so `firewall` is `{"supported": false, "code": "unsupported_on_this_platform", ...}` with a `detail`
+that says what to do instead, and the same object carries `platform`, `addresses_probe` (`ip`; `code` `missing_tool`
+when iproute2 is not installed), `dns` (`resolvectl` or `/etc/resolv.conf`; `code` `missing_tool` when neither answers)
+and `gateway` (a real check: `tcp` and `http_status` against `127.0.0.1:<port>`). A field that could not be obtained
+says so; no Windows command is printed on Linux.
 
 **Judge a Hugging Face repository without downloading it.**
 
