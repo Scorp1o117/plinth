@@ -74,6 +74,8 @@ test('a refresh of only unknown parts resolves without touching the API', async 
 test('the catalogs the warning-free path needs are unchanged', () => {
   // guard against the store module having been replaced wholesale: the jobs table still exists in the source
   const src = readFileSync(path.join(ui, 'js/store.js'), 'utf8');
-  assert.match(src, /library: async/);
+  // #138 made the library job read on its own (readLibrary owns S.libraryIndexing, so the first screen does
+  // not wait for a large library); it is still a job of the table, just not an `async () =>` arrow any more.
+  assert.match(src, /library: \(\) => readLibrary\(\)/);
   assert.match(src, /settings: async/);
 });

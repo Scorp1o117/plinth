@@ -1,4 +1,5 @@
-# Plinth CI (Linux): the same library unit tests as the Windows job, on ubuntu-latest.
+# Plinth CI (Linux): the same library unit tests as the Windows job, on ubuntu-latest, plus the desktop
+# UI's node tests.
 #
 # Why this file exists: Linux is the second platform (0.1.5). The Windows job in ci.yml stays
 # the required check; this job proves the platform boundary holds — the Rust crates build and
@@ -14,6 +15,11 @@
 #     (`PLINTH_TEST_PYTHON` = the absolute path setup-python writes).
 #   - No `cargo fmt --check`, no clippy: the tree is not clean today, and a formatting/clippy
 #     gate belongs in its own pull request (see ci.yml).
+#   - The desktop UI's node tests, which ci.yml runs on Windows. Everything in that suite is
+#     platform-neutral (verified on Node 20 on both platforms) except `test-release-build-e2e.mjs`,
+#     which drives `scripts/release-build.ps1` through Windows-only fixtures (`cargo.cmd`/`tauri.cmd`
+#     shims, npm's `node_modules\.bin\tauri.cmd`, the NSIS setup name, a CRLF checkout). That one file
+#     is left out here by name, so the job is red only for a real failure; the Windows job still runs it.
 name: CI (Linux)
 
 on:
@@ -55,3 +61,23 @@ jobs:
         env:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-core -p plinth-runtime -p plinth-engines -p plinth-cli -p plinth-hub --lib
+
+  ui-tests:
+    name: UI tests (node, Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # Same suite as the Windows `UI tests (node)` job in ci.yml, node --test over the desktop UI's tests;
+      # no cargo, no Tauri build, no webview, no network, about 10 s. No setup-node: the runner's own Node runs
+      # it (the suite uses only `node --test` and ES modules, and was checked on Node 20).
+      #
+      # `test-release-build-e2e.mjs` is left out by name: it is the one Windows-only test of the suite (see the
+      # header). Dropping it here keeps this job honest — anything else that fails makes it red.
+      - name: UI node tests
+        working-directory: crates/plinth-desktop
+        run: |
+          tests=$(printf '%s\n' tools/test-*.mjs | grep -v 'test-release-build-e2e\.mjs$')
+          node --test $tests

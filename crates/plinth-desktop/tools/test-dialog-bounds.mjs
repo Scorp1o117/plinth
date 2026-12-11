@@ -11,6 +11,11 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.join(here, '..', 'ui');
 const read = (p) => readFileSync(path.join(ui, p), 'utf8');
+const VENDOR_MOCKUP = 'vendor/mockup.css';
+/** `ui/vendor/mockup.css` is not in the tree: build.rs copies it from `design/mockups/app.css` and `ui/vendor/` is
+git-ignored, so on a clean checkout (and in CI) only the source exists. Reading the source, which the staging
+copies byte for byte, is what makes this test run without a build and without a stale staged copy. */
+const stage = (p) => (p === VENDOR_MOCKUP ? readFileSync(path.join(here, '..', '..', '..', 'design', 'mockups', 'app.css'), 'utf8') : read(p));
 
 /** The rule blocks of a stylesheet, shallowest first: [{ context, selector, decls: Map }]. Comments are dropped; an at-rule
  *  is the context of the blocks inside it, so a `@media`-only rule is still seen and can be told apart. */
@@ -40,7 +45,7 @@ function rules(css) {
 
 /** Selectors that apply to every dialog (no id, no class in the compound: `dialog`, `dialog:modal`, `dialog[open]`). */
 const isBaseDialog = (s) => s.split(',').map((x) => x.trim()).some((x) => /^dialog(:[a-z-]+|\[[^\]]+\])*$/.test(x));
-const dialogRules = (file) => rules(read(file)).filter((r) => r.selector.split(',').some((s) => /(^|\s)dialog\b/.test(s)));
+const dialogRules = (file) => rules(stage(file)).filter((r) => r.selector.split(',').some((s) => /(^|\s)dialog\b/.test(s)));
 
 test('desktop.css bounds the height of every dialog, from the window it is in', () => {
   const bounded = dialogRules('css/desktop.css').filter((r) => isBaseDialog(r.selector) && r.decls.has('max-height') && !r.context);
@@ -52,7 +57,7 @@ test('desktop.css bounds the height of every dialog, from the window it is in', 
 
 test('no later rule unbounds a dialog: nothing sets max-height none, 100% or a bigger viewport share', () => {
   const bad = [];
-  for (const file of ['vendor/mockup.css', 'css/desktop.css']) {
+  for (const file of [VENDOR_MOCKUP, 'css/desktop.css']) {
     for (const r of dialogRules(file)) {
       const max = r.decls.get('max-height');
       // #onb is a deliberate full-window modal: it is allowed to be exactly the window, not taller
