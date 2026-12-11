@@ -1,6 +1,8 @@
 # Plinth 0.1.9: two instances at once — implementation design
 
-**Status:** design for review, not implemented. Documentation only; nothing in this branch changes code.
+**Status:** design for review, not implemented. Documentation only; nothing in this branch changes code. Revised after
+the design-gate review: routing (§4.1–§4.2), port ownership (§2.2, §3), the queue (§5), the migration mapping (§6),
+the guardrails (§9, §9.1) and one gateway per library (§8).
 **Scope of 0.1.9:** the gateway process runs up to **two engine instances at the same time**, routes `/v1` by the
 request's `model` field, and keeps the existing single-model behaviour for the instance called `default`. Web and
 managed UI are redesigned elsewhere, so 0.1.9 ships **CLI + API only**; the 0.1.7 single-model UI keeps working
@@ -45,7 +47,8 @@ Everything in this document keeps those two facts.
 
 ```
 <library>/instances/<alias>.json         one file per instance
-<library>/instances/.lock                the write lock (empty, created on first use)
+<library>/instances/.lock                the write lock (empty, created on first use; one write at a time, §1.4)
+<library>/instances/.gateway.lock        the gateway's library lock, held while this process is the gateway (§8)
 <library>/instances/backup-<stamp>/      the 0.1.x files copied before the migration writes anything (§6)
 ```
 
@@ -65,14 +68,17 @@ This follows the repo's per-entity convention: `plinth.model.json` inside a mode
 
 * `^[a-z0-9][a-z0-9_-]{0,31}$`, compared case-insensitively (Windows file names);
 * unique against every other instance alias **and** against every other instance's `model_alias` (§4.1), else
-  `instance_alias_conflict` at create time;
+  `instance_alias_conflict` at create time, naming both files and the ID that is claimed twice;
 * the migrated instance is always `default`.
 
-### 1.2 The file (schema_version 1)
+`alias` and `model_alias` are not two kinds of name, they are **two IDs in one map** (§4.1): no ID may be claimed
+twice, whichever field it comes from, and both are routable and listed by `/v1/models` (§4.2).
+
+### 1.2 The file (schema 1)
 
 ```json
 {
-  "schema_version": 1,
+  "schema": 1,
   "alias": "default",
   "model_alias": "Qwen3-0.6B-Q8_0",
   "created_at": "2026-12-11T06:12:03.412Z",
@@ -109,7 +115,7 @@ This follows the repo's per-entity convention: `plinth.model.json` inside a mode
   "auto_load": "deny",
   "keep_warm": { "mode": "manual", "idle_unload_minutes": 0 },
   "restart": { "mode": "no", "max_attempts": 3, "backoff_secs": [5, 20, 60] },
-  "queue": { "depth": 4, "wait_secs": 30 },
+  "queue": { "waiters": 4, "wait_secs": 30 },
   "last_run": {
     "run_dir": "runs/20261211-061203-llama_cpp-default",
     "pid": 4812,
@@ -123,9 +129,9 @@ This follows the repo's per-entity convention: `plinth.model.json` inside a mode
 
 | Field | Type | Meaning and the code it maps onto |
 | --- | --- | --- |
-| `schema_version` | `1` | Format version. A file whose version is **newer** than this build knows is not used (see §1.5). |
+| `schema` | `1` | Format version, under the repo's key (`modelmeta.rs:46` `SCHEMA`, `autoload.rs:69` `CONFIG_SCHEMA`, `settings.rs` `SETTINGS_SCHEMA`), not `schema_version` (§11, question 2). A file whose version is **newer** than this build knows is not used (see §1.5). |
 | `alias` | string | The instance's own name: routing key (§4), `/i/<alias>/` segment, file name, log tag. |
-| `model_alias` | string | What clients may put in `model` for this instance (today: `Endpoint.alias`, `types.rs:944-949`, defaulted from the model name or `--alias`, `llama_cpp/mod.rs:433`). Distinct from `alias` so that `plinth run --alias X` keeps meaning what it means today. |
+| `model_alias` | string | What clients may put in `model` for this instance (today: `Endpoint.alias`, `types.rs:944-949`, defaulted from the model name or `--alias`, `llama_cpp/mod.rs:433`). Distinct from `alias` so that `plinth run --alias X` keeps meaning what it means today, and the **second ID** this instance contributes to the routing map (§4.1) — so it must not duplicate any other instance's `alias` or `model_alias`. |
 | `created_at`, `updated_at` | RFC 3339 UTC, ms | Same shape as `utc_iso` (`crates/plinth-engines/src/library.rs:109`). `updated_at` changes on every write. |
 | `engine.id` | `llama_cpp`\|`strata`\|`polystrata`\|`basalt` | `types::EngineId` (`types.rs:15`). |
 | `engine.version`, `engine.backend` | string | `types::BuildRef` (`types.rs:246`): the folder name is `<version>-<backend>` (`BuildRef::dir_name`). |
@@ -139,7 +145,7 @@ This follows the repo's per-entity convention: `plinth.model.json` inside a mode
 | `auto_load` | `deny`\|`allow` | May a request that names this alias start the instance? Same two values as `modelmeta::AutoLoadPolicy` (`modelmeta.rs:56-61`). Default `deny`, as today. |
 | `keep_warm.mode` | `manual`\|`keep_warm`\|`auto_unload` | `manual`: whatever a person or a request did stays until somebody stops it. `keep_warm`: started at gateway start and restarted after a crash. `auto_unload`: **additionally** may be stopped when idle for `idle_unload_minutes`; off by default and *not* an admission rule (§9). |
 | `restart.*` | object | Crash policy (§2.4). `mode: "no"` is the default: 0.1.7 never restarts a crashed engine, and 0.1.9 keeps that unless a person asks. |
-| `queue.*` | object | Gateway-side queue for this instance (§5). |
+| `queue.*` | object | Gateway-side queue for this instance (§5): `waiters` (`0..=4`, default 4 — how many requests may wait behind the single execution slot) and `wait_secs` (`1..=600`, default 30, the longest a waiter may wait). |
 | `last_run` | object\|null | The run folder of the last start (`<library>/runs/...`, §2.5), its pid and when the state was last written. |
 | `last_exit` | object\|null | `state` (`stopped`\|`crashed`\|`failed`\|`orphaned`), `exit_code`, and `line`: the engine's own last error line, **verbatim**, kept for display when the run folder is gone. |
 
@@ -185,6 +191,10 @@ replace a file two running instances read.
 * A failed write removes the `.tmp` and reports; the old file stays.
 * A rename to another alias (a future `instance rename`) is write-new-then-delete-old under the same lock, in that
   order, so an interrupted rename never loses both records.
+* **The write lock is not the gateway exclusion.** It is held for one read-modify-write and never across a start. "This
+  process is the gateway for this library" is a different lock, held for the process' lifetime (§8, "One gateway per
+  library"). One lock, one purpose, so a long record write can never be mistaken for a live gateway and a live gateway
+  can never block a `create`.
 
 ### 1.5 A corrupt file never takes anything else down
 
@@ -193,8 +203,9 @@ On read:
 | Condition | What Plinth does |
 | --- | --- |
 | not JSON, wrong types, alias not matching the file name, out-of-range values | **The file is kept untouched.** The alias is listed as unusable with the parse error (`"error": "..."` in `plinth instance list --json`), `start`/`restart` on it answer `instance_unreadable` before anything starts, every other alias and the gateway work normally. |
-| `schema_version` newer than this build | Same, with a sentence naming both versions: the file is not downgraded and not rewritten. |
-| `schema_version` missing | Read as 1 (the only version that exists). |
+| `schema` newer than this build | Same, with a sentence naming both versions: the file is not downgraded and not rewritten. |
+| `schema` missing | Read as 1 (the only version that exists). |
+| an ID (`alias` or `model_alias`) another instance also claims | Both records stay readable and both instances keep running; the duplicated ID is dropped from the routing map and refused on use (§4.1). Nothing is rewritten and neither record is disabled. |
 | file missing | The alias simply does not exist (`instance_unknown`). |
 
 Precedent for the shape: `LibraryModel::settings_error` (`crates/plinth-engines/src/manage.rs`) reports a model whose
@@ -241,13 +252,23 @@ any ──Plinth exits──▶ stopped (the job object takes the processes down
 
 Rules:
 
-* `starting → running` only when the health endpoint answered **and** the process is still alive: the existing
-  publish check (`Supervisor::publish_if_alive`, `supervisor.rs:225-236`) plus `job::process_alive`
-  (`crates/plinth-engines/src/job.rs:749`). A crash recorded a moment earlier is never overwritten by a late 200.
+* `starting → running` only when **three** things hold, and this is stricter than 0.1.7: the health endpoint answered,
+  the process is still alive, and the listening socket on the assigned port is **proven** to belong to this launch
+  (§3, "Ownership"). The existing publish check (`Supervisor::publish_if_alive`, `supervisor.rs:225-236`) plus
+  `job::process_alive` (`crates/plinth-engines/src/job.rs:749`) covers the first two; ownership is new and runs inside
+  the same publish gate, so not one request is forwarded before the proof. A crash recorded a moment earlier is never
+  overwritten by a late 200.
+* **A 200 on the port is not proof of readiness.** With the child alive and something else answering on that port, the
+  answer is indistinguishable from the engine's own — the port may have been taken between `free_port()` and the
+  engine's `bind` (§3). Only the kernel's answer about the socket's owner distinguishes them.
+* If ownership cannot be proven, the supervisor retries the allocation **once**; if the second proof also fails, the
+  instance is `failed` with `instance_port_unowned` (§3) and **no route is published**. That failure is per instance:
+  the other instance keeps its route, its port and its queue.
 * `failed → starting` is refused while the previous cleanup has not finished (`cleanup_finished`, `supervisor.rs`, used
   by `start`), with the existing sentence "…crashed and its processes are still being cleaned up… Nothing was started."
   That refusal is per instance; it never blocks the other instance's start.
-* `stopping` is terminal for a request: no new request is admitted to that alias (they queue or get 503, §5).
+* `stopping` is terminal for a request: no new request is admitted to that alias, and the waiters already in its queue
+  are answered at once with 503 `instance_stopping` (§5.2) instead of waiting out their timeout.
 * There is no `paused`, no `draining`, no `restarting`: a restart is `stop` then `start` and is reported as such.
 
 ### 2.3 Who drives it
@@ -258,7 +279,7 @@ Rules:
 * **The CLI's `instance start|stop|restart` asks that process**, through the management API on this PC
   (`crates/plinth-cli/src/instance.rs`, `send_signed` with the local management token; routes under `/plinth/v1/...`,
   `RouteClass::Management`, `gateway/security.rs:128`). The CLI never spawns an engine of its own: two processes each
-  believing they own an instance would break §1.4 and the port story.
+  believing they own an instance would break §1.4 and the one-gateway-per-library rule (§8).
 * **A person, or the desktop UI,** is the same caller as the CLI. The 0.1.7 UI keeps its entry points
   (`/plinth/v1/models/load`, `/plinth/v1/stop`) and they now drive `default` (§6.4).
 * **Plinth exiting** stops every instance: `EngineHost::shutdown` (`host.rs:1045`) stops the (today: single) instance,
@@ -286,7 +307,9 @@ Non-negotiable points of that policy:
   `instance_restart_exhausted`, and `last_exit.line` + `last_run.run_dir` are what the CLI prints: the engine's own line, not
   Plinth's reading of it (§9).
 * **A restart is one instance's business.** It never stops, replaces or delays another instance; it never changes the
-  launch parameters (no smaller context, no fewer GPU layers — that would be a downgrade, §9).
+  launch parameters (no smaller context, no fewer GPU layers — that would be a downgrade, §9), and it never runs
+  `retry_launch` (§9, invariant 3): changed parameters need a confirmation from the person, and nobody is present at a
+  crash restart.
 * The restart counter resets when the instance reaches `running` **and** stays there for `restart.reset_after_secs`
   (default 300). Otherwise a crash loop that recovers for a second at a time would restart forever.
 
@@ -338,31 +361,75 @@ copy of the engine's output, where the engine wrote it.
 | Gateway | **Fixed.** `127.0.0.1:17870`, or the user's `gateway_port` (`settings.rs:21`, `gateway/mod.rs:63/131`). Never derived from, or shifted by, an instance. Two instances do not move the client's address. |
 | Instances | One free loopback port each, chosen at start, `127.0.0.1` only. |
 
-**Allocation.** `supervisor::free_port()` (`supervisor.rs:33`) binds `127.0.0.1:0`, reads the kernel's port and closes.
-Two properties are enough for v1:
+**Allocation is a reservation, not a guess.** `supervisor::free_port()` (`supervisor.rs:33`) binds `127.0.0.1:0`, reads
+the kernel's port and closes; its own doc comment says the port "is only reserved until the caller binds it". 0.1.9
+keeps the call and puts two rules around it.
 
-* the kernel never hands out a port that is currently bound, so an instance's port cannot collide with the gateway's
-  17870 or with an instance that is already **running** (its engine is listening);
-* the chosen port is not reserved after the call, so a different process can take it in the window between `free_port`
-  and the engine's own bind.
+*Only one concurrent start may be given a candidate.* A process-wide `PortRegistry` (new,
+`crates/plinth-engines/src/port.rs`) holds the candidate ports in a `HashMap<u16, Reservation>` behind one
+`tokio::sync::Mutex`, and every allocation happens while holding it: two starts that race — two instances, or a retry
+racing a first attempt — cannot be handed the same candidate, because a candidate the registry holds is never handed
+out again. A reservation is released when the start fails, when the instance stops, and when the route is published; it
+is not persisted, because a port belongs to one launch and `port` in the record is diagnostics (§1.2).
+
+*Proof of ownership, then publish.* The kernel never hands out a port that is bound at the moment of the call, so the
+only hole is the window between `free_port()` and the engine's own `bind` — and that window is exactly why a 200 proves
+nothing: a stranger answering 200 with our child still alive is indistinguishable from readiness. After the health check
+passes, the supervisor asks the operating system **who is listening on the assigned port** and compares that with this
+launch:
+
+| Platform | How the owner is read | Compared against |
+| --- | --- | --- |
+| Windows | `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_ALL)` (`iphlpapi`; `windows_sys` is already a dependency): the `MIB_TCPROW_OWNER_PID` row whose `dwLocalAddr` is `127.0.0.1` and whose `dwLocalPort` is the assigned port, in `MIB_TCP_STATE_LISTEN` → `dwOwningPid` | the child's pid, or any pid in the child's Job Object (`JobObject::pids`, `job.rs:398`) |
+| Linux | the `LISTEN` entry for the port in `/proc/net/tcp` + `/proc/net/tcp6` → socket inode; the pid holding that inode found by reading `/proc/<pid>/fd` links for `socket:[<inode>]` (this launch's pids first, then the table) — or, where `INET_DIAG` is available, the `sock_diag` dump gives the same socket's `SO_COOKIE` without any fd scan | the child's pid, its process group (`set_leader`, `job.rs:693`), or any pid in that group |
+| anything else | ownership cannot be read | the start fails with a sentence naming the platform; nothing is published |
+
+The comparison is against the **job / process group recorded at spawn**, never against "a pid that looks alive", for
+the reason §2.6 gives: pids are reused, and "some process owns the port" is not "this launch owns it".
+
+*When ownership cannot be proven: retry once, then fail.* The supervisor releases the reservation, allocates one new
+port and repeats spawn → ready → proof exactly once (`PORT_PROOF_RETRY = 1`). If the second proof fails as well the
+instance is `failed` with `instance_port_unowned` (`detail` carries the port, the pid that owns it and the pids this
+launch claims), the child is terminated and its job emptied like any other stop, and **no route is published**. What
+this refuses is the tempting alternative: forward to whatever answered, or leave the mapping in place and hope.
+
+*The engine's own words survive.* A bind failure the engine reports itself is still
+`Error::StartFailed { reason, log_tail, run_dir }`; the proof adds a verdict only in the one case the engine cannot
+report, because it may not know it lost the race.
 
 **Release.** Nothing holds the port, so "release" is just "nothing points at it any more". The gateway drops the alias →
 port mapping the moment the instance stops or fails (`BackendHandle::clear_if_port`'s job today,
-`gateway/mod.rs:179-190`), and a later request to that alias is answered from the state, not from a stale port. `port` in
-the file is written for diagnostics only and is never used to reach an instance.
+`gateway/mod.rs:179-190`), the reservation goes back to the registry, and a later request to that alias is answered from
+the state, not from a stale port. `port` in the file is written for diagnostics only and is never used to reach an
+instance.
 
-**Conflict.** Two cases, two answers:
+**Conflict.** Three cases, three answers:
 
-1. *Lost race (TOCTOU, above).* The engine exits or never answers, the start fails with the engine's own log tail
-   (`Error::StartFailed { reason, log_tail, run_dir }`). The instance manager retries up to `port_attempts` (3) **only**
-   when the engine's own text names a bind/address-in-use failure within `bind_retry_window` (10 s), each attempt
-   reported as a note; after the last attempt the failure is shown verbatim. This is a heuristic and is called one: it
-   reads the engine's words, and the contract in §10 would let us do better (an explicitly injected port plus a
-   readiness answer that distinguishes "cannot bind" from "crashed").
-2. *Something else holds the gateway's port.* Unchanged: `bind_checked` refuses with "cannot listen on …: … (is another
+1. *Something else took the port between allocation and the bind.* The engine fails to bind and exits, or it binds
+   nothing and never answers health: the start fails with the engine's own lines and no route exists. The retry rule
+   above then applies once.
+2. *Something else is listening on the assigned port.* Readiness may pass on the stranger's 200; the ownership proof
+   fails; that is a failure of **this** start. The heuristic an earlier draft of this section proposed
+   (`port_attempts` = 3, matching "address in use" inside the engine's own text within `bind_retry_window` = 10 s) is
+   **dropped**: it reads English out of a log to decide whether to retry, and it cannot tell "our engine bound late"
+   from "a stranger is on the port". One retry keyed on a fact the kernel gives us replaces it.
+3. *Something else holds the gateway's port.* Unchanged: `bind_checked` refuses with "cannot listen on …: … (is another
    program using this port?)" (`gateway/mod.rs:332` `bind_checked`), and `plinth status`/`stop` already refuse to talk to a program
    that cannot prove it is Plinth (`crates/plinth-cli/src/instance.rs`, `peer_error`/`PeerError::Unverified`). A second
-   Plinth gateway does not start on the same port; it never takes over an instance list either (§11, question 10).
+   Plinth does not take over an instance list either — and even on a **different** port it does not become a gateway
+   for the same library, which is the library lock of §8, not a port check.
+
+**Tests this needs** (new, `crates/plinth-engines/tests/port_ownership.rs` plus the fake adapter §10 asks for; none of
+them needs a real engine):
+
+| Test | What it proves |
+| --- | --- |
+| `port_stolen_before_bind` | after allocation and before the child binds, a second listener takes the candidate port; the child exits, the instance is `failed`/`instance_port_unowned` after one retry, and neither `/v1` nor `/i/<alias>/…` ever forwards to the stranger |
+| `stranger_answers_200` | a listener that is not this launch answers 200 on the port while the child is alive: the proof fails, no route is published, the instance is not `running` |
+| `owner_mismatch_then_retry_succeeds` | the first proof fails and the second succeeds → `running` on the **second** port, both attempts visible as notes |
+| `retry_exhausted_is_isolated` | both proofs fail for `coder` while `default` runs: `coder` is `failed`, `default` keeps answering, the gateway keeps its listener and `default`'s port is untouched |
+| `concurrent_starts_get_distinct_ports` | two starts that race the registry never receive the same candidate port |
+| `reservation_released_on_failure` | a failed start's port is available again, and a stop releases its reservation |
 
 **The per-alias direct route.** For clients that cannot or will not set `model`:
 
@@ -376,7 +443,9 @@ GET  /i/<alias>/health                  { alias, state, port, model_alias }
 ```
 
 * the alias segment is matched exactly like the routing key (§4.1); unknown → 404 `instance_unknown`;
-* known but `stopped` → 503 `instance_not_running`, `failed` → 503 `instance_failed` (with `last_exit.line`);
+* known but `stopped` → 503 `instance_not_running`, `stopping` → 503 `instance_stopping`, `failed` → 503
+  `instance_failed` (with `last_exit.line`); a request that reaches a `running` instance whose queue is full is refused
+  with 429 `instance_busy` (§5.1), not by a second error shape;
 * everything after `/i/<alias>` is handled by the **same** function as `/v1`, with the "which instance" step
   pre-answered, so there is no second proxy, no second streaming path, and no second set of error shapes;
 * it stays an **Inference** route for the security model: `security::classify` (`gateway/security.rs:128-134`) classifies
@@ -391,46 +460,87 @@ GET  /i/<alias>/health                  { alias, state, port, model_alias }
 ### 4.1 `model` → alias
 
 The routing step happens after the body is read, where the code already reads `model` today
-(`gateway/mod.rs:1347`, `g.entry.model = v.get("model")…`):
+(`gateway/mod.rs:1347`, `g.entry.model = v.get("model")…`).
 
-| Request | Instance |
-| --- | --- |
-| `/i/<alias>/...` | `<alias>` — the path wins, `model` is ignored |
-| `model` equal to an **instance alias** (case-insensitive) | that instance |
-| `model` equal to a **`model_alias`** of any instance | that instance (today's behaviour: `model` matches `ActiveBackend.alias`, `autoload.rs::matches`, `autoload.rs:204`) |
-| `model` empty, missing, or not matching anything | **`default`** — the same rule `/v1/models` and every 0.1.7 client already rely on |
-| no instance at all (fresh install, nothing migrated) | the existing 503 `no_model_running` with its existing sentence (`gateway/mod.rs:1394-1396`) |
+**One ID map, built from the definitions.** Each instance contributes exactly two IDs: its `alias` and its
+`model_alias`. The map is built from the records when the gateway starts and rebuilt whenever a record is written or
+removed — there is no second copy to go stale — keyed on the trimmed ID, case-insensitively, with each key pointing at
+exactly one alias. Three rules make it unambiguous:
+
+* no ID may appear twice, across aliases and `model_alias`es alike; the write-time check is `instance_alias_conflict`
+  (§1.1);
+* every ID `/v1/models` returns routes to the instance that declares it, and nothing else is listed as an ID (§4.2);
+* an engine's **self-reported** model id is never promoted to an ID. It is reported as `engine_model`, display only
+  (§4.2), and routing ignores it, so an engine that answers `/v1/models` with `{"id":"model"}` or with the model file
+  name cannot shadow an instance or invent one. Today's fallback to the running backend's alias
+  (`gateway/mod.rs:1420`) is exactly the promotion this forbids.
+
+**A duplicate is refused, not resolved.** A duplicated ID can still reach the map from a hand-edited file or from a
+second machine's records. The map does not pick a winner — a deterministic pick is a silent pick: the ID is dropped from
+the map, `/v1/models` does not list it, `plinth instance list --json` shows both records with an `error` naming the
+other file, and a request naming that ID gets `409 instance_alias_conflict` whose `detail` names both aliases and
+neither answer is served. Every other ID of those two instances keeps routing; nothing is rewritten and neither record
+is disabled (§1.5, applied to a conflict instead of a parse failure).
+
+**Precedence.** The table is ordered, and the order is the decision:
+
+| # | Condition on the request | Instance |
+| --- | --- | --- |
+| 1 | path form `/i/<alias>/...` | `<alias>` — the path wins, `model` is ignored; an unknown path alias is 404 `instance_unknown` |
+| 2 | `model` matches an ID in the map (case-insensitive, trimmed) | the instance that declares it (the `model_alias` half is today's behaviour: `model` matches `ActiveBackend.alias`, `autoload.rs::matches`, `autoload.rs:204`); a duplicated ID is refused (§ above) |
+| 3 | `model` missing, empty or whitespace | `default`; and if there is no `default` but exactly one instance exists, that one |
+| 4 | `model` explicit and unknown, **exactly one instance exists** (compatibility mode) | that instance, recorded in the access log as a compatibility route |
+| 5 | `model` explicit and unknown, **two or more instances** | `404 model_not_found`, listing every known ID |
+| 6 | `model` empty, two or more instances and none of them `default` | `404 model_not_found`, listing every known ID |
+| 7 | no instance at all (fresh install, nothing migrated) | the existing 503 `no_model_running` with its existing sentence (`gateway/mod.rs:1394-1396`) |
 
 Rules:
 
-* **Never invent an instance and never 404 an unknown `model`.** An unknown name goes to `default`, which keeps every
-  client that sends `"model": "gpt-4o"` or a stale name working exactly as in 0.1.7 (where the field was only used for
-  the auto-load match and otherwise forwarded untouched).
-* Ambiguity is impossible by construction: `instance_alias_conflict` is refused at create time (§1.1).
+* **An empty `model` may fall back; an explicit `model` may not.** Empty means "whatever you have", so `default` is the
+  answer. A name means "this one": falling back would serve a different model under the name the client asked for, and
+  the honest answer is the 404 with the IDs that do exist. `model_not_found` is already the code and the status for an
+  unknown model in a request (`msg.rs:195`, used by the autoload and CLI paths today); it gains one parameter, `known`,
+  so both catalogs can print the list (§4.6).
+* **Compatibility mode is exactly one instance, and that is the whole of it.** Row 4 exists for a 0.1.7 client that
+  sends a fixed name nobody renamed — an install that has not added a second instance has one possible meaning for any
+  unknown name, so answering it keeps that client working, and the access log says so (`route: "compat"`). `plinth
+  instance create` of a second instance ends the mode, deliberately: with two models in play the same name has two
+  possible meanings, and guessing is exactly what §4.1 forbids.
+* **The old name is the migration's job, not the router's.** Two things keep existing clients routing, and row 4 is only
+  the second of them: (i) the migration records the name 0.1.7 handed clients as `model_alias` on `default` (§6.2), so
+  rule 2 — not the compatibility rule — is what actually matches them, and (ii) the one-instance compatibility of row 4
+  covers a client that sends a name the migration did not record at all (a hand-written `"model": "gpt-4o"`).
+* Ambiguity is otherwise impossible by construction: `instance_alias_conflict` is refused at create time (§1.1).
 * Matching is exact and case-insensitive on the trimmed name. No prefix, no glob, no fuzzy match: a typo must not pick
-  the wrong model.
+  the wrong model, and it is now a 404 with the list instead of a silent `default`.
 * With instances, the **auto-load/switch machinery becomes per instance** (§5.3) and can never stop one instance to
   serve another (§9, "no automatic eviction").
 
 ### 4.2 `/v1/models`
 
-Lists **every alias** the gateway can route to, plus (when auto-load is on) the models a request may start, each with
+Lists **every ID in the routing map** — each instance's `alias` and its `model_alias`, and nothing else — each with
 `loaded`:
 
 ```json
 {"object":"list","data":[
-  {"id":"default","object":"model","owned_by":"plinth","loaded":true,"model_alias":"Qwen3-0.6B-Q8_0","instance":"default"},
+  {"id":"default","object":"model","owned_by":"plinth","loaded":true,"model_alias":"Qwen3-0.6B-Q8_0","instance":"default","engine_model":"Qwen3-0.6B-Q8_0"},
   {"id":"Qwen3-0.6B-Q8_0","object":"model","owned_by":"plinth","loaded":true,"instance":"default"},
-  {"id":"coder","object":"model","owned_by":"plinth","loaded":false,"instance":"coder"},
-  {"id":"Qwen/Qwen3-1.7B-GGUF/main/Qwen3-1.7B-Q8_0.gguf","object":"model","owned_by":"plinth","loaded":false,"auto_load":true,"model":"…"}
+  {"id":"coder","object":"model","owned_by":"plinth","loaded":false,"instance":"coder","model_alias":"coder-1.7B","auto_load":true}
 ]}
 ```
 
 * Both names of every instance are listed (alias and `model_alias`), so a client that copies an id from the list and
-  sends it back is routed where the list said.
-* The existing listing logic stays the base: `models_listing` (`gateway/mod.rs:1420`) asks the running engine for its
-  own `/v1/models` and falls back to the backend's alias; with two instances this is asked **per running instance** and
-  the lists are merged. The extra `auto_load` entries (`autoload::api_models`) follow unchanged.
+  sends it back is routed where the list said — the list is generated from the same map rule 2 of §4.1 uses, not
+  assembled per engine, so the two cannot disagree.
+* `engine_model` is what the running engine answers about itself, **display only**: never an `id`, never routable, never
+  added to the map even when it looks like a name a client would use. Today's `models_listing` (`gateway/mod.rs:1420`)
+  asks the engine and falls back to the backend's alias; 0.1.9 asks each running instance and merges the answers into
+  this field only.
+* A duplicated ID is not listed at all (§4.1), rather than listed twice or resolved to a winner.
+* The extra `auto_load` entries of `autoload::api_models` (library models a request may start) are **not** listed in
+  0.1.9 unless an instance declares them: with an explicit unknown `model` answered by 404 (rule 5), advertising a
+  library model that has no instance would advertise an ID that cannot be routed. What may be started is an instance
+  with `auto_load: allow`, and that is exactly the `loaded: false, auto_load: true` entry above.
 * With no instance at all: `{"object":"list","data":[]}` — today's answer (`gateway/mod.rs:1305-1307`).
 
 ### 4.3 Streaming pass-through
@@ -454,7 +564,9 @@ publish time, `probe_native_messages`, `gateway/mod.rs:688`), translate otherwis
   today: `AutoLoadConfig::timeout_secs` (default 120, `autoload.rs:104`) bounds the wait; at the timeout the answer is
   504 `load_timeout` and **the load goes on in the background** (`autoload.rs:45-46` module doc; the `None` arm at `autoload.rs:331-337`) — the
   next request finds it ready.
-* If the wait is the queue's (not the load's, §5.2), the answer is 503 `instance_starting` with `Retry-After: 5`.
+* If the wait is the queue's (not the load's, §5.2), the answer is `503 instance_starting` with `Retry-After: 5` —
+  and a request that finds the queue already full is refused at once with `429 instance_busy`, never with a third kind
+  of waiting (§5.1).
 * Requests for **other** aliases are not delayed by a start in any way: no shared lock, no shared queue.
 
 ### 4.5 Health and status
@@ -463,8 +575,10 @@ publish time, `probe_native_messages`, `gateway/mod.rs:688`), translate otherwis
 
 ```json
 {"gateway":"ok","uptime_secs":812,"backend":{...the default instance, unchanged...},
- "instances":[{"alias":"default","state":"running","port":51423,"model_alias":"Qwen3-0.6B-Q8_0","engine":"llama_cpp"},
-              {"alias":"coder","state":"starting","port":51424,"model_alias":"coder","engine":"llama_cpp"}],
+ "instances":[{"alias":"default","state":"running","port":51423,"model_alias":"Qwen3-0.6B-Q8_0","engine":"llama_cpp",
+               "queue":{"in_flight":1,"queued":2,"refused_total":0,"cancelled_total":0}},
+              {"alias":"coder","state":"starting","port":51424,"model_alias":"coder","engine":"llama_cpp",
+               "queue":{"in_flight":0,"queued":4,"refused_total":3,"cancelled_total":0}}],
  "messages_mode":"auto","thinking":{...},"remote":{...}}
 ```
 
@@ -496,9 +610,13 @@ New message codes (the table is `crates/plinth-core/src/msg.rs`, macro at `msg.r
 | `instance_not_running` | 503 | The instance exists and is stopped. |
 | `instance_failed` | 503 | It is `failed`; carries `detail` = the engine's own line, verbatim. |
 | `instance_starting` | 503 | It is starting and the queue wait ran out; carries `alias`. |
-| `instance_busy` | 503 | The queue is full or the wait timed out on a running instance. |
+| `instance_stopping` | 503 | It is being stopped; every waiter is answered at once rather than after its timeout (§5.2). |
+| `instance_busy` | 429 | The queue is full (a fifth waiter) or the wait timed out on a running instance. `Retry-After: 5`. |
+| `model_not_found` | 404 | An explicit `model` names no ID in the map, with two or more instances (§4.1 rule 5); carries `id` and `known`. Existing code (`msg.rs:195`) that gains the `known` parameter. |
+| `gateway_locked` | 409 | Another process holds this library's gateway lock (§8); carries its `pid` and `gateway_port`. |
+| `instance_port_unowned` | 409 | The listening socket on the assigned port is not this launch's, after one re-allocation (§3); carries `port` and `pid`. |
 | `instance_unreadable` | 409 | The definition file cannot be used (§1.5); carries `detail`. |
-| `instance_alias_conflict` | 409 | Alias or `model_alias` already taken. |
+| `instance_alias_conflict` | 409 | Alias or `model_alias` already taken — at create time, and again by the routing map when two records claim one ID (§4.1). |
 | `instance_model_mismatch` | 422 | The file's content is not the recorded `sha256` (§1.3). |
 | `instance_restart_exhausted` | 503 | The crash policy gave up (§2.4). |
 | `instance_orphaned` | 409 | The record says it was running, no process here owns it (§2.6). |
@@ -515,27 +633,70 @@ A two-instance gateway can now be asked for more than the machine can do at once
 default for every engine here; Plinth never sets a slot count itself) answers the second concurrent request slowly or
 not at all. The gateway's job is to be honest about it, not to shrink the model.
 
-### 5.1 Bounded queue per instance
+### 5.1 One execution slot, four waiters, per instance
 
-* Per alias: a FIFO semaphore with `queue.depth` permits (**default 4**) — `tokio::sync::Semaphore` is fair and
-  cancel-safe, and a request's permit is released when its response stream ends (the `LogGuard`/`InFlight` drop already
-  brackets exactly that, `crates/plinth-engines/src/metrics/mod.rs:427` `begin_request`).
-* The queue is per instance: a busy `default` never delays a request for `coder`.
-* The gateway does **not** guess the engine's slot count. One in-flight request per instance is the conservative
-  assumption; a launch whose options say otherwise (an engine that serves N slots) may raise it per instance
-  (`queue.parallel`, future field, not in schema 1) — today no launch option exposes slots, so 0.1.9 ships 1.
+* **Exactly one execution slot.** One permit, held from admission to the end of the response stream (the
+  `LogGuard`/`InFlight` drop already brackets exactly that, `crates/plinth-engines/src/metrics/mod.rs:427`
+  `begin_request`). Plinth never sets a slot count on an engine and never guesses one: one in-flight request per
+  instance is the assumption, no launch option exposes slots today, so it is not configurable in schema 1 either.
+* **At most four waiters behind it**, FIFO, `queue.waiters` (default 4, `0..=4`). Four is where a person's "it is just
+  slow" turns into "something is wrong": the bound is what keeps the worst case honest (`4 × queue.wait_secs` before an
+  answer) and what stops a misbehaving client from turning a one-slot engine into an out-of-memory event.
+* **A fifth waiter is refused, not queued**: `429 instance_busy` with `Retry-After: 5`. Nothing in this design holds an
+  unbounded queue in memory, and the client learns at once instead of after a timeout.
+* The slot is a `tokio::sync::Semaphore` with one permit (fair, cancel-safe); the waiters are `oneshot` senders in a
+  `VecDeque` behind the same mutex as the counters, so a waiter can be answered in order and removed in the same step.
+* The queue is per instance: a busy `default` never delays a request for `coder`, and each instance has its own four
+  places.
 
-### 5.2 Timeout and refusal
+### 5.2 The wait: timeout, cancellation, release
 
-* Wait bound: `queue.wait_secs` (**default 30**).
-* On expiry: `503` with `instance_busy`, a readable sentence, and `Retry-After: 5` — the same number and the same
-  mechanism the auto-load refusals already use (`RETRY_AFTER_SECS`, `autoload.rs:74`; `retry_after`, `manage.rs:66`;
-  the header is written by `retry_after(&mut r, …)`, `gateway/mod.rs:1041`).
-* While `starting`: the same queue, and on expiry `instance_starting` with `Retry-After: 5`.
-* While `failed`: no queue at all — `instance_failed` immediately, with the engine's last line.
-* A request that was admitted runs to completion. Nothing evicts it, nothing cancels it to make room, no queue entry
-  ever interrupts a generation. That is today's rule for model switching (`Code::SwitchBusy`: "switching never
+| Event | What Plinth does | What the client sees |
+| --- | --- | --- |
+| slot free | forwarded at once | the engine's answer |
+| slot taken, fewer than 4 waiters | waits in FIFO for at most `queue.wait_secs` (**default 30**, `1..=600`) | the engine's answer |
+| four waiters already | refused at once | `429 instance_busy`, `Retry-After: 5` |
+| wait expired, instance `running` | leaves the queue; the slot was never its | `429 instance_busy`, `Retry-After: 5` |
+| wait expired, instance `starting` | leaves the queue | `503 instance_starting`, `Retry-After: 5` |
+| **client disconnects while waiting** | answered-and-dropped in the same step: no slot was held, so nothing is released, and no later request waits behind a person who left | — |
+| **client disconnects after being forwarded** | the upstream body is dropped, which closes the connection to the engine; the slot is released when the upstream response ends, or at `CANCEL_GRACE_SECS` (**5**) if the engine holds the connection open | — (`cancelled` in the access log) |
+| instance **stopped** while requests wait | every waiter is answered at once; no queue survives the state change | `503 instance_stopping`, `Retry-After: 5` |
+| instance **crashed** while requests wait | same, with the engine's own line | `503 instance_failed`, `detail` = `last_exit.line` |
+| instance is `failed` on arrival | no queue at all | `503 instance_failed` immediately |
+
+Rules:
+
+* **A timed-out or cancelled waiter returns its place, not the slot**, because the slot was never its: admissible, then
+  running, is the only order, and a request that never ran releases nothing. The queue is a FIFO of `oneshot` senders;
+  a drop (client gone, timer fired, instance stopped) removes the entry in the same step that answers it, so there is no
+  ghost waiter holding a later request behind an empty chair.
+* **A state change fails the queue fast.** `instance_stopping` and `instance_failed` are answered when the state
+  changes, never discovered by a timeout: a person who stops an instance must not wait 30 seconds per waiter to see it
+  stop.
+* **A request that was admitted runs to completion.** Nothing evicts it, nothing cancels it to make room, no queue
+  entry ever interrupts a generation. That is today's rule for model switching (`Code::SwitchBusy`: "switching never
   interrupts a request", `autoload.rs:37-42`) raised to a gateway invariant.
+* **`CANCEL_GRACE_SECS` is the honest part.** Plinth has no cancel API to hand an engine (§10.2 — not requested, and it
+  must not be invented here), so closing the connection is all it can do; the engine may keep generating until its own
+  write fails. The slot is held for at most the grace period, the `cancelled` counter records it, and the document says
+  so rather than pretending the engine stopped.
+* `Retry-After: 5` is `RETRY_AFTER_SECS` (`autoload.rs:74`; `retry_after`, `manage.rs:66`; the header is written by
+  `retry_after(&mut r, …)`, `gateway/mod.rs:1041`), the same number the auto-load refusals already use.
+
+**The counters the gateway exposes.** One source, three views (`/health`, `GET /plinth/v1/instances`,
+`plinth instance list --json`, plus the access log):
+
+| Counter | Where it appears | Meaning |
+| --- | --- | --- |
+| `queued` | `instances[].queue.queued` in `/health`, `/plinth/v1/instances` and `plinth instance list --json` | requests waiting right now |
+| `in_flight` | the same places (`queue.in_flight`) | 0 or 1 — the execution slot |
+| `refused` | `queue.refused_total` per alias, in `/plinth/status` and `instance list --json` | monotonic, by `reason`: `busy` \| `starting` \| `failed` \| `stopping` |
+| `cancelled` | `queue.cancelled_total` per alias | waiters and forwarded requests the client abandoned |
+| `wait_ms` | `/plinth/status` (p50/p95 over a rolling window) and the access log line | a queue that is always full without ever refusing |
+
+These are the only numbers §5 needs, and they answer the only three questions a person has — "is it busy, is it stuck,
+who is hammering it". Each is a counter the gateway already has a place for (`LogGuard`/`begin_request`, the metrics
+module). None of them measures the machine, so none can become the admission estimate §9 forbids.
 
 ### 5.3 Auto-load stays, per instance
 
@@ -548,7 +709,8 @@ With two instances the existing request-driven start keeps its meaning **inside*
 * another alias is `starting` → **nothing happens to it**; this request's alias is served on its own;
 * `switch_on_request` (`autoload.rs:90-94`, defaulted **on** at `autoload.rs:110`) may no longer stop a running model to load another one.
   In 0.1.9 that switch is dead for cross-instance decisions: two instances is the answer to "I need another model",
-  and an automatic eviction is forbidden (§9). Whether the flag survives in any form is question 4 of §11.
+  and an automatic eviction is forbidden (§9). It does not survive in any form — no instance field, no gateway
+  setting, no migration line (§6.2, §11 question 4).
 
 ---
 
@@ -561,7 +723,7 @@ With two instances the existing request-driven start keeps its meaning **inside*
 | `%APPDATA%\Plinth\settings.json` (`PLINTH_DATA_DIR` overrides, `settings.rs:105-115`) | `active_library` (`settings.rs:252-262`) and `gateway_port`. |
 | `%APPDATA%\Plinth\desktop-ui.json` | `current_model: {repo, revision, file?}` — the model the app had selected (`settings.rs:131-133`; read at startup by `crates/plinth-desktop/src/real/lifecycle.rs:78`). |
 | `<library>/models/<owner>/<repo>/<rev>/plinth.model.json` | The model's saved `auto_load`, `profiles`, `default_profile` — alias, preset, context, GPU layers, MoE layers, devices, tuning, `extra_args` (`modelmeta.rs:1-30`, `modelmeta.rs:78-121`). |
-| `<library>/autoload.json` | `timeout_secs`, `idle_unload_minutes`, `allow_remote`, `switch_on_request` (`autoload.rs:68-94`, defaults at `autoload.rs:110`). |
+| `<library>/autoload.json` | `timeout_secs`, `idle_unload_minutes`, `allow_remote`, `switch_on_request` (`autoload.rs:68-94`, defaults at `autoload.rs:110`). Only the first two are still read after 0.1.9, and only the way §6.2 describes. |
 | `<library>/derived/.model-digests.json` | A content hash for the model file, if one was already read (`model_digest.rs:1-25`). |
 
 ### 6.2 What is written
@@ -577,11 +739,36 @@ Exactly one file, and only if it does not exist yet:
 * `launch` from the model's `default_profile`, else the model's plain defaults (what 0.1.7 used when nobody chose a
   profile: `resolve_launch`, `modelmeta.rs`);
 * `model_alias` = the profile's `alias` if it has one, else the model name — **exactly what 0.1.7 put in
-  `Endpoint.alias`** (`llama_cpp/mod.rs:433`), so no existing client has to change its `model` field;
-* `auto_load` from the model's `plinth.model.json` (default `deny`);
-* `keep_warm.mode` = `manual` and `keep_warm.idle_unload_minutes` = the old `autoload.json` value, so an install that
-  had idle unload on keeps it on for `default`;
-* `restart.mode` = `no`, `queue` defaults.
+  `Endpoint.alias`** (`llama_cpp/mod.rs:433`), so no existing client has to change its `model` field. This is the first
+  half of the routing compatibility of §4.1: the old name becomes a real ID in the map, so it is routed by rule 2 and
+  never needs the one-instance fallback of rule 4;
+* `auto_load` from the model's `plinth.model.json` (default `deny`). `auto_load = allow` is the person's authorisation
+  to start this instance from a request, and nothing else is consulted (§9, invariant 1);
+* `keep_warm` — the old `idle_unload_minutes` decides the **mode**, on `default` only:
+  `0` or absent → `{"mode": "manual", "idle_unload_minutes": 0}` (nothing is ever unloaded); `> 0` →
+  `{"mode": "auto_unload", "idle_unload_minutes": <the old value>}`, so an install that had idle unload on keeps
+  exactly what it had, as the one automatic stop of that one instance (§9, invariant 2). No other instance ever gets
+  `auto_unload` from the migration, and there is no global idle timer left to seed it from;
+* `schema` = `1`, `restart.mode` = `no`, `queue` = `{"waiters": 4, "wait_secs": 30}` — the defaults of §1.2, spelled
+  out in the file the migration writes rather than left implicit.
+
+**Two old values are gateway settings, not instance fields, and the migration does not move them.** They describe who
+may ask and how long a request waits on the gateway, so they live in the data folder's `settings.json`
+(`settings.rs:105-115`, `SETTINGS_SCHEMA`) under `gateway`, and they are resolved as: the new key, else
+`<library>/autoload.json`, else the 0.1.7 default. `autoload.json` is never edited (§6.3), so a first run behaves as
+0.1.7 did — which is the whole point of shipping 0.1.9 without a new UI.
+
+| Old value (`<library>/autoload.json`) | New setting | If the old value is absent | Why it is not per instance |
+| --- | --- | --- | --- |
+| `allow_remote` (default `false`, `autoload.rs:110`) — a request from another device may auto-load | `gateway.auto_load_remote` | `false`: a remote/LAN request may not start an instance, exactly 0.1.7's default | It decides *who may ask*, not *what may be started*; the per-instance half is `auto_load`, and both must agree, as `remote_allowed` does today (`autoload.rs:212`) |
+| `timeout_secs` (default `120`, `autoload.rs:84`) — how long a request waits for a model to become ready | `gateway.auto_load_wait_secs` | `120`: the code default, unchanged | It bounds one request's wait for a start, which is a gateway decision. The per-instance `queue.wait_secs` (§5.2) is a different clock and is **not** seeded from it |
+
+**`switch_on_request` has no successor.** The old flag (`autoload.rs:90-94`, default **on**) let a request stop the
+running model and load the one it named. 0.1.9 removes cross-instance switching (§5.3), so there is nothing left for
+the value to mean: no instance field, no gateway setting, no migration line, and nothing reads it. A migrated install
+that had it on gets no replacement; the first time somebody wants the other model, they start the other instance.
+Saying this explicitly is the point — a flag nobody reads is worse than a missing one, because the next person looks
+for it, and a flag that came back as "stop that instance" would contradict §9's invariant 2.
 
 ### 6.3 Rules
 
@@ -597,7 +784,8 @@ Exactly one file, and only if it does not exist yet:
   `no_model_running`) until somebody creates an instance.
 * **Never adopt a running 0.1.x engine.** If something already answers on the gateway port, the migration does not stop
   it, does not ask it to stop, and does not claim its port. `plinth`'s local client already refuses to talk to a program
-  that cannot prove it is Plinth (`instance.rs`, `PeerError::Unverified`); the migration adds nothing there.
+  that cannot prove it is Plinth (`instance.rs`, `PeerError::Unverified`); the migration adds nothing there. The library
+  gateway lock (§8) is what stops the second Plinth from becoming a gateway at all, on any port.
 * **A corrupt `plinth.model.json` does not stop it.** The model's entry may carry `settings_error` (already the case
   in the listing); the migration then uses the plain defaults and says so, rather than refusing to create `default`.
 
@@ -647,7 +835,8 @@ Design points:
 {"schema":1,"library_used":{"path":"…","source":"flag"},
  "instances":[{"alias":"default","model_alias":"Qwen3-0.6B-Q8_0","state":"running","port":51423,"pid":4812,
                "engine":"llama_cpp","build":"b12971-cuda12","model":"Qwen/…/Qwen3-0.6B-Q8_0.gguf",
-               "model_sha256":"9f2c…","since":"2026-12-11T06:12:05.002Z","queue":{"in_flight":0,"queued":0},
+               "model_sha256":"9f2c…","since":"2026-12-11T06:12:05.002Z",
+               "queue":{"in_flight":0,"queued":2,"waiters":4,"refused_total":0,"cancelled_total":0},
                "last_exit":null,"error":null}]}
 ```
 
@@ -661,7 +850,7 @@ Design points:
 | Situation | Code |
 | --- | --- |
 | done (including "already running") | 0 (`OK`) |
-| the start failed: the engine refused, crashed, or the gateway could not be asked | 1 (`ERROR`) |
+| the start failed: the engine refused, crashed, the port's owner could not be proven (§3), or the gateway could not be asked | 1 (`ERROR`) |
 | Plinth refused before starting anything: unreadable definition, digest mismatch, missing build, alias conflict | 2 (`CHECK_FAILED`) |
 | no such alias, no instance file, nothing answers at the gateway | 3 (`MISSING`) |
 | the alias is running/starting and the operation needs it stopped (a `create` over a running alias) | 4 (`BUSY`) |
@@ -697,6 +886,28 @@ Also per instance, and never shared: run folder, `JobObject`, model `FileLock`s,
 `NEXT_GENERATION` (`host.rs:229`) stays a process-global counter on purpose: a generation must be unique across
 instances so a stale event can never be mistaken for a newer instance's.
 
+**One gateway per library, proven by a lock rather than by a port.** `bind_checked` can only refuse a second gateway
+that picked the *same* port; two processes configured with different `gateway_port` values both bind happily and both
+start engines for the same instance record — two owners, one model file, two pids, and no way for a client to know which
+one answers. So "this process is the gateway for this library" is a **library-level lock**, held for the process'
+lifetime:
+
+* the file is `<library>/instances/.gateway.lock` (§1.1), taken with an exclusive `try_lock()` on the open handle — the
+  same platform lock the crate already uses (`plinth-runtime/src/filelock.rs`), held and never released between writes,
+  unlike the per-write `.lock` of §1.4;
+* the holder writes `{pid, started_at, gateway_port}` into it (best effort, for diagnostics and for the CLI to find it);
+  the **lock** is the proof, never the file's content, because a crashed process leaves the content behind and only the
+  kernel drops the lock;
+* a second process that wants to be a gateway for this library fails the `try_lock` and **refuses to become one**: it
+  starts no engine, publishes no route, and does not write an instance record through a start. It answers
+  `409 gateway_locked` with the holder's pid and port, and the CLI's lifecycle commands (`instance start|stop|restart`,
+  `stop`) **ask the running gateway** at that port through the management API, verifying with the local peer proof
+  (`local_peer.rs`, `instance.rs` `send_signed`). §2.3 already said the gateway process owns the processes; this is the
+  lock that makes it true instead of assumed;
+* it holds when the two ports differ, which is the case a port check misses, and it holds across the CLI, `plinth run`
+  and the desktop app, which is the case that matters. Definition commands (`create|remove|migrate`) still work in a
+  second process, under the write lock of §1.4 — the gateway lock is about who runs engines, not who edits records.
+
 **Failure containment, stated as behaviour:**
 
 * an engine crash → that alias is `failed`; `/v1` for the other alias is untouched (same client connection rate, same
@@ -720,26 +931,37 @@ left for the second one".
 
 These are stated as invariants because every one of them was, at some point, the tempting shortcut.
 
-1. **No admission refusal on estimated VRAM or RAM. Over-subscription is a warning; starting is allowed.**
-   The estimate may annotate, predict and warn; it may not return "no" for an instance start that a person, a CLI or an
-   API call asked for. Starting two instances that together exceed the cards is a legitimate, visible choice.
+1. **No admission refusal on an estimate — anywhere.** Free VRAM, free RAM, the hub estimate and the per-instance load
+   hint annotate, predict and warn; they never answer "no". That explicitly includes the **request-driven auto-load
+   path**: `auto_load = allow` is the authorisation a person gave for exactly that instance, so a request may start it
+   and the estimate's job is the same as everywhere else — warn, then launch exactly as configured. If the machine
+   cannot do it, the engine says so and Plinth shows the engine's own line (invariant 6). Starting two instances that
+   together exceed the cards is a legitimate, visible choice. What may still refuse is structural and only structural
+   (invariant 5): `auto_load = deny`, an unapproved conversion, a missing file, a hash mismatch, an incompatible build
+   or hardware. Today's `fit::check_auto` refusal is **deleted**, not narrowed (§9.1).
 2. **No automatic eviction.** Plinth never stops an instance to make room for another one, never unloads one because a
    request named a different model, and never unloads one because the estimate says the second one will not fit. The
    only stops are: a person, an explicit API/CLI call, the configured `keep_warm.mode = auto_unload` on **that same**
    instance (off by default), and Plinth exiting.
-3. **No automatic downgrade.** A start, a retry or a restart never silently changes what was asked for: no smaller
-   context, no fewer GPU layers, no CPU plan, no different build, no different quantisation, no dropped extra argument.
-   If the launch as configured cannot run, the answer is the engine's own failure, not a quietly different launch.
+3. **No automatic downgrade, and no automatic parameter change.** A start, a retry or a restart never silently changes
+   what was asked for: no smaller context, no fewer GPU layers, no CPU plan, no different build, no different
+   quantisation, no dropped extra argument. This has **no exception**, including the auto-load path:
+   `cpu_fallback`/`force_cpu` (`autoload.rs:450-455`) runs in no 0.1.9 path at all. If the launch as configured cannot
+   run, the answer is the engine's own failure, not a quietly different launch. The one launch that may differ is
+   `retry_launch` (`adapter.rs:241`), and only when **the person confirms the changed parameters in that start**: the
+   CLI or the API offers the retry, the person accepts it, and the note says what changed. It never runs on a crash
+   restart (§2.4), never in the request-driven auto-load path, and never anywhere nobody is looking.
 4. **No background conversion, deletion or move.** Nothing converts a model, deletes a derived folder, moves a file or
    garbage-collects a blob while nobody is watching. A conversion happens only inside an explicit prepare/start the
    person asked for, with the approved write cap (`PrepPlan::write_cap`), and stays visible; `cas gc --delete` and
    `library remove` stay explicit commands with their own flags (`crates/plinth-cli/src/main.rs`).
 5. **Only structural blocks may refuse a start.** Exhaustive list: the model file is missing; its content is not the
    recorded hash; the format is not one the chosen engine reads (a `.basalt` pack given to llama.cpp); no installed
-   build matches the engine and the hardware; the definition file cannot be read (§1.5); the alias is taken; the
-   previous cleanup is stuck (the model's files are still locked by processes Plinth cannot kill — a structural fact,
-   not a memory judgement); an engine that would have to convert files first *and* a conversion is not part of this
-   call.
+   build matches the engine and the hardware; the definition file cannot be read (§1.5); the alias or ID is taken (§4.1);
+   the previous cleanup is stuck (the model's files are still locked by processes Plinth cannot kill — a structural
+   fact, not a memory judgement); an engine that would have to convert files first *and* a conversion is not part of
+   this call; and the listening socket on the assigned port cannot be proven to be this launch's after one
+   re-allocation (§3) — a fact about the kernel, not an estimate.
 6. **OOM and engine errors are shown verbatim.** Plinth does not read the engine's log and translate it into a verdict
    ("out of memory", "VRAM too small", "bad model"). It shows the engine's own line, its exit code and the run folder
    where the whole log is. `Error::StartFailed { reason, log_tail, run_dir }` and `Ended::Crashed { detail, run_dir }`
@@ -748,19 +970,18 @@ These are stated as invariants because every one of them was, at some point, the
 
 ### 9.1 Where today's code disagrees with these invariants
 
-Stated plainly so the lead can decide, not silently "fixed" by this document:
+Stated plainly, with the decision each case now has — the design gate ruled on the estimate question and on the
+downgrade question (§11 records the rest):
 
-| Invariant | Current code | Recommendation |
+| Invariant | Current code | Decision |
 | --- | --- | --- |
-| 1 — no admission refusal | `fit::check_auto` (`crates/plinth-engines/src/fit.rs:143`) refuses an **auto-load** start when the private memory does not fit (`not_enough_ram`), and `autoload.rs:437-447` turns that into a 503 before anything starts. `fit::check` (a person's start) already only warns (`fit.rs:19-21`, and the test case at `fit.rs:1282`: "a person's start of the same model is warned, not refused"). | Keep the refusal **only** for the request-driven auto-load path and say so in the invariant's wording ("a start nobody asked for may be refused when the *private* memory does not fit; a start somebody asked for may not"). A CLI/API start of a second instance must never hit it. |
+| 1 — no admission refusal | `fit::check_auto` (`crates/plinth-engines/src/fit.rs:143`) refuses an **auto-load** start when the private memory does not fit (`not_enough_ram`), and `autoload.rs:437-447` turns that into a 503 before anything starts. `fit::check` (a person's start) already only warns (`fit.rs:19-21`, and the test case at `fit.rs:1282`: "a person's start of the same model is warned, not refused"). | **The refusal is removed, not narrowed.** `check_auto` loses the `not_enough_ram` arm and `autoload.rs:437-447` loses the 503 it produces, so an instance whose `auto_load` is `allow` is started exactly as configured — the estimate warns in the log and the UI, and the engine's own line is what a person reads when it does not fit. `fit::check` is unchanged (it already warns), and no other `fit` code path becomes a gate. |
 | 2 — no automatic eviction | `switch_on_request` (`autoload.rs:90-94`, default **on** at `autoload.rs:110`) stops the running model to load the one a request named. `idle_check` (`autoload.rs`, the idle timer) stops an auto-loaded model after `idle_unload_minutes`. | Cross-instance switching is dead in 0.1.9 (two instances replace it). Idle unload survives only as `keep_warm.mode = auto_unload` on the instance itself, default off (it already defaults to 0 = off, `autoload.rs:110`). |
-| 3 — no automatic downgrade | `EngineAdapter::retry_launch` (`adapter.rs:241`) starts a second launch with changed parameters after a failure; today only Basalt implements it, dropping a RAM budget (`basalt/mod.rs:1875-1890`), and it is reported as a note. The auto-load path also forces the CPU plan when the estimate settles there (`cpu_fallback` → `force_cpu`, `autoload.rs:450-455`). | Keep `retry_launch` only inside a start somebody asked for, always reported; never on a crash restart and never in a background path. Drop `cpu_fallback`-induced changes from any 0.1.9 path that is not the (already estimated) auto-load. |
+| 3 — no automatic downgrade | `EngineAdapter::retry_launch` (`adapter.rs:241`) starts a second launch with changed parameters after a failure; today only Basalt implements it, dropping a RAM budget (`basalt/mod.rs:1875-1890`), and it is reported as a note. The auto-load path also forces the CPU plan when the estimate settles there (`cpu_fallback` → `force_cpu`, `autoload.rs:450-455`). | `retry_launch` survives **only** as a retry the person confirms inside a start they asked for ("these parameters failed; try these instead?"), reported as a note, never automatic. It never runs on a crash restart and never in a background path. `cpu_fallback`/`force_cpu` is deleted from every 0.1.9 path, so the auto-load path launches as configured like every other. |
 | 4 — no background conversion | A start may convert (`host.rs::plan_and_prepare` → `adapter.prepare`), which is foreground and approved; an **update restart** explicitly refuses to convert (`Conversions::SmallRebuildOnly`, `host.rs:859` and the update restart at `host.rs:939`/`host.rs:954`). | Already consistent; the 0.1.9 restart policy must keep the `SmallRebuildOnly` rule — a crash restart is not an occasion to convert. |
-| 6 — verbatim errors | Mostly consistent (`log_tail`, `Ended::Crashed.detail`, `enrich_start_failure`). But the estimate's `not_enough_ram` sentence *is* a Plinth verdict, and `fit.rs`'s code names are turned into user-facing sentences in the UI. | Keep them as warnings; never let an estimate sentence replace an engine's line in `last_exit.line`. |
+| 6 — verbatim errors | Mostly consistent (`log_tail`, `Ended::Crashed.detail`, `enrich_start_failure`). The estimate's `not_enough_ram` sentence *was* a Plinth verdict, and `fit.rs`'s code names are turned into user-facing sentences in the UI. | With the refusal deleted (row 1) nothing in a start path produces a sentence in place of the engine's, and the remaining `fit` sentences stay warnings; never let an estimate sentence replace an engine's line in `last_exit.line`. |
 
-The `needs_preparation` refusal (`fit.rs:143` `check_auto` → `autoload.rs:437-447`, `Code::NeedsPreparation => 409` at `autoload.rs:440`) needs a decision too: it is structural in the sense
-that Plinth will not convert in the background, but the invariant's list (§9, invariant 5) must name it explicitly, otherwise the
-code and the document disagree on day one (§11, question 5).
+The `needs_preparation` refusal (`fit.rs:143` `check_auto` → `autoload.rs:437-447`, `Code::NeedsPreparation => 409` at `autoload.rs:440`) is structural and stays: §9's invariant 5 names it ("an engine that would have to convert files first *and* a conversion is not part of this call"), so the code and the document agree. It is answered without starting anything because Plinth will not convert in the background — what disappears from that function is the memory judgement, not the structural one.
 
 ---
 
@@ -809,40 +1030,44 @@ of §10.1.
 
 ## 11. Open questions for the project lead
 
-Each with a recommendation; none blocks writing the code for the parts that do not depend on it.
+Where the design gate has ruled, the entry says **Decided** and the text is the rule, not an option; the rest carry a
+recommendation. None of them blocks writing the code for the parts that do not depend on it.
 
 1. **Instance files per library (`<library>/instances/<alias>.json`) or one file in the data folder?**
    *Recommendation: per library.* Instances reference library-relative build folders and model ids, so a definition
    must travel with the library (`plinth library move` exists, `plinth-runtime/src/library/migrate.rs`). A global file
    would break on the second library root (`Settings::library_roots`).
 
-2. **`schema_version: 1` (this document, per the task) or the repo's existing `"schema": 1`?**
-   Every versioned file in the repo today uses `"schema"` (`modelmeta.rs:46`, `autoload.rs:69`, `settings.rs`
-   `SETTINGS_SCHEMA`). *Recommendation: use `"schema": 1` for consistency*, and if `schema_version` is preferred,
-   change the name in `modelmeta.json`/`autoload.json` in the same release rather than having two conventions forever.
+2. **`schema_version: 1` or the repo's existing `"schema": 1`?** *Decided: `"schema": 1`.* Every versioned file in the
+   repo already uses it (`modelmeta.rs:46`, `autoload.rs:69`, `settings.rs` `SETTINGS_SCHEMA`), the instance file
+   follows them (§1.2, §6.2), and the second convention is not introduced at all — `schema_version` appears nowhere in
+   the shipped format.
 
 3. **Is `model_alias` (a second name) worth it, or should an instance have exactly one name?**
    *Recommendation: keep both.* Without `model_alias`, `plinth run --alias X` either renames the instance (breaking
    "0.1.7 clients keep working") or drops the flag. With it, `alias` is the file/routing/UI name and `model_alias` is
-   the compatibility name.
+   the compatibility name 0.1.7 handed clients (§4.1 rule 2, §6.2).
 
-4. **Does `switch_on_request` survive at all in 0.1.9?** It stops one model to load another on request, which §9's invariant 2
-   forbids across instances. *Recommendation: remove the cross-model behaviour and keep the flag only as "a request may
-   start its own instance when that instance's `auto_load` is allow"*. Keeping a flag that can silently stop an
-   instance contradicts the guardrail.
+4. **Does `switch_on_request` survive at all in 0.1.9?** *Decided: no.* It stops one model to load another on request,
+   which §9's invariant 2 forbids, and with two instances there is nothing for it to improve. It has no successor at
+   all — no instance field, no gateway setting, no migration line (§5.3, §6.2) — so nobody should look for one.
 
-5. **Does the auto-load path keep refusing on `not_enough_ram` (§9.1)?** *Recommendation: yes, and only there*, with
-   the invariant's wording narrowed accordingly: a start nobody asked for may be refused when the **private** memory
-   (KV cache + compute buffers + process) does not fit; a start somebody asked for never is. Also add
-   `needs_preparation` to the structural list explicitly.
+5. **Does the auto-load path keep refusing on `not_enough_ram`?** *Decided: no — no estimate-based refusal anywhere.*
+   `auto_load = allow` **is** the person's authorisation, so the request starts the instance and the estimate only
+   warns; if the launch cannot fit, the engine's own line is the answer (§9 invariant 1, §9.1 row 1). The
+   `not_enough_ram` arm and the 503 it produced are removed. `needs_preparation` stays and is named in invariant 5: it
+   is structural, not an estimate.
 
-6. **`retry_launch` on a crash restart: allowed or not?** *Recommendation: not.* A restart repeats the launch that was
-   approved; a failure keeps the instance `failed` with the engine's line. A person may then start it differently.
+6. **`retry_launch` on a crash restart: allowed or not?** *Decided: not.* A restart repeats the launch that was
+   approved; a failure keeps the instance `failed` with the engine's line. A changed parameter set is offered only
+   inside a start the person is running — and applied only after they confirm it (§9 invariant 3, §2.4).
 
-7. **Port allocation: keep `free_port()` + a bind-failure heuristic, or something stronger?** *Recommendation: keep it
-   for 0.1.9* (it is what every adapter does today, and the engines are separate processes that bind their own port).
-   Revisit only if the Engine Contract can take a pre-bound socket and every engine accepts one — which is not the case
-   for the Python-based control server.
+7. **Port allocation: `free_port()` + a bind-failure heuristic, or something stronger?** *Decided: something stronger.*
+   Readiness is not proof that we own the port, so the supervisor proves the listening socket belongs to this launch
+   (Windows `GetExtendedTcpTable`, Linux `/proc/net/tcp*` inode → pid or `SO_COOKIE`), allocates under a reservation
+   lock so concurrent starts never get the same candidate, retries once, and otherwise fails with
+   `instance_port_unowned` without publishing a route (§3). The heuristic that read "address in use" out of the
+   engine's text is dropped with it.
 
 8. **One gateway-wide access log, or one per instance?** *Recommendation: one gateway-wide
    `<library>/logs/gateway-access.jsonl`* with an `alias` field per line. Per-instance run folders keep the engine's
@@ -853,10 +1078,11 @@ Each with a recommendation; none blocks writing the code for the parts that do n
    structural start failure whenever anything else takes it, and the `/i/<alias>/` route means nobody needs a stable
    engine port. Keep `port` a diagnostic field.
 
-10. **Two Plinth processes over one library: refuse the second, or allow it?** *Recommendation: refuse the second
-    gateway* (it already cannot bind 17870, and `plinth instance start` asks the running one). The instance files get
-    the write lock (§1.4) regardless, so a second process cannot corrupt them — but it must not start a second engine
-    for an alias that the first one is running.
+10. **Two Plinth processes over one library: refuse the second, or allow it?** *Decided: refuse the second gateway.* A
+    port check is not enough, because two processes with different `gateway_port` values both bind; so the exclusion is
+    a library-level lock held for the gateway's lifetime (`.gateway.lock`), and a second process refuses to become a
+    gateway and asks the running one instead (§8). The per-write instance lock (§1.4) keeps its own job — file
+    consistency — and is not the exclusion.
 
 11. **What exactly is `last_exit.line`?** *Recommendation: the engine's last line that contains `error`* (the same
     selection `Ended::Crashed.detail` uses today), 4 KiB cap, plus `run_dir` for the full tail. Never a re-worded
@@ -875,11 +1101,13 @@ Each with a recommendation; none blocks writing the code for the parts that do n
 ## Appendix A — what was verified in the code, and what was not
 
 **Verified by reading the tree at `0e0d557`:** every file:line reference above, in particular the single-slot owners
-in §0, the supervisor's states and cleanup protocol, `free_port`, the gateway's routing/streaming/error paths and its
+in §0, the supervisor's states and cleanup protocol, `free_port` (including its own doc comment, "the port is only
+reserved until the caller binds it"), the gateway's routing/streaming/error paths and its
 management routes, `autoload`'s refusals and retry hint, `fit`'s warn-vs-refuse split, the per-model and per-library
 settings formats and their atomic-write patterns, the CAS layout and its `has_blob`/`blob_path` API, the digest record,
-the Job Object's kill-on-close, the CLI's exit-code table and JSON conventions, and the i18n catalog test that constrains
-new message codes.
+the Job Object's kill-on-close, the CLI's exit-code table and JSON conventions, the existing `model_not_found` code
+(`msg.rs:195`, params `["id"]`, so adding `known` is a catalog change like any other), and the i18n catalog test that
+constrains new message codes.
 
 **Not verified (no engine was started; this task is documentation only):**
 
@@ -887,8 +1115,16 @@ new message codes.
   the shared-lock path (`LockKind::Start` → `try_lock_shared`) is read, not exercised;
 * the actual behaviour of two engines on one GPU beyond what the estimate predicts (that is the point of §9, invariant 1, but the
   numbers were not measured here);
-* whether every engine's own port handling tolerates a port that was taken between `free_port()` and its bind — the
-  bind-failure heuristic of §3 is a design, not a measurement;
+* **port ownership**: `GetExtendedTcpTable`, the `/proc/net/tcp*` inode → pid walk and the `SO_COOKIE` path are all new
+  code (`crates/plinth-engines/src/port.rs`), so neither the proof's latency (it runs once per start, inside the publish
+  gate) nor its behaviour when a listening socket belongs to a child that has already forked once is measured; nor is
+  whether every engine tolerates a port that was taken between `free_port()` and its bind — the ownership proof of §3
+  is a design with tests, not a measurement;
+* **the library gateway lock** (§8): `plinth-runtime/src/filelock.rs` locks per file identity and only briefly, so a
+  `try_lock` held for a whole process lifetime is new here, and with it the two facts it assumes — that Windows drops
+  the lock when the holder dies, and that a library on a network share does not silently refuse to lock at all;
+* **the queue**: the four-waiter bound, the 5 s cancel grace and the release-on-state-change rules of §5.2 were chosen,
+  not measured against a real one-slot engine;
 * the desktop app's exact call sequence for `current_model` beyond the read at
   `crates/plinth-desktop/src/real/lifecycle.rs:78` — the migration reads the same key, but the app's own load path was
   not traced end to end;
