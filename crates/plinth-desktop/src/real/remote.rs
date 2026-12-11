@@ -19,7 +19,7 @@ use plinth_engines::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{net::{IpAddr, SocketAddr}, sync::{Arc, Weak}};
+use std::{net::{IpAddr, SocketAddr}, sync::{Arc, Mutex, Weak}};
 use tauri::{AppHandle, State};
 
 type A<'a> = State<'a, Arc<App>>;
@@ -84,6 +84,145 @@ async fn clients_of(app: &Arc<App>) -> Value {
 /// The program settings the `/admin` page shows read-only: no key, token or password is ever part of it.
 struct DesktopAdmin {
     app: Weak<App>,
+    /// The app's own handle, for the engine jobs the page may start (they report progress to the window like the ones
+    /// the window starts itself).
+    handle: AppHandle,
+    /// The newest engine update check this gateway has seen (one JSON entry per engine, as the window gets it). The page's
+    /// settings view reads it; it is refreshed by an explicit `check` and never by a plain read (no network in a GET).
+    checked: Mutex<Option<Value>>,
+}
+
+impl DesktopAdmin {
+    /// The engines with their installed builds, plus what the last update check found (when there was one).
+    fn engine_view(&self, app: &Arc<App>) -> Value {
+        let s = app.settings();
+        let lib = s.active_library.as_ref().map(|p| plinth_engines::library::Library::new(p));
+        let checked = self.checked.lock().unwrap().clone();
+        let entries = checked.as_ref().and_then(|v| v.get("engines")).and_then(Value::as_array).cloned().unwrap_or_default();
+        let list: Vec<Value> = EngineId::ALL
+            .iter()
+            .map(|e| {
+                let builds: Vec<Value> = lib
+                    .as_ref()
+                    .map(|l| {
+                        plinth_engines::engine_build::installed_builds(l, *e)
+                            .into_iter()
+                            .enumerate()
+                            // the active build is first (`installed_builds` puts the pointer's build there)
+                            .map(|(i, b)| json!({ "version": b.build.version, "backend": b.build.backend.as_str(), "dir": b.root.display().to_string(), "current": i == 0 }))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let found = entries.iter().find(|x| x["id"] == e.as_str());
+                let latest = found.and_then(|f| f["latest_version"].as_str()).map(str::to_string);
+                let can_update = found.and_then(|f| f["can_update"].as_bool()).unwrap_or(false);
+                let why = found.and_then(|f| f["blocked"].as_str().or_else(|| f["problem"].as_str())).map(str::to_string);
+                json!({
+                    "id": e.as_str(),
+                    "label": e.label(),
+                    "installed": !builds.is_empty(),
+                    "builds": builds,
+                    "latest": latest,
+                    "update_available": found.and_then(|f| f["update_available"].as_bool()).unwrap_or(false),
+                    "can_update": can_update,
+                    "why": why,
+                })
+            })
+            .collect();
+        Value::Array(list)
+    }
+
+    /// Everything the `/admin` page shows and may change, without a secret: the library, the engines with their builds,
+    /// the proxy, the download sources, the update mode and (masked) whether a secret is set. The gateway masks again.
+    fn settings_view(&self) -> Value {
+        let Some(app) = self.app.upgrade() else { return Value::Null };
+        let s = app.settings();
+        let ui = app.ui.lock().unwrap().clone();
+        let order = match s.source_order.as_str() {
+            "modelscope_first" => "modelscope_first",
+            "modelscope_only" => "modelscope_only",
+            _ => "hf_first",
+        };
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "library": {
+                "active": s.active_library.as_ref().map(|p| p.display().to_string()),
+                "known": s.library_roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            },
+            "engines": self.engine_view(&app),
+            "load_default": ui.get("default_engine").and_then(Value::as_str).unwrap_or("llama_cpp"),
+            "proxy": s.proxy,
+            "sources": {
+                "order": order,
+                "hf_endpoints": s.endpoints,
+                "modelscope_endpoints": s.modelscope_endpoints,
+                "github_mirrors": s.github_mirrors,
+            },
+            "updates": {
+                "mode": if ui.get("update_mode").and_then(Value::as_str) == Some("remind") { "remind" } else { "auto" },
+                "endpoint": ui.get("update_endpoint").and_then(Value::as_str).unwrap_or(""),
+            },
+            // Only whether one is set: the values never leave the settings store through this hook.
+            "secrets": {
+                "hf_token": { "set": s.hf_token.is_some() },
+                "modelscope_token": { "set": s.modelscope_token.is_some() },
+                "management_key": { "set": s.remote.management_key.is_some() },
+                "access_key": { "set": s.remote.access_key.is_some() },
+            },
+            "language": s.language,
+        })
+    }
+
+    /// The LAN switches and the port, which move the listener and the keys: the same rules the window's own switches
+    /// follow (refuse first when turning off, rebind, save; a failed save closes the gateway).
+    async fn apply_network(&self, app: &Arc<App>, lan: Option<&Value>, port: Option<u16>) -> Result<(), String> {
+        let _gate = app.settings_gate.lock().await;
+        let mut s = app.settings();
+        let mut changed = false;
+        if let Some(p) = port {
+            if p != s.gateway_port {
+                s.gateway_port = p;
+                changed = true;
+            }
+        }
+        if let Some(l) = lan {
+            let enabled = l.get("enabled").and_then(Value::as_bool);
+            let require_key = l.get("require_key").and_then(Value::as_bool);
+            let management_remote = l.get("management_remote").and_then(Value::as_bool);
+            if let Some(on) = enabled {
+                if on != s.lan.enabled || require_key.is_some_and(|k| k != s.lan.require_key) {
+                    if !on {
+                        // refuse first, so no outcome leaves the gateway open for what was turned off
+                        with_slot_gateway(&app.slot, |gw| gw.refuse_remote()).await;
+                    }
+                    s.enable_lan(on, require_key.unwrap_or(s.lan.require_key)).map_err(|e| super::errors::from_runtime(&e).plain())?;
+                    changed = true;
+                }
+            } else if let Some(k) = require_key {
+                if s.lan.enabled && k != s.lan.require_key {
+                    s.enable_lan(true, k).map_err(|e| super::errors::from_runtime(&e).plain())?;
+                    changed = true;
+                }
+            }
+            if let Some(m) = management_remote {
+                if m != s.remote.management_remote {
+                    s.remote.management_remote = m;
+                    s.remote.ensure_keys().map_err(|e| super::errors::from_runtime(&e).plain())?;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        // The keys and the address take effect together; a running model is kept. If that cannot be done, nothing is saved
+        // and the page shows why (the settings on disk are unchanged, so the app restarts the way it was).
+        apply_remote(app, &self.handle, &s).await?;
+        if let Err(f) = save_or_close(&app.store, &app.settings, &app.slot, s).await {
+            return Err(save_failed(f));
+        }
+        Ok(())
+    }
 }
 
 impl AdminActions for DesktopAdmin {
@@ -106,8 +245,133 @@ impl AdminActions for DesktopAdmin {
             "library": s.active_library.as_ref().map(|p| p.display().to_string()),
             "engines": engines,
             "proxy": s.proxy,
+            "port": s.gateway_port,
+            "update_mode": app.ui.lock().unwrap().get("update_mode").cloned().unwrap_or(Value::Null),
             // The update check lives in the app's own updater; the page shows the version and does not start one.
             "update_check": "in_app",
+        })
+    }
+
+    fn settings(&self) -> Value {
+        self.settings_view()
+    }
+
+    fn set_settings<'a>(&'a self, patch: Value) -> AdminFut<'a, std::result::Result<Value, String>> {
+        Box::pin(async move {
+            let app = self.app.upgrade().ok_or_else(|| "the Plinth app is not running".to_string())?;
+            // The flat patch the app's own settings screen writes. The gateway has already checked the shapes; the app
+            // checks them again with its own rules (`Settings::validate` at save time).
+            let mut flat = serde_json::Map::new();
+            if let Some(v) = patch.pointer("/library/active").and_then(Value::as_str) {
+                flat.insert("library_root".into(), json!(v));
+            }
+            if let Some(v) = patch.pointer("/engines/load_default").and_then(Value::as_str) {
+                if !plinth_engines::types::EngineId::ALL.iter().any(|e| e.as_str() == v) {
+                    return Err("that is not an engine Plinth knows".to_string());
+                }
+                flat.insert("default_engine".into(), json!(v));
+            }
+            if let Some(v) = patch.pointer("/network/proxy") {
+                flat.insert("proxy".into(), v.clone());
+            }
+            if let Some(v) = patch.pointer("/sources/hf_endpoints") {
+                flat.insert("endpoints".into(), v.clone());
+            }
+            if let Some(v) = patch.pointer("/sources/modelscope_endpoints") {
+                flat.insert("modelscope_endpoints".into(), v.clone());
+            }
+            if let Some(v) = patch.pointer("/sources/github_mirrors") {
+                flat.insert("github_mirrors".into(), v.clone());
+            }
+            if let Some(v) = patch.pointer("/sources/order").and_then(Value::as_str) {
+                // the settings crate's own spelling; the page uses the shorter one
+                let order = match v {
+                    "modelscope_first" | "modelscope_only" => v,
+                    _ => "huggingface_first",
+                };
+                flat.insert("source_order".into(), json!(order));
+            }
+            if let Some(v) = patch.pointer("/updates/mode") {
+                flat.insert("update_mode".into(), v.clone());
+            }
+            if let Some(v) = patch.pointer("/updates/endpoint") {
+                flat.insert("update_endpoint".into(), v.clone());
+            }
+            if let Some(v) = patch.pointer("/secrets/hf_token") {
+                flat.insert("token".into(), v.clone());
+            }
+            if let Some(v) = patch.pointer("/secrets/modelscope_token") {
+                flat.insert("modelscope_token".into(), v.clone());
+            }
+            if let Some(v) = patch.pointer("/language") {
+                flat.insert("language".into(), v.clone());
+            }
+            if !flat.is_empty() {
+                super::settings::set(&app, Value::Object(flat)).await?;
+            }
+            // A new management key is written where the login reads it. Turning the LAN key mode on generates one when
+            // there is none; a key set here is kept as it is typed (the gateway checked its shape).
+            if let Some(key) = patch.pointer("/secrets/management_key").and_then(Value::as_str) {
+                let _gate = app.settings_gate.lock().await;
+                let mut s = app.settings();
+                let key = key.trim();
+                let want = if key.is_empty() { None } else { Some(key.to_string()) };
+                if want != s.remote.management_key {
+                    if want.is_some() && want == s.remote.access_key {
+                        return Err("the management key must differ from the access key".to_string());
+                    }
+                    s.remote.management_key = want;
+                    let sec = SecurityConfig::from_settings(&s).map_err(|e| err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))]))?;
+                    {
+                        let g = app.slot.lock().await;
+                        match with_gateway(&g, |gw| gw.set_security(sec)) {
+                            Some(Ok(())) => {}
+                            Some(Err(e)) => return Err(err(Code::SettingsInvalid, &[("detail", json!(e.to_string()))])),
+                            None => return Err(err(Code::RemoteGatewayDown, &[])),
+                        }
+                    }
+                    if let Err(f) = save_or_close(&app.store, &app.settings, &app.slot, s).await {
+                        return Err(save_failed(f));
+                    }
+                }
+            }
+            let port = patch.pointer("/lan/port").and_then(Value::as_u64).map(|p| p as u16);
+            self.apply_network(&app, patch.get("lan"), port).await?;
+            Ok(self.settings_view())
+        })
+    }
+
+    fn engines(&self) -> Value {
+        match self.app.upgrade() {
+            Some(app) => self.engine_view(&app),
+            None => Value::Null,
+        }
+    }
+
+    fn engine_action<'a>(&'a self, id: &'a str, action: &'a str, confirm: bool) -> AdminFut<'a, std::result::Result<Value, String>> {
+        Box::pin(async move {
+            let app = self.app.upgrade().ok_or_else(|| "the Plinth app is not running".to_string())?;
+            let engine = super::engupd::parse_engine(id).map_err(|e| e.plain())?;
+            match action {
+                "check" => {
+                    let v = super::engupd::check_all(&app, true).await?;
+                    *self.checked.lock().unwrap() = Some(v);
+                    Ok(json!({ "checked": true, "engines": self.engine_view(&app) }))
+                }
+                "update" | "rollback" => {
+                    // A page that says "yes" confirms whatever runs now; nothing running needs no confirmation. The
+                    // host checks the generation under its lock again before it stops anything.
+                    let generation = if confirm { super::engupd::current_generation(&app, engine).await } else { None };
+                    if action == "update" {
+                        let task = super::engupd::start_update(app.clone(), self.handle.clone(), engine, generation).await?;
+                        Ok(json!({ "queued": true, "task": task, "engine": id, "action": action }))
+                    } else {
+                        let result = super::engupd::start_rollback(app.clone(), self.handle.clone(), engine, generation).await?;
+                        Ok(json!({ "queued": true, "engine": id, "action": action, "result": result }))
+                    }
+                }
+                _ => Err("the action must be check, update or rollback".to_string()),
+            }
         })
     }
 
@@ -142,8 +406,8 @@ fn lan_json(s: &plinth_runtime::Settings) -> Value {
 }
 
 /// The `/admin` page's hook into this app. Attached to every gateway the app opens.
-pub(crate) fn desktop_admin(app: &Arc<App>) -> Arc<dyn AdminActions> {
-    Arc::new(DesktopAdmin { app: Arc::downgrade(app) })
+pub(crate) fn desktop_admin(app: &Arc<App>, handle: &AppHandle) -> Arc<dyn AdminActions> {
+    Arc::new(DesktopAdmin { app: Arc::downgrade(app), handle: handle.clone(), checked: Mutex::new(None) })
 }
 
 /// Everything the settings page shows, without a key.
@@ -333,7 +597,7 @@ async fn restart_gateway(app: &Arc<App>, handle: &AppHandle, s: &plinth_runtime:
         for _ in 0..10 {
             match Gateway::start(want.clone()).await {
                 Ok(gw) => {
-                    gw.set_admin_actions(Some(desktop_admin(app)));
+                    gw.set_admin_actions(Some(desktop_admin(app, handle)));
                     *g = Slot::Pending(gw);
                     last = None;
                     break;
@@ -350,7 +614,7 @@ async fn restart_gateway(app: &Arc<App>, handle: &AppHandle, s: &plinth_runtime:
             let back = gateway_config(&closed(&app.settings())).unwrap_or_default();
             *g = match Gateway::start(back).await {
                 Ok(gw) => {
-                    gw.set_admin_actions(Some(desktop_admin(app)));
+                    gw.set_admin_actions(Some(desktop_admin(app, handle)));
                     Slot::Pending(gw)
                 }
                 Err(_) => Slot::Failed,

@@ -550,7 +550,7 @@ impl App {
 }
 
 /// Start the gateway on the configured loopback port. A busy port is reported, not fatal.
-pub async fn start_gateway(app: &Arc<App>) -> Slot {
+pub async fn start_gateway(app: &Arc<App>, handle: &tauri::AppHandle) -> Slot {
     let s = app.settings();
     let port = s.gateway_port;
     // The app's own requests (chat, health) always use the loopback address, whatever the gateway listens on.
@@ -562,7 +562,7 @@ pub async fn start_gateway(app: &Arc<App>) -> Slot {
     match Gateway::start(cfg).await {
         Ok(g) => {
             // The /admin page may switch the LAN mode in this app, and reads its program settings from it.
-            g.set_admin_actions(Some(super::remote::desktop_admin(app)));
+            g.set_admin_actions(Some(super::remote::desktop_admin(app, handle)));
             *app.gateway_error.lock().unwrap() = None;
             Slot::Pending(g)
         }

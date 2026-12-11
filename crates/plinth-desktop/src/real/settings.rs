@@ -223,6 +223,15 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                 ui_patch.insert(k, v);
             }
             "autostart" => super::lifecycle::autostart_set(v.as_bool().unwrap_or(false))?,
+            // The engine a load starts with when the request or the model names none (the `/admin` page's engine picker
+            // offers it). It is a preference, not a per-model binding: a model's own profile still decides.
+            "default_engine" => {
+                let id = v.as_str().unwrap_or("");
+                if !plinth_engines::types::EngineId::ALL.iter().any(|e| e.as_str() == id) {
+                    return Err(err(Code::SettingsBadFormat, &[]));
+                }
+                ui_patch.insert(k, v);
+            }
             "update_mode" => {
                 if !matches!(v.as_str(), Some("auto" | "remind")) {
                     return Err(err(Code::SettingsBadUpdateMode, &[]));
