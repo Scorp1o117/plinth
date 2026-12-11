@@ -950,19 +950,23 @@ Design points:
 | Situation | Code |
 | --- | --- |
 | done (including "already running") | 0 (`OK`) |
-| the start failed: the engine refused, crashed, the port's owner could not be proven (§3), or the gateway could not be asked | 1 (`ERROR`) |
-| Plinth refused before starting anything: unreadable definition, digest mismatch, missing build, alias conflict | 2 (`CHECK_FAILED`) |
+| the start failed: the launch answered `Failed`, the engine crashed, the port's owner could not be proven (§3), or the gateway could not be asked | 1 (`ERROR`) |
+| the start was blocked before anything started — by Plinth's own pre-spawn checks (unreadable definition, digest mismatch, missing build, alias conflict) or by `Blocked` from the launch (a format or hardware the build proves it cannot take, §9 invariant 5) | 2 (`CHECK_FAILED`) |
 | no such alias, no instance file, nothing answers at the gateway | 3 (`MISSING`) |
 | the alias is running/starting and the operation needs it stopped (a `create` over a running alias) | 4 (`BUSY`) |
 | Ctrl+C while waiting for `running` | 5 (`CANCELLED`) |
 | bad flag or value | 64 (`USAGE`) |
 
-* **A launch the engine's contract cannot construct is a failed start, not a refused one.**
-  `launch(…) -> ContractResult<LaunchSpec>` (§10.1 #2) can fail before any process exists; that is exit code 1
-  (`ERROR`), carrying the engine's own text, because what failed is the engine's construction of the launch — not code
-  2, which is Plinth's own pre-spawn checks (unreadable definition, digest mismatch, missing build, alias conflict). No
-  child was started and the supervisor released the port reservation (§3), so `plinth instance start <alias>` can be
-  retried at once, and the error is shown verbatim, never re-worded (§9, invariant 6).
+* **The exit code names the category of the error, not where it was noticed.**
+  `launch(…) -> ContractResult<LaunchSpec>` (§10.1 #2) answers `Ok`, `Blocked` or `Failed`, and each keeps its own
+  code even when the answer came from inside an engine adapter. `Blocked` is a structural refusal — the build saying
+  it cannot read this format, or that it cannot run on this hardware (§9, invariant 5) — and it is exit code 2
+  (`CHECK_FAILED`), the same code as Plinth's own pre-spawn checks (unreadable definition, digest mismatch, missing
+  build, alias conflict), because in both cases the alias was never started and the reason is what a person reads.
+  `Failed` is a launch that could not be constructed — an error, not a refusal — and it is exit code 1 (`ERROR`),
+  carrying the engine's own text. In both branches no child process is started and the supervisor released the port
+  reservation (§3), so `plinth instance start <alias>` can be retried at once, and the engine's text is shown
+  verbatim, never re-worded (§9, invariant 6).
 * **`plinth run` keeps working, unchanged.** It becomes "create-or-update `default` from these flags, then start it":
   the same flags (`--alias`, `--context`, `--devices`, `--extra-arg`, `--preset`, `--build`, `--engine`), the same
   `{"event":"ready",…}` line, the same foreground behaviour (Ctrl+C or `plinth stop`), the same gateway address. One
@@ -1137,9 +1141,12 @@ start that publishes nothing, and the engine's own words are what a person reads
 
 **Format support is three-state, not a boolean.** `model_formats` answers `Yes`, `No(reason)` or `Unknown` (row 6),
 and only a **proven** `No` — the build, or its manifest, saying it cannot read this format, with the reason it gives —
-may block a start (§9, invariant 5). `Unknown` warns in the log and the UI and the start proceeds. A `reads()`-style
+may block a start (§9, invariant 5). `Unknown` warns in the log and the UI and the start proceeds. That "only a
+proven `No` blocks" rule is about **format support alone**: §9 already states that a proven hardware or build
+incompatibility may still block a start, and this paragraph neither widens nor narrows that list. A `reads()`-style
 boolean is **not** a blocking condition on its own: `false` from it is an absence of evidence, which is `Unknown`, never
-`No`. Nothing else in the capability answer refuses a start (§9, invariant 1).
+`No`. No estimate, and nothing else in the capability answer, refuses a start outside that structural list (§9,
+invariant 1).
 
 ### 10.2 Explicitly **not** needed in v1 (and must not creep in)
 
