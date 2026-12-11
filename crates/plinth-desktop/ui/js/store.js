@@ -386,4 +386,7 @@ export async function init() {
 }
 
 export const running = () => S.instance?.state === 'running';
+/** Whether an engine really holds resources: `starting`, `running` or `stopping`. An `error` record has no process, no PID and no
+ *  video memory (a start that failed leaves it behind), so it must not lock the engine list, the start or the Parameters page. */
+export const instanceBusy = () => ['starting', 'running', 'stopping'].includes(S.instance?.state);
 
