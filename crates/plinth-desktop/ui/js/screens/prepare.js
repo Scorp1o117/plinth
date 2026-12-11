@@ -1,5 +1,5 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
-import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice } from '../util.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFirstSource, planSource } from '../links.js';
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify } from '../store.js';
 import { idOf } from '../hub.js';
@@ -343,6 +343,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       <div class="hl-row"><span class="thumb th-sand">${ico('engine-llama')}</span><div class="grow"><p class="t-item model-name" title="${esc(ident.name)}">${esc(ident.name)}</p><p class="t-meta mono model-sub" title="${esc(fileName)}">${esc(fileName)}</p><div class="file-tags"><span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(quant)}</span><span class="t-meta">${esc(c.repo)}</span></div></div><button class="btn btn-ghost sm" data-action="goto" data-to="models">${ico('discover', true)}${t('prepare.change')}</button></div>
       <div class="field"><label for="eng">${t('common.engine')} ${hint('engine', '?')}</label><select class="input" id="eng" ${busy ? 'disabled' : ''}>${c.engines.map((id) => { const o = order.find((x) => x.engine === id); return `<option value="${id}"${cur.engine === id ? ' selected' : ''}>${esc(ENGINE_NAME[id] || id)}${o?.fallback ? ` (${t('studio.engine_fallback')})` : ''}</option>`; }).join('')}</select>${engReason ? `<p class="t-meta">${esc(msgText(engReason.reason))}</p>` : ''}</div>
       ${noticesHtml(plan)}
+      ${appControlNotice(S.settings)}
       ${multimodalHtml(plan, true)}
       <div class="field"><label for="loc">${t('common.location')} <span class="hint">${t('prepare.models_and_temporary_download_files')}</span></label><select class="input" id="loc" ${busy ? 'disabled' : ''}>${volumeOptions(root)}</select></div>
       <div class="chips">

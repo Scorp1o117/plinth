@@ -96,6 +96,11 @@ pub async fn get(app: &Arc<App>) -> Value {
     out.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
     out.insert("speed_limit_supported".into(), json!(false));
     out.insert("max_new_bytes".into(), json!(super::guard::max_new_bytes()));
+    // Windows' application control policy (issue #172): whether this PC's Smart App Control would refuse the unsigned engine
+    // binaries, so the prepare page and the engine card can say so before a start is attempted. Read once per process; a
+    // probe that cannot tell reports `unknown` and the UI then says nothing.
+    let app_control = plinth_engines::appcontrol::smart_app_control();
+    out.insert("app_control".into(), json!({ "state": app_control.as_str(), "blocks_unsigned": app_control.blocks_unsigned() }));
     // The engine and conversion numbers a person can raise: 0 is Plinth's own default.
     out.insert("conversion_working_set_mib".into(), json!(s.conversion_working_set_mib));
     out.insert("conversion_private_mib".into(), json!(s.conversion_private_mib));
@@ -250,7 +255,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             "version" | "speed_limit_supported" | "max_new_bytes" => {}
             // Read-only or derived: ignore silently so the UI can send back what it got.
             "token_set" | "modelscope_token_set" | "source_plan" | "library_root_chosen" | "library_roots" | "library_roots_info"
-            | "library_move" | "telemetry" | "data_dir" | "data_dir_env" => {}
+            | "library_move" | "telemetry" | "data_dir" | "data_dir_env" | "app_control" => {}
             _ => {
                 ui_patch.insert(k, v);
             }

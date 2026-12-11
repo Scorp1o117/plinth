@@ -1,5 +1,5 @@
 // First-run tutorial. Eight steps, skippable, resumable (step saved in settings), keyboard accessible (it is a modal <dialog>).
-import { $, $$, esc, ico, toast, bad, go, fmtGb, gb, hint, verdictBadge, errorBlock, importBar, applyVars, copyButton, later, closeDlg, ENGINE_NAME, authorLabel, quantLabel, mediaLabel, candidateRows, setCandidateTicks } from './util.js';
+import { $, $$, esc, ico, toast, bad, go, fmtGb, gb, hint, verdictBadge, errorBlock, importBar, applyVars, copyButton, later, closeDlg, ENGINE_NAME, authorLabel, quantLabel, mediaLabel, candidateRows, setCandidateTicks, appControlNotice } from './util.js';
 import { slideView } from './motion.js';
 import { S, setCurrent, card, live, refresh, running } from './store.js';
 import { api } from './api.js';
@@ -128,6 +128,7 @@ function runPart() {
   const r = S.run && S.run.plan.repo === choice()?.repo ? S.run : null;
   const idle = !r;
   return `${stagesHtml(r, 'onb')}
+  ${appControlNotice(S.settings)}
   <div class="run-block">${r ? runBlock(r) : `<p class="t-meta">${t('onb.not_started_yet')}</p><div><button class="btn btn-primary" data-action="onb-run">${ico('start', true)}${t('onb.prepare_and_start_in_one_2')}</button></div>`}</div>
   ${stepNotes(r)}`;
 }

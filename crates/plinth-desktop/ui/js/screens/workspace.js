@@ -1,5 +1,5 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
-import { $, esc, ico, toast, bad, go, tabBar, fmtGb, gb, ringHtml, legendHtml, verdictBadge, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, fmtTps, setVar } from '../util.js';
+import { $, esc, ico, toast, bad, go, tabBar, fmtGb, gb, ringHtml, legendHtml, verdictBadge, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, fmtTps, setVar, appControlNotice } from '../util.js';
 import { S, selectedCard, librarySelection, fileOf, setCurrent, running, instanceBusy, notify, refresh } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { engUpdNote, smokeHtml } from '../engupd.js';
@@ -365,6 +365,7 @@ export function render() {
     </section>
     <section class="card" aria-labelledby="h-eng">
       <header><h2 class="t-card" id="h-eng">${t('common.engine')}</h2><span class="t-meta">${t('studio.only_one_instance_stays_loaded')}</span></header>
+      ${appControlNotice(S.settings)}
       <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>${engUpdNote()}
       <p class="t-meta pin-end">${hint('engine')}</p>
     </section>

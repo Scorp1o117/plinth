@@ -324,11 +324,7 @@ impl Supervisor {
                 use std::os::unix::process::CommandExt;
                 cmd.process_group(0);
             }
-            let child = cmd.spawn().map_err(|e| Error::StartFailed {
-                reason: format!("could not start {}: {e}", spec.command.display()),
-                log_tail: String::new(),
-                run_dir: Some(run_dir.clone()),
-            })?;
+            let child = cmd.spawn().map_err(|e| Error::start_spawn(&spec.command, &run_dir, e))?;
             let status = InstanceStatus {
                 id: run_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                 engine: spec.engine,

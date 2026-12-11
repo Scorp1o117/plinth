@@ -54,6 +54,9 @@ pub fn default_next(code: Code) -> Vec<Next> {
         C::StartUnknownArch => &[CHOOSE_OTHER_MODEL, OPEN_LOGS],
         C::StartModelUnreadable | C::ShardMissing => &[REPREPARE, OPEN_LOGS],
         C::StartPortInUse | C::StartFailed | C::NoBuild => LOGS,
+        // Windows' application control policy refused the unsigned engine (issue #172): the sentence says what to change in
+        // Windows Security, and trying again after that is the next step; the logs hold Windows' own words.
+        C::StartBlockedByAppControl => LOGS,
         C::NotGguf => &[CHOOSE_OTHER_FILE],
         // No PLE table in the model's shards (issue #62): choose the file yourself, or use another engine.
         C::StrataNoPleSource => &[CHOOSE_PLE, SWITCH_LLAMACPP],
@@ -206,6 +209,21 @@ error: --resident-budget-gib 3.1 too high: 9.0 GiB free, 7.6 GiB reserve, file c
         assert_eq!(u.coded.params["run_dir"].as_str(), Some(run));
         assert!(u.coded.missing().is_empty(), "missing {:?}", u.coded.missing());
         assert!(u.english().contains("--resident-budget-gib 3.1 too high"), "{}", u.english());
+        assert!(u.json()["next"].as_array().unwrap().iter().any(|n| n["action"] == "open_logs"), "{}", u.json());
+    }
+
+    #[test]
+    fn a_policy_blocked_engine_is_worded_as_one_and_offers_the_logs() {
+        // issue #172: what the reporter saw was "The engine did not start" and an `os error 4551`
+        let e = plinth_engines::Error::start_spawn(
+            std::path::Path::new(r"D:\Plinth\engines\llama_cpp\b12971-cuda13\llama-server.exe"),
+            std::path::Path::new(r"D:\Plinth\runs\20261211-032555-llama_cpp"),
+            std::io::Error::from_raw_os_error(4551),
+        );
+        let u = from_engines(&e);
+        assert_eq!(u.coded.code, Code::StartBlockedByAppControl);
+        assert_eq!(u.coded.params["path"].as_str(), Some(r"D:\Plinth\engines\llama_cpp\b12971-cuda13\llama-server.exe"));
+        assert!(u.coded.missing().is_empty(), "missing {:?}", u.coded.missing());
         assert!(u.json()["next"].as_array().unwrap().iter().any(|n| n["action"] == "open_logs"), "{}", u.json());
     }
 

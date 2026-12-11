@@ -3,7 +3,7 @@
 import { t } from './i18n.js';
 
 const IDS = ["model","quant","gguf","vram","ram","context","engine","mirror","hash","params","kv","moe","offload","api","toks","hardlink","derived","verified","vramuse","prefill","decode","ttft","ctxuse","lan","accesskey","firewall"];
-const FAQ_COUNT = 8;
+const FAQ_COUNT = 9;
 
 export const TERMS = IDS.map((id) => ({
   id,

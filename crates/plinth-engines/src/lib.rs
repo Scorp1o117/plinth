@@ -16,6 +16,7 @@
 //! and hardlinks are not counted. See `plinth_runtime::budget` and the README for the full list.
 
 pub mod active;
+pub mod appcontrol;
 pub mod autoload;
 pub mod bench;
 pub mod adapter;

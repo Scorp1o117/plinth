@@ -127,6 +127,13 @@ codes! {
     ConvertSpaceReserveReached = "convert_space_reserve_reached" ["written", "free", "reserve"] WhatWhy;
     ConvertFreeSpaceUnreadable = "convert_free_space_unreadable" ["dir"] WhatWhy;
     StartFailed = "start_failed" ["reason", "detail", "engine_error", "run_dir"] WhatWhy;
+    // Windows' security policy refused the unsigned engine binary (issue #172): Smart App Control on or in evaluation mode,
+    // WDAC or AppLocker, or an antivirus that quarantined the download. `path` is the executable Windows would not start; the
+    // sentence says what blocked it and what the person can do, never the numeric status.
+    StartBlockedByAppControl = "start_blocked_by_app_control" ["path"] WhatWhy;
+    // The same policy, said before a start: the prepare page and the engine card carry one quiet line when this PC would
+    // refuse an unsigned engine. Never a refusal, and never shown when the probe cannot tell.
+    AppControlBlocksEngines = "app_control_blocks_engines" [] Text;
     NotEnoughVram = "not_enough_vram" ["needed", "available"] WhatWhy;
     NotEnoughRam = "not_enough_ram" ["needed", "available"] WhatWhy;
     RamFloor = "ram_floor" ["needed", "available"] WhatWhy;
