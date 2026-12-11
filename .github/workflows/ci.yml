@@ -86,6 +86,14 @@ jobs:
       - name: Engine contract integration test (fake engine, no GPU or model)
         run: cargo test -p plinth-engines --test contract_v1
 
+      # The per-instance runner suite: two runners of one prepared plan at once in their own job
+      # objects, the publish gate (health -> port ownership -> warmup), stop isolation, a port
+      # stolen before bind, a crash leaving the other instance and the host alive, capped same-
+      # launch restarts and a colon file name. The fake helper again: real loopback processes, no
+      # GPU, no model.
+      - name: Instance runner integration test (fake engine, no GPU or model)
+        run: cargo test -p plinth-engines --test runner
+
       # A check, not a build: it makes sure the desktop crate still compiles against the library
       # crates (a dependency bump or an API change in them can break it without breaking their tests).
       - name: Check that plinth-desktop compiles

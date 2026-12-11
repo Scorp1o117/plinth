@@ -1,0 +1,2376 @@
+//! The per-instance runner (`docs/instances-v1.md` sections 2, 3 and 8; the PEC v1 registry runner).
+//!
+//! One runner owns one instance alias end to end: the port reservation, the spawned child in its own
+//! Windows Job Object (kill-on-close) or Linux process group, the child's stdin kept open as a pipe
+//! (so a [`StopRequest::Stdin`](crate::contract::StopRequest::Stdin) plan can be performed), the
+//! per-instance log files and run folder, the publish gate, the crash → restart policy, and the
+//! model's occupancy locks until the whole tree is gone. Two runners in one host process never see
+//! each other's state: there is no `static` and no `OnceLock` here — the alias, the port, the job
+//! handle, the pid set and the operation lock are fields of the runner value, and the only shared
+//! value is the [`PortRegistry`](crate::port::PortRegistry) both runners were handed (stateless
+//! beyond the set of currently reserved ports, exactly like the gateway's shared HTTP client).
+//!
+//! ## The publish gate, in order
+//!
+//! `starting → running` happens only when every step holds (`docs/instances-v1.md` section 2.2):
+//!
+//! 1. **Health probe.** The engine's own `health(spec)` answers `Ready` (the engine says it is ready;
+//!    `Loading` keeps polling until the ready timeout, `Refused` carries the engine's text).
+//! 2. **Port ownership proven.** [`prove_port_ownership`](crate::port::prove_port_ownership) reads
+//!    who listens on the assigned port from the kernel (`GetExtendedTcpTable` on Windows,
+//!    `/proc/net/tcp*` + `/proc/<pid>/fd` on Linux) and compares it with this launch's claimed pids
+//!    (child + job members / process group, recorded at spawn). A 200 from a stranger is
+//!    indistinguishable from readiness, so health alone never publishes. An unproven port retries
+//!    the allocation **once** ([`PORT_PROOF_RETRY`]); a second failure ends the start unpublished
+//!    with `instance_port_unowned`, the tree down, the reservation released and the engine's own
+//!    words kept.
+//! 3. **Warmup, if the contract asks for one.** The runner sends the declared warm-up itself (the
+//!    "answered `/health` but refuses the first request" case) and only then publishes. A refusal
+//!    ends the start unpublished, tree down, reservation released, refusal kept verbatim.
+//!
+//! Any step failing leaves the instance un-published, takes the tree down, releases the port and
+//! keeps the engine's own words in the per-instance log and in [`RunnerOutcome`].
+//!
+//! ## Stop, crash, restart
+//!
+//! * **Stop** performs the engine's `StopPlan` when there is one (HTTP request, or one line on the
+//!   piped stdin), waits the plan's deadline, then takes the whole job/process group down, confirms
+//!   the job is empty, and only then releases the port and lets the model's locks go. With no plan
+//!   the tree is killed directly. The per-instance log says which path was used.
+//! * **Crash** (the child exits unasked) records the exit code and the engine's own last lines and
+//!   never changes the launch: no `retry_launch`, no parameter change — a changed parameter set is a
+//!   person's confirmed new start, never an automatic one (guardrail invariant 3). When the
+//!   instance's `restart.mode` allows it, the **same** launch restarts with backoff, attempts capped
+//!   at `max_attempts`, the reason kept in the per-instance log; a deliberate stop never restarts.
+//!   Giving up is `instance_restart_exhausted` with the engine's line verbatim. The attempt counter
+//!   resets once the instance has stayed `running` for `reset_after` (default 300 s in the design;
+//!   the instance file has no such field yet, so the runner's option is the owner).
+//! * The exit watcher owns the child, the job and the runner from the spawn on — before the start
+//!   future awaits anything — so a dropped start future cannot leave a child running behind a
+//!   caller that thinks it failed: the watcher stops it.
+//!
+//! Nothing here routes a request: publishing a route is the gateway slice's job, and this module
+//! only reports that the gate passed ([`InstanceView::is_published`]) with the port the runner
+//! allocated. The gateway reads that view; it never owns a port or a child.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::Serialize;
+use tokio::process::{Child, Command};
+use tokio::sync::{broadcast, oneshot, watch, Mutex};
+use tokio::task::JoinHandle;
+
+use plinth_core::msg::Code;
+
+use crate::contract::{
+    ContractError, Engine, Health, LaunchSpec as ContractLaunchSpec, Prepared, Readiness,
+    StopRequest,
+};
+use crate::hardware::HardwareFacts;
+use crate::instances::{validate_alias, RestartMode};
+use crate::job::{process_alive, JobObject};
+use crate::library::{utc_iso, Library};
+use crate::manage::ManageError;
+use crate::port::{prove_port_ownership, PortOwnership, PortRegistry, Reservation};
+use crate::supervisor::log_tail;
+use crate::types::{Preset, RUN_DIR};
+
+/// Re-exported so callers do not need a second import for the model's occupancy locks.
+pub use crate::mtp::FileLock;
+
+/// How many times the publish gate re-allocates a port whose ownership could not be proven before
+/// the start fails with `instance_port_unowned` (section 3: "retry once, then fail"). One retry
+/// keyed on a fact the kernel gives, never on text read out of a log.
+pub const PORT_PROOF_RETRY: usize = 1;
+
+/// How long the failure paths wait, at most, for the exit watcher to confirm the job is empty.
+/// The watcher itself keeps retrying however long it takes (and the state says `CleanupStuck`
+/// meanwhile); a start/stop caller waiting past this margin reports the stuck cleanup instead of
+/// pretending the tree is down.
+pub const CLEANUP_WAIT_MARGIN: Duration = Duration::from_secs(2);
+
+/// How long a graceful stop waits past the plan's deadline for the tree to empty before reporting
+/// `cleanup_stuck` (the kill has already been issued; this only bounds the wait).
+const STOP_CONFIRM_MARGIN: Duration = Duration::from_secs(30);
+
+/// The published state of one instance (section 2.1). Internal richer states (cleanup stuck) ride
+/// along as fields of [`InstanceView`] rather than states, exactly as the design keeps
+/// `CleanupStuck` visible as `failed` plus a `cleanup` sub-object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerState {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Failed,
+}
+
+impl RunnerState {
+    /// The word the instance file and the API use for this state.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunnerState::Stopped => "stopped",
+            RunnerState::Starting => "starting",
+            RunnerState::Running => "running",
+            RunnerState::Stopping => "stopping",
+            RunnerState::Failed => "failed",
+        }
+    }
+}
+
+/// Where a launch's cleanup stands: the kernel accounts for no process of this launch's job/group
+/// and the model's locks have been let go. Observed through a `watch` channel by any number of
+/// waiters; none of them can consume it (a channel that closed without `Done` is not a
+/// confirmation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupPhase {
+    /// The child is running, or its tree is being taken down; the model's locks are still held.
+    Running,
+    /// The tree is empty and the locks are released; a new start may proceed.
+    Done,
+}
+
+/// An immutable snapshot of one runner's present state, for the gateway, the CLI and tests. It is
+/// built from the runner's own fields only — a runner never reports another runner's data.
+#[derive(Debug, Clone, Serialize)]
+pub struct InstanceView {
+    pub alias: String,
+    pub state: RunnerState,
+    /// The port this launch reserved; `None` before allocation and after release. A published
+    /// instance always carries its port; a failed/stopped one carries `None`.
+    pub port: Option<u16>,
+    /// The `endpoint.alias` the engine was launched with (the model name clients send), from the
+    /// launch spec.
+    pub engine_alias: Option<String>,
+    /// The child pid of the current launch, while it runs.
+    pub pid: Option<u32>,
+    /// Every pid in this launch's job/process group right now.
+    pub pids: Vec<u32>,
+    /// The run folder of the current (or last) launch (`<library>/runs/<stamp>-<engine>-<alias>/`).
+    pub run_dir: Option<PathBuf>,
+    pub started_at: Option<String>,
+    /// How many crash restarts the current failure streak has used.
+    pub restart_attempts: u32,
+    /// The engine's own last line (or the publish gate's sentence), verbatim, for a failed
+    /// instance. Never a Plinth paraphrase of the engine.
+    pub last_exit_line: Option<String>,
+    pub last_exit_code: Option<i32>,
+    /// True while a previous launch's tree has not emptied: starts are refused with the stuck
+    /// sentence, and the model's files stay locked, until it does (section 2.2).
+    pub cleanup_stuck: bool,
+    pub cleanup_active: Option<u32>,
+    /// True only after the publish gate passed (health → ownership → warmup) for the current
+    /// launch. The gateway forwards only to a published instance.
+    pub published: bool,
+}
+
+impl InstanceView {
+    pub fn is_published(&self) -> bool {
+        self.published && self.state == RunnerState::Running
+    }
+}
+
+/// What happened to one instance. Pushed on the runner's own broadcast channel; a slow receiver
+/// misses the oldest events (the channel keeps 64), `view()` always has the current truth.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum RunnerEvent {
+    /// The child was spawned; the publish gate is running.
+    Starting { view: InstanceView },
+    /// The publish gate passed; the runner is published on its port.
+    Running { view: InstanceView },
+    /// The child exited unasked. `view.last_exit_line` carries the engine's own words.
+    Crashed { view: InstanceView },
+    /// The instance was stopped on request and its tree is empty.
+    Stopped { view: InstanceView },
+    /// A crash restart is about to relaunch the same launch (attempt `attempt` of the cap).
+    Restarting { view: InstanceView, attempt: u32 },
+    /// The cleanup is stuck: the tree has not emptied and the model's locks stay held.
+    CleanupStuck { view: InstanceView },
+}
+
+/// One launch attempt's outcome, returned by [`InstanceRunner::start`]. `published` is false for
+/// every failure: a start that did not pass the whole gate publishes nothing.
+#[derive(Debug, Clone)]
+pub struct RunnerOutcome {
+    pub alias: String,
+    pub published: bool,
+    pub port: Option<u16>,
+    pub pid: Option<u32>,
+    pub run_dir: Option<PathBuf>,
+    /// The failure's sentence, engine's own words first where the engine spoke.
+    pub error: Option<RunnerFailure>,
+}
+
+/// Why a start (or a stop) did not publish / did not finish. Each variant maps to the message code
+/// the API will carry; `detail` is the sentence, kept verbatim from whoever spoke it.
+#[derive(Debug, Clone)]
+pub enum RunnerFailure {
+    /// No child was started: `launch`/`validate` refused before the spawn (a structural block or
+    /// an engine-side failure to construct the spec). The port reservation was released in the
+    /// same step and the error text is preserved verbatim.
+    LaunchRefused {
+        detail: String,
+        code: Option<String>,
+    },
+    /// The engine exited (or was refused by its own health answer) before publishing; `detail` is
+    /// the engine's own line(s), `exit_code` its code.
+    EngineFailed {
+        detail: String,
+        exit_code: Option<i32>,
+    },
+    /// The listening socket on the assigned port could not be proven to be this launch's, after
+    /// the one permitted re-allocation. `detail` names the port, the owner pid when the kernel
+    /// names one, and the pids this launch claimed.
+    PortUnowned {
+        detail: String,
+        port: u16,
+        owner_pid: Option<u32>,
+    },
+    /// The engine answered health but refused the warm-up; `detail` is the engine's refusal,
+    /// unchanged. Nothing was published.
+    WarmupRefused { detail: String },
+    /// Ready timeout: the health probe never answered in time. `detail` keeps the engine's lines.
+    NotReady { detail: String },
+    /// The instance is not in a state that allows this operation (already running, still
+    /// cleaning up, …). `detail` is the actionable sentence.
+    Refused { detail: String },
+    /// The operation was asked but the tree has not emptied: the job/process group still holds
+    /// processes (or the kernel cannot say). The model's locks stay held.
+    CleanupStuck { detail: String, active: Option<u32> },
+    /// A generated file name contains `:` (a Windows drive or alternate data stream) or otherwise
+    /// is not one plain name in the run folder. Nothing was started.
+    BadFileName { detail: String },
+    /// Anything else (an io failure creating the run folder, …), with its sentence.
+    Failed { detail: String },
+}
+
+impl RunnerFailure {
+    /// The message code this failure carries in an API answer, when one is dedicated to it.
+    pub fn code(&self) -> Option<Code> {
+        match self {
+            RunnerFailure::PortUnowned { .. } => Some(Code::InstancePortUnowned),
+            RunnerFailure::BadFileName { .. } => Some(Code::InstanceInvalid),
+            _ => None,
+        }
+    }
+
+    /// The sentence a person reads. Engine words are passed through unchanged.
+    pub fn detail(&self) -> &str {
+        match self {
+            RunnerFailure::LaunchRefused { detail, .. }
+            | RunnerFailure::EngineFailed { detail, .. }
+            | RunnerFailure::PortUnowned { detail, .. }
+            | RunnerFailure::WarmupRefused { detail }
+            | RunnerFailure::NotReady { detail }
+            | RunnerFailure::Refused { detail }
+            | RunnerFailure::CleanupStuck { detail, .. }
+            | RunnerFailure::BadFileName { detail }
+            | RunnerFailure::Failed { detail } => detail,
+        }
+    }
+
+    /// The `ManageError` an API route returns for this failure (status by category).
+    pub fn manage_error(&self) -> ManageError {
+        let (status, code) = match self {
+            RunnerFailure::PortUnowned { .. } => (409, Code::InstancePortUnowned),
+            RunnerFailure::BadFileName { .. } => (400, Code::InstanceInvalid),
+            RunnerFailure::LaunchRefused { .. } => (422, Code::InstanceInvalid),
+            RunnerFailure::Refused { .. } => (409, Code::InstanceInvalid),
+            RunnerFailure::CleanupStuck { .. } => (409, Code::InstanceInvalid),
+            _ => (502, Code::EngineError),
+        };
+        let mut err = ManageError::new(status, code, self.detail().to_string());
+        if let RunnerFailure::PortUnowned {
+            port, owner_pid, ..
+        } = self
+        {
+            err = err
+                .with("port", *port)
+                .with("pid", owner_pid.map(|p| p as i64).unwrap_or(-1));
+        }
+        err
+    }
+}
+
+/// What a caller hands the runner to start one launch: the engine value, the port-free prepared
+/// plan, the preset and hardware facts PEC v1's `launch` reads, plus the per-instance policies the
+/// instance file carries (restart). The prepared value is borrowed and never mutated; one prepared
+/// value launches any number of times, at any port, on any runner.
+pub struct LaunchRequest<'a> {
+    pub engine: &'a (dyn Engine + 'a),
+    pub prepared: &'a Prepared,
+    pub preset: &'a Preset,
+    pub hw: &'a HardwareFacts,
+    /// The model's occupancy locks, taken by the caller before the start (shared start locks, in
+    /// path order — two instances of one model may hold them together). The runner's watcher owns
+    /// them from the spawn on and lets them go only after the tree is empty.
+    pub locks: Vec<FileLock>,
+    /// Set once the locks have been moved into a launch; a second `start` with the same request
+    /// then takes fresh locks from the caller instead of an empty set.
+    locks_taken: bool,
+    /// How long the health probe may keep answering `Loading`. `None` keeps the health answer's
+    /// own `ready_timeout` (the engine contract's default, today's 1800 s).
+    pub ready_timeout: Option<Duration>,
+    /// Poll cadence for the health probe. Default 250 ms, today's value.
+    pub poll_interval: Option<Duration>,
+    /// Crash policy for this instance (from its file): `no` never restarts; `on_failure` restarts
+    /// the same launch up to `max_attempts` with `backoff_secs` (last repeats).
+    pub restart: crate::instances::RestartPolicy,
+    /// How long the instance must stay `running` before the restart counter resets. The design
+    /// defaults this to 300 s; the instance file (schema 1) has no field for it yet.
+    pub reset_after: Option<Duration>,
+    /// Engine display name for the run folder (`<stamp>-<engine>-<alias>`); the engine key.
+    pub engine_label: String,
+}
+
+impl<'a> LaunchRequest<'a> {
+    /// The request with today's defaults filled in (poll 250 ms; the health answer's own ready
+    /// timeout; no restart), ready for a caller to override the fields it cares about.
+    pub fn new(
+        engine: &'a (dyn Engine + 'a),
+        prepared: &'a Prepared,
+        preset: &'a Preset,
+        hw: &'a HardwareFacts,
+        locks: Vec<FileLock>,
+        engine_label: impl Into<String>,
+    ) -> Self {
+        Self {
+            engine,
+            prepared,
+            preset,
+            hw,
+            locks,
+            locks_taken: false,
+            ready_timeout: None,
+            poll_interval: None,
+            restart: crate::instances::RestartPolicy::default(),
+            reset_after: None,
+            engine_label: engine_label.into(),
+        }
+    }
+
+    /// Moves the request's locks out (once). A relaunch-by-retry inside `start` reuses the same
+    /// request value for its second attempt, and the watcher must hold the locks from the first
+    /// spawn on: the retry's launch therefore takes no second set (the first set is still held by
+    /// the first watcher until its tree is empty, which the gate confirms before the retry).
+    pub fn take_locks(&mut self) -> Vec<FileLock> {
+        if self.locks_taken {
+            Vec::new()
+        } else {
+            self.locks_taken = true;
+            std::mem::take(&mut self.locks)
+        }
+    }
+}
+
+/// One runner per alias. Cheap to share behind an `Arc`; every field below is this instance's own.
+/// There is deliberately **no** static, `OnceLock`, "current" slot or process-wide operation lock
+/// anywhere in this module: two runners constructed for two aliases of the same model are fully
+/// independent (own port reservation, own job, own stdin pipe, own logs, own operation lock).
+pub struct InstanceRunner {
+    alias: String,
+    library: Library,
+    ports: Arc<PortRegistry>,
+    http: reqwest::Client,
+    inner: Arc<StdMutex<Shared>>,
+    /// One operation at a time **for this alias** (a start never waits on another alias's load,
+    /// and a stop of this alias never waits on a start of that one).
+    op: Mutex<()>,
+    events: broadcast::Sender<RunnerEvent>,
+    /// How long the publish gate polls health. Kept per runner so a test can shorten it without
+    /// touching another runner.
+    poll_interval: StdMutex<Duration>,
+    /// How long a `Loading` answer may last when the request does not say. Per runner for the
+    /// same reason as the poll interval.
+    ready_timeout: StdMutex<Option<Duration>>,
+}
+
+/// The runner's mutable present, behind one short-held std mutex (never held across an await that
+/// waits for the child; the exit watcher holds it only to record facts).
+#[derive(Default)]
+struct Shared {
+    state: RunnerState,
+    reservation: Option<Reservation>,
+    port: Option<u16>,
+    engine_alias: Option<String>,
+    pid: Option<u32>,
+    run_dir: Option<PathBuf>,
+    started_at: Option<String>,
+    running_since: Option<Instant>,
+    restart_attempts: u32,
+    /// The restart policy the current launch was started with; a crash relaunch inherits exactly
+    /// this policy (same cap, same backoff) rather than the defaults.
+    restart_policy: Option<crate::instances::RestartPolicy>,
+    last_exit_line: Option<String>,
+    last_exit_code: Option<i32>,
+    cleanup_stuck: bool,
+    cleanup_active: Option<u32>,
+    published: bool,
+    /// The current launch's watcher identity: a stale watcher from a previous launch must not
+    /// record its facts over a newer launch. Bumped at every spawn.
+    generation: u64,
+    /// The current launch's job, kept so `view()` can read its pids and the ownership proof can
+    /// read its claimed set. Dropped (closing a Windows job, killing its members) only by the
+    /// watcher, after the tree is down and empty, or by the runner's own drop.
+    job: Option<Arc<JobObject>>,
+    /// Tells the exit watcher to stop the child. A `watch` channel: the stop call and a dropped
+    /// start future can both send, and the task only needs the fact.
+    stop_tx: Option<watch::Sender<bool>>,
+    /// The current launch's cleanup phase, observed (never consumed) by stops and starts.
+    cleanup_rx: Option<watch::Receiver<CleanupPhase>>,
+    /// The child's stdin, kept open as a pipe for the whole launch so a `StopRequest::Stdin`
+    /// plan can write its one line. `None` once closed (after a stdin stop, or between launches).
+    stdin: Option<tokio::process::ChildStdin>,
+}
+
+/// One launch's worth of things the main task needs after spawning, while the watcher owns the
+/// child, the job and the locks.
+struct Spawned {
+    port: u16,
+    reservation: Reservation,
+    pid: Option<u32>,
+    run_dir: PathBuf,
+    #[allow(dead_code)]
+    started_at: String,
+    generation: u64,
+    cleanup_rx: watch::Receiver<CleanupPhase>,
+    stop_tx: watch::Sender<bool>,
+}
+
+impl InstanceRunner {
+    /// A runner for `alias` in `library`, sharing `ports` with its sibling runners (the one
+    /// process-wide value, handed in explicitly). The alias is validated exactly as the instance
+    /// store validates it; a bad alias is refused here rather than becoming a file name.
+    pub fn new(
+        alias: impl Into<String>,
+        library: Library,
+        ports: Arc<PortRegistry>,
+    ) -> std::result::Result<Self, RunnerFailure> {
+        let alias = alias.into();
+        validate_alias(&alias).map_err(|reason| RunnerFailure::BadFileName {
+            detail: format!(
+                "the instance alias {alias:?} cannot be used for a runner ({reason}); nothing was started"
+            ),
+        })?;
+        let http = crate::download::http_client_builder()
+            .timeout(Duration::from_secs(3))
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+        let (events, _) = broadcast::channel(64);
+        Ok(Self {
+            alias,
+            library,
+            ports,
+            http,
+            inner: Arc::new(StdMutex::new(Shared::default())),
+            op: Mutex::new(()),
+            events,
+            poll_interval: StdMutex::new(Duration::from_millis(250)),
+            ready_timeout: StdMutex::new(None),
+        })
+    }
+
+    pub fn alias(&self) -> &str {
+        &self.alias
+    }
+
+    /// Receives every [`RunnerEvent`] from now on.
+    pub fn subscribe(&self) -> broadcast::Receiver<RunnerEvent> {
+        self.events.subscribe()
+    }
+
+    fn emit(&self, ev: RunnerEvent) {
+        let _ = self.events.send(ev);
+    }
+
+    /// The runner's current view. Never blocks on the operation lock; the pid set is read from this
+    /// launch's own job.
+    pub fn view(&self) -> InstanceView {
+        let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        InstanceView {
+            alias: self.alias.clone(),
+            state: s.state,
+            port: s.port,
+            engine_alias: s.engine_alias.clone(),
+            pid: s.pid,
+            pids: s.job.as_ref().map(|j| j.pids()).unwrap_or_default(),
+            run_dir: s.run_dir.clone(),
+            started_at: s.started_at.clone(),
+            restart_attempts: s.restart_attempts,
+            last_exit_line: s.last_exit_line.clone(),
+            last_exit_code: s.last_exit_code,
+            cleanup_stuck: s.cleanup_stuck,
+            cleanup_active: s.cleanup_active,
+            published: s.published,
+        }
+    }
+
+    /// Whether the instance is published (the publish gate passed and it is `running`).
+    pub fn is_published(&self) -> bool {
+        self.view().is_published()
+    }
+
+    /// The port this launch reserved, while it holds one. `None` when stopped/failed or not yet
+    /// allocated — a published instance always has one.
+    pub fn port(&self) -> Option<u16> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).port
+    }
+
+    /// Process ids of the current launch (every process in its job / group). Empty when nothing
+    /// runs. Cheap and synchronous, so a sampler can call it per alias.
+    pub fn engine_pids(&self) -> Vec<u32> {
+        let job = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .job
+            .clone();
+        job.map(|j| j.pids()).unwrap_or_default()
+    }
+
+    /// The current launch's claimed pids for the ownership proof: the child pid plus every pid in
+    /// its job (Windows) or its process-group leader (Linux), recorded at spawn and re-read now.
+    /// Never "a pid that looks alive".
+    fn claimed_pids(&self) -> Vec<u32> {
+        claims_of(&self.inner.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// For tests: shorten the health poll and the ready deadline of this runner only.
+    #[doc(hidden)]
+    pub fn set_poll_for_tests(&self, poll: Duration, ready_timeout: Duration) {
+        *self.poll_interval.lock().unwrap_or_else(|p| p.into_inner()) = poll;
+        *self.ready_timeout.lock().unwrap_or_else(|p| p.into_inner()) = Some(ready_timeout);
+    }
+
+    /// Starts this instance and waits for the publish gate. Idempotent while running (a second
+    /// call returns the published view's outcome); refused while a previous launch's cleanup has
+    /// not finished, with the stuck sentence — and that refusal never touches another runner.
+    ///
+    /// The port is allocated by the runner (the caller never chooses it), handed to
+    /// `engine.launch(.., port)`, and released on every failure path. A `launch` error starts no
+    /// child: the reservation is released and the engine's text kept verbatim
+    /// ([`RunnerFailure::LaunchRefused`]).
+    pub async fn start(&self, mut req: LaunchRequest<'_>) -> RunnerOutcome {
+        let _op = self.op.lock().await;
+        let current = self.view();
+        if current.state == RunnerState::Running && current.is_published() {
+            let v = current;
+            return RunnerOutcome {
+                alias: self.alias.clone(),
+                published: true,
+                port: v.port,
+                pid: v.pid,
+                run_dir: v.run_dir,
+                error: None,
+            };
+        }
+        // The previous launch's tree must be empty before a new one starts (section 2.2): a stuck
+        // cleanup refuses with the locks still held, per instance.
+        if let Some(failure) = self.stuck_refusal().await {
+            return self.failed_outcome(failure);
+        }
+        self.reset_streak_if_aged(req.reset_after.unwrap_or(RESET_AFTER_DEFAULT));
+        let mut attempts_left = PORT_PROOF_RETRY + 1;
+        #[allow(unused_assignments)]
+        let mut last_unowned: Option<RunnerFailure> = None;
+        loop {
+            attempts_left -= 1;
+            let reservation = match self.ports.acquire(&self.alias).await {
+                Ok(r) => r,
+                Err(e) => {
+                    return self.failed_outcome(RunnerFailure::Failed {
+                        detail: format!(
+                            "instance {:?} could not reserve a loopback port: {e}",
+                            self.alias
+                        ),
+                    })
+                }
+            };
+            // `launch` gets the port the runner allocated. An error starts no child; the
+            // reservation goes back in the same step and the error text is preserved verbatim.
+            let mut spec =
+                match req
+                    .engine
+                    .launch(req.prepared, req.preset, req.hw, reservation.port())
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.ports.release(&reservation);
+                        let detail = match &e {
+                            ContractError::Blocked(b) => b.message.clone(),
+                            ContractError::Failed(err) => err.message.clone(),
+                        };
+                        let code = e.block().map(|b| format!("{:?}", b.code));
+                        return self.failed_outcome(RunnerFailure::LaunchRefused { detail, code });
+                    }
+                };
+            // A colon (or any escape) in a generated file name is refused before anything is
+            // written — the validate step below covers it too, but the runner writes the spec's
+            // files itself on some paths and must never let one through (must-have 6).
+            if let Some(bad) = spec
+                .files
+                .iter()
+                .find(|f| !is_plain_generated_name(&f.name))
+            {
+                self.ports.release(&reservation);
+                return self.failed_outcome(RunnerFailure::BadFileName {
+                    detail: generated_name_refusal(&bad.name, &self.alias),
+                });
+            }
+            let build_dir = req.prepared.build.build_dir.clone();
+            let canonical = match spec.validate(&build_dir, reservation.port()) {
+                Ok(exe) => exe,
+                Err(e) => {
+                    self.ports.release(&reservation);
+                    return self.failed_outcome(RunnerFailure::LaunchRefused {
+                        detail: e.message.clone(),
+                        code: Some(format!("{:?}", e.code)),
+                    });
+                }
+            };
+            spec.executable = canonical;
+            // The runner writes the spec's small files into the run folder before the spawn, with
+            // `{run_dir}` resolved, exactly as the supervisor does today.
+            let spawned = match self.spawn(&spec, &reservation, &mut req).await {
+                Ok(s) => s,
+                Err(f) => {
+                    self.ports.release(&reservation);
+                    return self.failed_outcome(f);
+                }
+            };
+            let outcome = self
+                .publish_gate(req.engine, &spec, &spawned, req.ready_timeout)
+                .await;
+            match outcome {
+                GateOutcome::Published => {
+                    self.emit(RunnerEvent::Running { view: self.view() });
+                    return RunnerOutcome {
+                        alias: self.alias.clone(),
+                        published: true,
+                        port: Some(reservation.port()),
+                        pid: spawned.pid,
+                        run_dir: Some(spawned.run_dir.clone()),
+                        error: None,
+                    };
+                }
+                GateOutcome::Unowned(failure) => {
+                    // Unpublished, tree down (the gate already stopped it), port released by the
+                    // gate's teardown or here: retry the allocation once with a fresh candidate.
+                    last_unowned = Some(failure);
+                    self.teardown_failed_launch(&spawned).await;
+                    if attempts_left == 0 {
+                        break;
+                    }
+                    // The teardown confirmed the tree is down; loop for the one re-allocation.
+                }
+                GateOutcome::Failed(failure) => {
+                    self.teardown_failed_launch(&spawned).await;
+                    return self.failed_outcome(failure);
+                }
+            }
+        }
+        self.failed_outcome(last_unowned.unwrap_or_else(|| RunnerFailure::Failed {
+            detail: format!(
+                "instance {:?} could not prove ownership of its port",
+                self.alias
+            ),
+        }))
+    }
+
+    /// Tears a failed launch down in the order section 3 requires: the tree goes down first, the
+    /// job empties, only then is the port reservation released. The watcher owns the child and the
+    /// job; asking it to stop and waiting for its `CleanupPhase::Done` is what orders the release.
+    async fn teardown_failed_launch(&self, spawned: &Spawned) {
+        // A failed gate takes the tree down now (section 3): ask the watcher to stop, then kill
+        // the job — a refused engine does not get a graceful deadline it never asked for here.
+        let _ = spawned.stop_tx.send(true);
+        if let Some(job) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .job
+            .clone()
+        {
+            if let Err(e) = job.terminate() {
+                eprintln!(
+                    "plinth: instance {:?} job could not be terminated: {e}",
+                    self.alias
+                );
+            }
+        }
+        let mut rx = spawned.cleanup_rx.clone();
+        let _ = await_cleanup(&mut rx, CLEANUP_WAIT_MARGIN + Duration::from_secs(30)).await;
+        self.ports.release(&spawned.reservation);
+        // The watcher recorded the final state; if it could not confirm, `view()` already says
+        // cleanup_stuck and keeps the reservation released only after its own confirmation — but
+        // the reservation list must not keep a dead launch's port: the watcher re-releases below
+        // is a no-op by id, so this release is safe and final.
+        // A gate failure is a failed instance (section 2.2), never a leftover `starting`: the
+        // watcher stops the tree on request and does not write a crash state for it.
+        {
+            // Unconditional within this generation: the watcher reports a requested stop as
+            // `Stopped`, but a gate failure is a failure (section 2.2), and this teardown is the
+            // only writer that knows the gate failed — so it has the last word for its launch.
+            let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if s.generation == spawned.generation {
+                s.state = RunnerState::Failed;
+                s.published = false;
+            }
+        }
+        self.clear_launch_fields(spawned.generation);
+    }
+
+    fn clear_launch_fields(&self, generation: u64) {
+        let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if s.generation == generation {
+            s.port = None;
+            s.reservation = None;
+            // `job` and `pid` stay until the watcher drops them: the view must keep naming the
+            // tree it says is stuck, never a newer launch's.
+        }
+    }
+
+    /// Stops this instance. Writes the engine's graceful request when the contract declares one
+    /// (`StopRequest::Stdin` writes one line to the child's piped stdin; `Http` performs the
+    /// request), waits the plan's deadline, then takes the whole job/process group down, confirms
+    /// the job is empty, and only then releases the port and lets the model's locks go. A deliberate
+    /// stop never triggers a crash restart. Stopping a stopped instance is a no-op outcome.
+    pub async fn stop(&self, engine: &dyn Engine, spec: &ContractLaunchSpec) -> RunnerOutcome {
+        let _op = self.op.lock().await;
+        let view = self.view();
+        if view.state == RunnerState::Stopped && view.pid.is_none() && !view.cleanup_stuck {
+            return RunnerOutcome {
+                alias: self.alias.clone(),
+                published: false,
+                port: None,
+                pid: None,
+                run_dir: view.run_dir,
+                error: None,
+            };
+        }
+        // Mark the stopping state before the graceful request goes out, so the exit watcher's
+        // crash recording (which checks this state) cannot mistake a requested stop for a crash.
+        // The watcher's stop fact is sent at the same moment — before the request — because the
+        // watcher kills the child as soon as it changes; the graceful request is then performed
+        // against a child that is already being asked to stop, and `wait_tree_down` below waits
+        // out the plan's deadline for the tree to empty on its own before the kill.
+        let stop_tx_now = {
+            let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if s.state == RunnerState::Running || s.state == RunnerState::Starting {
+                s.state = RunnerState::Stopping;
+                s.published = false;
+            }
+            s.stop_tx.clone()
+        };
+        let _ = stop_tx_now.map(|tx| tx.send(true));
+        // 1) The graceful half, when the engine asks for one, and the log says which path was used.
+        let mut graceful_used: Option<String> = None;
+        if let Some(plan) = engine.stop(spec) {
+            let ran = self
+                .perform_stop_plan(&plan.request, spec.endpoint.port)
+                .await;
+            graceful_used = Some(match ran {
+                StopPath::Stdin => "stdin line".to_string(),
+                StopPath::Http => stop_plan_label(&plan.request),
+                StopPath::Failed(why) => {
+                    format!("graceful request failed ({why}); killed the tree")
+                }
+            });
+            if let Some(run_dir) = view.run_dir.as_deref() {
+                let _ = std::fs::write(
+                    run_dir.join("stop.txt"),
+                    format!(
+                        "stop path: {}\ndeadline: {}s\n",
+                        graceful_used.as_deref().unwrap_or_default(),
+                        plan.deadline.as_secs()
+                    ),
+                );
+            }
+            // Wait the graceful deadline for the tree to exit on its own (the watcher records the
+            // exit without a crash, because a stop was asked for).
+            if !self.wait_tree_down(plan.deadline).await {
+                // 2) Deadline passed: take the whole job/process group down.
+                self.kill_tree();
+            }
+        } else {
+            self.kill_tree();
+        }
+        // 3) Confirm the job is empty; only then release the port.
+        let confirmed = self.wait_tree_down(STOP_CONFIRM_MARGIN).await;
+        let view2 = self.view();
+        if confirmed {
+            if let Some(run_dir) = view2.run_dir.as_deref() {
+                let note = format!(
+                    "stop: {} — job empty, port {} released, model locks released\n",
+                    graceful_used
+                        .as_deref()
+                        .unwrap_or("kill (no graceful plan)"),
+                    view2
+                        .port
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "none".into())
+                );
+                let _ = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(run_dir.join("stderr.log"))
+                    .map(|mut f| {
+                        use std::io::Write as _;
+                        let _ = f.write_all(note.as_bytes());
+                    });
+            }
+            self.emit(RunnerEvent::Stopped { view: self.view() });
+            RunnerOutcome {
+                alias: self.alias.clone(),
+                published: false,
+                port: None,
+                pid: None,
+                run_dir: view2.run_dir,
+                error: None,
+            }
+        } else {
+            let active = view2.cleanup_active;
+            self.failed_outcome(RunnerFailure::CleanupStuck {
+                detail: format!(
+                    "instance {:?} was asked to stop but {} of its processes are still running; Plinth keeps the model's files locked until they exit and keeps trying in the background. Nothing of this instance was released early.",
+                    self.alias,
+                    active.map_or("some".to_string(), |n| n.to_string())
+                ),
+                active,
+            })
+        }
+    }
+
+    /// Performs one graceful stop request: one stdin line to the piped child stdin, or the HTTP
+    /// request on the instance's own port. The contract returns the plan; the runner performs it.
+    async fn perform_stop_plan(&self, request: &StopRequest, port: u16) -> StopPath {
+        match request {
+            StopRequest::Stdin { line } => {
+                let mut stdin = {
+                    let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    s.stdin.take()
+                };
+                match stdin.as_mut() {
+                    Some(stdin) => {
+                        use tokio::io::AsyncWriteExt as _;
+                        let mut line = line.clone();
+                        if !line.ends_with('\n') {
+                            line.push('\n');
+                        }
+                        match stdin.write_all(line.as_bytes()).await {
+                            Ok(()) => StopPath::Stdin,
+                            Err(e) => {
+                                StopPath::Failed(format!("writing the stop line to stdin: {e}"))
+                            }
+                        }
+                    }
+                    None => StopPath::Failed("the child's stdin pipe is already closed".into()),
+                }
+            }
+            StopRequest::Http { method, path, body } => {
+                let url = format!("http://127.0.0.1:{port}{path}");
+                let parsed_method =
+                    reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST);
+                let mut rb = self.http.request(parsed_method.clone(), &url);
+                if let Some(body) = body {
+                    rb = rb.body(body.clone());
+                }
+                match rb.send().await {
+                    Ok(_) => StopPath::Http,
+                    Err(e) => StopPath::Failed(format!("{parsed_method} {url}: {e}")),
+                }
+            }
+        }
+    }
+
+    /// Asks the exit watcher to take the whole tree down (job terminate / group kill). The watcher
+    /// owns the child and the job; the kill is confirmed by `wait_tree_down`, never assumed.
+    fn kill_tree(&self) {
+        let (stop_tx, job) = {
+            let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            (s.stop_tx.clone(), s.job.clone())
+        };
+        if let Some(tx) = stop_tx {
+            let _ = tx.send(true);
+        }
+        if let Some(job) = job {
+            if let Err(e) = job.terminate() {
+                eprintln!(
+                    "plinth: instance {alias:?} job could not be terminated: {e}",
+                    alias = self.alias
+                );
+            }
+        }
+    }
+
+    /// Waits at most `within` for the current launch's cleanup to confirm the tree is empty.
+    async fn wait_tree_down(&self, within: Duration) -> bool {
+        let rx = {
+            let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            s.cleanup_rx.clone()
+        };
+        let Some(mut rx) = rx else {
+            return self.view().pid.is_none() && !self.view().cleanup_stuck;
+        };
+        await_cleanup(&mut rx, within).await
+    }
+
+    /// The `failed`-cleanup refusal for a new start, if the previous launch has not finished
+    /// cleaning up. Per instance: another runner is never consulted.
+    async fn stuck_refusal(&self) -> Option<RunnerFailure> {
+        let (stuck, active, confirmed) = {
+            let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let confirmed = s
+                .cleanup_rx
+                .as_ref()
+                .is_some_and(|rx| *rx.borrow() == CleanupPhase::Done);
+            (s.cleanup_stuck, s.cleanup_active, confirmed)
+        };
+        if stuck && !confirmed {
+            return Some(RunnerFailure::CleanupStuck {
+                detail: format!(
+                    "instance {:?} stopped but {} of its processes are still being cleaned up; the model's files stay locked until they exit. Nothing was started on this instance; other instances are not affected.",
+                    self.alias,
+                    active.map_or("some".to_string(), |n| n.to_string())
+                ),
+                active,
+            });
+        }
+        None
+    }
+
+    fn reset_streak_if_aged(&self, reset_after: Duration) {
+        let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if s.restart_attempts > 0 {
+            if let Some(since) = s.running_since {
+                if since.elapsed() >= reset_after {
+                    s.restart_attempts = 0;
+                }
+            }
+        }
+    }
+
+    fn failed_outcome(&self, failure: RunnerFailure) -> RunnerOutcome {
+        let v = self.view();
+        RunnerOutcome {
+            alias: self.alias.clone(),
+            published: false,
+            port: None,
+            pid: v.pid,
+            run_dir: v.run_dir,
+            error: Some(failure),
+        }
+    }
+
+    /// Spawns one launch: writes the spec's files into a fresh run folder, starts the canonical
+    /// program in this launch's own job/process group with stdin piped and stdout/stderr to the
+    /// per-instance logs, and hands child+job+locks to the exit watcher before returning (so a
+    /// dropped start future is stopped by the watcher, never orphaned).
+    async fn spawn(
+        &self,
+        spec: &ContractLaunchSpec,
+        reservation: &Reservation,
+        req: &mut LaunchRequest<'_>,
+    ) -> std::result::Result<Spawned, RunnerFailure> {
+        let run_dir = self
+            .library
+            .new_run_dir_named(&req.engine_label, Some(&self.alias))
+            .map_err(|e| RunnerFailure::Failed {
+                detail: format!(
+                    "cannot create the run folder for instance {:?}: {e}",
+                    self.alias
+                ),
+            })?;
+        // `{run_dir}` in args/env/cwd/files, resolved against this run folder.
+        let resolved = resolve_spec(spec, &run_dir);
+        write_spec_files(&run_dir, &resolved).map_err(|failure| failure)?;
+        self.write_launch_record(&run_dir, &resolved, reservation.port());
+        let stdout = std::fs::File::create(run_dir.join("stdout.log")).map_err(|e| {
+            RunnerFailure::Failed {
+                detail: format!(
+                    "cannot create {}: {e}",
+                    run_dir.join("stdout.log").display()
+                ),
+            }
+        })?;
+        let stderr = std::fs::File::create(run_dir.join("stderr.log")).map_err(|e| {
+            RunnerFailure::Failed {
+                detail: format!(
+                    "cannot create {}: {e}",
+                    run_dir.join("stderr.log").display()
+                ),
+            }
+        })?;
+        let job = JobObject::new().map_err(|e| RunnerFailure::Failed {
+            detail: format!(
+                "cannot create the job object for instance {:?}: {e}",
+                self.alias
+            ),
+        })?;
+        let mut cmd = Command::new(&resolved.executable);
+        plinth_runtime::dialogs::no_system_error_dialogs();
+        cmd.args(&resolved.args)
+            .envs(&resolved.env)
+            .current_dir(&resolved.cwd)
+            // stdin stays an open pipe for the whole launch: a `StopRequest::Stdin` plan writes
+            // one line to it (section 9 of the contract). It is never `Stdio::null()`.
+            .stdin(std::process::Stdio::piped())
+            .stdout(stdout)
+            .stderr(stderr)
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW | CREATE_SUSPENDED: created suspended, put into the job by the
+            // watcher, then resumed — nothing it starts can escape the job (section 2.6).
+            cmd.creation_flags(0x0800_0000 | 0x0000_0004);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return Err(
+                    crate::error::Error::start_spawn(&resolved.executable, &run_dir, e)
+                        .into_runner_failure(&run_dir),
+                );
+            }
+        };
+        let stdin = child.stdin.take();
+        let pid = child.id();
+        let started_at = utc_iso(SystemTime::now());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (cleanup_tx, cleanup_rx) = watch::channel(CleanupPhase::Running);
+        let (assign_tx, assign_rx) = oneshot::channel::<std::io::Result<()>>();
+        let generation = {
+            let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            s.generation += 1;
+            s.generation
+        };
+        let job = Arc::new(job);
+        // Record this launch before the watcher runs: the view names its port, pid, job and locks
+        // from the spawn on, and a dropped start future leaves the watcher to stop it.
+        {
+            let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            s.state = RunnerState::Starting;
+            s.reservation = Some(reservation.clone());
+            s.port = Some(reservation.port());
+            s.engine_alias = Some(spec.endpoint.alias.clone());
+            s.pid = pid;
+            s.run_dir = Some(run_dir.clone());
+            s.started_at = Some(started_at.clone());
+            s.running_since = None;
+            s.published = false;
+            s.cleanup_stuck = false;
+            s.cleanup_active = None;
+            s.job = Some(job.clone());
+            s.stop_tx = Some(stop_tx.clone());
+            s.cleanup_rx = Some(cleanup_rx.clone());
+            s.stdin = stdin;
+            s.generation = generation;
+            s.restart_policy = Some(req.restart.clone());
+        }
+        let watcher = WatcherArgs {
+            runner: self.clone_handle(),
+            generation,
+            child,
+            job: job.clone(),
+            stop_rx,
+            locks: req.take_locks(),
+            cleanup_tx,
+            assign_tx: Some(assign_tx),
+            spec: resolved.clone(),
+            restart: req.restart.clone(),
+            reset_after: req.reset_after.unwrap_or(RESET_AFTER_DEFAULT),
+        };
+        let handle = tokio::spawn(run_watcher(watcher));
+        self.store_watcher(generation, handle);
+        // The job assignment (suspended child into the job, then resume) happens in the watcher,
+        // which owns the child: it says whether the engine really started.
+        match assign_rx.await {
+            Ok(Ok(())) => Ok(Spawned {
+                port: reservation.port(),
+                reservation: reservation.clone(),
+                pid,
+                run_dir,
+                started_at,
+                generation,
+                cleanup_rx,
+                stop_tx,
+            }),
+            Ok(Err(e)) => Err(RunnerFailure::Failed {
+                detail: format!(
+                    "instance {:?} could not be put into its job/process group before it ran: {e}; it was killed and reaped by its watcher",
+                    self.alias
+                ),
+            }),
+            Err(_) => Err(RunnerFailure::Failed {
+                detail: format!(
+                    "instance {:?} watcher stopped before the process could be put into its job",
+                    self.alias
+                ),
+            }),
+        }
+    }
+
+    fn write_launch_record(&self, run_dir: &Path, spec: &ContractLaunchSpec, port: u16) {
+        let record = serde_json::json!({
+            "alias": self.alias,
+            "engine": spec.engine_id.as_str(),
+            "port": port,
+            "health_path": spec.endpoint.health_path,
+            "engine_alias": spec.endpoint.alias,
+            "started_at": utc_iso(SystemTime::now()),
+        });
+        if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
+            let _ = std::fs::write(run_dir.join("launch.json"), bytes);
+        }
+        let _ = std::fs::write(run_dir.join("launch.bat"), to_bat(spec));
+    }
+
+    /// The publish gate's three steps, in order. On success the runner is `Running` and published;
+    /// on any failure the caller tears the tree down and releases the port. The engine's own words
+    /// travel in every failure.
+    async fn publish_gate(
+        &self,
+        engine: &dyn Engine,
+        spec: &ContractLaunchSpec,
+        spawned: &Spawned,
+        ready_timeout: Option<Duration>,
+    ) -> GateOutcome {
+        let poll = *self.poll_interval.lock().unwrap_or_else(|p| p.into_inner());
+        let mut deadline: Option<Instant> = None;
+        let health_path = spec.endpoint.health_path.clone();
+        loop {
+            // A crash recorded a moment earlier is never overwritten by a late answer.
+            {
+                let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if s.state == RunnerState::Failed || s.cleanup_stuck {
+                    let detail = s
+                        .last_exit_line
+                        .clone()
+                        .unwrap_or_else(|| log_tail(spawned.run_dir.as_path(), 40));
+                    let code = s.last_exit_code;
+                    return GateOutcome::Failed(RunnerFailure::EngineFailed {
+                        detail,
+                        exit_code: code,
+                    });
+                }
+                if s.state == RunnerState::Stopping {
+                    return GateOutcome::Failed(RunnerFailure::Refused {
+                        detail: format!(
+                            "instance {:?} was stopped while starting; nothing was published",
+                            self.alias
+                        ),
+                    });
+                }
+            }
+            if let Some(pid) = spawned.pid {
+                if !process_alive(pid) {
+                    // Give the watcher one poll to record the crash (it owns the log tail).
+                    tokio::time::sleep(poll).await;
+                    let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    let detail = s
+                        .last_exit_line
+                        .clone()
+                        .unwrap_or_else(|| log_tail(spawned.run_dir.as_path(), 40));
+                    return GateOutcome::Failed(RunnerFailure::EngineFailed {
+                        detail,
+                        exit_code: s.last_exit_code,
+                    });
+                }
+            }
+            let health: Health = engine.health(spec).await;
+            if deadline.is_none() {
+                let timeout = ready_timeout
+                    .or_else(|| *self.ready_timeout.lock().unwrap_or_else(|p| p.into_inner()))
+                    .unwrap_or(health.ready_timeout);
+                deadline = Some(Instant::now() + timeout);
+            }
+            match health.state.clone() {
+                Readiness::Ready => {
+                    // Step 2: port ownership, proven against this launch's claimed pids.
+                    let claimed = self.claimed_pids();
+                    let proof_port = spawned.port;
+                    let ownership = tokio::task::spawn_blocking(move || {
+                        prove_port_ownership(proof_port, &claimed)
+                    })
+                    .await
+                    .unwrap_or_else(|_| PortOwnership::Unproven {
+                        reason: "the ownership proof task did not finish".into(),
+                    });
+                    if !ownership.is_owned() {
+                        return GateOutcome::Unowned(RunnerFailure::PortUnowned {
+                            port: spawned.port,
+                            owner_pid: ownership.owner_pid(),
+                            detail: ownership.describe(spawned.port, &self.claimed_pids()),
+                        });
+                    }
+                    // Step 3: the warm-up the contract asks for, sent by the runner itself. A
+                    // refusal is never re-read as a pass: the engine's text is kept verbatim.
+                    if let Some(warmup) = &health.warmup {
+                        if let Err(failure) = self
+                            .perform_warmup(spec, warmup.path.as_str(), warmup.max_tokens)
+                            .await
+                        {
+                            return GateOutcome::Failed(failure);
+                        }
+                    }
+                    // Still alive? A crash in the last moment wins over publishing.
+                    if let Some(pid) = spawned.pid {
+                        if !process_alive(pid)
+                            || self.inner.lock().unwrap_or_else(|p| p.into_inner()).state
+                                == RunnerState::Failed
+                        {
+                            let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                            let detail = s
+                                .last_exit_line
+                                .clone()
+                                .unwrap_or_else(|| log_tail(spawned.run_dir.as_path(), 40));
+                            return GateOutcome::Failed(RunnerFailure::EngineFailed {
+                                detail,
+                                exit_code: s.last_exit_code,
+                            });
+                        }
+                    }
+                    {
+                        let mut s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        if s.generation == spawned.generation && s.state == RunnerState::Starting {
+                            s.state = RunnerState::Running;
+                            s.published = true;
+                            s.running_since = Some(Instant::now());
+                            s.cleanup_stuck = false;
+                            s.cleanup_active = None;
+                            s.last_exit_line = None;
+                            s.last_exit_code = None;
+                        } else {
+                            return GateOutcome::Failed(RunnerFailure::Refused {
+                                detail: format!(
+                                    "instance {:?} changed state while its publish gate was running; nothing was published",
+                                    self.alias
+                                ),
+                            });
+                        }
+                    }
+                    self.log_note(
+                        spawned.run_dir.as_path(),
+                        &format!(
+                            "published: health {} answered, port {} ownership proven, warmup {} — instance {:?} is running\n",
+                            health_path,
+                            spawned.port,
+                            if health.warmup.is_some() { "passed" } else { "not declared" },
+                            self.alias
+                        ),
+                    );
+                    return GateOutcome::Published;
+                }
+                Readiness::Loading => {}
+                Readiness::Refused(err) => {
+                    let detail = if err.message.trim().is_empty() {
+                        log_tail(spawned.run_dir.as_path(), 40)
+                    } else {
+                        err.message.clone()
+                    };
+                    self.log_note(
+                        spawned.run_dir.as_path(),
+                        &format!("health refused: {detail}\n"),
+                    );
+                    return GateOutcome::Failed(RunnerFailure::EngineFailed {
+                        detail,
+                        exit_code: err.exit_code,
+                    });
+                }
+            }
+            if Instant::now() >= deadline.expect("set on the first probe") {
+                let tail = log_tail(spawned.run_dir.as_path(), 40);
+                return GateOutcome::Failed(RunnerFailure::NotReady {
+                    detail: format!(
+                        "the engine did not become ready within {} seconds; its last log lines:\n{tail}",
+                        deadline
+                            .expect("set")
+                            .duration_since(Instant::now())
+                            .as_secs()
+                            .max(1)
+                    ),
+                });
+            }
+            tokio::time::sleep(poll).await;
+        }
+    }
+
+    /// Sends the declared warm-up request (the runner's step, after the ownership proof and before
+    /// publishing). A non-2xx answer is the engine's refusal, kept verbatim: the JSON error message
+    /// when the engine sends one (the fake helper's shape), else the body, else the status.
+    async fn perform_warmup(
+        &self,
+        spec: &ContractLaunchSpec,
+        path: &str,
+        max_tokens: u32,
+    ) -> std::result::Result<(), RunnerFailure> {
+        let model = spec.endpoint.alias.clone();
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": max_tokens,
+            "stream": false,
+        })
+        .to_string();
+        let url = format!("http://127.0.0.1:{}{path}", spec.endpoint.port);
+        let resp = self
+            .http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().is_success() => Ok(()),
+            Ok(r) => {
+                let status = r.status();
+                let text = r.text().await.unwrap_or_default();
+                let detail = warmup_refusal_text(status.as_u16(), &text);
+                Err(RunnerFailure::WarmupRefused { detail })
+            }
+            Err(e) => Err(RunnerFailure::WarmupRefused {
+                detail: format!("the warm-up request to {url} could not be delivered: {e}"),
+            }),
+        }
+    }
+
+    /// Appends one runner note to this instance's own log (stderr.log tail, where the engine's
+    /// words are). Best effort: a note never fails a start.
+    fn log_note(&self, run_dir: &Path, note: &str) {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(run_dir.join("stderr.log"))
+        {
+            let _ = f.write_all(note.as_bytes());
+        }
+    }
+
+    /// A handle the watcher task keeps: the watcher outlives any one start/stop call and must be
+    /// able to record facts on the runner without a second strong owner cycle. The runner is held
+    /// by the caller (the registry) for the host's lifetime; the watcher holds an `Arc` to the same
+    /// value through this clone of the shared state, not through `self`.
+    fn clone_handle(&self) -> RunnerHandle {
+        let inner = self.inner.clone();
+        RunnerHandle {
+            inner: self.inner.clone(),
+            alias: self.alias.clone(),
+            library: self.library.clone(),
+            ports: self.ports.clone(),
+            events: self.events.clone(),
+            run_dir_of: Arc::new(move |generation| {
+                let s = inner.lock().unwrap_or_else(|p| p.into_inner());
+                if s.generation == generation {
+                    s.run_dir.clone()
+                } else {
+                    None
+                }
+            }),
+        }
+    }
+
+    fn store_watcher(&self, _generation: u64, _handle: JoinHandle<()>) {
+        // The watcher task is detached on purpose (the supervisor does the same): `cleanup_rx`
+        // is the confirmation every caller observes, and the task owns the child/job/locks from
+        // the spawn on, so nothing needs to join it. Dropping the handle detaches it.
+    }
+}
+
+/// How long a crashed launch's restart counter is kept (section 2.4's `reset_after_secs` default).
+/// The instance file (schema 1) has no field for it yet; the runner's request option owns it.
+pub const RESET_AFTER_DEFAULT: Duration = Duration::from_secs(300);
+
+/// The shared state the exit watcher records into — the same `inner` the runner's methods read,
+/// without a back-reference to the runner (so the watcher cannot keep a dropped runner alive, and
+/// a runner dropped by its owner still lets the watcher finish its teardown).
+pub struct RunnerHandle {
+    inner: Arc<StdMutex<Shared>>,
+    alias: String,
+    library: Library,
+    ports: Arc<PortRegistry>,
+    events: broadcast::Sender<RunnerEvent>,
+    run_dir_of: Arc<dyn Fn(u64) -> Option<PathBuf> + Send + Sync>,
+}
+
+impl RunnerHandle {
+    /// Relaunches the *same* resolved launch after a crash: a fresh run folder, a fresh port
+    /// reservation, a fresh job/process group and a fresh stdin pipe — with the identical command
+    /// line apart from the port argument the runner allocated (the one thing a relaunch may
+    /// change, because a port belongs to one launch). No parameter is changed and no
+    /// `retry_launch` is consulted: that is the crash policy's non-negotiable (section 2.4).
+    /// The new launch is handed to a fresh watcher, which records `Starting`; the publish gate
+    /// for the relaunched engine runs when its owner next observes it through `view()`/`start`
+    /// (the restart proves the tree, the policy and the same-launch rule; re-publishing a route
+    /// is the gateway slice's step).
+    async fn relaunch_same(handle: RunnerHandle, spec: ContractLaunchSpec) -> Result<(), String> {
+        // Only the port reservation is awaited here; everything after it is the synchronous
+        // `relaunch_spawn`, so no builder value is captured by this future across the await.
+        let reservation = handle
+            .ports
+            .acquire(&handle.alias)
+            .await
+            .map_err(|e| format!("no port could be reserved for the restart: {e}"))?;
+        handle.relaunch_spawn(&spec, &reservation)
+    }
+
+    /// The restart policy the current launch was started with, kept on the runner so a crash
+    /// relaunch inherits exactly the same policy (the watcher of a relaunched engine must apply
+    /// the same cap and backoff, not the defaults).
+    fn restart_policy_snapshot(&self) -> crate::instances::RestartPolicy {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .restart_policy
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// The synchronous half of a relaunch: fresh run folder, fresh job, fresh stdin pipe, with the
+    /// identical command line apart from the port this launch reserved.
+    fn relaunch_spawn(
+        &self,
+        spec: &ContractLaunchSpec,
+        reservation: &Reservation,
+    ) -> Result<(), String> {
+        let alias = self.alias.clone();
+        let library = self.library.clone();
+        let next_handle = self.clone_parts();
+        let run_dir = library
+            .new_run_dir_named(spec.engine_id.as_str(), Some(&alias))
+            .map_err(|e| format!("cannot create the restart run folder: {e}"))?;
+        let with_port = with_port(&spec, reservation.port());
+        let resolved = resolve_spec(&with_port, &run_dir);
+        write_spec_files(&run_dir, &resolved).map_err(|f| f.detail().to_string())?;
+        let stdout = std::fs::File::create(run_dir.join("stdout.log")).map_err(|e| {
+            format!(
+                "cannot create {}: {e}",
+                run_dir.join("stdout.log").display()
+            )
+        })?;
+        let stderr = std::fs::File::create(run_dir.join("stderr.log")).map_err(|e| {
+            format!(
+                "cannot create {}: {e}",
+                run_dir.join("stderr.log").display()
+            )
+        })?;
+        let job = JobObject::new()
+            .map_err(|e| format!("cannot create the job object for the restart: {e}"))?;
+        // Built in its own synchronous scope: a `Command` must never live across an await in the
+        // relaunch future (on Windows the command builder is not `Send`).
+        let mut child = {
+            let mut cmd = Command::new(&resolved.executable);
+            cmd.args(&resolved.args)
+                .envs(&resolved.env)
+                .current_dir(&resolved.cwd)
+                .stdin(std::process::Stdio::piped())
+                .stdout(stdout)
+                .stderr(stderr)
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000 | 0x0000_0004);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            cmd.spawn()
+        }
+        .map_err(|e| format!("could not start {}: {e}", resolved.executable.display()))?;
+        let stdin = child.stdin.take();
+        let pid = child.id();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (cleanup_tx, cleanup_rx) = watch::channel(CleanupPhase::Running);
+        let (assign_tx, _assign_rx) = oneshot::channel::<std::io::Result<()>>();
+        // The crashed watcher's locks drop when it returns, after this spawn, so there is no
+        // window where a maintenance job can take a file the relaunched engine reads. (The spec
+        // carries the model path only inside its argv, which a generic relaunch cannot safely
+        // re-derive; the caller's next explicit start takes its own locks again.)
+        let locks = Vec::<FileLock>::new();
+        let generation = {
+            let mut s = next_handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+            s.generation += 1;
+            s.generation
+        };
+        let job = Arc::new(job);
+        // The crashed launch's reservation is done with: its port belongs to a dead launch, and
+        // the new launch holds its own (just reserved). Release the old one here, by id, so the
+        // registry never leaks a superseded launch's candidate — the old watcher cannot release
+        // it (its generation no longer matches the shared state, by design).
+        let superseded = next_handle
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reservation
+            .take();
+        if let Some(old) = superseded {
+            self.ports.release(&old);
+        }
+        {
+            let mut s = next_handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+            s.state = RunnerState::Starting;
+            s.reservation = Some(reservation.clone());
+            s.port = Some(reservation.port());
+            s.pid = pid;
+            s.run_dir = Some(run_dir.clone());
+            s.started_at = Some(utc_iso(SystemTime::now()));
+            s.running_since = None;
+            s.published = false;
+            s.cleanup_stuck = false;
+            s.cleanup_active = None;
+            s.job = Some(job.clone());
+            s.stop_tx = Some(stop_tx.clone());
+            s.cleanup_rx = Some(cleanup_rx.clone());
+            s.stdin = stdin;
+            s.generation = generation;
+        }
+        let args = WatcherArgs {
+            runner: next_handle,
+            generation,
+            child,
+            job,
+            stop_rx,
+            locks,
+            cleanup_tx,
+            assign_tx: Some(assign_tx),
+            spec: resolved,
+            restart: self.restart_policy_snapshot(),
+            reset_after: RESET_AFTER_DEFAULT,
+        };
+        tokio::spawn(run_watcher(args));
+        Ok(())
+    }
+}
+
+fn claims_of(s: &Shared) -> Vec<u32> {
+    let mut claimed: Vec<u32> = Vec::new();
+    if let Some(pid) = s.pid {
+        claimed.push(pid);
+    }
+    if let Some(job) = &s.job {
+        for pid in job.pids() {
+            if !claimed.contains(&pid) {
+                claimed.push(pid);
+            }
+        }
+        if let Some(leader) = job.leader_pid() {
+            if !claimed.contains(&leader) {
+                claimed.push(leader);
+            }
+        }
+    }
+    claimed
+}
+
+/// Sends the job-assignment verdict once, taking the sender out of its `Option` slot (the watcher
+/// args struct itself is borrowed again by the teardown paths below, so the sender cannot move
+/// out of it directly).
+fn replace_assign(
+    slot: &mut Option<oneshot::Sender<std::io::Result<()>>>,
+    verdict: std::io::Result<()>,
+) {
+    if let Some(tx) = slot.take() {
+        let _ = tx.send(verdict);
+    }
+}
+
+/// The relaunch spec on its new reserved port: the endpoint and any `--port <n>` style argument
+/// the first launch carried are retargeted, everything else is byte-identical (that is what "the
+/// same launch" means — no parameter change). The scan replaces the exact old port token wherever
+/// it stands as its own argv element.
+fn with_port(spec: &ContractLaunchSpec, new_port: u16) -> ContractLaunchSpec {
+    let old = spec.endpoint.port.to_string();
+    let new = new_port.to_string();
+    let args = spec
+        .args
+        .iter()
+        .map(|a| if *a == old { new.clone() } else { a.clone() })
+        .collect();
+    let mut out = spec.clone();
+    out.args = args;
+    out.endpoint.port = new_port;
+    out
+}
+
+/// The gate's three outcomes.
+enum GateOutcome {
+    Published,
+    /// Ownership could not be proven: retry the allocation once, then fail unpublished.
+    Unowned(RunnerFailure),
+    Failed(RunnerFailure),
+}
+
+/// Which path a graceful stop took, for the per-instance log.
+enum StopPath {
+    Stdin,
+    Http,
+    Failed(String),
+}
+
+fn stop_plan_label(request: &StopRequest) -> String {
+    match request {
+        StopRequest::Http { method, path, .. } => format!("{method} {path}"),
+        StopRequest::Stdin { line } => format!("stdin line {line:?}"),
+    }
+}
+
+/// `true` when `name` is one plain file name inside the run folder: no separator, no drive prefix,
+/// no `:` at all (a Windows alternate data stream such as `run.json:evil` or `x::$DATA`), not
+/// `.`/`..`, not empty. The same rule `LaunchSpec::validate` enforces, applied by the runner to
+/// every generated name it is handed — including names that never reach `validate` — so a colon
+/// anywhere in a generated name is refused with an actionable error on every platform.
+pub fn is_plain_generated_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains(':') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+/// The refusal sentence for a generated name that cannot be used (must-have 6): names the file,
+/// says why a colon is refused, and says what to do instead. Actionable, never a bare code.
+pub fn generated_name_refusal(name: &str, alias: &str) -> String {
+    if name.contains(':') {
+        format!(
+            "the generated file name {name:?} for instance {alias:?} contains ':'; on Windows a colon names a drive or an alternate data stream (for example `run.json:evil`), so Plinth refuses it instead of writing outside the run folder. Rename the file to a plain name without a colon and start again; nothing was started."
+        )
+    } else {
+        format!(
+            "the generated file name {name:?} for instance {alias:?} is not one plain file name inside the run folder (a separator, `..` or an empty name would leave it). Use a plain name such as `run.json` and start again; nothing was started."
+        )
+    }
+}
+
+/// Writes the spec's `files` into `run_dir` (contents already `{run_dir}`-resolved). Every name is
+/// checked with [`is_plain_generated_name`] first — including on the runner's own write path, so a
+/// colon can never reach the file system from here.
+fn write_spec_files(
+    run_dir: &Path,
+    spec: &ContractLaunchSpec,
+) -> std::result::Result<(), RunnerFailure> {
+    for f in &spec.files {
+        if !is_plain_generated_name(&f.name) {
+            return Err(RunnerFailure::BadFileName {
+                detail: generated_name_refusal(&f.name, &format!("run in {}", run_dir.display())),
+            });
+        }
+        std::fs::write(run_dir.join(&f.name), &f.contents).map_err(|e| RunnerFailure::Failed {
+            detail: format!(
+                "cannot write {} for the run folder: {e}",
+                run_dir.join(&f.name).display()
+            ),
+        })?;
+    }
+    Ok(())
+}
+
+/// `{run_dir}` replaced in args, env, cwd and file contents (`.json` contents get doubled
+/// backslashes, exactly as the supervisor's resolve does today).
+fn resolve_spec(spec: &ContractLaunchSpec, run_dir: &Path) -> ContractLaunchSpec {
+    let dir = run_dir.to_string_lossy().into_owned();
+    let sub = |s: &str| s.replace(RUN_DIR, &dir);
+    ContractLaunchSpec {
+        engine_id: spec.engine_id.clone(),
+        executable: PathBuf::from(sub(&spec.executable.to_string_lossy())),
+        args: spec.args.iter().map(|a| sub(a)).collect(),
+        env: spec.env.iter().map(|(k, v)| (k.clone(), sub(v))).collect(),
+        cwd: PathBuf::from(sub(&spec.cwd.to_string_lossy())),
+        endpoint: spec.endpoint.clone(),
+        files: spec
+            .files
+            .iter()
+            .map(|f| crate::types::SpecFile {
+                name: f.name.clone(),
+                contents: if f.name.ends_with(".json") {
+                    f.contents.replace(RUN_DIR, &dir.replace('\\', "\\\\"))
+                } else {
+                    f.contents.replace(RUN_DIR, &dir)
+                },
+            })
+            .collect(),
+    }
+}
+
+/// The `.bat` reproduction of a contract launch (the supervisor writes one per run today).
+fn to_bat(spec: &ContractLaunchSpec) -> String {
+    let mut out = String::from("@echo off\r\n");
+    out.push_str(&format!(
+        "rem Plinth launch: {} on port {}\r\n",
+        spec.engine_id, spec.endpoint.port
+    ));
+    out.push_str(&format!("cd /d {}\r\n", quote(&spec.cwd.to_string_lossy())));
+    for (k, v) in &spec.env {
+        out.push_str(&format!("set \"{k}={}\"\r\n", v.replace('%', "%%")));
+    }
+    out.push_str(&quote(&spec.executable.to_string_lossy()));
+    for a in &spec.args {
+        out.push(' ');
+        out.push_str(&quote(a));
+    }
+    out.push_str("\r\n");
+    out
+}
+
+fn quote(a: &str) -> String {
+    let plain = !a.is_empty()
+        && a.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:/\\=,+@".contains(c));
+    if plain {
+        return a.to_string();
+    }
+    format!("\"{}\"", a.replace('%', "%%").replace('"', "\\\""))
+}
+
+/// The engine's refusal text out of a warm-up body: the JSON `error.message` (the fake helper's
+/// shape) when present, else `error` as a string, else the body trimmed, else the status. The
+/// engine's words, unchanged apart from the extraction.
+fn warmup_refusal_text(status: u16, body: &str) -> String {
+    let text = body.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+        if let Some(m) = v
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+        {
+            if !m.trim().is_empty() {
+                return m.to_string();
+            }
+        }
+        if let Some(m) = v.get("error").and_then(|e| e.as_str()) {
+            if !m.trim().is_empty() {
+                return m.to_string();
+            }
+        }
+        if let Some(m) = v.get("message").and_then(|m| m.as_str()) {
+            if !m.trim().is_empty() {
+                return m.to_string();
+            }
+        }
+    }
+    // An empty JSON object carries no engine words either: keep the status-only sentence.
+    if text.is_empty() || text == "{}" {
+        format!("the engine refused its first request (HTTP {status})")
+    } else {
+        format!("the engine refused its first request (HTTP {status}): {text}")
+    }
+}
+
+/// Observes a cleanup phase until `Done`, at most `within`. A channel that closes without `Done`
+/// is not a confirmation.
+async fn await_cleanup(rx: &mut watch::Receiver<CleanupPhase>, within: Duration) -> bool {
+    let confirmed = async {
+        loop {
+            if *rx.borrow_and_update() == CleanupPhase::Done {
+                return true;
+            }
+            if rx.changed().await.is_err() {
+                return false;
+            }
+        }
+    };
+    tokio::time::timeout(within, confirmed)
+        .await
+        .unwrap_or(false)
+}
+
+impl From<crate::error::Error> for RunnerFailure {
+    fn from(e: crate::error::Error) -> Self {
+        RunnerFailure::Failed {
+            detail: e.to_string(),
+        }
+    }
+}
+
+trait IntoRunnerFailure {
+    fn into_runner_failure(self, run_dir: &Path) -> RunnerFailure;
+}
+
+impl IntoRunnerFailure for crate::error::Error {
+    fn into_runner_failure(self, _run_dir: &Path) -> RunnerFailure {
+        RunnerFailure::Failed {
+            detail: self.to_string(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// the exit watcher
+// ---------------------------------------------------------------------------------------------
+
+struct WatcherArgs {
+    runner: RunnerHandle,
+    generation: u64,
+    child: Child,
+    job: Arc<JobObject>,
+    stop_rx: watch::Receiver<bool>,
+    locks: Vec<FileLock>,
+    cleanup_tx: watch::Sender<CleanupPhase>,
+    assign_tx: Option<oneshot::Sender<std::io::Result<()>>>,
+    spec: ContractLaunchSpec,
+    restart: crate::instances::RestartPolicy,
+    #[allow(dead_code)]
+    reset_after: Duration,
+}
+
+/// Waits for the child to end, then for its whole job/group to empty, and records every fact on
+/// the runner's own shared state. It owns the child, the job and the model's locks from the spawn
+/// on, takes the whole tree down on a stop request or a crash, and lets the locks go only after
+/// the kernel accounts for no process at all. A job that cannot be emptied (or queried) is
+/// reported as `cleanup_stuck` and retried here, in this task, however long it takes; the model's
+/// locks stay held meanwhile.
+///
+/// A crash with `restart.mode = on_failure` relaunches the *same* spec (fresh run folder, fresh
+/// port reservation through the registry, fresh job) at most `max_attempts` times with backoff,
+/// and records the reason in the per-instance log. The relaunch goes through a small self-contained
+/// path here (the watcher owns everything a launch needs except the engine value, which is a trait
+/// object the caller lent for the first launch only) — see `relaunch_same`.
+async fn run_watcher(mut args: WatcherArgs) {
+    let handle = args.runner.clone_parts();
+    let alias = handle.alias.clone();
+    // The child was created suspended (Windows): put it into its job and resume it here, before
+    // its first instruction, so every helper it starts joins the job too. On Unix the group was
+    // set at spawn and only the leader registration remains.
+    #[cfg(windows)]
+    let started: std::io::Result<()> = {
+        match args.child.raw_handle() {
+            Some(h) => args
+                .job
+                .assign(h)
+                .and_then(|()| crate::job::resume_process(args.child.id().unwrap_or(0))),
+            None => Err(std::io::Error::other(
+                "the process handle was gone before it could be put into its job",
+            )),
+        }
+    };
+    #[cfg(not(windows))]
+    let started: std::io::Result<()> = (|| {
+        args.job.assign(std::ptr::null_mut())?;
+        if let Some(pid) = args.child.id() {
+            args.job.set_leader(pid);
+        }
+        Ok(())
+    })();
+    replace_assign(
+        &mut args.assign_tx,
+        match &started {
+            Ok(()) => Ok(()),
+            Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+        },
+    );
+    // The streak continues across relaunches: a relaunched engine's watcher resumes the count the
+    // crash that relaunched it recorded, so the cap bounds the whole failure streak, not each
+    // single launch (section 2.4: resets only after staying `running` for `reset_after`).
+    let mut restarts_used: u32 = handle
+        .inner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .restart_attempts;
+    let mut requested = false;
+    if let Err(e) = started {
+        requested = true;
+        eprintln!("plinth: instance {alias:?} could not be put into its job: {e}");
+        let _ = args.child.start_kill();
+        let _ = args.child.wait().await;
+    } else {
+        // Wait for the child, or for a stop request. A stop request mid-wait means the graceful
+        // half already ran (or the tree is being killed): kill the child here and let the job
+        // teardown below confirm the emptying.
+        let code = tokio::select! {
+            r = args.child.wait() => Some(r.ok().and_then(|s| s.code())),
+            _ = args.stop_rx.changed() => {
+                // A stop was asked for. Do not kill the child here: the graceful half (an HTTP
+                // request, or one stdin line) gets its deadline first, and the caller kills the
+                // tree when it passes (`kill_tree`). Record the fact and keep waiting for the
+                // child to exit — on its own, or by that kill.
+                requested = true;
+                match args.child.wait().await {
+                    Ok(status) => Some(status.code()),
+                    Err(_) => None,
+                }
+            }
+        };
+        if let (Some(code), false) = (code, requested) {
+            // A graceful stop in flight wins over the exit: the child may exit from the stop
+            // request a moment before the stop watch fires, and a deliberate stop is never a
+            // crash (and never a restart). Re-check the watcher's own stop fact now.
+            if *args.stop_rx.borrow() {
+                finalize(&handle, &mut args, true).await;
+                return;
+            }
+            // A crash (or an exit during start-up): record the engine's own words.
+            let run_dir = (handle.run_dir_of)(args.generation);
+            let tail = run_dir
+                .as_deref()
+                .map(|d| log_tail(d, 40))
+                .unwrap_or_default();
+            let line = crate::error::last_engine_error_line(&tail)
+                .unwrap_or_else(|| tail_lines_last(&tail));
+            record_crash(
+                &handle,
+                args.generation,
+                code,
+                line.clone(),
+                Some(tail.clone()),
+            );
+            handle_log(
+                &handle,
+                args.generation,
+                &format!(
+                    "crashed (exit code {}): {line}\n",
+                    code.map_or("unknown".into(), |c| c.to_string())
+                ),
+            );
+            // Restart policy: the same launch, backoff, capped — only on a crash, never on a stop.
+            if args.restart.mode == RestartMode::OnFailure {
+                restarts_used =
+                    restart_after_crash(&handle, &mut args, code, line, restarts_used).await;
+                let _ = restarts_used;
+                // The relaunch path owns its own watcher from here; this task is done.
+                return;
+            }
+        }
+    }
+    finalize(&handle, &mut args, requested).await;
+}
+
+/// After a crash with `on_failure`: waits for the crashed launch's tree to empty, then relaunches
+/// the *same* launch up to the cap with backoff, writing the reason into the per-instance log each
+/// time. The relaunch itself is the caller's `start` with the same request (the runner op lock is
+/// held by the watcher's owner path here through a fresh `start_same` call): this watcher only
+/// records the policy's facts and hands the relaunch to the runner's `relaunch` entry, which
+/// re-runs the whole spawn + publish gate on a fresh reserved port with the identical spec.
+async fn restart_after_crash(
+    handle: &RunnerHandle,
+    args: &mut WatcherArgs,
+    _code: Option<i32>,
+    line: String,
+    mut used: u32,
+) -> u32 {
+    // The crashed launch's tree must be empty before anything relaunches (the rule a start
+    // follows): terminate the job, then wait for the kernel's count to reach 0.
+    if let Err(e) = args.job.terminate() {
+        eprintln!(
+            "plinth: instance {:?} job could not be terminated: {e}",
+            handle.alias
+        );
+    }
+    let emptied = wait_job_empty(&args.job).await;
+    if std::env::var_os("PLINTH_RUNNER_DEBUG").is_some() {}
+    if !emptied {
+        let active = args.job.active_processes().ok();
+        mark_stuck(handle, args.generation, active);
+        handle_log(
+            handle,
+            args.generation,
+            &format!(
+                "restart deferred: {} process(es) of the crashed launch are still running; the same launch relaunches only once they are gone, and the model's locks stay held meanwhile
+",
+                active.map_or("some".to_string(), |n| n.to_string())
+            ),
+        );
+        finalize_crash(handle, args, true).await;
+        return used;
+    }
+    let max = args.restart.max_attempts;
+    while used < max {
+        let backoff = backoff_for(&args.restart, used);
+        used += 1;
+        handle_log(
+            handle,
+            args.generation,
+            &format!(
+                "restart attempt {used} of {max} after {backoff:?}: relaunching the same launch (no parameter change, no `retry_launch`); reason: {line}
+"
+            ),
+        );
+        if backoff.as_secs() > 0 || backoff.subsec_millis() > 0 {
+            tokio::time::sleep(backoff).await;
+        }
+        mark_restarting(handle, args.generation, used);
+        if std::env::var_os("PLINTH_RUNNER_DEBUG").is_some() {}
+        match RunnerHandle::relaunch_same(handle.clone_parts(), args.spec.clone()).await {
+            Ok(()) => return used,
+            Err(why) => {
+                handle_log(
+                    handle,
+                    args.generation,
+                    &format!(
+                        "restart attempt {used} could not start: {why}
+"
+                    ),
+                );
+                if used >= max {
+                    break;
+                }
+            }
+        }
+    }
+    if std::env::var_os("PLINTH_RUNNER_DEBUG").is_some() {}
+    // Giving up shows the engine's words, with the dedicated code at the API boundary.
+    record_exhausted(handle, args.generation, &line);
+    handle_log(
+        handle,
+        args.generation,
+        &format!(
+            "instance_restart_exhausted after {used} attempt(s): the engine's own last line was: {line}
+"
+        ),
+    );
+    if std::env::var_os("PLINTH_RUNNER_DEBUG").is_some() {}
+    finalize_crash(handle, args, true).await;
+    if std::env::var_os("PLINTH_RUNNER_DEBUG").is_some() {}
+    used
+}
+
+/// Backoff before attempt `attempt` (1-based usage count already incremented by the caller reads
+/// `backoff_secs[attempt-1]`, last value repeats; an empty list means no wait).
+fn backoff_for(policy: &crate::instances::RestartPolicy, used: u32) -> Duration {
+    if policy.backoff_secs.is_empty() || used == 0 {
+        return Duration::ZERO;
+    }
+    let idx = ((used - 1) as usize).min(policy.backoff_secs.len() - 1);
+    Duration::from_secs(policy.backoff_secs[idx])
+}
+
+/// Waits for a job's kernel count to reach 0 (bounded by the caller's patience: this loop is the
+/// watcher's own, and it keeps the model's locks however long it takes).
+async fn wait_job_empty(job: &JobObject) -> bool {
+    loop {
+        match job.active_processes() {
+            Ok(0) => return true,
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+}
+
+/// The tail of a watcher: take the rest of the tree down, wait for the job to empty (reporting
+/// `cleanup_stuck` meanwhile, never letting the locks go early), record the final state, release
+/// the port reservation, drop the locks, and confirm `CleanupPhase::Done`.
+async fn finalize(handle: &RunnerHandle, args: &mut WatcherArgs, requested: bool) {
+    finalize_inner(handle, args, requested, false).await
+}
+
+async fn finalize_crash(handle: &RunnerHandle, args: &mut WatcherArgs, crashed: bool) {
+    finalize_inner(handle, args, crashed, true).await
+}
+
+async fn finalize_inner(
+    handle: &RunnerHandle,
+    args: &mut WatcherArgs,
+    requested: bool,
+    crashed: bool,
+) {
+    if std::env::var_os("PLINTH_RUNNER_DEBUG").is_some() {}
+    if let Err(e) = args.job.terminate() {
+        eprintln!(
+            "plinth: instance {:?} job could not be terminated: {e}",
+            handle.alias
+        );
+    }
+    let started = Instant::now();
+    let mut stuck_since: Option<Instant> = None;
+    loop {
+        let active = args.job.active_processes();
+        if std::env::var_os("PLINTH_RUNNER_DEBUG").is_some() {}
+        if matches!(active, Ok(0)) {
+            break;
+        }
+        if stuck_since.is_none() && (active.is_err() || started.elapsed() >= CLEANUP_STUCK_AFTER) {
+            stuck_since = Some(Instant::now());
+        }
+        if stuck_since.is_some() {
+            if let Err(e) = args.job.terminate() {
+                eprintln!(
+                    "plinth: instance {:?} job could not be terminated again: {e}",
+                    handle.alias
+                );
+            }
+            mark_stuck(handle, args.generation, active.as_ref().ok().copied());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = stuck_since;
+    // Take this launch's reservation out before the state block below clears the fields: the
+    // release must name the reservation this launch held (id-checked in the registry).
+    let my_reservation = {
+        let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if s.generation == args.generation {
+            s.reservation.take()
+        } else {
+            None
+        }
+    };
+    // The tree is empty: record the final state for this generation only.
+    {
+        let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if s.generation == args.generation {
+            if crashed {
+                s.state = RunnerState::Failed;
+                s.published = false;
+                if s.last_exit_line.is_none() {
+                    s.last_exit_line = run_dir_tail_line(handle, args.generation);
+                }
+            } else if requested {
+                s.state = RunnerState::Stopped;
+                s.published = false;
+            }
+            s.cleanup_stuck = false;
+            s.cleanup_active = None;
+            s.port = None;
+            s.pid = None;
+            s.job = None;
+            s.stdin = None;
+            s.running_since = None;
+        }
+    }
+    if let Some(reservation) = my_reservation {
+        handle.ports.release(&reservation);
+    }
+    drop(std::mem::take(&mut args.locks));
+    let _ = args.cleanup_tx.send(CleanupPhase::Done);
+    let view = view_of(handle);
+    if crashed {
+        let _ = handle.events.send(RunnerEvent::Crashed { view });
+    } else if requested {
+        let _ = handle.events.send(RunnerEvent::Stopped { view });
+    }
+}
+
+/// How long the watcher waits for a job to empty before it reports `cleanup_stuck` (it keeps the
+/// locks and keeps retrying however long it takes; this only decides when the state says so — the
+/// supervisor's 15 s).
+const CLEANUP_STUCK_AFTER: Duration = Duration::from_secs(15);
+
+fn take_reservation(handle: &RunnerHandle, generation: u64) -> Option<Reservation> {
+    let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+    if s.generation == generation {
+        s.reservation.take()
+    } else {
+        None
+    }
+}
+
+fn view_of(handle: &RunnerHandle) -> InstanceView {
+    let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+    InstanceView {
+        alias: handle.alias.clone(),
+        state: s.state,
+        port: s.port,
+        engine_alias: s.engine_alias.clone(),
+        pid: s.pid,
+        pids: s.job.as_ref().map(|j| j.pids()).unwrap_or_default(),
+        run_dir: s.run_dir.clone(),
+        started_at: s.started_at.clone(),
+        restart_attempts: s.restart_attempts,
+        last_exit_line: s.last_exit_line.clone(),
+        last_exit_code: s.last_exit_code,
+        cleanup_stuck: s.cleanup_stuck,
+        cleanup_active: s.cleanup_active,
+        published: s.published,
+    }
+}
+
+fn record_crash(
+    handle: &RunnerHandle,
+    generation: u64,
+    code: Option<i32>,
+    line: String,
+    _tail: Option<String>,
+) {
+    let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+    if s.generation == generation {
+        s.state = RunnerState::Failed;
+        s.published = false;
+        s.last_exit_line = Some(line);
+        s.last_exit_code = code;
+    }
+}
+
+fn record_exhausted(handle: &RunnerHandle, generation: u64, line: &str) {
+    {
+        let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if s.generation == generation {
+            s.state = RunnerState::Failed;
+            s.published = false;
+            // The engine's own line, verbatim: the exhausted sentence is built at the API boundary
+            // from this line, never replacing it.
+            if s.last_exit_line.is_none() {
+                s.last_exit_line = Some(line.to_string());
+            }
+        }
+    }
+    // The lock is released before `view_of` re-locks it (a std mutex is not re-entrant).
+    let view = view_of(handle);
+    let _ = handle.events.send(RunnerEvent::Crashed { view });
+}
+
+fn mark_restarting(handle: &RunnerHandle, generation: u64, attempt: u32) {
+    {
+        let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if s.generation == generation {
+            s.restart_attempts = attempt;
+            s.state = RunnerState::Starting;
+        }
+    }
+    let _ = handle.events.send(RunnerEvent::Restarting {
+        view: view_of(handle),
+        attempt,
+    });
+}
+
+fn mark_stuck(handle: &RunnerHandle, generation: u64, active: Option<u32>) {
+    let mut announce = false;
+    {
+        let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if s.generation == generation && !s.cleanup_stuck {
+            s.cleanup_stuck = true;
+            s.cleanup_active = active;
+            announce = true;
+        } else if s.generation == generation {
+            s.cleanup_active = active;
+        }
+    }
+    if announce {
+        let _ = handle.events.send(RunnerEvent::CleanupStuck {
+            view: view_of(handle),
+        });
+    }
+}
+
+fn handle_log(handle: &RunnerHandle, generation: u64, note: &str) {
+    let run_dir = (handle.run_dir_of)(generation);
+    if let Some(dir) = run_dir {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("stderr.log"))
+        {
+            let _ = f.write_all(note.as_bytes());
+        }
+    }
+}
+
+fn run_dir_tail_line(handle: &RunnerHandle, generation: u64) -> Option<String> {
+    let dir = (handle.run_dir_of)(generation)?;
+    let tail = log_tail(&dir, 40);
+    crate::error::last_engine_error_line(&tail).or_else(|| tail_lines_last_opt(&tail))
+}
+
+fn tail_lines_last(tail: &str) -> String {
+    tail_lines_last_opt(tail).unwrap_or_default()
+}
+
+fn tail_lines_last_opt(tail: &str) -> Option<String> {
+    tail.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty() && !(l.trim().starts_with('[') && l.trim().ends_with(']')))
+        .map(|l| l.trim().to_string())
+}
+
+impl RunnerHandle {
+    fn clone_parts(&self) -> RunnerHandle {
+        RunnerHandle {
+            inner: self.inner.clone(),
+            alias: self.alias.clone(),
+            library: self.library.clone(),
+            ports: self.ports.clone(),
+            events: self.events.clone(),
+            run_dir_of: self.run_dir_of.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for RunnerFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.detail())
+    }
+}
+
+impl std::error::Error for RunnerFailure {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_names_with_a_colon_are_refused_with_an_actionable_sentence() {
+        for bad in ["run.json:evil", "x::$DATA", "C:evil", "a:b:c"] {
+            assert!(!is_plain_generated_name(bad), "{bad:?} was accepted");
+            let sentence = generated_name_refusal(bad, "coder");
+            assert!(sentence.contains(&format!("{bad:?}")), "{sentence}");
+            assert!(sentence.contains("alternate data stream"), "{sentence}");
+            assert!(sentence.contains("nothing was started"), "{sentence}");
+        }
+        for good in ["run.json", "launch.bat", "access.jsonl", "a-b_c.log"] {
+            assert!(is_plain_generated_name(good), "{good:?} was refused");
+        }
+    }
+
+    #[test]
+    fn a_colon_name_never_reaches_the_file_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = ContractLaunchSpec {
+            engine_id: crate::contract::EngineKey::new("fake").unwrap(),
+            executable: dir.path().join("engine"),
+            args: vec![],
+            env: Default::default(),
+            cwd: dir.path().to_path_buf(),
+            endpoint: crate::types::Endpoint {
+                port: 1,
+                health_path: "/health".into(),
+                alias: "m".into(),
+            },
+            files: vec![crate::types::SpecFile {
+                name: "run.json:evil".into(),
+                contents: "{}".into(),
+            }],
+        };
+        let err = write_spec_files(dir.path(), &spec).unwrap_err();
+        assert!(matches!(err, RunnerFailure::BadFileName { .. }));
+        assert!(!dir.path().join("run.json").exists());
+        assert!(!dir.path().join("run.json:evil").exists());
+    }
+
+    #[test]
+    fn the_warmup_refusal_keeps_the_engines_words() {
+        let body = r#"{"error":{"message":"the model needs 9 GiB and 7.6 GiB is reserved"}}"#;
+        let text = warmup_refusal_text(503, body);
+        assert_eq!(text, "the model needs 9 GiB and 7.6 GiB is reserved");
+        assert_eq!(
+            warmup_refusal_text(503, "{}"),
+            "the engine refused its first request (HTTP 503)"
+        );
+        assert!(warmup_refusal_text(500, "boom").contains("boom"));
+    }
+
+    #[test]
+    fn backoff_repeats_the_last_value() {
+        let policy = crate::instances::RestartPolicy {
+            mode: RestartMode::OnFailure,
+            max_attempts: 4,
+            backoff_secs: vec![5, 20],
+        };
+        assert_eq!(backoff_for(&policy, 1), Duration::from_secs(5));
+        assert_eq!(backoff_for(&policy, 2), Duration::from_secs(20));
+        assert_eq!(backoff_for(&policy, 3), Duration::from_secs(20));
+        assert_eq!(backoff_for(&policy, 4), Duration::from_secs(20));
+    }
+}

@@ -1043,6 +1043,8 @@
   "msg.instance_alias_conflict": "名字 {alias} 已被实例 {other} 使用，请换一个名字",
   "msg.instance_invalid": "这个实例定义不对：{detail}",
   "msg.instance_migration_skipped": "没有迁移任何内容：{detail}",
+  "msg.instance_port_unowned": "端口 {port} 上的监听套接字不是这个实例的（由进程 {pid} 持有），所以没有在它上面发布任何路由",
+  "msg.instance_restart_exhausted": "重启策略已放弃：{detail}",
   "msg.instance_unknown": "没有名为 {alias} 的实例",
   "msg.instance_unreadable": "这个实例文件用不了：{detail}",
   "msg.invalid_preset": "不认识这个预设：{detail}",
