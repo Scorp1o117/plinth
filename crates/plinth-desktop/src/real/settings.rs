@@ -88,6 +88,9 @@ pub async fn get(app: &Arc<App>) -> Value {
     out.insert("source_plan".into(), json!(s.source_plan().iter().map(|e| json!({ "kind": e.kind.as_str(), "endpoint": e.endpoint })).collect::<Vec<_>>()));
     out.insert("modelscope_token_set".into(), json!(s.modelscope_token.is_some()));
     out.insert("chat".into(), json!(s.chat));
+    // The unified API's own settings: reading them back is what keeps the "no thinking by default" switch checked after
+    // a save (issue #211). No secret lives here, so the whole object is safe to return.
+    out.insert("api".into(), json!(s.api));
     out.insert("downloads".into(), json!(s.downloads));
     out.insert("proxy".into(), json!(s.proxy.clone().unwrap_or_default()));
     out.insert("token_set".into(), json!(s.hf_token.is_some()));
@@ -339,5 +342,26 @@ mod tests {
         assert_eq!(ui["close_to_tray"], true);
         // and a settings file of the runtime crate (settings.json) ignores the key on its own: `Settings` has no such field
         // and serde's default is to ignore unknown keys, so an old file keeps loading. The desktop file is where it lived.
+    }
+
+    /// Issue #211: `set` stores `api` and answers with `get`, so `get` must return it. Without it the "no thinking by default"
+    /// checkbox re-rendered unchecked after every save even though settings.json held `true`.
+    #[tokio::test]
+    async fn saving_the_api_thinking_switch_returns_it_and_a_later_read_keeps_it() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        // Answer the library question from the setting, so `get` does not probe this machine's hardware.
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+
+        let saved = set(&app, json!({ "api": { "thinking_off_by_default": true } })).await.expect("the switch saves");
+        assert_eq!(saved["api"]["thinking_off_by_default"], true, "the save's own answer carries the switch: {saved}");
+
+        let read = get(&app).await;
+        assert_eq!(read["api"]["thinking_off_by_default"], true, "a following read carries it too: {read}");
+
+        // And the answer comes from what was written, not from a patched reply: the stored settings agree.
+        let stored = app.store.load().expect("the saved file loads");
+        assert!(stored.api.thinking_off_by_default);
     }
 }

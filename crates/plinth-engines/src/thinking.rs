@@ -18,7 +18,8 @@
 //! The most specific field wins, in that order: a client that spells out `chat_template_kwargs` is never second-guessed
 //! by a `reasoning_effort` next to it. Nothing in the request means the engine's own default stands, unless the person
 //! set the API default in Settings ("API requests: no thinking unless asked", off by default), which [`apply`]'s
-//! `default_off` carries.
+//! `default_off` carries for one request and which a start also carries into the engines that fix it at launch
+//! (issue #194, see below).
 //!
 //! # What each engine reads
 //!
@@ -27,8 +28,14 @@
 //!   template without such a switch ignores the key, so the field is harmless there. Plinth's own chat already relies on
 //!   this field (`crates/plinth-desktop/src/real/chat.rs`).
 //! * **The Strata family** (Strata, PolyStrata) and **Basalt**: these engines decide reasoning when they start, not per
-//!   request (the Strata control server reads `thinking` from its run config, which Plinth writes as `off`), so the
-//!   gateway writes nothing into their bodies and [`Applied::LaunchOnly`] says so.
+//!   request, so the gateway writes nothing into their bodies and [`Applied::LaunchOnly`] says so.
+//!
+//!   The level a start writes follows the same Settings switch (issue #194): while "API requests: no thinking unless asked" is
+//!   on, the Strata family's run config carries `reasoning_effort: "none"` (beside the plain `thinking: "off"` older controls
+//!   read) and Basalt's model entry carries `reasoning-effort: "none"`, so a client that names nothing gets no thinking even when
+//!   it reaches the engine without a gateway; with the switch off no key is written and the engine's own default stands. The run
+//!   config used to carry a hard-coded `"thinking": "off"` that no switch could change, dead on the PolyStrata control, which
+//!   reads only `reasoning_effort` ([`crate::control::run_config_json`]); Basalt's entry said nothing at all ([`crate::basalt`]).
 
 use serde_json::{Map, Value};
 
@@ -48,7 +55,9 @@ pub enum ThinkingAsk {
 pub enum ThinkingRoute {
     /// The server hands `chat_template_kwargs` to the model's own chat template (llama.cpp).
     ChatTemplate,
-    /// The engine's server has no per-request switch: the launch decides (the Strata family's run config, a Basalt pack).
+    /// The engine's server has no per-request switch Plinth writes to: the launch decides (the Strata family's run config, a
+    /// Basalt pack). The launch takes its level from the same Settings switch (issue #194), so a start made before the switch was
+    /// changed keeps the level it was started with.
     LaunchOnly,
 }
 
