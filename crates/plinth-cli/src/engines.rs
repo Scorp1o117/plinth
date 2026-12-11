@@ -1895,8 +1895,8 @@ async fn run_async(args: RunArgs, p: Prepared, security: gateway::SecurityConfig
     // `plinth stop` (POST /plinth/v1/shutdown, this PC only) ends this process like Ctrl+C does
     let shutdown = crate::instance::install_shutdown(&gw);
     let host = Arc::new(EngineHost::new(lib.clone(), gw));
-    // the management API (`/plinth/v1/...`) loads and switches llama.cpp models from the library
-    let _manager = plinth_engines::manage::HostManager::attach_llama_cpp(&host);
+    // the management API (`/plinth/v1/...`) loads and switches models of every engine from the library
+    let _manager = plinth_engines::manage::HostManager::attach_library(&host);
     let model_id = library_model_id(&lib, &args.gguf);
     if as_json {
         out::event(

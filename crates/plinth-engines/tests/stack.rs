@@ -1219,3 +1219,48 @@ async fn an_engine_that_exits_refusing_its_first_request_surfaces_its_own_error_
     assert!(h.running().is_none(), "nothing was published for a refused start");
     assert!(h.gateway.backend().is_none(), "no backend was published for a refused start");
 }
+
+/// Issue #179: a start nobody watched (the management load, auto-load) must never convert. With derived files still
+/// missing it is refused with `needs_preparation` before anything is stopped or started, and `prepare` is never called;
+/// the same adapter through a person's own start (`switch_to`) still goes through `prepare` and starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_driven_start_refuses_unprepared_files_without_converting() {
+    use plinth_core::msg::{Code, HasCode};
+    use plinth_engines::host::LoadOrigin;
+    let t = tempfile::tempdir().unwrap();
+    let (h, _base) = host(t.path(), local_cfg()).await;
+    let prepares = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut a = FakeAdapter::new(&h.library, "unprepared");
+    a.engine = Some(EngineId::Polystrata);
+    a.derived_state = Some("missing".into());
+    a.prepares = Some(prepares.clone());
+    let model = own_model(t.path());
+    let e = h
+        .switch_to_ready(
+            Arc::new(a),
+            &model,
+            &LaunchOptions::default(),
+            PresetId::Balanced,
+            &HardwareFacts::default(),
+            &fast(),
+            &NoProgress,
+            LoadOrigin::Manual,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.coded().code, Code::NeedsPreparation, "an unwatched start must not convert: {e}");
+    assert_eq!(prepares.load(std::sync::atomic::Ordering::SeqCst), 0, "prepare must not run for a request-driven start");
+    assert!(h.running().is_none(), "nothing may be published for a refused start");
+    assert!(h.supervisor.status().await.is_none(), "nothing may be left running after the refusal");
+
+    // The person's own start is unchanged: it prepares (the fake's prepare is a lookup) and starts.
+    let mut b = FakeAdapter::new(&h.library, "prepared-by-hand");
+    b.engine = Some(EngineId::Polystrata);
+    b.derived_state = Some("missing".into());
+    b.prepares = Some(prepares.clone());
+    run(&h, b).await;
+    assert_eq!(prepares.load(std::sync::atomic::Ordering::SeqCst), 1, "a person's own start still prepares");
+    assert!(h.running().is_some());
+    h.stop().await.unwrap();
+}

@@ -1415,3 +1415,75 @@ async fn the_polystrata_ram_figure_is_a_note_in_every_start_path_and_never_a_ref
     assert_eq!(r.h.running().unwrap().engine, EngineId::Polystrata);
     r.h.stop().await.unwrap();
 }
+/// Issue #179: the management load and auto-load take every engine the factory builds, not only llama.cpp. A
+/// PolyStrata-shaped fake in the library loads through `POST /models/load` with `engine: "polystrata"`, and a model
+/// whose saved profile names PolyStrata auto-loads on a chat request. Derived files that are missing refuse the load
+/// with `needs_preparation` and never reach `prepare`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_management_load_and_auto_load_take_a_non_llama_engine() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig_as(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0, Some(EngineId::Polystrata)).await;
+    let c = client();
+
+    // explicit non-llama.cpp load through the management API
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/load", r.base), &json!({"model": ALPHA, "engine": "polystrata", "wait": true})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["state"], "ready", "{v}");
+    assert_eq!(r.h.running().unwrap().engine, EngineId::Polystrata);
+    r.h.stop().await.unwrap();
+
+    // a saved profile that names the engine, loaded by a chat request (auto-load)
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/profiles", r.base), &json!({"model": ALPHA, "profile": {"name": "Poly", "engine": "polystrata"}})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&c, format!("{}/plinth/v1/models/settings", r.base), &json!({"model": ALPHA, "auto_load": "allow", "default_profile": "Poly"})).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&c, format!("{}/v1/chat/completions", r.base), &chat("alpha")).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(r.h.running().unwrap().engine, EngineId::Polystrata);
+    r.h.stop().await.unwrap();
+}
+
+/// Issue #179: a request-driven load of a model whose derived files are not ready is refused, never converted, and the
+/// model that was running keeps running (the plan is made before anything is stopped).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_load_of_an_unprepared_model_is_refused_without_converting_or_stopping() {
+    let t = tempfile::tempdir().unwrap();
+    put_model(t.path(), ALPHA);
+    put_model(t.path(), BETA);
+    let lib = Library::new(t.path().join("lib"));
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), security: SecurityConfig::default(), local_token: Some(local_token()), ..Default::default() }).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", gw.addr().port());
+    let h = Arc::new(EngineHost::new(lib.clone(), gw));
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let (lib2, prepares2) = (lib.clone(), prepares.clone());
+    let factory: AdapterFactory = Arc::new(move |id| {
+        let mut a = FakeAdapter::new(&lib2, "fake-engine");
+        a.engine = Some(id);
+        if id == EngineId::Polystrata {
+            a.derived_state = Some("missing".into());
+            a.prepares = Some(prepares2.clone());
+        }
+        Ok(Arc::new(a))
+    });
+    let m = HostManager::attach(&h, factory);
+    m.set_hardware_override(Some(roomy_pc()));
+    let c = client();
+
+    // a running model, started by hand through the host
+    let mut first = FakeAdapter::new(&lib, "by-hand");
+    first.engine = Some(EngineId::LlamaCpp);
+    let alpha = ModelFiles::open(&lib.root().join("models").join(ALPHA.replace('/', std::path::MAIN_SEPARATOR_STR))).unwrap();
+    h.switch_to(Arc::new(first), &alpha, &LaunchOptions::default(), PresetId::Balanced, &HardwareFacts::default(), &fast(), &NoProgress)
+        .await
+        .unwrap();
+    let running_before = h.running().unwrap();
+
+    let (s, v) = post(&c, format!("{base}/plinth/v1/models/load"), &json!({"model": BETA, "engine": "polystrata", "wait": true})).await;
+    assert_eq!(s, 409, "{v}");
+    assert_eq!(v["error"]["code"], "needs_preparation", "{v}");
+    assert_eq!(prepares.load(Ordering::SeqCst), 0, "a request must never convert");
+    let after = h.running().expect("the running model is untouched");
+    assert_eq!(after.model_name, running_before.model_name);
+    assert_eq!(after.generation, running_before.generation);
+    h.stop().await.unwrap();
+}

@@ -90,7 +90,8 @@ pub fn serve(args: ServeArgs) -> Res<u8> {
         // `plinth stop` (POST /plinth/v1/shutdown, this PC only) ends this process like Ctrl+C does
         let shutdown = crate::instance::install_shutdown(&gw);
         let host = Arc::new(EngineHost::new(lib.clone(), gw));
-        let manager = HostManager::attach_llama_cpp(&host);
+        // every engine from the library: a request may load any installed, prepared engine (nothing is installed or converted for it)
+        let manager = HostManager::attach_library(&host);
         if args.auto_load_timeout.is_some() || args.idle_unload_minutes.is_some() || args.allow_remote_auto_load.is_some() || args.switch_models.is_some() {
             let mut cfg = manager.auto_load_config();
             if let Some(v) = args.auto_load_timeout {
