@@ -51,16 +51,21 @@ const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
 i18n.setCatalogs({ 'zh-CN': zh, en });
 const { appControlNotice } = await import(file('util.js'));
 
+/** The block's text as it reads on the page: the sentence carries apostrophes, which the markup escapes. */
+const unescaped = (html) => html.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+
 test('Smart App Control on: one quiet line in the engine card and on the prepare page, never a refusal', () => {
   i18n.setLanguage('zh-CN');
   const html = appControlNotice({ app_control: { state: 'on', blocks_unsigned: true } });
   assert.ok(html.includes('notice caution'), 'a quiet notice, not an error block: ' + html);
   assert.ok(!html.includes('err-block'), 'it must not read as a failure');
-  assert.ok(html.includes(zh['msg.app_control_blocks_engines']), 'the sentence is the catalog\'s, not a code: ' + html);
-  // and the same line in English, from the same code
+  assert.ok(unescaped(html).includes(zh['msg.app_control_blocks_engines']), 'the sentence is the catalog\'s, not a code: ' + html);
+  // and the same line in English, from the same code. Evaluation mode is in `blocks_unsigned`, so the sentence words the
+  // state as "on, or in evaluation mode" rather than claiming the policy is simply on.
   i18n.setLanguage('en');
   const enHtml = appControlNotice({ app_control: { state: 'evaluation', blocks_unsigned: true } });
-  assert.ok(enHtml.includes(en['msg.app_control_blocks_engines']), 'evaluation mode blocks what enforcement blocks: ' + enHtml);
+  assert.ok(unescaped(enHtml).includes(en['msg.app_control_blocks_engines']), 'evaluation mode blocks what enforcement blocks: ' + enHtml);
+  assert.ok(/Smart App Control is on, or in evaluation mode/.test(enHtml), 'the state is worded as the probe means it, not as one state word: ' + enHtml);
   assert.ok(/Smart App Control/.test(enHtml), 'the sentence names the thing the person has to change');
 });
 

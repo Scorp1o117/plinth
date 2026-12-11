@@ -1,10 +1,10 @@
-//! Windows' application control policy against the engine binaries (issue #172).
+//! Windows' security policy against the engine binaries (issue #172).
 //!
-//! Plinth's engines are unsigned builds. Windows' Smart App Control (and a WDAC or AppLocker policy that a machine or an
-//! administrator turned on) refuses to create a process for a program that is not signed or has no reputation, and the
-//! refusal reaches Plinth as `CreateProcess` failing with `os error 4551` — "应用程序控制策略已阻止此文件" / "This file has
-//! been blocked by your application control policy". Told only that, a person cannot know that Plinth is fine and their
-//! Windows is refusing it, nor what to do about it, so this module does two things:
+//! Plinth's engines are unsigned builds. Windows' Smart App Control (on, or in its evaluation mode) and a WDAC or AppLocker
+//! application control policy refuse to create a process for a program that is not signed or has no reputation, and so does an
+//! antivirus that quarantined the download; the refusal reaches Plinth as `CreateProcess` failing with `os error 4551` —
+//! "应用程序控制策略已阻止此文件" / "This file has been blocked by your application control policy". Told only that, a person
+//! cannot know that Plinth is fine and their Windows is refusing it, nor what to do about it, so this module does two things:
 //!
 //! - [`is_policy_block`] recognises that refusal (and its neighbours: Defender's "blocked because it contains a virus", the
 //!   group-policy refusals), so the start failure becomes [`Code::StartBlockedByAppControl`] instead of a generic
@@ -111,16 +111,17 @@ pub fn notice_for(state: SmartAppControl) -> Option<Coded> {
 /// `ERROR_ACCESS_DISABLED_NO_SAFER_UI_BY_POLICY` (1261).
 const POLICY_CODES: &[i32] = &[4551, 225, 1260, 1261];
 
-/// Whether a failed `CreateProcess` was Windows' policy refusing the program, rather than anything about Plinth, the model or
-/// the build. The status code is the reliable half; the text catches a refusal that reached Plinth as a sentence (an engine's
-/// own log line, a test's message, a status printed in hex).
+/// Whether a failed `CreateProcess` was Windows' security policy refusing the program, rather than anything about Plinth, the
+/// model or the build: application control (Smart App Control, WDAC, AppLocker), Defender refusing a download it called
+/// malware, a group policy. The status code is the reliable half; the text catches a refusal that reached Plinth as a
+/// sentence (an engine's own log line, a test's message, a status printed in hex).
 pub fn is_policy_block(error: &std::io::Error) -> bool {
     error.raw_os_error().is_some_and(|code| POLICY_CODES.contains(&code)) || is_policy_block_text(&error.to_string())
 }
 
 /// [`is_policy_block`] for text: Windows' own words in both languages, the decimal and hexadecimal spellings of its status,
-/// and the group-policy refusals. Kept narrow on purpose — a generic "access denied" is not a policy block and must not be
-/// worded as one.
+/// the group-policy refusals and Defender's refusal of a file it called a virus. Kept narrow on purpose — a generic "access
+/// denied" is not a policy block and must not be worded as one.
 pub fn is_policy_block_text(text: &str) -> bool {
     let low = text.to_lowercase();
     low.contains("os error 4551")

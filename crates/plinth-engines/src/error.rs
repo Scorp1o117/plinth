@@ -56,11 +56,12 @@ pub enum Error {
     #[error("the engine did not start: {reason}\n--- last log lines ---\n{log_tail}")]
     StartFailed { reason: String, log_tail: String, run_dir: Option<PathBuf> },
 
-    /// Windows' application control policy (Smart App Control, WDAC, AppLocker) refused the engine binary, which is not
-    /// signed — not Plinth, not the model and not the build (issue #172). `path` is the executable Windows would not create
-    /// a process for; `detail` keeps Windows' own words for the log, never for the sentence a person reads.
+    /// Windows' security policy refused the engine binary, which is not signed — not Plinth, not the model and not the build
+    /// (issue #172): Smart App Control (on or in evaluation mode), WDAC or AppLocker applying an application control policy,
+    /// or an antivirus that quarantined the download. `path` is the executable Windows would not create a process for;
+    /// `detail` keeps Windows' own words for the log, never for the sentence a person reads.
     #[error(
-        "Windows' application control policy blocked {path}: {detail} The engine is an unsigned build, so this PC will \
+        "Windows' security policy blocked {path}: {detail} The engine is an unsigned build, so this PC will \
          refuse it until the policy allows it (see the app's FAQ on Smart App Control)."
     )]
     AppControlBlocked { path: PathBuf, detail: String },
@@ -102,9 +103,10 @@ impl From<plinth_runtime::filelock::LockError> for Error {
 }
 
 impl Error {
-    /// A start whose process could not be created. A refusal by Windows' application control policy is its own error
-    /// ([`Error::AppControlBlocked`]): the person is told that their policy blocked an unsigned engine and what to do, not
-    /// handed `os error 4551`. Every other failure stays the start failure it was.
+    /// A start whose process could not be created. A refusal by Windows' security policy (Smart App Control, WDAC, AppLocker,
+    /// an antivirus that quarantined the download) is its own error ([`Error::AppControlBlocked`]): the person is told that
+    /// their policy blocked an unsigned engine and what to do, not handed `os error 4551`. Every other failure stays the start
+    /// failure it was.
     pub fn start_spawn(command: &Path, run_dir: &Path, source: std::io::Error) -> Error {
         if crate::appcontrol::is_policy_block(&source) {
             return Error::AppControlBlocked { path: command.to_path_buf(), detail: source.to_string() };
@@ -340,7 +342,7 @@ mod code_tests {
         assert!(c.missing().is_empty(), "missing {:?}", c.missing());
         // the sentence a person reads names the policy and what to do, and is not the numeric code
         let en = c.english();
-        assert!(en.contains("application control policy") && en.contains("unsigned"), "{en}");
+        assert!(en.contains("security policy") && en.contains("unsigned"), "{en}");
         assert!(!en.contains("os error"), "the number is for the log, not for the page: {en}");
         // Windows' own words stay in the text the log and the issue report carry
         assert!(e.to_string().contains(&exe.to_string_lossy().to_string()), "{e}");
