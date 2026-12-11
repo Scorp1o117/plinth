@@ -940,7 +940,7 @@ pub struct Prepared {
 }
 
 /// Where a started engine can be reached and how to tell it is ready.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub port: u16,
     pub health_path: String,
@@ -984,7 +984,7 @@ pub struct LaunchPreview {
 /// Placeholder for the run folder inside a [`LaunchSpec`]; replaced by [`LaunchSpec::resolve`].
 pub const RUN_DIR: &str = "{run_dir}";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecFile {
     /// File name inside the run folder.
     pub name: String,

@@ -1,0 +1,264 @@
+//! The child process the fake engine's `LaunchSpec` names. See
+//! `crates/plinth-engines/src/contract/fake.rs`.
+//!
+//! It is a real loopback HTTP server with a real process lifetime, fixed bytes only: `/health` (ready,
+//! slow-loading or unhealthy), `/v1/models`, streaming and non-streaming `/v1/chat/completions`,
+//! `/v1/audio/transcriptions`, and `POST /shutdown` for the graceful stop. It is never used by Plinth
+//! itself; the contract suite and the registry's tests start it.
+//!
+//! Arguments (all optional except `--port`):
+//!
+//! ```text
+//! --port <u16>              the caller's port
+//! --health ready|slow|unhealthy
+//! --reason <text>           the unhealthy sentence (the engine's own text)
+//! --alias <name>            the model id `/v1/models` lists
+//! --chunks <n>              SSE chunks before [DONE]
+//! --chat-text <text>
+//! --audio-text <text>
+//! ```
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::Router;
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Ready,
+    Slow,
+    Unhealthy,
+}
+
+struct FakeState {
+    mode: Mode,
+    reason: String,
+    alias: String,
+    chunks: usize,
+    chat_text: String,
+    audio_text: String,
+    started: Instant,
+    in_flight: AtomicU64,
+}
+
+impl FakeState {
+    fn healthy_now(&self) -> bool {
+        match self.mode {
+            Mode::Ready => true,
+            Mode::Slow => self.started.elapsed() >= Duration::from_secs(3),
+            Mode::Unhealthy => false,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut port: Option<u16> = None;
+    let mut mode = Mode::Ready;
+    let mut reason = "the fake engine is unhealthy".to_string();
+    let mut alias = "fake".to_string();
+    let mut chunks = 3usize;
+    let mut chat_text = "Hello from the fake engine.".to_string();
+    let mut audio_text = "fake transcript".to_string();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--" {
+            break;
+        }
+        let value = |i: usize| args.get(i + 1).cloned().unwrap_or_default();
+        match args[i].as_str() {
+            "--port" => {
+                port = Some(value(i).parse()?);
+                i += 2;
+            }
+            "--health" => {
+                mode = match value(i).as_str() {
+                    "slow" => Mode::Slow,
+                    "unhealthy" => Mode::Unhealthy,
+                    _ => Mode::Ready,
+                };
+                i += 2;
+            }
+            "--reason" => {
+                reason = value(i);
+                i += 2;
+            }
+            "--alias" => {
+                alias = value(i);
+                i += 2;
+            }
+            "--chunks" => {
+                chunks = value(i).parse().unwrap_or(3).max(1);
+                i += 2;
+            }
+            "--chat-text" => {
+                chat_text = value(i);
+                i += 2;
+            }
+            "--audio-text" => {
+                audio_text = value(i);
+                i += 2;
+            }
+            other => {
+                eprintln!("plinth_fake_engine: unknown argument {other:?}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let port = match port {
+        Some(p) => p,
+        None => {
+            eprintln!("plinth_fake_engine: --port is required");
+            std::process::exit(2);
+        }
+    };
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("plinth_fake_engine: cannot listen on 127.0.0.1:{port}: {e}");
+            std::process::exit(2);
+        }
+    };
+    let state = Arc::new(FakeState {
+        mode,
+        reason,
+        alias,
+        chunks,
+        chat_text,
+        audio_text,
+        started: Instant::now(),
+        in_flight: AtomicU64::new(0),
+    });
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/audio/transcriptions", post(audio))
+        .route("/shutdown", post(shutdown))
+        .with_state(state);
+    let (tx, rx) = oneshot::channel::<()>();
+    let app = app.layer(axum::Extension(Arc::new(Shutdown(
+        tokio::sync::Mutex::new(Some(tx)),
+    ))));
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = rx.await;
+        })
+        .await
+    {
+        eprintln!("plinth_fake_engine: server error: {e}");
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+struct Shutdown(tokio::sync::Mutex<Option<oneshot::Sender<()>>>);
+
+fn json_response(status: StatusCode, body: &Value) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("a response with a fixed body")
+}
+
+async fn health(State(st): State<Arc<FakeState>>) -> Response {
+    if st.healthy_now() {
+        json_response(StatusCode::OK, &json!({"status": "ok", "engine": "fake"}))
+    } else if st.mode == Mode::Unhealthy {
+        json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"status": "unhealthy", "reason": st.reason}),
+        )
+    } else {
+        json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"status": "starting"}),
+        )
+    }
+}
+
+async fn models(State(st): State<Arc<FakeState>>) -> Response {
+    json_response(
+        StatusCode::OK,
+        &json!({"object": "list", "data": [{"id": st.alias, "object": "model", "owned_by": "plinth-fake"}]}),
+    )
+}
+
+async fn chat(State(st): State<Arc<FakeState>>, body: Bytes) -> Response {
+    let request: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let stream = request
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let model = request
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(st.alias.as_str())
+        .to_string();
+    st.in_flight.fetch_add(1, Ordering::SeqCst);
+    let response = if stream {
+        let mut parts: Vec<std::result::Result<Bytes, std::io::Error>> =
+            Vec::with_capacity(st.chunks + 1);
+        for i in 0..st.chunks {
+            let piece = if i == 0 { st.chat_text.as_str() } else { "" };
+            let finish = if i + 1 == st.chunks {
+                json!("stop")
+            } else {
+                Value::Null
+            };
+            let chunk = json!({
+                "id": "chatcmpl-fake",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": model,
+                "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": finish}]
+            });
+            parts.push(Ok(Bytes::from(format!("data: {chunk}\n\n"))));
+        }
+        parts.push(Ok(Bytes::from_static(b"data: [DONE]\n\n")));
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(futures_util::stream::iter(parts)))
+            .expect("an SSE response with a fixed body")
+    } else {
+        json_response(
+            StatusCode::OK,
+            &json!({
+                "id": "chatcmpl-fake",
+                "object": "chat.completion",
+                "created": 0,
+                "model": model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": st.chat_text}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            }),
+        )
+    };
+    st.in_flight.fetch_sub(1, Ordering::SeqCst);
+    response
+}
+
+async fn audio(State(st): State<Arc<FakeState>>, _body: Bytes) -> Response {
+    json_response(
+        StatusCode::OK,
+        &json!({"text": st.audio_text, "language": "en"}),
+    )
+}
+
+async fn shutdown(axum::Extension(handle): axum::Extension<Arc<Shutdown>>) -> Response {
+    let mut slot = handle.0.lock().await;
+    if let Some(tx) = slot.take() {
+        let _ = tx.send(());
+    }
+    json_response(StatusCode::OK, &json!({"status": "stopping"}))
+}

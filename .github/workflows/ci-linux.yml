@@ -73,6 +73,11 @@ jobs:
       - name: Engine order integration test (in-process, no engine or model, Linux)
         run: cargo test -p plinth-engines --test engine_order
 
+      # The contract suite's fake helper: a real loopback process with fixed bytes, no GPU, no model,
+      # no engine build. `--lib` above does not select it because it lives in `tests/`.
+      - name: Engine contract integration test (fake engine, no GPU or model, Linux)
+        run: cargo test -p plinth-engines --test contract_v1
+
   ui-tests:
     name: UI tests (node, Linux)
     runs-on: ubuntu-latest

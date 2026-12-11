@@ -25,6 +25,7 @@ pub mod basalt;
 pub mod bpdelta;
 pub mod build_manifest;
 pub mod caps;
+pub mod contract;
 pub mod control;
 pub mod convert;
 pub mod derived;
