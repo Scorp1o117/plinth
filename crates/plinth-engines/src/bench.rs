@@ -367,8 +367,8 @@ async fn context_of(c: &reqwest::Client, port: u16) -> Option<u64> {
     v.pointer("/default_generation_settings/n_ctx").and_then(Value::as_u64)
 }
 
-/// Which request shape a bench case takes, by engine. PolyStrata's control server has no
-/// `/v1/completions` (only chat, messages and responses), so it is asked through chat with
+/// Which request shape a bench case takes, by engine. PolyStrata's and Strata's control servers have no
+/// `/v1/completions` (only chat, messages and responses), so they are asked through chat with
 /// `stream: false`; every other engine keeps the streamed completions request and its timing
 /// measurement exactly as before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,7 +378,7 @@ pub(crate) enum BenchKind {
 }
 
 pub(crate) fn bench_kind(engine: EngineId) -> BenchKind {
-    if engine == EngineId::Polystrata { BenchKind::Chat } else { BenchKind::Completions }
+    if matches!(engine, EngineId::Polystrata | EngineId::Strata) { BenchKind::Chat } else { BenchKind::Completions }
 }
 
 /// The body of one bench request for `kind`: streamed completions as before, or one non-streamed
@@ -403,6 +403,12 @@ fn bench_body(kind: BenchKind, alias: &str, prompt: &str, max_tokens: u32) -> Va
             "stream": false,
             "cache_prompt": false,
             "ignore_eos": true,
+            // The engine's own default is to think (PolyStrata/Strata with Qwen4 at `high`), and a
+            // warm-up of 8 tokens would come back as `reasoning_content` only, with no answer
+            // text at all. Both fields the control server reads are written, so the request
+            // itself says no reasoning; the body has no client fields to merge with.
+            "chat_template_kwargs": {"enable_thinking": false},
+            "reasoning_effort": "none",
         }),
     }
 }
@@ -722,24 +728,31 @@ mod tests {
     }
 
     #[test]
-    fn only_polystrata_uses_chat_the_other_engines_keep_streamed_completions() {
+    fn the_chat_engines_use_chat_and_it_turns_thinking_off_the_other_engines_keep_streamed_completions() {
         assert_eq!(bench_kind(EngineId::Polystrata), BenchKind::Chat);
-        for e in [EngineId::LlamaCpp, EngineId::Strata, EngineId::Basalt] {
+        assert_eq!(bench_kind(EngineId::Strata), BenchKind::Chat, "Strata has no /v1/completions either");
+        for e in [EngineId::LlamaCpp, EngineId::Basalt] {
             assert_eq!(bench_kind(e), BenchKind::Completions, "{e}");
         }
         // the requests themselves: completions keep the streamed shape, chat is one
-        // non-streamed message request (PolyStrata has no /v1/completions at all)
+        // non-streamed message request (PolyStrata/Strata have no /v1/completions at all)
         let c = bench_body(BenchKind::Completions, "alias", "hello world", 8);
         assert_eq!(c["prompt"], "hello world");
         assert_eq!(c["stream"], true);
         assert_eq!(c["stream_options"]["include_usage"], true);
         assert!(c.get("messages").is_none());
+        // the completions body does not carry the chat-only switches
+        assert!(c.get("chat_template_kwargs").is_none(), "{c}");
+        assert!(c.get("reasoning_effort").is_none(), "{c}");
         let h = bench_body(BenchKind::Chat, "alias", "hello world", 8);
         assert_eq!(h["messages"][0]["role"], "user");
         assert_eq!(h["messages"][0]["content"], "hello world");
         assert_eq!(h["stream"], false);
         assert!(h.get("prompt").is_none());
         assert!(h.get("stream_options").is_none());
+        // reasoning is turned off explicitly, in both fields the control server reads
+        assert_eq!(h["chat_template_kwargs"]["enable_thinking"], false, "{h}");
+        assert_eq!(h["reasoning_effort"], "none", "{h}");
         for b in [&c, &h] {
             assert_eq!(b["model"], "alias");
             assert_eq!(b["max_tokens"], 8);

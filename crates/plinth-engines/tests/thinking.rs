@@ -145,8 +145,8 @@ async fn an_anthropic_request_the_engine_serves_itself_still_carries_the_switch(
 
 #[tokio::test]
 async fn an_engine_that_decides_at_launch_gets_no_field_it_does_not_know() {
-    // the Strata family decides reasoning in its run config, not per request
-    let (base, seen, _gw) = setup(Some(EngineId::Strata), true, false).await;
+    // Basalt fixes reasoning in its pack, not per request
+    let (base, seen, _gw) = setup(Some(EngineId::Basalt), true, false).await;
     client().post(format!("{base}/v1/chat/completions")).json(&chat_body(user(), json!({"reasoning_effort": "none"}))).send().await.unwrap();
     let sent = seen.lock().unwrap().last().cloned().unwrap();
     assert!(sent.get("chat_template_kwargs").is_none(), "the body is the client's own: {sent}");
@@ -154,6 +154,21 @@ async fn an_engine_that_decides_at_launch_gets_no_field_it_does_not_know() {
     // /health says what this gateway does with reasoning, so an agent can read it before asking
     let health: Value = client().get(format!("{base}/health")).send().await.unwrap().json().await.unwrap();
     assert_eq!(health["thinking"], json!({"per_request": false, "off_by_default": false}), "{health}");
+}
+
+#[tokio::test]
+async fn the_strata_family_is_told_per_request_and_health_says_so() {
+    // PolyStrata's and Strata's control servers read both fields per request (terminal/serve/frontend.py), so the
+    // gateway writes them and /health reports a per-request switch, exactly as for llama.cpp.
+    for engine in [EngineId::Polystrata, EngineId::Strata] {
+        let (base, seen, _gw) = setup(Some(engine), true, false).await;
+        client().post(format!("{base}/v1/chat/completions")).json(&chat_body(user(), json!({"reasoning_effort": "none"}))).send().await.unwrap();
+        let sent = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(sent["chat_template_kwargs"], json!({"enable_thinking": false}), "{engine:?}: {sent}");
+        assert_eq!(sent["reasoning_effort"], json!("none"), "{engine:?}: the second field agrees: {sent}");
+        let health: Value = client().get(format!("{base}/health")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(health["thinking"], json!({"per_request": true, "off_by_default": false}), "{engine:?}: {health}");
+    }
 }
 
 #[tokio::test]

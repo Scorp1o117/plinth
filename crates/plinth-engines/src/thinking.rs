@@ -10,9 +10,9 @@
 //!
 //! | Request field | Asked for | Read by |
 //! | --- | --- | --- |
-//! | `chat_template_kwargs: {"enable_thinking": false}` | no reasoning | llama.cpp's chat template |
-//! | `reasoning_effort: "none"` (OpenAI's spelling; `minimal`/`low`/`medium`/`high` mean "think") | no reasoning | the gateway maps it |
-//! | `thinking: {"type": "disabled"}` (Anthropic's Messages API; `"enabled"` means "think") | no reasoning | the gateway maps it |
+//! | `chat_template_kwargs: {"enable_thinking": false}` | no reasoning | llama.cpp's chat template; the Strata family's control server |
+//! | `reasoning_effort: "none"` (OpenAI's spelling; `minimal`/`low`/`medium`/`high`/`xhigh`/`max` mean "think") | no reasoning | the gateway maps it; the Strata family's control server |
+//! | `thinking: {"type": "disabled"}` (Anthropic's Messages API; `"enabled"` and `"adaptive"` mean "think") | no reasoning | the gateway maps it |
 //! | `enable_thinking: false` (top level, as vLLM clients send it) | no reasoning | the gateway maps it |
 //!
 //! The most specific field wins, in that order: a client that spells out `chat_template_kwargs` is never second-guessed
@@ -26,9 +26,16 @@
 //!   template, and `enable_thinking` is the switch Qwen3/Qwen3.8, Gemma 3/4 and the templates derived from them read. A
 //!   template without such a switch ignores the key, so the field is harmless there. Plinth's own chat already relies on
 //!   this field (`crates/plinth-desktop/src/real/chat.rs`).
-//! * **The Strata family** (Strata, PolyStrata) and **Basalt**: these engines decide reasoning when they start, not per
-//!   request (the Strata control server reads `thinking` from its run config, which Plinth writes as `off`), so the
-//!   gateway writes nothing into their bodies and [`Applied::LaunchOnly`] says so.
+//! * **The Strata family** (Strata, PolyStrata): the control server reads both API fields per request —
+//!   `chat_template_kwargs.enable_thinking` and `reasoning_effort` in `terminal/serve/frontend.py` (OpenAI chat
+//!   completions; the `effort_kwargs`/`_answers_in_call_order` path), and its run config's level (Plinth writes
+//!   `"thinking": "off"`) is only applied to a request that names neither field (`Service.with_shared` in
+//!   `serve/server.py`). So a request can turn reasoning off *and* on. Plinth writes both fields, consistently: the
+//!   template switch, and `reasoning_effort: "none"` beside it when reasoning is off (an engine's own reading of
+//!   `"off"`/`"minimal"`/`"disabled"`). When reasoning is on, a loose effort that the engine maps to "off" is removed
+//!   rather than left contradicting the template switch.
+//! * **Basalt**: this engine decides reasoning when it starts (from its pack), not per request, so the gateway writes
+//!   nothing into its bodies and [`Applied::LaunchOnly`] says so.
 
 use serde_json::{Map, Value};
 
@@ -46,9 +53,10 @@ pub enum ThinkingAsk {
 /// How an engine can be told about reasoning for one request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThinkingRoute {
-    /// The server hands `chat_template_kwargs` to the model's own chat template (llama.cpp).
+    /// The server reads the switch per request: it hands `chat_template_kwargs` to the model's own chat template
+    /// (llama.cpp) or maps it itself (the Strata family's control server).
     ChatTemplate,
-    /// The engine's server has no per-request switch: the launch decides (the Strata family's run config, a Basalt pack).
+    /// The engine's server has no per-request switch: the launch decides (a Basalt pack).
     LaunchOnly,
 }
 
@@ -64,6 +72,13 @@ pub enum Applied {
 /// The key a chat template reads for the switch (Qwen3/Qwen3.8 and the templates derived from it).
 pub const TEMPLATE_KEY: &str = "enable_thinking";
 
+/// Whether this engine's server also reads OpenAI's `reasoning_effort` per request. The Strata family's control server
+/// does (`effort_kwargs` on the chat completions path), so a request that writes only the template switch can leave a
+/// contradicting `reasoning_effort` next to it — which the server would apply first.
+fn reads_effort(engine: Option<EngineId>) -> bool {
+    matches!(engine, Some(EngineId::Strata | EngineId::Polystrata))
+}
+
 /// Where the reasoning switch of `engine` lives.
 pub fn route_of(engine: Option<EngineId>) -> ThinkingRoute {
     match engine {
@@ -71,7 +86,11 @@ pub fn route_of(engine: Option<EngineId>) -> ThinkingRoute {
         // OpenAI-compatible server: the template field is the common denominator, and a template that does not read it
         // ignores it.
         None | Some(EngineId::LlamaCpp) => ThinkingRoute::ChatTemplate,
-        Some(EngineId::Strata) | Some(EngineId::Polystrata) | Some(EngineId::Basalt) => ThinkingRoute::LaunchOnly,
+        // The Strata family's control server reads `chat_template_kwargs`/`reasoning_effort` per request, and applies
+        // its run config's level only when the request names neither (serve/server.py: `with_shared`).
+        Some(EngineId::Strata) | Some(EngineId::Polystrata) => ThinkingRoute::ChatTemplate,
+        // A Basalt pack fixes reasoning at launch: nothing in the body can change it.
+        Some(EngineId::Basalt) => ThinkingRoute::LaunchOnly,
     }
 }
 
@@ -81,22 +100,29 @@ pub fn ask(body: &Value) -> Option<ThinkingAsk> {
     if let Some(on) = body.pointer("/chat_template_kwargs").and_then(|k| k.get(TEMPLATE_KEY)).and_then(Value::as_bool) {
         return Some(if on { ThinkingAsk::On } else { ThinkingAsk::Off });
     }
-    // Anthropic's `thinking` object (`disabled`/`enabled`), the same shape some OpenAI-compatible clients send
+    // Anthropic's `thinking` object (`disabled`/`enabled`, and `adaptive`: the model decides, which is thinking on),
+    // the same shape some OpenAI-compatible clients send
     match body.pointer("/thinking/type").and_then(Value::as_str) {
         Some("disabled") => return Some(ThinkingAsk::Off),
-        Some("enabled") => return Some(ThinkingAsk::On),
+        Some("enabled" | "adaptive") => return Some(ThinkingAsk::On),
         _ => {}
     }
     // the top-level switch a vLLM client writes
     if let Some(on) = body.get(TEMPLATE_KEY).and_then(Value::as_bool) {
         return Some(if on { ThinkingAsk::On } else { ThinkingAsk::Off });
     }
-    // OpenAI's spelling: "none" is "no reasoning"; the levels are a request for some
+    // OpenAI's spelling: "none" is "no reasoning"; the levels (including the deepest, `xhigh`/`max`) ask for some
     match body.get("reasoning_effort").and_then(Value::as_str) {
         Some("none") => Some(ThinkingAsk::Off),
-        Some("minimal" | "low" | "medium" | "high") => Some(ThinkingAsk::On),
+        Some("minimal" | "low" | "medium" | "high" | "xhigh" | "max") => Some(ThinkingAsk::On),
         _ => None,
     }
+}
+
+/// The `reasoning_effort` words the Strata family's control server maps to "no thinking" (`EFFORT`/`effort_kwargs`: a
+/// missing level means `enable_thinking: false`). Kept in step with `ask()`'s own words.
+fn is_off_effort(word: &str) -> bool {
+    matches!(word.to_ascii_lowercase().as_str(), "none" | "off" | "minimal" | "disabled" | "false")
 }
 
 /// Writes the ask into `body` in the field `engine` reads, merging with a `chat_template_kwargs` the client already
@@ -106,12 +132,29 @@ pub fn set(body: &mut Value, ask: ThinkingAsk, engine: Option<EngineId>) -> Opti
         return Some(Applied::LaunchOnly);
     }
     let obj = body.as_object_mut()?;
-    let kwargs = obj.entry("chat_template_kwargs").or_insert_with(|| Value::Object(Map::new()));
-    if !kwargs.is_object() {
-        *kwargs = Value::Object(Map::new());
-    }
     let enable_thinking = ask == ThinkingAsk::On;
-    kwargs.as_object_mut()?.insert(TEMPLATE_KEY.to_string(), Value::Bool(enable_thinking));
+    {
+        let kwargs = obj.entry("chat_template_kwargs").or_insert_with(|| Value::Object(Map::new()));
+        if !kwargs.is_object() {
+            *kwargs = Value::Object(Map::new());
+        }
+        kwargs.as_object_mut()?.insert(TEMPLATE_KEY.to_string(), Value::Bool(enable_thinking));
+    }
+    if reads_effort(engine) {
+        // The Strata family reads this field too, and in that order of application the loose one wins. Write the
+        // second field so the two agree: "none" beside `enable_thinking: false`, and no "none" left beside
+        // `enable_thinking: true` (the template's own default, which thinks, then stands).
+        match ask {
+            ThinkingAsk::Off => {
+                obj.insert("reasoning_effort".into(), Value::String("none".into()));
+            }
+            ThinkingAsk::On => {
+                if obj.get("reasoning_effort").and_then(Value::as_str).is_some_and(is_off_effort) {
+                    obj.remove("reasoning_effort");
+                }
+            }
+        }
+    }
     Some(Applied::ChatTemplate { enable_thinking })
 }
 
@@ -147,8 +190,9 @@ mod tests {
     #[test]
     fn openai_clients_can_ask_for_no_thinking() {
         assert_eq!(ask(&chat(json!({"reasoning_effort": "none"}))), Some(ThinkingAsk::Off));
-        assert_eq!(ask(&chat(json!({"reasoning_effort": "low"}))), Some(ThinkingAsk::On));
-        assert_eq!(ask(&chat(json!({"reasoning_effort": "high"}))), Some(ThinkingAsk::On));
+        for on in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(ask(&chat(json!({"reasoning_effort": on}))), Some(ThinkingAsk::On), "{on}");
+        }
         assert_eq!(ask(&chat(json!({"chat_template_kwargs": {"enable_thinking": false}}))), Some(ThinkingAsk::Off));
         assert_eq!(ask(&chat(json!({"chat_template_kwargs": {"enable_thinking": true}}))), Some(ThinkingAsk::On));
         assert_eq!(ask(&chat(json!({"enable_thinking": false}))), Some(ThinkingAsk::Off));
@@ -166,6 +210,8 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]});
         assert_eq!(ask(&body), Some(ThinkingAsk::Off));
         assert_eq!(ask(&json!({"thinking": {"type": "enabled", "budget_tokens": 1024}})), Some(ThinkingAsk::On));
+        // `adaptive` is Anthropic's "the model decides", which is not a request for none
+        assert_eq!(ask(&json!({"thinking": {"type": "adaptive"}})), Some(ThinkingAsk::On));
         assert_eq!(ask(&json!({"thinking": {"type": "disabled"}})), Some(ThinkingAsk::Off));
         assert_eq!(ask(&json!({"max_tokens": 32})), None);
     }
@@ -210,20 +256,53 @@ mod tests {
         // a request that asks for thinking wins over the person's default
         let mut body = chat(json!({"reasoning_effort": "high"}));
         assert_eq!(apply(&mut body, Some(EngineId::LlamaCpp), true), Some(Applied::ChatTemplate { enable_thinking: true }));
+        // the deepest levels, and Anthropic's adaptive mode, are thinking too — never turned off by the default
+        for ask in [json!({"reasoning_effort": "xhigh"}), json!({"reasoning_effort": "max"}), json!({"thinking": {"type": "adaptive"}})] {
+            let mut body = chat(ask.clone());
+            assert_eq!(apply(&mut body, Some(EngineId::LlamaCpp), true), Some(Applied::ChatTemplate { enable_thinking: true }), "{ask}");
+            assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true}), "{ask}");
+        }
     }
 
     #[test]
-    fn the_strata_family_and_basalt_decide_at_launch_and_say_so() {
-        for engine in [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] {
-            assert_eq!(route_of(Some(engine)), ThinkingRoute::LaunchOnly, "{engine:?}");
-            // the body goes to the engine untouched: no field these servers do not know
-            let mut body = chat(json!({"reasoning_effort": "none"}));
-            let original = body.clone();
-            assert_eq!(apply(&mut body, Some(engine), false), Some(Applied::LaunchOnly));
-            assert_eq!(body, original, "{engine:?}");
+    fn the_strata_family_is_told_per_request_and_its_two_fields_agree() {
+        for engine in [EngineId::Strata, EngineId::Polystrata] {
+            assert_eq!(route_of(Some(engine)), ThinkingRoute::ChatTemplate, "{engine:?}");
+            // off: both fields the control server reads say so
+            let mut body = chat(json!({"temperature": 0.2}));
+            assert_eq!(apply(&mut body, Some(engine), true), Some(Applied::ChatTemplate { enable_thinking: false }));
+            assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": false}), "{engine:?}");
+            assert_eq!(body["reasoning_effort"], json!("none"), "{engine:?}");
+            assert_eq!(body["temperature"], json!(0.2), "the client's own fields stay");
+            // on through the template switch: a loose effort the engine maps to "off" would win over it, so it goes
+            let mut body = chat(json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}));
+            assert_eq!(apply(&mut body, Some(engine), false), Some(Applied::ChatTemplate { enable_thinking: true }));
+            assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true}), "{engine:?}");
+            assert!(body.get("reasoning_effort").is_none(), "{engine:?}: {body}");
+            // an effort that chose thinking is left where the client wrote it, and wins over the person's default
+            let mut body = chat(json!({"reasoning_effort": "xhigh"}));
+            assert_eq!(apply(&mut body, Some(engine), true), Some(Applied::ChatTemplate { enable_thinking: true }));
+            assert_eq!(body["reasoning_effort"], json!("xhigh"), "{engine:?}");
+            assert_eq!(body["chat_template_kwargs"], json!({"enable_thinking": true}), "{engine:?}");
+            // the client's other template kwargs survive
+            let mut body = chat(json!({"chat_template_kwargs": {"preserve_thinking": false}, "reasoning_effort": "high"}));
+            assert!(apply(&mut body, Some(engine), false).is_some());
+            assert_eq!(body["chat_template_kwargs"], json!({"preserve_thinking": false, "enable_thinking": true}), "{engine:?}");
         }
         // a gateway that was not told the engine of its port treats it as an OpenAI-compatible server
         assert_eq!(route_of(None), ThinkingRoute::ChatTemplate);
+    }
+
+    #[test]
+    fn basalt_decides_at_launch_and_says_so() {
+        assert_eq!(route_of(Some(EngineId::Basalt)), ThinkingRoute::LaunchOnly);
+        // the body goes to the engine untouched: no field this server does not know
+        let mut body = chat(json!({"reasoning_effort": "none"}));
+        let original = body.clone();
+        assert_eq!(apply(&mut body, Some(EngineId::Basalt), false), Some(Applied::LaunchOnly));
+        assert_eq!(body, original);
+        assert_eq!(apply(&mut body, Some(EngineId::Basalt), true), Some(Applied::LaunchOnly), "the person's default does not invent a field either");
+        assert_eq!(body, original);
     }
 
     #[test]
