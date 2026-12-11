@@ -14,6 +14,7 @@
 //! --reason <text>           the unhealthy sentence (the engine's own text)
 //! --alias <name>            the model id `/v1/models` lists
 //! --chunks <n>              SSE chunks before [DONE]
+//! --chunk-delay-ms <n>      wait this long between two SSE chunks (a slow stream)
 //! --chat-text <text>
 //! --audio-text <text>
 //! ```
@@ -43,6 +44,7 @@ struct FakeState {
     reason: String,
     alias: String,
     chunks: usize,
+    chunk_delay_ms: u64,
     chat_text: String,
     audio_text: String,
     refuse_warmup: Option<String>,
@@ -67,6 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut reason = "the fake engine is unhealthy".to_string();
     let mut alias = "fake".to_string();
     let mut chunks = 3usize;
+    let mut chunk_delay_ms = 0u64;
     let mut chat_text = "Hello from the fake engine.".to_string();
     let mut audio_text = "fake transcript".to_string();
     let mut refuse_warmup: Option<String> = None;
@@ -100,6 +103,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--chunks" => {
                 chunks = value(i).parse().unwrap_or(3).max(1);
+                i += 2;
+            }
+            "--chunk-delay-ms" => {
+                chunk_delay_ms = value(i).parse().unwrap_or(0);
                 i += 2;
             }
             "--chat-text" => {
@@ -142,6 +149,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         reason,
         alias,
         chunks,
+        chunk_delay_ms,
         chat_text,
         audio_text,
         refuse_warmup,
@@ -242,10 +250,22 @@ async fn chat(State(st): State<Arc<FakeState>>, body: Bytes) -> Response {
             parts.push(Ok(Bytes::from(format!("data: {chunk}\n\n"))));
         }
         parts.push(Ok(Bytes::from_static(b"data: [DONE]\n\n")));
+        // `--chunk-delay-ms` makes the stream outlive a gateway check: the body is still open
+        // while a test looks at the instance's queue.
+        let body = if st.chunk_delay_ms == 0 {
+            Body::from_stream(futures_util::stream::iter(parts))
+        } else {
+            let delay = Duration::from_millis(st.chunk_delay_ms);
+            let slow = futures_util::StreamExt::then(futures_util::stream::iter(parts), move |part| async move {
+                tokio::time::sleep(delay).await;
+                part
+            });
+            Body::from_stream(slow)
+        };
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream")
-            .body(Body::from_stream(futures_util::stream::iter(parts)))
+            .body(body)
             .expect("an SSE response with a fixed body")
     } else {
         json_response(

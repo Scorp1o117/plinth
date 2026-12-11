@@ -94,6 +94,20 @@ jobs:
       - name: Instance runner integration test (fake engine, no GPU or model)
         run: cargo test -p plinth-engines --test runner
 
+      # The instance registry (0.1.9 slice 3, part 1): one runner per alias through the store's
+      # definition, a duplicate alias or `model_alias` refused, create's read-your-writes, remove
+      # refused while an instance runs, and the visibility guard on an external edit. The fake
+      # helper again: real loopback processes, no GPU, no model.
+      - name: Instance registry integration test (fake engine, no GPU or model)
+        run: cargo test -p plinth-engines --test registry
+
+      # The multi-backend gateway (0.1.9 slice 3, part 2): routing by `model` and by the
+      # `/i/<alias>/` path through the registry, `/v1/models` from the one routing map, the
+      # per-instance queue over HTTP (a fifth waiter, a cancelled stream, a stopping instance)
+      # and the access log's alias/route. Two fake engines, no GPU, no model.
+      - name: Multi-backend gateway integration test (fake engines, no GPU or model)
+        run: cargo test -p plinth-engines --test gateway_instances
+
       # A check, not a build: it makes sure the desktop crate still compiles against the library
       # crates (a dependency bump or an API change in them can break it without breaking their tests).
       - name: Check that plinth-desktop compiles

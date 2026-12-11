@@ -53,8 +53,12 @@ pub use security::SecurityConfig;
 use security::{Decision, FailureLimiter, RouteClass};
 
 use crate::error::{Error, Result};
+use crate::instances::registry::{
+    IdResolution, InstanceRegistry, QueuePermit, QueueRefusal, RegistryInstance, RouteOutcome, RoutingMap,
+};
 use crate::library::utc_iso;
 use crate::manage::Management;
+use crate::runner::RunnerState;
 use crate::metrics::usage::{self, UsageTap};
 use crate::metrics::{self, InFlight, MetricsService, RequestRecord, RequestResult};
 use crate::thinking;
@@ -223,6 +227,14 @@ struct GwState {
     recent: Mutex<VecDeque<String>>,
     /// See [`GatewayConfig::admin`].
     admin: RwLock<Option<Arc<dyn AdminActions>>>,
+    /// The multi-instance registry (docs/instances-v1.md section 4): one runner and one queue
+    /// per alias, owned by the host and handed to the gateway with [`Gateway::set_registry`].
+    /// `None` is the 0.1.7 single-backend mode (`backend` above), unchanged.
+    registry: RwLock<Option<InstanceRegistry>>,
+    /// Which alias answers `/v1/messages` itself (docs/instances-v1.md section 4.3): the probe
+    /// result is a **field of the instance**, so two instances may differ. Probed once per
+    /// (alias, port) and kept — a relaunch lands on a new port and is probed again.
+    native_messages: Mutex<HashMap<(String, u16), bool>>,
 }
 
 /// One client address that has used the gateway.
@@ -384,6 +396,8 @@ impl Gateway {
             clients: Mutex::new(HashMap::new()),
             recent: Mutex::new(VecDeque::new()),
             admin: RwLock::new(cfg.admin.clone()),
+            registry: RwLock::new(None),
+            native_messages: Mutex::new(HashMap::new()),
         });
         let app = Router::new().fallback(handle).with_state(state.clone());
         let serving = spawn_serving(listener, app.clone())?;
@@ -590,6 +604,20 @@ impl Gateway {
         self.state.backend.read().unwrap().clone()
     }
 
+    /// Hands the gateway the multi-instance registry (docs/instances-v1.md section 4): routing
+    /// by `model` (section 4.1) and by `/i/<alias>/` path (section 3), the `/v1/models` listing
+    /// from the one routing map (section 4.2), and per-instance queueing (section 5) all read it.
+    /// Without one the gateway keeps its 0.1.7 single-backend behaviour (`set_backend`) exactly.
+    /// `None` removes it again (the host's shutdown path).
+    pub fn set_registry(&self, r: Option<InstanceRegistry>) {
+        *self.state.registry.write().unwrap() = r;
+    }
+
+    /// The registry this gateway routes through, if the host attached one.
+    pub fn registry(&self) -> Option<InstanceRegistry> {
+        self.state.registry.read().unwrap().clone()
+    }
+
     /// Requests in flight and the time since the last one. The idle unload of an auto-loaded model reads this.
     pub fn activity(&self) -> Activity {
         Activity { in_flight: self.state.in_flight.load(Ordering::Relaxed), idle_for: self.state.last_activity.lock().unwrap().elapsed() }
@@ -723,6 +751,9 @@ struct Entry {
     record: bool,
     prompt_chars: u64,
     alias: Option<String>,
+    /// Which precedence row routed this request (`id`, `default`, `compat`, `path`), for the
+    /// access log (docs/instances-v1.md sections 4.1, 3). `None` in single-backend mode.
+    route_kind: Option<&'static str>,
     engine: Option<EngineId>,
     tap: Option<Arc<Mutex<UsageTap>>>,
     inflight: Option<InFlight>,
@@ -861,6 +892,8 @@ impl Drop for LogGuard {
             "stream": e.stream,
             "model": e.model,
             "backend_port": e.backend_port,
+            "alias": e.alias,
+            "route": e.route_kind,
             "translated": e.translated,
             "bytes_out": e.bytes,
             "client_aborted": cancelled,
@@ -913,10 +946,17 @@ impl Drop for LogGuard {
 
 type ByteStream = Pin<Box<dyn Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send>>;
 
-/// Counts bytes and marks the log entry complete when the stream ends.
+/// Counts bytes and marks the log entry complete when the stream ends. `permit` is the
+/// instance's queue slot (section 5): held from admission to the end of the stream, so a
+/// streamed answer keeps the slot and a client that abandons the stream releases it when this
+/// stream is dropped.
 struct Guarded {
     inner: ByteStream,
     guard: Option<LogGuard>,
+    /// The instance's queue slot (section 5), held for its `Drop`: the slot lives exactly as
+    /// long as the body does, so a client that abandons the stream returns it to the next
+    /// waiter instead of leaking it.
+    _permit: Option<QueuePermit>,
 }
 
 impl Stream for Guarded {
@@ -1052,8 +1092,14 @@ fn anthropic_error(status: u16, c: Coded, message: &str, g: &mut LogGuard) -> Re
 }
 
 fn stream_response(status: StatusCode, content_type: HeaderValue, stream: ByteStream, mut g: LogGuard) -> Response {
+    stream_response_permit(status, content_type, stream, g, None)
+}
+
+/// [`stream_response`] carrying the instance's queue permit (see [`Guarded`]): the slot is
+/// released when the stream ends or is dropped, never before.
+fn stream_response_permit(status: StatusCode, content_type: HeaderValue, stream: ByteStream, mut g: LogGuard, permit: Option<QueuePermit>) -> Response {
     g.entry.status = status.as_u16();
-    let mut r = Response::new(Body::from_stream(Guarded { inner: stream, guard: Some(g) }));
+    let mut r = Response::new(Body::from_stream(Guarded { inner: stream, guard: Some(g), _permit: permit }));
     *r.status_mut() = status;
     r.headers_mut().insert(header::CONTENT_TYPE, content_type);
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -1273,6 +1319,13 @@ async fn route(
     if security::classify(path) == RouteClass::Management {
         return management(st, g, &method, path, query, body, max_body, admitted, from_this_pc).await;
     }
+    // Multi-backend mode (docs/instances-v1.md section 4): everything below `/i/<alias>/...`
+    // or `/v1/...` is routed through the registry. Without a registry the 0.1.7 single-backend
+    // path below runs unchanged.
+    let registry = { st.registry.read().unwrap().clone() };
+    if let Some(reg) = &registry {
+        return route_instances(st, reg.clone(), g, method, path, query, headers, body, max_body).await;
+    }
     let mut backend = st.backend.read().unwrap().clone();
     g.entry.backend_port = backend.as_ref().map(|b| b.port);
     let mg = st.management.read().unwrap().clone();
@@ -1444,6 +1497,532 @@ async fn models_listing(st: &Arc<GwState>, mut g: LogGuard, backend: Option<&Act
     json_response(200, json!({"object": "list", "data": data}), &mut g)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Multi-backend routing (docs/instances-v1.md sections 3, 4, 5)
+// ---------------------------------------------------------------------------------------------
+
+/// Parses `/i/<alias>/...`: the alias segment after `/i/`, and the remainder the backend sees
+/// (`/i/coder/v1/chat/completions` → (`coder`, `/v1/chat/completions`); `/i/coder/health` →
+/// (`coder`, `/health`)). `None` for any other path. The alias is matched exactly like the
+/// routing key (case-insensitive, trimmed) by the caller.
+fn instance_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/i/")?;
+    let (alias, tail) = rest.split_once('/')?;
+    if alias.is_empty() {
+        return None;
+    }
+    Some((alias, tail))
+}
+
+/// One instance as `/health`, `/plinth/status` and `/i/<alias>/health` show it (section 4.5):
+/// the definition's identity, the runner's live state and the queue counters. One shape, three
+/// places, so the three cannot describe the same instance differently.
+fn instance_status_json(i: &RegistryInstance) -> Value {
+    json!({
+        "alias": i.definition.alias,
+        "state": i.view.state.as_str(),
+        "port": i.view.port,
+        "model_alias": i.definition.model_alias,
+        "engine": i.definition.engine.id.as_str(),
+        "queue": i.queue,
+    })
+}
+
+/// The admitted target of one multi-backend request: the alias, its backend port while it runs,
+/// whether its engine answers `/v1/messages` itself (section 4.3: a field of the instance, so
+/// two instances may differ), and its engine for the thinking rewrite.
+struct InstanceTarget {
+    alias: String,
+    port: u16,
+    native_messages: bool,
+    engine: Option<EngineId>,
+}
+
+/// Answers one request through the registry. Routing order (section 4.1): the `/i/<alias>/`
+/// path wins (row 1, `model` ignored) → `model` matches an id (row 2) → empty `model` to
+/// `default` or the sole instance (row 3) → explicit unknown with exactly one instance is
+/// compatibility mode (row 4, logged `compat`) → with two or more instances the honest 404
+/// listing every known id (rows 5–6; an explicit name never falls back to `default`) → no
+/// instance at all keeps the existing 503 `no_model_running` (row 7). One map snapshot serves
+/// `/v1/models` and the routing decision of this request together.
+#[allow(clippy::too_many_arguments)]
+async fn route_instances(
+    st: &Arc<GwState>,
+    reg: InstanceRegistry,
+    mut g: LogGuard,
+    method: Method,
+    path: &str,
+    query: &str,
+    headers: &HeaderMap,
+    body: Body,
+    max_body: usize,
+) -> Response {
+    // Section 4.1's visibility guard: an external definition edit is visible before the next
+    // request that could use it (a stat-only check when nothing changed).
+    reg.refresh().await;
+    // One map object for this request's listing and its routing decision, so there is no window
+    // in which `/v1/models` advertises an id that routing refuses or the other way round.
+    let map = reg.snapshot().await;
+
+    // GET /health (section 4.5): `backend` keeps its exact 0.1.7 shape and keeps meaning "the
+    // `default` instance" (absent when `default` is not running), and `instances` joins it. The
+    // management status view (`/plinth/status`) gains the same array in `management()` below.
+    if method == Method::GET && path == "/health" {
+        let sec = st.security.read().unwrap().clone();
+        let listed = reg.list().await;
+        let default = listed.iter().find(|i| i.definition.alias.eq_ignore_ascii_case("default"));
+        let backend = default.and_then(|i| {
+            i.view.port.filter(|_| i.view.is_published()).map(|port| ActiveBackend {
+                port,
+                alias: i.definition.alias.clone(),
+                native_messages: cached_native_messages(st, &i.definition.alias, port),
+                engine: Some(i.definition.engine.id),
+            })
+        });
+        let body = json!({
+            "gateway": "ok",
+            "uptime_secs": st.started.elapsed().as_secs(),
+            "backend": backend,
+            "instances": listed.iter().map(instance_status_json).collect::<Vec<Value>>(),
+            "messages_mode": if st.mode.load(Ordering::Relaxed) == MessagesMode::Translate as u8 { "translate" } else { "auto" },
+            "thinking": {
+                "per_request": thinking::route_of(default.map(|i| i.definition.engine.id)) == thinking::ThinkingRoute::ChatTemplate,
+                "off_by_default": st.api_thinking_off.load(Ordering::Relaxed),
+            },
+            "remote": { "enabled": sec.remote, "listen": st.listen.read().unwrap().to_string() },
+        });
+        return json_response(200, body, &mut g);
+    }
+
+    // Row 1 of section 4.1, answered by the gateway itself: the alias's own health, never
+    // forwarded, so it answers for a stopped instance too.
+    if method == Method::GET {
+        if let Some((alias, "health")) = instance_path(path) {
+            return instance_health(&reg, alias, g).await;
+        }
+    }
+
+    let (path_alias, inner_path): (Option<String>, String) = match instance_path(path) {
+        Some((alias, rest)) => (Some(alias.to_string()), format!("/{rest}")),
+        None => (None, path.to_string()),
+    };
+
+    // `GET /v1/models` (section 4.2), and its path form which is that one instance's own listing
+    // (section 3): both generated from the same map this request routes by.
+    if method == Method::GET && matches!(inner_path.as_str(), "/v1/models" | "/v1/models/") {
+        return match &path_alias {
+            Some(alias) => instance_models_for(&map, &reg, alias, g).await,
+            None => instances_models_listing(st, &reg, &map, g).await,
+        };
+    }
+
+    let is_post_api = method == Method::POST
+        && matches!(inner_path.as_str(), "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages");
+    if !is_post_api {
+        return openai_error(
+            404,
+            Coded::new(Code::RouteNotFound).with("method", method.as_str()).with("path", path),
+            &format!("{method} {path} is not served by the Plinth gateway"),
+            "not_found",
+            &mut g,
+        );
+    }
+    let messages = inner_path == "/v1/messages";
+    let err = |g: &mut LogGuard, status: u16, c: Coded, msg: &str, kind: &str| -> Response {
+        if messages {
+            anthropic_error(status, c, msg, g)
+        } else {
+            openai_error(status, c, msg, kind, g)
+        }
+    };
+    g.start_recording(0, None);
+    let bytes = match axum::body::to_bytes(body, max_body).await {
+        Ok(b) => b,
+        Err(_) => return err(&mut g, 413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large"),
+    };
+    let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+    if let Some(v) = &parsed {
+        g.entry.stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
+        g.entry.model = v.get("model").and_then(Value::as_str).map(String::from);
+        g.entry.prompt_chars = usage::prompt_chars(v) as u64;
+        g.describe_live(g.entry.stream, g.entry.prompt_chars);
+    }
+
+    // Section 4.1's precedence. The path wins outright and the body's `model` is not read for it.
+    let (alias, route): (String, &'static str) = match &path_alias {
+        Some(pa) => match map.by_alias(pa) {
+            Some(e) => (e.alias.clone(), "path"),
+            None => {
+                return err(&mut g, 404, Coded::new(Code::InstanceUnknown).with("alias", pa.as_str()), &format!("there is no instance called {pa:?}"), "instance_unknown");
+            }
+        },
+        None => match map.route_model(g.entry.model.as_deref()) {
+            RouteOutcome::Instance { alias, kind } => (alias, kind.as_str()),
+            RouteOutcome::Conflict { id, aliases } => {
+                let msg = format!("the name {id:?} is claimed by more than one instance ({}); Plinth refuses to guess which one you mean", aliases.join(", "));
+                let c = Coded::new(Code::InstanceAliasConflict).with("alias", id).with("other", aliases.join(", "));
+                return err(&mut g, 409, c, &msg, "instance_alias_conflict");
+            }
+            RouteOutcome::NotFound { id, known } => {
+                let list = known.join(", ");
+                let msg = if id.is_empty() {
+                    format!("no model name was given and there is no default instance; known ids: {list}")
+                } else {
+                    format!("no instance declares {id:?}; known ids: {list}")
+                };
+                let c = Coded::new(Code::ModelNotFound)
+                    .with("id", id)
+                    .with("known", Value::Array(known.into_iter().map(Value::String).collect()));
+                return err(&mut g, 404, c, &msg, "model_not_found");
+            }
+            RouteOutcome::NoInstances => {
+                return err(&mut g, 503, Coded::new(Code::NoModelRunning), "No model is running yet. Start one in Plinth, then try again.", "no_model_running");
+            }
+        },
+    };
+    g.entry.alias = Some(alias.clone());
+    g.entry.route_kind = Some(route);
+
+    let Some(inst) = reg.get(&alias).await else {
+        return err(&mut g, 404, Coded::new(Code::InstanceUnknown).with("alias", alias.as_str()), &format!("there is no instance called {alias:?}"), "instance_unknown");
+    };
+    let view = inst.view.clone();
+    g.entry.backend_port = view.port;
+    // State answers come from the runner's live view, never a stale port (section 3): a request
+    // naming an instance that is not published is answered from its state, never forwarded. A
+    // `starting` instance is answered at once with `instance_starting` + `Retry-After` (section
+    // 4.4's third bullet) rather than queued behind its own start: nothing starts an instance on
+    // request in this slice (that is section 5.3's auto-load, which is not wired here), so there
+    // is no start for a waiter to join and no port to forward to yet.
+    if !view.is_published() {
+        let detail = view.last_exit_line.clone().unwrap_or_default();
+        let (status, code, msg, kind_str) = match view.state {
+            RunnerState::Stopped => (503, Coded::new(Code::InstanceNotRunning).with("alias", alias.as_str()), format!("instance {alias:?} is not running; start it first"), "instance_not_running"),
+            RunnerState::Stopping => (503, Coded::new(Code::InstanceStopping).with("alias", alias.as_str()), format!("instance {alias:?} is stopping; no new request is admitted to it"), "instance_stopping"),
+            RunnerState::Failed => (503, Coded::new(Code::InstanceFailed).with("alias", alias.as_str()).with("detail", detail.clone()), if detail.is_empty() { format!("instance {alias:?} failed") } else { format!("instance {alias:?} failed: {detail}") }, "instance_failed"),
+            RunnerState::Starting => (503, Coded::new(Code::InstanceStarting).with("alias", alias.as_str()), format!("instance {alias:?} is still starting; try again in a few seconds"), "instance_starting"),
+            RunnerState::Running => (503, Coded::new(Code::InstanceStarting).with("alias", alias.as_str()), format!("instance {alias:?} is still starting; try again in a few seconds"), "instance_starting"),
+        };
+        let mut r = err(&mut g, status, code, &msg, kind_str);
+        retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
+        return r;
+    }
+    let port = view.port.expect("a published instance carries its port");
+    let engine = Some(inst.definition.engine.id);
+    g.entry.engine = engine;
+    let native_messages = if messages {
+        native_messages_for(st, &alias, port).await
+    } else {
+        false
+    };
+    let target = InstanceTarget {
+        alias: alias.clone(),
+        port,
+        native_messages,
+        engine,
+    };
+
+    // Section 5's per-instance queue: admission is per alias, so a busy `default` never delays
+    // `coder`. The permit rides the streamed body to its end (see [`Guarded`]).
+    let Some(q) = reg.queue_handle(&alias).await else {
+        return err(&mut g, 404, Coded::new(Code::InstanceUnknown).with("alias", alias.as_str()), &format!("there is no instance called {alias:?}"), "instance_unknown");
+    };
+    let permit = match q.acquire().await {
+        Ok(p) => p,
+        Err(refusal) => {
+            // Section 5.2: the reason maps to one answer each.
+            match &refusal {
+                QueueRefusal::Stopping => {
+                    let mut r = err(&mut g, 503, Coded::new(Code::InstanceStopping).with("alias", alias.as_str()), &format!("instance {alias:?} is stopping; no new request is admitted to it"), "instance_stopping");
+                    retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
+                    return r;
+                }
+                QueueRefusal::Failed(line) => {
+                    let msg = if line.is_empty() { format!("instance {alias:?} failed") } else { format!("instance {alias:?} failed: {line}") };
+                    let mut r = err(&mut g, 503, Coded::new(Code::InstanceFailed).with("alias", alias.as_str()).with("detail", line.clone()), &msg, "instance_failed");
+                    retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
+                    return r;
+                }
+                QueueRefusal::Busy | QueueRefusal::WaitTimeout => {}
+            }
+            // A refusal that raced a stop or a crash is answered from the state the runner now
+            // reports (`instance_stopping`/`instance_failed`), not from the generic busy.
+            if let Some(now) = reg.get(&alias).await {
+                let v = &now.view;
+                if matches!(v.state, RunnerState::Stopping | RunnerState::Stopped) {
+                    let mut r = err(&mut g, 503, Coded::new(Code::InstanceStopping).with("alias", alias.as_str()), &format!("instance {alias:?} is stopping; no new request is admitted to it"), "instance_stopping");
+                    retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
+                    return r;
+                }
+                if v.state == RunnerState::Failed {
+                    let detail = v.last_exit_line.clone().unwrap_or_default();
+                    let msg = if detail.is_empty() { format!("instance {alias:?} failed") } else { format!("instance {alias:?} failed: {detail}") };
+                    let mut r = err(&mut g, 503, Coded::new(Code::InstanceFailed).with("alias", alias.as_str()).with("detail", detail), &msg, "instance_failed");
+                    retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
+                    return r;
+                }
+            }
+            let mut r = err(&mut g, 429, Coded::new(Code::InstanceBusy).with("alias", alias.as_str()), &format!("instance {alias:?} is busy and its queue is full; try again in a few seconds"), "instance_busy");
+            retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
+            return r;
+        }
+    };
+    // A stop that landed while this request waited must not be forwarded to a dead port (the
+    // queue's wall normally answers that first; this is the belt to its suspenders).
+    if let Some(cur) = reg.runner_handle(&alias).await {
+        let v = cur.view();
+        if !v.is_published() || v.port != Some(port) {
+            drop(permit);
+            let detail = v.last_exit_line.clone().unwrap_or_default();
+            let msg = if detail.is_empty() { format!("instance {alias:?} is not running") } else { format!("instance {alias:?} failed: {detail}") };
+            let mut r = err(&mut g, 503, Coded::new(Code::InstanceStopping).with("alias", alias.as_str()), &msg, "instance_stopping");
+            retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
+            return r;
+        }
+    }
+
+    if messages {
+        let translate = st.mode.load(Ordering::Relaxed) == MessagesMode::Translate as u8 || !target.native_messages;
+        if translate {
+            let Some(v) = parsed.clone() else {
+                return anthropic_error(400, Coded::new(Code::InvalidJson).with("detail", ""), "the request body is not valid JSON", &mut g);
+            };
+            return translated_messages_permit(st, g, &target, v, st.api_thinking_off.load(Ordering::Relaxed), permit).await;
+        }
+    }
+    let fwd_body = if matches!(inner_path.as_str(), "/v1/chat/completions" | "/v1/messages") {
+        rewrite_thinking(parsed.as_ref(), bytes, target.engine, st.api_thinking_off.load(Ordering::Relaxed))
+    } else {
+        bytes
+    };
+    proxy_instance(st, g, &target, &method, &format!("{inner_path}{query}"), headers, fwd_body, messages, permit).await
+}
+
+/// `GET /i/<alias>/health` (section 3): this instance's own state, answered by the gateway and
+/// never forwarded, so it answers for a stopped or failed instance too.
+async fn instance_health(reg: &InstanceRegistry, alias: &str, mut g: LogGuard) -> Response {
+    match reg.get(alias).await {
+        None => openai_error(404, Coded::new(Code::InstanceUnknown).with("alias", alias), &format!("there is no instance called {alias:?}"), "instance_unknown", &mut g),
+        Some(inst) => {
+            g.entry.alias = Some(inst.definition.alias.clone());
+            g.entry.route_kind = Some("path");
+            g.entry.backend_port = inst.view.port;
+            json_response(200, instance_status_json(&inst), &mut g)
+        }
+    }
+}
+
+/// Which instance answers `/v1/messages` itself (section 4.3): probed once per (alias, port) and
+/// kept, because the answer belongs to the instance's engine and not to the gateway — two
+/// instances may differ, and a relaunch on a new port is probed again. A probe that fails leaves
+/// that instance on the translation path, as 0.1.7 did for an engine that does not answer
+/// `/v1/messages`.
+async fn native_messages_for(st: &Arc<GwState>, alias: &str, port: u16) -> bool {
+    let key = (alias.to_ascii_lowercase(), port);
+    if let Some(v) = st.native_messages.lock().unwrap().get(&key) {
+        return *v;
+    }
+    let native = probe_native_messages(port).await;
+    st.native_messages.lock().unwrap().insert(key, native);
+    native
+}
+
+/// The same answer without a probe: the health view never waits five seconds for a capability.
+fn cached_native_messages(st: &GwState, alias: &str, port: u16) -> bool {
+    st.native_messages
+        .lock()
+        .unwrap()
+        .get(&(alias.to_ascii_lowercase(), port))
+        .copied()
+        .unwrap_or(false)
+}
+
+/// `GET /v1/models` in multi-backend mode (section 4.2): every id in the routing map — each
+/// instance's alias and `model_alias`, nothing else — with `loaded`/`engine_model` as annotations
+/// that can only be `unknown` where the truth is not known (a probe that fails, times out or
+/// answers garbage never adds, drops or renames an id). An engine's self-reported id is display
+/// only: never a listed id, never routable.
+async fn instances_models_listing(st: &Arc<GwState>, reg: &InstanceRegistry, map: &RoutingMap, mut g: LogGuard) -> Response {
+    let listed = reg.list().await;
+    let mut data: Vec<Value> = Vec::new();
+    for e in map.entries() {
+        let inst = listed.iter().find(|i| i.definition.alias.eq_ignore_ascii_case(&e.alias));
+        let loaded = inst.is_some_and(|i| i.view.is_published());
+        // Probed once per instance, not once per id: the probe is display only (section 4.2).
+        let engine_model = match inst.and_then(|i| i.view.port) {
+            Some(port) if loaded => probe_engine_model(st, port).await,
+            _ => None,
+        };
+        for (n, id) in e.ids().iter().enumerate() {
+            // A duplicated id routes nowhere and is therefore not listed (sections 4.1, 4.2).
+            if !matches!(map.resolve(id), IdResolution::Found(a) if a.eq_ignore_ascii_case(&e.alias)) {
+                continue;
+            }
+            let mut row = json!({"id": id, "object": "model", "owned_by": "plinth", "loaded": loaded, "instance": e.alias});
+            let o = row.as_object_mut().expect("an object");
+            if n == 0 {
+                if let Some(ma) = &e.model_alias {
+                    o.insert("model_alias".into(), json!(ma));
+                }
+                if inst.is_some_and(|i| i.definition.auto_load == crate::instances::AutoLoad::Allow) {
+                    o.insert("auto_load".into(), json!(true));
+                }
+            }
+            if loaded {
+                o.insert("engine_model".into(), json!(engine_model.clone().unwrap_or_else(|| "unknown".to_string())));
+            }
+            data.push(row);
+        }
+    }
+    json_response(200, json!({"object": "list", "data": data}), &mut g)
+}
+
+/// `GET /i/<alias>/v1/models`: that instance's own ids (section 3) — the same map rows the
+/// gateway listing carries for it, so the two can never disagree about which ids route.
+async fn instance_models_for(map: &RoutingMap, reg: &InstanceRegistry, alias: &str, mut g: LogGuard) -> Response {
+    let Some(entry) = map.by_alias(alias) else {
+        return openai_error(404, Coded::new(Code::InstanceUnknown).with("alias", alias), &format!("there is no instance called {alias:?}"), "instance_unknown", &mut g);
+    };
+    let loaded = reg.get(alias).await.is_some_and(|i| i.view.is_published());
+    let mut data: Vec<Value> = Vec::new();
+    for id in entry.ids() {
+        if !matches!(map.resolve(id), IdResolution::Found(a) if a.eq_ignore_ascii_case(&entry.alias)) {
+            continue;
+        }
+        data.push(json!({"id": id, "object": "model", "owned_by": "plinth", "loaded": loaded, "instance": entry.alias}));
+    }
+    json_response(200, json!({"object": "list", "data": data}), &mut g)
+}
+
+/// Probes one running instance's self-reported model id for display (section 4.2). Any failure
+/// — unreachable, non-JSON, no `data[0].id` — is `None`, which the listing renders `unknown`.
+/// The probed id never enters the map and never routes.
+async fn probe_engine_model(st: &Arc<GwState>, port: u16) -> Option<String> {
+    let url = format!("http://127.0.0.1:{port}/v1/models");
+    let r = st.http.get(&url).timeout(Duration::from_secs(2)).send().await.ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let v: Value = r.json().await.ok()?;
+    v.get("data")?.as_array()?.first()?.get("id")?.as_str().map(str::to_string)
+}
+
+/// Forwards to one instance (section 4.3: one shared HTTP client, streaming pass-through, the
+/// per-request metrics tap) carrying its queue permit to the end of the stream.
+#[allow(clippy::too_many_arguments)]
+async fn proxy_instance(
+    st: &Arc<GwState>,
+    mut g: LogGuard,
+    target: &InstanceTarget,
+    method: &Method,
+    path_and_query: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    anthropic_errors: bool,
+    permit: QueuePermit,
+) -> Response {
+    let url = format!("http://127.0.0.1:{}{path_and_query}", target.port);
+    let mut rq = st.http.request(method.clone(), &url);
+    if let Some(ct) = headers.get(header::CONTENT_TYPE) {
+        rq = rq.header(header::CONTENT_TYPE, ct);
+    }
+    if method == Method::POST {
+        rq = rq.body(body);
+    }
+    match rq.send().await {
+        Ok(up) => {
+            let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let ct = up
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok())
+                .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+            let is_sse = ct.to_str().is_ok_and(|c| c.starts_with("text/event-stream"));
+            let tap = g.attach_tap(is_sse);
+            let stream: ByteStream = Box::pin(up.bytes_stream().map(move |r| {
+                if let (Ok(b), Some(t)) = (&r, &tap) {
+                    t.lock().unwrap().push(b);
+                }
+                r.map_err(std::io::Error::other)
+            }));
+            stream_response_permit(status, ct, stream, g, Some(permit))
+        }
+        Err(e) => {
+            drop(permit);
+            let msg = format!("The model engine did not answer ({e}). It may have stopped or may still be loading.");
+            let c = Coded::new(Code::EngineUnavailable).with("detail", e.to_string());
+            if anthropic_errors {
+                anthropic_error(502, c, &msg, &mut g)
+            } else {
+                openai_error(502, c, &msg, "engine_unavailable", &mut g)
+            }
+        }
+    }
+}
+
+/// `/v1/messages` translation for one instance (section 4.3: the probe result is a field of
+/// the instance's backend, so two instances may differ), carrying its queue permit.
+#[allow(clippy::too_many_arguments)]
+async fn translated_messages_permit(st: &Arc<GwState>, mut g: LogGuard, target: &InstanceTarget, req: Value, api_thinking_off: bool, permit: QueuePermit) -> Response {
+    g.entry.translated = true;
+    let requested_model = req.get("model").and_then(Value::as_str).unwrap_or(&target.alias).to_string();
+    let chat = match anthropic::to_chat_request(&req, &target.alias) {
+        Ok(c) => c,
+        Err(m) => {
+            drop(permit);
+            return anthropic_error(400, Coded::new(Code::InvalidRequest).with("detail", m.clone()), &m, &mut g);
+        }
+    };
+    let mut chat = chat;
+    thinking::apply_translated(&req, &mut chat, target.engine, api_thinking_off);
+    let stream = chat.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let url = format!("http://127.0.0.1:{}/v1/chat/completions", target.port);
+    let up = match st.http.post(&url).json(&chat).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            drop(permit);
+            return anthropic_error(502, Coded::new(Code::EngineUnavailable).with("detail", e.to_string()), &format!("The model engine did not answer ({e}). It may have stopped or may still be loading."), &mut g);
+        }
+    };
+    let status = up.status();
+    if !status.is_success() {
+        let body = up.bytes().await.unwrap_or_default();
+        drop(permit);
+        let m = anthropic::upstream_error_message(&body);
+        return anthropic_error(status.as_u16(), Coded::new(Code::EngineError).with("detail", m.clone()), &m, &mut g);
+    }
+    let tap = g.attach_tap(stream);
+    if !stream {
+        let bytes = up.bytes().await.ok();
+        drop(permit);
+        if let (Some(b), Some(t)) = (&bytes, &tap) {
+            t.lock().unwrap().push(b);
+        }
+        return match bytes.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            Some(v) => json_response(200, anthropic::to_message(&v, &requested_model), &mut g),
+            None => anthropic_error(502, Coded::new(Code::EngineBadJson), "the engine returned an answer that is not valid JSON", &mut g),
+        };
+    }
+    let tr = Arc::new(Mutex::new(anthropic::StreamTranslator::new(&requested_model)));
+    let tr2 = tr.clone();
+    let events = up.bytes_stream().map(move |r| {
+        if let (Ok(b), Some(t)) = (&r, &tap) {
+            t.lock().unwrap().push(b);
+        }
+        let evs = match r {
+            Ok(b) => tr.lock().unwrap().push(&b),
+            Err(e) => tr.lock().unwrap().error(&e.to_string()),
+        };
+        futures_util::stream::iter(evs.into_iter().map(Ok::<_, std::io::Error>))
+    });
+    let tail = futures_util::stream::once(async move {
+        let evs = tr2.lock().unwrap().finish();
+        futures_util::stream::iter(evs.into_iter().map(Ok::<_, std::io::Error>))
+    });
+    let body: ByteStream = Box::pin(events.chain(tail).flatten());
+    stream_response_permit(StatusCode::OK, HeaderValue::from_static("text/event-stream; charset=utf-8"), body, g, Some(permit))
+}
+
 async fn proxy(
     st: &Arc<GwState>,
     mut g: LogGuard,
@@ -1576,7 +2155,9 @@ fn manage_error(g: &mut LogGuard, e: crate::manage::ManageError) -> Response {
 }
 
 /// The gateway's own state for the app's Settings and the `/admin` status section. No key is ever part of it.
-fn status_view(st: &Arc<GwState>, svc: Option<&MetricsService>, mg: Option<&dyn Management>) -> Value {
+/// In multi-backend mode it gains `instances` (section 4.5) and keeps `model` (the metrics model
+/// status of `default`) exactly as before, so the 0.1.7 Settings page shows the same thing.
+fn status_view(st: &Arc<GwState>, svc: Option<&MetricsService>, mg: Option<&dyn Management>, instances: Option<Vec<Value>>) -> Value {
     let sec = st.security.read().unwrap().clone();
     json!({
         "gateway": "ok",
@@ -1585,6 +2166,7 @@ fn status_view(st: &Arc<GwState>, svc: Option<&MetricsService>, mg: Option<&dyn 
         "uptime_secs": st.started.elapsed().as_secs(),
         "listen": st.listen.read().unwrap().to_string(),
         "backend": st.backend.read().unwrap().clone(),
+        "instances": instances,
         "remote": { "enabled": sec.remote, "management_remote": sec.management_remote, "loopback_exempt": sec.loopback_exempt },
         "lan": { "enabled": sec.remote, "require_key": sec.remote && sec.lan_require_key },
         "clients": st.clients_json(),
@@ -1641,7 +2223,14 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
     };
     match (method.as_str(), sub) {
         ("GET", "") | ("GET", "/status") => {
-            let out = status_view(st, svc.as_ref(), mg.as_deref());
+            let registry = { st.registry.read().unwrap().clone() };
+            // In multi-backend mode the status view gains `instances` and keeps `model` (the
+            // metrics status of `default`), so the 0.1.7 Settings page shows what it showed.
+            let instances = match registry {
+                Some(reg) => Some(reg.list().await.iter().map(instance_status_json).collect()),
+                None => None,
+            };
+            let out = status_view(st, svc.as_ref(), mg.as_deref(), instances);
             json_response(200, out, &mut g)
         }
         // What the /admin page needs about the listener, its addresses, its clients and the program behind it.

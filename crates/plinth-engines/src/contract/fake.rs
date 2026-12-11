@@ -43,6 +43,9 @@ pub struct FakeConfig {
     pub health: FakeHealth,
     /// Number of SSE chunks before `data: [DONE]`.
     pub streaming_chunks: usize,
+    /// How long the helper waits between two SSE chunks. `0` answers at once; a test that has to
+    /// look at the gateway **while a body streams** sets this so the stream outlives the check.
+    pub stream_delay_ms: u64,
     /// The assistant text a chat completion returns.
     pub chat_text: String,
     /// The transcript the audio endpoint returns.
@@ -65,6 +68,7 @@ impl Default for FakeConfig {
         Self {
             health: FakeHealth::Ready,
             streaming_chunks: 3,
+            stream_delay_ms: 0,
             chat_text: "Hello from the fake engine.".into(),
             audio_text: "fake transcript".into(),
             accept_extra_args: true,
@@ -229,6 +233,10 @@ impl Engine for FakeEngine {
             "--audio-text".into(),
             self.config.audio_text.clone(),
         ];
+        if self.config.stream_delay_ms > 0 {
+            args.push("--chunk-delay-ms".into());
+            args.push(self.config.stream_delay_ms.to_string());
+        }
         if let Some(reason) = reason {
             args.push("--reason".into());
             args.push(reason.into());

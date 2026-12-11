@@ -84,6 +84,16 @@ jobs:
       - name: Instance runner integration test (fake engine, no GPU or model, Linux)
         run: cargo test -p plinth-engines --test runner
 
+      # The instance registry and the multi-backend gateway (0.1.9 slice 3) on Linux: the same
+      # two suites the Windows job runs — one runner per alias, routing by `model` and by
+      # `/i/<alias>/`, the one routing map behind `/v1/models`, and the per-instance queue over
+      # HTTP. Fake engines only: no GPU, no model.
+      - name: Instance registry integration test (fake engine, no GPU or model, Linux)
+        run: cargo test -p plinth-engines --test registry
+
+      - name: Multi-backend gateway integration test (fake engines, no GPU or model, Linux)
+        run: cargo test -p plinth-engines --test gateway_instances
+
   ui-tests:
     name: UI tests (node, Linux)
     runs-on: ubuntu-latest
