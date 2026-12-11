@@ -974,6 +974,155 @@ details.settings-section[open] > summary .chev { transform: rotate(180deg); }
 .source-row { display: grid; grid-template-columns: 28px minmax(0,1fr) auto; gap: var(--space-10); align-items: center; padding: var(--space-10); border-radius: var(--radius-row); background: var(--color-chip); }
 .source-row .rank { display: grid; place-items: center; width: 24px; height: 24px; border-radius: var(--radius-full); background: var(--color-pebble); color: var(--color-ink); font: var(--type-meta); }
 
+/* delayed explanation hints: short labels stay visible, long prose is one hover/focus away */
+.hint-dot {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin-left: var(--space-6);
+  border: var(--layout-hairline) solid var(--color-outline);
+  border-radius: var(--radius-full);
+  color: var(--color-secondary);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: help;
+  flex: none;
+  user-select: none;
+}
+.hint-dot:hover, .hint-dot:focus-visible { color: var(--color-ink); border-color: var(--color-ink); outline: none; }
+.hint-dot:focus-visible { box-shadow: 0 0 0 var(--layout-focus-w) var(--color-focus); }
+.hint-dot::after {
+  content: attr(data-hint);
+  position: absolute;
+  right: -8px;
+  bottom: calc(100% + 10px);
+  z-index: var(--z-dialog);
+  width: min(280px, calc(100vw - 48px));
+  padding: var(--space-10) var(--space-12);
+  border-radius: var(--radius-row);
+  background: var(--color-ink);
+  color: var(--color-paper);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, .16);
+  font: var(--type-meta);
+  font-weight: 500;
+  line-height: 1.55;
+  text-align: left;
+  white-space: normal;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate3d(0, 4px, 0);
+  transition: opacity var(--motion-fast) var(--motion-ease-enter), transform var(--motion-fast) var(--motion-ease-enter), visibility 0s linear var(--motion-fast);
+}
+.hint-dot:hover::after, .hint-dot:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translate3d(0, 0, 0);
+  transition-delay: 1s;
+}
+.hint-dot::before {
+  content: "";
+  position: absolute;
+  right: 10px;
+  bottom: calc(100% + 4px);
+  width: 10px;
+  height: 10px;
+  background: var(--color-ink);
+  transform: rotate(45deg) scale(.6);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--motion-fast) var(--motion-ease-enter), visibility 0s linear var(--motion-fast);
+  z-index: var(--z-dialog);
+}
+.hint-dot:hover::before, .hint-dot:focus-visible::before { opacity: 1; visibility: visible; transition-delay: 1s; }
+@media (prefers-reduced-motion: reduce) {
+  .hint-dot::after, .hint-dot::before { transform: none; transition-property: opacity, visibility; }
+}
+
+/* Models as server/library object space */
+.model-space { display: grid; grid-template-columns: minmax(360px, .92fr) minmax(430px, 1.08fr); gap: var(--layout-card-gap); align-items: start; }
+.model-index { display: grid; gap: var(--layout-card-gap); min-width: 0; }
+.model-index-section { display: grid; gap: var(--space-8); }
+.section-rule { display: flex; align-items: center; justify-content: space-between; gap: var(--space-10); color: var(--color-ink); padding: 0 var(--space-4); }
+.section-rule > span:last-child { margin-left: auto; }
+.server-card, .library-row { background: var(--color-pebble); border-radius: var(--radius-card); overflow: clip; transition: background-color var(--t-base), box-shadow var(--t-base), transform var(--t-release); }
+.server-card.is-selected, .library-row.is-selected { box-shadow: inset 0 0 0 var(--layout-focus-w) var(--color-ink); }
+.object-select { width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--space-12); padding: var(--space-14) var(--space-16); color: inherit; text-align: left; }
+.object-select:hover { background: var(--color-hover); }
+.object-select:focus-visible { outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: calc(var(--layout-focus-offset) * -1); }
+.object-copy { display: grid; gap: 3px; min-width: 0; }
+.object-copy strong { color: var(--color-ink); overflow-wrap: anywhere; }
+.row-badges { display: flex; align-items: center; gap: var(--space-6); flex-wrap: wrap; justify-content: flex-end; }
+.object-actions { display: flex; gap: var(--space-8); align-items: center; flex-wrap: wrap; padding: 0 var(--space-14) var(--space-12) calc(var(--space-14) + 58px); }
+.restart-note { display: flex; align-items: center; gap: var(--space-8); margin: 0 var(--space-14) var(--space-12) calc(var(--space-14) + 58px); padding: var(--space-8) var(--space-10); border-radius: var(--radius-row); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-meta); }
+.model-detail { position: sticky; top: 0; display: grid; gap: var(--space-14); background: var(--color-pebble); border-radius: var(--radius-card); padding: var(--space-18); min-width: 0; }
+.detail-head { display: flex; align-items: center; gap: var(--space-12); min-width: 0; }
+.detail-head .grow { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.detail-head h2 { font-size: 26px; }
+.detail-actions { display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap; }
+
+/* Launch parameter editor */
+.params-context { margin-bottom: var(--layout-card-gap); }
+.params-context-grid { display: grid; grid-template-columns: 1.3fr .7fr .8fr .9fr; gap: var(--space-12); }
+.context-item { display: grid; gap: 3px; min-width: 0; padding: var(--space-10) var(--space-12); border-radius: var(--radius-row); background: var(--color-chip); }
+.context-item strong { color: var(--color-ink); overflow-wrap: anywhere; }
+.context-item code { overflow-wrap: anywhere; color: var(--color-secondary); font-size: 12px; }
+.restart-banner { display: flex; align-items: flex-start; gap: var(--space-10); margin-top: var(--space-12); border-radius: var(--radius-row); padding: var(--space-10) var(--space-12); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-meta); }
+.restart-banner .icon { width: 20px; height: 20px; flex: none; }
+.params-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(330px, .42fr); gap: var(--layout-card-gap); align-items: start; }
+.params-editor { min-width: 0; gap: var(--space-14); }
+.param-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-10); }
+.param-group { display: grid; gap: var(--space-8); padding-top: var(--space-12); border-top: var(--layout-hairline) solid var(--color-hairline); }
+.param-group-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-10); padding: 0 var(--space-2); }
+.param-row { display: grid; grid-template-columns: minmax(0, 1.06fr) minmax(230px, .74fr); gap: var(--space-14); align-items: center; padding: var(--space-12); border-radius: var(--radius-row); background: var(--color-chip); transition: opacity var(--t-base), background-color var(--t-base); }
+.param-row.is-unsupported { opacity: .58; }
+.param-row.is-unknown { box-shadow: inset 0 0 0 var(--layout-hairline) var(--color-outline); }
+.param-copy { display: grid; gap: var(--space-6); min-width: 0; }
+.param-copy p { color: var(--color-secondary); font: var(--type-meta); line-height: 1.5; }
+.param-label { display: flex; align-items: center; gap: var(--space-6); color: var(--color-ink); font-weight: 700; min-width: 0; }
+.param-label label { overflow-wrap: anywhere; }
+.param-unit { margin-left: auto; color: var(--color-secondary); font: var(--type-tab-label); font-weight: 500; white-space: nowrap; }
+.param-unit + .hint-dot { margin-left: 0; }
+.param-badges { display: flex; align-items: center; gap: var(--space-6); flex-wrap: wrap; }
+.param-control { display: grid; gap: var(--space-8); align-content: center; min-width: 0; }
+.param-control .input { min-height: var(--layout-control-h-sm); }
+.compact-input { align-items: center; }
+.compact-input .t-meta { flex: none; white-space: nowrap; }
+.range-scale { display: flex; justify-content: space-between; color: var(--color-secondary); font: var(--type-tab-label); padding: 0 var(--space-2); }
+input[type="range"] { width: 100%; accent-color: var(--color-action); min-height: 22px; }
+input[type="range"]:focus-visible { outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: var(--layout-focus-offset); border-radius: var(--radius-full); }
+.boolean-control { display: flex; align-items: center; gap: var(--space-10); }
+.segmented-note { display: flex; gap: var(--space-6); align-items: center; flex-wrap: wrap; }
+.param-empty { display: flex; align-items: center; justify-content: center; gap: var(--space-8); min-height: 100px; color: var(--color-secondary); font: var(--type-meta); border: var(--layout-hairline) dashed var(--color-outline); border-radius: var(--radius-row); }
+.extra-args { display: grid; gap: var(--space-8); margin-top: var(--space-12); padding: var(--space-12); border-radius: var(--radius-row); background: var(--color-chip); }
+.extra-args textarea { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.params-side { display: grid; gap: var(--layout-card-gap); min-width: 0; }
+.file-path { display: flex; align-items: flex-start; gap: var(--space-10); padding: var(--space-10) var(--space-12); border-radius: var(--radius-row); background: var(--color-chip); }
+.file-path .icon { width: 20px; height: 20px; flex: none; }
+.file-path code { color: var(--color-ink); overflow-wrap: anywhere; }
+.file-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-8); }
+.file-actions .btn { width: 100%; padding-left: var(--space-8); padding-right: var(--space-8); }
+.json-sample, .json-sample .fold-body, .json-sample pre { min-width: 0; }
+.json-sample pre { width: 100%; box-sizing: border-box; font-size: 11px; }
+.conflict-box { display: grid; gap: var(--space-8); border-radius: var(--radius-row); padding: var(--space-10) var(--space-12); background: var(--color-badge-sand); color: var(--color-badge-ink); }
+.conflict-box .t-meta { color: inherit; }
+.estimate-meter { display: flex; height: 12px; gap: var(--space-2); overflow: hidden; border-radius: var(--radius-full); background: var(--color-chip); }
+.estimate-meter i { display: block; width: var(--w); background: var(--color-chart-1); border-radius: inherit; }
+.estimate-meter i.kv { background: var(--color-chart-2); }
+.estimate-meter i.other { background: var(--color-chart-3); }
+.estimate-legend { display: grid; gap: var(--space-6); list-style: none; padding: 0; color: var(--color-secondary); font: var(--type-meta); }
+.estimate-legend li { display: flex; align-items: center; gap: var(--space-8); }
+.estimate-legend li i { width: 10px; height: 10px; border-radius: var(--radius-full); background: var(--color-chart-1); }
+.estimate-legend li i.kv { background: var(--color-chart-2); }
+.estimate-legend li i.other { background: var(--color-chart-3); }
+.estimate-legend li b { margin-left: auto; color: var(--color-ink); font-variant-numeric: tabular-nums; }
+.command-preview { background: var(--color-ink); color: var(--color-paper); border-radius: var(--radius-row); font-size: 12px; line-height: 1.7; }
+.command-card .inline-info { align-items: flex-start; }
+.params-save-bar { position: sticky; bottom: 0; z-index: 10; display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); margin-top: var(--layout-card-gap); padding: var(--space-10) var(--space-12); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-card); background: color-mix(in srgb, var(--color-paper) 88%, transparent); box-shadow: 0 -8px 24px rgba(0, 0, 0, .08); backdrop-filter: blur(12px); }
+
 /* collapsed explanatory details */
 details.fold { border-top: var(--layout-hairline) solid var(--color-hairline); padding-top: var(--space-10); }
 details.fold summary { cursor: pointer; color: var(--color-ink); font-weight: 600; }
@@ -988,7 +1137,9 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
 
 /* responsive */
 @media (max-width: 1120px) {
-  .hero-grid, .plan-layout, .wide-2-1, .chat-layout { grid-template-columns: 1fr; }
+  .hero-grid, .plan-layout, .wide-2-1, .chat-layout, .model-space, .params-layout { grid-template-columns: 1fr; }
+  .model-detail { position: static; }
+  .params-context-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .three-col, .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-layout { grid-template-columns: 1fr; }
   .settings-nav { position: static; display: flex; overflow-x: auto; padding-bottom: var(--space-4); }
@@ -1007,6 +1158,13 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
   .t-display { font-size: 38px; }
   .slab.compact-slab { min-height: 290px; }
   .three-col, .metric-grid, .two-col, .settings-grid, .dl-grid { grid-template-columns: 1fr; }
+  .param-row { grid-template-columns: 1fr; }
+  .param-toolbar { grid-template-columns: 1fr; }
+  .object-select { grid-template-columns: auto minmax(0,1fr); }
+  .object-select .row-badges { grid-column: 1 / -1; justify-content: flex-start; margin-left: 58px; }
+  .object-actions, .restart-note { margin-left: 0; padding-left: var(--space-14); }
+  .file-actions { grid-template-columns: 1fr; }
+  .params-save-bar { align-items: stretch; flex-direction: column; }
   .msg, .msg-block.assistant .msg { max-width: 92%; }
   .object-toolbar { display: grid; }
   .object-toolbar .input-row { max-width: none; width: 100%; }
@@ -1148,6 +1306,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
             <div class="meta"><span><b>Qwen4-35B-A3B</b> · UD Q4_K_XL</span><span>有效显卡 <b>GPU 0+1</b></span><span>端口 <b>17870</b></span></div>
             <div class="acts">
               <a class="btn btn-slab" href="#/chat"><svg class="icon sm" aria-hidden="true"><use href="#i-chat"/></svg><span>开始聊天</span></a>
+              <a class="btn btn-slab-ghost btn" href="#/models/params/qwen4-35b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>启动参数</a>
               <button class="btn btn-slab-ghost btn" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-stop"/></svg>停止模型</button>
             </div>
             <p class="proof"><svg class="icon sm" aria-hidden="true"><use href="#i-verify"/></svg>双卡分片已实测 · 估算值会标记为估算</p>
@@ -1191,9 +1350,9 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
       <section class="view" data-view="models" hidden aria-labelledby="h-models" data-tab-scope>
         <div class="page-head">
           <div>
-            <p class="t-eyebrow">MODELS · FILES AND VARIANTS</p>
-            <div class="page-title-row"><h1 class="t-display" id="h-models" tabindex="-1">模型</h1><span class="badge mist plain">3 个已入库</span></div>
-            <p class="t-meta object-desc">模型是要下载或导入的文件；一个模型可以包含主文件和可选组件，Plinth 会把它们归在一起，不让组件散成一排「假模型」</p>
+            <p class="t-eyebrow">MODELS · SERVERS AND LIBRARY</p>
+            <div class="page-title-row"><h1 class="t-display" id="h-models" tabindex="-1">模型</h1><span class="badge mist plain">1 个服务 · 3 个已入库</span></div>
+            <p class="t-meta object-desc">「我的模型」分成模型服务器和已下载模型库；右侧显示选中对象上下文<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：模型服务器代表正在运行或已准备启动的服务，模型库代表已经下载或导入的文件对象。发现模型仍然是独立区域，不把远程搜索结果混进本地库。" data-hint="模型服务器是运行/可启动服务；模型库是已下载文件对象。发现模型仍独立，不混入本地库。">?</span></p>
           </div>
           <div class="chips"><span class="chip">为你的电脑推荐</span><span class="chip line">本地导入可用</span></div>
         </div>
@@ -1204,59 +1363,94 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
         </div>
 
         <div class="subtabs" role="tablist" aria-label="模型内容">
-          <button class="subtab" type="button" role="tab" data-tab="downloaded" aria-selected="true">我的模型</button>
-          <button class="subtab" type="button" role="tab" data-tab="discover" aria-selected="false">发现模型</button>
+          <button class="subtab" type="button" role="tab" data-tab="downloaded" data-tab-route="#/models/downloaded" aria-selected="true">我的模型</button>
+          <button class="subtab" type="button" role="tab" data-tab="discover" data-tab-route="#/models/find" aria-selected="false">发现模型</button>
         </div>
 
         <div data-panel="downloaded">
-          <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>这里优先显示「能做什么」：启动、切换、配置；文件明细只在展开后出现</span></div>
-          <div class="model-list" style="margin-top: var(--space-12)">
-            <details class="object-row" open>
-              <summary>
+          <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>服务器、模型库和部署确认共用同一个参数编辑器<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：模型库里的编辑针对下一次启动；运行中的服务器保存后不会热更新，而会显示需要重启。部署确认里的自定义运行配置也打开同一个编辑器，避免两套参数页互相漂移。" data-hint="模型库编辑影响下一次启动；运行中服务器保存后需重启。部署确认打开同一个编辑器，避免两套参数页漂移。">?</span></span></div>
+
+          <div class="model-space" style="margin-top: var(--space-12)">
+            <div class="model-index" aria-label="模型对象列表">
+              <section class="model-index-section" aria-labelledby="h-model-servers">
+                <div class="section-rule" id="h-model-servers"><strong>模型服务器</strong><span class="t-meta">1 运行中 · 1 已停止</span></div>
+
+                <article class="server-card is-selected" data-model-card="qwen4-35b">
+                  <button class="object-select" type="button" data-model-select="qwen4-35b" aria-pressed="true">
+                    <span class="thumb sage"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg></span>
+                    <span class="object-copy"><strong>Qwen4-35B-A3B · UD Q4_K_XL</strong><span class="t-meta">PolyStrata · 端口 17870 · 24.5 GB 显存</span></span>
+                    <span class="row-badges"><span class="badge ink">RUNNING</span><span class="badge sand plain">需重启</span></span>
+                  </button>
+                  <div class="object-actions">
+                    <a class="btn btn-primary sm" href="#/chat">打开聊天</a>
+                    <a class="btn btn-outline sm" href="#/models/params/qwen4-35b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>启动参数</a>
+                    <button class="btn btn-pebble sm" type="button">停止</button>
+                  </div>
+                  <div class="restart-note"><svg class="icon sm" aria-hidden="true"><use href="#i-restart"/></svg><span>上次保存的 KV cache 与线程数将在下次重启后生效</span></div>
+                </article>
+
+                <article class="server-card" data-model-card="heretic-27b">
+                  <button class="object-select" type="button" data-model-select="heretic-27b" aria-pressed="false">
+                    <span class="thumb mist"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg></span>
+                    <span class="object-copy"><strong>Qwen3.8-27B Heretic Abliterated</strong><span class="t-meta">llama.cpp · 已停止 · 19.8 GB 估算</span></span>
+                    <span class="row-badges"><span class="badge mist plain">READY</span></span>
+                  </button>
+                  <div class="object-actions">
+                    <a class="btn btn-primary sm" href="#/prepare">部署/使用</a>
+                    <a class="btn btn-outline sm" href="#/models/params/heretic-27b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>启动参数</a>
+                  </div>
+                </article>
+              </section>
+
+              <section class="model-index-section" aria-labelledby="h-model-library">
+                <div class="section-rule" id="h-model-library"><strong>模型库</strong><span class="t-meta">已下载文件，不混入远程搜索结果</span></div>
+
+                <article class="library-row is-selected" data-model-card="qwen4-35b">
+                  <button class="object-select" type="button" data-model-select="qwen4-35b" aria-pressed="true">
+                    <span class="thumb sage"><svg class="icon" aria-hidden="true"><use href="#i-assets"/></svg></span>
+                    <span class="object-copy"><strong>Qwen4-35B-A3B · UD Q4_K_XL</strong><span class="t-meta">23.9 GB · 双卡已验证 · 2 分片 + MTP</span></span>
+                    <span class="row-badges"><span class="badge ink">RUNNING</span></span>
+                  </button>
+                  <div class="object-actions"><a class="btn btn-pebble sm" href="#/prepare">重新部署</a><a class="btn btn-ghost sm" href="#/models/params/qwen4-35b">启动参数</a></div>
+                </article>
+
+                <article class="library-row" data-model-card="heretic-27b">
+                  <button class="object-select" type="button" data-model-select="heretic-27b" aria-pressed="false">
+                    <span class="thumb mist"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></span>
+                    <span class="object-copy"><strong>Qwen3.8-27B Heretic Abliterated</strong><span class="t-meta">17.2 GB · llama.cpp 兼容 · 单文件 GGUF</span></span>
+                    <span class="row-badges"><span class="badge sage plain">完整</span></span>
+                  </button>
+                  <div class="object-actions"><a class="btn btn-primary sm" href="#/prepare">部署/使用</a><a class="btn btn-ghost sm" href="#/models/params/heretic-27b">启动参数</a></div>
+                </article>
+
+                <article class="library-row" data-model-card="vl-12b">
+                  <button class="object-select" type="button" data-model-select="vl-12b" aria-pressed="false">
+                    <span class="thumb lavender"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></span>
+                    <span class="object-copy"><strong>Qwen3.8-VL-12B Instruct</strong><span class="t-meta">9.8 GB · 视觉 · 主权重 + mmproj</span></span>
+                    <span class="row-badges"><span class="badge mist plain">视觉</span></span>
+                  </button>
+                  <div class="object-actions"><a class="btn btn-outline sm" href="#/prepare">准备启动</a><a class="btn btn-ghost sm" href="#/models/params/vl-12b">启动参数</a></div>
+                </article>
+              </section>
+            </div>
+
+            <aside class="model-detail" id="model-detail" aria-live="polite" aria-label="选中模型详情">
+              <div class="detail-head">
                 <span class="thumb sage"><svg class="icon" aria-hidden="true"><use href="#i-assets"/></svg></span>
-                <span class="grow"><strong>Qwen4-35B-A3B · UD Q4_K_XL</strong><br><span class="t-meta">MoE · 文本 · 2 个权重分片 + MTP 组件 · 23.9 GB</span></span>
-                <span class="row-actions"><span class="badge ink">RUNNING</span><span class="badge sage plain">完整</span></span>
-              </summary>
-              <div class="object-body">
-                <div class="mini-row"><div class="grow"><strong>当前版本</strong><span class="t-meta">推荐用于双 16 GB 显卡；MTP 是加速组件，不是另一个模型</span></div><div class="engine-actions"><a class="btn btn-outline sm" href="#/prepare">重新部署</a><button class="btn btn-pebble sm" type="button">配置</button></div></div>
-                <div class="variant-picker" aria-label="选择模型版本">
-                  <button class="variant" type="button" aria-pressed="true"><b>Q4_K_XL · 推荐</b><small>23.9 GB · 质量与占用平衡</small></button>
-                  <button class="variant" type="button" aria-pressed="false"><b>Q5_K_XL</b><small>28.4 GB · 更高质量</small></button>
-                  <button class="variant" type="button" aria-pressed="false"><b>Q3_K_XL</b><small>18.7 GB · 更低占用</small></button>
-                </div>
-                <div class="file-table" aria-label="模型文件与组件">
-                  <div class="file-row"><div><span class="file-kind t-meta">权重</span><div class="mono">Qwen4-35B-A3B-UD-Q4_K_XL · 2 个分片</div></div><span>22.8 GB</span><span class="badge sage plain">已校验</span><button class="btn btn-ghost sm" type="button">文件明细</button></div>
-                  <div class="file-row"><div><span class="file-kind t-meta">MTP 草稿头</span><div class="mono">MTP/qwen4-mtp-Q4_0.gguf</div></div><span>1.1 GB</span><span class="badge mist plain">可选</span><label class="switch"><input type="checkbox" checked><span class="track"></span><span class="sr">启用 MTP</span></label></div>
-                </div>
-                <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>启用 MTP 可能提升生成速度；它随主模型一起加载，不会出现在模型列表里冒充独立模型</span></div>
+                <div class="grow"><p class="t-eyebrow">SELECTED · MODEL SERVER</p><h2 class="t-section">Qwen4-35B-A3B</h2><p class="t-meta">UD Q4_K_XL · PolyStrata · 正在运行</p></div>
+                <span class="badge ink">RUNNING</span>
               </div>
-            </details>
-
-            <details class="object-row">
-              <summary>
-                <span class="thumb mist"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg></span>
-                <span class="grow"><strong>Qwen3.8-27B Heretic Abliterated</strong><br><span class="t-meta">文本 · 单文件 GGUF · 17.2 GB · 本地导入</span></span>
-                <span class="row-actions"><a class="btn btn-primary sm" href="#/prepare">停止当前并切换</a></span>
-              </summary>
-              <div class="object-body">
-                <div class="inline-warning"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>切换会先停止 Qwen4-35B-A3B，再加载这个模型；会话记录保留，首个回答会慢一些</span></div>
-                <div class="file-table"><div class="file-row"><div><span class="file-kind t-meta">权重</span><div class="mono">Qwen3.8-27B-Heretic-Q4_K_M.gguf</div></div><span>17.2 GB</span><span class="badge sage plain">已校验</span><button class="btn btn-ghost sm" type="button">打开文件夹</button></div></div>
+              <div class="kv">
+                <div><span class="kv-k">服务状态</span><span class="kv-v">端口 17870 · API 就绪</span></div>
+                <div><span class="kv-k">内存提示</span><span class="kv-v">24.5 GB 显存 · 估算</span></div>
+                <div><span class="kv-k">活动 profile</span><span class="kv-v">双卡均衡 · 默认</span></div>
+                <div><span class="kv-k">参数文件</span><span class="kv-v mono">params\qwen4-35b-a3b.launch.json</span></div>
               </div>
-            </details>
-
-            <details class="object-row">
-              <summary>
-                <span class="thumb lavender"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></span>
-                <span class="grow"><strong>Qwen3.8-VL-12B Instruct</strong><br><span class="t-meta">视觉 · 主权重 + mmproj · 9.8 GB · 已下载</span></span>
-                <span class="row-actions"><a class="btn btn-outline sm" href="#/prepare">准备启动</a></span>
-              </summary>
-              <div class="object-body">
-                <div class="file-table">
-                  <div class="file-row"><div><span class="file-kind t-meta">权重</span><div class="mono">Qwen3.8-VL-12B-Q5_K_M.gguf</div></div><span>8.9 GB</span><span class="badge sage plain">已校验</span><button class="btn btn-ghost sm" type="button">文件明细</button></div>
-                  <div class="file-row"><div><span class="file-kind t-meta">视觉投影</span><div class="mono">mmproj-F16.gguf</div></div><span>0.9 GB</span><span class="badge mist plain">随模型加载</span><label class="switch"><input type="checkbox" checked><span class="track"></span><span class="sr">启用视觉投影</span></label></div>
-                </div>
-              </div>
-            </details>
+              <div class="inline-warning"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>这个服务器正在运行；编辑启动参数不会热更新，保存后会标记「需重启」并给出重启入口</span></div>
+              <div class="detail-actions"><a class="btn btn-primary" href="#/chat"><svg class="icon sm" aria-hidden="true"><use href="#i-chat"/></svg>打开聊天</a><a class="btn btn-outline" href="#/models/params/qwen4-35b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="restart-server"><svg class="icon sm" aria-hidden="true"><use href="#i-restart"/></svg>重启应用参数</button></div>
+              <details class="fold" open><summary>文件与组件</summary><div class="fold-body"><div class="file-table"><div class="file-row"><div><span class="file-kind t-meta">权重</span><div class="mono">Qwen4-35B-A3B-UD-Q4_K_XL · 2 个分片</div></div><span>22.8 GB</span><span class="badge sage plain">已校验</span><button class="btn btn-ghost sm" type="button">文件明细</button></div><div class="file-row"><div><span class="file-kind t-meta">MTP 草稿头</span><div class="mono">MTP/qwen4-mtp-Q4_0.gguf</div></div><span>1.1 GB</span><span class="badge mist plain">可选</span><label class="switch"><input type="checkbox" checked><span class="track"></span><span class="sr">启用 MTP</span></label></div></div></div></details>
+              <details class="fold"><summary>版本与引擎适配</summary><div class="fold-body">Q4_K_XL 是双 16 GB 显卡的推荐版本；Q5_K_XL 提供更高质量，Q3_K_XL 提供更低占用。已验证只表示当前组合实测过，不代表其他引擎被禁用。</div></details>
+            </aside>
           </div>
         </div>
 
@@ -1277,7 +1471,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
               <details class="fold"><summary>版本策略</summary><div class="fold-body">推荐 / 更高质量 / 更低占用必须映射到真实文件；没有可靠依据时只给推荐和自定义</div></details>
             </section>
           </div>
-          <div class="inline-info" style="margin-top: var(--space-12)"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>搜索或下载失败不会影响已经下载的模型；网络来源和回退顺序在设置中修改</span></div>
+          <div class="inline-info" style="margin-top: var(--space-12)"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>搜索结果只留在「发现模型」；不会把远程结果混进本机模型库或模型服务器列表</span></div>
         </div>
       </section>
 
@@ -1298,26 +1492,26 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
           </div>
         </section>
 
-        <div class="object-note"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>「已验证」表示这个版本和模型组合实测过；「未验证」表示可以按允许路径尝试，不代表禁用。引擎更新不会把用户锁死在某个旧版本</span></div>
+        <div class="object-note"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>「已验证」只表示实测过；未验证不等于禁用<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：已验证表示这个引擎版本和模型组合实测过；未验证表示可以按允许路径尝试，不代表禁用。引擎更新不会把用户锁死在旧版本，兼容性结论必须来自后端探测或真实测试。" data-hint="已验证表示实测过；未验证可按允许路径尝试，不等于禁用。兼容性结论来自后端探测或真实测试。">?</span></span></div>
 
         <div class="engine-list">
           <details class="engine-row" open>
-            <summary><span class="thumb lavender"><svg class="icon" aria-hidden="true"><use href="#i-engine-polystrata"/></svg></span><span class="grow"><strong>PolyStrata</strong><br><span class="t-meta">双分片直读 · 适合多卡大模型</span></span><span class="engine-state"><span class="badge lavender">BETA</span><span class="badge ink">CURRENT</span></span><span class="row-actions"><button class="btn btn-pebble sm" type="button">详情</button></span></summary>
+            <summary><span class="thumb lavender"><svg class="icon" aria-hidden="true"><use href="#i-engine-polystrata"/></svg></span><span class="grow"><strong>PolyStrata</strong><br><span class="t-meta">双分片直读 · 适合多卡大模型</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：PolyStrata 面向多卡大模型，直接读取双分片权重并减少转换等待；具体显存与设备结论仍要由后端探测返回。" data-hint="面向多卡大模型，直接读取双分片权重并减少转换等待；设备结论由后端探测返回。">?</span></span><span class="engine-state"><span class="badge lavender">BETA</span><span class="badge ink">CURRENT</span></span><span class="row-actions"><button class="btn btn-pebble sm" type="button">详情</button></span></summary>
             <div class="engine-detail-body">
               <div class="kv"><div><span class="kv-k">安装版本</span><span class="kv-v">p0.4.2 · 已验证</span></div><div><span class="kv-k">安装位置</span><span class="kv-v mono">D:\AI\engines\polystrata\p0.4.2</span></div><div><span class="kv-k">设备</span><span class="kv-v">GPU 0+1 · Effective Set</span></div><div><span class="kv-k">来源</span><span class="kv-v">官方发布 · 签名校验通过</span></div></div>
               <div class="engine-actions"><button class="btn btn-outline sm" type="button">打开目录</button><button class="btn btn-outline sm" type="button">检查更新</button><button class="btn btn-ghost sm" type="button">诊断</button></div>
             </div>
           </details>
           <details class="engine-row">
-            <summary><span class="thumb sage"><svg class="icon" aria-hidden="true"><use href="#i-engine-strata"/></svg></span><span class="grow"><strong>Strata</strong><br><span class="t-meta">原生 pack · 单实例常驻 · 适合已转换模型</span></span><span class="engine-state"><span class="badge sage">已验证</span><span class="t-meta">已停止</span></span><span class="row-actions"><a class="btn btn-primary sm" href="#/prepare">使用</a></span></summary>
+            <summary><span class="thumb sage"><svg class="icon" aria-hidden="true"><use href="#i-engine-strata"/></svg></span><span class="grow"><strong>Strata</strong><br><span class="t-meta">原生 pack · 单实例常驻 · 适合已转换模型</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：Strata 使用转换后的 pack，常驻单实例能复用缓存；适合愿意预先转换并长期保留服务的模型。" data-hint="使用转换后的 pack，常驻单实例可复用缓存；适合预先转换并长期运行的模型。">?</span></span><span class="engine-state"><span class="badge sage">已验证</span><span class="t-meta">已停止</span></span><span class="row-actions"><a class="btn btn-primary sm" href="#/prepare">使用</a></span></summary>
             <div class="engine-detail-body"><div class="kv"><div><span class="kv-k">安装版本</span><span class="kv-v">s0.9.1 · 已验证</span></div><div><span class="kv-k">说明</span><span class="kv-v">转换 pack 后启动快，可复用已有缓存</span></div></div></div>
           </details>
           <details class="engine-row">
-            <summary><span class="thumb mist"><svg class="icon" aria-hidden="true"><use href="#i-engine-llama"/></svg></span><span class="grow"><strong>llama.cpp</strong><br><span class="t-meta">直接读 GGUF · 兼容面广 · 适合保守回退</span></span><span class="engine-state"><span class="badge sage">已验证</span><span class="t-meta">已停止</span></span><span class="row-actions"><a class="btn btn-primary sm" href="#/prepare">使用</a></span></summary>
+            <summary><span class="thumb mist"><svg class="icon" aria-hidden="true"><use href="#i-engine-llama"/></svg></span><span class="grow"><strong>llama.cpp</strong><br><span class="t-meta">直接读 GGUF · 兼容面广 · 适合保守回退</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：llama.cpp 不需要先转换 GGUF，生态和兼容面广；作为保守回退路径很合适，但新模型能力取决于上游支持。" data-hint="直接读取 GGUF，兼容面广，适合保守回退；新能力取决于上游支持。">?</span></span><span class="engine-state"><span class="badge sage">已验证</span><span class="t-meta">已停止</span></span><span class="row-actions"><a class="btn btn-primary sm" href="#/prepare">使用</a></span></summary>
             <div class="engine-detail-body"><div class="kv"><div><span class="kv-k">安装版本</span><span class="kv-v">b12971 · 已验证</span></div><div><span class="kv-k">说明</span><span class="kv-v">不需要转换；部分新模型能力取决于上游支持</span></div></div></div>
           </details>
           <details class="engine-row">
-            <summary><span class="thumb sand"><svg class="icon" aria-hidden="true"><use href="#i-engine-basalt"/></svg></span><span class="grow"><strong>Basalt 引擎 · 实验</strong><br><span class="t-meta">MXFP8 / 新格式实验路径 · 需要转换</span></span><span class="engine-state"><span class="badge lavender">EXPERIMENTAL</span><span class="t-meta">未安装</span></span><span class="row-actions"><button class="btn btn-primary sm" type="button">安装</button></span></summary>
+            <summary><span class="thumb sand"><svg class="icon" aria-hidden="true"><use href="#i-engine-basalt"/></svg></span><span class="grow"><strong>Basalt 引擎 · 实验</strong><br><span class="t-meta">MXFP8 / 新格式实验路径 · 需要转换</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：Basalt 是实验路径，面向 MXFP8 等新格式。它消费生成配置文件，不能接受任意 extra args，所以参数编辑器需要切换预览形式。" data-hint="Basalt 面向新格式且消费生成配置文件，不能接受任意 extra args；编辑器要切换预览形式。">?</span></span><span class="engine-state"><span class="badge lavender">EXPERIMENTAL</span><span class="t-meta">未安装</span></span><span class="row-actions"><button class="btn btn-primary sm" type="button">安装</button></span></summary>
             <div class="engine-detail-body"><div class="inline-warning"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>实验引擎只标注真实验证结果；40 系列显卡兼容性仍按后端检测结果展示，不靠界面猜</span></div></div>
           </details>
         </div>
@@ -1344,7 +1538,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
               <div><span class="kv-k">安装位置</span><span class="kv-v mono">D:\AI\Plinth\library</span></div>
               <div><span class="kv-k">兼容性</span><span class="kv-v">已验证组合 · 签名与 SHA-256 会校验</span></div>
             </div>
-            <div class="plan-actions"><button class="btn btn-primary" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>下载并启动</button><button class="btn btn-pebble" type="button">仅下载</button><button class="btn btn-outline" type="button">自定义运行配置</button></div>
+            <div class="plan-actions"><button class="btn btn-primary" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>下载并启动</button><button class="btn btn-pebble" type="button">仅下载</button><a class="btn btn-outline" href="#/prepare/config"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>自定义运行配置</a></div>
             <ol class="stepper" aria-label="部署步骤"><li class="done">检查硬件与空间</li><li class="current">下载模型与组件</li><li>校验文件</li><li>安装引擎</li><li>启动并验证 API</li></ol>
           </section>
 
@@ -1360,7 +1554,283 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
 
         <div class="two-col">
           <section class="card compact"><header><h2 class="t-card">失败时怎么恢复</h2></header><div class="mini-row"><div class="grow"><strong>已下载部分会保留</strong><span class="t-meta">网络失败后可继续，不让用户重复下载</span></div><button class="btn btn-pebble sm" type="button">重试</button></div><div class="mini-row"><div class="grow"><strong>校验失败不能跳过</strong><span class="t-meta">只能换可信来源或重新下载，保护模型文件完整性</span></div><button class="btn btn-outline sm" type="button">查看详情</button></div></section>
-          <section class="card compact"><header><h2 class="t-card">高级配置入口</h2><span class="badge mist plain">渐进披露</span></header><p class="t-meta">基础部署不强迫理解 GPU Layers、KV Cache、MTP 或启动参数；需要控制时，从同一个部署计划展开，不维护另一套专业界面</p><button class="btn btn-outline sm" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>自定义运行配置</button></section>
+          <section class="card compact"><header><h2 class="t-card">高级配置入口</h2><span class="badge mist plain">渐进披露</span></header><p class="t-meta">基础部署默认自动；需要控制时展开同一个运行配置<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：渐进披露不是做一套专家模式。用户先看到模型、引擎、设备和存储结论；GPU Layers、KV Cache、MTP 与启动参数只在主动展开后出现，并仍写入同一个 per-model JSON。" data-hint="渐进披露不是专家模式。先给部署结论；高级项主动展开后出现，并写入同一个 per-model JSON。">?</span></p><a class="btn btn-outline sm" href="#/prepare/config"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>自定义运行配置</a></section>
+        </div>
+      </section>
+
+      <section class="view" data-view="params" hidden aria-labelledby="h-params">
+        <div class="page-head">
+          <div>
+            <p class="t-eyebrow" id="params-entry-label">MODELS · LAUNCH PARAMETERS</p>
+            <div class="page-title-row"><h1 class="t-display" id="h-params" tabindex="-1">启动参数</h1><span class="badge sand" id="params-dirty">未保存修改</span><span class="badge sand plain" id="params-validation">1 个冲突</span></div>
+            <p class="t-meta object-desc" id="params-entry-copy">同一个 per-model 参数编辑器可从模型库、运行中服务器和部署确认进入；这里是原型数据，不代表后端已支持</p>
+          </div>
+          <div class="chips"><a class="btn btn-ghost sm" id="params-back" href="#/models/downloaded">返回模型库</a><span class="chip">schema 目录示例</span></div>
+        </div>
+
+        <section class="card compact params-context" aria-label="参数上下文">
+          <div class="params-context-grid">
+            <div class="context-item"><span class="t-meta">模型文件</span><strong id="params-model">Qwen4-35B-A3B · UD Q4_K_XL</strong><code id="params-model-file">Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf</code></div>
+            <div class="context-item"><span class="t-meta">引擎</span><strong id="params-engine">PolyStrata</strong><span class="t-meta" id="params-engine-note">当前运行引擎 · 支持项由目录控制</span></div>
+            <div class="context-item"><span class="t-meta">启动 profile</span><strong id="params-profile">双卡均衡 · 默认</strong><span class="t-meta">保存为 profile 后可设为默认</span></div>
+            <div class="context-item"><span class="t-meta">验证状态</span><strong id="params-check">1 个冲突 · 2 项改动需重启</strong><span class="t-meta">保存前检查 JSON、重复项与引擎支持</span></div>
+          </div>
+          <div class="restart-banner" id="params-restart"><svg class="icon" aria-hidden="true"><use href="#i-restart"/></svg><span>当前模型正在运行；这里保存的是下一次启动配置，不会热更新。保存后服务器卡会显示「需重启」。</span></div>
+        </section>
+
+        <div class="params-layout">
+          <section class="card params-editor" aria-labelledby="h-param-catalog">
+            <header><h2 class="t-card" id="h-param-catalog">图形化参数目录</h2><span class="badge mist plain">示例 catalog</span></header>
+            <div class="param-toolbar">
+              <div class="input-row"><input class="input" id="param-search" type="search" placeholder="搜索参数、说明或单位，例如 ctx / KV / 温度" aria-label="搜索启动参数"><button class="btn btn-pebble" type="button" data-filter-params><svg class="icon sm" aria-hidden="true"><use href="#i-search"/></svg>筛选</button></div>
+              <span class="t-meta" id="param-count">16 项可见</span>
+            </div>
+            <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>目录由引擎能力 schema 驱动；示例数据不是完整清单<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：参数目录应该由引擎声明的能力、单位和取值范围生成，而不是把每个真实参数硬编码进界面。原型只保留代表性 llama.cpp 与 Strata 风格控件，用来评审分组、禁用、估算和冲突恢复。" data-hint="参数目录应由引擎能力、单位和取值范围生成，不把每个真实参数硬编码进界面；这里只放代表性控件评审交互。">?</span></span></div>
+
+            <div class="param-group" data-param-group>
+              <div class="param-group-head"><h3 class="t-item">常用</h3><span class="t-meta">启动前最常调整</span></div>
+
+              <div class="param-row" data-param-row data-supports="llama strata polystrata basalt" data-search="上下文长度 context length ctx tokens 需重启 估算">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-ctx">上下文长度</label><span class="param-unit">tokens</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：上下文是 hard cap，不是自动加速或自动变聪明。超过模型训练长度后质量可能下降，KV cache 估算必须随这个值变化。" data-hint="上下文是 hard cap；超过训练长度质量可能下降，KV cache 估算随它变化。">?</span></div>
+                  <p>对话能记住的最大 token 长度；越长通常占用越多 KV cache</p>
+                  <div class="param-badges"><span class="badge sand plain">需重启</span><span class="badge mist plain">估算</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control">
+                  <div class="input-row compact-input"><input class="input" id="p-ctx" type="number" min="4096" max="131072" step="4096" value="32768" data-param-input data-key="ctx"><span class="t-meta">tokens</span></div>
+                  <input type="range" min="4096" max="131072" step="4096" value="32768" data-param-input data-key="ctx" aria-label="上下文长度滑尺">
+                  <div class="range-scale"><span>4K</span><span>32K</span><span>128K</span></div>
+                </div>
+              </div>
+
+              <div class="param-row" data-param-row data-supports="llama polystrata" data-search="GPU offload layers 显卡 卸载 层 ngl 显存 需重启 llama.cpp">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-ngl">GPU 卸载层数</label><span class="param-unit">/ 48 层</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：层数上限来自模型元数据。空值表示 Plinth 按显卡和引擎推荐；它不是同一个固定数字，也不是用户必须理解的概念。" data-hint="层数上限来自模型元数据；空值表示 Plinth 按这台电脑和引擎推荐。">?</span></div>
+                  <p>越多层放在显卡上通常越快，但显存占用更高；空值语义是 Plinth 推荐</p>
+                  <div class="param-badges"><span class="badge sand plain">需重启</span><span class="badge mist plain">估算</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control">
+                  <div class="input-row compact-input"><input class="input" id="p-ngl" type="number" min="0" max="48" step="1" value="40" data-param-input data-key="ngl"><span class="t-meta">层</span></div>
+                  <input type="range" min="0" max="48" step="1" value="40" data-param-input data-key="ngl" aria-label="GPU 卸载层数滑尺">
+                  <div class="range-scale"><span>CPU</span><span>40</span><span>48</span></div>
+                </div>
+              </div>
+
+              <div class="param-row" data-param-row data-supports="llama strata polystrata basalt" data-search="GPU selection 显卡选择 devices cuda 设备 需重启">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-devices">显卡选择</label><span class="param-unit">effective set</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：自动模式会把规划器和引擎最终使用的 effective set 显示出来；如果后端还没确认，就标未知而不是猜。" data-hint="自动模式显示规划器和引擎最终使用的 effective set；未确认就标未知，不靠界面猜。">?</span></div>
+                  <p>自动会使用适合引擎的显卡；实际生效集合以后端探测为准，未知就标未知</p>
+                  <div class="param-badges"><span class="badge sand plain">需重启</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control">
+                  <select class="input" id="p-devices" data-param-input data-key="devices"><option value="auto" selected>自动 · GPU 0+1</option><option value="chosen">手动 · 仅 GPU 0</option><option value="cpu">CPU only（仅支持的引擎）</option></select>
+                  <div class="segmented-note"><span class="badge sage plain">GPU 0</span><span class="badge sage plain">GPU 1</span><span class="t-meta">当前预计 effective set</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="param-group" data-param-group>
+              <div class="param-group-head"><h3 class="t-item">显存与卸载</h3><span class="t-meta">影响占用和能否启动</span></div>
+
+              <div class="param-row" data-param-row data-supports="llama strata polystrata" data-search="KV cache type 缓存 精度 q8 f16 q4 显存 需重启">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-kv">KV cache 类型</label><span class="param-unit">precision</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：KV cache 精度会影响长上下文显存和质量。估算必须跟着精度变化，不能用固定百分比装准确。" data-hint="KV cache 精度影响长上下文显存和质量；估算必须跟着所选精度变化。">?</span></div>
+                  <p>f16 更准确，q8_0/q4_0 更省显存；估算必须跟随所选精度变化</p>
+                  <div class="param-badges"><span class="badge sand plain">需重启</span><span class="badge mist plain">估算</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control"><select class="input" id="p-kv" data-param-input data-key="kv"><option value="f16">f16 · 最准确</option><option value="q8_0" selected>q8_0 · 推荐平衡</option><option value="q4_0">q4_0 · 更省显存</option></select></div>
+              </div>
+
+              <div class="param-row" data-param-row data-supports="llama" data-search="Flash Attention attention flash 注意力 性能 布尔 开关">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-fa">Flash Attention</label><span class="param-unit">on / off</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：这是性能路径开关，不是所有模型和所有后端都一致支持。若引擎没有上报能力，界面应禁用或标未知。" data-hint="不是所有模型和后端都支持；引擎未上报能力时应禁用或标未知。">?</span></div>
+                  <p>更快的注意力计算路径；是否真正生效取决于引擎与模型</p>
+                  <div class="param-badges"><span class="badge sand plain">需重启</span><span class="badge lavender plain">高级</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control boolean-control"><label class="switch"><input id="p-fa" type="checkbox" checked data-param-input data-key="fa"><span class="track"></span><span class="sr">启用 Flash Attention</span></label><span class="t-meta">开启</span></div>
+              </div>
+
+              <div class="param-row" data-param-row data-supports="llama polystrata" data-search="vision projector 视觉投影 内存 cpu 高级">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-projector">视觉投影放系统内存</label><span class="param-unit">vision</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：视觉模型由主权重和 mmproj 组件共同工作。把投影放系统内存可降低显存压力，但图片理解可能变慢。" data-hint="视觉模型需要主权重和 mmproj；投影放内存可省显存，但图片理解可能变慢。">?</span></div>
+                  <p>只有带 mmproj 的视觉模型会使用；可降低显存压力但可能变慢</p>
+                  <div class="param-badges"><span class="badge sand plain">需重启</span><span class="badge lavender plain">高级</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control"><select class="input" id="p-projector" data-param-input data-key="projector"><option value="default" selected>Plinth 默认</option><option value="on">开启</option><option value="off">关闭</option></select></div>
+              </div>
+            </div>
+
+            <div class="param-group" data-param-group>
+              <div class="param-group-head"><h3 class="t-item">采样与生成</h3><span class="t-meta">示例项 · 真实归属待评审</span></div>
+
+              <div class="param-row" data-param-row data-supports="llama strata polystrata" data-search="temperature 温度 采样 生成 slider">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-temp">温度</label><span class="param-unit">0 – 2</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：温度是生成默认值，不是启动服务本身的性能参数。它仍保存在同一个 profile 中，聊天请求可以临时覆盖。" data-hint="温度是生成默认值，保存在同一个 profile；聊天请求仍可临时覆盖。">?</span></div>
+                  <p>越高回答越发散；作为生成默认值保存，聊天页仍可覆盖单次请求</p>
+                  <div class="param-badges"><span class="badge mist plain">生成默认</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control">
+                  <div class="input-row compact-input"><input class="input" id="p-temp" type="number" min="0" max="2" step="0.05" value="0.70" data-param-input data-key="temp"><span class="t-meta">temp</span></div>
+                  <input type="range" min="0" max="2" step="0.05" value="0.70" data-param-input data-key="temp" aria-label="温度滑尺">
+                </div>
+              </div>
+
+              <div class="param-row" data-param-row data-supports="llama strata polystrata" data-search="top p nucleus 采样 生成 slider">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-top-p">Top P</label><span class="param-unit">0 – 1</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：Top P 与温度共同控制采样范围。界面不判断“正确值”，只给单位、边界和简洁解释。" data-hint="Top P 与温度共同控制采样范围；界面给单位、边界和简洁解释，不假装有唯一正确值。">?</span></div>
+                  <p>核采样累积概率；与温度一起影响回答多样性</p>
+                  <div class="param-badges"><span class="badge mist plain">生成默认</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control">
+                  <div class="input-row compact-input"><input class="input" id="p-top-p" type="number" min="0" max="1" step="0.01" value="0.90" data-param-input data-key="topP"><span class="t-meta">p</span></div>
+                  <input type="range" min="0" max="1" step="0.01" value="0.90" data-param-input data-key="topP" aria-label="Top P 滑尺">
+                </div>
+              </div>
+
+              <div class="param-row" data-param-row data-supports="llama" data-search="repeat penalty 重复惩罚 采样 number 高级">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-repeat">重复惩罚</label><span class="param-unit">penalty</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：重复惩罚会减少逐字复读，但过高会让表达僵硬。它属于高级采样项，默认不抢占新手注意力。" data-hint="可减少逐字复读，但过高会让表达僵硬；属于高级采样项。">?</span></div>
+                  <p>减少逐字重复；过高会让回答变得生硬</p>
+                  <div class="param-badges"><span class="badge lavender plain">高级</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control"><input class="input" id="p-repeat" type="number" min="0.8" max="1.5" step="0.01" value="1.05" data-param-input data-key="repeat"></div>
+              </div>
+            </div>
+
+            <div class="param-group" data-param-group>
+              <div class="param-group-head"><h3 class="t-item">性能 / 批处理</h3><span class="t-meta">吞吐、并发与 CPU 使用</span></div>
+
+              <div class="param-row" data-param-row data-supports="llama polystrata" data-search="batch size 批处理 tokens 性能 需重启">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-batch">批处理大小</label><span class="param-unit">tokens</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：批处理影响吞吐和内存占用。空值语义是 Plinth 默认，必须在 JSON 和预览里与显式数字区分。" data-hint="批处理影响吞吐和内存；空值是 Plinth 默认，要和显式数字区分。">?</span></div>
+                  <p>一次并行处理的 token 数；更大通常更快但占用更多内存</p>
+                  <div class="param-badges"><span class="badge sand plain">需重启</span><span class="badge mist plain">估算</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control"><select class="input" id="p-batch" data-param-input data-key="batch"><option value="">Plinth 默认</option><option value="256">256</option><option value="512" selected>512</option><option value="1024">1024</option><option value="2048">2048</option></select></div>
+              </div>
+
+              <div class="param-row" data-param-row data-supports="llama polystrata" data-search="CPU threads 线程 parallelism 并行 性能 number">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-threads">CPU 线程数</label><span class="param-unit">threads</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：线程数并非所有引擎都接受。llama.cpp 常用；Strata 系引擎如果由自己的调度器决定，就会按 schema 禁用。" data-hint="并非所有引擎都接受线程数；不支持时按 schema 禁用，而不是静默写入。">?</span></div>
+                  <p>空值表示使用物理核心数的 Plinth 默认；不是所有引擎都接受这个参数</p>
+                  <div class="param-badges"><span class="badge sand plain">需重启</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control"><input class="input" id="p-threads" type="number" min="0" max="64" step="1" value="12" data-param-input data-key="threads"></div>
+              </div>
+
+              <div class="param-row" data-param-row data-supports="llama polystrata" data-search="parallel requests 并发 请求 slots 性能 number">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-parallel">并发请求</label><span class="param-unit">slots</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：并发 slots 会分享上下文、KV cache 和显存。家庭服务器默认可保守，公开服务才需要更显式的容量规划。" data-hint="并发 slots 会分享上下文和显存；公开服务需要更谨慎的容量规划。">?</span></div>
+                  <p>同时服务的请求数；提高并发会分享上下文和显存</p>
+                  <div class="param-badges"><span class="badge sand plain">需重启</span><span class="badge lavender plain">高级</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control"><input class="input" id="p-parallel" type="number" min="1" max="8" step="1" value="2" data-param-input data-key="parallel"></div>
+              </div>
+            </div>
+
+            <div class="param-group" data-param-group>
+              <div class="param-group-head"><h3 class="t-item">高级 / 引擎专有</h3><span class="t-meta">按 schema 显示或禁用</span></div>
+
+              <div class="param-row" data-param-row data-supports="strata polystrata" data-search="reserved video memory 显存 保留 vram mib Strata 引擎专有">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-vram-reserve">保留显存</label><span class="param-unit">MiB</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：这是 Strata 系引擎的专有概念，用来给系统和其他程序留显存。llama.cpp 目录里没有同名结构化键，所以不能用猜测控件伪装通用。" data-hint="Strata 系专有概念；llama.cpp 没有同名结构化键，不能伪装成通用参数。">?</span></div>
+                  <p>Strata 系引擎为系统和其他程序保留的显存；llama.cpp 目录中没有这个结构化键</p>
+                  <div class="param-badges"><span class="badge sand plain">需重启</span><span class="badge lavender plain">引擎专有</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control"><input class="input" id="p-vram-reserve" type="number" min="0" step="128" value="1024" data-param-input data-key="vramReserve"></div>
+              </div>
+
+              <div class="param-row" data-param-row data-supports="strata polystrata" data-search="conversation cache 会话缓存 MiB Strata 引擎专有">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-conv-cache">会话缓存</label><span class="param-unit">MiB</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：会话缓存复用对话前缀，适合常驻服务。它是示例性的引擎专有项，真实名称和语义必须由引擎 schema 提供。" data-hint="会话缓存复用对话前缀；真实名称和语义必须由引擎 schema 提供。">?</span></div>
+                  <p>复用对话前缀的缓存上限；只在支持的 Strata 系引擎中显示为可编辑</p>
+                  <div class="param-badges"><span class="badge sand plain">需重启</span><span class="badge lavender plain">引擎专有</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control"><input class="input" id="p-conv-cache" type="number" min="0" step="128" value="512" data-param-input data-key="convCache"></div>
+              </div>
+
+              <div class="param-row" data-param-row data-supports="llama polystrata" data-search="speculative decoding MTP drafting 草稿 加速 高级">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-drafting">推测解码 / MTP</label><span class="param-unit">draft</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：Auto 表示跟随模型组件和 Plinth 策略，Off 是用户显式关闭；两者不能都写成同一个空值。" data-hint="Auto 跟随模型组件和 Plinth 策略；Off 是显式关闭，不能和未设置混淆。">?</span></div>
+                  <p>Auto 跟随模型组件；Off 是显式选择，不能和“未设置”混淆</p>
+                  <div class="param-badges"><span class="badge sand plain">需重启</span><span class="badge lavender plain">高级</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
+                </div>
+                <div class="param-control"><select class="input" id="p-drafting" data-param-input data-key="drafting"><option value="auto" selected>Auto · Plinth 默认</option><option value="mtp">MTP</option><option value="off">Off</option></select></div>
+              </div>
+
+              <div class="param-row is-unknown" data-param-row data-supports="llama strata polystrata basalt" data-search="unknown key 未知 参数 外部 json ngl-auto-tune">
+                <div class="param-copy">
+                  <div class="param-label"><label for="p-unknown">ngl-auto-tune</label><span class="param-unit">JSON 未知键</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：未知键可能来自新版本引擎或用户手工编辑。原型策略是保留原值并清楚标记，后续可以提供忽略、删除或升级 catalog 的动作。" data-hint="未知键可能来自新引擎或手工编辑；保留原值并标记，后续可提供删除或升级 catalog。">?</span></div>
+                  <p>外部 JSON 里出现但目录还不认识的键；原型策略是保留原值并清楚标记，不静默丢弃</p>
+                  <div class="param-badges"><span class="badge sand plain">未知键</span><span class="badge mist plain">保留原值</span><span class="badge mist plain">目录未收录</span></div>
+                </div>
+                <div class="param-control"><input class="input" id="p-unknown" type="text" value="true" readonly aria-describedby="unknown-note"><span class="t-meta" id="unknown-note">只读示例</span></div>
+              </div>
+            </div>
+
+            <div class="param-empty" id="param-empty" hidden><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span>没有匹配的参数；试试搜索 ctx、KV、batch 或 温度</span></div>
+
+            <section class="extra-args" aria-labelledby="h-extra-args">
+              <div class="param-label"><label for="p-extra" id="h-extra-args">额外引擎参数</label><span class="param-unit">raw flags escape hatch</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：raw flags 只是 schema 尚未覆盖时的逃生口，不是主要编辑方式。后端仍需验证引号、允许列表和重复项；Basalt 这类吃生成 config 的引擎会限制或隐藏它。" data-hint="raw flags 只是 schema 未覆盖时的逃生口；仍需验证。Basalt 这类消费生成 config 的引擎会限制或隐藏它。">?</span></div>
+              <textarea class="input" id="p-extra" rows="3" spellcheck="false" data-param-input data-key="extra">--ctx-size 65536 --no-warmup</textarea>
+              <p class="t-meta">用于 schema 尚未覆盖的新引擎 flags；保存前仍按后端允许列表和引号规则验证</p>
+              <div class="inline-warning"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span><strong>示例冲突：</strong><code>--ctx-size</code> 与上方「上下文长度」重复；保存前必须选择优先级<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：恢复设计应让用户移除原始 flag、采用结构化值，或明确选择优先级；不能静默产生两个值。" data-hint="恢复设计应让用户移除原始 flag、采用结构化值，或明确选择优先级；不能静默产生两个值。">?</span></span></div>
+            </section>
+          </section>
+
+          <aside class="params-side">
+            <section class="card compact param-file" aria-labelledby="h-param-file">
+              <header><h2 class="t-card" id="h-param-file">每模型 JSON 文件</h2><span class="badge mist plain">示例路径</span></header>
+              <div class="file-path"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg><code id="params-json-path">D:\AI\Plinth\params\qwen4-35b-a3b.launch.json</code></div>
+              <div class="file-actions">
+                <button class="btn btn-primary sm" type="button" data-demo-action="open-json"><svg class="icon sm" aria-hidden="true"><use href="#i-external"/></svg>打开 JSON</button>
+                <button class="btn btn-outline sm" type="button" data-demo-action="show-folder"><svg class="icon sm" aria-hidden="true"><use href="#i-folder"/></svg>在文件夹中显示</button>
+                <button class="btn btn-pebble sm" type="button" data-demo-action="reload-json"><svg class="icon sm" aria-hidden="true"><use href="#i-refresh"/></svg>重新载入</button>
+                <button class="btn btn-ghost sm" type="button" data-demo-action="reset-defaults"><svg class="icon sm" aria-hidden="true"><use href="#i-reset"/></svg>重置为默认</button>
+              </div>
+              <details class="fold json-sample">
+                <summary>JSON 结构示例 · 概念数据</summary>
+                <div class="fold-body"><pre class="code">{
+  "schemaVersion": 1,
+  "model": "qwen4-35b-a3b",
+  "profile": "dual-gpu-balanced",
+  "shared": {
+    "contextLength": 32768,
+    "devices": "auto"
+  },
+  "engines": {
+    "llama_cpp": { "gpuLayers": 40, "kvCacheType": "q8_0" },
+    "polystrata": { "kvCacheType": "q8_0", "threads": 12 }
+  },
+  "extraArgs": "--ctx-size 65536 --no-warmup",
+  "ngl-auto-tune": true
+}</pre></div>
+              </details>
+              <div class="conflict-box" role="status">
+                <div class="mini-row"><strong>外部修改冲突 · 示例状态</strong><span class="badge sand">未解决</span></div>
+                <p class="t-meta">外部编辑器 2 分钟前修改了文件；GUI 里还有未保存修改。请选择保留、重新载入或对比<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：恢复设计应让用户明确选择保留我的修改、重新载入磁盘版本，或打开只读对比；不能因为 GUI 有修改就静默覆盖外部文件。" data-hint="恢复设计应明确选择保留、重新载入或只读对比；不能因 GUI 有修改就静默覆盖外部文件。">?</span></p>
+                <div class="engine-actions"><button class="btn btn-pebble sm" type="button" data-demo-action="keep-mine">保留我的修改</button><button class="btn btn-outline sm" type="button" data-demo-action="reload-json">重新载入</button><button class="btn btn-ghost sm" type="button" data-demo-action="open-diff">打开对比</button></div>
+              </div>
+            </section>
+
+            <section class="card compact" aria-labelledby="h-param-estimate">
+              <header><h2 class="t-card" id="h-param-estimate">资源估算</h2><span class="badge mist plain">估算</span></header>
+              <div class="estimate-meter" aria-label="显存估算：约 24.5 / 32 GB"><i style="--w: 58%"></i><i class="kv" style="--w: 15%"></i><i class="other" style="--w: 4%"></i></div>
+              <ul class="estimate-legend"><li><i></i>权重 <b>18.6 GB</b></li><li><i class="kv"></i>KV cache <b>4.8 GB</b></li><li><i class="other"></i>运行时 <b>1.1 GB</b></li></ul>
+              <p class="t-meta">估算必须跟随上下文、KV 类型和卸载策略变化<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：估算只是帮助用户理解风险，不伪装成精确测量。引擎返回自己的 verdict 时优先显示引擎结论，并保留估算标记。" data-hint="估算只是风险辅助，不伪装成精确测量；引擎返回自己的 verdict 时优先显示引擎结论。">?</span></p>
+            </section>
+
+            <section class="card compact command-card" aria-labelledby="h-command-preview">
+              <header><h2 class="t-card" id="h-command-preview">命令 / 配置预览</h2><button class="btn btn-pebble sm" type="button" data-copy-command><svg class="icon sm" aria-hidden="true"><use href="#i-copy"/></svg>复制</button></header>
+              <pre class="code command-preview" id="params-command" tabindex="0">polystrata.exe --model "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" --max-context 32768 --kv q8_0 --devices 0,1 --threads 12 --temp 0.70 --top-p 0.90 --ctx-size 65536 --no-warmup</pre>
+              <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>Basalt 这类引擎消费生成配置文件，而不是任意 extra args<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：对 Basalt 这类引擎，界面应显示生成 config 的内容摘要，并限制或隐藏 raw flags，避免制造能传任意参数但其实无效的假象。" data-hint="Basalt 应显示生成 config 摘要，并限制或隐藏 raw flags，避免制造能传但无效的假象。">?</span></span></div>
+            </section>
+          </aside>
+        </div>
+
+        <div class="params-save-bar" aria-label="保存参数修改">
+          <span class="t-meta" id="params-save-copy">修改尚未保存；保存后写入 per-model JSON，并只在下次启动或重启后生效</span>
+          <div class="engine-actions"><button class="btn btn-ghost" type="button" data-demo-action="revert"><svg class="icon sm" aria-hidden="true"><use href="#i-reset"/></svg>还原修改</button><button class="btn btn-outline" type="button" data-demo-action="save-profile"><svg class="icon sm" aria-hidden="true"><use href="#i-save"/></svg>另存为 profile</button><button class="btn btn-primary" type="button" data-save-params><svg class="icon sm" aria-hidden="true"><use href="#i-check"/></svg>保存参数</button></div>
         </div>
       </section>
 
@@ -1482,7 +1952,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
               <div class="settings-body">
                 <div class="settings-grid">
                   <div class="field"><label>模型来源顺序</label><div class="seg"><label><input type="radio" name="source" checked><span>自动回退</span></label><label><input type="radio" name="source"><span>ModelScope 优先</span></label><label><input type="radio" name="source"><span>Hugging Face 优先</span></label></div><p class="hint">失败回退会写明原因；本地已有模型不受网络影响</p></div>
-                  <div class="field"><label>代理</label><input class="input" placeholder="不使用代理" value="不使用代理"><p class="hint">国内网络默认可走官方源与 ModelScope；需要代理时仍可配置</p></div>
+                  <div class="field"><label>代理</label><input class="input" aria-label="代理" placeholder="不使用代理" value="不使用代理"><p class="hint">国内网络默认可走官方源与 ModelScope；需要代理时仍可配置</p></div>
                 </div>
                 <div class="mini-row"><div class="grow"><strong>连接诊断</strong><span class="t-meta">分别测试更新源、Hugging Face、ModelScope 与 DNS/TLS</span></div><button class="btn btn-outline sm" type="button">开始诊断</button></div>
                 <details class="fold"><summary>Token 与并行下载</summary><div class="fold-body">Token 只保存在本机并脱敏显示；并行下载和分块请求保留现有高级控制</div></details>
@@ -1505,7 +1975,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
 
             <details class="settings-section" id="settings-general">
               <summary><span><strong>常规与高级</strong><br><span class="t-meta">语言、主题、启动、托盘、CLI、实验选项、诊断</span></span><svg class="icon chev" aria-hidden="true"><use href="#i-chevron-down"/></svg></summary>
-              <div class="settings-body"><div class="settings-grid"><div class="field"><label>主题</label><div class="seg"><label><input type="radio" name="theme" checked><span>跟随系统</span></label><label><input type="radio" name="theme"><span>浅色</span></label><label><input type="radio" name="theme"><span>深色</span></label></div></div><div class="field"><label>语言</label><input class="input" value="简体中文"></div></div><details class="fold"><summary>诊断与实验选项</summary><div class="fold-body">日志导出、CLI 路径、引擎超时、转换内存上限和实验开关保留在这里；危险操作继续要求确认</div></details></div>
+              <div class="settings-body"><div class="settings-grid"><div class="field"><label>主题</label><div class="seg"><label><input type="radio" name="theme" checked><span>跟随系统</span></label><label><input type="radio" name="theme"><span>浅色</span></label><label><input type="radio" name="theme"><span>深色</span></label></div></div><div class="field"><label>语言</label><input class="input" aria-label="语言" value="简体中文"></div></div><details class="fold"><summary>诊断与实验选项</summary><div class="fold-body">日志导出、CLI 路径、引擎超时、转换内存上限和实验开关保留在这里；危险操作继续要求确认</div></details></div>
             </details>
 
             <details class="settings-section" id="settings-about">
@@ -1542,31 +2012,136 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
 </div>
 <div class="prototype-mark">Plinth 0.1.8 UI 方向原型 · 静态示例</div>
 <div class="toast" id="toast" hidden>已复制</div>
-<script>
+<script data-source="prototype.js">
 (() => {
-  const routes = new Set(['workspace', 'models', 'engines', 'prepare', 'chat', 'monitor', 'settings', 'help']);
   const titles = {
     workspace: '工作台',
     models: '模型',
     engines: '引擎',
     prepare: '准备并启动',
+    params: '启动参数',
     chat: '对话',
     monitor: '监控',
     settings: '设置',
     help: '帮助'
   };
+  const firstLevelRoutes = new Set(['workspace', 'models', 'engines', 'prepare', 'chat', 'monitor', 'settings', 'help']);
+  const routeOrder = ['workspace', 'models', 'engines', 'prepare', 'params', 'chat', 'monitor', 'settings', 'help'];
 
-  const routeName = () => {
-    const raw = (location.hash || '#/workspace').replace(/^#\/?/, '').split('?')[0];
-    return routes.has(raw) ? raw : 'workspace';
+  const paramContexts = {
+    'qwen4-35b': {
+      model: 'Qwen4-35B-A3B · UD Q4_K_XL',
+      file: 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
+      engine: 'PolyStrata',
+      engineKey: 'polystrata',
+      engineNote: '当前运行引擎 · 支持项由目录控制',
+      profile: '双卡均衡 · 默认',
+      json: 'D:\\AI\\Plinth\\params\\qwen4-35b-a3b.launch.json',
+      running: true,
+      restartText: '当前模型正在运行；这里保存的是下一次启动配置，不会热更新。保存后服务器卡会显示「需重启」。',
+      devices: '0,1'
+    },
+    'heretic-27b': {
+      model: 'Qwen3.8-27B Heretic Abliterated',
+      file: 'Qwen3.8-27B-Heretic-Q4_K_M.gguf',
+      engine: 'llama.cpp',
+      engineKey: 'llama',
+      engineNote: 'GGUF 直接运行 · llama.cpp 参数示例',
+      profile: '长上下文 · 示例',
+      json: 'D:\\AI\\Plinth\\params\\qwen38-27b-heretic.launch.json',
+      running: false,
+      restartText: '模型当前未运行；保存后会在下一次启动时使用。启动后若要再次修改，需要先保存再重启实例。',
+      devices: '0,1'
+    },
+    'vl-12b': {
+      model: 'Qwen3.8-VL-12B Instruct',
+      file: 'Qwen3.8-VL-12B-Q5_K_M.gguf',
+      engine: 'llama.cpp',
+      engineKey: 'llama',
+      engineNote: '视觉模型 · mmproj 随模型加载',
+      profile: '视觉推荐 · 示例',
+      json: 'D:\\AI\\Plinth\\params\\qwen38-vl-12b.launch.json',
+      running: false,
+      restartText: '模型当前未运行；保存后会在下一次启动时使用。视觉投影相关项只在模型带 mmproj 时有意义。',
+      devices: '0'
+    },
+    'qwen4-4b': {
+      model: 'Qwen4-4B Instruct · Q4_K_M',
+      file: 'Qwen4-4B-Instruct-Q4_K_M.gguf',
+      engine: 'llama.cpp',
+      engineKey: 'llama',
+      engineNote: '部署确认中的推荐引擎 · 可改选',
+      profile: '推荐启动 · 未保存',
+      json: 'D:\\AI\\Plinth\\params\\qwen4-4b-instruct.launch.json',
+      running: false,
+      restartText: '这是部署确认打开的同一份运行配置；保存后回到部署确认会继续使用，不会复制成第二套参数页。',
+      devices: '0'
+    }
   };
+
+  const entryCopy = {
+    models: {
+      eyebrow: 'MODELS · LAUNCH PARAMETERS',
+      back: '#/models/downloaded',
+      backLabel: '返回模型库',
+      copy: '同一个 per-model 参数编辑器可从模型库、运行中服务器和部署确认进入；这里是原型数据，不代表后端已支持'
+    },
+    prepare: {
+      eyebrow: 'PREPARE · CUSTOM RUN CONFIG',
+      back: '#/prepare',
+      backLabel: '返回部署确认',
+      copy: '从部署确认进入时仍打开同一个 per-model 参数编辑器；它不是另一套专家页，保存后回到部署流程继续'
+    }
+  };
+
+  function parseRoute() {
+    let raw = (location.hash || '#/workspace').replace(/^#\/?/, '').split('?')[0].replace(/\/+$/, '');
+    if (raw === 'tuning' || raw === 'workspace/tuning') {
+      history.replaceState(null, '', '#/prepare/config');
+      raw = 'prepare/config';
+    } else if (raw === 'prepare/confirm') {
+      history.replaceState(null, '', '#/prepare');
+      raw = 'prepare';
+    } else if (raw === 'models' || raw === 'assets') {
+      history.replaceState(null, '', '#/models/downloaded');
+      raw = 'models/downloaded';
+    } else if (raw === 'workspace/overview') {
+      history.replaceState(null, '', '#/workspace');
+      raw = 'workspace';
+    } else if (raw === 'logs') {
+      history.replaceState(null, '', '#/monitor');
+      raw = 'monitor';
+    } else if (raw === 'feedback') {
+      history.replaceState(null, '', '#/help');
+      raw = 'help';
+    }
+    const parts = raw.split('/').filter(Boolean);
+    const root = parts[0] || 'workspace';
+    if (root === 'models') {
+      if (parts[1] === 'find') return { name: 'models', modelsTab: 'discover' };
+      if (parts[1] === 'params') {
+        let model = parts[2] || 'qwen4-35b';
+        if (!paramContexts[model]) {
+          history.replaceState(null, '', '#/models/params/qwen4-35b');
+          model = 'qwen4-35b';
+        }
+        return { name: 'params', entry: 'models', model };
+      }
+      return { name: 'models', modelsTab: 'downloaded' };
+    }
+    if (root === 'prepare') {
+      if (parts[1] === 'config') return { name: 'params', entry: 'prepare', model: 'qwen4-4b' };
+      return { name: 'prepare' };
+    }
+    if (firstLevelRoutes.has(root)) return { name: root };
+    return { name: 'workspace' };
+  }
 
   const reduceMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   const tok = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   const ms = (name) => parseFloat(tok(name)) || 0;
   const px = (name) => parseFloat(tok(name)) || 0;
   const curve = (name) => tok(name);
-  const routeOrder = ['workspace', 'models', 'engines', 'prepare', 'chat', 'monitor', 'settings', 'help'];
   let currentView = null;
   let viewAnim = null;
 
@@ -1656,8 +2231,192 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
   document.addEventListener('change', (event) => { if (event.target.closest?.('.seg')) queueSegs(); }, true);
   document.addEventListener('toggle', (event) => { if (event.target.open) queueSegs(); }, true);
 
+  function selectTab(scope, name) {
+    if (!scope) return;
+    scope.querySelectorAll('[data-tab]').forEach((button) => button.setAttribute('aria-selected', String(button.dataset.tab === name)));
+    scope.querySelectorAll('[data-panel]').forEach((panel) => { panel.hidden = panel.dataset.panel !== name; });
+  }
+
+  document.querySelectorAll('[data-tab-scope]').forEach((scope) => {
+    scope.querySelectorAll('[data-tab]').forEach((button) => button.addEventListener('click', () => {
+      if (button.dataset.tabRoute && location.hash !== button.dataset.tabRoute) location.hash = button.dataset.tabRoute;
+      else selectTab(scope, button.dataset.tab);
+    }));
+  });
+
+  const modelDetails = {
+    'qwen4-35b': {
+      icon: '#i-assets', tone: 'sage', eyebrow: 'SELECTED · MODEL SERVER', title: 'Qwen4-35B-A3B', subtitle: 'UD Q4_K_XL · PolyStrata · 正在运行', badge: '<span class="badge ink">RUNNING</span>',
+      rows: [['服务状态', '端口 17870 · API 就绪'], ['内存提示', '24.5 GB 显存 · 估算'], ['活动 profile', '双卡均衡 · 默认'], ['参数文件', 'params\\qwen4-35b-a3b.launch.json']],
+      warning: '这个服务器正在运行；编辑启动参数不会热更新，保存后会标记「需重启」并给出重启入口。',
+      actions: '<a class="btn btn-primary" href="#/chat"><svg class="icon sm" aria-hidden="true"><use href="#i-chat"/></svg>打开聊天</a><a class="btn btn-outline" href="#/models/params/qwen4-35b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="restart-server"><svg class="icon sm" aria-hidden="true"><use href="#i-restart"/></svg>重启应用参数</button>',
+      files: [['权重', 'Qwen4-35B-A3B-UD-Q4_K_XL · 2 个分片', '22.8 GB', '已校验'], ['MTP 草稿头', 'MTP/qwen4-mtp-Q4_0.gguf', '1.1 GB', '可选']],
+      fit: 'Q4_K_XL 是双 16 GB 显卡的推荐版本；Q5_K_XL 提供更高质量，Q3_K_XL 提供更低占用。已验证只表示当前组合实测过，不代表其他引擎被禁用。'
+    },
+    'heretic-27b': {
+      icon: '#i-file', tone: 'mist', eyebrow: 'SELECTED · LIBRARY MODEL', title: 'Qwen3.8-27B Heretic', subtitle: 'Abliterated · llama.cpp · 已停止', badge: '<span class="badge sage plain">完整</span>',
+      rows: [['服务状态', '已停止 · 可部署'], ['内存提示', '约 19.8 GB 显存 · 估算'], ['活动 profile', '长上下文 · 示例'], ['参数文件', 'params\\qwen38-27b-heretic.launch.json']],
+      warning: '切换到它会先停止当前运行的 Qwen4-35B-A3B；会话记录保留，首个回答会慢一些。',
+      actions: '<a class="btn btn-primary" href="#/prepare"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>部署/使用</a><a class="btn btn-outline" href="#/models/params/heretic-27b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="show-folder"><svg class="icon sm" aria-hidden="true"><use href="#i-folder"/></svg>打开文件夹</button>',
+      files: [['权重', 'Qwen3.8-27B-Heretic-Q4_K_M.gguf', '17.2 GB', '已校验']],
+      fit: '本地导入的单文件 GGUF；llama.cpp 兼容面广，适合保守回退。导入来源和校验状态保留在文件事实里。'
+    },
+    'vl-12b': {
+      icon: '#i-eye', tone: 'lavender', eyebrow: 'SELECTED · LIBRARY MODEL', title: 'Qwen3.8-VL-12B', subtitle: 'Instruct · 视觉模型 · 已下载', badge: '<span class="badge mist plain">视觉</span>',
+      rows: [['服务状态', '已停止 · 可准备启动'], ['内存提示', '约 12.4 GB 显存 · 估算'], ['活动 profile', '视觉推荐 · 示例'], ['参数文件', 'params\\qwen38-vl-12b.launch.json']],
+      warning: '视觉投影 mmproj 会随主模型加载；它是组件，不应该在模型库里冒充另一个模型。',
+      actions: '<a class="btn btn-primary" href="#/prepare"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>准备启动</a><a class="btn btn-outline" href="#/models/params/vl-12b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="test-vision"><svg class="icon sm" aria-hidden="true"><use href="#i-eye"/></svg>测试图片输入</button>',
+      files: [['权重', 'Qwen3.8-VL-12B-Q5_K_M.gguf', '8.9 GB', '已校验'], ['视觉投影', 'mmproj-F16.gguf', '0.9 GB', '随模型加载']],
+      fit: '视觉能力必须同时检查主权重与投影组件；缺少 mmproj 时部署确认应明确列出获取或降级路径。'
+    }
+  };
+
+  function fileRows(files) {
+    return files.map(([kind, name, size, badge]) => {
+      const action = kind.includes('MTP') ? '<label class="switch"><input type="checkbox" checked><span class="track"></span><span class="sr">启用 ' + kind + '</span></label>' : '<button class="btn btn-ghost sm" type="button">文件明细</button>';
+      return '<div class="file-row"><div><span class="file-kind t-meta">' + kind + '</span><div class="mono">' + name + '</div></div><span>' + size + '</span><span class="badge sage plain">' + badge + '</span>' + action + '</div>';
+    }).join('');
+  }
+
+  function renderModelDetail(key) {
+    const data = modelDetails[key] || modelDetails['qwen4-35b'];
+    const detail = document.getElementById('model-detail');
+    if (!detail) return;
+    detail.innerHTML = '<div class="detail-head"><span class="thumb ' + data.tone + '"><svg class="icon" aria-hidden="true"><use href="' + data.icon + '"/></svg></span><div class="grow"><p class="t-eyebrow">' + data.eyebrow + '</p><h2 class="t-section">' + data.title + '</h2><p class="t-meta">' + data.subtitle + '</p></div>' + data.badge + '</div>' +
+      '<div class="kv">' + data.rows.map(([k, v]) => '<div><span class="kv-k">' + k + '</span><span class="kv-v' + (v.includes('params\\') ? ' mono' : '') + '">' + v + '</span></div>').join('') + '</div>' +
+      '<div class="inline-warning"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>' + data.warning + '</span></div>' +
+      '<div class="detail-actions">' + data.actions + '</div>' +
+      '<details class="fold" open><summary>文件与组件</summary><div class="fold-body"><div class="file-table">' + fileRows(data.files) + '</div></div></details>' +
+      '<details class="fold"><summary>版本与引擎适配</summary><div class="fold-body">' + data.fit + '</div></details>';
+    document.querySelectorAll('[data-model-card]').forEach((card) => card.classList.toggle('is-selected', card.dataset.modelCard === key));
+    document.querySelectorAll('[data-model-select]').forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.modelSelect === key)));
+  }
+
+  document.querySelectorAll('[data-model-select]').forEach((button) => {
+    button.addEventListener('click', () => renderModelDetail(button.dataset.modelSelect));
+  });
+
+  function paramContextFor(info) {
+    if (info.entry === 'prepare') return paramContexts['qwen4-4b'];
+    return paramContexts[info.model] || paramContexts['qwen4-35b'];
+  }
+
+  function setText(id, text) {
+    const node = document.getElementById(id);
+    if (node) node.textContent = text;
+  }
+
+  function currentParamState() {
+    const state = {};
+    document.querySelectorAll('[data-param-input]').forEach((input) => {
+      if (!(input.dataset.key in state)) state[input.dataset.key] = input.type === 'checkbox' ? input.checked : input.value;
+    });
+    return state;
+  }
+
+  let activeParamContext = paramContexts['qwen4-35b'];
+
+  function renderCommand() {
+    const output = document.getElementById('params-command');
+    if (!output) return;
+    const s = currentParamState();
+    const extra = String(s.extra || '').trim();
+    const suffix = extra ? ' ' + extra : '';
+    let command = '';
+    if (activeParamContext.engineKey === 'llama') {
+      command = 'llama-server.exe -m "' + activeParamContext.file + '" -c ' + s.ctx +
+        ' --n-gpu-layers ' + s.ngl + ' -ctk ' + s.kv + ' -b ' + s.batch + ' -t ' + s.threads +
+        ' --parallel ' + s.parallel + ' --temp ' + s.temp + ' --top-p ' + s.topP + (s.fa ? ' --flash-attn' : '') + suffix;
+    } else {
+      command = 'polystrata.exe --model "' + activeParamContext.file + '" --max-context ' + s.ctx +
+        ' --kv ' + s.kv + ' --devices ' + activeParamContext.devices + ' --threads ' + s.threads +
+        ' --temp ' + s.temp + ' --top-p ' + s.topP + suffix;
+    }
+    output.textContent = command;
+  }
+
+  function markParamsDirty() {
+    const dirty = document.getElementById('params-dirty');
+    if (dirty) {
+      dirty.textContent = '未保存修改';
+      dirty.className = 'badge sand';
+    }
+    setText('params-save-copy', '修改尚未保存；保存后写入 per-model JSON，并只在下次启动或重启后生效');
+    renderCommand();
+  }
+
+  function syncLinkedInputs(input) {
+    if (!input.dataset.key) return;
+    document.querySelectorAll('[data-param-input][data-key="' + input.dataset.key + '"]').forEach((other) => {
+      if (other !== input && other.type !== 'checkbox') other.value = input.value;
+    });
+  }
+
+  function applyEngineSupport(context) {
+    document.querySelectorAll('[data-param-row]').forEach((row) => {
+      const supported = (row.dataset.supports || '').split(/\s+/).includes(context.engineKey);
+      row.classList.toggle('is-unsupported', !supported);
+      row.querySelectorAll('input, select, textarea, button').forEach((control) => {
+        if (control.readOnly) return;
+        control.disabled = !supported;
+      });
+      const badge = row.querySelector('[data-support-badge]');
+      if (badge) {
+        badge.textContent = supported ? '引擎支持' : '当前引擎不支持';
+        badge.className = supported ? 'badge sage plain' : 'badge sand plain';
+      }
+    });
+  }
+
+  function filterParams() {
+    const search = document.getElementById('param-search');
+    const term = (search?.value || '').trim().toLowerCase();
+    let visible = 0;
+    document.querySelectorAll('[data-param-group]').forEach((group) => {
+      let groupVisible = 0;
+      group.querySelectorAll('[data-param-row]').forEach((row) => {
+        const haystack = ((row.dataset.search || '') + ' ' + row.textContent).toLowerCase();
+        const show = !term || haystack.includes(term);
+        row.hidden = !show;
+        if (show) groupVisible += 1;
+      });
+      group.hidden = groupVisible === 0;
+      visible += groupVisible;
+    });
+    const empty = document.getElementById('param-empty');
+    if (empty) empty.hidden = visible !== 0;
+    setText('param-count', visible + ' 项可见');
+  }
+
+  function updateParamContext(info) {
+    const context = paramContextFor(info);
+    activeParamContext = context;
+    const entry = entryCopy[info.entry || 'models'];
+    setText('params-entry-label', entry.eyebrow);
+    setText('params-entry-copy', entry.copy);
+    const back = document.getElementById('params-back');
+    if (back) {
+      back.setAttribute('href', entry.back);
+      back.textContent = entry.backLabel;
+    }
+    setText('params-model', context.model);
+    setText('params-model-file', context.file);
+    setText('params-engine', context.engine);
+    setText('params-engine-note', context.engineNote);
+    setText('params-profile', context.profile);
+    setText('params-check', '1 个冲突 · 2 项改动需重启');
+    setText('params-json-path', context.json);
+    setText('params-restart', context.restartText);
+    const restart = document.getElementById('params-restart');
+    if (restart) restart.insertAdjacentHTML('afterbegin', '<svg class="icon" aria-hidden="true"><use href="#i-restart"/></svg>');
+    applyEngineSupport(context);
+    filterParams();
+    renderCommand();
+  }
+
   function route() {
-    const name = routeName();
+    const info = parseRoute();
+    const name = info.name;
     const previous = currentView;
     let active = null;
     document.querySelectorAll('[data-view]').forEach((view) => {
@@ -1665,9 +2424,12 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
       if (view.dataset.view === name) active = view;
     });
     document.querySelectorAll('[data-nav]').forEach((item) => {
-      if (item.dataset.nav === name) item.setAttribute('aria-current', 'page');
+      const navMatch = item.dataset.nav === name || (name === 'params' && info.entry === 'models' && item.dataset.nav === 'models');
+      if (navMatch) item.setAttribute('aria-current', 'page');
       else item.removeAttribute('aria-current');
     });
+    if (name === 'models') selectTab(document.querySelector('[data-view="models"]'), info.modelsTab || 'downloaded');
+    if (name === 'params') updateParamContext(info);
     document.title = titles[name] + ' · Plinth 0.1.8 UI 重构原型';
     const heading = document.querySelector('[data-view="' + name + '"] h1[tabindex="-1"]');
     if (heading) heading.focus({ preventScroll: true });
@@ -1682,21 +2444,8 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
   }
 
   window.addEventListener('hashchange', route);
-  route();
-  glideRail(false);
-  syncSegs();
 
-  document.querySelectorAll('[data-tab-scope]').forEach((scope) => {
-    const buttons = [...scope.querySelectorAll('[data-tab]')];
-    const panels = [...scope.querySelectorAll('[data-panel]')];
-    const select = (name) => {
-      buttons.forEach((button) => button.setAttribute('aria-selected', String(button.dataset.tab === name)));
-      panels.forEach((panel) => { panel.hidden = panel.dataset.panel !== name; });
-    };
-    buttons.forEach((button) => button.addEventListener('click', () => select(button.dataset.tab)));
-  });
-
-  document.querySelectorAll('summary a, summary button, summary label').forEach((el) => {
+  document.querySelectorAll('summary a, summary button, summary label, summary .hint-dot').forEach((el) => {
     el.addEventListener('click', (event) => event.stopPropagation());
   });
 
@@ -1732,16 +2481,52 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
     toastTimer = setTimeout(() => { toast.hidden = true; }, 1800);
   }
 
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('已复制');
+    } catch {
+      showToast(text);
+    }
+  }
+
   document.querySelectorAll('[data-copy]').forEach((button) => {
-    button.addEventListener('click', async () => {
-      const text = button.dataset.copy || '';
-      try {
-        await navigator.clipboard.writeText(text);
-        showToast('已复制');
-      } catch {
-        showToast(text);
-      }
+    button.addEventListener('click', () => copyText(button.dataset.copy || ''));
+  });
+  document.querySelector('[data-copy-command]')?.addEventListener('click', () => copyText(document.getElementById('params-command')?.textContent || ''));
+
+  document.querySelectorAll('[data-param-input]').forEach((input) => {
+    input.addEventListener('input', () => {
+      syncLinkedInputs(input);
+      markParamsDirty();
     });
+    input.addEventListener('change', () => {
+      syncLinkedInputs(input);
+      markParamsDirty();
+    });
+  });
+  document.getElementById('param-search')?.addEventListener('input', filterParams);
+  document.querySelector('[data-filter-params]')?.addEventListener('click', filterParams);
+
+  const demoMessages = {
+    'open-json': '原型示例：真实版本会用系统默认编辑器打开 JSON',
+    'show-folder': '原型示例：真实版本会在文件管理器中显示这个文件',
+    'reload-json': '原型示例：重新载入前会先解决外部修改冲突',
+    'reset-defaults': '原型示例：会重置为 Plinth 推荐值，重置前需要确认',
+    'keep-mine': '原型示例：保留 GUI 修改并提示外部版本已被跳过',
+    'open-diff': '原型示例：会打开只读 diff，对比 GUI 修改和磁盘 JSON',
+    revert: '原型示例：还原到文件中的已保存状态',
+    'save-profile': '原型示例：把当前值另存为 launch profile，可设为默认',
+    'restart-server': '原型示例：会重启运行中服务器并应用已保存参数',
+    'test-vision': '原型示例：会打开一张测试图片验证视觉链路'
+  };
+  document.addEventListener('click', (event) => {
+    const button = event.target.closest?.('[data-demo-action]');
+    if (button) showToast(demoMessages[button.dataset.demoAction] || '原型示例操作');
+  });
+  document.querySelector('[data-save-params]')?.addEventListener('click', () => {
+    showToast('示例冲突未解决：先处理 --ctx-size 与结构化上下文长度');
+    setText('params-save-copy', '保存被冲突检查拦住；恢复设计必须说明先解决哪一项，而不是静默覆盖');
   });
 
   const themeButton = document.getElementById('theme-button');
@@ -1774,10 +2559,14 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
       const target = document.getElementById(item.dataset.scrollTarget);
       if (!target) return;
       target.open = true;
-      target.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      target.scrollIntoView({ block: 'start', behavior: reduceMotion() ? 'auto' : 'smooth' });
       document.querySelectorAll('[data-scroll-target]').forEach((link) => link.classList.toggle('active', link === item));
     });
   });
+
+  route();
+  glideRail(false);
+  syncSegs();
 })();
 </script>
 </body>

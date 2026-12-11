@@ -1,27 +1,132 @@
 (() => {
-  const routes = new Set(['workspace', 'models', 'engines', 'prepare', 'chat', 'monitor', 'settings', 'help']);
   const titles = {
     workspace: '工作台',
     models: '模型',
     engines: '引擎',
     prepare: '准备并启动',
+    params: '启动参数',
     chat: '对话',
     monitor: '监控',
     settings: '设置',
     help: '帮助'
   };
+  const firstLevelRoutes = new Set(['workspace', 'models', 'engines', 'prepare', 'chat', 'monitor', 'settings', 'help']);
+  const routeOrder = ['workspace', 'models', 'engines', 'prepare', 'params', 'chat', 'monitor', 'settings', 'help'];
 
-  const routeName = () => {
-    const raw = (location.hash || '#/workspace').replace(/^#\/?/, '').split('?')[0];
-    return routes.has(raw) ? raw : 'workspace';
+  const paramContexts = {
+    'qwen4-35b': {
+      model: 'Qwen4-35B-A3B · UD Q4_K_XL',
+      file: 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
+      engine: 'PolyStrata',
+      engineKey: 'polystrata',
+      engineNote: '当前运行引擎 · 支持项由目录控制',
+      profile: '双卡均衡 · 默认',
+      json: 'D:\\AI\\Plinth\\params\\qwen4-35b-a3b.launch.json',
+      running: true,
+      restartText: '当前模型正在运行；这里保存的是下一次启动配置，不会热更新。保存后服务器卡会显示「需重启」。',
+      devices: '0,1'
+    },
+    'heretic-27b': {
+      model: 'Qwen3.8-27B Heretic Abliterated',
+      file: 'Qwen3.8-27B-Heretic-Q4_K_M.gguf',
+      engine: 'llama.cpp',
+      engineKey: 'llama',
+      engineNote: 'GGUF 直接运行 · llama.cpp 参数示例',
+      profile: '长上下文 · 示例',
+      json: 'D:\\AI\\Plinth\\params\\qwen38-27b-heretic.launch.json',
+      running: false,
+      restartText: '模型当前未运行；保存后会在下一次启动时使用。启动后若要再次修改，需要先保存再重启实例。',
+      devices: '0,1'
+    },
+    'vl-12b': {
+      model: 'Qwen3.8-VL-12B Instruct',
+      file: 'Qwen3.8-VL-12B-Q5_K_M.gguf',
+      engine: 'llama.cpp',
+      engineKey: 'llama',
+      engineNote: '视觉模型 · mmproj 随模型加载',
+      profile: '视觉推荐 · 示例',
+      json: 'D:\\AI\\Plinth\\params\\qwen38-vl-12b.launch.json',
+      running: false,
+      restartText: '模型当前未运行；保存后会在下一次启动时使用。视觉投影相关项只在模型带 mmproj 时有意义。',
+      devices: '0'
+    },
+    'qwen4-4b': {
+      model: 'Qwen4-4B Instruct · Q4_K_M',
+      file: 'Qwen4-4B-Instruct-Q4_K_M.gguf',
+      engine: 'llama.cpp',
+      engineKey: 'llama',
+      engineNote: '部署确认中的推荐引擎 · 可改选',
+      profile: '推荐启动 · 未保存',
+      json: 'D:\\AI\\Plinth\\params\\qwen4-4b-instruct.launch.json',
+      running: false,
+      restartText: '这是部署确认打开的同一份运行配置；保存后回到部署确认会继续使用，不会复制成第二套参数页。',
+      devices: '0'
+    }
   };
+
+  const entryCopy = {
+    models: {
+      eyebrow: 'MODELS · LAUNCH PARAMETERS',
+      back: '#/models/downloaded',
+      backLabel: '返回模型库',
+      copy: '同一个 per-model 参数编辑器可从模型库、运行中服务器和部署确认进入；这里是原型数据，不代表后端已支持'
+    },
+    prepare: {
+      eyebrow: 'PREPARE · CUSTOM RUN CONFIG',
+      back: '#/prepare',
+      backLabel: '返回部署确认',
+      copy: '从部署确认进入时仍打开同一个 per-model 参数编辑器；它不是另一套专家页，保存后回到部署流程继续'
+    }
+  };
+
+  function parseRoute() {
+    let raw = (location.hash || '#/workspace').replace(/^#\/?/, '').split('?')[0].replace(/\/+$/, '');
+    if (raw === 'tuning' || raw === 'workspace/tuning') {
+      history.replaceState(null, '', '#/prepare/config');
+      raw = 'prepare/config';
+    } else if (raw === 'prepare/confirm') {
+      history.replaceState(null, '', '#/prepare');
+      raw = 'prepare';
+    } else if (raw === 'models' || raw === 'assets') {
+      history.replaceState(null, '', '#/models/downloaded');
+      raw = 'models/downloaded';
+    } else if (raw === 'workspace/overview') {
+      history.replaceState(null, '', '#/workspace');
+      raw = 'workspace';
+    } else if (raw === 'logs') {
+      history.replaceState(null, '', '#/monitor');
+      raw = 'monitor';
+    } else if (raw === 'feedback') {
+      history.replaceState(null, '', '#/help');
+      raw = 'help';
+    }
+    const parts = raw.split('/').filter(Boolean);
+    const root = parts[0] || 'workspace';
+    if (root === 'models') {
+      if (parts[1] === 'find') return { name: 'models', modelsTab: 'discover' };
+      if (parts[1] === 'params') {
+        let model = parts[2] || 'qwen4-35b';
+        if (!paramContexts[model]) {
+          history.replaceState(null, '', '#/models/params/qwen4-35b');
+          model = 'qwen4-35b';
+        }
+        return { name: 'params', entry: 'models', model };
+      }
+      return { name: 'models', modelsTab: 'downloaded' };
+    }
+    if (root === 'prepare') {
+      if (parts[1] === 'config') return { name: 'params', entry: 'prepare', model: 'qwen4-4b' };
+      return { name: 'prepare' };
+    }
+    if (firstLevelRoutes.has(root)) return { name: root };
+    return { name: 'workspace' };
+  }
 
   const reduceMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   const tok = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   const ms = (name) => parseFloat(tok(name)) || 0;
   const px = (name) => parseFloat(tok(name)) || 0;
   const curve = (name) => tok(name);
-  const routeOrder = ['workspace', 'models', 'engines', 'prepare', 'chat', 'monitor', 'settings', 'help'];
   let currentView = null;
   let viewAnim = null;
 
@@ -111,8 +216,192 @@
   document.addEventListener('change', (event) => { if (event.target.closest?.('.seg')) queueSegs(); }, true);
   document.addEventListener('toggle', (event) => { if (event.target.open) queueSegs(); }, true);
 
+  function selectTab(scope, name) {
+    if (!scope) return;
+    scope.querySelectorAll('[data-tab]').forEach((button) => button.setAttribute('aria-selected', String(button.dataset.tab === name)));
+    scope.querySelectorAll('[data-panel]').forEach((panel) => { panel.hidden = panel.dataset.panel !== name; });
+  }
+
+  document.querySelectorAll('[data-tab-scope]').forEach((scope) => {
+    scope.querySelectorAll('[data-tab]').forEach((button) => button.addEventListener('click', () => {
+      if (button.dataset.tabRoute && location.hash !== button.dataset.tabRoute) location.hash = button.dataset.tabRoute;
+      else selectTab(scope, button.dataset.tab);
+    }));
+  });
+
+  const modelDetails = {
+    'qwen4-35b': {
+      icon: '#i-assets', tone: 'sage', eyebrow: 'SELECTED · MODEL SERVER', title: 'Qwen4-35B-A3B', subtitle: 'UD Q4_K_XL · PolyStrata · 正在运行', badge: '<span class="badge ink">RUNNING</span>',
+      rows: [['服务状态', '端口 17870 · API 就绪'], ['内存提示', '24.5 GB 显存 · 估算'], ['活动 profile', '双卡均衡 · 默认'], ['参数文件', 'params\\qwen4-35b-a3b.launch.json']],
+      warning: '这个服务器正在运行；编辑启动参数不会热更新，保存后会标记「需重启」并给出重启入口。',
+      actions: '<a class="btn btn-primary" href="#/chat"><svg class="icon sm" aria-hidden="true"><use href="#i-chat"/></svg>打开聊天</a><a class="btn btn-outline" href="#/models/params/qwen4-35b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="restart-server"><svg class="icon sm" aria-hidden="true"><use href="#i-restart"/></svg>重启应用参数</button>',
+      files: [['权重', 'Qwen4-35B-A3B-UD-Q4_K_XL · 2 个分片', '22.8 GB', '已校验'], ['MTP 草稿头', 'MTP/qwen4-mtp-Q4_0.gguf', '1.1 GB', '可选']],
+      fit: 'Q4_K_XL 是双 16 GB 显卡的推荐版本；Q5_K_XL 提供更高质量，Q3_K_XL 提供更低占用。已验证只表示当前组合实测过，不代表其他引擎被禁用。'
+    },
+    'heretic-27b': {
+      icon: '#i-file', tone: 'mist', eyebrow: 'SELECTED · LIBRARY MODEL', title: 'Qwen3.8-27B Heretic', subtitle: 'Abliterated · llama.cpp · 已停止', badge: '<span class="badge sage plain">完整</span>',
+      rows: [['服务状态', '已停止 · 可部署'], ['内存提示', '约 19.8 GB 显存 · 估算'], ['活动 profile', '长上下文 · 示例'], ['参数文件', 'params\\qwen38-27b-heretic.launch.json']],
+      warning: '切换到它会先停止当前运行的 Qwen4-35B-A3B；会话记录保留，首个回答会慢一些。',
+      actions: '<a class="btn btn-primary" href="#/prepare"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>部署/使用</a><a class="btn btn-outline" href="#/models/params/heretic-27b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="show-folder"><svg class="icon sm" aria-hidden="true"><use href="#i-folder"/></svg>打开文件夹</button>',
+      files: [['权重', 'Qwen3.8-27B-Heretic-Q4_K_M.gguf', '17.2 GB', '已校验']],
+      fit: '本地导入的单文件 GGUF；llama.cpp 兼容面广，适合保守回退。导入来源和校验状态保留在文件事实里。'
+    },
+    'vl-12b': {
+      icon: '#i-eye', tone: 'lavender', eyebrow: 'SELECTED · LIBRARY MODEL', title: 'Qwen3.8-VL-12B', subtitle: 'Instruct · 视觉模型 · 已下载', badge: '<span class="badge mist plain">视觉</span>',
+      rows: [['服务状态', '已停止 · 可准备启动'], ['内存提示', '约 12.4 GB 显存 · 估算'], ['活动 profile', '视觉推荐 · 示例'], ['参数文件', 'params\\qwen38-vl-12b.launch.json']],
+      warning: '视觉投影 mmproj 会随主模型加载；它是组件，不应该在模型库里冒充另一个模型。',
+      actions: '<a class="btn btn-primary" href="#/prepare"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>准备启动</a><a class="btn btn-outline" href="#/models/params/vl-12b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="test-vision"><svg class="icon sm" aria-hidden="true"><use href="#i-eye"/></svg>测试图片输入</button>',
+      files: [['权重', 'Qwen3.8-VL-12B-Q5_K_M.gguf', '8.9 GB', '已校验'], ['视觉投影', 'mmproj-F16.gguf', '0.9 GB', '随模型加载']],
+      fit: '视觉能力必须同时检查主权重与投影组件；缺少 mmproj 时部署确认应明确列出获取或降级路径。'
+    }
+  };
+
+  function fileRows(files) {
+    return files.map(([kind, name, size, badge]) => {
+      const action = kind.includes('MTP') ? '<label class="switch"><input type="checkbox" checked><span class="track"></span><span class="sr">启用 ' + kind + '</span></label>' : '<button class="btn btn-ghost sm" type="button">文件明细</button>';
+      return '<div class="file-row"><div><span class="file-kind t-meta">' + kind + '</span><div class="mono">' + name + '</div></div><span>' + size + '</span><span class="badge sage plain">' + badge + '</span>' + action + '</div>';
+    }).join('');
+  }
+
+  function renderModelDetail(key) {
+    const data = modelDetails[key] || modelDetails['qwen4-35b'];
+    const detail = document.getElementById('model-detail');
+    if (!detail) return;
+    detail.innerHTML = '<div class="detail-head"><span class="thumb ' + data.tone + '"><svg class="icon" aria-hidden="true"><use href="' + data.icon + '"/></svg></span><div class="grow"><p class="t-eyebrow">' + data.eyebrow + '</p><h2 class="t-section">' + data.title + '</h2><p class="t-meta">' + data.subtitle + '</p></div>' + data.badge + '</div>' +
+      '<div class="kv">' + data.rows.map(([k, v]) => '<div><span class="kv-k">' + k + '</span><span class="kv-v' + (v.includes('params\\') ? ' mono' : '') + '">' + v + '</span></div>').join('') + '</div>' +
+      '<div class="inline-warning"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>' + data.warning + '</span></div>' +
+      '<div class="detail-actions">' + data.actions + '</div>' +
+      '<details class="fold" open><summary>文件与组件</summary><div class="fold-body"><div class="file-table">' + fileRows(data.files) + '</div></div></details>' +
+      '<details class="fold"><summary>版本与引擎适配</summary><div class="fold-body">' + data.fit + '</div></details>';
+    document.querySelectorAll('[data-model-card]').forEach((card) => card.classList.toggle('is-selected', card.dataset.modelCard === key));
+    document.querySelectorAll('[data-model-select]').forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.modelSelect === key)));
+  }
+
+  document.querySelectorAll('[data-model-select]').forEach((button) => {
+    button.addEventListener('click', () => renderModelDetail(button.dataset.modelSelect));
+  });
+
+  function paramContextFor(info) {
+    if (info.entry === 'prepare') return paramContexts['qwen4-4b'];
+    return paramContexts[info.model] || paramContexts['qwen4-35b'];
+  }
+
+  function setText(id, text) {
+    const node = document.getElementById(id);
+    if (node) node.textContent = text;
+  }
+
+  function currentParamState() {
+    const state = {};
+    document.querySelectorAll('[data-param-input]').forEach((input) => {
+      if (!(input.dataset.key in state)) state[input.dataset.key] = input.type === 'checkbox' ? input.checked : input.value;
+    });
+    return state;
+  }
+
+  let activeParamContext = paramContexts['qwen4-35b'];
+
+  function renderCommand() {
+    const output = document.getElementById('params-command');
+    if (!output) return;
+    const s = currentParamState();
+    const extra = String(s.extra || '').trim();
+    const suffix = extra ? ' ' + extra : '';
+    let command = '';
+    if (activeParamContext.engineKey === 'llama') {
+      command = 'llama-server.exe -m "' + activeParamContext.file + '" -c ' + s.ctx +
+        ' --n-gpu-layers ' + s.ngl + ' -ctk ' + s.kv + ' -b ' + s.batch + ' -t ' + s.threads +
+        ' --parallel ' + s.parallel + ' --temp ' + s.temp + ' --top-p ' + s.topP + (s.fa ? ' --flash-attn' : '') + suffix;
+    } else {
+      command = 'polystrata.exe --model "' + activeParamContext.file + '" --max-context ' + s.ctx +
+        ' --kv ' + s.kv + ' --devices ' + activeParamContext.devices + ' --threads ' + s.threads +
+        ' --temp ' + s.temp + ' --top-p ' + s.topP + suffix;
+    }
+    output.textContent = command;
+  }
+
+  function markParamsDirty() {
+    const dirty = document.getElementById('params-dirty');
+    if (dirty) {
+      dirty.textContent = '未保存修改';
+      dirty.className = 'badge sand';
+    }
+    setText('params-save-copy', '修改尚未保存；保存后写入 per-model JSON，并只在下次启动或重启后生效');
+    renderCommand();
+  }
+
+  function syncLinkedInputs(input) {
+    if (!input.dataset.key) return;
+    document.querySelectorAll('[data-param-input][data-key="' + input.dataset.key + '"]').forEach((other) => {
+      if (other !== input && other.type !== 'checkbox') other.value = input.value;
+    });
+  }
+
+  function applyEngineSupport(context) {
+    document.querySelectorAll('[data-param-row]').forEach((row) => {
+      const supported = (row.dataset.supports || '').split(/\s+/).includes(context.engineKey);
+      row.classList.toggle('is-unsupported', !supported);
+      row.querySelectorAll('input, select, textarea, button').forEach((control) => {
+        if (control.readOnly) return;
+        control.disabled = !supported;
+      });
+      const badge = row.querySelector('[data-support-badge]');
+      if (badge) {
+        badge.textContent = supported ? '引擎支持' : '当前引擎不支持';
+        badge.className = supported ? 'badge sage plain' : 'badge sand plain';
+      }
+    });
+  }
+
+  function filterParams() {
+    const search = document.getElementById('param-search');
+    const term = (search?.value || '').trim().toLowerCase();
+    let visible = 0;
+    document.querySelectorAll('[data-param-group]').forEach((group) => {
+      let groupVisible = 0;
+      group.querySelectorAll('[data-param-row]').forEach((row) => {
+        const haystack = ((row.dataset.search || '') + ' ' + row.textContent).toLowerCase();
+        const show = !term || haystack.includes(term);
+        row.hidden = !show;
+        if (show) groupVisible += 1;
+      });
+      group.hidden = groupVisible === 0;
+      visible += groupVisible;
+    });
+    const empty = document.getElementById('param-empty');
+    if (empty) empty.hidden = visible !== 0;
+    setText('param-count', visible + ' 项可见');
+  }
+
+  function updateParamContext(info) {
+    const context = paramContextFor(info);
+    activeParamContext = context;
+    const entry = entryCopy[info.entry || 'models'];
+    setText('params-entry-label', entry.eyebrow);
+    setText('params-entry-copy', entry.copy);
+    const back = document.getElementById('params-back');
+    if (back) {
+      back.setAttribute('href', entry.back);
+      back.textContent = entry.backLabel;
+    }
+    setText('params-model', context.model);
+    setText('params-model-file', context.file);
+    setText('params-engine', context.engine);
+    setText('params-engine-note', context.engineNote);
+    setText('params-profile', context.profile);
+    setText('params-check', '1 个冲突 · 2 项改动需重启');
+    setText('params-json-path', context.json);
+    setText('params-restart', context.restartText);
+    const restart = document.getElementById('params-restart');
+    if (restart) restart.insertAdjacentHTML('afterbegin', '<svg class="icon" aria-hidden="true"><use href="#i-restart"/></svg>');
+    applyEngineSupport(context);
+    filterParams();
+    renderCommand();
+  }
+
   function route() {
-    const name = routeName();
+    const info = parseRoute();
+    const name = info.name;
     const previous = currentView;
     let active = null;
     document.querySelectorAll('[data-view]').forEach((view) => {
@@ -120,9 +409,12 @@
       if (view.dataset.view === name) active = view;
     });
     document.querySelectorAll('[data-nav]').forEach((item) => {
-      if (item.dataset.nav === name) item.setAttribute('aria-current', 'page');
+      const navMatch = item.dataset.nav === name || (name === 'params' && info.entry === 'models' && item.dataset.nav === 'models');
+      if (navMatch) item.setAttribute('aria-current', 'page');
       else item.removeAttribute('aria-current');
     });
+    if (name === 'models') selectTab(document.querySelector('[data-view="models"]'), info.modelsTab || 'downloaded');
+    if (name === 'params') updateParamContext(info);
     document.title = titles[name] + ' · Plinth 0.1.8 UI 重构原型';
     const heading = document.querySelector('[data-view="' + name + '"] h1[tabindex="-1"]');
     if (heading) heading.focus({ preventScroll: true });
@@ -137,21 +429,8 @@
   }
 
   window.addEventListener('hashchange', route);
-  route();
-  glideRail(false);
-  syncSegs();
 
-  document.querySelectorAll('[data-tab-scope]').forEach((scope) => {
-    const buttons = [...scope.querySelectorAll('[data-tab]')];
-    const panels = [...scope.querySelectorAll('[data-panel]')];
-    const select = (name) => {
-      buttons.forEach((button) => button.setAttribute('aria-selected', String(button.dataset.tab === name)));
-      panels.forEach((panel) => { panel.hidden = panel.dataset.panel !== name; });
-    };
-    buttons.forEach((button) => button.addEventListener('click', () => select(button.dataset.tab)));
-  });
-
-  document.querySelectorAll('summary a, summary button, summary label').forEach((el) => {
+  document.querySelectorAll('summary a, summary button, summary label, summary .hint-dot').forEach((el) => {
     el.addEventListener('click', (event) => event.stopPropagation());
   });
 
@@ -187,16 +466,52 @@
     toastTimer = setTimeout(() => { toast.hidden = true; }, 1800);
   }
 
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('已复制');
+    } catch {
+      showToast(text);
+    }
+  }
+
   document.querySelectorAll('[data-copy]').forEach((button) => {
-    button.addEventListener('click', async () => {
-      const text = button.dataset.copy || '';
-      try {
-        await navigator.clipboard.writeText(text);
-        showToast('已复制');
-      } catch {
-        showToast(text);
-      }
+    button.addEventListener('click', () => copyText(button.dataset.copy || ''));
+  });
+  document.querySelector('[data-copy-command]')?.addEventListener('click', () => copyText(document.getElementById('params-command')?.textContent || ''));
+
+  document.querySelectorAll('[data-param-input]').forEach((input) => {
+    input.addEventListener('input', () => {
+      syncLinkedInputs(input);
+      markParamsDirty();
     });
+    input.addEventListener('change', () => {
+      syncLinkedInputs(input);
+      markParamsDirty();
+    });
+  });
+  document.getElementById('param-search')?.addEventListener('input', filterParams);
+  document.querySelector('[data-filter-params]')?.addEventListener('click', filterParams);
+
+  const demoMessages = {
+    'open-json': '原型示例：真实版本会用系统默认编辑器打开 JSON',
+    'show-folder': '原型示例：真实版本会在文件管理器中显示这个文件',
+    'reload-json': '原型示例：重新载入前会先解决外部修改冲突',
+    'reset-defaults': '原型示例：会重置为 Plinth 推荐值，重置前需要确认',
+    'keep-mine': '原型示例：保留 GUI 修改并提示外部版本已被跳过',
+    'open-diff': '原型示例：会打开只读 diff，对比 GUI 修改和磁盘 JSON',
+    revert: '原型示例：还原到文件中的已保存状态',
+    'save-profile': '原型示例：把当前值另存为 launch profile，可设为默认',
+    'restart-server': '原型示例：会重启运行中服务器并应用已保存参数',
+    'test-vision': '原型示例：会打开一张测试图片验证视觉链路'
+  };
+  document.addEventListener('click', (event) => {
+    const button = event.target.closest?.('[data-demo-action]');
+    if (button) showToast(demoMessages[button.dataset.demoAction] || '原型示例操作');
+  });
+  document.querySelector('[data-save-params]')?.addEventListener('click', () => {
+    showToast('示例冲突未解决：先处理 --ctx-size 与结构化上下文长度');
+    setText('params-save-copy', '保存被冲突检查拦住；恢复设计必须说明先解决哪一项，而不是静默覆盖');
   });
 
   const themeButton = document.getElementById('theme-button');
@@ -229,8 +544,12 @@
       const target = document.getElementById(item.dataset.scrollTarget);
       if (!target) return;
       target.open = true;
-      target.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      target.scrollIntoView({ block: 'start', behavior: reduceMotion() ? 'auto' : 'smooth' });
       document.querySelectorAll('[data-scroll-target]').forEach((link) => link.classList.toggle('active', link === item));
     });
   });
+
+  route();
+  glideRail(false);
+  syncSegs();
 })();

@@ -17,7 +17,19 @@
 - 教程/每页引导（item 270）先只保留右上角入口和锚点位置；本拆解不要求同时实现教程内容。
 - 入库原型已按主人后续反馈补上示例：监控保留线条图表 + 数字；对话页把详细统计放在每条模型回答底部；设置页增加“关于与项目”；导航/页面切换保留 Basalt Period 动效方向。
 
-### 1.2 最新 main 上已有的关键事实
+### 1.2 GitHub #219：启动参数可发现性原型输入
+
+- #219 要求评审三个设计问题：每个模型是否有一个可外部编辑的 JSON 参数文件、能否像 LM Studio 那样逐项图形化编辑启动参数、模型服务器/模型库是否能提供更清楚的左侧对象组织。
+- 0.1.8 原型当前采用的**设计候选**是：`模型` 页内分成 `模型服务器` 与 `模型库` 两组对象，右侧显示选中模型/服务的上下文；`发现模型` 仍是独立 tab，不混入本地库。
+- 参数入口不只藏在一个按钮里：模型库行、运行中服务器卡、右侧详情、工作台当前模型状态和部署确认的 `自定义运行配置` 都进入同一个共享参数编辑器原型。
+- 原型验证的深链形状是 `#/models/params/<model-id>`；`#/prepare/config` 继续作为部署确认里的同一编辑器入口，`#/tuning` / `#/workspace/tuning` 仍兼容到这里。这个模型级地址仍是候选，不是未评审前的生产路由承诺。
+- 结构化编辑是主模型：参数目录应由引擎能力 schema 提供分组、单位、类型、范围、支持和重启语义；`额外引擎参数` 只作为 schema 未覆盖时的高级 fallback，并必须显示与结构化控件重复的冲突。
+- 每模型 JSON 文件在原型中显示路径、打开/在文件夹中显示/重新载入/重置动作、概念结构示例，以及外部编辑冲突示例；示例文件名按模型而不是按引擎复制，引擎专有值只作为文件内部 namespace 的设计设想。这些是设计评审数据，不表示后端已经实现文件监听、diff 或写入。
+- 运行中模型的参数修改明确是“下次启动/重启后生效”，不能暗示热更新；保存、另存为 profile、还原修改和 dirty/conflict 状态都必须可见。
+- 根据主人对说明文本密度的反馈，详细解释优先收进圆圈问号 hint：悬停约 1 秒后展开，键盘聚焦也能阅读；页面只保留短标签、单位和一行以内的关键后果。reduced-motion 下不允许依赖位移动画表达含义。
+- 上述内容属于设计/原型方向，主要待 P0-E 或更晚阶段评审后实施；**不扩大 P0-B 的集成部署范围，也不是生产 schema、文件格式或路由的批准**。
+
+### 1.3 最新 main 上已有的关键事实
 
 - 前端是无构建步骤的原生 ES modules：`crates/plinth-desktop/ui/js/main.js` 负责 shell/router，`js/routes.js` 负责 `#/<view>/<tab>`，`js/screens/*.js` 是页面面板。
 - 当前生产视图是 `workspace / models / prepare / chat / tuning / assets / monitor / logs / settings / feedback / help`；**没有独立的 engines 视图**。
@@ -29,7 +41,7 @@
 - `start_instance_approved` 通过 engine host 启动；host 内部有 health/warm-up/native API probe，但这些细粒度阶段没有作为独立 UI 阶段事件暴露。
 - 当前 chat 事件只把 `tok_s / vram_mb / tokens / elapsed_ms` 写入 `S.chat.stats`；但是 `run_chat` 已经在请求中要求 `stream_options.include_usage`，网关层也已有 usage/timings 归一化逻辑，说明详细统计是合同扩展，不是凭空造数据。
 
-### 1.3 开放/近期 PR 记账
+### 1.4 开放/近期 PR 记账
 
 实施时必须先 rebase 到当时最新 main，再处理下列并存工作：
 
@@ -158,6 +170,7 @@
   - `#/prepare` / `#/prepare/confirm`：部署确认；
   - `#/prepare/config`：同一页中的自定义运行配置展开状态。
 - 未知 view 仍回 workspace；未知 tab 仍回该 view 的第一个 tab。
+- `#/models/params/<model-id>` 是 #219 原型正在验证的模型级参数编辑器候选深链；它必须在评审后才会变成生产合同。
 
 ### 4.2 迁移表
 
@@ -173,7 +186,8 @@
 | `#/assets` | `#/models/downloaded` | 现有迁移继续有效。 |
 | `#/prepare` | `#/prepare` | 保留，但不再从 rail 固定曝光。 |
 | `#/prepare/confirm` | `#/prepare` | canonical 化到部署确认。 |
-| `#/prepare/config` | `#/prepare/config` | 新增配置展开状态；不是独立专业页。 |
+| `#/prepare/config` | `#/prepare/config` | 新增配置展开状态；不是独立专业页。原型把它作为共享参数编辑器的部署上下文入口。 |
+| — | `#/models/params/<model-id>` | #219 原型候选：模型级共享参数编辑器深链；仍需 owner/DeepSeek/GPT 评审后才可转成生产路由。 |
 | `#/chat` | `#/chat` | 保留。 |
 | `#/engines` | `#/engines` | 新增一级页面。 |
 | `#/monitor` | `#/monitor/live`（可见名为“概览”） | 内部 id 继续用 `live` 以降低迁移成本。 |
@@ -645,7 +659,8 @@
 - 从 `tuning.js` 抽共享运行配置组件；
 - profiles、设备、extra args、命令行预览完整保留；
 - 基础/高级分层与图形化说明；
-- `#/workspace/tuning`/`#/tuning` 迁移。
+- `#/workspace/tuning`/`#/tuning` 迁移；
+- 评审 #219 原型候选：模型服务器/库入口、per-model JSON 文件动作、schema 驱动参数目录、raw args 冲突恢复、未知键保留和重启语义。是否成为 P0-E 实施范围或继续后置，需要 owner/DeepSeek/GPT 评审决定。
 
 验收：高级配置最多两层；空值=Plinth default 的语义不变；effective GPU 未知就未知。
 
