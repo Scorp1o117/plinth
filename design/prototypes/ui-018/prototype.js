@@ -20,9 +20,9 @@
       file: 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
       engine: 'PolyStrata',
       engineKey: 'polystrata',
-      engineNote: '当前运行引擎 · 支持项由目录控制',
+      engineNote: '当前运行引擎 · catalog 示例非生产事实',
       profile: '双卡均衡 · 默认',
-      json: 'D:\\AI\\Plinth\\params\\qwen4-35b-a3b.launch.json',
+      json: '%APPDATA%\\Plinth\\params\\qwen4-35b-a3b.launch.json',
       running: true,
       restartText: '当前模型正在运行；这里保存的是下一次启动配置，不会热更新。保存后服务器卡会显示「需重启」。',
       devices: '0,1'
@@ -34,7 +34,7 @@
       engineKey: 'llama',
       engineNote: 'GGUF 直接运行 · llama.cpp 参数示例',
       profile: '长上下文 · 示例',
-      json: 'D:\\AI\\Plinth\\params\\qwen38-27b-heretic.launch.json',
+      json: '%APPDATA%\\Plinth\\params\\qwen38-27b-heretic.launch.json',
       running: false,
       restartText: '模型当前未运行；保存后会在下一次启动时使用。启动后若要再次修改，需要先保存再重启实例。',
       devices: '0,1'
@@ -46,7 +46,7 @@
       engineKey: 'llama',
       engineNote: '视觉模型 · mmproj 随模型加载',
       profile: '视觉推荐 · 示例',
-      json: 'D:\\AI\\Plinth\\params\\qwen38-vl-12b.launch.json',
+      json: '%APPDATA%\\Plinth\\params\\qwen38-vl-12b.launch.json',
       running: false,
       restartText: '模型当前未运行；保存后会在下一次启动时使用。视觉投影相关项只在模型带 mmproj 时有意义。',
       devices: '0'
@@ -58,7 +58,7 @@
       engineKey: 'llama',
       engineNote: '部署确认中的推荐引擎 · 可改选',
       profile: '推荐启动 · 未保存',
-      json: 'D:\\AI\\Plinth\\params\\qwen4-4b-instruct.launch.json',
+      json: '%APPDATA%\\Plinth\\params\\qwen4-4b-instruct.launch.json',
       running: false,
       restartText: '这是部署确认打开的同一份运行配置；保存后回到部署确认会继续使用，不会复制成第二套参数页。',
       devices: '0'
@@ -70,7 +70,7 @@
       eyebrow: 'MODELS · LAUNCH PARAMETERS',
       back: '#/models/downloaded',
       backLabel: '返回模型库',
-      copy: '同一个 per-model 参数编辑器可从模型库、运行中服务器和部署确认进入；这里是原型数据，不代表后端已支持'
+      copy: '同一个 per-model 参数编辑器可从模型库、运行中服务器和部署确认进入；这里是静态原型数据，不代表后端或 PEC 已支持'
     },
     prepare: {
       eyebrow: 'PREPARE · CUSTOM RUN CONFIG',
@@ -238,7 +238,7 @@
   const modelDetails = {
     'qwen4-35b': {
       icon: '#i-assets', tone: 'sage', eyebrow: 'SELECTED · MODEL SERVER', title: 'Qwen4-35B-A3B', subtitle: 'UD Q4_K_XL · PolyStrata · 正在运行', badge: '<span class="badge ink">RUNNING</span>',
-      rows: [['服务状态', '端口 17870 · API 就绪'], ['内存提示', '24.5 GB 显存 · 估算'], ['活动 profile', '双卡均衡 · 默认'], ['参数文件', 'params\\qwen4-35b-a3b.launch.json']],
+      rows: [['服务状态', '端口 17870 · API 就绪'], ['内存提示', '24.5 GB 显存 · 估算'], ['活动 profile', '双卡均衡 · 默认'], ['参数文件', '%APPDATA%\\Plinth\\params\\qwen4-35b-a3b.launch.json']],
       warning: '这个服务器正在运行；编辑启动参数不会热更新，保存后会标记「需重启」并给出重启入口。',
       actions: '<a class="btn btn-primary" href="#/chat"><svg class="icon sm" aria-hidden="true"><use href="#i-chat"/></svg>打开聊天</a><a class="btn btn-outline" href="#/models/params/qwen4-35b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="restart-server"><svg class="icon sm" aria-hidden="true"><use href="#i-restart"/></svg>重启应用参数</button>',
       files: [['权重', 'Qwen4-35B-A3B-UD-Q4_K_XL · 2 个分片', '22.8 GB', '已校验'], ['MTP 草稿头', 'MTP/qwen4-mtp-Q4_0.gguf', '1.1 GB', '可选']],
@@ -246,7 +246,7 @@
     },
     'heretic-27b': {
       icon: '#i-file', tone: 'mist', eyebrow: 'SELECTED · LIBRARY MODEL', title: 'Qwen3.8-27B Heretic', subtitle: 'Abliterated · llama.cpp · 已停止', badge: '<span class="badge sage plain">完整</span>',
-      rows: [['服务状态', '已停止 · 可部署'], ['内存提示', '约 19.8 GB 显存 · 估算'], ['活动 profile', '长上下文 · 示例'], ['参数文件', 'params\\qwen38-27b-heretic.launch.json']],
+      rows: [['运行状态', '未运行 · 可部署'], ['内存提示', '约 19.8 GB 显存 · 估算'], ['活动 profile', '长上下文 · 示例'], ['参数文件', '%APPDATA%\\Plinth\\params\\qwen38-27b-heretic.launch.json']],
       warning: '切换到它会先停止当前运行的 Qwen4-35B-A3B；会话记录保留，首个回答会慢一些。',
       actions: '<a class="btn btn-primary" href="#/prepare"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>部署/使用</a><a class="btn btn-outline" href="#/models/params/heretic-27b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="show-folder"><svg class="icon sm" aria-hidden="true"><use href="#i-folder"/></svg>打开文件夹</button>',
       files: [['权重', 'Qwen3.8-27B-Heretic-Q4_K_M.gguf', '17.2 GB', '已校验']],
@@ -254,7 +254,7 @@
     },
     'vl-12b': {
       icon: '#i-eye', tone: 'lavender', eyebrow: 'SELECTED · LIBRARY MODEL', title: 'Qwen3.8-VL-12B', subtitle: 'Instruct · 视觉模型 · 已下载', badge: '<span class="badge mist plain">视觉</span>',
-      rows: [['服务状态', '已停止 · 可准备启动'], ['内存提示', '约 12.4 GB 显存 · 估算'], ['活动 profile', '视觉推荐 · 示例'], ['参数文件', 'params\\qwen38-vl-12b.launch.json']],
+      rows: [['运行状态', '未运行 · 可准备启动'], ['内存提示', '约 12.4 GB 显存 · 估算'], ['活动 profile', '视觉推荐 · 示例'], ['参数文件', '%APPDATA%\\Plinth\\params\\qwen38-vl-12b.launch.json']],
       warning: '视觉投影 mmproj 会随主模型加载；它是组件，不应该在模型库里冒充另一个模型。',
       actions: '<a class="btn btn-primary" href="#/prepare"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>准备启动</a><a class="btn btn-outline" href="#/models/params/vl-12b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="test-vision"><svg class="icon sm" aria-hidden="true"><use href="#i-eye"/></svg>测试图片输入</button>',
       files: [['权重', 'Qwen3.8-VL-12B-Q5_K_M.gguf', '8.9 GB', '已校验'], ['视觉投影', 'mmproj-F16.gguf', '0.9 GB', '随模型加载']],

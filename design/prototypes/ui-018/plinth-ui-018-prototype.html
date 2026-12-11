@@ -1454,7 +1454,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
           <div>
             <p class="t-eyebrow">MODELS · SERVERS AND LIBRARY</p>
             <div class="page-title-row"><h1 class="t-display" id="h-models" tabindex="-1">模型</h1><span class="badge mist plain">1 个服务 · 3 个已入库</span></div>
-            <p class="t-meta object-desc">「我的模型」分成模型服务器和已下载模型库；右侧显示选中对象上下文<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：模型服务器代表正在运行或已准备启动的服务，模型库代表已经下载或导入的文件对象。发现模型仍然是独立区域，不把远程搜索结果混进本地库。" data-hint="模型服务器是运行/可启动服务；模型库是已下载文件对象。发现模型仍独立，不混入本地库。">?</span></p>
+            <p class="t-meta object-desc">「我的模型」分成运行中服务器和已下载模型库；右侧显示选中对象上下文<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：模型服务器只代表正在运行的实例；停止或尚未启动的模型留在模型库文件对象里，不复制成第二个对象。发现模型仍然是独立区域，不把远程搜索结果混进本地库。" data-hint="模型服务器只代表正在运行的实例；停止或尚未启动的模型留在模型库文件对象里。发现模型仍独立，不混入本地库。">?</span></p>
           </div>
           <div class="chips"><span class="chip">为你的电脑推荐</span><span class="chip line">本地导入可用</span></div>
         </div>
@@ -1470,12 +1470,12 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
         </div>
 
         <div data-panel="downloaded">
-          <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>服务器、模型库和部署确认共用同一个参数编辑器<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：模型库里的编辑针对下一次启动；运行中的服务器保存后不会热更新，而会显示需要重启。部署确认里的自定义运行配置也打开同一个编辑器，避免两套参数页互相漂移。" data-hint="模型库编辑影响下一次启动；运行中服务器保存后需重启。部署确认打开同一个编辑器，避免两套参数页漂移。">?</span></span></div>
+          <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>运行中服务器、模型库和部署确认共用同一个参数编辑器<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：模型库里的编辑针对下一次启动；运行中的服务器保存后不会热更新，而会显示需要重启。部署确认里的自定义运行配置也打开同一个编辑器，避免两套参数页互相漂移。" data-hint="模型库编辑影响下一次启动；运行中服务器保存后需重启。部署确认打开同一个编辑器，避免两套参数页漂移。">?</span></span></div>
 
           <div class="model-space" style="margin-top: var(--space-12)">
             <div class="model-index" aria-label="模型对象列表">
               <section class="model-index-section" aria-labelledby="h-model-servers">
-                <div class="section-rule" id="h-model-servers"><strong>模型服务器</strong><span class="t-meta">1 运行中 · 1 已停止</span></div>
+                <div class="section-rule" id="h-model-servers"><strong>模型服务器</strong><span class="t-meta">1 运行中 · 停止后回到模型库</span></div>
 
                 <article class="server-card is-selected" data-model-card="qwen4-35b">
                   <button class="object-select" type="button" data-model-select="qwen4-35b" aria-pressed="true">
@@ -1491,17 +1491,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
                   <div class="restart-note"><svg class="icon sm" aria-hidden="true"><use href="#i-restart"/></svg><span>上次保存的 KV cache 与线程数将在下次重启后生效</span></div>
                 </article>
 
-                <article class="server-card" data-model-card="heretic-27b">
-                  <button class="object-select" type="button" data-model-select="heretic-27b" aria-pressed="false">
-                    <span class="thumb mist"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg></span>
-                    <span class="object-copy"><strong>Qwen3.8-27B Heretic Abliterated</strong><span class="t-meta">llama.cpp · 已停止 · 19.8 GB 估算</span></span>
-                    <span class="row-badges"><span class="badge mist plain">READY</span></span>
-                  </button>
-                  <div class="object-actions">
-                    <a class="btn btn-primary sm" href="#/prepare">部署/使用</a>
-                    <a class="btn btn-outline sm" href="#/models/params/heretic-27b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>启动参数</a>
-                  </div>
-                </article>
+                <div class="object-note"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>只有正在运行的实例会出现在这里；停止或尚未启动的模型留在下方模型库，不复制成第二个对象</span></div>
               </section>
 
               <section class="model-index-section" aria-labelledby="h-model-library">
@@ -1546,7 +1536,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
                 <div><span class="kv-k">服务状态</span><span class="kv-v">端口 17870 · API 就绪</span></div>
                 <div><span class="kv-k">内存提示</span><span class="kv-v">24.5 GB 显存 · 估算</span></div>
                 <div><span class="kv-k">活动 profile</span><span class="kv-v">双卡均衡 · 默认</span></div>
-                <div><span class="kv-k">参数文件</span><span class="kv-v mono">params\qwen4-35b-a3b.launch.json</span></div>
+                <div><span class="kv-k">参数文件</span><span class="kv-v mono">%APPDATA%\Plinth\params\qwen4-35b-a3b.launch.json</span></div>
               </div>
               <div class="inline-warning"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span>这个服务器正在运行；编辑启动参数不会热更新，保存后会标记「需重启」并给出重启入口</span></div>
               <div class="detail-actions"><a class="btn btn-primary" href="#/chat"><svg class="icon sm" aria-hidden="true"><use href="#i-chat"/></svg>打开聊天</a><a class="btn btn-outline" href="#/models/params/qwen4-35b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="restart-server"><svg class="icon sm" aria-hidden="true"><use href="#i-restart"/></svg>重启应用参数</button></div>
@@ -1903,15 +1893,15 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
           <div>
             <p class="t-eyebrow" id="params-entry-label">MODELS · LAUNCH PARAMETERS</p>
             <div class="page-title-row"><h1 class="t-display" id="h-params" tabindex="-1">启动参数</h1><span class="badge sand" id="params-dirty">未保存修改</span><span class="badge sand plain" id="params-validation">1 个冲突</span></div>
-            <p class="t-meta object-desc" id="params-entry-copy">同一个 per-model 参数编辑器可从模型库、运行中服务器和部署确认进入；这里是原型数据，不代表后端已支持</p>
+            <p class="t-meta object-desc" id="params-entry-copy">同一个 per-model 参数编辑器可从模型库、运行中服务器和部署确认进入；这里是静态原型数据，不代表后端或 PEC 已支持</p>
           </div>
-          <div class="chips"><a class="btn btn-ghost sm" id="params-back" href="#/models/downloaded">返回模型库</a><span class="chip">schema 目录示例</span></div>
+          <div class="chips"><a class="btn btn-ghost sm" id="params-back" href="#/models/downloaded">返回模型库</a><span class="chip">能力目录示例 · 非生产事实源</span></div>
         </div>
 
         <section class="card compact params-context" aria-label="参数上下文">
           <div class="params-context-grid">
             <div class="context-item"><span class="t-meta">模型文件</span><strong id="params-model">Qwen4-35B-A3B · UD Q4_K_XL</strong><code id="params-model-file">Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf</code></div>
-            <div class="context-item"><span class="t-meta">引擎</span><strong id="params-engine">PolyStrata</strong><span class="t-meta" id="params-engine-note">当前运行引擎 · 支持项由目录控制</span></div>
+            <div class="context-item"><span class="t-meta">引擎</span><strong id="params-engine">PolyStrata</strong><span class="t-meta" id="params-engine-note">当前运行引擎 · catalog 示例非生产事实</span></div>
             <div class="context-item"><span class="t-meta">启动 profile</span><strong id="params-profile">双卡均衡 · 默认</strong><span class="t-meta">保存为 profile 后可设为默认</span></div>
             <div class="context-item"><span class="t-meta">验证状态</span><strong id="params-check">1 个冲突 · 2 项改动需重启</strong><span class="t-meta">保存前检查 JSON、重复项与引擎支持</span></div>
           </div>
@@ -1925,7 +1915,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
               <div class="input-row"><input class="input" id="param-search" type="search" placeholder="搜索参数、说明或单位，例如 ctx / KV / 温度" aria-label="搜索启动参数"><button class="btn btn-pebble" type="button" data-filter-params><svg class="icon sm" aria-hidden="true"><use href="#i-search"/></svg>筛选</button></div>
               <span class="t-meta" id="param-count">16 项可见</span>
             </div>
-            <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>目录由引擎能力 schema 驱动；示例数据不是完整清单<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：参数目录应该由引擎声明的能力、单位和取值范围生成，而不是把每个真实参数硬编码进界面。原型只保留代表性 llama.cpp 与 Strata 风格控件，用来评审分组、禁用、估算和冲突恢复。" data-hint="参数目录应由引擎能力、单位和取值范围生成，不把每个真实参数硬编码进界面；这里只放代表性控件评审交互。">?</span></span></div>
+            <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>目标方向是引擎能力 manifest / PEC 提供目录和支持标记，Plinth 只拥有通用项；当前静态示例不是生产事实源<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：参数目录未来应由引擎能力 manifest / PEC 声明分组、单位、取值范围和支持标记，Plinth 只负责通用/共有项的呈现。PEC 还没落地之前，这里只是代表性 llama.cpp 与 Strata 风格控件，用来评审分组、禁用、估算和冲突恢复，不能当作真实参数清单。" data-hint="未来由引擎能力 manifest / PEC 提供目录和支持标记，Plinth 只拥有通用项；PEC 未落地前，这里只是评审用示例。">?</span></span></div>
 
             <div class="param-group" data-param-group>
               <div class="param-group-head"><h3 class="t-item">常用</h3><span class="t-meta">启动前最常调整</span></div>
@@ -2005,7 +1995,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
 
               <div class="param-row" data-param-row data-supports="llama strata polystrata" data-search="temperature 温度 采样 生成 slider">
                 <div class="param-copy">
-                  <div class="param-label"><label for="p-temp">温度</label><span class="param-unit">0 – 2</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：温度是生成默认值，不是启动服务本身的性能参数。它仍保存在同一个 profile 中，聊天请求可以临时覆盖。" data-hint="温度是生成默认值，保存在同一个 profile；聊天请求仍可临时覆盖。">?</span></div>
+                  <div class="param-label"><label for="p-temp">温度</label><span class="param-unit">0 – 2</span></div>
                   <p>越高回答越发散；作为生成默认值保存，聊天页仍可覆盖单次请求</p>
                   <div class="param-badges"><span class="badge mist plain">生成默认</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
                 </div>
@@ -2017,7 +2007,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
 
               <div class="param-row" data-param-row data-supports="llama strata polystrata" data-search="top p nucleus 采样 生成 slider">
                 <div class="param-copy">
-                  <div class="param-label"><label for="p-top-p">Top P</label><span class="param-unit">0 – 1</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：Top P 与温度共同控制采样范围。界面不判断“正确值”，只给单位、边界和简洁解释。" data-hint="Top P 与温度共同控制采样范围；界面给单位、边界和简洁解释，不假装有唯一正确值。">?</span></div>
+                  <div class="param-label"><label for="p-top-p">Top P</label><span class="param-unit">0 – 1</span></div>
                   <p>核采样累积概率；与温度一起影响回答多样性</p>
                   <div class="param-badges"><span class="badge mist plain">生成默认</span><span class="badge sage plain" data-support-badge>引擎支持</span></div>
                 </div>
@@ -2069,7 +2059,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
             </div>
 
             <div class="param-group" data-param-group>
-              <div class="param-group-head"><h3 class="t-item">高级 / 引擎专有</h3><span class="t-meta">按 schema 显示或禁用</span></div>
+              <div class="param-group-head"><h3 class="t-item">高级 / 引擎专有</h3><span class="t-meta">按未来能力目录显示或禁用</span></div>
 
               <div class="param-row" data-param-row data-supports="strata polystrata" data-search="reserved video memory 显存 保留 vram mib Strata 引擎专有">
                 <div class="param-copy">
@@ -2114,20 +2104,21 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
               <div class="param-label"><label for="p-extra" id="h-extra-args">额外引擎参数</label><span class="param-unit">raw flags escape hatch</span><span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：raw flags 只是 schema 尚未覆盖时的逃生口，不是主要编辑方式。后端仍需验证引号、允许列表和重复项；Basalt 这类吃生成 config 的引擎会限制或隐藏它。" data-hint="raw flags 只是 schema 未覆盖时的逃生口；仍需验证。Basalt 这类消费生成 config 的引擎会限制或隐藏它。">?</span></div>
               <textarea class="input" id="p-extra" rows="3" spellcheck="false" data-param-input data-key="extra">--ctx-size 65536 --no-warmup</textarea>
               <p class="t-meta">用于 schema 尚未覆盖的新引擎 flags；保存前仍按后端允许列表和引号规则验证</p>
-              <div class="inline-warning"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span><strong>示例冲突：</strong><code>--ctx-size</code> 与上方「上下文长度」重复；保存前必须选择优先级<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：恢复设计应让用户移除原始 flag、采用结构化值，或明确选择优先级；不能静默产生两个值。" data-hint="恢复设计应让用户移除原始 flag、采用结构化值，或明确选择优先级；不能静默产生两个值。">?</span></span></div>
+              <div class="inline-warning"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg><span><strong>示例冲突：</strong><code>--ctx-size</code> 与上方「上下文长度」重复；保存会被阻止，直到你明确选择，不会自动决定优先级<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：raw 与结构化冲突没有自动优先级。恢复设计应让用户移除原始 flag、采用结构化值，或明确选择谁生效；在用户选择前保存保持被阻止，不能静默产生两个值。" data-hint="raw 与结构化冲突没有自动优先级；用户明确选择前保存保持被阻止，不能静默产生两个值。">?</span></span></div>
             </section>
           </section>
 
           <aside class="params-side">
             <section class="card compact param-file" aria-labelledby="h-param-file">
-              <header><h2 class="t-card" id="h-param-file">每模型 JSON 文件</h2><span class="badge mist plain">示例路径</span></header>
-              <div class="file-path"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg><code id="params-json-path">D:\AI\Plinth\params\qwen4-35b-a3b.launch.json</code></div>
+              <header><h2 class="t-card" id="h-param-file">每模型 JSON 文件</h2><span class="badge mist plain">配置目录 · 示例路径</span></header>
+              <div class="file-path"><svg class="icon" aria-hidden="true"><use href="#i-file"/></svg><code id="params-json-path">%APPDATA%\Plinth\params\qwen4-35b-a3b.launch.json</code></div>
               <div class="file-actions">
                 <button class="btn btn-primary sm" type="button" data-demo-action="open-json"><svg class="icon sm" aria-hidden="true"><use href="#i-external"/></svg>打开 JSON</button>
                 <button class="btn btn-outline sm" type="button" data-demo-action="show-folder"><svg class="icon sm" aria-hidden="true"><use href="#i-folder"/></svg>在文件夹中显示</button>
                 <button class="btn btn-pebble sm" type="button" data-demo-action="reload-json"><svg class="icon sm" aria-hidden="true"><use href="#i-refresh"/></svg>重新载入</button>
                 <button class="btn btn-ghost sm" type="button" data-demo-action="reset-defaults"><svg class="icon sm" aria-hidden="true"><use href="#i-reset"/></svg>重置为默认</button>
               </div>
+              <div class="inline-info"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>这个 JSON 是打开、重新载入和重置共同的事实源；<code>schemaVersion</code> 用来识别和迁移旧文件。文件放在 Plinth 配置目录而不是模型库，因为模型库可能只读或来自外部位置</span></div>
               <details class="fold json-sample">
                 <summary>JSON 结构示例 · 概念数据</summary>
                 <div class="fold-body"><pre class="code">{
@@ -2387,9 +2378,9 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
       file: 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf',
       engine: 'PolyStrata',
       engineKey: 'polystrata',
-      engineNote: '当前运行引擎 · 支持项由目录控制',
+      engineNote: '当前运行引擎 · catalog 示例非生产事实',
       profile: '双卡均衡 · 默认',
-      json: 'D:\\AI\\Plinth\\params\\qwen4-35b-a3b.launch.json',
+      json: '%APPDATA%\\Plinth\\params\\qwen4-35b-a3b.launch.json',
       running: true,
       restartText: '当前模型正在运行；这里保存的是下一次启动配置，不会热更新。保存后服务器卡会显示「需重启」。',
       devices: '0,1'
@@ -2401,7 +2392,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
       engineKey: 'llama',
       engineNote: 'GGUF 直接运行 · llama.cpp 参数示例',
       profile: '长上下文 · 示例',
-      json: 'D:\\AI\\Plinth\\params\\qwen38-27b-heretic.launch.json',
+      json: '%APPDATA%\\Plinth\\params\\qwen38-27b-heretic.launch.json',
       running: false,
       restartText: '模型当前未运行；保存后会在下一次启动时使用。启动后若要再次修改，需要先保存再重启实例。',
       devices: '0,1'
@@ -2413,7 +2404,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
       engineKey: 'llama',
       engineNote: '视觉模型 · mmproj 随模型加载',
       profile: '视觉推荐 · 示例',
-      json: 'D:\\AI\\Plinth\\params\\qwen38-vl-12b.launch.json',
+      json: '%APPDATA%\\Plinth\\params\\qwen38-vl-12b.launch.json',
       running: false,
       restartText: '模型当前未运行；保存后会在下一次启动时使用。视觉投影相关项只在模型带 mmproj 时有意义。',
       devices: '0'
@@ -2425,7 +2416,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
       engineKey: 'llama',
       engineNote: '部署确认中的推荐引擎 · 可改选',
       profile: '推荐启动 · 未保存',
-      json: 'D:\\AI\\Plinth\\params\\qwen4-4b-instruct.launch.json',
+      json: '%APPDATA%\\Plinth\\params\\qwen4-4b-instruct.launch.json',
       running: false,
       restartText: '这是部署确认打开的同一份运行配置；保存后回到部署确认会继续使用，不会复制成第二套参数页。',
       devices: '0'
@@ -2437,7 +2428,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
       eyebrow: 'MODELS · LAUNCH PARAMETERS',
       back: '#/models/downloaded',
       backLabel: '返回模型库',
-      copy: '同一个 per-model 参数编辑器可从模型库、运行中服务器和部署确认进入；这里是原型数据，不代表后端已支持'
+      copy: '同一个 per-model 参数编辑器可从模型库、运行中服务器和部署确认进入；这里是静态原型数据，不代表后端或 PEC 已支持'
     },
     prepare: {
       eyebrow: 'PREPARE · CUSTOM RUN CONFIG',
@@ -2605,7 +2596,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
   const modelDetails = {
     'qwen4-35b': {
       icon: '#i-assets', tone: 'sage', eyebrow: 'SELECTED · MODEL SERVER', title: 'Qwen4-35B-A3B', subtitle: 'UD Q4_K_XL · PolyStrata · 正在运行', badge: '<span class="badge ink">RUNNING</span>',
-      rows: [['服务状态', '端口 17870 · API 就绪'], ['内存提示', '24.5 GB 显存 · 估算'], ['活动 profile', '双卡均衡 · 默认'], ['参数文件', 'params\\qwen4-35b-a3b.launch.json']],
+      rows: [['服务状态', '端口 17870 · API 就绪'], ['内存提示', '24.5 GB 显存 · 估算'], ['活动 profile', '双卡均衡 · 默认'], ['参数文件', '%APPDATA%\\Plinth\\params\\qwen4-35b-a3b.launch.json']],
       warning: '这个服务器正在运行；编辑启动参数不会热更新，保存后会标记「需重启」并给出重启入口。',
       actions: '<a class="btn btn-primary" href="#/chat"><svg class="icon sm" aria-hidden="true"><use href="#i-chat"/></svg>打开聊天</a><a class="btn btn-outline" href="#/models/params/qwen4-35b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="restart-server"><svg class="icon sm" aria-hidden="true"><use href="#i-restart"/></svg>重启应用参数</button>',
       files: [['权重', 'Qwen4-35B-A3B-UD-Q4_K_XL · 2 个分片', '22.8 GB', '已校验'], ['MTP 草稿头', 'MTP/qwen4-mtp-Q4_0.gguf', '1.1 GB', '可选']],
@@ -2613,7 +2604,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
     },
     'heretic-27b': {
       icon: '#i-file', tone: 'mist', eyebrow: 'SELECTED · LIBRARY MODEL', title: 'Qwen3.8-27B Heretic', subtitle: 'Abliterated · llama.cpp · 已停止', badge: '<span class="badge sage plain">完整</span>',
-      rows: [['服务状态', '已停止 · 可部署'], ['内存提示', '约 19.8 GB 显存 · 估算'], ['活动 profile', '长上下文 · 示例'], ['参数文件', 'params\\qwen38-27b-heretic.launch.json']],
+      rows: [['运行状态', '未运行 · 可部署'], ['内存提示', '约 19.8 GB 显存 · 估算'], ['活动 profile', '长上下文 · 示例'], ['参数文件', '%APPDATA%\\Plinth\\params\\qwen38-27b-heretic.launch.json']],
       warning: '切换到它会先停止当前运行的 Qwen4-35B-A3B；会话记录保留，首个回答会慢一些。',
       actions: '<a class="btn btn-primary" href="#/prepare"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>部署/使用</a><a class="btn btn-outline" href="#/models/params/heretic-27b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="show-folder"><svg class="icon sm" aria-hidden="true"><use href="#i-folder"/></svg>打开文件夹</button>',
       files: [['权重', 'Qwen3.8-27B-Heretic-Q4_K_M.gguf', '17.2 GB', '已校验']],
@@ -2621,7 +2612,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
     },
     'vl-12b': {
       icon: '#i-eye', tone: 'lavender', eyebrow: 'SELECTED · LIBRARY MODEL', title: 'Qwen3.8-VL-12B', subtitle: 'Instruct · 视觉模型 · 已下载', badge: '<span class="badge mist plain">视觉</span>',
-      rows: [['服务状态', '已停止 · 可准备启动'], ['内存提示', '约 12.4 GB 显存 · 估算'], ['活动 profile', '视觉推荐 · 示例'], ['参数文件', 'params\\qwen38-vl-12b.launch.json']],
+      rows: [['运行状态', '未运行 · 可准备启动'], ['内存提示', '约 12.4 GB 显存 · 估算'], ['活动 profile', '视觉推荐 · 示例'], ['参数文件', '%APPDATA%\\Plinth\\params\\qwen38-vl-12b.launch.json']],
       warning: '视觉投影 mmproj 会随主模型加载；它是组件，不应该在模型库里冒充另一个模型。',
       actions: '<a class="btn btn-primary" href="#/prepare"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>准备启动</a><a class="btn btn-outline" href="#/models/params/vl-12b"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>编辑启动参数</a><button class="btn btn-pebble" type="button" data-demo-action="test-vision"><svg class="icon sm" aria-hidden="true"><use href="#i-eye"/></svg>测试图片输入</button>',
       files: [['权重', 'Qwen3.8-VL-12B-Q5_K_M.gguf', '8.9 GB', '已校验'], ['视觉投影', 'mmproj-F16.gguf', '0.9 GB', '随模型加载']],
