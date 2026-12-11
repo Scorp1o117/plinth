@@ -207,6 +207,8 @@ impl RunRec {
             "can_cancel": !self.ctl.cancelled.load(Ordering::SeqCst),
             "progress": {
                 "state": dl["state"],
+                "phase": dl["phase"],
+                "retry": dl["retry"],
                 "bytes_done": dl["bytes_done"],
                 "bytes_total": dl["bytes_total"],
                 "pct": dl["pct"],
@@ -214,6 +216,11 @@ impl RunRec {
                 "eta_s": dl["eta_s"],
                 "file": dl["file"],
                 "endpoint": dl["endpoint"],
+                "source": dl["source"],
+                "switched": dl["switched"],
+                // When the last event of the step was emitted: the page keeps the speed of the last sample for a short
+                // window after a reload (issue #228) instead of showing nothing until the next tick.
+                "ts_ms": dl["ts_ms"],
             },
             "steps": steps,
         })
@@ -799,6 +806,31 @@ mod task_active_tests {
         ctl.done.store(true, Ordering::SeqCst);
         assert_eq!(app.active_runs_json()["tasks"].as_array().unwrap().len(), 0);
         assert!(app.runs.lock().unwrap().is_empty());
+    }
+
+    /// Issue #228: the phase and the retry note the download step reported come back with the snapshot, so a reloaded
+    /// page shows the same phase (and reason) the backend was in, not a guessed "downloading".
+    #[test]
+    fn the_snapshot_keeps_the_phase_the_retry_note_and_the_event_time() {
+        let d = tempfile::tempdir().unwrap();
+        let app = App::for_test(d.path());
+        let ctl = Arc::new(TaskCtl::default());
+        app.track_run(run_rec(d.path(), &ctl));
+        app.note_run_step(
+            "task-1",
+            &json!({
+                "step": "download", "state": "running", "phase": "retrying",
+                "retry": { "from": "hf-mirror.com", "to": "huggingface.co", "reason": "HTTP 404" },
+                "bytes_done": 40u64, "bytes_total": 100u64, "pct": 0.4, "rate_bps": 8u64, "eta_s": 7, "ts_ms": 1700000000000u64,
+            }),
+        );
+        let v = app.active_runs_json();
+        let t = &v["tasks"][0];
+        assert_eq!(t["steps"]["download"]["phase"], "retrying");
+        assert_eq!(t["progress"]["phase"], "retrying");
+        assert_eq!(t["progress"]["retry"]["to"], "huggingface.co");
+        assert_eq!(t["progress"]["ts_ms"], 1700000000000u64);
+        assert_eq!(t["progress"]["rate_bps"], 8);
     }
 
     /// Issue #130 item 4: a `.part.json` of a run that no longer exists is reported as a file (with the bytes it

@@ -265,10 +265,39 @@ export function newRun(task_id, plan, mode) {
   notify('run');
 }
 
-/** An active run as the backend describes it (`task_active`, issue #130), in the shape of `newRun`'s. */
+/**
+ * One `task://progress` event folded into the step it names. A download step also keeps the last *measured* speed and
+ * the time its bytes last moved (issue #228): the backend reports a rate on every tick while bytes flow and 0 in the
+ * phases in between (verifying, pausing), and the screen needs the last sample plus its age to keep a number up
+ * between ticks without inventing one. `prev` is the step before this event; the event's own `ts_ms` is the clock.
+ */
+export function foldProgress(prev, p) {
+  const step = { ...(prev || {}) };
+  const now = Number(p.ts_ms) || Date.now();
+  const rate = Number(p.rate_bps) || 0;
+  Object.assign(step, p);
+  step.last_ts = now;
+  if (p.step === 'download') {
+    if (rate > 0) { step.rate_bps = rate; step.rate_ts = now; }
+    else { step.rate_bps = Number(prev?.rate_bps) || 0; step.rate_ts = Number(prev?.rate_ts) || 0; }
+    const done = Number(p.bytes_done);
+    step.bytes_ts = Number.isFinite(done) && done > (Number(prev?.bytes_done) || 0) ? now : Number(prev?.bytes_ts) || 0;
+  }
+  return step;
+}
+
+/** An active run as the backend describes it (`task_active`, issue #130), in the shape of `newRun`'s. The snapshot's
+ *  step events carry their own `ts_ms`, which become the sample clocks of a download step (#228), so a restored run
+ *  shows a speed (or is already past its window) exactly as the backend last reported it. */
 function runFromTask(t) {
   const steps = Object.fromEntries(STEP_ORDER.map((k) => [k, { state: 'todo' }]));
-  for (const [k, v] of Object.entries(t.steps || {})) steps[k] = { ...steps[k], ...v };
+  for (const [k, v] of Object.entries(t.steps || {})) {
+    const ts = Number(v?.ts_ms) || 0;
+    steps[k] = {
+      ...steps[k], ...v,
+      ...(k === 'download' ? { rate_ts: Number(v?.rate_bps) > 0 ? ts : 0, bytes_ts: ts, last_ts: ts } : {}),
+    };
+  }
   return {
     task_id: t.task_id,
     plan: t.plan || {},
@@ -371,8 +400,10 @@ export async function wire() {
       if (p.kind === 'prepare') adoptTask(p.task_id);
       return;
     }
-    const st = r.steps[p.step];
-    Object.assign(st, p);
+    // The step the event names, with the download's speed/byte samples kept across the ticks that carry neither
+    // (issue #228). An event for a step this pipeline does not know is not the page's.
+    if (!r.steps[p.step]) return;
+    r.steps[p.step] = foldProgress(r.steps[p.step], p);
     if (p.state === 'error') r.error = { ...p.error, step: p.step };
     if (p.state === 'done' || p.state === 'skipped' || p.state === 'ready') r.error = r.error?.step === p.step ? null : r.error;
     if (p.step === 'download' && p.state === 'running') r.error = null;

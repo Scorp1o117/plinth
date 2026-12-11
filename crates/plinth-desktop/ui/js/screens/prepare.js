@@ -1,5 +1,6 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
 import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice } from '../util.js';
+import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify } from '../store.js';
 import { idOf } from '../hub.js';
@@ -46,6 +47,71 @@ export function stagesHtml(run, key) {
   }).join('')}</div>`;
 }
 
+/** The source the transfer is about to reach, or is using: the endpoint the backend named, else the plan's first
+ *  source. `kind` is the registry behind it (the backend matches it against the settings' source plan, issue #80). */
+function sourceOf(run, dl) {
+  const first = planFirstSource(run?.plan) || planFirstSource({ source_plan: S.settings?.source_plan });
+  const endpoint = (dl?.endpoint || '').trim() || (first?.endpoint || '').trim();
+  const kind = dl?.source || first?.kind || 'huggingface';
+  return { name: t(kind === 'modelscope' ? 'prepare.source_modelscope' : 'prepare.source_huggingface'), endpoint };
+}
+
+/** The words of one download phase (issue #228): exactly the phase the backend reported, never a guess. */
+function phaseLabel(run, dl, phase) {
+  const src = sourceOf(run, dl);
+  switch (phase) {
+    case 'queued': return t('prepare.phase_queued');
+    case 'connecting': return src.endpoint
+      ? th('prepare.phase_connecting', { source: raw(esc(src.name)), endpoint: raw(esc(src.endpoint)) })
+      : th('prepare.phase_connecting_bare', { source: raw(esc(src.name)) });
+    case 'engine': return t('prepare.phase_engine');
+    case 'verifying': return t('prepare.phase_verifying');
+    case 'importing': return t('prepare.phase_importing');
+    case 'retrying': return t('prepare.phase_retrying');
+    case 'paused': return t('prepare.phase_paused');
+    case 'failed': return t('common.failed');
+    case 'cancelled': return t('prepare.phase_cancelled');
+    case 'done': return t('prepare.done');
+    default: return t('prepare.phase_downloading');
+  }
+}
+
+/** Bytes, percent, speed and ETA of a transfer, each state said in words: `calculating`, an explicit "—", or the
+ *  stalled note — never an empty part (issue #228). Used for the first draw and for every in-place patch. */
+function dlLine(dl, now = Date.now()) {
+  const v = transferView(dl, now);
+  const amount = v.hasTotal ? `${fmtBytes(v.done)} / ${fmtBytes(v.total)}` : v.done > 0 ? fmtBytes(v.done) : '—';
+  const pct = v.percent == null ? '' : ` (${v.percent}%)`;
+  const speed = v.speed.state === 'ok' ? fmtBps(v.speed.bps) : v.speed.state === 'calculating' ? t('prepare.speed_calculating') : v.speed.state === 'stalled' ? t('prepare.stalled') : '—';
+  const eta = v.eta.state === 'ok' ? t('prepare.eta_left', { eta_s: fmtEta(v.eta.seconds) }) : v.eta.state === 'calculating' ? t('prepare.eta_calculating') : '—';
+  return `${amount}${pct} · ${speed} · ${eta}`;
+}
+
+/** The download step's own block: the phase the backend reported, its bar (a percent is drawn even when the total is
+ *  not known), the amounts and the retry note. */
+export function downloadBlock(run, dl = run?.steps?.download) {
+  if (!dl || !dl.state || dl.state === 'todo') return '';
+  const phase = phaseOf(run);
+  const v = transferView(dl);
+  const src = sourceOf(run, dl);
+  const bar = v.pct != null
+    ? `<div class="bar${phase === 'paused' ? ' paused' : ''}" id="prep-dl-bar" data-p="${v.pct.toFixed(3)}" data-phase="${esc(phase)}" role="progressbar" aria-valuenow="${v.percent ?? 0}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('prepare.download_progress')}"><i></i></div>`
+    : '';
+  // The note belongs to the retrying phase: once bytes flow again, a step that still carries the last note must not
+  // keep saying it is retrying while the badge says downloading.
+  const retry = phase === 'retrying' ? dl.retry : null;
+  const retryLine = retry
+    ? `<p class="t-meta" id="prep-dl-retry">${ico('warning', true)}${th('prepare.retry_line', { from: raw(esc(retry.from || '')), to: raw(esc(retry.to || '')), reason: raw(esc(retry.reason || '')) })}</p>`
+    : '';
+  const source = `${t('common.source')} ${src.endpoint ? esc(src.endpoint) : esc(src.name)}${dl.source === 'modelscope' && src.endpoint ? ` (${esc(t('prepare.source_modelscope'))})` : ''}${dl.switched && phase !== 'retrying' ? t('prepare.switched_to_the_official_source') : ''} ${hint('mirror', '?')}`;
+  return `<div class="dl-block">
+    <div class="split"><span class="badge mist plain" id="prep-dl-phase" data-phase="${esc(phase)}">${phaseLabel(run, dl, phase)}</span><span class="t-meta mono">${esc(dl.file || '')}</span></div>
+    ${bar}
+    <div class="split t-meta"><span id="prep-dl-text">${esc(dlLine(dl))}</span><span>${source}</span></div>
+    ${retryLine}
+  </div>`;
+}
+
 /** Progress and plain-words state for the running step; used by the screen and the tutorial. */
 export function runBlock(run, ctl = true) {
   if (!run) return '';
@@ -62,11 +128,7 @@ export function runBlock(run, ctl = true) {
   } else if (s) {
     html += `<div class="notice">${ico('loader').replace('class="icon', 'class="icon spin')}<span>${esc(s.message ? msgText(s.message) : t('prepare.one_moment'))}</span></div>`;
   }
-  if (dl.state && dl.state !== 'todo' && dl.bytes_total) {
-    const pct = Math.min(1, dl.pct || 0);
-    html += `<div class="bar${dl.state === 'paused' ? ' paused' : ''}" id="prep-dl-bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('prepare.download_progress')}"><i></i></div>
-    <div class="split t-meta"><span id="prep-dl-text">${fmtGb(dl.bytes_done / 1e9)} / ${fmtGb(dl.bytes_total / 1e9)}${dl.state === 'running' && dl.rate_bps ? t('prepare.left', { rate_bps: fmtRate(dl.rate_bps), eta_s: fmtEta(dl.eta_s) }) : dl.state === 'paused' ? t('prepare.paused') : ''}</span><span>${t('common.source')} ${dl.endpoint ? esc(dl.endpoint) + (dl.source === 'modelscope' ? ` (${esc(t('prepare.source_modelscope'))})` : '') : esc(S.settings?.source_plan?.[0]?.endpoint || 'hf-mirror.com')}${dl.switched ? t('prepare.switched_to_the_official_source') : ''} ${hint('mirror', '?')}</span></div>`;
-  }
+  html += downloadBlock(run, dl);
   const cv = run.steps.convert;
   if (cv.state === 'running' && cv.bytes_total) {
     const pct = Math.min(1, cv.pct || 0);
@@ -313,15 +375,31 @@ export async function start(mode = 'prepare_and_start') {
   return task;
 }
 
+/** The little the prepare page needs of a run whose model card is not in this page's cache (a reloaded page): the
+ *  run's own plan carries the repo, file, engine and name, so its detail is reachable with one click (#228). */
+const runCard = (p) => ({
+  name: p.name || String(p.repo || '').split('/').pop(),
+  repo: p.repo,
+  engines: [p.engine || 'llama_cpp'],
+  files: [{ name: p.file, quant: p.quant, size_gb: p.download_gb, verdict: p.verdict }],
+  recommended: 0,
+});
+
 export async function render() {
-  const cur = S.current;
+  const run = S.run;
+  const busy = run && !run.finished && !run.error && !run.cancelled;
+  let cur = S.current;
   // A model in the library that has no Hub card (the native Basalt pack is one) is still a model to prepare: build the little the
   // page needs from the library row, so choosing it there starts it like any other.
   const libRow = librarySelection(cur);
-  const c = selectedCard(cur) || (libRow ? { name: libRow.name, repo: libRow.repo, engines: ['basalt'], files: libRow.files } : null);
+  let c = selectedCard(cur) || (libRow ? { name: libRow.name, repo: libRow.repo, engines: ['basalt'], files: libRow.files } : null);
+  // A run the backend still has is this page's subject, whatever else the saved selection says: after a reload or a
+  // page switch, the top-bar entry's one click lands on the running task and its phase, not on "no model chosen".
+  if (busy && run?.plan?.repo && !c) {
+    cur = { repo: run.plan.repo, file: run.plan.file, engine: run.plan.engine };
+    c = runCard(run.plan);
+  }
   const f = c && fileOf(c, cur.file);
-  const run = S.run;
-  const busy = run && !run.finished && !run.error && !run.cancelled;
   if (!c) {
     el().innerHTML = `<div class="page-head"><div><p class="t-eyebrow">${t('prepare.eyebrow')}</p><h1 class="t-display" id="h-prepare" tabindex="-1">${t('common.prepare')}</h1></div></div>
       <section class="card"><p class="t-item">${t('common.no_model_chosen_yet')}</p><p class="t-meta">${t('prepare.pick_one_on_the_models')}</p><div><button class="btn btn-primary" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button></div>${partialsBlock()}</section>`;
@@ -401,11 +479,21 @@ export function patchRun(root, run, planRead) {
   if (!r) return false;
   let ok = true;
   const dl = run?.steps?.download, cv = run?.steps?.convert;
-  if (dl && dl.state && dl.state !== 'todo' && dl.bytes_total) {
+  if (dl && dl.state && dl.state !== 'todo') {
+    // The phase (and the retry note that only exists in some phases) changes the block's shape: one redraw for that
+    // change, then ticks patch in place (issue #70). A bar that appears or disappears for a total that became known
+    // is a shape change too.
+    const phase = phaseOf(run);
     const bar = r.querySelector('#prep-dl-bar');
-    if (!patchBar(bar, dl.pct)) ok = false;
-    else patchText(r.querySelector('#prep-dl-text'), `${fmtGb((dl.bytes_done || 0) / 1e9)} / ${fmtGb(dl.bytes_total / 1e9)}${dl.state === 'running' && dl.rate_bps ? t('prepare.left', { rate_bps: fmtRate(dl.rate_bps), eta_s: fmtEta(dl.eta_s) }) : dl.state === 'paused' ? t('prepare.paused') : ''}`);
-  } else if (r.querySelector('#prep-dl-bar')) ok = false;
+    const phaseEl = r.querySelector('#prep-dl-phase');
+    const v = transferView(dl);
+    if (!phaseEl || phaseEl.dataset.phase !== phase) ok = false;
+    if (!!r.querySelector('#prep-dl-retry') !== (phase === 'retrying' && !!dl.retry)) ok = false;
+    if (v.pct != null) { if (!patchBar(bar, v.pct)) ok = false; }
+    else if (bar) ok = false;
+    const textEl = r.querySelector('#prep-dl-text');
+    if (textEl) patchText(textEl, dlLine(dl)); else ok = false;
+  } else if (r.querySelector('#prep-dl-bar') || r.querySelector('#prep-dl-phase')) ok = false;
   if (cv && cv.state === 'running' && cv.bytes_total) {
     if (!patchBar(r.querySelector('#prep-cv-bar'), cv.pct)) ok = false;
     else patchText(r.querySelector('#prep-cv-text'), t('prepare.processed', { e9: fmtGb((cv.bytes_done || 0) / 1e9), e92: fmtGb(cv.bytes_total / 1e9) }));
