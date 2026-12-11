@@ -36,8 +36,8 @@ fn helper() -> PathBuf {
         .unwrap_or_else(plinth_engines::contract::fake::helper_executable)
 }
 
-/// A fake engine whose launch can be held at one exact point, so a test can make a start race a
-/// remove without depending on filesystem timing.
+/// A fake engine whose launch can be held at one exact point, so a test can make a start race
+/// another lifecycle operation without depending on filesystem timing.
 struct BlockingLaunchEngine {
     inner: FakeEngine,
     entered: mpsc::Sender<()>,
@@ -437,6 +437,81 @@ async fn remove_is_refused_while_a_start_is_inside_launch_preparation() {
     assert_eq!(removal.params["state"], serde_json::json!("starting"));
     assert!(reg.runner_handle("coder").await.is_some(), "the entry was not removed");
     assert!(reg.store().exists("coder"), "the definition file was not removed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_waits_for_a_start_inside_launch_preparation_and_stops_the_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let ports = Arc::new(PortRegistry::new());
+    let reg = registry(dir.path(), ports);
+
+    let concrete = FakeEngine::new(helper());
+    let prepared = prepared_for(&concrete, dir.path(), "coder");
+    let locks = model_locks(dir.path(), "coder");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let engine: Arc<dyn Engine> = Arc::new(BlockingLaunchEngine {
+        inner: FakeEngine::new(helper()),
+        entered: entered_tx,
+        release: StdMutex::new(release_rx),
+        first_launch: std::sync::atomic::AtomicBool::new(true),
+    });
+
+    let start_reg = reg.clone();
+    let start_task = tokio::spawn(async move {
+        let hw = hardware();
+        let preset = preset();
+        start_reg
+            .start(
+                "coder",
+                InstanceStart {
+                    engine,
+                    prepared: &prepared,
+                    preset: &preset,
+                    hw: &hw,
+                    locks,
+                    ready_timeout: Some(Duration::from_secs(20)),
+                    poll_interval: Some(Duration::from_millis(25)),
+                },
+            )
+            .await
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .expect("the entered wait joins")
+        .expect("the start reached the engine's launch construction");
+
+    let stop_reg = reg.clone();
+    let (stop_done_tx, stop_done_rx) = mpsc::channel();
+    let stop_task = tokio::spawn(async move {
+        let outcome = stop_reg.stop("coder").await;
+        let _ = stop_done_tx.send(());
+        outcome
+    });
+    let answered_early = stop_done_rx.recv_timeout(Duration::from_millis(200)).is_ok();
+    release_tx.send(()).expect("let the launch continue");
+
+    let started = start_task
+        .await
+        .expect("the start task joins")
+        .expect("the start publishes");
+    assert!(started.published, "{:?}", started.error);
+    let stopped = stop_task
+        .await
+        .expect("the stop task joins")
+        .expect("the stop answers");
+    if answered_early {
+        // The no-op stop this regression catches leaves the child running. Stop it now through the
+        // registry so the failing test does not leak it either.
+        let cleanup = reg.stop("coder").await.expect("cleanup stop");
+        assert!(cleanup.error.is_none(), "{:?}", cleanup.error);
+        panic!("stop answered before the blocked start had finished");
+    }
+    assert!(stopped.error.is_none(), "{:?}", stopped.error);
+    assert_eq!(
+        reg.runner_handle("coder").await.expect("coder's runner").view().state,
+        RunnerState::Stopped
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
