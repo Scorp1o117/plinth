@@ -921,20 +921,11 @@ mod tests {
     #[test]
     fn an_installed_build_is_named_library_relative() {
         let (_l, data, lib) = fixture();
-        // a build folder with an engine.json: the migrated record names it, library-relative
-        let dir = lib.engines_dir(EngineId::LlamaCpp).join("b12971-cuda12");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("llama-server.exe"), b"x").unwrap();
-        std::fs::write(
-            dir.join("engine.json"),
-            serde_json::json!({
-                "engine": "llama_cpp", "version": "b12971", "backend": "cuda12", "commit": null,
-                "mode": "downloaded", "server_exe": "llama-server.exe", "bin_dir": "", "components": {},
-                "imported_from": null, "created_at": "2026-12-11T00:00:00.000Z"
-            })
-            .to_string(),
-        )
-        .unwrap();
+        // a llama.cpp build in the library, written by the product's own path (`engine install`'s last step), so this
+        // test reads the record a real install leaves and not a copy of it: a hand-written one was how the migration's
+        // reader came to witness a shape no install writes (the llama.cpp record has no `server_exe`/`bin_dir`).
+        let written = crate::llama_cpp::builds::test_build(&lib, "b12971", crate::types::Backend::Cuda12, &[]);
+        assert!(written.root.join("engine.json").is_file(), "the install wrote its record");
         let out = migrate_default(&lib, Some(data.path()), false).unwrap();
         let inst = out.instance().unwrap();
         assert_eq!(inst.engine.id, EngineId::LlamaCpp);

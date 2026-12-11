@@ -496,6 +496,25 @@ pub(crate) fn finalize_download(
     installed_from(dest).ok_or_else(|| Error::NoBuild { engine: "llama.cpp".into() })
 }
 
+/// The product's own write path for a llama.cpp build, for other modules' tests: a staging folder holding
+/// [`server_exe_name`] and any extra files, finalized exactly as [`install`] finalizes a download. The record it
+/// leaves is the one `plinth engine install` and `plinth engine import` leave, so a test that needs "a library
+/// Plinth itself put a build in" cannot drift from the shape every reader has to read. Nothing is downloaded and
+/// nothing is run.
+#[cfg(test)]
+pub(crate) fn test_build(lib: &Library, version: &str, backend: Backend, extra_files: &[(&str, &[u8])]) -> InstalledBuild {
+    let build = BuildRef { engine: EngineId::LlamaCpp, version: version.to_string(), backend };
+    let dest = lib.build_dir(EngineId::LlamaCpp, &build.dir_name());
+    let staging = lib.engines_dir(EngineId::LlamaCpp).join(format!(".{}.installing", build.dir_name()));
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join(server_exe_name()), b"not a program").unwrap();
+    for (name, bytes) in extra_files {
+        std::fs::write(staging.join(name), bytes).unwrap();
+    }
+    let source = Provenance { release: version.to_string(), assets: Vec::new(), metadata_via: "a test".into(), files: Vec::new() };
+    finalize_download(&staging, &dest, &build, None, source).expect("the test build is written the way an install writes one")
+}
+
 /// Every file below `dir` (except the install record itself), sorted by path.
 pub(crate) fn hash_tree(dir: &Path) -> Result<Vec<FileRecord>> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<FileRecord>) -> Result<()> {

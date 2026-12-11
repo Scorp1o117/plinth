@@ -126,7 +126,16 @@ pub fn install_record(dir: &Path) -> Option<InstallRecord> {
 
 /// Builds of `engine` in the library: the active one first (`active.json`, written by an update or a rollback), then
 /// the others, newest first. Without a pointer the newest build is first.
+///
+/// llama.cpp is asked, not read here: its installer and importer write a release record of their own
+/// ([`crate::llama_cpp::builds`]) rather than the multi-part `engine.json` this module reads, so this module's
+/// reader finds nothing there. Delegating to [`crate::llama_cpp::builds::installed`] is what makes one library
+/// answer one list — `plinth engine list`, `plinth run`, `plinth instance create` and the 0.1.x migration name
+/// the same builds. A second reader of the same folders is the bug issue #179 fixed in `status`, not the design.
 pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> {
+    if engine == EngineId::LlamaCpp {
+        return crate::llama_cpp::builds::installed(lib);
+    }
     let mut v: Vec<InstalledBuild> = std::fs::read_dir(lib.engines_dir(engine))
         .map(|rd| rd.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).filter_map(|e| installed_from(&e.path())).collect())
         .unwrap_or_default();
@@ -443,6 +452,32 @@ mod tests {
         let b = installed_from(&dir).expect("an old record still makes a build");
         assert_eq!(b.build.version, "v1");
         assert_eq!(install_record(&dir), Some(InstallRecord { created_at: "2026-01-01T00:00:00.000Z".into(), manifest: None }));
+    }
+
+    /// The llama.cpp installer and importer write a release record of their own (`llama_cpp::builds`), not the
+    /// multi-part one this module reads, so this list has to ask that engine. It is the list `plinth instance create`
+    /// and the 0.1.x migration ask for: when it was empty for a library Plinth had just installed a build into,
+    /// create refused with `no_build` while `engine list` and `run` named the build. The folder here is produced by
+    /// the product's own write path ([`crate::llama_cpp::builds::test_build`], the last step of `engine install`),
+    /// never by hand, so the two records cannot drift apart here again (issue #179: a second reader of the same
+    /// folders reported an empty list).
+    #[test]
+    fn the_list_names_a_llama_cpp_build_the_installer_wrote() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        assert!(installed_builds(&lib, EngineId::LlamaCpp).is_empty(), "nothing installed yet");
+        let written = crate::llama_cpp::builds::test_build(&lib, "b12971", Backend::Cuda13, &[("ggml-cuda.dll", b"x"), ("cudart64_13.dll", b"y")]);
+        let listed = installed_builds(&lib, EngineId::LlamaCpp);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].build, written.build);
+        assert_eq!(listed[0].build.version, "b12971");
+        assert_eq!(listed[0].build.backend, Backend::Cuda13);
+        assert_eq!(listed[0].server_exe, written.server_exe);
+        assert!(listed[0].server_exe.is_file());
+        // the engine's own list is the only answer: asking either way gives the same builds
+        assert_eq!(listed, crate::llama_cpp::builds::installed(&lib));
+        // the other engines keep reading their own records and nothing else
+        assert!(installed_builds(&lib, EngineId::Basalt).is_empty());
     }
 
     #[test]
