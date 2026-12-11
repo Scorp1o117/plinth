@@ -109,9 +109,15 @@ const manifest = {
 };
 if (Object.keys(linux).length) {
   // linux-x86_64 holds one entry per package: the AppImage replaces itself, the .deb is only downloaded for `apt`.
-  manifest.platforms['linux-x86_64'] = Object.fromEntries(
+  // Tauri's updater parses every value under `platforms` as a ReleaseManifestPlatform, so the Linux object also
+  // carries `url` and `signature`; without them an older Tauri client (0.1.5/0.1.6) refuses the whole manifest with
+  // "missing field `url`", even though it only wants the windows-x86_64 entry. The Linux packages are unsigned, so the
+  // top-level signature is an empty string; the Windows signature is unchanged.
+  const packages = Object.fromEntries(
     Object.entries(linux).map(([k, e]) => [k, { version, url: e.url, sha256: e.sha256, size: e.size }]),
   );
+  const first = Object.values(linux)[0];
+  manifest.platforms['linux-x86_64'] = { url: first.url, signature: '', ...packages };
 }
 
 // ---- check before anything is written

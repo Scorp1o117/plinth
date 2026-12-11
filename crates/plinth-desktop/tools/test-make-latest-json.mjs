@@ -253,6 +253,9 @@ describe('the linux-x86_64 entries', () => {
     assert.equal(r.code, 0, r.out);
     assert.doesNotMatch(r.out, /FAIL/);
     const linux = r.json.platforms['linux-x86_64'];
+    // Tauri's updater requires url + signature on every platforms value, including the Linux one it never selects on Windows.
+    assert.equal(linux.url, linux.appimage.url);
+    assert.equal(linux.signature, '');
     assert.deepEqual(linux.appimage, {
       version: '0.1.0-rc.5',
       url: 'https://github.com/test-owner/test-repo/releases/download/v0.1.0-rc.5/Plinth_0.1.0-rc.5_amd64.AppImage',
@@ -283,7 +286,7 @@ describe('the linux-x86_64 entries', () => {
     const l = linuxFiles(s.dir);
     const r = run(s, ['--version', '0.1.0-rc.5', '--linux-deb', l.deb]);
     assert.equal(r.code, 0, r.out);
-    assert.deepEqual(Object.keys(r.json.platforms['linux-x86_64']), ['deb']);
+    assert.deepEqual(Object.keys(r.json.platforms['linux-x86_64']).sort(), ['deb', 'signature', 'url']);
   });
   test('a deb whose file name version is not the manifest version: refused, nothing written', () => {
     const s = scenario({ fileVersion: '0.1.0-rc.5' });
