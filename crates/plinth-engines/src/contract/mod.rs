@@ -58,6 +58,7 @@
 //! program. See [`check_manifest`] and [`EngineManifest::resolve`].
 
 pub mod fake;
+pub mod runner;
 
 use std::collections::BTreeMap;
 use std::fmt;
