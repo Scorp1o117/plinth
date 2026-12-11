@@ -181,14 +181,17 @@ impl Supervisor {
         *self.fail_assign.lock().unwrap_or_else(|p| p.into_inner()) = Some(delay);
     }
 
-    /// For tests: the next engine process' job fails its process query (and its terminate) for `age`.
+    /// For tests: the next engine process' job fails its process query (and its terminate) for `age`, counted from the moment the
+    /// engine's root process has exited and its cleanup begins - not from the start, which on a loaded machine can spend seconds
+    /// getting the engine into its job and resumed.
     #[doc(hidden)]
     pub fn fail_next_job_query_for(&self, age: Duration) {
         *self.fail_query.lock().unwrap_or_else(|p| p.into_inner()) = Some(age);
         *self.fail_terminate.lock().unwrap_or_else(|p| p.into_inner()) = Some(age);
     }
 
-    /// For tests: the next engine process' job fails its terminate for `age`.
+    /// For tests: the next engine process' job fails its terminate for `age`, counted from the start of its cleanup (see
+    /// [`Self::fail_next_job_query_for`]).
     #[doc(hidden)]
     pub fn fail_next_job_terminate_for(&self, age: Duration) {
         *self.fail_terminate.lock().unwrap_or_else(|p| p.into_inner()) = Some(age);
@@ -711,6 +714,11 @@ async fn watch(
     // The root process is gone. The test pause sits right after that exit (its helper processes may still run): at this point, and
     // until the cleanup below is done, the model's locks are still held.
     Supervisor::sync_point(&gates, "engine.exited").await;
+    // A test's failure windows (the job made to fail its query or its terminate) start here, with the cleanup, and not when the job was
+    // created: the engine can spend seconds between its creation and its first instruction (it is created suspended, then put into its
+    // job and resumed, which walks the system's threads), and a window counted from the creation would be spent before the engine had
+    // even run - the cleanup would then look finished to the test while it had only just begun.
+    job.start_failure_windows();
     // Take the whole job down and wait until the kernel accounts for no process at all. Every failure (a terminate that fails, a
     // query that cannot answer) is treated as "processes may still be there": the locks stay and the next look tries again.
     if let Err(e) = job.terminate() {
