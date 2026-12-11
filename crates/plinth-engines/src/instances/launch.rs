@@ -95,5 +95,23 @@ pub fn attach(gateway: &Gateway, library: &Library, launcher: Arc<dyn InstanceLa
     let registry = InstanceRegistry::new(store.clone(), Arc::new(PortRegistry::new()));
     gateway.set_launcher(Some(launcher));
     gateway.set_registry(Some(registry.clone()));
+    gateway.set_auto_load(gateway_auto_load(data_dir, library));
     AttachedInstances { store, registry, migration }
+}
+
+/// Who may start an instance from a request here, and how long that request waits (sections 5.3
+/// and 6.2). Two gateway-side values, resolved exactly as the design says: the new key in the data
+/// folder's `settings.json` under `gateway`, else the library's own `autoload.json`, else the 0.1.7
+/// default (`allow_remote` false, a request waits 120 seconds — `autoload.json`'s own defaults, so a
+/// library without it behaves as 0.1.7 did).
+///
+/// `autoload.json` is only **read**: the migration and 0.1.9 never write it (section 6.3), and the
+/// per-instance half of the decision is the instance's own `auto_load` field.
+pub fn gateway_auto_load(data_dir: Option<&Path>, library: &Library) -> crate::gateway::GatewayAutoLoad {
+    let old = crate::autoload::AutoLoadConfig::load(library);
+    let saved = data_dir.and_then(|dir| plinth_runtime::settings::SettingsStore::at(dir.join("settings.json")).load().ok());
+    crate::gateway::GatewayAutoLoad {
+        remote: saved.as_ref().and_then(|s| s.gateway.auto_load_remote).unwrap_or(old.allow_remote),
+        wait_secs: saved.as_ref().and_then(|s| s.gateway.auto_load_wait_secs).unwrap_or(old.timeout_secs),
+    }
 }

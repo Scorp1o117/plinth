@@ -83,10 +83,12 @@ use crate::types::{Backend, EngineId, PresetId};
 
 pub mod launch;
 pub mod migrate;
+pub mod model;
 pub mod registry;
 
-pub use launch::{attach, AttachedInstances, InstanceLaunch, InstanceLauncher, LaunchFut};
+pub use launch::{attach, gateway_auto_load, AttachedInstances, InstanceLaunch, InstanceLauncher, LaunchFut};
 pub use migrate::{migrate_default, MigrationOutcome};
+pub use model::{resolve as resolve_model_identity, IdentitySource, ModelIdentity};
 pub use registry::{
     InstanceQueue, InstanceRegistry, InstanceStart, MapEntry, QueuePermit, QueueRefusal,
     QueueSnapshot, RegistryInstance, RouteKind, RouteOutcome, RoutingMap,

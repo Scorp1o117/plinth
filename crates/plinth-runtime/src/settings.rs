@@ -322,6 +322,10 @@ pub struct Settings {
     pub chat: ChatSettings,
     /// The unified API for outside clients (OpenAI- and Anthropic-compatible requests).
     pub api: ApiSettings,
+    /// The gateway-side auto-load values (section 6.2): who may start an instance from a request,
+    /// and how long one request waits for it. Unset means the library's `autoload.json`, then the
+    /// 0.1.7 default.
+    pub gateway: GatewaySettings,
     /// How much of the line the downloader uses: files and range requests at a time.
     pub downloads: DownloadSettings,
     /// Working-set ceiling of every conversion program, in MiB. 0 (the default) is Plinth's own: half the installed RAM, at
@@ -358,6 +362,7 @@ impl Default for Settings {
             telemetry: false,
             chat: ChatSettings::default(),
             api: ApiSettings::default(),
+            gateway: GatewaySettings::default(),
             downloads: DownloadSettings::default(),
             conversion_working_set_mib: 0,
             conversion_private_mib: 0,
@@ -386,6 +391,7 @@ impl fmt::Debug for Settings {
             .field("language", &self.language)
             .field("telemetry", &self.telemetry)
             .field("chat", &self.chat)
+            .field("gateway", &self.gateway)
             .field("downloads", &self.downloads)
             .field("conversion_working_set_mib", &self.conversion_working_set_mib)
             .field("conversion_private_mib", &self.conversion_private_mib)
@@ -426,6 +432,13 @@ impl Settings {
     pub fn validate(&mut self) -> Result<()> {
         if self.gateway_port == 0 {
             return Err(Error::Settings("gateway_port must not be 0".into()));
+        }
+        if let Some(wait) = self.gateway.auto_load_wait_secs {
+            if !(1..=3600).contains(&wait) {
+                return Err(Error::Settings(format!(
+                    "gateway.auto_load_wait_secs must be between 1 and 3600 seconds, and {wait} was given"
+                )));
+            }
         }
         let mut eps = Vec::new();
         for e in &self.endpoints {
@@ -666,6 +679,27 @@ pub struct ApiSettings {
     /// Anthropic's `thinking: {"type": "disabled"}` (see `plinth_engines::thinking`). On, every unasked request asks
     /// the engine for no reasoning; a request that asks for thinking still gets it.
     pub thinking_off_by_default: bool,
+}
+
+/// Who may start an instance from a request, and how long one request waits for it
+/// (`docs/instances-v1.md` sections 5.3 and 6.2). Two gateway-side values, not per-instance fields:
+/// they describe who may ask and how long a request waits, while the per-instance `auto_load` is
+/// the person's authorisation for that one instance. Both must agree.
+///
+/// A field left at `None` is "not set here": the library's `autoload.json` answers instead, and
+/// when that carries no value either, the 0.1.7 default does (`allow_remote` false, a request waits
+/// 120 seconds). So a first run behaves exactly as 0.1.7 did.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GatewaySettings {
+    /// A request from another device may start an instance (0.1.7's `allow_remote`). Off when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_load_remote: Option<bool>,
+    /// How long a request waits for the instance it started to become ready, in seconds (0.1.7's
+    /// `timeout_secs`). 120 when unset. A timed-out request is answered `load_timeout` and the start
+    /// goes on in the background.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_load_wait_secs: Option<u64>,
 }
 
 /// How much of the line the downloader uses. A field left empty keeps the downloader's default.

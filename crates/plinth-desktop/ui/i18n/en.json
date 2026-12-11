@@ -1042,6 +1042,7 @@
   "msg.invalid_model_settings": "The model settings are not valid: {detail}",
   "msg.instance_alias_conflict": "The name {alias} is already used by instance {other}; choose a different name.",
   "msg.instance_invalid": "This instance definition is not valid: {detail}",
+  "msg.instance_model_mismatch": "The model file {path} does not hold what this instance records: its content is {found}, and the instance records {expected}. Nothing was started and the file was left as it is.",
   "msg.instance_migration_skipped": "Nothing was migrated: {detail}",
   "msg.instance_busy": "Instance {alias} is busy and its queue is full; try again in a few seconds.",
   "msg.instance_failed": "Instance {alias} failed: {detail}",

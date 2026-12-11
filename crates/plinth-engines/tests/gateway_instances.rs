@@ -132,9 +132,18 @@ struct Rig {
     dir: tempfile::TempDir,
 }
 
+/// The model file the definitions name (`owner/repo/rev/model.gguf`): section 1.3 resolves a
+/// start's identity from it (the record carries no hash here, so the first start hashes it once).
+fn library_model(lib: &Library) {
+    let f = lib.root().join("models/owner/repo/rev/model.gguf");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    std::fs::write(&f, b"GGUF").unwrap();
+}
+
 async fn rig(defs: &[Instance], access_log: bool) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::new(dir.path().join("lib"));
+    library_model(&lib);
     let store = InstanceStore::new(&lib);
     for d in defs {
         store.put(d).expect("a valid definition");
