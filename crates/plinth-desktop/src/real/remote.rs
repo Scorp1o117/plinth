@@ -81,6 +81,18 @@ async fn clients_of(app: &Arc<App>) -> Value {
     }
 }
 
+/// Whether any build of `engine` is installed in `lib`. llama.cpp builds are listed by
+/// [`plinth_engines::llama_cpp::builds::installed`]; the generic
+/// [`plinth_engines::engine_build::installed_builds`] covers the other engines and is always
+/// empty for llama.cpp, so asking it there reported an installed llama.cpp as missing.
+fn engine_installed(lib: &plinth_engines::library::Library, engine: EngineId) -> bool {
+    if engine == EngineId::LlamaCpp {
+        !plinth_engines::llama_cpp::builds::installed(lib).is_empty()
+    } else {
+        !plinth_engines::engine_build::installed_builds(lib, engine).is_empty()
+    }
+}
+
 /// The program settings the `/admin` page shows read-only: no key, token or password is ever part of it.
 struct DesktopAdmin {
     app: Weak<App>,
@@ -97,7 +109,7 @@ impl AdminActions for DesktopAdmin {
                 json!({
                     "id": e.as_str(),
                     "label": e.label(),
-                    "installed": lib.as_ref().is_some_and(|l| !plinth_engines::engine_build::installed_builds(l, *e).is_empty()),
+                    "installed": lib.as_ref().is_some_and(|l| engine_installed(l, *e)),
                 })
             })
             .collect();
@@ -1015,5 +1027,33 @@ mod tests {
         on.enable_remote(Some(IpAddr::from([0, 0, 0, 0]))).unwrap();
         let c = gateway_config(&on).unwrap();
         assert!(c.listen.ip().is_unspecified() && c.security.remote);
+    }
+
+    /// A fake installed llama.cpp build in a throwaway library: the folder and `engine.json`
+    /// `llama_cpp::builds::installed` reads, with a server executable beside it.
+    fn fake_llama_build(lib: &plinth_engines::library::Library) {
+        let dir = lib.build_dir(EngineId::LlamaCpp, "b12971-cuda13");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(plinth_engines::llama_cpp::builds::server_exe_name()), b"exe").unwrap();
+        std::fs::write(dir.join("engine.json"), serde_json::json!({
+            "engine": "llama_cpp", "version": "b12971", "backend": "cuda13", "commit": null,
+            "mode": "hardlinked", "external_dir": null, "imported_from": null,
+            "created_at": "2026-01-01T00:00:00.000Z"
+        }).to_string()).unwrap();
+    }
+
+    #[test]
+    fn an_installed_llama_cpp_is_reported_installed_and_the_other_engines_are_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = plinth_engines::library::Library::new(d.path());
+        assert!(!engine_installed(&lib, EngineId::LlamaCpp), "nothing installed yet");
+        fake_llama_build(&lib);
+        // regression (issue #179): the generic installed_builds is empty for llama.cpp, so the
+        // /admin page and `status --json` said installed:false for a build that is there
+        assert!(plinth_engines::engine_build::installed_builds(&lib, EngineId::LlamaCpp).is_empty(), "the generic list never holds llama.cpp");
+        assert!(engine_installed(&lib, EngineId::LlamaCpp));
+        for e in [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] {
+            assert!(!engine_installed(&lib, e), "{e} has no build in this library");
+        }
     }
 }
