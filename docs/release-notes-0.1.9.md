@@ -39,26 +39,27 @@ keeps its single-model flow in this version, and its instances are reached on th
   taken `alias` or `model_alias`, a model the library holds and an installed build, writes the definition, and starts
   nothing. `start|stop|restart` ask the gateway process, because the process that hosts the engine owns its child,
   port and job: with no gateway answering they say so (exit 3) and change nothing.
-- **The routing map is built from the definitions.** Each instance contributes exactly two IDs, its `alias` and its
-  `model_alias`. `/v1` routes by the request's `model`, matched exactly on the trimmed name, case-insensitively;
-  `/i/<alias>/v1` fixes the instance by the path and ignores `model`; `/v1/models` lists exactly the IDs that route, both
-  of each instance, with `loaded` as an annotation and the engine's self-reported id as `engine_model` — display only,
-  never an ID.
+- **The routing map is built from the definitions.** Each instance contributes its `alias`, and its `model_alias` when
+  the definition has one. `/v1` routes by the request's `model`, matched exactly on the trimmed name,
+  case-insensitively; `/i/<alias>/v1` fixes the instance by the path and ignores `model`; `/v1/models` lists exactly the
+  IDs that route — every ID of each instance — with `loaded` as an annotation and the engine's self-reported id as
+  `engine_model`, display only, never an ID.
 - **An unknown name is answered, not guessed.** A request naming an ID the map does not hold gets `404 model_not_found`
-  listing the known IDs, and a missing or empty `model` falls back to `default`. Matching is exact: no prefix, no glob,
-  no fuzzy match. Two hand-edited records claiming one ID are `409 instance_alias_conflict`, that ID is dropped from the
-  map and the listing, and both instances' other IDs keep routing.
-- **The single-model name keeps working.** A library that holds exactly one instance answers an unknown explicit name
+  listing the known IDs, and a missing or empty `model` falls back to `default` — to the only instance when none is
+  called `default`. Matching is exact: no prefix, no glob, no fuzzy match. Two hand-edited records claiming one ID are
+  `409 instance_alias_conflict`, that ID is dropped from the map and the listing, and both instances' other IDs keep
+  routing.
+- **The single-model era's name keeps working.** A library that holds exactly one instance answers an unknown explicit name
   with that instance, recorded in the access log as a compatibility route; creating a second instance ends that mode
   deliberately, because a name then has two possible meanings.
 
 ### Publish gate and card binding
 
 - **`running` means three answers, in order.** An instance is published only after the health answer, a proven port
-  ownership and the warmup the engine asks for. Ownership is the kernel's own answer about who listens on the assigned
-  port (`GetExtendedTcpTable` on Windows, `/proc/net/tcp*` on Linux), compared against the child's job or process
-  group, and only then is the warmup request the contract declares sent. A 200 on the port is not proof: something else
-  answering there is indistinguishable from readiness.
+  ownership and, when the engine asks for one, the warmup. Ownership is the kernel's own answer about who listens on the
+  assigned port (`GetExtendedTcpTable` on Windows, `/proc/net/tcp*` on Linux), compared against the child's job or
+  process group; the warmup request the contract declares is sent after that. A 200 on the port is not proof: something
+  else answering there is indistinguishable from readiness.
 - **An unproven port is retried once, then the start fails.** `instance_port_unowned`, no route published, the tree
   taken down and the reservation released; the other instance keeps its route, port and queue.
 - **A start asks the build's own device set and passes its `--device` argument.** When `launch.devices` names cards,
@@ -118,7 +119,7 @@ keeps its single-model flow in this version, and its instances are reached on th
 - The page (`#/instances`, second in the rail between the workspace and the models) lists every definition in the
   library: the alias, the engine build and its version, the model, the state, the port, and the last line the engine
   said on the way out. It starts, stops and restarts one, and shows the log tail and the run folder with "show in
-  folder". An action that does not apply is disabled with the reason instead of doing nothing.
+  folder". An action that does not apply is marked disabled and says why when pressed, instead of doing nothing.
 - It does not create or remove instances yet. The empty state says definitions are written with the `plinth instance`
   command line today, and offers that command to copy.
 - **Desktop chat still uses the workspace model.** In this version the app's `/v1` keeps serving the one model the
@@ -131,8 +132,8 @@ keeps its single-model flow in this version, and its instances are reached on th
 
 - **One `engine.json` reader (issue #179).** Two shapes live in one library: the multi-part record a Strata,
   PolyStrata or Basalt install writes, and llama.cpp's own release record, which has no `server_exe`, no `bin_dir` and
-  no `components`. `installed_builds` read only the multi-part shape, so on a library Plinth had just put a llama.cpp
-  build into it answered nothing: `plinth instance create --engine llama_cpp` refused with `no_build` for a build
+  no `components`. `installed_builds` read only the multi-part shape, so in a library Plinth had just put a llama.cpp
+  build into, it answered nothing: `plinth instance create --engine llama_cpp` refused with `no_build` for a build
   `plinth engine list` and `plinth run --dry-run` named, and the migration saw no build either. It now asks llama.cpp
   for its own builds and keeps the multi-part reader for the other engines, for the CLI, the migration and the desktop
   alike.
@@ -193,20 +194,20 @@ keeps its single-model flow in this version, and its instances are reached on th
 - **`plinth instance`。** `list|show|create|remove|start|stop|restart|logs|migrate`。`create` 会检查别名格式、`alias` 或
   `model_alias` 是否已被占用、模型库里是否有这个模型、以及是否装了对应的构建，然后写定义，不启动任何东西。`start|stop|restart`
   问的是网关进程，因为引擎的子进程、端口和作业都属于它：没有网关应答时会明说（退出码 3），不改动任何东西。
-- **路由表由这些定义构成。** 每个实例正好贡献两个 ID：它的 `alias` 和它的 `model_alias`。`/v1` 按请求里的 `model` 分流，去掉首尾
-  空白后按大小写不敏感的精确匹配；`/i/<alias>/v1` 由路径定住实例、忽略 `model`；`/v1/models` 只列出真能路由的 ID——每个实例的
-  两个——`loaded` 只是注解，引擎自己报的 id 是 `engine_model`，只用于显示，永远不是 ID。
+- **路由表由这些定义构成。** 每个实例贡献它的 `alias`，定义里写了 `model_alias` 时再加上那一个。`/v1` 按请求里的 `model`
+  分流，去掉首尾空白后按大小写不敏感的精确匹配；`/i/<alias>/v1` 由路径定住实例、忽略 `model`；`/v1/models` 只列出真能路由的
+  ID——每个实例自己的每一个——`loaded` 只是注解，引擎自己报的 id 是 `engine_model`，只用于显示，永远不是 ID。
 - **不认识的名字会被如实回答，不会被猜。** 请求里点了一个路由表没有的 ID，会得到 `404 model_not_found` 并列出已知的 ID；`model`
-  缺失或为空则回落到 `default`。匹配是精确的：没有前缀、没有通配、没有模糊匹配。两份手改过的记录抢同一个 ID 时是
-  `409 instance_alias_conflict`，那个 ID 会从路由表和列表里被去掉，两个实例的其他 ID 照常路由。
+  缺失或为空则回落到 `default`——没有叫 `default` 的定义时就交给唯一的那一个。匹配是精确的：没有前缀、没有通配、没有模糊匹配。
+  两份手改过的记录抢同一个 ID 时是 `409 instance_alias_conflict`，那个 ID 会从路由表和列表里被去掉，两个实例的其他 ID 照常路由。
 - **单模型时代的名字继续可用。** 模型库里正好只有一个实例时，一个未知的明确名字会交给那个实例，访问日志里记为兼容路由；建第二个
   实例会主动结束这个模式，因为那时同一个名字有了两种含义。
 
 ### 发布闸门与显卡绑定
 
-- **`running` 意味着三个回答，按顺序来。** 实例只有在健康回答、被证实的端口归属、以及引擎要求的预热之后才会发布。归属是内核自己
-  的回答——分配的端口上到底是谁在监听（Windows 上用 `GetExtendedTcpTable`，Linux 上读 `/proc/net/tcp*`）——再和子进程的作业或
-  进程组比对，之后才发契约声明的预热请求。端口上有个 200 不是证据：别的东西在那个端口应答，和引擎就绪是分不出来的。
+- **`running` 意味着三个回答，按顺序来。** 实例只有在健康回答、被证实的端口归属，以及引擎要求预热时的预热之后才会发布。归属
+  是内核自己的回答——分配的端口上到底是谁在监听（Windows 上用 `GetExtendedTcpTable`，Linux 上读 `/proc/net/tcp*`）——再和子进程
+  的作业或进程组比对，之后才发契约声明的预热请求。端口上有个 200 不是证据：别的东西在那个端口应答，和引擎就绪是分不出来的。
 - **证不了的端口只重试一次，然后就失败。** `instance_port_unowned`，不发布任何路由，进程树被收掉、预留被释放；另一个实例的路由、
   端口和队列完全不受影响。
 - **启动会问构建自己的设备集合，并传它的 `--device` 参数。** 定义的 `launch.devices` 点了卡时，启动会先通过契约的探测运行器跑一次
@@ -244,7 +245,7 @@ keeps its single-model flow in this version, and its instances are reached on th
   一次启动去读一个大模型；该实例的第一次启动会把哈希补上。
 - **旧客户端的名字是一个真正的 ID。** `model_alias` 就是 0.1.7 放进端点别名里的那个名字——配置里的别名，没有就是模型名——所以
   现有客户端里的 `model` 走的是普通路由规则，而不是兼容规则。
-- **0.1.7 的路由驱动的还是 `default`。** `/plinth/v1/models/load` 和 `/plinth/v1/stop` 保持原来的请求和回答形状，停止/启动
+- **0.1.7 的两组路由仍然只驱动 `default`。** `/plinth/v1/models/load` 和 `/plinth/v1/stop` 保持原来的请求和回答形状，停止/启动
   `default`；`/health` 和 `/plinth/status` 保留形状完全不变的 `backend`，并新增 `instances`。
 - **没有定义时什么都没变。** 没有服务任何定义的网关，`/v1` 回答和以前一样（`503 no_model_running`），而不带 `--instances` 的
   `plinth serve` 就是原来那个单模型网关。没有可迁移的东西是正常结果（`instance_migration_skipped`），并且会写明原因。
@@ -252,10 +253,10 @@ keeps its single-model flow in this version, and its instances are reached on th
 ### 运行管理页面
 
 - 页面（`#/instances`，导航栏里排在工作区和模型页之间）列出模型库里的每一份定义：别名、引擎构建和它的版本、模型、状态、端口，以及
-  引擎退出前说的最后一行。可以启动、停止、重启其中一个，并显示日志尾部和运行目录，带「在文件夹中显示」。用不上的操作会带原因被禁用，
-  而不是点了没反应。
+  引擎退出前说的最后一行。可以启动、停止、重启其中一个，并显示日志尾部和运行目录，带「在文件夹里显示」。用不上的操作会被标为不可用，
+  按下时会说明原因，而不是点了没反应。
 - 它还不创建、也不删除实例。空状态说明今天定义是用 `plinth instance` 命令行写的，并把那条命令提供出来复制。
-- **桌面端的聊天仍然用工作区的那个模型。** 这个版本里应用的 `/v1` 继续服务 Studio 启动的那一个模型；页面在自己的统一 API 区块里
+- **桌面端的聊天仍然用工作区的那个模型。** 这个版本里应用的 `/v1` 继续服务工作台启动的那一个模型；页面在自己的统一接口区块里
   明说这件事，而不是暗示别名也在那里应答。从这个页面启动的实例监听自己的回环端口（`http://127.0.0.1:<端口>/v1`），API 和 CLI
   客户端就连到那里。按 `model` 分流 `/v1`、提供 `/i/<alias>/v1` 的，是用 `plinth serve --instances` 启动的那个网关。工作区的启动
   在下一个版本才搬到注册表上。
