@@ -3078,6 +3078,8 @@ version = "0.1.7"
 dependencies = [
  "fs4",
  "hex",
+ "minisign-verify",
+ "ring",
  "same-file",
  "semver",
  "serde",

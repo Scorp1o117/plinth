@@ -1,12 +1,24 @@
-name: Deploy Plinth Website to GitHub Pages
+name: Deploy Plinth Website and signed update channel to GitHub Pages
 
+# The site is deployed from site/ as before. On top of it, /updates/ carries the signed update metadata:
+# latest.json (the release's own manifest, byte for byte) and latest.json.minisig (a detached minisign signature made
+# here with the PLINTH_UPDATE_SIGN_KEY secret). No installer, .deb, .AppImage or model ever passes through Pages: packages
+# stay on the GitHub release assets or on a configured mirror, and the signature makes the metadata trustworthy whoever
+# serves it.
+#
+# The manifest is read from the newest GitHub release, so this job always republishes the manifest of the release the
+# GitHub updater also serves. When the signing key secret is not configured (a fork, or before the release key exists),
+# the site still deploys and the job warns instead of publishing an unsigned metadata channel.
 on:
   push:
     branches:
       - main
     paths:
       - "site/**"
+      - "updates/**"
       - ".github/workflows/pages.yml"
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -31,10 +43,45 @@ jobs:
       - name: Setup GitHub Pages
         uses: actions/configure-pages@v6
 
+      - name: Stage the site
+        run: |
+          set -euo pipefail
+          mkdir -p _pages
+          cp -r site/. _pages/
+          # A checked-in fallback (used only before the first signed release).
+          if [ -d updates ]; then cp -r updates/. _pages/updates/; fi
+
+      - name: Publish and sign the update manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLINTH_UPDATE_SIGN_KEY: ${{ secrets.PLINTH_UPDATE_SIGN_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PLINTH_UPDATE_SIGN_KEY:-}" ]; then
+            echo "::warning::PLINTH_UPDATE_SIGN_KEY is not set; /updates/ is not published"
+            exit 0
+          fi
+          rm -rf _release
+          mkdir -p _release _pages/updates
+          if ! gh release view --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::warning::no GitHub release yet; /updates/ is not published"
+            exit 0
+          fi
+          if ! gh release download --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir _release --clobber; then
+            echo "::warning::the latest release has no latest.json asset; /updates/ is not published"
+            exit 0
+          fi
+          cp _release/latest.json _pages/updates/latest.json
+          node crates/plinth-desktop/tools/sign-latest-json.mjs _pages/updates/latest.json \
+            --key-env PLINTH_UPDATE_SIGN_KEY \
+            --pub-out _pages/updates/latest.json.pub
+          # The public key is published beside the signature so a person can check one by hand; the app embeds its own copy.
+          ls -l _pages/updates
+
       - name: Upload site artifact
         uses: actions/upload-pages-artifact@v5
         with:
-          path: site
+          path: _pages
 
       - name: Deploy to GitHub Pages
         id: deployment

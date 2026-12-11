@@ -32,6 +32,7 @@ mod settings;
 mod state;
 mod storage;
 mod updater;
+mod updchannel;
 mod urlcheck;
 mod window;
 

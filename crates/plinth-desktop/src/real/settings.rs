@@ -21,7 +21,10 @@ pub fn ui_defaults() -> Value {
         "theme": "system", "ui_language": "system", "onboarding": { "done": false, "step": 0, "choices": {} },
         // updates and feedback (release plan items 4, 6 and 7)
         // The repository, update address and client id are empty here: empty falls back to the build configuration (crate::release).
-        "update_mode": "auto", "update_endpoint": "",
+        "update_mode": "auto", "update_endpoint": "", "update_package_base": "",
+        // Ordered user mirrors, before the GitHub release asset and the signed Pages copy. An entry is a manifest URL or
+        // `{ "label", "manifest", "package_base" }`; the package base is the explicit `<base>/<official url>` mirror shape.
+        "update_sources": [],
         "feedback_repo": "", "hf_discussion_repo": super::feedback::DEFAULT_HF_REPO,
         "github_client_id": "", "github_api_base": "https://api.github.com", "github_login_base": "https://github.com",
         // everyday behaviour
@@ -246,6 +249,32 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             "update_endpoint" => {
                 super::updater::validate_endpoint(v.as_str().unwrap_or(""))?;
                 ui_patch.insert(k, json!(v.as_str().unwrap_or("").trim()));
+            }
+            // The ordered mirrors (a URL or `{ manifest, package_base, label }`). Parsed and validated here, then stored
+            // canonically so a hand-edited settings file and the UI agree on the shape.
+            "update_sources" => {
+                let sources = plinth_core::appupdate::trust::sources_from_json(&v).map_err(|_| err(Code::SettingsBadSources, &[]))?;
+                for s in &sources {
+                    if !super::urlcheck::https_or_loopback_http(&s.manifest_url) {
+                        return Err(err(Code::SettingsBadSources, &[]));
+                    }
+                }
+                let stored: Vec<Value> = sources
+                    .iter()
+                    .map(|s| json!({ "label": s.label, "manifest": s.manifest_url, "package_base": s.package_base }))
+                    .collect();
+                ui_patch.insert(k, Value::Array(stored));
+            }
+            // One package mirror applied to whichever source served the manifest. The explicit `<base>/<official url>`
+            // shape; empty means "download from the GitHub release asset".
+            "update_package_base" => {
+                let b = v.as_str().unwrap_or("").trim();
+                if b.is_empty() {
+                    ui_patch.insert(k, json!(""));
+                } else {
+                    let normalized = plinth_core::appupdate::trust::parse_package_base(b).map_err(|_| err(Code::SettingsBadSources, &[]))?;
+                    ui_patch.insert(k, json!(normalized));
+                }
             }
             // The sign-in token is sent to these addresses: https anywhere, plain http only to this machine (tests).
             "github_api_base" | "github_login_base" => {

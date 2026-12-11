@@ -8,8 +8,9 @@
 // The two packages do not share a flow, and the card must not pretend they do:
 //   appimage  download beside the running file, verify sha256+size, replace it, keep `<name>.old`, offer a restart
 //   deb       download and verify only; the person installs it with the `sudo apt install ./...` command shown
-// Neither is signed: the trust line names the sha256 from latest.json over HTTPS and the GitHub release asset as the
-// whole check, and the app never elevates.
+// The packages themselves are unsigned. The trust line names the signed latest.json (its detached minisign signature is
+// checked before any URL, sha256 or size is used), the sha256/size that must match, and the approved hosts (the GitHub
+// release asset or a configured mirror). The app never elevates.
 
 /** The package kinds this flow owns; anything else (`unmanaged`) keeps the Windows-style card. */
 export const LINUX_KINDS = ['appimage', 'deb'];
@@ -39,6 +40,9 @@ const REASON_KEYS = {
   not_https: 'settings.linux_reason_not_https',
   endpoint_https: 'settings.linux_reason_not_https',
   not_release_host: 'settings.linux_reason_not_release_host',
+  signature: 'settings.linux_reason_signature',
+  stale: 'settings.linux_reason_stale',
+  downgrade: 'settings.linux_reason_downgrade',
   bad_file_name: 'settings.linux_reason_bad_file_name',
   unmanaged: 'settings.linux_reason_unmanaged',
   no_repo: 'settings.linux_reason_no_repo',
@@ -89,8 +93,9 @@ export function linuxView(s) {
     path: String(s.path || ''),
     oldName,
     pct,
-    // The trust line: unsigned, sha256 from latest.json over HTTPS, GitHub release asset only, no elevation.
-    integrityKey: 'settings.linux_unsigned',
+    // The trust line: the package is unsigned, but latest.json is signed by the build's embedded key (or accepted
+    // unsigned only during the 0.1.5-0.1.7 migration window, which the words say), and the signed sha256/size must match.
+    integrityKey: s.manifest_signed ? 'settings.linux_manifest_signed' : 'settings.linux_unsigned',
     elevationKey: 'settings.linux_no_elevation',
     show: {
       // No second check while one is running or a download is in flight; the backend has its own guard as well.
