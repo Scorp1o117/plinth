@@ -25,6 +25,7 @@ mod lifecycle;
 mod linuxupd;
 mod monitor;
 mod mtp;
+mod netdiag;
 mod notify;
 mod prepare;
 mod qeng;
@@ -33,6 +34,7 @@ mod settings;
 mod state;
 mod storage;
 mod updater;
+mod updchannel;
 mod urlcheck;
 mod window;
 
@@ -95,6 +97,7 @@ fn build_app() -> Arc<App> {
         seq: AtomicU64::new(0),
         probes: Mutex::new(HashMap::new()),
         hub: Mutex::new(None),
+        ms_hub: Mutex::new(None),
         catalog: Mutex::new(catalog),
         // only the app's own gateway on this PC is called with it: no proxy, and no redirect is followed
         http: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().expect("http client"),
@@ -255,6 +258,7 @@ pub fn run() {
             cmds::linux_update_relaunch,
             cmds::linux_update_open_folder,
             cmds::diagnostics_export,
+            netdiag::network_diagnose,
             cmds::reveal_path,
             cmds::cache_scan,
             cmds::cache_clean,
@@ -334,7 +338,7 @@ pub fn run() {
                 // exists - so its auto-load cannot race a replay (and the host refuses a start while a journal waits, anyway).
                 let root = st.library_root().await;
                 mtp::recover_at_start(&st, &h, root).await;
-                let slot = state::start_gateway(&st).await;
+                let slot = state::start_gateway(&st, &h).await;
                 match &slot {
                     Slot::Failed => {
                         let msg = st.gateway_error.lock().unwrap().clone().map(|c| c.english()).unwrap_or_default();

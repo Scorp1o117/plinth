@@ -439,27 +439,58 @@ impl Updater {
         })
     }
 
-    /// Settles where the checksum of every file comes from, strongest first: Plinth's own pin,
-    /// the digest of github.com's API (asked directly, with the user's token when there is one),
-    /// and only then a mirror's word, which does not count: a mirror that serves a forged build
-    /// can serve a matching checksum. Mirrors deliver bytes only.
+    /// Settles where the checksum of every file comes from, strongest first (see [`super::trust`]):
     ///
-    /// `Ok`: every file has a checksum from Plinth's own pins or from api.github.com. `Err`: nothing may be
-    /// downloaded (a conflict, no checksum at all, or only a mirror vouches for it). There is no way to
-    /// confirm a mirror-only checksum: a build the user got elsewhere is installed with `plinth engine import`,
-    /// which is a separate, explicit entry that never goes online.
+    /// 1. Plinth's own pin (already on the file when the catalog knows it);
+    /// 2. the signed engine list ([`crate::engine_manifest`]), fetched through the mirrors — the source that works on a
+    ///    network where `api.github.com` does not answer;
+    /// 3. `api.github.com` itself, asked directly with the user's token when there is one — kept as an additional
+    ///    source, not the only one.
+    ///
+    /// A mirror's word alone never installs anything: a mirror that serves a forged build can serve a matching
+    /// checksum with it. Mirrors deliver bytes only.
+    ///
+    /// `Ok`: every file has a checksum from a pin, the signed list or `api.github.com`. `Err`: nothing may be
+    /// downloaded — a conflict, no source that could vouch, or a signature that did not verify (which ends the walk:
+    /// no other source is asked after it). The message names every source that was asked and what it said.
     fn establish_trust(&self, target: &mut LlamaTarget) -> std::result::Result<(), Fail> {
         let failed = |step: &'static str, coded: Coded, msg: String| Fail::new(step, coded, msg);
         if let Some(c) = target.assets.iter().find_map(|a| a.conflict.clone()) {
             return Err(failed("verify", Coded::new(Code::UpdateChecksumConflict).with("detail", c.clone()), format!("{c} Nothing was downloaded.")));
         }
+        let mut notes: Vec<String> = Vec::new();
+
+        // 2. the signed engine list
         if target.assets.iter().any(|a| !a.trust.is_trusted()) {
+            let signed = self.signed_manifest();
+            if signed.stops_the_walk() {
+                let why = signed.summary();
+                return Err(failed("verify", Coded::new(Code::UpdateManifestRejected).with("detail", why.clone()), format!("{why} Plinth did not ask any other source, and nothing was downloaded.")));
+            }
+            match &signed.doc {
+                Some(doc) => match super::trust::apply_to_assets(&mut target.assets, EngineId::LlamaCpp, doc) {
+                    Ok(0) => notes.push(format!("{} does not list {}", signed.summary(), target.untrusted_names().join(", "))),
+                    Ok(_) => notes.push(format!("{} lists {}", signed.summary(), target.assets.iter().filter(|a| a.trust == ChecksumTrust::SignedManifest).map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "))),
+                    Err(why) => return Err(failed("verify", Coded::new(Code::UpdateChecksumConflict).with("detail", why.clone()), format!("{why} Nothing was downloaded."))),
+                },
+                None => notes.push(signed.summary()),
+            }
+            notes.extend(signed.notes.iter().cloned());
+            if let Some(c) = target.assets.iter().find_map(|a| a.conflict.clone()) {
+                return Err(failed("verify", Coded::new(Code::UpdateChecksumConflict).with("detail", c.clone()), format!("{c} Nothing was downloaded.")));
+            }
+        }
+
+        // 3. api.github.com, as an additional source
+        if target.assets.iter().any(|a| !a.trust.is_trusted()) {
+            let mut answered = false;
             if let Some(path) = target.assets_path.clone() {
                 if let Some(body) = self.gh.official_get(&path) {
                     if let Ok(rel) = github::parse_release(&body, "release") {
                         for a in target.assets.iter_mut().filter(|a| !a.trust.is_trusted()) {
                             let Some(off) = rel.assets.iter().find(|x| x.name == a.name) else { continue };
                             let Some(digest) = off.sha256() else { continue };
+                            answered = true;
                             if a.sha256.as_deref().is_some_and(|m| m != digest) || (a.size != 0 && off.size != 0 && a.size != off.size) {
                                 return Err(failed(
                                     "verify",
@@ -483,33 +514,32 @@ impl Updater {
                     }
                 }
             }
+            notes.push(if answered {
+                "api.github.com answered, but not for these files".into()
+            } else if self.gh.has_token() {
+                "api.github.com did not answer, even with your token".to_string()
+            } else {
+                "api.github.com did not answer (it limits requests without a token; setting GITHUB_TOKEN to your own GitHub token raises the limit)".to_string()
+            });
         }
-        let loose: Vec<&TargetAsset> = target.assets.iter().filter(|a| !a.trust.is_trusted()).collect();
+
+        let loose = target.untrusted_names();
         if loose.is_empty() {
             return Ok(());
         }
-        if loose.iter().any(|a| a.trust == ChecksumTrust::Missing || a.sha256.is_none()) {
-            return Err(failed(
-                "lookup",
-                Coded::new(Code::UpdateNoChecksum),
-                "Neither Plinth's own data nor GitHub gave a checksum for the new files, and Plinth does not install files it cannot check. Try again later, when GitHub's information is available (a GitHub token in GITHUB_TOKEN raises its request limit).".into(),
-            ));
-        }
-        let hint = if self.gh.has_token() {
-            "GitHub did not answer with the checksum even with your token."
-        } else {
-            "GitHub's own API did not answer (it limits requests without a token; setting GITHUB_TOKEN to your own GitHub token raises the limit)."
-        };
+        // Every source that was asked names itself here, so "can't verify" is never the whole answer.
+        let sources = notes.join("; ");
         Err(failed(
             "verify",
-            Coded::new(Code::UpdateUnverified).with("build", target.build_tag.clone()).with("via", target.metadata_via.clone()).with("has_token", self.gh.has_token()),
+            Coded::new(Code::UpdateNoSource).with("build", target.build_tag.clone()).with("sources", sources.clone()),
             format!(
-                "Can't verify build {}: its checksum came only from a download mirror ({}). {hint} A tampered mirror could serve a forged build together with a matching checksum, so nothing was downloaded. \
-                 Try again later. A build you downloaded yourself can be installed with `plinth engine import`.",
-                target.build_tag, target.metadata_via
+                "Plinth could not check the files of build {} ({}), so nothing was downloaded. Sources asked: {sources}.                  A build you downloaded yourself can be installed with `plinth engine import`.",
+                target.build_tag,
+                loose.join(", ")
             ),
         ))
     }
+
     /// Switches back to the previous build of llama.cpp after a short version check.
     pub fn rollback(&self, engine: EngineId, engine_running: bool) -> Result<RollbackReport> {
         if engine != EngineId::LlamaCpp {

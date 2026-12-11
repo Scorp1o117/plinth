@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use crate::client::HfClient;
+use crate::registry::RepoApi;
 use crate::error::{HubError, Result};
 use crate::gguf::{parse_header_mode, GgufHeader, ParseMode, ParseOutcome};
 use crate::safetensors::{self, StHeader, StOutcome};
@@ -34,14 +34,14 @@ pub struct GgufRead {
 /// Read the GGUF header of `path`. Only the file's first bytes are fetched: 1 MiB, then, if the metadata
 /// (the tokenizer tables are the usual reason) does not fit, the window doubles up to 256 MiB. Bytes already
 /// received are kept, so each growth step only requests the new part.
-pub async fn read_gguf_header(client: &HfClient, repo: &str, rev: &str, path: &str, file_size: Option<u64>) -> Result<GgufRead> {
+pub async fn read_gguf_header(client: &std::sync::Arc<dyn RepoApi>, repo: &str, rev: &str, path: &str, file_size: Option<u64>) -> Result<GgufRead> {
     read_gguf_header_from(client, repo, rev, path, file_size, GGUF_FIRST_WINDOW).await
 }
 
 /// Same, with another first window. Later shards of a split model hold only a tensor table (a few KB), so
 /// they start with a small window.
 pub async fn read_gguf_header_from(
-    client: &HfClient,
+    client: &std::sync::Arc<dyn RepoApi>,
     repo: &str,
     rev: &str,
     path: &str,
@@ -54,18 +54,18 @@ pub async fn read_gguf_header_from(
 /// Quick read: stops at the first tokenizer table once the shape keys are parsed ([ParseMode::Meta]), so a
 /// typical model costs one or two small requests instead of the 6 to 16 MiB of its tokenizer. The result has
 /// no tensor infos (header.partial).
-pub async fn read_gguf_meta(client: &HfClient, repo: &str, rev: &str, path: &str, file_size: Option<u64>) -> Result<GgufRead> {
+pub async fn read_gguf_meta(client: &std::sync::Arc<dyn RepoApi>, repo: &str, rev: &str, path: &str, file_size: Option<u64>) -> Result<GgufRead> {
     read_gguf_header_with(client, repo, rev, path, file_size, GGUF_META_WINDOW, ParseMode::Meta).await
 }
 
 /// Quick read that reads through the tokenizer tables to find the shape keys ([ParseMode::MetaThrough]); the fallback
 /// for a file whose architecture keys come after its tokenizer.
-pub async fn read_gguf_meta_through(client: &HfClient, repo: &str, rev: &str, path: &str, file_size: Option<u64>) -> Result<GgufRead> {
+pub async fn read_gguf_meta_through(client: &std::sync::Arc<dyn RepoApi>, repo: &str, rev: &str, path: &str, file_size: Option<u64>) -> Result<GgufRead> {
     read_gguf_header_with(client, repo, rev, path, file_size, GGUF_META_WINDOW, ParseMode::MetaThrough).await
 }
 
 pub async fn read_gguf_header_with(
-    client: &HfClient,
+    client: &std::sync::Arc<dyn RepoApi>,
     repo: &str,
     rev: &str,
     path: &str,
@@ -123,7 +123,7 @@ pub struct StRead {
 }
 
 /// Read the JSON header of one `.safetensors` file (8-byte length, then the JSON).
-pub async fn read_safetensors_header(client: &HfClient, repo: &str, rev: &str, path: &str) -> Result<StRead> {
+pub async fn read_safetensors_header(client: &std::sync::Arc<dyn RepoApi>, repo: &str, rev: &str, path: &str) -> Result<StRead> {
     let mut buf: Vec<u8> = Vec::new();
     let mut want = ST_FIRST_WINDOW;
     loop {

@@ -4,7 +4,7 @@ use plinth_engines::{
     gateway::{Gateway, GatewayConfig},
     host::EngineHost,
 };
-use plinth_hub::{catalog::Catalog, HfClient, HubConfig, ProbeReport, Secret};
+use plinth_hub::{catalog::Catalog, HfClient, HubConfig, MsClient, MsConfig, ProbeReport, Secret};
 use plinth_runtime::{HardwareProfile, Settings, SettingsStore};
 use plinth_core::msg::{Code, Coded};
 use serde::Serialize;
@@ -259,6 +259,9 @@ pub struct App {
     pub seq: AtomicU64,
     pub probes: Mutex<HashMap<String, (Instant, Arc<ProbeReport>, u64)>>,
     pub hub: Mutex<Option<Arc<HfClient>>>,
+    /// The ModelScope client (issue: ModelScope as a full source), built from the same settings and
+    /// cleared whenever a network setting changes.
+    pub ms_hub: Mutex<Option<Arc<MsClient>>>,
     pub catalog: Mutex<Arc<Catalog>>,
     pub http: reqwest::Client,
     /// Set once Quit was chosen, so the exit handler does not keep the app alive.
@@ -505,8 +508,39 @@ impl App {
         Ok(c)
     }
 
+    /// The ModelScope client for search, probes and file listings. Built from the settings'
+    /// ModelScope bases (the official origin when an order names ModelScope but no base was
+    /// configured) with the ModelScope token, never the Hugging Face one.
+    pub fn ms_client(&self) -> Result<Arc<MsClient>, String> {
+        if let Some(c) = self.ms_hub.lock().unwrap().clone() {
+            return Ok(c);
+        }
+        let s = self.settings();
+        let mut endpoints = s.modelscope_endpoints.clone();
+        if endpoints.is_empty() {
+            endpoints = plinth_runtime::download::source::DEFAULT_MODELSCOPE_ENDPOINTS.iter().map(|e| e.to_string()).collect();
+        }
+        // A saved token may only reach the bases this app talks to (and loopback bases in tests).
+        let mut token_origins = vec![plinth_runtime::download::source::MODELSCOPE_ORIGIN.to_string()];
+        token_origins.extend(endpoints.iter().cloned());
+        token_origins.sort();
+        token_origins.dedup();
+        let cfg = MsConfig {
+            endpoints,
+            token: s.modelscope_token.clone().map(Secret::new),
+            token_origins,
+            proxy: s.proxy.clone(),
+            request_timeout: Duration::from_secs(25),
+            ..MsConfig::default()
+        };
+        let c = Arc::new(MsClient::new(cfg).map_err(|e| super::errors::err(Code::NetworkSettingsBad, &[("detail", json!(e.to_string()))]))?);
+        *self.ms_hub.lock().unwrap() = Some(c.clone());
+        Ok(c)
+    }
+
     pub fn drop_hub_client(&self) {
         *self.hub.lock().unwrap() = None;
+        *self.ms_hub.lock().unwrap() = None;
         self.probes.lock().unwrap().clear();
     }
 
@@ -558,7 +592,7 @@ impl App {
 }
 
 /// Start the gateway on the configured loopback port. A busy port is reported, not fatal.
-pub async fn start_gateway(app: &Arc<App>) -> Slot {
+pub async fn start_gateway(app: &Arc<App>, handle: &tauri::AppHandle) -> Slot {
     let s = app.settings();
     let port = s.gateway_port;
     // The app's own requests (chat, health) always use the loopback address, whatever the gateway listens on.
@@ -570,7 +604,7 @@ pub async fn start_gateway(app: &Arc<App>) -> Slot {
     match Gateway::start(cfg).await {
         Ok(g) => {
             // The /admin page may switch the LAN mode in this app, and reads its program settings from it.
-            g.set_admin_actions(Some(super::remote::desktop_admin(app)));
+            g.set_admin_actions(Some(super::remote::desktop_admin(app, handle)));
             *app.gateway_error.lock().unwrap() = None;
             Slot::Pending(g)
         }
@@ -616,6 +650,7 @@ impl App {
             seq: AtomicU64::new(0),
             probes: Mutex::new(HashMap::new()),
             hub: Mutex::new(None),
+            ms_hub: Mutex::new(None),
             catalog: Mutex::new(Arc::new(super::hubmap::load_catalog(dir))),
             http: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().expect("http client"),
             quitting: AtomicBool::new(false),

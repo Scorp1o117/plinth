@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use plinth_hub::gguf::builder::{GgufBuilder, V};
+use plinth_hub::registry::RepoApi;
 use plinth_hub::remote::{read_gguf_header, read_safetensors_header};
-use plinth_hub::{Hardware, HfClient, HubConfig, HubError, ProbeOptions, Secret};
+use plinth_hub::{Hardware, HfClient, HubConfig, HubError, MsClient, ProbeOptions, Secret};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -183,6 +184,10 @@ fn tree_entry(path: &str, size: usize) -> serde_json::Value {
     serde_json::json!({"type":"file","path":path,"size":size,"oid":"abc","lfs":{"oid":format!("{:064x}", size),"size":size}})
 }
 
+fn dyn_client(c: &HfClient) -> Arc<dyn RepoApi> {
+    Arc::new(c.clone())
+}
+
 fn hw() -> Hardware {
     let mut h = Hardware::new(16.0, 32.0);
     h.compute_capability = Some((8, 9));
@@ -205,7 +210,7 @@ async fn gguf_window_grows_and_bytes_are_counted() {
     })
     .await;
     let client = HfClient::new(config(vec![fake.url.clone()])).unwrap();
-    let r = read_gguf_header(&client, "test/tiny", "main", "tiny-Q4_0.gguf", None).await.unwrap();
+    let r = read_gguf_header(&dyn_client(&client), "test/tiny", "main", "tiny-Q4_0.gguf", None).await.unwrap();
 
     assert_eq!(r.windows, vec![1 << 20, 2 << 20], "1 MiB first, then doubled");
     assert_eq!(r.header.architecture(), Some("llama"));
@@ -230,7 +235,7 @@ async fn server_that_ignores_range_still_gives_the_right_bytes() {
     let client = HfClient::new(config(vec![fake.url.clone()])).unwrap();
     let got = client.read_range("test/tiny", "main", "x.gguf", 100, 50).await.unwrap();
     assert_eq!(got.bytes, data[100..150]);
-    let r = read_gguf_header(&client, "test/tiny", "main", "x.gguf", None).await.unwrap();
+    let r = read_gguf_header(&dyn_client(&client), "test/tiny", "main", "x.gguf", None).await.unwrap();
     assert_eq!(r.header.architecture(), Some("llama"));
 }
 
@@ -463,7 +468,7 @@ async fn safetensors_header_is_read_in_one_or_two_ranges() {
     let f = file.clone();
     let fake = Fake::start(move |r| serve_file(&f, r, true)).await;
     let client = HfClient::new(config(vec![fake.url.clone()])).unwrap();
-    let r = read_safetensors_header(&client, "a/b", "main", "model.safetensors").await.unwrap();
+    let r = read_safetensors_header(&dyn_client(&client), "a/b", "main", "model.safetensors").await.unwrap();
     assert_eq!(fake.requests().len(), 2, "64 KiB first, then the exact rest");
     assert_eq!(r.bytes_received as usize, 8 + h.len());
     assert_eq!(client.usage().bytes_read as usize, 8 + h.len());
@@ -556,4 +561,131 @@ async fn live_probe_of_a_small_repo() {
     let rep = plinth_hub::probe(&client, "unsloth/gemma-3-270m-it-GGUF", "main", &ProbeOptions::new(hw())).await.unwrap();
     assert_eq!(rep.model.as_ref().unwrap().architecture, "gemma3");
     assert!(rep.usage.bytes_read < 32 << 20);
+}
+
+// ---------------------------------------------------------------- ModelScope fixtures
+
+fn ms_config(endpoints: Vec<String>) -> plinth_hub::MsConfig {
+    std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+    std::env::set_var("no_proxy", "127.0.0.1,localhost");
+    plinth_hub::MsConfig {
+        endpoints,
+        retries: 1,
+        retry_backoff: Duration::from_millis(5),
+        connect_timeout: Duration::from_secs(2),
+        request_timeout: Duration::from_secs(10),
+        ..plinth_hub::MsConfig::default()
+    }
+}
+
+fn ms_file(path: &str, size: usize, sha: &str) -> serde_json::Value {
+    serde_json::json!({"Path":path,"Type":"blob","Size":size,"Sha256":sha})
+}
+
+/// The shapes modelscope.cn answers with, served from a local fake endpoint.
+async fn modelscope_repo(bytes: &[u8]) -> Fake {
+    let gguf = bytes.to_vec();
+    let search = serde_json::json!({"success":true,"data":{"models":[
+        {"id":"test/tiny-GGUF","downloads":12,"likes":3,"tasks":["text-generation"],
+         "tags":["library:gguf","custom_tag:gguf"],"private":false,"gated":false}
+    ],"total_count":1}});
+    let branches = serde_json::json!({"Code":200,"Success":true,"Data":{"RevisionMap":{
+        "Branches":[{"Revision":"master","Sha":"0123456789abcdef0123456789abcdef01234567"}],"Tags":[]}}});
+    let digest = format!("{:064x}", 1);
+    let files = serde_json::json!({"Code":200,"Success":true,"Data":{"Files":[
+        ms_file("m-Q4_K_M.gguf", gguf.len(), &digest),
+        ms_file("mmproj-F16.gguf", 50, &format!("{:064x}", 2)),
+        ms_file("MTP/mtp-m-Q8_0.gguf", 40, &format!("{:064x}", 3)),
+        ms_file("twin.strata", 30, &format!("{:064x}", 4)),
+        ms_file("twin-ple-q4.gguf", 20, &format!("{:064x}", 5)),
+        ms_file("config.json", 2, &format!("{:064x}", 6))
+    ]}});
+    let detail = serde_json::json!({"success":true,"data":{"id":"test/tiny-GGUF","downloads":12,"likes":3,
+        "tasks":["text-generation"],"tags":["library:gguf","custom_tag:qwen"],"private":false,"gated":false}});
+    let d = gguf.clone();
+    Fake::start(move |r| {
+        let p = r.path.split('?').next().unwrap_or("");
+        if p == "/openapi/v1/models" {
+            return Response::json(search.clone());
+        }
+        if p == "/openapi/v1/models/test/tiny-GGUF" {
+            return Response::json(detail.clone());
+        }
+        if p == "/api/v1/models/test/tiny-GGUF/revisions" {
+            return Response::json(branches.clone());
+        }
+        if p == "/api/v1/models/test/tiny-GGUF/repo/files" {
+            return Response::json(files.clone());
+        }
+        if p.starts_with("/models/test/tiny-GGUF/resolve/") && p.ends_with("/m-Q4_K_M.gguf") {
+            return serve_file(&d, r, true);
+        }
+        if p.starts_with("/models/test/tiny-GGUF/resolve/") && p.ends_with("/config.json") {
+            return Response { status: 200, headers: vec![], body: b"{}".to_vec() };
+        }
+        Response::status(404)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn modelscope_search_reaches_the_utf8_query_and_returns_the_hf_hit_shape() {
+    let fake = modelscope_repo(&llama_gguf(10)).await;
+    let client = MsClient::new(ms_config(vec![fake.url.clone()])).unwrap();
+    let page = client.search_page("千问 GGUF", 5, "downloads").await.unwrap();
+    assert_eq!(page.total_count, 1);
+    assert_eq!(page.models.len(), 1);
+    let h = &page.models[0];
+    assert_eq!(h.id, "test/tiny-GGUF");
+    assert!(h.is_gguf);
+    assert_eq!(h.library_name.as_deref(), Some("gguf"));
+    assert_eq!(h.downloads, 12);
+    // The query went out as UTF-8 percent-encoding, not as a lossy ASCII stand-in.
+    let req = fake.requests().into_iter().find(|r| r.path.starts_with("/openapi/v1/models?")).unwrap();
+    assert!(req.path.contains("search=%E5%8D%83%E9%97%AE+GGUF"), "{}", req.path);
+    assert!(req.path.contains("filter.library=gguf"), "{}", req.path);
+}
+
+#[tokio::test]
+async fn a_modelscope_probe_reads_the_same_report_from_a_modelscope_layout() {
+    let data = llama_gguf(40_000);
+    let fake = modelscope_repo(&data).await;
+    let client: Arc<dyn RepoApi> = Arc::new(MsClient::new(ms_config(vec![fake.url.clone()])).unwrap());
+    let mut opts = ProbeOptions::new(hw());
+    opts.ple_files = vec!["twin-ple-q4.gguf".into()];
+    let rep = plinth_hub::probe::probe_pinned_with(&client, "test/tiny-GGUF", "main", &opts).await.unwrap();
+    assert_eq!(rep.source, plinth_hub::RepoSource::ModelScope);
+    assert_eq!(rep.repo, "test/tiny-GGUF");
+    assert_eq!(rep.revision, "0123456789abcdef0123456789abcdef01234567", "the commit the branch resolved to");
+    assert_eq!(rep.resolved_sha.as_deref(), Some("0123456789abcdef0123456789abcdef01234567"));
+    assert_eq!(rep.info.downloads, Some(12));
+    let model = rep.model.as_ref().unwrap();
+    assert_eq!(model.architecture, "llama");
+    assert!(model.multimodal_projector, "mmproj is discovered in a ModelScope layout");
+    assert_eq!(rep.mmproj.len(), 1);
+    assert_eq!(rep.mmproj[0].files[0].path, "mmproj-F16.gguf");
+    assert!(rep.other_gguf.iter().any(|g| g.id == "MTP/mtp-m-Q8_0" && g.kind == plinth_hub::repo::GgufKind::Draft), "MTP head");
+    assert!(rep.other_gguf.iter().any(|g| g.id == "twin-ple-q4" && g.kind == plinth_hub::repo::GgufKind::Ple), "PLE table beside the Stratia pack");
+    assert_eq!(rep.variants.len(), 1);
+    assert!(rep.variants[0].complete);
+    assert!(rep.variants[0].plan.is_some());
+    assert_eq!(rep.recommended_variant.as_deref(), Some("m-Q4_K_M"));
+}
+
+#[tokio::test]
+async fn a_modelscope_only_plan_uses_modelscope_identity_and_never_needs_hugging_face() {
+    let data = llama_gguf(100);
+    let fake = modelscope_repo(&data).await;
+    let ms = MsClient::new(ms_config(vec![fake.url.clone()])).unwrap();
+    let (files, endpoint) = ms.list_files("test/tiny-GGUF", "main").await.unwrap();
+    let authority = plinth_hub::plan::SourceListing::new(plinth_hub::RepoSource::ModelScope, endpoint, files);
+    let order = [(plinth_hub::RepoSource::ModelScope, fake.url.clone())];
+    let origins = plinth_hub::plan::assign_file_sources(&authority, &[], &order);
+    assert_eq!(origins.len(), 6);
+    for o in &origins {
+        assert_eq!(o.source, plinth_hub::RepoSource::ModelScope);
+        assert_eq!(o.identity, plinth_hub::RepoSource::ModelScope);
+        assert!(o.sha256.is_some(), "ModelScope publishes a digest for every file");
+        assert!(o.fallbacks.is_empty());
+    }
 }

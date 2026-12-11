@@ -17,9 +17,9 @@ use plinth_hub::{
     discovery,
     estimate::{Estimator, Hardware, Offload},
     probe::{PlanSummary, RepoKind},
-    util::pct_encode,
-    HubError, ProbeOptions, ProbeReport,
+    HubError, ProbeOptions, ProbeReport, RepoSource,
 };
+use plinth_hub::registry::RepoApi;
 use serde_json::{json, Value};
 use std::{
     sync::Arc,
@@ -43,6 +43,8 @@ pub fn load_catalog(data_dir: &std::path::Path) -> Catalog {
 }
 
 struct HubLink {
+    /// `None` for a bare `owner/name`: the settings' source order decides (Hugging Face first).
+    source: Option<RepoSource>,
     repo: String,
     revision: String,
     file: Option<String>,
@@ -51,40 +53,63 @@ struct HubLink {
 
 fn parse_link(q: &str) -> Option<HubLink> {
     use percent_encoding::percent_decode_str;
+    let address = plinth_hub::parse_repo_address(q).ok()?;
+    let mut link = HubLink { source: address.source, repo: address.repo, revision: address.revision, file: None, directory: None };
+    // A file or folder address keeps that target: `…/blob/main/sub/pack.strata` names a file,
+    // `…/tree/main/sub` a folder. Both registries use the same three words in their page paths.
     let q = q.trim();
-    let q = if q.starts_with("huggingface.co/") || q.starts_with("hf-mirror.com/") { format!("https://{q}") } else { q.to_string() };
+    let q = if !q.contains("://")
+        && (q.starts_with("huggingface.co/")
+            || q.starts_with("hf-mirror.com/")
+            || q.starts_with("modelscope.cn/")
+            || q.starts_with("www.modelscope.cn/"))
+    {
+        format!("https://{q}")
+    } else {
+        q.to_string()
+    };
     if let Ok(url) = reqwest::Url::parse(&q) {
-        if !matches!(url.scheme(), "https" | "http") || !matches!(url.host_str(), Some("huggingface.co" | "hf-mirror.com")) { return None; }
-        let mut segments = url.path_segments()?;
-        let repo = format!("{}/{}", segments.next()?, segments.next()?);
-        let (repo, mut revision) = plinth_hub::util::split_repo_rev(&repo).ok()?;
-        let mut file = None;
-        let mut directory = None;
-        if let Some(kind @ ("blob" | "resolve" | "tree")) = segments.next() {
-            revision = percent_decode_str(segments.next()?).decode_utf8().ok()?.into_owned();
-            let path = segments.filter(|s| !s.is_empty()).map(|s| {
-                let decoded = percent_decode_str(s).decode_utf8().ok()?;
-                (!decoded.contains(['/', '\\', ':']) && decoded != "." && decoded != "..").then(|| decoded.into_owned())
-            }).collect::<Option<Vec<_>>>()?.join("/");
-            if kind == "tree" {
-                if !path.is_empty() { directory = Some(path); }
-            } else if !path.is_empty() {
-                file = Some(path);
-            } else {
-                return None;
+        let segments: Vec<String> = url.path_segments().map(|s| s.filter(|p| !p.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+        let repo_at = match link.source {
+            Some(RepoSource::ModelScope) => segments.iter().position(|s| s == "models").map(|i| i + 1),
+            _ => Some(0),
+        };
+        if let Some(at) = repo_at {
+            if let Some(kind) = segments.get(at + 2).map(String::as_str).filter(|k| matches!(*k, "blob" | "resolve" | "tree")) {
+                if let Some(rev) = segments.get(at + 3) {
+                    let path = segments[at + 4..]
+                        .iter()
+                        .map(|s| percent_decode_str(s).decode_utf8().ok().map(|d| d.into_owned()))
+                        .collect::<Option<Vec<_>>>()?;
+                    let path: Vec<String> = path.into_iter().filter(|p| !p.contains(['/', '\\', ':']) && p != "." && p != "..").collect();
+                    let joined = path.join("/");
+                    if kind == "tree" {
+                        if !joined.is_empty() { link.directory = Some(joined); }
+                    } else if !joined.is_empty() {
+                        link.file = Some(joined);
+                    } else {
+                        return None;
+                    }
+                    link.revision = rev.clone();
+                }
             }
         }
-        return Some(HubLink { repo, revision, file, directory });
+        if link.file.is_none() && link.directory.is_none() {
+            if let Some(file) = url.query_pairs().find_map(|(k, v)| (k.eq_ignore_ascii_case("filepath") && !v.is_empty()).then_some(v.into_owned())) {
+                link.file = Some(file);
+            }
+        }
     }
-    let (repo, revision) = plinth_hub::util::split_repo_rev(q.trim_end_matches('/')).ok()?;
-    Some(HubLink { repo, revision, file: None, directory: None })
+    Some(link)
 }
 
 /// A repo-level query can use a local card when the Hub is unavailable. A file, folder or
 /// non-default revision names a particular target and must keep that identity or return its error.
 pub fn local_fallback_repo(q: &str) -> Option<String> {
     let link = parse_link(q)?;
-    (link.file.is_none() && link.directory.is_none() && link.revision == "main").then_some(link.repo)
+    // A ModelScope address is never answered from the Hugging Face catalog: that would silently
+    // change the registry the person named.
+    (link.source != Some(RepoSource::ModelScope) && link.file.is_none() && link.directory.is_none() && link.revision == "main").then_some(link.repo)
 }
 
 /// The tier name (`tier.<name>` in the catalogs) and its VRAM in GB.
@@ -340,6 +365,9 @@ pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport
         "verified": verified, "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": files, "recommended": rec, "verdict": verdict_v, "moe": moe, "offline": false,
         "revision": rep.revision,
+        // Which registry supplied this card's file list, sizes and hashes. The plan names it as the
+        // identity authority when the person does not choose ModelScope explicitly.
+        "source": rep.source.as_str(), "source_label": rep.source.label(),
     }))
 }
 
@@ -388,6 +416,7 @@ pub fn card_from_entry(app: &Arc<App>, root: &std::path::Path, e: &CatalogEntry,
         "downloads": e.downloads, "likes": e.likes, "verified": false,
         "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": files, "recommended": best, "verdict": verdict_v, "moe": moe, "offline": true,
+        "source": "huggingface", "source_label": "Hugging Face",
     })
 }
 
@@ -397,20 +426,28 @@ pub async fn probe_cached(app: &Arc<App>, repo: &str) -> Result<(Arc<ProbeReport
 }
 
 pub async fn probe_cached_revision(app: &Arc<App>, repo: &str, revision: &str) -> Result<(Arc<ProbeReport>, u64), String> {
-    probe_with_depth(app, repo, revision, plinth_hub::probe::ReadDepth::Full).await
+    probe_with_depth(app, repo, revision, plinth_hub::probe::ReadDepth::Full, None).await
 }
 
-/// The quick read (`plinth hub probe --quick`): the shape keys only, tens of kilobytes, so a plan
-/// preview can be made without waiting for full header reads of every shard (issue #76). The report
-/// has the same variants, files and sizes; only the parameter counts and head counts are derived from
-/// the shape and the file size instead of read exactly.
-pub async fn probe_quick_revision(app: &Arc<App>, repo: &str, revision: &str) -> Result<(Arc<ProbeReport>, u64), String> {
-    probe_with_depth(app, repo, revision, plinth_hub::probe::ReadDepth::Quick).await
+/// Probe a named registry (`huggingface` / `modelscope`). Used by a search hit, which already knows
+/// the registry it came from, and by an explicit ModelScope address.
+pub async fn probe_cached_source(app: &Arc<App>, repo: &str, revision: &str, source: Option<RepoSource>) -> Result<(Arc<ProbeReport>, u64), String> {
+    probe_with_depth(app, repo, revision, plinth_hub::probe::ReadDepth::Full, source).await
 }
 
-async fn probe_with_depth(app: &Arc<App>, repo: &str, revision: &str, depth: plinth_hub::probe::ReadDepth) -> Result<(Arc<ProbeReport>, u64), String> {
+/// The quick read of a named registry (a plan with an explicit ModelScope address).
+pub async fn probe_quick_source(app: &Arc<App>, repo: &str, revision: &str, source: Option<RepoSource>) -> Result<(Arc<ProbeReport>, u64), String> {
+    probe_with_depth(app, repo, revision, plinth_hub::probe::ReadDepth::Quick, source).await
+}
+
+async fn probe_with_depth(app: &Arc<App>, repo: &str, revision: &str, depth: plinth_hub::probe::ReadDepth, source: Option<RepoSource>) -> Result<(Arc<ProbeReport>, u64), String> {
     let repo_key = repo.to_ascii_lowercase();
-    let key = if revision == "main" { repo_key.clone() } else { format!("{repo_key}@{revision}") };
+    let source_key = source.map(|s| s.as_str().to_string()).unwrap_or_else(|| "auto".into());
+    let key = if revision == "main" && source.is_none() {
+        format!("{repo_key}#{source_key}")
+    } else {
+        format!("{repo_key}@{revision}#{source_key}")
+    };
     if let Some((at, rep, ms)) = app.probes.lock().unwrap().get(&key).cloned() {
         // A full report answers a quick ask as well; a quick one never answers a full ask.
         let have_full = rep.header.as_ref().map_or(true, |h| h.depth == plinth_hub::probe::ReadDepth::Full);
@@ -418,21 +455,58 @@ async fn probe_with_depth(app: &Arc<App>, repo: &str, revision: &str, depth: pli
             return Ok((rep, ms));
         }
     }
-    let client = app.hub_client()?;
+    let settings = app.settings();
+    let order = settings.source_order;
+    // The authority rule: an explicit address and `modelscope_only` choose ModelScope; everything
+    // else asks Hugging Face first and only then falls back, with the reason recorded in the report.
+    let first = match source {
+        Some(s) => s,
+        None if !order.allows_huggingface() => RepoSource::ModelScope,
+        None => RepoSource::HuggingFace,
+    };
     let hw = hub_hardware(&*app.hardware().await);
     let started = Instant::now();
     let mut opts = ProbeOptions::new(hw);
     opts.depth = depth;
     // The engine side owns the PLE table names; the hub only matches them to keep a companion table out of the model list.
     opts.ple_files = plinth_engines::qwen4::native_ple_files();
-    let rep = plinth_hub::probe::probe_pinned(&client, repo, revision, &opts).await.map_err(|e| errors::from_hub(&e))?;
+    let clients = |kind: RepoSource| -> Result<Arc<dyn RepoApi>, String> {
+        match kind {
+            RepoSource::HuggingFace => Ok(app.hub_client()?),
+            RepoSource::ModelScope => Ok(app.ms_client()?),
+        }
+    };
+    let rep = match plinth_hub::probe::probe_pinned_with(&clients(first)?, repo, revision, &opts).await {
+        Ok(r) => r,
+        Err(first_err) => {
+            if source.is_none() && first == RepoSource::HuggingFace && order.needs_modelscope() {
+                match plinth_hub::probe::probe_pinned_with(&clients(RepoSource::ModelScope)?, repo, revision, &opts).await {
+                    Ok(mut r) => {
+                        r.notes.push(format!(
+                            "Hugging Face did not answer ({}); this report was made from ModelScope, and its file hashes are the identity the download will be checked against.",
+                            first_err
+                        ));
+                        r
+                    }
+                    Err(ms_err) => {
+                        return Err(errors::from_hub(&HubError::Unreachable {
+                            what: format!("{repo}@{revision}"),
+                            attempts: format!("Hugging Face: {first_err}; ModelScope: {ms_err}"),
+                        }))
+                    }
+                }
+            } else {
+                return Err(errors::from_hub(&first_err));
+            }
+        }
+    };
     let ms = started.elapsed().as_millis() as u64;
     let rep = Arc::new(rep);
     // Only a full report may answer a later full ask, so only it is cached.
     if depth == plinth_hub::probe::ReadDepth::Full {
         let mut cache = app.probes.lock().unwrap();
         let value = (Instant::now(), rep.clone(), ms);
-        cache.insert(format!("{repo_key}@{}", rep.revision), value.clone());
+        cache.insert(format!("{repo_key}@{}#{}", rep.revision, rep.source.as_str()), value.clone());
         cache.insert(key, value);
     }
     Ok((rep, ms))
@@ -465,8 +539,9 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
         return super::library::local_card(app, &repo).await.map(|c| vec![c]);
     }
     if let Some(link) = parse_link(q) {
-        let (rep, _) = probe_cached_revision(app, &link.repo, &link.revision).await?;
+        let (rep, _) = probe_cached_source(app, &link.repo, &link.revision, link.source).await?;
         let mut card = card_from_probe(app, &root, &rep, &hw, &facts)?;
+        card["source_explicit"] = json!(link.source.is_some());
         let explicit = link.file.is_some() || link.directory.is_some() || link.revision != "main";
         let files = card["files"].as_array().expect("model card files");
         let picked = if let Some(file) = link.file {
@@ -491,13 +566,51 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
         }
         return Ok(vec![card]);
     }
-    // Free text: ask the Hub for GGUF repositories, then probe the best few in parallel.
-    let client = app.hub_client()?;
-    let query_s = format!("filter=gguf&search={}&sort=downloads&limit=10", pct_encode(q, false));
-    let listed = match client.list_models(&query_s).await {
-        Ok(v) => v.iter().filter_map(discovery::parse_hit).collect::<Vec<_>>(),
-        Err(e) => {
-            let msg = errors::from_hub(&e);
+    // Free text: ask each registry the settings allow for GGUF repositories, in source order, then
+    // probe the best few in parallel. The two searches return the same hit shape, so a repository
+    // found in both is listed once, under the registry the order prefers.
+    let order = app.settings().source_order;
+    let mut listed: Vec<(discovery::ModelHit, RepoSource)> = vec![];
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut hf_err: Option<String> = None;
+    // Search is discovery, not a download: both registries are searched whatever the download
+    // order says (except `modelscope_only`, where the person asked not to see Hugging Face). A
+    // result carries its registry, and picking it makes that registry the plan's explicit address.
+    let kinds: Vec<RepoSource> = if !order.allows_huggingface() {
+        vec![RepoSource::ModelScope]
+    } else if order.kinds().first() == Some(&plinth_runtime::download::DownloadSourceKind::ModelScope) {
+        vec![RepoSource::ModelScope, RepoSource::HuggingFace]
+    } else {
+        vec![RepoSource::HuggingFace, RepoSource::ModelScope]
+    };
+    for kind in kinds {
+        let hits = match kind {
+            RepoSource::HuggingFace => match app.hub_client() {
+                Ok(c) => discovery::search_gguf(&c, q, 10).await.map_err(|e| errors::from_hub(&e)),
+                Err(e) => Err(e),
+            },
+            RepoSource::ModelScope => match app.ms_client() {
+                Ok(c) => c.search(q, 10).await.map_err(|e| errors::from_hub(&e)),
+                Err(e) => Err(e),
+            },
+        };
+        match hits {
+            Ok(hs) => {
+                for h in hs {
+                    if seen.insert(h.id.clone()) {
+                        listed.push((h, kind));
+                    }
+                }
+            }
+            Err(e) => {
+                if kind == RepoSource::HuggingFace {
+                    hf_err = Some(e);
+                }
+            }
+        }
+    }
+    if listed.is_empty() {
+        if let Some(msg) = hf_err {
             if offline_error(&msg) {
                 let low = q.to_lowercase();
                 let hits: Vec<Value> = cat.entries.iter().filter(|e| e.repo.to_lowercase().contains(&low)).map(|e| card_from_entry(app, &root, e, &hw, &facts, None)).collect();
@@ -507,14 +620,12 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
             }
             return Err(msg);
         }
-    };
-    if listed.is_empty() {
         return Err(errors::from_hub(&HubError::NotFound { what: q.into() }));
     }
     let mut set = tokio::task::JoinSet::new();
-    for (i, h) in listed.iter().take(6).enumerate() {
-        let (app, repo) = (app.clone(), h.id.clone());
-        set.spawn(async move { (i, probe_cached(&app, &repo).await) });
+    for (i, (h, kind)) in listed.iter().take(6).enumerate() {
+        let (app, repo, kind) = (app.clone(), h.id.clone(), *kind);
+        set.spawn(async move { (i, probe_cached_source(&app, &repo, "main", Some(kind)).await) });
     }
     let mut got: Vec<(usize, Value)> = vec![];
     let mut last_err = String::new();
@@ -537,11 +648,12 @@ pub async fn search(app: &Arc<App>, query: &str, sort: &str) -> Result<Vec<Value
     Ok(got.into_iter().map(|g| g.1).collect())
 }
 
-pub async fn probe_json(app: &Arc<App>, repo: &str, revision: Option<&str>) -> Result<Value, String> {
+pub async fn probe_json(app: &Arc<App>, repo: &str, revision: Option<&str>, source: Option<&str>) -> Result<Value, String> {
     if repo.starts_with("local/") {
         return super::library::local_probe(app, repo).await;
     }
-    let (rep, ms) = probe_cached_revision(app, repo, revision.unwrap_or("main")).await?;
+    let source = source.and_then(RepoSource::parse);
+    let (rep, ms) = probe_cached_source(app, repo, revision.unwrap_or("main"), source).await?;
     let m = rep.model.as_ref();
     let arch = m.map(|m| m.architecture.clone()).unwrap_or_default();
     let build = LlamaCppBuild::pinned();
@@ -553,7 +665,7 @@ pub async fn probe_json(app: &Arc<App>, repo: &str, revision: Option<&str>) -> R
         .map(|f| json!({ "name": f.path, "size_bytes": f.size, "lfs_sha256_prefix": f.sha256.as_deref().map(|h| h.chars().take(16).collect::<String>()).unwrap_or_default() }))
         .collect();
     Ok(json!({
-        "repo": rep.repo, "revision": rep.revision, "endpoint": rep.endpoint, "took_ms": ms,
+        "repo": rep.repo, "revision": rep.revision, "source": rep.source.as_str(), "endpoint": rep.endpoint, "took_ms": ms,
         "files": files, "arch": arch,
         "layers": m.map(|m| m.layers).unwrap_or(0), "kv_heads": m.and_then(|m| m.kv_heads).unwrap_or(0), "head_dim": m.and_then(|m| m.head_dim).unwrap_or(0),
         "ctx_train": m.and_then(|m| m.context_length).unwrap_or(0),
@@ -650,6 +762,22 @@ mod tests {
         assert_eq!(local_fallback_repo("https://huggingface.co/a/b/blob/main/sub/pack.strata"), None);
         assert_eq!(local_fallback_repo("https://huggingface.co/a/b/tree/main/sub"), None);
         assert_eq!(local_fallback_repo("https://huggingface.co/a/b/tree/v1"), None);
+    }
+
+    #[test]
+    fn modelscope_addresses_are_parsed_and_never_replaced_by_the_hf_catalog() {
+        let link = parse_link("https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap();
+        assert_eq!(link.source, Some(RepoSource::ModelScope));
+        assert_eq!(link.repo, "Qwen/Qwen2.5-0.5B-Instruct-GGUF");
+        let link = parse_link("modelscope:Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap();
+        assert_eq!(link.source, Some(RepoSource::ModelScope));
+        assert_eq!(parse_link("modelrepo:Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap().source, Some(RepoSource::ModelScope));
+        // An explicit ModelScope repo is never answered from the Hugging Face catalog, even when a
+        // repository of the same name exists there.
+        assert_eq!(local_fallback_repo("https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF"), None);
+        assert_eq!(local_fallback_repo("Qwen/Qwen2.5-0.5B-Instruct-GGUF").as_deref(), Some("Qwen/Qwen2.5-0.5B-Instruct-GGUF"));
+        // A bare id names no registry; the settings decide.
+        assert_eq!(parse_link("Qwen/Qwen2.5-0.5B-Instruct-GGUF").unwrap().source, None);
     }
 
     #[test]

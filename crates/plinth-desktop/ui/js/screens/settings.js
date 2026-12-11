@@ -4,12 +4,13 @@ import { S, refresh, notify, refreshRemote } from '../store.js';
 import { api, listen } from '../api.js';
 import { GUIDES, URL_, KEY_, remoteGuide, maskKeys } from '../onboarding.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
-import { t, th, ta, lz, raw, msgText, getLang } from '../i18n.js';
+import { t, th, ta, lz, raw, msgText, getLang, fmtDateTime } from '../i18n.js';
 import { engUpdCard, engUpdActions, paintEngUpd } from '../engupd.js';
 import { updateAddressField } from '../updatesrc.js';
 import { notesHtml, notesView, releaseUrl } from '../updatenotes.js';
 import { linuxView } from '../linuxupdate.js';
 import { cliPathState } from '../clipath.js';
+import { NET, diagnose, sourcesHtml, summaryLines, suggestionHtml, nextHtml, linkText, suggestion, sourceWord, patchOf, markApplied } from '../netdiag.js';
 
 const el = () => $('[data-view=settings]');
 const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', notesOpen: false };
@@ -27,6 +28,9 @@ const samePath = (a, b) => {
 
 // the update card shows this many lines of the release notes before it offers to expand them
 const NOTES_MAX = 8;
+
+// The saved sources are objects (`{label, manifest, package_base}`); the card edits the manifest URLs, one per line.
+const sourceLines = (v) => (Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? x : x && x.manifest ? x.manifest : '')).filter(Boolean).join('\n') : '');
 
 const sw = (key, label, on, note = '') => `<label class="switch"><input type="checkbox" data-s="${key}" ${on ? 'checked' : ''}><span class="track"></span><span>${label}${note ? `<span class="hint"> ${note}</span>` : ''}</span></label>`;
 
@@ -82,6 +86,8 @@ function linuxUpdateCard(v) {
     ${v.oldName ? `<p class="t-meta">${ico('check', true)}${th('settings.linux_old_kept', { name: v.oldName })}</p>` : ''}
     <div class="field"><span class="lbl">${t('settings.update_mode')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.update_mode')}">${[['auto', t('settings.linux_mode_auto')], ['remind', t('settings.linux_mode_remind')]].map(([k, l]) => `<label><input type="radio" name="update_mode" value="${k}" ${(s.update_mode || 'auto') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
     <div class="field"><label for="s-lin-upd-ep">${t('settings.update_address')} <span class="hint">${t('settings.every_update_package_must_pass')}</span></label><input class="input mono" id="s-lin-upd-ep" data-s="update_endpoint" value="${esc(src.value)}" placeholder="${esc(src.placeholder)}" spellcheck="false" autocomplete="off">${src.fromBuild ? `<span class="hint">${t('settings.update_address_from_build')}</span>` : ''}</div>
+    <div class="field"><label for="s-lin-upd-src">${t('settings.update_sources')}</label><textarea class="input mono" id="s-lin-upd-src" rows="2" data-s="update_sources" spellcheck="false" placeholder="https://mirror.example/plinth/latest.json">${esc(sourceLines(s.update_sources))}</textarea><span class="hint">${t('settings.update_sources_hint')}</span></div>
+    <div class="field"><label for="s-lin-upd-mirror">${t('settings.update_package_mirror')}</label><input class="input mono" id="s-lin-upd-mirror" data-s="update_package_base" value="${esc(s.update_package_base || '')}" placeholder="https://gh-proxy.com" spellcheck="false" autocomplete="off"><span class="hint">${t('settings.update_package_mirror_hint')}</span></div>
     <div class="chips">
       <button class="btn btn-outline sm" data-action="linux-upd-check" ${v.show.check ? '' : 'aria-disabled="true"'}>${ico('refresh', true)}${t('settings.check_for_updates')}</button>
       ${v.show.download ? `<button class="btn btn-primary sm" data-action="linux-upd-download">${ico('download', true)}${t('act.download_update')}</button>` : ''}
@@ -113,6 +119,8 @@ function updateCard() {
     ${u.key_configured === false ? `<div class="notice">${ico('warning')}<span>${t('settings.this_build_doesnt_contain_the')}</span></div>` : ''}
     <div class="field"><span class="lbl">${t('settings.update_mode')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.update_mode')}">${[['auto', t('settings.download_automatically_install_on_next')], ['remind', t('settings.notify_only')]].map(([k, l]) => `<label><input type="radio" name="update_mode" value="${k}" ${(s.update_mode || 'auto') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
     <div class="field"><label for="s-upd-ep">${t('settings.update_address')} <span class="hint">${t('settings.every_update_package_must_pass')}</span></label><input class="input mono" id="s-upd-ep" data-s="update_endpoint" value="${esc(src.value)}" placeholder="${esc(src.placeholder)}" spellcheck="false" autocomplete="off">${src.fromBuild ? `<span class="hint">${t('settings.update_address_from_build')}</span>` : ''}</div>
+    <div class="field"><label for="s-upd-src">${t('settings.update_sources')}</label><textarea class="input mono" id="s-upd-src" rows="2" data-s="update_sources" spellcheck="false" placeholder="https://mirror.example/plinth/latest.json">${esc(sourceLines(s.update_sources))}</textarea><span class="hint">${t('settings.update_sources_hint')}</span></div>
+    <div class="field"><label for="s-upd-mirror">${t('settings.update_package_mirror')}</label><input class="input mono" id="s-upd-mirror" data-s="update_package_base" value="${esc(s.update_package_base || '')}" placeholder="https://gh-proxy.com" spellcheck="false" autocomplete="off"><span class="hint">${t('settings.update_package_mirror_hint')}</span></div>
     <div class="chips">
       <button class="btn btn-outline sm" data-action="upd-check" ${st === 'checking' || T.checking ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('settings.check_for_updates')}</button>
       ${st === 'available' ? `<button class="btn btn-primary sm" data-action="upd-install">${ico('download', true)}${t('settings.update_now_and_restart')}</button><button class="btn btn-ghost sm" data-action="upd-later">${t('settings.download_install_on_next_start')}</button>` : ''}
@@ -181,6 +189,36 @@ async function downloadChange(box) {
   }
 }
 
+/* The network check (0.1.8): what each source answered, the order the check would use, and the manual priority below
+   it. The check writes nothing; only the "use this order" button does, through the ordinary settings patch. */
+function netCheckBlock() {
+  const rep = NET.report;
+  const lines = summaryLines(rep);
+  const at = rep ? fmtDateTime(rep.checked_at_ms) : '';
+  return `<div class="stack-sm">
+    <p class="hint">${t('netdiag.intro')}</p>
+    <div class="chips"><button class="btn btn-outline sm" data-action="netdiag-run" ${NET.busy ? 'aria-disabled="true"' : ''}>${ico(NET.busy ? 'loader' : 'refresh', true)}${t(NET.busy ? 'netdiag.running' : 'netdiag.run')}</button>
+      ${at ? `<span class="t-meta mono">${esc(t('netdiag.checked_at', { time: at }))}</span>` : ''}</div>
+    ${NET.error ? `<p class="t-meta" data-netdiag-error="1">${ico('warning', true)} ${esc(NET.error)}</p>` : ''}
+    ${lines.length ? `<ul class="plain-list" id="netdiag-summary">${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
+    ${sourcesHtml(rep)}
+    ${suggestionHtml(rep)}
+    ${nextHtml(rep)}
+  </div>`;
+}
+
+/* The network check is its own card (0.1.8): an action with a result is not a field, and the network card next to it is
+   the manual override. */
+function netCheckCard() {
+  return `<section class="card" id="sec-netdiag" aria-labelledby="h-netdiag">
+    <header><h2 class="t-card" id="h-netdiag">${ico('globe', true)} ${t('netdiag.title')}</h2></header>
+    ${netCheckBlock()}
+  </section>`;
+}
+
+/** Where the order came from, in the store's own words: default, a suggestion applied, or a hand edit. */
+const sourceLine = () => `<p class="t-meta" id="net-source-line">${th('settings.source_order_from', { source: raw(esc(t(`settings.network_source.${sourceWord()}`))) })}</p>`;
+
 function networkCard() {
   const s = S.settings || {};
   const order = s.source_order || 'huggingface_only';
@@ -191,10 +229,14 @@ function networkCard() {
   return `<section class="card" aria-labelledby="h-net">
     <header><h2 class="t-card" id="h-net">${t('settings.network')}</h2></header>
     <div class="stack-sm">
+      <div class="stack-sm" id="net-manual">
       <div class="field"><span class="lbl">${t('settings.download_source_order')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.download_source_order')}">${[['huggingface_only', t('settings.source_hf_only')], ['huggingface_first', t('settings.source_hf_first')], ['modelscope_first', t('settings.source_ms_first')], ['modelscope_only', t('settings.source_ms_only')]].map(([k, l]) => `<label><input type="radio" name="source_order" value="${k}" ${order === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div><span class="hint">${t('settings.source_order_hint')}</span></div>
       <p class="t-meta">${th('settings.current_source_order_line', { source: raw(esc(firstLabel)), endpoint: raw(esc(plan[0]?.endpoint || '')) })}</p>
+      ${sourceLine()}
       <div class="field"><label for="s-ep">${t('settings.download_sources_tried_in_order')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-ep" rows="2" data-s="endpoints" spellcheck="false">${esc((s.endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.one_per_line_if_the')}</span></div>
       <div class="field"><label for="s-msep">${t('settings.modelscope_sources')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-msep" rows="1" data-s="modelscope_endpoints" spellcheck="false" placeholder="https://modelscope.cn">${esc((s.modelscope_endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.modelscope_sources_hint')}</span></div>
+      <div class="field"><label for="s-mirrors">${t('settings.github_mirrors')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-mirrors" rows="2" data-s="github_mirrors" spellcheck="false" placeholder="https://gh-proxy.com">${esc((s.github_mirrors || []).join('\n'))}</textarea><span class="hint">${t('settings.github_mirrors_hint')}</span></div>
+      </div>
       <p class="t-meta" id="s-dl-note">${t('settings.a_mirror_first_then_import')}</p>
       <div class="field"><label for="s-proxy">${t('settings.network_proxy')} <span class="hint">${t('settings.optional_downloads_and_update_checks')}</span></label><input class="input mono" id="s-proxy" data-s="proxy" value="${esc(s.proxy || '')}" placeholder="http://127.0.0.1:7890" autocomplete="off"><span class="hint">${t('settings.proxy_format_hint')} <code>http://127.0.0.1:7890</code></span></div>
       ${tokenField()}
@@ -619,7 +661,7 @@ export function render() {
   ${legacyBanner()}
   <div class="grid g-2 settings-cols">
     <div class="stack" id="settings-col-a">${updateCard()}${cliCard()}${snippetCard()}${engUpdCard()}${engineCard()}${storageCard()}${cacheCard()}</div>
-    <div class="stack" id="settings-col-b">${startupCard()}${networkCard()}${autoLoadCard()}${diagCard()}</div>
+    <div class="stack" id="settings-col-b">${startupCard()}${netCheckCard()}${networkCard()}${autoLoadCard()}${diagCard()}</div>
     ${advancedCard().replace('<section class="card"', '<section class="card span-all"')}
   </div>`;
   applyVars(el());
@@ -649,7 +691,12 @@ export function update(what) {
   }
 }
 
+const SOURCE_KEYS = ['endpoints', 'modelscope_endpoints', 'github_mirrors', 'source_order'];
 async function patch(p, msg = lz('settings.settings_saved')) {
+  // A list the person edits by hand is their own order from here on: the check's suggestion is put aside rather than
+  // left on screen describing settings that no longer exist.
+  // `network_source` means the patch is the check's own suggested order (an explicit click), not a hand edit.
+  if (NET.report && !p.network_source && SOURCE_KEYS.some((k) => k in p)) NET.kept = true;
   try { S.settings = await api.setSettings(p); toast(msg); } catch (e) { toast(e.message, 'error'); S.settings = await api.settings(); }
   // The effective source follows the setting, so the address field must not show the old one after a change.
   if (Object.prototype.hasOwnProperty.call(p, 'update_endpoint')) S.update = await api.updateStatus().catch(() => S.update);
@@ -658,6 +705,33 @@ async function patch(p, msg = lz('settings.settings_saved')) {
 
 export const actions = {
   ...engUpdActions,
+  // ---- the network check (0.1.8): probe every source, show what answered, and apply the suggested order only
+  // when the person clicks it. The report itself writes nothing.
+  async 'netdiag-run'() {
+    if (NET.busy) return;
+    NET.busy = true; NET.error = null; render();
+    await diagnose({ timeout_ms: 4500 });
+    NET.busy = false; render();
+  },
+  async 'netdiag-apply'() {
+    const rec = suggestion();
+    if (!rec) return;
+    // The suggestion becomes the order, so it stops being shown as one, and the patch records it as the confirmed choice
+    // (`network_source: detected`), not as a hand edit.
+    markApplied();
+    await patch(patchOf(rec), t('netdiag.suggest.applied'));
+  },
+  'netdiag-keep'() { NET.kept = true; render(); toast(t('netdiag.suggest.kept')); },
+  async 'netdiag-next'(b) {
+    const what = b.dataset.next;
+    if (what === 'import_model') { go('models'); toast(t('netdiag.next.import_hint'), 'folder'); return; }
+    if (what === 'engine_import') { go('engines'); toast(t('netdiag.next.engine_hint'), 'engine-llama'); return; }
+    if (what === 'copy_link') { await copyButton(b, linkText(NET.report), t('netdiag.next.copied')); return; }
+    if (what === 'manual_update') {
+      try { await api.openUrl('https://plinth.sc117.org/'); } catch (e) { bad(b, e.message || String(e)); }
+    }
+  },
+
   async 'upd-check'(b) {
     T.checking = true; T.notesOpen = false; render();
     try { S.update = await api.updateCheck(true); } catch (e) { S.update = { ...S.update, state: 'error', message: e.message }; }
@@ -868,16 +942,19 @@ export async function onChange(e) {
   if (box.dataset?.s && el().contains(box)) {
     const k = box.dataset.s;
     const NUMERIC = new Set(['gateway_port', 'conversion_working_set_mib', 'conversion_private_mib', 'engine_ready_timeout_secs']);
-    const v = k === 'endpoints' ? box.value.split('\n').map((x) => x.trim()).filter(Boolean) : NUMERIC.has(k) ? (box.value.trim() === '' ? 0 : +box.value) : box.value.trim();
+    const LISTS = new Set(['endpoints', 'modelscope_endpoints', 'github_mirrors']);
+    const v = LISTS.has(k) ? box.value.split('\n').map((x) => x.trim()).filter(Boolean) : NUMERIC.has(k) ? (box.value.trim() === '' ? 0 : +box.value) : box.value.trim();
     if (k === 'proxy') {
       const v2 = v.trim();
       if (v2 && !/^(https?|socks5):\/\/[^\s@\/]+(:\d+)?$/i.test(v2) && !/^(https?|socks5):\/\/[^\s@]+@[^\s@\/]+(:\d+)?$/i.test(v2)) return bad(box, `${t('settings.proxy_format_hint')} http://127.0.0.1:7890`);
     }
-    if ((k === 'endpoints' || k === 'modelscope_endpoints') && !v.every((x) => /^https?:\/\//.test(x))) return bad(box, t('settings.the_address_must_start_with'));
+    if (LISTS.has(k) && !v.every((x) => /^https?:\/\//.test(x))) return bad(box, t('settings.the_address_must_start_with'));
     if (k === 'gateway_port' && !(v >= 1024 && v <= 65535)) return bad(box, t('settings.the_port_must_be_between'));
     if ((k === 'conversion_working_set_mib' || k === 'conversion_private_mib') && !(v === 0 || v >= 512)) return bad(box, t('settings.zero_or_at_least_512_mib'));
     if (k === 'engine_ready_timeout_secs' && !(v === 0 || (v >= 30 && v <= 86400))) return bad(box, t('settings.zero_or_30_to_86400_seconds'));
     if (k === 'update_endpoint' && v && !/^https:\/\/[^\s@\/]+|^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(v)) return bad(box, t('settings.the_update_address_must_start'));
+    if (k === 'update_sources' && !v.every((x) => /^https:\/\/[^\s@\/]+|^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(x))) return bad(box, t('settings.the_update_address_must_start'));
+    if (k === 'update_package_base' && v && !/^https:\/\/[^\s@\/]+(\/[^\s]*)?$/.test(v)) return bad(box, t('settings.the_update_mirror_must_start'));
     if ((k === 'feedback_repo' || k === 'hf_discussion_repo') && v && !/^[\w.-]+\/[\w.-]+$/.test(v)) return bad(box, t('settings.the_repository_name_must_look'));
     return patch({ [k]: v });
   }

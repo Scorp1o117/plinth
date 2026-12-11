@@ -465,6 +465,8 @@ pub struct BasaltAdapter {
     python: Option<PathBuf>,
     converter: Option<PathBuf>,
     downloader: Option<std::sync::Arc<dyn Downloader>>,
+    /// Mirrors for the assets an install fetches; the shipped default until a caller with settings hands its list over.
+    mirrors: crate::mirrors::EngineMirrors,
 }
 
 /// Is `root` (the folder holding `BUILD-RECEIPT.json` and `src/bin/basalt.exe`) the pinned build?
@@ -655,12 +657,20 @@ fn find_converter(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
 
 impl BasaltAdapter {
     pub fn new(library: Library) -> Self {
-        Self { library, scan_dirs: vec![], python: None, converter: None, downloader: None }
+        Self { library, scan_dirs: vec![], python: None, converter: None, downloader: None, mirrors: crate::mirrors::EngineMirrors::defaults() }
     }
 
     /// Downloader used by [`install`](EngineAdapter::install); default is the `plinth-runtime` one.
     pub fn with_downloader(mut self, d: std::sync::Arc<dyn Downloader>) -> Self {
         self.downloader = Some(d);
+        self
+    }
+
+    /// The GitHub mirrors of the person's settings (`Settings::github_mirrors`), in the order they are tried; the
+    /// official address is always tried last. An empty list means the official address only, and `PLINTH_NO_MIRROR`
+    /// turns every mirror off.
+    pub fn with_mirrors(mut self, mirrors: crate::mirrors::EngineMirrors) -> Self {
+        self.mirrors = mirrors.honouring_no_mirror();
         self
     }
 
@@ -1586,7 +1596,7 @@ impl EngineAdapter for BasaltAdapter {
         if version.backend != Backend::Cuda13 {
             return Err(Error::Unsupported("Basalt is installed for CUDA 13 only (an NVIDIA RTX 50-series card).".into()));
         }
-        install::with_ctx(&self.library, &self.downloader, sink, install::install_basalt)
+        install::with_ctx_and_mirrors(&self.library, &self.downloader, &self.mirrors, sink, install::install_basalt)
     }
 
     fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {

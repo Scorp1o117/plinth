@@ -303,6 +303,10 @@ pub struct Settings {
     /// every download on Hugging Face exactly as before; `ModelScopeFirst`/`ModelScopeOnly` are the
     /// person's explicit choice, shown in the UI as the order they will be tried.
     pub source_order: SourceOrder,
+    /// Where the source order and the lists around it came from (0.1.8 network check): the build's defaults, a
+    /// suggestion the person applied, or a hand edit. Only recorded — a later suggestion never re-applies
+    /// itself over either the person's own edit or a previous suggestion.
+    pub network_source: crate::netdiag::NetworkSource,
     /// Optional ModelScope token (issue #80). Public files need none; when one is saved it goes only to
     /// ModelScope origins — never to Hugging Face, a mirror or a CDN redirect target. Kept like
     /// `hf_token`: hidden by `Debug`, in the secret store when there is one.
@@ -354,6 +358,7 @@ impl Default for Settings {
             hf_token: None,
             modelscope_endpoints: vec![],
             source_order: SourceOrder::default(),
+            network_source: crate::netdiag::NetworkSource::Default,
             modelscope_token: None,
             gateway_port: DEFAULT_GATEWAY_PORT,
             remote: RemoteSettings::default(),
@@ -384,6 +389,7 @@ impl fmt::Debug for Settings {
             .field("hf_token", &self.hf_token.as_ref().map(|_| "<hidden>"))
             .field("modelscope_endpoints", &self.modelscope_endpoints)
             .field("source_order", &self.source_order)
+            .field("network_source", &self.network_source)
             .field("modelscope_token", &self.modelscope_token.as_ref().map(|_| "<hidden>"))
             .field("gateway_port", &self.gateway_port)
             .field("remote", &self.remote)
@@ -1590,6 +1596,37 @@ mod tests {
         store.save(&other).unwrap();
         mem.fail_reads.store(false, Ordering::SeqCst);
         assert_eq!(mem.get(HF_TOKEN).unwrap().as_deref(), Some("hf_KEEPme0123456789abcd"));
+    }
+
+    #[test]
+    fn the_network_order_and_its_provenance_survive_a_save_and_a_load() {
+        // Manual priority (0.1.8): the order a person typed, the ModelScope bases and the GitHub mirrors are one
+        // stored choice, together with where it came from. A restart reads them back as they were.
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::at(dir.path().join("s.json"));
+        let mut s = Settings::default();
+        s.endpoints = vec!["https://huggingface.co".into(), "https://hf-mirror.com".into()];
+        s.modelscope_endpoints = vec!["https://modelscope.cn".into()];
+        s.github_mirrors = vec!["https://gh-proxy.com".into(), "https://mirror.example".into()];
+        s.source_order = SourceOrder::ModelScopeFirst;
+        s.network_source = crate::netdiag::NetworkSource::Manual;
+        s.validate().unwrap();
+        store.save(&s).unwrap();
+        let back = store.load().unwrap();
+        assert_eq!(back.endpoints, s.endpoints);
+        assert_eq!(back.modelscope_endpoints, s.modelscope_endpoints);
+        assert_eq!(back.github_mirrors, s.github_mirrors);
+        assert_eq!(back.source_order, SourceOrder::ModelScopeFirst);
+        assert_eq!(back.network_source, crate::netdiag::NetworkSource::Manual);
+        // The stored file names the choice, so a later suggestion can see it was already made.
+        let text = std::fs::read_to_string(dir.path().join("s.json")).unwrap();
+        assert!(text.contains("\"network_source\": \"manual\""), "{text}");
+        // A settings file written before this field existed loads with the default, not an error.
+        let old = text.replace(",\n  \"network_source\": \"manual\"", "");
+        assert!(!old.contains("network_source"), "{old}");
+        std::fs::write(dir.path().join("old.json"), old).unwrap();
+        let old_store = SettingsStore::at(dir.path().join("old.json"));
+        assert_eq!(old_store.load().unwrap().network_source, crate::netdiag::NetworkSource::Default);
     }
 
     #[test]

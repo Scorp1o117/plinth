@@ -28,6 +28,13 @@ use crate::out::{self, exit};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// The GitHub mirrors of the person's `settings.json` (`github_mirrors`), in the order they are tried; the official
+/// address is always tried last. `PLINTH_NO_MIRROR` turns every mirror off, as it always has.
+fn engine_mirrors() -> plinth_engines::mirrors::EngineMirrors {
+    let settings = plinth_runtime::settings::SettingsStore::default_location().and_then(|s| s.load()).unwrap_or_default();
+    plinth_engines::mirrors::EngineMirrors::of_settings(&settings)
+}
+
 #[derive(Args, Clone)]
 pub struct LibraryArgs {
     /// Library root (engines, runs, downloads live under it). Also read from PLINTH_LIBRARY; default: the library the Plinth app uses.
@@ -105,8 +112,8 @@ impl LibraryArgs {
 
     fn adapter(&self) -> Res<LlamaCppAdapter> {
         let lib = self.library()?;
-        let dl = RuntimeDownloader::new(lib.root())?;
-        let mut a = LlamaCppAdapter::new(lib, Arc::new(dl));
+        let dl = RuntimeDownloader::for_engine_assets(lib.root())?;
+        let mut a = LlamaCppAdapter::new(lib, Arc::new(dl)).with_mirrors(engine_mirrors());
         for d in self.scan_dirs() {
             a = a.with_scan_dir(d, "a folder you added");
         }
@@ -119,7 +126,7 @@ impl LibraryArgs {
         Ok(match id {
             EngineId::LlamaCpp => Adapter::Llama(Arc::new(self.adapter()?)),
             EngineId::Strata => {
-                let mut a = StrataAdapter::new(lib);
+                let mut a = StrataAdapter::new(lib).with_mirrors(engine_mirrors());
                 for d in self.scan_dirs() {
                     a = a.with_scan_dir(d, origin);
                 }
@@ -132,7 +139,7 @@ impl LibraryArgs {
                 Adapter::Strata(Arc::new(a))
             }
             EngineId::Polystrata => {
-                let mut a = PolyStrataAdapter::new(lib);
+                let mut a = PolyStrataAdapter::new(lib).with_mirrors(engine_mirrors());
                 for d in self.scan_dirs() {
                     a = a.with_scan_dir(d, origin);
                 }
@@ -145,7 +152,7 @@ impl LibraryArgs {
                 Adapter::Poly(Arc::new(a))
             }
             EngineId::Basalt => {
-                let mut a = BasaltAdapter::new(lib);
+                let mut a = BasaltAdapter::new(lib).with_mirrors(engine_mirrors());
                 for d in self.scan_dirs() {
                     a = a.with_scan_dir(d, origin);
                 }
@@ -798,6 +805,7 @@ fn mb(n: u64) -> String {
 fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<String>) -> Res<u8> {
     use plinth_engines::install::{self, Component};
     let library = lib.library()?;
+    let mirrors = engine_mirrors();
     let hw = HardwareFacts::probe_basic();
     let needs_engine = only.as_deref().is_none_or(|n| n == "engine");
     let plan = if needs_engine { install::plan_install_for(&library, id, &hw)? } else { install::plan_install(&library, id)? };
@@ -836,29 +844,34 @@ fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<Str
                 if !as_json {
                     println!("    {}  pinned {} ({} bytes)", a.name, mb(a.size), a.size);
                 }
-                let c = plinth_engines::assets::check_assets(std::slice::from_ref(a), std::env::var_os("PLINTH_NO_MIRROR").is_none())?;
+                let c = plinth_engines::assets::check_assets(std::slice::from_ref(a), &mirrors)?;
                 let mut sources = Vec::new();
                 for u in &c[0].urls {
-                    let mirror = u.url.starts_with("https://gh-proxy.com/");
+                    let official = u.url == a.url;
+                    let (status, size, ranges) = match &u.head {
+                        Some(h) => (h.status, h.size, h.ranges),
+                        None => (0, None, false),
+                    };
                     let verdict = if u.size_ok {
                         "OK, equals the pin".to_string()
                     } else if u.size_unknown {
                         "reachable; the server states no size (generated archive), the pin is checked after the download".to_string()
                     } else {
-                        format!("NOT OK ({})", u.head.error.clone().unwrap_or_else(|| "size differs from the pin".into()))
+                        format!("NOT OK ({})", u.error.clone().unwrap_or_else(|| "size differs from the pin".into()))
                     };
                     if as_json {
                         sources.push(json!({
-                            "kind": if mirror { "mirror" } else { "official" }, "url": u.url, "http_status": u.head.status, "size": u.head.size,
-                            "ranges": u.head.ranges, "size_ok": u.size_ok, "size_unknown": u.size_unknown, "error": u.head.error, "verdict": verdict,
+                            "kind": if official { "official" } else { "mirror" }, "source": u.source, "url": u.url, "http_status": status, "size": size,
+                            "ranges": ranges, "size_ok": u.size_ok, "size_unknown": u.size_unknown, "error": u.error, "verdict": verdict,
                         }));
                     } else {
                         println!(
-                            "      {} HTTP {}  size {}  ranges {}  {}",
-                            if mirror { "mirror  " } else { "official" },
-                            u.head.status,
-                            u.head.size.map_or("?".into(), |s| s.to_string()),
-                            if u.head.ranges { "yes" } else { "no" },
+                            "      {} {}  HTTP {}  size {}  ranges {}  {}",
+                            if official { "official" } else { "mirror  " },
+                            u.source,
+                            status,
+                            size.map_or("?".into(), |s| s.to_string()),
+                            if ranges { "yes" } else { "no" },
                             verdict
                         );
                     }
@@ -867,7 +880,9 @@ fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<Str
                 if !reachable {
                     bad += 1;
                     if !as_json {
-                        println!("      -> no source serves this file with the pinned size");
+                        if let Some(p) = c[0].problem() {
+                            println!("      -> {p}");
+                        }
                     }
                 }
                 asset_rows.push(json!({ "name": a.name, "bytes": a.size, "reachable": reachable, "sources": sources }));

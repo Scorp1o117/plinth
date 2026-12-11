@@ -184,7 +184,7 @@ fn days_in_month(year: i64, month: u32) -> i64 {
 /// An RFC 3339 date-time as seconds since the Unix epoch in UTC, or `None` when `text` is not one. `YYYY-MM-DDTHH:MM:SS`, an optional
 /// fraction (1 to 9 digits) and `Z` or `±HH:MM`, and every field has to be a real date and time (leap years included, no leap
 /// seconds: Plinth's `utc_iso` never writes one). An empty, partial or otherwise malformed text is `None`, never `0`.
-fn parse_rfc3339_utc(text: &str) -> Option<i64> {
+pub(crate) fn parse_rfc3339_utc(text: &str) -> Option<i64> {
     let b = text.as_bytes();
     if !b.is_ascii() || b.len() < 20 {
         return None;

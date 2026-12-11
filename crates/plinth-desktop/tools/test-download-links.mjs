@@ -91,7 +91,7 @@ test('the clipboard text is one address per line: model file first, no blanks an
   assert.equal(linksText(['  ' + links[0] + '  ']), links[0], 'trimmed, never copied with stray spaces');
 });
 
-const { modelscopeResolveUrl, planSource, planFirstSource, huggingFaceLinks } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+const { modelscopeResolveUrl, planSource, planFirstSource, huggingFaceLinks, planFileSource } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 
 test('modelscope second stage: a ModelScope-first plan copies ModelScope addresses, model file first', () => {
   const plan = {
@@ -139,4 +139,21 @@ test('modelscope second stage: the default and native-pack plans never yield a M
   assert.deepEqual(downloadLinks({ ...msOnly, repo: 'local/x' }), []);
   assert.equal(modelscopeResolveUrl('o/r', 'main', ''), null);
   assert.equal(modelscopeResolveUrl('', 'main', 'm.gguf'), null);
+});
+
+test('per-file sources: each file is linked on the registry the plan chose for it, fallback included', () => {
+  const plan = {
+    repo: 'o/r', revision: 'abc123', file: 'm-Q4_K_M.gguf', source_order: 'modelscope_first',
+    source_plan: [{ kind: 'modelscope', endpoint: 'https://modelscope.cn' }, { kind: 'huggingface', endpoint: 'https://huggingface.co' }],
+    downloads: [
+      { name: 'm-Q4_K_M.gguf', source: 'modelscope', source_endpoint: 'https://modelscope.cn', identity: 'huggingface' },
+      { name: 'config.json', source: 'huggingface', source_endpoint: 'https://huggingface.co', fallback: { from: 'modelscope', to: 'huggingface', reason: 'authority_has_no_digest' } },
+    ],
+  };
+  assert.equal(planFileSource(plan, 'm-Q4_K_M.gguf'), 'modelscope');
+  assert.equal(planFileSource(plan, 'config.json'), 'huggingface');
+  assert.deepEqual(downloadLinks(plan), [
+    'https://modelscope.cn/models/o/r/resolve/abc123/m-Q4_K_M.gguf',
+    `${HF}/o/r/resolve/abc123/config.json`,
+  ]);
 });

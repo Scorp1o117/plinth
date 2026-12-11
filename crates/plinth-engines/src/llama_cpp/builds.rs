@@ -13,6 +13,7 @@ use crate::adapter::{Progress, ProgressEvent};
 use crate::download::{DownloadRequest, Downloader};
 use crate::error::{Error, IoContext, Result};
 use crate::library::{utc_iso, Library};
+use crate::mirrors::EngineMirrors;
 use crate::platform::{self, HostPlatform};
 use crate::types::*;
 
@@ -391,7 +392,12 @@ pub fn import(lib: &Library, found: &FoundBuild, sink: &dyn Progress) -> Result<
 }
 
 /// Downloads the pinned assets for `build`, checks each SHA-256, unpacks them into one folder.
-pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {
+///
+/// Every file is fetched through `mirrors` first (every mirror in order, the official address last), so the first
+/// install of this engine works on a network that cannot reach `github.com`. The mirror only carries bytes: the pinned
+/// size and SHA-256 are what the file is checked against, so a mirror that serves something else is refused and the
+/// next source is tried.
+pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, mirrors: &EngineMirrors, sink: &dyn Progress) -> Result<InstalledBuild> {
     if build.engine != EngineId::LlamaCpp {
         return Err(Error::Unsupported(format!("{} is not a llama.cpp build", build.engine)));
     }
@@ -421,10 +427,12 @@ pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, sink: &dyn 
     std::fs::create_dir_all(&staging).at(&staging)?;
     for a in catalog::assets(build.backend) {
         let zip_path = lib.downloads_dir().join(a.file);
-        dl.download(
-            &DownloadRequest { urls: vec![a.url()], dest: zip_path.clone(), expected_sha256: a.sha256.into(), expected_size: a.size },
-            sink,
-        )?;
+        let urls = mirrors.candidates(&a.url());
+        dl.download(&DownloadRequest { urls, dest: zip_path.clone(), expected_sha256: a.sha256.into(), expected_size: a.size }, sink).map_err(|e| match e {
+            // The downloader names every source it tried; this adds which file of the install it was.
+            Error::Download { url, reason } => Error::Download { url, reason: format!("{} ({}) could not be fetched: {reason}", a.file, a.size) },
+            other => other,
+        })?;
         sink.event(ProgressEvent { task: format!("unpack {}", a.file), done_bytes: 0, total_bytes: None, message: None });
         if let Err(e) = unpack_asset(&zip_path, &staging, budget.as_ref(), sink) {
             let _ = std::fs::remove_dir_all(&staging);
@@ -650,6 +658,7 @@ pub(crate) fn unzip(archive: &Path, dest: &Path, budget: Option<&plinth_runtime:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::NoProgress;
 
     #[test]
     fn parses_version_banner() {
@@ -770,7 +779,7 @@ mod tests {
         let asset = &catalog::assets(Backend::Cpu)[0];
         std::fs::create_dir_all(lib.downloads_dir()).unwrap();
         std::fs::write(lib.downloads_dir().join(asset.file), archive_bytes(asset.file, true)).unwrap();
-        let done = install(&lib, &NoFetch, &cpu_build(), &crate::adapter::NoProgress).unwrap();
+        let done = install(&lib, &NoFetch, &cpu_build(), &EngineMirrors::none(), &crate::adapter::NoProgress).unwrap();
         assert!(done.server_exe.is_file());
         assert!(!lib.downloads_dir().join(asset.file).exists(), "the archive is gone once the build it unpacks is installed");
     }
@@ -781,7 +790,7 @@ mod tests {
         let lib = Library::new(t.path().join("lib"));
         let asset = &catalog::assets(Backend::Cpu)[0];
         std::fs::create_dir_all(lib.downloads_dir()).unwrap();
-        let e = install(&lib, &Fetch(archive_bytes(asset.file, false)), &cpu_build(), &crate::adapter::NoProgress).unwrap_err();
+        let e = install(&lib, &Fetch(archive_bytes(asset.file, false)), &cpu_build(), &EngineMirrors::none(), &crate::adapter::NoProgress).unwrap_err();
         assert!(matches!(e, Error::Archive { .. }), "{e}");
         assert!(lib.downloads_dir().join(asset.file).is_file(), "a failed install keeps its archive: the retry unpacks it again instead of downloading it");
     }
@@ -793,10 +802,10 @@ mod tests {
         let asset = &catalog::assets(Backend::Cpu)[0];
         std::fs::create_dir_all(lib.downloads_dir()).unwrap();
         std::fs::write(lib.downloads_dir().join(asset.file), archive_bytes(asset.file, true)).unwrap();
-        let done = install(&lib, &NoFetch, &cpu_build(), &crate::adapter::NoProgress).unwrap();
+        let done = install(&lib, &NoFetch, &cpu_build(), &EngineMirrors::none(), &crate::adapter::NoProgress).unwrap();
         // an attempt that failed after the switch left its archive behind; the retry finds the build and succeeds
         std::fs::write(lib.downloads_dir().join(asset.file), archive_bytes(asset.file, true)).unwrap();
-        let again = install(&lib, &NoFetch, &cpu_build(), &crate::adapter::NoProgress).unwrap();
+        let again = install(&lib, &NoFetch, &cpu_build(), &EngineMirrors::none(), &crate::adapter::NoProgress).unwrap();
         assert_eq!(again.root, done.root);
         assert!(!lib.downloads_dir().join(asset.file).exists(), "a retry that finds the build in place removes the leftover archive too");
     }
@@ -857,5 +866,48 @@ mod tests {
         let big = plinth_runtime::budget::Budget::new(t.path(), 5000);
         unzip(&zp, &dest, Some(&big)).unwrap();
         assert_eq!(big.used().unwrap(), 2000);
+    }
+
+    // ---- the first install goes through the mirrors --------------------------------------------
+
+    /// Records the URLs each download was offered, and never delivers a file.
+    struct Recorder(std::sync::Mutex<Vec<Vec<String>>>);
+
+    impl Downloader for Recorder {
+        fn download(&self, req: &DownloadRequest, _sink: &dyn Progress) -> Result<()> {
+            self.0.lock().unwrap().push(req.urls.clone());
+            Err(Error::Download { url: req.urls[0].clone(), reason: "the test serves no bytes".into() })
+        }
+    }
+
+    /// The first install of the pinned llama.cpp build used to offer `vec![a.url()]` — GitHub direct, no mirror, a P0 gap
+    /// for a mainland network. Every file of it now offers every mirror first and the official address last, and the
+    /// failure names the file and the sources it tried.
+    #[test]
+    fn the_first_install_offers_every_mirror_before_the_official_address() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let rec = Recorder(Default::default());
+        let mirrors = EngineMirrors::new(["https://m1.example/", "https://m2.example"]);
+        let build = BuildRef { engine: EngineId::LlamaCpp, version: catalog::RELEASE.into(), backend: Backend::Cuda13 };
+        let e = install(&lib, &rec, &build, &mirrors, &NoProgress).unwrap_err();
+        let asked = rec.0.lock().unwrap().clone();
+        let pinned = catalog::assets(Backend::Cuda13);
+        // the first file is the one whose failure ends the install; it is offered every mirror, then the official address
+        assert_eq!(asked.len(), 1);
+        let urls = &asked[0];
+        assert_eq!(urls.len(), 3, "{urls:?}");
+        assert_eq!(urls[0], format!("https://m1.example/{}", pinned[0].url()));
+        assert_eq!(urls[1], format!("https://m2.example/{}", pinned[0].url()));
+        assert_eq!(urls[2], pinned[0].url(), "the official address is always tried last");
+        let message = e.to_string();
+        assert!(message.contains(&pinned[0].file), "the message names the file: {message}");
+        assert!(message.contains("could not be fetched"), "{message}");
+        // nothing was left behind as an installed build
+        assert!(installed_from(&lib.build_dir(EngineId::LlamaCpp, &build.dir_name())).is_none());
+        // with no mirror the official address is the only one asked
+        let rec = Recorder(Default::default());
+        let _ = install(&lib, &rec, &build, &EngineMirrors::none(), &NoProgress);
+        assert!(rec.0.lock().unwrap()[0].iter().all(|u| *u == pinned[0].url()));
     }
 }

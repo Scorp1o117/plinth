@@ -22,6 +22,7 @@ pub mod other;
 pub mod prune;
 pub mod remote_zip;
 pub mod smoke;
+pub mod trust;
 
 use std::cmp::Ordering;
 use std::path::PathBuf;
@@ -79,6 +80,11 @@ pub struct CompatDataStatus {
 pub enum ChecksumTrust {
     /// Committed in Plinth's own data (`llama_cpp/catalog.rs`).
     Pinned,
+    /// The signed engine list ([`crate::engine_manifest`]): a minisign-signed document the project publishes, which
+    /// names the version and the size and SHA-256 of every file it has verified. It is fetched through the mirrors, so
+    /// it is the source that works where `api.github.com` does not, and it is as trusted as a pin: the same project
+    /// signs it.
+    SignedManifest,
     /// The digest GitHub's official API (api.github.com, directly or with the user's own token)
     /// publishes for the release file.
     GithubOfficial,
@@ -92,7 +98,18 @@ pub enum ChecksumTrust {
 impl ChecksumTrust {
     /// Safe to install without asking.
     pub fn is_trusted(self) -> bool {
-        matches!(self, ChecksumTrust::Pinned | ChecksumTrust::GithubOfficial)
+        matches!(self, ChecksumTrust::Pinned | ChecksumTrust::SignedManifest | ChecksumTrust::GithubOfficial)
+    }
+
+    /// How strong the source is, for the "weakest source of these files" answer: a pin and the signed list are as
+    /// strong as each other, `api.github.com` a step below (it is one HTTPS lookup, not a signature Plinth holds).
+    fn rank(self) -> u8 {
+        match self {
+            ChecksumTrust::Pinned | ChecksumTrust::SignedManifest => 3,
+            ChecksumTrust::GithubOfficial => 2,
+            ChecksumTrust::MirrorOnly => 1,
+            ChecksumTrust::Missing => 0,
+        }
     }
 }
 
@@ -291,13 +308,43 @@ impl LlamaTarget {
     }
     /// The weakest trust among the files.
     pub fn checksum_trust(&self) -> ChecksumTrust {
-        let rank = |t: ChecksumTrust| match t {
-            ChecksumTrust::Pinned => 3,
-            ChecksumTrust::GithubOfficial => 2,
-            ChecksumTrust::MirrorOnly => 1,
-            ChecksumTrust::Missing => 0,
-        };
-        self.assets.iter().map(|a| a.trust).min_by_key(|t| rank(*t)).unwrap_or(ChecksumTrust::Missing)
+        self.assets.iter().map(|a| a.trust).min_by_key(|t| t.rank()).unwrap_or(ChecksumTrust::Missing)
+    }
+
+    /// The file names the shell needs: what a message names when no source could vouch for the build.
+    pub fn untrusted_names(&self) -> Vec<String> {
+        self.assets.iter().filter(|a| !a.trust.is_trusted()).map(|a| a.name.clone()).collect()
+    }
+}
+
+/// The signed engine list of one updater, as its trust steps see it: the document and where it came from, or why
+/// there is none. See [`crate::engine_manifest`].
+#[derive(Debug, Clone, Default)]
+pub struct SignedManifest {
+    pub doc: Option<crate::engine_manifest::Doc>,
+    /// The source the document came from (the mirror that carried it, or the official address).
+    pub via: Option<String>,
+    /// What the sources said on the way (a mirror with an expired list, a source that did not answer).
+    pub notes: Vec<String>,
+    pub problem: Option<crate::engine_manifest::Problem>,
+}
+
+impl SignedManifest {
+    /// A signature that does not verify stops the walk: no other source is asked and nothing is installed.
+    pub fn stops_the_walk(&self) -> bool {
+        self.problem.as_ref().is_some_and(crate::engine_manifest::Problem::stops_the_walk)
+    }
+
+    /// One clause naming the list and where it came from, or why it could not be used.
+    pub fn summary(&self) -> String {
+        match (&self.doc, &self.via) {
+            (Some(d), Some(via)) => format!("the signed engine list #{0} (from {via})", d.sequence),
+            (Some(d), None) => format!("the signed engine list #{0}", d.sequence),
+            (None, _) => match &self.problem {
+                Some(p) => p.sentence(),
+                None => "the signed engine list was not asked for".into(),
+            },
+        }
     }
 }
 
@@ -305,6 +352,13 @@ pub struct Updater {
     pub(crate) lib: Library,
     pub(crate) gh: GithubClient,
     pub(crate) dl: Arc<dyn Downloader>,
+    /// The signed engine list, loaded at most once per updater (four engines are checked in a row, and an update then
+    /// asks for the same document).
+    pub(crate) manifest: crate::engine_manifest::Cache,
+    /// The keys and the accepted sequence, kept for the life of this updater (a rotation applies at once).
+    pub(crate) manifest_trust: std::sync::Mutex<Option<crate::engine_manifest::Trust>>,
+    /// A document a test hands in, instead of loading one.
+    pub(crate) manifest_override: Option<crate::engine_manifest::Verified>,
     pub(crate) compat_tag: Option<String>,
     /// Disk budget given by the caller; `None` = read `PLINTH_MAX_NEW_BYTES` when needed.
     pub(crate) budget: Option<Option<plinth_runtime::budget::Budget>>,
@@ -318,8 +372,21 @@ impl Updater {
     /// `mirrors` come from `Settings::github_mirrors` (tried in order, the official address last).
     pub fn new(lib: Library, mirrors: &[String], proxy: Option<&str>) -> Result<Self> {
         let gh = GithubClient::new(&lib, mirrors, proxy)?;
-        let dl = Arc::new(RuntimeDownloader::new(lib.root())?);
-        Ok(Self { lib, gh, dl, compat_tag: None, budget: None, default_dl: true, basalt_converter_pins: Vec::new() })
+        // One bounded attempt per source (a dead mirror is left for the next one), the same budget every engine
+        // install uses: see `crate::download::engine_asset_config`.
+        let dl = Arc::new(RuntimeDownloader::for_engine_assets(lib.root())?);
+        Ok(Self {
+            lib,
+            gh,
+            dl,
+            compat_tag: None,
+            budget: None,
+            default_dl: true,
+            basalt_converter_pins: Vec::new(),
+            manifest: crate::engine_manifest::Cache::default(),
+            manifest_trust: std::sync::Mutex::new(None),
+            manifest_override: None,
+        })
     }
 
     /// The tag Plinth's llama.cpp architecture list was generated from (`LlamaCppBuild::pinned().tag`).
@@ -334,7 +401,7 @@ impl Updater {
     /// See the crate docs, "Disk budget", for what the budget does and does not promise.
     pub fn with_budget(mut self, budget: Option<plinth_runtime::budget::Budget>) -> Self {
         if self.default_dl {
-            if let Ok(dl) = RuntimeDownloader::new(self.lib.root()) {
+            if let Ok(dl) = RuntimeDownloader::for_engine_assets(self.lib.root()) {
                 self.dl = Arc::new(dl.with_budget(budget.clone()));
             }
         }
@@ -359,6 +426,47 @@ impl Updater {
     pub fn with_github(mut self, gh: GithubClient) -> Self {
         self.gh = gh;
         self
+    }
+
+    /// Uses this verified signed engine list instead of loading one. For tests, and for a caller that has just checked
+    /// one (the desktop check and the update it offers then use the same document).
+    #[doc(hidden)]
+    pub fn with_signed_manifest(mut self, doc: crate::engine_manifest::Doc) -> Self {
+        self.manifest_override = Some(crate::engine_manifest::Verified { doc, via: "the signed engine list".into(), notes: vec![] });
+        self
+    }
+
+    /// The signed engine list of this updater: the document with its signature checked, or the reason there is none.
+    /// Loaded at most once, from every mirror in front of [`crate::engine_manifest::URLS`].
+    pub fn signed_manifest(&self) -> SignedManifest {
+        if let Some(v) = &self.manifest_override {
+            return SignedManifest { doc: Some(v.doc.clone()), via: Some(v.via.clone()), notes: v.notes.clone(), problem: None };
+        }
+        let (value, problem) = self.manifest.get(|| {
+            let mut guard = self.manifest_trust.lock().unwrap_or_else(|p| p.into_inner());
+            let trust = guard.get_or_insert_with(|| crate::engine_manifest::Trust::in_library(&self.lib));
+            crate::engine_manifest::load(&self.gh, trust)
+        });
+        SignedManifest {
+            doc: value.as_ref().map(|v| v.doc.clone()),
+            via: value.as_ref().map(|v| v.via.clone()),
+            notes: value.as_ref().map(|v| v.notes.clone()).unwrap_or_default(),
+            problem,
+        }
+    }
+
+    /// The key ids the signed list is checked against (the compiled-in ones plus a rotation this updater adopted).
+    pub fn manifest_keys(&self) -> Vec<String> {
+        let mut guard = self.manifest_trust.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_mut() {
+            Some(t) => t.key_ids(),
+            None => {
+                let t = crate::engine_manifest::Trust::in_library(&self.lib);
+                let ids = t.key_ids();
+                *guard = Some(t);
+                ids
+            }
+        }
     }
 
     pub fn library(&self) -> &Library {
@@ -477,17 +585,102 @@ impl Updater {
     // ---- what a release offers --------------------------------------------------------------
 
     /// Finds the build to install: `to` (a build tag or release) or the latest release, with the
-    /// files for `backend`. Uses GitHub's API (checksums included); when the API cannot be reached
-    /// it falls back to the web redirect and file sizes, which gives no checksum.
+    /// files for `backend`.
+    ///
+    /// The sources, in the order they are tried, are the ones of the checksums too (see [`super::trust`]):
+    /// 1. GitHub's API (through the mirrors, checksums included);
+    /// 2. the web redirect and the file sizes, when the API cannot be reached (no checksum);
+    /// 3. the signed engine list ([`crate::engine_manifest`]) — the only source left when the release
+    ///    information itself cannot be fetched, and the one that carries the checksums on a network where
+    ///    `api.github.com` does not answer. A build from it is a build Plinth has verified.
     pub fn resolve_llama(&self, to: Option<&str>, backend: Backend, force: bool) -> Result<LlamaTarget> {
+        let signed = |why: Option<String>, this: &Self| match this.resolve_llama_signed(to, backend) {
+            Ok(mut t) => {
+                t.note = Some(match (why, t.note) {
+                    (Some(w), Some(n)) => format!("{n} The release information itself came from the signed engine list, because GitHub's could not be read: {w}"),
+                    (Some(w), None) => format!("The release information came from the signed engine list, because GitHub's could not be read: {w}"),
+                    (None, Some(n)) => n,
+                    (None, None) => "The release information came from the signed engine list.".into(),
+                });
+                Ok(t)
+            }
+            Err(e) => match why {
+                Some(w) => Err(Error::Download { url: this.gh.api.clone(), reason: format!("{w} The signed engine list has no build for this PC either: {e}") }),
+                None => Err(e),
+            },
+        };
         match self.resolve_llama_api(to, backend, force) {
             Ok(t) => Ok(t),
             Err(e @ Error::Download { .. }) if !e.to_string().contains("no such release") => match self.resolve_llama_web(to, backend) {
                 Ok(t) => Ok(t),
+                Err(web) => signed(Some(format!("{} ({web})", plain_error(&e))), self),
+            },
+            Err(e @ Error::Unsupported(_)) => signed(Some(plain_error(&e)), self),
+            Err(e) => match self.resolve_llama_signed(to, backend) {
+                Ok(t) => Ok(t),
                 Err(_) => Err(e),
             },
-            Err(e) => Err(e),
         }
+    }
+
+    /// The build the signed engine list names: `to` when the list carries that version, else the newest version it
+    /// lists for this engine. Every file gets its size and SHA-256 from the signature-checked document
+    /// ([`ChecksumTrust::SignedManifest`]), so this is a complete target — no `api.github.com` is needed for it.
+    fn resolve_llama_signed(&self, to: Option<&str>, backend: Backend) -> Result<LlamaTarget> {
+        let signed = self.signed_manifest();
+        if signed.stops_the_walk() {
+            return Err(Error::Unsupported(signed.summary()));
+        }
+        let doc = signed.doc.as_ref().ok_or_else(|| Error::Unsupported(signed.summary()))?;
+        let picked = match to {
+            Some(t) => {
+                let tag = normalize_tag(t);
+                doc.versions(EngineId::LlamaCpp).iter().find(|v| v.version == tag).ok_or_else(|| {
+                    Error::Unsupported(format!("The signed engine list does not carry llama.cpp {tag}; it names {}.", doc.versions(EngineId::LlamaCpp).iter().map(|v| v.version.as_str()).collect::<Vec<_>>().join(", ")))
+                })?
+            }
+            None => doc
+                .newest(EngineId::LlamaCpp)
+                .ok_or_else(|| Error::Unsupported("The signed engine list names no llama.cpp build, so Plinth has nothing it can install from it.".into()))?,
+        };
+        // The list names files, not a release listing: the same matcher that picks this PC's files from a release picks
+        // them here, from the names the list carries (a size and a digest per file, so `pick_assets` can be reused).
+        let rel = github::GhRelease {
+            tag_name: picked.release.clone().unwrap_or_else(|| picked.version.clone()),
+            name: None,
+            html_url: format!("{}/{LLAMA_REPO}/releases/tag/{}", self.gh.web, picked.release.clone().unwrap_or_else(|| picked.version.clone())),
+            published_at: None,
+            body: None,
+            prerelease: false,
+            assets: picked
+                .assets
+                .iter()
+                .map(|a| github::GhAsset {
+                    name: a.name.clone(),
+                    size: a.size,
+                    digest: Some(format!("sha256:{}", a.sha256())),
+                    browser_download_url: format!("{}/{LLAMA_REPO}/releases/download/{}/{}", self.gh.web, picked.version, a.name),
+                })
+                .collect(),
+        };
+        let mut assets = pick_assets_host(&rel, &picked.version, backend, &self.gh.web, false)?;
+        trust::apply_to_assets(&mut assets, EngineId::LlamaCpp, doc).map_err(Error::Unsupported)?;
+        // A file the list does not carry keeps only a mirrored answer, and the trust step refuses it: say so here.
+        if let Some(a) = assets.iter().find(|a| !a.trust.is_trusted()) {
+            return Err(Error::Unsupported(format!("The signed engine list does not carry {} of build {}.", a.name, picked.version)));
+        }
+        Ok(LlamaTarget {
+            build_tag: picked.version.clone(),
+            release_tag: picked.release.clone().unwrap_or_else(|| picked.version.clone()),
+            notes_url: rel.html_url.clone(),
+            published_at: None,
+            notes: None,
+            assets,
+            metadata_via: signed.via.clone().unwrap_or_else(|| "the signed engine list".into()),
+            origin: FetchOrigin::Network,
+            note: Some(format!("{} names this build.", signed.summary())),
+            assets_path: None,
+        })
     }
 
     fn resolve_llama_api(&self, to: Option<&str>, backend: Backend, force: bool) -> Result<LlamaTarget> {
@@ -505,7 +698,12 @@ impl Updater {
             (tag, r2, f2)
         };
         let official = assets_fetch.via == self.gh.api;
-        let assets = pick_assets_host(&assets_rel, &build_tag, backend, &self.gh.web, official)?;
+        let mut assets = pick_assets_host(&assets_rel, &build_tag, backend, &self.gh.web, official)?;
+        // The signed list is a source of the checksums as well (a pin and `api.github.com` stay the stronger ones), so a
+        // check on a network where only a mirror answers can still offer the update.
+        if let Some(doc) = &self.signed_manifest().doc {
+            let _ = trust::apply_to_assets(&mut assets, EngineId::LlamaCpp, doc);
+        }
         let mut note = f.note.clone();
         if let Some(n) = &assets_fetch.note {
             note = Some(match note {
@@ -957,6 +1155,66 @@ mod tests {
         assert_eq!(nightly_tag_of(&r).as_deref(), Some("b12977"));
         r.body = Some("nothing".into());
         assert_eq!(nightly_tag_of(&r), None);
+    }
+
+    fn signed_doc(version: &str, names: &[&str]) -> crate::engine_manifest::Doc {
+        let assets = names
+            .iter()
+            .map(|n| crate::engine_manifest::AssetEntry { name: (*n).to_string(), size: 1234, sha256: "cd".repeat(32) })
+            .collect();
+        let section = crate::engine_manifest::EngineSection {
+            versions: vec![crate::engine_manifest::VersionSection { version: version.into(), release: Some("v9.9.9".into()), assets }],
+        };
+        crate::engine_manifest::Doc {
+            schema: crate::engine_manifest::SCHEMA,
+            sequence: 4,
+            generated_at: "2026-01-01T00:00:00Z".into(),
+            expires_at: Some("2099-01-01T00:00:00Z".into()),
+            next_keys: vec![],
+            engines: [(EngineId::LlamaCpp.as_str().to_string(), section)].into_iter().collect(),
+        }
+    }
+
+    /// The name of the platform's CPU build of `tag`, as upstream publishes it (the matcher in `pick_assets` is what
+    /// the signed list is read through, so the test uses the real naming).
+    fn cpu_asset_name(tag: &str) -> String {
+        if crate::platform::HostPlatform::host() == crate::platform::HostPlatform::Linux {
+            format!("llama-{tag}-bin-ubuntu-x64.tar.gz")
+        } else {
+            format!("llama-{tag}-bin-win-cpu-x64.zip")
+        }
+    }
+
+    /// Without any release information at all, a build the signed engine list names is a complete target: its files,
+    /// sizes and SHA-256 come from the signature-checked document, so nothing asks `api.github.com` for a checksum.
+    #[test]
+    fn a_build_from_the_signed_list_is_a_whole_target_and_asks_no_api() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let name = cpu_asset_name("b200");
+        // No network at all: the API and the web page are a dead local address, so only the signed list is left.
+        let dead = "http://127.0.0.1:9";
+        let gh = github::GithubClient::new(&lib, &[], None).unwrap().with_bases(dead, dead).with_token(None);
+        let u = Updater::new(lib, &[], None).unwrap().with_github(gh).with_signed_manifest(signed_doc("b200", &[&name]));
+        let target = u.resolve_llama(None, Backend::Cpu, false).unwrap();
+        assert_eq!(target.build_tag, "b200");
+        assert_eq!(target.release_tag, "v9.9.9");
+        assert_eq!(target.assets.len(), 1);
+        let a = &target.assets[0];
+        assert_eq!(a.name, name);
+        assert_eq!(a.size, 1234);
+        assert_eq!(a.sha256.as_deref(), Some("cd".repeat(32).as_str()));
+        assert_eq!(a.trust, ChecksumTrust::SignedManifest);
+        assert!(a.trust.is_trusted());
+        assert_eq!(target.checksum_trust(), ChecksumTrust::SignedManifest);
+        assert!(target.assets_path.is_none(), "there is no release to cross-check against");
+        // the file is fetched from its official address (and from every mirror, in front of it)
+        assert!(a.url.ends_with(&format!("/releases/download/b200/{name}")), "{}", a.url);
+        assert!(target.metadata_via.contains("signed engine list"));
+
+        // a version the list does not carry is refused by name, and a card the list has no files for is refused too
+        assert!(u.resolve_llama(Some("b201"), Backend::Cpu, false).unwrap_err().to_string().contains("does not carry llama.cpp b201"));
+        assert!(u.resolve_llama(None, Backend::Cuda13, false).unwrap_err().to_string().contains("no build for this PC"));
     }
 
     #[test]
