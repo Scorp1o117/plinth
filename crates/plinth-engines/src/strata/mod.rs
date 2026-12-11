@@ -384,9 +384,13 @@ impl StrataAdapter {
         for (root, origin) in &self.scan_dirs {
             let candidates = strata_candidates(root);
             if candidates.is_empty() {
-                // the folder holds the control server (the Terminal bundle) but no engine package: say where the engines are
-                // instead of leaving the folder out of the list entirely (issue #124)
-                if let Some(ctl) = control::discover_strata_control(root, self.control.as_deref()) {
+                // the folder holds no engine package: either the Strata desktop app's own install folder (its shell, its control
+                // server and the agent harness — the engine package is a separate component), or the control server alone. Either
+                // way it is listed with the reason and where the engines are instead of being left out (issue #124).
+                let ctl = control::discover_strata_control(root, self.control.as_deref());
+                if let Some(exe) = desktop_install_shell(root) {
+                    rejected.push(RejectedBuild { engine: EngineId::Strata, root: root.clone(), exe: Some(exe.clone()), origin: origin.clone(), reason: desktop_install_reason(&exe, ctl.as_deref()) });
+                } else if let Some(ctl) = ctl {
                     rejected.push(RejectedBuild { engine: EngineId::Strata, root: root.clone(), exe: None, origin: origin.clone(), reason: control_only_reason(&ctl) });
                 }
                 continue;
@@ -856,15 +860,43 @@ fn components_engine_hint() -> Option<PathBuf> {
 
 /// The reason a folder that holds Strata's control server but no engine package is listed instead of accepted.
 fn control_only_reason(ctl: &Path) -> String {
-    let where_engines = match components_engine_hint() {
-        Some(p) => format!("The Strata app and the Terminal keep their engine packages in {}; add that folder as an engine folder instead.", p.display()),
-        None => "The Strata app and the Terminal keep their engine packages in their own component folder (the one STRATA_COMPONENTS_DIR names); add that folder as an engine folder instead.".to_string(),
-    };
     format!(
         "This folder holds Strata's own control server ({}), but no engine package: the engine is a package of its own and Plinth starts it through that control server. {}",
         ctl.display(),
-        where_engines
+        where_engines_sentence()
     )
+}
+
+/// Where Strata keeps its engine packages, as one sentence for a folder that has none.
+fn where_engines_sentence() -> String {
+    match components_engine_hint() {
+        Some(p) => format!("{}; add that folder as an engine folder instead.", engines_live_in(&p.display().to_string())),
+        None => "The Strata app and the Terminal keep their engine packages in their own component folder (the one STRATA_COMPONENTS_DIR names); add that folder as an engine folder instead.".to_string(),
+    }
+}
+
+/// The one place the engine package folder is named, with the layout inside it.
+fn engines_live_in(dir: &str) -> String {
+    format!("The Strata app and the Terminal install engine packages in {dir}\\<version>-<platform>-<backend>\\ (a folder with engine-component.json, strata.exe and the CUDA libraries)")
+}
+
+/// The Strata desktop app's own install folder, when `root` is one: the 0.2.29 setup installs `strata-desktop.exe` beside
+/// `control\`, `harness\`, `host\` and `node\`, and it carries **no** engine package — the engine is a component the app
+/// installs into its components folder (issue #124). Returns the desktop executable that made the folder recognisable.
+fn desktop_install_shell(root: &Path) -> Option<PathBuf> {
+    let exe = ["strata-desktop.exe", "strata-desktop"].into_iter().map(|n| root.join(n)).find(|p| p.is_file())?;
+    let markers = ["control", "harness", "host", "node"].into_iter().filter(|d| root.join(d).is_dir()).count();
+    (markers >= 2).then_some(exe)
+}
+
+/// The reason the desktop app's install folder is listed instead of accepted: it is the app's shell and its control server, not an
+/// engine package, and the sentence says where the engine package lives.
+fn desktop_install_reason(exe: &Path, ctl: Option<&Path>) -> String {
+    let carries = match ctl {
+        Some(c) => format!("it holds the desktop app and its own control server ({}), plus the agent harness (`harness\\`) and the Node runtime (`node\\`), not an engine package", c.display()),
+        None => "it holds the desktop app (and its agent harness and Node runtime), not an engine package".to_string(),
+    };
+    format!("This is the Strata desktop app's own install folder ({}): {carries}. {}", exe.display(), where_engines_sentence())
 }
 
 /// The manifest entry of one executable stem (`strata.exe` or the bare `strata`), as its own `engine-component.json` lists it.
@@ -2315,6 +2347,87 @@ mod tests {
         assert_eq!(r.len(), 1, "{r:?}");
         assert!(r[0].exe.is_none());
         assert!(r[0].reason.contains("no engine package") && r[0].reason.contains("engine packages in"), "{}", r[0].reason);
+    }
+
+    /// The first level of a real install of `Strata-0.2.29-windows-x64-setup.exe` (the reporter's `E:\AI\Strata\`), as the
+    /// setup itself has it: `strata-desktop.exe`, `uninstall.exe`, and the `control\`, `harness\`, `host\` and `node\` folders.
+    /// Read from the published release (sha256 `ee51b93d…`): `control\` is the strata-control 0.1.77 bundle (`serve\server.py`,
+    /// `tools\`, its own `python\python.exe`, `BUNDLE.json`), `harness\` is a Node agent harness, `host\` is the web shell and
+    /// engine host, `node\node.exe` is the Node runtime — and there is no `strata.exe`, no `engine-component.json`, no
+    /// `BUILD.json` and no CUDA library anywhere in it, so the folder carries no engine package.
+    fn desktop_install(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("strata-desktop.exe"), b"MZ desktop").unwrap();
+        std::fs::write(dir.join("uninstall.exe"), b"MZ uninstall").unwrap();
+        terminal_bundle(&dir.join("control"));
+        std::fs::create_dir_all(dir.join("harness")).unwrap();
+        std::fs::create_dir_all(dir.join("host")).unwrap();
+        std::fs::create_dir_all(dir.join("node")).unwrap();
+        std::fs::write(dir.join("harness/BUNDLE.json"), br#"{"component":"deepseek-harness","version":"0.2.1-alpha.3"}"#).unwrap();
+        std::fs::write(dir.join("host/package.json"), br#"{"name":"strata","version":"0.2.29"}"#).unwrap();
+        std::fs::write(dir.join("node/node.exe"), b"MZ node").unwrap();
+    }
+
+    /// Issue #124: the desktop app's own install folder holds no engine package, and it must be listed as "found, not usable yet"
+    /// with that reason and the folder an engine package lives in — never silently absent. The `control\` folder is the bundle the
+    /// app runs the engine through, so the reason can name it.
+    #[test]
+    fn the_strata_desktop_install_folder_is_listed_as_found_but_not_usable() {
+        let t = tempfile::tempdir().unwrap();
+        let install = t.path().join("Strata");
+        desktop_install(&install);
+        let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&install, "a folder you added");
+        assert!(a.discover_existing().is_empty(), "the desktop install carries no engine package");
+        let r = a.discover_rejected();
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].root, install);
+        assert_eq!(r[0].exe.as_deref(), Some(install.join("strata-desktop.exe").as_path()), "the desktop shell is what made the scan look");
+        let reason = &r[0].reason;
+        assert!(reason.contains("desktop app") && reason.contains("not an engine package"), "{reason}");
+        assert!(reason.contains(&install.join("control").display().to_string()), "the control server the folder does carry is named: {reason}");
+        assert!(reason.contains("engine packages in") && reason.contains("engine-component.json"), "where an engine package lives, and what one looks like: {reason}");
+    }
+
+    /// The same shell without its `control\` bundle (or before the app has written it) is still listed: a folder a person pointed
+    /// Plinth at is never dropped without a sentence.
+    #[test]
+    fn a_desktop_install_without_its_control_bundle_is_still_listed() {
+        let t = tempfile::tempdir().unwrap();
+        let install = t.path().join("Strata");
+        desktop_install(&install);
+        std::fs::remove_dir_all(install.join("control")).unwrap();
+        let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&install, "a folder you added");
+        assert!(a.discover_existing().is_empty());
+        let r = a.discover_rejected();
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(r[0].reason.contains("desktop app") && r[0].reason.contains("engine packages in"), "{}", r[0].reason);
+    }
+
+    /// Where the engine package really is inside such a tree (`<components>/engine/<version>-<platform>-<backend>/`, the layout the
+    /// app installs), the scan finds it, and the control server recorded is the app's own `control\` bundle.
+    #[test]
+    fn an_engine_package_inside_the_desktop_install_is_found_with_the_apps_control_bundle() {
+        let t = tempfile::tempdir().unwrap();
+        let install = t.path().join("Strata");
+        desktop_install(&install);
+        let pkg = upstream_folder_at(&install.join("components/engine/0.1.56-windows-x86_64-cuda-cuda12"));
+        let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&install, "a folder you added");
+        let found = a.discover_existing();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let f = &found[0];
+        assert_eq!(f.root, pkg);
+        assert_eq!(f.components["control_dir"], install.join("control"));
+        assert_eq!(f.components["python"], crate::install::control_python(&install.join("control")));
+        assert_eq!(f.components["release_json"], install.join("control").join("BUNDLE.json"));
+        assert!(f.missing.is_empty(), "{:?}", f.missing);
+        // it imports like any other found engine, and records the app's control server, its interpreter and its release file
+        let b = a.import(f, &crate::adapter::NoProgress).unwrap();
+        assert!(b.server_exe.ends_with("strata.exe"));
+        assert_eq!(b.components["control_dir"], install.join("control"));
+        assert!(b.components["python"].is_file());
+        assert_eq!(b.components["release_json"], install.join("control").join("BUNDLE.json"));
+        let rejected = a.discover_rejected();
+        assert!(rejected.iter().all(|r| r.root != install), "the folder that holds a package is not also called unusable: {rejected:?}");
     }
 
     #[test]
