@@ -26,9 +26,15 @@ Measured on the dev machine (RTX 5070 Ti, 3 NVMe volumes): 0.97 to 1.05 s, debug
 * Other adapters: the display class registry key (name, driver, 64-bit `qwMemorySize`), skipping
   adapters without VRAM size (virtual displays). No free-VRAM figure for them.
 * RAM, volume space and labels: `GlobalMemoryStatusEx`, `GetDiskFreeSpaceEx`, `GetVolumeInformationW`.
-* Media type: `Get-PhysicalDisk` (one PowerShell process, killed after 1.7 s), joined to volumes by
-  the disk number from `IOCTL_STORAGE_GET_DEVICE_NUMBER`. Without PowerShell, the storage stack
-  answers directly (bus type NVMe, seek-penalty flag). `PLINTH_POWERSHELL` overrides the path.
+* Media type: the storage stack answers first, per fixed volume, through native calls
+  (`IOCTL_STORAGE_QUERY_PROPERTY`: bus type NVMe, seek-penalty flag, model). Only when it cannot
+  name a fixed volume does `Get-PhysicalDisk` run (one PowerShell process, killed after 1.7 s),
+  joined to volumes by the disk number from `IOCTL_STORAGE_GET_DEVICE_NUMBER`. A machine whose disks
+  the stack knows starts no PowerShell at all: on the Windows 11 box of issue #201 that call always
+  timed out, so the probe paid its 1.7 s and the IOCTL then named all three NVMe volumes anyway.
+  `PLINTH_POWERSHELL` overrides the path. The `volumes.media_type` note is `ok` when every fixed
+  volume got a media type, whichever source named it, and `degraded`/`missing` only when a volume
+  really stays unknown.
 * CPU: registry plus `GetLogicalProcessorInformationEx` (physical core count). OS: registry
   (`ProductName` is corrected to "Windows 11" from the build number).
 
