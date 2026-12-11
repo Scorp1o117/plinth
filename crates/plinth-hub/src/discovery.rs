@@ -78,6 +78,12 @@ pub async fn top_downloads_gguf(client: &HfClient, limit: usize) -> Result<Vec<M
     list(client, &format!("filter=gguf&sort=downloads&limit={limit}")).await
 }
 
+/// GGUF repositories matching free text, most downloaded first. The query is percent-encoded, so a
+/// Chinese query reaches the API as UTF-8 and is matched against the repository's name and tags.
+pub async fn search_gguf(client: &HfClient, query: &str, limit: usize) -> Result<Vec<ModelHit>> {
+    list(client, &format!("filter=gguf&search={}&sort=downloads&limit={limit}", pct_encode(query, false))).await
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct QuantizedVariants {
     /// GGUF repositories of the model (runnable by llama.cpp), most downloaded first.

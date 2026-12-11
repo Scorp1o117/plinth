@@ -95,6 +95,7 @@ fn build_app() -> Arc<App> {
         seq: AtomicU64::new(0),
         probes: Mutex::new(HashMap::new()),
         hub: Mutex::new(None),
+        ms_hub: Mutex::new(None),
         catalog: Mutex::new(catalog),
         // only the app's own gateway on this PC is called with it: no proxy, and no redirect is followed
         http: reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().expect("http client"),

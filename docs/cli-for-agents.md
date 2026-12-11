@@ -181,7 +181,8 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `download REPO FILE` | `{...}` events on stderr, result on stdout | **downloads** the file (size of the model) into the library store | yes | `--dry-run` asks the size and checks the guards, writes nothing |
 | `library import FOLDER [--all] [--only NAME ...]` | the scan (one entry per model the folder holds) and, with a choice, the import reports | hardlinks into the library | big folders | never copies, never modifies the folder. A folder that holds weights itself is one model, as before. A parent folder that holds several models is listed first (name, file count, size, format): import every one with `--all`, or pick with `--only <name>` (the candidate id `local/<folder>`, its folder name or its path below FOLDER; repeatable). With no flag and several models it lists them and imports nothing (exit 0); `--all` together with `--only` is a usage error (64), and so is a name that matches no candidate. A folder with more than 20,000 files is refused with `import_too_big` (exit 1) instead of being walked |
 | `quickstart REPO` | events (below) | downloads at most `--max-gb` (default 2) and a run folder | minutes | `--dry-run` probes and checks the guards |
-| `hub probe REPO` | the probe report (`schema` 2) | nothing (or the `--out` file, KBs) | seconds | reads headers only |
+| `hub probe REPO` | the probe report (`schema` 2) | nothing (or the `--out` file, KBs) | seconds | reads headers only. `--source auto\|hf\|modelscope` chooses the registry; `modelscope:owner/name`, `modelrepo:owner/name` and `https://modelscope.cn/models/...` name it in the address |
+| `hub search QUERY` | `[{id,downloads,likes,is_gguf,...,source}]` | nothing | seconds | searches GGUF repositories; `--source auto\|hf\|modelscope`, `--limit`, `--sort`. Chinese queries work on both registries |
 | `hub catalog` | `{out,entries,listed,failed,coverage,failures,...}` | `catalog.json` (about 300 KB) | minutes | reads headers only |
 | `hub starters CATALOG` | `{picks,notes}` | nothing | no | |
 
@@ -200,6 +201,13 @@ flags take a `/`-style folder, for example `--library ~/Plinth`.
     plinth hub probe Qwen/Qwen3-0.6B-GGUF --quick --json
     # report.recommended_variant, report.variants[].plan.fits, .plan.vram_bytes, .plan.ram_bytes, .plan.context
     plinth hub starters catalog.json --json   # picks for this PC from a catalog made by `hub catalog`
+
+**Judge or search a ModelScope repository.** An explicit address is never redirected to a Hugging Face
+repository of the same name; `source` in the report and in every search hit says which registry answered.
+
+    plinth hub search "千问 GGUF" --source modelscope --limit 5 --json
+    plinth hub probe modelscope:Qwen/Qwen2.5-0.5B-Instruct-GGUF --quick --json
+    plinth hub probe https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF --quick --json
 
 **Download.** Check first. The dry run asks the server for the size and hash and checks free space and the disk budget.
 

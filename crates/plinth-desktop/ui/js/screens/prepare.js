@@ -1,6 +1,6 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
 import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice } from '../util.js';
-import { downloadLinks, huggingFaceLinks, linksText, planFirstSource, planSource } from '../links.js';
+import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
 import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify } from '../store.js';
 import { idOf } from '../hub.js';
 import { api } from '../api.js';
@@ -171,6 +171,27 @@ function strataPackageBlock(plan) {
     <div class="chips"><button class="btn btn-outline sm" data-action="prep-open-folder">${ico('folder', true)}${t('act.open_model_folder')}</button></div></div></div>`;
 }
 
+/** The registry name as the catalogs word it. */
+const sourceName = (kind) => (kind === 'modelscope' ? t('prepare.source_modelscope') : t('prepare.source_huggingface'));
+/** A fallback reason in the person's language; an unknown code is shown as "could not be verified". */
+const FALLBACK_TEXT = {
+  file_not_listed: 'prepare.fallback_file_not_listed',
+  size_mismatch: 'prepare.fallback_size_mismatch',
+  sha256_mismatch: 'prepare.fallback_sha256_mismatch',
+  no_digest_to_compare: 'prepare.fallback_no_digest_to_compare',
+  authority_has_no_digest: 'prepare.fallback_authority_has_no_digest',
+  listing_empty: 'prepare.fallback_listing_empty',
+  listing_failed: 'prepare.fallback_listing_failed',
+};
+const fallbackText = (reason) => t(FALLBACK_TEXT[String(reason || '').split(':')[0]] || 'prepare.fallback_unknown');
+/** Which registry supplies this file, and — when it is not the one the order preferred — why. */
+function fileSourceLine(plan, d) {
+  if (String(plan?.repo || '').startsWith('local/')) return '';
+  const source = sourceName(planFileSource(plan, d.name));
+  if (!d.fallback) return th('prepare.file_source_line', { source });
+  return th('prepare.file_fallback_line', { source, from_source: sourceName(d.fallback.from), reason: fallbackText(d.fallback.reason) });
+}
+
 export function planHtml(plan) {
   if (!plan) return '';
   // The links of the plan's own files (issue #80): model file first, companions after it, on the source
@@ -191,10 +212,11 @@ export function planHtml(plan) {
     <div class="stat"><span class="t-meta">${t('prepare.space_needed_approx')}</span><b>${fmtGb(plan.disk_needed_gb)}</b></div>
     <div class="stat"><span class="t-meta">${th('prepare.free_on', { slice: driveLetter(plan.library_root) })}</span><b>${fmtGb(plan.free_gb)}</b></div>
   </dl>
-  <ul class="items">${plan.downloads.map((d) => `<li>${ico(d.reuse ? 'link' : 'download', true)}<span class="grow"><span class="t-item mono">${esc(d.name)}</span><span class="t-meta">${d.reuse ? t('prepare.already_here_fingerprint_matches_reused') : t('prepare.needs_download')}</span></span><span class="badge ${d.reuse ? 'sage' : 'mist'}">${d.reuse ? t('common.reuse') : t('prepare.download')} · ${fmtGb(d.size_gb)}</span></li>`).join('')}
+  <ul class="items">${plan.downloads.map((d) => `<li>${ico(d.reuse ? 'link' : 'download', true)}<span class="grow"><span class="t-item mono">${esc(d.name)}</span><span class="t-meta">${d.reuse ? t('prepare.already_here_fingerprint_matches_reused') : t('prepare.needs_download')}${fileSourceLine(plan, d) ? ` · ${esc(fileSourceLine(plan, d))}` : ''}</span></span><span class="badge ${d.reuse ? 'sage' : 'mist'}">${d.reuse ? t('common.reuse') : t('prepare.download')} · ${fmtGb(d.size_gb)}</span></li>`).join('')}
   ${plan.engine_install.needed ? `<li>${ico('engine-llama', true)}<span class="grow"><span class="t-item">${esc(plan.engine_install.label)}</span><span class="t-meta">${t('prepare.the_engine_that_runs_this')}${hint('engine', t('prepare.what_is_an_engine'))}</span></span><span class="badge mist">${t('prepare.download_mb', { size_mb: plan.engine_install.size_mb })}</span></li>` : ''}</ul>
   ${links.length ? `<div class="chips"><button class="btn btn-outline sm" data-action="prep-copy-links">${ico('copy', true)}${t('prepare.copy_download_links')}</button>${hfLinks.length ? `<button class="btn btn-ghost sm" data-action="prep-copy-hf-links">${ico('copy', true)}${t('prepare.copy_huggingface_links')}</button>` : ''}</div>
-  <p class="t-meta">${th('prepare.current_source_line', { source: raw(esc(srcName)), endpoint: raw(esc(src?.endpoint || '')) })}${msChosen ? ` ${t('prepare.modelscope_new_fallback')}` : ''}${hfLinks.length ? ` ${th('prepare.fallback_line', { source: raw(esc(fbName)) })}` : ''}</p>` : ''}
+  <p class="t-meta">${th('prepare.current_source_line', { source: raw(esc(srcName)), endpoint: raw(esc(src?.endpoint || '')) })}${msChosen ? ` ${t('prepare.modelscope_new_fallback')}` : ''}${hfLinks.length ? ` ${th('prepare.fallback_line', { source: raw(esc(fbName)) })}` : ''}</p>
+  ${Array.isArray(plan.source_notes) && plan.source_notes.length ? `<p class="t-meta">${plan.source_notes.map((n) => esc(th('prepare.source_note_line', { from: sourceName(n.from), to: sourceName(n.to), reason: fallbackText(n.reason) }))).join(' · ')}</p>` : ''}` : ''}
   ${plan.q4?.steps_detail?.length ? `<ul class="items">${plan.q4.steps_detail.map((s) => `<li>${ico('info', true)}<span class="t-meta">${esc(s)}</span></li>`).join('')}</ul>` : ''}
   ${multimodalHtml(plan)}
   ${noticesHtml(plan)}
@@ -210,7 +232,7 @@ export function volumeOptions(sel) {
   return own + vols.map((v) => `<option value="${esc(v.mount)}Plinth"${sel === `${v.mount}Plinth` ? ' selected' : ''}>${th('prepare.plinth_free', { mount: v.mount, free_gb: raw(fmtGb(v.free_gb)), media: mediaLabel(v.media) })}</option>`).join('');
 }
 
-export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.engine}|${root}|${S.settings?.mock_fail}|${S.library.length}` : '');
+export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.engine}|${cur.source || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}` : '');
 
 /** The loading note of the plan preview: no plan yet (or a different engine's), while the request runs. */
 function planLoadingBlock() {
@@ -238,7 +260,7 @@ export async function ensurePlan(force = false) {
   P.loading = true; P.err = null; P.errObj = null; P.errKey = '';
   const promise = (async () => {
     let plan, error;
-    try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision); } catch (e) { error = e; }
+    try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision, cur.source); } catch (e) { error = e; }
     // A newer request (another engine, another location) has taken over: its answer is the page's, ours is dropped.
     if (token !== P.token) {
       if (planKeyOf(S.current) === key) return P.plan;
@@ -432,7 +454,7 @@ export const actions = {
     P.visionFetch = 'busy';
     render();
     try {
-      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false);
+      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, P.plan?.library_root || S.settings?.library_root, false, cur.source);
       newRun(r.task_id, r.plan, 'download_only');
       P.visionFetch = 'done';
     } catch (e) {
