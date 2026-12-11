@@ -21,7 +21,7 @@ import { renderRail, RAIL } from './rail.js';
 import { TITLES, parse, hashOf } from './routes.js';
 import { t, th, ta, lz, raw, loadCatalogs, resolve, applyStatic, msgText } from './i18n.js';
 import { watchInput } from './compose.js';
-import { notesView, releaseUrl } from './updatenotes.js';
+import { notesHtml, notesView, releaseUrl } from './updatenotes.js';
 import { badgeView } from './updatebadge.js';
 import { downloadBadgeView } from './downloadbadge.js';
 
@@ -159,7 +159,7 @@ function updatePanelHtml() {
     <header class="dm-head"><div class="grow"><p class="t-eyebrow">${esc(t('settings.updates'))}</p><h2 class="t-section" id="du-t">${esc(t(v.labelKey || 'settings.updates'))}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-update" aria-label="${ta('common.close')}">${ico('close')}</button></header>
     ${status ? `<div class="notice" data-state="${esc(v.state)}">${ico(v.state === 'error' ? 'warning' : v.installNow || v.state === 'available' ? 'download' : 'info')}<div class="grow"><p class="t-item">${status}</p>${u.message ? `<p class="t-meta">${esc(msgText(u.message))}</p>` : ''}</div></div>` : ''}
     ${v.state === 'downloading' ? `<div class="bar" id="upd-dl-bar2" data-p="${Math.min(1, u.pct || 0).toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(Math.min(1, u.pct || 0) * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('settings.update_download_progress')}"><i></i></div>` : ''}
-    ${nv.text ? `<div class="upd-notes" id="upd-notes2"><p class="lbl">${t('settings.whats_new')}</p><p class="t-meta">${esc(nv.text)}</p>${nv.total > UPD_NOTES_MAX ? `<button class="btn btn-ghost sm" data-action="upd2-notes-more" aria-expanded="${nv.open}">${ico('chevron-down', true)}${nv.open ? t('settings.show_less_notes') : t('settings.show_more_notes')}</button>` : ''}</div>` : ''}
+    ${nv.text ? `<div class="upd-notes" id="upd-notes2"><p class="lbl">${t('settings.whats_new')}</p><p class="t-meta">${notesHtml(nv.text)}</p>${nv.total > UPD_NOTES_MAX ? `<button class="btn btn-ghost sm" data-action="upd2-notes-more" aria-expanded="${nv.open}">${ico('chevron-down', true)}${nv.open ? t('settings.show_less_notes') : t('settings.show_more_notes')}</button>` : ''}</div>` : ''}
     ${u.pending ? `<p class="t-meta">${ico('check', true)}${th('settings.the_downloaded_update_installs_on', { version: u.pending.version })}</p>` : ''}
     ${rel ? `<div class="chips"><button class="btn btn-ghost sm" data-action="upd2-release-notes" data-url="${esc(rel)}">${ico('external', true)}${t('settings.view_release_notes')}</button></div>` : ''}
     <div class="foot">

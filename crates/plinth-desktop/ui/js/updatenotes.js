@@ -56,3 +56,36 @@ export function releaseUrl(update) {
   for (const c of [clean(u.release_url), clean(u.pending?.release_url)]) if (/^https:\/\//.test(c)) return c;
   return '';
 }
+
+/** HTML-escapes one line before any Markdown markers are turned into elements. */
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/** A deliberately small Markdown subset: headings, bullets, bold and inline code. No links or raw HTML. */
+function inlineHtml(text) {
+  return escapeHtml(text)
+    .replace(/\[([^\]]+)\]\((?:https?:\/\/[^)\s]+)\)/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+}
+
+/**
+ * The notes as safe HTML for the update card. The manifest is fetched over HTTPS but is not signed, so nothing in it is
+ * trusted: every line is escaped first, and only the small inline subset above is added. Line breaks become <br>, which
+ * keeps paragraphs and list items apart without letting the text inject elements.
+ */
+export function notesHtml(text) {
+  const lines = notesLines(text);
+  if (!lines.length) return '';
+  return lines.map((line) => {
+    if (/^\s*#{1,6}\s+/.test(line)) return `<strong>${inlineHtml(line.replace(/^\s*#{1,6}\s+/, ''))}</strong>`;
+    if (/^\s*[-*+]\s+/.test(line)) return `• ${inlineHtml(line.replace(/^\s*[-*+]\s+/, ''))}`;
+    return inlineHtml(line);
+  }).join('<br>');
+}
