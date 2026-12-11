@@ -513,9 +513,9 @@ struct ReleaseFolder {
 
 /// Recognises an unpacked official Basalt release (issue #61): `<root>/bin/basalt.exe` whose size and SHA-256 are
 /// exactly a pinned release exe, beside the serve tree, `tools/model_file.py` and the Qwen4 profile the release
-/// ships. The version comes from the pin the exe matches, never from a folder name. `discover_existing` (the real
-/// scan) additionally asks the exe itself (`basalt --version`) and requires the three to agree; this helper is the
-/// on-disk half, used by the read-only scan and by tests with fixture exes.
+/// ships. The version comes from the pin the exe matches, never from a folder name. The scan adds its second witness
+/// (`basalt --version`, see `scan_release`); this is the on-disk half, used by tests with fixture exes.
+#[cfg(test)]
 fn detect_release_at(root: &Path, exe: &Path) -> Option<ReleaseFolder> {
     detect_release_with(root, exe, RELEASE_EXE_PINS)
 }
@@ -3386,7 +3386,7 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         let rel = t.path().join("basalt-v0.7.2-windows-x64");
         release_layout(&rel, FIXTURE_EXE);
         let lib = Library::new(t.path().join("lib"));
-        let runtime = crate::install::component_dir(&lib, crate::install::Component::BasaltCuda);
+        let runtime = crate::install::component_dir(&lib, crate::install::basalt_cuda_component());
         std::fs::create_dir_all(&runtime).unwrap();
         std::fs::write(runtime.join("component.json"), b"{}").unwrap();
         for dll in CUDA_DLLS {
