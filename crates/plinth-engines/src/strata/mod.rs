@@ -1448,6 +1448,7 @@ impl StrataAdapter {
                 log_name: "strata.log",
                 mtp_flag: false,
                 drafting: Drafting::Off,
+                thinking_off: control::thinking_off_by_default(),
             }
         } else {
             let gguf_exe = gguf_exe(prepared);
@@ -1479,6 +1480,7 @@ impl StrataAdapter {
                 log_name: "strata.log",
                 mtp_flag: true,
                 drafting: Drafting::Off,
+                thinking_off: control::thinking_off_by_default(),
             }
         };
         let mut spec = control::control_spec(EngineId::Strata, &env, &cfg, prepared.port, alias);

@@ -1329,7 +1329,7 @@ pub fn has_parallel_key(version: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) fn config_json(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: f64) -> String {
-    config_json_for(pack, alias, ctx, port, Some(budget_gib), true, false, 0)
+    config_json_for(pack, alias, ctx, port, Some(budget_gib), true, false, 0, false)
 }
 
 /// The run config. `vision` puts `"vision": "dynamic"` in the model entry: the pack holds the vision tower (it was converted
@@ -1339,13 +1339,23 @@ pub(crate) fn config_json(pack: &Path, alias: &str, ctx: u32, port: u16, budget_
 /// `gpu` is the graphics card the engine is told to use, as the number it knows (`0`, `1`, ...): the card Plinth's plan names, not
 /// always the first one. Basalt's config has one card key, so a launch that may use several is started on the first of them and says
 /// so in its notes ([`BasaltAdapter::launch_notes`]); nothing is refused.
-pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: Option<f64>, with_parallel: bool, vision: bool, gpu: usize) -> String {
+/// `thinking_off` is the app's Settings switch ("API requests: no thinking unless asked", issue #194) as this start applies it: `true`
+/// writes the model entry's `reasoning-effort` key, `false` leaves it out and the pack's own template decides. Basalt reads no
+/// extra arguments (`serve --config` refuses them), so there is no argument of the person's to yield to here; the key is a model
+/// entry of Basalt's own config format from v0.4.1 on (`docs/changelog/0.4.1.md`), and every build Plinth accepts is newer
+/// (the pinned receipt v0.6.2, the releases v0.7.1/v0.7.2).
+pub(crate) fn config_json_for(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: Option<f64>, with_parallel: bool, vision: bool, gpu: usize, thinking_off: bool) -> String {
     let mut model = json!({ "model": pack.to_string_lossy(), "alias": alias, "gpu": gpu.to_string(), "kv": "fp16" });
     if with_parallel {
         model["parallel"] = json!(1);
     }
     if vision {
         model["vision"] = json!("dynamic");
+    }
+    if thinking_off {
+        // the level for a request that names none (`serve/config.py`, MODEL_OPTIONS; `serve/service.py`, `thinking_kwargs`: a request
+        // that names its own effort or thinking switch keeps it). "none" is the word its own --reasoning-effort takes.
+        model["reasoning-effort"] = json!("none");
     }
     // `resident-budget-gib` is only written when a value is given (`Some`): a launch gives
     // none, so the key is absent and the engine sizes the resident set itself (see above).
@@ -2088,7 +2098,7 @@ impl BasaltAdapter {
             env,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: alias.clone() },
-            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version), vision_on(&prepared.options), basalt_gpu_number(prepared, hw)) }],
+            files: vec![SpecFile { name: "basalt_config.json".into(), contents: config_json_for(&prepared.artifacts["pack"], &alias, ctx, prepared.port, budget_gib, has_parallel_key(&prepared.build.build.version), vision_on(&prepared.options), basalt_gpu_number(prepared, hw), control::thinking_off_by_default()) }],
         }
     }
 }
@@ -2389,8 +2399,8 @@ Connection: close
     fn builds_from_v0_7_0_get_a_config_without_the_removed_parallel_key() {
         assert!(has_parallel_key("v0.6.2") && !has_parallel_key("v0.7.0") && !has_parallel_key("v0.7.1"));
         let pack = Path::new("D:/p.basalt");
-        let old: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false, 0)).unwrap();
-        let new: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), false, false, 0)).unwrap();
+        let old: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false, 0, false)).unwrap();
+        let new: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), false, false, 0, false)).unwrap();
         assert_eq!(old["models"][0]["parallel"], 1);
         assert!(new["models"][0].get("parallel").is_none());
         assert_eq!(new["version"], 2);
@@ -2398,15 +2408,35 @@ Connection: close
     }
 
     #[test]
+    fn the_settings_switch_is_the_only_thing_that_writes_a_reasoning_effort() {
+        // issue #194: "API requests: no thinking unless asked" off (the default) says nothing about reasoning, so the pack's own
+        // template decides; on writes the model entry's `reasoning-effort`, the key Basalt's serve reads for a request that names
+        // none (`serve/config.py`, MODEL_OPTIONS; `serve/service.py`, `thinking_kwargs`).
+        let pack = Path::new(r"D:\p\m.basalt");
+        let quiet: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false, 0, false)).unwrap();
+        assert!(quiet["models"][0].get("reasoning-effort").is_none(), "{quiet}");
+        assert_eq!(quiet["models"][0]["kv"], "fp16", "nothing else about the entry changes");
+        let on: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false, 0, true)).unwrap();
+        assert_eq!(on["models"][0]["reasoning-effort"], "none", "{on}");
+        // one key, at the model entry only: the other two sections are the ones Basalt has always read
+        assert!(on["server"].get("reasoning-effort").is_none() && on["engine"].get("reasoning-effort").is_none(), "{on}");
+        let text = config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false, 0, true);
+        assert_eq!(text.matches("reasoning-effort").count(), 1, "one key, never a second spelling: {text}");
+        // the rest of the file is the same file either way
+        let changed: Vec<&str> = on["models"][0].as_object().unwrap().keys().filter(|k| quiet["models"][0].get(*k) != Some(&on["models"][0][*k])).map(|k| k.as_str()).collect();
+        assert_eq!(changed, ["reasoning-effort"], "only that key differs: {on}");
+    }
+
+    #[test]
     fn the_config_asks_for_the_engines_own_encoder_only_when_the_pack_has_the_tower() {
         let pack = Path::new(r"D:\p\m.basalt");
         // the pack was converted with the projector: Basalt encodes pictures inside the engine, on the main card, and reads the
         // tower from the pack's own section. `dynamic` needs no sidecar program and no second file in the config.
-        let on: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, true, 0)).unwrap();
+        let on: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, true, 0, false)).unwrap();
         assert_eq!(on["models"][0]["vision"], "dynamic");
         assert!(on.get("vision").is_none() && on["engine"].get("vision").is_none() && on["server"].get("vision").is_none(), "{on}");
         // a pack converted without the tower says nothing about pictures: Basalt's own default (`off`) applies
-        let off: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false, 0)).unwrap();
+        let off: Value = serde_json::from_str(&config_json_for(pack, "m", 2048, 17870, Some(20.0), true, false, 0, false)).unwrap();
         assert!(off["models"][0].get("vision").is_none(), "{off}");
         assert_eq!(off["models"][0]["kv"], "fp16");
         // what the launch reads is the plan's pinned choice, never the folder again (a projector added after the plan does not
