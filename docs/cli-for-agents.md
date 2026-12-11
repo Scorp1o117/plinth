@@ -166,7 +166,7 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `engine caps [--engine E] [--model FILE]` (also `engines caps`) | `{builds:[...]}` | nothing | no | what each installed build can do and what says so; reads `plinth-caps.json` when it is valid, else asks the build in memory and writes no record; exit 3 when `--engine` names an engine with no build |
 | `engine import` | `{imported:[...]}` | hardlinks of a build into the library, and its `plinth-caps.json` (a few KB) | no | exit 3 when no build is found |
 | `engine adopt KIND` | `{adopted,files,bytes,dir,fingerprint,...}` | hardlinks + a stamp, and the `plinth-caps.json` of the engine's builds that have none | hashes big files | exit 2 when it cannot confirm |
-| `engine install` | `{engine,installed,...}` | **downloads** a build: llama.cpp 0.2 to 0.7 GB; Strata/PolyStrata/Basalt parts, GBs | yes | `--dry-run`, guards |
+| `engine install` | `{engine,installed,...}` | **downloads** a build: llama.cpp 0.2 to 0.7 GB; Strata/PolyStrata/Basalt parts, GBs | yes | `--dry-run`, guards. The archives are deleted once the build is in place and checked; an install that failed keeps them, so a retry does not download them again (`cache scan` lists them) |
 | `engine check-updates` (before) | `{engines:[...]}` | a small cache file | no | asks GitHub, cached 24 h |
 | `engine update E` (before) | the update report | **downloads** a new build beside the old (0.2 to 0.7 GB), smoke test, switch | yes | `--dry-run`; exit 6 failed, 4 busy |
 | `engine rollback E` (before) | the rollback report | switches the active-build pointer | no | exit 4 when it runs |
@@ -200,6 +200,20 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `hub probe REPO` | the probe report (`schema` 2) | nothing (or the `--out` file, KBs) | seconds | reads headers only |
 | `hub catalog` | `{out,entries,listed,failed,coverage,failures,...}` | `catalog.json` (about 300 KB) | minutes | reads headers only |
 | `hub starters CATALOG` | `{picks,notes}` | nothing | no | |
+| `cache scan [--keep N]` | `{library,keep,scan,writes_nothing,deletable_bytes,archives{count,bytes,items},runs{count,bytes,items},runs_in_use,unfinished_downloads}` | nothing | no | read-only: the installer archives an engine install or update left in `downloads/`, and the `runs/*` folders older than the newest `--keep` (default 20, the newest run is always kept). `unfinished_downloads` names the `*.part` files, which are never listed |
+| `cache clean [--keep N] --confirm` | `{deleted{archives,archive_bytes,runs,run_bytes},freed_bytes,failed}` | deletes the paths `cache scan` listed | no | without `--confirm` nothing is deleted (exit 2, `cache_needs_confirm`). Never a `.part`/`.part.json` file, never `quarantine/`, never a file another program has open (an install unpacking its archive, a live run's log), never a run an instance record says is `running`/`starting`/`stopping`, never the newest `--keep` runs. Exit 1 when a path could not be deleted (`failed` names it) |
+
+## Leftovers a cleanup may delete (0.1.9)
+
+    plinth cache scan --json                  # what a cleanup would delete; nothing is written or deleted
+    plinth cache clean --confirm --json       # deletes exactly that list, and nothing else
+    plinth cache clean --keep 5 --confirm     # keep the five newest run folders instead of twenty
+
+A scan lists the installer archives in `<library>/downloads/` that nothing is using and the `runs/<stamp>-<engine>`
+folders older than the newest `--keep`. `clean` deletes exactly that list: an unfinished download (`*.part`),
+`quarantine/`, a file another program has open and a run an instance record says is running are never touched, and the
+newest run folders always stay. The app's Settings, Storage page keeps its own cleanup of store blobs and unfinished
+derived folders; neither is touched here.
 
 ## Recipes
 

@@ -1169,30 +1169,39 @@ pub fn temp_path(path: &Path) -> PathBuf {
 }
 
 /// `Some(sentence)` when another program has `path` open in a way that would make patching it unsafe: the model is loaded by an
-/// engine (llama.cpp keeps the file open for its whole life) or another program holds it. On Windows this is a read handle that
-/// shares nothing; a handle that allows reading is enough to prove it is open. The upgrade's real exclusion is
+/// engine (llama.cpp keeps the file open for its whole life) or another program holds it. The upgrade's real exclusion is
 /// [`hold_model`](hold_model), which keeps the file closed to everyone for the whole in-place transaction; this is the early,
 /// friendly answer for a plan and a dry run.
 pub fn in_use(path: &Path) -> Option<String> {
     if !path.is_file() {
         return None;
     }
+    open_by_another_program(path).then(|| {
+        format!(
+            "{} is open by another program (an engine that runs it, or a download). Stop it first: the MTP upgrade never patches a file that is in use.",
+            path.display()
+        )
+    })
+}
+
+/// Whether another program has `path` open. On Windows this is a read handle that shares nothing, and a handle that allows
+/// reading is enough to prove it is open; anywhere else nothing is checked and the answer is `false` (the same platform limit
+/// [`crate::job::process_alive`] has). Used by [`in_use`] and by the library cleanup, which must not delete a file another
+/// Plinth is writing or reading (`plinth cache clean`, [`crate::cache`]).
+pub fn open_by_another_program(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         match OpenOptions::new().read(true).share_mode(0).open(path) {
-            Ok(_) => None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => Some(format!(
-                "{} is open by another program (an engine that runs it, or a download). Stop it first: the MTP upgrade never patches a file that is in use.",
-                path.display()
-            )),
+            Ok(_) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
         }
     }
     #[cfg(not(windows))]
     {
         let _ = path;
-        None
+        false
     }
 }
 

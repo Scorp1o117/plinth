@@ -403,6 +403,9 @@ pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, sink: &dyn 
     }
     let dest = lib.build_dir(EngineId::LlamaCpp, &build.dir_name());
     if let Some(done) = installed_from(&dest) {
+        // The build is in place, so this attempt succeeded: the archives an earlier attempt left in `downloads/`
+        // (it failed after downloading them) are of no use to anyone now.
+        remove_archives(lib, build.backend);
         return Ok(done);
     }
     let budget = lib.budget()?;
@@ -448,7 +451,21 @@ pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, sink: &dyn 
         },
     )?;
     crate::fsretry::rename(&staging, &dest).at(&dest)?;
-    installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: "llama.cpp".into() })
+    // The result is in place and checked: the server executable, `engine.json`, and the folder under its final name.
+    // Only now do the archives go; every failure above keeps them, so a retry unpacks the same files again instead
+    // of downloading gigabytes a second time.
+    let done = installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: "llama.cpp".into() })?;
+    remove_archives(lib, build.backend);
+    Ok(done)
+}
+
+/// Removes the pinned archives of `backend` from `<library>/downloads`. Best effort: an archive that cannot be
+/// deleted stays where it is (nothing about an install that already succeeded fails for it, and
+/// `plinth cache scan` lists it), and a name another install has open is retried by its own install.
+fn remove_archives(lib: &Library, backend: Backend) {
+    for a in catalog::assets(backend) {
+        let _ = std::fs::remove_file(lib.downloads_dir().join(a.file));
+    }
 }
 
 /// Writes `engine.json` into an unpacked, already checked build folder and renames it to its final
@@ -668,6 +685,101 @@ mod tests {
         let again = import(&lib, &found, &crate::adapter::NoProgress).unwrap();
         assert_eq!(again.root, b.root);
         assert_eq!(installed(&lib).len(), 1);
+    }
+
+    fn cpu_build() -> BuildRef {
+        BuildRef { engine: EngineId::LlamaCpp, version: catalog::RELEASE.into(), backend: Backend::Cpu }
+    }
+
+    /// A llama.cpp archive under the name this platform's catalog pins: a zip on Windows, a tar.gz whose one top
+    /// folder the unpacking strips on Linux. With `with_server` false it holds no server executable, which is what an
+    /// install refuses.
+    fn archive_bytes(file: &str, with_server: bool) -> Vec<u8> {
+        if file.ends_with(".zip") {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let o = zip::write::SimpleFileOptions::default();
+            if with_server {
+                w.start_file("llama-server.exe", o).unwrap();
+                w.write_all(b"exe").unwrap();
+            }
+            w.start_file("ggml.dll", o).unwrap();
+            w.write_all(b"dll").unwrap();
+            w.finish().unwrap().into_inner()
+        } else {
+            let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+            {
+                let mut add = |name: &str, data: &[u8]| {
+                    let mut h = tar::Header::new_gnu();
+                    h.set_size(data.len() as u64);
+                    h.set_mode(0o755);
+                    h.set_cksum();
+                    b.append_data(&mut h, name, data).unwrap();
+                };
+                if with_server {
+                    add("llama-b12971/llama-server", b"exe");
+                }
+                add("llama-b12971/ggml-vulkan.so", b"so");
+            }
+            b.into_inner().unwrap().finish().unwrap()
+        }
+    }
+
+    /// The real downloader does not fetch a pinned asset that is already in place and correct; this one insists that
+    /// is what happened, so a test proves the install removes a *previous* attempt's archive.
+    struct NoFetch;
+
+    impl Downloader for NoFetch {
+        fn download(&self, req: &DownloadRequest, _sink: &dyn Progress) -> Result<()> {
+            assert!(req.dest.is_file(), "an earlier attempt left {} in place", req.dest.display());
+            Ok(())
+        }
+    }
+
+    /// Writes `bytes` where the real downloader would have put the verified file.
+    struct Fetch(Vec<u8>);
+
+    impl Downloader for Fetch {
+        fn download(&self, req: &DownloadRequest, _sink: &dyn Progress) -> Result<()> {
+            std::fs::write(&req.dest, &self.0).at(&req.dest)
+        }
+    }
+
+    #[test]
+    fn install_removes_an_earlier_attempts_archive_once_the_build_is_in_place() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let asset = &catalog::assets(Backend::Cpu)[0];
+        std::fs::create_dir_all(lib.downloads_dir()).unwrap();
+        std::fs::write(lib.downloads_dir().join(asset.file), archive_bytes(asset.file, true)).unwrap();
+        let done = install(&lib, &NoFetch, &cpu_build(), &crate::adapter::NoProgress).unwrap();
+        assert!(done.server_exe.is_file());
+        assert!(!lib.downloads_dir().join(asset.file).exists(), "the archive is gone once the build it unpacks is installed");
+    }
+
+    #[test]
+    fn a_failed_install_keeps_its_archive_for_the_retry() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let asset = &catalog::assets(Backend::Cpu)[0];
+        std::fs::create_dir_all(lib.downloads_dir()).unwrap();
+        let e = install(&lib, &Fetch(archive_bytes(asset.file, false)), &cpu_build(), &crate::adapter::NoProgress).unwrap_err();
+        assert!(matches!(e, Error::Archive { .. }), "{e}");
+        assert!(lib.downloads_dir().join(asset.file).is_file(), "a failed install keeps its archive: the retry unpacks it again instead of downloading it");
+    }
+
+    #[test]
+    fn an_install_of_a_build_already_in_place_removes_a_leftover_archive() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let asset = &catalog::assets(Backend::Cpu)[0];
+        std::fs::create_dir_all(lib.downloads_dir()).unwrap();
+        std::fs::write(lib.downloads_dir().join(asset.file), archive_bytes(asset.file, true)).unwrap();
+        let done = install(&lib, &NoFetch, &cpu_build(), &crate::adapter::NoProgress).unwrap();
+        // an attempt that failed after the switch left its archive behind; the retry finds the build and succeeds
+        std::fs::write(lib.downloads_dir().join(asset.file), archive_bytes(asset.file, true)).unwrap();
+        let again = install(&lib, &NoFetch, &cpu_build(), &crate::adapter::NoProgress).unwrap();
+        assert_eq!(again.root, done.root);
+        assert!(!lib.downloads_dir().join(asset.file).exists(), "a retry that finds the build in place removes the leftover archive too");
     }
 
     #[test]

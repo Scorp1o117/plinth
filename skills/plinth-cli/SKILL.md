@@ -48,6 +48,8 @@ alone does not close the app and says so. With no `--library` and no `PLINTH_LIB
     plinth instance stop coder --json                             # then `instance remove coder`
     plinth status --json                                          # exit 3 when nothing runs
     plinth stop --json                                            # shuts the gateway and its engine down
+    plinth cache scan --json                                      # leftovers a cleanup could delete; writes nothing
+    plinth cache clean --confirm --json                           # deletes exactly the listed archives and old run folders
 
 `plinth quickstart OWNER/REPO --dry-run --json` shows what a one-shot probe, download, run and chat would write.
 
