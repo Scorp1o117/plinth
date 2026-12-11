@@ -77,7 +77,7 @@ fn with_test_github(u: Updater, _lib: &EngLibrary) -> Updater {
     u
 }
 
-fn make_updater(app: &App, root: &Path) -> Result<Updater, UiErr> {
+pub(crate) fn make_updater(app: &App, root: &Path) -> Result<Updater, UiErr> {
     let s = app.settings();
     let lib = EngLibrary::new(root);
     let mirrors = if std::env::var_os("PLINTH_NO_MIRROR").is_some() { vec![] } else { s.github_mirrors.clone() };
@@ -95,7 +95,7 @@ fn trust_str(t: ChecksumTrust) -> &'static str {
 }
 
 /// One engine's entry for the window. No sentence is built here: `why` and `blocked` are codes the window words.
-fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
+pub(crate) fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
     let installed = i.installed_version.is_some();
     let automatic = i.support == UpdateSupport::Automatic;
     let trusted = i.checksum_trust.is_some_and(|t| t.is_trusted());
@@ -155,19 +155,23 @@ pub struct CheckReq {
 /// One entry per engine. Never fails because GitHub could not be reached: that is written into the entry (`problem`).
 #[tauri::command]
 pub async fn engine_updates_check(app: A<'_>, req: CheckReq) -> R<Value> {
-    let app = app.inner().clone();
+    check_all(app.inner(), req.refresh).await
+}
+
+/// The same answer as [`engine_updates_check`] without a Tauri command around it: the window and the gateway's `/admin`
+/// page both show it. `refresh` asks GitHub even when the saved answer is younger than a day.
+pub(crate) async fn check_all(app: &Arc<App>, refresh: bool) -> Result<Value, String> {
     let root = app.library_root().await;
-    let (a2, r2) = (app.clone(), root.clone());
-    let out = tokio::task::spawn_blocking(move || -> Result<Value, UiErr> {
-        let u = make_updater(&a2, &r2)?;
-        let list = u.check_all(req.refresh);
+    let a2 = app.clone();
+    tokio::task::spawn_blocking(move || -> Result<Value, UiErr> {
+        let u = make_updater(&a2, &root)?;
+        let list = u.check_all(refresh);
         let engines: Vec<Value> = list.iter().map(|i| engine_json(&u, i)).collect();
         Ok(json!({ "checked_ms": now_ms(), "engines": engines }))
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|u| u.plain())?;
-    Ok(out)
+    .map_err(|u| u.plain())
 }
 
 /// What the window needs when it opens: whether an update is running, its last progress and the last result.
@@ -226,7 +230,7 @@ pub(super) fn begin(app: &App) -> Result<Arc<AtomicBool>, Coded> {
 }
 
 /// The engine an update or rollback request names.
-fn parse_engine(name: &str) -> Result<EngineId, UiErr> {
+pub(crate) fn parse_engine(name: &str) -> Result<EngineId, UiErr> {
     name.parse::<EngineId>().map_err(|_| errors::from_engines(&plinth_engines::Error::Unsupported(format!("{name} is not an engine Plinth updates"))))
 }
 
@@ -238,6 +242,12 @@ async fn live_engine(app: &App, engine: EngineId) -> Option<RunInfo> {
         Slot::Host(h) => h.running().filter(|r| r.engine == engine),
         _ => None,
     }
+}
+
+/// The generation a page confirms when it says "yes" without a dialog: the instance that runs now (nothing running is
+/// `None`). The host checks it again under its lock before it stops anything.
+pub(crate) async fn current_generation(app: &App, engine: EngineId) -> Option<u64> {
+    live_engine(app, engine).await.map(|r| r.generation)
 }
 
 /// What an update or a rollback may do with a running model. A person who confirmed nothing gets `Refuse`. One who confirmed the
@@ -395,16 +405,22 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
 
 #[tauri::command]
 pub async fn engine_update_run(handle: AppHandle, app: A<'_>, req: RunReq) -> R<String> {
-    let app = app.inner().clone();
     let engine = parse_engine(&req.engine).map_err(|u| u.plain())?;
+    start_update(app.inner().clone(), handle, engine, req.confirmed_generation).await
+}
+
+/// Starts the update job itself, with no Tauri command around it: the window and the gateway's `/admin` page both use it.
+/// `confirmed_generation` is the instance the person agreed may be stopped; `None` stops nothing and refuses a running
+/// model (see [`check_confirmation`]).
+pub(crate) async fn start_update(app: Arc<App>, handle: AppHandle, engine: EngineId, confirmed_generation: Option<u64>) -> Result<String, String> {
     if matches!(app.instance.lock().unwrap().state, "starting" | "stopping") {
         return Err(UiErr::new(Coded::new(Code::EngineUpdateBusy), &[]).plain());
     }
     // Is confirmation needed, and does it belong to the instance that runs? From the live instance and the generation the dialog
     // showed, not from what the window cached.
     let live = live_engine(&app, engine).await;
-    check_confirmation(live.as_ref(), req.confirmed_generation).map_err(|u| u.plain())?;
-    let if_running = if_running_for(req.confirmed_generation);
+    check_confirmation(live.as_ref(), confirmed_generation).map_err(|u| u.plain())?;
+    let if_running = if_running_for(confirmed_generation);
     let cancel = begin(&app).map_err(|c| UiErr::of(c).plain())?;
     let task = app.next_id("engupd");
     let t2 = task.clone();
@@ -475,17 +491,22 @@ pub struct RollbackReq {
 /// nothing runs from the current one) and is not started again by this: the result says so, and Studio starts it.
 #[tauri::command]
 pub async fn engine_rollback(handle: AppHandle, app: A<'_>, req: RollbackReq) -> R<Value> {
-    let app = app.inner().clone();
     let engine = parse_engine(&req.engine).map_err(|u| u.plain())?;
+    start_rollback(app.inner().clone(), handle, engine, req.confirmed_generation).await
+}
+
+/// Starts a rollback with no Tauri command around it (the window and the gateway's `/admin` page both use it). The same
+/// confirmation rule as [`start_update`].
+pub(crate) async fn start_rollback(app: Arc<App>, handle: AppHandle, engine: EngineId, confirmed_generation: Option<u64>) -> Result<Value, String> {
     if matches!(app.instance.lock().unwrap().state, "starting" | "stopping") {
         return Err(UiErr::new(Coded::new(Code::EngineUpdateBusy), &[]).plain());
     }
     // The same rule as the update: the confirmation must belong to the instance that runs now, and the host checks it again under
     // its lock when it stops it.
     let live = live_engine(&app, engine).await;
-    check_confirmation(live.as_ref(), req.confirmed_generation).map_err(|u| u.plain())?;
+    check_confirmation(live.as_ref(), confirmed_generation).map_err(|u| u.plain())?;
     begin(&app).map_err(|c| UiErr::of(c).plain())?;
-    let out = rollback_run(&app, &handle, engine, live.is_some(), if_running_for(req.confirmed_generation)).await;
+    let out = rollback_run(&app, &handle, engine, live.is_some(), if_running_for(confirmed_generation)).await;
     let payload = match &out {
         Ok(v) => json!({ "kind": "rollback", "engine": engine.as_str(), "state": "rolled_back", "result": v, "ts_ms": now_ms() }),
         Err(u) => json!({ "kind": "rollback", "engine": engine.as_str(), "state": "failed", "result": { "outcome": "error", "result": u.coded.to_json() }, "ts_ms": now_ms() }),

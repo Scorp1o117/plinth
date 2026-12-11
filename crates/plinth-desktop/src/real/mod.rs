@@ -322,7 +322,7 @@ pub fn run() {
                 // exists - so its auto-load cannot race a replay (and the host refuses a start while a journal waits, anyway).
                 let root = st.library_root().await;
                 mtp::recover_at_start(&st, &h, root).await;
-                let slot = state::start_gateway(&st).await;
+                let slot = state::start_gateway(&st, &h).await;
                 match &slot {
                     Slot::Failed => {
                         let msg = st.gateway_error.lock().unwrap().clone().map(|c| c.english()).unwrap_or_default();
