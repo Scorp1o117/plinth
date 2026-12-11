@@ -102,7 +102,7 @@
     <header class="topbar">
       <a class="status-pill" href="#/monitor" aria-label="查看运行状态"><span class="dot ok" aria-hidden="true"></span><span>运行中 · Qwen4-35B-A3B · API 就绪</span></a>
       <div class="top-actions">
-        <a class="btn btn-pebble sm" href="#/prepare"><svg class="icon sm" aria-hidden="true"><use href="#i-download"/></svg><span>任务 1 · 62%</span></a>
+        <a class="download-entry" href="#/downloads" data-nav="downloads" aria-label="打开下载管理：2 个活动任务，1 个已暂停任务，活动文件传输约 82%"><svg class="icon sm" aria-hidden="true"><use href="#i-download"/></svg><span>下载</span><span class="download-count" aria-hidden="true">2</span><span class="download-meter" aria-hidden="true"><i style="--w: 82%"></i></span></a>
         <div class="guide-wrap">
           <button class="icon-btn" id="guide-button" aria-expanded="false" aria-controls="guide-menu" aria-label="打开教程与引导"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg></button>
           <div class="guide-menu" id="guide-menu" hidden>
@@ -352,7 +352,7 @@
           <div>
             <p class="t-eyebrow">DEPLOY · CONTEXTUAL</p>
             <div class="page-title-row"><h1 class="t-display" id="h-prepare" tabindex="-1">准备并启动</h1><span class="badge sand plain">下载中</span></div>
-            <p class="t-meta object-desc">这是选择模型后的确认页，不占一级导航；任务开始后可以离开，顶栏的任务入口会带你回来</p>
+            <p class="t-meta object-desc">这是选择模型后的确认页，不占一级导航；任务开始后可以离开，顶栏的持久「下载」入口会帮你找回它</p>
           </div>
           <div class="chips"><a class="btn btn-ghost sm" href="#/models">返回模型</a><span class="chip">自动配置</span><span class="chip line">可自定义</span></div>
         </div>
@@ -368,7 +368,7 @@
               <div><span class="kv-k">安装位置</span><span class="kv-v mono">D:\AI\Plinth\library</span></div>
               <div><span class="kv-k">兼容性</span><span class="kv-v">已验证组合 · 签名与 SHA-256 会校验</span></div>
             </div>
-            <div class="plan-actions"><button class="btn btn-primary" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>下载并启动</button><button class="btn btn-pebble" type="button">仅下载</button><a class="btn btn-outline" href="#/prepare/config"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>自定义运行配置</a></div>
+            <div class="plan-actions"><button class="btn btn-primary" type="button" data-download-jump="qwen4-4b"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>下载并启动</button><button class="btn btn-pebble" type="button">仅下载</button><a class="btn btn-outline" href="#/prepare/config"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>自定义运行配置</a></div>
             <ol class="stepper" aria-label="部署步骤"><li class="done">检查硬件与空间</li><li class="current">下载模型与组件</li><li>校验文件</li><li>安装引擎</li><li>启动并验证 API</li></ol>
           </section>
 
@@ -386,6 +386,244 @@
           <section class="card compact"><header><h2 class="t-card">失败时怎么恢复</h2></header><div class="mini-row"><div class="grow"><strong>已下载部分会保留</strong><span class="t-meta">网络失败后可继续，不让用户重复下载</span></div><button class="btn btn-pebble sm" type="button">重试</button></div><div class="mini-row"><div class="grow"><strong>校验失败不能跳过</strong><span class="t-meta">只能换可信来源或重新下载，保护模型文件完整性</span></div><button class="btn btn-outline sm" type="button">查看详情</button></div></section>
           <section class="card compact"><header><h2 class="t-card">高级配置入口</h2><span class="badge mist plain">渐进披露</span></header><p class="t-meta">基础部署默认自动；需要控制时展开同一个运行配置<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：渐进披露不是做一套专家模式。用户先看到模型、引擎、设备和存储结论；GPU Layers、KV Cache、MTP 与启动参数只在主动展开后出现，并仍写入同一个 per-model JSON。" data-hint="渐进披露不是专家模式。先给部署结论；高级项主动展开后出现，并写入同一个 per-model JSON。">?</span></p><a class="btn btn-outline sm" href="#/prepare/config"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>自定义运行配置</a></section>
         </div>
+      </section>
+
+      <section class="view" data-view="downloads" hidden aria-labelledby="h-downloads">
+        <div class="page-head">
+          <div>
+            <p class="t-eyebrow">DOWNLOADS · MODEL FILES</p>
+            <div class="page-title-row"><h1 class="t-display" id="h-downloads" tabindex="-1">下载</h1><span class="badge sand plain">1 个下载中</span><span class="badge mist plain">1 个已暂停</span><span class="badge lavender plain">1 个校验中</span></div>
+            <p class="t-meta object-desc">顶栏的「下载」是持久入口，不只是临时百分比 pill；v1 只管理模型文件以及随模型一起下载的分片、投影和 tokenizer 组件，不承诺全局队列或优先级</p>
+          </div>
+          <div class="chips"><span class="chip">v1 · 模型下载</span><span class="chip line">引擎安装 / 应用更新不在 v1</span></div>
+        </div>
+
+        <div class="download-facts" aria-label="下载恢复与范围说明">
+          <div class="download-fact"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><div><strong>离开后可找回</strong><span>刷新或重启后，仍在进行的任务会重新绑定并出现在这里，不会只能靠记忆回到准备页</span></div></div>
+          <div class="download-fact"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><div><strong>结束记录默认保留</strong><span>完成、失败和取消的记录留在「最近记录」；只有明确清除历史才移除</span></div></div>
+          <div class="download-fact"><svg class="icon" aria-hidden="true"><use href="#i-resume"/></svg><div><strong>可匹配续传</strong><span>取消或失败后，匹配的文件 checkpoint 可重试/续传；不清除磁盘文件就不用从头开始</span></div></div>
+        </div>
+
+        <div class="duplicate-note" id="duplicate-note" hidden role="status"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span><strong>这个下载任务已经存在。</strong>Plinth 不会重复创建第二个任务；已为你定位到正在下载的 Qwen4-4B 行。</span></div>
+
+        <section class="download-section" aria-labelledby="h-download-active">
+          <div class="download-section-head">
+            <div><h2 class="t-section" id="h-download-active">进行中</h2><p class="t-meta">当前仍在下载、暂停或校验的模型文件；每行操作只影响这一行</p></div>
+            <span class="badge sand plain">3 行</span>
+          </div>
+
+          <div class="download-list">
+            <article class="download-row is-downloading" id="download-qwen4-4b" data-download-row="qwen4-4b">
+              <div class="download-row-main">
+                <span class="thumb sand"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Qwen4-4B Instruct</strong><span class="badge sand plain">下载中</span></div>
+                  <span class="download-file mono">Qwen4-4B-Instruct-Q4_K_M.gguf · 主权重 + tokenizer</span>
+                  <span class="t-meta">来自「准备并启动」 · ModelScope · 任务可在刷新后继续</span>
+                </div>
+                <div class="download-percent"><strong>62%</strong><span>2.42 / 3.90 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Qwen4-4B 下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="62"><i style="--w: 62%"></i></div>
+                <div class="download-metrics">
+                  <span><b>38.2 MB/s</b><small>当前速度</small></span>
+                  <span><b>约 1 分 12 秒</b><small>预计剩余</small></span>
+                  <span><b>主权重</b><small>当前文件</small></span>
+                </div>
+              </div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Qwen4-4B Instruct 这个下载的操作">
+                  <button class="btn btn-pebble sm" type="button" data-demo-action="pause-download"><svg class="icon sm" aria-hidden="true"><use href="#i-pause"/></svg>暂停</button>
+                  <button class="btn btn-outline sm" type="button" data-demo-action="cancel-download">取消</button>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+
+            <article class="download-row is-paused" id="download-mistral-24b" data-download-row="mistral-24b">
+              <div class="download-row-main">
+                <span class="thumb mist"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Mistral Small 24B Instruct</strong><span class="badge mist plain">已暂停</span></div>
+                  <span class="download-file mono">Mistral-Small-24B-Instruct-Q5_K_M-00001-of-00002.gguf · 2 个分片</span>
+                  <span class="t-meta">用户暂停 · 已写入 checkpoint · 不占用当前网络</span>
+                </div>
+                <div class="download-percent"><strong>57%</strong><span>6.10 / 10.70 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Mistral Small 24B 下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="57"><i style="--w: 57%"></i></div>
+                <div class="download-metrics">
+                  <span><b>—</b><small>速度已暂停</small></span>
+                  <span><b>—</b><small>无 ETA</small></span>
+                  <span><b>分片 1 / 2</b><small>停在安全块边界</small></span>
+                </div>
+              </div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Mistral Small 24B Instruct 这个下载的操作">
+                  <button class="btn btn-primary sm" type="button" data-demo-action="resume-download"><svg class="icon sm" aria-hidden="true"><use href="#i-resume"/></svg>继续</button>
+                  <button class="btn btn-outline sm" type="button" data-demo-action="cancel-download">取消</button>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+
+            <article class="download-row is-verifying" id="download-vl-4b" data-download-row="vl-4b">
+              <div class="download-row-main">
+                <span class="thumb lavender"><svg class="icon" aria-hidden="true"><use href="#i-verify"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Qwen3.8-VL-4B Instruct</strong><span class="badge lavender plain">校验中</span></div>
+                  <span class="download-file mono">Qwen3.8-VL-4B-Q5_K_M.gguf + mmproj-F16.gguf</span>
+                  <span class="t-meta">传输已到 100%；校验完成前不会标成可启动</span>
+                </div>
+                <div class="download-percent"><strong>100%</strong><span>4.10 / 4.10 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Qwen3.8-VL-4B 传输进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><i style="--w: 100%"></i></div>
+                <div class="download-metrics">
+                  <span><b>校验 SHA-256</b><small>当前阶段</small></span>
+                  <span><b>2 / 2</b><small>组件已传完</small></span>
+                  <span><b>mmproj 随附</b><small>不当成独立模型</small></span>
+                </div>
+              </div>
+              <div class="download-note-line"><svg class="icon sm" aria-hidden="true"><use href="#i-info"/></svg><span>100% 只表示字节传完；现在仍在「校验中」，通过后才进入「导入/可用」</span></div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Qwen3.8-VL-4B 这个下载的操作">
+                  <button class="btn btn-outline sm" type="button" data-demo-action="cancel-download">取消</button>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+          </div>
+        </section>
+
+        <section class="prototype-lab" aria-labelledby="h-download-prototype">
+          <div class="grow"><strong id="h-download-prototype">原型状态演示</strong><span class="t-meta">这些控件只演示界面行为，不修改真实文件；真实重复入口是准备页的「下载并启动」</span></div>
+          <div class="engine-actions"><button class="btn btn-outline sm" type="button" data-download-jump="qwen4-4b"><svg class="icon sm" aria-hidden="true"><use href="#i-dedup"/></svg>模拟重复点击同一下载</button></div>
+        </section>
+
+        <section class="download-section" aria-labelledby="h-download-recent">
+          <div class="download-section-head">
+            <div><h2 class="t-section" id="h-download-recent">最近记录</h2><p class="t-meta">结束后的任务仍保留解释；「清除历史」只移除列表记录，和删除磁盘文件是两个独立动作</p></div>
+            <div class="engine-actions"><span class="badge mist plain">4 条</span><button class="btn btn-ghost sm" type="button" data-download-confirm="history"><svg class="icon sm" aria-hidden="true"><use href="#i-close"/></svg>清除历史</button></div>
+          </div>
+
+          <div class="download-list recent">
+            <article class="download-row is-failed" id="download-qwen35-32b" data-download-row="qwen35-32b">
+              <div class="download-row-main">
+                <span class="thumb sand"><svg class="icon" aria-hidden="true"><use href="#i-error"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Qwen3.5-32B Instruct</strong><span class="badge rose plain">下载失败</span></div>
+                  <span class="download-file mono">Qwen3.5-32B-Instruct-Q4_K_M.gguf · 单文件 GGUF</span>
+                  <span class="t-meta">12 分钟前 · 已保留 12.1 GB checkpoint</span>
+                </div>
+                <div class="download-percent"><strong>70%</strong><span>12.10 / 17.20 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Qwen3.5-32B 失败前下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="70"><i style="--w: 70%"></i></div>
+                <div class="download-metrics">
+                  <span><b>—</b><small>速度已停止</small></span>
+                  <span><b>—</b><small>无 ETA</small></span>
+                  <span><b>可重试</b><small>从 checkpoint</small></span>
+                </div>
+              </div>
+              <div class="download-reason"><svg class="icon sm" aria-hidden="true"><use href="#i-warning"/></svg><span><strong>失败原因：</strong>官方源 TLS 连接中断，自动回退前网络被重置；已下载部分保留，可从匹配的 checkpoint 重试。</span></div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Qwen3.5-32B 这个下载记录的操作">
+                  <button class="btn btn-primary sm" type="button" data-demo-action="retry-download"><svg class="icon sm" aria-hidden="true"><use href="#i-restart"/></svg>重试</button>
+                  <button class="btn btn-outline sm danger-trigger" type="button" data-download-confirm="delete" data-model="Qwen3.5-32B Instruct" data-kind-copy="部分下载与 checkpoint"><svg class="icon sm" aria-hidden="true"><use href="#i-close"/></svg>删除磁盘文件</button>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+
+            <article class="download-row is-cancelled" id="download-qwen35-7b" data-download-row="qwen35-7b">
+              <div class="download-row-main">
+                <span class="thumb mist"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Qwen3.5-7B Chat</strong><span class="badge mist plain">已取消</span></div>
+                  <span class="download-file mono">Qwen3.5-7B-Chat-Q4_K_M.gguf · 主权重</span>
+                  <span class="t-meta">昨天 22:14 · 取消不会删除已下载部分</span>
+                </div>
+                <div class="download-percent"><strong>44%</strong><span>1.95 / 4.40 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Qwen3.5-7B 取消前下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="44"><i style="--w: 44%"></i></div>
+                <div class="download-metrics">
+                  <span><b>1.95 GB</b><small>部分文件保留</small></span>
+                  <span><b>可续传</b><small>匹配 checkpoint</small></span>
+                  <span><b>未校验</b><small>尚未完整</small></span>
+                </div>
+              </div>
+              <div class="download-note-line"><svg class="icon sm" aria-hidden="true"><use href="#i-info"/></svg><span>取消只停止任务；不会悄悄删除 partial 文件。若不想保留磁盘内容，需要单独使用「删除磁盘文件」。</span></div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Qwen3.5-7B 这个下载记录的操作">
+                  <button class="btn btn-primary sm" type="button" data-demo-action="resume-download"><svg class="icon sm" aria-hidden="true"><use href="#i-resume"/></svg>继续下载</button>
+                  <button class="btn btn-outline sm danger-trigger" type="button" data-download-confirm="delete" data-model="Qwen3.5-7B Chat" data-kind-copy="部分下载与 checkpoint"><svg class="icon sm" aria-hidden="true"><use href="#i-close"/></svg>删除磁盘文件</button>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+
+            <article class="download-row is-startup-failed" id="download-vl-12b-startup" data-download-row="vl-12b-startup">
+              <div class="download-row-main">
+                <span class="thumb sand"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Qwen3.8-VL-12B Instruct</strong><span class="badge rose plain">启动失败</span><span class="badge sage plain">下载已完成</span></div>
+                  <span class="download-file mono">Qwen3.8-VL-12B-Q5_K_M.gguf + mmproj-F16.gguf</span>
+                  <span class="t-meta">来自「准备并启动」 · 下载与校验都已通过</span>
+                </div>
+                <div class="download-percent"><strong>100%</strong><span>9.80 / 9.80 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Qwen3.8-VL-12B 下载进度已完成" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><i style="--w: 100%"></i></div>
+                <ol class="stage-trail" aria-label="Qwen3.8-VL-12B 阶段状态"><li class="done">下载完成</li><li class="done">校验完成</li><li class="failed">启动失败</li></ol>
+              </div>
+              <div class="download-reason startup"><svg class="icon sm" aria-hidden="true"><use href="#i-warning"/></svg><span><strong>失败发生在启动阶段，不是下载失败。</strong>启动时端口 17871 被占用；模型文件已经完整通过校验，重试启动不需要重新下载。</span></div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Qwen3.8-VL-12B 这个记录的操作">
+                  <button class="btn btn-primary sm" type="button" data-demo-action="retry-startup"><svg class="icon sm" aria-hidden="true"><use href="#i-restart"/></svg>重试启动</button>
+                  <a class="btn btn-outline sm" href="#/models/downloaded?model=vl-12b">打开模型</a>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+
+            <article class="download-row is-complete" id="download-qwen4-35b" data-download-row="qwen4-35b">
+              <div class="download-row-main">
+                <span class="thumb sage"><svg class="icon" aria-hidden="true"><use href="#i-success"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Qwen4-35B-A3B · UD Q4_K_XL</strong><span class="badge sage plain">已完成</span><span class="badge ink">RUNNING</span></div>
+                  <span class="download-file mono">Qwen4-35B-A3B-UD-Q4_K_XL · 2 个分片 + MTP 草稿头</span>
+                  <span class="t-meta">今天 10:42 完成 · 已入库并正在运行</span>
+                </div>
+                <div class="download-percent"><strong>100%</strong><span>23.90 / 23.90 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Qwen4-35B 下载已完成" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><i style="--w: 100%"></i></div>
+                <div class="download-metrics">
+                  <span><b>SHA-256 通过</b><small>校验</small></span>
+                  <span><b>已导入模型库</b><small>归宿</small></span>
+                  <span><b>3 个组件</b><small>主权重 / 分片 / MTP</small></span>
+                </div>
+              </div>
+              <div class="in-use-guard"><svg class="icon sm" aria-hidden="true"><use href="#i-lock"/></svg><span>这些文件正在被运行中的模型使用；停止模型并再次确认前，不提供删除磁盘文件。</span></div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Qwen4-35B 这个完成记录的操作">
+                  <a class="btn btn-primary sm" href="#/models/downloaded?model=qwen4-35b"><svg class="icon sm" aria-hidden="true"><use href="#i-assets"/></svg>打开模型</a>
+                  <button class="btn btn-outline sm" type="button" disabled aria-disabled="true">删除磁盘文件</button>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+          </div>
+        </section>
       </section>
 
       <section class="view" data-view="params" hidden aria-labelledby="h-params">
@@ -841,6 +1079,18 @@
   </div>
 </div>
 <div class="prototype-mark">Plinth 0.1.8 UI 方向原型 · 静态示例</div>
+<dialog class="download-confirm" id="download-confirm" aria-labelledby="download-confirm-title" aria-describedby="download-confirm-copy download-confirm-consequence">
+  <form method="dialog" class="download-confirm-card">
+    <p class="t-eyebrow" id="download-confirm-kicker">DOWNLOADS · CONFIRM</p>
+    <h2 class="t-section" id="download-confirm-title">确认操作</h2>
+    <p id="download-confirm-copy"></p>
+    <div class="confirm-consequence" id="download-confirm-consequence"></div>
+    <div class="dialog-actions">
+      <button class="btn btn-ghost" type="submit" value="cancel">先保留</button>
+      <button class="btn btn-danger" type="submit" id="download-confirm-accept" value="confirm">确认</button>
+    </div>
+  </form>
+</dialog>
 <div class="toast" id="toast" hidden>已复制</div>
 <script src="prototype.js"></script>
 </body>

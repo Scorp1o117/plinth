@@ -29,7 +29,20 @@
 - 根据主人对说明文本密度的反馈，详细解释优先收进圆圈问号 hint：悬停约 1 秒后展开，键盘聚焦也能阅读；页面只保留短标签、单位和一行以内的关键后果。reduced-motion 下不允许依赖位移动画表达含义。
 - 上述内容属于设计/原型方向，主要待 P0-E 或更晚阶段评审后实施；**不扩大 P0-B 的集成部署范围，也不是生产 schema、文件格式或路由的批准**。
 
-### 1.3 最新 main 上已有的关键事实
+### 1.3 GitHub #235：模型下载管理原型输入
+
+- #235 的核心问题不是“显示一个百分比”，而是大模型下载开始以后，用户可以离开、回来、理解发生过什么，并能安全暂停、续传、重试或清理。
+- 0.1.8 原型当前采用的**设计候选**是：全局顶栏保留一个持久的 `下载` 入口，带活跃任务计数和聚合小进度条；它不是 rail 一级对象，也不是只在下载期间出现的 transient percentage pill。原型深链是 `#/downloads`。
+- 该页面是**模型下载管理器**，不是已经承诺的统一任务中心。v1 只覆盖模型文件，以及随模型一起下载的分片、mmproj/视觉投影、tokenizer 等组件；独立引擎安装、应用更新、全局队列和优先级排序明确是 later / out of scope。
+- 下载页固定分为 `进行中` 与 `最近记录`：`进行中`覆盖下载中、已暂停、100% 后仍校验/导入中的任务；`最近记录`保留失败、取消、启动失败和已完成记录，让用户离开后仍能重建上下文。
+- 行是对象卡片而不是后台 admin table：每行显示模型、量化/文件、当前阶段、已下载/总量；下载中显示速度和 ETA；失败行显示失败原因。行尾动作区明确标注“本行操作”，pause / resume / cancel / retry / open model / details 只作用于该行。
+- 重复点击同一模型文件的下载不会创建第二条任务；原型行为是说明“任务已经存在”，跳转或滚动到对应行并短暂高亮。
+- 100% 只表示字节传输完成，不等于可启动；校验或导入未完成时必须继续显示 `校验中` / `导入中`。经 `准备并启动` 发起的任务如果下载和校验已完成但启动失败，行状态必须明确写成启动阶段失败，不得伪装成下载失败。
+- 取消不是删除：取消保留 partial 文件和可匹配 checkpoint；重试/继续优先从匹配的 checkpoint 续传。`清除历史` 只移除结束记录，`删除磁盘文件` 才释放对应行文件，两者必须有独立动作和不同确认文案。运行中模型使用的文件不得出现看似可直接删除的破坏性动作。
+- reload/restart 的可理解恢复是设计验收的一部分：活动任务能重新找到，结束记录仍保留，匹配 partial checkpoint 可续传/重试；暂时无法恢复的文件事实不得伪装成可恢复任务。
+- 上述内容仍属于设计/原型方向，不是生产路由、任务 registry、下载后端或文件删除行为的批准。
+
+### 1.4 最新 main 上已有的关键事实
 
 - 前端是无构建步骤的原生 ES modules：`crates/plinth-desktop/ui/js/main.js` 负责 shell/router，`js/routes.js` 负责 `#/<view>/<tab>`，`js/screens/*.js` 是页面面板。
 - 当前生产视图是 `workspace / models / prepare / chat / tuning / assets / monitor / logs / settings / feedback / help`；**没有独立的 engines 视图**。
@@ -41,7 +54,7 @@
 - `start_instance_approved` 通过 engine host 启动；host 内部有 health/warm-up/native API probe，但这些细粒度阶段没有作为独立 UI 阶段事件暴露。
 - 当前 chat 事件只把 `tok_s / vram_mb / tokens / elapsed_ms` 写入 `S.chat.stats`；但是 `run_chat` 已经在请求中要求 `stream_options.include_usage`，网关层也已有 usage/timings 归一化逻辑，说明详细统计是合同扩展，不是凭空造数据。
 
-### 1.4 开放/近期 PR 记账
+### 1.5 开放/近期 PR 记账
 
 实施时必须先 rebase 到当时最新 main，再处理下列并存工作：
 
@@ -143,7 +156,7 @@
 6. `设置` — 底部固定，包含应用设置与“关于与项目”；
 7. `帮助` — 底部固定，承担教程/术语/排查/反馈，不再承担项目说明与 Star 的主归属。
 
-`准备` 不在 rail，但仍是可深链页面：`#/prepare`。顶部任务入口（原 download badge 的演进）指向当前部署或任务中心。
+`准备` 不在 rail，但仍是可深链页面：`#/prepare`。#235 原型选择把原 transient download percentage pill 演进为全局顶栏的持久 `下载` 入口：`#/downloads`。它不是 rail 一级对象，因为下载是作用在模型文件上的任务面，不是与模型/引擎并列的对象域；入口必须在不在 `准备` 页时也可点击。
 
 ### 3.2 页面责任一览
 
@@ -153,6 +166,7 @@
 | 模型 | 模型对象管理：发现、详情、文件/变体、组件、导入、已下载、切换 | 使用/部署/停止并切换 | `models.js`、`assets.js`、model file picker |
 | 引擎 | 引擎对象管理：安装、选择、验证、版本、更新、回滚、扫描目录、测试结果 | 安装/选择/更新/重试（按行状态唯一） | `workspace.js` 引擎卡、`engupd.js`、scan/found 逻辑 |
 | 准备（上下文页） | 一次部署确认 + 当前部署任务进度；不是独立工序入口 | `下载并启动` | `prepare.js`、部分 `models.js` detail、`tuning.js` |
+| 下载（#235 原型候选） | 模型文件/随附组件下载的进行中队列、最近记录、恢复与按行操作；v1 不是全局任务中心 | 暂停/继续/取消/重试/打开模型（按行状态唯一） | `downloadbadge.js`、prepare download progress、`.part.json` 文件事实 |
 | 对话 | 试聊、附件、思考流、停止、清空、每条模型回答底部的真实请求统计 | 发送/停止 | `chat.js`、attachments、chat backend |
 | 监控 | 线条图 + 数字的资源趋势；API 状态与接入；性能测试；请求/日志 | 查看/导出/跑 benchmark | `monitor.js`、`logs.js`、`hub.js` benchmark、settings snippets |
 | 设置 | 折叠分组管理应用级设置、安全确认、项目说明/链接/Star | 保存/启用/禁用按组 | `settings.js`、update/remote/storage/diagnostics、about/feedback metadata |
@@ -171,6 +185,7 @@
   - `#/prepare/config`：同一页中的自定义运行配置展开状态。
 - 未知 view 仍回 workspace；未知 tab 仍回该 view 的第一个 tab。
 - `#/models/params/<model-id>` 是 #219 原型正在验证的模型级参数编辑器候选深链；它必须在评审后才会变成生产合同。
+- `#/downloads` 是 #235 原型正在验证的模型下载管理候选深链；它同样必须在评审后才会变成生产合同。
 
 ### 4.2 迁移表
 
@@ -188,6 +203,7 @@
 | `#/prepare/confirm` | `#/prepare` | canonical 化到部署确认。 |
 | `#/prepare/config` | `#/prepare/config` | 新增配置展开状态；不是独立专业页。原型把它作为共享参数编辑器的部署上下文入口。 |
 | — | `#/models/params/<model-id>` | #219 原型候选：模型级共享参数编辑器深链；仍需 owner/DeepSeek/GPT 评审后才可转成生产路由。 |
+| — | `#/downloads` | #235 原型候选：持久顶栏 `下载` 入口落到模型下载管理页；仍需评审后才可转成生产路由。 |
 | `#/chat` | `#/chat` | 保留。 |
 | `#/engines` | `#/engines` | 新增一级页面。 |
 | `#/monitor` | `#/monitor/live`（可见名为“概览”） | 内部 id 继续用 `live` 以降低迁移成本。 |
@@ -224,7 +240,7 @@
 | 主题循环按钮（system/light/dark）与页面重绘 | 全局顶部 + 设置/常规 | 保留快捷切换；设置中仍可选择。 |
 | `refresh-all` 手动刷新硬件/实例/gateway/library/engines/settings | 全局顶部 | 保留；不得替代事件驱动更新。 |
 | 应用更新 badge、更新 dialog、notes、install now/later/pending restart | 独立 update badge + 设置/更新 | 保留双入口同一状态源；任务中心不把应用更新伪装成普通任务。 |
-| download badge | 任务中心入口 | 演进为统一任务入口；prepare 细节仍是其主落地页。 |
+| download badge | 持久顶栏 `下载` 入口 | #235 v1 原型演进为可见的 `下载` 入口与 `#/downloads`；它带计数/聚合状态，不再是只有下载中才出现的百分比 pill。统一任务中心只保留概念空间，不在 v1 承诺。 |
 | glossary term dialog、help link、copy button、shared confirm/big dialog | 共享组件 + 帮助 | 保留；新页面继续复用，不另造术语/确认体系。 |
 | dialog Escape/focus/close 行为 | 全局 shell | 保留并纳入可访问性验收。 |
 | onboarding open/resume | 帮助 + 右上角教程入口 | item 270 对齐；当前兼容出口不能在重构中坏掉。 |
@@ -456,10 +472,13 @@
 |---|---|---|
 | 1 检查硬件和可用空间 | `prepare::run` 的 `check` 已复查 free space、library root，并保存 active library | 直接映射；补充硬件/兼容摘要。 |
 | 2 安装必要引擎 | 非 native 路径中 `engine::ensure_build` 已在 download 前执行，但事件仍叫 `download` | 增加稳定 `stage=engine` 或独立 step/substep 字段，不能靠前端的本地化文案猜测。 |
-| 3 下载模型和组件 | 现有 `download` 聚合 bytes/rate/eta/file/endpoint/source/switched | 保留；source fallback 如实展示。 |
-| 4 必要格式转换 | plain GGUF `convert=skipped`；native/qeng 路径有额外 publish/patch/conversion | 按实际路径显示 done/skipped/error；不得虚构。 |
-| 5 启动引擎 | `launch` 调 `start_instance_approved` → host switch | 保留实例事件；失败显示 fallback offer。 |
-| 6 验证 API 并进入聊天 | host 内部 warm-up/native API probe 真实存在，但未单独 emit | 增加 validation progress/result；`进入聊天`是 UI continuation，不伪装为后端验证。 |
+| 3 下载模型和组件 | 现有 `download` 聚合 bytes/rate/eta/file/endpoint/source/switched | 保留；source fallback 如实展示。bytes/百分比只描述传输，不代表校验、导入或启动完成。 |
+| 4 校验并导入模型文件 | 目前常被折叠在 download 完成语义里，缺少独立 UI 事实 | 增加 `verify/import` 阶段或等价 substep；100% 传输后仍校验/导入时必须如实显示。 |
+| 5 必要格式转换 | plain GGUF `convert=skipped`；native/qeng 路径有额外 publish/patch/conversion | 按实际路径显示 done/skipped/error；不得虚构。 |
+| 6 启动引擎 | `launch` 调 `start_instance_approved` → host switch | 保留实例事件；失败显示 fallback offer。 |
+| 7 验证 API 并进入聊天 | host 内部 warm-up/native API probe 真实存在，但未单独 emit | 增加 validation progress/result；`进入聊天`是 UI continuation，不伪装为后端验证。 |
+
+阶段顺序必须由后端真实事件决定：plain GGUF 的转换可以是 skipped，native/qeng 路径的 conversion/publish 与校验/导入先后也可能不同；UI 只按实际 `stage`/`substep` 展示，不用固定 mock 顺序掩盖事实。
 
 ### 7.2 部署确认规则
 
@@ -468,29 +487,44 @@
 - 如果执行中发现与确认内容不一致（需要更多空间、额外大文件、删除/覆盖、停止运行模型、改变安全设置），必须停止在安全边界并重新说明；不得借“集成流程”绕过 `guard::check_run` 或现有安全 guard。
 - `仅下载`仍是次要路径；完成状态是 ready，不得假装已启动。
 
-### 7.3 任务中心目标模型
+### 7.3 任务中心目标模型与 #235 下载管理原型
 
-顶部任务入口从“单个 download badge”演进为任务中心，但第一阶段只收拢真实可恢复/可观察任务：
+远期统一任务中心可以收拢 prepare/deployment、engine install/update/rollback、MTP upgrade、model import、library move 等真实可恢复/可观察任务，应用更新也仍应保留独立 update badge，而不是伪装成普通任务。**但 #235 的 v1 原型刻意更窄**：它只把持久顶栏 `下载` 入口做成模型下载管理器，给未来任务中心保留概念空间，不在 v1 承诺全局队列、优先级或跨类型任务编排。
 
-- prepare/deployment；
-- engine install；
-- engine update/rollback；
-- MTP upgrade；
-- model import；
-- library move。
+#235 v1 的对象范围：模型主权重文件，以及随同一模型下载的分片、mmproj/视觉投影、tokenizer 等组件。独立 engine install、应用更新、MTP 升级、library move、全局 queue/priority 都明确是 later/out of scope。
 
-应用更新保留独立 update badge，不伪装成普通模型/引擎任务。
+#### 原型行状态模型
 
-建议的统一 summary shape（新增字段向后兼容，不破坏现有 `task://progress`）：
+| 行状态 | 真实含义 | 行内可用动作示例 |
+|---|---|---|
+| `downloading` | 仍在传输字节；百分比只表示传输进度 | 暂停、取消、详情 |
+| `paused` | 用户暂停；已写入字节和 checkpoint 保留，速度/ETA 不应假装仍存在 | 继续、取消、详情 |
+| `verifying/importing` | 传输可到 100%，但 SHA/组件完整性校验或导入尚未完成，不能说“已可启动” | 取消（如实现允许）、详情 |
+| `download_failed` | 失败发生在下载/来源/校验等下载链路；原因必须展示 | 重试、删除磁盘文件、详情 |
+| `cancelled` | 用户取消；partial 文件保留，是否能续传取决于 checkpoint 匹配 | 继续下载、删除磁盘文件、详情 |
+| `startup_failed` | 下载与校验已完成，失败发生在启动/API validation 阶段；不得标成下载失败 | 重试启动、打开模型、详情 |
+| `done` | 文件已导入模型库并可被对应模型使用 | 打开模型、详情；删除磁盘文件必须在使用状态 guard 后才可出现 |
+
+行尾动作区必须在视觉上属于该行，不能像页面级 toolbar。完成行的 `打开模型` 应落到对应模型对象；运行中或仍被使用的文件不得给出看似可立刻删除的破坏性动作。
+
+#### 取消、重试、重复与恢复语义
+
+- 取消只停止任务，不静默删除 partial 文件或 checkpoint；删除磁盘文件是独立破坏性动作。
+- 重试/继续必须优先匹配已有 checkpoint，且不重复下载已确认字节；checkpoint 不存在、hash/context 不匹配或文件被用户改动时要如实回退，而不是假装续传。
+- 同一模型文件/变体重复触发下载时，不创建第二个并行任务；UI 应说明任务已存在，并跳转、滚动、高亮已有行。
+- `清除历史` 只移除结束记录，不释放磁盘空间；`删除磁盘文件` 只作用于对应行文件和 checkpoint，不清除历史记录本身。两个确认文案必须分别写出对象和后果。
+- reload/restart 后，仍活动的任务应能重新绑定并出现在 `进行中`；完成、失败、取消、启动失败记录留在 `最近记录`；可匹配 partial checkpoint 可以继续/重试。暂时无法恢复的文件事实不得写成可恢复任务。
+
+#### 远期统一 summary shape（不是 #235 v1 承诺）
 
 ```json
 {
   "task_id": "task-12",
-  "kind": "prepare|engine|engine_update|mtp|import|library_move",
+  "kind": "model_download|prepare|engine|engine_update|mtp|import|library_move",
   "title": "Qwen4-35B-A3B",
   "state": "running|paused|error|cancelled|done",
-  "stage": "check|engine|download|convert|launch|validate",
-  "pct": 0.62,
+  "stage": "check|engine|download|verify|import|convert|launch|validate",
+  "transfer_pct": 0.62,
   "bytes_done": 0,
   "bytes_total": 0,
   "rate_bps": 0,
@@ -504,9 +538,12 @@
 }
 ```
 
+这里的 `transfer_pct`/bytes 只表示字节传输；`verify`、`import`、`launch`、`validate` 是独立阶段事实，不能把 100% 传输显示成已验证、已导入或已启动。
+
 ### 7.4 恢复与并发
 
 - 现有 `resumeRun` / `bindTask` / `adoptTask` 必须保留；reload 后真实进度不能归零。
+- #235 的模型下载 v1 恢复验收更具体：活动下载/校验/导入任务应重新出现在 `进行中`；失败、取消、完成、启动失败默认留在 `最近记录`；可匹配的 partial checkpoint 可以继续/重试；清除历史只移除结束记录，不得删除 partial/checkpoint 或影响活动任务恢复。
 - `task_active` 需要扩展为统一任务快照，至少覆盖 engine/MTP 这类当前明确缺失的 kind；暂时无法恢复的任务必须标 `recoverable:false` 或不出现在“可继续操作”的列表里。
 - `.part.json` leftovers 继续只读展示为文件事实；可从新下载复用，但不得写成“可恢复任务”。
 - 建议仍保持**一个主部署任务**。用户选择另一个模型时，不得静默取消旧任务；若产品决定替换，需要明确确认“取消当前部署任务”。这是取消/进度损失场景，不违反“普通步骤不打扰”。
@@ -722,7 +759,7 @@
 ### 13.1 主路径
 
 - 从“已选定推荐模型”的部署确认开始，普通路径最多一次主点击 `下载并启动`；从模型卡片开始最多三次主点击（选择/确认/必要的大存储确认不计为普通步骤）。
-- 部署链六阶段如实显示；普通阶段不逐个弹确认。
+- 部署链各阶段如实显示；下载字节、校验/导入、启动、API validation 不互相伪装，普通阶段不逐个弹确认。
 - validation 完成后按 §7.5 进入聊天或给出唯一完成 continuation。
 
 ### 13.2 功能不丢
@@ -734,7 +771,8 @@
 ### 13.3 路由与恢复
 
 - §4 所有旧 hash 都落到目标位置，Back 不回弹。
-- reload 后 prepare/download 进度恢复；目标任务中心覆盖的任务按 `recoverable` 如实恢复或标注。
+- `#/downloads` 原型验收时，`#/downloads`、`#/models/params/<model-id>`、`#/models/find`、`#/prepare/config` 与至少一个既有对象页都必须可直达。
+- reload 后 prepare/download 进度恢复；模型下载 v1 的活动任务、结束记录和可匹配 partial checkpoint 按 §7.4 如实恢复或标注，未来统一任务中心再按 `recoverable` 扩展。
 - unknown view/tab fallback 保持。
 
 ### 13.4 真实性

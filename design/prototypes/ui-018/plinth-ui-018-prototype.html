@@ -909,7 +909,7 @@ details.engine-row[open] > summary { border-bottom: var(--layout-hairline) solid
 .stepper li.current { color: var(--color-ink); font-weight: 700; }
 .stepper li.current::before { background: linear-gradient(90deg, var(--color-action) 62%, var(--color-bar-rest) 62%); }
 .progress { height: 10px; border-radius: var(--radius-full); background: var(--color-chip); overflow: hidden; }
-.progress > i { display: block; height: 100%; width: 62%; background: var(--color-action); border-radius: inherit; }
+.progress > i { display: block; height: 100%; width: var(--w, 62%); background: var(--color-action); border-radius: inherit; }
 .dl-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-10); }
 .dl-stat { background: var(--color-chip); padding: var(--space-10) var(--space-12); border-radius: var(--radius-row); }
 .dl-stat b { display: block; color: var(--color-ink); font-variant-numeric: tabular-nums; }
@@ -1123,6 +1123,100 @@ input[type="range"]:focus-visible { outline: var(--layout-focus-w) solid var(--c
 .command-card .inline-info { align-items: flex-start; }
 .params-save-bar { position: sticky; bottom: 0; z-index: 10; display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); margin-top: var(--layout-card-gap); padding: var(--space-10) var(--space-12); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-card); background: color-mix(in srgb, var(--color-paper) 88%, transparent); box-shadow: 0 -8px 24px rgba(0, 0, 0, .08); backdrop-filter: blur(12px); }
 
+
+/* persistent downloads entry */
+.download-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-height: var(--layout-control-h-sm);
+  padding: 0 var(--space-8) 0 var(--space-14);
+  border: var(--layout-outline-w) solid var(--color-outline);
+  border-radius: var(--radius-full);
+  background: var(--color-pebble);
+  color: var(--color-ink);
+  font: var(--type-meta);
+  font-weight: 700;
+  transition: background-color var(--t-fast), color var(--t-fast), border-color var(--t-fast), transform var(--t-release);
+}
+.download-entry:hover { background: var(--color-hover); border-color: var(--color-ink); }
+.download-entry:active { transform: scale(var(--motion-press-scale)); }
+.download-entry[aria-current="page"] { background: var(--color-action); color: var(--color-on-action); border-color: transparent; }
+.download-count { display: inline-grid; place-items: center; min-width: 24px; height: 24px; padding: 0 var(--space-6); border-radius: var(--radius-full); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-badge-plain); font-weight: 800; }
+.download-meter { width: 34px; height: 5px; overflow: hidden; border-radius: var(--radius-full); background: var(--color-bar-rest); }
+.download-meter > i { display: block; width: var(--w, 0%); height: 100%; border-radius: inherit; background: currentColor; }
+
+/* Downloads manager: object rows, not an admin table */
+.download-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--layout-card-gap); }
+.download-fact { display: flex; align-items: flex-start; gap: var(--space-10); min-width: 0; padding: var(--space-12) var(--space-14); border-radius: var(--radius-card); background: var(--color-pebble); }
+.download-fact .icon { width: 21px; height: 21px; flex: none; color: var(--color-ink); margin-top: 1px; }
+.download-fact > div { display: grid; gap: 3px; min-width: 0; }
+.download-fact strong { color: var(--color-ink); }
+.download-fact span { color: var(--color-secondary); font: var(--type-meta); line-height: 1.5; }
+.prototype-lab { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); margin-top: var(--layout-card-gap); padding: var(--space-10) var(--space-12); border: var(--layout-hairline) dashed var(--color-outline); border-radius: var(--radius-row); background: var(--color-chip); }
+.prototype-lab .grow { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.prototype-lab strong { color: var(--color-ink); }
+.duplicate-note { display: flex; align-items: flex-start; gap: var(--space-10); margin-top: var(--space-12); padding: var(--space-10) var(--space-12); border-radius: var(--radius-row); background: var(--color-badge-mist); color: var(--color-badge-ink); font: var(--type-meta); line-height: 1.5; }
+.duplicate-note[hidden] { display: none; }
+.duplicate-note .icon { width: 20px; height: 20px; flex: none; }
+.download-section { display: grid; gap: var(--space-12); margin-top: var(--space-20); }
+.download-section-head { display: flex; align-items: end; justify-content: space-between; gap: var(--space-12); padding: 0 var(--space-4); }
+.download-section-head > div { display: grid; gap: 2px; min-width: 0; }
+.download-section-head h2 { font-size: 24px; }
+.download-section-head p { max-width: 72ch; }
+.download-list { display: grid; gap: var(--space-12); }
+.download-row { --row-tone: var(--color-badge-mist); position: relative; display: grid; gap: var(--space-12); min-width: 0; overflow: clip; padding: var(--space-14) var(--space-16) var(--space-12); border-radius: var(--radius-card); background: var(--color-pebble); transition: box-shadow var(--t-select), background-color var(--t-base), transform var(--t-release); }
+.download-row::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 5px; background: var(--row-tone); }
+.download-row.is-downloading { --row-tone: var(--color-badge-sand); }
+.download-row.is-paused { --row-tone: var(--color-badge-mist); }
+.download-row.is-verifying { --row-tone: var(--color-badge-lavender); }
+.download-row.is-failed, .download-row.is-startup-failed { --row-tone: var(--color-badge-rose); }
+.download-row.is-cancelled { --row-tone: var(--color-badge-mist); }
+.download-row.is-complete { --row-tone: var(--color-badge-sage); }
+.download-row.is-highlighted { box-shadow: inset 0 0 0 var(--layout-focus-w) var(--color-ink), 0 12px 34px rgba(0, 0, 0, .10); }
+.download-row-main { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--space-12); min-width: 0; padding-left: var(--space-6); }
+.download-copy { display: grid; gap: 4px; min-width: 0; }
+.download-titleline { display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap; min-width: 0; }
+.download-titleline strong { color: var(--color-ink); font-size: 17px; overflow-wrap: anywhere; }
+.download-file { color: var(--color-secondary); overflow-wrap: anywhere; }
+.download-percent { display: grid; justify-items: end; gap: 1px; color: var(--color-secondary); font: var(--type-meta); white-space: nowrap; }
+.download-percent strong { color: var(--color-ink); font-size: 25px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.download-percent span { font-variant-numeric: tabular-nums; }
+.download-progress-block { display: grid; grid-template-columns: minmax(170px, .62fr) minmax(0, 1fr); align-items: center; gap: var(--space-12); margin-left: calc(46px + var(--space-12)); }
+.download-progress { height: 9px; }
+.download-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-8); }
+.download-metrics > span { display: grid; gap: 1px; min-width: 0; padding: var(--space-8) var(--space-10); border-radius: var(--radius-row); background: var(--color-chip); }
+.download-metrics b { color: var(--color-ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.download-metrics small { color: var(--color-secondary); font: var(--type-tab-label); }
+.download-reason, .download-note-line, .in-use-guard { display: flex; align-items: flex-start; gap: var(--space-8); margin-left: calc(46px + var(--space-12)); padding: var(--space-8) var(--space-10); border-radius: var(--radius-row); font: var(--type-meta); line-height: 1.5; }
+.download-reason { background: var(--color-badge-rose); color: var(--color-badge-ink); }
+.download-reason.startup { background: var(--color-badge-sand); }
+.download-note-line { background: var(--color-chip); color: var(--color-text); }
+.in-use-guard { background: var(--color-badge-mist); color: var(--color-badge-ink); }
+.download-reason .icon, .download-note-line .icon, .in-use-guard .icon { width: 18px; height: 18px; flex: none; margin-top: 1px; }
+.stage-trail { display: flex; align-items: center; gap: var(--space-6); flex-wrap: wrap; list-style: none; padding: 0; margin: 0; }
+.stage-trail li { min-height: 28px; display: inline-flex; align-items: center; padding: 0 var(--space-10); border-radius: var(--radius-full); background: var(--color-chip); color: var(--color-secondary); font: var(--type-meta); }
+.stage-trail li.done { background: var(--color-badge-sage); color: var(--color-badge-ink); }
+.stage-trail li.failed { background: var(--color-badge-rose); color: var(--color-badge-ink); font-weight: 700; }
+.download-actions { display: flex; align-items: center; justify-content: space-between; gap: var(--space-10); margin-left: calc(46px + var(--space-12)); padding-top: var(--space-10); border-top: var(--layout-hairline) solid var(--color-hairline); }
+.row-scope { flex: none; display: inline-flex; align-items: center; min-height: 24px; padding: 0 var(--space-8); border-radius: var(--radius-full); background: var(--color-chip); color: var(--color-secondary); font: var(--type-tab-label); }
+.row-action-buttons { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-8); flex-wrap: wrap; }
+.danger-trigger:hover:not(:disabled) { background: var(--color-badge-rose); border-color: var(--color-badge-rose); color: var(--color-badge-ink); }
+
+/* distinct destructive confirmations */
+.download-confirm { width: min(520px, calc(100vw - 32px)); padding: 0; border: 0; border-radius: var(--radius-card); background: transparent; color: var(--color-text); }
+.download-confirm::backdrop { background: var(--color-scrim); }
+.download-confirm-card { display: grid; gap: var(--space-12); padding: var(--space-20); border-radius: var(--radius-card); background: var(--color-pebble); box-shadow: 0 24px 80px rgba(0, 0, 0, .24); }
+.download-confirm-card h2 { font-size: 25px; }
+.download-confirm-card p { line-height: 1.6; }
+.confirm-consequence { padding: var(--space-10) var(--space-12); border-radius: var(--radius-row); background: var(--color-chip); color: var(--color-text); font: var(--type-meta); line-height: 1.55; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: var(--space-8); flex-wrap: wrap; }
+.btn-danger { background: var(--color-badge-rose); color: var(--color-badge-ink); border-color: transparent; }
+.btn-danger:hover:not(:disabled) { box-shadow: inset 0 0 0 var(--layout-outline-w) var(--color-ink); }
+@media (prefers-reduced-motion: reduce) {
+  .download-row, .download-entry { transition-property: background-color, color, border-color; }
+}
+
 /* collapsed explanatory details */
 details.fold { border-top: var(--layout-hairline) solid var(--color-hairline); padding-top: var(--space-10); }
 details.fold summary { cursor: pointer; color: var(--color-ink); font-weight: 600; }
@@ -1141,6 +1235,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
   .model-detail { position: static; }
   .params-context-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .three-col, .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .download-facts { grid-template-columns: 1fr; }
   .settings-layout { grid-template-columns: 1fr; }
   .settings-nav { position: static; display: flex; overflow-x: auto; padding-bottom: var(--space-4); }
   .settings-nav a { white-space: nowrap; }
@@ -1177,6 +1272,13 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
   .stepper li::before { width: 7px; height: 22px; }
   .api-strip { grid-template-columns: auto minmax(0,1fr); border-radius: var(--radius-row); }
   .api-strip button { grid-column: 1 / -1; justify-self: start; }
+  .prototype-lab, .download-section-head, .download-actions { align-items: flex-start; flex-direction: column; }
+  .download-row-main { grid-template-columns: auto minmax(0, 1fr); }
+  .download-percent { grid-column: 2; justify-items: start; display: flex; align-items: baseline; gap: var(--space-8); white-space: normal; }
+  .download-progress-block, .download-reason, .download-note-line, .in-use-guard, .download-actions { margin-left: 0; }
+  .download-progress-block { grid-template-columns: 1fr; }
+  .download-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .row-action-buttons { justify-content: flex-start; }
 }
 </style>
 </head>
@@ -1272,7 +1374,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
     <header class="topbar">
       <a class="status-pill" href="#/monitor" aria-label="查看运行状态"><span class="dot ok" aria-hidden="true"></span><span>运行中 · Qwen4-35B-A3B · API 就绪</span></a>
       <div class="top-actions">
-        <a class="btn btn-pebble sm" href="#/prepare"><svg class="icon sm" aria-hidden="true"><use href="#i-download"/></svg><span>任务 1 · 62%</span></a>
+        <a class="download-entry" href="#/downloads" data-nav="downloads" aria-label="打开下载管理：2 个活动任务，1 个已暂停任务，活动文件传输约 82%"><svg class="icon sm" aria-hidden="true"><use href="#i-download"/></svg><span>下载</span><span class="download-count" aria-hidden="true">2</span><span class="download-meter" aria-hidden="true"><i style="--w: 82%"></i></span></a>
         <div class="guide-wrap">
           <button class="icon-btn" id="guide-button" aria-expanded="false" aria-controls="guide-menu" aria-label="打开教程与引导"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg></button>
           <div class="guide-menu" id="guide-menu" hidden>
@@ -1522,7 +1624,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
           <div>
             <p class="t-eyebrow">DEPLOY · CONTEXTUAL</p>
             <div class="page-title-row"><h1 class="t-display" id="h-prepare" tabindex="-1">准备并启动</h1><span class="badge sand plain">下载中</span></div>
-            <p class="t-meta object-desc">这是选择模型后的确认页，不占一级导航；任务开始后可以离开，顶栏的任务入口会带你回来</p>
+            <p class="t-meta object-desc">这是选择模型后的确认页，不占一级导航；任务开始后可以离开，顶栏的持久「下载」入口会帮你找回它</p>
           </div>
           <div class="chips"><a class="btn btn-ghost sm" href="#/models">返回模型</a><span class="chip">自动配置</span><span class="chip line">可自定义</span></div>
         </div>
@@ -1538,7 +1640,7 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
               <div><span class="kv-k">安装位置</span><span class="kv-v mono">D:\AI\Plinth\library</span></div>
               <div><span class="kv-k">兼容性</span><span class="kv-v">已验证组合 · 签名与 SHA-256 会校验</span></div>
             </div>
-            <div class="plan-actions"><button class="btn btn-primary" type="button"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>下载并启动</button><button class="btn btn-pebble" type="button">仅下载</button><a class="btn btn-outline" href="#/prepare/config"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>自定义运行配置</a></div>
+            <div class="plan-actions"><button class="btn btn-primary" type="button" data-download-jump="qwen4-4b"><svg class="icon sm" aria-hidden="true"><use href="#i-start"/></svg>下载并启动</button><button class="btn btn-pebble" type="button">仅下载</button><a class="btn btn-outline" href="#/prepare/config"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>自定义运行配置</a></div>
             <ol class="stepper" aria-label="部署步骤"><li class="done">检查硬件与空间</li><li class="current">下载模型与组件</li><li>校验文件</li><li>安装引擎</li><li>启动并验证 API</li></ol>
           </section>
 
@@ -1556,6 +1658,244 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
           <section class="card compact"><header><h2 class="t-card">失败时怎么恢复</h2></header><div class="mini-row"><div class="grow"><strong>已下载部分会保留</strong><span class="t-meta">网络失败后可继续，不让用户重复下载</span></div><button class="btn btn-pebble sm" type="button">重试</button></div><div class="mini-row"><div class="grow"><strong>校验失败不能跳过</strong><span class="t-meta">只能换可信来源或重新下载，保护模型文件完整性</span></div><button class="btn btn-outline sm" type="button">查看详情</button></div></section>
           <section class="card compact"><header><h2 class="t-card">高级配置入口</h2><span class="badge mist plain">渐进披露</span></header><p class="t-meta">基础部署默认自动；需要控制时展开同一个运行配置<span class="hint-dot" tabindex="0" role="note" aria-label="详细说明：渐进披露不是做一套专家模式。用户先看到模型、引擎、设备和存储结论；GPU Layers、KV Cache、MTP 与启动参数只在主动展开后出现，并仍写入同一个 per-model JSON。" data-hint="渐进披露不是专家模式。先给部署结论；高级项主动展开后出现，并写入同一个 per-model JSON。">?</span></p><a class="btn btn-outline sm" href="#/prepare/config"><svg class="icon sm" aria-hidden="true"><use href="#i-tuning"/></svg>自定义运行配置</a></section>
         </div>
+      </section>
+
+      <section class="view" data-view="downloads" hidden aria-labelledby="h-downloads">
+        <div class="page-head">
+          <div>
+            <p class="t-eyebrow">DOWNLOADS · MODEL FILES</p>
+            <div class="page-title-row"><h1 class="t-display" id="h-downloads" tabindex="-1">下载</h1><span class="badge sand plain">1 个下载中</span><span class="badge mist plain">1 个已暂停</span><span class="badge lavender plain">1 个校验中</span></div>
+            <p class="t-meta object-desc">顶栏的「下载」是持久入口，不只是临时百分比 pill；v1 只管理模型文件以及随模型一起下载的分片、投影和 tokenizer 组件，不承诺全局队列或优先级</p>
+          </div>
+          <div class="chips"><span class="chip">v1 · 模型下载</span><span class="chip line">引擎安装 / 应用更新不在 v1</span></div>
+        </div>
+
+        <div class="download-facts" aria-label="下载恢复与范围说明">
+          <div class="download-fact"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><div><strong>离开后可找回</strong><span>刷新或重启后，仍在进行的任务会重新绑定并出现在这里，不会只能靠记忆回到准备页</span></div></div>
+          <div class="download-fact"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><div><strong>结束记录默认保留</strong><span>完成、失败和取消的记录留在「最近记录」；只有明确清除历史才移除</span></div></div>
+          <div class="download-fact"><svg class="icon" aria-hidden="true"><use href="#i-resume"/></svg><div><strong>可匹配续传</strong><span>取消或失败后，匹配的文件 checkpoint 可重试/续传；不清除磁盘文件就不用从头开始</span></div></div>
+        </div>
+
+        <div class="duplicate-note" id="duplicate-note" hidden role="status"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span><strong>这个下载任务已经存在。</strong>Plinth 不会重复创建第二个任务；已为你定位到正在下载的 Qwen4-4B 行。</span></div>
+
+        <section class="download-section" aria-labelledby="h-download-active">
+          <div class="download-section-head">
+            <div><h2 class="t-section" id="h-download-active">进行中</h2><p class="t-meta">当前仍在下载、暂停或校验的模型文件；每行操作只影响这一行</p></div>
+            <span class="badge sand plain">3 行</span>
+          </div>
+
+          <div class="download-list">
+            <article class="download-row is-downloading" id="download-qwen4-4b" data-download-row="qwen4-4b">
+              <div class="download-row-main">
+                <span class="thumb sand"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Qwen4-4B Instruct</strong><span class="badge sand plain">下载中</span></div>
+                  <span class="download-file mono">Qwen4-4B-Instruct-Q4_K_M.gguf · 主权重 + tokenizer</span>
+                  <span class="t-meta">来自「准备并启动」 · ModelScope · 任务可在刷新后继续</span>
+                </div>
+                <div class="download-percent"><strong>62%</strong><span>2.42 / 3.90 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Qwen4-4B 下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="62"><i style="--w: 62%"></i></div>
+                <div class="download-metrics">
+                  <span><b>38.2 MB/s</b><small>当前速度</small></span>
+                  <span><b>约 1 分 12 秒</b><small>预计剩余</small></span>
+                  <span><b>主权重</b><small>当前文件</small></span>
+                </div>
+              </div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Qwen4-4B Instruct 这个下载的操作">
+                  <button class="btn btn-pebble sm" type="button" data-demo-action="pause-download"><svg class="icon sm" aria-hidden="true"><use href="#i-pause"/></svg>暂停</button>
+                  <button class="btn btn-outline sm" type="button" data-demo-action="cancel-download">取消</button>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+
+            <article class="download-row is-paused" id="download-mistral-24b" data-download-row="mistral-24b">
+              <div class="download-row-main">
+                <span class="thumb mist"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Mistral Small 24B Instruct</strong><span class="badge mist plain">已暂停</span></div>
+                  <span class="download-file mono">Mistral-Small-24B-Instruct-Q5_K_M-00001-of-00002.gguf · 2 个分片</span>
+                  <span class="t-meta">用户暂停 · 已写入 checkpoint · 不占用当前网络</span>
+                </div>
+                <div class="download-percent"><strong>57%</strong><span>6.10 / 10.70 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Mistral Small 24B 下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="57"><i style="--w: 57%"></i></div>
+                <div class="download-metrics">
+                  <span><b>—</b><small>速度已暂停</small></span>
+                  <span><b>—</b><small>无 ETA</small></span>
+                  <span><b>分片 1 / 2</b><small>停在安全块边界</small></span>
+                </div>
+              </div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Mistral Small 24B Instruct 这个下载的操作">
+                  <button class="btn btn-primary sm" type="button" data-demo-action="resume-download"><svg class="icon sm" aria-hidden="true"><use href="#i-resume"/></svg>继续</button>
+                  <button class="btn btn-outline sm" type="button" data-demo-action="cancel-download">取消</button>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+
+            <article class="download-row is-verifying" id="download-vl-4b" data-download-row="vl-4b">
+              <div class="download-row-main">
+                <span class="thumb lavender"><svg class="icon" aria-hidden="true"><use href="#i-verify"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Qwen3.8-VL-4B Instruct</strong><span class="badge lavender plain">校验中</span></div>
+                  <span class="download-file mono">Qwen3.8-VL-4B-Q5_K_M.gguf + mmproj-F16.gguf</span>
+                  <span class="t-meta">传输已到 100%；校验完成前不会标成可启动</span>
+                </div>
+                <div class="download-percent"><strong>100%</strong><span>4.10 / 4.10 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Qwen3.8-VL-4B 传输进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><i style="--w: 100%"></i></div>
+                <div class="download-metrics">
+                  <span><b>校验 SHA-256</b><small>当前阶段</small></span>
+                  <span><b>2 / 2</b><small>组件已传完</small></span>
+                  <span><b>mmproj 随附</b><small>不当成独立模型</small></span>
+                </div>
+              </div>
+              <div class="download-note-line"><svg class="icon sm" aria-hidden="true"><use href="#i-info"/></svg><span>100% 只表示字节传完；现在仍在「校验中」，通过后才进入「导入/可用」</span></div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Qwen3.8-VL-4B 这个下载的操作">
+                  <button class="btn btn-outline sm" type="button" data-demo-action="cancel-download">取消</button>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+          </div>
+        </section>
+
+        <section class="prototype-lab" aria-labelledby="h-download-prototype">
+          <div class="grow"><strong id="h-download-prototype">原型状态演示</strong><span class="t-meta">这些控件只演示界面行为，不修改真实文件；真实重复入口是准备页的「下载并启动」</span></div>
+          <div class="engine-actions"><button class="btn btn-outline sm" type="button" data-download-jump="qwen4-4b"><svg class="icon sm" aria-hidden="true"><use href="#i-dedup"/></svg>模拟重复点击同一下载</button></div>
+        </section>
+
+        <section class="download-section" aria-labelledby="h-download-recent">
+          <div class="download-section-head">
+            <div><h2 class="t-section" id="h-download-recent">最近记录</h2><p class="t-meta">结束后的任务仍保留解释；「清除历史」只移除列表记录，和删除磁盘文件是两个独立动作</p></div>
+            <div class="engine-actions"><span class="badge mist plain">4 条</span><button class="btn btn-ghost sm" type="button" data-download-confirm="history"><svg class="icon sm" aria-hidden="true"><use href="#i-close"/></svg>清除历史</button></div>
+          </div>
+
+          <div class="download-list recent">
+            <article class="download-row is-failed" id="download-qwen35-32b" data-download-row="qwen35-32b">
+              <div class="download-row-main">
+                <span class="thumb sand"><svg class="icon" aria-hidden="true"><use href="#i-error"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Qwen3.5-32B Instruct</strong><span class="badge rose plain">下载失败</span></div>
+                  <span class="download-file mono">Qwen3.5-32B-Instruct-Q4_K_M.gguf · 单文件 GGUF</span>
+                  <span class="t-meta">12 分钟前 · 已保留 12.1 GB checkpoint</span>
+                </div>
+                <div class="download-percent"><strong>70%</strong><span>12.10 / 17.20 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Qwen3.5-32B 失败前下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="70"><i style="--w: 70%"></i></div>
+                <div class="download-metrics">
+                  <span><b>—</b><small>速度已停止</small></span>
+                  <span><b>—</b><small>无 ETA</small></span>
+                  <span><b>可重试</b><small>从 checkpoint</small></span>
+                </div>
+              </div>
+              <div class="download-reason"><svg class="icon sm" aria-hidden="true"><use href="#i-warning"/></svg><span><strong>失败原因：</strong>官方源 TLS 连接中断，自动回退前网络被重置；已下载部分保留，可从匹配的 checkpoint 重试。</span></div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Qwen3.5-32B 这个下载记录的操作">
+                  <button class="btn btn-primary sm" type="button" data-demo-action="retry-download"><svg class="icon sm" aria-hidden="true"><use href="#i-restart"/></svg>重试</button>
+                  <button class="btn btn-outline sm danger-trigger" type="button" data-download-confirm="delete" data-model="Qwen3.5-32B Instruct" data-kind-copy="部分下载与 checkpoint"><svg class="icon sm" aria-hidden="true"><use href="#i-close"/></svg>删除磁盘文件</button>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+
+            <article class="download-row is-cancelled" id="download-qwen35-7b" data-download-row="qwen35-7b">
+              <div class="download-row-main">
+                <span class="thumb mist"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Qwen3.5-7B Chat</strong><span class="badge mist plain">已取消</span></div>
+                  <span class="download-file mono">Qwen3.5-7B-Chat-Q4_K_M.gguf · 主权重</span>
+                  <span class="t-meta">昨天 22:14 · 取消不会删除已下载部分</span>
+                </div>
+                <div class="download-percent"><strong>44%</strong><span>1.95 / 4.40 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Qwen3.5-7B 取消前下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="44"><i style="--w: 44%"></i></div>
+                <div class="download-metrics">
+                  <span><b>1.95 GB</b><small>部分文件保留</small></span>
+                  <span><b>可续传</b><small>匹配 checkpoint</small></span>
+                  <span><b>未校验</b><small>尚未完整</small></span>
+                </div>
+              </div>
+              <div class="download-note-line"><svg class="icon sm" aria-hidden="true"><use href="#i-info"/></svg><span>取消只停止任务；不会悄悄删除 partial 文件。若不想保留磁盘内容，需要单独使用「删除磁盘文件」。</span></div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Qwen3.5-7B 这个下载记录的操作">
+                  <button class="btn btn-primary sm" type="button" data-demo-action="resume-download"><svg class="icon sm" aria-hidden="true"><use href="#i-resume"/></svg>继续下载</button>
+                  <button class="btn btn-outline sm danger-trigger" type="button" data-download-confirm="delete" data-model="Qwen3.5-7B Chat" data-kind-copy="部分下载与 checkpoint"><svg class="icon sm" aria-hidden="true"><use href="#i-close"/></svg>删除磁盘文件</button>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+
+            <article class="download-row is-startup-failed" id="download-vl-12b-startup" data-download-row="vl-12b-startup">
+              <div class="download-row-main">
+                <span class="thumb sand"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Qwen3.8-VL-12B Instruct</strong><span class="badge rose plain">启动失败</span><span class="badge sage plain">下载已完成</span></div>
+                  <span class="download-file mono">Qwen3.8-VL-12B-Q5_K_M.gguf + mmproj-F16.gguf</span>
+                  <span class="t-meta">来自「准备并启动」 · 下载与校验都已通过</span>
+                </div>
+                <div class="download-percent"><strong>100%</strong><span>9.80 / 9.80 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Qwen3.8-VL-12B 下载进度已完成" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><i style="--w: 100%"></i></div>
+                <ol class="stage-trail" aria-label="Qwen3.8-VL-12B 阶段状态"><li class="done">下载完成</li><li class="done">校验完成</li><li class="failed">启动失败</li></ol>
+              </div>
+              <div class="download-reason startup"><svg class="icon sm" aria-hidden="true"><use href="#i-warning"/></svg><span><strong>失败发生在启动阶段，不是下载失败。</strong>启动时端口 17871 被占用；模型文件已经完整通过校验，重试启动不需要重新下载。</span></div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Qwen3.8-VL-12B 这个记录的操作">
+                  <button class="btn btn-primary sm" type="button" data-demo-action="retry-startup"><svg class="icon sm" aria-hidden="true"><use href="#i-restart"/></svg>重试启动</button>
+                  <a class="btn btn-outline sm" href="#/models/downloaded?model=vl-12b">打开模型</a>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+
+            <article class="download-row is-complete" id="download-qwen4-35b" data-download-row="qwen4-35b">
+              <div class="download-row-main">
+                <span class="thumb sage"><svg class="icon" aria-hidden="true"><use href="#i-success"/></svg></span>
+                <div class="download-copy">
+                  <div class="download-titleline"><strong>Qwen4-35B-A3B · UD Q4_K_XL</strong><span class="badge sage plain">已完成</span><span class="badge ink">RUNNING</span></div>
+                  <span class="download-file mono">Qwen4-35B-A3B-UD-Q4_K_XL · 2 个分片 + MTP 草稿头</span>
+                  <span class="t-meta">今天 10:42 完成 · 已入库并正在运行</span>
+                </div>
+                <div class="download-percent"><strong>100%</strong><span>23.90 / 23.90 GB</span></div>
+              </div>
+              <div class="download-progress-block">
+                <div class="progress download-progress" role="progressbar" aria-label="Qwen4-35B 下载已完成" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"><i style="--w: 100%"></i></div>
+                <div class="download-metrics">
+                  <span><b>SHA-256 通过</b><small>校验</small></span>
+                  <span><b>已导入模型库</b><small>归宿</small></span>
+                  <span><b>3 个组件</b><small>主权重 / 分片 / MTP</small></span>
+                </div>
+              </div>
+              <div class="in-use-guard"><svg class="icon sm" aria-hidden="true"><use href="#i-lock"/></svg><span>这些文件正在被运行中的模型使用；停止模型并再次确认前，不提供删除磁盘文件。</span></div>
+              <footer class="download-actions">
+                <span class="row-scope">本行操作</span>
+                <div class="row-action-buttons" role="group" aria-label="Qwen4-35B 这个完成记录的操作">
+                  <a class="btn btn-primary sm" href="#/models/downloaded?model=qwen4-35b"><svg class="icon sm" aria-hidden="true"><use href="#i-assets"/></svg>打开模型</a>
+                  <button class="btn btn-outline sm" type="button" disabled aria-disabled="true">删除磁盘文件</button>
+                  <button class="btn btn-ghost sm" type="button" data-demo-action="download-details">详情</button>
+                </div>
+              </footer>
+            </article>
+          </div>
+        </section>
       </section>
 
       <section class="view" data-view="params" hidden aria-labelledby="h-params">
@@ -2011,6 +2351,18 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
   </div>
 </div>
 <div class="prototype-mark">Plinth 0.1.8 UI 方向原型 · 静态示例</div>
+<dialog class="download-confirm" id="download-confirm" aria-labelledby="download-confirm-title" aria-describedby="download-confirm-copy download-confirm-consequence">
+  <form method="dialog" class="download-confirm-card">
+    <p class="t-eyebrow" id="download-confirm-kicker">DOWNLOADS · CONFIRM</p>
+    <h2 class="t-section" id="download-confirm-title">确认操作</h2>
+    <p id="download-confirm-copy"></p>
+    <div class="confirm-consequence" id="download-confirm-consequence"></div>
+    <div class="dialog-actions">
+      <button class="btn btn-ghost" type="submit" value="cancel">先保留</button>
+      <button class="btn btn-danger" type="submit" id="download-confirm-accept" value="confirm">确认</button>
+    </div>
+  </form>
+</dialog>
 <div class="toast" id="toast" hidden>已复制</div>
 <script data-source="prototype.js">
 (() => {
@@ -2019,14 +2371,15 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
     models: '模型',
     engines: '引擎',
     prepare: '准备并启动',
+    downloads: '下载',
     params: '启动参数',
     chat: '对话',
     monitor: '监控',
     settings: '设置',
     help: '帮助'
   };
-  const firstLevelRoutes = new Set(['workspace', 'models', 'engines', 'prepare', 'chat', 'monitor', 'settings', 'help']);
-  const routeOrder = ['workspace', 'models', 'engines', 'prepare', 'params', 'chat', 'monitor', 'settings', 'help'];
+  const firstLevelRoutes = new Set(['workspace', 'models', 'engines', 'prepare', 'downloads', 'chat', 'monitor', 'settings', 'help']);
+  const routeOrder = ['workspace', 'models', 'engines', 'prepare', 'downloads', 'params', 'chat', 'monitor', 'settings', 'help'];
 
   const paramContexts = {
     'qwen4-35b': {
@@ -2095,7 +2448,12 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
   };
 
   function parseRoute() {
-    let raw = (location.hash || '#/workspace').replace(/^#\/?/, '').split('?')[0].replace(/\/+$/, '');
+    const hash = location.hash || '#/workspace';
+    const withoutHash = hash.replace(/^#\/?/, '');
+    const queryIndex = withoutHash.indexOf('?');
+    const pathPart = queryIndex >= 0 ? withoutHash.slice(0, queryIndex) : withoutHash;
+    const query = new URLSearchParams(queryIndex >= 0 ? withoutHash.slice(queryIndex + 1) : '');
+    let raw = pathPart.replace(/\/+$/, '');
     if (raw === 'tuning' || raw === 'workspace/tuning') {
       history.replaceState(null, '', '#/prepare/config');
       raw = 'prepare/config';
@@ -2127,13 +2485,13 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
         }
         return { name: 'params', entry: 'models', model };
       }
-      return { name: 'models', modelsTab: 'downloaded' };
+      return { name: 'models', modelsTab: 'downloaded', modelFocus: query.get('model') || '' };
     }
     if (root === 'prepare') {
       if (parts[1] === 'config') return { name: 'params', entry: 'prepare', model: 'qwen4-4b' };
       return { name: 'prepare' };
     }
-    if (firstLevelRoutes.has(root)) return { name: root };
+    if (firstLevelRoutes.has(root)) return { name: root, duplicate: query.get('duplicate') || '' };
     return { name: 'workspace' };
   }
 
@@ -2414,6 +2772,85 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
     renderCommand();
   }
 
+  let downloadHighlightTimer = 0;
+
+  function showDuplicateDownload(key = 'qwen4-4b') {
+    const row = document.getElementById('download-' + key);
+    if (!row) return;
+    const note = document.getElementById('duplicate-note');
+    if (note) note.hidden = false;
+    row.scrollIntoView({ block: 'center', behavior: reduceMotion() ? 'auto' : 'smooth' });
+    row.classList.add('is-highlighted');
+    clearTimeout(downloadHighlightTimer);
+    downloadHighlightTimer = setTimeout(() => row.classList.remove('is-highlighted'), 2600);
+    showToast('这个下载任务已存在；已定位到对应行');
+  }
+
+  function clearDuplicateDownload() {
+    const note = document.getElementById('duplicate-note');
+    if (note) note.hidden = true;
+    clearTimeout(downloadHighlightTimer);
+    document.querySelectorAll('.download-row.is-highlighted').forEach((row) => row.classList.remove('is-highlighted'));
+  }
+
+  function handleDownloadsRoute(info) {
+    if (!info.duplicate) {
+      clearDuplicateDownload();
+      return;
+    }
+    const key = info.duplicate;
+    history.replaceState(null, '', '#/downloads');
+    window.setTimeout(() => showDuplicateDownload(key), reduceMotion() ? 0 : 120);
+  }
+
+  document.querySelectorAll('[data-download-jump]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const key = button.dataset.downloadJump || 'qwen4-4b';
+      const downloadsVisible = document.querySelector('[data-view="downloads"]:not([hidden])');
+      if (downloadsVisible) showDuplicateDownload(key);
+      else location.hash = '#/downloads?duplicate=' + encodeURIComponent(key);
+    });
+  });
+
+  const downloadConfirm = document.getElementById('download-confirm');
+  const downloadConfirmAccept = document.getElementById('download-confirm-accept');
+
+  function openDownloadConfirm(kind, trigger) {
+    if (!downloadConfirm) return;
+    const model = trigger?.dataset.model || '';
+    const kindCopy = trigger?.dataset.kindCopy || '部分下载与 checkpoint';
+    let title = '';
+    let copy = '';
+    let consequence = '';
+    let accept = '';
+    if (kind === 'history') {
+      title = '清除已结束下载的历史记录？';
+      copy = '这只移除「最近记录」里的完成、失败、取消和启动失败条目。不会删除模型文件、分片、mmproj、tokenizer、partial 文件或 checkpoint；进行中、已暂停和校验中的任务也会保留。';
+      consequence = '后果：列表变空不代表磁盘空间已经释放。想释放空间必须在对应行单独使用「删除磁盘文件」。';
+      accept = '只清除历史';
+    } else {
+      title = '删除 ' + model + ' 的磁盘文件？';
+      copy = '这会删除这一行对应的' + kindCopy + '。删除后无法从 checkpoint 续传，下一次下载必须从头开始；它不会清除历史记录本身，也不会影响其他模型。';
+      consequence = '保护：如果文件正在被运行中的模型使用，真实版本会先要求停止模型并再次确认；原型里的运行中行已禁用这个动作。';
+      accept = '删除磁盘文件';
+    }
+    setText('download-confirm-title', title);
+    setText('download-confirm-copy', copy);
+    setText('download-confirm-consequence', consequence);
+    if (downloadConfirmAccept) downloadConfirmAccept.textContent = accept;
+    downloadConfirm.dataset.kind = kind;
+    if (downloadConfirm.open) downloadConfirm.close();
+    if (typeof downloadConfirm.showModal === 'function') downloadConfirm.showModal();
+    else downloadConfirm.setAttribute('open', '');
+  }
+
+  document.querySelectorAll('[data-download-confirm]').forEach((button) => {
+    button.addEventListener('click', () => openDownloadConfirm(button.dataset.downloadConfirm, button));
+  });
+  downloadConfirmAccept?.addEventListener('click', () => {
+    showToast(downloadConfirm?.dataset.kind === 'history' ? '原型示例：只清除了历史记录，磁盘文件未被动过' : '原型示例：这里会删除该行磁盘文件；历史清除仍是独立动作');
+  });
+
   function route() {
     const info = parseRoute();
     const name = info.name;
@@ -2428,7 +2865,11 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
       if (navMatch) item.setAttribute('aria-current', 'page');
       else item.removeAttribute('aria-current');
     });
-    if (name === 'models') selectTab(document.querySelector('[data-view="models"]'), info.modelsTab || 'downloaded');
+    if (name === 'models') {
+      selectTab(document.querySelector('[data-view="models"]'), info.modelsTab || 'downloaded');
+      if (info.modelFocus && modelDetails[info.modelFocus]) renderModelDetail(info.modelFocus);
+    }
+    if (name === 'downloads') handleDownloadsRoute(info);
     if (name === 'params') updateParamContext(info);
     document.title = titles[name] + ' · Plinth 0.1.8 UI 重构原型';
     const heading = document.querySelector('[data-view="' + name + '"] h1[tabindex="-1"]');
@@ -2518,7 +2959,13 @@ details.fold .fold-body { padding-top: var(--space-10); color: var(--color-secon
     revert: '原型示例：还原到文件中的已保存状态',
     'save-profile': '原型示例：把当前值另存为 launch profile，可设为默认',
     'restart-server': '原型示例：会重启运行中服务器并应用已保存参数',
-    'test-vision': '原型示例：会打开一张测试图片验证视觉链路'
+    'test-vision': '原型示例：会打开一张测试图片验证视觉链路',
+    'pause-download': '原型示例：会在安全块边界暂停；已下载部分和 checkpoint 会保留',
+    'resume-download': '原型示例：会匹配现有 checkpoint 并继续下载，而不是从头开始',
+    'cancel-download': '原型示例：取消会停止任务但保留 partial 文件；删除磁盘文件需要单独确认',
+    'retry-download': '原型示例：会从失败前的匹配 checkpoint 重试，不重复下载已确认字节',
+    'retry-startup': '原型示例：只会重试启动阶段；已经通过校验的模型文件不会重新下载',
+    'download-details': '原型示例：详情会展开任务 id、来源回退、文件清单、checkpoint 与错误上下文'
   };
   document.addEventListener('click', (event) => {
     const button = event.target.closest?.('[data-demo-action]');

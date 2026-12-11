@@ -4,14 +4,15 @@
     models: '模型',
     engines: '引擎',
     prepare: '准备并启动',
+    downloads: '下载',
     params: '启动参数',
     chat: '对话',
     monitor: '监控',
     settings: '设置',
     help: '帮助'
   };
-  const firstLevelRoutes = new Set(['workspace', 'models', 'engines', 'prepare', 'chat', 'monitor', 'settings', 'help']);
-  const routeOrder = ['workspace', 'models', 'engines', 'prepare', 'params', 'chat', 'monitor', 'settings', 'help'];
+  const firstLevelRoutes = new Set(['workspace', 'models', 'engines', 'prepare', 'downloads', 'chat', 'monitor', 'settings', 'help']);
+  const routeOrder = ['workspace', 'models', 'engines', 'prepare', 'downloads', 'params', 'chat', 'monitor', 'settings', 'help'];
 
   const paramContexts = {
     'qwen4-35b': {
@@ -80,7 +81,12 @@
   };
 
   function parseRoute() {
-    let raw = (location.hash || '#/workspace').replace(/^#\/?/, '').split('?')[0].replace(/\/+$/, '');
+    const hash = location.hash || '#/workspace';
+    const withoutHash = hash.replace(/^#\/?/, '');
+    const queryIndex = withoutHash.indexOf('?');
+    const pathPart = queryIndex >= 0 ? withoutHash.slice(0, queryIndex) : withoutHash;
+    const query = new URLSearchParams(queryIndex >= 0 ? withoutHash.slice(queryIndex + 1) : '');
+    let raw = pathPart.replace(/\/+$/, '');
     if (raw === 'tuning' || raw === 'workspace/tuning') {
       history.replaceState(null, '', '#/prepare/config');
       raw = 'prepare/config';
@@ -112,13 +118,13 @@
         }
         return { name: 'params', entry: 'models', model };
       }
-      return { name: 'models', modelsTab: 'downloaded' };
+      return { name: 'models', modelsTab: 'downloaded', modelFocus: query.get('model') || '' };
     }
     if (root === 'prepare') {
       if (parts[1] === 'config') return { name: 'params', entry: 'prepare', model: 'qwen4-4b' };
       return { name: 'prepare' };
     }
-    if (firstLevelRoutes.has(root)) return { name: root };
+    if (firstLevelRoutes.has(root)) return { name: root, duplicate: query.get('duplicate') || '' };
     return { name: 'workspace' };
   }
 
@@ -399,6 +405,85 @@
     renderCommand();
   }
 
+  let downloadHighlightTimer = 0;
+
+  function showDuplicateDownload(key = 'qwen4-4b') {
+    const row = document.getElementById('download-' + key);
+    if (!row) return;
+    const note = document.getElementById('duplicate-note');
+    if (note) note.hidden = false;
+    row.scrollIntoView({ block: 'center', behavior: reduceMotion() ? 'auto' : 'smooth' });
+    row.classList.add('is-highlighted');
+    clearTimeout(downloadHighlightTimer);
+    downloadHighlightTimer = setTimeout(() => row.classList.remove('is-highlighted'), 2600);
+    showToast('这个下载任务已存在；已定位到对应行');
+  }
+
+  function clearDuplicateDownload() {
+    const note = document.getElementById('duplicate-note');
+    if (note) note.hidden = true;
+    clearTimeout(downloadHighlightTimer);
+    document.querySelectorAll('.download-row.is-highlighted').forEach((row) => row.classList.remove('is-highlighted'));
+  }
+
+  function handleDownloadsRoute(info) {
+    if (!info.duplicate) {
+      clearDuplicateDownload();
+      return;
+    }
+    const key = info.duplicate;
+    history.replaceState(null, '', '#/downloads');
+    window.setTimeout(() => showDuplicateDownload(key), reduceMotion() ? 0 : 120);
+  }
+
+  document.querySelectorAll('[data-download-jump]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const key = button.dataset.downloadJump || 'qwen4-4b';
+      const downloadsVisible = document.querySelector('[data-view="downloads"]:not([hidden])');
+      if (downloadsVisible) showDuplicateDownload(key);
+      else location.hash = '#/downloads?duplicate=' + encodeURIComponent(key);
+    });
+  });
+
+  const downloadConfirm = document.getElementById('download-confirm');
+  const downloadConfirmAccept = document.getElementById('download-confirm-accept');
+
+  function openDownloadConfirm(kind, trigger) {
+    if (!downloadConfirm) return;
+    const model = trigger?.dataset.model || '';
+    const kindCopy = trigger?.dataset.kindCopy || '部分下载与 checkpoint';
+    let title = '';
+    let copy = '';
+    let consequence = '';
+    let accept = '';
+    if (kind === 'history') {
+      title = '清除已结束下载的历史记录？';
+      copy = '这只移除「最近记录」里的完成、失败、取消和启动失败条目。不会删除模型文件、分片、mmproj、tokenizer、partial 文件或 checkpoint；进行中、已暂停和校验中的任务也会保留。';
+      consequence = '后果：列表变空不代表磁盘空间已经释放。想释放空间必须在对应行单独使用「删除磁盘文件」。';
+      accept = '只清除历史';
+    } else {
+      title = '删除 ' + model + ' 的磁盘文件？';
+      copy = '这会删除这一行对应的' + kindCopy + '。删除后无法从 checkpoint 续传，下一次下载必须从头开始；它不会清除历史记录本身，也不会影响其他模型。';
+      consequence = '保护：如果文件正在被运行中的模型使用，真实版本会先要求停止模型并再次确认；原型里的运行中行已禁用这个动作。';
+      accept = '删除磁盘文件';
+    }
+    setText('download-confirm-title', title);
+    setText('download-confirm-copy', copy);
+    setText('download-confirm-consequence', consequence);
+    if (downloadConfirmAccept) downloadConfirmAccept.textContent = accept;
+    downloadConfirm.dataset.kind = kind;
+    if (downloadConfirm.open) downloadConfirm.close();
+    if (typeof downloadConfirm.showModal === 'function') downloadConfirm.showModal();
+    else downloadConfirm.setAttribute('open', '');
+  }
+
+  document.querySelectorAll('[data-download-confirm]').forEach((button) => {
+    button.addEventListener('click', () => openDownloadConfirm(button.dataset.downloadConfirm, button));
+  });
+  downloadConfirmAccept?.addEventListener('click', () => {
+    showToast(downloadConfirm?.dataset.kind === 'history' ? '原型示例：只清除了历史记录，磁盘文件未被动过' : '原型示例：这里会删除该行磁盘文件；历史清除仍是独立动作');
+  });
+
   function route() {
     const info = parseRoute();
     const name = info.name;
@@ -413,7 +498,11 @@
       if (navMatch) item.setAttribute('aria-current', 'page');
       else item.removeAttribute('aria-current');
     });
-    if (name === 'models') selectTab(document.querySelector('[data-view="models"]'), info.modelsTab || 'downloaded');
+    if (name === 'models') {
+      selectTab(document.querySelector('[data-view="models"]'), info.modelsTab || 'downloaded');
+      if (info.modelFocus && modelDetails[info.modelFocus]) renderModelDetail(info.modelFocus);
+    }
+    if (name === 'downloads') handleDownloadsRoute(info);
     if (name === 'params') updateParamContext(info);
     document.title = titles[name] + ' · Plinth 0.1.8 UI 重构原型';
     const heading = document.querySelector('[data-view="' + name + '"] h1[tabindex="-1"]');
@@ -503,7 +592,13 @@
     revert: '原型示例：还原到文件中的已保存状态',
     'save-profile': '原型示例：把当前值另存为 launch profile，可设为默认',
     'restart-server': '原型示例：会重启运行中服务器并应用已保存参数',
-    'test-vision': '原型示例：会打开一张测试图片验证视觉链路'
+    'test-vision': '原型示例：会打开一张测试图片验证视觉链路',
+    'pause-download': '原型示例：会在安全块边界暂停；已下载部分和 checkpoint 会保留',
+    'resume-download': '原型示例：会匹配现有 checkpoint 并继续下载，而不是从头开始',
+    'cancel-download': '原型示例：取消会停止任务但保留 partial 文件；删除磁盘文件需要单独确认',
+    'retry-download': '原型示例：会从失败前的匹配 checkpoint 重试，不重复下载已确认字节',
+    'retry-startup': '原型示例：只会重试启动阶段；已经通过校验的模型文件不会重新下载',
+    'download-details': '原型示例：详情会展开任务 id、来源回退、文件清单、checkpoint 与错误上下文'
   };
   document.addEventListener('click', (event) => {
     const button = event.target.closest?.('[data-demo-action]');
