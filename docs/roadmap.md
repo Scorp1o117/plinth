@@ -8,9 +8,9 @@ versions visible, so work that slips does not quietly disappear.
 version's scope at the top of "Planned". A deferred item moves to "Backlog" with the reason it waits; it is
 not deleted.
 
-- Current main: 0.1.7 features merged (`8d6f376`); release notes prepared, tag and release follow the merge
-- Next version: **0.1.7**
-- Release notes: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md) · [0.1.5](release-notes-0.1.5.md) · [0.1.6](release-notes-0.1.6.md) · [0.1.7](release-notes-0.1.7.md)
+- Current release branch (`release/0.1.8`): 0.1.8 features merged (`2fc1678`); release notes prepared, tag and release follow the build
+- Next version: **0.1.8**
+- Release notes: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md) · [0.1.5](release-notes-0.1.5.md) · [0.1.6](release-notes-0.1.6.md) · [0.1.7](release-notes-0.1.7.md) · [0.1.8](release-notes-0.1.8.md)
 
 ## Shipped
 
@@ -138,10 +138,61 @@ models switched by a request, and LAN access without a key.
 - **Planning (#141).** `network-audit-china-no-vpn.md` audits the four network journeys for a person in
   mainland China without a VPN or system proxy. It changed no product code; it is the base for 0.1.8.
 
+### 0.1.8 — [release notes](release-notes-0.1.8.md)
+
+A shell that is the objects you manage, engine cards that stay quiet until asked, a model family you choose
+a file from and can switch while it runs, updates and engine files a mirror may carry but cannot change,
+ModelScope as a full model source, and one screen that checks every network source you use.
+
+- **The object-first shell (#196, #204).** The rail lists the objects — workspace, models, engines, chat,
+  monitor — with settings and help pinned at the bottom; engines are their own page, prepare is contextual
+  (`#/prepare`, custom configuration at `#/prepare/config`), and every old address (`#/tuning`, `#/assets`,
+  `#/logs`, `#/feedback`, `#/monitor/hist`, the old Studio tabs) lands on its new home without a new
+  history entry.
+- **Engine cards (#166).** One card per engine (name, state, a one-line summary, its own install button with
+  a one-line plan), the full note and package list behind **Details**, and a segmented control that moves
+  only its pill.
+- **Model families (#163, #170, #171).** A folder with a model, split shards, companions, a projector, a PLE
+  table or an MTP draft is one candidate whose files carry roles; a row with several model files opens a
+  picker and remembers the choice; switching while the model runs stops and loads under one gate
+  (`already_loading` while busy); "use" on the loaded file opens the Studio instead of reloading; MTP is
+  Auto or Off for llama.cpp too.
+- **Signed updates (#205, #161, #162).** A minisign signature over the exact `latest.json` bytes, ordered
+  update sources with fallback, a bad signature stopping the walk, downgrade/replay/stale gates, Linux
+  verifying the signed SHA-256 and size, Pages as metadata only, and update notes rendered as a small
+  Markdown subset (escaped first). This build is in the migration window (`PLINTH_UPDATE_MANIFEST_KEYS`
+  empty): the unsigned manifest is accepted and the card says so.
+- **Engines through mirrors, and a signed engine list (#214).** Every engine file is fetched through the
+  mirrors before the official address, and `engine-manifest.json` is a signature-first source of verified
+  versions and checksums (rotation, replay and expiry checked; a contradiction is a conflict). Pinned here
+  with a **test** key and no published document yet, so the signed list falls back to `api.github.com`.
+- **ModelScope (#215).** Search, repository detail and files, shards/companions/quantisation on its layout,
+  `modelscope:`/`modelrepo:`/page addresses, and Hugging Face as identity authority while it answers — a
+  ModelScope file serves bytes only when path, size and SHA-256 agree, otherwise the plan falls back with a
+  reason.
+- **The network check (#221).** Settings › Network's **Network check** card probes every source (Hugging Face,
+  ModelScope, `api.github.com`, `github.com`, the mirrors, both update manifests), suggests an order that
+  only a click applies, records whether the order is default/detected/manual, and offers the manual paths
+  when nothing answers; first start runs it quietly.
+- **Managed `/admin` (#206, #207).** Session sign-in (HttpOnly cookie, CSRF token, idle expiry, login rate
+  limit) on top of the existing Host/Origin checks, a dashboard, model load/switch/stop, settings with
+  write-only secrets and the LAN access controls, engine check/update/rollback, and an audit table of
+  gateway actions.
+- **Fixes.** A failed start no longer locks the interface (#144); a Basalt folder keeps its CUDA DLLs and
+  Strata's desktop install is listed (#124); a model without a per-layer table is no longer refused (#165);
+  Windows application control is its own error with correct copy (#172, #173, #175); the PolyStrata bench
+  and the installed-llama.cpp status (#180); the management API and auto-load take every prepared engine
+  (#181); one Plinth per data folder on Windows (#182); the no-thinking switch reaches a start and survives
+  a save (#194, #211); `plinth hw` asks storage first and `plinth net` names the desktop program (#208);
+  PolyStrata `nvfp4` KV and a fit that follows the format, **not run on real hardware** (#216).
+- **Not in this build.** Linux single instance (item 292), a real signed manifest key and a published engine
+  list, a real blocked-network run of the network check, real-hardware `nvfp4`, the MXFP8 Basalt catalog,
+  and macOS.
+
 ## Planned
 
-Nothing is scoped beyond 0.1.7 yet. The China no-VPN audit (#141) names the 0.1.8 work; its scope is
-written here when it is agreed.
+Nothing is scoped beyond 0.1.8 on this branch. `main` carries the 0.1.9 two-instance work
+(`docs/instances-v1.md`), which is deliberately not part of `release/0.1.8`.
 
 ## Backlog (deferred; must not be forgotten)
 
